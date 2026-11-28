@@ -57,13 +57,21 @@ pub struct Frame {
 }
 
 const DIVIDE_ERROR: u64 = 0;
+const DEBUG: u64 = 1;
 const NMI: u64 = 2;
 const BREAKPOINT: u64 = 3;
 const OVERFLOW: u64 = 4;
+const BOUND_RANGE: u64 = 5;
 const INVALID_OPCODE: u64 = 6;
+const DEVICE_NOT_AVAILABLE: u64 = 7;
 const DOUBLE_FAULT: u64 = 8;
+const SEGMENT_NOT_PRESENT: u64 = 11;
+const STACK_SEGMENT: u64 = 12;
 const GENERAL_PROTECTION: u64 = 13;
 const PAGE_FAULT: u64 = 14;
+const X87_FP: u64 = 16;
+const ALIGNMENT_CHECK: u64 = 17;
+const SIMD_FP: u64 = 19;
 /// `int 0x29`: `__fastfail`, how MSVC-built code reports fatal corruption
 /// (a failed stack-cookie check, for one). The reason code is in rcx.
 const FAST_FAIL: u64 = 0x29;
@@ -175,7 +183,24 @@ nk_trap_common:
     ldmxcsr dword ptr [rsp + 104]
     .seh_endprologue
     test byte ptr [rbp + {cs_off}], 3
-    jz 2f
+    jnz 1f
+    // If a Ring 0 fault (e.g. `#GP` on `iretq`) or NMI landed right on a
+    // user-return `iretq`/`sysretq` after `swapgs`, GS holds the user base
+    // and must be swapped back to the kernel PCR before calling Rust code.
+    mov rax, [rbp + {rip_off}]
+    lea rcx, [rip + nk_trap_user_iret]
+    cmp rax, rcx
+    je 1f
+    lea rcx, [rip + nk_syscall_iret]
+    cmp rax, rcx
+    je 1f
+    lea rcx, [rip + nk_syscall_sysret]
+    cmp rax, rcx
+    je 1f
+    lea rcx, [rip + nk_enter_user_iret]
+    cmp rax, rcx
+    jne 2f
+1:
     swapgs
 2:
     mov rcx, rsp
@@ -185,8 +210,25 @@ nk_trap_common:
     call {handler}
     mov rsp, rbp
     cli
+    // Normal Ring 3 returns swap GS immediately before `nk_trap_user_iret`.
+    // Only swap here when returning to a Ring 0 user-return instruction
+    // (e.g. resuming after an NMI that arrived between `swapgs` and `iretq`).
     test byte ptr [rbp + {cs_off}], 3
-    jz 3f
+    jnz 3f
+    mov rax, [rbp + {rip_off}]
+    lea rcx, [rip + nk_trap_user_iret]
+    cmp rax, rcx
+    je 5f
+    lea rcx, [rip + nk_syscall_iret]
+    cmp rax, rcx
+    je 5f
+    lea rcx, [rip + nk_syscall_sysret]
+    cmp rax, rcx
+    je 5f
+    lea rcx, [rip + nk_enter_user_iret]
+    cmp rax, rcx
+    jne 3f
+5:
     swapgs
 3:
     ldmxcsr dword ptr [rsp + 96]
@@ -226,6 +268,13 @@ nk_trap_return:
     .seh_proc nk_trap_return
     .seh_pushframe
     .seh_endprologue
+    test byte ptr [rsp + 8], 3
+    jz 4f
+    swapgs
+    .globl nk_trap_user_iret
+nk_trap_user_iret:
+    iretq
+4:
     iretq
     .seh_endproc
 
@@ -277,6 +326,7 @@ nk_fp_clobber:
 "#,
     handler = sym trap_handler,
     cs_off = const core::mem::offset_of!(Frame, cs),
+    rip_off = const core::mem::offset_of!(Frame, rip),
 );
 
 /// Bytes from one vector's entry stub to the next.
@@ -350,6 +400,8 @@ pub fn fp_trap_test() -> Result<(), &'static str> {
 /// The flags a handler's context may change: the arithmetic ones, trap
 /// and direction. The rest stay the interrupted code's.
 const EDITABLE_FLAGS: u64 = 0xDD5;
+/// RFLAGS: trap flag (single-step).
+const FLAG_TF: u64 = 0x100;
 /// RFLAGS: interrupts enabled.
 const FLAG_IF: u64 = 0x200;
 /// Page-fault error code: the access was a write; an instruction fetch.
@@ -425,13 +477,79 @@ fn deliver(frame: &mut Frame, code: u32, parameters: &[u64]) {
     resume_as(frame, &context);
 }
 
+/// Exception codes for x86-64 hardware exceptions delivered to user mode.
+const STATUS_SINGLE_STEP: u32 = 0x8000_0004;
+const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+const STATUS_ARRAY_BOUNDS_EXCEEDED: u32 = 0xC000_008C;
+const STATUS_FLOAT_DENORMAL_OPERAND: u32 = 0xC000_008D;
+const STATUS_FLOAT_DIVIDE_BY_ZERO: u32 = 0xC000_008E;
+const STATUS_FLOAT_INEXACT_RESULT: u32 = 0xC000_008F;
+const STATUS_FLOAT_INVALID_OPERATION: u32 = 0xC000_0090;
+const STATUS_FLOAT_OVERFLOW: u32 = 0xC000_0091;
+const STATUS_FLOAT_STACK_CHECK: u32 = 0xC000_0092;
+const STATUS_FLOAT_UNDERFLOW: u32 = 0xC000_0093;
+/// What the overflow trap, which only x86-64 has, is delivered as.
+const STATUS_INTEGER_OVERFLOW: u32 = 0xC000_0095;
+
+/// Read and clear the pending x87 FPU exception status word and map it to
+/// the corresponding Windows `STATUS_FLOAT_*` code.
+fn x87_exception_code() -> u32 {
+    let sw: u16;
+    // SAFETY: `fnstsw`/`fnclex` only access the x87 FPU status word on the
+    // current CPU without touching memory or raising new exceptions.
+    unsafe {
+        core::arch::asm!(
+            "fnstsw ax",
+            "fnclex",
+            out("ax") sw,
+            options(nomem, nostack),
+        );
+    }
+    if (sw & 0x40) != 0 {
+        STATUS_FLOAT_STACK_CHECK
+    } else if (sw & 0x01) != 0 {
+        STATUS_FLOAT_INVALID_OPERATION
+    } else if (sw & 0x02) != 0 {
+        STATUS_FLOAT_DENORMAL_OPERAND
+    } else if (sw & 0x04) != 0 {
+        STATUS_FLOAT_DIVIDE_BY_ZERO
+    } else if (sw & 0x08) != 0 {
+        STATUS_FLOAT_OVERFLOW
+    } else if (sw & 0x10) != 0 {
+        STATUS_FLOAT_UNDERFLOW
+    } else if (sw & 0x20) != 0 {
+        STATUS_FLOAT_INEXACT_RESULT
+    } else {
+        STATUS_FLOAT_INVALID_OPERATION
+    }
+}
+
+/// Map unmasked pending SSE/AVX exception flags in `MXCSR` to the
+/// corresponding Windows `STATUS_FLOAT_*` code.
+const fn simd_exception_code(mxcsr: u32) -> u32 {
+    let active = (mxcsr & 0x3F) & !((mxcsr >> 7) & 0x3F);
+    if (active & 0x01) != 0 {
+        STATUS_FLOAT_INVALID_OPERATION
+    } else if (active & 0x02) != 0 {
+        STATUS_FLOAT_DENORMAL_OPERAND
+    } else if (active & 0x04) != 0 {
+        STATUS_FLOAT_DIVIDE_BY_ZERO
+    } else if (active & 0x08) != 0 {
+        STATUS_FLOAT_OVERFLOW
+    } else if (active & 0x10) != 0 {
+        STATUS_FLOAT_UNDERFLOW
+    } else if (active & 0x20) != 0 {
+        STATUS_FLOAT_INEXACT_RESULT
+    } else {
+        STATUS_FLOAT_INVALID_OPERATION
+    }
+}
+
 extern "C" fn trap_handler(frame: &mut Frame) {
     use crate::ke::seh::{
         ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT,
         STATUS_ILLEGAL_INSTRUCTION, STATUS_IN_PAGE_ERROR, STATUS_INTEGER_DIVIDE_BY_ZERO,
     };
-    /// What the overflow trap, which only x86-64 has, is delivered as.
-    const STATUS_INTEGER_OVERFLOW: u32 = 0xC000_0095;
     let vector = (frame.stub - stubs()) / STUB_SIZE;
     let from_user = (frame.cs & 3) == 3;
     if vector == DOUBLE_FAULT && !from_user {
@@ -457,6 +575,10 @@ extern "C" fn trap_handler(frame: &mut Frame) {
             if super::user::handle_user_exception(frame, STATUS_BREAKPOINT, &[0]) {
                 return;
             }
+            super::enable_interrupts();
+            crate::ps::user::terminate_current_process(
+                STATUS_BREAKPOINT as nk_ntabi::status::NTSTATUS,
+            );
         } else {
             // `int3` is a trap: rip already points past it.
             if crate::kd::breakpoint(frame.rip - 1) {
@@ -532,8 +654,8 @@ extern "C" fn trap_handler(frame: &mut Frame) {
     }
     if memory {
         if from_user {
-            if let Some(status) = in_page {
-                let (code, params): (u32, &[u64]) = if matches!(
+            let (code, params): (u32, &[u64]) = if let Some(status) = in_page {
+                if matches!(
                     status,
                     nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION
                         | nk_ntabi::status::STATUS_STACK_OVERFLOW
@@ -544,9 +666,6 @@ extern "C" fn trap_handler(frame: &mut Frame) {
                         STATUS_IN_PAGE_ERROR,
                         &[access, address, u64::from(status as u32)],
                     )
-                };
-                if super::user::handle_user_exception(frame, code, params) {
-                    return;
                 }
             } else if vector == GENERAL_PROTECTION {
                 let code = super::user::gp_exception_code(frame.rip);
@@ -555,16 +674,15 @@ extern "C" fn trap_handler(frame: &mut Frame) {
                 } else {
                     &[]
                 };
-                if super::user::handle_user_exception(frame, code, params) {
-                    return;
-                }
-            } else if super::user::handle_user_exception(
-                frame,
-                STATUS_ACCESS_VIOLATION,
-                &[access, address],
-            ) {
+                (code, params)
+            } else {
+                (STATUS_ACCESS_VIOLATION, &[access, address])
+            };
+            if super::user::handle_user_exception(frame, code, params) {
                 return;
             }
+            super::enable_interrupts();
+            crate::ps::user::terminate_current_process(code as nk_ntabi::status::NTSTATUS);
         } else {
             // The kernel's own access to memory that may not be there: the
             // routine returns an error instead.
@@ -585,17 +703,34 @@ extern "C" fn trap_handler(frame: &mut Frame) {
         }
     }
     if from_user {
-        let user_code = match vector {
-            DIVIDE_ERROR => Some(STATUS_INTEGER_DIVIDE_BY_ZERO),
-            OVERFLOW => Some(STATUS_INTEGER_OVERFLOW),
-            INVALID_OPCODE => Some(STATUS_ILLEGAL_INSTRUCTION),
-            _ => None,
+        if vector == FAST_FAIL {
+            super::user::handle_user_fast_fail(frame);
+        }
+        let (code, params): (u32, &[u64]) = match vector {
+            DIVIDE_ERROR => (STATUS_INTEGER_DIVIDE_BY_ZERO, &[]),
+            DEBUG => {
+                // Clear TF so the user exception handler does not single-step itself.
+                frame.rflags &= !FLAG_TF;
+                (STATUS_SINGLE_STEP, &[])
+            }
+            OVERFLOW => (STATUS_INTEGER_OVERFLOW, &[]),
+            BOUND_RANGE => (STATUS_ARRAY_BOUNDS_EXCEEDED, &[]),
+            INVALID_OPCODE => (STATUS_ILLEGAL_INSTRUCTION, &[]),
+            DEVICE_NOT_AVAILABLE => (STATUS_FLOAT_INVALID_OPERATION, &[]),
+            SEGMENT_NOT_PRESENT | STACK_SEGMENT => {
+                (STATUS_ACCESS_VIOLATION, &[ACCESS_READ, u64::MAX])
+            }
+            X87_FP => (x87_exception_code(), &[]),
+            ALIGNMENT_CHECK => (STATUS_DATATYPE_MISALIGNMENT, &[]),
+            SIMD_FP => (simd_exception_code(frame.mxcsr as u32), &[]),
+            _ => (nk_ntabi::status::STATUS_UNSUCCESSFUL as u32, &[]),
         };
-        if let Some(code) = user_code
-            && super::user::handle_user_exception(frame, code, &[])
-        {
+        if super::user::handle_user_exception(frame, code, params) {
             return;
         }
+        // Never allow a Ring 3 trap to bugcheck the kernel.
+        super::enable_interrupts();
+        crate::ps::user::terminate_current_process(code as nk_ntabi::status::NTSTATUS);
     }
     let what = match vector {
         _ if overflow => "kernel stack overflow",
@@ -654,6 +789,8 @@ struct Gate {
 
 /// Present, ring 0, 64-bit interrupt gate.
 const INTERRUPT_GATE: u8 = 0x8E;
+/// Present, ring 3, 64-bit interrupt gate (software `int` allowed from Ring 3).
+const USER_INTERRUPT_GATE: u8 = 0xEE;
 
 struct Idt(UnsafeCell<[Gate; 256]>);
 
@@ -689,7 +826,11 @@ pub fn init(code_selector: u16, fault_ist: u8) {
             } else {
                 0
             },
-            kind: INTERRUPT_GATE,
+            kind: if matches!(vector as u64, BREAKPOINT | OVERFLOW | FAST_FAIL) {
+                USER_INTERRUPT_GATE
+            } else {
+                INTERRUPT_GATE
+            },
             offset_mid: (addr >> 16) as u16,
             offset_high: (addr >> 32) as u32,
             reserved: 0,

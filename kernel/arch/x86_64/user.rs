@@ -170,8 +170,9 @@ nk_syscall_entry:
     mov rsi, [rsp + 0x140 + 0x150]
     mov rbp, [rsp + 0x140 + 0x158]
     mov rax, [rsp + 0x140 + 0x30]       // NTSTATUS return value
-    // Sanitize user RFLAGS: keep user flags, force IF=1 and bit 1=1.
-    and r11, 0x0003CFFF
+    // Sanitize user RFLAGS: allow only user-modifiable flags (no IOPL/NT/VM),
+    // force IF=1 and reserved bit 1=1.
+    and r11, 0x00250DD5
     or r11, 0x202
     xor edx, edx
     xor r8d, r8d
@@ -179,6 +180,8 @@ nk_syscall_entry:
     xor r10d, r10d
     mov rsp, [rsp + 0x140 + 0x180]      // user RSP
     swapgs
+    .globl nk_syscall_sysret
+nk_syscall_sysret:
     sysretq
 
 2:
@@ -217,6 +220,8 @@ nk_syscall_entry:
     mov rbp, [rsp + 0x140 + 0x158]
     add rsp, 0x140 + 0x168
     swapgs
+    .globl nk_syscall_iret
+nk_syscall_iret:
     iretq
     .seh_endproc
 
@@ -254,6 +259,8 @@ nk_enter_user_mode:
     xor r14d, r14d
     xor r15d, r15d
     swapgs
+    .globl nk_enter_user_iret
+nk_enter_user_iret:
     iretq
     .seh_endproc
 "#,
@@ -355,15 +362,35 @@ fn context_from_trap(tf: &KTRAP_FRAME, ef: &KEXCEPTION_FRAME) -> CONTEXT {
     c
 }
 
+/// User-modifiable `RFLAGS` bits (arithmetic flags, TF, DF, RF, AC, ID —
+/// excludes IOPL, NT, VM, VIF, VIP and reserved bits).
+const USER_EFLAGS_MASK: u32 = 0x0025_0DD5;
+
+/// Safe `MXCSR` mask: exception flags, masks, rounding control, FTZ (excludes
+/// reserved upper 16 bits and DAZ bit 6 so `ldmxcsr` can never `#GP`).
+const SAFE_MXCSR_MASK: u32 = 0xFFBF;
+
+/// `STATUS_STACK_BUFFER_OVERRUN`: Windows `__fastfail` (`int 0x29`) code.
+const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
+
+/// Whether `va` is a canonical Ring 3 virtual address below `MmUserProbeAddress`.
+const fn is_valid_user_va(va: u64) -> bool {
+    va < crate::mm::user::USER_PROBE_ADDRESS
+}
+
 /// Apply a user-supplied `CONTEXT` to the active syscall trap + exception frames.
+///
+/// Any non-canonical or kernel-half `Rip`/`Rsp` is sanitized to `0` here as
+/// defense-in-depth (callers like `NtContinueEx` reject invalid addresses before
+/// mutating the frame).
 fn apply_context_to_trap(c: &CONTEXT, tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) {
     let flags = c.ContextFlags;
     if (flags & (CONTEXT_CONTROL & 0xFF)) != 0 {
-        tf.Rip = c.Rip;
-        tf.Rsp = c.Rsp;
+        tf.Rip = if is_valid_user_va(c.Rip) { c.Rip } else { 0 };
+        tf.Rsp = if is_valid_user_va(c.Rsp) { c.Rsp } else { 0 };
         tf.SegCs = USER_CODE64;
         tf.SegSs = USER_DATA;
-        tf.EFlags = (c.EFlags & 0x0003_CFFF) | 0x202;
+        tf.EFlags = (c.EFlags & USER_EFLAGS_MASK) | 0x202;
     }
     if (flags & (CONTEXT_INTEGER & 0xFF)) != 0 {
         tf.Rax = c.Rax;
@@ -387,7 +414,7 @@ fn apply_context_to_trap(c: &CONTEXT, tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_
         ef.R15 = c.R15;
     }
     if (flags & (CONTEXT_FLOATING_POINT & 0xFF)) != 0 {
-        tf.MxCsr = c.MxCsr & 0xFFFF;
+        tf.MxCsr = c.MxCsr & SAFE_MXCSR_MASK;
         tf.Xmm0 = c.FltSave.XmmRegisters[0];
         tf.Xmm1 = c.FltSave.XmmRegisters[1];
         tf.Xmm2 = c.FltSave.XmmRegisters[2];
@@ -511,6 +538,13 @@ pub unsafe extern "C" fn NtContinueEx(
             }
         }
     };
+    // Reject non-canonical or kernel-space Rip/Rsp before mutating the trap
+    // frame so Ring 0 `iretq` can never `#GP` with user GS active.
+    if (ctx.ContextFlags & (CONTEXT_CONTROL & 0xFF)) != 0
+        && (!is_valid_user_va(ctx.Rip) || !is_valid_user_va(ctx.Rsp))
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
     let me = thread::current();
     // SAFETY: active syscall trap and exception frames live on the current thread's kernel stack.
     let (tf_ptr, ef_ptr) = unsafe {
@@ -844,5 +878,24 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
     frame.rip = sysdll.ki_user_exception_dispatcher;
     frame.rsp = new_rsp;
     frame.rflags = (frame.rflags & !0x500) | 0x202;
+    frame.mxcsr = 0x1F80;
     true
+}
+
+/// Handle a Ring 3 `__fastfail` (`int 0x29`, reason code in `frame.rcx`).
+///
+/// Windows treats `__fastfail` as non-continuable and bypasses user-mode SEH,
+/// immediately terminating the faulting process with `STATUS_STACK_BUFFER_OVERRUN`.
+pub fn handle_user_fast_fail(frame: &Frame) -> ! {
+    if OBSERVER_ARMED.load(Ordering::Acquire) {
+        OBSERVER_CODE.store(STATUS_STACK_BUFFER_OVERRUN, Ordering::Relaxed);
+        OBSERVER_RIP.store(frame.rip, Ordering::Relaxed);
+        OBSERVER_INFO0.store(frame.rcx, Ordering::Relaxed);
+        OBSERVER_INFO1.store(0, Ordering::Relaxed);
+        OBSERVER_ARMED.store(false, Ordering::Release);
+        super::enable_interrupts();
+        thread::exit();
+    }
+    super::enable_interrupts();
+    crate::ps::user::terminate_current_process(STATUS_STACK_BUFFER_OVERRUN as NTSTATUS);
 }
