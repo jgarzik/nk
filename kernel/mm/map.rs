@@ -64,6 +64,66 @@ impl TableMem for Tables {
 /// record does not grow while drivers and tests come and go.
 static LIVE: SpinLock<Vec<(u64, usize)>> = SpinLock::new(Rank::Mappings, Vec::new());
 
+/// Ranges reserved by `MmAllocateMappingAddress`: `(va, pages, pool_tag)`.
+/// Never held at the same time as [`LIVE`].
+static RESERVED: SpinLock<Vec<(u64, usize, u32)>> = SpinLock::new(Rank::Mappings, Vec::new());
+
+/// Reserve `pages` pages of kernel VA for `MmMapLockedPagesWithReservedMapping`.
+pub fn alloc_reserved(pages: usize, tag: u32) -> Option<u64> {
+    let va = alloc_va(pages)?;
+    let recorded = {
+        let mut reserved = RESERVED.lock();
+        let ok = reserved.try_reserve(1).is_ok();
+        if ok {
+            reserved.push((va, pages, tag));
+        }
+        ok
+    };
+    if !recorded {
+        // SAFETY: `va` was just reserved and never mapped.
+        unsafe { free_va(va, pages) };
+        return None;
+    }
+    Some(va)
+}
+
+/// Number of pages reserved at `va` with `tag`, or `None`.
+pub fn reserved_pages(va: u64, tag: u32) -> Option<usize> {
+    RESERVED
+        .lock()
+        .iter()
+        .find(|&&(start, _, t)| start == va && t == tag)
+        .map(|&(_, pages, _)| pages)
+}
+
+/// Release a range reserved by [`alloc_reserved`], unmapping any remaining pages.
+///
+/// # Safety
+/// No code or driver holds pointers into the reserved range.
+pub unsafe fn free_reserved(va: u64, tag: u32) {
+    let found = {
+        let mut reserved = RESERVED.lock();
+        let pos = reserved
+            .iter()
+            .position(|&(start, _, t)| start == va && t == tag);
+        let entry = pos.map(|i| reserved.swap_remove(i));
+        if reserved.is_empty() {
+            reserved.shrink_to_fit();
+        }
+        entry
+    };
+    let Some((_, pages, _)) = found else {
+        crate::kd::bugcheck(format_args!(
+            "MmFreeMappingAddress: {va:#x} (tag {tag:#x}) is not a reserved mapping address"
+        ));
+    };
+    // SAFETY: per the contract.
+    unsafe {
+        unmap(va, pages);
+        free_va(va, pages);
+    }
+}
+
 /// The ranges [`LIVE`] has room for from the start.
 const ROOM: usize = 512;
 

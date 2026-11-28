@@ -376,7 +376,7 @@ pub unsafe extern "C" fn IoBuildPartialMdl(
 pub unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
     mdl: *mut MDL,
     access_mode: i8,
-    _cache_type: u32,
+    cache_type: u32,
     _requested_address: *mut c_void,
     bug_check_on_failure: u32,
     _priority: u32,
@@ -400,10 +400,17 @@ pub unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
             return (*mdl).MappedSystemVa;
         }
         let count = pages(mdl);
+        let uncached = protect::uncached(cache_type).unwrap_or(false);
+        let prot = Prot {
+            write: true,
+            exec: false,
+            user: false,
+            device: uncached,
+        };
         let mapped = map::alloc_va(count).and_then(|va| {
             for i in 0..count {
                 let pa = pfns(mdl).add(i).read() * PAGE_SIZE as u64;
-                if map::map(va + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err() {
+                if map::map(va + (i * PAGE_SIZE) as u64, pa, 1, prot).is_err() {
                     map::unmap(va, i);
                     map::free_va(va, count);
                     return None;
@@ -664,5 +671,164 @@ pub unsafe fn release_chain(irp: *mut IRP) {
             IoFreeMdl(mdl);
             mdl = next;
         }
+    }
+}
+
+/// [`MmAllocateNodePagesForMdlEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatenodepagesformdlex):
+/// NUMA-aware page allocation for an MDL (NK has a single node).
+///
+/// # Safety
+/// As [`MmAllocatePagesForMdlEx`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn MmAllocateNodePagesForMdlEx(
+    low_address: i64,
+    high_address: i64,
+    skip_bytes: i64,
+    total_bytes: usize,
+    cache_type: u32,
+    _ideal_node: u32,
+    flags: u32,
+) -> *mut MDL {
+    // SAFETY: per the contract.
+    unsafe {
+        MmAllocatePagesForMdlEx(
+            low_address,
+            high_address,
+            skip_bytes,
+            total_bytes,
+            cache_type,
+            flags,
+        )
+    }
+}
+
+/// [`MmAllocateMappingAddress`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatemappingaddress):
+/// reserve system virtual address space for later use by
+/// [`MmMapLockedPagesWithReservedMapping`].
+pub extern "C" fn MmAllocateMappingAddress(number_of_bytes: usize, pool_tag: u32) -> *mut c_void {
+    if number_of_bytes == 0 {
+        return core::ptr::null_mut();
+    }
+    let pages = number_of_bytes.div_ceil(PAGE_SIZE);
+    map::alloc_reserved(pages, pool_tag).map_or(core::ptr::null_mut(), |va| va as *mut c_void)
+}
+
+/// [`MmFreeMappingAddress`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreemappingaddress):
+/// release system virtual address space reserved by [`MmAllocateMappingAddress`].
+///
+/// # Safety
+/// `base_address` came from `MmAllocateMappingAddress` with `pool_tag` and is
+/// no longer in use.
+pub unsafe extern "C" fn MmFreeMappingAddress(base_address: *mut c_void, pool_tag: u32) {
+    if base_address.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe { map::free_reserved(base_address as u64, pool_tag) };
+}
+
+/// [`MmMapLockedPagesWithReservedMapping`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmaplockedpageswithreservedmapping):
+/// map `mdl`'s physical pages into the pre-reserved VA range at
+/// `mapping_address`.
+///
+/// # Safety
+/// `mapping_address` came from `MmAllocateMappingAddress` with `pool_tag`;
+/// `mdl` is a live MDL whose pages are locked, partial, or non-paged pool.
+pub unsafe extern "C" fn MmMapLockedPagesWithReservedMapping(
+    mapping_address: *mut c_void,
+    pool_tag: u32,
+    mdl: *mut MDL,
+    cache_type: u32,
+) -> *mut c_void {
+    if mapping_address.is_null() || mdl.is_null() {
+        return core::ptr::null_mut();
+    }
+    let va = mapping_address as u64;
+    let Some(reserved_pages) = map::reserved_pages(va, pool_tag) else {
+        kd::bugcheck(format_args!(
+            "MmMapLockedPagesWithReservedMapping: {va:#x} (tag {pool_tag:#x}) is not reserved"
+        ));
+    };
+    let Some(uncached) = protect::uncached(cache_type) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: per the contract.
+    unsafe {
+        let count = pages(mdl);
+        if count > reserved_pages {
+            return core::ptr::null_mut();
+        }
+        let prot = Prot {
+            write: true,
+            exec: false,
+            user: false,
+            device: uncached,
+        };
+        let frame = |i: usize| pfns(mdl).add(i).read() * PAGE_SIZE as u64;
+        if map::remap(va, count, frame, Some(prot)).is_err() {
+            return core::ptr::null_mut();
+        }
+        let mapped = (va + u64::from((*mdl).ByteOffset)) as PVOID;
+        (*mdl).MappedSystemVa = mapped;
+        (*mdl).MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
+        mapped
+    }
+}
+
+/// [`MmUnmapReservedMapping`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmapreservedmapping):
+/// unmap the pages previously mapped by [`MmMapLockedPagesWithReservedMapping`]
+/// while keeping the VA range reserved for reuse.
+///
+/// # Safety
+/// `base_address` came from `MmMapLockedPagesWithReservedMapping` with
+/// `pool_tag` and `mdl`.
+pub unsafe extern "C" fn MmUnmapReservedMapping(
+    base_address: *mut c_void,
+    pool_tag: u32,
+    mdl: *mut MDL,
+) {
+    if base_address.is_null() || mdl.is_null() {
+        return;
+    }
+    let va = base_address as u64 & !(PAGE_SIZE as u64 - 1);
+    let Some(reserved_pages) = map::reserved_pages(va, pool_tag) else {
+        kd::bugcheck(format_args!(
+            "MmUnmapReservedMapping: {va:#x} (tag {pool_tag:#x}) is not reserved"
+        ));
+    };
+    // SAFETY: per the contract.
+    unsafe {
+        let count = pages(mdl).min(reserved_pages);
+        map::unmap(va, count);
+        if (*mdl).MappedSystemVa == base_address {
+            (*mdl).MappedSystemVa = core::ptr::null_mut();
+            (*mdl).MdlFlags &= !MDL_MAPPED_TO_SYSTEM_VA;
+        }
+    }
+}
+
+/// [`MmProbeAndLockProcessPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmprobeandlockprocesspages):
+/// probe and lock `mdl`'s buffer in `process`'s address space, raising the
+/// failure status as an SEH exception on error.
+///
+/// # Safety
+/// `mdl` is a live unlocked MDL; `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn MmProbeAndLockProcessPages(
+    mdl: *mut MDL,
+    process: *mut c_void,
+    access_mode: i8,
+    operation: u32,
+) {
+    let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
+    // SAFETY: `process` is live per the contract; we detach before raising.
+    let result = unsafe {
+        crate::ps::process::KeStackAttachProcess(process, apc_state.as_mut_ptr());
+        let res = probe_and_lock(mdl, access_mode, operation);
+        crate::ps::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
+        res
+    };
+    if let Err(status) = result {
+        // SAFETY: raises an SEH exception into the caller's handler.
+        unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(status) };
     }
 }

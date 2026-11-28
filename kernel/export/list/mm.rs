@@ -11,6 +11,8 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, mm::contig::MmAllocateContiguousNodeMemory),
     export!(Implemented, mm::contig::MmFreeContiguousMemory),
     export!(Implemented, mm::contig::MmFreeContiguousMemorySpecifyCache),
+    export!(Implemented, mm::contig::MmAllocateNonCachedMemory),
+    export!(Implemented, mm::contig::MmFreeNonCachedMemory),
     export!(Implemented, mm::flush::MmCanFileBeTruncated),
     export!(Implemented, mm::flush::MmDoesFileHaveUserWritableReferences),
     export!(Implemented, mm::flush::MmFlushImageSection),

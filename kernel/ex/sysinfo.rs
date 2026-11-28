@@ -536,6 +536,23 @@ pub extern "C" fn MmIsDriverVerifying(_driver: *mut DRIVER_OBJECT) -> u32 {
     0
 }
 
+/// [`MmIsDriverVerifyingByAddress`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisdriververifyingbyaddress):
+/// NK has no Driver Verifier, so no address is being verified.
+pub extern "C" fn MmIsDriverVerifyingByAddress(_address: *mut c_void) -> u32 {
+    0
+}
+
+/// `MmIsDriverSuspectForVerifier`: NK has no Driver Verifier.
+pub extern "C" fn MmIsDriverSuspectForVerifier(_driver: *mut DRIVER_OBJECT) -> u32 {
+    0
+}
+
+/// [`MmIsThisAnNtAsSystem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisthisanntassystem):
+/// `FALSE` (NK reports `VER_NT_WORKSTATION`, matching `KUSER_SHARED_DATA.NtProductType = 1`).
+pub extern "C" fn MmIsThisAnNtAsSystem() -> u8 {
+    0
+}
+
 /// [`MmIsVerifierEnabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmisverifierenabled):
 /// `STATUS_NOT_SUPPORTED`, with no flags: NK has no driver verifier.
 /// That is Windows' answer with its verifier off.
