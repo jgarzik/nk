@@ -26,20 +26,35 @@ const HIGH_WATER_FRAMES: u64 = 1024; // 4 MiB
 /// Priority 16 (`LOW_REALTIME_PRIORITY`), matching Windows' balance set manager.
 const TRIMMER_PRIORITY: u8 = 16;
 
-/// If `pte` has the hardware Accessed bit set (x86-64 bit 5), return the PTE
-/// with Accessed cleared for two-hand clock aging; returns `None` otherwise
-/// (arm64 AF is required to avoid Access Flag faults).
+/// If `pte` has the hardware Accessed bit set (x86-64 bit 5), atomically clear
+/// it without clobbering concurrent hardware Dirty bit updates and return `true`.
+/// Always returns `false` on arm64 (AF must stay set to avoid Access Flag faults).
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn age_pte(pte: u64) -> Option<u64> {
+fn try_age_pte(space: &AddressSpace, va: u64, pte: u64) -> bool {
     const X64_ACCESSED: u64 = 1 << 5;
-    ((pte & X64_ACCESSED) != 0).then_some(pte & !X64_ACCESSED)
+    if (pte & X64_ACCESSED) != 0 {
+        let _ = space.fetch_and_pte(va, !X64_ACCESSED);
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
-fn age_pte(_pte: u64) -> Option<u64> {
-    None
+fn try_age_pte(_space: &AddressSpace, _va: u64, _pte: u64) -> bool {
+    false
+}
+
+/// One page demoted from a user PTE back to `Prototype`, waiting for TLB
+/// shootdown before its PFN share count is released to Standby/Modified.
+#[derive(Clone, Copy)]
+struct EvictEntry {
+    ca: *mut super::section::ControlArea,
+    file_offset: u64,
+    pa: u64,
+    dirty: bool,
 }
 
 struct TrimEvent(UnsafeCell<MaybeUninit<KEVENT>>);
@@ -85,6 +100,33 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
     let mut dirtied_any = false;
     let mut flush_lo = u64::MAX;
     let mut flush_hi = 0u64;
+    let mut batch = [EvictEntry {
+        ca: core::ptr::null_mut(),
+        file_offset: 0,
+        pa: 0,
+        dirty: false,
+    }; 64];
+    let mut batch_len = 0usize;
+
+    let flush_batch = |batch: &[EvictEntry],
+                       batch_len: &mut usize,
+                       flush_lo: &mut u64,
+                       flush_hi: &mut u64,
+                       dirtied_any: &mut bool| {
+        if *flush_hi > *flush_lo {
+            let pages = ((*flush_hi - *flush_lo) / PAGE_SIZE as u64) as usize;
+            arch::flush_tlb_range(*flush_lo, pages);
+            *flush_lo = u64::MAX;
+            *flush_hi = 0;
+        }
+        // TLB entries are now shot down across all CPUs; safe to move frames
+        // to Standby/Modified without risking stale-TLB writes.
+        for entry in &batch[..*batch_len] {
+            *dirtied_any |=
+                view::trim_data_page(entry.ca, entry.file_offset, entry.pa, entry.dirty);
+        }
+        *batch_len = 0;
+    };
 
     for vad in inner.vads.iter() {
         if trimmed >= target_pages {
@@ -115,24 +157,39 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
         while va < vad.end && trimmed < target_pages {
             let pte = space.read_pte(va);
             if pte != 0 && arch_pt.present(pte) {
-                if !force_hot && let Some(aged) = age_pte(pte) {
-                    // Two-hand clock aging: clear Accessed bit on first pass.
-                    let _ = space.write_pte(va, aged);
+                if !force_hot && try_age_pte(space, va, pte) {
+                    // Two-hand clock aging: atomically cleared Accessed bit.
                     flush_lo = flush_lo.min(va);
                     flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
                 } else {
                     let pa = arch_pt.addr(pte);
-                    let dirty = share_write && arch_pt.dirty(pte);
-                    // Only demote shared prototype frames (leave private CoW frames resident).
-                    if view::is_shared_frame(*vad, va, pa) {
+                    // Only demote unpinned shared prototype frames (leave
+                    // MDL-pinned and private CoW frames resident).
+                    if !pfn::is_pinned(pa / PAGE_SIZE as u64) && view::is_shared_frame(*vad, va, pa)
+                    {
                         let proto = UserSwPte::Prototype { proto_va: 0 }.encode();
-                        if space.write_pte(va, proto).is_ok() {
+                        if let Some(old) = space.exchange_existing_pte(va, proto) {
+                            let dirty = share_write && arch_pt.dirty(old);
+                            let old_pa = arch_pt.addr(old);
                             flush_lo = flush_lo.min(va);
                             flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
-                            let moved_dirty =
-                                view::trim_data_page(ca, offset + (va - vad.start), pa, dirty);
-                            dirtied_any |= moved_dirty;
+                            batch[batch_len] = EvictEntry {
+                                ca,
+                                file_offset: offset + (va - vad.start),
+                                pa: old_pa,
+                                dirty,
+                            };
+                            batch_len += 1;
                             trimmed += 1;
+                            if batch_len == batch.len() {
+                                flush_batch(
+                                    &batch,
+                                    &mut batch_len,
+                                    &mut flush_lo,
+                                    &mut flush_hi,
+                                    &mut dirtied_any,
+                                );
+                            }
                         }
                     }
                 }
@@ -140,12 +197,15 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
             va += PAGE_SIZE as u64;
         }
     }
+    flush_batch(
+        &batch,
+        &mut batch_len,
+        &mut flush_lo,
+        &mut flush_hi,
+        &mut dirtied_any,
+    );
     drop(inner);
 
-    if flush_hi > flush_lo {
-        let pages = ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize;
-        arch::flush_tlb_range(flush_lo, pages);
-    }
     if trimmed > 0 {
         TRIMMED_PAGES.fetch_add(trimmed as u64, Ordering::Relaxed);
     }

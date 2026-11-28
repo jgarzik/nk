@@ -140,26 +140,37 @@ fn write_leaf_raw(root: u64, va: u64, entry: u64) -> Result<(), MapError> {
     Ok(())
 }
 
-/// If intermediate tables exist for `va`, read and zero its leaf PTE and
-/// return the previous raw entry; otherwise return `0` without allocating.
-fn clear_leaf_raw(root: u64, va: u64) -> u64 {
+/// Walk the 4-level page table rooted at `root` without allocating and return
+/// a reference to the leaf PTE's atomic slot, if all intermediate tables exist.
+fn leaf_atomic(root: u64, va: u64) -> Option<&'static AtomicU64> {
     let arch_pt = arch::pt_arch();
-    let mut tables = UserTables;
+    let tables = UserTables;
     let mut table = root;
     for level in (1..=3).rev() {
         let idx = ((va >> (12 + 9 * level)) & 0x1FF) as usize;
         let entry = tables.read(table, idx);
         if !arch_pt.present(entry) || arch_pt.is_leaf(entry, level) {
-            return 0;
+            return None;
         }
         table = arch_pt.addr(entry);
     }
     let idx = ((va >> 12) & 0x1FF) as usize;
-    let old = tables.read(table, idx);
-    if old != 0 {
-        tables.write(table, idx, 0);
+    // SAFETY: `table` is a live page-table frame reachable through the direct
+    // map while the caller holds `AddressSpace::lock`; `idx` is below 512.
+    Some(unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) })
+}
+
+/// If intermediate tables exist for `va`, atomically swap its leaf PTE to `0`
+/// and return the previous raw entry (capturing any concurrent hardware Dirty
+/// bit); otherwise return `0` without allocating.
+fn clear_leaf_raw(root: u64, va: u64) -> u64 {
+    let Some(slot) = leaf_atomic(root, va) else {
+        return 0;
+    };
+    if slot.load(Ordering::Relaxed) == 0 {
+        return 0;
     }
-    old
+    slot.swap(0, Ordering::AcqRel)
 }
 
 impl AddressSpace {
@@ -216,11 +227,27 @@ impl AddressSpace {
         write_leaf_raw(self.root, va, entry)
     }
 
-    /// Zero the leaf PTE for low-half `va` (without allocating tables) and return
-    /// its previous raw value while holding the lock.
+    /// Atomically zero the leaf PTE for low-half `va` (without allocating tables)
+    /// and return its previous raw value while holding the lock.
     pub fn clear_pte(&self, va: u64) -> u64 {
         debug_assert!(va >> 63 == 0);
         clear_leaf_raw(self.root, va)
+    }
+
+    /// Atomically swap an existing leaf PTE for low-half `va` with `new`
+    /// (without allocating tables), returning the prior raw entry so hardware
+    /// `Accessed`/`Dirty` bits set concurrently by other CPUs are never lost.
+    pub fn exchange_existing_pte(&self, va: u64, new: u64) -> Option<u64> {
+        debug_assert!(va >> 63 == 0);
+        leaf_atomic(self.root, va).map(|slot| slot.swap(new, Ordering::AcqRel))
+    }
+
+    /// Atomically clear bits in an existing leaf PTE (`entry &= mask`) without
+    /// racing against concurrent hardware `Accessed`/`Dirty` bit updates.
+    /// Returns the previous raw PTE if the leaf table exists.
+    pub fn fetch_and_pte(&self, va: u64, mask: u64) -> Option<u64> {
+        debug_assert!(va >> 63 == 0);
+        leaf_atomic(self.root, va).map(|slot| slot.fetch_and(mask, Ordering::AcqRel))
     }
 
     /// Map one 4 KiB page at low-half virtual address `va` to physical frame
@@ -300,7 +327,8 @@ impl AddressSpace {
                     }
                 }
                 VadKind::Mapped { .. } => {
-                    super::view::unmap_vad(self, vad);
+                    super::view::unmap_vad_ptes(self, vad, false);
+                    super::view::unmap_vad_finish(vad);
                 }
             }
         }

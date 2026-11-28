@@ -12,11 +12,10 @@
 //! written whatever they were locked for, as on Windows.
 //!
 //! Limits:
-//! - A page of a file in a system-cache view is brought in and its
-//!   frame held (`mm::cache::lock_page`) until `MmUnlockPages`. Nothing
-//!   else is ever paged out, so locking any other page records its frame
-//!   number and marks the MDL; nothing keeps a user page mapped while it
-//!   is locked.
+//! - A page of a file in a system-cache view (`mm::cache::lock_page`) and any
+//!   user-mode page in a non-System process (`mm::vm::probe_and_lock_user_page`)
+//!   are pinned in the PFN database until `MmUnlockPages` (deferring frame
+//!   reuse if the user unmaps or frees the VA while the MDL is locked).
 //! - System mappings are always non-executable, whatever the caller's
 //!   priority flags say.
 //! - `MmAllocatePagesForMdlEx` gives all the pages asked for or none,
@@ -190,8 +189,31 @@ pub unsafe fn probe_and_lock(
             ));
         }
         let start = (*mdl).StartVa as u64;
-        for i in 0..pages(mdl) {
+        let page_count = pages(mdl);
+        let in_user_process =
+            crate::arch::current_address_space() != crate::arch::kernel_address_space();
+        let is_user_range = in_user_process && start < user::USER_PROBE_ADDRESS;
+        if is_user_range {
+            (*mdl).Process = crate::ps::process::PsGetCurrentProcess();
+        }
+        for i in 0..page_count {
             let va = start + (i * PAGE_SIZE) as u64;
+            if is_user_range {
+                if va >= user::USER_PROBE_ADDRESS {
+                    unlock_locked_pages(mdl, i);
+                    return Err(STATUS_ACCESS_VIOLATION);
+                }
+                match mm::vm::probe_and_lock_user_page(va, operation != IO_READ_ACCESS) {
+                    Ok(pa) => {
+                        pfns(mdl).add(i).write(pa / PAGE_SIZE as u64);
+                        continue;
+                    }
+                    Err(status) => {
+                        unlock_locked_pages(mdl, i);
+                        return Err(status);
+                    }
+                }
+            }
             if mm::cache::is_cache_va(va) {
                 // A page of a file: in memory, and kept there until unlocked.
                 match mm::cache::lock_page(va) {
@@ -200,23 +222,7 @@ pub unsafe fn probe_and_lock(
                         continue;
                     }
                     Err(status) => {
-                        unlock_cached(mdl, i);
-                        return Err(status);
-                    }
-                }
-            }
-            // User mode can name only pages of the user range. In a non-System
-            // user process, fault in demand-zero / CoW pages before locking.
-            if va < user::USER_PROBE_ADDRESS
-                && crate::arch::current_address_space() != crate::arch::kernel_address_space()
-            {
-                match mm::vm::probe_and_lock_user_page(va, operation != IO_READ_ACCESS) {
-                    Ok(pa) => {
-                        pfns(mdl).add(i).write(pa / PAGE_SIZE as u64);
-                        continue;
-                    }
-                    Err(status) => {
-                        unlock_cached(mdl, i);
+                        unlock_locked_pages(mdl, i);
                         return Err(status);
                     }
                 }
@@ -227,7 +233,7 @@ pub unsafe fn probe_and_lock(
                 None
             };
             let Some((pa, _)) = found.filter(|(_, writable)| allowed(*writable)) else {
-                unlock_cached(mdl, i);
+                unlock_locked_pages(mdl, i);
                 return Err(STATUS_ACCESS_VIOLATION);
             };
             pfns(mdl).add(i).write(pa / PAGE_SIZE as u64);
@@ -237,16 +243,27 @@ pub unsafe fn probe_and_lock(
     Ok(())
 }
 
-/// Let go of the pages of files among the first `count` pages the MDL
-/// records: the locks [`probe_and_lock`] took.
+/// Release the PFN pins [`probe_and_lock`] took for the first `count` pages
+/// recorded in `mdl`.
 ///
 /// # Safety
 /// `mdl` must be a live MDL whose first `count` frame numbers are
 /// recorded.
-unsafe fn unlock_cached(mdl: *mut MDL, count: usize) {
+unsafe fn unlock_locked_pages(mdl: *mut MDL, count: usize) {
+    // SAFETY: per the contract.
+    let user_locked = unsafe { !(*mdl).Process.is_null() };
     for i in 0..count {
         // SAFETY: per the contract.
-        mm::cache::unlock_page(unsafe { pfns(mdl).add(i).read() });
+        let frame = unsafe { pfns(mdl).add(i).read() };
+        if user_locked {
+            mm::pfn::unpin_frame(frame);
+        } else {
+            mm::cache::unlock_page(frame);
+        }
+    }
+    if user_locked {
+        // SAFETY: per the contract.
+        unsafe { (*mdl).Process = core::ptr::null_mut() };
     }
 }
 
@@ -286,7 +303,7 @@ pub unsafe extern "C" fn MmUnlockPages(mdl: *mut MDL) {
         if (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
             unmap(mdl);
         }
-        unlock_cached(mdl, pages(mdl));
+        unlock_locked_pages(mdl, pages(mdl));
         (*mdl).MdlFlags &= !(MDL_PAGES_LOCKED | MDL_MAPPED_TO_SYSTEM_VA);
     }
 }

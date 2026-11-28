@@ -238,9 +238,23 @@ fn protect_one_page(
             }
             .encode()
         };
-        space
-            .write_pte(va, new_entry)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        // Atomically exchange the live PTE so any hardware Dirty bit set by a
+        // concurrent write is captured and preserved in the PFN database before
+        // `new_entry` (e.g. `PAGE_READONLY` or `UserSwPte::Transition`) replaces it.
+        let swapped = space
+            .exchange_existing_pte(va, new_entry)
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        if arch_pt.dirty(swapped)
+            && matches!(
+                vad.kind,
+                VadKind::Mapped {
+                    share_write: true,
+                    ..
+                }
+            )
+        {
+            super::pfn::mark_modified_if_prototype(pa / PAGE_SIZE as u64);
+        }
         Ok((mm_to_win32(old_mm), true))
     } else {
         match UserSwPte::decode(old) {
@@ -630,27 +644,55 @@ pub unsafe extern "C" fn NtAllocateVirtualMemoryEx(
     STATUS_SUCCESS
 }
 
-/// Free resident frames and zero PTEs across `[start, end)` of a private VAD.
-/// Returns `(decommitted_pages, flushed_any_valid)`.
-fn decommit_private_range(space: &AddressSpace, start: u64, end: u64) -> (u64, bool) {
+/// Zero PTEs, shoot down TLBs, and then free resident frames across `[start, end)`
+/// of a private VAD. Returns the number of decommitted pages.
+fn decommit_private_range(space: &AddressSpace, start: u64, end: u64) -> u64 {
     let arch_pt = arch::pt_arch();
     let mut decommitted = 0u64;
-    let mut had_valid = false;
+    let mut batch = [0u64; 64];
+    let mut batch_len = 0usize;
+    let mut flush_lo = u64::MAX;
+    let mut flush_hi = 0u64;
+
+    let flush_and_free = |batch: &[u64], batch_len: &mut usize, lo: &mut u64, hi: &mut u64| {
+        if *hi > *lo {
+            let pages = ((*hi - *lo) / PAGE_SIZE as u64) as usize;
+            arch::flush_tlb_range(*lo, pages);
+            *lo = u64::MAX;
+            *hi = 0;
+        }
+        for &pa in &batch[..*batch_len] {
+            free_frames(pa, 1);
+        }
+        *batch_len = 0;
+    };
+
     let mut va = start;
     while va < end {
         let old = space.clear_pte(va);
         if old != 0 {
             decommitted += 1;
-            if arch_pt.present(old) {
-                had_valid = true;
-                free_frames(arch_pt.addr(old), 1);
+            let pa_to_free = if arch_pt.present(old) {
+                flush_lo = flush_lo.min(va);
+                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                Some(arch_pt.addr(old))
             } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
-                free_frames(pfn * PAGE_SIZE as u64, 1);
+                Some(pfn * PAGE_SIZE as u64)
+            } else {
+                None
+            };
+            if let Some(pa) = pa_to_free {
+                batch[batch_len] = pa;
+                batch_len += 1;
+                if batch_len == batch.len() {
+                    flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+                }
             }
         }
         va += PAGE_SIZE as u64;
     }
-    (decommitted, had_valid)
+    flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+    decommitted
 }
 
 /// [`NtFreeVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfreevirtualmemory).
@@ -700,21 +742,18 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
             if start != vad.start {
                 return STATUS_FREE_VM_NOT_AT_BASE;
             }
-            let (decommitted, had_valid) = decommit_private_range(space, vad.start, vad.end);
+            let decommitted = decommit_private_range(space, vad.start, vad.end);
             inner.vads.remove(vad.start);
             inner.uncharge_commit(decommitted);
-            if had_valid {
-                arch::flush_tlb_range(vad.start, vad.pages() as usize);
-            }
             (vad.start, vad.len())
         } else {
-            let Some(end) = page_up(req_base.saturating_add(req_size)) else {
+            let Some(end) = req_base.checked_add(req_size).and_then(page_up) else {
                 return STATUS_INVALID_PARAMETER_3;
             };
             if end > vad.end {
                 return STATUS_UNABLE_TO_FREE_VM;
             }
-            let (decommitted, had_valid) = decommit_private_range(space, start, end);
+            let decommitted = decommit_private_range(space, start, end);
             inner.vads.remove(vad.start);
             // Re-insert any surviving prefix and/or suffix of the private VAD
             // (Windows' `ntdll` heap manager trims alignment slack via partial `MEM_RELEASE`).
@@ -748,9 +787,6 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
                 });
             }
             inner.uncharge_commit(decommitted);
-            if had_valid {
-                arch::flush_tlb_range(start, ((end - start) / PAGE_SIZE as u64) as usize);
-            }
             (start, end - start)
         }
     } else {
@@ -758,7 +794,7 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
         let end = if req_size == 0 {
             vad.end
         } else {
-            let Some(e) = page_up(req_base.saturating_add(req_size)) else {
+            let Some(e) = req_base.checked_add(req_size).and_then(page_up) else {
                 return STATUS_INVALID_PARAMETER_3;
             };
             if e > vad.end {
@@ -766,14 +802,11 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
             }
             e
         };
-        let (decommitted, had_valid) = decommit_private_range(space, start, end);
+        let decommitted = decommit_private_range(space, start, end);
         if let Some(vad_mut) = inner.vads.find_containing_mut(start) {
             vad_mut.committed_pages = vad_mut.committed_pages.saturating_sub(decommitted);
         }
         inner.uncharge_commit(decommitted);
-        if had_valid {
-            arch::flush_tlb_range(start, ((end - start) / PAGE_SIZE as u64) as usize);
-        }
         (start, end - start)
     };
     drop(inner);
@@ -839,35 +872,54 @@ pub unsafe extern "C" fn NtProtectVirtualMemory(
         Err(st) => return st,
     };
 
-    // Materialize any `UserSwPte::Prototype` pages before taking `space.lock()`
-    // so mapped-section I/O can block freely without holding the address-space lock.
-    let mut proto_pages: alloc::vec::Vec<(Vad, u64)> = alloc::vec::Vec::new();
-    {
-        let inner = space.read();
-        let Some(&vad) = inner.vads.find_containing(start) else {
-            return STATUS_CONFLICTING_ADDRESSES;
-        };
-        if end > vad.end {
-            return STATUS_CONFLICTING_ADDRESSES;
-        }
-        let arch_pt = arch::pt_arch();
-        let mut check = start;
-        while check < end {
-            let raw = space.read_pte(check);
-            if raw == 0 {
-                return STATUS_NOT_COMMITTED;
+    // Materialize any `UserSwPte::Prototype` pages in stack batches before
+    // taking `space.lock()`, taking an `ObRef` on the section while holding
+    // `space.read()` so concurrent unmap cannot free the section mid-I/O.
+    let mut scan = start;
+    while scan < end {
+        let mut batch = [0u64; 64];
+        let mut count = 0usize;
+        let (vad, section_ref) = {
+            let inner = space.read();
+            let Some(&vad) = inner.vads.find_containing(start) else {
+                return STATUS_CONFLICTING_ADDRESSES;
+            };
+            if end > vad.end {
+                return STATUS_CONFLICTING_ADDRESSES;
             }
-            if !arch_pt.present(raw)
-                && matches!(UserSwPte::decode(raw), UserSwPte::Prototype { .. })
+            let arch_pt = arch::pt_arch();
+            while scan < end && count < batch.len() {
+                let raw = space.read_pte(scan);
+                if raw == 0 {
+                    return STATUS_NOT_COMMITTED;
+                }
+                if !arch_pt.present(raw)
+                    && matches!(UserSwPte::decode(raw), UserSwPte::Prototype { .. })
+                {
+                    batch[count] = scan;
+                    count += 1;
+                }
+                scan += PAGE_SIZE as u64;
+            }
+            let sec_ref = if count > 0
+                && let VadKind::Mapped {
+                    section: sec_addr, ..
+                } = vad.kind
             {
-                proto_pages.push((vad, check));
+                let sec_body = core::ptr::with_exposed_provenance_mut::<u8>(sec_addr);
+                // SAFETY: `vad` in `inner.vads` owns a live reference to `sec_body`.
+                Some(unsafe { crate::ob::object::ObRef::new(sec_body) })
+            } else {
+                None
+            };
+            (vad, sec_ref)
+        };
+        if let Some(sec_ref) = section_ref {
+            for &va in &batch[..count] {
+                if let Err(st) = super::view::materialize_for_protect(space, vad, &sec_ref, va) {
+                    return st;
+                }
             }
-            check += PAGE_SIZE as u64;
-        }
-    }
-    for (vad, va) in proto_pages {
-        if let Err(st) = super::view::materialize_for_protect(space, vad, va) {
-            return st;
         }
     }
 
@@ -1148,7 +1200,17 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
             if memory_information_length < needed {
                 return STATUS_BUFFER_OVERFLOW;
             }
-            let buf_va = memory_information.addr() + size_of::<nk_ntabi::io::UNICODE_STRING>();
+            if capture::is_user(mode)
+                && !crate::mm::user::in_range(memory_information.addr(), needed)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let Some(buf_va) = memory_information
+                .addr()
+                .checked_add(size_of::<nk_ntabi::io::UNICODE_STRING>())
+            else {
+                return STATUS_ACCESS_VIOLATION;
+            };
             let hdr = nk_ntabi::io::UNICODE_STRING {
                 Length: byte_len as u16,
                 MaximumLength: (byte_len + 2) as u16,
@@ -1252,14 +1314,16 @@ pub unsafe extern "C" fn NtReadVirtualMemory(
     while rem > 0 {
         let off = (cur_src & PAGE_MASK) as usize;
         let chunk = rem.min(PAGE_SIZE - off);
-        let Ok(pa) = fault_and_translate(space, cur_src, false, target.is_current()) else {
+        let Ok(pa) = fault_and_pin(space, cur_src, false, target.is_current()) else {
             status = STATUS_PARTIAL_COPY;
             break;
         };
         let src_ptr = phys_to_virt(pa).cast_const();
-        // SAFETY: `src_ptr` is a valid direct-map pointer for `chunk` bytes within
-        // one page; `cur_dst` is fault-protected for user mode.
-        if unsafe { crate::mm::user::copy(cur_dst, src_ptr, chunk) }.is_err() {
+        // SAFETY: `pa` is pinned in the PFN database until `unpin_frame` below;
+        // `cur_dst` is fault-protected for user mode.
+        let copy_res = unsafe { crate::mm::user::copy(cur_dst, src_ptr, chunk) };
+        super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+        if copy_res.is_err() {
             status = STATUS_ACCESS_VIOLATION;
             break;
         }
@@ -1318,14 +1382,16 @@ pub unsafe extern "C" fn NtWriteVirtualMemory(
     while rem > 0 {
         let off = (cur_dst & PAGE_MASK) as usize;
         let chunk = rem.min(PAGE_SIZE - off);
-        let Ok(pa) = fault_and_translate(space, cur_dst, true, target.is_current()) else {
+        let Ok(pa) = fault_and_pin(space, cur_dst, true, target.is_current()) else {
             status = STATUS_PARTIAL_COPY;
             break;
         };
         let dst_ptr = phys_to_virt(pa);
-        // SAFETY: `dst_ptr` is a valid direct-map writable pointer for `chunk`
-        // bytes within one page; `cur_src` is fault-protected for user mode.
-        if unsafe { crate::mm::user::copy(dst_ptr, cur_src, chunk) }.is_err() {
+        // SAFETY: `pa` is pinned in the PFN database until `unpin_frame` below;
+        // `cur_src` is fault-protected for user mode.
+        let copy_res = unsafe { crate::mm::user::copy(dst_ptr, cur_src, chunk) };
+        super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+        if copy_res.is_err() {
             status = STATUS_ACCESS_VIOLATION;
             break;
         }
@@ -1342,27 +1408,42 @@ pub unsafe extern "C" fn NtWriteVirtualMemory(
     status
 }
 
-/// Resolve any demand-zero/CoW fault on `va` inside `space` and return the
-/// byte-exact physical address `pa + (va & 0xFFF)`.
-fn fault_and_translate(
+/// Resolve any demand-zero/CoW/prototype fault on `va` inside `space`, pin its
+/// physical frame in the PFN database while holding `space.lock()`, and return
+/// the byte-exact physical address `pa + (va & 0xFFF)`. Caller MUST balance with
+/// `pfn::unpin_frame(pa / PAGE_SIZE as u64)`.
+fn fault_and_pin(
     space: &AddressSpace,
     va: u64,
     write: bool,
     is_current: bool,
 ) -> Result<u64, NTSTATUS> {
     let access = if write { Access::Write } else { Access::Read };
-    match resolve_in_space(space, va, access, is_current) {
-        UserFault::Resolved => {
-            let page_pa = space.translate(va).ok_or(STATUS_ACCESS_VIOLATION)?;
-            Ok(page_pa)
+    let page = page_down(va);
+    let arch_pt = arch::pt_arch();
+    for _ in 0..8 {
+        match resolve_in_space(space, va, access, is_current) {
+            UserFault::Resolved => {
+                let _guard = space.lock();
+                let raw = space.read_pte(page);
+                if !arch_pt.present(raw) || (write && !arch_pt.writable(raw)) {
+                    // Concurrent trim or protect raced between resolve and lock; retry.
+                    continue;
+                }
+                let page_pa = arch_pt.addr(raw);
+                super::pfn::pin_frame(page_pa / PAGE_SIZE as u64, write)?;
+                return Ok(page_pa + (va & PAGE_MASK));
+            }
+            UserFault::InPageError(st) => return Err(st),
+            _ => return Err(STATUS_ACCESS_VIOLATION),
         }
-        UserFault::InPageError(st) => Err(st),
-        _ => Err(STATUS_ACCESS_VIOLATION),
     }
+    Err(STATUS_ACCESS_VIOLATION)
 }
 
-/// Resolve a user page for `MmProbeAndLockPages` (faulting in demand-zero / CoW
-/// pages if needed) and return its physical page address.
+/// Resolve and PFN-pin a user page for `MmProbeAndLockPages` (faulting in
+/// demand-zero / CoW / mapped pages if needed) and return its physical page
+/// address. Balanced by `pfn::unpin_frame` in `MmUnlockPages`.
 pub fn probe_and_lock_user_page(va: u64, write: bool) -> Result<u64, NTSTATUS> {
     let proc = process::PsGetCurrentProcess().cast::<u8>();
     // SAFETY: current process is always live.
@@ -1370,7 +1451,7 @@ pub fn probe_and_lock_user_page(va: u64, write: bool) -> Result<u64, NTSTATUS> {
         return Err(STATUS_ACCESS_VIOLATION);
     };
     let page = page_down(va);
-    fault_and_translate(space, page, write, true)
+    fault_and_pin(space, page, write, true)
 }
 
 /// Attempt Windows-style automatic user stack growth after a `PAGE_GUARD`
@@ -1617,16 +1698,28 @@ fn resolve_in_space(
             UserFault::GuardViolation
         }
         UserSwPte::Prototype { .. } => {
+            let VadKind::Mapped {
+                section: sec_addr, ..
+            } = vad.kind
+            else {
+                return UserFault::AccessViolation;
+            };
+            let section_body = core::ptr::with_exposed_provenance_mut::<u8>(sec_addr);
+            // Take a section reference WHILE still holding `space.lock()` so a
+            // concurrent `NtUnmapViewOfSection` cannot free `section_body` in
+            // the gap before `fault_mapped_page` runs.
+            // SAFETY: `vad` in `inner.vads` owns a live reference to `section_body`.
+            let section_ref = unsafe { crate::ob::object::ObRef::new(section_body) };
             // Drop `space.lock()` before resolving a mapped section page so
             // data-file paging I/O can block freely without holding the VAD lock.
             drop(inner);
-            super::view::fault_mapped_page(space, vad, page, access)
+            super::view::fault_mapped_page(space, vad, &section_ref, page, access)
         }
     }
 }
 
 /// Entry point from `mm::fault::page_fault` for any low-half virtual address.
-pub fn handle_fault(va: u64, access: Access, user_mode: bool) -> UserFault {
+pub fn handle_fault(va: u64, access: Access, _user_mode: bool) -> UserFault {
     let proc = process::PsGetCurrentProcess().cast::<u8>();
     if proc.is_null() {
         return UserFault::NotUser;
@@ -1635,5 +1728,8 @@ pub fn handle_fault(va: u64, access: Access, user_mode: bool) -> UserFault {
     let Some(space) = (unsafe { process::address_space(proc) }) else {
         return UserFault::NotUser;
     };
-    resolve_in_space(space, va, access, user_mode)
+    // Allow automatic user stack growth even when kernel mode touches the
+    // thread's stack guard page on its behalf (e.g. `mm::user::copy`,
+    // `ProbeForWrite`), matching Windows' `MmAccessFault`.
+    resolve_in_space(space, va, access, true)
 }

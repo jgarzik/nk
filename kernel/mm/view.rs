@@ -16,6 +16,7 @@ use crate::ex::pushlock::PushLock;
 use crate::io::file;
 use crate::ob::{self, handle, object};
 use crate::svc::capture;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -53,9 +54,13 @@ const OBJ_OPENIF: u32 = 0x80;
 const SUBSECTION_BYTES: u64 = (SUBSECTION_PAGES * PAGE_SIZE) as u64;
 
 /// Backing storage for an anonymous pagefile-backed section.
+///
+/// Uses a sparse map from 4 KiB page index to physical frame address so
+/// large `MaximumSize` or `NtExtendSection` requests allocate O(1) metadata
+/// instead of a proportional eager table.
 pub(super) struct PagefileBacking {
-    /// Physical frame address per 4 KiB page (`0` = not yet allocated).
-    frames: PushLock<Vec<u64>>,
+    /// Sparse mapping: 4 KiB page index -> physical frame address.
+    frames: PushLock<BTreeMap<u64, u64>>,
     max_size: AtomicU64,
     protect: u32,
     alloc_attrs: u32,
@@ -64,12 +69,12 @@ pub(super) struct PagefileBacking {
 impl Drop for PagefileBacking {
     fn drop(&mut self) {
         let mut frames = self.frames.lock();
-        for pa in frames.iter_mut() {
-            if *pa != 0 {
-                free_frames(*pa, 1);
-                *pa = 0;
+        for &pa in frames.values() {
+            if pa != 0 {
+                free_frames(pa, 1);
             }
         }
+        frames.clear();
     }
 }
 
@@ -378,19 +383,22 @@ pub fn create_pagefile_section_from_bytes(
     if win32_to_mm(protect).is_none() {
         return Err(STATUS_INVALID_PAGE_PROTECTION);
     }
-    let size = (bytes.len() as u64).next_multiple_of(PAGE_SIZE as u64);
-    let npages = (size / PAGE_SIZE as u64) as usize;
-    let mut frames = vec![0u64; npages];
-    for (idx, slot) in frames.iter_mut().enumerate() {
+    let Some(size) = (bytes.len() as u64).checked_next_multiple_of(PAGE_SIZE as u64) else {
+        return Err(STATUS_SECTION_TOO_BIG);
+    };
+    if size > USER_PROBE_VA {
+        return Err(STATUS_SECTION_TOO_BIG);
+    }
+    let npages = size / PAGE_SIZE as u64;
+    let mut frames = BTreeMap::new();
+    for idx in 0..npages {
         let Some(pa) = alloc_frames(1) else {
-            for &pa in &frames[..idx] {
-                if pa != 0 {
-                    free_frames(pa, 1);
-                }
+            for &prev in frames.values() {
+                free_frames(prev, 1);
             }
             return Err(STATUS_NO_MEMORY);
         };
-        let off = idx * PAGE_SIZE;
+        let off = (idx as usize) * PAGE_SIZE;
         let len = bytes.len().saturating_sub(off).min(PAGE_SIZE);
         // SAFETY: `pa` is a freshly allocated physical frame accessible via the direct map.
         unsafe {
@@ -400,7 +408,7 @@ pub fn create_pagefile_section_from_bytes(
                 core::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), dst, len);
             }
         }
-        *slot = pa;
+        frames.insert(idx, pa);
     }
     let backing = Arc::new(PagefileBacking {
         frames: PushLock::new(frames),
@@ -431,11 +439,15 @@ fn create_pagefile_section_named(
     if win32_to_mm(protect).is_none() {
         return Err(STATUS_INVALID_PAGE_PROTECTION);
     }
-    let size = max_size.next_multiple_of(PAGE_SIZE as u64);
-    let npages = (size / PAGE_SIZE as u64) as usize;
+    let Some(size) = max_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
+        return Err(STATUS_SECTION_TOO_BIG);
+    };
+    if size > USER_PROBE_VA {
+        return Err(STATUS_SECTION_TOO_BIG);
+    }
     let alloc_attrs = if committed { SEC_COMMIT } else { SEC_RESERVE };
     let backing = Arc::new(PagefileBacking {
-        frames: PushLock::new(vec![0u64; npages]),
+        frames: PushLock::new(BTreeMap::new()),
         max_size: AtomicU64::new(size),
         protect,
         alloc_attrs,
@@ -527,7 +539,10 @@ fn read_entire_file(file_handle: u64) -> Result<Vec<u8>, NTSTATUS> {
         return Err(STATUS_INVALID_IMAGE_FORMAT);
     }
     let total = eof as usize;
-    let mut buf = vec![0u8; total];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    buf.resize(total, 0);
     let mut off = 0usize;
     while off < total {
         let chunk = (total - off).min(64 * 1024);
@@ -683,11 +698,16 @@ pub unsafe fn map_view_in_space(
         return Err(STATUS_INVALID_VIEW_SIZE);
     }
     let max_view = sec_size - section_offset;
+    let Some(max_view_aligned) = max_view.checked_next_multiple_of(PAGE_SIZE as u64) else {
+        return Err(STATUS_INVALID_VIEW_SIZE);
+    };
     let view_size = if req_view_size == 0 {
-        max_view.next_multiple_of(PAGE_SIZE as u64)
+        max_view_aligned
     } else {
-        let rounded = req_view_size.next_multiple_of(PAGE_SIZE as u64);
-        if rounded > max_view.next_multiple_of(PAGE_SIZE as u64) {
+        let Some(rounded) = req_view_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
+            return Err(STATUS_INVALID_VIEW_SIZE);
+        };
+        if rounded > max_view_aligned {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
         rounded
@@ -819,13 +839,201 @@ pub unsafe fn map_view_in_space(
     Ok((base, view_size, status))
 }
 
-/// Tear down a `VadKind::Mapped` VAD: unmap all pages, propagate dirty bits &
-/// release PFN share counts for data-file views, free private CoW / relocated
-/// frames, adjust `ControlArea` view counts, and drop the VAD's `Section` ref.
+/// Clear all PTEs belonging to a `VadKind::Mapped` VAD, shoot down TLBs across
+/// CPUs (when `flush_tlb` is true), and THEN free private CoW / relocated frames
+/// and release shared data-file PFN share counts.
 ///
-/// Caller has ALREADY removed `vad` from `space`'s `VadTree` (or is inside
-/// `AddressSpace::destroy()`).
-pub fn unmap_vad(space: &AddressSpace, vad: Vad) {
+/// Caller MUST hold `space.lock()` (or be inside `AddressSpace::destroy()` where
+/// no other thread accesses `space`) and MUST follow with [`unmap_vad_finish`]
+/// after dropping `space.lock()`.
+pub fn unmap_vad_ptes(space: &AddressSpace, vad: Vad, flush_tlb: bool) {
+    let VadKind::Mapped {
+        section: sec_addr,
+        offset,
+        is_image: _,
+        share_write,
+    } = vad.kind
+    else {
+        return;
+    };
+    let section_body = core::ptr::with_exposed_provenance_mut::<u8>(sec_addr);
+    // SAFETY: the VAD holds a reference to `section_body` until `unmap_vad_finish`.
+    let user_sec = unsafe { section::user_section(section_body) };
+    // SAFETY: as above.
+    let ca = unsafe { section::section_ca(section_body) };
+    let arch_pt = arch::pt_arch();
+    let do_flush = flush_tlb && space.root() != 0;
+
+    match user_sec {
+        Some(UserSection::Pagefile(pf)) => {
+            let frames = pf.frames.lock();
+            let mut batch = [0u64; 64];
+            let mut batch_len = 0usize;
+            let mut flush_lo = u64::MAX;
+            let mut flush_hi = 0u64;
+
+            let flush_and_free = |batch: &[u64], len: &mut usize, lo: &mut u64, hi: &mut u64| {
+                if do_flush && *hi > *lo {
+                    arch::flush_tlb_range(*lo, ((*hi - *lo) / PAGE_SIZE as u64) as usize);
+                    *lo = u64::MAX;
+                    *hi = 0;
+                }
+                for &pa in &batch[..*len] {
+                    free_frames(pa, 1);
+                }
+                *len = 0;
+            };
+
+            let mut va = vad.start;
+            while va < vad.end {
+                let old = space.clear_pte(va);
+                if old != 0 {
+                    let pa_opt = if arch_pt.present(old) {
+                        flush_lo = flush_lo.min(va);
+                        flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                        Some(arch_pt.addr(old))
+                    } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
+                        Some(pfn * PAGE_SIZE as u64)
+                    } else {
+                        None
+                    };
+                    if let Some(pa) = pa_opt {
+                        let idx = (offset + (va - vad.start)) / PAGE_SIZE as u64;
+                        let shared_pa = frames.get(&idx).copied().unwrap_or(0);
+                        if pa != shared_pa {
+                            // Private CoW copy owned solely by this view.
+                            batch[batch_len] = pa;
+                            batch_len += 1;
+                            if batch_len == batch.len() {
+                                flush_and_free(
+                                    &batch,
+                                    &mut batch_len,
+                                    &mut flush_lo,
+                                    &mut flush_hi,
+                                );
+                            }
+                        }
+                    }
+                }
+                va += PAGE_SIZE as u64;
+            }
+            flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+        }
+        Some(UserSection::Image(img)) => {
+            let is_relocated = vad.start != img.preferred_base;
+            let protos = img.proto_frames.lock();
+            let mut batch = [0u64; 64];
+            let mut batch_len = 0usize;
+            let mut flush_lo = u64::MAX;
+            let mut flush_hi = 0u64;
+
+            let flush_and_free = |batch: &[u64], len: &mut usize, lo: &mut u64, hi: &mut u64| {
+                if do_flush && *hi > *lo {
+                    arch::flush_tlb_range(*lo, ((*hi - *lo) / PAGE_SIZE as u64) as usize);
+                    *lo = u64::MAX;
+                    *hi = 0;
+                }
+                for &pa in &batch[..*len] {
+                    free_frames(pa, 1);
+                }
+                *len = 0;
+            };
+
+            let mut va = vad.start;
+            while va < vad.end {
+                let old = space.clear_pte(va);
+                if old != 0 {
+                    let pa_opt = if arch_pt.present(old) {
+                        flush_lo = flush_lo.min(va);
+                        flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                        Some(arch_pt.addr(old))
+                    } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
+                        Some(pfn * PAGE_SIZE as u64)
+                    } else {
+                        None
+                    };
+                    if let Some(pa) = pa_opt {
+                        let idx = ((va - vad.start) / PAGE_SIZE as u64) as usize;
+                        let shared_pa = if is_relocated {
+                            0
+                        } else {
+                            protos.get(idx).copied().unwrap_or(0)
+                        };
+                        if pa != shared_pa {
+                            // Relocated page or CoW private copy.
+                            batch[batch_len] = pa;
+                            batch_len += 1;
+                            if batch_len == batch.len() {
+                                flush_and_free(
+                                    &batch,
+                                    &mut batch_len,
+                                    &mut flush_lo,
+                                    &mut flush_hi,
+                                );
+                            }
+                        }
+                    }
+                }
+                va += PAGE_SIZE as u64;
+            }
+            flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+        }
+        Some(UserSection::DataFile(_)) => {
+            let mut batch = [(0u64, 0u64, false); 64];
+            let mut batch_len = 0usize;
+            let mut flush_lo = u64::MAX;
+            let mut flush_hi = 0u64;
+
+            let flush_and_release =
+                |batch: &[(u64, u64, bool)], len: &mut usize, lo: &mut u64, hi: &mut u64| {
+                    if do_flush && *hi > *lo {
+                        arch::flush_tlb_range(*lo, ((*hi - *lo) / PAGE_SIZE as u64) as usize);
+                        *lo = u64::MAX;
+                        *hi = 0;
+                    }
+                    for &(file_off, pa, dirty) in &batch[..*len] {
+                        release_data_page(ca, file_off, pa, dirty);
+                    }
+                    *len = 0;
+                };
+
+            let mut va = vad.start;
+            while va < vad.end {
+                let old = space.clear_pte(va);
+                if old != 0 {
+                    let entry = if arch_pt.present(old) {
+                        flush_lo = flush_lo.min(va);
+                        flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                        Some((
+                            offset + (va - vad.start),
+                            arch_pt.addr(old),
+                            share_write && arch_pt.dirty(old),
+                        ))
+                    } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
+                        Some((offset + (va - vad.start), pfn * PAGE_SIZE as u64, false))
+                    } else {
+                        None
+                    };
+                    if let Some(item) = entry {
+                        batch[batch_len] = item;
+                        batch_len += 1;
+                        if batch_len == batch.len() {
+                            flush_and_release(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+                        }
+                    }
+                }
+                va += PAGE_SIZE as u64;
+            }
+            flush_and_release(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+        }
+        None => {}
+    }
+}
+
+/// Complete teardown of a `VadKind::Mapped` VAD after `space.lock()` has been
+/// dropped: decrement `ControlArea` view counts and release the VAD's `Section`
+/// object reference.
+pub fn unmap_vad_finish(vad: Vad) {
     let VadKind::Mapped {
         section: sec_addr,
         offset,
@@ -837,103 +1045,7 @@ pub fn unmap_vad(space: &AddressSpace, vad: Vad) {
     };
     let section_body = core::ptr::with_exposed_provenance_mut::<u8>(sec_addr);
     // SAFETY: the VAD held a reference to `section_body` until the end of this function.
-    let user_sec = unsafe { section::user_section(section_body) };
-    // SAFETY: as above.
     let ca = unsafe { section::section_ca(section_body) };
-    let arch_pt = arch::pt_arch();
-    let mut had_valid = false;
-
-    match user_sec {
-        Some(UserSection::Pagefile(pf)) => {
-            let frames = pf.frames.lock();
-            let mut va = vad.start;
-            while va < vad.end {
-                let old = space.clear_pte(va);
-                if old != 0 && arch_pt.present(old) {
-                    had_valid = true;
-                    let pa = arch_pt.addr(old);
-                    let idx = ((offset + (va - vad.start)) / PAGE_SIZE as u64) as usize;
-                    let shared_pa = frames.get(idx).copied().unwrap_or(0);
-                    if pa != shared_pa {
-                        // Private CoW copy owned solely by this view.
-                        free_frames(pa, 1);
-                    }
-                } else if old != 0
-                    && !arch_pt.present(old)
-                    && let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old)
-                {
-                    let pa = pfn * PAGE_SIZE as u64;
-                    let idx = ((offset + (va - vad.start)) / PAGE_SIZE as u64) as usize;
-                    let shared_pa = frames.get(idx).copied().unwrap_or(0);
-                    if pa != shared_pa {
-                        free_frames(pa, 1);
-                    }
-                }
-                va += PAGE_SIZE as u64;
-            }
-        }
-        Some(UserSection::Image(img)) => {
-            let is_relocated = vad.start != img.preferred_base;
-            let protos = img.proto_frames.lock();
-            let mut va = vad.start;
-            while va < vad.end {
-                let old = space.clear_pte(va);
-                if old != 0 && arch_pt.present(old) {
-                    had_valid = true;
-                    let pa = arch_pt.addr(old);
-                    let idx = ((va - vad.start) / PAGE_SIZE as u64) as usize;
-                    let shared_pa = if is_relocated {
-                        0
-                    } else {
-                        protos.get(idx).copied().unwrap_or(0)
-                    };
-                    if pa != shared_pa {
-                        // Relocated page or CoW private copy.
-                        free_frames(pa, 1);
-                    }
-                } else if old != 0
-                    && !arch_pt.present(old)
-                    && let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old)
-                {
-                    let pa = pfn * PAGE_SIZE as u64;
-                    let idx = ((va - vad.start) / PAGE_SIZE as u64) as usize;
-                    let shared_pa = if is_relocated {
-                        0
-                    } else {
-                        protos.get(idx).copied().unwrap_or(0)
-                    };
-                    if pa != shared_pa {
-                        free_frames(pa, 1);
-                    }
-                }
-                va += PAGE_SIZE as u64;
-            }
-        }
-        Some(UserSection::DataFile(_)) => {
-            let mut va = vad.start;
-            while va < vad.end {
-                let old = space.clear_pte(va);
-                if old != 0 && arch_pt.present(old) {
-                    had_valid = true;
-                    let pa = arch_pt.addr(old);
-                    let dirty = share_write && arch_pt.dirty(old);
-                    release_data_page(ca, offset + (va - vad.start), pa, dirty);
-                } else if old != 0
-                    && !arch_pt.present(old)
-                    && let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old)
-                {
-                    release_data_page(ca, offset + (va - vad.start), pfn * PAGE_SIZE as u64, false);
-                }
-                va += PAGE_SIZE as u64;
-            }
-        }
-        None => {}
-    }
-
-    if had_valid && space.root() != 0 {
-        arch::flush_tlb_range(vad.start, vad.pages() as usize);
-    }
-
     if !ca.is_null() {
         adjust_data_view_counts(ca, offset, vad.len(), share_write, false);
     }
@@ -1088,8 +1200,8 @@ pub fn is_shared_frame(vad: Vad, page: u64, pa: u64) -> bool {
     // SAFETY: `vad` keeps `section_body` alive under `space.lock()`.
     match unsafe { section::user_section(section_body) } {
         Some(UserSection::Pagefile(pf)) => {
-            let idx = ((offset + (page - vad.start)) / PAGE_SIZE as u64) as usize;
-            pf.frames.read().get(idx).copied() == Some(pa)
+            let idx = (offset + (page - vad.start)) / PAGE_SIZE as u64;
+            pf.frames.read().get(&idx).copied() == Some(pa)
         }
         Some(UserSection::Image(img)) => {
             if vad.start != img.preferred_base {
@@ -1124,9 +1236,15 @@ pub fn is_shared_frame(vad: Vad, page: u64, pa: u64) -> bool {
 
 /// Materialize a `UserSwPte::Prototype` page inside `vad` into a resident PTE
 /// (called by `NtProtectVirtualMemory` before updating protection, without
-/// holding `space.lock()` so data-file I/O can block freely).
-pub fn materialize_for_protect(space: &AddressSpace, vad: Vad, page: u64) -> Result<(), NTSTATUS> {
-    match fault_mapped_page(space, vad, page, Access::Read) {
+/// holding `space.lock()` so data-file I/O can block freely). `section_ref`
+/// MUST have been acquired while holding `space`'s lock.
+pub fn materialize_for_protect(
+    space: &AddressSpace,
+    vad: Vad,
+    section_ref: &object::ObRef,
+    page: u64,
+) -> Result<(), NTSTATUS> {
+    match fault_mapped_page(space, vad, section_ref, page, Access::Read) {
         UserFault::Resolved => Ok(()),
         UserFault::InPageError(st) => Err(st),
         UserFault::AccessViolation
@@ -1185,10 +1303,40 @@ fn access_ok(mm_prot: u8, access: Access) -> bool {
     }
 }
 
+/// Verify while holding `space.lock()` that `page` still belongs to the exact
+/// same mapped `vad` AND its PTE is still `UserSwPte::Prototype`.
+fn vad_still_prototype(
+    space: &AddressSpace,
+    inner: &super::space::AddressSpaceInner,
+    vad: Vad,
+    page: u64,
+) -> bool {
+    let same_vad = inner
+        .vads
+        .find_containing(page)
+        .is_some_and(|v| v.start == vad.start && v.end == vad.end && v.kind == vad.kind);
+    if !same_vad {
+        return false;
+    }
+    let cur_pte = space.read_pte(page);
+    !arch::pt_arch().present(cur_pte)
+        && matches!(UserSwPte::decode(cur_pte), UserSwPte::Prototype { .. })
+}
+
 /// Resolve a page fault on a `UserSwPte::Prototype` entry inside a mapped VAD.
 /// Called WITHOUT holding `space.lock()` so data-file paging I/O can block
-/// freely at `PASSIVE_LEVEL`, then re-acquires `space.lock()` to install the PTE.
-pub fn fault_mapped_page(space: &AddressSpace, vad: Vad, page: u64, access: Access) -> UserFault {
+/// freely at `PASSIVE_LEVEL`, then re-acquires `space.lock()` and re-validates
+/// both the VAD and the `Prototype` PTE before installing the mapping.
+///
+/// `section_ref` MUST have been acquired while holding `space`'s lock before
+/// dropping it so concurrent unmap cannot free the section object.
+pub fn fault_mapped_page(
+    space: &AddressSpace,
+    vad: Vad,
+    section_ref: &object::ObRef,
+    page: u64,
+    access: Access,
+) -> UserFault {
     let VadKind::Mapped {
         section: sec_addr,
         offset,
@@ -1198,12 +1346,9 @@ pub fn fault_mapped_page(space: &AddressSpace, vad: Vad, page: u64, access: Acce
     else {
         return UserFault::AccessViolation;
     };
-    let section_body = core::ptr::with_exposed_provenance_mut::<u8>(sec_addr);
-    // Take a temporary reference so `section_body` stays live even if another
-    // thread unmaps the VAD concurrently while we do I/O.
-    // SAFETY: caller verified `vad` was in `space` under `space.lock()`.
-    let _hold = unsafe { object::ObRef::new(section_body) };
-    // SAFETY: `_hold` keeps `section_body` alive.
+    let section_body = section_ref.body();
+    debug_assert_eq!(section_body.addr(), sec_addr);
+    // SAFETY: `section_ref` keeps `section_body` alive for the whole fault.
     let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
         return UserFault::AccessViolation;
     };
@@ -1216,19 +1361,22 @@ pub fn fault_mapped_page(space: &AddressSpace, vad: Vad, page: u64, access: Acce
             if !access_ok(mm_prot, access) {
                 return UserFault::AccessViolation;
             }
-            let idx = ((offset + (page - vad.start)) / PAGE_SIZE as u64) as usize;
+            let file_off = offset + (page - vad.start);
+            if file_off >= pf.max_size.load(Ordering::Acquire) {
+                return UserFault::AccessViolation;
+            }
+            let idx = file_off / PAGE_SIZE as u64;
             let shared_pa = {
                 let mut frames = pf.frames.lock();
-                let Some(slot) = frames.get_mut(idx) else {
-                    return UserFault::AccessViolation;
-                };
-                if *slot == 0 {
+                if let Some(&pa) = frames.get(&idx) {
+                    pa
+                } else {
                     let Some(pa) = alloc_frames(1) else {
                         return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                     };
-                    *slot = pa;
+                    frames.insert(idx, pa);
+                    pa
                 }
-                *slot
             };
             let (install_pa, eff_prot) = if access == Access::Write && mm_is_cow(mm_prot) {
                 let Some(priv_pa) = alloc_frames(1) else {
@@ -1252,8 +1400,8 @@ pub fn fault_mapped_page(space: &AddressSpace, vad: Vad, page: u64, access: Acce
                 }
                 return UserFault::AccessViolation;
             };
-            let _guard = space.lock();
-            if arch::pt_arch().present(space.read_pte(page)) {
+            let inner = space.lock();
+            if !vad_still_prototype(space, &inner, vad, page) {
                 if install_pa != shared_pa {
                     free_frames(install_pa, 1);
                 }
@@ -1347,8 +1495,8 @@ pub fn fault_mapped_page(space: &AddressSpace, vad: Vad, page: u64, access: Acce
                 }
                 return UserFault::AccessViolation;
             };
-            let _guard = space.lock();
-            if arch::pt_arch().present(space.read_pte(page)) {
+            let inner = space.lock();
+            if !vad_still_prototype(space, &inner, vad, page) {
                 if owned_priv {
                     free_frames(install_pa, 1);
                 }
@@ -1373,7 +1521,7 @@ pub fn fault_mapped_page(space: &AddressSpace, vad: Vad, page: u64, access: Acce
             if !access_ok(mm_prot, access) {
                 return UserFault::AccessViolation;
             }
-            // SAFETY: `_hold` keeps `section_body` (and its `ControlArea`) alive.
+            // SAFETY: `section_ref` keeps `section_body` (and its `ControlArea`) alive.
             let ca = unsafe { section::section_ca(section_body) };
             if ca.is_null() {
                 return UserFault::AccessViolation;
@@ -1382,18 +1530,36 @@ pub fn fault_mapped_page(space: &AddressSpace, vad: Vad, page: u64, access: Acce
             let ss_idx = (file_offset / SUBSECTION_BYTES) as usize;
             let pg_idx = ((file_offset % SUBSECTION_BYTES) / PAGE_SIZE as u64) as usize;
 
+            // Hold a temporary subsection view ref across `fault::resolve` so a
+            // concurrent `NtUnmapViewOfSection` cannot reap `ss` mid-I/O.
             let ss = {
                 let mut spare = section::spare_subsection();
                 let found = {
                     let g = pfn::lock();
-                    // SAFETY: `ca` is live via `_hold`.
-                    section::subsection_or(&g, unsafe { &*ca }, ss_idx, &mut spare)
+                    // SAFETY: `ca` is live via `section_ref`.
+                    let found = section::subsection_or(&g, unsafe { &*ca }, ss_idx, &mut spare);
+                    if let Some(ss) = found {
+                        // SAFETY: `ss` is valid under PFN lock.
+                        let ss_ref = unsafe { &*ss };
+                        ss_ref.views.set(ss_ref.views.get() + 1);
+                    }
+                    found
                 };
                 section::drop_spare(spare);
                 let Some(ss) = found else {
                     return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                 };
                 ss
+            };
+            let release_ss_hold = || {
+                {
+                    let g = pfn::lock();
+                    // SAFETY: held by our temporary view ref until here.
+                    let ss_ref = unsafe { &*ss };
+                    ss_ref.views.set(ss_ref.views.get().saturating_sub(1));
+                    section::unused_subsection(&g, ss_ref);
+                }
+                section::reap();
             };
 
             // Under low physical memory, proactively trim mapped views and let
@@ -1402,13 +1568,14 @@ pub fn fault_mapped_page(space: &AddressSpace, vad: Vad, page: u64, access: Acce
 
             // Bring the file page into memory via the shared PFN / `mm::fault::resolve` path!
             if let Err(st) = fault::resolve(ss, pg_idx, None, Mode::FaultIn) {
+                release_ss_hold();
                 return UserFault::InPageError(st);
             }
 
             // Pin a share count on the resident prototype frame under the PFN lock.
             let frame_opt = {
                 let mut g = pfn::lock();
-                // SAFETY: `ss` is kept alive by the view's subsection ref.
+                // SAFETY: `ss` is kept alive by our temporary view ref.
                 let proto = unsafe { &(*ss).protos[pg_idx] };
                 match Proto::decode(proto.load(Ordering::Relaxed)) {
                     Proto::Valid(frame) | Proto::Transition(frame) => {
@@ -1423,6 +1590,7 @@ pub fn fault_mapped_page(space: &AddressSpace, vad: Vad, page: u64, access: Acce
                     _ => None,
                 }
             };
+            release_ss_hold();
             let Some(frame) = frame_opt else {
                 return UserFault::InPageError(STATUS_IN_PAGE_ERROR);
             };
@@ -1457,8 +1625,8 @@ pub fn fault_mapped_page(space: &AddressSpace, vad: Vad, page: u64, access: Acce
                 return UserFault::AccessViolation;
             };
 
-            let _guard = space.lock();
-            if arch::pt_arch().present(space.read_pte(page)) {
+            let inner = space.lock();
+            if !vad_still_prototype(space, &inner, vad, page) {
                 if used_shared {
                     release_data_page(ca, file_offset, shared_pa, false);
                 } else {
@@ -2023,10 +2191,14 @@ pub extern "C" fn NtUnmapViewOfSectionEx(
         if !matches!(found.kind, VadKind::Mapped { .. }) {
             return STATUS_NOT_MAPPED_VIEW;
         }
+        // Clear all PTEs and flush TLBs BEFORE removing the VAD and dropping
+        // `space.lock()`, preventing any concurrent map/allocate from reusing
+        // this VA range while old PTEs are still being torn down.
+        unmap_vad_ptes(space, found, true);
         inner.vads.remove(found.start);
         found
     };
-    unmap_vad(space, vad);
+    unmap_vad_finish(vad);
     STATUS_SUCCESS
 }
 
@@ -2070,9 +2242,10 @@ pub unsafe extern "C" fn NtFlushVirtualMemory(
         let end = if req_size == 0 {
             vad.end
         } else {
-            (req_base.saturating_add(req_size))
-                .next_multiple_of(PAGE_SIZE as u64)
-                .min(vad.end)
+            req_base
+                .checked_add(req_size)
+                .and_then(|e| e.checked_next_multiple_of(PAGE_SIZE as u64))
+                .map_or(vad.end, |e| e.min(vad.end))
         };
         let ca_info = if let VadKind::Mapped {
             section: sec_addr,
@@ -2085,16 +2258,25 @@ pub unsafe extern "C" fn NtFlushVirtualMemory(
             // SAFETY: `vad` keeps `sec_body` alive under `space.lock()`.
             let ca = unsafe { section::section_ca(sec_body) };
             (!ca.is_null()).then(|| {
-                // Transfer hardware dirty bits to PFN database and clear hardware dirty bit.
+                // Transfer hardware dirty bits to PFN database and atomically clear
+                // the hardware dirty bit without racing against Accessed updates.
                 let arch_pt = arch::pt_arch();
                 let mut va = start;
                 while va < end {
                     let pte = space.read_pte(va);
                     if arch_pt.present(pte) && arch_pt.dirty(pte) {
-                        let frame = arch_pt.addr(pte) / PAGE_SIZE as u64;
-                        let _ = space.write_pte(va, arch_pt.clean(pte));
-                        let mut g = pfn::lock();
-                        pfn::frames(&mut g).db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                        let clear_bits = pte ^ arch_pt.clean(pte);
+                        let observed = if clear_bits != 0 {
+                            space.fetch_and_pte(va, !clear_bits).unwrap_or(pte)
+                        } else {
+                            pte
+                        };
+                        if arch_pt.present(observed) && arch_pt.dirty(observed) {
+                            let frame = arch_pt.addr(observed) / PAGE_SIZE as u64;
+                            let mut g = pfn::lock();
+                            pfn::frames(&mut g).db.get_mut(frame).flags |=
+                                nk_mm::pfn::flag::MODIFIED;
+                        }
                     }
                     va += PAGE_SIZE as u64;
                 }
@@ -2170,11 +2352,15 @@ pub unsafe extern "C" fn NtExtendSection(
     };
     let final_size = match user_sec {
         UserSection::Pagefile(pf) => {
-            let new_aligned = req.next_multiple_of(PAGE_SIZE as u64);
-            let mut frames = pf.frames.lock();
+            let Some(new_aligned) = req.checked_next_multiple_of(PAGE_SIZE as u64) else {
+                return STATUS_SECTION_TOO_BIG;
+            };
+            if new_aligned > USER_PROBE_VA {
+                return STATUS_SECTION_TOO_BIG;
+            }
+            let _frames = pf.frames.lock();
             let cur = pf.max_size.load(Ordering::Acquire);
             if new_aligned > cur {
-                frames.resize((new_aligned / PAGE_SIZE as u64) as usize, 0);
                 pf.max_size.store(new_aligned, Ordering::Release);
                 // SAFETY: `sec_ob` keeps `body` alive.
                 unsafe { section::grow_section_size(body, new_aligned) }

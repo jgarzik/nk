@@ -262,14 +262,76 @@ impl<'a> PfnDb<'a> {
         *self.get_mut(pfn) = Pfn::IN_USE;
     }
 
-    /// A frame the kernel gave back to the allocator.
-    pub fn kernel_free(&mut self, pfn: u64) -> Result<(), Illegal> {
-        let e = self.get(pfn);
-        if e.has(flag::PROTOTYPE) || e.location() != Location::Active {
+    /// A frame the kernel (or a user private/pagefile/image mapping) gave back
+    /// to the allocator. Returns `Ok(true)` if the last reference is gone and
+    /// the frame is now `Free` (ready to return to the frame bitmap), or
+    /// `Ok(false)` if an external pin (e.g. an active MDL) still holds a
+    /// reference — moving the frame to `Transition` until [`Self::unpin_kernel`]
+    /// drops the final reference.
+    pub fn kernel_free(&mut self, pfn: u64) -> Result<bool, Illegal> {
+        let e = self.get_mut(pfn);
+        if e.has(flag::PROTOTYPE) || e.location() != Location::Active || e.ref_count == 0 {
             return Err(Illegal("a frame freed as the kernel's is not the kernel's"));
         }
-        *self.get_mut(pfn) = Pfn::FREE;
+        e.ref_count -= 1;
+        if e.ref_count == 0 {
+            *e = Pfn::FREE;
+            Ok(true)
+        } else {
+            e.location = Location::Transition as u8;
+            Ok(false)
+        }
+    }
+
+    /// Pin an active non-prototype frame (e.g. for an MDL or cross-process VM
+    /// copy) so concurrent unmap/free defers returning it to the frame bitmap
+    /// until [`Self::unpin_kernel`].
+    pub fn pin_kernel(&mut self, pfn: u64) -> Result<(), Illegal> {
+        let e = self.get_mut(pfn);
+        if e.has(flag::PROTOTYPE) || e.location() != Location::Active || e.ref_count == 0 {
+            return Err(Illegal("a non-active frame cannot be pinned"));
+        }
+        e.ref_count = e
+            .ref_count
+            .checked_add(1)
+            .ok_or(Illegal("a frame's reference count overflows"))?;
         Ok(())
+    }
+
+    /// Undo [`Self::pin_kernel`]. Returns `Ok(true)` if the frame had already
+    /// been freed by its owner (in `Transition`) and this unpin dropped the
+    /// last reference — marking it `Free` for the caller to return to the
+    /// bitmap.
+    pub fn unpin_kernel(&mut self, pfn: u64) -> Result<bool, Illegal> {
+        let e = self.get_mut(pfn);
+        if e.has(flag::PROTOTYPE)
+            || !matches!(e.location(), Location::Active | Location::Transition)
+            || e.ref_count == 0
+        {
+            return Err(Illegal("unpinning a frame that is not pinned"));
+        }
+        e.ref_count -= 1;
+        if e.ref_count == 0 {
+            if e.location() != Location::Transition {
+                return Err(Illegal("an active frame lost its last reference via unpin"));
+            }
+            *e = Pfn::FREE;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// True if `pfn` has an external pin (MDL / I/O reference beyond its active
+    /// mappings or owner reference).
+    pub fn is_pinned(&self, pfn: u64) -> bool {
+        let e = self.get(pfn);
+        if e.has(flag::PROTOTYPE) {
+            let map_ref = u16::from(e.share_count != 0);
+            e.ref_count > map_ref
+        } else {
+            e.ref_count > u16::from(e.location() == Location::Active)
+        }
     }
 
     /// A free frame becomes a page of a section, owned by the prototype
@@ -641,6 +703,44 @@ mod tests {
         d.unshare(2, false, false).unwrap();
         assert!(d.unshare(2, false, false).is_err());
         assert!(d.dereference(2, false, false).is_err());
+        d.check().unwrap();
+    }
+
+    #[test]
+    fn pinned_kernel_frame_defers_free_until_unpinned() {
+        let mut e = [Pfn::FREE; 6];
+        let mut d = db(&mut e);
+        d.kernel_allocate(3);
+        assert!(!d.is_pinned(3));
+        d.pin_kernel(3).unwrap();
+        assert!(d.is_pinned(3));
+        assert_eq!(d.get(3).ref_count, 2);
+        // Owner frees while still pinned -> enters Transition, not Free.
+        assert_eq!(d.kernel_free(3), Ok(false));
+        assert_eq!(d.get(3).location(), Location::Transition);
+        assert_eq!(d.get(3).ref_count, 1);
+        assert!(d.is_pinned(3));
+        // Double-free by owner is still caught!
+        assert!(d.kernel_free(3).is_err());
+        d.check().unwrap();
+        // Final unpin transitions to Free and signals bitmap dealloc.
+        assert_eq!(d.unpin_kernel(3), Ok(true));
+        assert_eq!(*d.get(3), Pfn::FREE);
+        d.check().unwrap();
+    }
+
+    #[test]
+    fn unpin_before_owner_free_keeps_frame_active() {
+        let mut e = [Pfn::FREE; 4];
+        let mut d = db(&mut e);
+        d.kernel_allocate(1);
+        d.pin_kernel(1).unwrap();
+        assert_eq!(d.unpin_kernel(1), Ok(false));
+        assert_eq!(d.get(1).location(), Location::Active);
+        assert_eq!(d.get(1).ref_count, 1);
+        assert!(!d.is_pinned(1));
+        assert_eq!(d.kernel_free(1), Ok(true));
+        assert_eq!(*d.get(1), Pfn::FREE);
         d.check().unwrap();
     }
 

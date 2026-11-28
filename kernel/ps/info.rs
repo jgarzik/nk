@@ -246,7 +246,12 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             if (length as usize) < total {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let buf_va = information.addr() + size_of::<UNICODE_STRING>();
+            if capture::is_user(mode) && !crate::mm::user::in_range(information.addr(), total) {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let Some(buf_va) = information.addr().checked_add(size_of::<UNICODE_STRING>()) else {
+                return STATUS_ACCESS_VIOLATION;
+            };
             let us = UNICODE_STRING {
                 Length: str_bytes as u16,
                 MaximumLength: (str_bytes + 2) as u16,
@@ -271,12 +276,22 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             }
         }
         PROCESS_MITIGATION_POLICY_CLASS => {
-            if length < 8 {
+            // Windows `PROCESS_MITIGATION_POLICY_INFORMATION` is a small fixed
+            // struct (8..=64 bytes); reject out-of-range sizes without allocating.
+            if !(8..=64).contains(&length) {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let zeros = alloc::vec![0u8; length as usize];
+            let zeros = [0u8; 64];
             // SAFETY: per the contract.
-            unsafe { write_info_out(information, length, return_length, &zeros, mode) }
+            unsafe {
+                write_info_out(
+                    information,
+                    length,
+                    return_length,
+                    &zeros[..length as usize],
+                    mode,
+                )
+            }
         }
         _ => STATUS_INVALID_INFO_CLASS,
     }

@@ -417,13 +417,17 @@ pub unsafe fn create_thread(
     }
     let sysdll = state.sysdll;
     let peb_va = state.peb_va;
+    const MAX_STACK_RESERVE: u64 = 1024 * 1024 * 1024; // 1 GiB
     let reserve = stack_reserve
         .max(MIN_STACK_RESERVE)
-        .next_multiple_of(ALLOC_GRANULARITY);
+        .checked_next_multiple_of(ALLOC_GRANULARITY)
+        .filter(|&r| r <= MAX_STACK_RESERVE)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
     let commit = stack_commit
         .max(MIN_STACK_COMMIT)
         .min(reserve - 2 * PAGE_SIZE as u64)
-        .next_multiple_of(PAGE_SIZE as u64);
+        .checked_next_multiple_of(PAGE_SIZE as u64)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
 
     // Create the kernel thread first (unstarted) so we know its TID for `TEB.ClientId`.
     let start_box = Box::into_raw(Box::new(UserThreadStart {
