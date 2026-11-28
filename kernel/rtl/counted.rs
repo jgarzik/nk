@@ -524,3 +524,262 @@ pub unsafe extern "C" fn RtlComputeCrc32(partial: u32, buffer: *const u8, length
     let bytes = (0..length as usize).map(|at| unsafe { buffer.add(at).read() });
     convert::crc32(partial, bytes)
 }
+
+/// [`RtlCompareUnicodeStrings`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcompareunicodestrings):
+/// compare two UTF-16 buffers of `len1` and `len2` `WCHAR`s.
+///
+/// # Safety
+/// `s1` holds `len1` readable `u16`s; `s2` holds `len2` readable `u16`s.
+pub unsafe extern "C" fn RtlCompareUnicodeStrings(
+    s1: *const u16,
+    len1: usize,
+    s2: *const u16,
+    len2: usize,
+    case_insensitive: u8,
+) -> i32 {
+    let common = len1.min(len2);
+    let fold = case_insensitive != 0;
+    for i in 0..common {
+        // SAFETY: per the contract.
+        let (mut a, mut b) = unsafe { (s1.add(i).read_unaligned(), s2.add(i).read_unaligned()) };
+        if fold {
+            a = nk_rtl::upcase_char(a);
+            b = nk_rtl::upcase_char(b);
+        }
+        if a != b {
+            return i32::from(a) - i32::from(b);
+        }
+    }
+    len1.cmp(&len2) as i32
+}
+
+/// [`RtlEqualString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlequalstring):
+/// whether two counted byte strings match.
+///
+/// # Safety
+/// `s1` and `s2` point to valid `STRING`s.
+pub unsafe extern "C" fn RtlEqualString(
+    s1: *const nk_ntabi::rtl::STRING,
+    s2: *const nk_ntabi::rtl::STRING,
+    case_insensitive: u8,
+) -> u8 {
+    // SAFETY: per the contract.
+    unsafe {
+        let (a, b) = (s1.read_unaligned(), s2.read_unaligned());
+        if a.Length != b.Length {
+            return 0;
+        }
+        let fold = case_insensitive != 0;
+        for i in 0..usize::from(a.Length) {
+            let mut x = a.Buffer.add(i).read();
+            let mut y = b.Buffer.add(i).read();
+            if fold {
+                x = x.to_ascii_uppercase();
+                y = y.to_ascii_uppercase();
+            }
+            if x != y {
+                return 0;
+            }
+        }
+        1
+    }
+}
+
+/// [`RtlCreateUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcreateunicodestring):
+/// allocate a pool-backed copy of NUL-terminated `source` into `destination`.
+///
+/// # Safety
+/// `destination` is writable; `source` is null or NUL-terminated UTF-16.
+pub unsafe extern "C" fn RtlCreateUnicodeString(
+    destination: *mut UNICODE_STRING,
+    source: *const u16,
+) -> u8 {
+    if destination.is_null() {
+        return 0;
+    }
+    if source.is_null() {
+        // SAFETY: per the contract.
+        unsafe {
+            destination.write_unaligned(UNICODE_STRING {
+                Length: 0,
+                MaximumLength: 0,
+                Buffer: core::ptr::null_mut(),
+            });
+        }
+        return 1;
+    }
+    let mut len = 0usize;
+    while len < nk_rtl::MAX_INIT_LENGTH / 2 {
+        // SAFETY: per the contract.
+        if unsafe { source.add(len).read_unaligned() } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    let (byte_len, max_len) = nk_rtl::init_unicode_lengths(len);
+    let buf =
+        crate::mm::pool::alloc(usize::from(max_len), u32::from_le_bytes(*b"Strg")).cast::<u16>();
+    if buf.is_null() {
+        return 0;
+    }
+    // SAFETY: `buf` is freshly allocated for `max_len` bytes (`len + 1` units).
+    unsafe {
+        for i in 0..len {
+            buf.add(i).write(source.add(i).read_unaligned());
+        }
+        buf.add(len).write(0);
+        destination.write_unaligned(UNICODE_STRING {
+            Length: byte_len,
+            MaximumLength: max_len,
+            Buffer: buf,
+        });
+    }
+    1
+}
+
+/// [`RtlInt64ToUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlint64tounicodestring).
+///
+/// # Safety
+/// `string` points to a `UNICODE_STRING` whose buffer holds `MaximumLength` bytes.
+pub unsafe extern "C" fn RtlInt64ToUnicodeString(
+    value: u64,
+    base: u32,
+    string: *mut UNICODE_STRING,
+) -> NTSTATUS {
+    let Some((digits, count)) = convert::int64_text(value, base) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: per the contract.
+    unsafe {
+        let mut header = string.read_unaligned();
+        let bytes = count * 2;
+        if usize::from(header.MaximumLength) < bytes || header.Buffer.is_null() {
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        for (i, &b) in digits[..count].iter().enumerate() {
+            header.Buffer.add(i).write_unaligned(u16::from(b));
+        }
+        if usize::from(header.MaximumLength) >= bytes + 2 {
+            header.Buffer.add(count).write_unaligned(0);
+        }
+        header.Length = bytes as u16;
+        string.write_unaligned(header);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`RtlCharToInteger`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlchartointeger).
+///
+/// # Safety
+/// `string` is NUL-terminated; `value` is writable.
+pub unsafe extern "C" fn RtlCharToInteger(
+    string: *const u8,
+    base: u32,
+    value: *mut u32,
+) -> NTSTATUS {
+    if string.is_null() || value.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut units = alloc::vec::Vec::new();
+    let mut p = string;
+    while units.len() < usize::from(u16::MAX / 2) {
+        // SAFETY: per the contract.
+        let b = unsafe { p.read() };
+        if b == 0 {
+            break;
+        }
+        units.push(u16::from(b));
+        p = p.wrapping_add(1);
+    }
+    let byte_len = (units.len() * 2) as u16;
+    match convert::unicode_to_integer(byte_len, units.into_iter(), base) {
+        Some(v) => {
+            // SAFETY: checked non-null; per the contract.
+            unsafe { value.write_unaligned(v) };
+            STATUS_SUCCESS
+        }
+        None => STATUS_INVALID_PARAMETER,
+    }
+}
+
+/// [`RtlIsNameLegalDOS8Dot3`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlisnamelegaldos8dot3).
+///
+/// # Safety
+/// `name` is a valid `UNICODE_STRING`; `oem_name` and `name_contains_spaces`
+/// are null or writable.
+pub unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
+    name: *const UNICODE_STRING,
+    oem_name: *mut nk_ntabi::rtl::STRING,
+    name_contains_spaces: *mut u8,
+) -> u8 {
+    if name.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let units = unsafe { super::copy_unicode(name) };
+    let mut oem_bytes = alloc::vec::Vec::with_capacity(units.len());
+    for &u in &units {
+        if u > 0x7F {
+            return 0;
+        }
+        oem_bytes.push((u as u8).to_ascii_uppercase());
+    }
+    let has_spaces = oem_bytes.contains(&b' ');
+    if !name_contains_spaces.is_null() {
+        // SAFETY: per the contract.
+        unsafe { name_contains_spaces.write(u8::from(has_spaces)) };
+    }
+    if !nk_rtl::fatname::is_fat_legal(&oem_bytes, false) {
+        return 0;
+    }
+    if !oem_name.is_null() {
+        // SAFETY: per the contract.
+        unsafe {
+            let mut dest = oem_name.read_unaligned();
+            if dest.Buffer.is_null() {
+                let buf = crate::mm::pool::alloc(oem_bytes.len() + 1, u32::from_le_bytes(*b"Oem8"));
+                if buf.is_null() {
+                    return 0;
+                }
+                dest.Buffer = buf;
+                dest.MaximumLength = (oem_bytes.len() + 1) as u16;
+            }
+            if usize::from(dest.MaximumLength) < oem_bytes.len() {
+                return 0;
+            }
+            for (i, &b) in oem_bytes.iter().enumerate() {
+                dest.Buffer.add(i).write(b);
+            }
+            dest.Length = oem_bytes.len() as u16;
+            oem_name.write_unaligned(dest);
+        }
+    }
+    1
+}
+
+/// [`RtlSecondsSince1970ToTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsecondssince1970totime):
+/// convert seconds since 1970-01-01 to NT 100 ns time since 1601-01-01.
+///
+/// # Safety
+/// `time` is writable.
+pub unsafe extern "C" fn RtlSecondsSince1970ToTime(elapsed_seconds: u32, time: *mut i64) {
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    const TICKS_PER_SEC: u64 = 10_000_000;
+    let nt = (u64::from(elapsed_seconds) + EPOCH_DIFF_SECS) * TICKS_PER_SEC;
+    // SAFETY: per the contract.
+    unsafe { time.write_unaligned(nt as i64) };
+}
+
+/// [`RtlSystemTimeToLocalTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlsystemtimetolocaltime):
+/// convert UTC system time to local time (NK runs UTC, bias 0).
+///
+/// # Safety
+/// `system_time` is readable and `local_time` is writable.
+pub unsafe extern "C" fn RtlSystemTimeToLocalTime(
+    system_time: *const i64,
+    local_time: *mut i64,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { local_time.write_unaligned(system_time.read_unaligned()) };
+    STATUS_SUCCESS
+}

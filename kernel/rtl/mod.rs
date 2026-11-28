@@ -10,6 +10,7 @@ pub mod feature;
 pub mod gen83;
 pub mod hashtable;
 pub mod image;
+pub mod ip;
 pub mod name;
 pub mod nls;
 pub mod oem;

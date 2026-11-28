@@ -119,6 +119,37 @@ pub fn integer_text(value: u32, base: u32) -> Option<([u8; INTEGER_TEXT_MAX], us
     Some((text, count))
 }
 
+/// The longest text [`int64_text`] produces: 64 binary digits.
+pub const INT64_TEXT_MAX: usize = 64;
+
+/// `RtlInt64ToUnicodeString`: digits of `value` in `base` (0 means 10).
+pub fn int64_text(value: u64, base: u32) -> Option<([u8; INT64_TEXT_MAX], usize)> {
+    let base = match base {
+        0 => 10u64,
+        2 | 8 | 10 | 16 => u64::from(base),
+        _ => return None,
+    };
+    let mut reversed = [0u8; INT64_TEXT_MAX];
+    let (mut count, mut rest) = (0, value);
+    loop {
+        let digit = (rest % base) as u8;
+        reversed[count] = match digit {
+            0..=9 => b'0' + digit,
+            _ => b'A' + digit - 10,
+        };
+        count += 1;
+        rest /= base;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut text = [0u8; INT64_TEXT_MAX];
+    for (to, from) in text.iter_mut().zip(reversed[..count].iter().rev()) {
+        *to = *from;
+    }
+    Some((text, count))
+}
+
 /// `RtlGUIDFromString`: the GUID that `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`
 /// names, as its four fields. `None` is `STATUS_INVALID_PARAMETER`.
 pub fn guid_from_text(mut units: impl Iterator<Item = u16>) -> Option<(u32, u16, u16, [u8; 8])> {

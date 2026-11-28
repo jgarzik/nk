@@ -74,3 +74,19 @@ pub unsafe extern "C" fn RtlDelete(links: Node) -> Node {
     let mut tree = unsafe { Tree::new() };
     splay::delete(&mut tree, links)
 }
+
+/// [`RtlDeleteNoSplay`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtldeletenosplay):
+/// unlink `links` without splaying, updating `*root` if `links` was the root.
+///
+/// # Safety
+/// `links` is a node of a well-formed tree rooted at `*root`.
+pub unsafe extern "C" fn RtlDeleteNoSplay(links: Node, root: *mut Node) {
+    // SAFETY: per the contract.
+    let mut tree = unsafe { Tree::new() };
+    if let Some(new_root) = splay::delete_no_splay(&mut tree, links)
+        && !root.is_null()
+    {
+        // SAFETY: per the contract.
+        unsafe { root.write_unaligned(new_root) };
+    }
+}

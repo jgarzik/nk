@@ -73,6 +73,15 @@ pub struct RTL_BITMAP {
     pub Buffer: *mut u32,
 }
 
+/// [`RTL_BITMAP_EX`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_rtl_bitmap_ex):
+/// 64-bit bitmap header.
+#[repr(C)]
+pub struct RTL_BITMAP_EX {
+    /// In bits.
+    pub SizeOfBitMap: u64,
+    pub Buffer: *mut u64,
+}
+
 /// `RTL_RANGE_LIST` (`ntddk.h` of the Windows 2000 DDK): the header of
 /// a range list. The entries its list holds are the kernel's.
 #[repr(C)]
@@ -265,6 +274,9 @@ const _: () = {
     assert!(offset_of!(RTL_RANGE_LIST_ITERATOR, Stamp) == 0x18);
     assert!(size_of::<RTL_BITMAP>() == 0x10);
     assert!(offset_of!(RTL_BITMAP, Buffer) == 8);
+    assert!(size_of::<RTL_BITMAP_EX>() == 0x10);
+    assert!(offset_of!(RTL_BITMAP_EX, SizeOfBitMap) == 0);
+    assert!(offset_of!(RTL_BITMAP_EX, Buffer) == 8);
     assert!(size_of::<RTL_SPLAY_LINKS>() == 0x18);
     assert!(size_of::<RTL_BALANCED_LINKS>() == 0x20);
     assert!(offset_of!(RTL_BALANCED_LINKS, Balance) == 0x18);

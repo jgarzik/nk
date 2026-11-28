@@ -2587,4 +2587,15 @@ fn dynamic_hash_table_matches_the_kernel() {
         offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, BucketIndex),
         offset(&en, "_RTL_DYNAMIC_HASH_TABLE_ENUMERATOR", "BucketIndex")
     );
+
+    let bm = types.layout("_RTL_BITMAP_EX").expect("_RTL_BITMAP_EX");
+    assert_eq!(size_of::<crate::rtl::RTL_BITMAP_EX>(), bm.size as usize);
+    assert_eq!(
+        offset_of!(crate::rtl::RTL_BITMAP_EX, SizeOfBitMap),
+        offset(&bm, "_RTL_BITMAP_EX", "SizeOfBitMap")
+    );
+    assert_eq!(
+        offset_of!(crate::rtl::RTL_BITMAP_EX, Buffer),
+        offset(&bm, "_RTL_BITMAP_EX", "Buffer")
+    );
 }

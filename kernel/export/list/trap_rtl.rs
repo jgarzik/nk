@@ -9,9 +9,7 @@ use super::super::{Export, NT, State};
 
 trap_list!(
     RtlAddProcessTrustLabelAce,
-    RtlCompareUnicodeStrings,
     RtlCreateSystemVolumeInformationFolder,
-    RtlEqualString,
     RtlMapSecurityErrorToNtStatus,
     RtlSetSaclSecurityDescriptor,
     RtlUpperString,

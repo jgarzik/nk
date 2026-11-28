@@ -223,3 +223,122 @@ pub unsafe extern "system" fn RtlDeleteElementGenericTableAvl(
         1
     }
 }
+
+const TABLE_EMPTY_TREE: u32 = 0;
+const TABLE_FOUND_NODE: u32 = 1;
+const TABLE_INSERT_AS_LEFT: u32 = 2;
+const TABLE_INSERT_AS_RIGHT: u32 = 3;
+
+/// [`RtlLookupElementGenericTableFullAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtllookupelementgenerictablefullavl):
+/// search `table` for `buffer`, reporting the matching node or insertion
+/// parent and the `TABLE_SEARCH_RESULT` enum.
+///
+/// # Safety
+/// `table` was initialised; `node_or_parent` and `search_result` are writable.
+pub unsafe extern "system" fn RtlLookupElementGenericTableFullAvl(
+    table: *mut RTL_AVL_TABLE,
+    buffer: *mut c_void,
+    node_or_parent: *mut *mut c_void,
+    search_result: *mut u32,
+) -> *mut c_void {
+    let tree = Table(table);
+    let head = tree.head();
+    // SAFETY: per the contract.
+    unsafe {
+        if (*table).NumberGenericTableElements == 0 {
+            node_or_parent.write_unaligned(null_mut());
+            search_result.write_unaligned(TABLE_EMPTY_TREE);
+            return null_mut();
+        }
+        match tree.search(buffer) {
+            Search::Found(at) => {
+                node_or_parent.write_unaligned(at as *mut c_void);
+                search_result.write_unaligned(TABLE_FOUND_NODE);
+                (at + HEADER) as *mut c_void
+            }
+            Search::Absent { parent, left } => {
+                node_or_parent.write_unaligned(if parent == head {
+                    null_mut()
+                } else {
+                    parent as *mut c_void
+                });
+                search_result.write_unaligned(if left {
+                    TABLE_INSERT_AS_LEFT
+                } else {
+                    TABLE_INSERT_AS_RIGHT
+                });
+                null_mut()
+            }
+        }
+    }
+}
+
+/// [`RtlEnumerateGenericTableLikeADirectory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictablelikeadirectory):
+/// in-order enumeration supporting deletion-tolerant resumption via
+/// `restart_key`, `delete_count`, and `buffer`.
+///
+/// # Safety
+/// `table` was initialised; `restart_key` and `delete_count` are writable;
+/// `buffer` is null or a valid key buffer when resuming across deletions.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "system" fn RtlEnumerateGenericTableLikeADirectory(
+    table: *mut RTL_AVL_TABLE,
+    _match_function: *const c_void,
+    _match_data: *mut c_void,
+    next_flag: u32,
+    restart_key: *mut *mut c_void,
+    delete_count: *mut u32,
+    buffer: *mut c_void,
+) -> *mut c_void {
+    let tree = Table(table);
+    let head = tree.head();
+    // SAFETY: per the contract.
+    unsafe {
+        if (*table).NumberGenericTableElements == 0 {
+            restart_key.write_unaligned(null_mut());
+            return null_mut();
+        }
+        let key = restart_key.read_unaligned() as usize;
+        let current_deletes = (*table).DeleteCount;
+        let node = if key != 0 && delete_count.read_unaligned() == current_deletes {
+            avl::next(&tree, head, key)
+        } else if key == 0 && (next_flag == 0 || buffer.is_null()) {
+            avl::first(&tree, head)
+        } else if !buffer.is_null() {
+            // Find the first node >= `buffer` (or strictly > `buffer` when
+            // `next_flag != 0` or resuming after a deletion).
+            let strictly_greater = next_flag != 0 || key != 0;
+            let mut candidate = 0usize;
+            let mut at = tree.right(head);
+            while at != 0 {
+                match tree.order(buffer, at) {
+                    Ordering::Equal => {
+                        candidate = if strictly_greater {
+                            avl::next(&tree, head, at)
+                        } else {
+                            at
+                        };
+                        break;
+                    }
+                    Ordering::Less => {
+                        candidate = at;
+                        at = tree.left(at);
+                    }
+                    Ordering::Greater => {
+                        at = tree.right(at);
+                    }
+                }
+            }
+            candidate
+        } else {
+            avl::first(&tree, head)
+        };
+        if node == 0 {
+            restart_key.write_unaligned(null_mut());
+            return null_mut();
+        }
+        restart_key.write_unaligned(node as *mut c_void);
+        delete_count.write_unaligned(current_deletes);
+        (node + HEADER) as *mut c_void
+    }
+}

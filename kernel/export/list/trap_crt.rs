@@ -4,6 +4,6 @@
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
-use super::super::{Export, NT, State};
+use super::super::Export;
 
-trap_list!(qsort,);
+pub(in crate::export) static EXPORTS: &[Export] = &[];

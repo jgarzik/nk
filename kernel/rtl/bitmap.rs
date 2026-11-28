@@ -7,7 +7,7 @@
 #![allow(non_snake_case)]
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_ntabi::rtl::RTL_BITMAP;
+use nk_ntabi::rtl::{RTL_BITMAP, RTL_BITMAP_EX};
 use nk_rtl::bitmap::{self, Bits};
 
 /// A driver's bitmap buffer.
@@ -371,4 +371,117 @@ pub unsafe extern "C" fn RtlInterlockedSetClearRun(
         }
     }
     1
+}
+
+/// [`RtlInitializeBitMapEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlinitializebitmapex).
+///
+/// # Safety
+/// `header` is writable.
+pub unsafe extern "C" fn RtlInitializeBitMapEx(
+    header: *mut RTL_BITMAP_EX,
+    buffer: *mut u64,
+    size: u64,
+) {
+    // SAFETY: per the contract.
+    unsafe {
+        (&raw mut (*header).SizeOfBitMap).write_unaligned(size);
+        (&raw mut (*header).Buffer).write_unaligned(buffer);
+    }
+}
+
+/// [`RtlClearBitEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlclearbitex).
+///
+/// # Safety
+/// `header` is an initialised 64-bit bitmap containing `bit_number`.
+pub unsafe extern "C" fn RtlClearBitEx(header: *mut RTL_BITMAP_EX, bit_number: u64) {
+    // SAFETY: per the contract.
+    unsafe {
+        let buf = (&raw const (*header).Buffer).read_unaligned();
+        let word = buf.add((bit_number >> 6) as usize);
+        word.write_unaligned(word.read_unaligned() & !(1u64 << (bit_number & 63)));
+    }
+}
+
+/// [`RtlSetBitEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlsetbitex).
+///
+/// # Safety
+/// `header` is an initialised 64-bit bitmap containing `bit_number`.
+pub unsafe extern "C" fn RtlSetBitEx(header: *mut RTL_BITMAP_EX, bit_number: u64) {
+    // SAFETY: per the contract.
+    unsafe {
+        let buf = (&raw const (*header).Buffer).read_unaligned();
+        let word = buf.add((bit_number >> 6) as usize);
+        word.write_unaligned(word.read_unaligned() | (1u64 << (bit_number & 63)));
+    }
+}
+
+/// [`RtlTestBitEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtltestbitex).
+///
+/// # Safety
+/// `header` is an initialised 64-bit bitmap containing `bit_number`.
+pub unsafe extern "C" fn RtlTestBitEx(header: *const RTL_BITMAP_EX, bit_number: u64) -> u8 {
+    // SAFETY: per the contract.
+    unsafe {
+        let buf = (&raw const (*header).Buffer).read_unaligned();
+        let val = buf.add((bit_number >> 6) as usize).read_unaligned();
+        u8::from((val & (1u64 << (bit_number & 63))) != 0)
+    }
+}
+
+/// [`RtlFindClearBitsAndSetEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfindclearbitsandsetex):
+/// find `number_to_find` contiguous clear bits starting near `hint_index`,
+/// set them, and return the starting bit index (or `u64::MAX` if none).
+///
+/// # Safety
+/// `header` is an initialised 64-bit bitmap whose buffer holds `SizeOfBitMap` bits.
+pub unsafe extern "C" fn RtlFindClearBitsAndSetEx(
+    header: *mut RTL_BITMAP_EX,
+    number_to_find: u64,
+    hint_index: u64,
+) -> u64 {
+    // SAFETY: per the contract.
+    unsafe {
+        let size = (&raw const (*header).SizeOfBitMap).read_unaligned();
+        if number_to_find == 0 {
+            return if hint_index < size { hint_index } else { 0 };
+        }
+        if number_to_find > size {
+            return u64::MAX;
+        }
+        let start_hint = if hint_index < size { hint_index } else { 0 };
+        let scan = |from: u64, to: u64| -> Option<u64> {
+            let mut run_start = from;
+            let mut run_len = 0u64;
+            let mut idx = from;
+            while idx < to {
+                if RtlTestBitEx(header, idx) == 0 {
+                    if run_len == 0 {
+                        run_start = idx;
+                    }
+                    run_len += 1;
+                    if run_len == number_to_find {
+                        return Some(run_start);
+                    }
+                } else {
+                    run_len = 0;
+                }
+                idx += 1;
+            }
+            None
+        };
+        let found = scan(start_hint, size).or_else(|| {
+            if start_hint > 0 {
+                scan(0, (start_hint + number_to_find - 1).min(size))
+            } else {
+                None
+            }
+        });
+        let Some(pos) = found else {
+            return u64::MAX;
+        };
+        for bit in pos..pos + number_to_find {
+            RtlSetBitEx(header, bit);
+        }
+        pos
+    }
 }

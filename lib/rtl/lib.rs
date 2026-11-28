@@ -23,6 +23,7 @@ pub mod fatname;
 pub mod format;
 pub mod gen83;
 pub mod hashtable;
+pub mod ip;
 pub mod legal;
 pub mod once;
 pub mod prefix;

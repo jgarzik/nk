@@ -174,6 +174,23 @@ pub fn delete<L: Links>(t: &mut L, x: L::Node) -> L::Node {
     splay(t, parent)
 }
 
+/// `RtlDeleteNoSplay`: remove `x` from its tree without splaying. Returns
+/// `Some(new_root)` if `x` was the root, or `None` if the root is unchanged.
+pub fn delete_no_splay<L: Links>(t: &mut L, x: L::Node) -> Option<L::Node> {
+    if t.left(x) != L::NULL && t.right(x) != L::NULL {
+        let before = rightmost(t, t.left(x));
+        swap(t, x, before);
+    }
+    let child = if t.left(x) != L::NULL {
+        t.left(x)
+    } else {
+        t.right(x)
+    };
+    let was_root = is_root(t, x);
+    replace_child(t, x, child);
+    was_root.then_some(child)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

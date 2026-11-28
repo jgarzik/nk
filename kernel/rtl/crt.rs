@@ -394,3 +394,194 @@ pub unsafe extern "C" fn wcscpy_s(destination: *mut u16, size: usize, source: *c
 /// [`RtlPrefetchMemoryNonTemporal`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlprefetchmemorynontemporal):
 /// architectural cache-prefetch hint with no observable side effects.
 pub extern "C" fn RtlPrefetchMemoryNonTemporal(_source: *const core::ffi::c_void, _length: usize) {}
+
+/// Swap `width` bytes between non-overlapping pointers `a` and `b`.
+///
+/// # Safety
+/// `a` and `b` are valid for `width` readable/writable bytes and do not overlap.
+unsafe fn swap_bytes(a: *mut u8, b: *mut u8, width: usize) {
+    if a == b {
+        return;
+    }
+    for i in 0..width {
+        // SAFETY: per the contract.
+        unsafe {
+            let x = a.add(i).read();
+            let y = b.add(i).read();
+            a.add(i).write(y);
+            b.add(i).write(x);
+        }
+    }
+}
+
+/// [`qsort`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/qsort):
+/// in-place heapsort (O(n log n) worst-case, O(1) stack space).
+///
+/// # Safety
+/// `base` points to `num` elements of `width` bytes; `compare` compares any
+/// two elements safely.
+pub unsafe extern "C" fn qsort(
+    base: *mut core::ffi::c_void,
+    num: usize,
+    width: usize,
+    compare: unsafe extern "C" fn(*const core::ffi::c_void, *const core::ffi::c_void) -> i32,
+) {
+    if base.is_null() || num < 2 || width == 0 {
+        return;
+    }
+    let bytes = base.cast::<u8>();
+    let elem = |idx: usize| bytes.wrapping_add(idx * width);
+    let sift_down = |mut root: usize, end: usize| {
+        loop {
+            let child = root * 2 + 1;
+            if child >= end {
+                break;
+            }
+            let mut swap = root;
+            // SAFETY: `swap` and `child` are in `0..end <= num`.
+            if unsafe { compare(elem(swap).cast(), elem(child).cast()) } < 0 {
+                swap = child;
+            }
+            if child + 1 < end
+                // SAFETY: `swap` and `child + 1` are in `0..end <= num`.
+                && unsafe { compare(elem(swap).cast(), elem(child + 1).cast()) } < 0
+            {
+                swap = child + 1;
+            }
+            if swap == root {
+                break;
+            }
+            // SAFETY: distinct element slices within `base`.
+            unsafe { swap_bytes(elem(root), elem(swap), width) };
+            root = swap;
+        }
+    };
+    let mut start = num / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(start, num);
+    }
+    let mut end = num;
+    while end > 1 {
+        end -= 1;
+        // SAFETY: distinct elements 0 and `end`.
+        unsafe { swap_bytes(elem(0), elem(end), width) };
+        sift_down(0, end);
+    }
+}
+
+/// [`bsearch`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/bsearch):
+/// binary search over `num` sorted elements of `width` bytes.
+///
+/// # Safety
+/// `key` and `base` are valid for `compare` over `num` elements of `width` bytes.
+pub unsafe extern "C" fn bsearch(
+    key: *const core::ffi::c_void,
+    base: *const core::ffi::c_void,
+    num: usize,
+    width: usize,
+    compare: unsafe extern "C" fn(*const core::ffi::c_void, *const core::ffi::c_void) -> i32,
+) -> *mut core::ffi::c_void {
+    if base.is_null() || width == 0 {
+        return core::ptr::null_mut();
+    }
+    let bytes = base.cast::<u8>();
+    let (mut lo, mut hi) = (0usize, num);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let ptr = bytes.wrapping_add(mid * width);
+        // SAFETY: per the contract.
+        let cmp = unsafe { compare(key, ptr.cast()) };
+        if cmp < 0 {
+            hi = mid;
+        } else if cmp > 0 {
+            lo = mid + 1;
+        } else {
+            return ptr.cast_mut().cast();
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// [`strcmp`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strcmp-wcscmp-mbscmp).
+///
+/// # Safety
+/// `a` and `b` are NUL-terminated byte strings.
+pub unsafe extern "C" fn strcmp(mut a: *const u8, mut b: *const u8) -> i32 {
+    loop {
+        // SAFETY: per the contract.
+        let (x, y) = unsafe { (a.read(), b.read()) };
+        if x != y {
+            return i32::from(x) - i32::from(y);
+        }
+        if x == 0 {
+            return 0;
+        }
+        a = a.wrapping_add(1);
+        b = b.wrapping_add(1);
+    }
+}
+
+/// [`wcsnlen`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strnlen-strnlen-s):
+/// length of wide string `s` up to `maxlen` UTF-16 code units.
+///
+/// # Safety
+/// `s` is readable up to the first NUL or `maxlen` units.
+pub unsafe extern "C" fn wcsnlen(s: *const u16, maxlen: usize) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    for i in 0..maxlen {
+        // SAFETY: per the contract.
+        if unsafe { s.add(i).read_unaligned() } == 0 {
+            return i;
+        }
+    }
+    maxlen
+}
+
+/// [`_wtoi`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/atoi-atoi-l-wtoi-wtoi-l):
+/// parse leading optional whitespace, sign, and decimal digits from UTF-16 text.
+///
+/// # Safety
+/// `s` is null or NUL-terminated UTF-16.
+pub unsafe extern "C" fn _wtoi(mut s: *const u16) -> i32 {
+    if s.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        loop {
+            let c = s.read_unaligned();
+            if matches!(c, 0x20 | 0x09..=0x0D) {
+                s = s.add(1);
+            } else {
+                break;
+            }
+        }
+        let neg = match s.read_unaligned() {
+            0x2D => {
+                s = s.add(1);
+                true
+            }
+            0x2B => {
+                s = s.add(1);
+                false
+            }
+            _ => false,
+        };
+        let mut acc = 0i64;
+        loop {
+            let c = s.read_unaligned();
+            if !(u16::from(b'0')..=u16::from(b'9')).contains(&c) {
+                break;
+            }
+            acc = acc
+                .saturating_mul(10)
+                .saturating_add(i64::from(c - u16::from(b'0')));
+            s = s.add(1);
+        }
+        let signed = if neg { -acc } else { acc };
+        signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+}
