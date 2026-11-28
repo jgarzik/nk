@@ -198,4 +198,34 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::crt::wcsrchr),
     export!(Implemented, rtl::crt::strcpy_s),
     export!(Implemented, rtl::crt::wcscpy_s),
+    export!(Implemented, rtl::hashtable::RtlCreateHashTable),
+    export!(Implemented, rtl::hashtable::RtlCreateHashTableEx),
+    export!(Implemented, rtl::hashtable::RtlDeleteHashTable),
+    export!(Implemented, rtl::hashtable::RtlExpandHashTable),
+    export!(Implemented, rtl::hashtable::RtlContractHashTable),
+    export!(Implemented, rtl::hashtable::RtlInsertEntryHashTable),
+    export!(Implemented, rtl::hashtable::RtlRemoveEntryHashTable),
+    export!(Implemented, rtl::hashtable::RtlLookupEntryHashTable),
+    export!(Implemented, rtl::hashtable::RtlGetNextEntryHashTable),
+    export!(Implemented, rtl::hashtable::RtlInitEnumerationHashTable),
+    export!(Implemented, rtl::hashtable::RtlEnumerateEntryHashTable),
+    export!(Implemented, rtl::hashtable::RtlEndEnumerationHashTable),
+    export!(Implemented, rtl::hashtable::RtlInitWeakEnumerationHashTable),
+    export!(
+        Implemented,
+        rtl::hashtable::RtlWeaklyEnumerateEntryHashTable
+    ),
+    export!(Implemented, rtl::hashtable::RtlEndWeakEnumerationHashTable),
+    export!(
+        Implemented,
+        rtl::hashtable::RtlInitStrongEnumerationHashTable
+    ),
+    export!(
+        Implemented,
+        rtl::hashtable::RtlStronglyEnumerateEntryHashTable
+    ),
+    export!(
+        Implemented,
+        rtl::hashtable::RtlEndStrongEnumerationHashTable
+    ),
 ];

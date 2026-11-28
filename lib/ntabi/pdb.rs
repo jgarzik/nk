@@ -2481,3 +2481,110 @@ fn entropy_timing_state_matches_the_kernel() {
         field("LastDeliveredBuffer")
     );
 }
+
+#[test]
+fn dynamic_hash_table_matches_the_kernel() {
+    use crate::rtl::{
+        RTL_DYNAMIC_HASH_TABLE, RTL_DYNAMIC_HASH_TABLE_CONTEXT, RTL_DYNAMIC_HASH_TABLE_ENTRY,
+        RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
+    };
+    use core::mem::{offset_of, size_of};
+    let Some(types) = kernel_types() else { return };
+
+    let ht = types
+        .layout("_RTL_DYNAMIC_HASH_TABLE")
+        .expect("_RTL_DYNAMIC_HASH_TABLE");
+    assert_eq!(size_of::<RTL_DYNAMIC_HASH_TABLE>(), ht.size as usize);
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, Flags),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "Flags")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, Shift),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "Shift")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, TableSize),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "TableSize")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, Pivot),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "Pivot")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, DivisorMask),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "DivisorMask")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEntries),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "NumEntries")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, NonEmptyBuckets),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "NonEmptyBuckets")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEnumerators),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "NumEnumerators")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, Directory),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "Directory")
+    );
+
+    let entry = types
+        .layout("_RTL_DYNAMIC_HASH_TABLE_ENTRY")
+        .expect("_RTL_DYNAMIC_HASH_TABLE_ENTRY");
+    assert_eq!(
+        size_of::<RTL_DYNAMIC_HASH_TABLE_ENTRY>(),
+        entry.size as usize
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Linkage),
+        offset(&entry, "_RTL_DYNAMIC_HASH_TABLE_ENTRY", "Linkage")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature),
+        offset(&entry, "_RTL_DYNAMIC_HASH_TABLE_ENTRY", "Signature")
+    );
+
+    let ctx = types
+        .layout("_RTL_DYNAMIC_HASH_TABLE_CONTEXT")
+        .expect("_RTL_DYNAMIC_HASH_TABLE_CONTEXT");
+    assert_eq!(
+        size_of::<RTL_DYNAMIC_HASH_TABLE_CONTEXT>(),
+        ctx.size as usize
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, ChainHead),
+        offset(&ctx, "_RTL_DYNAMIC_HASH_TABLE_CONTEXT", "ChainHead")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, PrevLinkage),
+        offset(&ctx, "_RTL_DYNAMIC_HASH_TABLE_CONTEXT", "PrevLinkage")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, Signature),
+        offset(&ctx, "_RTL_DYNAMIC_HASH_TABLE_CONTEXT", "Signature")
+    );
+
+    let en = types
+        .layout("_RTL_DYNAMIC_HASH_TABLE_ENUMERATOR")
+        .expect("_RTL_DYNAMIC_HASH_TABLE_ENUMERATOR");
+    assert_eq!(
+        size_of::<RTL_DYNAMIC_HASH_TABLE_ENUMERATOR>(),
+        en.size as usize
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, Entry),
+        offset(&en, "_RTL_DYNAMIC_HASH_TABLE_ENUMERATOR", "HashEntry")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, ChainHead),
+        offset(&en, "_RTL_DYNAMIC_HASH_TABLE_ENUMERATOR", "ChainHead")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, BucketIndex),
+        offset(&en, "_RTL_DYNAMIC_HASH_TABLE_ENUMERATOR", "BucketIndex")
+    );
+}

@@ -22,6 +22,7 @@ pub mod doserror;
 pub mod fatname;
 pub mod format;
 pub mod gen83;
+pub mod hashtable;
 pub mod legal;
 pub mod once;
 pub mod prefix;
