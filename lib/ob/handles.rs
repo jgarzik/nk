@@ -93,6 +93,39 @@ impl<T> Handles<T> {
         Ok(index)
     }
 
+    /// Open a handle to `object` at the exact slot `index` (growing the table
+    /// with empty slots as needed). Used by handle inheritance so inherited
+    /// handles keep the exact numeric handle values they had in the parent.
+    /// Returns `HandleError::Invalid` if `index` is already occupied.
+    pub fn insert_at(
+        &mut self,
+        index: usize,
+        object: T,
+        granted: u32,
+        attributes: Attributes,
+    ) -> Result<(), HandleError> {
+        if index < self.slots.len() {
+            if self.slots[index].is_some() {
+                return Err(HandleError::Invalid);
+            }
+        } else {
+            let extra = index
+                .checked_add(1)
+                .ok_or(HandleError::NoMemory)?
+                .saturating_sub(self.slots.len());
+            self.slots
+                .try_reserve(extra)
+                .map_err(|_| HandleError::NoMemory)?;
+            self.slots.resize_with(index + 1, || None);
+        }
+        self.slots[index] = Some(Slot {
+            object,
+            granted,
+            attributes,
+        });
+        Ok(())
+    }
+
     /// Handle `index`, if it is open.
     pub fn get(&self, index: usize) -> Option<Handle<'_, T>> {
         let slot = self.slots.get(index)?.as_ref()?;
@@ -131,6 +164,33 @@ impl<T> Handles<T> {
     /// Open handles.
     pub fn count(&self) -> usize {
         self.slots.iter().flatten().count()
+    }
+
+    /// Iterate over every open `(index, Handle)` in slot order.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, Handle<'_, T>)> {
+        self.slots.iter().enumerate().filter_map(|(i, slot)| {
+            let slot = slot.as_ref()?;
+            Some((
+                i,
+                Handle {
+                    object: &slot.object,
+                    granted: slot.granted,
+                    attributes: slot.attributes,
+                },
+            ))
+        })
+    }
+
+    /// Take every open entry out of the table, ignoring `protect_from_close`,
+    /// for process handle-table teardown.
+    pub fn drain_all(&mut self) -> Vec<T> {
+        let mut out = Vec::new();
+        for slot in &mut self.slots {
+            if let Some(open) = slot.take() {
+                out.push(open.object);
+            }
+        }
+        out
     }
 
     /// The memory the table itself occupies, in bytes. It grows with the
@@ -180,6 +240,42 @@ mod tests {
         assert_eq!(handles.get(0).map(|h| *h.object), Some('d'));
         assert_eq!(handles.get(2).map(|h| *h.object), Some('c'));
         assert_eq!(handles.count(), 4);
+    }
+
+    #[test]
+    fn insert_at_preserves_exact_slot_indices() {
+        let mut parent = Handles::new();
+        let i0 = parent.insert('a', READ, PLAIN).unwrap();
+        let i1 = parent.insert('b', WRITE, INHERIT).unwrap();
+        let i2 = parent.insert('c', READ, PLAIN).unwrap();
+        let i3 = parent.insert('d', READ | WRITE, INHERIT).unwrap();
+        assert_eq!((i0, i1, i2, i3), (0, 1, 2, 3));
+
+        let mut child = Handles::new();
+        for (idx, h) in parent.iter() {
+            if h.attributes.inherit {
+                child
+                    .insert_at(idx, *h.object, h.granted, h.attributes)
+                    .unwrap();
+            }
+        }
+        assert_eq!(child.count(), 2);
+        assert_eq!(child.get(0), None);
+        assert_eq!(
+            child.get(1).map(|h| (*h.object, h.granted)),
+            Some(('b', WRITE))
+        );
+        assert_eq!(child.get(2), None);
+        assert_eq!(
+            child.get(3).map(|h| (*h.object, h.granted)),
+            Some(('d', READ | WRITE))
+        );
+        // Occupied slot is refused; normal insert reuses lowest gap (slot 0).
+        assert_eq!(
+            child.insert_at(1, 'x', READ, PLAIN),
+            Err(HandleError::Invalid)
+        );
+        assert_eq!(child.insert('e', READ, PLAIN), Ok(0));
     }
 
     #[test]
@@ -280,5 +376,22 @@ mod tests {
             handles.insert(n, 0, PLAIN).unwrap();
         }
         assert_eq!(handles.storage(), storage);
+    }
+
+    #[test]
+    fn iter_and_drain_all_cover_every_open_slot() {
+        let mut handles = Handles::new();
+        let a = handles.insert('a', READ, INHERIT).unwrap();
+        let b = handles.insert('b', WRITE, PROTECTED).unwrap();
+        let c = handles.insert('c', READ | WRITE, PLAIN).unwrap();
+        assert_eq!(handles.close(c), Ok('c'));
+        let listed: Vec<(usize, char, bool)> = handles
+            .iter()
+            .map(|(i, h)| (i, *h.object, h.attributes.inherit))
+            .collect();
+        assert_eq!(listed, alloc::vec![(a, 'a', true), (b, 'b', false)]);
+        let drained = handles.drain_all();
+        assert_eq!(drained, alloc::vec!['a', 'b']);
+        assert_eq!(handles.count(), 0);
     }
 }

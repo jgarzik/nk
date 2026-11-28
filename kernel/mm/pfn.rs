@@ -102,6 +102,19 @@ pub fn give_back_released(guard: &mut Guard, pfn: u64) {
     assert!(freed, "a released frame {pfn:#x} was not allocated");
 }
 
+/// Total immediately reclaimable frames (`Free + Standby`).
+pub fn free_plus_standby() -> u64 {
+    let mut guard = lock();
+    let f = frames(&mut guard);
+    f.bitmap.free_frames() + f.db.count(Location::Standby)
+}
+
+/// Number of unmapped dirty frames waiting on `Location::Modified`.
+pub fn modified_count() -> u64 {
+    let mut guard = lock();
+    frames(&mut guard).db.count(Location::Modified)
+}
+
 /// How many frames are free, and on standby, modified and
 /// modified-no-write.
 pub fn counts() -> [u64; 4] {
@@ -116,14 +129,110 @@ pub fn counts() -> [u64; 4] {
 }
 
 /// Give back frames [`take`] handed out. A double free is a kernel bug.
+/// Frames still pinned by an active MDL or cross-process copy remain in
+/// `Location::Transition` until [`unpin_frame`] drops the last reference.
 pub fn give_back(guard: &mut Guard, first: u64, count: u64) {
     let f = frames(guard);
-    let ok = f.bitmap.dealloc(first, count)
-        && (first..first + count).all(|pfn| f.db.kernel_free(pfn).is_ok());
-    assert!(
-        ok,
-        "free of frames not allocated: frame {first:#x} x{count}"
-    );
+    for pfn in first..first + count {
+        match f.db.kernel_free(pfn) {
+            Ok(true) => {
+                let ok = f.bitmap.dealloc(pfn, 1);
+                assert!(ok, "free of frame not allocated: frame {pfn:#x}");
+            }
+            Ok(false) => {}
+            Err(e) => {
+                panic!("free of frames not allocated: frame {pfn:#x}: {}", e.0);
+            }
+        }
+    }
+}
+
+/// Pin physical frame `pfn` (either a prototype section frame or an active
+/// non-prototype frame) so concurrent unmap/free/reclaim cannot recycle it
+/// until [`unpin_frame`]. When `mark_dirty_if_proto` is true and `pfn` is a
+/// prototype frame, sets `flag::MODIFIED` so direct-map or DMA writes are not
+/// lost when hardware PTE dirty bits are bypassed.
+pub fn pin_frame(pfn: u64, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::status::NTSTATUS> {
+    let mut guard = lock();
+    let db = &mut frames(&mut guard).db;
+    if pfn >= db.len() {
+        return Err(nk_ntabi::status::STATUS_ACCESS_VIOLATION);
+    }
+    let e = *db.get(pfn);
+    if e.has(nk_mm::pfn::flag::PROTOTYPE) {
+        db.reference(pfn)
+            .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+        if mark_dirty_if_proto {
+            db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
+        }
+        let (ss, _) = super::section::locate_proto(e.original_pte, e.pte);
+        // SAFETY: a resident prototype frame keeps its subsection and control area live.
+        let ca = unsafe { &*(*ss).ca };
+        ca.locked_pages.set(ca.locked_pages.get() + 1);
+        Ok(())
+    } else {
+        db.pin_kernel(pfn)
+            .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)
+    }
+}
+
+/// Undo [`pin_frame`]. For prototype frames, decrements `ControlArea.locked_pages`
+/// and dereferences the frame (moving unmapped frames to Standby/Modified). For
+/// non-prototype frames already freed by their owner, returns the frame to the
+/// bitmap once the last pin leaves.
+pub fn unpin_frame(pfn: u64) {
+    let mut kick_writer = false;
+    {
+        let mut guard = lock();
+        let f = frames(&mut guard);
+        if pfn >= f.db.len() {
+            return;
+        }
+        let e = *f.db.get(pfn);
+        if e.has(nk_mm::pfn::flag::PROTOTYPE) {
+            let (ss, _) = super::section::locate_proto(e.original_pte, e.pte);
+            // SAFETY: a pinned prototype frame keeps its subsection and control area live.
+            let ca = unsafe { &*(*ss).ca };
+            ca.locked_pages.set(ca.locked_pages.get().saturating_sub(1));
+            match f.db.dereference(pfn, ca.no_write(), false) {
+                Ok(Some(Location::Modified)) => kick_writer = true,
+                Ok(_) => {}
+                Err(err) => {
+                    crate::kd::bugcheck(format_args!("mm: unpinning prototype frame: {}", err.0));
+                }
+            }
+        } else {
+            match f.db.unpin_kernel(pfn) {
+                Ok(true) => {
+                    let ok = f.bitmap.dealloc(pfn, 1);
+                    assert!(ok, "deferred free of frame {pfn:#x} was not allocated");
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    crate::kd::bugcheck(format_args!("mm: unpinning frame {pfn:#x}: {}", err.0));
+                }
+            }
+        }
+    }
+    if kick_writer {
+        super::writer::kick();
+    }
+}
+
+/// Mark a prototype frame `MODIFIED` in the PFN database (no-op for private frames).
+pub fn mark_modified_if_prototype(pfn: u64) {
+    let mut guard = lock();
+    let db = &mut frames(&mut guard).db;
+    if pfn < db.len() && db.get(pfn).has(nk_mm::pfn::flag::PROTOTYPE) {
+        db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
+    }
+}
+
+/// True if physical frame `pfn` currently holds an external pin.
+pub fn is_pinned(pfn: u64) -> bool {
+    let mut guard = lock();
+    let db = &frames(&mut guard).db;
+    pfn < db.len() && db.is_pinned(pfn)
 }
 
 /// The state of the frame at physical address `pa`: where it is, and

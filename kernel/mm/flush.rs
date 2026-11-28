@@ -224,7 +224,7 @@ pub fn flush_section(
 
 /// A thread waiting for an in-flight flush write (`WRITE_IN_PROGRESS`) to
 /// finish, living on the sleeper's stack until signalled.
-struct FlushWaiter {
+pub(super) struct FlushWaiter {
     next: *mut FlushWaiter,
     event: *mut KEVENT,
 }
@@ -251,13 +251,13 @@ unsafe fn enqueue_flush_waiter(_: &mut Guard, waiter: *mut FlushWaiter) {
 
 /// Detach every queued flush waiter under the PFN lock so the caller can
 /// signal them after dropping the lock.
-fn take_flush_waiters(_: &mut Guard) -> *mut FlushWaiter {
+pub(super) fn take_flush_waiters(_: &mut Guard) -> *mut FlushWaiter {
     // SAFETY: guarded by the PFN lock.
     unsafe { core::mem::replace(&mut *FLUSH_WAITERS.0.get(), core::ptr::null_mut()) }
 }
 
 /// Signal every waiter detached by [`take_flush_waiters`], outside the PFN lock.
-fn wake_flush_waiters(mut head: *mut FlushWaiter) {
+pub(super) fn wake_flush_waiters(mut head: *mut FlushWaiter) {
     while !head.is_null() {
         // SAFETY: each waiter lives on its sleeper's stack until signalled;
         // read `next` before waking.

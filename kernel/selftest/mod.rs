@@ -32,6 +32,7 @@ mod expand;
 mod fat;
 mod fsd;
 mod hal;
+mod hardening;
 mod interrupt;
 mod iosupport;
 mod keutil;
@@ -79,6 +80,7 @@ mod thread;
 mod timer;
 mod timer2;
 mod usb_kbd;
+mod user;
 mod volumes;
 mod wait;
 mod whea;
@@ -248,6 +250,8 @@ pub static GROUPS: &[&[&Group]] = &[
     volumes::GROUPS,
     stordirect::GROUPS,
     crypto::GROUPS,
+    user::GROUPS,
+    hardening::GROUPS,
 ];
 
 /// Everything the kernel owns that a test or a driver can leak. Compared

@@ -5,16 +5,24 @@
 
 #![allow(non_snake_case)]
 
+pub mod cid;
+pub mod info;
 pub mod notify;
 pub mod process;
 pub mod silo;
+pub mod sysdll;
+pub mod user;
 
 use crate::ke::seh::{self, Guard, Unhandled};
 use crate::ke::thread;
 use crate::ob::{handle, object};
+use crate::svc::capture;
 use alloc::boxed::Box;
 use core::ffi::c_void;
+use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
+use nk_ntabi::user::CLIENT_ID;
+use nk_ob::handles::Attributes;
 
 /// `KSTART_ROUTINE`.
 pub type StartRoutine = unsafe extern "C" fn(*mut c_void);
@@ -41,6 +49,42 @@ fn system_thread(start: usize) {
         )
     };
     // A routine that returns has ended its thread.
+}
+
+/// [`NtTerminateThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwterminatethread):
+/// terminate the calling thread (`thread_handle` null or `-2`) or request
+/// termination of another thread referenced by `thread_handle` (`THREAD_TERMINATE`).
+pub extern "C" fn NtTerminateThread(thread_handle: *mut c_void, exit_status: NTSTATUS) -> NTSTATUS {
+    const THREAD_TERMINATE: u32 = 0x0001;
+    let raw = thread_handle.addr();
+    if raw == 0 || raw == (-2isize) as usize {
+        let me = thread::current();
+        // SAFETY: `me` is the running thread.
+        unsafe { thread::set_exit_status(me, exit_status) };
+        user::notify_thread_exit(exit_status);
+        thread::exit();
+    }
+    let mode = capture::handle_mode(capture::mode());
+    let (target, _) = match handle::reference_for(
+        raw as u64,
+        Some(&raw const object::THREAD_TYPE),
+        THREAD_TERMINATE,
+        mode,
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    let th = target.body().cast::<thread::Thread>();
+    if th == thread::current() {
+        drop(target);
+        // SAFETY: `th` is the running thread.
+        unsafe { thread::set_exit_status(th, exit_status) };
+        user::notify_thread_exit(exit_status);
+        thread::exit();
+    }
+    // SAFETY: `target` holds a live reference to `th`, and `th != current()`.
+    unsafe { thread::request_terminate(th, exit_status) };
+    STATUS_SUCCESS
 }
 
 /// [`PsCreateSystemThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pscreatesystemthread).
@@ -126,9 +170,174 @@ pub extern "C" fn PsTerminateSystemThread(_exit_status: NTSTATUS) -> NTSTATUS {
     thread::exit()
 }
 
+/// [`NtOpenProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwopenprocess):
+/// open a handle to an existing process identified by `client_id`.
+///
+/// # Safety
+/// Pointer arguments must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtOpenProcess(
+    process_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    client_id: *const CLIENT_ID,
+) -> NTSTATUS {
+    const OBJ_INHERIT: u32 = 0x2;
+    const OBJ_KERNEL_HANDLE: u32 = 0x200;
+    let mode = capture::mode();
+    // SAFETY: per the contract; `capture_object_attributes` probes user pointers.
+    let Some(oa) = (match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let has_name = oa.name.as_ref().is_some_and(|n| !n.is_empty());
+    if has_name && !client_id.is_null() {
+        return STATUS_INVALID_PARAMETER_MIX;
+    }
+    if has_name || client_id.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract; `capture::read` probes user pointers.
+    let cid = match unsafe { capture::read(client_id, mode) } {
+        Ok(c) => c,
+        Err(st) => return st,
+    };
+    let pid = cid.UniqueProcess.addr() as u64;
+    let tid = cid.UniqueThread.addr() as u64;
+    let target = if tid != 0 {
+        let th = match cid::lookup_thread(tid) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        // SAFETY: `th` holds a reference to a live `ETHREAD`.
+        let th_pid = unsafe { process::PsGetThreadProcessId(th.body().cast()).addr() as u64 };
+        if pid != 0 && th_pid != pid {
+            return STATUS_INVALID_CID;
+        }
+        // SAFETY: `th` holds a reference to a live `ETHREAD`, whose process stays
+        // live at least as long as the thread.
+        unsafe {
+            let p = process::PsGetThreadProcess(th.body().cast()).cast::<u8>();
+            object::reference(p);
+            object::ObRef::adopt(p)
+        }
+    } else {
+        match cid::lookup_process(pid) {
+            Ok(p) => p,
+            Err(st) => return st,
+        }
+    };
+    // SAFETY: `target` holds a live reference to the target `EPROCESS`.
+    let granted =
+        match unsafe { crate::ob::check_access(target.body(), desired_access, mode, false) } {
+            Ok(g) => g,
+            Err(st) => return st,
+        };
+    let kernel_handle = !capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    // SAFETY: `target` holds a reference for the duration of `open_with`.
+    let h = match unsafe {
+        handle::open_with(
+            target.body(),
+            granted,
+            Attributes {
+                inherit: (oa.attributes & OBJ_INHERIT) != 0,
+                protect_from_close: false,
+            },
+            kernel_handle,
+        )
+    } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract; `capture::write` probes user pointers.
+    if let Err(st) = unsafe { capture::write(process_handle, h as *mut c_void, mode) } {
+        let _ = handle::close_for(h, capture::handle_mode(mode));
+        return st;
+    }
+    STATUS_SUCCESS
+}
+
+/// [`NtOpenThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwopenthread):
+/// open a handle to an existing thread identified by `client_id`.
+///
+/// # Safety
+/// Pointer arguments must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtOpenThread(
+    thread_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    client_id: *const CLIENT_ID,
+) -> NTSTATUS {
+    const OBJ_INHERIT: u32 = 0x2;
+    const OBJ_KERNEL_HANDLE: u32 = 0x200;
+    let mode = capture::mode();
+    // SAFETY: per the contract; `capture_object_attributes` probes user pointers.
+    let Some(oa) = (match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let has_name = oa.name.as_ref().is_some_and(|n| !n.is_empty());
+    if has_name && !client_id.is_null() {
+        return STATUS_INVALID_PARAMETER_MIX;
+    }
+    if has_name || client_id.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract; `capture::read` probes user pointers.
+    let cid = match unsafe { capture::read(client_id, mode) } {
+        Ok(c) => c,
+        Err(st) => return st,
+    };
+    let pid = cid.UniqueProcess.addr() as u64;
+    let tid = cid.UniqueThread.addr() as u64;
+    let target = match cid::lookup_thread(tid) {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    if pid != 0 {
+        // SAFETY: `target` holds a reference to a live `ETHREAD`.
+        let th_pid = unsafe { process::PsGetThreadProcessId(target.body().cast()).addr() as u64 };
+        if th_pid != pid {
+            return STATUS_INVALID_CID;
+        }
+    }
+    // SAFETY: `target` holds a live reference to the target `EPROCESS`.
+    let granted =
+        match unsafe { crate::ob::check_access(target.body(), desired_access, mode, false) } {
+            Ok(g) => g,
+            Err(st) => return st,
+        };
+    let kernel_handle = !capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    // SAFETY: `target` holds a reference for the duration of `open_with`.
+    let h = match unsafe {
+        handle::open_with(
+            target.body(),
+            granted,
+            Attributes {
+                inherit: (oa.attributes & OBJ_INHERIT) != 0,
+                protect_from_close: false,
+            },
+            kernel_handle,
+        )
+    } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract; `capture::write` probes user pointers.
+    if let Err(st) = unsafe { capture::write(thread_handle, h as *mut c_void, mode) } {
+        let _ = handle::close_for(h, capture::handle_mode(mode));
+        return st;
+    }
+    STATUS_SUCCESS
+}
+
 /// [`ZwClose`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwclose).
-pub extern "C" fn ZwClose(handle: *mut c_void) -> NTSTATUS {
-    handle::close(handle as u64)
+pub extern "C" fn NtClose(handle: *mut c_void) -> NTSTATUS {
+    let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
+    handle::close_for(handle as u64, mode)
 }
 
 /// `THREAD_ALERT`: the right to alert a thread.
@@ -138,18 +347,19 @@ const THREAD_ALERT: u32 = 0x4;
 /// alert the thread a handle names, in kernel mode, which is the mode
 /// of a caller of the `Zw` routine (`ke::wait::alert`). The handle
 /// must name a thread.
-pub extern "C" fn ZwAlertThread(thread_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtAlertThread(thread_handle: *mut c_void) -> NTSTATUS {
+    let prev = crate::svc::capture::mode();
     let found = handle::reference_for(
         thread_handle as u64,
         Some(&raw const object::THREAD_TYPE),
         THREAD_ALERT,
-        nk_ob::handles::Mode::Kernel,
+        crate::svc::capture::handle_mode(prev),
     );
     match found {
         Ok((thread, _)) => {
             // SAFETY: a thread, referenced by the look-up until the
             // alert is made.
-            unsafe { crate::ke::wait::alert(thread.cast(), nk_ntabi::io::KERNEL_MODE) };
+            unsafe { crate::ke::wait::alert(thread.cast(), prev) };
             STATUS_SUCCESS
         }
         Err(status) => status,
@@ -170,11 +380,12 @@ fn with_thread(
     access: u32,
     set: impl FnOnce(*mut thread::Thread) -> NTSTATUS,
 ) -> NTSTATUS {
+    let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
     let found = handle::reference_for(
         thread_handle as u64,
         Some(&raw const object::THREAD_TYPE),
         access,
-        nk_ob::handles::Mode::Kernel,
+        mode,
     );
     match found {
         Ok((body, _)) => set(body.cast()),
@@ -202,21 +413,28 @@ fn with_thread(
 ///
 /// # Safety
 /// `information` points to `length` readable bytes.
-pub unsafe extern "C" fn ZwSetInformationThread(
+pub unsafe extern "C" fn NtSetInformationThread(
     thread_handle: *mut c_void,
     class: u32,
     information: *const c_void,
     length: u32,
 ) -> NTSTATUS {
     use nk_ps::info;
+    let mode = crate::svc::capture::mode();
     // A class whose information is one 32-bit number.
-    let number = || {
-        // SAFETY: per the contract, once the length is known to be 4.
-        (length == 4).then(|| unsafe { information.cast::<i32>().read_unaligned() })
+    let number = || -> Result<Option<i32>, NTSTATUS> {
+        if length != 4 {
+            return Ok(None);
+        }
+        // SAFETY: per the contract; fault-protected for `UserMode`.
+        unsafe { crate::svc::capture::read(information.cast::<i32>(), mode) }.map(Some)
     };
     match class {
         info::THREAD_PRIORITY => {
-            let Some(priority) = number() else {
+            let Some(priority) = (match number() {
+                Ok(v) => v,
+                Err(status) => return status,
+            }) else {
                 return STATUS_INFO_LENGTH_MISMATCH;
             };
             if !info::priority_allowed(priority) {
@@ -229,7 +447,10 @@ pub unsafe extern "C" fn ZwSetInformationThread(
             })
         }
         info::THREAD_BASE_PRIORITY => {
-            let Some(increment) = number() else {
+            let Some(increment) = (match number() {
+                Ok(v) => v,
+                Err(status) => return status,
+            }) else {
                 return STATUS_INFO_LENGTH_MISMATCH;
             };
             with_thread(thread_handle, THREAD_SET_LIMITED_INFORMATION, |thread| {
@@ -246,11 +467,99 @@ pub unsafe extern "C" fn ZwSetInformationThread(
             if length as usize != size_of::<*mut c_void>() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract: the length is a handle's.
-            let token = unsafe { information.cast::<*mut c_void>().read_unaligned() };
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            let token =
+                match unsafe { crate::svc::capture::read(information.cast::<*mut c_void>(), mode) }
+                {
+                    Ok(t) => t,
+                    Err(status) => return status,
+                };
             with_thread(thread_handle, THREAD_SET_THREAD_TOKEN, |thread| {
                 // SAFETY: a thread, referenced by the look-up.
                 unsafe { crate::se::impersonate::set_thread_impersonation_token(thread, token) }
+            })
+        }
+        nk_ntabi::user::THREAD_HIDE_FROM_DEBUGGER_CLASS => {
+            const THREAD_SET_INFORMATION: u32 = 0x0020;
+            if length != 0 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            with_thread(thread_handle, THREAD_SET_INFORMATION, |thread| {
+                // SAFETY: `thread` is referenced by the lookup.
+                unsafe { thread::set_hide_from_debugger(thread, true) };
+                STATUS_SUCCESS
+            })
+        }
+        nk_ntabi::user::THREAD_IDEAL_PROCESSOR_CLASS => {
+            const THREAD_SET_INFORMATION: u32 = 0x0020;
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            let cpu = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+                Ok(v) => v,
+                Err(status) => return status,
+            };
+            let online = crate::ke::smp::online_count() as u32;
+            if cpu >= online && cpu != 64 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            with_thread(thread_handle, THREAD_SET_INFORMATION, |thread| {
+                if cpu < online {
+                    // SAFETY: `thread` is referenced by the lookup.
+                    unsafe {
+                        let _ = thread::set_ideal_processor(thread, cpu);
+                    }
+                }
+                STATUS_SUCCESS
+            })
+        }
+        nk_ntabi::user::THREAD_IDEAL_PROCESSOR_EX_CLASS => {
+            const THREAD_SET_INFORMATION: u32 = 0x0020;
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // `PROCESSOR_NUMBER`: `{ Group: u16, Number: u8, Reserved: u8 }`.
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            let raw = match unsafe { capture::read(information.cast::<[u8; 4]>(), mode) } {
+                Ok(v) => v,
+                Err(status) => return status,
+            };
+            let group = u16::from_le_bytes([raw[0], raw[1]]);
+            let cpu = u32::from(raw[2]);
+            let online = crate::ke::smp::online_count() as u32;
+            if group != 0 || cpu >= online {
+                return STATUS_INVALID_PARAMETER;
+            }
+            with_thread(thread_handle, THREAD_SET_INFORMATION, |thread| {
+                // SAFETY: `thread` is referenced by the lookup.
+                unsafe {
+                    let _ = thread::set_ideal_processor(thread, cpu);
+                }
+                STATUS_SUCCESS
+            })
+        }
+        nk_ntabi::user::THREAD_NAME_INFORMATION_CLASS => {
+            if length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract; `capture_unicode_string` probes user pointers.
+            let name = match unsafe {
+                capture::capture_unicode_string(
+                    information.cast::<nk_ntabi::io::UNICODE_STRING>(),
+                    mode,
+                )
+            } {
+                Ok(n) => n,
+                Err(status) => return status,
+            };
+            if name.len() > 4096 {
+                return STATUS_NAME_TOO_LONG;
+            }
+            with_thread(thread_handle, THREAD_SET_LIMITED_INFORMATION, |thread| {
+                // SAFETY: `thread` is referenced by the lookup.
+                unsafe { thread::set_name(thread, name) };
+                STATUS_SUCCESS
             })
         }
         class if !info::can_be_set(class) => STATUS_INVALID_INFO_CLASS,
@@ -466,3 +775,7 @@ pub extern "C" fn IoSetThreadHardErrorMode(enable: u8) -> u8 {
 pub extern "C" fn PsGetHostSilo() -> *mut c_void {
     core::ptr::null_mut()
 }
+
+pub use crate::svc::zw::{
+    ZwAlertThread, ZwClose, ZwOpenProcess, ZwOpenThread, ZwSetInformationThread,
+};

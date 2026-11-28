@@ -12,7 +12,7 @@
 //! guard of that call gives back (`doc/design/exceptions.md`), and
 //! the frames of this file hold nothing else across it.
 
-use super::{HIVE, Held, absolute, key_of, now, status};
+use super::{HIVE, Held, absolute, now, status};
 use crate::ke::seh::{self, Guard};
 use crate::mm::pool;
 use alloc::vec::Vec;
@@ -563,7 +563,7 @@ pub(super) unsafe fn relative(
     // A key that is called optional is opened like any other.
     let relative_to = relative_to & !RTL_REGISTRY_OPTIONAL;
     if by_handle(relative_to) {
-        return Ok((key_of(path.cast_mut().cast())?, Vec::new()));
+        return Ok((super::key_of_kernel(path.cast_mut().cast())?, Vec::new()));
     }
     let prefix = match relative_to {
         RTL_REGISTRY_ABSOLUTE => "",

@@ -334,7 +334,7 @@ pub unsafe extern "C" fn SeImpersonateClientEx(
 /// (`token::anonymous`), at `SecurityImpersonation`, so that opening
 /// its token copies it: so the pinned kernel. Windows refuses a
 /// process whose own token is restricted; the System process's is not.
-pub extern "C" fn ZwImpersonateAnonymousToken(thread_handle: *mut c_void) -> NTSTATUS {
+pub extern "C" fn NtImpersonateAnonymousToken(thread_handle: *mut c_void) -> NTSTATUS {
     let found = handle::reference_for(
         thread_handle as u64,
         Some(&raw const object::THREAD_TYPE),
@@ -381,9 +381,16 @@ pub unsafe fn set_thread_impersonation_token(
             set(thread, None);
             return STATUS_SUCCESS;
         }
-        let found = handle::reference(token_handle as u64, Some(&raw const object::TOKEN_TYPE));
-        let held = match found {
-            Ok(held) => held,
+        const TOKEN_IMPERSONATE: u32 = 0x0004;
+        let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
+        let found = handle::reference_for(
+            token_handle as u64,
+            Some(&raw const object::TOKEN_TYPE),
+            TOKEN_IMPERSONATE,
+            mode,
+        );
+        let (held, _) = match found {
+            Ok(found) => found,
             Err(status) => return status,
         };
         let body = held.body();
@@ -416,7 +423,7 @@ pub unsafe fn set_thread_impersonation_token(
 ///
 /// # Safety
 /// `token_handle` is writable for a handle.
-pub unsafe extern "C" fn ZwOpenThreadTokenEx(
+pub unsafe extern "C" fn NtOpenThreadTokenEx(
     thread_handle: *mut c_void,
     desired_access: u32,
     _open_as_self: u8,
@@ -470,3 +477,5 @@ pub unsafe extern "C" fn ZwOpenThreadTokenEx(
         }
     }
 }
+
+pub use crate::svc::zw::{ZwImpersonateAnonymousToken, ZwOpenThreadTokenEx};
