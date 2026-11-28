@@ -28,6 +28,9 @@ pub struct Module {
     pub references: u32,
     /// Unload has been claimed: no new importer may bind to this image.
     pub unloading: bool,
+    /// Mapped and published so circular imports can bind to its exports,
+    /// before its own imports and `DllInitialize` have completed.
+    pub initializing: bool,
     /// Its place in the order images were loaded in, given when it is
     /// entered in a table.
     order: u64,
@@ -53,6 +56,7 @@ impl Module {
             library: false,
             references: 0,
             unloading: false,
+            initializing: false,
             order: 0,
         })
     }
@@ -173,6 +177,16 @@ impl<const N: usize> Modules<N> {
             return false;
         }
         module.unloading = true;
+        true
+    }
+
+    /// Clear the `initializing` flag of the image at `base` once its
+    /// imports are bound and its sections are mapped.
+    pub fn mark_ready(&mut self, base: u64) -> bool {
+        let Some(module) = self.slots.iter_mut().flatten().find(|m| m.base == base) else {
+            return false;
+        };
+        module.initializing = false;
         true
     }
 
@@ -335,6 +349,34 @@ mod tests {
         assert_eq!(table.count_importer(0x2000, -1), None);
         assert_eq!(table.count_importer(0x2800, 1), None);
         assert_eq!(table.containing(0x2000).unwrap().references, 0);
+    }
+
+    #[test]
+    fn initializing_module_binds_importers_and_marks_ready() {
+        let mut table = Modules::<4>::new();
+        let mut a = module("ndis.sys", 0x1000, 0x1000);
+        a.exports = DataDir {
+            rva: 0x400,
+            size: 0x80,
+        };
+        a.initializing = true;
+        let mut b = module("netio.sys", 0x2000, 0x1000);
+        b.library = true;
+        b.exports = DataDir {
+            rva: 0x400,
+            size: 0x80,
+        };
+        b.initializing = true;
+        table.insert(a).unwrap();
+        table.insert(b).unwrap();
+        assert!(table.named(b"ndis.sys").unwrap().initializing);
+        assert_eq!(table.count_importer(0x1000, 1), Some(1));
+        assert_eq!(table.count_importer(0x2000, 1), Some(1));
+        assert!(table.mark_ready(0x1000));
+        assert!(table.mark_ready(0x2000));
+        assert!(!table.mark_ready(0x9000));
+        assert!(!table.named(b"ndis.sys").unwrap().initializing);
+        assert!(!table.named(b"netio.sys").unwrap().initializing);
     }
 
     #[test]

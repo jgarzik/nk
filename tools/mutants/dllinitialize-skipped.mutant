@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: ldr.lib.bind
 file: kernel/ldr/mod.rs
-replace:     if let Some(initialize) = own_export(&module, b"DllInitialize") {
-with:     if let Some(initialize) = own_export(&module, b"DllInitialize").filter(|_| false) {
+replace:         if let Some(initialize) = own_export(&entry.module, b"DllInitialize") {
+with:         if let Some(initialize) = own_export(&entry.module, b"DllInitialize").filter(|_| false) {

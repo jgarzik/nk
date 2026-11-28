@@ -244,11 +244,17 @@ not load its target.
   loaded as a library; else the boot file of that name, loaded now. The
   boot files stand for both places Windows looks, beside the importer
   and then `System32\drivers`.
-- **Loading one.** Like any image; then its export `DllInitialize` is
-  called at `PASSIVE_LEVEL` with
+- **Loading one.** Two-phase: each image is mapped, relocated, and
+  published in the module table (with `initializing = true` and its
+  read-only view and export directory live) before binding imports, so
+  mutually importing drivers such as `ndis.sys` and `netio.sys` resolve
+  each other's exports without recursing. Once every image in the load
+  transaction has bound its imports, each newly loaded library's
+  `DllInitialize` is called in dependency order at `PASSIVE_LEVEL` with
   `\Registry\Machine\System\CurrentControlSet\Services\<name>`, a
   key that need not exist. Its entry point is not called. A failing
-  `DllInitialize` unloads it and fails the importer's load.
+  `DllInitialize` or import error rolls back the uninitialised images
+  and fails the importer's load.
 - **A library that is also a boot driver.** A boot-start service whose image is loaded
   already as a library (`ksecdd.sys`, which `fastfat.sys` imports from
   and which starts after it) is started from that image: its entry point
