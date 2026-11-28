@@ -83,67 +83,90 @@ and `doc/design/`.
 | Cm | a registry that is written back | (none; sysfs + /etc, as a database) | 7 |
 | ALPC | message ports between system processes | AF_UNIX / binder | 7 |
 | Session space, callbacks | what `win32k` needs from the kernel | (none) | 9 |
+| Hal, PnP, Po, Mm (hardware hardening) | PCI BAR/bridge resource arbitration, multi-queue MSI-X affinity & processor groups, DMA bounce-buffering & IOMMU isolation, full device power transitions | PCI core, IRQ affinity, IOMMU/DMA-API | H1, 11, 14 |
+| Se, Ci (production security) | ACL/security-descriptor enforcement on kernel opens, Code Integrity, Secure Boot integration | LSM, IMA, lockdown | 14 |
 
 ## Phases
 
-In order, from here to the rescue disk (Phases 0–6, including the
-foundation for user mode and native user mode with unmodified
-`ntdll.dll` and `autochk.exe`, are proven and listed in `README.md`).
+In order, from here to a full Windows kernel replacement (Phases 0–6,
+including the foundation for user mode and native user mode with
+unmodified `ntdll.dll` and `autochk.exe`, are proven and listed in
+`README.md`).
 
 | # | Phase | NK gains | Proof (unmodified binaries) |
 | --- | --- | --- | --- |
 | 7 | Session manager | ALPC, writable registry, sessions, process creation as `smss.exe` drives it | `smss.exe` runs from a real hive up to starting the Windows subsystem |
 | 8 | Win32 base | what `csrss.exe`, its server DLLs, `kernelbase.dll` and `kernel32.dll` ask: the first Win32 processes | `cmd.exe /c ver` with its output redirected to a file |
 | 9 | Window system and console | session space, user-mode callbacks, the second system-call table, display through `dxgkrnl.sys` and `BasicDisplay.sys`, `condrv.sys` and `conhost.exe` | `win32k` loads; an interactive `cmd.exe` in its console window |
-| 10 | Rescue disk | whatever stock WinPE start-up still asks (`winlogon`, `winpeshl`, `wpeinit`, services); release images without the boot self-tests; full interactive bare-metal boot on the Dell OptiPlex | the Destination above |
+| 10 | Offline rescue disk | whatever offline WinPE start-up still asks (`winlogon`, `winpeshl`, local services, excluding `wpeinit.exe` networking); release images without the boot self-tests; interactive bare-metal shell on the Dell OptiPlex | the Destination above (offline `X:\windows\system32>` prompt on QEMU and OptiPlex) |
+| 11 | Networking | `ndis.sys`, `tcpip.sys`, `netio.sys`, `fwpkclnt.sys`, `afd.sys` and supporting kernel/DMA/MSI-X contracts; stock `wpeinit.exe` networking initialization | graduated 4-stage proof below (WDK NDIS/WSK samples -> Winsock userspace -> Realtek on OptiPlex) |
+| 12 | NTFS & storage depth | `ntfs.sys`, `clfs.sys` (KTM, FsRtl oplocks, byte-range locking, security descriptors, cache/section coherency); paging to disk; RAM-disk `boot.wim` | unmodified `ntfs.sys` mounts, reads, writes, and crash-recovers a real NTFS volume |
+| 13 | Full Windows boot & PnP installation | normal NTFS system volume boot to interactive logon; Microsoft's own userspace PnP device installation and Driver Store (stage 3 below) | controlled Windows 10 installation reaches logon; previously unseen supported hardware installs through Windows PnP |
+| 14 | Production security & hardware expansion | ACL enforcement on kernel opens, Code Integrity, Secure Boot, IOMMU-backed DMA isolation; broad vendor driver compatibility | hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
 
-### Parallel and post-rescue-disk tracks
+### Parallel hardware track (decoupled from Phase 10)
 
-- **Early bare-metal bring-up (decoupled from Phase 10):** physical boot
-  on the Dell OptiPlex 3020 SFF (Intel H81, SATA/AHCI via `storahci.sys`
-  rather than NVMe, USB xHCI, Realtek Gigabit Ethernet) can proceed in
-  parallel with Phases 7–9 without waiting for userspace or graphics,
-  exposing real ACPI, PCI, interrupt, and DMA edge cases early. Add a
-  second physical machine (modern AMD or NVMe-equipped PC) once the
-  OptiPlex boots to guard against single-machine overfitting.
-- **Graduated networking bring-up:** rather than targeting full WinPE
-  networking at once, bring up Microsoft's networking binaries in four
-  stages:
-  1. Load unmodified `ndis.sys` and initialize a Windows NIC miniport
-     under QEMU, sending/receiving Ethernet frames with a WDK protocol
-     test driver.
-  2. Load `tcpip.sys` (with `netio.sys` / `fwpkclnt.sys`) and verify
-     loopback, static IPv4, ICMP, and a kernel-mode TCP echo server via
-     Microsoft's Winsock Kernel (WSK) sample.
-  3. Load `afd.sys` and verify unmodified userspace Winsock (`ws2_32.dll`)
-     TCP/UDP applications.
-  4. Bring up DHCP, DNS, IPv6, stock Windows networking services, and the
-     physical Realtek NDIS driver on the OptiPlex.
-- **Three-stage driver discovery and installation:**
-  1. Early physical boot: manually staged boot drivers and registry keys.
-  2. Multiple PC models: reuse driver-database records harvested from
-     reference Windows installations.
-  3. General hardware compatibility: run Microsoft's own userspace PnP
-     device installation and Driver Store infrastructure on NK rather
-     than building an NK-native INF installer.
-- **Other post-rescue-disk goals (unordered):** `ntfs.sys`; booting an
-  unmodified `boot.wim` from a RAM disk; paging to disk; third-party
-  vendor drivers; a full Windows boot to interactive logon. Across all
-  phases, closing the kernel-export gaps needed by `storport.sys`,
-  `tcpip.sys`, `ndis.sys`, `afd.sys`, and `ntfs.sys` is tracked as
-  high-priority work in `ledger/x86_64.json` (`corpus.high_priority`).
+Physical bring-up does not need userspace, USB, graphics, or networking
+to expose real ACPI, PCI, interrupt, and DMA gaps:
 
-## Next step: Phase 7 (Session manager)
+| # | Milestone | Scope | Measurable proof |
+| --- | --- | --- | --- |
+| H1 | Early bare-metal boot & storage | Dell OptiPlex 3020 SFF (Intel H81, SATA/AHCI via `storahci.sys` rather than NVMe, USB xHCI, Realtek Gigabit Ethernet); capture and check in its reference hardware/PnP inventory (`lspci -nnk`, `lsblk`, `Get-PnpDevice`, `Win32_PnPSignedDriver`) | NK enumerates real ACPI and PCI devices on the OptiPlex and `storahci.sys` + `fastfat.sys` read/write a sacrificial physical SATA disk |
+| H2 | Second physical platform | Inexpensive modern AMD-based or NVMe-equipped PC once `H1` passes, guarding against single-machine overfitting | second PC boots and operates storage/peripherals with unmodified Windows drivers and no hardware-specific NK patches |
+
+### Graduated networking plan (Phase 11)
+
+Bring up Microsoft's networking binaries in four stages (pinning a QEMU
+NIC miniport such as Intel `e1000e` or VirtIO `netkvm.sys` and WDK
+NDIS/WSK test samples into `fixtures/` when Phase 11 starts):
+
+1. Load unmodified `ndis.sys` and initialize an unmodified Windows NIC
+   miniport under QEMU; transmit and receive Ethernet frames via a WDK
+   protocol test driver.
+2. Load `tcpip.sys` (with `netio.sys` / `fwpkclnt.sys`) and verify
+   loopback, static IPv4 addressing, ICMP, and a kernel-mode TCP echo
+   server via Microsoft's WDK Winsock Kernel (WSK) sample.
+3. Load `afd.sys` and prove TCP/UDP from unmodified userspace Winsock
+   (`ws2_32.dll`) applications.
+4. Bring up DHCP, DNS, IPv6, stock `wpeinit.exe` networking
+   initialization, and the physical Realtek Ethernet NDIS driver on the
+   OptiPlex.
+
+### Three-stage driver discovery and installation
+
+NK will not build a native Windows INF installer or package manager;
+driver installation progresses in three stages:
+
+1. **Early physical boot (`H1`–Phase 10):** manually staged boot drivers
+   and registry entries.
+2. **Multiple PC models (`H2`):** reuse driver-database records
+   harvested from reference Windows installations.
+3. **General hardware compatibility (Phase 13):** run Microsoft's own
+   userspace PnP device installation and Driver Store infrastructure on
+   NK.
+
+Across all phases, closing the kernel-export gaps needed by
+`storport.sys`, `tcpip.sys`, `ndis.sys`, `afd.sys`, and `ntfs.sys` (and
+their `shared_gaps` fan-out) is tracked as high-priority work in
+`ledger/x86_64.json` (`corpus.high_priority`).
+
+## Next step: Phase 7 (Session manager) and H1 (Early bare-metal boot)
 
 The detailed plan for Phase 7 (`smss.exe`, ALPC, writable registry,
-sessions) will be written here when work begins. What NK lacks is
-listed in `doc/design/absent.md`.
+sessions) — and the Dell OptiPlex 3020 hardware inventory for `H1` —
+will be written here when work begins. What NK lacks is listed in
+`doc/design/absent.md`.
 
 ## Risks
 
 - **Private layouts and private HAL contracts.** `acpi.sys`, `pci.sys`
   and `win32k` rely on structures and dispatch tables Microsoft does not
   document. Public symbols and the binaries are the only specification.
+- **Hardware-facing infrastructure on real PCs and high-throughput NICs.**
+  Moving from single-disk QEMU AHCI to physical machines and multiqueue
+  NDIS miniports stresses MSI-X affinity, processor groups, PCI BAR and
+  bridge-window arbitration, DMA bounce buffering, cache coherency, and
+  device power states.
 - **NTFS depth beyond static imports.** `ntfs.sys` imports over 600
   kernel routines and exercises cache coherency, lazy writing, paging I/O,
   mapped-section synchronization, byte-range locking, oplocks, security
@@ -166,6 +189,9 @@ listed in `doc/design/absent.md`.
 - **No prompt until phase 9.** Phases 6 to 8 are judged by test programs
   and redirected output, not by anything a person can type at. The window
   system pulls in `dxgkrnl.sys` and `watchdog.sys` as well.
-- **Security features NK lacks** (hypervisor and secure-kernel helpers,
-  code integrity). A driver that asks gets the documented "not present"
-  answer; never a pretended success.
+- **Production security is a separate milestone (Phase 14).** Early
+  phases focus on binary compatibility, not defending against malicious
+  or buggy drivers: hypervisor/secure-kernel helpers, Code Integrity,
+  Secure Boot, IOMMU DMA isolation, and full ACL enforcement are
+  deferred to Phase 14. Until then, a driver that asks gets the
+  documented "not present" answer; never a pretended success.
