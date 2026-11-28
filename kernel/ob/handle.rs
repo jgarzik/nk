@@ -622,6 +622,20 @@ pub unsafe fn close_in(process: *mut u8, handle: u64, mode: Mode) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
+/// [`ObIsKernelHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obiskernelhandle):
+/// whether `handle` is a kernel handle (has `KERNEL_HANDLE` bits set and is
+/// not one of the negative pseudo-handles such as `NtCurrentProcess`).
+pub extern "C" fn ObIsKernelHandle(handle: *mut c_void) -> u8 {
+    let h = handle as u64;
+    let is_pseudo = (h as i64) >= -6 && (h as i64) < 0;
+    u8::from(
+        !is_pseudo
+            && (h & nk_ntabi::ob::KERNEL_HANDLE) == nk_ntabi::ob::KERNEL_HANDLE
+            && h != CURRENT_PROCESS
+            && h != CURRENT_THREAD,
+    )
+}
+
 /// [`ObReferenceObjectByHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle).
 /// The desired access is checked against the handle's for `UserMode`
 /// and ignored for `KernelMode`.

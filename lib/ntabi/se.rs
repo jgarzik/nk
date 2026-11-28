@@ -313,3 +313,72 @@ const _: () = {
     assert!(offset_of!(SE_EXPORTS, SeUserModeDriversSid) == 0x210);
     assert!(size_of::<SE_EXPORTS>() == 0x230);
 };
+
+/// [`SID_AND_ATTRIBUTES`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-sid_and_attributes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SID_AND_ATTRIBUTES {
+    pub Sid: *mut c_void,
+    pub Attributes: u32,
+}
+
+/// [`SID_AND_ATTRIBUTES_HASH`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-sid_and_attributes_hash).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SID_AND_ATTRIBUTES_HASH {
+    pub SidCount: u32,
+    pub SidAttr: *mut SID_AND_ATTRIBUTES,
+    pub Hash: [u64; 32],
+}
+
+/// [`TOKEN_PRIVILEGES`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_privileges).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TOKEN_PRIVILEGES {
+    pub PrivilegeCount: u32,
+    pub Privileges: [LUID_AND_ATTRIBUTES; 1],
+}
+
+/// [`TOKEN_ACCESS_INFORMATION`](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_access_information):
+/// packed security snapshot used by `SeAccessCheckFromState` and
+/// `SeTokenFromAccessInformation`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TOKEN_ACCESS_INFORMATION {
+    pub SidHash: *mut SID_AND_ATTRIBUTES_HASH,
+    pub RestrictedSidHash: *mut SID_AND_ATTRIBUTES_HASH,
+    pub Privileges: *mut TOKEN_PRIVILEGES,
+    pub AuthenticationId: LUID,
+    pub TokenType: u32,
+    pub ImpersonationLevel: u32,
+    pub MandatoryPolicy: u32,
+    pub Flags: u32,
+    pub AppContainerNumber: u32,
+    pub PackageSid: *mut c_void,
+    pub CapabilitiesHash: *mut SID_AND_ATTRIBUTES_HASH,
+    pub TrustLevelSid: *mut c_void,
+    pub SecurityAttributes: *mut c_void,
+}
+
+const _: () = {
+    assert!(size_of::<SID_AND_ATTRIBUTES>() == 16);
+    assert!(offset_of!(SID_AND_ATTRIBUTES, Attributes) == 8);
+    assert!(size_of::<SID_AND_ATTRIBUTES_HASH>() == 272);
+    assert!(offset_of!(SID_AND_ATTRIBUTES_HASH, SidAttr) == 8);
+    assert!(offset_of!(SID_AND_ATTRIBUTES_HASH, Hash) == 16);
+    assert!(size_of::<TOKEN_PRIVILEGES>() == 16);
+    assert!(offset_of!(TOKEN_PRIVILEGES, Privileges) == 4);
+    assert!(size_of::<TOKEN_ACCESS_INFORMATION>() == 88);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, RestrictedSidHash) == 8);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, Privileges) == 16);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, AuthenticationId) == 24);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, TokenType) == 32);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, ImpersonationLevel) == 36);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, MandatoryPolicy) == 40);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, Flags) == 44);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, AppContainerNumber) == 48);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, PackageSid) == 56);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, CapabilitiesHash) == 64);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, TrustLevelSid) == 72);
+    assert!(offset_of!(TOKEN_ACCESS_INFORMATION, SecurityAttributes) == 80);
+};

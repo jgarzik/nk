@@ -11,8 +11,6 @@ trap_list!(
     RtlAddProcessTrustLabelAce,
     RtlCreateSystemVolumeInformationFolder,
     RtlMapSecurityErrorToNtStatus,
-    RtlSetSaclSecurityDescriptor,
     RtlUpperString,
-    RtlValidRelativeSecurityDescriptor,
     _purecall,
 );

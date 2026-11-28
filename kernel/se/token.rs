@@ -19,17 +19,57 @@ use crate::ob::object;
 use crate::ps::process;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
+use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::GENERIC_MAPPING;
 use nk_ntabi::process::UNIQUE_PROCESS_ID;
 use nk_ntabi::se::{
-    ACCESS_STATE, AUX_ACCESS_DATA, LUID, SECURITY_SUBJECT_CONTEXT, TOKEN_HAS_TRAVERSE_PRIVILEGE,
+    ACCESS_STATE, AUX_ACCESS_DATA, LUID, LUID_AND_ATTRIBUTES, SECURITY_SUBJECT_CONTEXT,
+    SID_AND_ATTRIBUTES, TOKEN_ACCESS_INFORMATION, TOKEN_HAS_TRAVERSE_PRIVILEGE,
 };
 use nk_ntabi::status::*;
 use nk_se::information::{Information, QueryError, token_information};
 use nk_se::token::{
-    ADMINISTRATORS, SE_CHANGE_NOTIFY_PRIVILEGE, SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY,
-    Token, TokenType,
+    ADMINISTRATORS, LOCAL_SYSTEM, Privilege, SE_CHANGE_NOTIFY_PRIVILEGE, SE_GROUP_ENABLED,
+    SE_GROUP_USE_FOR_DENY_ONLY, SidAndAttributes, Token, TokenType,
 };
+
+/// Magic tag identifying a real kernel `TOKEN_TYPE` object body.
+const MAGIC_REAL: u64 = 0x4E4B_544F_4B4E_5245;
+/// Magic tag identifying a caller-buffered pseudo-token built by
+/// [`SeTokenFromAccessInformation`].
+const MAGIC_ACCESS_INFO: u64 = 0x4E4B_544F_4B4E_4149;
+
+/// Body of a kernel `TOKEN_TYPE` object.
+#[repr(C)]
+struct TokenBody {
+    magic: u64,
+    token: Token,
+}
+
+/// Caller-owned pseudo-token buffer produced by `SeTokenFromAccessInformation`.
+/// Contains no heap allocations so caller `ExFreePool` / stack unwind never leaks.
+#[repr(C)]
+struct AccessInfoToken {
+    magic: u64,
+    info: TOKEN_ACCESS_INFORMATION,
+}
+
+/// Either a borrowed real token or a temporary token reconstructed from
+/// `TOKEN_ACCESS_INFORMATION`.
+pub enum TokenRef<'a> {
+    Borrowed(&'a Token),
+    Owned(Token),
+}
+
+impl core::ops::Deref for TokenRef<'_> {
+    type Target = Token;
+    fn deref(&self) -> &Token {
+        match self {
+            Self::Borrowed(t) => t,
+            Self::Owned(t) => t,
+        }
+    }
+}
 
 /// The next locally unique identifier. Windows keeps the values below
 /// 1000 for well-known ones (`SYSTEM_LUID` is 999).
@@ -46,10 +86,15 @@ pub fn allocate_luid() -> u64 {
 pub fn create(mut token: Token) -> Option<*mut u8> {
     token.token_id = allocate_luid();
     token.modified_id = allocate_luid();
-    let body = object::create(&object::TOKEN_TYPE, size_of::<Token>())?;
-    // SAFETY: a fresh object of a token's size, which the pool aligns
+    let body = object::create(&object::TOKEN_TYPE, size_of::<TokenBody>())?;
+    // SAFETY: a fresh object of `TokenBody` size, which the pool aligns
     // to 16 bytes; nothing else has it yet.
-    unsafe { body.cast::<Token>().write(token) };
+    unsafe {
+        body.cast::<TokenBody>().write(TokenBody {
+            magic: MAGIC_REAL,
+            token,
+        });
+    }
     Some(body)
 }
 
@@ -59,8 +104,8 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
 /// # Safety
 /// `body` is a token object nothing refers to any more.
 pub unsafe extern "C" fn deleted(body: *mut c_void) {
-    // SAFETY: per the contract; `create` wrote a token there.
-    unsafe { body.cast::<Token>().drop_in_place() };
+    // SAFETY: per the contract; `create` wrote a `TokenBody` there.
+    unsafe { body.cast::<TokenBody>().drop_in_place() };
 }
 
 /// [`SeFilterToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sefiltertoken):
@@ -117,7 +162,7 @@ pub unsafe extern "C" fn SeFilterToken(
     STATUS_SUCCESS
 }
 
-/// The token in a token object.
+/// The token in a real `TOKEN_TYPE` object.
 ///
 /// # Safety
 /// `body` is a token object the caller holds a reference to for as long
@@ -125,7 +170,149 @@ pub unsafe extern "C" fn SeFilterToken(
 /// NK's own, and nothing changes one after `create`.
 pub unsafe fn of<'a>(body: *mut u8) -> &'a Token {
     // SAFETY: per the contract.
-    unsafe { &*body.cast::<Token>() }
+    unsafe { &(*body.cast::<TokenBody>()).token }
+}
+
+/// Reconstruct an `nk_se::token::Token` snapshot from a driver-supplied
+/// `TOKEN_ACCESS_INFORMATION`.
+///
+/// # Safety
+/// `info` points to a readable `TOKEN_ACCESS_INFORMATION` whose non-null
+/// sub-pointers (`SidHash`, `Privileges`) are valid for the counts they state.
+pub unsafe fn from_access_info(info: *const TOKEN_ACCESS_INFORMATION) -> Token {
+    // SAFETY: per the contract.
+    unsafe {
+        let tai = info.read_unaligned();
+        let mut user = SidAndAttributes {
+            sid: LOCAL_SYSTEM.to_vec(),
+            attributes: 0,
+        };
+        let mut groups = alloc::vec::Vec::new();
+        if !tai.SidHash.is_null() {
+            let count = (&raw const (*tai.SidHash).SidCount).read_unaligned() as usize;
+            let arr = (&raw const (*tai.SidHash).SidAttr).read_unaligned();
+            if !arr.is_null() && count > 0 {
+                for i in 0..count {
+                    let entry: SID_AND_ATTRIBUTES = arr.add(i).read_unaligned();
+                    if entry.Sid.is_null() {
+                        continue;
+                    }
+                    let len = super::RtlLengthSid(entry.Sid.cast()) as usize;
+                    if len == 0 || len > nk_se::SID_MAX_SIZE {
+                        continue;
+                    }
+                    let sid_bytes =
+                        core::slice::from_raw_parts(entry.Sid.cast::<u8>(), len).to_vec();
+                    let sa = SidAndAttributes {
+                        sid: sid_bytes,
+                        attributes: entry.Attributes,
+                    };
+                    if i == 0 {
+                        user = sa;
+                    } else {
+                        groups.push(sa);
+                    }
+                }
+            }
+        }
+        let mut privileges = alloc::vec::Vec::new();
+        if !tai.Privileges.is_null() {
+            let count = (&raw const (*tai.Privileges).PrivilegeCount).read_unaligned() as usize;
+            let base = (&raw const (*tai.Privileges).Privileges).cast::<LUID_AND_ATTRIBUTES>();
+            for i in 0..count {
+                let p = base.add(i).read_unaligned();
+                let luid = u64::from(p.Luid.LowPart) | (u64::from(p.Luid.HighPart as u32) << 32);
+                privileges.push(Privilege {
+                    luid,
+                    attributes: p.Attributes,
+                });
+            }
+        }
+        let token_type = if tai.TokenType == TokenType::Impersonation as u32 {
+            TokenType::Impersonation
+        } else {
+            TokenType::Primary
+        };
+        let auth_id = u64::from(tai.AuthenticationId.LowPart)
+            | (u64::from(tai.AuthenticationId.HighPart as u32) << 32);
+        let owner = user.sid.clone();
+        let primary_group = groups
+            .first()
+            .map_or_else(|| user.sid.clone(), |g| g.sid.clone());
+        Token {
+            user,
+            groups,
+            privileges,
+            owner,
+            primary_group,
+            default_dacl: None,
+            token_type,
+            impersonation_level: tai.ImpersonationLevel,
+            token_id: 0,
+            authentication_id: auth_id,
+            modified_id: 0,
+            expiration_time: nk_se::token::SYSTEM_TOKEN_EXPIRATION,
+            session_id: 0,
+            dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
+            dynamic_available: 0,
+        }
+    }
+}
+
+/// Resolve either a real `TOKEN_TYPE` object or a pseudo-token buffer filled
+/// by [`SeTokenFromAccessInformation`].
+///
+/// # Safety
+/// `ptr` is a live `TOKEN_TYPE` body or a buffer initialized by
+/// `SeTokenFromAccessInformation`.
+pub unsafe fn resolve<'a>(ptr: *mut u8) -> TokenRef<'a> {
+    // SAFETY: both `TokenBody` and `AccessInfoToken` start with `magic: u64`.
+    unsafe {
+        let magic = ptr.cast::<u64>().read_unaligned();
+        if magic == MAGIC_ACCESS_INFO {
+            let info_ptr = &raw const (*ptr.cast::<AccessInfoToken>()).info;
+            TokenRef::Owned(from_access_info(info_ptr))
+        } else {
+            TokenRef::Borrowed(&(*ptr.cast::<TokenBody>()).token)
+        }
+    }
+}
+
+/// `SeTokenFromAccessInformation`: materialize an access-checkable pseudo-token
+/// inside a caller-provided buffer from `TOKEN_ACCESS_INFORMATION`.
+///
+/// # Safety
+/// `access_info` points to a readable `TOKEN_ACCESS_INFORMATION`; `token_buf`
+/// is null or writable for `token_buf_size` bytes; `required_size` is null or
+/// writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn SeTokenFromAccessInformation(
+    access_info: *const TOKEN_ACCESS_INFORMATION,
+    token_buf: *mut c_void,
+    token_buf_size: u32,
+    required_size: *mut u32,
+) -> NTSTATUS {
+    let needed = size_of::<AccessInfoToken>() as u32;
+    if !required_size.is_null() {
+        // SAFETY: per the contract.
+        unsafe { required_size.write_unaligned(needed) };
+    }
+    if token_buf.is_null() || token_buf_size < needed {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if access_info.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract; `token_buf` has at least `needed` bytes.
+    unsafe {
+        token_buf
+            .cast::<AccessInfoToken>()
+            .write_unaligned(AccessInfoToken {
+                magic: MAGIC_ACCESS_INFO,
+                info: access_info.read_unaligned(),
+            });
+    }
+    STATUS_SUCCESS
 }
 
 /// The anonymous logon's token (`Token::anonymous`): made once at
@@ -174,6 +361,47 @@ pub unsafe fn effective<'a>(context: *const SECURITY_SUBJECT_CONTEXT) -> &'a Tok
     }
 }
 
+/// [`SeCaptureSubjectContextEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-secapturesubjectcontextex):
+/// capture the subject context of explicit `thread` (optional) and `process`.
+///
+/// # Safety
+/// `thread` is null or a live `ETHREAD`; `process` is null or a live `EPROCESS`;
+/// `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn SeCaptureSubjectContextEx(
+    thread: *mut c_void,
+    process: *mut c_void,
+    context: *mut SECURITY_SUBJECT_CONTEXT,
+) {
+    let target_process = if process.is_null() {
+        process::PsGetCurrentProcess()
+    } else {
+        process
+    };
+    // SAFETY: per the contract; `target_process` is a live process object.
+    unsafe {
+        let id = target_process
+            .cast::<u8>()
+            .add(UNIQUE_PROCESS_ID)
+            .cast::<*mut c_void>()
+            .read();
+        (&raw mut (*context).ProcessAuditId).write(id);
+        let client = if thread.is_null() {
+            core::ptr::null_mut()
+        } else {
+            match impersonate::reference(thread.cast()) {
+                Some(worn) => {
+                    (&raw mut (*context).ImpersonationLevel).write(worn.level);
+                    worn.token
+                }
+                None => core::ptr::null_mut(),
+            }
+        };
+        (&raw mut (*context).ClientToken).write(client.cast());
+        (&raw mut (*context).PrimaryToken).write(process::PsReferencePrimaryToken(target_process));
+    }
+}
+
 /// [`SeCaptureSubjectContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-secapturesubjectcontext):
 /// record who the calling thread acts as: the token it impersonates,
 /// if any, with the level at which it does; its process's primary
@@ -184,25 +412,13 @@ pub unsafe fn effective<'a>(context: *const SECURITY_SUBJECT_CONTEXT) -> &'a Tok
 /// # Safety
 /// `context` is writable for a `SECURITY_SUBJECT_CONTEXT`.
 pub unsafe extern "C" fn SeCaptureSubjectContext(context: *mut SECURITY_SUBJECT_CONTEXT) {
-    let current = process::PsGetCurrentProcess();
-    // SAFETY: per the contract; the current process is a live process
-    // object, whose id is at a pointer-aligned offset.
+    // SAFETY: current thread and process are live.
     unsafe {
-        let id = current
-            .cast::<u8>()
-            .add(UNIQUE_PROCESS_ID)
-            .cast::<*mut c_void>()
-            .read();
-        (&raw mut (*context).ProcessAuditId).write(id);
-        let client = match impersonate::reference(crate::ke::thread::current()) {
-            Some(worn) => {
-                (&raw mut (*context).ImpersonationLevel).write(worn.level);
-                worn.token
-            }
-            None => core::ptr::null_mut(),
-        };
-        (&raw mut (*context).ClientToken).write(client.cast());
-        (&raw mut (*context).PrimaryToken).write(process::PsReferencePrimaryToken(current));
+        SeCaptureSubjectContextEx(
+            crate::ke::thread::current().cast(),
+            process::PsGetCurrentProcess(),
+            context,
+        );
     }
 }
 
@@ -380,7 +596,7 @@ const TAG_INFORMATION: u32 = u32::from_le_bytes(*b"Se  ");
 /// `token` is a token object the caller holds a reference to.
 pub unsafe extern "C" fn SeTokenType(token: *mut c_void) -> u32 {
     // SAFETY: per the contract.
-    unsafe { of(token.cast()) }.token_type as u32
+    unsafe { resolve(token.cast()) }.token_type as u32
 }
 
 /// [`SeQueryInformationToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequeryinformationtoken):
@@ -402,10 +618,10 @@ pub unsafe extern "C" fn SeQueryInformationToken(
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
-        let token = of(token.cast());
+        let token = resolve(token.cast());
         // Once for the length, then again with the address the block
         // has: its pointers are made from it.
-        let length = match token_information(token, class, 0) {
+        let length = match token_information(&token, class, 0) {
             Ok(Information::Value(value)) => {
                 information.cast::<u32>().write_unaligned(value);
                 return STATUS_SUCCESS;
@@ -417,7 +633,7 @@ pub unsafe extern "C" fn SeQueryInformationToken(
         if block.is_null() {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        match token_information(token, class, block as u64) {
+        match token_information(&token, class, block as u64) {
             Ok(Information::Block(bytes)) if bytes.len() == length => {
                 block.copy_from_nonoverlapping(bytes.as_ptr(), length);
                 information.write_unaligned(block.cast());
@@ -445,7 +661,7 @@ pub unsafe extern "C" fn SeQuerySessionIdToken(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: checked non-null; per the contract.
-    unsafe { session_id.write_unaligned(of(token.cast()).session_id) };
+    unsafe { session_id.write_unaligned(resolve(token.cast()).session_id) };
     STATUS_SUCCESS
 }
 
@@ -460,13 +676,63 @@ pub unsafe extern "C" fn SeTokenIsAdmin(token: *mut c_void) -> u8 {
         return 0;
     }
     // SAFETY: per the contract.
-    let tok = unsafe { of(token.cast()) };
+    let tok = unsafe { resolve(token.cast()) };
     let is_admin = tok.groups.iter().any(|g| {
         g.sid.as_slice() == ADMINISTRATORS
             && (g.attributes & SE_GROUP_ENABLED) != 0
             && (g.attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0
     });
     u8::from(is_admin)
+}
+
+/// [`SeLocateProcessImageName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-selocateprocessimagename):
+/// allocate a pool block containing a `UNICODE_STRING` followed by the
+/// process's UTF-16 image file name (empty for the System process). The caller
+/// frees `*image_file_name` with `ExFreePool`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`; `image_file_name` is writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn SeLocateProcessImageName(
+    process: *mut c_void,
+    image_file_name: *mut *mut UNICODE_STRING,
+) -> NTSTATUS {
+    if process.is_null() || image_file_name.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let units: alloc::vec::Vec<u16> = if process.cast::<u8>() == process::system() {
+        alloc::vec::Vec::new()
+    } else {
+        // SAFETY: `process` is a live `EPROCESS` per contract.
+        let raw = unsafe {
+            core::slice::from_raw_parts(
+                process.cast::<u8>().add(nk_ntabi::process::IMAGE_FILE_NAME),
+                nk_ntabi::process::IMAGE_FILE_NAME_LEN,
+            )
+        };
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        raw[..end].iter().map(|&b| u16::from(b)).collect()
+    };
+    let byte_len = units.len() * 2;
+    let total = size_of::<UNICODE_STRING>() + byte_len + 2;
+    let block = pool::alloc_zeroed(total, TAG_INFORMATION);
+    if block.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: fresh zeroed pool block of `total` bytes.
+    unsafe {
+        let buf = block.add(size_of::<UNICODE_STRING>()).cast::<u16>();
+        if !units.is_empty() {
+            buf.copy_from_nonoverlapping(units.as_ptr(), units.len());
+        }
+        block.cast::<UNICODE_STRING>().write(UNICODE_STRING {
+            Length: byte_len as u16,
+            MaximumLength: (byte_len + 2) as u16,
+            Buffer: buf,
+        });
+        image_file_name.write_unaligned(block.cast());
+    }
+    STATUS_SUCCESS
 }
 
 // ---- tests --------------------------------------------------------------

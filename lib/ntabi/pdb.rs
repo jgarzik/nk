@@ -2599,3 +2599,72 @@ fn dynamic_hash_table_matches_the_kernel() {
         offset(&bm, "_RTL_BITMAP_EX", "Buffer")
     );
 }
+
+#[test]
+fn token_access_information_matches_pdb() {
+    use crate::se::{
+        SID_AND_ATTRIBUTES, SID_AND_ATTRIBUTES_HASH, TOKEN_ACCESS_INFORMATION, TOKEN_PRIVILEGES,
+    };
+    use core::mem::{offset_of, size_of};
+    let Some(types) = kernel_types() else { return };
+
+    let sa = types
+        .layout("_SID_AND_ATTRIBUTES")
+        .expect("_SID_AND_ATTRIBUTES");
+    assert_eq!(size_of::<SID_AND_ATTRIBUTES>(), sa.size as usize);
+    assert_eq!(
+        offset_of!(SID_AND_ATTRIBUTES, Attributes),
+        offset(&sa, "_SID_AND_ATTRIBUTES", "Attributes")
+    );
+
+    let sh = types
+        .layout("_SID_AND_ATTRIBUTES_HASH")
+        .expect("_SID_AND_ATTRIBUTES_HASH");
+    assert_eq!(size_of::<SID_AND_ATTRIBUTES_HASH>(), sh.size as usize);
+    assert_eq!(
+        offset_of!(SID_AND_ATTRIBUTES_HASH, SidAttr),
+        offset(&sh, "_SID_AND_ATTRIBUTES_HASH", "SidAttr")
+    );
+    assert_eq!(
+        offset_of!(SID_AND_ATTRIBUTES_HASH, Hash),
+        offset(&sh, "_SID_AND_ATTRIBUTES_HASH", "Hash")
+    );
+
+    let tp = types
+        .layout("_TOKEN_PRIVILEGES")
+        .expect("_TOKEN_PRIVILEGES");
+    assert_eq!(size_of::<TOKEN_PRIVILEGES>(), tp.size as usize);
+    assert_eq!(
+        offset_of!(TOKEN_PRIVILEGES, Privileges),
+        offset(&tp, "_TOKEN_PRIVILEGES", "Privileges")
+    );
+
+    let tai = types
+        .layout("_TOKEN_ACCESS_INFORMATION")
+        .expect("_TOKEN_ACCESS_INFORMATION");
+    assert_eq!(size_of::<TOKEN_ACCESS_INFORMATION>(), tai.size as usize);
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, RestrictedSidHash),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "RestrictedSidHash")
+    );
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, Privileges),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "Privileges")
+    );
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, AuthenticationId),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "AuthenticationId")
+    );
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, TokenType),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "TokenType")
+    );
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, ImpersonationLevel),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "ImpersonationLevel")
+    );
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, SecurityAttributes),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "SecurityAttributes")
+    );
+}

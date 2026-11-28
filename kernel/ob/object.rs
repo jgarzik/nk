@@ -1050,6 +1050,13 @@ unsafe fn delete(body: *mut u8) {
     // SAFETY: per the contract; the type's procedure is given the body
     // the object was created with.
     unsafe {
+        let create_info =
+            (&raw mut (*header(body)).ObjectCreateInfo).replace(core::ptr::null_mut());
+        if !create_info.is_null() {
+            drop(alloc::boxed::Box::from_raw(
+                create_info.cast::<PendingCreate>(),
+            ));
+        }
         if let Some(delete) = type_of(body).0.TypeInfo.DeleteProcedure {
             delete(body.cast());
         }
@@ -1059,6 +1066,228 @@ unsafe fn delete(body: *mut u8) {
     // is given back.
     let freed = pool::free(unsafe { block(body) });
     debug_assert!(freed.is_ok());
+}
+
+/// Captured creation state attached to `OBJECT_HEADER.ObjectCreateInfo`
+/// between [`ObCreateObject`] and [`ObInsertObject`].
+struct PendingCreate {
+    root: *mut c_void,
+    path: alloc::vec::Vec<u16>,
+    attributes: u32,
+    sd: Option<alloc::vec::Vec<u8>>,
+    probe_mode: i8,
+}
+
+/// [`ObCreateObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obcreateobject):
+/// allocate an object of `object_type` and `body_size` bytes with captured
+/// `OBJECT_ATTRIBUTES`, ready for [`ObInsertObject`].
+///
+/// # Safety
+/// `object_type` is a valid `OBJECT_TYPE`; `object_attributes` is null or
+/// satisfies `probe_mode`; `object` is writable.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ObCreateObject(
+    probe_mode: i8,
+    object_type: *const ObjectType,
+    object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+    _ownership_mode: i8,
+    _parse_context: *mut c_void,
+    body_size: u32,
+    _paged_pool_charge: u32,
+    _non_paged_pool_charge: u32,
+    object: *mut *mut c_void,
+) -> NTSTATUS {
+    if object_type.is_null() || object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let ty = unsafe { &*object_type };
+    // SAFETY: per the contract.
+    let oa = match unsafe {
+        crate::svc::capture::capture_object_attributes(object_attributes, probe_mode)
+    } {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    };
+    let (root, path, attributes, sd) = match oa {
+        Some(oa) => {
+            let sd = if oa.security_descriptor.is_null() {
+                None
+            } else {
+                // SAFETY: caller's security descriptor in `OBJECT_ATTRIBUTES`.
+                let copies = unsafe { crate::se::Copies::of(oa.security_descriptor.cast()) };
+                let Some(copies) = copies else {
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                };
+                let parts = copies.parts();
+                let mut rel = alloc::vec![0u8; parts.relative_length()];
+                let _ = parts.write_relative(&mut rel);
+                Some(rel)
+            };
+            (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
+        }
+        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0, None),
+    };
+    let body = if path.is_empty() {
+        create(ty, body_size as usize)
+    } else {
+        create_named(ty, body_size as usize, super::leaf(&path))
+    };
+    let Some(body) = body else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let pending = alloc::boxed::Box::new(PendingCreate {
+        root,
+        path,
+        attributes,
+        sd,
+        probe_mode,
+    });
+    // SAFETY: fresh object owned exclusively by this call.
+    unsafe {
+        (&raw mut (*header(body)).ObjectCreateInfo)
+            .write(alloc::boxed::Box::into_raw(pending).cast());
+        object.write_unaligned(body.cast());
+    }
+    STATUS_SUCCESS
+}
+
+/// [`ObInsertObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obinsertobject):
+/// insert an object allocated by [`ObCreateObject`] into the namespace (if
+/// named) and optionally open a handle to it. Always consumes the caller's
+/// creation reference on `object`, as Windows does.
+///
+/// # Safety
+/// `object` was returned by [`ObCreateObject`]; `new_object` and `handle` are
+/// null or writable.
+pub unsafe extern "C" fn ObInsertObject(
+    object: *mut c_void,
+    _access_state: *mut c_void,
+    desired_access: u32,
+    object_pointer_bias: u32,
+    new_object: *mut *mut c_void,
+    handle: *mut *mut c_void,
+) -> NTSTATUS {
+    const OBJ_INHERIT: u32 = 0x2;
+    const OBJ_PERMANENT: u32 = 0x10;
+    const OBJ_OPENIF: u32 = 0x80;
+    if object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let body = object.cast::<u8>();
+    // SAFETY: `object` is a live object from `ObCreateObject`.
+    let pending = unsafe {
+        let raw = (&raw mut (*header(body)).ObjectCreateInfo).replace(core::ptr::null_mut());
+        (!raw.is_null()).then(|| alloc::boxed::Box::from_raw(raw.cast::<PendingCreate>()))
+    };
+    let (root, path, attributes, sd, probe_mode) = match pending {
+        Some(p) => (p.root, p.path, p.attributes, p.sd, p.probe_mode),
+        None => (
+            core::ptr::null_mut(),
+            alloc::vec::Vec::new(),
+            0,
+            None,
+            nk_ntabi::io::KERNEL_MODE,
+        ),
+    };
+    if let Some(ref sd_bytes) = sd {
+        // SAFETY: `body` is live.
+        if !unsafe { super::security::set(body, sd_bytes) } {
+            // SAFETY: consume creator's reference on failure.
+            unsafe { dereference(body) };
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+
+    let (target, existed) = if path.is_empty() {
+        (body, false)
+    } else {
+        let start = match super::resolve_namespace_root(root, false, probe_mode) {
+            Ok(s) => s,
+            Err(st) => {
+                // SAFETY: consume creator's reference on failure.
+                unsafe { dereference(body) };
+                return st;
+            }
+        };
+        // SAFETY: `body` is live.
+        let ty = unsafe { type_of(body) };
+        // SAFETY: `body` is a live object of type `ty` created via `create_named`.
+        let inserted = unsafe {
+            super::insert_named(
+                start.as_ref().map(ObRef::body),
+                &path,
+                body,
+                ty,
+                attributes & OBJ_PERMANENT != 0,
+                attributes & OBJ_OPENIF != 0,
+            )
+        };
+        drop(start);
+        match inserted {
+            Ok(pair) => pair,
+            Err(st) => {
+                // SAFETY: consume creator's reference on failure.
+                unsafe { dereference(body) };
+                return st;
+            }
+        }
+    };
+
+    for _ in 0..object_pointer_bias {
+        // SAFETY: `target` is live (held by `body` or `insert_named` ref).
+        unsafe { reference(target) };
+    }
+    if !new_object.is_null() {
+        // SAFETY: per the contract.
+        unsafe { new_object.write_unaligned(target.cast()) };
+    }
+    if !handle.is_null() {
+        let kernel_handle = !crate::svc::capture::is_user(probe_mode)
+            || (attributes & super::handle::OBJ_KERNEL_HANDLE) != 0;
+        // SAFETY: `target` is live.
+        let opened = unsafe {
+            super::handle::open_with(
+                target,
+                desired_access,
+                nk_ob::handles::Attributes {
+                    inherit: attributes & OBJ_INHERIT != 0,
+                    protect_from_close: false,
+                },
+                kernel_handle,
+            )
+        };
+        match opened {
+            Ok(h) => {
+                // SAFETY: per the contract.
+                unsafe { handle.write_unaligned(h as *mut c_void) };
+            }
+            Err(st) => {
+                for _ in 0..object_pointer_bias {
+                    // SAFETY: undo bias references taken above.
+                    unsafe { dereference(target) };
+                }
+                if existed {
+                    // SAFETY: drop temporary lookup reference on `existing`.
+                    unsafe { dereference(target) };
+                }
+                // SAFETY: consume creator's reference on failure.
+                unsafe { dereference(body) };
+                return st;
+            }
+        }
+    }
+    if existed {
+        // SAFETY: drop temporary lookup reference on `existing`.
+        unsafe { dereference(target) };
+    }
+    // SAFETY: always consume creator's reference on `object`.
+    unsafe { dereference(body) };
+    if existed {
+        STATUS_OBJECT_NAME_EXISTS
+    } else {
+        STATUS_SUCCESS
+    }
 }
 
 /// The objects waiting to be deleted by a worker thread, newest first,

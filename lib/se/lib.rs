@@ -159,6 +159,18 @@ pub fn add_access_allowed(
     mask: u32,
     sid: &[u8],
 ) -> Result<(), AclError> {
+    add_access_allowed_ex(acl, revision, 0, mask, sid)
+}
+
+/// Append an entry allowing `mask` to `sid` with `ace_flags`
+/// (`RtlAddAccessAllowedAceEx`).
+pub fn add_access_allowed_ex(
+    acl: &mut [u8],
+    revision: u32,
+    ace_flags: u8,
+    mask: u32,
+    sid: &[u8],
+) -> Result<(), AclError> {
     let sid_len = valid_sid(sid).ok_or(AclError::InvalidSid)?;
     if acl.first().is_none_or(|&r| r > ACL_REVISION4) || revision > u32::from(ACL_REVISION4) {
         return Err(AclError::RevisionMismatch);
@@ -171,7 +183,7 @@ pub fn add_access_allowed(
         return Err(AclError::NoRoom);
     }
     acl[at] = ACCESS_ALLOWED_ACE;
-    acl[at + 1] = 0;
+    acl[at + 1] = ace_flags;
     acl[at + 2..at + 4].copy_from_slice(&(entry as u16).to_le_bytes());
     acl[at + 4..at + 8].copy_from_slice(&mask.to_le_bytes());
     acl[at + 8..at + entry].copy_from_slice(&sid[..sid_len]);
@@ -399,6 +411,78 @@ pub fn parse_relative(block: &[u8]) -> Option<Parts<'_>> {
         sacl: acl(12)?,
         dacl: acl(16)?,
     })
+}
+
+/// Validate a self-relative security descriptor contained within `block`
+/// (`RtlValidRelativeSecurityDescriptor`), checking revision, alignment,
+/// bounds of every present part, ACL integrity, and `required_info` bits.
+pub fn valid_relative_sd(block: &[u8], required_info: u32) -> bool {
+    if block.len() < RELATIVE_HEADER || block[0] != SECURITY_DESCRIPTOR_REVISION {
+        return false;
+    }
+    let Some(control) = u16_at(block, 2) else {
+        return false;
+    };
+    if control & SE_SELF_RELATIVE == 0 {
+        return false;
+    }
+    let offset = |field: usize| -> usize {
+        u32::from_le_bytes([
+            block[field],
+            block[field + 1],
+            block[field + 2],
+            block[field + 3],
+        ]) as usize
+    };
+    let owner_off = offset(4);
+    let group_off = offset(8);
+    let sacl_off = offset(12);
+    let dacl_off = offset(16);
+
+    if required_info & OWNER_SECURITY_INFORMATION != 0 && owner_off == 0 {
+        return false;
+    }
+    if required_info & GROUP_SECURITY_INFORMATION != 0 && group_off == 0 {
+        return false;
+    }
+    if required_info & DACL_SECURITY_INFORMATION != 0 && control & SE_DACL_PRESENT == 0 {
+        return false;
+    }
+    if required_info & SACL_SECURITY_INFORMATION != 0 && control & SE_SACL_PRESENT == 0 {
+        return false;
+    }
+
+    for sid_off in [owner_off, group_off] {
+        if sid_off != 0 {
+            if sid_off < RELATIVE_HEADER || sid_off % 4 != 0 {
+                return false;
+            }
+            let Some(rest) = block.get(sid_off..) else {
+                return false;
+            };
+            if valid_sid(rest).is_none() {
+                return false;
+            }
+        }
+    }
+
+    for (present, acl_off) in [
+        (control & SE_SACL_PRESENT != 0, sacl_off),
+        (control & SE_DACL_PRESENT != 0, dacl_off),
+    ] {
+        if present && acl_off != 0 {
+            if acl_off < RELATIVE_HEADER || acl_off % 4 != 0 {
+                return false;
+            }
+            let Some(rest) = block.get(acl_off..) else {
+                return false;
+            };
+            if acl_used(rest).is_none() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -718,5 +802,31 @@ mod tests {
         block[4] = 0;
         block[16] = 24;
         assert!(parse_relative(&block).is_none());
+    }
+
+    #[test]
+    fn valid_relative_sd_checks_bounds_and_required_parts() {
+        let owner = system();
+        let mut dacl = empty_acl(64);
+        add_access_allowed_ex(&mut dacl, u32::from(ACL_REVISION), 0x03, 0x100, &owner).unwrap();
+        assert_eq!(dacl[9], 0x03);
+        let parts = Parts {
+            control: SE_DACL_PRESENT,
+            owner: Some(&owner),
+            group: None,
+            sacl: None,
+            dacl: Some(&dacl),
+        };
+        let mut buf = vec![0u8; parts.relative_length()];
+        parts.write_relative(&mut buf).unwrap();
+        assert!(valid_relative_sd(&buf, 0));
+        assert!(valid_relative_sd(
+            &buf,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+        ));
+        assert!(!valid_relative_sd(&buf, GROUP_SECURITY_INFORMATION));
+        assert!(!valid_relative_sd(&buf, SACL_SECURITY_INFORMATION));
+        // Truncated descriptor fails validation.
+        assert!(!valid_relative_sd(&buf[..buf.len() - 4], 0));
     }
 }

@@ -68,6 +68,23 @@ pub fn aces(acl: &[u8]) -> impl Iterator<Item = Ace<'_>> {
     })
 }
 
+/// Byte offset of the `index`-th ACE within `acl` (`RtlGetAce`).
+/// `None` if `acl` is invalid or `index` is out of range.
+pub fn ace_offset(acl: &[u8], index: usize) -> Option<usize> {
+    let end = acl_used(acl)?;
+    let mut at = ACL_HEADER;
+    let mut i = 0;
+    while at < end {
+        if i == index {
+            return Some(at);
+        }
+        let size = usize::from(u16_at(acl, at + 2)?);
+        at += size;
+        i += 1;
+    }
+    None
+}
+
 /// Whether entries of this type carry object-type GUIDs: the
 /// object-specific allow, deny, audit and alarm entries and their
 /// conditional forms.
@@ -333,6 +350,10 @@ pub(crate) mod tests {
             Some((0x1234_5678, &crate::token::ADMINISTRATORS[..]))
         );
         assert_eq!(aces(&list(&[])).count(), 0);
+        assert_eq!(ace_offset(&acl, 0), Some(8));
+        assert_eq!(ace_offset(&acl, 1), Some(28));
+        assert_eq!(ace_offset(&acl, 2), Some(52));
+        assert_eq!(ace_offset(&acl, 3), None);
     }
 
     #[test]
