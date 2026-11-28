@@ -12,7 +12,13 @@ a volume, and its answers to information queries and to file-system
 control requests other than mounting stop the system by name.
 
 No kernel stack segment larger than a thread's stack, and none at
-`DISPATCH_LEVEL` (see [Threads](threads.md), stack expansion). No sleep
+`DISPATCH_LEVEL` (see [Threads](threads.md), stack expansion). Unavoidable
+buffered-I/O kernel bounce buffers (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, and
+information queries) are temporarily capped at 16 MiB per request and 32 MiB
+aggregate in flight (`kernel/io/irp.rs`, `MAX_SYSTEM_BUFFER` /
+`MAX_AGGREGATE_SYSTEM_BUFFERS`); this is an NK implementation limitation rather
+than an NT ABI limit — `DO_DIRECT_IO` and `METHOD_*_DIRECT` transfers bypass
+it using MDL-backed I/O. No sleep
 states, device power-down ([Power](power.md)), ALPC ports, Win32
 subsystem (`smss.exe`/`csrss.exe`/`win32k`), priority boosts, paging file,
 or registry write-back; the clock ticks at a fixed rate; NK enforces no
