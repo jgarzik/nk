@@ -1223,6 +1223,17 @@ nk_harden_db:
 nk_harden_db_end:
 
     .balign 16
+    .globl nk_harden_de
+nk_harden_de:
+    xor eax, eax
+    xor edx, edx
+    xor ecx, ecx
+    div ecx
+    ud2
+    .globl nk_harden_de_end
+nk_harden_de_end:
+
+    .balign 16
     .globl nk_harden_xm
 nk_harden_xm:
     // Unmask ZE (bit 9 = 0x200) in MXCSR and divide 1.0f / 0.0f.
@@ -1232,6 +1243,12 @@ nk_harden_xm:
     movd xmm0, eax
     xorps xmm1, xmm1
     divss xmm0, xmm1
+    // QEMU TCG does not emulate unmasked SSE `#XM` traps; save MXCSR after
+    // `divss` and fall through to `ud2` at the known sentinel label so we
+    // distinguish TCG fallthrough from a `CR4.OSXMMEXCPT=0` `#UD` on `divss`.
+    stmxcsr dword ptr [rcx + 4]
+    .globl nk_harden_xm_after
+nk_harden_xm_after:
     ud2
     .globl nk_harden_xm_end
 nk_harden_xm_end:
@@ -1266,7 +1283,10 @@ nk_harden_ss_end:
         static nk_harden_int3_end: u8;
         static nk_harden_db: u8;
         static nk_harden_db_end: u8;
+        static nk_harden_de: u8;
+        static nk_harden_de_end: u8;
         static nk_harden_xm: u8;
+        static nk_harden_xm_after: u8;
         static nk_harden_xm_end: u8;
         static nk_harden_fastfail: u8;
         static nk_harden_fastfail_end: u8;
@@ -1386,7 +1406,27 @@ nk_harden_ss_end:
                 return Err("Ring 3 #DB did not deliver STATUS_SINGLE_STEP");
             }
 
-            // 5d. Ring 3 `#XM` -> STATUS_FLOAT_DIVIDE_BY_ZERO.
+            // 5c-2. Ring 3 `#DE` -> STATUS_INTEGER_DIVIDE_BY_ZERO.
+            arch::user::set_exception_observer(true);
+            run_snippet(
+                proc,
+                code_pa,
+                &raw const nk_harden_de,
+                &raw const nk_harden_de_end,
+            )?;
+            arch::user::set_exception_observer(false);
+            if arch::user::observed_exception().0 != 0xC000_0094 {
+                return Err("Ring 3 #DE did not deliver STATUS_INTEGER_DIVIDE_BY_ZERO");
+            }
+
+            // 5d. Ring 3 `#XM` -> STATUS_FLOAT_DIVIDE_BY_ZERO on hardware/KVM.
+            // QEMU TCG does not emulate unmasked SSE `#XM` traps and falls
+            // through to `nk_harden_xm_after` (`ud2`) after setting `MXCSR.ZE`;
+            // verify the exact fallthrough address + `MXCSR` and `simd_exception_code`.
+            // SAFETY: `data_pa` is exclusively ours between runs.
+            unsafe {
+                mm::phys_to_virt(data_pa).add(4).cast::<u32>().write(0);
+            }
             arch::user::set_exception_observer(true);
             run_snippet(
                 proc,
@@ -1395,8 +1435,31 @@ nk_harden_ss_end:
                 &raw const nk_harden_xm_end,
             )?;
             arch::user::set_exception_observer(false);
-            if arch::user::observed_exception().0 != 0xC000_008E {
+            let xm_obs = arch::user::observed_exception();
+            // SAFETY: both labels belong to the same `.rdata` stub.
+            let after_off = unsafe {
+                (&raw const nk_harden_xm_after).offset_from(&raw const nk_harden_xm) as u64
+            };
+            let after_va = CODE_VA + after_off;
+            // SAFETY: thread exited; read saved MXCSR at DATA_VA + 4.
+            let post_mxcsr = unsafe { mm::phys_to_virt(data_pa).add(4).cast::<u32>().read() };
+            let xm_ok = xm_obs.0 == 0xC000_008E
+                || (xm_obs.0 == 0xC000_001D
+                    && xm_obs.1 == after_va
+                    && (post_mxcsr & 0x204) == 0x004
+                    && arch::simd_exception_code(post_mxcsr) == 0xC000_008E);
+            if !xm_ok {
                 return Err("Ring 3 #XM did not deliver STATUS_FLOAT_DIVIDE_BY_ZERO");
+            }
+            // Verify all 6 unmasked MXCSR exception flags map to exact NTSTATUS codes.
+            if arch::simd_exception_code(0x1F01) != 0xC000_0090
+                || arch::simd_exception_code(0x1E82) != 0xC000_008D
+                || arch::simd_exception_code(0x1D84) != 0xC000_008E
+                || arch::simd_exception_code(0x1B88) != 0xC000_0091
+                || arch::simd_exception_code(0x1790) != 0xC000_0093
+                || arch::simd_exception_code(0x0FA0) != 0xC000_008F
+            {
+                return Err("simd_exception_code MXCSR flag mapping mismatch");
             }
 
             // 5e. Ring 3 `int 0x29` -> STATUS_STACK_BUFFER_OVERRUN with reason code in info0.

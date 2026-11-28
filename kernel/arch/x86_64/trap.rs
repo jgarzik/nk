@@ -526,7 +526,7 @@ fn x87_exception_code() -> u32 {
 
 /// Map unmasked pending SSE/AVX exception flags in `MXCSR` to the
 /// corresponding Windows `STATUS_FLOAT_*` code.
-const fn simd_exception_code(mxcsr: u32) -> u32 {
+pub const fn simd_exception_code(mxcsr: u32) -> u32 {
     let active = (mxcsr & 0x3F) & !((mxcsr >> 7) & 0x3F);
     if (active & 0x01) != 0 {
         STATUS_FLOAT_INVALID_OPERATION

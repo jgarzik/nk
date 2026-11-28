@@ -56,7 +56,7 @@ pub use switch::{
     all_registers_survive, call_on_stack, callee_saved_survive, context_switch, new_context,
     wait_for_interrupt,
 };
-pub use trap::{breakpoint, breakpoints, driver_breakpoint, fp_trap_test};
+pub use trap::{breakpoint, breakpoints, driver_breakpoint, fp_trap_test, simd_exception_code};
 
 use nk_bootinfo::{BootInfo, Serial};
 
