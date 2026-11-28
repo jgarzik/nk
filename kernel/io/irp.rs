@@ -2,13 +2,90 @@
 
 #![allow(non_snake_case)]
 
-use super::TAG_IRP;
+use super::{TAG_IO_BUFFER, TAG_IRP};
 use crate::ke::seh::{self, Guard};
 use crate::mm::pool;
 use crate::{kd, ke};
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
+
+/// Temporary per-request cap on unavoidable buffered I/O kernel bounce buffers
+/// (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, information queries). This is an NK
+/// implementation limitation, not an NT ABI limit; `DO_DIRECT_IO` and
+/// `METHOD_*_DIRECT` bypass this entirely using MDL-backed I/O.
+pub const MAX_SYSTEM_BUFFER: usize = 16 * 1024 * 1024;
+
+/// Aggregate cap across all concurrent in-flight buffered I/O system buffers so
+/// concurrent requests cannot exhaust the kernel pool.
+pub const MAX_AGGREGATE_SYSTEM_BUFFERS: usize = 32 * 1024 * 1024;
+
+static SYSTEM_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Current aggregate bytes charged to in-flight buffered I/O system buffers.
+#[allow(dead_code)]
+pub fn system_buffer_bytes_in_flight() -> usize {
+    SYSTEM_BUFFER_BYTES.load(Ordering::Acquire)
+}
+
+/// Reserve `len` bytes against [`MAX_AGGREGATE_SYSTEM_BUFFERS`] (subject to
+/// [`MAX_SYSTEM_BUFFER`]) and allocate a `TAG_IO_BUFFER` pool block attached
+/// to `irp`'s private charge record. Returns null if the cap or pool is
+/// exhausted.
+///
+/// # Safety
+/// `irp` came from [`alloc`] and has not been sent.
+pub unsafe fn alloc_system_buffer(irp: *mut IRP, len: usize) -> *mut u8 {
+    if len == 0 || len > MAX_SYSTEM_BUFFER {
+        return core::ptr::null_mut();
+    }
+    let mut cur = SYSTEM_BUFFER_BYTES.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(len) else {
+            return core::ptr::null_mut();
+        };
+        if next > MAX_AGGREGATE_SYSTEM_BUFFERS {
+            return core::ptr::null_mut();
+        }
+        match SYSTEM_BUFFER_BYTES.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+    let block = pool::alloc(len, TAG_IO_BUFFER);
+    if block.is_null() {
+        SYSTEM_BUFFER_BYTES.fetch_sub(len, Ordering::AcqRel);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract; `irp` came from `alloc`.
+    if let Some(priv_block) = unsafe { private(irp) } {
+        // SAFETY: exclusive ownership of fresh IRP before send.
+        unsafe { (*priv_block).system_buffer_charge = len };
+    } else {
+        SYSTEM_BUFFER_BYTES.fetch_sub(len, Ordering::AcqRel);
+    }
+    block
+}
+
+/// Release any aggregate system-buffer budget charged to `irp`.
+///
+/// # Safety
+/// `irp` is a live IRP.
+pub unsafe fn release_system_buffer_charge(irp: *mut IRP) {
+    // SAFETY: per the contract.
+    if let Some(priv_block) = unsafe { private(irp) } {
+        // SAFETY: called on discard or final completion (single owner).
+        let charge = unsafe { core::mem::replace(&mut (*priv_block).system_buffer_charge, 0) };
+        if charge != 0 {
+            SYSTEM_BUFFER_BYTES.fetch_sub(charge, Ordering::AcqRel);
+        }
+    }
+}
 
 /// What NK keeps about an IRP it allocated itself, behind the stack
 /// locations and outside what Windows lays out: the locations are
@@ -21,6 +98,8 @@ struct Private {
     /// completion ([`ROOM_KNOWN`]).
     room: usize,
     flags: usize,
+    /// Bytes charged to `SYSTEM_BUFFER_BYTES` for this IRP's `SystemBuffer`.
+    system_buffer_charge: usize,
     /// Special kernel APC used by `IofCompleteRequest` to run
     /// `IopCompleteRequest` in `irp->Thread`'s context at `APC_LEVEL`.
     apc: nk_ntabi::ke::KAPC,
@@ -621,11 +700,11 @@ unsafe fn complete_request(irp: *mut IRP) {
                     result.Status = STATUS_ACCESS_VIOLATION;
                 }
             }
-            if flags & IRP_DEALLOCATE_BUFFER != 0
-                && !buffer.is_null()
-                && let Err(e) = pool::free(buffer)
-            {
-                kd::bugcheck(format_args!("freeing a request's system buffer: {e:?}"));
+            if flags & IRP_DEALLOCATE_BUFFER != 0 && !buffer.is_null() {
+                release_system_buffer_charge(irp);
+                if let Err(e) = pool::free(buffer) {
+                    kd::bugcheck(format_args!("freeing a request's system buffer: {e:?}"));
+                }
             }
         }
         super::mdl::release_chain(irp);

@@ -167,9 +167,31 @@ pub unsafe extern "C" fn NtOpenFile(
     }
 }
 
+/// Validate and reset an optional caller event handle (`EVENT_MODIFY_STATE`)
+/// before dispatching a file I/O request, returning the held `ObRef` so the
+/// completion path can signal it safely.
+fn prepare_io_event(
+    event: *mut c_void,
+    mode: i8,
+) -> Result<Option<crate::ob::object::ObRef>, NTSTATUS> {
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    if event.is_null() {
+        return Ok(None);
+    }
+    let (ev, _) = crate::ob::handle::reference_for(
+        event as u64,
+        Some(&raw const crate::ob::object::EVENT_TYPE),
+        EVENT_MODIFY_STATE,
+        crate::svc::capture::handle_mode(mode),
+    )?;
+    // SAFETY: `ev` holds a live reference to an `EVENT_TYPE` object (`KEVENT`).
+    unsafe { crate::ke::wait::KeResetEvent(ev.body().cast()) };
+    Ok(Some(ev))
+}
+
 /// [`NtReadFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwreadfile):
 /// read up to `length` bytes from `file_handle` at `byte_offset` (or the
-/// file's current byte offset if null).
+/// file's current byte offset if null or `FILE_USE_FILE_POINTER_POSITION`).
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
@@ -185,34 +207,62 @@ pub unsafe extern "C" fn NtReadFile(
     byte_offset: *const i64,
     _key: *const u32,
 ) -> NTSTATUS {
+    const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
     let mode = crate::svc::capture::mode();
-    let len = length as usize;
+    if let Err(st) = crate::svc::capture::probe_write(
+        io_status_block.addr(),
+        size_of::<IO_STATUS_BLOCK>(),
+        1,
+        mode,
+    ) {
+        return st;
+    }
     let off = if byte_offset.is_null() {
         None
     } else {
         // SAFETY: per the contract.
         match unsafe { crate::svc::capture::read(byte_offset, mode) } {
-            Ok(v) if v < 0 => None,
+            Ok(FILE_USE_FILE_POINTER_POSITION) => None,
+            Ok(v) if v < 0 => return STATUS_INVALID_PARAMETER,
             Ok(v) => Some(v),
             Err(st) => return st,
         }
     };
-    let mut kbuf = alloc::vec![0u8; len];
     let h = file_handle as u64;
-    let res = match off {
-        Some(pos) => file::read_at(h, pos, &mut kbuf),
-        None => file::read(h, &mut kbuf),
+    let buf = file::Buffer {
+        address: buffer.addr(),
+        len: length as usize,
     };
+    // Check whether the file object is asynchronous (no `FO_SYNCHRONOUS_IO`);
+    // if so, dispatch via `file::read_async` so pending IRPs return immediately
+    // and complete through the thread's `IopCompleteRequest` APC.
+    let is_async = crate::ob::handle::reference_for(
+        h,
+        Some(&raw const crate::ob::object::FILE_TYPE),
+        0,
+        crate::svc::capture::handle_mode(mode),
+    )
+    .is_ok_and(|(fo, _)| {
+        // SAFETY: `fo` keeps `FILE_OBJECT` alive.
+        unsafe { ((*fo.body().cast::<nk_ntabi::io::FILE_OBJECT>()).Flags & FO_SYNCHRONOUS_IO) == 0 }
+    });
+    if is_async {
+        let ev_opt = (!event.is_null()).then_some(event as u64);
+        // SAFETY: per the contract; `read_async` probes user pointers and
+        // validates handle access + event handle before allocating.
+        return match unsafe { file::read_async(h, ev_opt, io_status_block, buf, off, mode) } {
+            Ok(st) | Err(st) => st,
+        };
+    }
+    let ev_ref = match prepare_io_event(event, mode) {
+        Ok(e) => e,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract; `transfer_as` validates handle + access first,
+    // probes user buffers, and runs in `mode` (`DO_DIRECT_IO` / `DO_BUFFERED_IO` / neither).
+    let res = unsafe { file::transfer_as(h, IRP_MJ_READ, buf, off, mode) };
     match res {
         Ok(r) => {
-            let n = r.information.min(len);
-            if n > 0 {
-                // SAFETY: per the contract; `copy_to_caller` probes user pointers.
-                let cp = unsafe { crate::svc::capture::copy_to_caller(buffer, &kbuf[..n], mode) };
-                if let Err(st) = cp {
-                    return st;
-                }
-            }
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
                 Information: r.information,
@@ -221,20 +271,13 @@ pub unsafe extern "C" fn NtReadFile(
             if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
                 return st;
             }
-            if !event.is_null() {
-                // SAFETY: caller supplied an event handle to signal on completion.
-                let _ = unsafe { crate::ob::event::NtSetEvent(event, core::ptr::null_mut()) };
+            if let Some(ev) = ev_ref {
+                // SAFETY: `ev` holds a live reference to `KEVENT`.
+                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
             }
             r.status
         }
-        Err(e) => match e {
-            file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-            file::IoError::Handle(s) | file::IoError::Refused(s) => s,
-            file::IoError::NotCompleted { dispatch_status: s }
-            | file::IoError::StatusMismatch {
-                dispatch_status: s, ..
-            } => s,
-        },
+        Err(e) => io_error_to_status(e),
     }
 }
 
@@ -326,30 +369,40 @@ pub unsafe extern "C" fn NtWriteFile(
     byte_offset: *const i64,
     _key: *const u32,
 ) -> NTSTATUS {
+    const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
+    const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
     let mode = crate::svc::capture::mode();
-    let len = length as usize;
-    let mut kbuf = alloc::vec![0u8; len];
-    if len > 0 {
-        // SAFETY: per the contract; `copy_from_caller` probes user pointers.
-        if let Err(st) = unsafe { crate::svc::capture::copy_from_caller(&mut kbuf, buffer, mode) } {
-            return st;
-        }
+    if let Err(st) = crate::svc::capture::probe_write(
+        io_status_block.addr(),
+        size_of::<IO_STATUS_BLOCK>(),
+        1,
+        mode,
+    ) {
+        return st;
     }
     let off = if byte_offset.is_null() {
         None
     } else {
         // SAFETY: per the contract.
         match unsafe { crate::svc::capture::read(byte_offset, mode) } {
-            Ok(v) if v < 0 => None,
+            Ok(FILE_USE_FILE_POINTER_POSITION) => None,
+            Ok(FILE_WRITE_TO_END_OF_FILE) => Some(FILE_WRITE_TO_END_OF_FILE),
+            Ok(v) if v < 0 => return STATUS_INVALID_PARAMETER,
             Ok(v) => Some(v),
             Err(st) => return st,
         }
     };
-    let h = file_handle as u64;
-    let res = match off {
-        Some(pos) => file::write_at(h, pos, &kbuf),
-        None => file::write(h, &kbuf),
+    let ev_ref = match prepare_io_event(event, mode) {
+        Ok(e) => e,
+        Err(st) => return st,
     };
+    let buf = file::Buffer {
+        address: buffer.addr(),
+        len: length as usize,
+    };
+    // SAFETY: per the contract; `transfer_as` validates handle + write access first,
+    // probes user buffers, and runs in `mode` (`DO_DIRECT_IO` / `DO_BUFFERED_IO` / neither).
+    let res = unsafe { file::transfer_as(file_handle as u64, IRP_MJ_WRITE, buf, off, mode) };
     match res {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
@@ -360,20 +413,13 @@ pub unsafe extern "C" fn NtWriteFile(
             if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
                 return st;
             }
-            if !event.is_null() {
-                // SAFETY: caller supplied an event handle to signal on completion.
-                let _ = unsafe { crate::ob::event::NtSetEvent(event, core::ptr::null_mut()) };
+            if let Some(ev) = ev_ref {
+                // SAFETY: `ev` holds a live reference to `KEVENT`.
+                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
             }
             r.status
         }
-        Err(e) => match e {
-            file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-            file::IoError::Handle(s) | file::IoError::Refused(s) => s,
-            file::IoError::NotCompleted { dispatch_status: s }
-            | file::IoError::StatusMismatch {
-                dispatch_status: s, ..
-            } => s,
-        },
+        Err(e) => io_error_to_status(e),
     }
 }
 
@@ -389,20 +435,20 @@ pub unsafe extern "C" fn NtQueryVolumeInformationFile(
     fs_information_class: u32,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    let len = length as usize;
-    let mut kbuf = alloc::vec![0u8; len];
-    match file::query_volume_information(file_handle as u64, fs_information_class, &mut kbuf) {
+    if let Err(st) = crate::svc::capture::probe_write(
+        io_status_block.addr(),
+        size_of::<IO_STATUS_BLOCK>(),
+        1,
+        mode,
+    ) {
+        return st;
+    }
+    let out = file::Buffer {
+        address: fs_information.addr(),
+        len: length as usize,
+    };
+    match file::query_volume_information_as(file_handle as u64, fs_information_class, out, mode) {
         Ok(r) => {
-            let n = r.information.min(len);
-            if n > 0 {
-                // SAFETY: per the contract; `copy_to_caller` probes user pointers.
-                let cp = unsafe {
-                    crate::svc::capture::copy_to_caller(fs_information, &kbuf[..n], mode)
-                };
-                if let Err(st) = cp {
-                    return st;
-                }
-            }
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
                 Information: r.information,
@@ -413,14 +459,7 @@ pub unsafe extern "C" fn NtQueryVolumeInformationFile(
             }
             r.status
         }
-        Err(e) => match e {
-            file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-            file::IoError::Handle(s) | file::IoError::Refused(s) => s,
-            file::IoError::NotCompleted { dispatch_status: s }
-            | file::IoError::StatusMismatch {
-                dispatch_status: s, ..
-            } => s,
-        },
+        Err(e) => io_error_to_status(e),
     }
 }
 
@@ -431,7 +470,13 @@ fn io_error_to_status(e: file::IoError) -> NTSTATUS {
         file::IoError::NotCompleted { dispatch_status: s }
         | file::IoError::StatusMismatch {
             dispatch_status: s, ..
-        } => s,
+        } => {
+            if nt_error(s) {
+                s
+            } else {
+                STATUS_UNSUCCESSFUL
+            }
+        }
     }
 }
 
@@ -452,41 +497,37 @@ unsafe fn nt_control_file(
     output_buffer_length: u32,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    let in_len = if input_buffer.is_null() {
-        0
-    } else {
-        input_buffer_length as usize
-    };
-    let out_len = if output_buffer.is_null() {
-        0
-    } else {
-        output_buffer_length as usize
-    };
-    let mut kin = alloc::vec![0u8; in_len];
-    if in_len > 0 {
-        // SAFETY: per the contract; `copy_from_caller` probes user pointers.
-        let cp = unsafe { crate::svc::capture::copy_from_caller(&mut kin, input_buffer, mode) };
-        if let Err(st) = cp {
-            return st;
-        }
+    if let Err(st) = crate::svc::capture::probe_write(
+        io_status_block.addr(),
+        size_of::<IO_STATUS_BLOCK>(),
+        1,
+        mode,
+    ) {
+        return st;
     }
-    let mut kout = alloc::vec![0u8; out_len];
-    let res = if is_fsctl {
-        file::fs_control(file_handle as u64, control_code, &kin, &mut kout)
-    } else {
-        file::device_control(file_handle as u64, control_code, &kin, &mut kout)
+    let ev_ref = match prepare_io_event(event, mode) {
+        Ok(e) => e,
+        Err(st) => return st,
     };
+    let input = file::Buffer {
+        address: input_buffer.addr(),
+        len: input_buffer_length as usize,
+    };
+    let output = file::Buffer {
+        address: output_buffer.addr(),
+        len: output_buffer_length as usize,
+    };
+    let major = if is_fsctl {
+        IRP_MJ_FILE_SYSTEM_CONTROL
+    } else {
+        IRP_MJ_DEVICE_CONTROL
+    };
+    // SAFETY: per the contract; `control_as` checks handle + `ctl_access(code)`
+    // first, probes user buffers per method, and runs with `RequestorMode = mode`.
+    let res =
+        unsafe { file::control_as(file_handle as u64, major, control_code, input, output, mode) };
     match res {
         Ok(r) => {
-            let n = r.information.min(out_len);
-            if n > 0 {
-                // SAFETY: per the contract; `copy_to_caller` probes user pointers.
-                let cp =
-                    unsafe { crate::svc::capture::copy_to_caller(output_buffer, &kout[..n], mode) };
-                if let Err(st) = cp {
-                    return st;
-                }
-            }
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
                 Information: r.information,
@@ -495,9 +536,9 @@ unsafe fn nt_control_file(
             if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
                 return st;
             }
-            if !event.is_null() {
-                // SAFETY: caller supplied an event handle to signal on completion.
-                let _ = unsafe { crate::ob::event::NtSetEvent(event, core::ptr::null_mut()) };
+            if let Some(ev) = ev_ref {
+                // SAFETY: `ev` holds a live reference to `KEVENT`.
+                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
             }
             r.status
         }
@@ -683,19 +724,24 @@ pub unsafe extern "C" fn NtQueryInformationFile(
         return STATUS_SUCCESS;
     }
 
-    let mut kbuf = alloc::vec![0u8; len];
-    match file::query_information(file_handle as u64, file_information_class, &mut kbuf) {
+    if let Err(st) = crate::svc::capture::probe_write(
+        io_status_block.addr(),
+        size_of::<IO_STATUS_BLOCK>(),
+        1,
+        mode,
+    ) {
+        return st;
+    }
+    let out = file::Buffer {
+        address: file_information.addr(),
+        len,
+    };
+    // SAFETY: per the contract; `query_information_as` validates handle first,
+    // probes user buffer, and enforces bounded system-buffer allocation.
+    match unsafe {
+        file::query_information_as(file_handle as u64, file_information_class, out, mode)
+    } {
         Ok(r) => {
-            let n = r.information.min(len);
-            if n > 0 {
-                // SAFETY: per the contract; `copy_to_caller` probes user pointers.
-                let cp = unsafe {
-                    crate::svc::capture::copy_to_caller(file_information, &kbuf[..n], mode)
-                };
-                if let Err(st) = cp {
-                    return st;
-                }
-            }
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
                 Information: r.information,
@@ -723,22 +769,25 @@ pub unsafe extern "C" fn NtSetInformationFile(
 ) -> NTSTATUS {
     const FILE_POSITION_INFORMATION: u32 = 14;
     const FILE_MODE_INFORMATION: u32 = 16;
+    const FO_WRITE_THROUGH: u32 = 0x0000_0004;
+    const FO_NO_INTERMEDIATE_BUFFERING: u32 = 0x0000_0008;
+    const FO_SEQUENTIAL_ONLY: u32 = 0x0000_0020;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
 
     let mode = crate::svc::capture::mode();
-    let len = length as usize;
-    let mut kbuf = alloc::vec![0u8; len];
-    if len > 0 {
-        // SAFETY: per the contract; `copy_from_caller` probes user pointers.
-        let cp =
-            unsafe { crate::svc::capture::copy_from_caller(&mut kbuf, file_information, mode) };
-        if let Err(st) = cp {
-            return st;
-        }
+    if let Err(st) = crate::svc::capture::probe_write(
+        io_status_block.addr(),
+        size_of::<IO_STATUS_BLOCK>(),
+        1,
+        mode,
+    ) {
+        return st;
     }
+    let len = length as usize;
     if file_information_class == FILE_POSITION_INFORMATION
         || file_information_class == FILE_MODE_INFORMATION
     {
-        let (held, _) = match crate::ob::handle::reference_for(
+        let (held, info) = match crate::ob::handle::reference_for(
             file_handle as u64,
             Some(&raw const crate::ob::object::FILE_TYPE),
             0,
@@ -752,14 +801,66 @@ pub unsafe extern "C" fn NtSetInformationFile(
             if len < 8 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let pos = i64::from_le_bytes(kbuf[..8].try_into().unwrap_or([0; 8]));
+            let mut raw = [0u8; 8];
+            // SAFETY: per the contract; `copy_from_caller` probes user pointers.
+            let cp =
+                unsafe { crate::svc::capture::copy_from_caller(&mut raw, file_information, mode) };
+            if let Err(st) = cp {
+                return st;
+            }
+            let pos = i64::from_le_bytes(raw);
             if pos < 0 {
                 return STATUS_INVALID_PARAMETER;
             }
             // SAFETY: `held` keeps `FILE_OBJECT` alive.
             unsafe { (*fo).CurrentByteOffset = pos };
-        } else if len < 4 {
-            return STATUS_INFO_LENGTH_MISMATCH;
+        } else {
+            if len < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut raw = [0u8; 4];
+            // SAFETY: per the contract; `copy_from_caller` probes user pointers.
+            let cp =
+                unsafe { crate::svc::capture::copy_from_caller(&mut raw, file_information, mode) };
+            if let Err(st) = cp {
+                return st;
+            }
+            let fmode = u32::from_le_bytes(raw);
+            // Valid `FileModeInformation` bits: write-through (0x2), sequential (0x4),
+            // no-intermediate-buffering (0x8), sync-alert (0x10), sync-nonalert (0x20).
+            if (fmode & !0x3E) != 0 || (fmode & 0x30) == 0x30 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (fmode & 0x30) != 0
+                && crate::svc::capture::is_user(mode)
+                && (info.granted & SYNCHRONIZE) == 0
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let mode_mask = FO_WRITE_THROUGH
+                | FO_SEQUENTIAL_ONLY
+                | FO_NO_INTERMEDIATE_BUFFERING
+                | nk_ntabi::io::FO_SYNCHRONOUS_IO
+                | nk_ntabi::io::FO_ALERTABLE_IO;
+            let mut new_bits = 0u32;
+            if (fmode & 0x02) != 0 {
+                new_bits |= FO_WRITE_THROUGH;
+            }
+            if (fmode & 0x04) != 0 {
+                new_bits |= FO_SEQUENTIAL_ONLY;
+            }
+            if (fmode & 0x08) != 0 {
+                new_bits |= FO_NO_INTERMEDIATE_BUFFERING;
+            }
+            if (fmode & 0x10) != 0 {
+                new_bits |= nk_ntabi::io::FO_SYNCHRONOUS_IO | nk_ntabi::io::FO_ALERTABLE_IO;
+            } else if (fmode & 0x20) != 0 {
+                new_bits |= nk_ntabi::io::FO_SYNCHRONOUS_IO;
+            }
+            // SAFETY: `held` keeps `FILE_OBJECT` alive.
+            unsafe {
+                (*fo).Flags = ((*fo).Flags & !mode_mask) | new_bits;
+            }
         }
         let iosb = IO_STATUS_BLOCK {
             Status: STATUS_SUCCESS,
@@ -771,7 +872,15 @@ pub unsafe extern "C" fn NtSetInformationFile(
         }
         return STATUS_SUCCESS;
     }
-    match file::set_information(file_handle as u64, file_information_class, &kbuf) {
+    let input = file::Buffer {
+        address: file_information.addr(),
+        len,
+    };
+    // SAFETY: per the contract; `set_information_as` validates handle + access first,
+    // probes user buffer, and enforces bounded system-buffer allocation.
+    match unsafe {
+        file::set_information_as(file_handle as u64, file_information_class, input, mode)
+    } {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
@@ -887,6 +996,18 @@ unsafe fn nt_query_directory_common(
     file_name: *const UNICODE_STRING,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
+    if let Err(st) = crate::svc::capture::probe_write(
+        io_status_block.addr(),
+        size_of::<IO_STATUS_BLOCK>(),
+        1,
+        mode,
+    ) {
+        return st;
+    }
+    let ev_ref = match prepare_io_event(event, mode) {
+        Ok(e) => e,
+        Err(st) => return st,
+    };
     let pattern = if file_name.is_null() {
         None
     } else {
@@ -896,27 +1017,24 @@ unsafe fn nt_query_directory_common(
             Err(st) => return st,
         }
     };
-    let len = length as usize;
-    let mut kbuf = alloc::vec![0u8; len];
-    match file::query_directory(
-        file_handle as u64,
-        file_information_class,
-        pattern.as_deref(),
-        flags,
-        0,
-        &mut kbuf,
-    ) {
+    let out = file::Buffer {
+        address: file_information.addr(),
+        len: length as usize,
+    };
+    // SAFETY: per the contract; `query_directory_as` validates handle + access first,
+    // probes user buffer, and runs with `RequestorMode = mode`.
+    match unsafe {
+        file::query_directory_as(
+            file_handle as u64,
+            file_information_class,
+            pattern.as_deref(),
+            flags,
+            0,
+            out,
+            mode,
+        )
+    } {
         Ok(r) => {
-            let n = r.information.min(len);
-            if n > 0 {
-                // SAFETY: per the contract; `copy_to_caller` probes user pointers.
-                let cp = unsafe {
-                    crate::svc::capture::copy_to_caller(file_information, &kbuf[..n], mode)
-                };
-                if let Err(st) = cp {
-                    return st;
-                }
-            }
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
                 Information: r.information,
@@ -925,9 +1043,9 @@ unsafe fn nt_query_directory_common(
             if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
                 return st;
             }
-            if !event.is_null() {
-                // SAFETY: caller supplied an event handle to signal on completion.
-                let _ = unsafe { crate::ob::event::NtSetEvent(event, core::ptr::null_mut()) };
+            if let Some(ev) = ev_ref {
+                // SAFETY: `ev` holds a live reference to `KEVENT`.
+                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
             }
             r.status
         }
@@ -944,7 +1062,15 @@ pub unsafe extern "C" fn NtFlushBuffersFile(
     io_status_block: *mut IO_STATUS_BLOCK,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    match file::flush(file_handle as u64) {
+    if let Err(st) = crate::svc::capture::probe_write(
+        io_status_block.addr(),
+        size_of::<IO_STATUS_BLOCK>(),
+        1,
+        mode,
+    ) {
+        return st;
+    }
+    match file::flush_as(file_handle as u64, mode) {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,

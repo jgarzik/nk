@@ -1556,10 +1556,30 @@ pub unsafe extern "C" fn NtCreateSection(
         }
     } else {
         let fh = file_handle.addr() as u64;
+        const FILE_READ_DATA: u32 = 0x0001;
+        const FILE_WRITE_DATA: u32 = 0x0002;
+        const FILE_EXECUTE: u32 = 0x0020;
+        let mut req_file_access = FILE_READ_DATA;
+        if is_image
+            || matches!(
+                section_page_protection & 0xFF,
+                PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+            )
+        {
+            req_file_access |= FILE_EXECUTE;
+        }
+        if !is_image
+            && matches!(
+                section_page_protection & 0xFF,
+                PAGE_READWRITE | PAGE_EXECUTE_READWRITE
+            )
+        {
+            req_file_access |= FILE_WRITE_DATA;
+        }
         let (file_ob, _) = match handle::reference_for(
             fh,
             Some(&raw const object::FILE_TYPE),
-            0,
+            req_file_access,
             capture::handle_mode(mode),
         ) {
             Ok(v) => v,
@@ -1663,12 +1683,21 @@ pub unsafe extern "C" fn NtCreateSection(
     };
     drop(ns_root);
 
+    let granted_access = if existed {
+        // SAFETY: `final_ob` holds a live reference to the existing section.
+        match unsafe { ob::check_access(final_ob.body(), desired_access, mode, false) } {
+            Ok(g) => g,
+            Err(st) => return st,
+        }
+    } else {
+        desired_access
+    };
     let kernel_handle = !capture::is_user(mode);
     // SAFETY: `final_ob` keeps the section alive while opening the handle.
     let opened = unsafe {
         handle::open_with(
             final_ob.body(),
-            desired_access,
+            granted_access,
             Attributes {
                 inherit: attrs & OBJ_INHERIT != 0,
                 protect_from_close: false,

@@ -288,12 +288,33 @@ impl Held {
     }
 }
 
-/// The key a key handle names, held open until the call that asked has
-/// done with it.
-fn key_of(handle: *mut c_void) -> Result<Held, NTSTATUS> {
-    let body = handle::reference(handle as u64, Some(&raw const object::KEY_TYPE))?;
+/// Registry key access rights (`winnt.h`).
+const KEY_QUERY_VALUE: u32 = 0x0001;
+const KEY_SET_VALUE: u32 = 0x0002;
+const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
+const KEY_NOTIFY: u32 = 0x0010;
+const DELETE: u32 = 0x0001_0000;
+
+/// The key a key handle names, checked against `desired_access` for the
+/// caller's `PreviousMode`, held open until the call that asked has done with it.
+fn key_of(handle: *mut c_void, desired_access: u32) -> Result<Held, NTSTATUS> {
+    let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
+    let (body, _) = handle::reference_for(
+        handle as u64,
+        Some(&raw const object::KEY_TYPE),
+        desired_access,
+        mode,
+    )?;
     // SAFETY: a key object, referenced by the look-up: its body is the
     // key's number, written once when it was made.
+    let key = KeyId::from_index(unsafe { body.cast::<usize>().read() });
+    Ok(Held { body, key })
+}
+
+/// Kernel-mode key handle lookup for `RtlQueryRegistryValues` (called by drivers).
+fn key_of_kernel(handle: *mut c_void) -> Result<Held, NTSTATUS> {
+    let body = handle::reference(handle as u64, Some(&raw const object::KEY_TYPE))?;
+    // SAFETY: a key object, referenced by the look-up.
     let key = KeyId::from_index(unsafe { body.cast::<usize>().read() });
     Ok(Held { body, key })
 }
@@ -651,7 +672,7 @@ pub fn delete_value(path: &str, name: &str) {
 /// closing.
 pub extern "C" fn NtDeleteKey(key_handle: *mut c_void) -> NTSTATUS {
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle) {
+    let held = match key_of(key_handle, DELETE) {
         Ok(held) => held,
         Err(status) => return status,
     };
@@ -947,7 +968,7 @@ pub unsafe extern "C" fn NtSetValueKey(
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle) {
+    let held = match key_of(key_handle, KEY_SET_VALUE) {
         Ok(held) => held,
         Err(status) => return status,
     };
@@ -978,7 +999,7 @@ pub unsafe extern "C" fn NtDeleteValueKey(
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle) {
+    let held = match key_of(key_handle, KEY_SET_VALUE) {
         Ok(held) => held,
         Err(status) => return status,
     };
@@ -1102,7 +1123,7 @@ pub unsafe extern "C" fn NtEnumerateKey(
         return STATUS_INVALID_PARAMETER;
     }
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle) {
+    let held = match key_of(key_handle, KEY_ENUMERATE_SUB_KEYS) {
         Ok(held) => held,
         Err(status) => return status,
     };
@@ -1154,7 +1175,7 @@ pub unsafe extern "C" fn NtQueryKey(
         return STATUS_INVALID_PARAMETER;
     }
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle) {
+    let held = match key_of(key_handle, KEY_QUERY_VALUE) {
         Ok(held) => held,
         Err(status) => return status,
     };
@@ -1199,7 +1220,7 @@ pub unsafe extern "C" fn NtEnumerateValueKey(
         return STATUS_INVALID_PARAMETER;
     }
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle) {
+    let held = match key_of(key_handle, KEY_QUERY_VALUE) {
         Ok(held) => held,
         Err(status) => return status,
     };
@@ -1239,7 +1260,7 @@ pub unsafe extern "C" fn NtQueryValueKey(
         return STATUS_INVALID_PARAMETER;
     }
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle) {
+    let held = match key_of(key_handle, KEY_QUERY_VALUE) {
         Ok(held) => held,
         Err(status) => return status,
     };

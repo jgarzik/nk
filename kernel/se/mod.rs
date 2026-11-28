@@ -756,21 +756,34 @@ pub unsafe extern "C" fn NtQuerySecurityObject(
     length_needed: *mut u32,
 ) -> NTSTATUS {
     use crate::ob::{handle as ob_handle, object as ob_object, security as ob_sec};
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
+    const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
     let mode = crate::svc::capture::mode();
+    let mut req_access = 0u32;
+    if (security_information & !SACL_SECURITY_INFORMATION) != 0 {
+        req_access |= READ_CONTROL;
+    }
+    if (security_information & SACL_SECURITY_INFORMATION) != 0 {
+        req_access |= ACCESS_SYSTEM_SECURITY;
+    }
     let (held, _) = match ob_handle::reference_for(
         handle as u64,
         None,
-        0,
+        req_access,
         crate::svc::capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
     };
-    let encode_filtered = |c: &Copies| -> Vec<u8> {
+    let encode_filtered = |c: &Copies| -> Option<Vec<u8>> {
         let p = Parts::default().replaced(&c.parts(), security_information);
-        let mut out = alloc::vec![0u8; p.relative_length()];
+        let needed = p.relative_length();
+        let mut out = Vec::new();
+        out.try_reserve_exact(needed).ok()?;
+        out.resize(needed, 0);
         let _ = p.write_relative(&mut out);
-        out
+        Some(out)
     };
     // SAFETY: `held` keeps `body` alive.
     let filtered: Vec<u8> = unsafe {
@@ -779,7 +792,7 @@ pub unsafe extern "C" fn NtQuerySecurityObject(
         if core::ptr::eq(ty, &raw const ob_object::DEVICE_TYPE) {
             if let Some(copy) = crate::io::device::copy_security(body.cast()) {
                 Copies::of(copy.as_ptr().cast())
-                    .map(|c| encode_filtered(&c))
+                    .and_then(|c| encode_filtered(&c))
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -788,7 +801,7 @@ pub unsafe extern "C" fn NtQuerySecurityObject(
             let sd_ptr = ob_sec::reference(body);
             if !sd_ptr.is_null() {
                 let bytes = Copies::of(sd_ptr.cast())
-                    .map(|c| encode_filtered(&c))
+                    .and_then(|c| encode_filtered(&c))
                     .unwrap_or_default();
                 ob_sec::release(sd_ptr);
                 bytes
@@ -801,13 +814,15 @@ pub unsafe extern "C" fn NtQuerySecurityObject(
         filtered
     } else if let Some(def) = default_device_sd() {
         // SAFETY: `def` is a fresh pool self-relative SD from `default_device_sd()`.
-        unsafe {
-            let b = Copies::of(def.cast())
-                .map(|c| encode_filtered(&c))
-                .unwrap_or_default();
+        let b = unsafe {
+            let b = Copies::of(def.cast()).and_then(|c| encode_filtered(&c));
             let _ = pool::free(def);
             b
-        }
+        };
+        let Some(b) = b else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        b
     } else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -841,48 +856,164 @@ pub unsafe extern "C" fn NtQuerySecurityObject(
 /// # Safety
 /// `descriptor` points to a security descriptor whose parts are where
 /// it says.
+/// Capture a caller-supplied security descriptor safely according to `mode`,
+/// validating its revision, SIDs, and ACLs.
+///
+/// # Safety
+/// For `KernelMode`, `descriptor` must point to a valid security descriptor.
+/// For `UserMode`, every pointer is probed and copied fault-safely.
+unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<Copies, NTSTATUS> {
+    use crate::svc::capture;
+    if descriptor.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    if !capture::is_user(mode) {
+        // SAFETY: kernel-mode contract.
+        unsafe {
+            if !known_revision(descriptor.cast()) {
+                return Err(STATUS_UNKNOWN_REVISION);
+            }
+            let Some(new) = Copies::of(descriptor.cast()) else {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            };
+            match new.parts().validate() {
+                Ok(()) => Ok(new),
+                Err(nk_se::Invalid::Sid) => Err(STATUS_INVALID_SID),
+                Err(nk_se::Invalid::Acl) => Err(STATUS_INVALID_ACL),
+            }
+        }
+    } else {
+        const SE_SELF_RELATIVE: u16 = 0x8000;
+        const SD_REL_HDR: usize = 20;
+        const SD_ABS_HDR: usize = 40;
+        let mut rel_hdr = [0u8; SD_REL_HDR];
+        // SAFETY: `copy_from_caller` probes and fault-protects `descriptor`.
+        unsafe { capture::copy_from_caller(&mut rel_hdr, descriptor.cast::<u8>(), mode)? };
+        if rel_hdr[0] != 1 {
+            return Err(STATUS_UNKNOWN_REVISION);
+        }
+        let control = u16::from_le_bytes([rel_hdr[2], rel_hdr[3]]);
+        let part_ptrs: [*const u8; 4] = if (control & SE_SELF_RELATIVE) != 0 {
+            let base = descriptor.addr();
+            let mut ptrs = [core::ptr::null(); 4];
+            for (i, slot) in ptrs.iter_mut().enumerate() {
+                let off = u32::from_le_bytes(rel_hdr[4 + i * 4..8 + i * 4].try_into().unwrap());
+                if off != 0 {
+                    let Some(addr) = base.checked_add(off as usize) else {
+                        return Err(STATUS_ACCESS_VIOLATION);
+                    };
+                    *slot = core::ptr::with_exposed_provenance(addr);
+                }
+            }
+            ptrs
+        } else {
+            let mut abs_hdr = [0u8; SD_ABS_HDR];
+            // SAFETY: `copy_from_caller` probes and fault-protects `descriptor`.
+            unsafe { capture::copy_from_caller(&mut abs_hdr, descriptor.cast::<u8>(), mode)? };
+            let mut ptrs = [core::ptr::null(); 4];
+            for (i, slot) in ptrs.iter_mut().enumerate() {
+                let raw = usize::from_le_bytes(abs_hdr[8 + i * 8..16 + i * 8].try_into().unwrap());
+                *slot = core::ptr::with_exposed_provenance(raw);
+            }
+            ptrs
+        };
+        let mut parts = [const { None }; 4];
+        for (i, &ptr) in part_ptrs.iter().enumerate() {
+            if ptr.is_null() {
+                continue;
+            }
+            let len = if i < 2 {
+                // SID header: `[revision, sub_authority_count]` -> `8 + 4 * sub_count`.
+                let mut hdr = [0u8; 2];
+                // SAFETY: `copy_from_caller` probes user pointer.
+                unsafe { capture::copy_from_caller(&mut hdr, ptr, mode)? };
+                if hdr[1] > 15 {
+                    return Err(STATUS_INVALID_SID);
+                }
+                8 + usize::from(hdr[1]) * 4
+            } else {
+                // ACL header: `AclSize` is u16 at offset 2.
+                let mut hdr = [0u8; 8];
+                // SAFETY: `copy_from_caller` probes user pointer.
+                unsafe { capture::copy_from_caller(&mut hdr, ptr, mode)? };
+                let acl_size = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
+                if acl_size < 8 {
+                    return Err(STATUS_INVALID_ACL);
+                }
+                acl_size
+            };
+            let mut buf = Vec::new();
+            if buf.try_reserve_exact(len).is_err() {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            }
+            buf.resize(len, 0);
+            // SAFETY: `copy_from_caller` probes user pointer for `len` bytes.
+            unsafe { capture::copy_from_caller(&mut buf, ptr, mode)? };
+            parts[i] = Some(buf);
+        }
+        let copies = Copies { control, parts };
+        match copies.parts().validate() {
+            Ok(()) => Ok(copies),
+            Err(nk_se::Invalid::Sid) => Err(STATUS_INVALID_SID),
+            Err(nk_se::Invalid::Acl) => Err(STATUS_INVALID_ACL),
+        }
+    }
+}
+
+/// [`NtSetSecurityObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwsetsecurityobject):
+/// replace the parts of the object's security descriptor that `information`
+/// names with those of `descriptor`, checking the handle's granted access and
+/// capturing `descriptor` according to `PreviousMode`.
+///
+/// # Safety
+/// `descriptor` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSetSecurityObject(
     handle: *mut c_void,
     information: u32,
     descriptor: *const c_void,
 ) -> NTSTATUS {
     use crate::ob::handle;
-    // SAFETY: per the contract; the object is referenced from the look-up
-    // to the last line.
-    unsafe {
-        if let Some(status) = refused(descriptor) {
-            return status;
-        }
-        let body = match handle::reference(handle as u64, None) {
-            Ok(body) => body,
+    use crate::svc::capture;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    const GROUP_SECURITY_INFORMATION: u32 = 0x0000_0002;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
+    const LABEL_SECURITY_INFORMATION: u32 = 0x0000_0010;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
+
+    let mode = capture::mode();
+    let mut req_access = 0u32;
+    if (information
+        & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION))
+        != 0
+    {
+        req_access |= WRITE_OWNER;
+    }
+    if (information & DACL_SECURITY_INFORMATION) != 0 {
+        req_access |= WRITE_DAC;
+    }
+    if (information & SACL_SECURITY_INFORMATION) != 0 {
+        req_access |= ACCESS_SYSTEM_SECURITY;
+    }
+    // SAFETY: per the contract; `capture_sd` probes user pointers when `UserMode`.
+    let captured = match unsafe { capture_sd(descriptor, mode) } {
+        Ok(c) => c,
+        Err(status) => return status,
+    };
+    let (body, _) =
+        match handle::reference_for(handle as u64, None, req_access, capture::handle_mode(mode)) {
+            Ok(found) => found,
             Err(status) => return status,
         };
-        ObSetSecurityObjectByPointer(body.cast(), information, descriptor)
-    }
-}
-
-/// Why `descriptor` cannot be set on anything, if it cannot.
-///
-/// # Safety
-/// As [`ZwSetSecurityObject`].
-unsafe fn refused(descriptor: *const c_void) -> Option<NTSTATUS> {
-    if descriptor.is_null() {
-        return Some(STATUS_INVALID_PARAMETER);
-    }
-    // SAFETY: per the contract.
-    unsafe {
-        if !known_revision(descriptor.cast()) {
-            return Some(STATUS_UNKNOWN_REVISION);
-        }
-        let Some(new) = Copies::of(descriptor.cast()) else {
-            return Some(STATUS_INSUFFICIENT_RESOURCES);
-        };
-        match new.parts().validate() {
-            Ok(()) => None,
-            Err(nk_se::Invalid::Sid) => Some(STATUS_INVALID_SID),
-            Err(nk_se::Invalid::Acl) => Some(STATUS_INVALID_ACL),
-        }
-    }
+    let Some(kblock) = Copies::block(&captured.parts()) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // SAFETY: `body` is referenced and `kblock` is a validated self-relative kernel SD.
+    let st = unsafe { ObSetSecurityObjectByPointer(body.cast(), information, kblock.cast()) };
+    let _ = pool::free(kblock);
+    st
 }
 
 /// `ObSetSecurityObjectByPointer` (`ntifs.h`): replace the parts of
@@ -902,11 +1033,9 @@ pub unsafe extern "C" fn ObSetSecurityObjectByPointer(
     use crate::ob::object as ob_object;
     // SAFETY: per the contract.
     unsafe {
-        if let Some(status) = refused(descriptor) {
-            return status;
-        }
-        let Some(new) = Copies::of(descriptor.cast()) else {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        let new = match capture_sd(descriptor, nk_ntabi::io::KERNEL_MODE) {
+            Ok(c) => c,
+            Err(status) => return status,
         };
         let body = object.cast::<u8>();
         if !core::ptr::eq(ob_object::type_of(body), &raw const ob_object::DEVICE_TYPE) {

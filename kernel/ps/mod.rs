@@ -204,12 +204,18 @@ pub unsafe extern "C" fn NtOpenProcess(
             Err(st) => return st,
         }
     };
+    // SAFETY: `target` holds a live reference to the target `EPROCESS`.
+    let granted =
+        match unsafe { crate::ob::check_access(target.body(), desired_access, mode, false) } {
+            Ok(g) => g,
+            Err(st) => return st,
+        };
     let kernel_handle = !capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
     // SAFETY: `target` holds a reference for the duration of `open_with`.
     let h = match unsafe {
         handle::open_with(
             target.body(),
-            desired_access,
+            granted,
             Attributes {
                 inherit: (oa.attributes & OBJ_INHERIT) != 0,
                 protect_from_close: false,
@@ -274,12 +280,18 @@ pub unsafe extern "C" fn NtOpenThread(
             return STATUS_INVALID_CID;
         }
     }
+    // SAFETY: `target` holds a live reference to the target `EPROCESS`.
+    let granted =
+        match unsafe { crate::ob::check_access(target.body(), desired_access, mode, false) } {
+            Ok(g) => g,
+            Err(st) => return st,
+        };
     let kernel_handle = !capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
     // SAFETY: `target` holds a reference for the duration of `open_with`.
     let h = match unsafe {
         handle::open_with(
             target.body(),
-            desired_access,
+            granted,
             Attributes {
                 inherit: (oa.attributes & OBJ_INHERIT) != 0,
                 protect_from_close: false,

@@ -26,7 +26,7 @@
 //! request can be cancelled at any time before its requestor lets go,
 //! completed or not.
 
-use super::{TAG_FILE_NAME, TAG_IO_BUFFER, device, irp, mdl};
+use super::{TAG_FILE_NAME, device, irp, mdl};
 use crate::ke::seh::Guard;
 use crate::mm::{pool, user};
 use crate::ob::object::ObRef;
@@ -1051,6 +1051,7 @@ unsafe fn discard(irp: *mut IRP) {
     unsafe {
         let system = (*irp).SystemBuffer;
         if !system.is_null() {
+            irp::release_system_buffer_charge(irp);
             let _ = pool::free(system.cast());
         }
         mdl::release_chain(irp);
@@ -1151,7 +1152,7 @@ unsafe fn transfer(
         let flags = (*(*irp::next_location(irp)).DeviceObject).Flags;
         if flags & DO_BUFFERED_IO != 0 {
             if len != 0 {
-                let system = pool::alloc(len, TAG_IO_BUFFER);
+                let system = irp::alloc_system_buffer(irp, len);
                 if system.is_null() {
                     return Err(IoError::NoMemory);
                 }
@@ -1221,19 +1222,42 @@ pub fn write_at(handle: u64, offset: i64, buffer: &[u8]) -> Result<IoResult, IoE
     unsafe { transfer(handle, IRP_MJ_WRITE, buffer, Some(offset), KERNEL_MODE) }?.wait()
 }
 
+/// Mode-aware read or write (`IRP_MJ_READ` / `IRP_MJ_WRITE`) on behalf of
+/// `mode` (`KERNEL_MODE` or `USER_MODE`). Respects `DO_BUFFERED_IO`,
+/// `DO_DIRECT_IO` (MDL-backed), and neither-I/O in a single IRP without
+/// splitting logical transfers.
+///
+/// # Safety
+/// For `KERNEL_MODE`, `buffer` must be valid for its length until return.
+pub unsafe fn transfer_as(
+    handle: u64,
+    major: u8,
+    buffer: Buffer,
+    offset: Option<i64>,
+    mode: i8,
+) -> Result<IoResult, IoError> {
+    // SAFETY: per the contract; user-mode buffers are probed before use.
+    unsafe { transfer(handle, major, buffer, offset, mode) }?.wait()
+}
+
 /// Have the file's device write out what it holds back
 /// (`IRP_MJ_FLUSH_BUFFERS`, what `NtFlushBuffersFile` sends): a request
 /// with no buffer and no parameters. User mode's handle must have been
 /// granted the access to write or append; kernel mode's is asked for
 /// nothing.
 pub fn flush(handle: u64) -> Result<IoResult, IoError> {
+    flush_as(handle, KERNEL_MODE)
+}
+
+/// Mode-aware [`flush`] on behalf of `mode`.
+pub fn flush_as(handle: u64, mode: i8) -> Result<IoResult, IoError> {
     // SAFETY: the request names no buffer.
     unsafe {
         send(
             handle,
             IRP_MJ_FLUSH_BUFFERS,
             |_| [0; 4],
-            KERNEL_MODE,
+            mode,
             Needs::Write,
             |_, _, _| Ok(()),
         )
@@ -1247,17 +1271,42 @@ pub fn flush(handle: u64) -> Result<IoResult, IoError> {
 /// no target file object: the new name is in the same directory, as
 /// Windows sends a rename whose name names no other directory.
 pub fn set_information(handle: u64, class: u32, input: &[u8]) -> Result<IoResult, IoError> {
-    let input = Buffer::of(input);
-    // SAFETY: the slice is borrowed until the request has been waited
-    // for, here; the system buffer is the request's own.
+    // SAFETY: `input` is a valid kernel slice borrowed until return.
+    unsafe { set_information_as(handle, class, Buffer::of(input), KERNEL_MODE) }
+}
+
+/// Mode-aware [`set_information`] on behalf of `mode`.
+///
+/// # Safety
+/// For `KERNEL_MODE`, `input` must be valid for its length until return.
+pub unsafe fn set_information_as(
+    handle: u64,
+    class: u32,
+    input: Buffer,
+    mode: i8,
+) -> Result<IoResult, IoError> {
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    let needed_access = match class {
+        4 => FILE_WRITE_ATTRIBUTES,      // FileBasicInformation
+        10 | 13 | 64 => DELETE,          // Rename / Disposition / DispositionEx
+        19 | 20 | 39 => FILE_WRITE_DATA, // Allocation / EndOfFile / ValidDataLength
+        _ => 0,
+    };
+    // SAFETY: user-mode buffers are probed and copied safely in `system_buffer_as`.
     unsafe {
         send(
             handle,
             IRP_MJ_SET_INFORMATION,
             |_| [u64::from(input.len as u32), u64::from(class), 0, 0],
-            KERNEL_MODE,
-            Needs::All(0),
-            |_, irp, _| system_buffer(irp, input, 0),
+            mode,
+            Needs::All(needed_access),
+            |_, irp, _| {
+                if mode != KERNEL_MODE {
+                    probe_read(input)?;
+                }
+                system_buffer_as(irp, input, 0, mode)
+            },
         )
     }?
     .wait()
@@ -1418,7 +1467,7 @@ pub unsafe fn read_async(
             let dev_flags = (*(*irp::next_location(irp)).DeviceObject).Flags;
             if dev_flags & DO_BUFFERED_IO != 0 {
                 if buffer.len != 0 {
-                    let system = pool::alloc(buffer.len, TAG_IO_BUFFER);
+                    let system = irp::alloc_system_buffer(irp, buffer.len);
                     if system.is_null() {
                         return Err(IoError::NoMemory);
                     }
@@ -1493,6 +1542,7 @@ pub unsafe fn read_async(
 /// Query directory entries (`IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_QUERY_DIRECTORY`).
 /// `file_name` is an optional UTF-16 wildcard pattern (e.g. `*` or `*.LOG`);
 /// `flags` is a bitmask of `SL_RESTART_SCAN`, `SL_RETURN_SINGLE_ENTRY`, `SL_INDEX_SPECIFIED`.
+#[allow(dead_code)]
 pub fn query_directory(
     handle: u64,
     class: u32,
@@ -1501,7 +1551,45 @@ pub fn query_directory(
     file_index: u32,
     output: &mut [u8],
 ) -> Result<IoResult, IoError> {
-    let mut name_buf: Vec<u16> = file_name.map(|s| s.to_vec()).unwrap_or_default();
+    // SAFETY: `output` is a valid kernel slice borrowed until return.
+    unsafe {
+        query_directory_as(
+            handle,
+            class,
+            file_name,
+            flags,
+            file_index,
+            Buffer::of(output),
+            KERNEL_MODE,
+        )
+    }
+}
+
+/// Mode-aware [`query_directory`] on behalf of `mode`.
+///
+/// # Safety
+/// For `KERNEL_MODE`, `output` must be valid for its length until return.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn query_directory_as(
+    handle: u64,
+    class: u32,
+    file_name: Option<&[u16]>,
+    flags: u8,
+    file_index: u32,
+    out_buf: Buffer,
+    mode: i8,
+) -> Result<IoResult, IoError> {
+    let mut name_buf: Vec<u16> = match file_name {
+        Some(s) => {
+            let mut v = Vec::new();
+            if v.try_reserve_exact(s.len()).is_err() {
+                return Err(IoError::NoMemory);
+            }
+            v.extend_from_slice(s);
+            v
+        }
+        None => Vec::new(),
+    };
     let mut name_us = UNICODE_STRING {
         Length: (name_buf.len() * 2) as u16,
         MaximumLength: (name_buf.len() * 2) as u16,
@@ -1512,9 +1600,8 @@ pub fn query_directory(
     } else {
         0
     };
-    let len = output.len();
-    let out_buf = Buffer::of(output);
-    // SAFETY: `name_us`, `name_buf`, and `output` remain live until `.wait()` returns.
+    let len = out_buf.len;
+    // SAFETY: `name_us`, `name_buf`, and kernel `out_buf` remain live until `.wait()` returns.
     unsafe {
         send(
             handle,
@@ -1527,15 +1614,18 @@ pub fn query_directory(
                     u64::from(file_index),
                 ]
             },
-            KERNEL_MODE,
+            mode,
             Needs::All(FILE_READ_DATA),
             |_, irp, _| {
+                if mode != KERNEL_MODE {
+                    probe_write(out_buf)?;
+                }
                 let next = irp::next_location(irp);
                 (*next).MinorFunction = IRP_MN_QUERY_DIRECTORY;
                 (*next).Flags |= flags;
                 let dev_flags = (*(*next).DeviceObject).Flags;
                 if dev_flags & DO_BUFFERED_IO != 0 {
-                    system_buffer(irp, Buffer::NONE, len)?;
+                    system_buffer_as(irp, Buffer::NONE, len, mode)?;
                     if len != 0 {
                         (*irp).Flags |= IRP_INPUT_OPERATION;
                         (*irp).UserBuffer = out_buf.ptr().cast();
@@ -1548,7 +1638,7 @@ pub fn query_directory(
                         if described.is_null() {
                             return Err(IoError::NoMemory);
                         }
-                        mdl::probe_and_lock(described, KERNEL_MODE, IO_WRITE_ACCESS)
+                        mdl::probe_and_lock(described, mode, IO_WRITE_ACCESS)
                             .map_err(IoError::Refused)?;
                     }
                 } else {
@@ -1566,18 +1656,33 @@ pub fn query_directory(
 /// the kernel): the driver writes a system buffer, copied back on
 /// completion.
 pub fn query_information(handle: u64, class: u32, output: &mut [u8]) -> Result<IoResult, IoError> {
-    let output = Buffer::of(output);
-    // SAFETY: as in `set_information`; the output is written back on
-    // completion, while it is still borrowed.
+    // SAFETY: `output` is a valid kernel slice borrowed until return.
+    unsafe { query_information_as(handle, class, Buffer::of(output), KERNEL_MODE) }
+}
+
+/// Mode-aware [`query_information`] on behalf of `mode`.
+///
+/// # Safety
+/// For `KERNEL_MODE`, `output` must be valid for its length until return.
+pub unsafe fn query_information_as(
+    handle: u64,
+    class: u32,
+    output: Buffer,
+    mode: i8,
+) -> Result<IoResult, IoError> {
+    // SAFETY: user-mode buffers are probed before sending; kernel buffers live until wait.
     unsafe {
         send(
             handle,
             IRP_MJ_QUERY_INFORMATION,
             |_| [u64::from(output.len as u32), u64::from(class), 0, 0],
-            KERNEL_MODE,
+            mode,
             Needs::All(0),
             |_, irp, _| {
-                system_buffer(irp, Buffer::NONE, output.len).map(|()| {
+                if mode != KERNEL_MODE {
+                    probe_write(output)?;
+                }
+                system_buffer_as(irp, Buffer::NONE, output.len, mode).map(|()| {
                     if output.len != 0 {
                         (*irp).Flags |= IRP_INPUT_OPERATION;
                         (*irp).UserBuffer = output.ptr().cast();
@@ -1590,17 +1695,33 @@ pub fn query_information(handle: u64, class: u32, output: &mut [u8]) -> Result<I
     .wait()
 }
 
-/// Give a fresh request a system buffer of at least `input`'s length and
-/// `room` bytes, holding a copy of `input`, freed with the request.
+/// Give a fresh request a bounded system buffer of at least `input`'s length
+/// and `room` bytes, holding a copy of `input`, freed with the request.
 ///
 /// # Safety
-/// `irp` is fresh; `input` is valid kernel memory.
+/// `irp` is fresh; for `KERNEL_MODE`, `input` is valid kernel memory.
 unsafe fn system_buffer(irp: *mut IRP, input: Buffer, room: usize) -> Result<(), IoError> {
+    // SAFETY: per the contract.
+    unsafe { system_buffer_as(irp, input, room, KERNEL_MODE) }
+}
+
+/// Mode-aware [`system_buffer`] enforcing [`irp::MAX_SYSTEM_BUFFER`] and
+/// [`irp::MAX_AGGREGATE_SYSTEM_BUFFERS`].
+///
+/// # Safety
+/// `irp` is fresh; for `KERNEL_MODE`, `input` is valid kernel memory.
+unsafe fn system_buffer_as(
+    irp: *mut IRP,
+    input: Buffer,
+    room: usize,
+    mode: i8,
+) -> Result<(), IoError> {
     let len = input.len.max(room);
     if len == 0 {
         return Ok(());
     }
-    let system = pool::alloc(len, TAG_IO_BUFFER);
+    // SAFETY: `irp` is a fresh unsent IRP from `irp::alloc`.
+    let system = unsafe { irp::alloc_system_buffer(irp, len) };
     if system.is_null() {
         return Err(IoError::NoMemory);
     }
@@ -1608,7 +1729,7 @@ unsafe fn system_buffer(irp: *mut IRP, input: Buffer, room: usize) -> Result<(),
     unsafe {
         (*irp).SystemBuffer = system.cast();
         (*irp).Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
-        copy_in(system, input, KERNEL_MODE)
+        copy_in(system, input, mode)
     }
 }
 
@@ -1704,6 +1825,25 @@ pub fn fs_control(
     .wait()
 }
 
+/// Mode-aware device or file-system control request on behalf of `mode`.
+/// Respects all four control buffering methods (`METHOD_BUFFERED`,
+/// `METHOD_IN_DIRECT`, `METHOD_OUT_DIRECT`, `METHOD_NEITHER`) and enforces
+/// the control code's access bits against `handle` for `USER_MODE`.
+///
+/// # Safety
+/// For `KERNEL_MODE`, `input` and `output` must be valid until return.
+pub unsafe fn control_as(
+    handle: u64,
+    major: u8,
+    code: u32,
+    input: Buffer,
+    output: Buffer,
+    mode: i8,
+) -> Result<IoResult, IoError> {
+    // SAFETY: per the contract; user-mode buffers are probed before use.
+    unsafe { control(handle, major, code, input, output, mode) }?.wait()
+}
+
 /// Send a control request (`major`: device or file-system control) on
 /// behalf of user mode, as `NtDeviceIoControlFile` and
 /// `NtFsControlFile` do, and wait for it. The buffers are wherever the
@@ -1776,7 +1916,7 @@ unsafe fn control(
             if len == 0 {
                 return Ok(());
             }
-            let system = pool::alloc(len, TAG_IO_BUFFER);
+            let system = irp::alloc_system_buffer(irp, len);
             if system.is_null() {
                 return Err(IoError::NoMemory);
             }

@@ -381,9 +381,16 @@ pub unsafe fn set_thread_impersonation_token(
             set(thread, None);
             return STATUS_SUCCESS;
         }
-        let found = handle::reference(token_handle as u64, Some(&raw const object::TOKEN_TYPE));
-        let held = match found {
-            Ok(held) => held,
+        const TOKEN_IMPERSONATE: u32 = 0x0004;
+        let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
+        let found = handle::reference_for(
+            token_handle as u64,
+            Some(&raw const object::TOKEN_TYPE),
+            TOKEN_IMPERSONATE,
+            mode,
+        );
+        let (held, _) = match found {
+            Ok(found) => found,
             Err(status) => return status,
         };
         let body = held.body();

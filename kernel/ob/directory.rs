@@ -151,8 +151,10 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
 /// it, which takes it away again; making one temporary by handle stops
 /// the system by name: the ledger's "partial".
 pub extern "C" fn NtMakeTemporaryObject(handle: *mut c_void) -> NTSTATUS {
-    let held = match handle::reference(handle as u64, None) {
-        Ok(held) => held,
+    const DELETE: u32 = 0x0001_0000;
+    let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
+    let (held, _) = match handle::reference_for(handle as u64, None, DELETE, mode) {
+        Ok(found) => found,
         Err(status) => return status,
     };
     let body = held.body();

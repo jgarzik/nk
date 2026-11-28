@@ -182,7 +182,7 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
     let mode = crate::svc::capture::mode();
     let handle_mode = crate::svc::capture::handle_mode(mode);
     // Held to the end of the call: longer than any lock.
-    let held = match key_of(key_handle) {
+    let held = match key_of(key_handle, super::KEY_NOTIFY) {
         Ok(held) => held,
         Err(status) => return status,
     };
