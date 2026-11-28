@@ -309,6 +309,46 @@ pub unsafe extern "C" fn ExInterlockedPopEntryList(
     }
 }
 
+/// [`ExInterlockedAddUlong`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedaddulong):
+/// add `increment` to `*addend` under `lock` and return the prior value.
+///
+/// # Safety
+/// `addend` is readable/writable and guarded by `lock`.
+pub unsafe extern "C" fn ExInterlockedAddUlong(
+    addend: *mut u32,
+    increment: u32,
+    lock: *mut KSPIN_LOCK,
+) -> u32 {
+    // SAFETY: per the contract; guarded by `lock`.
+    unsafe {
+        interlocked(lock, || {
+            let prev = addend.read_unaligned();
+            addend.write_unaligned(prev.wrapping_add(increment));
+            prev
+        })
+    }
+}
+
+/// [`ExInterlockedAddLargeInteger`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exinterlockedaddlargeinteger):
+/// add `increment` to `*addend` under `lock` and return the prior 64-bit value.
+///
+/// # Safety
+/// `addend` is readable/writable and guarded by `lock`.
+pub unsafe extern "C" fn ExInterlockedAddLargeInteger(
+    addend: *mut i64,
+    increment: i64,
+    lock: *mut KSPIN_LOCK,
+) -> i64 {
+    // SAFETY: per the contract; guarded by `lock`.
+    unsafe {
+        interlocked(lock, || {
+            let prev = addend.read_unaligned();
+            addend.write_unaligned(prev.wrapping_add(increment));
+            prev
+        })
+    }
+}
+
 /// The word of a reader/writer spin lock as readers and a writer come
 /// and go, with the IRQL the routines leave; and the lists guarded by a
 /// spin lock, the sequenced list's first entry among them.

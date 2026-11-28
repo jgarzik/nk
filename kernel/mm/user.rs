@@ -52,6 +52,10 @@ pub static MmHighestUserAddress: Variable = Variable(USER_PROBE_ADDRESS - 0x1_00
 #[allow(non_upper_case_globals)]
 pub static MmBadPointer: Variable = Variable(0x1000);
 
+/// `MmSystemRangeStart`: lowest virtual address of kernel/system space.
+#[allow(non_upper_case_globals)]
+pub static MmSystemRangeStart: Variable = Variable(0xFFFF_8000_0000_0000);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserError {
     /// Not whole pages inside the user range.

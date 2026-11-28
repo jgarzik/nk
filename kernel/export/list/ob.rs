@@ -12,6 +12,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ob::object::IoGetFileObjectGenericMapping),
     export!(Implemented, ob::security::ObDereferenceSecurityDescriptor),
     export!(Implemented, ob::security::ObLogSecurityDescriptor),
+    export!(Implemented, ob::handle::ObCloseHandle),
     export!(Implemented, ob::handle::ObReferenceObjectByHandle),
     export!(Implemented, ob::handle::ObReferenceObjectByHandleWithTag),
     export!(Implemented, ob::security::ObReferenceSecurityDescriptor),

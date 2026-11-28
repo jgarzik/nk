@@ -429,6 +429,28 @@ pub unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
     }
 }
 
+/// [`MmMapLockedPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmaplockedpages):
+/// legacy wrapper over [`MmMapLockedPagesSpecifyCache`] with cached mapping
+/// and bugcheck-on-failure semantics.
+///
+/// # Safety
+/// As [`MmMapLockedPagesSpecifyCache`].
+pub unsafe extern "C" fn MmMapLockedPages(mdl: *mut MDL, access_mode: i8) -> *mut c_void {
+    const MM_CACHED: u32 = 1;
+    const NORMAL_PAGE_PRIORITY: u32 = 16;
+    // SAFETY: per the contract.
+    unsafe {
+        MmMapLockedPagesSpecifyCache(
+            mdl,
+            access_mode,
+            MM_CACHED,
+            core::ptr::null_mut(),
+            1,
+            NORMAL_PAGE_PRIORITY,
+        )
+    }
+}
+
 /// [`MmUnmapLockedPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmaplockedpages):
 /// remove the system mapping `MmMapLockedPagesSpecifyCache` made of the
 /// MDL's pages; the MDL is then as before it was mapped, a partial MDL

@@ -14,7 +14,6 @@ trap_list!(
     IoCreateFile,
     IoDuplicateDependency,
     IoFreeMiniCompletionPacket,
-    IoQueryFullDriverPath,
     IoRaiseHardError,
     IoRaiseInformationalHardError,
     IoReadPartitionTableEx,

@@ -116,8 +116,11 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ex::shim::KseRegisterShim),
     export!(Implemented, ex::vsl::VslGetSecurePciEnabled),
     export!(Implemented, ex::rundown::ExInitializeRundownProtection),
+    export!(Implemented, ex::rundown::ExReInitializeRundownProtection),
+    export!(Implemented, ex::rundown::ExRundownCompleted),
     export!(Implemented, ex::rundown::ExAcquireRundownProtection),
     export!(Implemented, ex::rundown::ExReleaseRundownProtection),
+    export!(Implemented, ex::rundown::ExReleaseRundownProtectionEx),
     export!(Implemented, ex::rundown::ExWaitForRundownProtectionRelease),
     export!(
         Implemented,
@@ -142,12 +145,22 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     ),
     export!(
         Implemented,
+        ex::rundown::ExAcquireRundownProtectionCacheAwareEx
+    ),
+    export!(
+        Implemented,
         ex::rundown::ExReleaseRundownProtectionCacheAware
+    ),
+    export!(
+        Implemented,
+        ex::rundown::ExReleaseRundownProtectionCacheAwareEx
     ),
     export!(
         Implemented,
         ex::rundown::ExWaitForRundownProtectionReleaseCacheAware
     ),
+    export!(Implemented, ex::spinlock::ExInterlockedAddUlong),
+    export!(Implemented, ex::spinlock::ExInterlockedAddLargeInteger),
     export!(Implemented, ex::spinlock::ExAcquireSpinLockExclusive),
     export!(Implemented, ex::spinlock::ExAcquireSpinLockShared),
     export!(

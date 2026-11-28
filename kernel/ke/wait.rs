@@ -540,6 +540,28 @@ pub unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, _increment: i32, _wait: 
     }
 }
 
+/// [`KePulseEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kepulseevent):
+/// atomically signal `event`, release eligible waiters, and immediately
+/// reset the event to non-signalled. Returns the previous signal state.
+///
+/// # Safety
+/// `event` is a live, initialised `KEVENT`.
+pub unsafe extern "C" fn KePulseEvent(event: *mut KEVENT, _increment: i32, _wait: u8) -> i32 {
+    // SAFETY: per the contract.
+    unsafe {
+        let header = &raw mut (*event).Header;
+        let (previous, woken) = {
+            let _lock = ObjectLock::take(header);
+            let previous = object::signal(header).swap(1, Ordering::Relaxed);
+            let woken = object::satisfy(header);
+            object::signal(header).store(0, Ordering::Relaxed);
+            (previous, woken)
+        };
+        woken.ready();
+        previous
+    }
+}
+
 /// [`KeResetEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keresetevent).
 /// Returns the previous signal state.
 ///

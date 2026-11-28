@@ -54,9 +54,13 @@ unsafe fn word<'a>(reference: *mut EX_RUNDOWN_REF) -> &'a AtomicUsize {
 }
 
 fn acquire(word: &AtomicUsize) -> u8 {
+    acquire_ex(word, 1)
+}
+
+fn acquire_ex(word: &AtomicUsize, count: u32) -> u8 {
     let mut old = word.load(Ordering::Relaxed);
     loop {
-        let Some(new) = rundown::acquire(old) else {
+        let Some(new) = rundown::acquire_ex(old, count) else {
             return 0;
         };
         match word.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Relaxed) {
@@ -67,9 +71,16 @@ fn acquire(word: &AtomicUsize) -> u8 {
 }
 
 fn release(word: &AtomicUsize) {
+    release_ex(word, 1);
+}
+
+fn release_ex(word: &AtomicUsize, count: u32) {
+    if count == 0 {
+        return;
+    }
     let mut old = word.load(Ordering::Relaxed);
     loop {
-        match rundown::release(old) {
+        match rundown::release_ex(old, count) {
             Release::Store(new) => {
                 match word.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Relaxed) {
                     Ok(_) => return,
@@ -80,9 +91,10 @@ fn release(word: &AtomicUsize) {
                 let block = block as *mut Block;
                 // SAFETY: the word names the block of a thread that
                 // sleeps until its count is nothing, which only this
-                // release, if it is the last, can make it.
+                // release, if it brings the count to zero, can make it.
                 unsafe {
-                    if (*block).count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    if (*block).count.fetch_sub(count as usize, Ordering::AcqRel) == count as usize
+                    {
                         wait::KeSetEvent(&raw mut (*block).event, 0, 0);
                     }
                 }
@@ -143,6 +155,34 @@ pub unsafe extern "C" fn ExAcquireRundownProtection(reference: *mut EX_RUNDOWN_R
 pub unsafe extern "C" fn ExReleaseRundownProtection(reference: *mut EX_RUNDOWN_REF) {
     // SAFETY: per the contract.
     release(unsafe { word(reference) });
+}
+
+/// [`ExReleaseRundownProtectionEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaserundownprotectionex).
+///
+/// # Safety
+/// The caller holds `count` references on the protection `reference` points to.
+pub unsafe extern "C" fn ExReleaseRundownProtectionEx(reference: *mut EX_RUNDOWN_REF, count: u32) {
+    // SAFETY: per the contract.
+    release_ex(unsafe { word(reference) }, count);
+}
+
+/// [`ExReInitializeRundownProtection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreinitializerundownprotection).
+///
+/// # Safety
+/// `reference` points to a rundown-protection structure that has finished running down.
+pub unsafe extern "C" fn ExReInitializeRundownProtection(reference: *mut EX_RUNDOWN_REF) {
+    // SAFETY: per the contract.
+    unsafe { word(reference) }.store(0, Ordering::Release);
+}
+
+/// [`ExRundownCompleted`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exrundowncompleted):
+/// mark the rundown as complete so subsequent acquires fail immediately.
+///
+/// # Safety
+/// `reference` points to a rundown-protection structure whose run-down has completed.
+pub unsafe extern "C" fn ExRundownCompleted(reference: *mut EX_RUNDOWN_REF) {
+    // SAFETY: per the contract.
+    unsafe { word(reference) }.store(rundown::ACTIVE, Ordering::Release);
 }
 
 /// [`ExWaitForRundownProtectionRelease`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exwaitforrundownprotectionrelease):
@@ -343,6 +383,30 @@ pub unsafe extern "C" fn ExReleaseRundownProtectionCacheAware(
 ) {
     // SAFETY: per the contract.
     release(unsafe { word_here(block) });
+}
+
+/// [`ExAcquireRundownProtectionCacheAwareEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirerundownprotectioncacheawareex).
+///
+/// # Safety
+/// `block` is an initialised cache-aware block.
+pub unsafe extern "C" fn ExAcquireRundownProtectionCacheAwareEx(
+    block: *mut EX_RUNDOWN_REF_CACHE_AWARE,
+    count: u32,
+) -> u8 {
+    // SAFETY: per the contract.
+    acquire_ex(unsafe { word_here(block) }, count)
+}
+
+/// [`ExReleaseRundownProtectionCacheAwareEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaserundownprotectioncacheawareex).
+///
+/// # Safety
+/// The caller holds `count` references on the cache-aware block.
+pub unsafe extern "C" fn ExReleaseRundownProtectionCacheAwareEx(
+    block: *mut EX_RUNDOWN_REF_CACHE_AWARE,
+    count: u32,
+) {
+    // SAFETY: per the contract.
+    release_ex(unsafe { word_here(block) }, count);
 }
 
 /// [`ExWaitForRundownProtectionReleaseCacheAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exwaitforrundownprotectionreleasecacheaware):

@@ -451,6 +451,16 @@ pub unsafe extern "C" fn KeStackAttachProcess(process: *mut c_void, apc_state: *
     }
 }
 
+/// [`KeIsAttachedProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keisattachedprocess):
+/// `TRUE` if the calling thread is currently attached to another process's
+/// address space via `KeStackAttachProcess`.
+pub extern "C" fn KeIsAttachedProcess() -> u8 {
+    let me = thread::current();
+    // SAFETY: `me` is the running thread and `APC_STATE_INDEX` is a byte field of KTHREAD.
+    let index = unsafe { thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX).read() };
+    u8::from(index != 0)
+}
+
 /// [`KeUnstackDetachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keunstackdetachprocess):
 /// undo [`KeStackAttachProcess`]. A state marked as an attach that did
 /// nothing needs nothing undone. Any other state on an unattached thread

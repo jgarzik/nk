@@ -37,6 +37,11 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         mm::user::MmHighestUserAddress
     ),
     export_variable!(Implemented, "MmBadPointer", mm::user::MmBadPointer),
+    export_variable!(
+        Implemented,
+        "MmSystemRangeStart",
+        mm::user::MmSystemRangeStart
+    ),
     export!(Implemented, mm::pool::ExAllocatePool),
     export!(Partial, mm::cache::MmPrefetchPages),
 ];

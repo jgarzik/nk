@@ -27,7 +27,13 @@ pub const HOLD: usize = 2;
 /// `ExAcquireRundownProtection`: the word with one more holder; `None`
 /// if the object is being run down, when the routine returns `FALSE`.
 pub fn acquire(word: usize) -> Option<usize> {
-    (word & ACTIVE == 0).then(|| word.wrapping_add(HOLD))
+    acquire_ex(word, 1)
+}
+
+/// `ExAcquireRundownProtectionEx` / `ExAcquireRundownProtectionCacheAwareEx`:
+/// the word with `count` more holders; `None` if run-down is active.
+pub fn acquire_ex(word: usize, count: u32) -> Option<usize> {
+    (word & ACTIVE == 0).then(|| word.wrapping_add((count as usize).wrapping_mul(HOLD)))
 }
 
 /// What a release does to a word.
@@ -45,8 +51,14 @@ pub enum Release {
 
 /// `ExReleaseRundownProtection`.
 pub fn release(word: usize) -> Release {
+    release_ex(word, 1)
+}
+
+/// `ExReleaseRundownProtectionEx` / `ExReleaseRundownProtectionCacheAwareEx`:
+/// release `count` holds from `word`.
+pub fn release_ex(word: usize, count: u32) -> Release {
     if word & ACTIVE == 0 {
-        Release::Store(word.wrapping_sub(HOLD))
+        Release::Store(word.wrapping_sub((count as usize).wrapping_mul(HOLD)))
     } else if word == ACTIVE {
         Release::NotHeld
     } else {
@@ -200,5 +212,18 @@ mod tests {
         assert_eq!(word_of(3, 4), 3);
         assert_eq!(word_of(5, 4), 1);
         assert_eq!(word_of(7, 1), 0);
+    }
+
+    #[test]
+    fn counted_acquire_and_release_step_by_count() {
+        assert_eq!(acquire_ex(0, 3), Some(6));
+        assert_eq!(acquire_ex(ACTIVE, 3), None);
+        assert_eq!(release_ex(6, 2), Release::Store(2));
+        assert_eq!(release_ex(2, 1), Release::Store(0));
+        assert_eq!(release_ex(ACTIVE, 2), Release::NotHeld);
+        assert_eq!(
+            release_ex(waited_for(0x2000), 4),
+            Release::CountDown(0x2000)
+        );
     }
 }

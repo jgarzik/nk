@@ -200,6 +200,21 @@ pub fn running() -> bool {
     arch::percpu().dpcs().running_since.load(Ordering::Relaxed) != 0
 }
 
+/// [`KeIsExecutingDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keisexecutingdpc):
+/// `TRUE` if the current processor is executing a DPC routine.
+pub extern "C" fn KeIsExecutingDpc() -> u8 {
+    u8::from(running())
+}
+
+/// [`KeShouldYieldProcessor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keshouldyieldprocessor):
+/// hint to a DPC whether it has consumed half its watchdog budget and
+/// should yield control back to the dispatcher.
+pub extern "C" fn KeShouldYieldProcessor() -> u8 {
+    let since = arch::percpu().dpcs().running_since.load(Ordering::Relaxed);
+    let limit = TIME_LIMIT.load(Ordering::Relaxed);
+    u8::from(since != 0 && time::interrupt_time().saturating_sub(since) >= limit / 2)
+}
+
 /// Called from the clock tick: stop the system if the DPC running on
 /// this processor has run too long.
 pub fn watchdog() {

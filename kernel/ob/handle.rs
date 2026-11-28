@@ -521,6 +521,18 @@ pub fn close(handle: u64) -> NTSTATUS {
     close_for(handle, Mode::Kernel)
 }
 
+/// [`ObCloseHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obclosehandle):
+/// close `handle` honoring `previous_mode` (`KernelMode` or `UserMode`).
+#[allow(non_snake_case)]
+pub extern "C" fn ObCloseHandle(handle: *mut c_void, previous_mode: i8) -> NTSTATUS {
+    let mode = if previous_mode == nk_ntabi::io::KERNEL_MODE {
+        Mode::Kernel
+    } else {
+        Mode::User
+    };
+    close_for(handle as u64, mode)
+}
+
 /// Close a handle on behalf of `mode`: it stops naming its object, the
 /// object's type is told (with the number of handles there were, this
 /// one included), and the handle's reference is given up. What

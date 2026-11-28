@@ -138,6 +138,17 @@ pub unsafe extern "C" fn KeTryToAcquireSpinLockAtDpcLevel(lock: *mut KSPIN_LOCK)
     u8::from(taken)
 }
 
+/// [`KeTestSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ketestspinlock):
+/// return `TRUE` if `lock` is currently unowned, `FALSE` if held, without
+/// acquiring the lock or changing IRQL.
+///
+/// # Safety
+/// `lock` points to an initialised `KSPIN_LOCK`.
+pub unsafe extern "C" fn KeTestSpinLock(lock: *mut KSPIN_LOCK) -> u8 {
+    // SAFETY: per the contract.
+    u8::from(unsafe { word(lock) }.load(Ordering::Relaxed) == 0)
+}
+
 /// Bit 0 of a waiter's `LockQueue.Lock`: it is still waiting. The
 /// holder before it clears the bit to hand the lock on.
 const QUEUE_WAIT: usize = 1;

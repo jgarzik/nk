@@ -361,6 +361,18 @@ pub unsafe extern "C" fn KeQueryUnbiasedInterruptTimePrecise(qpc_time_stamp: *mu
     unsafe { KeQueryInterruptTimePrecise(qpc_time_stamp) }
 }
 
+/// [`KeQuerySystemTimePrecise`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerysystemtimeprecise):
+/// write the current UTC system time (100 ns intervals since 1601-01-01)
+/// with counter precision into `current_time`.
+///
+/// # Safety
+/// `current_time` is writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeQuerySystemTimePrecise(current_time: *mut i64) {
+    // SAFETY: per the contract.
+    unsafe { current_time.write_unaligned(system_time() as i64) };
+}
+
 /// [`KeQueryPerformanceCounter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryperformancecounter).
 ///
 /// # Safety

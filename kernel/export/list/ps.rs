@@ -67,7 +67,10 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ps::ZwOpenProcess),
     export!(Implemented, ps::ZwOpenThread),
     export!(Partial, ps::ZwSetInformationThread),
+    export!(Implemented, ps::process::KeIsAttachedProcess),
     export!(Implemented, ps::process::KeStackAttachProcess),
     export!(Implemented, ps::process::KeUnstackDetachProcess),
     export!(Implemented, ps::NtClose),
+    export!(Implemented, crate::svc::zw::ZwAllocateLocallyUniqueId),
+    export!(Partial, crate::svc::zw::ZwQueryInformationProcess),
 ];

@@ -390,3 +390,7 @@ pub unsafe extern "C" fn wcscpy_s(destination: *mut u16, size: usize, source: *c
         .then_some(move |index: usize| unsafe { source.add(index).read_unaligned() });
     crt::strcpy_s(write, size, read)
 }
+
+/// [`RtlPrefetchMemoryNonTemporal`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlprefetchmemorynontemporal):
+/// architectural cache-prefetch hint with no observable side effects.
+pub extern "C" fn RtlPrefetchMemoryNonTemporal(_source: *const core::ffi::c_void, _length: usize) {}

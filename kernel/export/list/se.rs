@@ -64,5 +64,6 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, se::impersonate::ZwOpenThreadTokenEx),
     export!(Implemented, se::zwtoken::ZwQueryInformationToken),
     export!(Implemented, se::ZwSetSecurityObject),
+    export!(Implemented, crate::svc::zw::ZwQuerySecurityObject),
     export!(Implemented, se::ObSetSecurityObjectByPointer),
 ];

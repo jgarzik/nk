@@ -36,6 +36,16 @@ unsafe fn abandoned(run_once: *mut c_void) {
     unsafe { word(run_once.cast()) }.store(once::NEW, Ordering::Release);
 }
 
+/// [`RtlRunOnceInitialize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrunonceinitialize):
+/// initialise an `RTL_RUN_ONCE` structure to the uninitialised state.
+///
+/// # Safety
+/// `run_once` is writable.
+pub unsafe extern "C" fn RtlRunOnceInitialize(run_once: *mut usize) {
+    // SAFETY: per the contract.
+    unsafe { run_once.write_unaligned(once::NEW) };
+}
+
 /// [`RtlRunOnceExecuteOnce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrunonceexecuteonce):
 /// run `init_fn(run_once, parameter, context)` unless it has already
 /// run and succeeded, and wait for it if another thread is running it.
