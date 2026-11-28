@@ -187,6 +187,37 @@ pub fn snapshot_user_processes() -> alloc::vec::Vec<ObRef> {
     out
 }
 
+/// Snapshot an [`ObRef`] for every live `ETHREAD` belonging to `pid` in
+/// `PspCidTable`. Used by `NtTerminateProcess` to terminate sibling threads.
+pub fn snapshot_process_threads(pid: u64) -> alloc::vec::Vec<ObRef> {
+    let table = CID_TABLE.lock();
+    let mut out = alloc::vec::Vec::new();
+    let mut maybe_push = |body: usize| {
+        let ptr = core::ptr::with_exposed_provenance_mut::<u8>(body);
+        // SAFETY: `CID_TABLE` is held so `ptr` cannot be freed concurrently;
+        // `CID[0]` holds the thread's immutable owning PID.
+        let th_pid = unsafe {
+            crate::ke::thread::object_field::<u64>(ptr.cast(), nk_ntabi::thread::CID).read()
+        };
+        // SAFETY: `CID_TABLE` is held.
+        if th_pid == pid && unsafe { object::try_reference(ptr) } {
+            // SAFETY: `try_reference` took a new reference.
+            out.push(unsafe { ObRef::adopt(ptr) });
+        }
+    };
+    for slot in &table.slots {
+        if slot.id != 0 && slot.id != TOMBSTONE && !slot.is_process {
+            maybe_push(slot.body);
+        }
+    }
+    for &(body, is_proc) in table.overflow.values() {
+        if !is_proc {
+            maybe_push(body);
+        }
+    }
+    out
+}
+
 /// Look up a live `EPROCESS` by `pid` and return a referenced handle to it.
 pub fn lookup_process(pid: u64) -> Result<ObRef, NTSTATUS> {
     let table = CID_TABLE.lock();

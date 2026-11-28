@@ -93,6 +93,39 @@ impl<T> Handles<T> {
         Ok(index)
     }
 
+    /// Open a handle to `object` at the exact slot `index` (growing the table
+    /// with empty slots as needed). Used by handle inheritance so inherited
+    /// handles keep the exact numeric handle values they had in the parent.
+    /// Returns `HandleError::Invalid` if `index` is already occupied.
+    pub fn insert_at(
+        &mut self,
+        index: usize,
+        object: T,
+        granted: u32,
+        attributes: Attributes,
+    ) -> Result<(), HandleError> {
+        if index < self.slots.len() {
+            if self.slots[index].is_some() {
+                return Err(HandleError::Invalid);
+            }
+        } else {
+            let extra = index
+                .checked_add(1)
+                .ok_or(HandleError::NoMemory)?
+                .saturating_sub(self.slots.len());
+            self.slots
+                .try_reserve(extra)
+                .map_err(|_| HandleError::NoMemory)?;
+            self.slots.resize_with(index + 1, || None);
+        }
+        self.slots[index] = Some(Slot {
+            object,
+            granted,
+            attributes,
+        });
+        Ok(())
+    }
+
     /// Handle `index`, if it is open.
     pub fn get(&self, index: usize) -> Option<Handle<'_, T>> {
         let slot = self.slots.get(index)?.as_ref()?;
@@ -207,6 +240,42 @@ mod tests {
         assert_eq!(handles.get(0).map(|h| *h.object), Some('d'));
         assert_eq!(handles.get(2).map(|h| *h.object), Some('c'));
         assert_eq!(handles.count(), 4);
+    }
+
+    #[test]
+    fn insert_at_preserves_exact_slot_indices() {
+        let mut parent = Handles::new();
+        let i0 = parent.insert('a', READ, PLAIN).unwrap();
+        let i1 = parent.insert('b', WRITE, INHERIT).unwrap();
+        let i2 = parent.insert('c', READ, PLAIN).unwrap();
+        let i3 = parent.insert('d', READ | WRITE, INHERIT).unwrap();
+        assert_eq!((i0, i1, i2, i3), (0, 1, 2, 3));
+
+        let mut child = Handles::new();
+        for (idx, h) in parent.iter() {
+            if h.attributes.inherit {
+                child
+                    .insert_at(idx, *h.object, h.granted, h.attributes)
+                    .unwrap();
+            }
+        }
+        assert_eq!(child.count(), 2);
+        assert_eq!(child.get(0), None);
+        assert_eq!(
+            child.get(1).map(|h| (*h.object, h.granted)),
+            Some(('b', WRITE))
+        );
+        assert_eq!(child.get(2), None);
+        assert_eq!(
+            child.get(3).map(|h| (*h.object, h.granted)),
+            Some(('d', READ | WRITE))
+        );
+        // Occupied slot is refused; normal insert reuses lowest gap (slot 0).
+        assert_eq!(
+            child.insert_at(1, 'x', READ, PLAIN),
+            Err(HandleError::Invalid)
+        );
+        assert_eq!(child.insert('e', READ, PLAIN), Ok(0));
     }
 
     #[test]

@@ -120,6 +120,15 @@ pub struct Thread {
     /// Per-thread synchronization event used by `NtWaitForAlertByThreadId` /
     /// `NtAlertThreadByThreadId` (SRW locks, condition variables, `RtlWaitOnAddress`).
     tid_alert_event: KEVENT,
+    /// Set by `NtTerminateProcess` / `NtTerminateThread` so this thread exits
+    /// cleanly at its next syscall/interrupt boundary without leaking kernel state.
+    terminating: AtomicBool,
+    /// Recorded thread exit status (`STATUS_PENDING` until termination).
+    exit_status: AtomicU32,
+    /// Set by `NtSetInformationThread(ThreadHideFromDebugger)`.
+    hide_from_debugger: AtomicBool,
+    /// UTF-16 thread description set by `NtSetInformationThread(ThreadNameInformation)`.
+    thread_name: crate::ex::pushlock::PushLock<alloc::vec::Vec<u16>>,
 }
 
 /// The most segments unwinds can have left with frames still on them:
@@ -627,6 +636,12 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
             1, /* SynchronizationEvent */
             0,
         );
+        (&raw mut (*thread).terminating).write(AtomicBool::new(false));
+        (&raw mut (*thread).exit_status)
+            .write(AtomicU32::new(nk_ntabi::status::STATUS_PENDING as u32));
+        (&raw mut (*thread).hide_from_debugger).write(AtomicBool::new(false));
+        (&raw mut (*thread).thread_name)
+            .write(crate::ex::pushlock::PushLock::new(alloc::vec::Vec::new()));
         // Every thread NK makes is a system thread.
         field::<u32>(thread, layout::MISC_FLAGS).write(layout::MISC_FLAG_SYSTEM_THREAD);
         super::apc::init_thread(thread);
@@ -843,6 +858,144 @@ pub unsafe fn resume_thread(thread: *mut Thread) -> u32 {
         }
     }
     prev
+}
+
+/// Request asynchronous termination of another thread with `status`.
+///
+/// Wakes waiting threads (even non-alertable waits), resumes unstarted
+/// `CREATE_SUSPENDED` threads so they tear down their startup state cleanly,
+/// and sends an APC IPI to a running thread on another CPU so it exits at its
+/// next Ring 3/kernel boundary without leaking kernel stack `ObRef`s.
+///
+/// # Safety
+/// `target` is a live `Thread` referenced by the caller and not `current()`.
+pub unsafe fn request_terminate(target: *mut Thread, status: nk_ntabi::status::NTSTATUS) {
+    // SAFETY: per the contract.
+    unsafe {
+        let _ = (*target).exit_status.compare_exchange(
+            nk_ntabi::status::STATUS_PENDING as u32,
+            status as u32,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        (*target).terminating.store(true, Ordering::Release);
+        let st = AtomicU8::from_ptr(field(target, layout::STATE)).load(Ordering::Acquire);
+        if st == layout::state::TERMINATED {
+            return;
+        }
+        if st == layout::state::INITIALIZED {
+            (*target).suspend_count.store(0, Ordering::Release);
+            begin(target);
+            return;
+        }
+        // Wake if sleeping in `wait_objects` (even non-alertable).
+        if let Some(claimed) = (*target).wait.claim(super::wait::STATUS_KERNEL_APC) {
+            if claimed == nk_ke::Claimed::Asleep {
+                make_ready(target);
+            }
+            return;
+        }
+        // If actively running on another processor (e.g. spinning in Ring 3),
+        // interrupt it so `trap_handler` sees `is_terminating` immediately.
+        if st == layout::state::RUNNING {
+            let cpu = processor(target);
+            if cpu != pcr::current_processor() as usize {
+                arch::interrupt_processor(cpu, arch::APC.0);
+            }
+        }
+    }
+}
+
+/// Whether `thread` has a pending termination request.
+///
+/// # Safety
+/// `thread` is a live `Thread`.
+pub unsafe fn is_terminating(thread: *mut Thread) -> bool {
+    // SAFETY: per the contract.
+    unsafe { (*thread).terminating.load(Ordering::Acquire) }
+}
+
+/// Record `thread`'s exit status (if still `STATUS_PENDING`).
+///
+/// # Safety
+/// `thread` is a live `Thread`.
+pub unsafe fn set_exit_status(thread: *mut Thread, status: nk_ntabi::status::NTSTATUS) {
+    // SAFETY: per the contract.
+    unsafe {
+        let _ = (*thread).exit_status.compare_exchange(
+            nk_ntabi::status::STATUS_PENDING as u32,
+            status as u32,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+/// Read `thread`'s recorded exit status (`STATUS_PENDING` if still running).
+///
+/// # Safety
+/// `thread` is a live `Thread`.
+pub unsafe fn exit_status(thread: *mut Thread) -> nk_ntabi::status::NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { (*thread).exit_status.load(Ordering::Acquire) as nk_ntabi::status::NTSTATUS }
+}
+
+/// Set `ThreadHideFromDebugger` on `thread`.
+///
+/// # Safety
+/// `thread` is a live `Thread`.
+pub unsafe fn set_hide_from_debugger(thread: *mut Thread, hide: bool) {
+    // SAFETY: per the contract.
+    unsafe { (*thread).hide_from_debugger.store(hide, Ordering::Release) };
+}
+
+/// Read `ThreadHideFromDebugger` on `thread`.
+///
+/// # Safety
+/// `thread` is a live `Thread`.
+pub unsafe fn hide_from_debugger(thread: *mut Thread) -> bool {
+    // SAFETY: per the contract.
+    unsafe { (*thread).hide_from_debugger.load(Ordering::Acquire) }
+}
+
+/// Read and optionally update `KTHREAD.IdealProcessor`. Returns the previous
+/// ideal processor number.
+///
+/// # Safety
+/// `thread` is a live `Thread`.
+pub unsafe fn set_ideal_processor(thread: *mut Thread, cpu: u32) -> u32 {
+    // SAFETY: per the contract; `IDEAL_PROCESSOR` is an aligned `u32`.
+    unsafe {
+        let slot = AtomicU32::from_ptr(field(thread, layout::IDEAL_PROCESSOR));
+        slot.swap(cpu, Ordering::AcqRel)
+    }
+}
+
+/// Read `KTHREAD.IdealProcessor`.
+///
+/// # Safety
+/// `thread` is a live `Thread`.
+pub unsafe fn ideal_processor(thread: *mut Thread) -> u32 {
+    // SAFETY: per the contract.
+    unsafe { AtomicU32::from_ptr(field(thread, layout::IDEAL_PROCESSOR)).load(Ordering::Acquire) }
+}
+
+/// Persist `ThreadNameInformation` on `thread`.
+///
+/// # Safety
+/// `thread` is a live `Thread`.
+pub unsafe fn set_name(thread: *mut Thread, name: alloc::vec::Vec<u16>) {
+    // SAFETY: per the contract.
+    unsafe { *(*thread).thread_name.lock() = name };
+}
+
+/// Clone `ThreadNameInformation` from `thread`.
+///
+/// # Safety
+/// `thread` is a live `Thread`.
+pub unsafe fn name(thread: *mut Thread) -> alloc::vec::Vec<u16> {
+    // SAFETY: per the contract.
+    unsafe { (*thread).thread_name.read().clone() }
 }
 
 /// `NtWaitForAlertByThreadId`: wait on the calling thread's per-thread alert
@@ -1487,6 +1640,7 @@ pub unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
         if !proc_ptr.is_null() && proc_ptr != crate::ps::process::system() {
             ob::object::dereference(proc_ptr);
         }
+        core::ptr::drop_in_place(&raw mut (*thread).thread_name);
         if !(*thread).counted && !(*thread).idle {
             UNCOUNTED_OBJECTS.fetch_sub(1, Ordering::AcqRel);
         }

@@ -307,6 +307,9 @@ pub unsafe fn wait_objects(
             if old == irql::PASSIVE_LEVEL && super::apc::interrupts_wait() {
                 let _ = register.claim(STATUS_KERNEL_APC);
             }
+            if old == irql::PASSIVE_LEVEL && thread::is_terminating(me) {
+                let _ = register.claim(nk_ntabi::status::STATUS_ALERTED as u32);
+            }
             let mut linked = 0;
             // An alert left for the thread comes before everything
             // else: nothing is looked at, nothing taken.
@@ -411,6 +414,9 @@ pub unsafe fn wait_objects(
                     arch::set_irql(nk_ntabi::pcr::APC_LEVEL);
                     super::apc::deliver();
                     arch::set_irql(irql::DISPATCH_LEVEL);
+                    if thread::is_terminating(me) {
+                        break nk_ntabi::status::STATUS_ALERTED as u32;
+                    }
                 }
                 continue;
             }

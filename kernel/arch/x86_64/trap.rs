@@ -604,7 +604,20 @@ extern "C" fn trap_handler(frame: &mut Frame) {
     // processor's own exceptions, as on Windows: its IRQL is its upper
     // four bits, 1. No exception uses it.
     if (vector >= 32 && vector != FAST_FAIL) || vector == u64::from(super::APC.0) {
-        return super::apic::interrupt(vector as u32);
+        super::apic::interrupt(vector as u32);
+        if from_user {
+            let me = crate::ke::thread::current();
+            // SAFETY: `me` is the running Ring 3 thread, now back at `PASSIVE_LEVEL`
+            // after EOI with no kernel frames or locks held.
+            if unsafe { crate::ke::thread::is_terminating(me) } {
+                super::enable_interrupts();
+                // SAFETY: as above.
+                let st = unsafe { crate::ke::thread::exit_status(me) };
+                crate::ps::user::notify_thread_exit(st);
+                crate::ke::thread::exit();
+            }
+        }
+        return;
     }
     let cr2: u64;
     // SAFETY: reading CR2 has no side effects.

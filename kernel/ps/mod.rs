@@ -52,15 +52,39 @@ fn system_thread(start: usize) {
 }
 
 /// [`NtTerminateThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwterminatethread):
-/// terminate the calling thread (`thread_handle` null or `-2`). Terminating
-/// another thread by handle is added alongside user thread rundown.
+/// terminate the calling thread (`thread_handle` null or `-2`) or request
+/// termination of another thread referenced by `thread_handle` (`THREAD_TERMINATE`).
 pub extern "C" fn NtTerminateThread(thread_handle: *mut c_void, exit_status: NTSTATUS) -> NTSTATUS {
+    const THREAD_TERMINATE: u32 = 0x0001;
     let raw = thread_handle.addr();
     if raw == 0 || raw == (-2isize) as usize {
+        let me = thread::current();
+        // SAFETY: `me` is the running thread.
+        unsafe { thread::set_exit_status(me, exit_status) };
         user::notify_thread_exit(exit_status);
         thread::exit();
     }
-    STATUS_NOT_IMPLEMENTED
+    let mode = capture::handle_mode(capture::mode());
+    let (target, _) = match handle::reference_for(
+        raw as u64,
+        Some(&raw const object::THREAD_TYPE),
+        THREAD_TERMINATE,
+        mode,
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    let th = target.body().cast::<thread::Thread>();
+    if th == thread::current() {
+        drop(target);
+        // SAFETY: `th` is the running thread.
+        unsafe { thread::set_exit_status(th, exit_status) };
+        user::notify_thread_exit(exit_status);
+        thread::exit();
+    }
+    // SAFETY: `target` holds a live reference to `th`, and `th != current()`.
+    unsafe { thread::request_terminate(th, exit_status) };
+    STATUS_SUCCESS
 }
 
 /// [`PsCreateSystemThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pscreatesystemthread).
@@ -455,10 +479,89 @@ pub unsafe extern "C" fn NtSetInformationThread(
                 unsafe { crate::se::impersonate::set_thread_impersonation_token(thread, token) }
             })
         }
-        nk_ntabi::user::THREAD_HIDE_FROM_DEBUGGER_CLASS
-        | nk_ntabi::user::THREAD_IDEAL_PROCESSOR_CLASS
-        | nk_ntabi::user::THREAD_IDEAL_PROCESSOR_EX_CLASS
-        | nk_ntabi::user::THREAD_NAME_INFORMATION_CLASS => STATUS_SUCCESS,
+        nk_ntabi::user::THREAD_HIDE_FROM_DEBUGGER_CLASS => {
+            const THREAD_SET_INFORMATION: u32 = 0x0020;
+            if length != 0 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            with_thread(thread_handle, THREAD_SET_INFORMATION, |thread| {
+                // SAFETY: `thread` is referenced by the lookup.
+                unsafe { thread::set_hide_from_debugger(thread, true) };
+                STATUS_SUCCESS
+            })
+        }
+        nk_ntabi::user::THREAD_IDEAL_PROCESSOR_CLASS => {
+            const THREAD_SET_INFORMATION: u32 = 0x0020;
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            let cpu = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+                Ok(v) => v,
+                Err(status) => return status,
+            };
+            let online = crate::ke::smp::online_count() as u32;
+            if cpu >= online && cpu != 64 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            with_thread(thread_handle, THREAD_SET_INFORMATION, |thread| {
+                if cpu < online {
+                    // SAFETY: `thread` is referenced by the lookup.
+                    unsafe {
+                        let _ = thread::set_ideal_processor(thread, cpu);
+                    }
+                }
+                STATUS_SUCCESS
+            })
+        }
+        nk_ntabi::user::THREAD_IDEAL_PROCESSOR_EX_CLASS => {
+            const THREAD_SET_INFORMATION: u32 = 0x0020;
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // `PROCESSOR_NUMBER`: `{ Group: u16, Number: u8, Reserved: u8 }`.
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            let raw = match unsafe { capture::read(information.cast::<[u8; 4]>(), mode) } {
+                Ok(v) => v,
+                Err(status) => return status,
+            };
+            let group = u16::from_le_bytes([raw[0], raw[1]]);
+            let cpu = u32::from(raw[2]);
+            let online = crate::ke::smp::online_count() as u32;
+            if group != 0 || cpu >= online {
+                return STATUS_INVALID_PARAMETER;
+            }
+            with_thread(thread_handle, THREAD_SET_INFORMATION, |thread| {
+                // SAFETY: `thread` is referenced by the lookup.
+                unsafe {
+                    let _ = thread::set_ideal_processor(thread, cpu);
+                }
+                STATUS_SUCCESS
+            })
+        }
+        nk_ntabi::user::THREAD_NAME_INFORMATION_CLASS => {
+            if length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract; `capture_unicode_string` probes user pointers.
+            let name = match unsafe {
+                capture::capture_unicode_string(
+                    information.cast::<nk_ntabi::io::UNICODE_STRING>(),
+                    mode,
+                )
+            } {
+                Ok(n) => n,
+                Err(status) => return status,
+            };
+            if name.len() > 4096 {
+                return STATUS_NAME_TOO_LONG;
+            }
+            with_thread(thread_handle, THREAD_SET_LIMITED_INFORMATION, |thread| {
+                // SAFETY: `thread` is referenced by the lookup.
+                unsafe { thread::set_name(thread, name) };
+                STATUS_SUCCESS
+            })
+        }
         class if !info::can_be_set(class) => STATUS_INVALID_INFO_CLASS,
         _ => STATUS_NOT_IMPLEMENTED,
     }

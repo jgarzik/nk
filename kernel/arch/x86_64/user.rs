@@ -742,6 +742,15 @@ extern "C" fn syscall_dispatch(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) 
         thread::swap_active_ef(old_ef);
         thread::object_field::<u64>(me, thread_layout::TRAP_FRAME).write(old_tf);
     }
+    // If another thread requested our termination while this syscall ran,
+    // exit cleanly now that all syscall RAII guards have dropped.
+    // SAFETY: `me` is the running thread at `PASSIVE_LEVEL` with no locks held.
+    if unsafe { thread::is_terminating(me) } {
+        // SAFETY: as above.
+        let exit_st = unsafe { thread::exit_status(me) };
+        crate::ps::user::notify_thread_exit(exit_st);
+        thread::exit();
+    }
     u8::from(force_iret)
 }
 

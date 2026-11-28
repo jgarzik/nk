@@ -65,6 +65,9 @@ pub extern "C" fn NtTerminateProcess(
         // `NtTerminateProcess(NULL, status)` terminates all OTHER threads in the
         // current process without terminating the calling thread (used by
         // `ntdll!RtlExitUserProcess` right before `NtTerminateProcess(-1, status)`).
+        let me_proc = process::PsGetCurrentProcess().cast::<u8>();
+        // SAFETY: current process is live for the duration of this syscall.
+        unsafe { user::terminate_other_threads(me_proc, exit_status) };
         return STATUS_SUCCESS;
     }
     if raw == (-1isize) as usize {
@@ -181,28 +184,65 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
         }
-        PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS
-        | PROCESS_BREAK_ON_TERMINATION_CLASS
-        | PROCESS_SESSION_INFORMATION_CLASS
-        | PROCESS_SUBSYSTEM_INFORMATION_CLASS => {
+        PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS => {
+            // SAFETY: `proc_body` is live.
+            let v = unsafe { process::user_state(proc_body) }.map_or(0u32, |s| {
+                s.default_hard_error_mode
+                    .load(core::sync::atomic::Ordering::Acquire)
+            });
+            let val = v.to_le_bytes();
+            // SAFETY: per the contract.
+            unsafe { write_info_out(information, length, return_length, &val, mode) }
+        }
+        PROCESS_BREAK_ON_TERMINATION_CLASS => {
+            // SAFETY: `proc_body` is live.
+            let v = unsafe { process::user_state(proc_body) }.map_or(0u32, |s| {
+                s.break_on_termination
+                    .load(core::sync::atomic::Ordering::Acquire)
+            });
+            let val = v.to_le_bytes();
+            // SAFETY: per the contract.
+            unsafe { write_info_out(information, length, return_length, &val, mode) }
+        }
+        PROCESS_SESSION_INFORMATION_CLASS | PROCESS_SUBSYSTEM_INFORMATION_CLASS => {
             let val = 0u32.to_le_bytes();
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
         }
         PROCESS_EXECUTE_FLAGS_CLASS => {
-            // `MEM_EXECUTE_OPTION_DISABLE | MEM_EXECUTE_OPTION_PERMANENT` (DEP enabled).
-            let val = 0x0Au32.to_le_bytes();
+            // SAFETY: `proc_body` is live.
+            let v = unsafe { process::user_state(proc_body) }.map_or(0x0Au32, |s| {
+                s.execute_flags.load(core::sync::atomic::Ordering::Acquire)
+            });
+            let val = v.to_le_bytes();
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
         }
         PROCESS_PRIORITY_CLASS => {
             // `PROCESS_PRIORITY_CLASS`: `[foreground: u8, priority_class: u8]` (NORMAL = 2).
-            let val = [0u8, 2u8];
+            // SAFETY: `proc_body` is live.
+            let packed = unsafe { process::user_state(proc_body) }.map_or(2u16 << 8, |s| {
+                s.priority_class.load(core::sync::atomic::Ordering::Acquire)
+            });
+            let val = packed.to_le_bytes();
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
         }
         PROCESS_HANDLE_COUNT_CLASS => {
-            let val = 0u32.to_le_bytes();
+            // SAFETY: `proc_body` is live.
+            let cnt = unsafe { handle::process_handle_count(proc_body) };
+            let val = cnt.to_le_bytes();
+            // SAFETY: per the contract.
+            unsafe { write_info_out(information, length, return_length, &val, mode) }
+        }
+        71 => {
+            // `ProcessRaiseUMExceptionOnInvalidHandleClose` (71).
+            // SAFETY: `proc_body` is live.
+            let v = unsafe { process::user_state(proc_body) }.map_or(0u32, |s| {
+                s.raise_on_invalid_handle_close
+                    .load(core::sync::atomic::Ordering::Acquire)
+            });
+            let val = v.to_le_bytes();
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
         }
@@ -277,18 +317,33 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
         }
         PROCESS_MITIGATION_POLICY_CLASS => {
             // Windows `PROCESS_MITIGATION_POLICY_INFORMATION` is a small fixed
-            // struct (8..=64 bytes); reject out-of-range sizes without allocating.
+            // struct (8..=64 bytes): `[Policy: u32, Flags: u32/u64, ...]`.
             if !(8..=64).contains(&length) {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let zeros = [0u8; 64];
+            // SAFETY: per the contract; read the requested `Policy` discriminant.
+            let policy = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+                Ok(p) => p as usize,
+                Err(st) => return st,
+            };
+            if policy >= user::MAX_MITIGATION_POLICIES {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let mut buf = [0u8; 64];
+            buf[0..4].copy_from_slice(&(policy as u32).to_le_bytes());
+            // SAFETY: `proc_body` is live.
+            let stored = unsafe { process::user_state(proc_body) }.map_or(0u64, |s| {
+                s.mitigation_policies[policy].load(core::sync::atomic::Ordering::Acquire)
+            });
+            let payload_len = (length as usize - 4).min(8);
+            buf[4..4 + payload_len].copy_from_slice(&stored.to_le_bytes()[..payload_len]);
             // SAFETY: per the contract.
             unsafe {
                 write_info_out(
                     information,
                     length,
                     return_length,
-                    &zeros[..length as usize],
+                    &buf[..length as usize],
                     mode,
                 )
             }
@@ -308,7 +363,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
     length: u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    let (_target, _) = match handle::reference_for(
+    let (target, _) = match handle::reference_for(
         process_handle as u64,
         Some(&raw const object::PROCESS_TYPE),
         PROCESS_SET_INFORMATION,
@@ -320,13 +375,117 @@ pub unsafe extern "C" fn NtSetInformationProcess(
     if information.is_null() && length != 0 {
         return STATUS_ACCESS_VIOLATION;
     }
+    let proc_body = target.body();
+    // SAFETY: `target` keeps `proc_body` alive.
+    let state = unsafe { process::user_state(proc_body) };
     match class {
-        PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS
-        | PROCESS_PRIORITY_CLASS
-        | PROCESS_BREAK_ON_TERMINATION_CLASS
-        | PROCESS_EXECUTE_FLAGS_CLASS
-        | PROCESS_MITIGATION_POLICY_CLASS
-        | 71 => STATUS_SUCCESS, // 71 = ProcessRaiseUMExceptionOnInvalidHandleClose
+        PROCESS_DEFAULT_HARD_ERROR_MODE_CLASS => {
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let val = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            if let Some(s) = state {
+                s.default_hard_error_mode
+                    .store(val, core::sync::atomic::Ordering::Release);
+            }
+            STATUS_SUCCESS
+        }
+        PROCESS_PRIORITY_CLASS => {
+            if length != 2 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let bytes = match unsafe { capture::read(information.cast::<[u8; 2]>(), mode) } {
+                Ok(b) => b,
+                Err(st) => return st,
+            };
+            if bytes[1] == 0 || bytes[1] > 6 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if let Some(s) = state {
+                s.priority_class.store(
+                    u16::from_le_bytes(bytes),
+                    core::sync::atomic::Ordering::Release,
+                );
+            }
+            STATUS_SUCCESS
+        }
+        PROCESS_BREAK_ON_TERMINATION_CLASS => {
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let val = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            if let Some(s) = state {
+                s.break_on_termination
+                    .store(u32::from(val != 0), core::sync::atomic::Ordering::Release);
+            }
+            STATUS_SUCCESS
+        }
+        PROCESS_EXECUTE_FLAGS_CLASS => {
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let val = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            if let Some(s) = state {
+                s.execute_flags
+                    .store(val, core::sync::atomic::Ordering::Release);
+            }
+            STATUS_SUCCESS
+        }
+        PROCESS_MITIGATION_POLICY_CLASS => {
+            if !(8..=64).contains(&length) {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut buf = [0u8; 64];
+            // SAFETY: per the contract.
+            if let Err(st) = unsafe {
+                capture::copy_from_caller(&mut buf[..length as usize], information.cast(), mode)
+            } {
+                return st;
+            }
+            let policy = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            if policy >= user::MAX_MITIGATION_POLICIES {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let mut payload = [0u8; 8];
+            let payload_len = (length as usize - 4).min(8);
+            payload[..payload_len].copy_from_slice(&buf[4..4 + payload_len]);
+            if let Some(s) = state {
+                s.mitigation_policies[policy].store(
+                    u64::from_le_bytes(payload),
+                    core::sync::atomic::Ordering::Release,
+                );
+            }
+            STATUS_SUCCESS
+        }
+        71 => {
+            // `ProcessRaiseUMExceptionOnInvalidHandleClose` (71).
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let val = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            if let Some(s) = state {
+                s.raise_on_invalid_handle_close
+                    .store(val, core::sync::atomic::Ordering::Release);
+            }
+            STATUS_SUCCESS
+        }
         _ => STATUS_NOT_IMPLEMENTED,
     }
 }
@@ -361,7 +520,12 @@ pub unsafe extern "C" fn NtQueryInformationThread(
                 let cid = thread::object_field::<[u64; 2]>(th, thread_layout::CID).read();
                 THREAD_BASIC_INFORMATION {
                     ExitStatus: if state == thread_layout::state::TERMINATED {
-                        STATUS_SUCCESS
+                        let st = thread::exit_status(th);
+                        if st == STATUS_PENDING {
+                            STATUS_SUCCESS
+                        } else {
+                            st
+                        }
                     } else {
                         STATUS_PENDING
                     },
@@ -410,9 +574,61 @@ pub unsafe extern "C" fn NtQueryInformationThread(
             unsafe { write_info_out(information, length, return_length, &val, mode) }
         }
         THREAD_HIDE_FROM_DEBUGGER_CLASS => {
-            let val = [0u8; 1];
+            // SAFETY: `th` is live.
+            let val = [u8::from(unsafe { thread::hide_from_debugger(th) })];
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
+        }
+        THREAD_IDEAL_PROCESSOR_CLASS => {
+            // SAFETY: `th` is live.
+            let val = unsafe { thread::ideal_processor(th) }.to_le_bytes();
+            // SAFETY: per the contract.
+            unsafe { write_info_out(information, length, return_length, &val, mode) }
+        }
+        THREAD_NAME_INFORMATION_CLASS => {
+            // SAFETY: `th` is live.
+            let name = unsafe { thread::name(th) };
+            let str_bytes = name.len() * 2;
+            let total = size_of::<UNICODE_STRING>() + str_bytes;
+            if !return_length.is_null() {
+                // SAFETY: per the contract.
+                if let Err(st) = unsafe { capture::write(return_length, total as u32, mode) } {
+                    return st;
+                }
+            }
+            if (length as usize) < total {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            if capture::is_user(mode) && !crate::mm::user::in_range(information.addr(), total) {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let Some(buf_va) = information.addr().checked_add(size_of::<UNICODE_STRING>()) else {
+                return STATUS_ACCESS_VIOLATION;
+            };
+            let us = UNICODE_STRING {
+                Length: str_bytes as u16,
+                MaximumLength: str_bytes as u16,
+                Buffer: core::ptr::with_exposed_provenance_mut(buf_va),
+            };
+            let mut out = Vec::new();
+            if out.try_reserve_exact(total).is_err() {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            // SAFETY: `UNICODE_STRING` is plain data.
+            out.extend_from_slice(unsafe {
+                core::slice::from_raw_parts(
+                    (&raw const us).cast::<u8>(),
+                    size_of::<UNICODE_STRING>(),
+                )
+            });
+            for unit in name {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            // SAFETY: per the contract.
+            match unsafe { capture::copy_to_caller(information, &out, mode) } {
+                Ok(()) => STATUS_SUCCESS,
+                Err(st) => st,
+            }
         }
         _ => STATUS_INVALID_INFO_CLASS,
     }

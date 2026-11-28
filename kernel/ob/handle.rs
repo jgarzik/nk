@@ -130,8 +130,36 @@ pub unsafe fn destroy_table(process: *mut u8, table: *mut HandleTable) {
     }
 }
 
+/// Close every open handle in `process`'s handle table immediately (e.g. on
+/// process termination), leaving the empty `HandleTable` in place until
+/// `destroy_table` frees it in `PROCESS_TYPE`'s delete procedure.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn close_all_handles(process: *mut u8) {
+    if process.is_null() || process == crate::ps::process::system() {
+        return;
+    }
+    // SAFETY: per the contract.
+    let Some(table) = (unsafe { process_table(process) }) else {
+        return;
+    };
+    let entries = table.0.lock().drain_all();
+    for Entry(body) in entries {
+        // SAFETY: each entry held a reference and a handle count.
+        unsafe {
+            let handles = object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize;
+            if let Some(closed) = object::type_of(body).close_procedure() {
+                closed(process.cast(), body.cast(), 1, handles);
+            }
+            object::dereference(body);
+        }
+    }
+}
+
 /// Duplicate every `OBJ_INHERIT` handle from `parent`'s handle table into
-/// `child`'s handle table.
+/// `child`'s handle table, preserving each handle's exact slot index (and thus
+/// exact numeric handle value) as Windows `ObInitProcess` does.
 ///
 /// # Safety
 /// Both `parent` and `child` are live `EPROCESS` objects with valid
@@ -153,7 +181,7 @@ pub unsafe fn inherit_handles(parent: *mut u8, child: *mut u8) -> Result<(), NTS
     let mut inherited = alloc::vec::Vec::new();
     {
         let src_guard = src.0.read();
-        for (_, h) in src_guard.iter() {
+        for (index, h) in src_guard.iter() {
             if h.attributes.inherit {
                 let target = h.object.0;
                 // SAFETY: `src` holds a reference while locked.
@@ -161,14 +189,14 @@ pub unsafe fn inherit_handles(parent: *mut u8, child: *mut u8) -> Result<(), NTS
                 if inherited.try_reserve(1).is_err() {
                     return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
-                inherited.push((held, h.granted, h.attributes));
+                inherited.push((index, held, h.granted, h.attributes));
             }
         }
     }
-    for (held, granted, attrs) in inherited {
+    for (index, held, granted, attrs) in inherited {
         let target = held.body();
-        // SAFETY: `held` keeps `target` alive while opening into `child`.
-        let _ = unsafe { open_in(child, target, granted, attrs, false) }?;
+        // SAFETY: `held` keeps `target` alive while opening into `child` at `index`.
+        let _ = unsafe { open_in_at(child, index, target, granted, attrs) }?;
     }
     Ok(())
 }
@@ -233,6 +261,15 @@ pub fn storage() -> (usize, usize) {
 /// Handles that are open in the kernel/System handle table.
 pub fn count() -> usize {
     TABLE.count()
+}
+
+/// Number of open handles in `process`'s handle table.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe fn process_handle_count(process: *mut u8) -> u32 {
+    // SAFETY: per the contract.
+    unsafe { process_table(process) }.map_or(0, |t| t.count() as u32)
 }
 
 fn status(error: HandleError) -> NTSTATUS {
@@ -333,6 +370,54 @@ pub unsafe fn open_in(
     } else {
         process_handle(index)
     })
+}
+
+/// Open a handle to `body` in `process`'s table at exact slot `index` (for
+/// `inherit_handles` to preserve exact parent handle values).
+///
+/// # Safety
+/// `process` is a live non-System `EPROCESS`; `body` is a live object the
+/// caller holds a reference to.
+unsafe fn open_in_at(
+    process: *mut u8,
+    index: usize,
+    body: *mut u8,
+    access: u32,
+    attributes: Attributes,
+) -> Result<u64, NTSTATUS> {
+    // SAFETY: per the contract.
+    let ty = unsafe { object::type_of(body) };
+    let mut granted = ty.map_generic(access);
+    if let Some(open_proc) = ty.open_procedure() {
+        // SAFETY: per the contract.
+        let count = unsafe { object::handle_count(body).load(Ordering::Acquire) } as u32;
+        // SAFETY: per `OB_OPEN_METHOD` contract.
+        let st = unsafe {
+            open_proc(
+                0,
+                nk_ntabi::io::USER_MODE,
+                process.cast(),
+                body.cast(),
+                &raw mut granted,
+                count,
+            )
+        };
+        if !nt_success(st) {
+            return Err(st);
+        }
+    }
+    // SAFETY: per the contract.
+    let handle_table = unsafe { process_table(process) }.ok_or(STATUS_INVALID_HANDLE)?;
+    let mut table = handle_table.0.lock();
+    table
+        .insert_at(index, Entry(body), granted, attributes)
+        .map_err(status)?;
+    // SAFETY: per the contract; reference and handle count updated under lock.
+    unsafe {
+        object::reference(body);
+        object::handle_count(body).fetch_add(1, Ordering::AcqRel);
+    }
+    Ok(process_handle(index))
 }
 
 /// What a handle is, besides its object: the access it was granted and
