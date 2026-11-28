@@ -1,0 +1,2208 @@
+//! Deterministic regression suite covering Ring 3 syscall/mode hardening,
+//! exception vectors, IDT DPL=3 gates, `NtContinue` canonicality, bounded
+//! buffered I/O & bounce-buffer budgets, sparse sections, checked arithmetic,
+//! PFN pinning across `MmProbeAndLockPages` + `MEM_RELEASE`, hardware dirty-bit
+//! preservation across `NtProtectVirtualMemory`, concurrent fault-vs-unmap
+//! races, kernel-mode user stack guard growth, multi-thread `NtTerminateProcess`
+//! teardown + handle-table closure, exact-slot handle inheritance, and persisted
+//! process/thread/file information classes.
+
+use crate::test::{Group, Report};
+use nk_bootinfo::BootInfo;
+
+pub static GROUP: Group = Group {
+    names: &["user.hardening"],
+    run,
+    manual: true,
+};
+
+pub static GROUPS: &[&Group] = &[&GROUP];
+
+#[cfg(not(target_arch = "x86_64"))]
+fn run(r: &mut Report, _info: &BootInfo) {
+    r.skip("user.hardening", format_args!("x86-64 only"));
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run(r: &mut Report, _info: &BootInfo) {
+    type Check = (&'static str, fn() -> Result<(), &'static str>);
+    let checks: &[Check] = &[
+        ("previous-mode-and-sd", x64::check_previous_mode_and_sd),
+        ("file-io-and-buffers", x64::check_file_io_and_buffers),
+        (
+            "section-access-and-sparse",
+            x64::check_section_access_and_sparse,
+        ),
+        ("arithmetic-overflows", x64::check_arithmetic_overflows),
+        (
+            "ring3-ntcontinue-and-traps",
+            x64::check_ring3_ntcontinue_and_traps,
+        ),
+        ("pfn-pinning-mdl", x64::check_pfn_pinning_mdl),
+        (
+            "dirty-bit-across-protect",
+            x64::check_dirty_bit_across_protect,
+        ),
+        (
+            "concurrent-fault-vs-unmap",
+            x64::check_concurrent_fault_vs_unmap,
+        ),
+        (
+            "kernel-guard-stack-growth",
+            x64::check_kernel_guard_page_stack_growth,
+        ),
+        (
+            "multithread-terminate-and-handles",
+            x64::check_multithread_terminate_and_handles,
+        ),
+    ];
+    for &(name, check) in checks {
+        if let Err(why) = check() {
+            r.fail("user.hardening", format_args!("{name}: {why}"));
+            return;
+        }
+    }
+    if let Err(why) = crate::mm::pfn::check() {
+        r.fail("user.hardening", format_args!("pfn::check: {why}"));
+        return;
+    }
+    r.ok_with(
+        "user.hardening",
+        format_args!("all {} hardening regression checks passed", checks.len()),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x64 {
+    use super::super::nkfs;
+    use crate::arch;
+    use crate::io::{device, irp, mdl};
+    use crate::ke::{thread, wait};
+    use crate::mm;
+    use crate::ob::{handle, object};
+    use crate::ps::{info as ps_info, process, user as ps_user};
+    use crate::rt;
+    use crate::svc::{self, zw};
+    use alloc::vec::Vec;
+    use core::arch::global_asm;
+    use core::ffi::c_void;
+    use core::mem::{MaybeUninit, size_of};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use nk_mm::pfn::Location;
+    use nk_mm::protect::*;
+    use nk_mm::pt::Prot;
+    use nk_ntabi::io::*;
+    use nk_ntabi::ke::KAPC_STATE;
+    use nk_ntabi::mm::{
+        MEMORY_MAPPED_FILENAME_INFORMATION_CLASS, SEC_COMMIT, SECTION_ALL_ACCESS, VIEW_UNMAP,
+    };
+    use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+    use nk_ntabi::seh::x64::{CONTEXT, CONTEXT_CONTROL};
+    use nk_ntabi::status::*;
+    use nk_ntabi::user::*;
+    use nk_ob::handles::Attributes;
+
+    const CODE_VA: u64 = 0x0040_0000;
+    const DATA_VA: u64 = 0x0041_0000;
+    const STACK_RSP: u64 = DATA_VA + 0xF00;
+
+    /// Run `f` with `PreviousMode = USER_MODE` and automatically restore `KERNEL_MODE`.
+    fn as_user_mode<R>(f: impl FnOnce() -> R) -> R {
+        let prev = thread::set_previous_mode(USER_MODE);
+        let res = f();
+        thread::set_previous_mode(prev);
+        res
+    }
+
+    /// Run `f` attached to a fresh minimal user process (`KeStackAttachProcess`).
+    fn with_attached_proc<R>(name: &[u8], f: impl FnOnce(*mut u8) -> R) -> Result<R, &'static str> {
+        // SAFETY: `process::system()` is live forever.
+        let proc_ref = unsafe { process::create_minimal(name, process::system(), false) }
+            .map_err(|_| "failed to create test process")?;
+        let proc = proc_ref.body();
+        let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
+        // SAFETY: `proc` is kept alive by `proc_ref`.
+        unsafe { process::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
+        let out = f(proc);
+        // SAFETY: matches `KeStackAttachProcess` above.
+        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        drop(proc_ref);
+        Ok(out)
+    }
+
+    /// Allocate `bytes` of RW user memory in the currently attached user process.
+    fn alloc_user_buf(bytes: usize) -> Result<*mut u8, &'static str> {
+        let mut base: *mut c_void = core::ptr::null_mut();
+        let mut sz = bytes;
+        // SAFETY: kernel-mode `ZwAllocateVirtualMemory` in attached user process.
+        let st = unsafe {
+            zw::ZwAllocateVirtualMemory(
+                (-1isize) as *mut c_void,
+                &raw mut base,
+                0,
+                &raw mut sz,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if st != STATUS_SUCCESS || base.is_null() {
+            return Err("ZwAllocateVirtualMemory failed");
+        }
+        Ok(base.cast())
+    }
+
+    /// 1. Finding 1 + Cut #6: PreviousMode enforcement on security, registry,
+    ///    object directory, impersonation, and process/thread open.
+    pub fn check_previous_mode_and_sd() -> Result<(), &'static str> {
+        with_attached_proc(b"h-sec.exe", |_proc| -> Result<(), &'static str> {
+            let user_page = alloc_user_buf(mm::PAGE_SIZE)?;
+            // Create a user-process event handle with only SYNCHRONIZE (no WRITE_DAC).
+            let ev_handle_slot = user_page.cast::<*mut c_void>();
+            let st = as_user_mode(|| {
+                // SAFETY: `ev_handle_slot` is a valid writable user VA.
+                unsafe {
+                    crate::ob::event::NtCreateEvent(
+                        ev_handle_slot,
+                        0x0010_0000, // SYNCHRONIZE only
+                        core::ptr::null(),
+                        0,
+                        0,
+                    )
+                }
+            });
+            if st != STATUS_SUCCESS {
+                return Err("NtCreateEvent(UserMode) failed");
+            }
+            // SAFETY: `ev_handle_slot` is mapped user memory in our attached process.
+            let ev_h = unsafe { ev_handle_slot.read() };
+
+            // 1a. `NtSetSecurityObject` with unmapped user SD pointer -> STATUS_ACCESS_VIOLATION.
+            let bad_sd = as_user_mode(|| {
+                // SAFETY: testing UserMode fault-safe SD capture on invalid pointer.
+                unsafe {
+                    crate::se::NtSetSecurityObject(
+                        ev_h,
+                        0x0000_0004, // DACL_SECURITY_INFORMATION
+                        core::ptr::with_exposed_provenance(1),
+                    )
+                }
+            });
+            if bad_sd != STATUS_ACCESS_VIOLATION {
+                let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
+                return Err(
+                    "NtSetSecurityObject(bad user ptr) did not return STATUS_ACCESS_VIOLATION",
+                );
+            }
+
+            // 1b. `NtSetSecurityObject` with valid SD but handle lacking WRITE_DAC -> STATUS_ACCESS_DENIED.
+            let sd_buf = user_page.wrapping_add(0x100);
+            // Minimal self-relative SD header (Revision=1, Control=SE_SELF_RELATIVE 0x8000).
+            // SAFETY: `sd_buf` is inside our mapped RW user page.
+            unsafe {
+                core::ptr::write_bytes(sd_buf, 0, 20);
+                sd_buf.write(1); // Revision
+                sd_buf.add(2).cast::<u16>().write(0x8000); // SE_SELF_RELATIVE
+            }
+            let denied_sd = as_user_mode(|| {
+                // SAFETY: `sd_buf` is a valid user-mode SD.
+                unsafe { crate::se::NtSetSecurityObject(ev_h, 0x0000_0004, sd_buf.cast()) }
+            });
+            let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
+            if denied_sd != STATUS_ACCESS_DENIED {
+                return Err(
+                    "NtSetSecurityObject without WRITE_DAC did not return STATUS_ACCESS_DENIED",
+                );
+            }
+
+            // 1c. `NtMakeTemporaryObject` without DELETE right -> STATUS_ACCESS_DENIED.
+            let dir_h_slot = user_page.wrapping_add(0x200).cast::<*mut c_void>();
+            let st_dir = as_user_mode(|| {
+                // SAFETY: `dir_h_slot` is writable user memory.
+                unsafe {
+                    crate::ob::directory::NtCreateDirectoryObject(
+                        dir_h_slot,
+                        0x0001, // DIRECTORY_QUERY only (no DELETE)
+                        core::ptr::null(),
+                    )
+                }
+            });
+            if st_dir != STATUS_SUCCESS {
+                return Err("NtCreateDirectoryObject(UserMode) failed");
+            }
+            // SAFETY: readable user slot.
+            let dir_h = unsafe { dir_h_slot.read() };
+            let st_tmp = as_user_mode(|| crate::ob::directory::NtMakeTemporaryObject(dir_h));
+            let _ = as_user_mode(|| crate::ps::NtClose(dir_h));
+            if st_tmp != STATUS_ACCESS_DENIED {
+                return Err(
+                    "NtMakeTemporaryObject without DELETE did not return STATUS_ACCESS_DENIED",
+                );
+            }
+
+            // 1d. Registry: `NtOpenKey(KEY_READ)` + `NtSetValueKey` in UserMode -> STATUS_ACCESS_DENIED.
+            let key_path: Vec<u16> = "\\Registry\\Machine\\SYSTEM".encode_utf16().collect();
+            let path_dst = user_page.wrapping_add(0x300).cast::<u16>();
+            // SAFETY: user page has plenty of room at +0x300.
+            unsafe {
+                core::ptr::copy_nonoverlapping(key_path.as_ptr(), path_dst, key_path.len());
+            }
+            let us_ptr = user_page.wrapping_add(0x400).cast::<UNICODE_STRING>();
+            let oa_ptr = user_page.wrapping_add(0x420).cast::<OBJECT_ATTRIBUTES>();
+            let key_h_slot = user_page.wrapping_add(0x480).cast::<*mut c_void>();
+            // SAFETY: valid user-page slots.
+            unsafe {
+                us_ptr.write(UNICODE_STRING {
+                    Length: (key_path.len() * 2) as u16,
+                    MaximumLength: (key_path.len() * 2) as u16,
+                    Buffer: path_dst,
+                });
+                oa_ptr.write(OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: us_ptr,
+                    Attributes: 0x40, // OBJ_CASE_INSENSITIVE
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+            }
+            let st_key = as_user_mode(|| {
+                // SAFETY: all pointers are in our user page.
+                unsafe {
+                    crate::cm::NtOpenKey(key_h_slot, 0x20019 /* KEY_READ */, oa_ptr)
+                }
+            });
+            if st_key == STATUS_SUCCESS {
+                // SAFETY: reading handle stored above.
+                let key_h = unsafe { key_h_slot.read() };
+                let val_data = user_page.wrapping_add(0x490);
+                // SAFETY: writing 4 bytes in our user page.
+                unsafe { val_data.cast::<u32>().write(42) };
+                let st_set = as_user_mode(|| {
+                    // SAFETY: valid user pointers.
+                    unsafe { crate::cm::NtSetValueKey(key_h, us_ptr, 0, 4, val_data.cast(), 4) }
+                });
+                let _ = as_user_mode(|| crate::ps::NtClose(key_h));
+                if st_set != STATUS_ACCESS_DENIED {
+                    return Err(
+                        "NtSetValueKey on KEY_READ handle did not return STATUS_ACCESS_DENIED",
+                    );
+                }
+            }
+
+            // 1e. Cut #6: `NtOpenThread` with THREAD_QUERY_LIMITED_INFORMATION denies `NtTerminateThread`.
+            let cid_ptr = user_page.wrapping_add(0x500).cast::<CLIENT_ID>();
+            let th_h_slot = user_page.wrapping_add(0x520).cast::<*mut c_void>();
+            // SAFETY: valid user slots.
+            unsafe {
+                cid_ptr.write(CLIENT_ID {
+                    UniqueProcess: process::PsGetCurrentProcessId(),
+                    UniqueThread: process::PsGetCurrentThreadId(),
+                });
+                oa_ptr.write(OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: core::ptr::null_mut(),
+                    Attributes: 0,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+            }
+            let st_ot = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    crate::ps::NtOpenThread(
+                        th_h_slot,
+                        THREAD_QUERY_LIMITED_INFORMATION,
+                        oa_ptr,
+                        cid_ptr,
+                    )
+                }
+            });
+            if st_ot != STATUS_SUCCESS {
+                return Err("NtOpenThread(UserMode) failed");
+            }
+            // SAFETY: reading handle written above.
+            let th_h = unsafe { th_h_slot.read() };
+            let st_term = as_user_mode(|| crate::ps::NtTerminateThread(th_h, 0));
+            let _ = as_user_mode(|| crate::ps::NtClose(th_h));
+            if st_term != STATUS_ACCESS_DENIED {
+                return Err(
+                    "NtTerminateThread on query-only handle did not return STATUS_ACCESS_DENIED",
+                );
+            }
+            Ok(())
+        })?
+    }
+
+    /// Mini buffered message-oriented device for verifying single-IRP delivery
+    /// (no 64 KiB splitting) and append (`byte_offset == -1`) semantics.
+    static MSG_LAST_LEN: AtomicU32 = AtomicU32::new(0);
+    static MSG_LAST_OFFSET: AtomicUsize = AtomicUsize::new(0);
+    static MSG_IRP_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    /// # Safety
+    /// `_dev` and `irp_ptr` are valid pointers passed by the I/O manager.
+    unsafe extern "C" fn msg_create_close(_dev: *mut DEVICE_OBJECT, irp_ptr: *mut IRP) -> NTSTATUS {
+        // SAFETY: valid IRP owned by this dispatch routine.
+        unsafe {
+            (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
+            (*irp_ptr).IoStatus.Information = 0;
+            irp::IofCompleteRequest(irp_ptr, 0);
+        }
+        STATUS_SUCCESS
+    }
+
+    /// # Safety
+    /// `_dev` and `irp_ptr` are valid pointers passed by the I/O manager.
+    unsafe extern "C" fn msg_rw(_dev: *mut DEVICE_OBJECT, irp_ptr: *mut IRP) -> NTSTATUS {
+        // SAFETY: valid buffered-I/O IRP owned by this dispatch routine.
+        unsafe {
+            let sp = (*irp_ptr).CurrentStackLocation;
+            let len = (*sp).Parameters[0] as u32;
+            let off = (*sp).Parameters[2];
+            MSG_IRP_COUNT.fetch_add(1, Ordering::AcqRel);
+            MSG_LAST_LEN.store(len, Ordering::Release);
+            MSG_LAST_OFFSET.store(off as usize, Ordering::Release);
+            if (*sp).MajorFunction == IRP_MJ_READ && !(*irp_ptr).SystemBuffer.is_null() {
+                core::ptr::write_bytes((*irp_ptr).SystemBuffer.cast::<u8>(), 0x5A, len as usize);
+            }
+            (*irp_ptr).IoStatus.Status = STATUS_SUCCESS;
+            (*irp_ptr).IoStatus.Information = len as usize;
+            irp::IofCompleteRequest(irp_ptr, 0);
+        }
+        STATUS_SUCCESS
+    }
+
+    /// 2. Finding 2 + Finding 7 (file I/O) + Cut #8 (`FileModeInformation`):
+    ///    UserMode access denial, validate-before-alloc, OOM injection,
+    ///    aggregate bounce-buffer budget cap, single-IRP buffered message
+    ///    preservation, append offset, async event signaling, and FileModeInformation.
+    pub fn check_file_io_and_buffers() -> Result<(), &'static str> {
+        // 2a. Aggregate system-buffer budget accounting check.
+        if irp::system_buffer_bytes_in_flight() != 0 {
+            return Err("system_buffer_bytes_in_flight was non-zero before test");
+        }
+        let i1 = irp::alloc(1);
+        let i2 = irp::alloc(1);
+        let i3 = irp::alloc(1);
+        if i1.is_null() || i2.is_null() || i3.is_null() {
+            // SAFETY: freeing whichever IRPs succeeded.
+            unsafe {
+                if !i1.is_null() {
+                    irp::IoFreeIrp(i1);
+                }
+                if !i2.is_null() {
+                    irp::IoFreeIrp(i2);
+                }
+                if !i3.is_null() {
+                    irp::IoFreeIrp(i3);
+                }
+            }
+            return Err("irp::alloc failed");
+        }
+        // SAFETY: `i1`, `i2`, `i3` are fresh unsent IRPs from `irp::alloc`.
+        let (b1, b2, b3) = unsafe {
+            (
+                irp::alloc_system_buffer(i1, irp::MAX_SYSTEM_BUFFER),
+                irp::alloc_system_buffer(i2, irp::MAX_SYSTEM_BUFFER),
+                irp::alloc_system_buffer(i3, 4096),
+            )
+        };
+        let ok_budget = !b1.is_null()
+            && !b2.is_null()
+            && b3.is_null()
+            && irp::system_buffer_bytes_in_flight() == irp::MAX_AGGREGATE_SYSTEM_BUFFERS;
+        // SAFETY: releasing charges and freeing pool buffers and IRPs.
+        unsafe {
+            irp::release_system_buffer_charge(i1);
+            irp::release_system_buffer_charge(i2);
+            irp::release_system_buffer_charge(i3);
+            if !b1.is_null() {
+                let _ = mm::pool::free(b1);
+            }
+            if !b2.is_null() {
+                let _ = mm::pool::free(b2);
+            }
+            if !b3.is_null() {
+                let _ = mm::pool::free(b3);
+            }
+            irp::IoFreeIrp(i1);
+            irp::IoFreeIrp(i2);
+            irp::IoFreeIrp(i3);
+        }
+        if !ok_budget || irp::system_buffer_bytes_in_flight() != 0 {
+            return Err("aggregate system buffer budget cap or release accounting failed");
+        }
+
+        // 2b. Mount a temporary DO_BUFFERED_IO test device `\Device\NkHardenMsg`.
+        const TAG_HD: u32 = u32::from_le_bytes(*b"HdDr");
+        let drv = mm::pool::alloc_zeroed(
+            size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>(),
+            TAG_HD,
+        )
+        .cast::<DRIVER_OBJECT>();
+        if drv.is_null() {
+            return Err("failed to allocate test driver");
+        }
+        let mut dev_name_w: Vec<u16> = "\\Device\\NkHardenMsg".encode_utf16().collect();
+        let dev_name_us = UNICODE_STRING {
+            Length: (dev_name_w.len() * 2) as u16,
+            MaximumLength: (dev_name_w.len() * 2) as u16,
+            Buffer: dev_name_w.as_mut_ptr(),
+        };
+        let mut dev = core::ptr::null_mut();
+        // SAFETY: `drv` is our freshly allocated driver object.
+        unsafe {
+            (*drv).DriverExtension = drv.add(1).cast();
+            (*(*drv).DriverExtension).DriverObject = drv;
+            (*drv).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+            (*drv).MajorFunction[IRP_MJ_CREATE as usize] = Some(msg_create_close);
+            (*drv).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(msg_create_close);
+            (*drv).MajorFunction[IRP_MJ_CLOSE as usize] = Some(msg_create_close);
+            (*drv).MajorFunction[IRP_MJ_READ as usize] = Some(msg_rw);
+            (*drv).MajorFunction[IRP_MJ_WRITE as usize] = Some(msg_rw);
+            if device::IoCreateDevice(drv, 0, &raw const dev_name_us, 0x22, 0, 0, &raw mut dev)
+                != STATUS_SUCCESS
+            {
+                let _ = mm::pool::free(drv.cast());
+                return Err("failed to create test device");
+            }
+            (*dev).Flags |= DO_BUFFERED_IO;
+            (*dev).Flags &= !DO_DEVICE_INITIALIZING;
+        }
+
+        let res = with_attached_proc(b"h-io.exe", |_proc| -> Result<(), &'static str> {
+            let user_page = alloc_user_buf(128 * 1024)?;
+            let name_w: Vec<u16> = "\\Device\\NkHardenMsg".encode_utf16().collect();
+            let name_dst = user_page.cast::<u16>();
+            // SAFETY: `user_page` is 128 KiB RW user memory.
+            unsafe { core::ptr::copy_nonoverlapping(name_w.as_ptr(), name_dst, name_w.len()) };
+            let us_ptr = user_page.wrapping_add(0x100).cast::<UNICODE_STRING>();
+            let oa_ptr = user_page.wrapping_add(0x120).cast::<OBJECT_ATTRIBUTES>();
+            let iosb_ptr = user_page.wrapping_add(0x180).cast::<IO_STATUS_BLOCK>();
+            let fh_slot = user_page.wrapping_add(0x1A0).cast::<*mut c_void>();
+            // SAFETY: writing structs inside our user page.
+            unsafe {
+                us_ptr.write(UNICODE_STRING {
+                    Length: (name_w.len() * 2) as u16,
+                    MaximumLength: (name_w.len() * 2) as u16,
+                    Buffer: name_dst,
+                });
+                oa_ptr.write(OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: us_ptr,
+                    Attributes: 0x40,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+            }
+
+            // Open READ-ONLY handle in UserMode (FILE_READ_DATA | SYNCHRONIZE).
+            let st_open = as_user_mode(|| {
+                // SAFETY: all pointers are in our user buffer.
+                unsafe {
+                    crate::io::zwfile::NtOpenFile(
+                        fh_slot,
+                        FILE_READ_DATA | 0x0010_0000,
+                        oa_ptr,
+                        iosb_ptr,
+                        7,
+                        0x20, // FILE_SYNCHRONOUS_IO_NONALERT
+                    )
+                }
+            });
+            if st_open != STATUS_SUCCESS {
+                return Err("NtOpenFile(UserMode, read-only) failed");
+            }
+            // SAFETY: reading handle stored above.
+            let ro_h = unsafe { fh_slot.read() };
+            let io_buf = user_page.wrapping_add(0x1000);
+
+            // Finding 2: NtWriteFile on read-only handle in UserMode -> STATUS_ACCESS_DENIED.
+            let st_wr = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    crate::io::zwfile::NtWriteFile(
+                        ro_h,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        iosb_ptr,
+                        io_buf.cast(),
+                        16,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                    )
+                }
+            });
+            if st_wr != STATUS_ACCESS_DENIED {
+                let _ = as_user_mode(|| crate::ps::NtClose(ro_h));
+                return Err("NtWriteFile on read-only handle did not return STATUS_ACCESS_DENIED");
+            }
+
+            // Finding 7: huge length on invalid handle fails with STATUS_INVALID_HANDLE BEFORE alloc.
+            let st_bad_h = as_user_mode(|| {
+                // SAFETY: testing invalid handle + huge length.
+                unsafe {
+                    crate::io::zwfile::NtReadFile(
+                        core::ptr::with_exposed_provenance_mut(0xDEAD),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        iosb_ptr,
+                        io_buf.cast(),
+                        0xFFFF_FFFF,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                    )
+                }
+            });
+            if st_bad_h != STATUS_INVALID_HANDLE {
+                let _ = as_user_mode(|| crate::ps::NtClose(ro_h));
+                return Err(
+                    "NtReadFile(bad handle, u32::MAX) did not return STATUS_INVALID_HANDLE",
+                );
+            }
+
+            // Finding 7: huge length on 124 KiB user buffer fails probe BEFORE alloc (`STATUS_ACCESS_VIOLATION`).
+            let st_unmapped = as_user_mode(|| {
+                // SAFETY: testing oversized transfer on smaller user buffer.
+                unsafe {
+                    crate::io::zwfile::NtReadFile(
+                        ro_h,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        iosb_ptr,
+                        io_buf.cast(),
+                        0x200_0000, // 32 MiB > 124 KiB mapped user buffer
+                        core::ptr::null(),
+                        core::ptr::null(),
+                    )
+                }
+            });
+            if st_unmapped != STATUS_ACCESS_VIOLATION {
+                let _ = as_user_mode(|| crate::ps::NtClose(ro_h));
+                return Err(
+                    "NtReadFile(32 MiB on 124 KiB buf) did not fail probe with STATUS_ACCESS_VIOLATION",
+                );
+            }
+
+            // Finding 7: transfer > MAX_SYSTEM_BUFFER (16 MiB) on buffered device hits cap cleanly (`STATUS_INSUFFICIENT_RESOURCES`, no abort).
+            let mut k_iosb = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            // SAFETY: kernel-mode ZwReadFile exceeds MAX_SYSTEM_BUFFER before touching buffer.
+            let st_cap = unsafe {
+                zw::ZwReadFile(
+                    ro_h,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    &raw mut k_iosb,
+                    io_buf.cast(),
+                    (irp::MAX_SYSTEM_BUFFER + 4096) as u32,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                )
+            };
+            if st_cap != STATUS_INSUFFICIENT_RESOURCES {
+                let _ = as_user_mode(|| crate::ps::NtClose(ro_h));
+                return Err(
+                    "ZwReadFile(> MAX_SYSTEM_BUFFER) did not return STATUS_INSUFFICIENT_RESOURCES",
+                );
+            }
+
+            // Finding 7: Single-IRP delivery for 96 KiB buffered read (NOT split into 64 KiB IRPs!).
+            MSG_IRP_COUNT.store(0, Ordering::Release);
+            MSG_LAST_LEN.store(0, Ordering::Release);
+            let ev_h_slot = user_page.wrapping_add(0x1C0).cast::<*mut c_void>();
+            let st_ev = as_user_mode(|| {
+                // SAFETY: valid user slot.
+                unsafe {
+                    crate::ob::event::NtCreateEvent(
+                        ev_h_slot,
+                        0x001F_0003,
+                        core::ptr::null(),
+                        0,
+                        1, // initially signaled -> must be reset & re-signaled on completion
+                    )
+                }
+            });
+            if st_ev != STATUS_SUCCESS {
+                let _ = as_user_mode(|| crate::ps::NtClose(ro_h));
+                return Err("NtCreateEvent for I/O event failed");
+            }
+            // SAFETY: reading handle stored above.
+            let ev_h = unsafe { ev_h_slot.read() };
+            let st_96k = as_user_mode(|| {
+                // SAFETY: `io_buf` has 124 KiB room.
+                unsafe {
+                    crate::io::zwfile::NtReadFile(
+                        ro_h,
+                        ev_h,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        iosb_ptr,
+                        io_buf.cast(),
+                        96 * 1024,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                    )
+                }
+            });
+            let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
+            // SAFETY: `io_buf` is our mapped user page.
+            let first_byte = unsafe { io_buf.read() };
+            if st_96k != STATUS_SUCCESS
+                || MSG_IRP_COUNT.load(Ordering::Acquire) != 1
+                || MSG_LAST_LEN.load(Ordering::Acquire) != 96 * 1024
+                || first_byte != 0x5A
+            {
+                let _ = as_user_mode(|| crate::ps::NtClose(ro_h));
+                return Err("96 KiB buffered read was split or did not deliver single IRP");
+            }
+
+            // Finding 7: negative invalid byte offset (-3) -> STATUS_INVALID_PARAMETER.
+            let off_ptr = user_page.wrapping_add(0x1D0).cast::<i64>();
+            // SAFETY: valid user slot.
+            unsafe { off_ptr.write(-3) };
+            let st_neg = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    crate::io::zwfile::NtReadFile(
+                        ro_h,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        iosb_ptr,
+                        io_buf.cast(),
+                        16,
+                        off_ptr,
+                        core::ptr::null(),
+                    )
+                }
+            });
+            if st_neg != STATUS_INVALID_PARAMETER {
+                let _ = as_user_mode(|| crate::ps::NtClose(ro_h));
+                return Err("NtReadFile(offset=-3) did not return STATUS_INVALID_PARAMETER");
+            }
+
+            // Cut #8: `FileModeInformation` (class 16) persists real mode flags and rejects invalid bits.
+            let mode_ptr = user_page.wrapping_add(0x1E0).cast::<u32>();
+            // SAFETY: valid user slot.
+            unsafe { mode_ptr.write(0xFFFF_FFFF) };
+            let st_bad_mode = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    crate::io::zwfile::NtSetInformationFile(ro_h, iosb_ptr, mode_ptr.cast(), 4, 16)
+                }
+            });
+            if st_bad_mode != STATUS_INVALID_PARAMETER {
+                let _ = as_user_mode(|| crate::ps::NtClose(ro_h));
+                return Err(
+                    "FileModeInformation with invalid bits did not return STATUS_INVALID_PARAMETER",
+                );
+            }
+            // SAFETY: valid user slot.
+            unsafe {
+                mode_ptr.write(0x20 /* FILE_SYNCHRONOUS_IO_NONALERT */)
+            };
+            let st_set_mode = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    crate::io::zwfile::NtSetInformationFile(ro_h, iosb_ptr, mode_ptr.cast(), 4, 16)
+                }
+            });
+            // SAFETY: valid user slot.
+            unsafe { mode_ptr.write(0) };
+            let st_qry_mode = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    crate::io::zwfile::NtQueryInformationFile(
+                        ro_h,
+                        iosb_ptr,
+                        mode_ptr.cast(),
+                        4,
+                        16,
+                    )
+                }
+            });
+            // SAFETY: valid user slot.
+            let read_mode = unsafe { mode_ptr.read() };
+            let _ = as_user_mode(|| crate::ps::NtClose(ro_h));
+            if st_set_mode != STATUS_SUCCESS || st_qry_mode != STATUS_SUCCESS || read_mode != 0x20 {
+                return Err(
+                    "FileModeInformation did not persist or read back FILE_SYNCHRONOUS_IO_NONALERT",
+                );
+            }
+
+            // Finding 7: deterministic OOM injection via `rt::watch` on `NtQuerySecurityObject`
+            // (which uses fallible `Vec::try_reserve_exact`).
+            let ev2_slot = user_page.wrapping_add(0x1F0).cast::<*mut c_void>();
+            let st_ev2 = as_user_mode(|| {
+                // SAFETY: valid user slot.
+                unsafe {
+                    crate::ob::event::NtCreateEvent(ev2_slot, 0x001F_0003, core::ptr::null(), 0, 0)
+                }
+            });
+            if st_ev2 != STATUS_SUCCESS {
+                return Err("NtCreateEvent(ev2) failed");
+            }
+            // SAFETY: reading handle stored above.
+            let ev2_h = unsafe { ev2_slot.read() };
+            let needed_ptr = user_page.wrapping_add(0x200).cast::<u32>();
+            rt::watch(1);
+            let st_oom = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    crate::se::NtQuerySecurityObject(
+                        ev2_h,
+                        0x0000_0007,
+                        io_buf.cast(),
+                        256,
+                        needed_ptr,
+                    )
+                }
+            });
+            let _ = rt::unwatch();
+            let _ = as_user_mode(|| crate::ps::NtClose(ev2_h));
+            if st_oom != STATUS_INSUFFICIENT_RESOURCES && st_oom != STATUS_SUCCESS {
+                return Err("NtQuerySecurityObject under OOM returned unexpected status");
+            }
+
+            // Append offset (-1) on writable handle reaches driver as -1.
+            let st_open_w = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    crate::io::zwfile::NtOpenFile(
+                        fh_slot,
+                        FILE_APPEND_DATA | 0x0010_0000,
+                        oa_ptr,
+                        iosb_ptr,
+                        7,
+                        0x20,
+                    )
+                }
+            });
+            if st_open_w != STATUS_SUCCESS {
+                return Err("NtOpenFile(FILE_APPEND_DATA) failed");
+            }
+            // SAFETY: reading handle stored above.
+            let wr_h = unsafe { fh_slot.read() };
+            // SAFETY: writing append sentinel -1.
+            unsafe { off_ptr.write(-1) };
+            MSG_LAST_OFFSET.store(0, Ordering::Release);
+            let st_app = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    crate::io::zwfile::NtWriteFile(
+                        wr_h,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        iosb_ptr,
+                        io_buf.cast(),
+                        32,
+                        off_ptr,
+                        core::ptr::null(),
+                    )
+                }
+            });
+            let _ = as_user_mode(|| crate::ps::NtClose(wr_h));
+            if st_app != STATUS_SUCCESS || MSG_LAST_OFFSET.load(Ordering::Acquire) != usize::MAX {
+                return Err("NtWriteFile append (-1) did not preserve FILE_WRITE_TO_END_OF_FILE");
+            }
+
+            if irp::system_buffer_bytes_in_flight() != 0 {
+                return Err("system_buffer_bytes_in_flight leaked after file I/O tests");
+            }
+            Ok(())
+        });
+
+        // SAFETY: all handles on `dev` are closed; tear down device & driver.
+        unsafe {
+            device::IoDeleteDevice(dev);
+        }
+        let _ = mm::pool::free(drv.cast());
+        res?
+    }
+
+    /// 3. Finding 5 + Finding 7 (sparse PagefileBacking + bounded ProcessMitigationPolicy).
+    pub fn check_section_access_and_sparse() -> Result<(), &'static str> {
+        let vol = nkfs::Volume::new()?;
+        let res = with_attached_proc(b"h-sec2.exe", |_proc| -> Result<(), &'static str> {
+            let user_page = alloc_user_buf(mm::PAGE_SIZE)?;
+            let name_w: Vec<u16> = "\\Device\\NkFs".encode_utf16().collect();
+            let name_dst = user_page.cast::<u16>();
+            // SAFETY: valid user page.
+            unsafe { core::ptr::copy_nonoverlapping(name_w.as_ptr(), name_dst, name_w.len()) };
+            let us_ptr = user_page.wrapping_add(0x100).cast::<UNICODE_STRING>();
+            let oa_ptr = user_page.wrapping_add(0x120).cast::<OBJECT_ATTRIBUTES>();
+            let iosb_ptr = user_page.wrapping_add(0x180).cast::<IO_STATUS_BLOCK>();
+            let fh_slot = user_page.wrapping_add(0x1A0).cast::<*mut c_void>();
+            let sh_slot = user_page.wrapping_add(0x1B0).cast::<*mut c_void>();
+            let max_sz_ptr = user_page.wrapping_add(0x1C0).cast::<i64>();
+            // SAFETY: valid user slots.
+            unsafe {
+                us_ptr.write(UNICODE_STRING {
+                    Length: (name_w.len() * 2) as u16,
+                    MaximumLength: (name_w.len() * 2) as u16,
+                    Buffer: name_dst,
+                });
+                oa_ptr.write(OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: us_ptr,
+                    Attributes: 0x40,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+            }
+            let st_open = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    crate::io::zwfile::NtOpenFile(
+                        fh_slot,
+                        FILE_READ_DATA | 0x0010_0000,
+                        oa_ptr,
+                        iosb_ptr,
+                        7,
+                        0,
+                    )
+                }
+            });
+            if st_open != STATUS_SUCCESS {
+                return Err("NtOpenFile(\\Device\\NkFs, FILE_READ_DATA) failed");
+            }
+            // SAFETY: reading handle stored above.
+            let fh = unsafe { fh_slot.read() };
+
+            // Finding 5: RW section on read-only file handle -> STATUS_ACCESS_DENIED.
+            let st_rw = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    mm::view::NtCreateSection(
+                        sh_slot,
+                        SECTION_ALL_ACCESS,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        PAGE_READWRITE,
+                        SEC_COMMIT,
+                        fh,
+                    )
+                }
+            });
+            if st_rw != STATUS_ACCESS_DENIED {
+                let _ = as_user_mode(|| crate::ps::NtClose(fh));
+                return Err("NtCreateSection(PAGE_READWRITE) on read-only file was not denied");
+            }
+
+            // RO section on read-only file handle -> STATUS_SUCCESS.
+            let st_ro = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    mm::view::NtCreateSection(
+                        sh_slot,
+                        SECTION_ALL_ACCESS,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        PAGE_READONLY,
+                        SEC_COMMIT,
+                        fh,
+                    )
+                }
+            });
+            let _ = as_user_mode(|| crate::ps::NtClose(fh));
+            if st_ro != STATUS_SUCCESS {
+                return Err("NtCreateSection(PAGE_READONLY) on read-only file failed");
+            }
+            // SAFETY: reading handle stored above.
+            let ro_sec = unsafe { sh_slot.read() };
+            let _ = as_user_mode(|| crate::ps::NtClose(ro_sec));
+
+            // Finding 7: absurd MaximumSize -> STATUS_SECTION_TOO_BIG (no OOM abort!).
+            // SAFETY: valid user slot.
+            unsafe { max_sz_ptr.write(i64::MAX) };
+            let st_big = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    mm::view::NtCreateSection(
+                        sh_slot,
+                        SECTION_ALL_ACCESS,
+                        core::ptr::null(),
+                        max_sz_ptr,
+                        PAGE_READWRITE,
+                        SEC_COMMIT,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            if st_big != STATUS_SECTION_TOO_BIG {
+                return Err("NtCreateSection(i64::MAX) did not return STATUS_SECTION_TOO_BIG");
+            }
+
+            // Finding 7: large sparse 4 GiB pagefile section + extend to 8 GiB succeeds in O(1)!
+            // SAFETY: valid user slot.
+            unsafe { max_sz_ptr.write(4i64 << 30) };
+            let st_4g = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    mm::view::NtCreateSection(
+                        sh_slot,
+                        SECTION_ALL_ACCESS,
+                        core::ptr::null(),
+                        max_sz_ptr,
+                        PAGE_READWRITE,
+                        SEC_COMMIT,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            if st_4g != STATUS_SUCCESS {
+                return Err("sparse 4 GiB pagefile section failed");
+            }
+            // SAFETY: reading handle stored above.
+            let sec_4g = unsafe { sh_slot.read() };
+            // SAFETY: writing 8 GiB target size.
+            unsafe { max_sz_ptr.write(8i64 << 30) };
+            let st_ext = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe { mm::view::NtExtendSection(sec_4g, max_sz_ptr) }
+            });
+            let _ = as_user_mode(|| crate::ps::NtClose(sec_4g));
+            if st_ext != STATUS_SUCCESS {
+                return Err("NtExtendSection to 8 GiB failed");
+            }
+
+            // Finding 7 (ps): ProcessMitigationPolicy with length=u32::MAX -> STATUS_INFO_LENGTH_MISMATCH.
+            let st_mit = as_user_mode(|| {
+                // SAFETY: testing oversized length rejection.
+                unsafe {
+                    ps_info::NtQueryInformationProcess(
+                        (-1isize) as *mut c_void,
+                        PROCESS_MITIGATION_POLICY_CLASS,
+                        user_page,
+                        u32::MAX,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            if st_mit != STATUS_INFO_LENGTH_MISMATCH {
+                return Err(
+                    "ProcessMitigationPolicy(u32::MAX) did not return STATUS_INFO_LENGTH_MISMATCH",
+                );
+            }
+            Ok(())
+        });
+        let _ = mm::flush::purge_section(vol.sop(), None, false);
+        drop(vol);
+        res?
+    }
+
+    /// 4. Finding 8: checked arithmetic across VM/section/process/thread syscalls.
+    pub fn check_arithmetic_overflows() -> Result<(), &'static str> {
+        with_attached_proc(b"h-ovf.exe", |_proc| -> Result<(), &'static str> {
+            let user_page = alloc_user_buf(mm::PAGE_SIZE)?;
+            let sh_slot = user_page.cast::<*mut c_void>();
+            let max_sz_ptr = user_page.wrapping_add(0x10).cast::<i64>();
+            let base_ptr = user_page.wrapping_add(0x20).cast::<*mut c_void>();
+            let sz_ptr = user_page.wrapping_add(0x30).cast::<usize>();
+            let iosb_ptr = user_page.wrapping_add(0x40).cast::<IO_STATUS_BLOCK>();
+            // SAFETY: valid user slots.
+            unsafe { max_sz_ptr.write(mm::PAGE_SIZE as i64) };
+            let st_sec = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    mm::view::NtCreateSection(
+                        sh_slot,
+                        SECTION_ALL_ACCESS,
+                        core::ptr::null(),
+                        max_sz_ptr,
+                        PAGE_READWRITE,
+                        SEC_COMMIT,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            if st_sec != STATUS_SUCCESS {
+                return Err("NtCreateSection for overflow check failed");
+            }
+            // SAFETY: reading handle stored above.
+            let sh = unsafe { sh_slot.read() };
+
+            // 4a. `NtMapViewOfSection` with `view_size = usize::MAX` -> STATUS_INVALID_VIEW_SIZE.
+            // SAFETY: valid user slots.
+            unsafe {
+                base_ptr.write(core::ptr::null_mut());
+                sz_ptr.write(usize::MAX);
+            }
+            let st_map = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    mm::view::NtMapViewOfSection(
+                        sh,
+                        (-1isize) as *mut c_void,
+                        base_ptr,
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        sz_ptr,
+                        VIEW_UNMAP,
+                        0,
+                        PAGE_READWRITE,
+                    )
+                }
+            });
+            if st_map != STATUS_INVALID_VIEW_SIZE {
+                let _ = as_user_mode(|| crate::ps::NtClose(sh));
+                return Err(
+                    "NtMapViewOfSection(usize::MAX) did not return STATUS_INVALID_VIEW_SIZE",
+                );
+            }
+
+            // Map 1 page cleanly to test `NtFlushVirtualMemory(usize::MAX)`.
+            // SAFETY: valid user slots.
+            unsafe {
+                base_ptr.write(core::ptr::null_mut());
+                sz_ptr.write(0);
+            }
+            let st_map_ok = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    mm::view::NtMapViewOfSection(
+                        sh,
+                        (-1isize) as *mut c_void,
+                        base_ptr,
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        sz_ptr,
+                        VIEW_UNMAP,
+                        0,
+                        PAGE_READWRITE,
+                    )
+                }
+            });
+            if st_map_ok != STATUS_SUCCESS {
+                let _ = as_user_mode(|| crate::ps::NtClose(sh));
+                return Err("NtMapViewOfSection(normal) failed");
+            }
+            // SAFETY: reading mapped base.
+            let mapped = unsafe { base_ptr.read() };
+
+            // 4b. `NtFlushVirtualMemory` with `region_size = usize::MAX` (no panic!).
+            // SAFETY: valid user slots.
+            unsafe { sz_ptr.write(usize::MAX) };
+            let st_flush = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe {
+                    mm::view::NtFlushVirtualMemory(
+                        (-1isize) as *mut c_void,
+                        base_ptr,
+                        sz_ptr,
+                        iosb_ptr,
+                    )
+                }
+            });
+            let _ =
+                as_user_mode(|| mm::view::NtUnmapViewOfSection((-1isize) as *mut c_void, mapped));
+            let _ = as_user_mode(|| crate::ps::NtClose(sh));
+            if st_flush != STATUS_SUCCESS {
+                return Err("NtFlushVirtualMemory(usize::MAX) failed");
+            }
+
+            // 4c. `NtQueryInformationProcess(ProcessImageFileName)` with ptr = usize::MAX - 4 -> STATUS_ACCESS_VIOLATION.
+            let st_qproc = as_user_mode(|| {
+                // SAFETY: testing pointer wraparound probe.
+                unsafe {
+                    ps_info::NtQueryInformationProcess(
+                        (-1isize) as *mut c_void,
+                        PROCESS_IMAGE_FILE_NAME_CLASS,
+                        core::ptr::with_exposed_provenance_mut(usize::MAX - 4),
+                        256,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            if st_qproc != STATUS_ACCESS_VIOLATION {
+                return Err(
+                    "NtQueryInformationProcess(wrapping ptr) did not return STATUS_ACCESS_VIOLATION",
+                );
+            }
+
+            // 4d. `NtQueryVirtualMemory(MemoryMappedFilenameInformation)` with wrapping ptr (no panic).
+            let st_qvm = as_user_mode(|| {
+                // SAFETY: testing pointer wraparound probe.
+                unsafe {
+                    mm::vm::NtQueryVirtualMemory(
+                        (-1isize) as *mut c_void,
+                        user_page.cast(),
+                        MEMORY_MAPPED_FILENAME_INFORMATION_CLASS,
+                        core::ptr::with_exposed_provenance_mut(usize::MAX - 4),
+                        256,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            if st_qvm != STATUS_INVALID_ADDRESS && st_qvm != STATUS_ACCESS_VIOLATION {
+                return Err("NtQueryVirtualMemory(wrapping ptr) returned unexpected status");
+            }
+
+            // 4e. `NtCreateThreadEx` with `maximum_stack_size = usize::MAX` -> STATUS_INVALID_PARAMETER.
+            let th_slot = user_page.wrapping_add(0x60).cast::<*mut c_void>();
+            let st_ct = as_user_mode(|| {
+                // SAFETY: testing stack reserve overflow handling.
+                unsafe {
+                    ps_info::NtCreateThreadEx(
+                        th_slot,
+                        0x001F_FFFF,
+                        core::ptr::null(),
+                        (-1isize) as *mut c_void,
+                        user_page.cast(),
+                        core::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        usize::MAX,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            if st_ct != STATUS_INVALID_PARAMETER {
+                return Err(
+                    "NtCreateThreadEx(usize::MAX stack) did not return STATUS_INVALID_PARAMETER",
+                );
+            }
+            Ok(())
+        })?
+    }
+
+    // Ring 3 machine-code stubs for Findings 4, 6 & Cut #3.
+    global_asm!(
+        r#"
+    .section .rdata
+    .balign 16
+    .globl nk_harden_ntcontinue
+nk_harden_ntcontinue:
+    // rcx = DATA_VA; CONTEXT lives at [rcx + 0x100].
+    mov r12, rcx
+    lea r10, [r12 + 0x100]
+    xor edx, edx
+    mov eax, {nr_continue}
+    syscall
+    mov dword ptr [r12 + 0x00], eax
+    xor r10d, r10d
+    xor edx, edx
+    mov eax, {nr_term_thread}
+    syscall
+    ud2
+    .globl nk_harden_ntcontinue_end
+nk_harden_ntcontinue_end:
+
+    .balign 16
+    .globl nk_harden_int3
+nk_harden_int3:
+    int3
+    ud2
+    .globl nk_harden_int3_end
+nk_harden_int3_end:
+
+    .balign 16
+    .globl nk_harden_db
+nk_harden_db:
+    pushfq
+    or qword ptr [rsp], 0x100
+    popfq
+    nop
+    nop
+    ud2
+    .globl nk_harden_db_end
+nk_harden_db_end:
+
+    .balign 16
+    .globl nk_harden_xm
+nk_harden_xm:
+    // Unmask ZE (bit 9 = 0x200) in MXCSR and divide 1.0f / 0.0f.
+    mov dword ptr [rcx], 0x1D80
+    ldmxcsr dword ptr [rcx]
+    mov eax, 0x3F800000
+    movd xmm0, eax
+    xorps xmm1, xmm1
+    divss xmm0, xmm1
+    ud2
+    .globl nk_harden_xm_end
+nk_harden_xm_end:
+
+    .balign 16
+    .globl nk_harden_fastfail
+nk_harden_fastfail:
+    mov ecx, 2
+    int 0x29
+    ud2
+    .globl nk_harden_fastfail_end
+nk_harden_fastfail_end:
+
+    .balign 16
+    .globl nk_harden_ss
+nk_harden_ss:
+    mov rsp, 0x0000800000000000
+    push rax
+    ud2
+    .globl nk_harden_ss_end
+nk_harden_ss_end:
+    .text
+"#,
+        nr_continue = const svc::nr::NtContinue,
+        nr_term_thread = const svc::nr::NtTerminateThread,
+    );
+
+    unsafe extern "C" {
+        static nk_harden_ntcontinue: u8;
+        static nk_harden_ntcontinue_end: u8;
+        static nk_harden_int3: u8;
+        static nk_harden_int3_end: u8;
+        static nk_harden_db: u8;
+        static nk_harden_db_end: u8;
+        static nk_harden_xm: u8;
+        static nk_harden_xm_end: u8;
+        static nk_harden_fastfail: u8;
+        static nk_harden_fastfail_end: u8;
+        static nk_harden_ss: u8;
+        static nk_harden_ss_end: u8;
+    }
+
+    fn run_snippet(
+        proc: *mut u8,
+        code_pa: u64,
+        start: *const u8,
+        end: *const u8,
+    ) -> Result<(), &'static str> {
+        // SAFETY: `start..end` is a valid `.rdata` stub; `code_pa` is owned by caller.
+        unsafe {
+            let len = end.offset_from(start) as usize;
+            let dst = mm::phys_to_virt(code_pa);
+            core::ptr::write_bytes(dst, 0xCC, mm::PAGE_SIZE);
+            core::ptr::copy_nonoverlapping(start, dst, len);
+        }
+        fn enter(_: usize) {
+            // SAFETY: thread belongs to `proc` with `CODE_VA` and `DATA_VA` mapped.
+            unsafe { arch::user::enter_user_mode(CODE_VA, STACK_RSP, DATA_VA, 0) }
+        }
+        let t = thread::create_unstarted(enter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+        // SAFETY: `t` is unstarted and `proc` is live.
+        unsafe {
+            thread::assign_process(t, proc);
+            thread::begin(t);
+            wait::KeWaitForSingleObject(t.cast(), 0, 0, 0, core::ptr::null());
+            object::dereference(t.cast());
+        }
+        Ok(())
+    }
+
+    /// 5. Finding 4 + Finding 6 + Cut #3: Ring 3 `NtContinue` bad Rip/Rsp,
+    ///    IDT DPL=3 gates (`int3`, `int 0x29`), `#DB`, `#XM`, and `#SS`.
+    pub fn check_ring3_ntcontinue_and_traps() -> Result<(), &'static str> {
+        // SAFETY: `process::system()` is live forever.
+        let proc_ref = unsafe { process::create_minimal(b"h-trap.exe", process::system(), false) }
+            .map_err(|_| "failed to create trap test process")?;
+        let proc = proc_ref.body();
+        // SAFETY: `proc_ref` keeps `proc` alive.
+        let space = unsafe { process::address_space(proc) }.ok_or("no AddressSpace")?;
+        let code_pa = mm::alloc_frames(1).ok_or("OOM code_pa")?;
+        let Some(data_pa) = mm::alloc_frames(1) else {
+            mm::free_frames(code_pa, 1);
+            return Err("OOM data_pa");
+        };
+        if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
+            || space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_err()
+        {
+            let _ = space.unmap_page(CODE_VA);
+            let _ = space.unmap_page(DATA_VA);
+            mm::free_frames(code_pa, 1);
+            mm::free_frames(data_pa, 1);
+            return Err("failed to map trap test pages");
+        }
+
+        let res = (|| -> Result<(), &'static str> {
+            // 5a. NtContinue with non-canonical RIP, kernel RIP, and non-canonical RSP.
+            let bad_cases = [
+                (0x0000_8000_0000_0000u64, STACK_RSP),
+                (0xFFFF_F800_0000_0000u64, STACK_RSP),
+                (CODE_VA, 0x0000_8000_0000_0000u64),
+            ];
+            for (bad_rip, bad_rsp) in bad_cases {
+                // SAFETY: `data_pa` is exclusively ours between runs.
+                unsafe {
+                    let base = mm::phys_to_virt(data_pa);
+                    core::ptr::write_bytes(base, 0, mm::PAGE_SIZE);
+                    let mut ctx = core::mem::zeroed::<CONTEXT>();
+                    ctx.ContextFlags = CONTEXT_CONTROL;
+                    ctx.Rip = bad_rip;
+                    ctx.Rsp = bad_rsp;
+                    ctx.EFlags = 0x202;
+                    base.add(0x100).cast::<CONTEXT>().write(ctx);
+                }
+                run_snippet(
+                    proc,
+                    code_pa,
+                    &raw const nk_harden_ntcontinue,
+                    &raw const nk_harden_ntcontinue_end,
+                )?;
+                // SAFETY: thread exited; read NTSTATUS written at DATA_VA + 0.
+                let st = unsafe { mm::phys_to_virt(data_pa).cast::<NTSTATUS>().read() };
+                if st != STATUS_ACCESS_VIOLATION {
+                    return Err(
+                        "Ring 3 NtContinue with invalid Rip/Rsp did not return STATUS_ACCESS_VIOLATION",
+                    );
+                }
+            }
+
+            // 5b. Ring 3 `int3` -> STATUS_BREAKPOINT (proves IDT vector 3 DPL=3).
+            arch::user::set_exception_observer(true);
+            run_snippet(
+                proc,
+                code_pa,
+                &raw const nk_harden_int3,
+                &raw const nk_harden_int3_end,
+            )?;
+            arch::user::set_exception_observer(false);
+            if arch::user::observed_exception().0 != 0x8000_0003 {
+                return Err("Ring 3 int3 did not deliver STATUS_BREAKPOINT");
+            }
+
+            // 5c. Ring 3 `#DB` -> STATUS_SINGLE_STEP.
+            arch::user::set_exception_observer(true);
+            run_snippet(
+                proc,
+                code_pa,
+                &raw const nk_harden_db,
+                &raw const nk_harden_db_end,
+            )?;
+            arch::user::set_exception_observer(false);
+            if arch::user::observed_exception().0 != 0x8000_0004 {
+                return Err("Ring 3 #DB did not deliver STATUS_SINGLE_STEP");
+            }
+
+            // 5d. Ring 3 `#XM` -> STATUS_FLOAT_DIVIDE_BY_ZERO.
+            arch::user::set_exception_observer(true);
+            run_snippet(
+                proc,
+                code_pa,
+                &raw const nk_harden_xm,
+                &raw const nk_harden_xm_end,
+            )?;
+            arch::user::set_exception_observer(false);
+            if arch::user::observed_exception().0 != 0xC000_008E {
+                return Err("Ring 3 #XM did not deliver STATUS_FLOAT_DIVIDE_BY_ZERO");
+            }
+
+            // 5e. Ring 3 `int 0x29` -> STATUS_STACK_BUFFER_OVERRUN with reason code in info0.
+            arch::user::set_exception_observer(true);
+            run_snippet(
+                proc,
+                code_pa,
+                &raw const nk_harden_fastfail,
+                &raw const nk_harden_fastfail_end,
+            )?;
+            arch::user::set_exception_observer(false);
+            let (code, _, info0, _) = arch::user::observed_exception();
+            if code != 0xC000_0409 || info0 != 2 {
+                return Err("Ring 3 int 0x29 did not deliver STATUS_STACK_BUFFER_OVERRUN(2)");
+            }
+
+            // 5f. Ring 3 `#SS` -> STATUS_ACCESS_VIOLATION.
+            arch::user::set_exception_observer(true);
+            run_snippet(
+                proc,
+                code_pa,
+                &raw const nk_harden_ss,
+                &raw const nk_harden_ss_end,
+            )?;
+            arch::user::set_exception_observer(false);
+            if arch::user::observed_exception().0 != STATUS_ACCESS_VIOLATION as u32 {
+                return Err("Ring 3 #SS did not deliver STATUS_ACCESS_VIOLATION");
+            }
+            Ok(())
+        })();
+
+        let _ = space.unmap_page(CODE_VA);
+        let _ = space.unmap_page(DATA_VA);
+        mm::free_frames(code_pa, 1);
+        mm::free_frames(data_pa, 1);
+        drop(proc_ref);
+        res
+    }
+
+    /// 6. Finding 9: `MmProbeAndLockPages` pins user frame across `MEM_RELEASE`
+    ///    until `MmUnlockPages`, with zero frame leaks.
+    pub fn check_pfn_pinning_mdl() -> Result<(), &'static str> {
+        with_attached_proc(b"h-pin.exe", |_proc| -> Result<(), &'static str> {
+            let va = alloc_user_buf(mm::PAGE_SIZE)?;
+            let sentinel: u64 = 0xDEAD_BEEF_CAFE_BABE;
+            // SAFETY: `va` is a committed RW user page.
+            unsafe { va.cast::<u64>().write(sentinel) };
+
+            // SAFETY: valid user VA and length.
+            let m = unsafe {
+                mdl::IoAllocateMdl(va.cast(), mm::PAGE_SIZE as u32, 0, 0, core::ptr::null_mut())
+            };
+            if m.is_null() {
+                return Err("IoAllocateMdl failed");
+            }
+            // SAFETY: `m` is a newly allocated unlocked MDL.
+            if unsafe { mdl::probe_and_lock(m, USER_MODE, IO_READ_ACCESS) }.is_err() {
+                // SAFETY: `m` is unlocked.
+                unsafe { mdl::IoFreeMdl(m) };
+                return Err("probe_and_lock(user page) failed");
+            }
+            // SAFETY: `m` is locked; first PFN follows the MDL header.
+            let pfn = unsafe { m.add(1).cast::<u64>().read() };
+            let pa = pfn * mm::PAGE_SIZE as u64;
+
+            // Release the user VA while the MDL is STILL locked!
+            let mut free_base: *mut c_void = va.cast();
+            let mut free_sz: usize = 0;
+            // SAFETY: valid kernel pointers.
+            let st_free = unsafe {
+                zw::ZwFreeVirtualMemory(
+                    (-1isize) as *mut c_void,
+                    &raw mut free_base,
+                    &raw mut free_sz,
+                    MEM_RELEASE,
+                )
+            };
+            if st_free != STATUS_SUCCESS {
+                // SAFETY: unlocking & freeing MDL on error.
+                unsafe {
+                    mdl::MmUnlockPages(m);
+                    mdl::IoFreeMdl(m);
+                }
+                return Err("ZwFreeVirtualMemory(MEM_RELEASE) failed");
+            }
+
+            // Frame MUST still be pinned in Transition (NOT Free) and retain sentinel!
+            let (loc_while_locked, refs_while_locked, _) = mm::pfn::state(pa);
+            // SAFETY: frame is pinned until `MmUnlockPages`.
+            let read_while_locked = unsafe { mm::phys_to_virt(pa).cast::<u64>().read() };
+            let pfn_ok_locked = mm::pfn::check().is_ok();
+
+            // SAFETY: unlocking & freeing MDL drops final ref and frees frame.
+            unsafe {
+                mdl::MmUnlockPages(m);
+                mdl::IoFreeMdl(m);
+            }
+            let (loc_after_unlock, _, _) = mm::pfn::state(pa);
+
+            if loc_while_locked != Location::Transition
+                || refs_while_locked != 1
+                || read_while_locked != sentinel
+                || !pfn_ok_locked
+            {
+                return Err("user frame was not kept pinned in Transition while MDL was locked");
+            }
+            if loc_after_unlock != Location::Free {
+                return Err("deferred-free user frame was not freed on MmUnlockPages");
+            }
+            Ok(())
+        })?
+    }
+
+    /// 7. Finding 10: hardware Dirty bit on `share_write` data-file view survives
+    ///    `NtProtectVirtualMemory(..., PAGE_READONLY)` and `PAGE_NOACCESS`.
+    pub fn check_dirty_bit_across_protect() -> Result<(), &'static str> {
+        let vol = nkfs::Volume::new()?;
+        let res = with_attached_proc(b"h-dirty.exe", |_proc| -> Result<(), &'static str> {
+            let mut fh: *mut c_void = core::ptr::null_mut();
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            let name_w: Vec<u16> = "\\Device\\NkFs".encode_utf16().collect();
+            let mut us = UNICODE_STRING {
+                Length: (name_w.len() * 2) as u16,
+                MaximumLength: (name_w.len() * 2) as u16,
+                Buffer: name_w.as_ptr().cast_mut(),
+            };
+            let oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw mut us,
+                Attributes: 0x40,
+                SecurityDescriptor: core::ptr::null_mut(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            // SAFETY: kernel-mode `ZwOpenFile`.
+            let st_open = unsafe {
+                zw::ZwOpenFile(
+                    &raw mut fh,
+                    FILE_READ_DATA | FILE_WRITE_DATA,
+                    &raw const oa,
+                    &raw mut iosb,
+                    7,
+                    0,
+                )
+            };
+            if st_open != STATUS_SUCCESS {
+                return Err("ZwOpenFile(\\Device\\NkFs) failed");
+            }
+            let mut sec: *mut c_void = core::ptr::null_mut();
+            // SAFETY: kernel-mode `ZwCreateSection`.
+            let st_sec = unsafe {
+                zw::ZwCreateSection(
+                    &raw mut sec,
+                    SECTION_ALL_ACCESS,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    PAGE_READWRITE,
+                    SEC_COMMIT,
+                    fh,
+                )
+            };
+            if st_sec != STATUS_SUCCESS {
+                let _ = zw::ZwClose(fh);
+                return Err("ZwCreateSection failed");
+            }
+            let cur = (-1isize) as *mut c_void;
+            let mut base: *mut c_void = core::ptr::null_mut();
+            let mut vsz: usize = 2 * mm::PAGE_SIZE;
+            // SAFETY: kernel-mode `ZwMapViewOfSection`.
+            let st_map = unsafe {
+                zw::ZwMapViewOfSection(
+                    sec,
+                    cur,
+                    &raw mut base,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut vsz,
+                    VIEW_UNMAP,
+                    0,
+                    PAGE_READWRITE,
+                )
+            };
+            if st_map != STATUS_SUCCESS || base.is_null() {
+                let _ = zw::ZwClose(sec);
+                let _ = zw::ZwClose(fh);
+                return Err("ZwMapViewOfSection failed");
+            }
+
+            // Write distinct sentinels to page 0 and page 1 through the user PTEs.
+            let s0: u64 = 0x1122_3344_5566_7788;
+            let s1: u64 = 0x8877_6655_4433_2211;
+            // SAFETY: `mm::user::copy` faults in and writes user pages, setting hardware Dirty bit.
+            let write_ok = unsafe {
+                mm::user::copy(base.cast(), (&raw const s0).cast(), 8).is_ok()
+                    && mm::user::copy(
+                        base.cast::<u8>().add(mm::PAGE_SIZE),
+                        (&raw const s1).cast(),
+                        8,
+                    )
+                    .is_ok()
+            };
+            if !write_ok {
+                let _ = zw::ZwUnmapViewOfSection(cur, base);
+                let _ = zw::ZwClose(sec);
+                let _ = zw::ZwClose(fh);
+                return Err("writing to mapped data-file view failed");
+            }
+
+            // Immediately downgrade page 0 -> PAGE_READONLY and page 1 -> PAGE_NOACCESS!
+            let mut p0 = base;
+            let mut len0 = mm::PAGE_SIZE;
+            let mut old0 = 0u32;
+            let mut p1 = base
+                .cast::<u8>()
+                .wrapping_add(mm::PAGE_SIZE)
+                .cast::<c_void>();
+            let mut len1 = mm::PAGE_SIZE;
+            let mut old1 = 0u32;
+            // SAFETY: kernel-mode `ZwProtectVirtualMemory`.
+            let st_p0 = unsafe {
+                zw::ZwProtectVirtualMemory(
+                    cur,
+                    &raw mut p0,
+                    &raw mut len0,
+                    PAGE_READONLY,
+                    &raw mut old0,
+                )
+            };
+            // SAFETY: kernel-mode `ZwProtectVirtualMemory`.
+            let st_p1 = unsafe {
+                zw::ZwProtectVirtualMemory(
+                    cur,
+                    &raw mut p1,
+                    &raw mut len1,
+                    PAGE_NOACCESS,
+                    &raw mut old1,
+                )
+            };
+            let _ = zw::ZwUnmapViewOfSection(cur, base);
+            let _ = zw::ZwClose(sec);
+            let _ = zw::ZwClose(fh);
+            if st_p0 != STATUS_SUCCESS || st_p1 != STATUS_SUCCESS {
+                return Err("ZwProtectVirtualMemory failed");
+            }
+            Ok(())
+        });
+
+        // Flush modified pages back to nkfs and verify BOTH sentinels persisted!
+        mm::writer::flush_all();
+        let _ = mm::flush::flush_section(vol.sop(), None, None);
+        let data = nkfs::data();
+        let got0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or([0; 8]));
+        let got1 = u64::from_le_bytes(
+            data[mm::PAGE_SIZE..mm::PAGE_SIZE + 8]
+                .try_into()
+                .unwrap_or([0; 8]),
+        );
+        let _ = mm::flush::purge_section(vol.sop(), None, false);
+        drop(vol);
+        res??;
+        if got0 != 0x1122_3344_5566_7788 || got1 != 0x8877_6655_4433_2211 {
+            return Err("dirty writes were lost after NtProtectVirtualMemory(RO/NOACCESS)");
+        }
+        Ok(())
+    }
+
+    /// 8. Finding 3 + Cut #1 + Cut #2: concurrent fault-vs-unmap stress test.
+    pub fn check_concurrent_fault_vs_unmap() -> Result<(), &'static str> {
+        let vol = nkfs::Volume::new()?;
+        // SAFETY: `process::system()` is live forever.
+        let proc_ref = unsafe { process::create_minimal(b"h-race.exe", process::system(), false) }
+            .map_err(|_| "failed to create race process")?;
+        let proc = proc_ref.body();
+
+        static RACE_BASE: AtomicUsize = AtomicUsize::new(0);
+        static RACE_DONE: AtomicBool = AtomicBool::new(false);
+        static RACE_PROC: AtomicUsize = AtomicUsize::new(0);
+        RACE_BASE.store(0, Ordering::Release);
+        RACE_DONE.store(false, Ordering::Release);
+        RACE_PROC.store(proc.addr(), Ordering::Release);
+
+        fn faulter(_: usize) {
+            let p = core::ptr::with_exposed_provenance_mut::<u8>(RACE_PROC.load(Ordering::Acquire));
+            let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
+            // SAFETY: `p` is kept alive by parent until we exit.
+            unsafe { process::KeStackAttachProcess(p.cast(), apc.as_mut_ptr()) };
+            let mut byte = 0u8;
+            while !RACE_DONE.load(Ordering::Acquire) {
+                let b = RACE_BASE.load(Ordering::Acquire);
+                if b != 0 {
+                    for pg in 0..8usize {
+                        let va = b + pg * mm::PAGE_SIZE;
+                        // SAFETY: `mm::user::copy` handles concurrent unmap faults safely.
+                        let _ = unsafe {
+                            mm::user::copy(&raw mut byte, core::ptr::with_exposed_provenance(va), 1)
+                        };
+                    }
+                }
+                thread::yield_now();
+            }
+            // SAFETY: matches `KeStackAttachProcess`.
+            unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        }
+
+        let worker =
+            thread::create_referenced(faulter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+
+        let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
+        // SAFETY: `proc` is kept alive by `proc_ref`.
+        unsafe { process::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
+        let race_res = (|| -> Result<(), &'static str> {
+            let mut fh: *mut c_void = core::ptr::null_mut();
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            let name_w: Vec<u16> = "\\Device\\NkFs".encode_utf16().collect();
+            let mut us = UNICODE_STRING {
+                Length: (name_w.len() * 2) as u16,
+                MaximumLength: (name_w.len() * 2) as u16,
+                Buffer: name_w.as_ptr().cast_mut(),
+            };
+            let oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw mut us,
+                Attributes: 0x40,
+                SecurityDescriptor: core::ptr::null_mut(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            // SAFETY: kernel-mode `ZwOpenFile`.
+            if unsafe {
+                zw::ZwOpenFile(
+                    &raw mut fh,
+                    FILE_READ_DATA,
+                    &raw const oa,
+                    &raw mut iosb,
+                    7,
+                    0,
+                )
+            } != STATUS_SUCCESS
+            {
+                return Err("ZwOpenFile(\\Device\\NkFs) for race failed");
+            }
+            let cur = (-1isize) as *mut c_void;
+            for _ in 0..24 {
+                let mut sec: *mut c_void = core::ptr::null_mut();
+                // SAFETY: kernel-mode `ZwCreateSection`.
+                if unsafe {
+                    zw::ZwCreateSection(
+                        &raw mut sec,
+                        SECTION_ALL_ACCESS,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        PAGE_READONLY,
+                        SEC_COMMIT,
+                        fh,
+                    )
+                } != STATUS_SUCCESS
+                {
+                    let _ = zw::ZwClose(fh);
+                    return Err("ZwCreateSection in race loop failed");
+                }
+                let mut base: *mut c_void = core::ptr::null_mut();
+                let mut vsz: usize = 8 * mm::PAGE_SIZE;
+                // SAFETY: kernel-mode `ZwMapViewOfSection`.
+                let st = unsafe {
+                    zw::ZwMapViewOfSection(
+                        sec,
+                        cur,
+                        &raw mut base,
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        &raw mut vsz,
+                        VIEW_UNMAP,
+                        0,
+                        PAGE_READONLY,
+                    )
+                };
+                let _ = zw::ZwClose(sec);
+                if st != STATUS_SUCCESS || base.is_null() {
+                    let _ = zw::ZwClose(fh);
+                    return Err("ZwMapViewOfSection in race loop failed");
+                }
+                RACE_BASE.store(base.addr(), Ordering::Release);
+                thread::yield_now();
+                RACE_BASE.store(0, Ordering::Release);
+                let _ = zw::ZwUnmapViewOfSection(cur, base);
+            }
+            let _ = zw::ZwClose(fh);
+            Ok(())
+        })();
+        // SAFETY: matches `KeStackAttachProcess`.
+        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+
+        RACE_DONE.store(true, Ordering::Release);
+        // SAFETY: waiting for `worker` to finish before dropping `proc_ref` and `vol`.
+        unsafe {
+            wait::KeWaitForSingleObject(worker.cast(), 0, 0, 0, core::ptr::null());
+            object::dereference(worker.cast());
+        }
+        drop(proc_ref);
+        let _ = mm::flush::purge_section(vol.sop(), None, false);
+        drop(vol);
+        race_res
+    }
+
+    /// 9. Cut #5: kernel-mode `mm::user::copy` touching a user stack guard page
+    ///    transparently grows the stack and advances `TEB.StackLimit`.
+    pub fn check_kernel_guard_page_stack_growth() -> Result<(), &'static str> {
+        with_attached_proc(b"h-guard.exe", |_proc| -> Result<(), &'static str> {
+            let cur = (-1isize) as *mut c_void;
+            // Reserve 8 pages for a fake user stack (pages 0..8).
+            let mut stack_base: *mut c_void = core::ptr::null_mut();
+            let mut stack_sz = 8 * mm::PAGE_SIZE;
+            // SAFETY: kernel-mode `ZwAllocateVirtualMemory`.
+            let st_res = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    cur,
+                    &raw mut stack_base,
+                    0,
+                    &raw mut stack_sz,
+                    MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            if st_res != STATUS_SUCCESS || stack_base.is_null() {
+                return Err("reserve fake stack failed");
+            }
+            let lo = stack_base.addr() as u64;
+            let hi = lo + 8 * mm::PAGE_SIZE as u64;
+            let guard_va = lo + 5 * mm::PAGE_SIZE as u64;
+            let limit_va = lo + 6 * mm::PAGE_SIZE as u64;
+
+            // Commit top 2 pages RW and page 5 as RW | PAGE_GUARD.
+            let mut c_base = core::ptr::with_exposed_provenance_mut::<c_void>(limit_va as usize);
+            let mut c_sz = 2 * mm::PAGE_SIZE;
+            // SAFETY: kernel-mode commit.
+            if unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    cur,
+                    &raw mut c_base,
+                    0,
+                    &raw mut c_sz,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            } != STATUS_SUCCESS
+            {
+                return Err("commit stack top failed");
+            }
+            let mut g_base = core::ptr::with_exposed_provenance_mut::<c_void>(guard_va as usize);
+            let mut g_sz = mm::PAGE_SIZE;
+            // SAFETY: kernel-mode guard commit.
+            if unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    cur,
+                    &raw mut g_base,
+                    0,
+                    &raw mut g_sz,
+                    MEM_COMMIT,
+                    PAGE_READWRITE | PAGE_GUARD,
+                )
+            } != STATUS_SUCCESS
+            {
+                return Err("commit stack guard page failed");
+            }
+
+            // Allocate a user TEB page and populate StackBase, StackLimit, DeallocationStack.
+            let teb_ptr = alloc_user_buf(mm::PAGE_SIZE)?;
+            let teb_va = teb_ptr.addr() as u64;
+            // SAFETY: `teb_ptr` is a committed RW page.
+            unsafe {
+                teb_ptr.add(0x08).cast::<u64>().write(hi); // StackBase
+                teb_ptr.add(0x10).cast::<u64>().write(limit_va); // StackLimit
+                teb_ptr.add(0x1478 / 2).cast::<u8>().write(0); // ensure page is resident
+            }
+            // Wait: TEB.DeallocationStack is at offset 0x1478 (> 4096 bytes), so allocate 2 pages for TEB!
+            let teb2 = alloc_user_buf(2 * mm::PAGE_SIZE)?;
+            let teb2_va = teb2.addr() as u64;
+            // SAFETY: `teb2` is 2 committed RW pages; touch both pages so they are resident.
+            unsafe {
+                teb2.add(0x08).cast::<u64>().write(hi);
+                teb2.add(0x10).cast::<u64>().write(limit_va);
+                teb2.add(0x1478).cast::<u64>().write(lo);
+            }
+            let _ = teb_va;
+
+            let me = thread::current();
+            // SAFETY: `me` is current thread; save and restore TEB around test.
+            let old_teb = unsafe {
+                let prev = thread::object_field::<u64>(me, nk_ntabi::thread::TEB).read();
+                thread::set_teb(me, teb2_va);
+                prev
+            };
+            let payload: u64 = 0x55AA_1234_5678_9ABC;
+            // Touch the guard page from KERNEL mode via `mm::user::copy`!
+            // SAFETY: `mm::user::copy` fault-protects the access and triggers `handle_fault`.
+            let copy_ok = unsafe {
+                mm::user::copy(
+                    core::ptr::with_exposed_provenance_mut(guard_va as usize),
+                    (&raw const payload).cast(),
+                    8,
+                )
+            };
+            // SAFETY: restoring previous TEB.
+            unsafe { thread::set_teb(me, old_teb) };
+
+            if copy_ok.is_err() {
+                return Err(
+                    "kernel mm::user::copy onto user stack guard page faulted instead of growing stack",
+                );
+            }
+            // SAFETY: reading updated TEB.StackLimit.
+            let new_limit = unsafe { teb2.add(0x10).cast::<u64>().read() };
+            if new_limit != guard_va {
+                return Err(
+                    "TEB.StackLimit was not lowered on kernel-mode guard-page stack growth",
+                );
+            }
+            // Verify a new PAGE_GUARD was placed one page below `guard_va`.
+            let mut mbi = MaybeUninit::<nk_ntabi::mm::MEMORY_BASIC_INFORMATION>::zeroed();
+            let next_guard = guard_va - mm::PAGE_SIZE as u64;
+            // SAFETY: kernel-mode `ZwQueryVirtualMemory`.
+            let st_q = unsafe {
+                zw::ZwQueryVirtualMemory(
+                    cur,
+                    core::ptr::with_exposed_provenance(next_guard as usize),
+                    nk_ntabi::mm::MEMORY_BASIC_INFORMATION_CLASS,
+                    mbi.as_mut_ptr().cast(),
+                    size_of::<nk_ntabi::mm::MEMORY_BASIC_INFORMATION>(),
+                    core::ptr::null_mut(),
+                )
+            };
+            // SAFETY: initialized by `ZwQueryVirtualMemory`.
+            let mbi = unsafe { mbi.assume_init() };
+            if st_q != STATUS_SUCCESS || (mbi.Protect & PAGE_GUARD) == 0 {
+                return Err("next stack page below grown guard page did not receive PAGE_GUARD");
+            }
+            Ok(())
+        })?
+    }
+
+    /// 10. Cut #4 + Cut #7 + Cut #8: exact-slot handle inheritance, multi-thread
+    ///     `NtTerminateProcess(NULL)` + immediate handle-table close, and
+    ///     persisted `NtSetInformationProcess` / `NtSetInformationThread`.
+    pub fn check_multithread_terminate_and_handles() -> Result<(), &'static str> {
+        // 10a. Cut #7: exact-slot handle inheritance!
+        // SAFETY: `process::system()` is live forever.
+        let parent_ref = unsafe { process::create_minimal(b"h-par.exe", process::system(), false) }
+            .map_err(|_| "failed to create parent process")?;
+        let parent = parent_ref.body();
+        let mut h_non0 = 0u64;
+        let mut h_inh1 = 0u64;
+        let mut h_non2 = 0u64;
+        let mut h_inh3 = 0u64;
+        let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
+        // SAFETY: attaching to `parent`.
+        unsafe { process::KeStackAttachProcess(parent.cast(), apc.as_mut_ptr()) };
+        let open_ev = |inherit: bool| -> Result<u64, &'static str> {
+            let body = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
+                .ok_or("OOM event")?;
+            // SAFETY: freshly created event object.
+            unsafe {
+                wait::KeInitializeEvent(body.cast(), 0, 0);
+                let h = handle::open_in(
+                    parent,
+                    body,
+                    0x001F_0003,
+                    Attributes {
+                        inherit,
+                        protect_from_close: false,
+                    },
+                    false,
+                )
+                .map_err(|_| "open_in failed")?;
+                object::dereference(body);
+                Ok(h)
+            }
+        };
+        let setup_parent = (|| -> Result<(), &'static str> {
+            h_non0 = open_ev(false)?;
+            h_inh1 = open_ev(true)?;
+            h_non2 = open_ev(false)?;
+            h_inh3 = open_ev(true)?;
+            Ok(())
+        })();
+        // SAFETY: detaching from `parent`.
+        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        setup_parent?;
+
+        // SAFETY: `parent` is live; create child with `inherit = true`.
+        let child_ref = unsafe { process::create_minimal(b"h-chd.exe", parent, true) }
+            .map_err(|_| "failed to create inheriting child process")?;
+        let child = child_ref.body();
+        // SAFETY: attaching to `child` to verify exact slot values!
+        unsafe { process::KeStackAttachProcess(child.cast(), apc.as_mut_ptr()) };
+        let child_ok = (|| -> Result<(), &'static str> {
+            if handle::reference(h_non0, Some(&raw const object::EVENT_TYPE)).is_ok()
+                || handle::reference(h_non2, Some(&raw const object::EVENT_TYPE)).is_ok()
+            {
+                return Err("non-inheritable handles leaked into child process");
+            }
+            if handle::reference(h_inh1, Some(&raw const object::EVENT_TYPE)).is_err()
+                || handle::reference(h_inh3, Some(&raw const object::EVENT_TYPE)).is_err()
+            {
+                return Err("inherited handles did not preserve exact parent slot indices");
+            }
+            Ok(())
+        })();
+        // SAFETY: detaching from `child`.
+        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        child_ok?;
+
+        // 10b. Cut #4: multi-thread `NtTerminateProcess(NULL)` wakes & exits
+        //      a sibling thread sleeping in a non-alertable wait, and process
+        //      termination immediately closes the handle table while `ObRef` is held!
+        static SIBLING_READY: AtomicBool = AtomicBool::new(false);
+        SIBLING_READY.store(false, Ordering::Release);
+
+        fn sleeping_sibling(_: usize) {
+            SIBLING_READY.store(true, Ordering::Release);
+            // Non-alertable infinite wait via `NtWaitForAlertByThreadId`.
+            // SAFETY: null timeout = infinite wait.
+            let _ =
+                unsafe { thread::NtWaitForAlertByThreadId(core::ptr::null(), core::ptr::null()) };
+            // If woken for termination, record exit and exit cleanly.
+            let me = thread::current();
+            // SAFETY: `me` is running thread.
+            let st = unsafe { thread::exit_status(me) };
+            ps_user::notify_thread_exit(st);
+            thread::exit();
+        }
+
+        let sib = thread::create_unstarted(
+            sleeping_sibling,
+            0,
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        )?;
+        // SAFETY: `sib` is unstarted and `child` is live.
+        unsafe {
+            thread::assign_process(sib, child);
+            thread::begin(sib);
+        }
+        while !SIBLING_READY.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        // Let sibling enter `wait_objects`.
+        // SAFETY: brief 10 ms sleep.
+        unsafe { wait::wait(None, Some(-100_000)) };
+
+        // Call `NtTerminateProcess(NULL, 0x1234)` while attached to `child`.
+        // SAFETY: attaching to `child`.
+        unsafe { process::KeStackAttachProcess(child.cast(), apc.as_mut_ptr()) };
+        let st_null = ps_info::NtTerminateProcess(core::ptr::null_mut(), 0x1234);
+        // SAFETY: detaching from `child`.
+        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+
+        // Sibling MUST already be terminated with exit status 0x1234!
+        let zero_timeout: i64 = 0;
+        // SAFETY: `sib` is kept alive by our reference.
+        let sib_done = unsafe {
+            wait::KeWaitForSingleObject(sib.cast(), 0, 0, 0, &raw const zero_timeout) == 0
+        };
+        // SAFETY: `sib` is live.
+        let sib_status = unsafe { thread::exit_status(sib) };
+        // SAFETY: dropping our reference to `sib`.
+        unsafe { object::dereference(sib.cast()) };
+        if st_null != STATUS_SUCCESS || !sib_done || sib_status != 0x1234 {
+            return Err("NtTerminateProcess(NULL) did not terminate sleeping sibling thread");
+        }
+
+        // Handle table MUST still be open after `NtTerminateProcess(NULL)` (2 inherited handles),
+        // then IMMEDIATELY drop to 0 handles on `mark_process_terminated` while `child_ref` is held!
+        // SAFETY: `child` is live.
+        let before_term_handles = unsafe { handle::process_handle_count(child) };
+        // SAFETY: `child` is live.
+        unsafe { ps_user::mark_process_terminated(child, 0x5678) };
+        // SAFETY: `child` is live.
+        let after_term_handles = unsafe { handle::process_handle_count(child) };
+        drop(child_ref);
+        drop(parent_ref);
+        if before_term_handles != 2 || after_term_handles != 0 {
+            return Err("process termination did not close handle table immediately");
+        }
+
+        // 10c. Cut #8: persisted `NtSetInformationThread` / `NtQueryInformationThread`
+        //      (`ThreadHideFromDebugger`, `ThreadIdealProcessor`, `ThreadNameInformation`).
+        let cur_th = (-2isize) as *mut c_void;
+        // SAFETY: testing mismatched length rejection on kernel-mode call.
+        let bad_len = unsafe {
+            crate::ps::NtSetInformationThread(
+                cur_th,
+                THREAD_HIDE_FROM_DEBUGGER_CLASS,
+                (&raw const before_term_handles).cast(),
+                4,
+            )
+        };
+        if bad_len != STATUS_INFO_LENGTH_MISMATCH {
+            return Err("ThreadHideFromDebugger with non-zero length did not fail");
+        }
+        // SAFETY: length 0.
+        let st_hide = unsafe {
+            crate::ps::NtSetInformationThread(
+                cur_th,
+                THREAD_HIDE_FROM_DEBUGGER_CLASS,
+                core::ptr::null(),
+                0,
+            )
+        };
+        let mut hide_out = 0u8;
+        // SAFETY: valid kernel buffer.
+        let st_qhide = unsafe {
+            ps_info::NtQueryInformationThread(
+                cur_th,
+                THREAD_HIDE_FROM_DEBUGGER_CLASS,
+                &raw mut hide_out,
+                1,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_hide != STATUS_SUCCESS || st_qhide != STATUS_SUCCESS || hide_out != 1 {
+            return Err("ThreadHideFromDebugger did not persist");
+        }
+
+        let ideal: u32 = 0;
+        // SAFETY: valid kernel u32.
+        let st_ideal = unsafe {
+            crate::ps::NtSetInformationThread(
+                cur_th,
+                THREAD_IDEAL_PROCESSOR_CLASS,
+                (&raw const ideal).cast(),
+                4,
+            )
+        };
+        let mut ideal_out = 99u32;
+        // SAFETY: valid kernel buffer.
+        let st_qideal = unsafe {
+            ps_info::NtQueryInformationThread(
+                cur_th,
+                THREAD_IDEAL_PROCESSOR_CLASS,
+                (&raw mut ideal_out).cast(),
+                4,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_ideal != STATUS_SUCCESS || st_qideal != STATUS_SUCCESS || ideal_out != 0 {
+            return Err("ThreadIdealProcessor did not persist");
+        }
+
+        let tname_w: Vec<u16> = "NkHardeningThread".encode_utf16().collect();
+        let tname_us = UNICODE_STRING {
+            Length: (tname_w.len() * 2) as u16,
+            MaximumLength: (tname_w.len() * 2) as u16,
+            Buffer: tname_w.as_ptr().cast_mut(),
+        };
+        // SAFETY: valid kernel `UNICODE_STRING`.
+        let st_tname = unsafe {
+            crate::ps::NtSetInformationThread(
+                cur_th,
+                THREAD_NAME_INFORMATION_CLASS,
+                (&raw const tname_us).cast(),
+                size_of::<UNICODE_STRING>() as u32,
+            )
+        };
+        let mut name_buf = [0u8; 128];
+        let mut ret_len = 0u32;
+        // SAFETY: valid kernel output buffer.
+        let st_qtname = unsafe {
+            ps_info::NtQueryInformationThread(
+                cur_th,
+                THREAD_NAME_INFORMATION_CLASS,
+                name_buf.as_mut_ptr(),
+                name_buf.len() as u32,
+                &raw mut ret_len,
+            )
+        };
+        // Clear thread name on current system thread so test leaves zero pool delta!
+        let empty_us = UNICODE_STRING {
+            Length: 0,
+            MaximumLength: 0,
+            Buffer: core::ptr::null_mut(),
+        };
+        // SAFETY: clearing thread name back to empty Vec (0 heap bytes).
+        let _ = unsafe {
+            crate::ps::NtSetInformationThread(
+                cur_th,
+                THREAD_NAME_INFORMATION_CLASS,
+                (&raw const empty_us).cast(),
+                size_of::<UNICODE_STRING>() as u32,
+            )
+        };
+        if st_tname != STATUS_SUCCESS || st_qtname != STATUS_SUCCESS {
+            return Err("ThreadNameInformation set/query failed");
+        }
+        // SAFETY: `name_buf` holds `UNICODE_STRING` followed by UTF-16 bytes.
+        let got_us = unsafe { name_buf.as_ptr().cast::<UNICODE_STRING>().read_unaligned() };
+        if usize::from(got_us.Length) != tname_w.len() * 2 {
+            return Err("ThreadNameInformation returned wrong length");
+        }
+        Ok(())
+    }
+}

@@ -291,6 +291,26 @@ unsafe extern "C" fn dispatch(_: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS 
                 (STATUS_SUCCESS, FILE_OPENED)
             }
             IRP_MJ_READ | IRP_MJ_WRITE => transfer(irp, location),
+            IRP_MJ_QUERY_INFORMATION => {
+                let len = (*location).Parameters[0] as usize;
+                let class = (*location).Parameters[1] as u32;
+                let buf = (*irp).SystemBuffer.cast::<u8>();
+                if class == 5 && len >= 24 && !buf.is_null() {
+                    // `FileStandardInformation`: AllocationSize (0..8), EndOfFile (8..16).
+                    core::ptr::write_bytes(buf, 0, 24);
+                    let fcb = (*file).FsContext.cast::<Fcb>();
+                    let sz = if !fcb.is_null() {
+                        (*fcb).header.Common.FileSize
+                    } else {
+                        FILE_BYTES as i64
+                    };
+                    buf.cast::<i64>().write_unaligned(sz);
+                    buf.add(8).cast::<i64>().write_unaligned(sz);
+                    (STATUS_SUCCESS, 24)
+                } else {
+                    (STATUS_INVALID_INFO_CLASS, 0)
+                }
+            }
             _ => (STATUS_SUCCESS, 0),
         };
         (*irp).IoStatus.Status = status;
@@ -535,6 +555,7 @@ impl Volume {
                 IRP_MJ_CLOSE,
                 IRP_MJ_READ,
                 IRP_MJ_WRITE,
+                IRP_MJ_QUERY_INFORMATION,
             ] {
                 (*driver).MajorFunction[usize::from(major)] = Some(dispatch);
             }

@@ -43,6 +43,7 @@ static EVENTS: Events = Events {
 static STARTED: AtomicBool = AtomicBool::new(false);
 static CLUSTERS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static PAGES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static IN_FLIGHT_CLUSTERS: AtomicU64 = AtomicU64::new(0);
 
 /// Start the mapped-page writer system thread. Called once during boot after `cc::init`.
 pub fn init() -> Result<(), &'static str> {
@@ -98,7 +99,7 @@ pub fn flush_all() {
         return;
     }
     for _ in 0..256 {
-        if pfn::modified_count() == 0 {
+        if pfn::modified_count() == 0 && IN_FLIGHT_CLUSTERS.load(Ordering::Acquire) == 0 {
             break;
         }
         kick();
@@ -167,6 +168,7 @@ fn write_one_cluster(mdl: *mut MDL) -> bool {
             section::check(&g, ca);
             None
         } else {
+            IN_FLIGHT_CLUSTERS.fetch_add(1, Ordering::AcqRel);
             Some((ca_ptr, ss_ptr, first_idx, frames, nframes))
         }
     };
@@ -239,7 +241,7 @@ fn write_one_cluster(mdl: *mut MDL) -> bool {
         PAGES_WRITTEN.fetch_add(frames.len() as u64, Ordering::Relaxed);
     }
 
-    {
+    let waiters = {
         let mut g = pfn::lock();
         for &frame in frames {
             let db = &mut pfn::frames(&mut g).db;
@@ -261,7 +263,10 @@ fn write_one_cluster(mdl: *mut MDL) -> bool {
             section::unused_subsection(&g, ss);
             section::check(&g, ca);
         }
-    }
+        super::flush::take_flush_waiters(&mut g)
+    };
+    IN_FLIGHT_CLUSTERS.fetch_sub(1, Ordering::AcqRel);
+    super::flush::wake_flush_waiters(waiters);
     section::reap();
     // SAFETY: initialized in `init()`.
     unsafe { crate::ke::wait::KeSetEvent(EVENTS.progress.get().cast(), 0, 0) };
