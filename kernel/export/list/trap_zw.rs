@@ -11,6 +11,8 @@ trap_list!(
     NtDuplicateObject,
     NtFreeVirtualMemory,
     ZwAllocateVirtualMemory,
+    ZwCreateResourceManager,
+    ZwCreateTransactionManager,
     ZwDuplicateObject,
     ZwFlushKey,
     ZwFreeVirtualMemory,

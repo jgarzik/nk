@@ -8,10 +8,13 @@
 use super::super::{Export, NT, State};
 
 trap_list!(
+    PsGetEffectiveContainerId,
     PsGetProcessSecurityPort,
     PsGetSiloIdentifier,
     PsImpersonateClient,
     PsIsCurrentThreadInServerSilo,
+    PsQueryProcessAttributesByToken,
+    PsQueryProcessCommandLine,
     PsRevertToSelf,
     PsUpdateComponentPower,
 );

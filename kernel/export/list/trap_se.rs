@@ -8,12 +8,15 @@ use super::super::{Export, NT, State};
 
 trap_list!(
     SeAuditFipsCryptoSelftests,
+    SeOpenObjectAuditAlarmForNonObObject,
     SeQueryAuthenticationIdToken,
     SeQuerySecurityAttributesToken,
     SeQuerySecurityAttributesTokenAccessInformation,
     SeReleaseSecurityDescriptor,
     SeReportSecurityEventWithSubCategory,
+    SeSecurityAttributePresent,
     SeSetAuditParameter,
     SeSetSessionIdTokenWithLinked,
+    SeSrpAccessCheck,
     SeTokenImpersonationLevel,
 );
