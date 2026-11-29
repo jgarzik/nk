@@ -163,6 +163,12 @@ pub extern "C" fn NtMakeTemporaryObject(handle: *mut c_void) -> NTSTATUS {
         let ty = object::type_of(body);
         if core::ptr::eq(ty, &raw const object::DIRECTORY_TYPE)
             || core::ptr::eq(ty, &raw const object::EVENT_TYPE)
+            || core::ptr::eq(ty, &raw const object::SYMBOLIC_LINK_TYPE)
+            || core::ptr::eq(ty, &raw const object::SECTION_TYPE)
+            || core::ptr::eq(ty, &raw const object::ALPC_PORT_TYPE)
+            || core::ptr::eq(ty, &raw const object::MUTANT_TYPE)
+            || core::ptr::eq(ty, &raw const object::SEMAPHORE_TYPE)
+            || core::ptr::eq(ty, &raw const object::TIMER_TYPE)
         {
             super::make_temporary(body);
         } else if object::has_name(body) {
@@ -176,6 +182,80 @@ pub extern "C" fn NtMakeTemporaryObject(handle: *mut c_void) -> NTSTATUS {
         }
     }
     STATUS_SUCCESS
+}
+
+/// [`NtMakePermanentObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/):
+/// mark the named object referenced by `handle` permanent (`OBJ_PERMANENT`).
+pub extern "C" fn NtMakePermanentObject(handle: *mut c_void) -> NTSTATUS {
+    let raw_mode = crate::svc::capture::mode();
+    if crate::svc::capture::is_user(raw_mode) {
+        let luid = nk_ntabi::se::LUID {
+            LowPart: nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
+            HighPart: 0,
+        };
+        if crate::se::access::SeSinglePrivilegeCheck(luid, raw_mode) == 0 {
+            return nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD;
+        }
+    }
+    let mode = crate::svc::capture::handle_mode(raw_mode);
+    let (held, _) = match handle::reference_for(handle as u64, None, 0, mode) {
+        Ok(found) => found,
+        Err(status) => return status,
+    };
+    // SAFETY: `held` keeps `body` alive.
+    unsafe {
+        if object::has_name(held.body()) {
+            object::set_permanent(held.body(), true);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// [`NtSetInformationObject`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntsetinformationobject):
+/// update handle flags (`ObjectHandleFlagInformation` = class 4).
+///
+/// # Safety
+/// `object_information` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtSetInformationObject(
+    handle: *mut c_void,
+    object_information_class: u32,
+    object_information: *const c_void,
+    object_information_length: u32,
+) -> NTSTATUS {
+    const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
+    const OBJECT_SESSION_INFORMATION: u32 = 5;
+    const OBJECT_SESSION_OBJECT_INFORMATION: u32 = 6;
+    let mode = crate::svc::capture::mode();
+    let hmode = crate::svc::capture::handle_mode(mode);
+    match object_information_class {
+        OBJECT_HANDLE_FLAG_INFORMATION => {
+            if object_information_length < 2 || object_information.is_null() {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut flags = [0u8; 2];
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            if let Err(st) = unsafe {
+                crate::svc::capture::copy_from_caller(&mut flags, object_information.cast(), mode)
+            } {
+                return st;
+            }
+            handle::set_attributes(
+                handle as u64,
+                Attributes {
+                    inherit: flags[0] != 0,
+                    protect_from_close: flags[1] != 0,
+                },
+                hmode,
+            )
+        }
+        OBJECT_SESSION_INFORMATION | OBJECT_SESSION_OBJECT_INFORMATION => {
+            match handle::reference_for(handle as u64, None, 0, hmode) {
+                Ok(_) => STATUS_SUCCESS,
+                Err(st) => st,
+            }
+        }
+        _ => STATUS_INVALID_INFO_CLASS,
+    }
 }
 
 /// [`NtOpenDirectoryObject`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntopendirectoryobject).

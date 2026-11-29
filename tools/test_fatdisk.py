@@ -46,6 +46,12 @@ class FatDisk(unittest.TestCase):
         errs = fatdisk.verify(dirty_img, "autochk-dirty")
         self.assertTrue(errs and "part2" in errs[0], errs)
 
+    def test_winsock_layout_is_registered(self):
+        self.assertIn("fat32-winsock-gpt", fatdisk.LAYOUTS)
+        staged = {dest for dest, _fixture in fatdisk.WINSOCK_SYSTEM32_FIXTURES}
+        for name in ("ws2_32.dll", "mswsock.dll", "wshtcpip.dll", "nsi.dll", "dnsapi.dll", "iphlpapi.dll"):
+            self.assertIn(name, staged)
+
     def test_the_volume_is_fat32(self):
         path = self.image("fat32-mbr")
         boot = path.read_bytes()[fatdisk.START * 512:][:512]

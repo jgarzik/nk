@@ -515,6 +515,24 @@ pub unsafe fn reference_in(
     Ok((body, information))
 }
 
+/// Update the `Inherit` / `ProtectFromClose` handle attributes of `handle`
+/// (`NtSetInformationObject` with `ObjectHandleFlagInformation`).
+pub fn set_attributes(handle: u64, attrs: Attributes, mode: Mode) -> NTSTATUS {
+    let Some(index) = handle_index(handle, mode == Mode::Kernel) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let process = current_process();
+    // SAFETY: `process` is the live current process.
+    let Some(handle_table) = (unsafe { table_for(process, handle) }) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    let res = handle_table.0.lock().set_attributes(index, attrs);
+    match res {
+        Ok(()) => STATUS_SUCCESS,
+        Err(_) => STATUS_INVALID_HANDLE,
+    }
+}
+
 /// Close a handle on the kernel's own behalf: what `ZwClose` returns.
 /// See [`close_for`].
 pub fn close(handle: u64) -> NTSTATUS {

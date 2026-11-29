@@ -239,12 +239,13 @@ pub unsafe fn wait_as(
     let blocks = thread::wait_block(thread::current(), 0);
     // SAFETY: per the contract; the blocks are the running thread's own.
     unsafe {
-        wait_objects(
+        wait_objects_as(
             object.as_slice(),
             false,
             timeout,
             blocks,
-            alertable.then_some(wait_mode),
+            wait_mode,
+            alertable,
         )
     }
 }
@@ -254,11 +255,6 @@ pub unsafe fn wait_as(
 /// `STATUS_SUCCESS`); or until `timeout` passes (`STATUS_TIMEOUT`); or,
 /// if `alert` gives the processor mode of an alertable wait, until the
 /// thread is alerted (`STATUS_ALERTED`).
-///
-/// A wait for all takes all the objects or none. Wakers do not take
-/// objects for such a waiter: they only wake it, and it looks again for
-/// itself, holding every object's lock at once, in address order. That
-/// is the one place more than one object lock is held.
 ///
 /// # Safety
 /// Every object is a live dispatcher object that stays valid until this
@@ -272,7 +268,49 @@ pub unsafe fn wait_objects(
     blocks: *mut KWAIT_BLOCK,
     alert: Option<i8>,
 ) -> u32 {
+    // SAFETY: per the contract.
+    unsafe {
+        wait_objects_as(
+            objects,
+            all,
+            timeout,
+            blocks,
+            alert.unwrap_or(KERNEL_MODE),
+            alert.is_some(),
+        )
+    }
+}
+
+/// Wait on several objects in explicit `wait_mode` (`KERNEL_MODE` or
+/// `USER_MODE`) and `alertable` flag.
+///
+/// Only `USER_MODE` waits at `PASSIVE_LEVEL` break out early when
+/// `thread::is_terminating(me)` is set: `KERNEL_MODE` waits (such as
+/// `PushLock`, `ERESOURCE`, rundown, and synchronous IRP completions on
+/// stack-allocated events) must run to completion so callers never abandon
+/// a stack-resident event that another CPU is about to signal.
+///
+/// A wait for all takes all the objects or none. Wakers do not take
+/// objects for such a waiter: they only wake it, and it looks again for
+/// itself, holding every object's lock at once, in address order. That
+/// is the one place more than one object lock is held.
+///
+/// # Safety
+/// Every object is a live dispatcher object that stays valid until this
+/// returns; no object appears twice when `all`; `blocks` has room for
+/// one wait block per object and is used by nothing else meanwhile;
+/// `wait_mode` is a processor mode, 0 or 1.
+pub unsafe fn wait_objects_as(
+    objects: &[*mut DISPATCHER_HEADER],
+    all: bool,
+    timeout: Option<i64>,
+    blocks: *mut KWAIT_BLOCK,
+    wait_mode: i8,
+    alertable: bool,
+) -> u32 {
+    let alert = alertable.then_some(wait_mode);
     let old = irql::current();
+    let user_interruptible = old == irql::PASSIVE_LEVEL && wait_mode != KERNEL_MODE;
     if old > irql::DISPATCH_LEVEL {
         must_be_able_to_block(old);
     }
@@ -307,7 +345,7 @@ pub unsafe fn wait_objects(
             if old == irql::PASSIVE_LEVEL && super::apc::interrupts_wait() {
                 let _ = register.claim(STATUS_KERNEL_APC);
             }
-            if old == irql::PASSIVE_LEVEL && thread::is_terminating(me) {
+            if user_interruptible && thread::is_terminating(me) {
                 let _ = register.claim(nk_ntabi::status::STATUS_ALERTED as u32);
             }
             let mut linked = 0;
@@ -414,7 +452,7 @@ pub unsafe fn wait_objects(
                     arch::set_irql(nk_ntabi::pcr::APC_LEVEL);
                     super::apc::deliver();
                     arch::set_irql(irql::DISPATCH_LEVEL);
-                    if thread::is_terminating(me) {
+                    if user_interruptible && thread::is_terminating(me) {
                         break nk_ntabi::status::STATUS_ALERTED as u32;
                     }
                 }
@@ -758,8 +796,8 @@ pub unsafe extern "C" fn KeWaitForMultipleObjects(
             wait_block_array
         };
         let timeout = (!timeout.is_null()).then(|| timeout.read_unaligned());
-        let alert = (alertable != 0).then_some(i8::from(wait_mode != KERNEL_MODE));
-        wait_objects(objects, all, timeout, blocks, alert) as i32
+        let mode = i8::from(wait_mode != KERNEL_MODE);
+        wait_objects_as(objects, all, timeout, blocks, mode, alertable != 0) as i32
     }
 }
 

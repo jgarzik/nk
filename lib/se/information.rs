@@ -49,6 +49,7 @@ pub const TOKEN_SESSION_ID: u32 = 12;
 pub const TOKEN_ACCESS_INFORMATION_CLASS: u32 = 22;
 pub const TOKEN_INTEGRITY_LEVEL: u32 = 25;
 pub const TOKEN_IS_APP_CONTAINER: u32 = 29;
+pub const TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER: u32 = 42;
 
 /// An answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +120,9 @@ pub fn token_information(token: &Token, class: u32, base: u64) -> Result<Informa
         TOKEN_SESSION_ID => return Ok(Information::Value(token.session_id)),
         TOKEN_ACCESS_INFORMATION_CLASS => access_information(token, base),
         TOKEN_INTEGRITY_LEVEL => return Ok(Information::Value(token.integrity_level())),
-        TOKEN_IS_APP_CONTAINER => return Ok(Information::Value(0)),
+        TOKEN_IS_APP_CONTAINER | TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER => {
+            return Ok(Information::Value(0));
+        }
         _ => return Err(QueryError::InvalidInfoClass),
     };
     Ok(Information::Block(block))
@@ -135,6 +138,7 @@ pub fn class_known(class: u32) -> bool {
             | TOKEN_ACCESS_INFORMATION_CLASS
             | TOKEN_INTEGRITY_LEVEL
             | TOKEN_IS_APP_CONTAINER
+            | TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER
     )
 }
 

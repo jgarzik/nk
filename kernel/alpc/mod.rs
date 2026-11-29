@@ -139,8 +139,10 @@ struct AlpcSection {
     id: u64,
     port_id: PortId,
     section: SendRef,
+    offset: u64,
     size: usize,
     writable: bool,
+    remote_view_base: u64,
 }
 
 struct SecCtx {
@@ -187,6 +189,10 @@ struct AlpcState {
     /// Ring buffer of authenticated delivered messages bound to their receiving
     /// port for `NtAlpcOpenSender*` / `NtAlpcImpersonateClientOfPort`.
     delivered_senders: Vec<DeliveredSender>,
+    /// Per-thread terminate notification ports (`NtRegisterThreadTerminatePort`).
+    terminate_ports: Vec<(usize, PortId)>,
+    /// System default hard-error port (`NtSetDefaultHardErrorPort`).
+    hard_error_port: Option<PortId>,
 }
 
 impl AlpcState {
@@ -202,6 +208,8 @@ impl AlpcState {
             sec_ctxs: Vec::new(),
             next_sec_id: 1,
             delivered_senders: Vec::new(),
+            terminate_ports: Vec::new(),
+            hard_error_port: None,
         }
     }
 
@@ -367,6 +375,13 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         st.delivered_senders.retain(|d| d.receiving_port != id);
         if st.delivered_senders.is_empty() {
             st.delivered_senders.shrink_to_fit();
+        }
+        st.terminate_ports.retain(|&(_, pid)| pid != id);
+        if st.terminate_ports.is_empty() {
+            st.terminate_ports.shrink_to_fit();
+        }
+        if st.hard_error_port == Some(id) {
+            st.hard_error_port = None;
         }
         if st.waiters.is_empty() {
             st.waiters.shrink_to_fit();
@@ -704,7 +719,7 @@ fn map_alpc_section_into_current(
     section_id: u64,
     req_size: usize,
 ) -> Result<(*mut c_void, usize), NTSTATUS> {
-    let (sec_ref, sec_size, writable) = {
+    let (sec_ref, sec_offset, sec_size, writable) = {
         let st = STATE.read();
         let sec = st
             .sections
@@ -716,7 +731,7 @@ fn map_alpc_section_into_current(
         }
         // SAFETY: `sec.section` is live under `STATE`.
         let cloned = unsafe { ObRef::new(sec.section.body()) };
-        (cloned, sec.size, sec.writable)
+        (cloned, sec.offset, sec.size, sec.writable)
     };
     let map_size = if req_size == 0 {
         sec_size
@@ -739,13 +754,19 @@ fn map_alpc_section_into_current(
             sec_ref.body(),
             space,
             0,
-            0,
+            sec_offset,
             map_size as u64,
             0,
             protect,
             nk_mm::vad::USER_PROBE_VA,
         )
     }?;
+    {
+        let mut st = STATE.lock();
+        if let Some(sec) = st.sections.iter_mut().find(|s| s.id == section_id) {
+            sec.remote_view_base = base;
+        }
+    }
     Ok((
         core::ptr::with_exposed_provenance_mut(base as usize),
         size as usize,
@@ -822,31 +843,17 @@ fn wait_for_inbox_message(
 // 23 NtAlpc* system services
 // ============================================================================
 
-/// `NtAlpcCreatePort`: create a listening ALPC connection port (named or unnamed).
+/// Common port creation path for `NtAlpcCreatePort` and legacy `NtCreatePort`.
 ///
 /// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAlpcCreatePort(
+/// `port_handle` must satisfy `mode`.
+unsafe fn create_port_with_params(
     port_handle: *mut *mut c_void,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    port_attributes: *const ALPC_PORT_ATTRIBUTES,
+    oa: Option<capture::CapturedObjectAttributes>,
+    flags: u32,
+    max_len: usize,
+    mode: i8,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    };
-    let (flags, max_len) = if port_attributes.is_null() {
-        (0u32, 65536usize)
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::read(port_attributes, mode) } {
-            Ok(pa) => (pa.Flags, pa.MaxMessageLength),
-            Err(st) => return st,
-        }
-    };
-
     let (root, name, attrs) = match oa {
         Some(o) => (o.root, o.name.unwrap_or_default(), o.attributes),
         None => (core::ptr::null_mut(), Vec::new(), 0),
@@ -914,6 +921,34 @@ pub unsafe extern "C" fn NtAlpcCreatePort(
     } else {
         STATUS_SUCCESS
     }
+}
+
+/// `NtAlpcCreatePort`: create a listening ALPC connection port (named or unnamed).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtAlpcCreatePort(
+    port_handle: *mut *mut c_void,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    port_attributes: *const ALPC_PORT_ATTRIBUTES,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    // SAFETY: per the contract.
+    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    };
+    let (flags, max_len) = if port_attributes.is_null() {
+        (0u32, 65536usize)
+    } else {
+        // SAFETY: per the contract.
+        match unsafe { capture::read(port_attributes, mode) } {
+            Ok(pa) => (pa.Flags, pa.MaxMessageLength),
+            Err(st) => return st,
+        }
+    };
+    // SAFETY: per the contract.
+    unsafe { create_port_with_params(port_handle, oa, flags, max_len, mode) }
 }
 
 /// Common implementation for `NtAlpcConnectPort` and `NtAlpcConnectPortEx`.
@@ -1923,8 +1958,10 @@ pub unsafe extern "C" fn NtAlpcCreatePortSection(
             id,
             port_id,
             section: SendRef::from_obref(sec_ref),
+            offset: 0,
             size,
             writable,
+            remote_view_base: 0,
         });
         id
     };
@@ -2276,10 +2313,11 @@ pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
     // SAFETY: `proc_ptr` is a live referenced `EPROCESS`.
     let held = unsafe { ObRef::adopt(proc_ptr.cast()) };
     // SAFETY: `held` keeps `EPROCESS` alive.
-    let granted = match unsafe { ob::check_access(held.body(), desired_access, mode, false) } {
-        Ok(g) => g,
-        Err(st) => return st,
-    };
+    let granted =
+        match unsafe { ps::check_process_or_thread_access(held.body(), desired_access, mode) } {
+            Ok(g) => g,
+            Err(st) => return st,
+        };
     let kernel_handle = !capture::is_user(mode);
     // SAFETY: `held` keeps `EPROCESS` alive.
     let h = match unsafe {
@@ -2388,7 +2426,7 @@ pub unsafe extern "C" fn NtConnectPort(
     port_handle: *mut *mut c_void,
     port_name: *const UNICODE_STRING,
     security_qos: *const SECURITY_QUALITY_OF_SERVICE,
-    _client_view: *mut PORT_VIEW,
+    client_view: *mut PORT_VIEW,
     _server_view: *mut REMOTE_PORT_VIEW,
     max_message_length: *mut u32,
     connection_information: *mut u8,
@@ -2447,6 +2485,87 @@ pub unsafe extern "C" fn NtConnectPort(
     };
     // SAFETY: `conn_obj` is a live `AlpcPort`.
     let conn_id = unsafe { (*conn_obj.body().cast::<AlpcPort>()).id };
+
+    // Optional LPC `ClientView` (`PORT_VIEW`): map the client's section into the
+    // caller's address space and attach it as an ALPC `ViewTransfer` so the
+    // server (`csrss.exe`) maps the same backing frames into its own space.
+    const SECTION_MAP_WRITE: u32 = 0x0002;
+    const SECTION_MAP_READ: u32 = 0x0004;
+    let mut mapped_client_view: Option<(PORT_VIEW, u64, u64)> = None;
+    let mut view_tx: Option<ViewTransfer> = None;
+    if !client_view.is_null() {
+        // SAFETY: per the contract.
+        let mut pv = match unsafe { capture::read(client_view, mode) } {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        if !pv.SectionHandle.is_null() && pv.ViewSize > 0 {
+            let (sec_ref, _) = match handle::reference_for(
+                pv.SectionHandle as u64,
+                Some(&raw const object::SECTION_TYPE),
+                SECTION_MAP_READ | SECTION_MAP_WRITE,
+                capture::handle_mode(mode),
+            ) {
+                Ok(found) => found,
+                Err(st) => return st,
+            };
+            let cur_proc = ps::process::PsGetCurrentProcess().cast::<u8>();
+            // SAFETY: current process is live.
+            let Some(space) = (unsafe { ps::process::address_space(cur_proc) }) else {
+                return STATUS_INVALID_HANDLE;
+            };
+            let sec_offset = u64::from(pv.SectionOffset);
+            // SAFETY: `sec_ref` is a live `SECTION_TYPE` object.
+            let (cbase, csize, _) = match unsafe {
+                view::map_view_in_space(
+                    sec_ref.body(),
+                    space,
+                    0,
+                    sec_offset,
+                    pv.ViewSize as u64,
+                    0,
+                    PAGE_READWRITE,
+                    nk_mm::vad::USER_PROBE_VA,
+                )
+            } {
+                Ok(m) => m,
+                Err(st) => return st,
+            };
+            let sec_id = {
+                let mut st = STATE.lock();
+                let id = st.next_section_id;
+                st.next_section_id = st.next_section_id.wrapping_add(1).max(1);
+                st.sections.push(AlpcSection {
+                    id,
+                    port_id: conn_id,
+                    section: SendRef::from_obref(sec_ref),
+                    offset: sec_offset,
+                    size: csize as usize,
+                    writable: true,
+                    remote_view_base: 0,
+                });
+                id
+            };
+            pv.ViewBase = core::ptr::with_exposed_provenance_mut(cbase as usize);
+            pv.ViewSize = csize as usize;
+            view_tx = Some(ViewTransfer {
+                section_id: sec_id,
+                view_size: csize as usize,
+            });
+            mapped_client_view = Some((pv, sec_id, cbase));
+        }
+    }
+
+    let cleanup_client_view = |mapped: Option<(PORT_VIEW, u64, u64)>| {
+        if let Some((_, sec_id, cbase)) = mapped {
+            STATE.lock().sections.retain(|s| s.id != sec_id);
+            let _ = crate::svc::zw::ZwUnmapViewOfSection(
+                (-1isize) as *mut c_void,
+                core::ptr::with_exposed_provenance_mut(cbase as usize),
+            );
+        }
+    };
+
     let (pid, tid) = current_ids();
     let waiter = WaiterEvent::new();
     let tok = WaiterEvent::token(&waiter);
@@ -2456,12 +2575,24 @@ pub unsafe extern "C" fn NtConnectPort(
         let (cid, mid, wake) =
             match st
                 .engine
-                .begin_connect(conn_id, pid, tid, conn_payload, None, tok, 0, 0)
+                .begin_connect(conn_id, pid, tid, conn_payload, view_tx, tok, 0, 0)
             {
                 Ok(r) => r,
-                Err(e) => return alpc_err(e),
+                Err(e) => {
+                    drop(st);
+                    cleanup_client_view(mapped_client_view);
+                    return alpc_err(e);
+                }
             };
         st.engine.set_impersonation_level(cid, qos_imp);
+        if let Some((_, sec_id, _)) = mapped_client_view
+            && let Some(sec) = st.sections.iter_mut().find(|s| s.id == sec_id)
+        {
+            // Key the section to the client communication port so it is
+            // automatically reclaimed when the client port closes rather than
+            // living for the lifetime of the server's listening port.
+            sec.port_id = cid;
+        }
         st.waiters.push((tok, waiter.clone()));
         let rw = ReadyWake::prepare(&mut st, wake);
         (cid, mid, rw)
@@ -2480,6 +2611,7 @@ pub unsafe extern "C" fn NtConnectPort(
             for ht in dropped {
                 release_handle_transfer(ht);
             }
+            cleanup_client_view(mapped_client_view);
             return st;
         }
     };
@@ -2503,6 +2635,17 @@ pub unsafe extern "C" fn NtConnectPort(
 
     match outcome {
         Some(ReplyOutcome::Accepted { payload, .. }) => {
+            if let Some((mut pv, sec_id, _)) = mapped_client_view {
+                let remote_base = STATE
+                    .read()
+                    .sections
+                    .iter()
+                    .find(|s| s.id == sec_id)
+                    .map_or(0u64, |s| s.remote_view_base);
+                pv.ViewRemoteBase = core::ptr::with_exposed_provenance_mut(remote_base as usize);
+                // SAFETY: per the contract.
+                let _ = unsafe { capture::write(client_view, pv, mode) };
+            }
             if !connection_information.is_null() && !connection_information_length.is_null() {
                 let copy = payload.len().min(conn_len);
                 if copy > 0 {
@@ -2528,19 +2671,93 @@ pub unsafe extern "C" fn NtConnectPort(
             }
             let h = match open_port_handle(client_obj.body(), 0, mode) {
                 Ok(h) => h,
-                Err(st) => return st,
+                Err(st) => {
+                    cleanup_client_view(mapped_client_view);
+                    return st;
+                }
             };
             // SAFETY: per the contract.
             if let Err(st) = unsafe { capture::write(port_handle, h as *mut c_void, mode) } {
                 let _ = handle::close_for(h, capture::handle_mode(mode));
+                cleanup_client_view(mapped_client_view);
                 return st;
             }
             STATUS_SUCCESS
         }
-        Some(ReplyOutcome::Refused { .. }) => STATUS_PORT_CONNECTION_REFUSED,
-        Some(ReplyOutcome::Canceled) => STATUS_CANCELLED,
-        _ => STATUS_PORT_DISCONNECTED,
+        Some(ReplyOutcome::Refused { .. }) => {
+            cleanup_client_view(mapped_client_view);
+            STATUS_PORT_CONNECTION_REFUSED
+        }
+        Some(ReplyOutcome::Canceled) => {
+            cleanup_client_view(mapped_client_view);
+            STATUS_CANCELLED
+        }
+        _ => {
+            cleanup_client_view(mapped_client_view);
+            STATUS_PORT_DISCONNECTED
+        }
     }
+}
+
+/// `NtCreatePort` (5 args, 1 stack): legacy LPC connection port creation,
+/// backed directly by [`NtAlpcCreatePort`].
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtCreatePort(
+    port_handle: *mut *mut c_void,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    max_connection_info_length: u32,
+    max_message_length: u32,
+    _max_pool_usage: u32,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    let max_len = (usize::try_from(max_message_length).unwrap_or(256))
+        .max(usize::try_from(max_connection_info_length).unwrap_or(0) + size_of::<PORT_MESSAGE>())
+        .clamp(size_of::<PORT_MESSAGE>(), MAX_INLINE_MSG);
+    // SAFETY: per the contract.
+    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+        Ok(o) => o,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    unsafe { create_port_with_params(port_handle, oa, 0, max_len, mode) }
+}
+
+/// `NtRegisterThreadTerminatePort`: register `port_handle` to receive an
+/// `LPC_CLIENT_DIED` notification when the current thread terminates.
+pub extern "C" fn NtRegisterThreadTerminatePort(port_handle: *mut c_void) -> NTSTATUS {
+    let mode = capture::mode();
+    let (_port_obj, port_id) = match ref_port(port_handle, mode) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    let tid = crate::ke::pcr::current_thread().addr();
+    let mut st = STATE.lock();
+    st.terminate_ports.push((tid, port_id));
+    STATUS_SUCCESS
+}
+
+/// Clean up any terminate ports registered by `thread_addr` on thread exit.
+pub fn notify_thread_terminated(thread_addr: usize) {
+    let mut st = STATE.lock();
+    st.terminate_ports.retain(|&(t, _)| t != thread_addr);
+    if st.terminate_ports.is_empty() {
+        st.terminate_ports.shrink_to_fit();
+    }
+}
+
+/// `NtSetDefaultHardErrorPort`: register the system default hard-error port
+/// (called by `csrss.exe` during initialization).
+pub extern "C" fn NtSetDefaultHardErrorPort(default_hard_error_port: *mut c_void) -> NTSTATUS {
+    let mode = capture::mode();
+    let (_port_obj, port_id) = match ref_port(default_hard_error_port, mode) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    let mut st = STATE.lock();
+    st.hard_error_port = Some(port_id);
+    STATUS_SUCCESS
 }
 
 /// `NtRequestWaitReplyPort` (3 args): legacy synchronous LPC request/reply.

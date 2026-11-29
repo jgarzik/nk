@@ -77,7 +77,26 @@ the system environment block, spawns its Session 0 child `smss.exe` via
 ALPC (`ZwAlpc*`), sessions, job objects, and shared kernel-export
 promotions also bring `msrpc.sys` to zero traps and zero missing exports.
 
-Absent: Win32 subsystem (`csrss.exe`, `win32k`), paging file, physical
+On x86-64, NK boots the Win32 base subsystem end-to-end with unmodified
+Microsoft Windows 10 22H2 binaries (`x86_64-win32-cmd`): `smss.exe`
+launches `csrss.exe` (`csrsrv.dll` + `basesrv.dll`), which brings up the
+`\Sessions\0\Windows\ApiPort` CSR ALPC server and `BaseNamedObjects`
+namespace, then launches `wininit.exe` (`user/nkwin/`), which runs
+detached unmodified `cmd.exe` (`10.0.19041.746`) backed by unmodified
+`kernelbase.dll`, `kernel32.dll`, `msvcrt.dll`, `ucrtbase.dll`,
+`cmdext.dll`, and the full Windows 10 22H2 API-Set Schema v6 contract
+table — proving `cmd /c ver` (`Microsoft Windows [Version 10.0.19045.2006]`),
+`echo`/`dir`/`type` file I/O verified afterwards on FAT32, `kernel32!CreateProcessW(DETACHED_PROCESS)`
+through `basesrv`, and `exit 7`. Over the same boot chain and core
+networking stack (`x86_64-net-winsock`), unmodified Microsoft
+`ws2_32.dll`, `mswsock.dll`, and `wshtcpip.dll` run over `afd.sys`
+(zero traps, zero missing exports), `tcpip.sys`, and `e1g6032e.sys`,
+proving loopback IPv4 TCP/UDP echo (`127.0.0.1`) and external IPv4
+TCP (`10.0.2.15:7778`) and UDP (`10.0.2.15:7779`) echo against an
+offline host peer over QEMU `-netdev stream`.
+
+Absent: window system and interactive console (`win32k`, `winsrv.dll`,
+`condrv.sys`, `conhost.exe`, WinSxS GUI manifests), paging file, physical
 hardware, file systems beyond FAT and RAW
 ([doc/design/absent.md](doc/design/absent.md)).
 

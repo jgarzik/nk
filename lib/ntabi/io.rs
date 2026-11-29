@@ -168,6 +168,7 @@ pub const IRP_MJ_FILE_SYSTEM_CONTROL: u8 = 0x0D;
 pub const IRP_MJ_DEVICE_CONTROL: u8 = 0x0E;
 pub const IRP_MJ_INTERNAL_DEVICE_CONTROL: u8 = 0x0F;
 pub const IRP_MJ_SHUTDOWN: u8 = 0x10;
+pub const IRP_MJ_LOCK_CONTROL: u8 = 0x11;
 pub const IRP_MJ_CLEANUP: u8 = 0x12;
 pub const IRP_MJ_CREATE_MAILSLOT: u8 = 0x13;
 pub const IRP_MJ_POWER: u8 = 0x16;
@@ -175,6 +176,12 @@ pub const IRP_MJ_SYSTEM_CONTROL: u8 = 0x17;
 pub const IRP_MJ_PNP: u8 = 0x1B;
 /// Minor function for `IRP_MJ_DIRECTORY_CONTROL` directory queries.
 pub const IRP_MN_QUERY_DIRECTORY: u8 = 0x01;
+/// Minor functions for `IRP_MJ_LOCK_CONTROL`.
+pub const IRP_MN_LOCK: u8 = 0x01;
+pub const IRP_MN_UNLOCK_SINGLE: u8 = 0x02;
+/// Stack location flags for `IRP_MJ_LOCK_CONTROL` / `IRP_MN_LOCK`.
+pub const SL_FAIL_IMMEDIATELY: u8 = 0x01;
+pub const SL_EXCLUSIVE_LOCK: u8 = 0x02;
 /// Stack location flags for `IRP_MN_QUERY_DIRECTORY`.
 pub const SL_RESTART_SCAN: u8 = 0x01;
 pub const SL_RETURN_SINGLE_ENTRY: u8 = 0x02;
@@ -528,6 +535,75 @@ pub const FO_CLEANUP_COMPLETE: u32 = 0x0000_4000;
 pub const FO_HANDLE_CREATED: u32 = 0x0004_0000;
 /// `IoCancelFileOpen` cancelled the open before any handle was created.
 pub const FO_FILE_OPEN_CANCELLED: u32 = 0x0020_0000;
+/// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` (`FileIoCompletionNotificationInformation`).
+pub const FO_SKIP_COMPLETION_PORT: u32 = 0x0200_0000;
+/// `FILE_SKIP_SET_EVENT_ON_HANDLE` (`FileIoCompletionNotificationInformation`).
+pub const FO_SKIP_SET_EVENT: u32 = 0x0400_0000;
+
+/// `_IO_COMPLETION_CONTEXT`: stored behind `FILE_OBJECT.CompletionContext`.
+#[repr(C)]
+pub struct IO_COMPLETION_CONTEXT {
+    pub Port: PVOID,
+    pub Key: PVOID,
+    pub UsageCount: isize,
+}
+
+/// `_FILE_COMPLETION_INFORMATION` (`FileCompletionInformation`, class 30).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FILE_COMPLETION_INFORMATION {
+    pub Port: PVOID,
+    pub Key: PVOID,
+}
+
+/// `_FILE_IO_COMPLETION_NOTIFICATION_INFORMATION` (class 41).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FILE_IO_COMPLETION_NOTIFICATION_INFORMATION {
+    pub Flags: u32,
+}
+
+/// Mini completion packet callback (`PIO_MINI_COMPLETION_PACKET_CALLBACK`).
+pub type PIO_MINI_COMPLETION_PACKET_CALLBACK =
+    unsafe extern "C" fn(*mut IO_MINI_COMPLETION_PACKET_USER, PVOID);
+
+/// `_IO_MINI_COMPLETION_PACKET_USER`: mini completion packet used by
+/// `IoAllocateMiniCompletionPacket` / `IoInitializeMiniCompletionPacket` /
+/// `IoSetIoCompletionEx`.
+#[repr(C)]
+pub struct IO_MINI_COMPLETION_PACKET_USER {
+    pub ListEntry: LIST_ENTRY,
+    pub PacketType: u32,
+    pub _pad0: u32,
+    pub KeyContext: PVOID,
+    pub ApcContext: PVOID,
+    pub IoStatus: NTSTATUS,
+    pub _pad1: u32,
+    pub IoStatusInformation: usize,
+    pub MiniPacketCallback: Option<PIO_MINI_COMPLETION_PACKET_CALLBACK>,
+    pub Context: PVOID,
+    pub Allocated: u8,
+    pub _pad2: [u8; 7],
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<IO_COMPLETION_CONTEXT>() == 24);
+    assert!(offset_of!(IO_COMPLETION_CONTEXT, Port) == 0);
+    assert!(offset_of!(IO_COMPLETION_CONTEXT, Key) == 8);
+    assert!(offset_of!(IO_COMPLETION_CONTEXT, UsageCount) == 16);
+    assert!(size_of::<FILE_COMPLETION_INFORMATION>() == 16);
+    assert!(size_of::<IO_MINI_COMPLETION_PACKET_USER>() == 80);
+    assert!(offset_of!(IO_MINI_COMPLETION_PACKET_USER, ListEntry) == 0);
+    assert!(offset_of!(IO_MINI_COMPLETION_PACKET_USER, PacketType) == 16);
+    assert!(offset_of!(IO_MINI_COMPLETION_PACKET_USER, KeyContext) == 24);
+    assert!(offset_of!(IO_MINI_COMPLETION_PACKET_USER, ApcContext) == 32);
+    assert!(offset_of!(IO_MINI_COMPLETION_PACKET_USER, IoStatus) == 40);
+    assert!(offset_of!(IO_MINI_COMPLETION_PACKET_USER, IoStatusInformation) == 48);
+    assert!(offset_of!(IO_MINI_COMPLETION_PACKET_USER, MiniPacketCallback) == 56);
+    assert!(offset_of!(IO_MINI_COMPLETION_PACKET_USER, Context) == 64);
+    assert!(offset_of!(IO_MINI_COMPLETION_PACKET_USER, Allocated) == 72);
+};
 
 /// `FS_INFORMATION_CLASS` (`wdm.h` / `ntifs.h`).
 pub const FILE_FS_VOLUME_INFORMATION: u32 = 1;

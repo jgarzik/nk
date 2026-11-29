@@ -1,0 +1,66 @@
+# Registry overlay for Phase 9 Win32 base subsystem proof:
+# unmodified Windows 10 22H2 smss.exe -> csrss.exe (csrsrv + basesrv;
+# no winsrv/sxssrv since win32k + WinSxS GUI manifests are Phase 10)
+# -> wininit.exe -> detached Win32 cmd.exe.
+
+key "ControlSet001\\Control\\Session Manager"
+value ObjectDirectories multi_sz "\\Windows" "\\RPC Control"
+value ProtectionMode dword 1
+
+key "ControlSet001\\Control\\Session Manager\\DOS Devices"
+value NUL sz \Device\Null
+
+key "ControlSet001\\Control\\Session Manager\\Environment"
+value ComSpec expand_sz %SystemRoot%\system32\cmd.exe
+value OS sz Windows_NT
+value Path expand_sz %SystemRoot%\system32;%SystemRoot%
+value SystemRoot sz C:\Windows
+value SystemDrive sz C:
+value TEMP sz C:\nk
+value TMP sz C:\nk
+value WINDIR sz C:\Windows
+
+key "ControlSet001\\Control\\Session Manager\\Memory Management"
+
+key "ControlSet001\\Control\\Session Manager\\SubSystems"
+value Required multi_sz Windows
+value Optional multi_sz Posix
+value Windows expand_sz "%SystemRoot%\\system32\\csrss.exe ObjectDirectory=\\Windows SharedSection=1024,20480,768 Windows=On SubSystemType=Windows ServerDll=basesrv,1 ProfileControl=Off MaxRequestThreads=16"
+
+key "ControlSet001\\Control\\Session Manager\\KnownDLLs"
+value DllDirectory expand_sz %SystemRoot%\system32
+
+key "ControlSet001\\Control\\Session Manager\\Executive"
+
+key "ControlSet001\\Control\\Session Manager\\SFC"
+
+key "ControlSet001\\Control\\Session Manager\\Configuration Manager"
+
+key "ControlSet001\\Control\\Session Manager\\FileSystem"
+
+key ControlSet001\Control\SafeBoot\Option
+
+key "ControlSet001\\Control\\Nls\\CodePage"
+value ACP sz 1252
+value OEMCP sz 437
+value MACCP sz 10000
+value 1252 sz c_1252.nls
+value 437 sz c_437.nls
+
+key "ControlSet001\\Control\\Nls\\Language"
+value Default sz 0409
+value InstallLanguage sz 0409
+value 0409 sz l_intl.nls
+
+key "ControlSet001\\Control\\Nls\\Sorting\\Versions"
+value "" sz 00060403
+
+key "ControlSet001\\Control\\Windows"
+value ErrorMode dword 2
+value CSDVersion dword 0
+
+key "ControlSet001\\Control\\International"
+
+key "ControlSet001\\Control\\WOW"
+
+key "ControlSet001\\Control\\CommonGlobUserSettings"

@@ -3351,11 +3351,16 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
   "total": 471,
-  "implemented": 145,
-  "partial": 58,
+  "implemented": 171,
+  "partial": 63,
   "traps": 0,
-  "missing": 268,
+  "missing": 237,
   "registered": [
+   {
+    "number": 0,
+    "name": "NtAccessCheck",
+    "state": "implemented"
+   },
    {
     "number": 1,
     "name": "NtWorkerFactoryWorkerReady",
@@ -3722,9 +3727,14 @@
     "state": "implemented"
    },
    {
+    "number": 92,
+    "name": "NtSetInformationObject",
+    "state": "implemented"
+   },
+   {
     "number": 93,
     "name": "NtCancelIoFile",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 94,
@@ -3740,6 +3750,16 @@
     "number": 96,
     "name": "NtSetValueKey",
     "state": "implemented"
+   },
+   {
+    "number": 97,
+    "name": "NtCancelTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 98,
+    "name": "NtSetTimer",
+    "state": "partial"
    },
    {
     "number": 111,
@@ -3887,6 +3907,16 @@
     "state": "implemented"
    },
    {
+    "number": 146,
+    "name": "NtCancelIoFileEx",
+    "state": "implemented"
+   },
+   {
+    "number": 147,
+    "name": "NtCancelSynchronousIoFile",
+    "state": "partial"
+   },
+   {
     "number": 148,
     "name": "NtCancelTimer2",
     "state": "implemented"
@@ -3894,6 +3924,11 @@
    {
     "number": 149,
     "name": "NtCancelWaitCompletionPacket",
+    "state": "implemented"
+   },
+   {
+    "number": 157,
+    "name": "NtCompareTokens",
     "state": "implemented"
    },
    {
@@ -3932,8 +3967,18 @@
     "state": "implemented"
    },
    {
+    "number": 180,
+    "name": "NtCreateNamedPipeFile",
+    "state": "implemented"
+   },
+   {
     "number": 181,
     "name": "NtCreatePagingFile",
+    "state": "implemented"
+   },
+   {
+    "number": 183,
+    "name": "NtCreatePort",
     "state": "implemented"
    },
    {
@@ -3952,6 +3997,11 @@
     "state": "partial"
    },
    {
+    "number": 194,
+    "name": "NtCreateTimer",
+    "state": "implemented"
+   },
+   {
     "number": 195,
     "name": "NtCreateTimer2",
     "state": "implemented"
@@ -3964,6 +4014,11 @@
    {
     "number": 201,
     "name": "NtCreateWaitCompletionPacket",
+    "state": "implemented"
+   },
+   {
+    "number": 203,
+    "name": "NtCreateWnfStateName",
     "state": "implemented"
    },
    {
@@ -3984,6 +4039,11 @@
    {
     "number": 214,
     "name": "NtDeleteValueKey",
+    "state": "implemented"
+   },
+   {
+    "number": 216,
+    "name": "NtDeleteWnfStateName",
     "state": "implemented"
    },
    {
@@ -4022,6 +4082,11 @@
     "state": "partial"
    },
    {
+    "number": 241,
+    "name": "NtGetCompleteWnfStateSubscription",
+    "state": "partial"
+   },
+   {
     "number": 246,
     "name": "NtGetMUIRegistryInfo",
     "state": "partial"
@@ -4029,7 +4094,7 @@
    {
     "number": 249,
     "name": "NtGetNlsSectionPtr",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 252,
@@ -4037,9 +4102,14 @@
     "state": "implemented"
    },
    {
+    "number": 253,
+    "name": "NtImpersonateThread",
+    "state": "implemented"
+   },
+   {
     "number": 255,
     "name": "NtInitializeNlsFiles",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 256,
@@ -4077,8 +4147,23 @@
     "state": "implemented"
    },
    {
+    "number": 266,
+    "name": "NtLockFile",
+    "state": "implemented"
+   },
+   {
+    "number": 270,
+    "name": "NtMakePermanentObject",
+    "state": "implemented"
+   },
+   {
     "number": 271,
     "name": "NtMakeTemporaryObject",
+    "state": "partial"
+   },
+   {
+    "number": 273,
+    "name": "NtManagePartition",
     "state": "partial"
    },
    {
@@ -4117,6 +4202,11 @@
     "state": "implemented"
    },
    {
+    "number": 300,
+    "name": "NtOpenSession",
+    "state": "implemented"
+   },
+   {
     "number": 301,
     "name": "NtOpenSymbolicLinkObject",
     "state": "implemented"
@@ -4124,6 +4214,21 @@
    {
     "number": 302,
     "name": "NtOpenThread",
+    "state": "implemented"
+   },
+   {
+    "number": 303,
+    "name": "NtOpenTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 306,
+    "name": "NtPlugPlayControl",
+    "state": "partial"
+   },
+   {
+    "number": 321,
+    "name": "NtQueryDebugFilterState",
     "state": "implemented"
    },
    {
@@ -4164,6 +4269,11 @@
    {
     "number": 339,
     "name": "NtQueryLicenseValue",
+    "state": "implemented"
+   },
+   {
+    "number": 340,
+    "name": "NtQueryMultipleValueKey",
     "state": "implemented"
    },
    {
@@ -4212,6 +4322,11 @@
     "state": "partial"
    },
    {
+    "number": 365,
+    "name": "NtRegisterThreadTerminatePort",
+    "state": "implemented"
+   },
+   {
     "number": 367,
     "name": "NtReleaseWorkerFactoryWorker",
     "state": "partial"
@@ -4242,8 +4357,18 @@
     "state": "implemented"
    },
    {
+    "number": 397,
+    "name": "NtSetDefaultHardErrorPort",
+    "state": "implemented"
+   },
+   {
     "number": 407,
     "name": "NtSetInformationJobObject",
+    "state": "implemented"
+   },
+   {
+    "number": 408,
+    "name": "NtSetInformationKey",
     "state": "implemented"
    },
    {
@@ -4292,6 +4417,16 @@
     "state": "implemented"
    },
    {
+    "number": 431,
+    "name": "NtSetTimerEx",
+    "state": "partial"
+   },
+   {
+    "number": 435,
+    "name": "NtSetWnfProcessNotificationEvent",
+    "state": "partial"
+   },
+   {
     "number": 436,
     "name": "NtShutdownSystem",
     "state": "partial"
@@ -4299,6 +4434,11 @@
    {
     "number": 437,
     "name": "NtShutdownWorkerFactory",
+    "state": "partial"
+   },
+   {
+    "number": 442,
+    "name": "NtSubscribeWnfStateChange",
     "state": "partial"
    },
    {
@@ -4347,14 +4487,29 @@
     "state": "implemented"
    },
    {
+    "number": 458,
+    "name": "NtUnlockFile",
+    "state": "implemented"
+   },
+   {
     "number": 460,
     "name": "NtUnmapViewOfSectionEx",
     "state": "implemented"
    },
    {
+    "number": 461,
+    "name": "NtUnsubscribeWnfStateChange",
+    "state": "partial"
+   },
+   {
     "number": 462,
     "name": "NtUpdateWnfStateData",
-    "state": "partial"
+    "state": "implemented"
+   },
+   {
+    "number": 463,
+    "name": "NtVdmControl",
+    "state": "implemented"
    },
    {
     "number": 464,

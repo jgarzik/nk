@@ -218,6 +218,14 @@ name = "nkt"
 version = "0.5.0"
 
 [[package]]
+name = "nkwin"
+version = "0.5.0"
+
+[[package]]
+name = "nkws"
+version = "0.5.0"
+
+[[package]]
 name = "pdbinfo"
 version = "0.5.0"
 dependencies = [

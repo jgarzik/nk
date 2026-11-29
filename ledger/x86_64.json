@@ -5,9 +5,9 @@
  "summary": {
   "note": "distinct imports of the fixtures loaded at boot",
   "total": 1945,
-  "implemented": 1070,
+  "implemented": 1076,
   "partial": 117,
-  "traps": 65,
+  "traps": 59,
   "missing": 15,
   "library": 678
  },
@@ -12993,12 +12993,12 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoAllocateMiniCompletionPacket",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoFreeMiniCompletionPacket",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -32459,7 +32459,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoQueryFileInformation",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -32474,7 +32474,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlMdlRead",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -32484,7 +32484,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlMdlReadComplete",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -32644,7 +32644,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoInitializeMiniCompletionPacket",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -33571,11 +33571,16 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
   "total": 471,
-  "implemented": 145,
-  "partial": 58,
+  "implemented": 168,
+  "partial": 66,
   "traps": 0,
-  "missing": 268,
+  "missing": 237,
   "registered": [
+   {
+    "number": 0,
+    "name": "NtAccessCheck",
+    "state": "implemented"
+   },
    {
     "number": 1,
     "name": "NtWorkerFactoryWorkerReady",
@@ -33942,9 +33947,14 @@
     "state": "implemented"
    },
    {
+    "number": 92,
+    "name": "NtSetInformationObject",
+    "state": "implemented"
+   },
+   {
     "number": 93,
     "name": "NtCancelIoFile",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 94,
@@ -33960,6 +33970,16 @@
     "number": 96,
     "name": "NtSetValueKey",
     "state": "implemented"
+   },
+   {
+    "number": 97,
+    "name": "NtCancelTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 98,
+    "name": "NtSetTimer",
+    "state": "partial"
    },
    {
     "number": 111,
@@ -34107,6 +34127,16 @@
     "state": "implemented"
    },
    {
+    "number": 146,
+    "name": "NtCancelIoFileEx",
+    "state": "implemented"
+   },
+   {
+    "number": 147,
+    "name": "NtCancelSynchronousIoFile",
+    "state": "partial"
+   },
+   {
     "number": 148,
     "name": "NtCancelTimer2",
     "state": "implemented"
@@ -34114,6 +34144,11 @@
    {
     "number": 149,
     "name": "NtCancelWaitCompletionPacket",
+    "state": "implemented"
+   },
+   {
+    "number": 157,
+    "name": "NtCompareTokens",
     "state": "implemented"
    },
    {
@@ -34152,8 +34187,18 @@
     "state": "implemented"
    },
    {
+    "number": 180,
+    "name": "NtCreateNamedPipeFile",
+    "state": "implemented"
+   },
+   {
     "number": 181,
     "name": "NtCreatePagingFile",
+    "state": "implemented"
+   },
+   {
+    "number": 183,
+    "name": "NtCreatePort",
     "state": "implemented"
    },
    {
@@ -34172,6 +34217,11 @@
     "state": "partial"
    },
    {
+    "number": 194,
+    "name": "NtCreateTimer",
+    "state": "implemented"
+   },
+   {
     "number": 195,
     "name": "NtCreateTimer2",
     "state": "implemented"
@@ -34184,6 +34234,11 @@
    {
     "number": 201,
     "name": "NtCreateWaitCompletionPacket",
+    "state": "implemented"
+   },
+   {
+    "number": 203,
+    "name": "NtCreateWnfStateName",
     "state": "implemented"
    },
    {
@@ -34204,6 +34259,11 @@
    {
     "number": 214,
     "name": "NtDeleteValueKey",
+    "state": "implemented"
+   },
+   {
+    "number": 216,
+    "name": "NtDeleteWnfStateName",
     "state": "implemented"
    },
    {
@@ -34242,6 +34302,11 @@
     "state": "partial"
    },
    {
+    "number": 241,
+    "name": "NtGetCompleteWnfStateSubscription",
+    "state": "partial"
+   },
+   {
     "number": 246,
     "name": "NtGetMUIRegistryInfo",
     "state": "partial"
@@ -34249,7 +34314,7 @@
    {
     "number": 249,
     "name": "NtGetNlsSectionPtr",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 252,
@@ -34257,9 +34322,14 @@
     "state": "implemented"
    },
    {
+    "number": 253,
+    "name": "NtImpersonateThread",
+    "state": "implemented"
+   },
+   {
     "number": 255,
     "name": "NtInitializeNlsFiles",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 256,
@@ -34297,8 +34367,23 @@
     "state": "implemented"
    },
    {
+    "number": 266,
+    "name": "NtLockFile",
+    "state": "implemented"
+   },
+   {
+    "number": 270,
+    "name": "NtMakePermanentObject",
+    "state": "implemented"
+   },
+   {
     "number": 271,
     "name": "NtMakeTemporaryObject",
+    "state": "partial"
+   },
+   {
+    "number": 273,
+    "name": "NtManagePartition",
     "state": "partial"
    },
    {
@@ -34337,6 +34422,11 @@
     "state": "implemented"
    },
    {
+    "number": 300,
+    "name": "NtOpenSession",
+    "state": "implemented"
+   },
+   {
     "number": 301,
     "name": "NtOpenSymbolicLinkObject",
     "state": "implemented"
@@ -34344,6 +34434,21 @@
    {
     "number": 302,
     "name": "NtOpenThread",
+    "state": "implemented"
+   },
+   {
+    "number": 303,
+    "name": "NtOpenTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 306,
+    "name": "NtPlugPlayControl",
+    "state": "partial"
+   },
+   {
+    "number": 321,
+    "name": "NtQueryDebugFilterState",
     "state": "implemented"
    },
    {
@@ -34384,6 +34489,11 @@
    {
     "number": 339,
     "name": "NtQueryLicenseValue",
+    "state": "implemented"
+   },
+   {
+    "number": 340,
+    "name": "NtQueryMultipleValueKey",
     "state": "implemented"
    },
    {
@@ -34432,6 +34542,11 @@
     "state": "partial"
    },
    {
+    "number": 365,
+    "name": "NtRegisterThreadTerminatePort",
+    "state": "partial"
+   },
+   {
     "number": 367,
     "name": "NtReleaseWorkerFactoryWorker",
     "state": "partial"
@@ -34462,9 +34577,19 @@
     "state": "implemented"
    },
    {
+    "number": 397,
+    "name": "NtSetDefaultHardErrorPort",
+    "state": "partial"
+   },
+   {
     "number": 407,
     "name": "NtSetInformationJobObject",
     "state": "implemented"
+   },
+   {
+    "number": 408,
+    "name": "NtSetInformationKey",
+    "state": "partial"
    },
    {
     "number": 411,
@@ -34512,6 +34637,16 @@
     "state": "implemented"
    },
    {
+    "number": 431,
+    "name": "NtSetTimerEx",
+    "state": "partial"
+   },
+   {
+    "number": 435,
+    "name": "NtSetWnfProcessNotificationEvent",
+    "state": "partial"
+   },
+   {
     "number": 436,
     "name": "NtShutdownSystem",
     "state": "partial"
@@ -34519,6 +34654,11 @@
    {
     "number": 437,
     "name": "NtShutdownWorkerFactory",
+    "state": "partial"
+   },
+   {
+    "number": 442,
+    "name": "NtSubscribeWnfStateChange",
     "state": "partial"
    },
    {
@@ -34567,14 +34707,29 @@
     "state": "implemented"
    },
    {
+    "number": 458,
+    "name": "NtUnlockFile",
+    "state": "implemented"
+   },
+   {
     "number": 460,
     "name": "NtUnmapViewOfSectionEx",
     "state": "implemented"
    },
    {
+    "number": 461,
+    "name": "NtUnsubscribeWnfStateChange",
+    "state": "partial"
+   },
+   {
     "number": 462,
     "name": "NtUpdateWnfStateData",
-    "state": "partial"
+    "state": "implemented"
+   },
+   {
+    "number": 463,
+    "name": "NtVdmControl",
+    "state": "implemented"
    },
    {
     "number": 464,
@@ -34598,9 +34753,9 @@
   "binaries": 60,
   "kernel_names": {
    "total": 1740,
-   "implemented": 1071,
+   "implemented": 1075,
    "partial": 117,
-   "traps": 63,
+   "traps": 59,
    "missing": 489
   },
   "high_priority": {
@@ -34614,9 +34769,9 @@
    ],
    "kernel_names": {
     "total": 1021,
-    "implemented": 748,
+    "implemented": 752,
     "partial": 78,
-    "traps": 27,
+    "traps": 23,
     "missing": 168
    },
    "by_binary": [
@@ -34762,9 +34917,9 @@
      "version": "10.0.19041.1766",
      "kernel": {
       "total": 251,
-      "implemented": 233,
+      "implemented": 237,
       "partial": 14,
-      "traps": 4,
+      "traps": 0,
       "missing": 0
      },
      "by_ordinal": 0,
@@ -34775,12 +34930,7 @@
      },
      "not_implemented": {
       "missing": [],
-      "traps": [
-       "FsRtlMdlRead",
-       "FsRtlMdlReadComplete",
-       "IoInitializeMiniCompletionPacket",
-       "IoQueryFileInformation"
-      ],
+      "traps": [],
       "partial": [
        "ExCreateCallback",
        "ExQueryWnfStateData",
@@ -35331,9 +35481,9 @@
     ],
     "kernel_names": {
      "total": 1197,
-     "implemented": 891,
+     "implemented": 895,
      "partial": 90,
-     "traps": 38,
+     "traps": 34,
      "missing": 178
     }
    }
@@ -35361,9 +35511,9 @@
     "version": "10.0.19041.1766",
     "kernel": {
      "total": 251,
-     "implemented": 233,
+     "implemented": 237,
      "partial": 14,
-     "traps": 4,
+     "traps": 0,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35407,9 +35557,9 @@
     "version": "10.0.19041.1865",
     "kernel": {
      "total": 240,
-     "implemented": 174,
+     "implemented": 175,
      "partial": 13,
-     "traps": 3,
+     "traps": 2,
      "missing": 50
     },
     "by_ordinal": 0,

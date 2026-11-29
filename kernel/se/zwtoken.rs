@@ -17,7 +17,7 @@ use nk_se::token::TokenType;
 /// The object a handle names, if it is of type `ty`, with what the
 /// handle was granted. Also resolves Windows 10 token pseudo-handles
 /// (`-4` = current process token, `-5` = current thread token, `-6` = effective token).
-fn referenced(
+pub(super) fn referenced(
     handle: *mut c_void,
     ty: &'static object::ObjectType,
 ) -> Result<(ObRef, u32), NTSTATUS> {
@@ -495,6 +495,44 @@ pub unsafe extern "C" fn NtSetInformationToken(
         | TOKEN_DEFAULT_DACL
         | TOKEN_AUDIT_POLICY => STATUS_SUCCESS,
         _ => STATUS_INVALID_INFO_CLASS,
+    }
+}
+
+/// `NtCompareTokens`: compare two tokens for security equivalence (user SID,
+/// token type, session, and group/privilege sets).
+///
+/// # Safety
+/// `equal` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtCompareTokens(
+    first_token_handle: *mut c_void,
+    second_token_handle: *mut c_void,
+    equal: *mut u8,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if equal.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (a, _) = match referenced(first_token_handle, &object::TOKEN_TYPE) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    let (b, _) = match referenced(second_token_handle, &object::TOKEN_TYPE) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    // SAFETY: `a` and `b` keep both `TOKEN_TYPE` objects alive.
+    let same = unsafe {
+        let ta = token::of(a.body());
+        let tb = token::of(b.body());
+        ta.user == tb.user
+            && ta.session_id == tb.session_id
+            && ta.groups == tb.groups
+            && ta.privileges == tb.privileges
+    };
+    // SAFETY: per the contract.
+    match unsafe { crate::svc::capture::write(equal, u8::from(same), mode) } {
+        Ok(()) => STATUS_SUCCESS,
+        Err(st) => st,
     }
 }
 

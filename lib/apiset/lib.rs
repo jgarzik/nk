@@ -15,6 +15,8 @@
 
 extern crate alloc;
 
+mod contracts;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -172,46 +174,10 @@ pub fn build(entries: &[Entry<'_>]) -> Vec<u8> {
     out
 }
 
-/// Default built-in API-set map for native user-mode processes on NK
-/// (contracts resolving to `ntdll.dll`).
+/// Default built-in API-set map for Windows 10 22H2 user-mode processes on NK
+/// (all 890 contracts and host-alias overrides from `contracts.rs`).
 pub fn default_map() -> Vec<u8> {
-    const NTDLL: &[Host<'static>] = &[Host {
-        alias: "",
-        target: "ntdll.dll",
-    }];
-    const ENTRIES: &[Entry<'static>] = &[
-        Entry {
-            name: "api-ms-win-core-crt-l1-1-0",
-            sealed: true,
-            hosts: NTDLL,
-        },
-        Entry {
-            name: "api-ms-win-core-apiquery-l1-1-0",
-            sealed: true,
-            hosts: NTDLL,
-        },
-        Entry {
-            name: "api-ms-win-core-apiquery-l1-1-1",
-            sealed: true,
-            hosts: NTDLL,
-        },
-        Entry {
-            name: "api-ms-win-core-apiquery-l2-1-0",
-            sealed: true,
-            hosts: NTDLL,
-        },
-        Entry {
-            name: "api-ms-win-core-string-l1-1-0",
-            sealed: true,
-            hosts: NTDLL,
-        },
-        Entry {
-            name: "api-ms-win-core-util-l1-1-0",
-            sealed: true,
-            hosts: NTDLL,
-        },
-    ];
-    build(ENTRIES)
+    build(contracts::CONTRACTS)
 }
 
 /// Parsed view of a v6 API-set namespace blob.
@@ -429,22 +395,57 @@ mod tests {
 
         let def = default_map();
         let ns = Namespace::parse(&def).expect("default v6 namespace");
+        assert_eq!(ns.count as usize, contracts::CONTRACTS.len());
         assert_eq!(
             ns.resolve("api-ms-win-core-crt-l1-1-0.dll", None)
                 .as_deref(),
             Some("ntdll.dll")
+        );
+        assert_eq!(
+            ns.resolve("api-ms-win-core-processthreads-l1-1-4.dll", None)
+                .as_deref(),
+            Some("kernel32.dll")
+        );
+        assert_eq!(
+            ns.resolve(
+                "api-ms-win-core-processthreads-l1-1-4.dll",
+                Some("kernel32.dll")
+            )
+            .as_deref(),
+            Some("kernelbase.dll")
+        );
+        assert_eq!(
+            ns.resolve("api-ms-win-crt-runtime-l1-1-0.dll", None)
+                .as_deref(),
+            Some("ucrtbase.dll")
+        );
+        assert_eq!(
+            ns.resolve("ext-ms-win32-subsystem-query-l1-1-0.dll", None)
+                .as_deref(),
+            Some("")
         );
     }
 
     #[test]
     fn reference_apisetschema_matches_parser_and_rebuilds_equivalently() {
         let Some(home) = std::env::var_os("HOME") else {
+            assert!(
+                std::env::var_os("NK_REQUIRE_WINVM").is_none(),
+                "NK_REQUIRE_WINVM=1 set but HOME is unset"
+            );
             return;
         };
-        let path =
-            std::path::PathBuf::from(home).join(".cache/nk/plan/vm-extracted/apisetschema.dll");
+        let path = std::path::PathBuf::from(home).join(".cache/nk/extracted/apisetschema.dll");
         let Ok(file) = std::fs::read(&path) else {
-            eprintln!("SKIP: no reference apisetschema.dll ({})", path.display());
+            assert!(
+                std::env::var_os("NK_REQUIRE_WINVM").is_none(),
+                "NK_REQUIRE_WINVM=1 set but {} is missing (run tools/extract_winvm_data.py)",
+                path.display()
+            );
+            eprintln!(
+                "SKIP: no reference apisetschema.dll ({}; run tools/extract_winvm_data.py)",
+                path.display()
+            );
             return;
         };
         let pe_off = u32::from_le_bytes(file[0x3C..0x40].try_into().unwrap()) as usize;
@@ -464,8 +465,10 @@ mod tests {
         }
         let section = apiset.expect(".apiset section");
         let ns = Namespace::parse(section).expect("parse reference apisetschema.dll");
-        assert!(ns.count > 500);
-        // Verify every single hash entry resolves cleanly and matches our hash function.
+        let ours_blob = default_map();
+        let ours = Namespace::parse(&ours_blob).expect("parse NK default_map");
+        assert_eq!(ours.count, ns.count);
+        // Verify every single hash entry resolves cleanly and matches our built map.
         for pos in 0..ns.count as usize {
             let h_at = ns.hash_offset + pos * HASH_SIZE;
             let stored_hash = ns.u32_at(h_at).unwrap();
@@ -473,11 +476,34 @@ mod tests {
             let e_at = ns.entry_offset + idx * ENTRY_SIZE;
             let name_off = ns.u32_at(e_at + 4).unwrap() as usize;
             let name_len = ns.u32_at(e_at + 8).unwrap() as usize;
+            let val_off = ns.u32_at(e_at + 16).unwrap() as usize;
             let val_cnt = ns.u32_at(e_at + 20).unwrap() as usize;
             let name = ns.decode_utf16(name_off, name_len).unwrap();
             assert_eq!(hash_name(&name, ns.hash_factor), stored_hash, "{name}");
             let resolved = ns.resolve(&name, None);
             assert_eq!(resolved.is_some(), val_cnt > 0, "{name}");
+            assert_eq!(
+                ours.resolve(&name, None)
+                    .as_deref()
+                    .map(str::to_ascii_lowercase),
+                resolved.as_deref().map(str::to_ascii_lowercase),
+                "default host mismatch for {name}"
+            );
+            for k in 1..val_cnt {
+                let v_at = val_off + k * VALUE_SIZE;
+                let a_off = ns.u32_at(v_at + 4).unwrap() as usize;
+                let a_len = ns.u32_at(v_at + 8).unwrap() as usize;
+                let alias = ns.decode_utf16(a_off, a_len).unwrap();
+                assert_eq!(
+                    ours.resolve(&name, Some(&alias))
+                        .as_deref()
+                        .map(str::to_ascii_lowercase),
+                    ns.resolve(&name, Some(&alias))
+                        .as_deref()
+                        .map(str::to_ascii_lowercase),
+                    "alias {alias} mismatch for {name}"
+                );
+            }
         }
         assert_eq!(
             ns.resolve("api-ms-win-core-crt-l1-1-0.dll", None)

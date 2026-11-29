@@ -1061,3 +1061,281 @@ status = "microsoft-inbox"
 kind = "user"
 boot = false
 note = "smss.exe 10.0.19041.964 (22H2), Windows Session Manager (Phase 8 user-mode proof)"
+
+# Phase 9: Win32 base subsystem (csrss.exe + csrsrv/basesrv/sxssrv/sxs,
+# kernelbase/kernel32, CRT/RPC/COM closure, and cmd.exe).
+
+[[fixture]]
+name = "csrss"
+arch = "x86_64"
+file = "csrss.x64.exe"
+url = "https://msdl.microsoft.com/download/symbols/csrss.exe/029FC4107000/csrss.exe"
+sha256 = "6f1c9b4c187669bc0371260d121caf48d65f829a9104c483befbd8fc0bed24f5"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "csrss.exe 10.0.19041.546 (22H2), Client/Server Runtime Subsystem process"
+
+[[fixture]]
+name = "csrsrv"
+arch = "x86_64"
+file = "csrsrv.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/csrsrv.dll/FEE04A7E18000/csrsrv.dll"
+sha256 = "ec679791c09a72e30197a74c82f0a4b44f2e9e3056fcc3aa0bb090684ba89d40"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "csrsrv.dll 10.0.19041.1 (22H2), CSR server core library"
+
+[[fixture]]
+name = "basesrv"
+arch = "x86_64"
+file = "basesrv.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/basesrv.dll/5866F3FD16000/basesrv.dll"
+sha256 = "3774db434e8dd64bd6a36c984d9ba2bd2b42f0659ca22974c6c94f8f88bf4dc9"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "basesrv.dll 10.0.19041.1 (22H2), Windows Base CSR server DLL"
+
+[[fixture]]
+name = "sxssrv"
+arch = "x86_64"
+file = "sxssrv.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/sxssrv.dll/7517DE8Fd000/sxssrv.dll"
+sha256 = "a30ae8529aa31356c2de3248e4d8e380db084ca3db3d24dac9b143ad59a34634"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "sxssrv.dll 10.0.19041.1826 (22H2), Side-by-Side activation context CSR server DLL"
+
+[[fixture]]
+name = "sxs"
+arch = "x86_64"
+file = "sxs.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/sxs.dll/7EF1434Ba2000/sxs.dll"
+sha256 = "15e9bc986f8d6820a8f9f10f227f103eb98bfb8cda08a247f2dd8cdead05da39"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "sxs.dll 10.0.19041.1826 (22H2), Fusion / SxS runtime"
+
+[[fixture]]
+name = "kernelbase"
+arch = "x86_64"
+file = "kernelbase.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/kernelbase.dll/CB12E58E2ce000/kernelbase.dll"
+sha256 = "4443e3012bfc6de3d4b8d97a1e1822718a6a6b419eef91f57b6bf493e5d8302e"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "kernelbase.dll 10.0.19041.1949 (22H2), Win32 Base API client DLL"
+
+[[fixture]]
+name = "kernel32"
+arch = "x86_64"
+file = "kernel32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/kernel32.dll/4D6D72D1bd000/kernel32.dll"
+sha256 = "b282d597cc4c16eb645ce29b900a5aeafc5a647ec98ed32380656ca4348a6e78"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "kernel32.dll 10.0.19041.1889 (22H2), Win32 Base API client DLL"
+
+[[fixture]]
+name = "msvcrt"
+arch = "x86_64"
+file = "msvcrt.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/msvcrt.dll/564F9F399e000/msvcrt.dll"
+sha256 = "dd7c8bc34cdbe30ef921395e874909bbf6be53803822164f75f7207e9f085650"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "msvcrt.dll 7.0.19041.546 (22H2), Windows NT C runtime"
+
+[[fixture]]
+name = "ucrtbase"
+arch = "x86_64"
+file = "ucrtbase.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/ucrtbase.dll/2BD748BF100000/ucrtbase.dll"
+sha256 = "32a5908eee2c50cb0762c9a0752d2bcf428cad1cfe9224f6c403d8b70b577812"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "ucrtbase.dll 10.0.19041.789 (22H2), Universal C runtime"
+
+[[fixture]]
+name = "rpcrt4"
+arch = "x86_64"
+file = "rpcrt4.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/rpcrt4.dll/2150B8FF125000/rpcrt4.dll"
+sha256 = "29ef6d71e4385a4498b3f9afd9713ff3c4be4456cb117f6bb190169dfd063495"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "rpcrt4.dll 10.0.19041.1806 (22H2), Remote Procedure Call runtime"
+
+[[fixture]]
+name = "combase"
+arch = "x86_64"
+file = "combase.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/combase.dll/D7D07179354000/combase.dll"
+sha256 = "033dd53305af33480d08657449fce8711fe1ca49e42a4a1307354f17dd7ba8a3"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "combase.dll 10.0.19041.1949 (22H2), Microsoft COM for Windows"
+
+[[fixture]]
+name = "cmd"
+arch = "x86_64"
+file = "cmd.x64.exe"
+url = "https://msdl.microsoft.com/download/symbols/cmd.exe/E1CBFC5367000/cmd.exe"
+sha256 = "b99d61d874728edc0918ca0eb10eab93d381e7367e377406e65963366c874450"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "cmd.exe 10.0.19041.746 (22H2), Windows Command Processor"
+
+[[fixture]]
+name = "cmdext"
+arch = "x86_64"
+file = "cmdext.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/cmdext.dll/951BDBB4c000/cmdext.dll"
+sha256 = "01cf2f1d0bfd9c0e6bea4ef0c004211b8efc9647a4fe248617fc653b013f1a15"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "cmdext.dll 10.0.19041.1023 (22H2), cmd.exe extensions"
+
+[[fixture]]
+name = "sechost"
+arch = "x86_64"
+file = "sechost.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/sechost.dll/40D0F3799c000/sechost.dll"
+sha256 = "3787035268930b726d0d2f3f209c667c7a3664aa6f597cd08447514dcde01965"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "sechost.dll 10.0.19041.1865 (22H2), Host for SCM/SDDL/LSA Lookup APIs"
+
+[[fixture]]
+name = "msvcp_win"
+arch = "x86_64"
+file = "msvcp_win.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/msvcp_win.dll/39255CCF9d000/msvcp_win.dll"
+sha256 = "2a66939b4ba968b696186cf235d2680f625ff7640a049b808ab9ab6d39464127"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "msvcp_win.dll 10.0.19041.789 (22H2), Microsoft C++ Runtime"
+
+[[fixture]]
+name = "bcrypt"
+arch = "x86_64"
+file = "bcrypt.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/bcrypt.dll/5ECCDEFC27000/bcrypt.dll"
+sha256 = "26e25f7b4053a81bbf610771aeddf108d0a6e8ad7c97b792d1c340d7d61f948f"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "bcrypt.dll 10.0.19041.1023 (22H2), Windows Cryptographic Primitives Library"
+
+[[fixture]]
+name = "bcryptprimitives"
+arch = "x86_64"
+file = "bcryptprimitives.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/bcryptprimitives.dll/E9D3D41782000/bcryptprimitives.dll"
+sha256 = "2ae5378430807a84fd862e30a1305426a8d016080a1a248c6b4b5f5cda198ee4"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "bcryptprimitives.dll 10.0.19041.1415 (22H2), Windows Cryptographic Primitives"
+
+[[fixture]]
+name = "cryptbase"
+arch = "x86_64"
+file = "cryptbase.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/cryptbase.dll/28E89A43c000/cryptbase.dll"
+sha256 = "b50d007ee8764f7cada9d9a395da396201c8b18e6501b50ab809914a7588baf1"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "cryptbase.dll 10.0.19041.546 (22H2), Base cryptographic API DLL"
+
+[[fixture]]
+name = "advapi32"
+arch = "x86_64"
+file = "advapi32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/advapi32.dll/41386534ae000/advapi32.dll"
+sha256 = "5b3ed19956537019c29aabc9df6b8669c8ef725090bb76dae46d5e093ab7ed09"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "advapi32.dll 10.0.19041.1682 (22H2), Advanced Windows 32 Base API"
+
+[[fixture]]
+name = "ws2_32"
+arch = "x86_64"
+file = "ws2_32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/ws2_32.dll/AFF3315B6b000/ws2_32.dll"
+sha256 = "1f996574f38219cdd848375f517f8d86e17542bc84d64cce63aa0c64cc15f22d"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "ws2_32.dll 10.0.19041.546 (22H2), Windows Socket 2.0 32-Bit DLL"
+
+[[fixture]]
+name = "mswsock"
+arch = "x86_64"
+file = "mswsock.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/mswsock.dll/F42C9C216a000/mswsock.dll"
+sha256 = "055f34466511dbeba4f082b110216ce9c1c7f056d4f1440d62d5442971a7b1cc"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "mswsock.dll 10.0.19041.546 (22H2), Microsoft Windows Sockets 2.0 Service Provider"
+
+[[fixture]]
+name = "wshtcpip"
+arch = "x86_64"
+file = "wshtcpip.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/wshtcpip.dll/0B15C8628000/wshtcpip.dll"
+sha256 = "311f67a18f9b9a0a979a77ebb4cef240154345e850d74f9f8661b1131c70be5f"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "wshtcpip.dll 10.0.19041.546 (22H2), Winsock2 Helper DLL (TL/IPv4)"
+
+[[fixture]]
+name = "nsi"
+arch = "x86_64"
+file = "nsi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/nsi.dll/AA9C85818000/nsi.dll"
+sha256 = "21293c3d3ba83ccc45135f33d2c70bffae7a347e9f0b9fd556622cef99291923"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "nsi.dll 10.0.19041.610 (22H2), NSI User-mode interface DLL"
+
+[[fixture]]
+name = "dnsapi"
+arch = "x86_64"
+file = "dnsapi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dnsapi.dll/7CF9F0A8ca000/dnsapi.dll"
+sha256 = "bca211583cff649e8743f71680c29f2e129bbcc18ccee4dbb60fd3fa5b896433"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dnsapi.dll 10.0.19041.1865 (22H2), DNS Client API DLL"
+
+[[fixture]]
+name = "iphlpapi"
+arch = "x86_64"
+file = "iphlpapi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/iphlpapi.dll/BCFC43713b000/iphlpapi.dll"
+sha256 = "87efeabcf56167b39ec12335a3d1bcb81b497c94ea1aecf613b8fe9e497191d6"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "iphlpapi.dll 10.0.19041.1865 (22H2), IP Helper API"

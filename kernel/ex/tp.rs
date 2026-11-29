@@ -408,14 +408,17 @@ pub struct UserTimer2 {
     timer: KTIMER2,
 }
 
-/// `TIMER_TYPE`'s delete procedure: cancel the underlying `KTIMER2`.
+/// `TIMER_TYPE`'s delete procedure: cancel the underlying `KTIMER2` and wait
+/// out any in-flight expiry on another processor before `ob` frees the body.
 ///
 /// # Safety
 /// `body` is a `UserTimer2` with zero remaining references.
 pub unsafe extern "C" fn timer2_deleted(body: *mut c_void) {
-    // SAFETY: per the contract.
+    // SAFETY: `UserTimer2` starts with `Timer2` -> `KTIMER` initialized with a
+    // null callback (so `KeSetTimer2` passes no DPC), and refcount is 0 so
+    // nothing can re-arm it.
     unsafe {
-        timer2::KeCancelTimer2(body.cast::<KTIMER2>(), core::ptr::null_mut());
+        crate::ke::timer::cancel_and_settle(body.cast::<nk_ntabi::ke::KTIMER>());
     }
 }
 
@@ -501,6 +504,11 @@ pub unsafe extern "C" fn NtSetTimer2(
             Err(st) => return st,
         }
     };
+    // Validate `period` before calling `KeSetTimer2`, which bugchecks on
+    // negative or out-of-range periods from trusted kernel callers.
+    if nk_ex::timer::period_ms(per).is_err() {
+        return STATUS_INVALID_PARAMETER;
+    }
     let (held, _) = match handle::reference_for(
         timer_handle as u64,
         Some(&raw const object::TIMER_TYPE),
@@ -510,7 +518,7 @@ pub unsafe extern "C" fn NtSetTimer2(
         Ok(found) => found,
         Err(st) => return st,
     };
-    // SAFETY: `held` keeps the `KTIMER2` alive.
+    // SAFETY: `held` keeps the `KTIMER2` alive; `per` was validated above.
     unsafe {
         timer2::KeSetTimer2(
             held.body().cast::<KTIMER2>(),
@@ -544,6 +552,354 @@ pub unsafe extern "C" fn NtCancelTimer2(
     // SAFETY: `held` keeps the `KTIMER2` alive.
     unsafe {
         timer2::KeCancelTimer2(held.body().cast::<KTIMER2>(), core::ptr::null_mut());
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtCreateTimer`: create or open a `TIMER_TYPE` object (`NotificationTimer=0`
+/// or `SynchronizationTimer=1`), optionally named in the object namespace.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtCreateTimer(
+    timer_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    timer_type: u32,
+) -> NTSTATUS {
+    const OBJ_PERMANENT: u32 = 0x10;
+    const OBJ_EXCLUSIVE: u32 = 0x20;
+    const OBJ_OPENIF: u32 = 0x80;
+    const OBJ_OPENLINK: u32 = 0x100;
+
+    if timer_type > 1 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mode = capture::mode();
+    // SAFETY: per the contract.
+    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    };
+    let (root, name, attributes) = match oa {
+        Some(oa) => {
+            if oa.attributes & OBJ_OPENLINK != 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if oa.attributes & OBJ_EXCLUSIVE != 0 {
+                return STATUS_NOT_IMPLEMENTED;
+            }
+            (oa.root, oa.name.unwrap_or_default(), oa.attributes)
+        }
+        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
+    };
+    let start = match crate::ob::resolve_namespace_root(root, name.is_empty(), mode) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    let leaf_name = crate::ob::leaf(&name);
+    let body = if name.is_empty() {
+        object::create(&object::TIMER_TYPE, size_of::<UserTimer2>())
+    } else {
+        object::create_named(&object::TIMER_TYPE, size_of::<UserTimer2>(), leaf_name)
+    };
+    let Some(body) = body else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let t2_attrs = if timer_type == 0 {
+        nk_ex::timer::NOTIFICATION
+    } else {
+        0
+    };
+    // SAFETY: `body` is fresh zeroed storage for `KTIMER2`.
+    unsafe {
+        timer2::KeInitializeTimer2(
+            body.cast::<KTIMER2>(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            t2_attrs,
+        );
+    }
+    let (final_body, existed) = if name.is_empty() {
+        (body, false)
+    } else {
+        // SAFETY: `body` is a fresh named `TIMER_TYPE` object.
+        match unsafe {
+            crate::ob::insert_named(
+                start.as_ref().map(ObRef::body),
+                &name,
+                body,
+                &object::TIMER_TYPE,
+                attributes & OBJ_PERMANENT != 0,
+                attributes & OBJ_OPENIF != 0,
+            )
+        } {
+            Ok((b, ex)) => {
+                if ex {
+                    // SAFETY: `body` was not inserted.
+                    unsafe { object::dereference(body) };
+                }
+                (b, ex)
+            }
+            Err(st) => {
+                // SAFETY: `body` was not inserted.
+                unsafe { object::dereference(body) };
+                return st;
+            }
+        }
+    };
+    drop(start);
+    let kernel_handle = !capture::is_user(mode) || (attributes & OBJ_KERNEL_HANDLE) != 0;
+    // SAFETY: `final_body` carries one caller reference.
+    unsafe {
+        let opened = handle::open_with(
+            final_body,
+            desired_access,
+            Attributes {
+                inherit: (attributes & OBJ_INHERIT) != 0,
+                protect_from_close: false,
+            },
+            kernel_handle,
+        );
+        if opened.is_err() && !existed && !name.is_empty() {
+            crate::ob::make_temporary(final_body);
+        }
+        object::dereference(final_body);
+        match opened {
+            Ok(h) => {
+                if let Err(st) = capture::write(timer_handle, h as *mut c_void, mode) {
+                    let _ = handle::close_for(h, capture::handle_mode(mode));
+                    return st;
+                }
+                if existed {
+                    STATUS_OBJECT_NAME_EXISTS
+                } else {
+                    STATUS_SUCCESS
+                }
+            }
+            Err(st) => st,
+        }
+    }
+}
+
+/// `NtOpenTimer`: open an existing named `TIMER_TYPE` object.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtOpenTimer(
+    timer_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    // SAFETY: per the contract.
+    let Some(oa) = (match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Some(wide) = oa.name else {
+        return STATUS_OBJECT_NAME_INVALID;
+    };
+    // SAFETY: `parse_context` is null for timer opens.
+    let (held, granted) = match unsafe {
+        crate::ob::open_by_name(
+            oa.root,
+            &wide,
+            oa.attributes,
+            Some(&object::TIMER_TYPE),
+            desired_access,
+            mode,
+            core::ptr::null_mut(),
+        )
+    } {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    let kernel_handle = !capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    // SAFETY: `held` keeps the timer alive while opening the handle.
+    let h = match unsafe {
+        handle::open_with(
+            held.body(),
+            granted,
+            Attributes {
+                inherit: oa.attributes & OBJ_INHERIT != 0,
+                protect_from_close: false,
+            },
+            kernel_handle,
+        )
+    } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    if let Err(st) = unsafe { capture::write(timer_handle, h as *mut c_void, mode) } {
+        let _ = handle::close_for(h, capture::handle_mode(mode));
+        return st;
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtSetTimer`: arm a `TIMER_TYPE` object (`period` in milliseconds).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtSetTimer(
+    timer_handle: *mut c_void,
+    due_time: *const i64,
+    timer_apc_routine: *mut c_void,
+    _timer_context: *mut c_void,
+    _resume_timer: u8,
+    period: i32,
+    previous_state: *mut u8,
+) -> NTSTATUS {
+    const TIMER_MODIFY_STATE: u32 = 0x2;
+    if period < 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if !timer_apc_routine.is_null() {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    let mode = capture::mode();
+    // SAFETY: per the contract.
+    let due = match unsafe { capture::read(due_time, mode) } {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    let (held, _) = match handle::reference_for(
+        timer_handle as u64,
+        Some(&raw const object::TIMER_TYPE),
+        TIMER_MODIFY_STATE,
+        capture::handle_mode(mode),
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
+    // Call `KeSetTimerEx` directly with the millisecond `period` so the full
+    // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
+    let prev = unsafe {
+        crate::ke::timer::KeSetTimerEx(
+            held.body().cast::<nk_ntabi::ke::KTIMER>(),
+            due,
+            period,
+            core::ptr::null_mut(),
+        )
+    };
+    if !previous_state.is_null() {
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe { capture::write(previous_state, u8::from(prev != 0), mode) } {
+            return st;
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtSetTimerEx`: arm a `TIMER_TYPE` object via `TIMER_SET_COALESCABLE_TIMER_INFO`.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtSetTimerEx(
+    timer_handle: *mut c_void,
+    timer_set_information_class: u32,
+    timer_set_information: *mut c_void,
+    timer_set_information_length: u32,
+) -> NTSTATUS {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TimerSetCoalescableInfo {
+        due_time: i64,
+        apc_routine: *mut c_void,
+        apc_context: *mut c_void,
+        wake_context: *mut c_void,
+        period: u32,
+        tolerable_delay: u32,
+        previous_state: *mut u8,
+    }
+    if timer_set_information_class != 0 {
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    if (timer_set_information_length as usize) < size_of::<TimerSetCoalescableInfo>() {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    let mode = capture::mode();
+    // SAFETY: per the contract.
+    let info = match unsafe {
+        capture::read(
+            timer_set_information.cast::<TimerSetCoalescableInfo>(),
+            mode,
+        )
+    } {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    let due = info.due_time;
+    if !info.apc_routine.is_null() {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if info.period > i32::MAX as u32 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let period = info.period as i32;
+    const TIMER_MODIFY_STATE: u32 = 0x2;
+    let (held, _) = match handle::reference_for(
+        timer_handle as u64,
+        Some(&raw const object::TIMER_TYPE),
+        TIMER_MODIFY_STATE,
+        capture::handle_mode(mode),
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
+    // Call `KeSetTimerEx` directly with the millisecond `period` so the full
+    // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
+    let prev = unsafe {
+        crate::ke::timer::KeSetTimerEx(
+            held.body().cast::<nk_ntabi::ke::KTIMER>(),
+            due,
+            period,
+            core::ptr::null_mut(),
+        )
+    };
+    if !info.previous_state.is_null() {
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe { capture::write(info.previous_state, u8::from(prev != 0), mode) } {
+            return st;
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtCancelTimer`: cancel a `TIMER_TYPE` object and optionally report its prior state.
+///
+/// # Safety
+/// `current_state` is null or satisfies `PreviousMode`.
+pub unsafe extern "C" fn NtCancelTimer(
+    timer_handle: *mut c_void,
+    current_state: *mut u8,
+) -> NTSTATUS {
+    const TIMER_MODIFY_STATE: u32 = 0x2;
+    let mode = capture::mode();
+    let (held, _) = match handle::reference_for(
+        timer_handle as u64,
+        Some(&raw const object::TIMER_TYPE),
+        TIMER_MODIFY_STATE,
+        capture::handle_mode(mode),
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    // SAFETY: `held` keeps the `KTIMER2` alive.
+    let was_set =
+        unsafe { timer2::KeCancelTimer2(held.body().cast::<KTIMER2>(), core::ptr::null_mut()) };
+    if !current_state.is_null() {
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe { capture::write(current_state, u8::from(was_set != 0), mode) } {
+            return st;
+        }
     }
     STATUS_SUCCESS
 }

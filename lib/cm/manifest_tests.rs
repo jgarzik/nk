@@ -593,4 +593,57 @@ fn raw_devprop_type_and_net_registry_file_are_well_formed() {
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>()
     );
+
+    let mut win32_text = std::fs::read(repository().join("fixtures/registry-overlay.txt")).unwrap();
+    for name in ["storage", "volumes", "mount", "fat", "win32"] {
+        win32_text.extend(
+            std::fs::read(repository().join(format!("fixtures/registry-{name}.txt"))).unwrap(),
+        );
+    }
+    let win32_ops =
+        parse(&win32_text).unwrap_or_else(|e| panic!("fixtures/registry-win32.txt: {e}"));
+    let (mut hive, system) = tree();
+    apply(&mut hive, system, &win32_ops, 0).unwrap();
+    let (ty, val) = read(
+        &hive,
+        system,
+        "ControlSet001\\Control\\Session Manager\\SubSystems",
+        "Windows",
+    );
+    assert_eq!(ty, 2, "SubSystems\\Windows must be REG_EXPAND_SZ");
+    let win_cmd = String::from_utf16_lossy(
+        &val.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect::<Vec<_>>(),
+    );
+    assert!(win_cmd.contains("csrss.exe") && win_cmd.contains("ServerDll=basesrv,1"));
+}
+
+#[test]
+fn winsock_overlay_is_valid_and_combines() {
+    let mut text = std::fs::read(repository().join("fixtures/registry-overlay.txt")).unwrap();
+    for name in [
+        "storage", "volumes", "mount", "fat", "crypto", "net", "tcpip", "win32", "winsock",
+    ] {
+        text.extend(
+            std::fs::read(repository().join(format!("fixtures/registry-{name}.txt"))).unwrap(),
+        );
+    }
+    let ops = parse(&text).unwrap_or_else(|e| panic!("fixtures/registry-winsock.txt: {e}"));
+    let (mut hive, system) = tree();
+    apply(&mut hive, system, &ops, 0).unwrap();
+    for entry in ["000000000001", "000000000002"] {
+        let (ty, val) = read(
+            &hive,
+            system,
+            &format!(
+                "ControlSet001\\Services\\WinSock2\\Parameters\\Protocol_Catalog9\\Catalog_Entries64\\{entry}"
+            ),
+            "PackedCatalogItem",
+        );
+        assert_eq!(ty, 3, "PackedCatalogItem must be REG_BINARY");
+        assert_eq!(val.len(), 888, "PackedCatalogItem must be 888 bytes");
+    }
 }

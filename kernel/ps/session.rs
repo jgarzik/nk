@@ -90,3 +90,146 @@ pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTAT
     }
     STATUS_SUCCESS
 }
+
+/// Body of a `SESSION_TYPE` kernel object (`\KernelObjects\Session<N>`).
+#[repr(C)]
+struct SessionObject {
+    session_id: u32,
+}
+
+/// Parse trailing session number from `...\Session<N>` (case-insensitive).
+fn parse_session_id_from_name(wide: &[u16]) -> Option<u32> {
+    let s = alloc::string::String::from_utf16_lossy(wide);
+    let leaf = s.rsplit('\\').next()?;
+    let prefix = leaf.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("session") {
+        return None;
+    }
+    let rest = &leaf[7..];
+    if rest.is_empty() {
+        return None;
+    }
+    rest.parse::<u32>().ok()
+}
+
+/// `NtOpenSession`: open a named `SESSION_TYPE` kernel object (e.g.
+/// `\KernelObjects\Session0`), lazily publishing the permanent session object
+/// if it matches a valid session name.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn NtOpenSession(
+    session_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+) -> NTSTATUS {
+    const OBJ_INHERIT: u32 = 0x2;
+    const OBJ_KERNEL_HANDLE: u32 = 0x200;
+
+    let mode = crate::svc::capture::mode();
+    // SAFETY: per the contract.
+    let Some(oa) =
+        (match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
+            Ok(oa) => oa,
+            Err(st) => return st,
+        })
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Some(wide) = oa.name else {
+        return STATUS_OBJECT_NAME_INVALID;
+    };
+
+    // SAFETY: `parse_context` is null for session opens.
+    let found = unsafe {
+        crate::ob::open_by_name(
+            oa.root,
+            &wide,
+            oa.attributes,
+            Some(&crate::ob::object::SESSION_TYPE),
+            desired_access,
+            mode,
+            core::ptr::null_mut(),
+        )
+    };
+    let (held, granted) = match found {
+        Ok(ok) => ok,
+        Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
+            let Some(sid) = parse_session_id_from_name(&wide) else {
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+            };
+            let start = match crate::ob::resolve_namespace_root(oa.root, false, mode) {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
+            let leaf = crate::ob::leaf(&wide);
+            let Some(body) = crate::ob::object::create_named(
+                &crate::ob::object::SESSION_TYPE,
+                core::mem::size_of::<SessionObject>(),
+                leaf,
+            ) else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
+            // SAFETY: fresh `SessionObject` storage.
+            unsafe {
+                body.cast::<SessionObject>()
+                    .write(SessionObject { session_id: sid })
+            };
+            // SAFETY: `body` is a fresh named `SESSION_TYPE` object; permanent + OPENIF.
+            let final_body = match unsafe {
+                crate::ob::insert_named(
+                    start.as_ref().map(crate::ob::object::ObRef::body),
+                    &wide,
+                    body,
+                    &crate::ob::object::SESSION_TYPE,
+                    true,
+                    true,
+                )
+            } {
+                Ok((b, existed)) => {
+                    if existed {
+                        // SAFETY: `body` was not inserted.
+                        unsafe { crate::ob::object::dereference(body) };
+                    }
+                    b
+                }
+                Err(st) => {
+                    // SAFETY: `body` was not inserted.
+                    unsafe { crate::ob::object::dereference(body) };
+                    return st;
+                }
+            };
+            drop(start);
+            // SAFETY: `final_body` carries one reference returned by `insert_named`.
+            let held = unsafe { crate::ob::object::ObRef::adopt(final_body) };
+            let granted = crate::ob::object::SESSION_TYPE.resolve_access(desired_access);
+            (held, granted)
+        }
+        Err(st) => return st,
+    };
+
+    let kernel_handle =
+        !crate::svc::capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    // SAFETY: `held` keeps the session object alive.
+    let h = match unsafe {
+        crate::ob::handle::open_with(
+            held.body(),
+            granted,
+            nk_ob::handles::Attributes {
+                inherit: (oa.attributes & OBJ_INHERIT) != 0,
+                protect_from_close: false,
+            },
+            kernel_handle,
+        )
+    } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    if let Err(st) = unsafe { crate::svc::capture::write(session_handle, h as *mut c_void, mode) } {
+        let _ = crate::ob::handle::close_for(h, crate::svc::capture::handle_mode(mode));
+        return st;
+    }
+    STATUS_SUCCESS
+}

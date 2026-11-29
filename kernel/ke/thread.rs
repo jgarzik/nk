@@ -1020,11 +1020,13 @@ pub unsafe extern "C" fn NtWaitForAlertByThreadId(
     };
     let me = current();
     // SAFETY: `me` is the running thread; `tid_alert_event` is an initialized `KEVENT`.
+    // Always use `USER_MODE` so process termination (`request_terminate`) wakes
+    // a thread sleeping here even when invoked from kernel selftest threads.
     let st = unsafe {
         super::wait::wait_as(
             Some((&raw mut (*me).tid_alert_event).cast()),
             due,
-            mode,
+            nk_ntabi::io::USER_MODE,
             false,
         )
     };

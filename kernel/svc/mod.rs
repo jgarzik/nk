@@ -30,8 +30,8 @@ use nk_ntabi::alpc::{
     ALPC_SECURITY_ATTR, PORT_MESSAGE, PORT_VIEW, REMOTE_PORT_VIEW,
 };
 use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
-use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
+use nk_ntabi::ob::{GENERIC_MAPPING, OBJECT_ATTRIBUTES};
+use nk_ntabi::se::{PRIVILEGE_SET, SECURITY_QUALITY_OF_SERVICE};
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_SYSTEM_SERVICE};
 
 include!(concat!(env!("OUT_DIR"), "/svc_table.rs"));
@@ -574,9 +574,54 @@ register_services! {
     unsafe Implemented, NtDeleteFile => crate::io::zwfile::NtDeleteFile, ZwDeleteFile(
         object_attributes: *const OBJECT_ATTRIBUTES,
     );
-    unsafe Partial, NtCancelIoFile => crate::io::zwfile::NtCancelIoFile, ZwCancelIoFile(
+    unsafe Implemented, NtCancelIoFile => crate::io::zwfile::NtCancelIoFile, ZwCancelIoFile(
         file_handle: *mut c_void,
         io_status_block: *mut IO_STATUS_BLOCK,
+    );
+    unsafe Implemented, NtCancelIoFileEx => crate::io::zwfile::NtCancelIoFileEx, ZwCancelIoFileEx(
+        file_handle: *mut c_void,
+        io_request_to_cancel: *mut IO_STATUS_BLOCK,
+        io_status_block: *mut IO_STATUS_BLOCK,
+    );
+    unsafe Partial, NtCancelSynchronousIoFile => crate::io::zwfile::NtCancelSynchronousIoFile, ZwCancelSynchronousIoFile(
+        thread_handle: *mut c_void,
+        io_request_to_cancel: *mut IO_STATUS_BLOCK,
+        io_status_block: *mut IO_STATUS_BLOCK,
+    );
+    unsafe Implemented, NtCreateNamedPipeFile => crate::io::zwfile::NtCreateNamedPipeFile, ZwCreateNamedPipeFile(
+        file_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        named_pipe_type: u32,
+        read_mode: u32,
+        completion_mode: u32,
+        maximum_instances: u32,
+        inbound_quota: u32,
+        outbound_quota: u32,
+        default_timeout: *const i64,
+    );
+    unsafe Implemented, NtLockFile => crate::io::zwfile::NtLockFile, ZwLockFile(
+        file_handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        byte_offset: *const i64,
+        length: *const i64,
+        key: u32,
+        fail_immediately: u8,
+        exclusive_lock: u8,
+    );
+    unsafe Implemented, NtUnlockFile => crate::io::zwfile::NtUnlockFile, ZwUnlockFile(
+        file_handle: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        byte_offset: *const i64,
+        length: *const i64,
+        key: u32,
     );
     unsafe Implemented, NtCreateIoCompletion => crate::io::completion::NtCreateIoCompletion, ZwCreateIoCompletion(
         io_completion_handle: *mut *mut c_void,
@@ -1117,12 +1162,12 @@ register_services! {
         data: *mut c_void,
     );
     safe Implemented, NtIsUILanguageComitted => crate::ps::info::NtIsUILanguageComitted, ZwIsUILanguageComitted();
-    unsafe Partial, NtInitializeNlsFiles => crate::ps::info::NtInitializeNlsFiles, ZwInitializeNlsFiles(
+    unsafe Implemented, NtInitializeNlsFiles => crate::ps::info::NtInitializeNlsFiles, ZwInitializeNlsFiles(
         base_address: *mut *mut c_void,
         default_locale_id: *mut u32,
         default_casing_table_size: *mut i64,
     );
-    safe Partial, NtGetNlsSectionPtr => crate::ps::info::NtGetNlsSectionPtr, ZwGetNlsSectionPtr(
+    unsafe Implemented, NtGetNlsSectionPtr => crate::ps::info::NtGetNlsSectionPtr, ZwGetNlsSectionPtr(
         nls_type: u32,
         code_page: u32,
         context_data: *mut c_void,
@@ -1437,7 +1482,7 @@ register_services! {
         valid_response_options: u32,
         response: *mut u32,
     );
-    safe Partial, NtUpdateWnfStateData => crate::ps::info::NtUpdateWnfStateData, ZwUpdateWnfStateData(
+    unsafe Implemented, NtUpdateWnfStateData => crate::ex::wnf::NtUpdateWnfStateData, ZwUpdateWnfStateData(
         state_name: *const u64,
         buffer: *const c_void,
         length: u32,
@@ -1445,6 +1490,131 @@ register_services! {
         explicit_scope: *const c_void,
         matching_change_stamp: u32,
         check_stamp: u32,
+    );
+    unsafe Implemented, NtCreateWnfStateName => crate::ex::wnf::NtCreateWnfStateName, ZwCreateWnfStateName(
+        state_name: *mut u64,
+        name_lifetime: u32,
+        data_scope: u32,
+        persist_data: u8,
+        type_id: *const c_void,
+        maximum_state_size: u32,
+        security_descriptor: *const c_void,
+    );
+    unsafe Implemented, NtDeleteWnfStateName => crate::ex::wnf::NtDeleteWnfStateName, ZwDeleteWnfStateName(
+        state_name: *const u64,
+    );
+    unsafe Partial, NtSubscribeWnfStateChange => crate::ex::wnf::NtSubscribeWnfStateChange, ZwSubscribeWnfStateChange(
+        state_name: *const u64,
+        change_stamp: u32,
+        event_mask: u32,
+        subscription_id: *mut u64,
+    );
+    unsafe Partial, NtUnsubscribeWnfStateChange => crate::ex::wnf::NtUnsubscribeWnfStateChange, ZwUnsubscribeWnfStateChange(
+        state_name: *const u64,
+    );
+    unsafe Partial, NtGetCompleteWnfStateSubscription => crate::ex::wnf::NtGetCompleteWnfStateSubscription, ZwGetCompleteWnfStateSubscription(
+        old_descriptor_state_name: *const u64,
+        old_subscription_id: *const u64,
+        old_descriptor_event_mask: u32,
+        old_descriptor_status: u32,
+        new_delivery_descriptor: *mut c_void,
+        descriptor_size: u32,
+    );
+    safe Partial, NtSetWnfProcessNotificationEvent => crate::ex::wnf::NtSetWnfProcessNotificationEvent, ZwSetWnfProcessNotificationEvent(
+        notification_event: *mut c_void,
+    );
+
+    // Phase 9 Win32 / CSRSS subsystem syscalls
+    safe Implemented, NtMakePermanentObject => crate::ob::directory::NtMakePermanentObject, ZwMakePermanentObject(
+        handle: *mut c_void,
+    );
+    unsafe Implemented, NtSetInformationObject => crate::ob::directory::NtSetInformationObject, ZwSetInformationObject(
+        handle: *mut c_void,
+        object_information_class: u32,
+        object_information: *const c_void,
+        object_information_length: u32,
+    );
+    unsafe Implemented, NtCreatePort => crate::alpc::NtCreatePort, ZwCreatePort(
+        port_handle: *mut *mut c_void,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        max_connection_info_length: u32,
+        max_message_length: u32,
+        max_pool_usage: u32,
+    );
+    safe Partial, NtRegisterThreadTerminatePort => crate::alpc::NtRegisterThreadTerminatePort, ZwRegisterThreadTerminatePort(
+        port_handle: *mut c_void,
+    );
+    safe Partial, NtSetDefaultHardErrorPort => crate::alpc::NtSetDefaultHardErrorPort, ZwSetDefaultHardErrorPort(
+        default_hard_error_port: *mut c_void,
+    );
+    unsafe Implemented, NtCreateTimer => crate::ex::tp::NtCreateTimer, ZwCreateTimer(
+        timer_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        timer_type: u32,
+    );
+    unsafe Implemented, NtOpenTimer => crate::ex::tp::NtOpenTimer, ZwOpenTimer(
+        timer_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+    );
+    unsafe Implemented, NtCancelTimer => crate::ex::tp::NtCancelTimer, ZwCancelTimer(
+        timer_handle: *mut c_void,
+        current_state: *mut u8,
+    );
+    unsafe Partial, NtSetTimer => crate::ex::tp::NtSetTimer, ZwSetTimer(
+        timer_handle: *mut c_void,
+        due_time: *const i64,
+        timer_apc_routine: *mut c_void,
+        timer_context: *mut c_void,
+        resume_timer: u8,
+        period: i32,
+        previous_state: *mut u8,
+    );
+    unsafe Partial, NtSetTimerEx => crate::ex::tp::NtSetTimerEx, ZwSetTimerEx(
+        timer_handle: *mut c_void,
+        timer_set_information_class: u32,
+        timer_set_information: *mut c_void,
+        timer_set_information_length: u32,
+    );
+    unsafe Partial, NtSetInformationKey => crate::cm::NtSetInformationKey, ZwSetInformationKey(
+        key_handle: *mut c_void,
+        key_set_information_class: u32,
+        key_set_information: *const c_void,
+        key_set_information_length: u32,
+    );
+    unsafe Implemented, NtQueryMultipleValueKey => crate::cm::NtQueryMultipleValueKey, ZwQueryMultipleValueKey(
+        key_handle: *mut c_void,
+        value_entries: *mut c_void,
+        entry_count: u32,
+        value_buffer: *mut u8,
+        buffer_length: *mut u32,
+        required_buffer_length: *mut u32,
+    );
+    unsafe Implemented, NtOpenSession => crate::ps::session::NtOpenSession, ZwOpenSession(
+        session_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+    );
+    safe Implemented, NtQueryDebugFilterState => crate::ps::info::NtQueryDebugFilterState, ZwQueryDebugFilterState(
+        component_id: u32,
+        level: u32,
+    );
+    unsafe Partial, NtManagePartition => crate::ps::info::NtManagePartition, ZwManagePartition(
+        target_handle: *mut c_void,
+        source_handle: *mut c_void,
+        partition_information_class: u32,
+        partition_information: *mut c_void,
+        partition_information_length: u32,
+    );
+    unsafe Partial, NtPlugPlayControl => crate::ps::info::NtPlugPlayControl, ZwPlugPlayControl(
+        pnp_control_class: u32,
+        pnp_control_data: *mut c_void,
+        pnp_control_data_length: u32,
+    );
+    safe Implemented, NtVdmControl => crate::ps::info::NtVdmControl, ZwVdmControl(
+        service: u32,
+        service_data: *mut c_void,
     );
 
     // Security (`kernel/se`)
@@ -1517,6 +1687,26 @@ register_services! {
         handle: *mut c_void,
         information: u32,
         descriptor: *const c_void,
+    );
+    unsafe Implemented, NtAccessCheck => crate::se::access::NtAccessCheck, ZwAccessCheck(
+        security_descriptor: *const c_void,
+        client_token: *mut c_void,
+        desired_access: u32,
+        generic_mapping: *const GENERIC_MAPPING,
+        privilege_set: *mut PRIVILEGE_SET,
+        privilege_set_length: *mut u32,
+        granted_access: *mut u32,
+        access_status: *mut NTSTATUS,
+    );
+    unsafe Implemented, NtCompareTokens => crate::se::zwtoken::NtCompareTokens, ZwCompareTokens(
+        first_token_handle: *mut c_void,
+        second_token_handle: *mut c_void,
+        equal: *mut u8,
+    );
+    unsafe Implemented, NtImpersonateThread => crate::se::impersonate::NtImpersonateThread, ZwImpersonateThread(
+        server_thread_handle: *mut c_void,
+        client_thread_handle: *mut c_void,
+        security_qos: *const SECURITY_QUALITY_OF_SERVICE,
     );
 }
 

@@ -7,12 +7,8 @@
 use super::super::{Export, NT, State};
 
 trap_list!(
-    IoAllocateMiniCompletionPacket,
     IoAssignResources,
     IoDuplicateDependency,
-    IoFreeMiniCompletionPacket,
-    IoInitializeMiniCompletionPacket,
-    IoQueryFileInformation,
     IoRaiseHardError,
     IoRaiseInformationalHardError,
     IoReadPartitionTableEx,

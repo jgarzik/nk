@@ -1138,6 +1138,59 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
             }
             STATUS_SUCCESS
         }
+        4 => {
+            // `MemoryWorkingSetExInformation` (class 4): array of
+            // `MEMORY_WORKING_SET_EX_INFORMATION { VirtualAddress: u64, VirtualAttributes: u64 }`.
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct WsExEntry {
+                va: u64,
+                attrs: u64,
+            }
+            let entry_sz = size_of::<WsExEntry>();
+            if memory_information_length < entry_sz
+                || !memory_information_length.is_multiple_of(entry_sz)
+            {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let count = (memory_information_length / entry_sz).min(4096);
+            let mut entries = alloc::vec::Vec::with_capacity(count);
+            for i in 0..count {
+                // SAFETY: per the contract; `capture::read` probes user pointers.
+                let e = match unsafe {
+                    capture::read(memory_information.cast::<WsExEntry>().add(i), mode)
+                } {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+                entries.push(e);
+            }
+            let arch_pt = arch::pt_arch();
+            for e in &mut entries {
+                let pva = page_down(e.va);
+                if pva < USER_PROBE_VA {
+                    let pte = space.read_pte(pva);
+                    e.attrs = u64::from(arch_pt.present(pte));
+                } else {
+                    e.attrs = 0;
+                }
+            }
+            for (i, e) in entries.into_iter().enumerate() {
+                // SAFETY: per the contract; `capture::write` probes user pointers.
+                if let Err(st) = unsafe {
+                    capture::write(memory_information.cast::<WsExEntry>().add(i), e, mode)
+                } {
+                    return st;
+                }
+            }
+            if !return_length.is_null() {
+                // SAFETY: as above.
+                if let Err(st) = unsafe { capture::write(return_length, count * entry_sz, mode) } {
+                    return st;
+                }
+            }
+            STATUS_SUCCESS
+        }
         MEMORY_IMAGE_INFORMATION_CLASS => {
             let needed = size_of::<nk_ntabi::mm::MEMORY_IMAGE_INFORMATION>();
             if memory_information_length < needed {

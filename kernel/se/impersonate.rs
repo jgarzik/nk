@@ -588,4 +588,86 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
     }
 }
 
+/// [`NtImpersonateThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
+/// make `server_thread_handle` impersonate `client_thread_handle`'s security
+/// context (effective impersonation token or owning process primary token)
+/// at the level requested in `security_qos`.
+///
+/// # Safety
+/// `security_qos` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtImpersonateThread(
+    server_thread_handle: *mut c_void,
+    client_thread_handle: *mut c_void,
+    security_qos: *const SECURITY_QUALITY_OF_SERVICE,
+) -> NTSTATUS {
+    const THREAD_IMPERSONATE: u32 = 0x0100;
+    const THREAD_DIRECT_IMPERSONATION: u32 = 0x0200;
+    let mode = crate::svc::capture::mode();
+    let hmode = crate::svc::capture::handle_mode(mode);
+    if security_qos.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let qos = match unsafe { crate::svc::capture::read(security_qos, mode) } {
+        Ok(q) => q,
+        Err(st) => return st,
+    };
+    if qos.ImpersonationLevel > SECURITY_DELEGATION {
+        return STATUS_BAD_IMPERSONATION_LEVEL;
+    }
+    let (server, _) = match handle::reference_for(
+        server_thread_handle as u64,
+        Some(&raw const object::THREAD_TYPE),
+        THREAD_IMPERSONATE,
+        hmode,
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    let (client, _) = match handle::reference_for(
+        client_thread_handle as u64,
+        Some(&raw const object::THREAD_TYPE),
+        THREAD_DIRECT_IMPERSONATION,
+        hmode,
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    // SAFETY: `server` and `client` keep both `ETHREAD` objects alive.
+    unsafe {
+        let (tok_ptr, level) = if let Some(worn) = reference(client.cast()) {
+            let eff_level = worn.level.min(qos.ImpersonationLevel);
+            (worn.token, eff_level)
+        } else {
+            let proc = crate::ps::process::IoThreadToProcess(client.body().cast());
+            let prim = crate::ps::process::PsReferencePrimaryToken(proc);
+            if prim.is_null() {
+                return STATUS_NO_TOKEN;
+            }
+            (prim.cast::<u8>(), qos.ImpersonationLevel)
+        };
+        let dup = token::duplicate(
+            tok_ptr,
+            TokenType::Impersonation,
+            level,
+            qos.EffectiveOnly != 0,
+        );
+        object::dereference(tok_ptr);
+        let Some(imp_tok) = dup else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        set(
+            server.cast(),
+            Some(Impersonation {
+                token: imp_tok,
+                level,
+                effective_only: qos.EffectiveOnly != 0,
+                copy_on_open: false,
+            }),
+        );
+        object::dereference(imp_tok);
+    }
+    STATUS_SUCCESS
+}
+
 pub use crate::svc::zw::{ZwImpersonateAnonymousToken, ZwOpenThreadTokenEx};
