@@ -65,7 +65,9 @@ pub unsafe extern "C" fn NtSetSystemInformation(
     }
     // `SystemCrashDumpStateInformation` (34): `smss.exe` reports paging-file
     // crash-dump readiness; NK does not write crash dumps.
-    if class == 34 {
+    // `SystemConsoleInformation` (132 / `0x84`): `kernelbase!ConsoleAllocate`
+    // asks to demand-load `condrv.sys`; console host is Phase 10.
+    if class == 34 || class == 132 {
         return STATUS_NOT_SUPPORTED;
     }
     if class != SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS {

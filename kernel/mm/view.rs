@@ -725,6 +725,14 @@ pub unsafe fn map_view_in_space(
         let UserSection::Image(img) = user_sec else {
             unreachable!();
         };
+        const MEM_DIFFERENT_IMAGE_BASE_OK: u32 = 0x0080_0000;
+        let relocated_status = if (alloc_type & MEM_DIFFERENT_IMAGE_BASE_OK) != 0 {
+            // `fault_image_page` relocates pages on demand in the kernel; tell
+            // `ntdll!LdrpCompleteMapModule` not to double-relocate in user mode.
+            STATUS_SUCCESS
+        } else {
+            STATUS_IMAGE_NOT_AT_BASE
+        };
         if req_base != 0 {
             let aligned = req_base & !(ALLOC_GRANULARITY - 1);
             if aligned < MIN_USER_VA
@@ -738,7 +746,7 @@ pub unsafe fn map_view_in_space(
             let st = if aligned == img.preferred_base {
                 STATUS_SUCCESS
             } else {
-                STATUS_IMAGE_NOT_AT_BASE
+                relocated_status
             };
             (aligned, st)
         } else if img.preferred_base >= MIN_USER_VA
@@ -751,14 +759,23 @@ pub unsafe fn map_view_in_space(
             (img.preferred_base, STATUS_SUCCESS)
         } else {
             let top_down = (alloc_type & MEM_TOP_DOWN) != 0;
-            let Some(found) =
-                inner
-                    .vads
-                    .find_gap(view_size, ALLOC_GRANULARITY, top_down, MIN_USER_VA, max_va)
-            else {
+            let pref_min = if max_va > 0x0001_8000_0000u64 {
+                0x0001_8000_0000u64
+            } else {
+                MIN_USER_VA
+            };
+            let found = inner
+                .vads
+                .find_gap(view_size, ALLOC_GRANULARITY, top_down, pref_min, max_va)
+                .or_else(|| {
+                    inner
+                        .vads
+                        .find_gap(view_size, ALLOC_GRANULARITY, top_down, MIN_USER_VA, max_va)
+                });
+            let Some(found) = found else {
                 return Err(STATUS_NO_MEMORY);
             };
-            (found, STATUS_IMAGE_NOT_AT_BASE)
+            (found, relocated_status)
         }
     } else if req_base != 0 {
         let aligned = req_base & !(ALLOC_GRANULARITY - 1);

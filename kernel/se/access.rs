@@ -627,7 +627,6 @@ pub unsafe extern "C" fn NtAccessCheck(
     const TOKEN_QUERY: u32 = 0x0008;
     const SE_SELF_RELATIVE: u16 = 0x8000;
     let mode = crate::svc::capture::mode();
-    let hmode = crate::svc::capture::handle_mode(mode);
     if security_descriptor.is_null()
         || generic_mapping.is_null()
         || privilege_set_length.is_null()
@@ -636,15 +635,14 @@ pub unsafe extern "C" fn NtAccessCheck(
     {
         return STATUS_INVALID_PARAMETER;
     }
-    let (tok_ref, _) = match crate::ob::handle::reference_for(
-        client_token as u64,
-        Some(&raw const crate::ob::object::TOKEN_TYPE),
-        TOKEN_QUERY,
-        hmode,
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
+    let (tok_ref, granted_tok) =
+        match super::zwtoken::referenced(client_token, &crate::ob::object::TOKEN_TYPE) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
+    if crate::svc::capture::is_user(mode) && (granted_tok & TOKEN_QUERY) == 0 {
+        return STATUS_ACCESS_DENIED;
+    }
     // SAFETY: per the contract.
     let mapping = match unsafe { crate::svc::capture::read(generic_mapping, mode) } {
         Ok(m) => m,

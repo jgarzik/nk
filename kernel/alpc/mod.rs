@@ -141,6 +141,7 @@ struct AlpcSection {
     section: SendRef,
     size: usize,
     writable: bool,
+    remote_view_base: u64,
 }
 
 struct SecCtx {
@@ -759,6 +760,12 @@ fn map_alpc_section_into_current(
             nk_mm::vad::USER_PROBE_VA,
         )
     }?;
+    {
+        let mut st = STATE.lock();
+        if let Some(sec) = st.sections.iter_mut().find(|s| s.id == section_id) {
+            sec.remote_view_base = base;
+        }
+    }
     Ok((
         core::ptr::with_exposed_provenance_mut(base as usize),
         size as usize,
@@ -1952,6 +1959,7 @@ pub unsafe extern "C" fn NtAlpcCreatePortSection(
             section: SendRef::from_obref(sec_ref),
             size,
             writable,
+            remote_view_base: 0,
         });
         id
     };
@@ -2303,10 +2311,11 @@ pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
     // SAFETY: `proc_ptr` is a live referenced `EPROCESS`.
     let held = unsafe { ObRef::adopt(proc_ptr.cast()) };
     // SAFETY: `held` keeps `EPROCESS` alive.
-    let granted = match unsafe { ob::check_access(held.body(), desired_access, mode, false) } {
-        Ok(g) => g,
-        Err(st) => return st,
-    };
+    let granted =
+        match unsafe { ps::check_process_or_thread_access(held.body(), desired_access, mode) } {
+            Ok(g) => g,
+            Err(st) => return st,
+        };
     let kernel_handle = !capture::is_user(mode);
     // SAFETY: `held` keeps `EPROCESS` alive.
     let h = match unsafe {
@@ -2415,7 +2424,7 @@ pub unsafe extern "C" fn NtConnectPort(
     port_handle: *mut *mut c_void,
     port_name: *const UNICODE_STRING,
     security_qos: *const SECURITY_QUALITY_OF_SERVICE,
-    _client_view: *mut PORT_VIEW,
+    client_view: *mut PORT_VIEW,
     _server_view: *mut REMOTE_PORT_VIEW,
     max_message_length: *mut u32,
     connection_information: *mut u8,
@@ -2474,6 +2483,73 @@ pub unsafe extern "C" fn NtConnectPort(
     };
     // SAFETY: `conn_obj` is a live `AlpcPort`.
     let conn_id = unsafe { (*conn_obj.body().cast::<AlpcPort>()).id };
+
+    // Optional LPC `ClientView` (`PORT_VIEW`): map the client's section into the
+    // caller's address space and attach it as an ALPC `ViewTransfer` so the
+    // server (`csrss.exe`) maps the same backing frames into its own space.
+    let mut mapped_client_view: Option<(PORT_VIEW, u64)> = None;
+    let mut view_tx: Option<ViewTransfer> = None;
+    if !client_view.is_null() {
+        // SAFETY: per the contract.
+        let mut pv = match unsafe { capture::read(client_view, mode) } {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        if !pv.SectionHandle.is_null() && pv.ViewSize > 0 {
+            let (sec_ref, _) = match handle::reference_for(
+                pv.SectionHandle as u64,
+                Some(&raw const object::SECTION_TYPE),
+                0,
+                capture::handle_mode(mode),
+            ) {
+                Ok(found) => found,
+                Err(st) => return st,
+            };
+            let cur_proc = ps::process::PsGetCurrentProcess().cast::<u8>();
+            // SAFETY: current process is live.
+            let Some(space) = (unsafe { ps::process::address_space(cur_proc) }) else {
+                return STATUS_INVALID_HANDLE;
+            };
+            // SAFETY: `sec_ref` is a live `SECTION_TYPE` object.
+            let (cbase, csize, _) = match unsafe {
+                view::map_view_in_space(
+                    sec_ref.body(),
+                    space,
+                    0,
+                    u64::from(pv.SectionOffset),
+                    pv.ViewSize as u64,
+                    0,
+                    PAGE_READWRITE,
+                    nk_mm::vad::USER_PROBE_VA,
+                )
+            } {
+                Ok(m) => m,
+                Err(st) => return st,
+            };
+            let sec_id = {
+                let mut st = STATE.lock();
+                let id = st.next_section_id;
+                st.next_section_id = st.next_section_id.wrapping_add(1).max(1);
+                st.sections.push(AlpcSection {
+                    id,
+                    port_id: conn_id,
+                    section: SendRef::from_obref(sec_ref),
+                    size: csize as usize,
+                    writable: true,
+                    remote_view_base: 0,
+                });
+                id
+            };
+            pv.ViewBase = core::ptr::with_exposed_provenance_mut(cbase as usize);
+            pv.ViewSize = csize as usize;
+            view_tx = Some(ViewTransfer {
+                section_id: sec_id,
+                view_size: csize as usize,
+            });
+            mapped_client_view = Some((pv, sec_id));
+        }
+    }
+
     let (pid, tid) = current_ids();
     let waiter = WaiterEvent::new();
     let tok = WaiterEvent::token(&waiter);
@@ -2483,7 +2559,7 @@ pub unsafe extern "C" fn NtConnectPort(
         let (cid, mid, wake) =
             match st
                 .engine
-                .begin_connect(conn_id, pid, tid, conn_payload, None, tok, 0, 0)
+                .begin_connect(conn_id, pid, tid, conn_payload, view_tx, tok, 0, 0)
             {
                 Ok(r) => r,
                 Err(e) => return alpc_err(e),
@@ -2530,6 +2606,17 @@ pub unsafe extern "C" fn NtConnectPort(
 
     match outcome {
         Some(ReplyOutcome::Accepted { payload, .. }) => {
+            if let Some((mut pv, sec_id)) = mapped_client_view {
+                let remote_base = STATE
+                    .read()
+                    .sections
+                    .iter()
+                    .find(|s| s.id == sec_id)
+                    .map_or(0u64, |s| s.remote_view_base);
+                pv.ViewRemoteBase = core::ptr::with_exposed_provenance_mut(remote_base as usize);
+                // SAFETY: per the contract.
+                let _ = unsafe { capture::write(client_view, pv, mode) };
+            }
             if !connection_information.is_null() && !connection_information_length.is_null() {
                 let copy = payload.len().min(conn_len);
                 if copy > 0 {

@@ -55,6 +55,8 @@ pub struct UserProcessState {
     pub break_on_termination: AtomicU32,
     /// `ProcessExecuteFlags` (class 34; defaults to DEP enabled + permanent `0x0A`).
     pub execute_flags: AtomicU32,
+    /// `ProcessConsoleHostProcess` (class 49 / `0x31`).
+    pub console_host_process: AtomicU64,
     /// `ProcessRaiseUMExceptionOnInvalidHandleClose` (class 71).
     pub raise_on_invalid_handle_close: AtomicU32,
     /// `ProcessMitigationPolicy` (class 52): stored flags payload per policy enum.
@@ -442,6 +444,14 @@ pub unsafe fn create_process_with_params(
         None => image_path.encode_utf16().collect(),
     };
     let cmd_byte_len = cmd_w.len() * 2;
+    // SAFETY: `proc_body` is newly created and `INHERITED_FROM_UNIQUE_PROCESS_ID`
+    // was written by `process::create_user_process`.
+    let parent_pid = unsafe {
+        proc_body
+            .add(proc_layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
+            .cast::<u64>()
+            .read()
+    };
     let state = Box::new(UserProcessState {
         sysdll: mapped_sysdll,
         peb_va,
@@ -457,6 +467,7 @@ pub unsafe fn create_process_with_params(
         priority_class: AtomicU16::new(2u16 << 8), // Foreground=0, PriorityClass=NORMAL(2)
         break_on_termination: AtomicU32::new(0),
         execute_flags: AtomicU32::new(0x0A),
+        console_host_process: AtomicU64::new(parent_pid),
         raise_on_invalid_handle_close: AtomicU32::new(0),
         mitigation_policies: [const { AtomicU64::new(0) }; MAX_MITIGATION_POLICIES],
     });

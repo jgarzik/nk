@@ -593,4 +593,30 @@ fn raw_devprop_type_and_net_registry_file_are_well_formed() {
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>()
     );
+
+    let mut win32_text = std::fs::read(repository().join("fixtures/registry-overlay.txt")).unwrap();
+    for name in ["storage", "volumes", "mount", "fat", "win32"] {
+        win32_text.extend(
+            std::fs::read(repository().join(format!("fixtures/registry-{name}.txt"))).unwrap(),
+        );
+    }
+    let win32_ops =
+        parse(&win32_text).unwrap_or_else(|e| panic!("fixtures/registry-win32.txt: {e}"));
+    let (mut hive, system) = tree();
+    apply(&mut hive, system, &win32_ops, 0).unwrap();
+    let (ty, val) = read(
+        &hive,
+        system,
+        "ControlSet001\\Control\\Session Manager\\SubSystems",
+        "Windows",
+    );
+    assert_eq!(ty, 2, "SubSystems\\Windows must be REG_EXPAND_SZ");
+    let win_cmd = String::from_utf16_lossy(
+        &val.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect::<Vec<_>>(),
+    );
+    assert!(win_cmd.contains("csrss.exe") && win_cmd.contains("ServerDll=basesrv,1"));
 }

@@ -173,6 +173,40 @@ pub extern "C" fn PsTerminateSystemThread(_exit_status: NTSTATUS) -> NTSTATUS {
     thread::exit()
 }
 
+/// Access check for opening a process or thread handle, honoring
+/// `SeDebugPrivilege` as Windows `PsOpenProcess` / `PsOpenThread` /
+/// `AlpcpOpenSenderProcess` do.
+///
+/// # Safety
+/// `body` must be a live `EPROCESS` or `ETHREAD`.
+pub unsafe fn check_process_or_thread_access(
+    body: *mut u8,
+    desired_access: u32,
+    mode: i8,
+) -> Result<u32, NTSTATUS> {
+    // SAFETY: per the contract.
+    match unsafe { crate::ob::check_access(body, desired_access, mode, false) } {
+        Ok(g) => Ok(g),
+        Err(STATUS_ACCESS_DENIED) => {
+            let has_debug = crate::se::access::SeSinglePrivilegeCheck(
+                nk_ntabi::se::LUID {
+                    LowPart: nk_se::token::SE_DEBUG_PRIVILEGE as u32,
+                    HighPart: 0,
+                },
+                mode,
+            ) != 0;
+            if has_debug {
+                // SAFETY: per the contract.
+                let ty = unsafe { object::type_of(body) };
+                Ok(ty.resolve_access(desired_access))
+            } else {
+                Err(STATUS_ACCESS_DENIED)
+            }
+        }
+        Err(st) => Err(st),
+    }
+}
+
 /// [`NtOpenProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwopenprocess):
 /// open a handle to an existing process identified by `client_id`.
 ///
@@ -233,7 +267,7 @@ pub unsafe extern "C" fn NtOpenProcess(
     };
     // SAFETY: `target` holds a live reference to the target `EPROCESS`.
     let granted =
-        match unsafe { crate::ob::check_access(target.body(), desired_access, mode, false) } {
+        match unsafe { check_process_or_thread_access(target.body(), desired_access, mode) } {
             Ok(g) => g,
             Err(st) => return st,
         };
@@ -309,7 +343,7 @@ pub unsafe extern "C" fn NtOpenThread(
     }
     // SAFETY: `target` holds a live reference to the target `EPROCESS`.
     let granted =
-        match unsafe { crate::ob::check_access(target.body(), desired_access, mode, false) } {
+        match unsafe { check_process_or_thread_access(target.body(), desired_access, mode) } {
             Ok(g) => g,
             Err(st) => return st,
         };

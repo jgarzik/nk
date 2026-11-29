@@ -1233,14 +1233,15 @@ pub unsafe extern "C" fn NtQueryDirectoryFileEx(
     query_flags: u32,
     file_name: *const UNICODE_STRING,
 ) -> NTSTATUS {
-    // `SL_QUERY_DIRECTORY_MASK` maps `SL_RETURN_SINGLE_ENTRY (0x1)`, `SL_RESTART_SCAN (0x2)`,
-    // `SL_INDEX_SPECIFIED (0x4)` into IRP stack flags.
+    // `NtQueryDirectoryFileEx` `QueryFlags` match the `SL_*` IRP stack flags
+    // directly: `SL_RESTART_SCAN (0x01)`, `SL_RETURN_SINGLE_ENTRY (0x02)`,
+    // `SL_INDEX_SPECIFIED (0x04)`.
     let mut flags = 0u8;
     if (query_flags & 0x1) != 0 {
-        flags |= nk_ntabi::io::SL_RETURN_SINGLE_ENTRY;
+        flags |= nk_ntabi::io::SL_RESTART_SCAN;
     }
     if (query_flags & 0x2) != 0 {
-        flags |= nk_ntabi::io::SL_RESTART_SCAN;
+        flags |= nk_ntabi::io::SL_RETURN_SINGLE_ENTRY;
     }
     if (query_flags & 0x4) != 0 {
         flags |= nk_ntabi::io::SL_INDEX_SPECIFIED;

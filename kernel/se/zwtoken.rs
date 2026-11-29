@@ -17,7 +17,7 @@ use nk_se::token::TokenType;
 /// The object a handle names, if it is of type `ty`, with what the
 /// handle was granted. Also resolves Windows 10 token pseudo-handles
 /// (`-4` = current process token, `-5` = current thread token, `-6` = effective token).
-fn referenced(
+pub(super) fn referenced(
     handle: *mut c_void,
     ty: &'static object::ObjectType,
 ) -> Result<(ObRef, u32), NTSTATUS> {

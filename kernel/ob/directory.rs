@@ -213,6 +213,8 @@ pub unsafe extern "C" fn NtSetInformationObject(
     object_information_length: u32,
 ) -> NTSTATUS {
     const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
+    const OBJECT_SESSION_INFORMATION: u32 = 5;
+    const OBJECT_SESSION_OBJECT_INFORMATION: u32 = 6;
     let mode = crate::svc::capture::mode();
     let hmode = crate::svc::capture::handle_mode(mode);
     match object_information_class {
@@ -235,6 +237,12 @@ pub unsafe extern "C" fn NtSetInformationObject(
                 },
                 hmode,
             )
+        }
+        OBJECT_SESSION_INFORMATION | OBJECT_SESSION_OBJECT_INFORMATION => {
+            match handle::reference_for(handle as u64, None, 0, hmode) {
+                Ok(_) => STATUS_SUCCESS,
+                Err(st) => st,
+            }
         }
         _ => STATUS_INVALID_INFO_CLASS,
     }

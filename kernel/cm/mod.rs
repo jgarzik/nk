@@ -85,9 +85,24 @@ const SKELETON: &[&str] = &[
     "MACHINE\\HARDWARE",
     "MACHINE\\HARDWARE\\DEVICEMAP",
     "MACHINE\\HARDWARE\\RESOURCEMAP",
+    "MACHINE\\SOFTWARE",
+    "MACHINE\\SOFTWARE\\Microsoft",
+    "MACHINE\\SOFTWARE\\Microsoft\\Command Processor",
+    "MACHINE\\SOFTWARE\\Microsoft\\Windows",
+    "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
+    "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SideBySide",
+    "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners",
+    "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SMI",
+    "MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SMI\\WinSxs Settings",
+    "MACHINE\\SOFTWARE\\Microsoft\\Windows NT",
+    "MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+    "MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping",
     "MACHINE\\SYSTEM",
     "MACHINE\\SYSTEM\\Select",
     "USER",
+    "USER\\.DEFAULT",
+    "USER\\.DEFAULT\\Control Panel",
+    "USER\\.DEFAULT\\Control Panel\\International",
 ];
 
 /// `Select`'s values on a system that has always booted its first
@@ -156,6 +171,38 @@ fn build(hive: &mut Hive, file: Option<&[u8]>, overlay: &[Op]) -> Result<KeyId, 
     for path in SKELETON {
         make(hive, root, path).map_err(|_| NO_MEMORY)?;
     }
+    let cur_ver = hive
+        .open(
+            root,
+            &wide("Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion"),
+        )
+        .map_err(|_| NO_MEMORY)?;
+    const REG_SZ: u32 = 1;
+    let wide_sz = |s: &str| -> Vec<u8> {
+        s.encode_utf16()
+            .chain(core::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    hive.set_value(cur_ver, &wide("UBR"), REG_DWORD, &2006u32.to_le_bytes())
+        .map_err(|_| NO_MEMORY)?;
+    for (name, val) in [
+        ("CurrentBuild", "19045"),
+        ("CurrentBuildNumber", "19045"),
+        ("CurrentVersion", "6.3"),
+        ("ProductName", "Windows 10"),
+        ("SystemRoot", "C:\\Windows"),
+    ] {
+        hive.set_value(cur_ver, &wide(name), REG_SZ, &wide_sz(val))
+            .map_err(|_| NO_MEMORY)?;
+    }
+    let intl = hive
+        .open(root, &wide("User\\.DEFAULT\\Control Panel\\International"))
+        .map_err(|_| NO_MEMORY)?;
+    hive.set_value(intl, &wide("Locale"), REG_SZ, &wide_sz("00000409"))
+        .map_err(|_| NO_MEMORY)?;
+    hive.set_value(intl, &wide("LocaleName"), REG_SZ, &wide_sz("en-US"))
+        .map_err(|_| NO_MEMORY)?;
     let system = hive
         .open(root, &wide("Machine\\System"))
         .map_err(|_| NO_MEMORY)?;

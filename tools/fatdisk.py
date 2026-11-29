@@ -24,6 +24,7 @@ import tempfile
 from pathlib import Path
 
 import datadisk
+import extract_winvm_data
 import mkesp
 
 MIB = 64
@@ -50,6 +51,8 @@ LAYOUTS = {
                       f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
     "fat32-smss-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={LENGTH}, "
                        f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
+    "fat32-win32-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={LENGTH}, "
+                        f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
     "fat32-autochk-dirty-gpt": (
         f"label: gpt\nlabel-id: {DISK_GUID}\n"
         f"start={START}, size={LENGTH}, type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"
@@ -58,7 +61,15 @@ LAYOUTS = {
 }
 
 # What a scenario's `disk_expect` may name for such a disk.
-CHECKS = {"fat-unchanged", "fat-written", "fat-lazy", "sys-clean", "autochk-dirty", "smss-hive"}
+CHECKS = {
+    "fat-unchanged",
+    "fat-written",
+    "fat-lazy",
+    "sys-clean",
+    "autochk-dirty",
+    "smss-hive",
+    "win32-cmd",
+}
 
 
 def pattern(length):
@@ -135,10 +146,33 @@ def _populate_files(path, volume, files):
             _mtools("mcopy", "-i", volume, f.name, "::" + name)
 
 
-def _stage_system32(volume, include_smss=False):
+WIN32_SYSTEM32_FIXTURES = (
+    ("csrss.exe", "csrss"),
+    ("csrsrv.dll", "csrsrv"),
+    ("basesrv.dll", "basesrv"),
+    ("sxssrv.dll", "sxssrv"),
+    ("sxs.dll", "sxs"),
+    ("kernelbase.dll", "kernelbase"),
+    ("kernel32.dll", "kernel32"),
+    ("msvcrt.dll", "msvcrt"),
+    ("ucrtbase.dll", "ucrtbase"),
+    ("rpcrt4.dll", "rpcrt4"),
+    ("combase.dll", "combase"),
+    ("cmd.exe", "cmd"),
+    ("cmdext.dll", "cmdext"),
+    ("sechost.dll", "sechost"),
+    ("msvcp_win.dll", "msvcp_win"),
+    ("bcrypt.dll", "bcrypt"),
+    ("bcryptprimitives.dll", "bcryptprimitives"),
+    ("cryptbase.dll", "cryptbase"),
+    ("advapi32.dll", "advapi32"),
+)
+
+
+def _stage_system32(volume, include_smss=False, include_win32=False):
     """Stage Windows user-mode binaries (`ntdll.dll`, `autochk.exe`, optionally
-    `smss.exe` and `Config\\SYSTEM`) and NK's in-tree native test binary
-    (`nkt.exe`) into `\\Windows\\System32`."""
+    `smss.exe`, Win32 base binaries + extracted NLS/MUI files, and `Config\\SYSTEM`)
+    and NK's in-tree native test binary (`nkt.exe`) into `\\Windows\\System32`."""
     for d in ("::Windows", "::Windows/System32"):
         _mtools("mmd", "-i", volume, d)
     items = [
@@ -146,16 +180,56 @@ def _stage_system32(volume, include_smss=False):
         ("autochk.exe", mkesp.user_fixture("autochk")),
         ("nkt.exe", mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkt.efi"),
     ]
-    if include_smss:
+    if include_smss or include_win32:
         items.append(("smss.exe", mkesp.user_fixture("smss")))
+    if include_win32:
+        for dst_name, fx_name in WIN32_SYSTEM32_FIXTURES:
+            items.append((dst_name, mkesp.user_fixture(fx_name)))
+        items.append(
+            (
+                "wininit.exe",
+                mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkwin.efi",
+            )
+        )
     for dst_name, src in items:
         if src is not None and src.exists():
             _mtools("mcopy", "-i", volume, str(src), f"::Windows/System32/{dst_name}")
-    if include_smss:
+    if include_smss or include_win32:
         _mtools("mmd", "-i", volume, "::Windows/System32/Config")
         hive_path, _ = mkesp.hive()
         if hive_path is not None and hive_path.exists():
             _mtools("mcopy", "-i", volume, str(hive_path), "::Windows/System32/Config/SYSTEM")
+    if include_win32:
+        for d in ("::Windows/WinSxS", "::Windows/WinSxS/Manifests"):
+            _mtools("mmd", "-i", volume, d)
+        extracted = extract_winvm_data.ensure_extracted()
+        if "en-US/cmd.exe.mui" in extracted:
+            _mtools("mmd", "-i", volume, "::Windows/System32/en-US")
+            _mtools(
+                "mcopy",
+                "-i",
+                volume,
+                str(extracted["en-US/cmd.exe.mui"]),
+                "::Windows/System32/en-US/cmd.exe.mui",
+            )
+        if "locale.nls" in extracted:
+            _mtools(
+                "mcopy",
+                "-i",
+                volume,
+                str(extracted["locale.nls"]),
+                "::Windows/System32/locale.nls",
+            )
+        if "SortDefault.nls" in extracted:
+            _mtools("mmd", "-i", volume, "::Windows/Globalization")
+            _mtools("mmd", "-i", volume, "::Windows/Globalization/Sorting")
+            _mtools(
+                "mcopy",
+                "-i",
+                volume,
+                str(extracted["SortDefault.nls"]),
+                "::Windows/Globalization/Sorting/SortDefault.nls",
+            )
 
 
 def corrupt_fat32_partition(path, start=START2):
@@ -218,8 +292,12 @@ def create(path, layout):
     _mtools("mformat", "-i", volume, "-F", "-c", "1", "-T", str(LENGTH), "-H", str(START),
             "-v", LABEL, "-N", SERIAL, "::")
     _populate_files(path, volume, FILES)
-    if layout in ("fat32-sys-gpt", "fat32-smss-gpt", "fat32-autochk-dirty-gpt"):
-        _stage_system32(volume, include_smss=(layout == "fat32-smss-gpt"))
+    if layout in ("fat32-sys-gpt", "fat32-smss-gpt", "fat32-win32-gpt", "fat32-autochk-dirty-gpt"):
+        _stage_system32(
+            volume,
+            include_smss=(layout == "fat32-smss-gpt"),
+            include_win32=(layout == "fat32-win32-gpt"),
+        )
     if dual:
         vol2 = _volume(path, START2)
         _mtools("mformat", "-i", vol2, "-F", "-c", "1", "-T", str(LENGTH2), "-H", str(START2),
@@ -384,6 +462,31 @@ def verify(path, expect):
                 continue
             if expect_txt not in data:
                 problems.append(f"FAT disk: {marker} missing {expect_txt!r} (got {data!r})")
+        return problems
+    if expect == "win32-cmd":
+        volume = _volume(path)
+        extracted = extract_winvm_data.ensure_extracted()
+        if "en-US/cmd.exe.mui" not in extracted:
+            # Extracted WinVM data absent (e.g. CI without local WinVM): kernel
+            # test SKIPs cleanly, so only require fsck cleanliness.
+            return problems
+        want_banner = b"Microsoft Windows [Version 10.0.19045.2006]"
+        for rel, needle in (
+            ("nk/ver.txt", want_banner),
+            ("nk/a.txt", b"nk_phase9"),
+            ("nk/dir.txt", b"a.txt"),
+            ("nk/type.txt", b"nk_phase9"),
+            ("nk/child.txt", want_banner),
+            ("nk/win32_log.txt", b"WIN32-CMD-OK"),
+        ):
+            try:
+                data = _mtools("mtype", "-i", volume, f"::{rel}")
+            except subprocess.CalledProcessError:
+                problems.append(f"FAT disk: {rel} was not written")
+                continue
+            hay = data.lower() if rel == "nk/dir.txt" else data
+            if needle not in hay:
+                problems.append(f"FAT disk: {rel} missing {needle!r} (got {data!r})")
         return problems
     if expect == "autochk-dirty":
         err2 = _fsck_partition(path, START2, LENGTH2, "part2")
