@@ -319,6 +319,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     let process = body.cast::<u8>();
     // SAFETY: per the contract; exclusive access during object deletion.
     unsafe {
+        super::win32::on_process_exit(process);
         super::job::on_process_exit(process);
         let pid = process.add(layout::UNIQUE_PROCESS_ID).cast::<u64>().read();
         super::cid::remove(pid);

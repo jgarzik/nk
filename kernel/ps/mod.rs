@@ -15,6 +15,7 @@ pub mod session;
 pub mod silo;
 pub mod sysdll;
 pub mod user;
+pub mod win32;
 
 use crate::ke::seh::{self, Guard, Unhandled};
 use crate::ke::thread;

@@ -20,6 +20,7 @@
 #![allow(non_snake_case)]
 
 pub mod capture;
+pub mod shadow;
 
 use crate::export::State;
 use crate::kd;
@@ -1108,6 +1109,11 @@ register_services! {
         exception_record: *const nk_ntabi::seh::EXCEPTION_RECORD,
         context_record: *const nk_ntabi::seh::x64::CONTEXT,
         first_chance: u8,
+    );
+    unsafe Implemented, NtCallbackReturn => crate::arch::NtCallbackReturn, ZwCallbackReturn(
+        output_buffer: *mut c_void,
+        output_length: u32,
+        status: NTSTATUS,
     );
     unsafe Implemented, NtResumeThread => crate::ps::info::NtResumeThread, ZwResumeThread(
         thread_handle: *mut c_void,

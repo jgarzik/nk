@@ -140,4 +140,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ps::process::PsWow64GetProcessMachine),
     export!(Implemented, ps::process::PsGetServerSiloServiceSessionId),
     export!(Implemented, ps::process::PsGetProcessServerSilo),
+    export!(Implemented, ps::win32::PsEstablishWin32Callouts),
 ];

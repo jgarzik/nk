@@ -113,6 +113,16 @@ class SvcTableTests(unittest.TestCase):
         if cached.is_file():
             self.assertTrue(svctable.verify_against_ntdll(rows, cached))
 
+    def test_committed_w32_table_is_valid(self) -> None:
+        rows = svctable.load_tsv(svctable.DEFAULT_W32_TSV)
+        svctable.validate_w32_rows(rows)
+        by_name = {name: (num, sargs, has_stub) for num, name, sargs, has_stub in rows}
+        self.assertEqual(by_name["NtUserGetThreadState"], (0x1000, 0, True))
+        self.assertEqual(by_name["NtUserPeekMessage"], (0x1001, 2, True))
+        self.assertEqual(by_name["NtGdiBitBlt"], (0x1008, 7, True))
+        self.assertEqual(by_name["NtUserSetWindowLongPtr"], (0x1523, 0, True))
+        svctable.verify_against_win32u(rows, svctable.DEFAULT_WIN32U)
+
 
 if __name__ == "__main__":
     unittest.main()

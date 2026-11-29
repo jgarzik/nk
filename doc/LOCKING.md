@@ -322,6 +322,9 @@ on contention (bugchecking `IRQL_NOT_LESS_OR_EQUAL` if entered above
   and mapped views (x86-64 PML4 slot 498) and global system-space views;
   may acquire a section's `PagefileBacking::frames` lock beneath them,
   never `ps::session::SESSIONS`.
+- `svc::shadow::TABLE_LOCK` — serializes `KeAddSystemServiceTable` and
+  `KeRemoveSystemServiceTable` mutations; shadow syscall dispatch reads the
+  published snapshot lock-free via atomic acquire.
 - `ps::sysdll::SYSDLL`, `ps::sysdll::LOCALE_NLS`, and
   `ps::sysdll::SORT_DEFAULT_NLS` — lazily cached read-only sections for
   `ntdll.dll`, built-in NLS/API-Set blobs, `locale.nls`, and

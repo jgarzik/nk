@@ -503,6 +503,34 @@ pub unsafe extern "C" fn NtRaiseException(
     nk_ntabi::status::STATUS_NOT_IMPLEMENTED
 }
 
+/// `KeUserModeCallback` stub on arm64.
+///
+/// # Safety
+/// Not supported on arm64.
+#[allow(non_snake_case, dead_code)]
+pub unsafe extern "C" fn KeUserModeCallback(
+    _api_number: u32,
+    _input_buffer: *const core::ffi::c_void,
+    _input_length: u32,
+    _output_buffer: *mut *mut core::ffi::c_void,
+    _output_length: *mut u32,
+) -> nk_ntabi::status::NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_IMPLEMENTED
+}
+
+/// `NtCallbackReturn` stub on arm64.
+///
+/// # Safety
+/// Not supported on arm64.
+#[allow(non_snake_case, dead_code)]
+pub unsafe extern "C" fn NtCallbackReturn(
+    _output_buffer: *mut core::ffi::c_void,
+    _output_length: u32,
+    _status: nk_ntabi::status::NTSTATUS,
+) -> nk_ntabi::status::NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_IMPLEMENTED
+}
+
 /// Make memory hold what the data cache holds of a range, and drop
 /// the cached lines, for a device that reads or writes the range
 /// behind the processor's back.

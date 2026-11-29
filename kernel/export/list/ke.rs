@@ -1,7 +1,7 @@
 //! Exports implemented in `kernel/ke`.
 
 use super::super::{Export, NT, State};
-use crate::ke;
+use crate::{arch, ke, svc};
 
 pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ke::kinterrupt::IoGetAffinityInterrupt),
@@ -154,4 +154,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ke::mutex::KeInitializeGuardedMutex),
     export!(Implemented, ke::mutex::KeAcquireGuardedMutex),
     export!(Implemented, ke::mutex::KeReleaseGuardedMutex),
+    export!(Implemented, svc::shadow::KeAddSystemServiceTable),
+    export!(Implemented, svc::shadow::KeRemoveSystemServiceTable),
+    export!(Implemented, arch::KeUserModeCallback),
 ];

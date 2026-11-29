@@ -63,6 +63,24 @@ pub unsafe extern "C" fn NtSetSystemInformation(
             )
         };
     }
+    // `SystemExtendServiceTableInformation` (38 / `0x26`): `smss.exe` loads
+    // `\SystemRoot\System32\win32k.sys` (and initializes it per session).
+    if class == 38 {
+        if information.is_null() || length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        let mode = crate::svc::capture::mode();
+        // SAFETY: per the contract; `capture_unicode_string` probes user pointers.
+        let wide = match unsafe {
+            crate::svc::capture::capture_unicode_string(information.cast(), mode)
+        } {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => return STATUS_INVALID_PARAMETER,
+            Err(st) => return st,
+        };
+        let path = alloc::string::String::from_utf16_lossy(&wide);
+        return crate::io::driver::load_or_reinit_extended_service(&path);
+    }
     // `SystemCrashDumpStateInformation` (34): `smss.exe` reports paging-file
     // crash-dump readiness; NK does not write crash dumps.
     // `SystemConsoleInformation` (132 / `0x84`): `kernelbase!ConsoleAllocate`

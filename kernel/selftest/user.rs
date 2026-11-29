@@ -5,7 +5,13 @@ use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
 pub static GROUP: Group = Group {
-    names: &["user.stub", "user.vm", "user.section", "user.session"],
+    names: &[
+        "user.stub",
+        "user.vm",
+        "user.section",
+        "user.session",
+        "user.callback",
+    ],
     run,
     manual: false,
 };
@@ -76,6 +82,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
     r.skip("user.vm", format_args!("x86-64 only"));
     r.skip("user.section", format_args!("x86-64 only"));
     r.skip("user.session", format_args!("x86-64 only"));
+    r.skip("user.callback", format_args!("x86-64 only"));
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -266,6 +273,133 @@ nk_user_stub_cli:
     ud2
     .globl nk_user_stub_cli_end
 nk_user_stub_cli_end:
+
+    .balign 16
+    .globl nk_user_stub_cb_main
+// Ring 3 test program exercising shadow SSDT (0x1000 / 0x1001), nested
+// KeUserModeCallback (depth 1 -> depth 2), nested NT syscall, and NtCallbackReturn.
+// Entry: rcx = DATA_VA (0x1000_2000).
+nk_user_stub_cb_main:
+    mov r12, rcx                        // r12 = DATA_VA
+    // Preserve distinctive callee-saved values to confirm survival across callbacks.
+    mov rbx, 0x1111222233334444
+    mov r13, 0x3333444455556666
+    mov r14, 0x4444555566667777
+    mov r15, 0x5555666677778888
+
+    // 1. NtCallbackReturn(0, 0, 0) with no active callback -> STATUS_NO_CALLBACK_ACTIVE.
+    xor r10d, r10d
+    xor edx, edx
+    xor r8d, r8d
+    mov eax, 5                          // nr::NtCallbackReturn
+    syscall
+    mov dword ptr [r12 + 0x00], eax
+
+    // 2. Shadow syscall 0x1000(0xAA, 0xBB, 0xCC, 0xDD): triggers PsConvertToGuiThread
+    //    and depth-1 KeUserModeCallback(api=1, input=0x1122334455667788).
+    mov r10d, 0xAA
+    mov edx,  0xBB
+    mov r8d,  0xCC
+    mov r9d,  0xDD
+    mov eax,  0x1000
+    syscall
+    mov qword ptr [r12 + 0x20], rax
+
+    // Verify callee-saved registers survived the whole shadow syscall + nested callbacks.
+    mov rax, 0x1111222233334444
+    cmp rbx, rax
+    jne 9f
+    mov rax, 0x3333444455556666
+    cmp r13, rax
+    jne 9f
+    mov rax, 0x4444555566667777
+    cmp r14, rax
+    jne 9f
+    mov rax, 0x5555666677778888
+    cmp r15, rax
+    jne 9f
+    mov dword ptr [r12 + 0x28], 1
+9:
+    // Exit thread cleanly: NtTerminateThread(0, 0).
+    xor r10d, r10d
+    xor edx, edx
+    mov eax, 83                         // nr::NtTerminateThread
+    syscall
+    ud2
+
+    .balign 16
+    .globl nk_user_stub_cb_dispatch
+// Synthetic KiUserCallbackDispatcher entered from KeUserModeCallback:
+//   [rsp + 0x20] = Buffer, [rsp + 0x28] = Length, [rsp + 0x2C] = ApiNumber.
+nk_user_stub_cb_dispatch:
+    mov r12, 0x00410000                 // DATA_VA
+    // Check 16-byte RSP alignment on entry to KiUserCallbackDispatcher.
+    test rsp, 0xF
+    jnz 8f
+    mov rsi, qword ptr [rsp + 0x20]     // Buffer
+    mov ecx, dword ptr [rsp + 0x28]     // Length
+    mov eax, dword ptr [rsp + 0x2C]     // ApiNumber
+    cmp ecx, 8
+    jne 8f
+    cmp eax, 1
+    je 1f
+    cmp eax, 2
+    je 2f
+    jmp 8f
+
+1:  // Depth-1 callback (ApiNumber == 1):
+    mov rdx, qword ptr [rsi]
+    mov qword ptr [r12 + 0x08], rdx     // record depth-1 input
+    // Issue a nested NT syscall: NtYieldExecution (#70).
+    mov eax, 70
+    syscall
+    // Issue a nested depth-2 shadow syscall 0x1001 with 6 args (4 reg + 2 stack):
+    // args = (10, 20, 30, 40, 50, 60) -> sum = 210 (0xD2).
+    sub rsp, 0x40
+    mov qword ptr [rsp + 0x20], 50
+    mov qword ptr [rsp + 0x28], 60
+    mov r10d, 10
+    mov edx,  20
+    mov r8d,  30
+    mov r9d,  40
+    // Windows syscall stub expects [user_rsp + 0x28] = arg4, [user_rsp + 0x30] = arg5
+    // (because `call stub` pushes an 8-byte return address below the 32-byte home area).
+    sub rsp, 8
+    mov eax, 0x1001
+    syscall
+    add rsp, 0x48
+    mov qword ptr [r12 + 0x38], rax     // record depth-2 64-bit shadow return
+
+    // Prepare depth-1 output buffer and invoke NtCallbackReturn(DATA_VA+0x30, 8, 0).
+    mov rax, 0xAABBCCDDEEFF0011
+    mov qword ptr [r12 + 0x30], rax
+    lea r10, [r12 + 0x30]
+    mov edx, 8
+    xor r8d, r8d
+    mov eax, 5                          // nr::NtCallbackReturn
+    syscall
+    ud2
+
+2:  // Depth-2 callback (ApiNumber == 2):
+    mov rax, qword ptr [rsi]            // input = sum (210)
+    add rax, 0x55                       // 210 + 85 = 295 (0x127)
+    mov qword ptr [r12 + 0x40], rax
+    lea r10, [r12 + 0x40]
+    mov edx, 8
+    xor r8d, r8d
+    mov eax, 5                          // nr::NtCallbackReturn
+    syscall
+    ud2
+
+8:  // Error fallback: return STATUS_UNSUCCESSFUL via NtCallbackReturn.
+    xor r10d, r10d
+    xor edx, edx
+    mov r8d, 0xC0000001
+    mov eax, 5
+    syscall
+    ud2
+    .globl nk_user_stub_cb_end
+nk_user_stub_cb_end:
     .text
 "#
     );
@@ -279,6 +413,9 @@ nk_user_stub_cli_end:
         static nk_user_stub_read_kernel_end: u8;
         static nk_user_stub_cli: u8;
         static nk_user_stub_cli_end: u8;
+        static nk_user_stub_cb_main: u8;
+        static nk_user_stub_cb_dispatch: u8;
+        static nk_user_stub_cb_end: u8;
     }
 
     fn run_user_snippet(
@@ -1378,6 +1515,341 @@ nk_user_stub_cli_end:
         drop(p2_ref);
         res
     }
+
+    pub fn run_callback() -> Result<(), &'static str> {
+        use crate::ps::win32::{
+            self, CALLOUT_PROCESS, CALLOUT_THREAD, PsEstablishWin32Callouts,
+            Win32ProcessCalloutParams, Win32ThreadCalloutParams,
+        };
+        use crate::svc::shadow::{KeAddSystemServiceTable, KeRemoveSystemServiceTable};
+        use core::ffi::c_void;
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use nk_ntabi::status::{
+            NTSTATUS, STATUS_ALREADY_WIN32, STATUS_NO_CALLBACK_ACTIVE, STATUS_SUCCESS,
+            STATUS_UNSUCCESSFUL,
+        };
+
+        static PROC_INIT: AtomicU32 = AtomicU32::new(0);
+        static PROC_EXIT: AtomicU32 = AtomicU32::new(0);
+        static THREAD_INIT: AtomicU32 = AtomicU32::new(0);
+        static THREAD_EXIT: AtomicU32 = AtomicU32::new(0);
+        static DEPTH2_NESTING: AtomicU32 = AtomicU32::new(0);
+
+        PROC_INIT.store(0, Ordering::SeqCst);
+        PROC_EXIT.store(0, Ordering::SeqCst);
+        THREAD_INIT.store(0, Ordering::SeqCst);
+        THREAD_EXIT.store(0, Ordering::SeqCst);
+        DEPTH2_NESTING.store(0, Ordering::SeqCst);
+
+        /// Synthetic Win32 callout handler for `user.callback`.
+        ///
+        /// # Safety
+        /// `params` matches `callout_type`.
+        unsafe extern "C" fn test_win32_callout(
+            _ctx: *mut c_void,
+            callout_type: u32,
+            params: *mut c_void,
+        ) -> NTSTATUS {
+            match callout_type {
+                CALLOUT_PROCESS => {
+                    // SAFETY: `params` is `Win32ProcessCalloutParams`.
+                    let p = unsafe { &*params.cast::<Win32ProcessCalloutParams>() };
+                    if p.initialize != 0 {
+                        // SAFETY: `p.process` is a live `EPROCESS`.
+                        let cur = unsafe { process::PsGetProcessWin32Process(p.process) };
+                        if !cur.is_null() {
+                            return STATUS_ALREADY_WIN32;
+                        }
+                        PROC_INIT.fetch_add(1, Ordering::SeqCst);
+                        // SAFETY: `p.process` is live.
+                        unsafe {
+                            process::PsSetProcessWin32Process(
+                                p.process,
+                                0x1001usize as *mut c_void,
+                                core::ptr::null_mut(),
+                            )
+                        }
+                    } else {
+                        PROC_EXIT.fetch_add(1, Ordering::SeqCst);
+                        // SAFETY: `p.process` is live.
+                        unsafe {
+                            let cur = process::PsGetProcessWin32Process(p.process);
+                            process::PsSetProcessWin32Process(p.process, core::ptr::null_mut(), cur)
+                        }
+                    }
+                }
+                CALLOUT_THREAD => {
+                    // SAFETY: `params` is `Win32ThreadCalloutParams`.
+                    let t = unsafe { &*params.cast::<Win32ThreadCalloutParams>() };
+                    if t.callout_type == 0 {
+                        THREAD_INIT.fetch_add(1, Ordering::SeqCst);
+                        // SAFETY: `t.thread` is live.
+                        unsafe {
+                            process::PsSetThreadWin32Thread(
+                                t.thread,
+                                0x2002usize as *mut c_void,
+                                core::ptr::null_mut(),
+                            );
+                        }
+                    } else {
+                        THREAD_EXIT.fetch_add(1, Ordering::SeqCst);
+                        // SAFETY: `t.thread` is live.
+                        unsafe {
+                            let cur = process::PsGetThreadWin32Thread(t.thread);
+                            process::PsSetThreadWin32Thread(t.thread, core::ptr::null_mut(), cur);
+                        }
+                    }
+                    STATUS_SUCCESS
+                }
+                _ => STATUS_SUCCESS,
+            }
+        }
+
+        /// Shadow service 0x1000 (0 stack args): triggers depth-1 KeUserModeCallback.
+        ///
+        /// # Safety
+        /// Invoked via shadow SSDT dispatch from Ring 3.
+        unsafe extern "C" fn svc_w32_depth1(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
+            if a0 != 0xAA || a1 != 0xBB || a2 != 0xCC || a3 != 0xDD {
+                return STATUS_UNSUCCESSFUL as u32 as usize;
+            }
+            let input: u64 = 0x1122_3344_5566_7788;
+            let mut out_buf: *mut c_void = core::ptr::null_mut();
+            let mut out_len: u32 = 0;
+            // SAFETY: valid kernel input/output pointers inside Ring 3 syscall.
+            let st = unsafe {
+                arch::KeUserModeCallback(
+                    1,
+                    (&raw const input).cast(),
+                    8,
+                    &raw mut out_buf,
+                    &raw mut out_len,
+                )
+            };
+            if st != STATUS_SUCCESS || out_len != 8 || out_buf.is_null() {
+                return STATUS_UNSUCCESSFUL as u32 as usize;
+            }
+            let mut got = 0u64;
+            // SAFETY: `out_buf` is a Ring 3 buffer; `mm::user::copy` fault-protects.
+            if unsafe {
+                mm::user::copy(
+                    (&raw mut got).cast::<u8>(),
+                    out_buf.cast::<u8>(),
+                    size_of::<u64>(),
+                )
+            }
+            .is_err()
+                || got != 0xAABB_CCDD_EEFF_0011
+            {
+                return STATUS_UNSUCCESSFUL as u32 as usize;
+            }
+            // Return full 64-bit value (upper 32 bits non-zero) to prove no truncation.
+            0x1000_0000_0000_0042usize
+        }
+
+        /// Shadow service 0x1001 (2 stack args = 6 total args): triggers depth-2 callback.
+        ///
+        /// # Safety
+        /// Invoked via shadow SSDT dispatch from Ring 3.
+        unsafe extern "C" fn svc_w32_depth2(
+            a0: usize,
+            a1: usize,
+            a2: usize,
+            a3: usize,
+            a4: usize,
+            a5: usize,
+        ) -> usize {
+            let me = thread::current();
+            // SAFETY: `me` is the running thread; inside depth-1 callback, nesting must be 1.
+            let nest = unsafe {
+                thread::object_field::<u8>(me, nk_ntabi::thread::CALLBACK_NESTING_LEVEL).read()
+            };
+            DEPTH2_NESTING.store(u32::from(nest), Ordering::SeqCst);
+            let sum = (a0 + a1 + a2 + a3 + a4 + a5) as u64;
+            let mut out_buf: *mut c_void = core::ptr::null_mut();
+            let mut out_len: u32 = 0;
+            // SAFETY: valid kernel input/output pointers inside nested Ring 3 syscall.
+            let st = unsafe {
+                arch::KeUserModeCallback(
+                    2,
+                    (&raw const sum).cast(),
+                    8,
+                    &raw mut out_buf,
+                    &raw mut out_len,
+                )
+            };
+            if st != STATUS_SUCCESS || out_len != 8 || out_buf.is_null() {
+                return STATUS_UNSUCCESSFUL as u32 as usize;
+            }
+            let mut got = 0u64;
+            // SAFETY: `out_buf` is a Ring 3 buffer; `mm::user::copy` fault-protects.
+            if unsafe {
+                mm::user::copy(
+                    (&raw mut got).cast::<u8>(),
+                    out_buf.cast::<u8>(),
+                    size_of::<u64>(),
+                )
+            }
+            .is_err()
+            {
+                return STATUS_UNSUCCESSFUL as u32 as usize;
+            }
+            0x2200_0000_0000_0000usize | (got as usize)
+        }
+
+        // Place the synthetic 2-entry compacted shadow table in static kernel data
+        // so the signed 28-bit `(handler - table_base) << 4` offset stays within
+        // the kernel image's address range (unlike a kernel stack local at 0xFFFF_F880...).
+        static TEST_SHADOW_TABLE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+        let table_ptr = (&raw const TEST_SHADOW_TABLE).cast::<u32>();
+        let table_base = table_ptr.addr() as isize;
+        let d0 = (svc_w32_depth1 as *const () as usize as isize) - table_base;
+        let d1 = (svc_w32_depth2 as *const () as usize as isize) - table_base;
+        assert!(
+            (-0x0800_0000..0x0800_0000).contains(&d0) && (-0x0800_0000..0x0800_0000).contains(&d1),
+            "test shadow handlers out of 28-bit relative range"
+        );
+        TEST_SHADOW_TABLE[0].store(((d0 as i32) << 4) as u32, Ordering::Release);
+        TEST_SHADOW_TABLE[1].store((((d1 as i32) << 4) | 2) as u32, Ordering::Release);
+        let arg_table: [u8; 2] = [0, 8]; // 0 stack args, 2 stack args (8 = 2*4)
+
+        // Register Win32 callout and shadow service table 1.
+        // SAFETY: `test_win32_callout` and `table_ptr`/`arg_table` are valid for registration.
+        unsafe {
+            PsEstablishWin32Callouts((test_win32_callout as *const ()).cast::<c_void>());
+            if KeAddSystemServiceTable(table_ptr, core::ptr::null(), 2, arg_table.as_ptr(), 1) == 0
+            {
+                win32::clear_for_test();
+                return Err("KeAddSystemServiceTable(1) failed");
+            }
+            // Duplicate registration on index 1 must fail.
+            if KeAddSystemServiceTable(table_ptr, core::ptr::null(), 2, arg_table.as_ptr(), 1) != 0
+            {
+                let _ = KeRemoveSystemServiceTable(1);
+                win32::clear_for_test();
+                return Err("duplicate KeAddSystemServiceTable(1) unexpectedly succeeded");
+            }
+        }
+
+        // SAFETY: `process::system()` is live forever.
+        let Ok(proc_ref) =
+            (unsafe { process::create_minimal(b"cbtest.exe", process::system(), false) })
+        else {
+            let _ = KeRemoveSystemServiceTable(1);
+            win32::clear_for_test();
+            return Err("failed to create cbtest process");
+        };
+        let proc = proc_ref.body();
+        // SAFETY: `proc_ref` keeps `proc` alive.
+        let Some(space) = (unsafe { process::address_space(proc) }) else {
+            drop(proc_ref);
+            let _ = KeRemoveSystemServiceTable(1);
+            win32::clear_for_test();
+            return Err("cbtest process has no AddressSpace");
+        };
+        let Some(code_pa) = mm::alloc_frames(1) else {
+            drop(proc_ref);
+            let _ = KeRemoveSystemServiceTable(1);
+            win32::clear_for_test();
+            return Err("OOM allocating cbtest code frame");
+        };
+        let Some(data_pa) = mm::alloc_frames(1) else {
+            mm::free_frames(code_pa, 1);
+            drop(proc_ref);
+            let _ = KeRemoveSystemServiceTable(1);
+            win32::clear_for_test();
+            return Err("OOM allocating cbtest data frame");
+        };
+        if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
+            || space.map_page(DATA_VA, data_pa, Prot::USER_RW).is_err()
+        {
+            let _ = space.unmap_page(CODE_VA);
+            let _ = space.unmap_page(DATA_VA);
+            mm::free_frames(code_pa, 1);
+            mm::free_frames(data_pa, 1);
+            drop(proc_ref);
+            let _ = KeRemoveSystemServiceTable(1);
+            win32::clear_for_test();
+            return Err("failed to map cbtest pages");
+        }
+
+        // Point minimal-process callback dispatcher to the Ring 3 `nk_user_stub_cb_dispatch` offset.
+        // SAFETY: both labels are inside the same `.rdata` block.
+        let dispatch_off = unsafe {
+            (&raw const nk_user_stub_cb_dispatch).offset_from(&raw const nk_user_stub_cb_main)
+        } as u64;
+        arch::user::set_test_callback_dispatcher(CODE_VA + dispatch_off);
+
+        let run_res = run_user_snippet(
+            proc,
+            code_pa,
+            &raw const nk_user_stub_cb_main,
+            &raw const nk_user_stub_cb_end,
+            0,
+        );
+
+        arch::user::set_test_callback_dispatcher(0);
+
+        let verify_res = run_res.and_then(|()| {
+            let data = mm::phys_to_virt(data_pa);
+            // SAFETY: `data_pa` is our owned physical frame readable through HHDM.
+            let (no_cb_st, d1_in, d1_ret, regs_ok, d2_ret) = unsafe {
+                (
+                    data.add(0x00).cast::<u32>().read() as NTSTATUS,
+                    data.add(0x08).cast::<u64>().read(),
+                    data.add(0x20).cast::<u64>().read(),
+                    data.add(0x28).cast::<u32>().read(),
+                    data.add(0x38).cast::<u64>().read(),
+                )
+            };
+            if no_cb_st != STATUS_NO_CALLBACK_ACTIVE {
+                return Err("NtCallbackReturn without active callback did not return STATUS_NO_CALLBACK_ACTIVE");
+            }
+            if d1_in != 0x1122_3344_5566_7788 {
+                return Err("depth-1 KeUserModeCallback input buffer mismatch");
+            }
+            if d2_ret != 0x2200_0000_0000_0127 {
+                return Err("depth-2 6-arg shadow syscall / callback return mismatch");
+            }
+            if d1_ret != 0x1000_0000_0000_0042 {
+                return Err("depth-1 64-bit shadow syscall return mismatch");
+            }
+            if regs_ok != 1 {
+                return Err("callee-saved registers corrupted across nested callbacks");
+            }
+            if DEPTH2_NESTING.load(Ordering::SeqCst) != 1 {
+                return Err("CallbackNestingLevel was not 1 on entry to depth-2 shadow syscall");
+            }
+            if PROC_INIT.load(Ordering::SeqCst) != 1 || THREAD_INIT.load(Ordering::SeqCst) != 1 {
+                return Err("PsConvertToGuiThread did not invoke process+thread init callouts once");
+            }
+            if THREAD_EXIT.load(Ordering::SeqCst) != 1 {
+                return Err("Win32 thread exit callout did not fire on GUI thread exit");
+            }
+            Ok(())
+        });
+
+        let _ = space.unmap_page(CODE_VA);
+        let _ = space.unmap_page(DATA_VA);
+        mm::free_frames(code_pa, 1);
+        mm::free_frames(data_pa, 1);
+        // Dropping `proc_ref` invokes `ps::process::deleted` -> `win32::on_process_exit`!
+        drop(proc_ref);
+
+        let final_res = verify_res.and_then(|()| {
+            if PROC_EXIT.load(Ordering::SeqCst) != 1 {
+                return Err("Win32 process exit callout did not fire on process deletion");
+            }
+            if KeRemoveSystemServiceTable(1) != 1 || KeRemoveSystemServiceTable(1) != 0 {
+                return Err("KeRemoveSystemServiceTable(1) did not cleanly unregister");
+            }
+            Ok(())
+        });
+        // Ensure clean teardown even on error path.
+        let _ = KeRemoveSystemServiceTable(1);
+        win32::clear_for_test();
+        final_res
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1417,6 +1889,15 @@ fn run(r: &mut Report, _info: &BootInfo) {
             ),
         ),
         Err(why) => r.fail("user.session", format_args!("{why}")),
+    }
+    match x64::run_callback() {
+        Ok(()) => r.ok_with(
+            "user.callback",
+            format_args!(
+                "shadow SSDT 0x1000/0x1001 (64-bit ret, 6 args), PsConvertToGuiThread callouts, nested depth-2 KeUserModeCallback/NtCallbackReturn"
+            ),
+        ),
+        Err(why) => r.fail("user.callback", format_args!("{why}")),
     }
 }
 

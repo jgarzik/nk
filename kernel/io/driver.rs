@@ -80,6 +80,58 @@ pub fn running(name: &str) -> Option<*mut DRIVER_OBJECT> {
         .map(|r| r.object)
 }
 
+/// Load a kernel subsystem driver for `NtSetSystemInformation(38 /* SystemExtendServiceTableInformation */)`,
+/// or re-invoke its `DriverEntry` in the caller's session context if it is
+/// already loaded (as Windows does when `smss.exe` initializes Session 1+ with
+/// `\SystemRoot\System32\win32k.sys`).
+pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
+    let leaf = path.rsplit('\\').next().unwrap_or(path);
+    if leaf.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let stem = leaf.rsplit_once('.').map(|(head, _)| head).unwrap_or(leaf);
+    if stem.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if let Some(existing) = running(stem) {
+        // Already loaded (e.g. Session 1+ `smss.exe`): re-invoke `DriverEntry`
+        // in the current session context with its service registry path.
+        let mut reg_path = wide(
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\",
+            stem,
+        );
+        let mut reg = counted(&mut reg_path);
+        // SAFETY: `existing` is a live `DRIVER_OBJECT` kept in `DRIVERS`.
+        let entry_opt = unsafe { (*existing).DriverInit };
+        if let Some(entry) = entry_opt {
+            // SAFETY: `entry` is the live driver's `DriverEntry`; `reg` lives through the call.
+            return unsafe { entry(existing, &raw mut reg) };
+        }
+        return STATUS_SUCCESS;
+    }
+
+    let bytes = if let Some(boot_data) = ldr::boot_file(leaf) {
+        alloc::borrow::Cow::Borrowed(boot_data)
+    } else {
+        match crate::ps::sysdll::read_file_bytes(path) {
+            Ok(data) => alloc::borrow::Cow::Owned(data),
+            Err(st) => return st,
+        }
+    };
+
+    match load(stem, leaf, &bytes, false) {
+        Ok(_) => STATUS_SUCCESS,
+        Err(DriverError::EntryFailed(st)) => st,
+        Err(DriverError::Name(st)) => st,
+        Err(DriverError::NoMemory) => STATUS_INSUFFICIENT_RESOURCES,
+        Err(DriverError::Load(e)) => {
+            kprintln!("io: SystemExtendServiceTableInformation({path}) load failed: {e:?}");
+            STATUS_PROCEDURE_NOT_FOUND
+        }
+    }
+}
+
 /// Pin `driver` for an installed `IoSetCompletionRoutineEx` so [`unload`] waits
 /// for the completion trampoline to finish before unmapping its image.
 pub(super) fn pin_completion(driver: *mut DRIVER_OBJECT) -> bool {

@@ -2,3 +2,4 @@ user.stub skip
 user.vm skip
 user.section skip
 user.session skip
+user.callback skip

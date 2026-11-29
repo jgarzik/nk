@@ -115,6 +115,13 @@ pub struct Thread {
     /// Set by `NtContinue`/`NtRaiseException` so `syscall_dispatch` returns
     /// via full `iretq` without overwriting `tf.Rax`.
     force_iret: bool,
+    /// Active `KeUserModeCallback` kernel frame chain head (lives on this
+    /// thread's kernel stack while inside a user-mode callback), or null.
+    callback_frame: *mut u8,
+    /// Lowered `TSS.RSP0` / `GS_KERNEL_RSP0` while inside a `KeUserModeCallback`
+    /// so interrupts and nested syscalls land below suspended kernel frames
+    /// (`0` when no callback is active -> use `active_stack().top`).
+    callback_rsp0: u64,
     /// Initial-suspend count (`CREATE_SUSPENDED` / `NtResumeThread`).
     suspend_count: AtomicU32,
     /// Per-thread synchronization event used by `NtWaitForAlertByThreadId` /
@@ -630,6 +637,8 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         field::<*mut u8>(thread, layout::STATE_SAVE_AREA).write(xstate_area);
         (&raw mut (*thread).active_ef).write(0);
         (&raw mut (*thread).force_iret).write(false);
+        (&raw mut (*thread).callback_frame).write(core::ptr::null_mut());
+        (&raw mut (*thread).callback_rsp0).write(0);
         (&raw mut (*thread).suspend_count).write(AtomicU32::new(0));
         super::wait::KeInitializeEvent(
             &raw mut (*thread).tid_alert_event,
@@ -815,6 +824,62 @@ pub fn take_force_iret() -> bool {
         (*me).force_iret = false;
         old
     }
+}
+
+/// Read the active `KeUserModeCallback` frame pointer on the running thread.
+#[allow(dead_code)]
+pub fn callback_frame() -> *mut u8 {
+    let me = current();
+    // SAFETY: `me` is the running thread.
+    unsafe { (*me).callback_frame }
+}
+
+/// Set the active `KeUserModeCallback` frame pointer on the running thread.
+///
+/// # Safety
+/// `frame` must be null or point to a live callback frame on the running
+/// thread's kernel stack.
+#[allow(dead_code)]
+pub unsafe fn set_callback_frame(frame: *mut u8) {
+    let me = current();
+    // SAFETY: `me` is the running thread.
+    unsafe { (*me).callback_frame = frame };
+}
+
+/// Read the running thread's active `KeUserModeCallback` lowered `RSP0` (`0` = none).
+#[allow(dead_code)]
+pub fn callback_rsp0() -> u64 {
+    let me = current();
+    // SAFETY: `me` is the running thread.
+    unsafe { (*me).callback_rsp0 }
+}
+
+/// Update the running thread's lowered `RSP0` (`0` = restore normal `active_stack().top`)
+/// and immediately reprogram the current CPU's `TSS.RSP0` / `GS_KERNEL_RSP0`.
+///
+/// # Safety
+/// Must be called with interrupts disabled (or before returning to Ring 3)
+/// with `rsp0 == 0` or a 16-byte-aligned address inside the current kernel stack.
+#[allow(dead_code)]
+pub unsafe fn set_callback_rsp0(rsp0: u64) {
+    let me = current();
+    // SAFETY: `me` is the running thread.
+    unsafe {
+        (*me).callback_rsp0 = rsp0;
+        let stack = active_stack(me);
+        let eff = if rsp0 != 0 { rsp0 } else { stack.top };
+        field::<u64>(me, layout::INITIAL_STACK).write(eff);
+        arch::set_kernel_stack(stack.base, eff);
+    }
+}
+
+/// Active kernel stack bounds `(base, top)` for the running thread.
+#[allow(dead_code)]
+pub fn active_stack_bounds() -> (u64, u64) {
+    let me = current();
+    // SAFETY: `me` is the running thread.
+    let s = unsafe { active_stack(me) };
+    (s.base, s.top)
 }
 
 /// Mark an unstarted thread as initially suspended (`suspend_count = 1`).
@@ -1548,7 +1613,12 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         set_state(next, layout::state::RUNNING);
         set_current(next);
         let next_stack = active_stack(next);
-        arch::set_kernel_stack(next_stack.base, next_stack.top);
+        let next_top = if (*next).callback_rsp0 != 0 {
+            (*next).callback_rsp0
+        } else {
+            next_stack.top
+        };
+        arch::set_kernel_stack(next_stack.base, next_top);
         let old_proc = field::<*mut u8>(me, layout::APC_STATE_PROCESS).read();
         let new_proc = field::<*mut u8>(next, layout::APC_STATE_PROCESS).read();
         if old_proc != new_proc {

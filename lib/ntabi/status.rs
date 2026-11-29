@@ -176,6 +176,10 @@ pub const STATUS_THREAD_IS_TERMINATING: NTSTATUS = err(0xC000_004B);
 pub const STATUS_SHUTDOWN_IN_PROGRESS: NTSTATUS = err(0xC000_02FE);
 /// A user-mode APC was delivered while waiting alertably.
 pub const STATUS_USER_APC: NTSTATUS = 0x0000_00C0;
+/// Process is already converted to a Win32 GUI process (informational success).
+pub const STATUS_ALREADY_WIN32: NTSTATUS = 0x4000_001B;
+/// `NtCallbackReturn` was called when no kernel-to-user callback is active.
+pub const STATUS_NO_CALLBACK_ACTIVE: NTSTATUS = err(0xC000_0258);
 
 #[cfg(test)]
 mod tests {

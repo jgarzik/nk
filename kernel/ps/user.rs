@@ -942,6 +942,8 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     if proc_ptr.is_null() || proc_ptr == super::process::system() {
         return;
     }
+    // SAFETY: `me` is the exiting running thread.
+    unsafe { super::win32::on_thread_exit(me.cast()) };
     crate::alpc::notify_thread_terminated(me.addr());
     super::notify::dispatch_thread(pid, tid, false);
     // SAFETY: `proc_ptr` is kept alive by `me`'s process reference.
@@ -957,7 +959,11 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
         (*slot).fetch_sub(1, Ordering::AcqRel);
     }
     if prev == 1 {
-        // Last thread of the process exited: record exit status if still pending and signal process.
+        // Last thread of the process exited: run Win32 process teardown callout
+        // before signalling the process object.
+        // SAFETY: `proc_ptr` is live.
+        unsafe { super::win32::on_process_exit(proc_ptr) };
+        // Record exit status if still pending and signal process.
         // SAFETY: `proc_ptr` is live.
         unsafe { mark_process_terminated(proc_ptr, exit_status) };
     }
