@@ -574,9 +574,54 @@ register_services! {
     unsafe Implemented, NtDeleteFile => crate::io::zwfile::NtDeleteFile, ZwDeleteFile(
         object_attributes: *const OBJECT_ATTRIBUTES,
     );
-    unsafe Partial, NtCancelIoFile => crate::io::zwfile::NtCancelIoFile, ZwCancelIoFile(
+    unsafe Implemented, NtCancelIoFile => crate::io::zwfile::NtCancelIoFile, ZwCancelIoFile(
         file_handle: *mut c_void,
         io_status_block: *mut IO_STATUS_BLOCK,
+    );
+    unsafe Implemented, NtCancelIoFileEx => crate::io::zwfile::NtCancelIoFileEx, ZwCancelIoFileEx(
+        file_handle: *mut c_void,
+        io_request_to_cancel: *mut IO_STATUS_BLOCK,
+        io_status_block: *mut IO_STATUS_BLOCK,
+    );
+    unsafe Partial, NtCancelSynchronousIoFile => crate::io::zwfile::NtCancelSynchronousIoFile, ZwCancelSynchronousIoFile(
+        thread_handle: *mut c_void,
+        io_request_to_cancel: *mut IO_STATUS_BLOCK,
+        io_status_block: *mut IO_STATUS_BLOCK,
+    );
+    unsafe Implemented, NtCreateNamedPipeFile => crate::io::zwfile::NtCreateNamedPipeFile, ZwCreateNamedPipeFile(
+        file_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        named_pipe_type: u32,
+        read_mode: u32,
+        completion_mode: u32,
+        maximum_instances: u32,
+        inbound_quota: u32,
+        outbound_quota: u32,
+        default_timeout: *const i64,
+    );
+    unsafe Implemented, NtLockFile => crate::io::zwfile::NtLockFile, ZwLockFile(
+        file_handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        byte_offset: *const i64,
+        length: *const i64,
+        key: u32,
+        fail_immediately: u8,
+        exclusive_lock: u8,
+    );
+    unsafe Implemented, NtUnlockFile => crate::io::zwfile::NtUnlockFile, ZwUnlockFile(
+        file_handle: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        byte_offset: *const i64,
+        length: *const i64,
+        key: u32,
     );
     unsafe Implemented, NtCreateIoCompletion => crate::io::completion::NtCreateIoCompletion, ZwCreateIoCompletion(
         io_completion_handle: *mut *mut c_void,

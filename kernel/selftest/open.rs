@@ -388,7 +388,7 @@ fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
             return Err("ZwCreateFile failed");
         }
         let created = last();
-        let mut refused = [0; 5];
+        let mut refused = [0; 4];
         refused[0] = create(core::ptr::null(), core::ptr::null());
         refused[1] = create(&raw const attributes, (&raw const ea).cast());
         attributes.Length -= 8;
@@ -397,29 +397,58 @@ fn zw_file(_: *mut DEVICE_OBJECT) -> Result<u32, &'static str> {
         attributes.Attributes = 0x8000;
         refused[3] = create(&raw const attributes, core::ptr::null());
         attributes.Attributes = KERNEL;
-        attributes.SecurityQualityOfService = (&raw const ea).cast_mut().cast();
-        refused[4] = create(&raw const attributes, core::ptr::null());
+        file::close(handle as u64);
+        // Valid QoS and valid EA buffer are now accepted and forwarded in the create IRP.
+        let mut qos = nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
+            Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32,
+            ImpersonationLevel: 2,
+            ContextTrackingMode: 1,
+            EffectiveOnly: 0,
+        };
+        attributes.SecurityQualityOfService = (&raw mut qos).cast();
+        // Valid 16-byte FILE_FULL_EA_INFORMATION ("NkEa\0" + 3-byte value).
+        let valid_ea: [u8; 16] = [0, 0, 0, 0, 0, 4, 3, 0, b'N', b'k', b'E', b'a', 0, 1, 2, 3];
+        // SAFETY: locals outlive the call.
+        let st_ea = unsafe {
+            ZwCreateFile(
+                &raw mut handle,
+                ACCESS,
+                &raw const attributes,
+                &raw mut iosb,
+                &raw const allocation,
+                0x80,
+                1,
+                3,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                valid_ea.as_ptr().cast(),
+                valid_ea.len() as u32,
+            )
+        };
+        if st_ea != STATUS_SUCCESS {
+            return Err("ZwCreateFile with valid EA + QoS failed");
+        }
+        let created_ea = last();
         file::close(handle as u64);
         if created.parameters[1..] != [0x0300_0060, 0x80 | 1 << 16, 0]
             || created.allocation != allocation as u64
             || created.full_options != 0x60
             || created.file_flags != FO_SYNCHRONOUS_IO
             || iosb.Information != OPENED
+            || created_ea.parameters[3] != valid_ea.len() as u64
         {
             return Err("ZwCreateFile's create request does not carry what was asked");
         }
         if refused
             != [
                 STATUS_INVALID_PARAMETER,
-                STATUS_EAS_NOT_SUPPORTED,
+                STATUS_EA_LIST_INCONSISTENT,
                 STATUS_INVALID_PARAMETER,
                 STATUS_INVALID_PARAMETER,
-                STATUS_NOT_IMPLEMENTED,
             ]
         {
             return Err("arguments ZwCreateFile cannot serve were not refused, each as it is");
         }
-        if CREATES.load(Ordering::Acquire) != creates + 5 {
+        if CREATES.load(Ordering::Acquire) != creates + 6 {
             return Err("the driver did not see one create request for each open that reached it");
         }
         Ok(missing.len() as u32 + 6)

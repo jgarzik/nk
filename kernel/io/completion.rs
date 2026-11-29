@@ -35,6 +35,9 @@ pub struct FileIoCompletionInformation {
     pub io_status_block: IO_STATUS_BLOCK,
 }
 
+const TAG_MINI_PACKET: u32 = u32::from_le_bytes(*b"IoMp");
+const IO_MINI_COMPLETION_PACKET_TYPE: u32 = 4;
+
 /// One queued completion packet.
 #[derive(Clone, Copy)]
 pub struct Packet {
@@ -42,6 +45,33 @@ pub struct Packet {
     pub apc_context: usize,
     pub status: NTSTATUS,
     pub information: usize,
+    pub mini_packet: usize,
+}
+
+/// Complete or release an optional `IO_MINI_COMPLETION_PACKET_USER` outside
+/// the completion queue lock.
+///
+/// # Safety
+/// `mini_packet` is either 0 or a live `IO_MINI_COMPLETION_PACKET_USER` pointer
+/// passed to `IoSetIoCompletionEx`.
+unsafe fn finish_mini_packet(mini_packet: usize) {
+    if mini_packet == 0 {
+        return;
+    }
+    let mp = core::ptr::with_exposed_provenance_mut::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>(
+        mini_packet,
+    );
+    // SAFETY: per the contract.
+    unsafe {
+        let cb = (*mp).MiniPacketCallback;
+        let ctx = (*mp).Context;
+        let alloc = (*mp).Allocated;
+        if let Some(callback) = cb {
+            callback(mp, ctx);
+        } else if alloc != 0 {
+            let _ = crate::mm::pool::free(mp.cast());
+        }
+    }
 }
 
 /// Body of an `IO_COMPLETION_TYPE` object.
@@ -58,9 +88,14 @@ pub struct IoCompletion {
 /// # Safety
 /// `body` is a live `IoCompletion` object with zero remaining references.
 pub unsafe extern "C" fn deleted(body: *mut c_void) {
+    let iocp = body.cast::<IoCompletion>();
     // SAFETY: per the contract; exclusive access during deletion.
     unsafe {
-        core::ptr::drop_in_place(body.cast::<IoCompletion>());
+        let drained: alloc::vec::Vec<Packet> = (*iocp).queue.lock().drain(..).collect();
+        for pkt in drained {
+            finish_mini_packet(pkt.mini_packet);
+        }
+        core::ptr::drop_in_place(iocp);
     }
 }
 
@@ -90,6 +125,24 @@ pub unsafe fn post(
     status: NTSTATUS,
     information: usize,
 ) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { post_with_mini(body, key, apc_context, status, information, 0) }
+}
+
+/// Post a completion packet onto `body`, optionally carrying an
+/// `IO_MINI_COMPLETION_PACKET_USER` pointer whose callback runs on dequeue.
+///
+/// # Safety
+/// `body` is a live `IO_COMPLETION_TYPE` object; `mini_packet` is 0 or a live
+/// `IO_MINI_COMPLETION_PACKET_USER` pointer.
+unsafe fn post_with_mini(
+    body: *mut u8,
+    key: usize,
+    apc_context: usize,
+    status: NTSTATUS,
+    information: usize,
+    mini_packet: usize,
+) -> NTSTATUS {
     let iocp = body.cast::<IoCompletion>();
     // SAFETY: per the contract.
     unsafe {
@@ -102,6 +155,7 @@ pub unsafe fn post(
             apc_context,
             status,
             information,
+            mini_packet,
         });
         drop(q);
         // Signal waiters outside `queue` lock (ObjectLock is taken outside ranked locks).
@@ -142,6 +196,7 @@ pub unsafe fn try_pop(body: *mut u8, out: &mut [FileIoCompletionInformation]) ->
     // SAFETY: per the contract.
     let mut q = unsafe { (*iocp).queue.lock() };
     let mut n = 0usize;
+    let mut minis = alloc::vec::Vec::new();
     while n < out.len() {
         let Some(pkt) = q.pop_front() else {
             break;
@@ -154,10 +209,14 @@ pub unsafe fn try_pop(body: *mut u8, out: &mut [FileIoCompletionInformation]) ->
                 Information: pkt.information,
             },
         };
+        if pkt.mini_packet != 0 {
+            minis.push(pkt.mini_packet);
+        }
         n += 1;
     }
-    if q.is_empty() {
-        drop(q);
+    let became_empty = q.is_empty();
+    drop(q);
+    if became_empty {
         // SAFETY: per the contract; clear `ready` only if still empty to avoid lost wakeups.
         unsafe {
             wait::KeClearEvent(&raw mut (*iocp).ready);
@@ -165,6 +224,10 @@ pub unsafe fn try_pop(body: *mut u8, out: &mut [FileIoCompletionInformation]) ->
                 wait::KeSetEvent(&raw mut (*iocp).ready, 0, 0);
             }
         }
+    }
+    for mp in minis {
+        // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
+        unsafe { finish_mini_packet(mp) };
     }
     n
 }
@@ -199,6 +262,7 @@ pub unsafe fn remove_ex(
             // SAFETY: per the contract.
             let mut q = unsafe { (*iocp).queue.lock() };
             let mut n = 0usize;
+            let mut minis = alloc::vec::Vec::new();
             while n < out.len() {
                 let Some(pkt) = q.pop_front() else {
                     break;
@@ -211,10 +275,14 @@ pub unsafe fn remove_ex(
                         Information: pkt.information,
                     },
                 };
+                if pkt.mini_packet != 0 {
+                    minis.push(pkt.mini_packet);
+                }
                 n += 1;
             }
-            if q.is_empty() {
-                drop(q);
+            let became_empty = q.is_empty();
+            drop(q);
+            if became_empty {
                 // SAFETY: per the contract; clear `ready` only if still empty to avoid lost wakeups.
                 unsafe {
                     wait::KeClearEvent(&raw mut (*iocp).ready);
@@ -222,6 +290,10 @@ pub unsafe fn remove_ex(
                         wait::KeSetEvent(&raw mut (*iocp).ready, 0, 0);
                     }
                 }
+            }
+            for mp in minis {
+                // SAFETY: `mp` came from `post_with_mini` and is finished outside the queue lock.
+                unsafe { finish_mini_packet(mp) };
             }
             n
         };
@@ -654,25 +726,108 @@ pub unsafe extern "C" fn IoSetIoCompletion(
 /// object, optionally using a caller-supplied mini completion packet.
 ///
 /// # Safety
-/// `io_completion` must be a live `IO_COMPLETION_TYPE` object pointer.
+/// `io_completion` must be a live `IO_COMPLETION_TYPE` object pointer;
+/// `mini_packet` is null or a live `IO_MINI_COMPLETION_PACKET_USER`.
 pub unsafe extern "C" fn IoSetIoCompletionEx(
     io_completion: *mut c_void,
     key_context: *mut c_void,
     apc_context: *mut c_void,
     io_status: NTSTATUS,
     io_status_information: usize,
-    quota: u8,
-    _mini_packet: *mut c_void,
+    _quota: u8,
+    mini_packet: *mut c_void,
 ) -> NTSTATUS {
+    if io_completion.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mp_addr = if mini_packet.is_null() {
+        0
+    } else {
+        let mp = mini_packet.cast::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>();
+        // SAFETY: per the contract.
+        unsafe {
+            (*mp).KeyContext = key_context;
+            (*mp).ApcContext = apc_context;
+            (*mp).IoStatus = io_status;
+            (*mp).IoStatusInformation = io_status_information;
+        }
+        mini_packet.expose_provenance()
+    };
     // SAFETY: per the contract.
     unsafe {
-        IoSetIoCompletion(
-            io_completion,
-            key_context,
-            apc_context,
+        post_with_mini(
+            io_completion.cast(),
+            key_context.expose_provenance(),
+            apc_context.expose_provenance(),
             io_status,
             io_status_information,
-            quota,
+            mp_addr,
         )
+    }
+}
+
+/// `IoAllocateMiniCompletionPacket`: allocate and initialize an
+/// `IO_MINI_COMPLETION_PACKET_USER` (80 bytes, `PacketType = 4`, `Allocated = 1`).
+pub extern "C" fn IoAllocateMiniCompletionPacket(
+    callback: Option<nk_ntabi::io::PIO_MINI_COMPLETION_PACKET_CALLBACK>,
+    context: *mut c_void,
+) -> *mut c_void {
+    let mp = crate::mm::pool::alloc_zeroed(
+        size_of::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>(),
+        TAG_MINI_PACKET,
+    )
+    .cast::<nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER>();
+    if mp.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `mp` is fresh zeroed pool storage of exact `IO_MINI_COMPLETION_PACKET_USER` size.
+    unsafe {
+        (*mp).PacketType = IO_MINI_COMPLETION_PACKET_TYPE;
+        (*mp).MiniPacketCallback = callback;
+        (*mp).Context = context;
+        (*mp).Allocated = 1;
+    }
+    mp.cast()
+}
+
+/// `IoInitializeMiniCompletionPacket`: initialize a caller-embedded
+/// `IO_MINI_COMPLETION_PACKET_USER` (`PacketType = 4`, `Allocated = 0`).
+///
+/// # Safety
+/// `mini_packet` points to writable `IO_MINI_COMPLETION_PACKET_USER` storage.
+pub unsafe extern "C" fn IoInitializeMiniCompletionPacket(
+    mini_packet: *mut nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER,
+    callback: Option<nk_ntabi::io::PIO_MINI_COMPLETION_PACKET_CALLBACK>,
+    context: *mut c_void,
+) {
+    if mini_packet.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        (*mini_packet).PacketType = IO_MINI_COMPLETION_PACKET_TYPE;
+        (*mini_packet).MiniPacketCallback = callback;
+        (*mini_packet).Context = context;
+        (*mini_packet).Allocated = 0;
+    }
+}
+
+/// `IoFreeMiniCompletionPacket`: clear callback and release a pool-allocated
+/// mini completion packet returned by [`IoAllocateMiniCompletionPacket`].
+///
+/// # Safety
+/// `mini_packet` is null or a live `IO_MINI_COMPLETION_PACKET_USER`.
+pub unsafe extern "C" fn IoFreeMiniCompletionPacket(
+    mini_packet: *mut nk_ntabi::io::IO_MINI_COMPLETION_PACKET_USER,
+) {
+    if mini_packet.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        (*mini_packet).MiniPacketCallback = None;
+        if (*mini_packet).Allocated != 0 {
+            let _ = crate::mm::pool::free(mini_packet.cast());
+        }
     }
 }

@@ -2755,4 +2755,51 @@ fn token_access_information_matches_pdb() {
         offset_of!(crate::alpc::REMOTE_PORT_VIEW, ViewBase),
         offset(&rv, "_REMOTE_PORT_VIEW", "ViewBase")
     );
+
+    let icc = types
+        .layout("_IO_COMPLETION_CONTEXT")
+        .expect("_IO_COMPLETION_CONTEXT");
+    assert_eq!(
+        size_of::<crate::io::IO_COMPLETION_CONTEXT>(),
+        icc.size as usize
+    );
+    assert_eq!(
+        offset_of!(crate::io::IO_COMPLETION_CONTEXT, Port),
+        offset(&icc, "_IO_COMPLETION_CONTEXT", "Port")
+    );
+    assert_eq!(
+        offset_of!(crate::io::IO_COMPLETION_CONTEXT, Key),
+        offset(&icc, "_IO_COMPLETION_CONTEXT", "Key")
+    );
+    assert_eq!(
+        offset_of!(crate::io::IO_COMPLETION_CONTEXT, UsageCount),
+        offset(&icc, "_IO_COMPLETION_CONTEXT", "UsageCount")
+    );
+
+    let mcp = types
+        .layout("_IO_MINI_COMPLETION_PACKET_USER")
+        .expect("_IO_MINI_COMPLETION_PACKET_USER");
+    assert_eq!(
+        size_of::<crate::io::IO_MINI_COMPLETION_PACKET_USER>(),
+        mcp.size as usize
+    );
+    assert_eq!(
+        offset_of!(crate::io::IO_MINI_COMPLETION_PACKET_USER, PacketType),
+        offset(&mcp, "_IO_MINI_COMPLETION_PACKET_USER", "PacketType")
+    );
+    assert_eq!(
+        offset_of!(
+            crate::io::IO_MINI_COMPLETION_PACKET_USER,
+            MiniPacketCallback
+        ),
+        offset(
+            &mcp,
+            "_IO_MINI_COMPLETION_PACKET_USER",
+            "MiniPacketCallback"
+        )
+    );
+    assert_eq!(
+        offset_of!(crate::io::IO_MINI_COMPLETION_PACKET_USER, Allocated),
+        offset(&mcp, "_IO_MINI_COMPLETION_PACKET_USER", "Allocated")
+    );
 }

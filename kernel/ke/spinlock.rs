@@ -31,6 +31,8 @@ pub enum Rank {
     Shutdown = 11,
     /// The registered file systems (`io::fs`).
     FileSystems = 12,
+    /// In-flight asynchronous IRPs tracked for `NtCancelIoFile(Ex)` (`io::irp`).
+    AsyncIrps = 13,
     /// The device tree and what drivers asked of the Plug and Play
     /// manager (`pnp`).
     DeviceTree = 20,

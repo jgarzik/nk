@@ -37,6 +37,13 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, io::mdl::IoFreeMdl),
     export!(Implemented, io::mdl::MmSizeOfMdl),
     export!(Implemented, io::file::IoGetDeviceObjectPointer),
+    export!(Implemented, io::file::IoQueryFileInformation),
+    export!(Implemented, io::completion::IoAllocateMiniCompletionPacket),
+    export!(
+        Implemented,
+        io::completion::IoInitializeMiniCompletionPacket
+    ),
+    export!(Implemented, io::completion::IoFreeMiniCompletionPacket),
     export!(Implemented, io::irpinfo::IoGetInitiatorProcess),
     export!(Implemented, io::irp::IoGetRequestorProcess),
     export!(Implemented, io::irp::IoSetCompletionRoutineEx),

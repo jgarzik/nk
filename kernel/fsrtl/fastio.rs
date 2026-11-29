@@ -203,6 +203,43 @@ pub unsafe extern "C" fn FsRtlCopyRead(
     }
 }
 
+/// [`FsRtlMdlRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlmdlread):
+/// fast-I/O cached MDL read without an explicit device pointer.
+///
+/// # Safety
+/// As [`FsRtlMdlReadDev`].
+pub unsafe extern "C" fn FsRtlMdlRead(
+    file: *mut FILE_OBJECT,
+    offset: *const i64,
+    length: u32,
+    lock_key: u32,
+    chain: *mut *mut MDL,
+    iosb: *mut IO_STATUS_BLOCK,
+) -> u8 {
+    // SAFETY: per the contract.
+    unsafe {
+        FsRtlMdlReadDev(
+            file,
+            offset,
+            length,
+            lock_key,
+            chain,
+            iosb,
+            core::ptr::null_mut(),
+        )
+    }
+}
+
+/// [`FsRtlMdlReadComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlmdlreadcomplete):
+/// release an MDL chain returned by [`FsRtlMdlRead`].
+///
+/// # Safety
+/// `chain` came from an MDL read of `file`.
+pub unsafe extern "C" fn FsRtlMdlReadComplete(file: *mut FILE_OBJECT, chain: *mut MDL) -> u8 {
+    // SAFETY: per the contract.
+    unsafe { FsRtlMdlReadCompleteDev(file, chain, core::ptr::null_mut()) }
+}
+
 /// [`FsRtlMdlReadDev`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlmdlreaddev).
 ///
 /// # Safety

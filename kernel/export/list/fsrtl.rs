@@ -8,6 +8,8 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, fsrtl::FsRtlIsSystemPagingFile),
     export!(Implemented, fsrtl::fastio::FsRtlCopyRead),
     export!(Implemented, fsrtl::fastio::FsRtlCopyWrite),
+    export!(Implemented, fsrtl::fastio::FsRtlMdlRead),
+    export!(Implemented, fsrtl::fastio::FsRtlMdlReadComplete),
     export!(Implemented, fsrtl::fastio::FsRtlMdlReadDev),
     export!(Implemented, fsrtl::fastio::FsRtlMdlReadCompleteDev),
     export!(Implemented, fsrtl::fastio::FsRtlPrepareMdlWriteDev),

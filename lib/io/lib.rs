@@ -4,5 +4,6 @@
 
 #![cfg_attr(not(test), no_std)]
 
+pub mod ea;
 pub mod mount;
 pub mod share;
