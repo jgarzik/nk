@@ -162,3 +162,82 @@ pub unsafe extern "C" fn FsRtlOplockIsSharedRequest(irp: *mut IRP) -> u8 {
         }
     }
 }
+
+/// [`FsRtlCurrentOplock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcurrentoplock):
+/// no oplock is held.
+///
+/// # Safety
+/// `oplock` points to the file system's field.
+pub unsafe extern "C" fn FsRtlCurrentOplock(oplock: *mut *mut c_void) -> u8 {
+    // SAFETY: per the contract.
+    unsafe { none(oplock, "FsRtlCurrentOplock") };
+    0
+}
+
+/// [`FsRtlOplockBreakToNone`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockbreaktonone):
+/// with no oplock held, the operation proceeds immediately.
+///
+/// # Safety
+/// `oplock` points to the file system's field.
+pub unsafe extern "C" fn FsRtlOplockBreakToNone(
+    oplock: *mut *mut c_void,
+    _irp: *mut IRP,
+    _context: *mut c_void,
+    _completion: *mut c_void,
+    _post: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { none(oplock, "FsRtlOplockBreakToNone") };
+    STATUS_SUCCESS
+}
+
+/// [`FsRtlOplockBreakToNoneEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockbreaktononeex).
+///
+/// # Safety
+/// `oplock` points to the file system's field.
+pub unsafe extern "C" fn FsRtlOplockBreakToNoneEx(
+    oplock: *mut *mut c_void,
+    _irp: *mut IRP,
+    _flags: u32,
+    _context: *mut c_void,
+    _completion: *mut c_void,
+    _post: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { none(oplock, "FsRtlOplockBreakToNoneEx") };
+    STATUS_SUCCESS
+}
+
+/// [`FsRtlOplockFsctrlEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockfsctrlex):
+/// NK grants no oplocks; refuse with `STATUS_NOT_SUPPORTED` and complete the
+/// IRP if provided.
+///
+/// # Safety
+/// `irp` is null or a live IRP owned by the caller.
+pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
+    oplock: *mut *mut c_void,
+    irp: *mut IRP,
+    _open_count: u32,
+    _flags: u32,
+) -> NTSTATUS {
+    if !oplock.is_null() {
+        // SAFETY: per the contract.
+        unsafe { none(oplock, "FsRtlOplockFsctrlEx") };
+    }
+    let st = nk_ntabi::status::STATUS_NOT_SUPPORTED;
+    if !irp.is_null() {
+        // SAFETY: per the contract.
+        unsafe {
+            (*irp).IoStatus.Status = st;
+            (*irp).IoStatus.Information = 0;
+            crate::io::irp::IofCompleteRequest(irp, 0);
+        }
+    }
+    st
+}
+
+/// [`FsRtlOplockKeysEqual`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockkeysequal):
+/// without oplock keys on either file object, keys compare equal (true).
+pub extern "C" fn FsRtlOplockKeysEqual(_fo1: *mut c_void, _fo2: *mut c_void) -> u8 {
+    1
+}

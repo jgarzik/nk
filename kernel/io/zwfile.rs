@@ -463,6 +463,159 @@ pub unsafe extern "C" fn NtQueryVolumeInformationFile(
     }
 }
 
+/// [`ZwSetVolumeInformationFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwsetvolumeinformationfile):
+/// setting volume metadata is not supported on NK.
+pub extern "C" fn ZwSetVolumeInformationFile(
+    _file_handle: *mut c_void,
+    _io_status_block: *mut IO_STATUS_BLOCK,
+    _fs_information: *const u8,
+    _length: u32,
+    _fs_information_class: u32,
+) -> NTSTATUS {
+    STATUS_NOT_SUPPORTED
+}
+
+/// [`IoCreateFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefile):
+/// kernel-mode file/device open with optional internal flags.
+///
+/// # Safety
+/// Pointer parameters must be valid for kernel mode.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn IoCreateFile(
+    file_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    io_status_block: *mut IO_STATUS_BLOCK,
+    allocation_size: *const i64,
+    file_attributes: u32,
+    share_access: u32,
+    disposition: u32,
+    create_options: u32,
+    ea_buffer: *const u8,
+    ea_length: u32,
+    create_file_type: u32,
+    _internal_parameters: *mut c_void,
+    _options: u32,
+) -> NTSTATUS {
+    if create_file_type != 0 {
+        return STATUS_NOT_SUPPORTED;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        ZwCreateFile(
+            file_handle,
+            desired_access,
+            object_attributes,
+            io_status_block,
+            allocation_size,
+            file_attributes,
+            share_access,
+            disposition,
+            create_options,
+            ea_buffer.cast(),
+            ea_length,
+        )
+    }
+}
+
+/// [`IoCreateFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefileex):
+/// extended [`IoCreateFile`] accepting an optional `IO_DRIVER_CREATE_CONTEXT`.
+///
+/// # Safety
+/// As [`IoCreateFile`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn IoCreateFileEx(
+    file_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    io_status_block: *mut IO_STATUS_BLOCK,
+    allocation_size: *const i64,
+    file_attributes: u32,
+    share_access: u32,
+    disposition: u32,
+    create_options: u32,
+    ea_buffer: *const u8,
+    ea_length: u32,
+    create_file_type: u32,
+    internal_parameters: *mut c_void,
+    options: u32,
+    _driver_context: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        IoCreateFile(
+            file_handle,
+            desired_access,
+            object_attributes,
+            io_status_block,
+            allocation_size,
+            file_attributes,
+            share_access,
+            disposition,
+            create_options,
+            ea_buffer.cast(),
+            ea_length,
+            create_file_type,
+            internal_parameters,
+            options,
+        )
+    }
+}
+
+/// [`IoQueryInformationByName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioqueryinformationbyname):
+/// query file information by opening the named object, issuing
+/// `ZwQueryInformationFile`, and closing the temporary handle.
+///
+/// # Safety
+/// Pointer parameters must be valid for kernel mode.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn IoQueryInformationByName(
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    io_status_block: *mut IO_STATUS_BLOCK,
+    file_information: *mut u8,
+    length: u32,
+    file_information_class: u32,
+    _driver_context: *mut c_void,
+) -> NTSTATUS {
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_VALID_FLAGS: u32 = 0x7;
+    let mut handle = core::ptr::null_mut();
+    let mut iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    // SAFETY: per the contract.
+    let open_st = unsafe {
+        ZwOpenFile(
+            &raw mut handle,
+            FILE_READ_ATTRIBUTES,
+            object_attributes,
+            &raw mut iosb,
+            FILE_SHARE_VALID_FLAGS,
+            0,
+        )
+    };
+    if !nt_success(open_st) {
+        if !io_status_block.is_null() {
+            // SAFETY: per the contract.
+            unsafe { io_status_block.write_unaligned(iosb) };
+        }
+        return open_st;
+    }
+    // SAFETY: `handle` is an open kernel handle; per contract for caller pointers.
+    let query_st = unsafe {
+        crate::svc::zw::ZwQueryInformationFile(
+            handle,
+            io_status_block,
+            file_information,
+            length,
+            file_information_class,
+        )
+    };
+    let _ = crate::ob::handle::close(handle as u64);
+    query_st
+}
+
 fn io_error_to_status(e: file::IoError) -> NTSTATUS {
     match e {
         file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,

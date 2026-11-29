@@ -744,6 +744,16 @@ pub unsafe extern "C" fn PsGetThreadProcess(thread: *mut c_void) -> *mut c_void 
     }
 }
 
+/// [`IoThreadToProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iothreadtoprocess):
+/// alias of [`PsGetThreadProcess`].
+///
+/// # Safety
+/// `thread` is a live thread object.
+pub unsafe extern "C" fn IoThreadToProcess(thread: *mut c_void) -> *mut c_void {
+    // SAFETY: per the contract.
+    unsafe { PsGetThreadProcess(thread) }
+}
+
 /// [`PsReferencePrimaryToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psreferenceprimarytoken):
 /// the process's primary token, with a reference the caller gives up
 /// through [`PsDereferencePrimaryToken`]. The token is read out of the

@@ -6,6 +6,7 @@ use crate::ps;
 pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ps::KeGetCurrentThread),
     export!(Implemented, ps::process::IoGetCurrentProcess),
+    export!(Implemented, ps::process::IoThreadToProcess),
     export!(Implemented, ps::PsCreateSystemThread),
     export!(Implemented, ps::PsGetHostSilo),
     export!(Implemented, ps::PsGetThreadHardErrorsAreDisabled),

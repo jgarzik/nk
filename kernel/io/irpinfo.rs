@@ -234,6 +234,121 @@ pub unsafe extern "C" fn IoGetStackLimits(low_limit: *mut usize, high_limit: *mu
     }
 }
 
+/// [`IoWithinStackLimits`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowithinstacklimits):
+/// whether `[region_start, region_start + region_size)` lies inside the
+/// current stack's bounds.
+pub extern "C" fn IoWithinStackLimits(region_start: usize, region_size: usize) -> u8 {
+    let mut low = 0usize;
+    let mut high = 0usize;
+    // SAFETY: local output slots.
+    unsafe { IoGetStackLimits(&raw mut low, &raw mut high) };
+    let Some(end) = region_start.checked_add(region_size) else {
+        return 0;
+    };
+    u8::from(low < high && region_start >= low && end <= high)
+}
+
+/// [`IoGetSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetsilo):
+/// return the silo associated with `file_object` (always null = host silo).
+pub extern "C" fn IoGetSilo(_file_object: *mut FILE_OBJECT) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+/// [`IoGetTransactionParameterBlock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogettransactionparameterblock):
+/// return the KTM transaction parameter block for `file_object` (always null).
+pub extern "C" fn IoGetTransactionParameterBlock(_file_object: *mut FILE_OBJECT) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+/// [`IoSetIoPriorityHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetiopriorityhint):
+/// record an I/O priority hint (`0..5`) in `irp.Flags`.
+///
+/// # Safety
+/// `irp` is a live IRP owned by the caller.
+pub unsafe extern "C" fn IoSetIoPriorityHint(irp: *mut IRP, hint: u32) -> NTSTATUS {
+    if irp.is_null() || hint >= 5 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let flags = (&raw const (*irp).Flags).read();
+        let next = (flags & 0xFFF1_FFFF) | ((hint + 1) << 17);
+        (&raw mut (*irp).Flags).write(next);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`IoSetIoPriorityHintIntoFileObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetiopriorityhintintofileobject).
+pub extern "C" fn IoSetIoPriorityHintIntoFileObject(
+    file_object: *mut FILE_OBJECT,
+    hint: u32,
+) -> NTSTATUS {
+    if file_object.is_null() || hint >= 5 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    STATUS_SUCCESS
+}
+
+/// [`IoSetIoPriorityHintIntoThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetiopriorityhintintothread).
+///
+/// # Safety
+/// `thread` is a live `ETHREAD`.
+pub unsafe extern "C" fn IoSetIoPriorityHintIntoThread(thread: *mut c_void, hint: u32) -> NTSTATUS {
+    use nk_ntabi::thread::{CROSS_THREAD_FLAGS, THREAD_IO_PRIORITY_SHIFT};
+    if thread.is_null() || hint >= 5 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let slot = thread.cast::<u8>().add(CROSS_THREAD_FLAGS).cast::<u32>();
+        let mask = !(7u32 << THREAD_IO_PRIORITY_SHIFT);
+        slot.write((slot.read() & mask) | (hint << THREAD_IO_PRIORITY_SHIFT));
+    }
+    STATUS_SUCCESS
+}
+
+/// [`IoApplyPriorityInfoThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioapplypriorityinfothread):
+/// capture the current thread priority into `output` (if non-null) and apply
+/// `input` (if non-null) to `thread`.
+///
+/// # Safety
+/// `input` and `output` are null or point to 16-byte `IO_PRIORITY_INFO`
+/// structs; `thread` is null or a live `ETHREAD`.
+pub unsafe extern "C" fn IoApplyPriorityInfoThread(
+    input: *const u32,
+    output: *mut u32,
+    thread: *mut c_void,
+) -> NTSTATUS {
+    let target = if thread.is_null() {
+        crate::ps::KeGetCurrentThread()
+    } else {
+        thread
+    };
+    if !output.is_null() {
+        // SAFETY: per the contract.
+        unsafe {
+            output.write_unaligned(16);
+            let _ = IoRetrievePriorityInfo(
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                target,
+                output,
+            );
+        }
+    }
+    if !input.is_null() {
+        // SAFETY: per the contract; offset 12 is `IoPriority` (`IO_PRIORITY_INFO`).
+        let io_prio = unsafe { input.add(3).read_unaligned() };
+        if io_prio < 5 {
+            // SAFETY: `target` is live.
+            unsafe {
+                let _ = IoSetIoPriorityHintIntoThread(target, io_prio);
+            }
+        }
+    }
+    STATUS_SUCCESS
+}
+
 /// [`IoSetHardErrorOrVerifyDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetharderrororverifydevice):
 /// note, on the thread that made the request, the device a file
 /// system is to verify or that a hard error is about. A request no

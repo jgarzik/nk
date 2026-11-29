@@ -297,6 +297,13 @@ pub extern "C" fn IoClearActivityIdThread(original_id: *const GUID) {
     unsafe { thread_activity().write(original_id) };
 }
 
+/// [`IoSetActivityIdThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetactivityidthread):
+/// associate `activity_id` with the current thread and return the previous one.
+pub extern "C" fn IoSetActivityIdThread(activity_id: *const GUID) -> *const GUID {
+    // SAFETY: the running thread's own field.
+    unsafe { thread_activity().replace(activity_id) }
+}
+
 /// [`IoPropagateActivityIdToThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iopropagateactivityidtothread):
 /// the running thread works under the IRP's activity id, copied to
 /// `propagated_id`, which the thread then points to; what it pointed
@@ -783,6 +790,27 @@ pub unsafe extern "C" fn IoSetFsZeroingOffset(irp: *mut IRP, offset: u32) -> NTS
         (&raw mut (*block(irp)).Parameters)
             .cast::<u32>()
             .write(offset);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`IoSetFsZeroingOffsetRequired`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosetfszeroingoffsetrequired):
+/// allocate/mark a zeroing-offset extension on `irp` if not already present.
+///
+/// # Safety
+/// `irp` is a live IRP owned by the caller.
+pub unsafe extern "C" fn IoSetFsZeroingOffsetRequired(irp: *mut IRP) -> NTSTATUS {
+    if irp.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        if has(irp, IRP_EXTENSION_FS_ZEROING_OFFSET) {
+            return STATUS_SUCCESS;
+        }
+        if allocate(irp, IRP_EXTENSION_FS_ZEROING_OFFSET).is_none() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
     }
     STATUS_SUCCESS
 }

@@ -849,6 +849,7 @@ pub unsafe extern "C" fn handle_closed(
 /// # Safety
 /// `object` is a file object nothing refers to any more.
 pub unsafe extern "C" fn deleted(object: *mut c_void) {
+    crate::fsrtl::context::file_object_deleted(object.addr());
     let file = object.cast::<FILE_OBJECT>();
     // SAFETY: per the contract; the name's block is the I/O manager's
     // own, or one a file system put in its place from the pool.
@@ -874,6 +875,74 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
             let _ = pool::free(name.cast());
         }
         (*file).Type = 0;
+    }
+}
+
+/// [`IoReplaceFileObjectName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioreplacefileobjectname):
+/// replace `file_object.FileName` with a freshly allocated copy of
+/// `new_file_name` (`new_file_name_length` bytes), freeing the previous buffer.
+///
+/// # Safety
+/// `file_object` is a live `FILE_OBJECT`; `new_file_name` is readable for
+/// `new_file_name_length` bytes when non-zero.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoReplaceFileObjectName(
+    file_object: *mut FILE_OBJECT,
+    new_file_name: *const u16,
+    new_file_name_length: u16,
+) -> NTSTATUS {
+    if file_object.is_null() || (new_file_name_length != 0 && new_file_name.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let len = usize::from(new_file_name_length);
+    let buf = if len == 0 {
+        core::ptr::null_mut()
+    } else {
+        let raw = pool::alloc(len, u32::from_le_bytes(*b"IoNm"));
+        if raw.is_null() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        // SAFETY: per the contract.
+        unsafe { raw.copy_from_nonoverlapping(new_file_name.cast::<u8>(), len) };
+        raw.cast::<u16>()
+    };
+    // SAFETY: per the contract.
+    unsafe {
+        let old = (*file_object).FileName.Buffer;
+        (*file_object).FileName = UNICODE_STRING {
+            Length: new_file_name_length,
+            MaximumLength: new_file_name_length,
+            Buffer: buf,
+        };
+        if !old.is_null() {
+            let _ = pool::free(old.cast());
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// [`IoCancelFileOpen`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocancelfileopen):
+/// cancel an already-completed create by sending `IRP_MJ_CLEANUP` and
+/// `IRP_MJ_CLOSE` to `device_object` for `file_object`.
+///
+/// # Safety
+/// `device_object` and `file_object` are live objects. Called at `PASSIVE_LEVEL`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoCancelFileOpen(
+    _device_object: *mut DEVICE_OBJECT,
+    file_object: *mut FILE_OBJECT,
+) {
+    if file_object.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        cleanup(file_object);
+        let _ = request(file_object, IRP_MJ_CLOSE, [0; 4]).and_then(|irp| {
+            (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
+            submit(file_object, irp)
+        });
+        (*file_object).Flags |= FO_HANDLE_CREATED;
     }
 }
 

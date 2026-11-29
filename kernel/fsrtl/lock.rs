@@ -64,6 +64,36 @@ pub unsafe extern "C" fn FsRtlUninitializeFileLock(lock: *mut FILE_LOCK) {
     unsafe { unlocked(lock, "FsRtlUninitializeFileLock") };
 }
 
+/// Pool tag for allocated `FILE_LOCK` blocks (`FsFl`).
+const TAG_FILE_LOCK: u32 = u32::from_le_bytes(*b"FsFl");
+
+/// [`FsRtlAllocateFileLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlallocatefilelock).
+pub extern "C" fn FsRtlAllocateFileLock(
+    complete: *mut c_void,
+    unlock: *mut c_void,
+) -> *mut FILE_LOCK {
+    let lock =
+        crate::mm::pool::alloc_zeroed(size_of::<FILE_LOCK>(), TAG_FILE_LOCK).cast::<FILE_LOCK>();
+    if !lock.is_null() {
+        // SAFETY: freshly allocated `FILE_LOCK`.
+        unsafe { FsRtlInitializeFileLock(lock, complete, unlock) };
+    }
+    lock
+}
+
+/// [`FsRtlFreeFileLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfreefilelock).
+///
+/// # Safety
+/// `lock` came from [`FsRtlAllocateFileLock`].
+pub unsafe extern "C" fn FsRtlFreeFileLock(lock: *mut FILE_LOCK) {
+    if lock.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe { FsRtlUninitializeFileLock(lock) };
+    let _ = crate::mm::pool::free(lock.cast());
+}
+
 /// [`FsRtlCheckLockForReadAccess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlchecklockforreadaccess):
 /// the read is allowed.
 ///

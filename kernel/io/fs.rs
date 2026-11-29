@@ -34,6 +34,9 @@ struct Database {
     queues: [Vec<usize>; 4],
     changes: u32,
     shut_down: bool,
+    /// `(driver_addr, callback_addr)` registered via
+    /// `IoRegisterFsRegistrationChangeMountAware`.
+    notifications: Vec<(usize, usize)>,
 }
 
 /// Windows keeps this under `IopDatabaseResource`. NK holds its lock
@@ -44,6 +47,7 @@ static DATABASE: SpinLock<Database> = SpinLock::new(
         queues: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         changes: 0,
         shut_down: false,
+        notifications: Vec::new(),
     },
 );
 
@@ -85,8 +89,117 @@ pub unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
             }
             database.changes = database.changes.wrapping_add(1);
         }
+        notify_fs_change(device, 1);
     }
     trace(format_args!("registered {device:p}"));
+}
+
+/// Notify all registered FS-change callbacks outside [`DATABASE`].
+///
+/// # Safety
+/// `device` is a live control device object.
+unsafe fn notify_fs_change(device: *mut DEVICE_OBJECT, active: u8) {
+    let callbacks: Vec<usize> = DATABASE
+        .lock()
+        .notifications
+        .iter()
+        .map(|&(_, cb)| cb)
+        .collect();
+    for cb in callbacks {
+        // SAFETY: registered `PDRIVER_FS_NOTIFICATION` callback.
+        let func: unsafe extern "C" fn(*mut DEVICE_OBJECT, u8) =
+            unsafe { core::mem::transmute(cb) };
+        // SAFETY: per the contract.
+        unsafe { func(device, active) };
+    }
+}
+
+/// [`IoRegisterFsRegistrationChangeMountAware`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioregisterfsregistrationchangemountaware):
+/// register a file-system registration-change callback and invoke it for every
+/// currently registered file system control device.
+///
+/// # Safety
+/// `driver` is a live `DRIVER_OBJECT`; `routine` is a valid
+/// `PDRIVER_FS_NOTIFICATION`.
+pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
+    driver: *mut DRIVER_OBJECT,
+    routine: Option<unsafe extern "C" fn(*mut DEVICE_OBJECT, u8)>,
+    _synchronize_with_mounts: u8,
+) -> NTSTATUS {
+    let Some(routine) = routine else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if driver.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let existing: Vec<*mut DEVICE_OBJECT> = {
+        let mut database = DATABASE.lock();
+        if database.notifications.try_reserve(1).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        database
+            .notifications
+            .push((driver.addr(), routine as usize));
+        let mut devs = Vec::new();
+        for q in &database.queues {
+            for &addr in q {
+                let dev = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(addr);
+                // SAFETY: registered control device is alive under `DATABASE`.
+                unsafe { device::reference(dev) };
+                devs.push(dev);
+            }
+        }
+        devs
+    };
+    for dev in existing {
+        // SAFETY: per the contract; `dev` is referenced.
+        unsafe {
+            routine(dev, 1);
+            device::dereference(dev);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// [`IoEnumerateRegisteredFiltersList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioenumerateregisteredfilterslist):
+/// enumerate drivers that registered for FS registration notifications.
+///
+/// # Safety
+/// `driver_list` is null or writable for `list_size` pointers; `actual_count`
+/// is writable.
+pub unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
+    driver_list: *mut *mut DRIVER_OBJECT,
+    list_size: u32,
+    actual_count: *mut u32,
+) -> NTSTATUS {
+    if actual_count.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let drivers: Vec<*mut DRIVER_OBJECT> = {
+        let database = DATABASE.lock();
+        database
+            .notifications
+            .iter()
+            .map(|&(drv, _)| core::ptr::with_exposed_provenance_mut::<DRIVER_OBJECT>(drv))
+            .collect()
+    };
+    // SAFETY: per the contract.
+    unsafe { actual_count.write_unaligned(drivers.len() as u32) };
+    if driver_list.is_null() || (list_size as usize) < drivers.len() {
+        return if drivers.is_empty() {
+            STATUS_SUCCESS
+        } else {
+            STATUS_BUFFER_TOO_SMALL
+        };
+    }
+    for (i, drv) in drivers.into_iter().enumerate() {
+        // SAFETY: per the contract; take a caller reference on each driver.
+        unsafe {
+            object::reference(drv.cast());
+            driver_list.add(i).write_unaligned(drv);
+        }
+    }
+    STATUS_SUCCESS
 }
 
 /// [`IoUnregisterFileSystem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iounregisterfilesystem):

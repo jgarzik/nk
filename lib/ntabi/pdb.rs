@@ -2667,4 +2667,19 @@ fn token_access_information_matches_pdb() {
         offset_of!(TOKEN_ACCESS_INFORMATION, SecurityAttributes),
         offset(&tai, "_TOKEN_ACCESS_INFORMATION", "SecurityAttributes")
     );
+
+    let ecp = types.layout("_ECP_LIST").expect("_ECP_LIST");
+    assert_eq!(size_of::<crate::fsrtl::ECP_LIST>(), ecp.size as usize);
+    assert_eq!(
+        offset_of!(crate::fsrtl::ECP_LIST, Signature),
+        offset(&ecp, "_ECP_LIST", "Signature")
+    );
+    assert_eq!(
+        offset_of!(crate::fsrtl::ECP_LIST, Flags),
+        offset(&ecp, "_ECP_LIST", "Flags")
+    );
+    assert_eq!(
+        offset_of!(crate::fsrtl::ECP_LIST, EcpList),
+        offset(&ecp, "_ECP_LIST", "EcpList")
+    );
 }

@@ -135,3 +135,33 @@ pub unsafe extern "C" fn FsRtlNotifyCleanup(
     // SAFETY: per the contract.
     unsafe { walk(sync, list, "FsRtlNotifyCleanup") }
 }
+
+/// [`FsRtlNotifyFilterChangeDirectory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyfilterchangedirectory):
+/// NK registers no directory-change watches; complete the notify IRP (if any)
+/// with `STATUS_NOT_SUPPORTED`.
+///
+/// # Safety
+/// `notify_irp` is null or a live IRP owned by the caller.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
+    _notify_sync: *mut c_void,
+    _notify_list: *mut LIST_ENTRY,
+    _fs_context: *mut c_void,
+    _full_directory_name: *mut c_void,
+    _watch_tree: u8,
+    _ignore_buffer: u8,
+    _completion_filter: u32,
+    notify_irp: *mut nk_ntabi::io::IRP,
+    _traverse_callback: *mut c_void,
+    _subject_context: *mut c_void,
+    _filter_callback: *mut c_void,
+) {
+    if !notify_irp.is_null() {
+        // SAFETY: per the contract.
+        unsafe {
+            (*notify_irp).IoStatus.Status = nk_ntabi::status::STATUS_NOT_SUPPORTED;
+            (*notify_irp).IoStatus.Information = 0;
+            crate::io::irp::IofCompleteRequest(notify_irp, 0);
+        }
+    }
+}

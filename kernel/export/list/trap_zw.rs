@@ -19,6 +19,5 @@ trap_list!(
     ZwQuerySecurityAttributesToken,
     ZwQuerySymbolicLinkObject,
     ZwQueryVirtualMemory,
-    ZwQueryVolumeInformationFile,
     ZwUpdateWnfStateData,
 );

@@ -98,4 +98,64 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, fsrtl::status::FsRtlIsNtstatusExpected),
     export!(Implemented, fsrtl::status::FsRtlNormalizeNtstatus),
     export!(Implemented, fsrtl::status::FsRtlIsTotalDeviceFailure),
+    export!(
+        Implemented,
+        fsrtl::ecp::FsRtlAllocateExtraCreateParameterList
+    ),
+    export!(Implemented, fsrtl::ecp::FsRtlFreeExtraCreateParameterList),
+    export!(Implemented, fsrtl::ecp::FsRtlAllocateExtraCreateParameter),
+    export!(Implemented, fsrtl::ecp::FsRtlFreeExtraCreateParameter),
+    export!(Implemented, fsrtl::ecp::FsRtlInsertExtraCreateParameter),
+    export!(Implemented, fsrtl::ecp::FsRtlFindExtraCreateParameter),
+    export!(Implemented, fsrtl::ecp::FsRtlRemoveExtraCreateParameter),
+    export!(Implemented, fsrtl::ecp::FsRtlGetNextExtraCreateParameter),
+    export!(Implemented, fsrtl::ecp::FsRtlAcknowledgeEcp),
+    export!(Implemented, fsrtl::ecp::FsRtlIsEcpAcknowledged),
+    export!(Implemented, fsrtl::ecp::FsRtlIsEcpFromUserMode),
+    export!(Implemented, fsrtl::ecp::FsRtlPrepareToReuseEcp),
+    export!(Implemented, fsrtl::ecp::FsRtlSetEcpListIntoIrp),
+    export!(
+        Implemented,
+        fsrtl::ecp::FsRtlInitExtraCreateParameterLookasideList
+    ),
+    export!(
+        Implemented,
+        fsrtl::ecp::FsRtlDeleteExtraCreateParameterLookasideList
+    ),
+    export!(
+        Implemented,
+        fsrtl::ecp::FsRtlAllocateExtraCreateParameterFromLookasideList
+    ),
+    export!(Implemented, fsrtl::context::FsRtlInsertPerStreamContext),
+    export!(
+        Implemented,
+        fsrtl::context::FsRtlLookupPerStreamContextInternal
+    ),
+    export!(Implemented, fsrtl::context::FsRtlRemovePerStreamContext),
+    export!(Implemented, fsrtl::context::FsRtlInsertPerFileContext),
+    export!(Implemented, fsrtl::context::FsRtlLookupPerFileContext),
+    export!(Implemented, fsrtl::context::FsRtlRemovePerFileContext),
+    export!(Implemented, fsrtl::context::FsRtlInsertPerFileObjectContext),
+    export!(Implemented, fsrtl::context::FsRtlLookupPerFileObjectContext),
+    export!(Implemented, fsrtl::context::FsRtlRemovePerFileObjectContext),
+    export!(Implemented, fsrtl::context::FsRtlRegisterFltMgrCalls),
+    export!(Implemented, fsrtl::lock::FsRtlAllocateFileLock),
+    export!(Implemented, fsrtl::lock::FsRtlFreeFileLock),
+    export!(Partial, fsrtl::oplock::FsRtlCurrentOplock),
+    export!(Partial, fsrtl::oplock::FsRtlOplockBreakToNone),
+    export!(Partial, fsrtl::oplock::FsRtlOplockBreakToNoneEx),
+    export!(Partial, fsrtl::oplock::FsRtlOplockFsctrlEx),
+    export!(Implemented, fsrtl::oplock::FsRtlOplockKeysEqual),
+    export!(Partial, fsrtl::notify::FsRtlNotifyFilterChangeDirectory),
+    export!(Implemented, fsrtl::FsRtlCancellableWaitForSingleObject),
+    export!(Implemented, fsrtl::FsRtlCancellableWaitForMultipleObjects),
+    export!(Implemented, fsrtl::FsRtlIsPagingFile),
+    export!(Implemented, fsrtl::FsRtlIsMobileOS),
+    export!(
+        Implemented,
+        fsrtl::FsRtlIsNonEmptyDirectoryReparsePointAllowed
+    ),
+    export!(Implemented, fsrtl::FsRtlSetDriverBacking),
+    export!(Partial, fsrtl::FsRtlCreateSectionForDataScan),
+    export!(Implemented, fsrtl::FsRtlSendModernAppTermination),
 ];
