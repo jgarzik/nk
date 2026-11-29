@@ -452,14 +452,30 @@ pub unsafe extern "C" fn NtSetInformationToken(
     const TOKEN_SESSION_ID: u32 = 12;
     const TOKEN_SESSION_REFERENCE: u32 = 14;
     const TOKEN_AUDIT_POLICY: u32 = 16;
+    const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
 
     let mode = crate::svc::capture::mode();
-    let (source, _) = match referenced(token_handle, &object::TOKEN_TYPE) {
+    let (source, granted) = match referenced(token_handle, &object::TOKEN_TYPE) {
         Ok(s) => s,
         Err(st) => return st,
     };
     match token_information_class {
         TOKEN_SESSION_ID => {
+            if crate::svc::capture::is_user(mode) {
+                if (granted & TOKEN_ADJUST_SESSIONID) == 0 {
+                    return STATUS_ACCESS_DENIED;
+                }
+                let ok = super::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                );
+                if ok == 0 {
+                    return STATUS_PRIVILEGE_NOT_HELD;
+                }
+            }
             if token_information_length < 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }

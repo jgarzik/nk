@@ -228,8 +228,27 @@ pub unsafe fn create_minimal(
         return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
     };
     let dtb = space.root();
+    // Clone parent's primary token into an independent `TokenBody` so session
+    // and privilege adjustments on the child never mutate the parent's token.
     // SAFETY: `parent` is live per the contract.
-    let token = unsafe { PsReferencePrimaryToken(parent.cast()).cast::<u8>() };
+    let parent_token = unsafe { PsReferencePrimaryToken(parent.cast()).cast::<u8>() };
+    // SAFETY: `parent_token` is a live referenced `TOKEN_TYPE` object.
+    let cloned_token = unsafe {
+        crate::se::token::duplicate(parent_token, nk_se::token::TokenType::Primary, 0, false)
+    };
+    // SAFETY: release temporary reference on `parent_token`.
+    unsafe { object::dereference(parent_token) };
+    let Some(token) = cloned_token else {
+        // SAFETY: newly created process; tear down space and table before dereferencing.
+        unsafe {
+            (&raw mut (*process.cast::<Process>()).space).write(None);
+            (&raw mut (*process.cast::<Process>()).user).write(None);
+            drop(space);
+            crate::ob::handle::destroy_table(process, table);
+            object::dereference(process);
+        }
+        return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+    };
     // SAFETY: `parent` is live per the contract.
     let parent_pid = unsafe { PsGetProcessId(parent.cast()).addr() as u64 };
     let pid = new_id();
@@ -764,11 +783,13 @@ pub unsafe fn set_session_ptr(process: *mut u8, session: *mut c_void) {
     }
 }
 
-/// Set `EPROCESS.Job` to `job`.
+/// Atomically bind `EPROCESS.Job` from `0` to `job`. Returns `true` iff the
+/// process had no prior job and `job` was installed (caller transfers one
+/// reference on success).
 ///
 /// # Safety
-/// `process` is a live `EPROCESS`; caller transfers one reference to `job`.
-pub unsafe fn set_job_ptr(process: *mut u8, job: *mut c_void) {
+/// `process` is a live `EPROCESS`.
+pub unsafe fn try_set_job_ptr(process: *mut u8, job: *mut c_void) -> bool {
     // SAFETY: per the contract.
     unsafe {
         process
@@ -776,8 +797,31 @@ pub unsafe fn set_job_ptr(process: *mut u8, job: *mut c_void) {
             .cast::<core::sync::atomic::AtomicUsize>()
             .as_ref()
             .expect("EPROCESS.Job non-null")
-            .store(job.expose_provenance(), Ordering::Release);
+            .compare_exchange(
+                0,
+                job.expose_provenance(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
+}
+
+/// Whether `process` has already begun termination (`EXIT_STATUS != STATUS_PENDING`).
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn is_terminating(process: *mut u8) -> bool {
+    // SAFETY: per the contract.
+    let st = unsafe {
+        process
+            .add(layout::EXIT_STATUS)
+            .cast::<core::sync::atomic::AtomicU32>()
+            .as_ref()
+            .expect("EPROCESS.ExitStatus non-null")
+            .load(Ordering::Acquire)
+    };
+    st != nk_ntabi::status::STATUS_PENDING as u32
 }
 
 /// Atomically take and clear `EPROCESS.Job`, returning the prior pointer
@@ -884,13 +928,16 @@ pub unsafe extern "C" fn PsGetProcessJob(process: *mut c_void) -> *mut c_void {
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract.
-    unsafe {
+    let raw = unsafe {
         process
             .cast::<u8>()
             .add(layout::JOB)
-            .cast::<*mut c_void>()
-            .read()
-    }
+            .cast::<core::sync::atomic::AtomicUsize>()
+            .as_ref()
+            .expect("EPROCESS.Job non-null")
+            .load(Ordering::Acquire)
+    };
+    core::ptr::with_exposed_provenance_mut(raw)
 }
 
 /// [`PsGetThreadProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetthreadprocess):

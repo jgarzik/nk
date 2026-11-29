@@ -25,8 +25,12 @@ const PROCESS_CREATE_FLAGS_INHERIT_HANDLES: u32 = 0x0000_0004;
 const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 0x0000_0001;
 const RTL_USER_PROC_PARAMS_NORMALIZED: u32 = 0x0000_0001;
 
+const PROCESS_CREATE_PROCESS: u32 = 0x0080;
 const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
 const THREAD_ALL_ACCESS: u32 = 0x001F_FFFF;
+const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
+const STATUS_BAD_TOKEN_TYPE: NTSTATUS = 0xC000_00A8u32 as i32;
 
 // `PS_CREATE_STATE`.
 const PS_CREATE_SUCCESS: u32 = 6;
@@ -355,9 +359,11 @@ pub unsafe extern "C" fn NtCreateUserProcess(
                                 attr.value + j * size_of::<usize>(),
                             );
                             // SAFETY: per the contract.
-                            if let Ok(h) = unsafe { capture::read(hptr, mode) }
-                                && h != 0
-                            {
+                            let h = match unsafe { capture::read(hptr, mode) } {
+                                Ok(v) => v,
+                                Err(st) => return st,
+                            };
+                            if h != 0 {
                                 job_handles.push(h as u64);
                             }
                         }
@@ -398,7 +404,12 @@ pub unsafe extern "C" fn NtCreateUserProcess(
 
     // Resolve parent process (default: current process).
     let parent_ref: Option<ObRef> = if let Some(ph) = parent_handle {
-        match handle::reference_for(ph, Some(&raw const object::PROCESS_TYPE), 0, hmode) {
+        match handle::reference_for(
+            ph,
+            Some(&raw const object::PROCESS_TYPE),
+            PROCESS_CREATE_PROCESS,
+            hmode,
+        ) {
             Ok((r, _)) => Some(r),
             Err(st) => return st,
         }
@@ -409,12 +420,34 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         .as_ref()
         .map_or_else(|| process::PsGetCurrentProcess().cast::<u8>(), ObRef::body);
 
-    // Resolve optional explicit primary token.
+    // Resolve optional explicit primary token (requires `TOKEN_ASSIGN_PRIMARY`,
+    // `TokenType::Primary`, and `SeAssignPrimaryTokenPrivilege` in `UserMode`).
     let token_ref: Option<ObRef> = if let Some(th) = token_handle {
-        match handle::reference_for(th, Some(&raw const object::TOKEN_TYPE), 0, hmode) {
-            Ok((r, _)) => Some(r),
+        let (r, _) = match handle::reference_for(
+            th,
+            Some(&raw const object::TOKEN_TYPE),
+            TOKEN_ASSIGN_PRIMARY,
+            hmode,
+        ) {
+            Ok(found) => found,
             Err(st) => return st,
+        };
+        // SAFETY: `r` is a live `TOKEN_TYPE` object.
+        if unsafe { crate::se::token::of(r.body()).token_type } != nk_se::token::TokenType::Primary
+        {
+            return STATUS_BAD_TOKEN_TYPE;
         }
+        let priv_ok = crate::se::access::SeSinglePrivilegeCheck(
+            nk_ntabi::se::LUID {
+                LowPart: nk_se::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            mode,
+        );
+        if priv_ok == 0 {
+            return STATUS_PRIVILEGE_NOT_HELD;
+        }
+        Some(r)
     } else {
         None
     };
@@ -422,7 +455,12 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     // Resolve optional job list before creating the process.
     let mut job_refs: Vec<ObRef> = Vec::new();
     for jh in job_handles {
-        match handle::reference_for(jh, Some(&raw const object::JOB_TYPE), 0, hmode) {
+        match handle::reference_for(
+            jh,
+            Some(&raw const object::JOB_TYPE),
+            JOB_OBJECT_ASSIGN_PROCESS,
+            hmode,
+        ) {
             Ok((r, _)) => job_refs.push(r),
             Err(st) => return st,
         }
@@ -452,229 +490,260 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         Err(st) => return st,
     };
 
-    // Apply explicit primary token if passed via `PS_ATTRIBUTE_TOKEN`.
-    if let Some(tr) = token_ref {
-        // SAFETY: `proc_ref` and `tr` are live.
-        unsafe { process::replace_primary_token(proc_ref.body(), tr) };
-    }
-    // Bind process to its session record.
-    if initial_session_id != 0 {
-        // SAFETY: `proc_ref` is live.
-        let _ = unsafe { session::set_process_session(proc_ref.body(), initial_session_id) };
-    }
+    let caller_suspended = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
 
-    // Assign process to any requested jobs (or inherit parent's job if none listed).
-    if !job_refs.is_empty() {
-        for jr in &job_refs {
-            // SAFETY: both `jr` and `proc_ref` are live.
-            let _ = unsafe { job::assign_process(jr.body(), proc_ref.body()) };
+    // Run all post-creation setup with the initial thread suspended so any
+    // failure (job assignment, bad output pointers, handle allocation) can roll
+    // back cleanly without leaving a runnable or job-attached orphan process.
+    let setup_res = (|| -> Result<ObRef, NTSTATUS> {
+        // Apply cloned explicit primary token if passed via `PS_ATTRIBUTE_TOKEN`.
+        if let Some(tr) = token_ref {
+            // SAFETY: `tr` is a live `TOKEN_TYPE` object.
+            let Some(dup_ptr) = (unsafe {
+                crate::se::token::duplicate(tr.body(), nk_se::token::TokenType::Primary, 0, false)
+            }) else {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            };
+            // SAFETY: `duplicate` returned one owned reference.
+            let dup_ref = unsafe { ObRef::adopt(dup_ptr) };
+            // SAFETY: `proc_ref` and `dup_ref` are live before any thread runs.
+            unsafe { process::replace_primary_token(proc_ref.body(), dup_ref) };
         }
-    } else {
-        // SAFETY: `parent_ptr` is live.
-        let parent_job = unsafe { process::PsGetProcessJob(parent_ptr.cast()) };
-        if !parent_job.is_null() {
-            // SAFETY: `parent_job` is live while `parent_ptr` is live.
-            if let Some(jr) = unsafe { ObRef::try_new(parent_job.cast()) } {
-                // SAFETY: both `jr` and `proc_ref` are live.
-                let _ = unsafe { job::assign_process(jr.body(), proc_ref.body()) };
+        // Bind process to its session record.
+        if initial_session_id != 0 {
+            // SAFETY: `proc_ref` is live.
+            let st = unsafe { session::set_process_session(proc_ref.body(), initial_session_id) };
+            if !nt_success(st) {
+                return Err(st);
             }
         }
-    }
 
-    // Create the initial user thread (suspended if `THREAD_CREATE_FLAGS_CREATE_SUSPENDED`).
-    // SAFETY: `proc_ref` is a live user process.
-    let (entry, peb_va, stack_reserve, stack_commit, image_info) =
-        match unsafe { process::user_state(proc_ref.body()) } {
-            Some(s) => (
-                s.entry_va,
-                s.peb_va,
-                s.image_info.MaximumStackSize,
-                s.image_info.CommittedStackSize,
-                s.image_info,
-            ),
-            None => return STATUS_UNSUCCESSFUL,
-        };
-    let suspended = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
-    // SAFETY: `proc_ref` is live.
-    let th_ref = match unsafe {
-        user::create_thread(
-            proc_ref.body(),
-            entry,
-            peb_va,
-            stack_reserve,
-            stack_commit,
-            true,
-            suspended,
-        )
-    } {
-        Ok(t) => t,
-        Err(st) => return st,
-    };
-
-    // Read child PID, TID, and TEB VA for output attributes.
-    // SAFETY: `proc_ref` and `th_ref` are live.
-    let (child_pid, child_tid, teb_va) = unsafe {
-        let pid = process::PsGetProcessId(proc_ref.body().cast());
-        let tid = process::PsGetThreadProcessId(th_ref.body().cast());
-        let _ = tid;
-        let real_tid = crate::ke::thread::object_field::<[u64; 2]>(
-            th_ref.body().cast(),
-            nk_ntabi::thread::CID,
-        )
-        .read()[1];
-        let teb = process::PsGetThreadTeb(th_ref.body().cast());
-        (
-            pid,
-            core::ptr::with_exposed_provenance_mut::<c_void>(real_tid as usize),
-            teb,
-        )
-    };
-
-    // Populate output attributes.
-    if let Some((addr, size, ret_len)) = out_client_id
-        && addr != 0
-        && size >= size_of::<CLIENT_ID>()
-    {
-        let cid = CLIENT_ID {
-            UniqueProcess: child_pid,
-            UniqueThread: child_tid,
-        };
-        // SAFETY: per the contract.
-        let _ = unsafe {
-            capture::write(
-                core::ptr::with_exposed_provenance_mut::<CLIENT_ID>(addr),
-                cid,
-                mode,
-            )
-        };
-        if !ret_len.is_null() {
-            // SAFETY: per the contract.
-            let _ = unsafe { capture::write(ret_len, size_of::<CLIENT_ID>(), mode) };
+        // Assign process to any requested jobs (or inherit parent's job if none listed).
+        if let Some(first_job) = job_refs.first() {
+            // SAFETY: both `first_job` and `proc_ref` are live.
+            let st = unsafe { job::assign_process(first_job.body(), proc_ref.body()) };
+            if !nt_success(st) {
+                return Err(st);
+            }
+        } else {
+            // SAFETY: `parent_ptr` is live.
+            let parent_job = unsafe { process::PsGetProcessJob(parent_ptr.cast()) };
+            if !parent_job.is_null() {
+                // SAFETY: `parent_job` is live while `parent_ptr` is live.
+                if let Some(jr) = unsafe { ObRef::try_new(parent_job.cast()) } {
+                    // SAFETY: both `jr` and `proc_ref` are live.
+                    let st = unsafe { job::assign_process(jr.body(), proc_ref.body()) };
+                    if !nt_success(st) {
+                        return Err(st);
+                    }
+                }
+            }
         }
-    }
-    if let Some((addr, size, ret_len)) = out_teb_addr
-        && addr != 0
-        && size >= size_of::<*mut c_void>()
-    {
-        // SAFETY: per the contract.
-        let _ = unsafe {
-            capture::write(
-                core::ptr::with_exposed_provenance_mut::<*mut c_void>(addr),
-                teb_va,
-                mode,
-            )
-        };
-        if !ret_len.is_null() {
-            // SAFETY: per the contract.
-            let _ = unsafe { capture::write(ret_len, size_of::<*mut c_void>(), mode) };
-        }
-    }
-    if let Some((addr, size, ret_len)) = out_image_info
-        && addr != 0
-        && size >= size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>()
-    {
-        // SAFETY: per the contract.
-        let _ = unsafe {
-            capture::write(
-                core::ptr::with_exposed_provenance_mut::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(
-                    addr,
+
+        // Always create the initial user thread suspended; resume only after
+        // every output buffer and handle has succeeded.
+        // SAFETY: `proc_ref` is a live user process.
+        let (entry, peb_va, stack_reserve, stack_commit, image_info) =
+            match unsafe { process::user_state(proc_ref.body()) } {
+                Some(s) => (
+                    s.entry_va,
+                    s.peb_va,
+                    s.image_info.MaximumStackSize,
+                    s.image_info.CommittedStackSize,
+                    s.image_info,
                 ),
-                image_info,
-                mode,
+                None => return Err(STATUS_UNSUCCESSFUL),
+            };
+        // SAFETY: `proc_ref` is live.
+        let th_ref = unsafe {
+            user::create_thread(
+                proc_ref.body(),
+                entry,
+                peb_va,
+                stack_reserve,
+                stack_commit,
+                true,
+                true,
+            )
+        }?;
+
+        // Read child PID, TID, and TEB VA for output attributes.
+        // SAFETY: `proc_ref` and `th_ref` are live.
+        let (child_pid, child_tid, teb_va) = unsafe {
+            let pid = process::PsGetProcessId(proc_ref.body().cast());
+            let real_tid = crate::ke::thread::object_field::<[u64; 2]>(
+                th_ref.body().cast(),
+                nk_ntabi::thread::CID,
+            )
+            .read()[1];
+            let teb = process::PsGetThreadTeb(th_ref.body().cast());
+            (
+                pid,
+                core::ptr::with_exposed_provenance_mut::<c_void>(real_tid as usize),
+                teb,
             )
         };
-        if !ret_len.is_null() {
+
+        // Populate output attributes, propagating copy-out faults.
+        if let Some((addr, size, ret_len)) = out_client_id
+            && addr != 0
+            && size >= size_of::<CLIENT_ID>()
+        {
+            let cid = CLIENT_ID {
+                UniqueProcess: child_pid,
+                UniqueThread: child_tid,
+            };
             // SAFETY: per the contract.
-            let _ = unsafe {
+            unsafe {
                 capture::write(
-                    ret_len,
-                    size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(),
+                    core::ptr::with_exposed_provenance_mut::<CLIENT_ID>(addr),
+                    cid,
                     mode,
                 )
-            };
+            }?;
+            if !ret_len.is_null() {
+                // SAFETY: per the contract.
+                unsafe { capture::write(ret_len, size_of::<CLIENT_ID>(), mode) }?;
+            }
         }
-    }
+        if let Some((addr, size, ret_len)) = out_teb_addr
+            && addr != 0
+            && size >= size_of::<*mut c_void>()
+        {
+            // SAFETY: per the contract.
+            unsafe {
+                capture::write(
+                    core::ptr::with_exposed_provenance_mut::<*mut c_void>(addr),
+                    teb_va,
+                    mode,
+                )
+            }?;
+            if !ret_len.is_null() {
+                // SAFETY: per the contract.
+                unsafe { capture::write(ret_len, size_of::<*mut c_void>(), mode) }?;
+            }
+        }
+        if let Some((addr, size, ret_len)) = out_image_info
+            && addr != 0
+            && size >= size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>()
+        {
+            // SAFETY: per the contract.
+            unsafe {
+                capture::write(
+                    core::ptr::with_exposed_provenance_mut::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(
+                        addr,
+                    ),
+                    image_info,
+                    mode,
+                )
+            }?;
+            if !ret_len.is_null() {
+                // SAFETY: per the contract.
+                unsafe {
+                    capture::write(
+                        ret_len,
+                        size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(),
+                        mode,
+                    )
+                }?;
+            }
+        }
 
-    // Populate `PS_CREATE_INFO` output fields.
-    if !create_info.is_null() {
-        let out_ci = PsCreateInfo {
-            size: size_of::<PsCreateInfo>(),
-            state: PS_CREATE_SUCCESS,
-            _pad0: 0,
-            output_flags: 0,
-            additional_file_access: 0,
-            file_handle: core::ptr::null_mut(),
-            section_handle: core::ptr::null_mut(),
-            user_process_parameters_native: params_va,
-            user_process_parameters_wow64: 0,
-            current_parameter_flags: 0,
-            peb_address_native: peb_va,
-            peb_address_wow64: 0,
-            _pad1: 0,
-            manifest_address: 0,
-            manifest_size: 0,
-            _pad2: 0,
+        // Populate `PS_CREATE_INFO` output fields.
+        if !create_info.is_null() {
+            let out_ci = PsCreateInfo {
+                size: size_of::<PsCreateInfo>(),
+                state: PS_CREATE_SUCCESS,
+                _pad0: 0,
+                output_flags: 0,
+                additional_file_access: 0,
+                file_handle: core::ptr::null_mut(),
+                section_handle: core::ptr::null_mut(),
+                user_process_parameters_native: params_va,
+                user_process_parameters_wow64: 0,
+                current_parameter_flags: 0,
+                peb_address_native: peb_va,
+                peb_address_wow64: 0,
+                _pad1: 0,
+                manifest_address: 0,
+                manifest_size: 0,
+                _pad2: 0,
+            };
+            // SAFETY: per the contract.
+            unsafe { capture::write(create_info, out_ci, mode) }?;
+        }
+
+        // Open handles to the new process and thread in the caller's handle table.
+        let p_kh = !capture::is_user(mode) || (proc_oa_attrs & OBJ_KERNEL_HANDLE) != 0;
+        let t_kh = !capture::is_user(mode) || (thr_oa_attrs & OBJ_KERNEL_HANDLE) != 0;
+        let p_acc = if process_desired_access == 0 {
+            PROCESS_ALL_ACCESS
+        } else {
+            process_desired_access
         };
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(create_info, out_ci, mode) };
-    }
+        let t_acc = if thread_desired_access == 0 {
+            THREAD_ALL_ACCESS
+        } else {
+            thread_desired_access
+        };
+        // SAFETY: `proc_ref` keeps the process alive.
+        let ph = unsafe {
+            handle::open_with(
+                proc_ref.body(),
+                p_acc,
+                Attributes {
+                    inherit: (proc_oa_attrs & OBJ_INHERIT) != 0,
+                    protect_from_close: false,
+                },
+                p_kh,
+            )
+        }?;
+        // SAFETY: `th_ref` keeps the thread alive.
+        let th = match unsafe {
+            handle::open_with(
+                th_ref.body(),
+                t_acc,
+                Attributes {
+                    inherit: (thr_oa_attrs & OBJ_INHERIT) != 0,
+                    protect_from_close: false,
+                },
+                t_kh,
+            )
+        } {
+            Ok(h) => h,
+            Err(st) => {
+                let _ = handle::close_for(ph, hmode);
+                return Err(st);
+            }
+        };
 
-    // Open handles to the new process and thread in the caller's handle table.
-    let p_kh = !capture::is_user(mode) || (proc_oa_attrs & OBJ_KERNEL_HANDLE) != 0;
-    let t_kh = !capture::is_user(mode) || (thr_oa_attrs & OBJ_KERNEL_HANDLE) != 0;
-    let p_acc = if process_desired_access == 0 {
-        PROCESS_ALL_ACCESS
-    } else {
-        process_desired_access
-    };
-    let t_acc = if thread_desired_access == 0 {
-        THREAD_ALL_ACCESS
-    } else {
-        thread_desired_access
-    };
-    // SAFETY: `proc_ref` keeps the process alive.
-    let ph = match unsafe {
-        handle::open_with(
-            proc_ref.body(),
-            p_acc,
-            Attributes {
-                inherit: (proc_oa_attrs & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            p_kh,
-        )
-    } {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
-    // SAFETY: `th_ref` keeps the thread alive.
-    let th = match unsafe {
-        handle::open_with(
-            th_ref.body(),
-            t_acc,
-            Attributes {
-                inherit: (thr_oa_attrs & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            t_kh,
-        )
-    } {
-        Ok(h) => h,
-        Err(st) => {
+        // SAFETY: per the contract.
+        let wr_p = unsafe { capture::write(process_handle, ph as *mut c_void, mode) };
+        // SAFETY: per the contract.
+        let wr_t = unsafe { capture::write(thread_handle, th as *mut c_void, mode) };
+        if let Err(st) = wr_p.and(wr_t) {
             let _ = handle::close_for(ph, hmode);
+            let _ = handle::close_for(th, hmode);
+            return Err(st);
+        }
+
+        Ok(th_ref)
+    })();
+
+    let th_ref = match setup_res {
+        Ok(t) => t,
+        Err(st) => {
+            // Roll back the partially created process: terminate/reap the
+            // suspended initial thread, close child handles, and detach jobs.
+            // SAFETY: `proc_ref` is a live non-System `EPROCESS`.
+            unsafe { user::mark_process_terminated(proc_ref.body(), STATUS_CANCELLED) };
             return st;
         }
     };
 
-    // SAFETY: per the contract.
-    let wr_p = unsafe { capture::write(process_handle, ph as *mut c_void, mode) };
-    // SAFETY: per the contract.
-    let wr_t = unsafe { capture::write(thread_handle, th as *mut c_void, mode) };
-    if let Err(st) = wr_p.and(wr_t) {
-        let _ = handle::close_for(ph, hmode);
-        let _ = handle::close_for(th, hmode);
-        return st;
+    if !caller_suspended {
+        // SAFETY: `th_ref` is a live suspended `ETHREAD`.
+        unsafe { crate::ke::thread::resume_thread(th_ref.body().cast()) };
     }
-
     STATUS_SUCCESS
 }

@@ -57,6 +57,10 @@ fn run(r: &mut Report, _info: &BootInfo) {
         ),
         ("alpc-hardening", x64::check_alpc_hardening),
         ("registry-hardening", x64::check_registry_hardening),
+        (
+            "process-job-session-hardening",
+            x64::check_process_job_session_hardening,
+        ),
     ];
     for &(name, check) in checks {
         if let Err(why) = check() {
@@ -2741,6 +2745,314 @@ nk_harden_ss_end:
                 let _ = handle::close_for(file_h, nk_ob::handles::Mode::User);
             }
             inner_res
+        })?
+    }
+
+    /// 13. Process creation, job object, and session token hardening:
+    ///     - `Nt*JobObject` enforce per-operation handle access masks.
+    ///     - Job assignment uses atomic CAS, rejects double assignment &
+    ///       terminating processes, and terminates safely with pinned `ObRef`s.
+    ///     - `create_minimal` isolates child primary tokens from parent's
+    ///       token, and `NtSetInformationToken(TokenSessionId)` enforces
+    ///       `TOKEN_ADJUST_SESSIONID`.
+    ///     - `NtCreateUserProcess` enforces `PROCESS_CREATE_PROCESS`,
+    ///       `TOKEN_ASSIGN_PRIMARY`, and `JOB_OBJECT_ASSIGN_PROCESS`.
+    pub fn check_process_job_session_hardening() -> Result<(), &'static str> {
+        use crate::ps::{create as ps_create, job};
+
+        with_attached_proc(b"pjs-hard", |parent_proc| {
+            let ubuf = alloc_user_buf(4096)?;
+
+            // 1. Create a query-only job handle (`JOB_OBJECT_QUERY = 0x0004`)
+            //    and verify assign / set / terminate fail with `STATUS_ACCESS_DENIED`.
+            let job_q_out = ubuf.cast::<*mut c_void>();
+            let st_jq = as_user_mode(|| {
+                // SAFETY: `job_q_out` is mapped user memory.
+                unsafe { job::NtCreateJobObject(job_q_out, 0x0004, core::ptr::null()) }
+            });
+            if st_jq != STATUS_SUCCESS {
+                return Err("NtCreateJobObject(QUERY) failed");
+            }
+            // SAFETY: `job_q_out` was written by `NtCreateJobObject`.
+            let job_q_h = unsafe { *job_q_out };
+
+            let acct_buf = ubuf.wrapping_add(64);
+            let st_q = as_user_mode(|| {
+                // SAFETY: `acct_buf` is mapped user memory.
+                unsafe {
+                    job::NtQueryInformationJobObject(
+                        job_q_h,
+                        1,
+                        acct_buf,
+                        48,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            if st_q != STATUS_SUCCESS {
+                let _ = handle::close_for(job_q_h as u64, nk_ob::handles::Mode::User);
+                return Err("NtQueryInformationJobObject failed on QUERY handle");
+            }
+            let st_assign_deny =
+                as_user_mode(|| job::NtAssignProcessToJobObject(job_q_h, (-1isize) as *mut c_void));
+            let st_set_deny = as_user_mode(|| {
+                // SAFETY: `acct_buf` is mapped user memory.
+                unsafe { job::NtSetInformationJobObject(job_q_h, 4, acct_buf, 4) }
+            });
+            let st_term_deny = as_user_mode(|| job::NtTerminateJobObject(job_q_h, 0));
+            if st_assign_deny != STATUS_ACCESS_DENIED
+                || st_set_deny != STATUS_ACCESS_DENIED
+                || st_term_deny != STATUS_ACCESS_DENIED
+            {
+                let _ = handle::close_for(job_q_h as u64, nk_ob::handles::Mode::User);
+                return Err("query-only job handle allowed mutating operation");
+            }
+
+            // 2. Full-access job + atomic CAS double-assign & terminating-process check.
+            let job_a_out = ubuf.wrapping_add(16).cast::<*mut c_void>();
+            let job_b_out = ubuf.wrapping_add(24).cast::<*mut c_void>();
+            let st_ja = as_user_mode(|| {
+                // SAFETY: mapped user memory.
+                unsafe { job::NtCreateJobObject(job_a_out, 0x001F_001F, core::ptr::null()) }
+            });
+            let st_jb = as_user_mode(|| {
+                // SAFETY: mapped user memory.
+                unsafe { job::NtCreateJobObject(job_b_out, 0x001F_001F, core::ptr::null()) }
+            });
+            if st_ja != STATUS_SUCCESS || st_jb != STATUS_SUCCESS {
+                let _ = handle::close_for(job_q_h as u64, nk_ob::handles::Mode::User);
+                return Err("NtCreateJobObject(ALL) failed");
+            }
+            // SAFETY: written above.
+            let job_a_h = unsafe { *job_a_out };
+            // SAFETY: written above.
+            let job_b_h = unsafe { *job_b_out };
+
+            // Create child process (`create_minimal` clones parent's primary token).
+            // SAFETY: `parent_proc` is live.
+            let child_ref = unsafe { process::create_minimal(b"pjs-chd", parent_proc, false) }
+                .map_err(|_| "create_minimal child failed")?;
+            let child_body = child_ref.body();
+
+            // Open a query-only handle to `child` and verify `NtAssignProcessToJobObject`
+            // rejects it (needs `PROCESS_SET_QUOTA | PROCESS_TERMINATE`).
+            // SAFETY: `child_ref` is live.
+            let ch_q_h = unsafe {
+                handle::open_with(
+                    child_body,
+                    0x0400, // PROCESS_QUERY_INFORMATION only
+                    nk_ob::handles::Attributes {
+                        inherit: false,
+                        protect_from_close: false,
+                    },
+                    false,
+                )
+            }
+            .map_err(|_| "open query child handle failed")?;
+            let st_ch_deny =
+                as_user_mode(|| job::NtAssignProcessToJobObject(job_a_h, ch_q_h as *mut c_void));
+
+            // Open a full handle to `child` and assign to Job A (succeeds), then
+            // Job B (fails with `STATUS_ACCESS_DENIED`).
+            // SAFETY: `child_ref` is live.
+            let ch_all_h = unsafe {
+                handle::open_with(
+                    child_body,
+                    0x001F_FFFF,
+                    nk_ob::handles::Attributes {
+                        inherit: false,
+                        protect_from_close: false,
+                    },
+                    false,
+                )
+            }
+            .map_err(|_| "open all child handle failed")?;
+            let st_ass_a =
+                as_user_mode(|| job::NtAssignProcessToJobObject(job_a_h, ch_all_h as *mut c_void));
+            let st_ass_b =
+                as_user_mode(|| job::NtAssignProcessToJobObject(job_b_h, ch_all_h as *mut c_void));
+
+            // Terminate Job A via `NtTerminateJobObject` (pins member `ObRef`s under lock),
+            // then verify assigning the now-terminated child to Job B fails with
+            // `STATUS_PROCESS_IS_TERMINATING`.
+            let st_term_a = as_user_mode(|| job::NtTerminateJobObject(job_a_h, STATUS_SUCCESS));
+            let st_ass_dead =
+                as_user_mode(|| job::NtAssignProcessToJobObject(job_b_h, ch_all_h as *mut c_void));
+
+            // 3. Session token isolation: changing child's token session ID to 7
+            //    must NOT mutate parent's token session ID (remains 0).
+            // SAFETY: `child_body` and `parent_proc` are live.
+            let (child_tok, parent_tok) = unsafe {
+                (
+                    process::PsReferencePrimaryToken(child_body.cast()).cast::<u8>(),
+                    process::PsReferencePrimaryToken(parent_proc.cast()).cast::<u8>(),
+                )
+            };
+            // SAFETY: `child_tok` is live.
+            let tok_ro_h = unsafe {
+                handle::open_with(
+                    child_tok,
+                    0x0008, // TOKEN_QUERY only (no TOKEN_ADJUST_SESSIONID)
+                    nk_ob::handles::Attributes {
+                        inherit: false,
+                        protect_from_close: false,
+                    },
+                    false,
+                )
+            }
+            .map_err(|_| "open ro token handle failed")?;
+            // SAFETY: `child_tok` is live.
+            let tok_rw_h = unsafe {
+                handle::open_with(
+                    child_tok,
+                    0x0108, // TOKEN_QUERY | TOKEN_ADJUST_SESSIONID
+                    nk_ob::handles::Attributes {
+                        inherit: false,
+                        protect_from_close: false,
+                    },
+                    false,
+                )
+            }
+            .map_err(|_| "open rw token handle failed")?;
+            let sid_buf = ubuf.wrapping_add(128).cast::<u32>();
+            // SAFETY: mapped user memory.
+            unsafe { sid_buf.write(7u32) };
+            let st_tok_deny = as_user_mode(|| {
+                // SAFETY: `sid_buf` is mapped user memory.
+                unsafe {
+                    crate::se::zwtoken::NtSetInformationToken(
+                        tok_ro_h as *mut c_void,
+                        12, // TokenSessionId
+                        sid_buf.cast(),
+                        4,
+                    )
+                }
+            });
+            let st_tok_ok = as_user_mode(|| {
+                // SAFETY: `sid_buf` is mapped user memory.
+                unsafe {
+                    crate::se::zwtoken::NtSetInformationToken(
+                        tok_rw_h as *mut c_void,
+                        12, // TokenSessionId
+                        sid_buf.cast(),
+                        4,
+                    )
+                }
+            });
+            // SAFETY: both tokens are live.
+            let (child_sid, parent_sid) = unsafe {
+                (
+                    crate::se::token::get_session_id(child_tok),
+                    crate::se::token::get_session_id(parent_tok),
+                )
+            };
+            // SAFETY: drop temporary primary-token references.
+            unsafe {
+                object::dereference(child_tok);
+                object::dereference(parent_tok);
+            }
+
+            // 4. `NtCreateUserProcess` must reject restricted parent / job / token
+            //    handles in `PS_ATTRIBUTE_LIST` before creating any process.
+            #[repr(C)]
+            struct AttrEntry {
+                attribute: usize,
+                size: usize,
+                value: usize,
+                return_length: *mut usize,
+            }
+            #[repr(C)]
+            struct TwoAttrList {
+                total_length: usize,
+                a0: AttrEntry,
+                a1: AttrEntry,
+            }
+            let img_w: Vec<u16> = "\\SystemRoot\\System32\\nkt.exe".encode_utf16().collect();
+            let img_dst = ubuf.wrapping_add(512).cast::<u16>();
+            // SAFETY: `ubuf` is 4096 bytes of mapped user memory.
+            unsafe { img_dst.copy_from_nonoverlapping(img_w.as_ptr(), img_w.len()) };
+
+            let out_ph = ubuf.wrapping_add(256).cast::<*mut c_void>();
+            let out_th = ubuf.wrapping_add(264).cast::<*mut c_void>();
+            let list_ptr = ubuf.wrapping_add(1024).cast::<TwoAttrList>();
+            let job_arr_ptr = ubuf.wrapping_add(1200).cast::<usize>();
+            // SAFETY: mapped user memory.
+            unsafe { job_arr_ptr.write(job_q_h.addr()) };
+
+            let run_cup_with = |attr_num: usize, val: usize, sz: usize| -> NTSTATUS {
+                // SAFETY: mapped user memory.
+                unsafe {
+                    list_ptr.write(TwoAttrList {
+                        total_length: size_of::<TwoAttrList>(),
+                        a0: AttrEntry {
+                            attribute: 5, // PS_ATTR_IMAGE_NAME
+                            size: img_w.len() * 2,
+                            value: img_dst.addr(),
+                            return_length: core::ptr::null_mut(),
+                        },
+                        a1: AttrEntry {
+                            attribute: attr_num,
+                            size: sz,
+                            value: val,
+                            return_length: core::ptr::null_mut(),
+                        },
+                    });
+                }
+                as_user_mode(|| {
+                    // SAFETY: user pointers point into mapped `ubuf`.
+                    unsafe {
+                        ps_create::NtCreateUserProcess(
+                            out_ph,
+                            out_th,
+                            0x001F_FFFF,
+                            0x001F_FFFF,
+                            core::ptr::null(),
+                            core::ptr::null(),
+                            0,
+                            0,
+                            core::ptr::null(),
+                            core::ptr::null_mut(),
+                            list_ptr.cast(),
+                        )
+                    }
+                })
+            };
+            let st_cup_par = run_cup_with(0, ch_q_h as usize, size_of::<usize>());
+            let st_cup_tok = run_cup_with(2, tok_ro_h as usize, size_of::<usize>());
+            let st_cup_job = run_cup_with(19, job_arr_ptr.addr(), size_of::<usize>());
+
+            // Clean up all user handles before checking assertions so zero resources leak.
+            let _ = handle::close_for(tok_ro_h, nk_ob::handles::Mode::User);
+            let _ = handle::close_for(tok_rw_h, nk_ob::handles::Mode::User);
+            let _ = handle::close_for(ch_q_h, nk_ob::handles::Mode::User);
+            let _ = handle::close_for(ch_all_h, nk_ob::handles::Mode::User);
+            let _ = handle::close_for(job_q_h as u64, nk_ob::handles::Mode::User);
+            let _ = handle::close_for(job_a_h as u64, nk_ob::handles::Mode::User);
+            let _ = handle::close_for(job_b_h as u64, nk_ob::handles::Mode::User);
+            drop(child_ref);
+
+            if st_ch_deny != STATUS_ACCESS_DENIED {
+                return Err("NtAssignProcessToJobObject accepted query-only process handle");
+            }
+            if st_ass_a != STATUS_SUCCESS || st_ass_b != STATUS_ACCESS_DENIED {
+                return Err("job assignment failed or allowed double assignment");
+            }
+            if st_term_a != STATUS_SUCCESS || st_ass_dead != STATUS_PROCESS_IS_TERMINATING {
+                return Err("job termination or post-termination assign check failed");
+            }
+            if st_tok_deny != STATUS_ACCESS_DENIED || st_tok_ok != STATUS_SUCCESS {
+                return Err("NtSetInformationToken(TokenSessionId) access check failed");
+            }
+            if child_sid != 7 || parent_sid != 0 {
+                return Err("child TokenSessionId mutated parent primary token");
+            }
+            if st_cup_par != STATUS_ACCESS_DENIED
+                || st_cup_tok != STATUS_ACCESS_DENIED
+                || st_cup_job != STATUS_ACCESS_DENIED
+            {
+                return Err("NtCreateUserProcess accepted restricted parent/token/job handle");
+            }
+            Ok(())
         })?
     }
 }

@@ -22,8 +22,15 @@ const OBJ_PERMANENT: u32 = 0x10;
 const OBJ_OPENIF: u32 = 0x80;
 const OBJ_KERNEL_HANDLE: u32 = 0x200;
 
+const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
+const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;
+const JOB_OBJECT_QUERY: u32 = 0x0004;
+const JOB_OBJECT_TERMINATE: u32 = 0x0008;
 const JOB_OBJECT_ALL_ACCESS: u32 = 0x001F_001F;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const PROCESS_TERMINATE: u32 = 0x0001;
+const PROCESS_SET_QUOTA: u32 = 0x0100;
+const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
 
 // `JOBOBJECTINFOCLASS` values (`winnt.h`).
 const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
@@ -179,11 +186,14 @@ pub unsafe extern "C" fn closing(
     }
     let body = object.cast::<u8>();
     let job = body.cast::<Job>();
+    // Snapshot live `ObRef`s WHILE holding `inner.lock()` so `process::deleted`
+    // (which removes the process from `inner.members` before freeing `EPROCESS`)
+    // cannot free any member before `ObRef::try_new` pins it.
     // SAFETY: `body` is a live `Job`.
     let kill_targets = unsafe {
         let g = (*job).inner.lock();
         if (g.extended_limits.basic.limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0 {
-            g.members.clone()
+            snapshot_live_members(&g)
         } else {
             Vec::new()
         }
@@ -216,14 +226,26 @@ fn clone_iocp(inner: &JobInner) -> Option<(ObRef, usize)> {
     unsafe { Some((ObRef::new(ptr), b.key)) }
 }
 
-fn terminate_member_list(job_body: *mut u8, members: &[usize], exit_status: NTSTATUS) {
-    for &proc_addr in members {
+/// Pin every still-live member `EPROCESS` with an `ObRef` while `inner` is locked.
+/// Because `process::deleted` calls `on_process_exit` (which locks `inner` and
+/// removes `EPROCESS`) before freeing the object, every raw pointer in
+/// `inner.members` is guaranteed un-freed while `inner` is held.
+fn snapshot_live_members(inner: &JobInner) -> Vec<ObRef> {
+    let mut out = Vec::with_capacity(inner.members.len());
+    for &proc_addr in &inner.members {
         let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(proc_addr);
-        // SAFETY: try-reference before terminating so concurrent exit can't UAF.
+        // SAFETY: `proc_ptr` cannot be freed while `inner` is locked.
         if let Some(held) = unsafe { ObRef::try_new(proc_ptr) } {
-            // SAFETY: `held` keeps `EPROCESS` alive.
-            unsafe { super::user::mark_process_terminated(held.body(), exit_status) };
+            out.push(held);
         }
+    }
+    out
+}
+
+fn terminate_member_list(job_body: *mut u8, members: &[ObRef], exit_status: NTSTATUS) {
+    for held in members {
+        // SAFETY: `held` keeps `EPROCESS` alive.
+        unsafe { super::user::mark_process_terminated(held.body(), exit_status) };
     }
     let job = job_body.cast::<Job>();
     // SAFETY: `job_body` is live.
@@ -237,23 +259,50 @@ fn terminate_member_list(job_body: *mut u8, members: &[usize], exit_status: NTST
 /// Both `job_body` and `proc_body` must be live referenced objects.
 pub unsafe fn assign_process(job_body: *mut u8, proc_body: *mut u8) -> NTSTATUS {
     // SAFETY: per the contract.
-    let existing = unsafe { super::process::PsGetProcessJob(proc_body.cast()) };
-    if !existing.is_null() {
-        return STATUS_ACCESS_DENIED;
+    if unsafe { super::process::is_terminating(proc_body) } {
+        return STATUS_PROCESS_IS_TERMINATING;
     }
     // SAFETY: per the contract.
     let pid = unsafe { super::process::PsGetProcessId(proc_body.cast()) }.addr();
     let job = job_body.cast::<Job>();
 
-    // Take one reference on `job_body` owned by `EPROCESS.Job`.
-    // SAFETY: `job_body` is live.
-    unsafe { object::reference(job_body) };
-    // SAFETY: `proc_body` is live.
-    unsafe { super::process::set_job_ptr(proc_body, job_body.cast()) };
-
     let iocp = {
+        // Hold `inner` across CAS + member insertion so a racing `on_process_exit`
+        // that takes `EPROCESS.Job` must wait until `proc_body` is inserted into
+        // `inner.members` and will always find and remove it.
         // SAFETY: `job_body` is live.
         let mut inner = unsafe { (*job).inner.lock() };
+
+        // Take one reference on `job_body` owned by `EPROCESS.Job`.
+        // SAFETY: `job_body` is live.
+        unsafe { object::reference(job_body) };
+        // SAFETY: `proc_body` is live.
+        if !unsafe { super::process::try_set_job_ptr(proc_body, job_body.cast()) } {
+            // Process already belongs to a job; undo the reference.
+            // SAFETY: balances the reference taken immediately above.
+            unsafe { object::dereference(job_body) };
+            return STATUS_ACCESS_DENIED;
+        }
+
+        // Re-check termination after publishing `EPROCESS.Job`: if the process
+        // started terminating concurrently, reclaim `EPROCESS.Job` if possible.
+        // SAFETY: `proc_body` is live.
+        if unsafe { super::process::is_terminating(proc_body) } {
+            // SAFETY: `proc_body` is live.
+            let reclaimed = unsafe { super::process::take_job_ptr(proc_body) };
+            if !reclaimed.is_null() {
+                // SAFETY: we reclaimed `EPROCESS.Job`'s reference before `on_process_exit`.
+                unsafe { object::dereference(reclaimed.cast()) };
+                return STATUS_PROCESS_IS_TERMINATING;
+            }
+            // `on_process_exit` already took `EPROCESS.Job` and is waiting for
+            // `inner`; insert so `on_process_exit` removes us symmetrically.
+            inner.members.push(proc_body.expose_provenance());
+            inner.member_pids.push(pid);
+            inner.total_processes = inner.total_processes.saturating_add(1);
+            return STATUS_PROCESS_IS_TERMINATING;
+        }
+
         inner.members.push(proc_body.expose_provenance());
         inner.member_pids.push(pid);
         inner.total_processes = inner.total_processes.saturating_add(1);
@@ -482,7 +531,7 @@ pub extern "C" fn NtAssignProcessToJobObject(
     let (job_ref, _) = match handle::reference_for(
         job_handle as u64,
         Some(&raw const object::JOB_TYPE),
-        0,
+        JOB_OBJECT_ASSIGN_PROCESS,
         hmode,
     ) {
         Ok(r) => r,
@@ -491,7 +540,7 @@ pub extern "C" fn NtAssignProcessToJobObject(
     let (proc_ref, _) = match handle::reference_for(
         process_handle as u64,
         Some(&raw const object::PROCESS_TYPE),
-        0,
+        PROCESS_SET_QUOTA | PROCESS_TERMINATE,
         hmode,
     ) {
         Ok(r) => r,
@@ -521,12 +570,15 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
             return STATUS_ACCESS_DENIED;
         }
         // SAFETY: `jp` is a live `Job` owned by the current process.
-        unsafe { ObRef::new(jp.cast()) }
+        match unsafe { ObRef::try_new(jp.cast()) } {
+            Some(r) => r,
+            None => return STATUS_ACCESS_DENIED,
+        }
     } else {
         match handle::reference_for(
             job_handle as u64,
             Some(&raw const object::JOB_TYPE),
-            0,
+            JOB_OBJECT_QUERY,
             capture::handle_mode(mode),
         ) {
             Ok((r, _)) => r,
@@ -664,7 +716,7 @@ pub unsafe extern "C" fn NtSetInformationJobObject(
     let (job_ref, _) = match handle::reference_for(
         job_handle as u64,
         Some(&raw const object::JOB_TYPE),
-        0,
+        JOB_OBJECT_SET_ATTRIBUTES,
         capture::handle_mode(mode),
     ) {
         Ok(r) => r,
@@ -727,7 +779,7 @@ pub unsafe extern "C" fn NtSetInformationJobObject(
                 let (port_ref, _) = match handle::reference_for(
                     assoc.completion_port as u64,
                     Some(&raw const object::IO_COMPLETION_TYPE),
-                    0,
+                    IO_COMPLETION_MODIFY_STATE,
                     capture::handle_mode(mode),
                 ) {
                     Ok(r) => r,
@@ -756,15 +808,16 @@ pub extern "C" fn NtTerminateJobObject(job_handle: *mut c_void, exit_status: NTS
     let (job_ref, _) = match handle::reference_for(
         job_handle as u64,
         Some(&raw const object::JOB_TYPE),
-        0,
+        JOB_OBJECT_TERMINATE,
         capture::handle_mode(mode),
     ) {
         Ok(r) => r,
         Err(st) => return st,
     };
     let job = job_ref.body().cast::<Job>();
+    // Pin member `EPROCESS` references while holding `inner.lock()`.
     // SAFETY: `job_ref` keeps `Job` alive.
-    let members = unsafe { (*job).inner.lock().members.clone() };
+    let members = unsafe { snapshot_live_members(&(*job).inner.lock()) };
     terminate_member_list(job_ref.body(), &members, exit_status);
     STATUS_SUCCESS
 }

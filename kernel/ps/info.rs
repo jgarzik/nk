@@ -442,6 +442,18 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             STATUS_SUCCESS
         }
         PROCESS_SESSION_INFORMATION_CLASS => {
+            if capture::is_user(mode) {
+                let ok = crate::se::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                );
+                if ok == 0 {
+                    return STATUS_PRIVILEGE_NOT_HELD;
+                }
+            }
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
