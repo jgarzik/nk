@@ -14,9 +14,10 @@ use super::key_of;
 use crate::ex::work;
 use crate::ke::{Rank, SpinLock, wait};
 use crate::ob::{handle, object};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicI32, Ordering};
 use nk_cm::notify::{self, Watch, Watches};
 use nk_cm::{Hive, KeyId};
@@ -27,8 +28,34 @@ use nk_ntabi::status::{
     STATUS_NOTIFY_ENUM_DIR, STATUS_PENDING,
 };
 
-/// How a watcher is told: each part may be absent (0).
-#[derive(Clone, Copy)]
+/// Heap-allocated synchronous watch state shared between `WATCHES` and the
+/// waiting thread so early termination of the waiter can never leave `WATCHES`
+/// holding a dangling stack `KEVENT` pointer.
+struct SyncNotify {
+    ev: UnsafeCell<KEVENT>,
+    status: AtomicI32,
+}
+
+// SAFETY: `KEVENT` synchronization is mediated by the kernel dispatcher lock.
+unsafe impl Sync for SyncNotify {}
+// SAFETY: `SyncNotify` may be signaled and dropped from any thread.
+unsafe impl Send for SyncNotify {}
+
+impl SyncNotify {
+    fn new() -> Arc<Self> {
+        // SAFETY: `KEVENT` is a POD struct initialized immediately below.
+        let ev = unsafe { core::mem::zeroed() };
+        let s = Arc::new(Self {
+            ev: UnsafeCell::new(ev),
+            status: AtomicI32::new(STATUS_PENDING),
+        });
+        // SAFETY: freshly allocated `KEVENT` before sharing.
+        unsafe { wait::KeInitializeEvent(s.ev.get(), 0, 0) };
+        s
+    }
+}
+
+/// How a watcher is told: each part may be absent (0 / None).
 struct Telling {
     /// The caller's `IO_STATUS_BLOCK` (for async watches).
     status_block: usize,
@@ -37,10 +64,9 @@ struct Telling {
     /// The caller's `WORK_QUEUE_ITEM`, and the queue it goes on.
     work_item: usize,
     queue: u32,
-    /// Stack-resident `KEVENT` and status slot for synchronous watches
-    /// (`asynchronous == 0`); not an object-manager object.
-    sync_event: usize,
-    sync_status: usize,
+    /// Heap-allocated `KEVENT` and status slot for synchronous watches
+    /// (`asynchronous == 0`).
+    sync: Option<Arc<SyncNotify>>,
 }
 
 static WATCHES: SpinLock<Watches<Telling>> = SpinLock::new(Rank::RegistryWatches, Watches::new());
@@ -75,9 +101,8 @@ unsafe fn tell(telling: Telling, status: NTSTATUS) {
     // SAFETY: per the contract. The work item and sync event are signalled
     // last: their waiters may free the rest.
     unsafe {
-        if telling.sync_status != 0 {
-            let slot = core::ptr::with_exposed_provenance::<AtomicI32>(telling.sync_status);
-            (*slot).store(status, Ordering::Release);
+        if let Some(ref sync) = telling.sync {
+            sync.status.store(status, Ordering::Release);
         }
         if telling.status_block != 0 {
             core::ptr::with_exposed_provenance_mut::<IO_STATUS_BLOCK>(telling.status_block)
@@ -91,9 +116,8 @@ unsafe fn tell(telling: Telling, status: NTSTATUS) {
             wait::KeSetEvent(event.cast(), 0, 0);
             object::dereference(event);
         }
-        if telling.sync_event != 0 {
-            let event = core::ptr::with_exposed_provenance_mut::<KEVENT>(telling.sync_event);
-            wait::KeSetEvent(event, 0, 0);
+        if let Some(ref sync) = telling.sync {
+            wait::KeSetEvent(sync.ev.get(), 0, 0);
         }
         if telling.work_item != 0 {
             work::ExQueueWorkItem(
@@ -246,11 +270,7 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
         }
     };
     if asynchronous == 0 {
-        let mut sync_event = MaybeUninit::<KEVENT>::uninit();
-        let sync_status = AtomicI32::new(STATUS_PENDING);
-        // SAFETY: stack-resident `KEVENT` initialised before registration and
-        // kept alive until `wait_as` returns (after `tell` signals it).
-        unsafe { wait::KeInitializeEvent(sync_event.as_mut_ptr(), 0, 0) };
+        let sync = SyncNotify::new();
         let watch = Watch {
             key: held.key().index(),
             owner: held.body().addr(),
@@ -261,8 +281,7 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
                 event: event.expose_provenance(),
                 work_item: 0,
                 queue: 0,
-                sync_event: sync_event.as_mut_ptr().expose_provenance(),
-                sync_status: (&raw const sync_status).expose_provenance(),
+                sync: Some(sync.clone()),
             },
         };
         if WATCHES.lock().add(watch).is_err() {
@@ -272,9 +291,15 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
             }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        // SAFETY: `sync_event` is initialised and live until `tell` signals it.
-        let _ = unsafe { wait::wait_as(Some(sync_event.as_mut_ptr().cast()), None, mode, false) };
-        let final_status = sync_status.load(Ordering::Acquire);
+        // SAFETY: `sync` is heap-allocated and kept alive by `Arc` even if
+        // `wait_as` returns early on thread termination before `tell` fires.
+        let wait_st = unsafe { wait::wait_as(Some(sync.ev.get().cast()), None, mode, false) };
+        let final_status = sync.status.load(Ordering::Acquire);
+        let final_status = if final_status == STATUS_PENDING && wait_st != 0 {
+            wait_st as NTSTATUS
+        } else {
+            final_status
+        };
         if !status_block.is_null() {
             let iosb = IO_STATUS_BLOCK {
                 Status: final_status,
@@ -298,8 +323,7 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
             work_item: work_item.expose_provenance(),
             // A `WORK_QUEUE_TYPE`, passed in a pointer's place.
             queue: queue.addr() as u32,
-            sync_event: 0,
-            sync_status: 0,
+            sync: None,
         },
     };
     let added = WATCHES.lock().add(watch);

@@ -126,14 +126,17 @@ pub unsafe extern "C" fn KeSetTimer2(
         ));
     };
     let timer = timer.cast::<Timer2>();
-    // SAFETY: per the contract.
+    // SAFETY: per the contract. When no callback was registered (`UserTimer2`
+    // and callback-less `KTIMER2`), pass a null DPC so `ke::timer::expire`
+    // never touches `(*timer).dpc` after releasing the timer's lock, allowing
+    // `ke::timer::cancel_and_settle` to retire the object safely.
     unsafe {
-        timer::KeSetTimerEx(
-            &raw mut (*timer).timer,
-            due_time,
-            period_ms,
-            &raw mut (*timer).dpc,
-        )
+        let dpc = if (&raw const (*timer).dpc.DeferredContext).read().is_null() {
+            core::ptr::null_mut()
+        } else {
+            &raw mut (*timer).dpc
+        };
+        timer::KeSetTimerEx(&raw mut (*timer).timer, due_time, period_ms, dpc)
     }
 }
 
@@ -222,6 +225,31 @@ pub fn self_test() -> Result<u32, &'static str> {
     result?;
     if CALLS.load(Ordering::Acquire) != calls {
         return Err("a cancelled timer went on calling its callback");
+    }
+    // Exercise `TIMER_TYPE` (`UserTimer2`) deletion while timers expire across
+    // ticks: `timer2_deleted` must settle any in-flight expiry before `ob`
+    // frees the body.
+    for i in 0u32..32 {
+        let mut h: *mut c_void = core::ptr::null_mut();
+        // SAFETY: stack handle pointer in kernel mode.
+        let st = unsafe {
+            crate::svc::zw::ZwCreateTimer2(&raw mut h, none, core::ptr::null(), 8, 0x001F_0003)
+        };
+        if st != 0 || h.is_null() {
+            return Err("ZwCreateTimer2 failed in timer2 self-test");
+        }
+        let due: i64 = -10_000; // 1 ms relative
+        let period: i64 = if i % 2 == 0 { 10_000 } else { 0 };
+        // SAFETY: `h` is a live `TIMER_TYPE` handle.
+        let st = unsafe { crate::svc::zw::ZwSetTimer2(h, &raw const due, &raw const period, none) };
+        if st != 0 {
+            let _ = crate::svc::zw::ZwClose(h);
+            return Err("ZwSetTimer2 failed in timer2 self-test");
+        }
+        if i % 4 == 0 {
+            nap();
+        }
+        let _ = crate::svc::zw::ZwClose(h);
     }
     Ok(calls)
 }

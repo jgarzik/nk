@@ -408,14 +408,17 @@ pub struct UserTimer2 {
     timer: KTIMER2,
 }
 
-/// `TIMER_TYPE`'s delete procedure: cancel the underlying `KTIMER2`.
+/// `TIMER_TYPE`'s delete procedure: cancel the underlying `KTIMER2` and wait
+/// out any in-flight expiry on another processor before `ob` frees the body.
 ///
 /// # Safety
 /// `body` is a `UserTimer2` with zero remaining references.
 pub unsafe extern "C" fn timer2_deleted(body: *mut c_void) {
-    // SAFETY: per the contract.
+    // SAFETY: `UserTimer2` starts with `Timer2` -> `KTIMER` initialized with a
+    // null callback (so `KeSetTimer2` passes no DPC), and refcount is 0 so
+    // nothing can re-arm it.
     unsafe {
-        timer2::KeCancelTimer2(body.cast::<KTIMER2>(), core::ptr::null_mut());
+        crate::ke::timer::cancel_and_settle(body.cast::<nk_ntabi::ke::KTIMER>());
     }
 }
 
