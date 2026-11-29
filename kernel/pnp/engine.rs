@@ -36,7 +36,7 @@ use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
 use nk_pnp::assign::{self, Claims};
 use nk_pnp::connection::{Delivery, Source, connection_data};
-use nk_pnp::resources::{Partial, Requirements, ResourceList, TYPE_INTERRUPT};
+use nk_pnp::resources::{INTERRUPT_MESSAGE, Partial, Requirements, ResourceList, TYPE_INTERRUPT};
 use nk_pnp::{database, ids, relations};
 
 /// `DO_BUS_ENUMERATED_DEVICE`: the device was reported by a bus driver.
@@ -832,9 +832,23 @@ fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
         "its resource requirements are malformed",
     );
     let requirements = Requirements::parse(filtered).ok_or(invalid)?;
-    let boot: Vec<Partial> = ResourceList::parse(&found.boot)
+    let mut boot: Vec<Partial> = ResourceList::parse(&found.boot)
         .map(|(list, _)| list.partials().cloned().collect())
         .unwrap_or_default();
+    let wants_line_interrupt = requirements.lists.iter().any(|list| {
+        list.descriptors
+            .iter()
+            .any(|d| d.kind == TYPE_INTERRUPT && d.flags & INTERRUPT_MESSAGE == 0)
+    });
+    let pci_routed_irq =
+        if requirements.interface == nk_pnp::prt::INTERFACE_TYPE_PCI_BUS && wants_line_interrupt {
+            route_pci_interrupt(found)
+        } else {
+            None
+        };
+    if let Some(irq) = pci_routed_irq {
+        nk_pnp::prt::apply_routed_gsi(&mut boot, irq.gsi);
+    }
     // Its ancestors do not stand in its way, nor what was kept for it.
     let pdo = found.pdo;
     let exempt = |holder: usize| node::is_at_or_above(holder, pdo);
@@ -864,7 +878,16 @@ fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
             translated.push(partial.clone());
             continue;
         }
-        match translate_interrupt(partial) {
+        let pci_irq = if !partial.is_message() {
+            pci_routed_irq.filter(|irq| {
+                partial
+                    .as_interrupt()
+                    .is_some_and(|(_, _, vector, _)| vector == irq.gsi)
+            })
+        } else {
+            None
+        };
+        match translate_interrupt(partial, pci_irq) {
             Ok((resources, partials, vector)) => {
                 given.interrupts.extend(resources);
                 given.vectors.push(vector);
@@ -929,10 +952,95 @@ fn delivery(resource: &io::interrupt::Resource) -> Option<Delivery> {
     })
 }
 
+/// Resolve a PCI device's INTx interrupt line to an APIC Global System Interrupt
+/// (GSI) by reading its PCI configuration `InterruptPin` (`0x3D`) and evaluating
+/// ACPI `_PRT` on its parent bridge (swizzling across PCI-to-PCI bridges when
+/// needed). Supports both direct-GSI `_PRT` entries (`Source = 0`) and PCI
+/// Interrupt Link Device entries (`Source = "<link>"`, evaluated via
+/// `IOCTL_ACPI_EVAL_METHOD_EX("<link>._CRS")`).
+fn route_pci_interrupt(found: &Node) -> Option<nk_pnp::prt::PrtIrq> {
+    use nk_pnp::prt::{PrtIrq, PrtRoute};
+    if found.address == u32::MAX {
+        return None;
+    }
+    // SAFETY: `found.pdo` is a live device object in the PnP tree; called at
+    // `PASSIVE_LEVEL` under the PnP engine mutex.
+    let mut pin = unsafe { query::pci_interrupt_pin(found.pdo as *mut DEVICE_OBJECT) }?;
+    let mut slot = ((found.address >> 16) & 0x1F) as u8;
+    let mut parent = found.parent;
+    for _ in 0..16 {
+        if parent == 0 {
+            return None;
+        }
+        // SAFETY: `parent` is a live ancestor PDO in the PnP tree; at `PASSIVE_LEVEL`.
+        let prt = unsafe { query::acpi_eval_method(parent as *mut DEVICE_OBJECT, *b"_PRT") };
+        if let Some(prt) = prt
+            && let Some(route) = nk_pnp::prt::lookup_route(&prt, slot, pin)
+        {
+            let irq = match route {
+                PrtRoute::Direct(gsi) => Some(PrtIrq {
+                    gsi,
+                    edge: false,
+                    active_low: crate::arch::level_line_polarity()
+                        == crate::hal::interrupt::Polarity::Low,
+                }),
+                PrtRoute::Link { source, index } => {
+                    let trimmed = source.trim_start_matches('\\');
+                    let rel = alloc::format!("{trimmed}._CRS");
+                    // SAFETY: `parent` and its ACPI ancestor `gp` are live device objects
+                    // in the PnP tree; called at `PASSIVE_LEVEL` under the engine mutex.
+                    // Try evaluating relative to `parent` first, then under the parent ACPI
+                    // scope (`\` / `\_SB.` / `\_SB.PCI0.`) on the ACPI root stack.
+                    let crs = unsafe {
+                        query::acpi_eval_method_ex(parent as *mut DEVICE_OBJECT, &rel).or_else(
+                            || {
+                                let gp = node::get(parent)?.parent;
+                                if gp == 0 {
+                                    return None;
+                                }
+                                let gp_dev = gp as *mut DEVICE_OBJECT;
+                                let candidates = [
+                                    alloc::format!("\\{trimmed}._CRS"),
+                                    alloc::format!("\\_SB.{trimmed}._CRS"),
+                                    alloc::format!("\\_SB.PCI0.{trimmed}._CRS"),
+                                ];
+                                candidates
+                                    .iter()
+                                    .find_map(|p| query::acpi_eval_method_ex(gp_dev, p))
+                            },
+                        )
+                    };
+                    crs.and_then(|bytes| nk_pnp::prt::parse_crs_irq(&bytes, index))
+                }
+            };
+            if let Some(irq) = irq {
+                kprintln!(
+                    "pnp: {}: PCI slot {slot} INT{} -> ACPI _PRT GSI {} ({}, {})",
+                    found.instance,
+                    (b'A' + pin - 1) as char,
+                    irq.gsi,
+                    if irq.edge { "edge" } else { "level" },
+                    if irq.active_low { "low" } else { "high" },
+                );
+                return Some(irq);
+            }
+        }
+        let parent_node = node::get(parent)?;
+        if parent_node.address == u32::MAX || parent_node.parent == 0 {
+            return None;
+        }
+        pin = nk_pnp::prt::swizzle_pin(pin, slot)?;
+        slot = ((parent_node.address >> 16) & 0x1F) as u8;
+        parent = parent_node.parent;
+    }
+    None
+}
+
 /// Give a raw interrupt a vector. Returns what `io::interrupt` is told
 /// of it, the translated descriptors, and the vector to give back.
 fn translate_interrupt(
     partial: &Partial,
+    pci_irq: Option<nk_pnp::prt::PrtIrq>,
 ) -> Result<(Vec<io::interrupt::Resource>, Vec<Partial>, u32), NTSTATUS> {
     use crate::hal::interrupt::{self as hal, Line, Polarity, Raw, Trigger};
     let (_, count, number, raw_affinity) =
@@ -941,6 +1049,20 @@ fn translate_interrupt(
     let shared = partial.share == nk_pnp::resources::SHARE_SHARED;
     let raw = if message {
         Raw::Messages(u32::from(count))
+    } else if let Some(irq) = pci_irq {
+        Raw::Line(Line {
+            gsi: irq.gsi,
+            trigger: if irq.edge {
+                Trigger::Edge
+            } else {
+                Trigger::Level
+            },
+            polarity: if irq.active_low {
+                Polarity::Low
+            } else {
+                Polarity::High
+            },
+        })
     } else {
         // An ISA interrupt signals as firmware says; any other line as
         // its descriptor says, which names the trigger and leaves the

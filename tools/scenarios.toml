@@ -1481,3 +1481,4 @@ paths = [
 cmdline = "test=net.ndis.boot"
 registry = ["storage", "crypto", "net"]
 nic = "e1000"
+net_peer = "ndis-echo"

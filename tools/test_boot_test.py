@@ -230,6 +230,22 @@ class Qmp(unittest.TestCase):
             session.close()
             t.join(timeout=2.0)
 
+    def test_eth_frame_roundtrip_pads_short_frames(self):
+        a, b = socket.socketpair()
+        stop = threading.Event()
+        try:
+            a.settimeout(1.0)
+            b.settimeout(1.0)
+            pong = boot_test.make_ndis_pong_frame()
+            boot_test.send_eth_frame(a, pong)
+            got = boot_test.recv_eth_frame(b, stop, time.monotonic() + 2.0)
+            self.assertEqual(len(got), 60)
+            self.assertEqual(got[:len(pong)], pong)
+            self.assertEqual(got[len(pong):], bytes(60 - len(pong)))
+        finally:
+            a.close()
+            b.close()
+
 
 if __name__ == "__main__":
     unittest.main()

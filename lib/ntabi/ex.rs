@@ -187,6 +187,9 @@ pub const NORMAL_WORK_QUEUE: u32 = 3;
 pub const BACKGROUND_WORK_QUEUE: u32 = 4;
 pub const REAL_TIME_WORK_QUEUE: u32 = 5;
 pub const SUPER_CRITICAL_WORK_QUEUE: u32 = 6;
+/// Base of Windows 10's custom-priority work queues (`CustomPriorityWorkQueue + priority`,
+/// where `priority` is `0..32`).
+pub const CUSTOM_PRIORITY_WORK_QUEUE: u32 = 32;
 
 /// The queues NK keeps: critical, delayed and hypercritical, numbered
 /// as their `WORK_QUEUE_TYPE`.
@@ -194,14 +197,26 @@ pub const WORK_QUEUES: usize = 3;
 
 /// The queue that serves a `WORK_QUEUE_TYPE`: critical, delayed and
 /// hypercritical their own; normal and background the delayed one; real
-/// time the hypercritical; supercritical the critical. `None` for a
-/// value Windows does not define.
+/// time the hypercritical; supercritical the critical; and Windows 10's
+/// `CustomPriorityWorkQueue + priority` (`32..64`) mapped by priority to
+/// the nearest of NK's three queues. `None` for a value Windows does not
+/// define.
 pub const fn work_queue(queue_type: u32) -> Option<usize> {
     Some(match queue_type {
         CRITICAL_WORK_QUEUE | DELAYED_WORK_QUEUE | HYPER_CRITICAL_WORK_QUEUE => queue_type as usize,
         NORMAL_WORK_QUEUE | BACKGROUND_WORK_QUEUE => DELAYED_WORK_QUEUE as usize,
         REAL_TIME_WORK_QUEUE => HYPER_CRITICAL_WORK_QUEUE as usize,
         SUPER_CRITICAL_WORK_QUEUE => CRITICAL_WORK_QUEUE as usize,
+        q if q >= CUSTOM_PRIORITY_WORK_QUEUE && q < CUSTOM_PRIORITY_WORK_QUEUE + 32 => {
+            let prio = q - CUSTOM_PRIORITY_WORK_QUEUE;
+            if prio <= 12 {
+                DELAYED_WORK_QUEUE as usize
+            } else if prio <= 14 {
+                CRITICAL_WORK_QUEUE as usize
+            } else {
+                HYPER_CRITICAL_WORK_QUEUE as usize
+            }
+        }
         _ => return None,
     })
 }
@@ -289,6 +304,24 @@ mod tests {
         for queue_type in 0..=SUPER_CRITICAL_WORK_QUEUE {
             assert!(work_queue(queue_type).is_some_and(|q| q < WORK_QUEUES));
         }
+    }
+
+    #[test]
+    fn custom_priority_work_queues_map_by_priority() {
+        // Windows 10 `CustomPriorityWorkQueue = 32` encodes priority 0..31.
+        assert_eq!(work_queue(32 + 8), Some(DELAYED_WORK_QUEUE as usize));
+        assert_eq!(work_queue(32 + 13), Some(CRITICAL_WORK_QUEUE as usize));
+        assert_eq!(
+            work_queue(32 + 15),
+            Some(HYPER_CRITICAL_WORK_QUEUE as usize)
+        );
+        assert_eq!(
+            work_queue(32 + 31),
+            Some(HYPER_CRITICAL_WORK_QUEUE as usize)
+        );
+        // Out of range around the custom-priority band remains invalid.
+        assert_eq!(work_queue(31), None);
+        assert_eq!(work_queue(64), None);
     }
 
     #[test]

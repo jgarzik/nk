@@ -64,6 +64,7 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -347,6 +348,91 @@ def run_serial2_peer(directory, stop_event, errors):
         s.close()
 
 
+NET_GUEST_MAC = bytes.fromhex("525400123456")
+NET_PEER_MAC = bytes.fromhex("525400aabbcc")
+NET_NDIS_ETHERTYPE = b"\x88\xb5"
+NET_NDIS_PING = b"NK-NDIS-PING-01"
+NET_NDIS_PONG = b"NK-NDIS-PONG-01"
+
+
+def recv_eth_frame(sock, stop_event, deadline):
+    """Read one 4-byte big-endian length-prefixed Ethernet frame from QEMU's
+    `-netdev stream` Unix socket. Returns `None` on EOF, stop, or deadline."""
+    def recv_n(n):
+        buf = bytearray()
+        while len(buf) < n:
+            if stop_event.is_set() or time.monotonic() >= deadline:
+                return None
+            try:
+                chunk = sock.recv(n - len(buf))
+            except TimeoutError:
+                continue
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    hdr = recv_n(4)
+    if hdr is None:
+        return None
+    length = struct.unpack(">I", hdr)[0]
+    if length == 0 or length > 65536:
+        raise ValueError(f"invalid Ethernet frame length {length}")
+    return recv_n(length)
+
+
+def send_eth_frame(sock, frame):
+    """Write one 4-byte big-endian length-prefixed Ethernet frame to QEMU's
+    `-netdev stream` Unix socket, padding short frames to 60 bytes."""
+    if len(frame) < 60:
+        frame = frame + bytes(60 - len(frame))
+    sock.sendall(struct.pack(">I", len(frame)) + frame)
+
+
+def make_ndis_pong_frame():
+    return NET_GUEST_MAC + NET_PEER_MAC + NET_NDIS_ETHERTYPE + NET_NDIS_PONG
+
+
+def run_ndis_echo_peer(directory, stop_event, errors):
+    """Host raw-Ethernet peer for `net_peer = "ndis-echo"`. Waits for a custom
+    EtherType 0x88B5 ping frame from the guest e1000 NIC and replies with a
+    distinct pong frame."""
+    try:
+        s = _connect_unix(directory, "net.sock", timeout=30.0)
+    except (OSError, TimeoutError) as e:
+        if not stop_event.is_set():
+            errors.append(f"ndis-echo peer failed to connect: {e}")
+        return
+    seen = []
+    replied = False
+    try:
+        s.settimeout(0.2)
+        deadline = time.monotonic() + TIMEOUT
+        while not stop_event.is_set() and time.monotonic() < deadline:
+            frame = recv_eth_frame(s, stop_event, deadline)
+            if frame is None:
+                break
+            seen.append(f"rx len={len(frame)} dst={frame[0:6].hex()} src={frame[6:12].hex()} type={frame[12:14].hex()}")
+            if (
+                len(frame) >= 14 + len(NET_NDIS_PING)
+                and frame[0:6] == NET_PEER_MAC
+                and frame[6:12] == NET_GUEST_MAC
+                and frame[12:14] == NET_NDIS_ETHERTYPE
+                and frame[14:14 + len(NET_NDIS_PING)] == NET_NDIS_PING
+            ):
+                send_eth_frame(s, make_ndis_pong_frame())
+                seen.append("tx ndis-pong")
+                replied = True
+    except (OSError, ValueError) as e:
+        if not stop_event.is_set():
+            errors.append(f"ndis-echo peer I/O error: {e}")
+    finally:
+        (directory / "net-peer.log").write_text("\n".join(seen) + ("\n" if seen else ""))
+        s.close()
+    if not replied and not errors:
+        errors.append(f"ndis-echo peer did not receive expected guest ping (frames={len(seen)})")
+
+
 class QmpSession:
     """Persistent QMP connection supporting command replies and async events
     (such as `DEVICE_DELETED`) for host-driven USB hotplug scenarios.
@@ -468,13 +554,14 @@ def handle_qmp_marker(session, line, errors, actions):
 
 
 def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
-         serial2=False, hotplug=False, nic=None, memory=None):
+         serial2=False, hotplug=False, nic=None, net_peer=None, memory=None):
     """Run QEMU in `directory` (which holds esp.img, vars.fd and, for a
     scenario with a disk, data.img). Returns
     (timed_out, marks, host_errors)."""
     proc, timed_out, marks, host_errors = None, 0, [], []
     stop_event = threading.Event()
     peer_thread = None
+    net_thread = None
     qmp_queue = []
     qmp_cond = threading.Condition()
     qmp_thread = None
@@ -498,6 +585,11 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                     target=run_serial2_peer, args=(directory, stop_event, host_errors), daemon=True,
                 )
                 peer_thread.start()
+            if net_peer == "ndis-echo":
+                net_thread = threading.Thread(
+                    target=run_ndis_echo_peer, args=(directory, stop_event, host_errors), daemon=True,
+                )
+                net_thread.start()
             if hotplug:
                 def qmp_worker():
                     try:
@@ -559,6 +651,8 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                 reader.join()
                 if peer_thread:
                     peer_thread.join(timeout=5)
+                if net_thread:
+                    net_thread.join(timeout=5)
                 if qmp_thread:
                     qmp_thread.join(timeout=5)
         if hotplug and not qmp_actions and not host_errors and not timed_out:
@@ -630,11 +724,12 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         serial2 = bool(sc.get("serial2", False))
         hotplug = bool(sc.get("hotplug", False))
         nic = sc.get("nic")
+        net_peer = sc.get("net_peer")
         memory = sc.get("memory")
         timed_out, marks, host_errors = boot(
             arch, smp_of(sc), directory, interactive, disk=disk,
             usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
-            nic=nic, memory=memory,
+            nic=nic, net_peer=net_peer, memory=memory,
         )
         if interactive:
             passed = True
@@ -655,7 +750,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
             timed_out, marks, host_errors = boot(
                 arch, smp_of(sc), directory, interactive, disk=disk,
                 usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
-                nic=nic, memory=memory,
+                nic=nic, net_peer=net_peer, memory=memory,
             )
             text = (directory / "serial.log").read_text(errors="replace")
         log = judge.Log(text)

@@ -891,6 +891,54 @@ pub fn module_named(name: &str) -> Option<Module> {
     MODULES.lock().named(name.as_bytes())
 }
 
+/// Resolve an exported symbol by name from a loaded driver/library image
+/// (following forwarders to already-loaded modules or the kernel).
+pub fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
+    fn walk(module: &Module, symbol: Symbol<'_>, hops: usize) -> Option<u64> {
+        // SAFETY: called under `serialised`, so loaded modules stay mapped.
+        let image = unsafe { view(module) };
+        let exports = Exports::parse(image, module.exports).ok()??;
+        let entry = match symbol {
+            Symbol::Name(n) => exports.by_name(n),
+            Symbol::Ordinal(o) => exports.by_ordinal(u32::from(o)),
+        };
+        match entry.ok()?? {
+            Export::Rva(rva) => Some(module.base + u64::from(rva)),
+            Export::Forward(forward) => {
+                if hops == MAX_FORWARDS {
+                    return None;
+                }
+                let (stem, target) = forward_target(forward)?;
+                let next_sym = match target.strip_prefix(b"#") {
+                    Some(digits) => {
+                        Symbol::Ordinal(core::str::from_utf8(digits).ok()?.parse().ok()?)
+                    }
+                    None => Symbol::Name(target),
+                };
+                if [&b"ntoskrnl"[..], b"hal"]
+                    .iter()
+                    .any(|kernel| kernel.eq_ignore_ascii_case(stem))
+                {
+                    return match next_sym {
+                        Symbol::Name(n) => export::resolve(KERNEL_NAME, n),
+                        Symbol::Ordinal(o) => export::resolve_ordinal(KERNEL_NAME, o),
+                    };
+                }
+                let next = MODULES
+                    .lock()
+                    .with_stem(stem)
+                    .filter(|m| !m.unloading && (m.library || m.exports.size != 0))?;
+                walk(&next, next_sym, hops + 1)
+            }
+        }
+    }
+
+    serialised(|| {
+        let module = MODULES.lock().named(module_name.as_bytes())?;
+        walk(&module, Symbol::Name(name), 0)
+    })
+}
+
 /// The image `address` is in: the kernel's own or a loaded driver's.
 pub fn module_containing(address: u64) -> Option<Module> {
     MODULES.lock().containing(address)
