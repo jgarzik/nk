@@ -241,6 +241,97 @@ def _fsck_partition(path, start, length, label):
     return None
 
 
+MARVIN32_SEED = 0x82EF_4D88_7A4E_55C5
+
+
+def _regf_checksum(block: bytes) -> int:
+    words = struct.unpack_from("<127I", block, 0)
+    xor_sum = 0
+    for w in words:
+        xor_sum ^= w
+    if xor_sum == 0:
+        return 1
+    if xor_sum == 0xFFFF_FFFF:
+        return 0xFFFF_FFFE
+    return xor_sum
+
+
+def _marvin32(data: bytes, seed: int = MARVIN32_SEED) -> int:
+    lo = seed & 0xFFFF_FFFF
+    hi = (seed >> 32) & 0xFFFF_FFFF
+
+    def mix(p: int, q: int) -> tuple[int, int]:
+        q ^= p
+        p = ((p << 20) | (p >> 12)) & 0xFFFF_FFFF
+        p = (p + q) & 0xFFFF_FFFF
+        q = ((q << 9) | (q >> 23)) & 0xFFFF_FFFF
+        q ^= p
+        p = ((p << 27) | (p >> 5)) & 0xFFFF_FFFF
+        p = (p + q) & 0xFFFF_FFFF
+        q = ((q << 19) | (q >> 13)) & 0xFFFF_FFFF
+        return p, q
+
+    full = len(data) & ~3
+    for off in range(0, full, 4):
+        lo = (lo + struct.unpack_from("<I", data, off)[0]) & 0xFFFF_FFFF
+        lo, hi = mix(lo, hi)
+
+    tail = data[full:]
+    if len(tail) == 0:
+        final_word = 0x0000_0080
+    elif len(tail) == 1:
+        final_word = 0x0000_8000 | tail[0]
+    elif len(tail) == 2:
+        final_word = 0x0080_0000 | tail[0] | (tail[1] << 8)
+    else:
+        final_word = 0x8000_0000 | tail[0] | (tail[1] << 8) | (tail[2] << 16)
+
+    lo = (lo + final_word) & 0xFFFF_FFFF
+    lo, hi = mix(lo, hi)
+    lo, hi = mix(lo, hi)
+    return lo | (hi << 32)
+
+
+def verify_hvle_log(log_bytes: bytes) -> bool:
+    """Return True iff `log_bytes` is a valid Windows 10 HvLE transaction log
+    with valid base-block checksum, entry framing, and Marvin32 Hash1/Hash2."""
+    if len(log_bytes) < 1024 or log_bytes[:4] != b"regf":
+        return False
+    seq1, seq2 = struct.unpack_from("<II", log_bytes, 4)
+    if seq1 == 0 or seq1 != seq2:
+        return False
+    if struct.unpack_from("<I", log_bytes, 0x1C)[0] != 6:
+        return False
+    if struct.unpack_from("<I", log_bytes, 0x1FC)[0] != _regf_checksum(log_bytes[:512]):
+        return False
+    entry = log_bytes[512:]
+    if len(entry) < 512 or entry[:4] != b"HvLE":
+        return False
+    size, _flags, seq_num, bins_size, dirty_count = struct.unpack_from("<IIIII", entry, 4)
+    if (
+        size < 40
+        or (size % 512) != 0
+        or size > len(entry)
+        or seq_num == 0
+        or bins_size == 0
+        or (bins_size % 4096) != 0
+    ):
+        return False
+    hash1, hash2 = struct.unpack_from("<QQ", entry, 24)
+    if hash1 != _marvin32(entry[40:size]) or hash2 != _marvin32(entry[:32]):
+        return False
+    desc_end = 40 + dirty_count * 8
+    if desc_end > size:
+        return False
+    payload_total = 0
+    for i in range(dirty_count):
+        off, length = struct.unpack_from("<II", entry, 40 + i * 8)
+        if (off % 4096) != 0 or (length % 4096) != 0 or length == 0 or off + length > bins_size:
+            return False
+        payload_total += length
+    return desc_end + payload_total <= size
+
+
 def verify(path, expect):
     """Compare the image with `expect` (a member of CHECKS). Returns the
     problems found; none means it passed."""
@@ -262,33 +353,22 @@ def verify(path, expect):
         if len(sys_hiv) < 8192 or sys_hiv[:4] != b"regf":
             problems.append("FAT disk: SYSTEM hive is truncated or missing regf signature")
             return problems
-        words = struct.unpack_from("<127I", sys_hiv, 0)
-        xor_sum = 0
-        for w in words:
-            xor_sum ^= w
-        if xor_sum == 0:
-            xor_sum = 1
-        elif xor_sum == 0xFFFF_FFFF:
-            xor_sum = 0xFFFF_FFFE
+        xor_sum = _regf_checksum(sys_hiv[:512])
         stored_sum = struct.unpack_from("<I", sys_hiv, 0x1FC)[0]
         seq1, seq2 = struct.unpack_from("<II", sys_hiv, 4)
         if stored_sum != xor_sum:
             problems.append(f"FAT disk: SYSTEM hive bad checksum ({stored_sum:#x} != {xor_sum:#x})")
         if seq1 != seq2 or seq1 < 2:
             problems.append(f"FAT disk: SYSTEM hive was not cleanly flushed (seq1={seq1}, seq2={seq2})")
-        # Verify at least one Windows 10 HvLE transaction log (.LOG1 or .LOG2) exists and is valid.
+        # Verify at least one Windows 10 HvLE transaction log (.LOG1 or .LOG2)
+        # exists and passes base-block checksum + Marvin32 Hash1/Hash2 checks.
         found_hvle = False
         for log_name in ("SYSTEM.LOG1", "SYSTEM.LOG2"):
             try:
                 log_bytes = _mtools("mtype", "-i", volume, f"::Windows/System32/Config/{log_name}")
             except subprocess.CalledProcessError:
                 continue
-            if (
-                len(log_bytes) >= 1024
-                and log_bytes[:4] == b"regf"
-                and struct.unpack_from("<I", log_bytes, 0x1C)[0] == 6
-                and log_bytes[512:516] == b"HvLE"
-            ):
+            if verify_hvle_log(log_bytes):
                 found_hvle = True
                 break
         if not found_hvle:

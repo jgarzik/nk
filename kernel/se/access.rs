@@ -16,7 +16,7 @@ use nk_ntabi::se::{
 };
 use nk_ntabi::status::*;
 use nk_se::access::{GenericMapping, Outcome, Request, Status, access_check};
-use nk_se::privilege::{privilege_check, single_privilege_check};
+use nk_se::privilege::privilege_check;
 use nk_se::token::{Luid, Privilege, SE_PRIVILEGE_USED_FOR_ACCESS, Token};
 
 /// Pool tag of privilege sets, Windows' own (`SePr`).
@@ -510,8 +510,9 @@ pub unsafe extern "C" fn SePrivilegeCheck(
         let Some((control, mut privileges)) = copied_set(required) else {
             return 0;
         };
+        let snap = token::snapshot(token::effective_body(subject));
         let held = privilege_check(
-            token::effective(subject),
+            &snap,
             impersonation_level(subject),
             control,
             &mut privileges,
@@ -528,18 +529,19 @@ pub unsafe extern "C" fn SePrivilegeCheck(
 /// [`SeSinglePrivilegeCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-sesingleprivilegecheck):
 /// whether the calling thread's subject holds one privilege, enabled.
 pub extern "C" fn SeSinglePrivilegeCheck(privilege: LUID, access_mode: i8) -> u8 {
+    if access_mode == KERNEL_MODE {
+        return 1;
+    }
     // SAFETY: an all-zero subject context is a valid value.
     let mut subject: SECURITY_SUBJECT_CONTEXT = unsafe { core::mem::zeroed() };
     let subject = &raw mut subject;
     // SAFETY: a local, captured for as long as it is used.
     unsafe {
         token::SeCaptureSubjectContext(subject);
-        let held = single_privilege_check(
-            token::effective(subject),
-            impersonation_level(subject),
-            luid_of(privilege),
-            access_mode == KERNEL_MODE,
-        );
+        let imp_ok = impersonation_level(subject)
+            .is_none_or(|lvl| lvl >= nk_se::token::SECURITY_IMPERSONATION);
+        let held =
+            imp_ok && token::privilege_enabled(token::effective_body(subject), luid_of(privilege));
         token::SeReleaseSubjectContext(subject);
         u8::from(held)
     }

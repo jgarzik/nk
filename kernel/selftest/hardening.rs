@@ -56,6 +56,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
             x64::check_multithread_terminate_and_handles,
         ),
         ("alpc-hardening", x64::check_alpc_hardening),
+        ("registry-hardening", x64::check_registry_hardening),
     ];
     for &(name, check) in checks {
         if let Err(why) = check() {
@@ -2516,5 +2517,230 @@ nk_harden_ss_end:
         let _ = zw::ZwClose(port_a);
         let _ = zw::ZwClose(port_b);
         res
+    }
+
+    /// 12. Registry hive hardening: `SeRestorePrivilege` on `NtLoadKey2`/`NtUnloadKey2`,
+    ///     `SeBackupPrivilege` + `FILE_WRITE_DATA` on `NtSaveKey`, exact mount-root
+    ///     check on `NtUnloadKey2`, and live `NtAdjustPrivilegesToken` toggling.
+    pub fn check_registry_hardening() -> Result<(), &'static str> {
+        use crate::cm;
+        use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES};
+        use nk_se::token::{SE_BACKUP_PRIVILEGE, SE_PRIVILEGE_ENABLED, SE_RESTORE_PRIVILEGE};
+
+        with_attached_proc(b"reg-hard", |_proc| {
+            let ubuf = alloc_user_buf(4096)?;
+            // Write `\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control` into user memory.
+            let reg_w: Vec<u16> = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control"
+                .encode_utf16()
+                .collect();
+            let file_w: Vec<u16> = "\\SystemRoot\\System32\\Config\\NONEXISTENT"
+                .encode_utf16()
+                .collect();
+            // SAFETY: `ubuf` is 4096 bytes of mapped user memory.
+            let (oa_reg, oa_file) = unsafe {
+                let reg_dst = ubuf.add(256).cast::<u16>();
+                reg_dst.copy_from_nonoverlapping(reg_w.as_ptr(), reg_w.len());
+                let file_dst = ubuf.add(512).cast::<u16>();
+                file_dst.copy_from_nonoverlapping(file_w.as_ptr(), file_w.len());
+
+                let us_reg = ubuf.add(128).cast::<UNICODE_STRING>();
+                us_reg.write(UNICODE_STRING {
+                    Length: (reg_w.len() * 2) as u16,
+                    MaximumLength: (reg_w.len() * 2) as u16,
+                    Buffer: reg_dst,
+                });
+                let us_file = ubuf.add(160).cast::<UNICODE_STRING>();
+                us_file.write(UNICODE_STRING {
+                    Length: (file_w.len() * 2) as u16,
+                    MaximumLength: (file_w.len() * 2) as u16,
+                    Buffer: file_dst,
+                });
+
+                let oa_reg = ubuf.cast::<OBJECT_ATTRIBUTES>();
+                oa_reg.write(OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: us_reg,
+                    Attributes: 0x40,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+                let oa_file = ubuf.add(64).cast::<OBJECT_ATTRIBUTES>();
+                oa_file.write(OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: us_file,
+                    Attributes: 0x40,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+                (oa_reg, oa_file)
+            };
+
+            // 1. Without `SeRestorePrivilege` enabled, UserMode `NtLoadKey2` and
+            //    `NtUnloadKey2` must return `STATUS_PRIVILEGE_NOT_HELD`.
+            let st_load = as_user_mode(|| {
+                // SAFETY: `oa_reg` and `oa_file` are mapped user memory.
+                unsafe { cm::hive::NtLoadKey2(oa_reg, oa_file, 0) }
+            });
+            if st_load != STATUS_PRIVILEGE_NOT_HELD {
+                return Err("NtLoadKey2 succeeded without SeRestorePrivilege");
+            }
+            let st_unload = as_user_mode(|| {
+                // SAFETY: `oa_reg` is mapped user memory.
+                unsafe { cm::hive::NtUnloadKey2(oa_reg, 0) }
+            });
+            if st_unload != STATUS_PRIVILEGE_NOT_HELD {
+                return Err("NtUnloadKey2 succeeded without SeRestorePrivilege");
+            }
+
+            // 2. Open key with KEY_READ and a read-only file handle (FILE_READ_DATA).
+            let key_out = ubuf.wrapping_add(800).cast::<*mut c_void>();
+            let st_open_k = as_user_mode(|| {
+                // SAFETY: valid user pointers.
+                unsafe { cm::NtOpenKey(key_out, 0x0002_0019, oa_reg) }
+            });
+            if st_open_k != STATUS_SUCCESS {
+                return Err("NtOpenKey(Control) failed");
+            }
+            // SAFETY: `key_out` was written by `NtOpenKey`.
+            let key_h = unsafe { *key_out };
+
+            // Create a dummy FILE_OBJECT handle with FILE_READ_DATA only (no FILE_WRITE_DATA).
+            let mut file_h: u64 = 0;
+            if let Ok((fh, _)) = crate::io::file::open(&crate::io::file::OpenRequest {
+                desired_access: 0x0001, // FILE_READ_DATA only
+                requestor_mode: USER_MODE,
+                ..crate::io::file::OpenRequest::new("\\Device\\Null")
+            }) {
+                file_h = fh;
+            }
+
+            // 3. Without `SeBackupPrivilege` enabled, UserMode `NtSaveKey` fails
+            //    with `STATUS_PRIVILEGE_NOT_HELD`.
+            let st_save_nopriv = as_user_mode(|| cm::hive::NtSaveKey(key_h, file_h as *mut c_void));
+            if st_save_nopriv != STATUS_PRIVILEGE_NOT_HELD {
+                let _ = handle::close_for(key_h as u64, nk_ob::handles::Mode::User);
+                if file_h != 0 {
+                    let _ = handle::close_for(file_h, nk_ob::handles::Mode::User);
+                }
+                return Err("NtSaveKey did not require SeBackupPrivilege");
+            }
+
+            // 4. Enable `SeBackupPrivilege` & `SeRestorePrivilege` via
+            //    `NtAdjustPrivilegesToken`, verify both checks, then restore.
+            #[repr(C)]
+            struct TwoPrivs {
+                count: u32,
+                p0: LUID_AND_ATTRIBUTES,
+                p1: LUID_AND_ATTRIBUTES,
+            }
+            let enable_req = TwoPrivs {
+                count: 2,
+                p0: LUID_AND_ATTRIBUTES {
+                    Luid: LUID {
+                        LowPart: SE_BACKUP_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                },
+                p1: LUID_AND_ATTRIBUTES {
+                    Luid: LUID {
+                        LowPart: SE_RESTORE_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                },
+            };
+            let disable_req = TwoPrivs {
+                count: 2,
+                p0: LUID_AND_ATTRIBUTES {
+                    Luid: LUID {
+                        LowPart: SE_BACKUP_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    Attributes: 0,
+                },
+                p1: LUID_AND_ATTRIBUTES {
+                    Luid: LUID {
+                        LowPart: SE_RESTORE_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    Attributes: 0,
+                },
+            };
+            // SAFETY: valid kernel buffer passed in `KernelMode` to adjust token.
+            let st_adj = unsafe {
+                crate::se::zwtoken::NtAdjustPrivilegesToken(
+                    (-4isize) as *mut c_void,
+                    0,
+                    (&raw const enable_req).cast(),
+                    0,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                )
+            };
+            if st_adj != STATUS_SUCCESS {
+                let _ = handle::close_for(key_h as u64, nk_ob::handles::Mode::User);
+                if file_h != 0 {
+                    let _ = handle::close_for(file_h, nk_ob::handles::Mode::User);
+                }
+                return Err("NtAdjustPrivilegesToken enable failed");
+            }
+
+            let inner_res = (|| -> Result<(), &'static str> {
+                // With `SeBackupPrivilege` enabled, a read-only file handle must
+                // still be rejected with `STATUS_ACCESS_DENIED`.
+                if file_h != 0 {
+                    let st_save_ro =
+                        as_user_mode(|| cm::hive::NtSaveKey(key_h, file_h as *mut c_void));
+                    if st_save_ro != STATUS_ACCESS_DENIED {
+                        return Err("NtSaveKey accepted read-only file handle");
+                    }
+                }
+
+                // With `SeRestorePrivilege` enabled, `NtUnloadKey2` on a live
+                // unmounted key must return `STATUS_INVALID_PARAMETER` and keep
+                // the key intact!
+                let st_unload_nonmount = as_user_mode(|| {
+                    // SAFETY: `oa_reg` is mapped user memory.
+                    unsafe { cm::hive::NtUnloadKey2(oa_reg, 0) }
+                });
+                if st_unload_nonmount != STATUS_INVALID_PARAMETER {
+                    return Err("NtUnloadKey2 did not reject unmounted key");
+                }
+                // Verify `Control` key is still alive and openable.
+                let verify_out = ubuf.wrapping_add(832).cast::<*mut c_void>();
+                let st_verify = as_user_mode(|| {
+                    // SAFETY: valid user pointers.
+                    unsafe { cm::NtOpenKey(verify_out, 0x0002_0019, oa_reg) }
+                });
+                if st_verify != STATUS_SUCCESS {
+                    return Err("NtUnloadKey2 deleted unmounted Control key");
+                }
+                // SAFETY: `verify_out` was written by `NtOpenKey`.
+                let verify_h = unsafe { *verify_out };
+                let _ = handle::close_for(verify_h as u64, nk_ob::handles::Mode::User);
+                Ok(())
+            })();
+
+            // Restore SYSTEM token privileges to their default disabled state.
+            // SAFETY: valid kernel buffer.
+            let _ = unsafe {
+                crate::se::zwtoken::NtAdjustPrivilegesToken(
+                    (-4isize) as *mut c_void,
+                    0,
+                    (&raw const disable_req).cast(),
+                    0,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                )
+            };
+            let _ = handle::close_for(key_h as u64, nk_ob::handles::Mode::User);
+            if file_h != 0 {
+                let _ = handle::close_for(file_h, nk_ob::handles::Mode::User);
+            }
+            inner_res
+        })?
     }
 }

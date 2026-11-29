@@ -244,7 +244,8 @@ pub unsafe extern "C" fn NtQueryInformationToken(
                 Err(status) => status,
             };
         }
-        match token_information_buffer(token::of(source.body()), class, buffer as u64) {
+        let snap = token::snapshot(source.body());
+        match token_information_buffer(&snap, class, buffer as u64) {
             Err(_) => STATUS_INVALID_INFO_CLASS,
             Ok(answer) => {
                 if let Err(status) =
@@ -327,31 +328,110 @@ pub unsafe extern "C" fn NtOpenThreadToken(
     }
 }
 
-/// `NtAdjustPrivilegesToken`: enable or disable privileges on `token_handle`.
-/// NK's SYSTEM token holds all privileges enabled.
+/// `NtAdjustPrivilegesToken`: enable or disable privileges held by `token_handle`.
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAdjustPrivilegesToken(
     token_handle: *mut c_void,
-    _disable_all_privileges: u8,
-    _new_state: *const c_void,
-    _buffer_length: u32,
-    _previous_state: *mut c_void,
+    disable_all_privileges: u8,
+    new_state: *const c_void,
+    buffer_length: u32,
+    previous_state: *mut c_void,
     return_length: *mut u32,
 ) -> NTSTATUS {
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const STATUS_NOT_ALL_ASSIGNED: NTSTATUS = 0x0000_0106;
+    const MAX_PRIVS: usize = 64;
+
     let mode = crate::svc::capture::mode();
-    if let Err(st) = referenced(token_handle, &object::TOKEN_TYPE) {
-        return st;
+    let (source, granted) = match referenced(token_handle, &object::TOKEN_TYPE) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    if crate::svc::capture::is_user(mode) {
+        if (granted & TOKEN_ADJUST_PRIVILEGES) == 0 {
+            return STATUS_ACCESS_DENIED;
+        }
+        if !previous_state.is_null() && (granted & TOKEN_QUERY) == 0 {
+            return STATUS_ACCESS_DENIED;
+        }
     }
+
+    let mut reqs: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
+    if disable_all_privileges == 0 {
+        if new_state.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        // SAFETY: per the contract.
+        let count = match unsafe { crate::svc::capture::read(new_state.cast::<u32>(), mode) } {
+            Ok(c) => c as usize,
+            Err(st) => return st,
+        };
+        if count > MAX_PRIVS {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let entries_ptr = new_state
+            .cast::<u8>()
+            .wrapping_add(4)
+            .cast::<nk_ntabi::se::LUID_AND_ATTRIBUTES>();
+        for i in 0..count {
+            // SAFETY: per the contract; `capture::read` probes user addresses.
+            let la = match unsafe { crate::svc::capture::read(entries_ptr.add(i), mode) } {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            let luid = u64::from(la.Luid.LowPart) | (u64::from(la.Luid.HighPart as u32) << 32);
+            reqs.push((luid, la.Attributes));
+        }
+    }
+
+    // SAFETY: `source` is a live `TOKEN_TYPE` object.
+    let (prev, all_assigned) =
+        unsafe { token::adjust_privileges(source.body(), disable_all_privileges != 0, &reqs) };
+
+    let needed =
+        (4 + prev.len() * core::mem::size_of::<nk_ntabi::se::LUID_AND_ATTRIBUTES>()) as u32;
     if !return_length.is_null() {
         // SAFETY: per the contract.
-        let wr = unsafe { crate::svc::capture::write(return_length, 0u32, mode) };
-        if let Err(st) = wr {
+        if let Err(st) = unsafe { crate::svc::capture::write(return_length, needed, mode) } {
             return st;
         }
     }
-    STATUS_SUCCESS
+    if !previous_state.is_null() {
+        if buffer_length < needed {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe {
+            crate::svc::capture::write(previous_state.cast::<u32>(), prev.len() as u32, mode)
+        } {
+            return st;
+        }
+        let out_ptr = previous_state
+            .cast::<u8>()
+            .wrapping_add(4)
+            .cast::<nk_ntabi::se::LUID_AND_ATTRIBUTES>();
+        for (i, &(luid, attrs)) in prev.iter().enumerate() {
+            let la = nk_ntabi::se::LUID_AND_ATTRIBUTES {
+                Luid: nk_ntabi::se::LUID {
+                    LowPart: luid as u32,
+                    HighPart: (luid >> 32) as i32,
+                },
+                Attributes: attrs,
+            };
+            // SAFETY: per the contract.
+            if let Err(st) = unsafe { crate::svc::capture::write(out_ptr.add(i), la, mode) } {
+                return st;
+            }
+        }
+    }
+    if all_assigned {
+        STATUS_SUCCESS
+    } else {
+        STATUS_NOT_ALL_ASSIGNED
+    }
 }
 
 /// `NtSetInformationToken`: update mutable token fields (`TokenSessionId` = 12,

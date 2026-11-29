@@ -366,6 +366,43 @@ impl Hive {
         Ok(())
     }
 
+    /// Overlay all keys, values, metadata, and security descriptors from a
+    /// pre-validated staging hive `src` (rooted at `src_root`) onto `under`.
+    pub fn graft(&mut self, under: KeyId, src: &Hive, src_root: KeyId) -> Result<(), Error> {
+        let _ = self.live(under)?;
+        let src_start = src.live(src_root)?;
+        self.keys
+            .try_reserve(src.keys.len())
+            .map_err(|_| Error::NoMemory)?;
+
+        let copy_node = |dst_hive: &mut Hive, dst: KeyId, src_key: &Key| -> Result<(), Error> {
+            dst_hive.set_class(dst, &src_key.class)?;
+            dst_hive.set_security(dst, &src_key.security)?;
+            dst_hive.set_last_write(dst, src_key.last_write)?;
+            dst_hive.set_link(dst, src_key.link)?;
+            for val in &src_key.values {
+                dst_hive.set_value(dst, &val.name, val.kind, &val.data)?;
+            }
+            dst_hive.raise_longest(dst, src_key.longest)?;
+            Ok(())
+        };
+
+        copy_node(self, under, &src.keys[src_start])?;
+        let mut stack = Vec::new();
+        stack.try_reserve(16).map_err(|_| Error::NoMemory)?;
+        stack.push((under, src_start));
+        while let Some((dst_parent, src_parent)) = stack.pop() {
+            for &src_child in &src.keys[src_parent].children {
+                let child_key = &src.keys[src_child];
+                let dst_child = self.subkey_or_new(dst_parent, &child_key.name)?;
+                copy_node(self, dst_child, child_key)?;
+                stack.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                stack.push((dst_child, src_child));
+            }
+        }
+        Ok(())
+    }
+
     fn child(&self, key: usize, name: &[u16]) -> Option<usize> {
         self.keys[key]
             .children

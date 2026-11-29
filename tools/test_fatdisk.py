@@ -85,5 +85,46 @@ class FatDisk(unittest.TestCase):
         self.assertNotEqual(fatdisk.verify(path, "fat-unchanged"), [])
 
 
+class HvleVerification(unittest.TestCase):
+    def _build_valid_log(self) -> bytearray:
+        import struct
+
+        base = bytearray(512)
+        base[0:4] = b"regf"
+        struct.pack_into("<II", base, 4, 2, 2)
+        struct.pack_into("<I", base, 0x1C, 6)
+        struct.pack_into("<I", base, 0x1FC, fatdisk._regf_checksum(bytes(base)))
+
+        payload = b"\x5A" * 4096
+        raw_len = 40 + 8 + len(payload)
+        entry_size = (raw_len + 511) & ~511
+        entry = bytearray(entry_size)
+        entry[0:4] = b"HvLE"
+        struct.pack_into("<IIIII", entry, 4, entry_size, 0, 2, 4096, 1)
+        struct.pack_into("<II", entry, 40, 0, 4096)
+        entry[48 : 48 + len(payload)] = payload
+        hash1 = fatdisk._marvin32(bytes(entry[40:entry_size]))
+        struct.pack_into("<Q", entry, 24, hash1)
+        hash2 = fatdisk._marvin32(bytes(entry[:32]))
+        struct.pack_into("<Q", entry, 32, hash2)
+        return base + entry
+
+    def test_valid_hvle_passes_and_corrupt_hashes_fail(self):
+        good = self._build_valid_log()
+        self.assertTrue(fatdisk.verify_hvle_log(bytes(good)))
+
+        bad_checksum = bytearray(good)
+        bad_checksum[0x1FC] ^= 0x01
+        self.assertFalse(fatdisk.verify_hvle_log(bytes(bad_checksum)))
+
+        bad_hash1 = bytearray(good)
+        bad_hash1[512 + 48] ^= 0x80
+        self.assertFalse(fatdisk.verify_hvle_log(bytes(bad_hash1)))
+
+        bad_hash2 = bytearray(good)
+        bad_hash2[512 + 32] ^= 0x01
+        self.assertFalse(fatdisk.verify_hvle_log(bytes(bad_hash2)))
+
+
 if __name__ == "__main__":
     unittest.main()

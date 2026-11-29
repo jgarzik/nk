@@ -30,7 +30,7 @@ use nk_ntabi::status::*;
 use nk_se::information::{Information, QueryError, token_information};
 use nk_se::token::{
     ADMINISTRATORS, Privilege, SE_CHANGE_NOTIFY_PRIVILEGE, SE_GROUP_ENABLED,
-    SE_GROUP_USE_FOR_DENY_ONLY, SidAndAttributes, Token, TokenType,
+    SE_GROUP_USE_FOR_DENY_ONLY, SE_PRIVILEGE_ENABLED, SidAndAttributes, Token, TokenType,
 };
 
 /// Magic tag identifying a real kernel `TOKEN_TYPE` object body.
@@ -46,6 +46,9 @@ struct TokenBody {
     /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
     /// and `ps::session::set_process_session`.
     session_id: AtomicU32,
+    /// Bitmask of currently enabled privileges (bit `1u64 << luid` for
+    /// `luid < 64`), updated atomically by `NtAdjustPrivilegesToken`.
+    enabled_privileges: AtomicU64,
     token: Token,
 }
 
@@ -90,6 +93,12 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
     token.token_id = allocate_luid();
     token.modified_id = allocate_luid();
     let initial_session = token.session_id;
+    let mut enabled_mask = 0u64;
+    for p in &token.privileges {
+        if p.luid < 64 && (p.attributes & SE_PRIVILEGE_ENABLED) != 0 {
+            enabled_mask |= 1u64 << p.luid;
+        }
+    }
     let body = object::create(&object::TOKEN_TYPE, size_of::<TokenBody>())?;
     // SAFETY: a fresh object of `TokenBody` size, which the pool aligns
     // to 16 bytes; nothing else has it yet.
@@ -97,6 +106,7 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
         body.cast::<TokenBody>().write(TokenBody {
             magic: MAGIC_REAL,
             session_id: AtomicU32::new(initial_session),
+            enabled_privileges: AtomicU64::new(enabled_mask),
             token,
         });
     }
@@ -202,6 +212,97 @@ pub unsafe fn set_session_id(body: *mut u8, session_id: u32) {
             .session_id
             .store(session_id, Ordering::Release);
     }
+}
+
+/// Atomically check whether `luid` is currently enabled in a real `TOKEN_TYPE`
+/// object (reflecting live `NtAdjustPrivilegesToken` updates).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn privilege_enabled(body: *mut u8, luid: u64) -> bool {
+    // SAFETY: per the contract.
+    let tb = unsafe { &*body.cast::<TokenBody>() };
+    if luid < 64 {
+        (tb.enabled_privileges.load(Ordering::Acquire) & (1u64 << luid)) != 0
+    } else {
+        tb.token.privilege_enabled(luid)
+    }
+}
+
+/// Build a cloned `Token` snapshot from `body` reflecting its live atomic
+/// `session_id` and `enabled_privileges`.
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn snapshot(body: *mut u8) -> Token {
+    // SAFETY: per the contract.
+    let tb = unsafe { &*body.cast::<TokenBody>() };
+    let mut tok = tb.token.clone();
+    tok.session_id = tb.session_id.load(Ordering::Acquire);
+    let mask = tb.enabled_privileges.load(Ordering::Acquire);
+    for p in &mut tok.privileges {
+        if p.luid < 64 {
+            if (mask & (1u64 << p.luid)) != 0 {
+                p.attributes |= SE_PRIVILEGE_ENABLED;
+            } else {
+                p.attributes &= !SE_PRIVILEGE_ENABLED;
+            }
+        }
+    }
+    tok
+}
+
+/// Adjust privileges on a real `TOKEN_TYPE` object (`NtAdjustPrivilegesToken`).
+/// Returns `(changed_previous_states, all_requested_were_held)`.
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn adjust_privileges(
+    body: *mut u8,
+    disable_all: bool,
+    reqs: &[(u64, u32)],
+) -> (alloc::vec::Vec<(u64, u32)>, bool) {
+    // SAFETY: per the contract.
+    let tb = unsafe { &*body.cast::<TokenBody>() };
+    let mut prev = alloc::vec::Vec::new();
+    let mut all_assigned = true;
+
+    if disable_all {
+        let old = tb.enabled_privileges.swap(0, Ordering::AcqRel);
+        for p in &tb.token.privileges {
+            if p.luid < 64 && (old & (1u64 << p.luid)) != 0 {
+                prev.push((p.luid, p.attributes | SE_PRIVILEGE_ENABLED));
+            }
+        }
+        return (prev, true);
+    }
+
+    for &(luid, attrs) in reqs {
+        let Some(held) = tb.token.privileges.iter().find(|p| p.luid == luid) else {
+            all_assigned = false;
+            continue;
+        };
+        if luid >= 64 {
+            continue;
+        }
+        let bit = 1u64 << luid;
+        let enable = (attrs & SE_PRIVILEGE_ENABLED) != 0;
+        let old_mask = if enable {
+            tb.enabled_privileges.fetch_or(bit, Ordering::AcqRel)
+        } else {
+            tb.enabled_privileges.fetch_and(!bit, Ordering::AcqRel)
+        };
+        let was_enabled = (old_mask & bit) != 0;
+        if was_enabled != enable {
+            let old_attrs = if was_enabled {
+                held.attributes | SE_PRIVILEGE_ENABLED
+            } else {
+                held.attributes & !SE_PRIVILEGE_ENABLED
+            };
+            prev.push((luid, old_attrs));
+        }
+    }
+    (prev, all_assigned)
 }
 
 /// Parse a `SID_AND_ATTRIBUTES_HASH` into `(entry_0, rest)`. Returns `None`
@@ -440,6 +541,19 @@ unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut u8, *mut u8)
     }
 }
 
+/// The live token object body a captured subject acts with: the client's if
+/// it has one, else the primary.
+///
+/// # Safety
+/// `context` is a captured subject context, not released.
+pub unsafe fn effective_body(context: *const SECURITY_SUBJECT_CONTEXT) -> *mut u8 {
+    // SAFETY: per the contract.
+    unsafe {
+        let (client, primary) = tokens(context);
+        if client.is_null() { primary } else { client }
+    }
+}
+
 /// The token a captured subject acts with: the client's if it has one,
 /// else the primary.
 ///
@@ -448,10 +562,7 @@ unsafe fn tokens(context: *const SECURITY_SUBJECT_CONTEXT) -> (*mut u8, *mut u8)
 /// are referenced for as long as the result is used.
 pub unsafe fn effective<'a>(context: *const SECURITY_SUBJECT_CONTEXT) -> &'a Token {
     // SAFETY: per the contract.
-    unsafe {
-        let (client, primary) = tokens(context);
-        of(if client.is_null() { primary } else { client })
-    }
+    unsafe { of(effective_body(context)) }
 }
 
 /// [`SeCaptureSubjectContextEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-secapturesubjectcontextex):
@@ -675,7 +786,8 @@ pub unsafe fn duplicate(
     effective_only: bool,
 ) -> Option<*mut u8> {
     // SAFETY: per the contract.
-    create(unsafe { of(source) }.duplicate(new_type, level, effective_only))
+    let snap = unsafe { snapshot(source) };
+    create(snap.duplicate(new_type, level, effective_only))
 }
 
 /// Pool tag of what a token query hands out, Windows' own (`Se  `).
