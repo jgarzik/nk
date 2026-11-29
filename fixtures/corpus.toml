@@ -79,6 +79,12 @@ url = "https://msdl.microsoft.com/download/symbols/dxgkrnl.sys/0448A9FF3aa000/dx
 sha256 = "cd0c9a90caa674f6a260b4d5c9c942fdba95c13ad1fae730da0a60c79c86a1e7"
 
 [[binary]]
+file = "e1g6032e.sys"
+version = "8.4.13.0"
+url = "https://msdl.microsoft.com/download/symbols/e1g6032e.sys/4BA92DC024080/e1g6032e.sys"
+sha256 = "3b0a51e1fc4d5bd3e7ec182799ad712aeeaf1dcd761d7e98bec8a0a67f7334af"
+
+[[binary]]
 file = "fastfat.sys"
 version = "10.0.19041.1826"
 url = "https://msdl.microsoft.com/download/symbols/fastfat.sys/473D1B046c000/fastfat.sys"

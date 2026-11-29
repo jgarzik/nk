@@ -165,9 +165,9 @@ def disk_devices(arch, disk):
     raise ValueError(f"unknown disk {disk!r}")
 
 
-def extra_devices(arch, usb=None, usb_kbd=False, serial2=False):
-    """QEMU's arguments for optional Phase 5 devices: xHCI host controller,
-    preattached USB keyboard, and secondary ISA UART backed by a host socket."""
+def extra_devices(arch, usb=None, usb_kbd=False, serial2=False, nic=None):
+    """QEMU's arguments for optional Phase 5/7 devices: xHCI host controller,
+    preattached USB keyboard, secondary ISA UART, and NIC backed by a host socket."""
     args = []
     if usb is not None:
         if usb != "xhci" or arch != "x86_64":
@@ -184,11 +184,18 @@ def extra_devices(arch, usb=None, usb_kbd=False, serial2=False):
             "-chardev", "socket,id=ser2,path=ser2.sock,server=on,wait=off",
             "-device", "isa-serial,index=1,chardev=ser2",
         ]
+    if nic is not None:
+        if nic != "e1000" or arch != "x86_64":
+            raise ValueError(f"unsupported nic {nic!r} on {arch}")
+        args += [
+            "-netdev", "stream,id=net0,server=on,addr.type=unix,addr.path=net.sock",
+            "-device", "e1000,netdev=net0,mac=52:54:00:12:34:56",
+        ]
     return args
 
 
 def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, serial2=False,
-                 memory=None):
+                 nic=None, memory=None):
     """The command line. Paths are relative to the scenario directory, where
     QEMU is started, so the QMP socket path stays short."""
     code, _ = FIRMWARE[arch]
@@ -205,10 +212,12 @@ def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, ser
         "-drive", "if=pflash,format=raw,file=vars.fd",
         "-drive", "if=none,id=esp,format=raw,snapshot=on,file=esp.img",
         "-device", "virtio-blk-pci,drive=esp,bootindex=0",
-        "-nic", "none", "-display", "none", "-no-reboot",
     ]
+    if nic is None:
+        cmd += ["-nic", "none"]
+    cmd += ["-display", "none", "-no-reboot"]
     cmd += disk_devices(arch, disk)
-    cmd += extra_devices(arch, usb=usb, usb_kbd=usb_kbd, serial2=serial2)
+    cmd += extra_devices(arch, usb=usb, usb_kbd=usb_kbd, serial2=serial2, nic=nic)
     if interactive:
         return cmd + ["-serial", "mon:stdio"]
     return cmd + [
@@ -459,7 +468,7 @@ def handle_qmp_marker(session, line, errors, actions):
 
 
 def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
-         serial2=False, hotplug=False, memory=None):
+         serial2=False, hotplug=False, nic=None, memory=None):
     """Run QEMU in `directory` (which holds esp.img, vars.fd and, for a
     scenario with a disk, data.img). Returns
     (timed_out, marks, host_errors)."""
@@ -471,7 +480,7 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
     qmp_thread = None
     qmp_actions = []
     cmd = qemu_command(arch, smp, interactive, disk=disk, usb=usb,
-                       usb_kbd=usb_kbd, serial2=serial2, memory=memory)
+                       usb_kbd=usb_kbd, serial2=serial2, nic=nic, memory=memory)
     try:
         if interactive:
             proc = subprocess.Popen(cmd, cwd=directory)
@@ -620,11 +629,12 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         usb_kbd = bool(sc.get("usb_kbd", False))
         serial2 = bool(sc.get("serial2", False))
         hotplug = bool(sc.get("hotplug", False))
+        nic = sc.get("nic")
         memory = sc.get("memory")
         timed_out, marks, host_errors = boot(
             arch, smp_of(sc), directory, interactive, disk=disk,
             usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
-            memory=memory,
+            nic=nic, memory=memory,
         )
         if interactive:
             passed = True
@@ -645,7 +655,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
             timed_out, marks, host_errors = boot(
                 arch, smp_of(sc), directory, interactive, disk=disk,
                 usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
-                memory=memory,
+                nic=nic, memory=memory,
             )
             text = (directory / "serial.log").read_text(errors="replace")
         log = judge.Log(text)
@@ -707,7 +717,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
     finally:
         # The image and the firmware variables are rebuilt each run and
         # never help a diagnosis; the logs stay unless the run passed.
-        for scratch in ("esp.img", "vars.fd", "qmp.sock", "ser2.sock", "qemu.pid"):
+        for scratch in ("esp.img", "vars.fd", "qmp.sock", "ser2.sock", "net.sock", "qemu.pid"):
             (directory / scratch).unlink(missing_ok=True)
         # The disk is the evidence when it is what was wrong.
         if not disk_wrong:

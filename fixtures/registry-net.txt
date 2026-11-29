@@ -1,0 +1,152 @@
+# Registry content for Microsoft's inbox NDIS 6.x wrapper (ndis.sys),
+# NetIO subsystem (netio.sys), and Intel PRO/1000 MT NDIS 6.0 miniport
+# (e1g6032e.sys, nete1g3e.inf) for QEMU's e1000 NIC (PCI\VEN_8086&DEV_100E).
+#
+# Harvested from Windows 10 22H2 (10.0.19045.2006) oracle VM and inbox
+# nete1g3e.inf. Use alongside registry-storage.txt and registry-crypto.txt
+# (netio.sys imports cng.sys).
+
+key ControlSet001\Services\NDIS
+value Description sz @%SystemRoot%\system32\drivers\ndis.sys,-201
+value DisplayName sz @%SystemRoot%\system32\drivers\ndis.sys,-200
+value ErrorControl dword 3
+value Group sz "NDIS Wrapper"
+value ImagePath expand_sz system32\drivers\ndis.sys
+value Start dword 0
+value Type dword 1
+key ControlSet001\Services\NDIS\IfTypes
+key ControlSet001\Services\NDIS\IfTypes\6
+value IfType dword 6
+value IfUsedNetLuidIndices binary hex:00
+key ControlSet001\Services\NDIS\IfTypes\24
+value IfType dword 24
+value IfUsedNetLuidIndices binary hex:01
+key ControlSet001\Services\NDIS\IfTypes\71
+key ControlSet001\Services\NDIS\IfTypes\71\1
+value PortAuthReceiveAuthorizationState dword 2
+value PortAuthReceiveControlState dword 2
+value PortAuthSendAuthorizationState dword 2
+value PortAuthSendControlState dword 2
+key ControlSet001\Services\NDIS\Parameters
+value DefaultPnPCapabilities dword 0
+value MaxCachedNblContextSize dword 0x200
+value PortAuthReceiveAuthorizationState dword 2
+value PortAuthReceiveControlState dword 2
+value PortAuthSendAuthorizationState dword 2
+value PortAuthSendControlState dword 2
+value ReceiveWorkerDisableAutoStart dword 0
+value TrackNblOwner dword 2
+value WppRecorder_TraceGuid sz {dd7a21e6-a651-46d4-b7c2-66543067b869}
+key ControlSet001\Services\NDIS\State
+
+key ControlSet001\Services\E1G60
+value DisplayName sz "Intel(R) PRO/1000 NDIS 6 Adapter Driver"
+value ErrorControl dword 1
+value Group sz NDIS
+value ImagePath expand_sz system32\drivers\e1g6032e.sys
+value Owners multi_sz nete1g3e.inf
+value Start dword 3
+value Type dword 1
+
+# Setup Class: Net ({4d36e972-e325-11ce-bfc1-08002be10318})
+
+key ControlSet001\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}
+value Class sz Net
+value ClassDesc sz "@%SystemRoot%\\System32\\NetCfgx.dll,-1502"
+value EnumPropPages32 sz NetCfgx.dll,NetPropPageProvider
+value IconPath multi_sz "%SystemRoot%\\system32\\setupapi.dll,-5"
+value LowerLogoVersion sz 6.0
+
+# NetworkSetup2 database (Windows 10 NDIS 6.50+ adapter properties)
+
+key ControlSet001\Control\NetworkSetup2
+key ControlSet001\Control\NetworkSetup2\Interfaces
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Kernel
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}\0004
+value "" raw:0xffff0009 hex:0000000080000600
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}\000a
+value "" raw:0xffff0007 hex:06000000
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}\000c
+value "" raw:0xffff0007 hex:00000000
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}\000e
+value "" raw:0xffff0007 hex:0e000000
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}\0010
+value "" raw:0xffff0012 hex:450074006800650072006e00650074000000
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}\0012
+value "" raw:0xffff0012 hex:49006e00740065006c002800520029002000500052004f002f00310030003000300020004d0054000000
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}\004c
+value "" raw:0xffff0007 hex:00000000
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f200-5923-47c0-9a68-d0bafb577901}
+key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f200-5923-47c0-9a68-d0bafb577901}\0006
+value "" raw:0xffff0007 hex:00000000
+
+# DriverDatabase: nete1g3e.inf (PCI\VEN_8086&DEV_100E -> E1G60)
+
+key DriverDatabase\DeviceIds\PCI\VEN_8086&DEV_100E
+value nete1g3e.inf binary hex:01ff0000
+key DriverDatabase\DriverInfFiles\nete1g3e.inf
+value "" multi_sz nete1g3e.inf_amd64_af58b4e19562a3f9
+value Active sz nete1g3e.inf_amd64_af58b4e19562a3f9
+value Configurations multi_sz E100E
+key DriverDatabase\DriverPackages\nete1g3e.inf_amd64_af58b4e19562a3f9
+value "" sz nete1g3e.inf
+value Provider sz Microsoft
+value SignerScore dword 0xd000003
+value StatusFlags dword 18
+value Version binary hex:ffff09000000000072e9364d25e3ce11bfc108002be1031800808ca3c594c60100000d00040008000000000000000000
+key DriverDatabase\DriverPackages\nete1g3e.inf_amd64_af58b4e19562a3f9\Descriptors\PCI\VEN_8086&DEV_100E
+value Configuration sz E100E
+value Description sz %e100e.devicedesc%
+value Manufacturer sz %intel%
+key DriverDatabase\DriverPackages\nete1g3e.inf_amd64_af58b4e19562a3f9\Configurations\E100E
+value ConfigFlags dword 0
+value ConfigScope dword 7
+value Service sz E1G60
+key DriverDatabase\DriverPackages\nete1g3e.inf_amd64_af58b4e19562a3f9\Configurations\E100E\Driver
+value *IfType dword 6
+value *MediaType dword 0
+value *PhysicalMediaType dword 14
+value *FlowControl sz 3
+value *IPChecksumOffloadIPv4 sz 3
+value *InterruptModeration sz 1
+value *JumboPacket sz 1514
+value *LsoV1IPv4 sz 1
+value *PriorityVLANTag sz 3
+value *ReceiveBuffers sz 256
+value *SpeedDuplex sz 0
+value *TCPChecksumOffloadIPv4 sz 3
+value *TransmitBuffers sz 512
+value *UDPChecksumOffloadIPv4 sz 3
+value AdaptiveIFS sz 1
+value BusType sz 5
+value Characteristics dword 0x84
+value ComponentId sz pci\ven_8086&dev_100e
+value CustomMessages sz 0
+value DmaFairness sz 0
+value ITR sz 65535
+value IfTypePreStart dword 6
+value MWIEnable sz 1
+value MaxDpcLoopCount sz 2
+value MaxNumReceivePackets sz 64
+value MaxTxDpcLoopCount sz 2
+value MulticastFilterType sz 0
+value NetCfgInstanceId sz {ABC39EBC-8142-44AA-B2F9-130DBA598B65}
+value NetLuidIndex dword 0x8000
+value NumCoalesceBuffers sz 128
+value PciScanMethod sz 3
+value QtagSwControlled sz 0
+value TransmitMode sz 0
+value TxIntDelay sz 28
+value VlanFiltering sz 1
+key DriverDatabase\DriverPackages\nete1g3e.inf_amd64_af58b4e19562a3f9\Configurations\E100E\Driver\Linkage
+value Export multi_sz \Device\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}
+value RootDevice multi_sz {ABC39EBC-8142-44AA-B2F9-130DBA598B65}
+value UpperBind multi_sz Tcpip
+key DriverDatabase\DriverPackages\nete1g3e.inf_amd64_af58b4e19562a3f9\Configurations\E100E\Driver\Ndi
+value Service sz E1G60
+key DriverDatabase\DriverPackages\nete1g3e.inf_amd64_af58b4e19562a3f9\Configurations\E100E\Driver\Ndi\Interfaces
+value LowerRange sz ethernet
+value UpperRange sz ndis5

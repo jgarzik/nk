@@ -649,7 +649,10 @@ fn load_image(
     if h.subsystem != SUBSYSTEM_NATIVE {
         return Err(LoadError::NotNative(h.subsystem));
     }
-    if h.section_alignment < PAGE_SIZE as u32 {
+    let subpage_valid = h.section_alignment != 0
+        && h.section_alignment.is_power_of_two()
+        && h.section_alignment == h.file_alignment;
+    if h.section_alignment < PAGE_SIZE as u32 && !subpage_valid {
         return Err(LoadError::Unaligned);
     }
     let size = h.size_of_image as usize;

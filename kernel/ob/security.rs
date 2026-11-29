@@ -287,15 +287,23 @@ pub unsafe extern "C" fn ObGetObjectSecurity(
                 block.copy_from_nonoverlapping(copy.as_ptr(), copy.len());
                 security_descriptor.write_unaligned(block.cast());
                 memory_allocated.write(1);
-            } else {
-                security_descriptor.write_unaligned(core::ptr::null_mut());
-                memory_allocated.write(0);
+                return STATUS_SUCCESS;
             }
-            return STATUS_SUCCESS;
+        } else {
+            let sd = reference(body);
+            if !sd.is_null() {
+                security_descriptor.write_unaligned(sd.cast());
+                memory_allocated.write(0);
+                return STATUS_SUCCESS;
+            }
         }
-        let sd = reference(body);
-        security_descriptor.write_unaligned(sd.cast());
-        memory_allocated.write(0);
+        // Objects created without an explicit descriptor still carry Windows'
+        // default self-relative security descriptor rather than a null pointer.
+        let Some(default_sd) = crate::se::default_device_sd() else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        security_descriptor.write_unaligned(default_sd.cast());
+        memory_allocated.write(1);
     }
     STATUS_SUCCESS
 }

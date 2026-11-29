@@ -1463,3 +1463,21 @@ paths = [
     "lib/ob/handles.rs",
 ]
 cmdline = "test=user.hardening"
+
+# Phase 7 Stage 1 proof: Microsoft's inbox NDIS 6.x wrapper (ndis.sys),
+# NetIO subsystem (netio.sys), and Intel PRO/1000 MT NDIS 6.0 miniport
+# (e1g6032e.sys) on QEMU's e1000 NIC (PCI\VEN_8086&DEV_100E).
+
+[x86_64-net-ndis]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "boot/",
+    "fixtures/registry-net.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=net.ndis.boot"
+registry = ["storage", "crypto", "net"]
+nic = "e1000"

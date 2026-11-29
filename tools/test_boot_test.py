@@ -141,16 +141,20 @@ class Devices(unittest.TestCase):
              "-device", "nvme,drive=nkdata,serial=nk-nvme"],
         )
         self.assertEqual(
-            boot_test.extra_devices("x86_64", usb="xhci", usb_kbd=True, serial2=True),
+            boot_test.extra_devices("x86_64", usb="xhci", usb_kbd=True, serial2=True, nic="e1000"),
             ["-device", "qemu-xhci,id=xhci",
              "-device", "usb-kbd,bus=xhci.0,port=1,id=kbd0",
              "-chardev", "socket,id=ser2,path=ser2.sock,server=on,wait=off",
-             "-device", "isa-serial,index=1,chardev=ser2"],
+             "-device", "isa-serial,index=1,chardev=ser2",
+             "-netdev", "stream,id=net0,server=on,addr.type=unix,addr.path=net.sock",
+             "-device", "e1000,netdev=net0,mac=52:54:00:12:34:56"],
         )
         with self.assertRaises(ValueError):
             boot_test.disk_devices("aarch64", "nvme")
         with self.assertRaises(ValueError):
             boot_test.extra_devices("x86_64", usb_kbd=True)
+        with self.assertRaises(ValueError):
+            boot_test.extra_devices("aarch64", nic="e1000")
 
 
 class Qmp(unittest.TestCase):

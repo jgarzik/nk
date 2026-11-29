@@ -437,24 +437,48 @@ fn device() -> Result<(), &'static str> {
             if (&raw const (*dev).SecurityDescriptor).read() != second {
                 return Err("a refused request changed the descriptor");
             }
-            let thread = crate::ke::thread::current();
-            let mut own = core::ptr::null_mut();
-            if ObOpenObjectByPointer(
-                thread.cast(),
-                0x200,
-                core::ptr::null_mut(),
+            // Non-device objects store their descriptor in `ob::security`
+            // (e.g. `ndis.sys` sets a DACL on its directory/section handles)
+            // and free it when the object goes.
+            let mut ev = core::ptr::null_mut();
+            if crate::ob::event::ZwCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 0)
+                != 0
+            {
+                return Err("a temporary event for security testing could not be created");
+            }
+            let set_ev = ZwSetSecurityObject(ev, DACL, sd_ptr.cast());
+            let mut ev_obj = core::ptr::null_mut();
+            let got_ev = ObReferenceObjectByHandle(
+                ev,
                 0,
                 core::ptr::null(),
                 0,
-                &raw mut own,
-            ) != 0
-            {
-                return Err("a handle to a thread could not be opened");
-            }
-            let unsupported = ZwSetSecurityObject(own, DACL, sd_ptr.cast()) as u32;
-            ZwClose(own);
-            if unsupported != 0xC000_00BB {
-                return Err("a thread took a security descriptor NK does not keep");
+                &raw mut ev_obj,
+                core::ptr::null_mut(),
+            );
+            let mut ev_sd = core::ptr::null_mut();
+            let mut ev_alloc = 0u8;
+            let got_sd = if got_ev == 0 {
+                let st = crate::ob::security::ObGetObjectSecurity(
+                    ev_obj,
+                    &raw mut ev_sd,
+                    &raw mut ev_alloc,
+                );
+                ObfDereferenceObject(ev_obj);
+                st
+            } else {
+                got_ev
+            };
+            let ev_len = if got_sd == 0 && !ev_sd.is_null() {
+                let n = RtlLengthSecurityDescriptor(ev_sd);
+                crate::ob::security::ObReleaseObjectSecurity(ev_sd, ev_alloc);
+                n
+            } else {
+                0
+            };
+            ZwClose(ev);
+            if set_ev != 0 || got_ev != 0 || got_sd != 0 || ev_len < 20 + 64 {
+                return Err("a non-device object did not keep the security descriptor set on it");
             }
 
             // Deleted while the handle is open, the device's memory and

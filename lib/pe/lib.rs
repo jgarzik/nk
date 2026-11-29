@@ -153,6 +153,7 @@ pub struct Headers {
     pub size_of_image: u32,
     pub size_of_headers: u32,
     pub section_alignment: u32,
+    pub file_alignment: u32,
     pub major_os_version: u16,
     pub minor_os_version: u16,
     pub major_subsystem_version: u16,
@@ -212,6 +213,7 @@ fn read_headers(file: &[u8]) -> Result<(Headers, usize, usize), PeError> {
         size_of_image: hdr(u32_at(file, opt + 56))?,
         size_of_headers: hdr(u32_at(file, opt + 60))?,
         section_alignment: hdr(u32_at(file, opt + 32))?,
+        file_alignment: hdr(u32_at(file, opt + 36))?,
         major_os_version: hdr(u16_at(file, opt + 40))?,
         minor_os_version: hdr(u16_at(file, opt + 42))?,
         major_subsystem_version: hdr(u16_at(file, opt + 48))?,
@@ -266,12 +268,34 @@ fn page_flags(
     mut sections: impl Iterator<Item = Section>,
     rva: u32,
 ) -> Option<u32> {
-    if rva < headers.size_of_headers {
-        return Some(SCN_MEM_READ);
+    if headers.section_alignment >= 0x1000 {
+        if rva < headers.size_of_headers {
+            return Some(SCN_MEM_READ);
+        }
+        return sections
+            .find(|s| rva >= s.rva && u64::from(rva) < u64::from(s.rva) + u64::from(s.mem_size()))
+            .map(|s| s.characteristics);
     }
-    sections
-        .find(|s| rva >= s.rva && u64::from(rva) < u64::from(s.rva) + u64::from(s.mem_size()))
-        .map(|s| s.characteristics)
+    // Sub-page section alignment (e.g. WDK `/ALIGN:128`): multiple sections
+    // and the headers may share a 4 KiB page, so union the flags of every
+    // region overlapping that page.
+    let page_start = u64::from(rva & !0xFFF);
+    let page_end = page_start + 0x1000;
+    let mut flags = 0u32;
+    let mut matched = false;
+    if page_start < u64::from(headers.size_of_headers) {
+        flags |= SCN_MEM_READ;
+        matched = true;
+    }
+    for s in sections {
+        let s_start = u64::from(s.rva);
+        let s_end = s_start + u64::from(s.mem_size());
+        if s_start < page_end && s_end > page_start {
+            flags |= s.characteristics;
+            matched = true;
+        }
+    }
+    matched.then_some(flags)
 }
 
 /// A PE32+ file, as read from disk.

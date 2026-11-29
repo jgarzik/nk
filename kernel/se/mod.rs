@@ -1238,11 +1238,54 @@ pub unsafe extern "C" fn NtSetSecurityObject(
     st
 }
 
+/// Replace the parts of a non-device object's security descriptor in the
+/// deduplicated object descriptor store (`ob::security`).
+///
+/// # Safety
+/// `body` is a live referenced non-device object.
+unsafe fn set_object_security(body: *mut u8, new: &Copies, information: u32) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        let old_ref = crate::ob::security::reference(body);
+        let merged = {
+            let old = if old_ref.is_null() {
+                Copies::empty()
+            } else {
+                match Copies::of(old_ref) {
+                    Some(c) => c,
+                    None => {
+                        crate::ob::security::release(old_ref);
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    }
+                }
+            };
+            let result = Copies::block(&old.parts().replaced(&new.parts(), information));
+            if !old_ref.is_null() {
+                crate::ob::security::release(old_ref);
+            }
+            result
+        };
+        let Some(block) = merged else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        let len = RtlLengthSecurityDescriptor(block.cast()) as usize;
+        let bytes = core::slice::from_raw_parts(block, len);
+        let ok = crate::ob::security::set(body, bytes);
+        let _ = crate::mm::pool::free(block);
+        if ok {
+            STATUS_SUCCESS
+        } else {
+            STATUS_INSUFFICIENT_RESOURCES
+        }
+    }
+}
+
 /// `ObSetSecurityObjectByPointer` (`ntifs.h`): replace the parts of
 /// `object`'s security descriptor that `information` names with those
-/// of `descriptor`. Devices have a descriptor (`DEVICE_OBJECT.
-/// SecurityDescriptor`); for other objects NK keeps none and says so
-/// (`STATUS_NOT_SUPPORTED`).
+/// of `descriptor`. Devices store their descriptor in
+/// `DEVICE_OBJECT.SecurityDescriptor`; all other kernel objects store
+/// theirs in `OBJECT_HEADER.SecurityDescriptor` via the deduplicated
+/// descriptor store (`ob::security`).
 ///
 /// # Safety
 /// `object` is a referenced object; `descriptor` points to a security
@@ -1261,7 +1304,7 @@ pub unsafe extern "C" fn ObSetSecurityObjectByPointer(
         };
         let body = object.cast::<u8>();
         if !core::ptr::eq(ob_object::type_of(body), &raw const ob_object::DEVICE_TYPE) {
-            return STATUS_NOT_SUPPORTED;
+            return set_object_security(body, &new, information);
         }
         let replaced = crate::io::device::replace_security(body.cast(), |old| {
             let old = if old.is_null() {

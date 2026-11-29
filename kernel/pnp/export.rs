@@ -498,6 +498,10 @@ const DEVICE_CATEGORY: [u8; 16] = [
 const RELATIONS_CATEGORY: [u8; 16] = [
     0xC5, 0xA6, 0x40, 0x43, 0xFA, 0x93, 0x06, 0x47, 0x97, 0x2C, 0x7B, 0x64, 0x80, 0x08, 0xA5, 0xA7,
 ];
+/// The category of `DEVPKEY_Device_InstanceId` (`{78c34fc8-104a-4aca-9ea4-524d52996e57}`, pid 256).
+const INSTANCE_CATEGORY: [u8; 16] = [
+    0xC8, 0x4F, 0xC3, 0x78, 0x4A, 0x10, 0xCA, 0x4A, 0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x99, 0x6E, 0x57,
+];
 
 /// `DEVPROP_TYPE_UINT32`, `DEVPROP_TYPE_GUID` and `DEVPROP_TYPE_STRING`.
 const DEVPROP_TYPE_UINT32: u32 = 0x07;
@@ -529,6 +533,7 @@ fn computed(found: &Node, device: *mut DEVICE_OBJECT, key: &DEVPROPKEY) -> Optio
             let parent = node::get(found.parent)?;
             Some((DEVPROP_TYPE_STRING, wide_bytes(&parent.instance)))
         }
+        (INSTANCE_CATEGORY, 256) => Some((DEVPROP_TYPE_STRING, wide_bytes(&found.instance))),
         _ => None,
     }
 }
