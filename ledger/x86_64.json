@@ -33571,8 +33571,8 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
   "total": 471,
-  "implemented": 171,
-  "partial": 63,
+  "implemented": 168,
+  "partial": 66,
   "traps": 0,
   "missing": 237,
   "registered": [
@@ -34544,7 +34544,7 @@
    {
     "number": 365,
     "name": "NtRegisterThreadTerminatePort",
-    "state": "implemented"
+    "state": "partial"
    },
    {
     "number": 367,
@@ -34579,7 +34579,7 @@
    {
     "number": 397,
     "name": "NtSetDefaultHardErrorPort",
-    "state": "implemented"
+    "state": "partial"
    },
    {
     "number": 407,
@@ -34589,7 +34589,7 @@
    {
     "number": 408,
     "name": "NtSetInformationKey",
-    "state": "implemented"
+    "state": "partial"
    },
    {
     "number": 411,

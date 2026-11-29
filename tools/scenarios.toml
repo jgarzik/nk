@@ -1535,6 +1535,9 @@ disk_expect = "smss-hive"
 # Phase 9 Win32 base proof: unmodified Windows 10 22H2 smss.exe -> csrss.exe
 # (csrsrv + basesrv, no winsrv) -> wininit.exe -> detached cmd.exe proofs
 # (`ver`, `echo`/`dir`/`type`, `kernel32!CreateProcessW` `cmd /c ver`, `exit 7`).
+# Requires WinVM-extracted `cmd.exe.mui` / `locale.nls` / `SortDefault.nls`
+# (`python3 tools/extract_winvm_data.py`); skips cleanly when absent unless
+# `NK_REQUIRE_WINVM=1` is set for strict milestone proof runs.
 
 [x86_64-win32-cmd]
 arch = "x86_64"
@@ -1558,6 +1561,8 @@ disk_expect = "win32-cmd"
 # ws2_32.dll + mswsock.dll + wshtcpip.dll over afd.sys + tcpip.sys + e1g6032e.sys
 # proving loopback IPv4 TCP/UDP echo and external IPv4 TCP/UDP echo over QEMU
 # e1000 against host `winsock-peer`.
+# Requires WinVM-extracted `locale.nls` (`python3 tools/extract_winvm_data.py`);
+# skips cleanly when absent unless `NK_REQUIRE_WINVM=1` is set.
 
 [x86_64-net-winsock]
 arch = "x86_64"

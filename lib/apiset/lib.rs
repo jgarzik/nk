@@ -429,12 +429,23 @@ mod tests {
     #[test]
     fn reference_apisetschema_matches_parser_and_rebuilds_equivalently() {
         let Some(home) = std::env::var_os("HOME") else {
+            assert!(
+                std::env::var_os("NK_REQUIRE_WINVM").is_none(),
+                "NK_REQUIRE_WINVM=1 set but HOME is unset"
+            );
             return;
         };
-        let path =
-            std::path::PathBuf::from(home).join(".cache/nk/plan/vm-extracted/apisetschema.dll");
+        let path = std::path::PathBuf::from(home).join(".cache/nk/extracted/apisetschema.dll");
         let Ok(file) = std::fs::read(&path) else {
-            eprintln!("SKIP: no reference apisetschema.dll ({})", path.display());
+            assert!(
+                std::env::var_os("NK_REQUIRE_WINVM").is_none(),
+                "NK_REQUIRE_WINVM=1 set but {} is missing (run tools/extract_winvm_data.py)",
+                path.display()
+            );
+            eprintln!(
+                "SKIP: no reference apisetschema.dll ({}; run tools/extract_winvm_data.py)",
+                path.display()
+            );
             return;
         };
         let pe_off = u32::from_le_bytes(file[0x3C..0x40].try_into().unwrap()) as usize;

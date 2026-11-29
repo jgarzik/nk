@@ -1541,10 +1541,10 @@ register_services! {
         max_message_length: u32,
         max_pool_usage: u32,
     );
-    safe Implemented, NtRegisterThreadTerminatePort => crate::alpc::NtRegisterThreadTerminatePort, ZwRegisterThreadTerminatePort(
+    safe Partial, NtRegisterThreadTerminatePort => crate::alpc::NtRegisterThreadTerminatePort, ZwRegisterThreadTerminatePort(
         port_handle: *mut c_void,
     );
-    safe Implemented, NtSetDefaultHardErrorPort => crate::alpc::NtSetDefaultHardErrorPort, ZwSetDefaultHardErrorPort(
+    safe Partial, NtSetDefaultHardErrorPort => crate::alpc::NtSetDefaultHardErrorPort, ZwSetDefaultHardErrorPort(
         default_hard_error_port: *mut c_void,
     );
     unsafe Implemented, NtCreateTimer => crate::ex::tp::NtCreateTimer, ZwCreateTimer(
@@ -1577,7 +1577,7 @@ register_services! {
         timer_set_information: *mut c_void,
         timer_set_information_length: u32,
     );
-    unsafe Implemented, NtSetInformationKey => crate::cm::NtSetInformationKey, ZwSetInformationKey(
+    unsafe Partial, NtSetInformationKey => crate::cm::NtSetInformationKey, ZwSetInformationKey(
         key_handle: *mut c_void,
         key_set_information_class: u32,
         key_set_information: *const c_void,

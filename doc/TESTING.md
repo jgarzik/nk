@@ -42,7 +42,13 @@ names another base), the batch gate without `target/gate-passed`, which
 tree. CI (`.github/workflows/ci.yml`) starts with neither, so its
 `make gate` boots every x86-64 scenario of the gate tier, emulated,
 with `NK_REQUIRE_FIXTURES=1`, which turns a fixture that cannot be
-downloaded from a SKIP into a failure.
+downloaded from a SKIP into a failure. Non-symbol-server Windows data
+files (`.mui`, `.nls`, `apisetschema.dll`) are extracted from the local
+reference VM by `python3 tools/extract_winvm_data.py` into
+`~/.cache/nk/extracted/`; set `NK_REQUIRE_WINVM=1` for strict milestone
+proof runs so scenarios (`x86_64-win32-cmd`, `x86_64-net-winsock`) and
+the `nk-apiset` reference comparison fail rather than skip if those
+files are absent.
 
 arm64 is paused until x86-64 reaches a `cmd.exe` prompt: no gate but
 the full one boots it, and the batch gate holds it to compiling without

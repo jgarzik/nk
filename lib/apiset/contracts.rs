@@ -3,6 +3,15 @@
 //! Contains the 890 API-set contract mappings (`api-ms-*` and `ext-ms-*`)
 //! and host-specific alias overrides used to build the read-only
 //! `API_SET_NAMESPACE` mapped into every user-mode process (`PEB.ApiSetMap`).
+//!
+//! Derived from Windows 10 22H2 `Windows/System32/apisetschema.dll`
+//! (SHA-256 `c9da9efa9292018a9bc7503c66b391b078cb25377cce2afe78cff0a3cb9203e0`,
+//! extracted via `tools/extract_winvm_data.py` into
+//! `~/.cache/nk/extracted/apisetschema.dll` because Microsoft's public symbol
+//! server does not serve this resource-only DLL). Verified entry-for-entry
+//! against the extracted `.apiset` section by
+//! `nk_apiset::tests::reference_apisetschema_matches_parser_and_rebuilds_equivalently`
+//! (fail-closed under `NK_REQUIRE_WINVM=1`).
 
 use super::{Entry, Host};
 

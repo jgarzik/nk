@@ -1128,6 +1128,20 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
             timed_out=timed_out, marks=marks,
         )
         problems += host_errors
+        expect = sc.get("expect", "ok")
+        counts = log.completes[0] if log.completes else (0, 0, 0)
+        if expect == "ok" and os.environ.get("NK_REQUIRE_WINVM"):
+            if counts[2] > 0 or counts[0] == 0:
+                problems.append(
+                    f"NK_REQUIRE_WINVM=1 requires non-skipped pass verdict (got pass={counts[0]} skip={counts[2]})"
+                )
+        if expect == "ok" and counts[0] > 0 and net_peer in ("tcpip-peer", "winsock-peer"):
+            peer_log_path = directory / "net-peer.log"
+            peer_log = peer_log_path.read_text(errors="replace") if peer_log_path.exists() else ""
+            if "tcp echo ok" not in peer_log:
+                problems.append(f"{net_peer} did not record 'tcp echo ok' in net-peer.log")
+            if net_peer == "winsock-peer" and "udp echo ok" not in peer_log:
+                problems.append("winsock-peer did not record 'udp echo ok' in net-peer.log")
         if disk:
             # QEMU has exited, or been killed: either way what it wrote
             # is in the file.

@@ -41,6 +41,11 @@ FILES: list[tuple[str, str, str | None]] = [
         "Windows/Globalization/Sorting/SortDefault.nls",
         "903067cfd5eeb976d94e39f649a99212c8dd707cd2452a54bdb66cf99a13b294",
     ),
+    (
+        "apisetschema.dll",
+        "Windows/System32/apisetschema.dll",
+        "c9da9efa9292018a9bc7503c66b391b078cb25377cce2afe78cff0a3cb9203e0",
+    ),
 ]
 
 
