@@ -832,3 +832,24 @@ pub unsafe extern "C" fn RtlSystemTimeToLocalTime(
     unsafe { local_time.write_unaligned(system_time.read_unaligned()) };
     STATUS_SUCCESS
 }
+
+/// `RtlQueryPackageIdentity`: query the AppX package identity associated with a
+/// token. NK runs no packaged MSIX/AppX processes, so this reports unpackaged
+/// (`*packaged = 0` when non-null) and returns `STATUS_NOT_FOUND`.
+///
+/// # Safety
+/// Non-null output pointers must be writable.
+pub unsafe extern "C" fn RtlQueryPackageIdentity(
+    _token_handle: *mut core::ffi::c_void,
+    _package_full_name: *mut u16,
+    _package_size: *mut usize,
+    _package_relative_app_id: *mut u16,
+    _app_id_size: *mut usize,
+    packaged: *mut u8,
+) -> NTSTATUS {
+    if !packaged.is_null() {
+        // SAFETY: per the contract.
+        unsafe { packaged.write_unaligned(0) };
+    }
+    STATUS_NOT_FOUND
+}

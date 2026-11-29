@@ -7,10 +7,4 @@
 
 use super::super::{Export, NT, State};
 
-trap_list!(
-    ObDereferenceObjectDeferDelete,
-    ObFindHandleForObject,
-    ObIsDosDeviceLocallyMapped,
-    ObOpenObjectByName,
-    ObReferenceObjectSafe,
-);
+trap_list!(ObIsDosDeviceLocallyMapped, ObReferenceObjectSafe,);

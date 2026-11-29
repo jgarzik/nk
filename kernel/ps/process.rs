@@ -942,6 +942,55 @@ pub extern "C" fn PsGetProcessExitTime() -> i64 {
     }
 }
 
+/// `PsQueryProcessCommandLine`: write `process`'s command line as a
+/// `UNICODE_STRING` followed by its UTF-16 buffer into `command_line`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`; `command_line` is null or writable for
+/// `buffer_length` bytes; `return_length` is null or writable.
+pub unsafe extern "C" fn PsQueryProcessCommandLine(
+    process: *mut c_void,
+    command_line: *mut nk_ntabi::io::UNICODE_STRING,
+    buffer_length: u32,
+    _flags: u8,
+    return_length: *mut u32,
+) -> NTSTATUS {
+    if process.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let units: alloc::vec::Vec<u16> = unsafe {
+        user_state(process.cast())
+            .map(|s| s.cmd_line.clone())
+            .unwrap_or_default()
+    };
+    let char_len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    let byte_len = char_len * 2;
+    let hdr = size_of::<nk_ntabi::io::UNICODE_STRING>();
+    let needed = (hdr + byte_len + 2) as u32;
+    if !return_length.is_null() {
+        // SAFETY: per the contract.
+        unsafe { return_length.write_unaligned(needed) };
+    }
+    if command_line.is_null() || buffer_length < needed {
+        return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
+    }
+    // SAFETY: `command_line` has at least `needed` writable bytes.
+    unsafe {
+        let buf = command_line.cast::<u8>().add(hdr).cast::<u16>();
+        if char_len > 0 {
+            buf.copy_from_nonoverlapping(units.as_ptr(), char_len);
+        }
+        buf.add(char_len).write(0);
+        command_line.write_unaligned(nk_ntabi::io::UNICODE_STRING {
+            Length: byte_len as u16,
+            MaximumLength: (byte_len + 2) as u16,
+            Buffer: buf,
+        });
+    }
+    STATUS_SUCCESS
+}
+
 /// [`PsIsThreadTerminating`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psisthreadterminating):
 /// whether `thread` is terminated or terminating.
 ///

@@ -55,11 +55,3 @@ traps!(
     ZwAlpcSendWaitReceivePort,
     ZwAlpcSetInformation,
 );
-
-// I/O completion ports, which `msrpc.sys` waits on for its ALPC
-// messages.
-traps!(
-    IoSetIoCompletionEx,
-    ZwCreateIoCompletion,
-    ZwRemoveIoCompletionEx,
-);

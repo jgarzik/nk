@@ -1011,6 +1011,82 @@ pub unsafe extern "C" fn ObReferenceObjectByName(
     STATUS_SUCCESS
 }
 
+/// `ObOpenObjectByName`: resolve `object_attributes` in the object namespace
+/// and open a handle to the resolved object in the current (or kernel) handle
+/// table.
+///
+/// # Safety
+/// `object_attributes` points to a readable `OBJECT_ATTRIBUTES`, `object_type`
+/// is null or a valid `OBJECT_TYPE`, and `handle_out` is writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn ObOpenObjectByName(
+    object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+    object_type: *const object::ObjectType,
+    access_mode: i8,
+    _access_state: *mut core::ffi::c_void,
+    desired_access: u32,
+    parse_context: *mut core::ffi::c_void,
+    handle_out: *mut *mut core::ffi::c_void,
+) -> NTSTATUS {
+    if object_attributes.is_null() || handle_out.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let oa = match unsafe {
+        crate::svc::capture::capture_object_attributes(object_attributes, access_mode)
+    } {
+        Ok(Some(oa)) => oa,
+        Ok(None) => return STATUS_INVALID_PARAMETER,
+        Err(st) => return st,
+    };
+    let name = oa.name.unwrap_or_default();
+    if name.is_empty() {
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+    // SAFETY: driver-passed `OBJECT_TYPE` pointers are static or leaked.
+    let expected = (!object_type.is_null()).then(|| unsafe { &*object_type });
+    // SAFETY: per the contract.
+    let (found, granted) = match unsafe {
+        open_by_name(
+            oa.root,
+            &name,
+            oa.attributes,
+            expected,
+            desired_access,
+            access_mode,
+            parse_context,
+        )
+    } {
+        Ok(res) => res,
+        Err(st) => return st,
+    };
+    let kernel_handle = !crate::svc::capture::is_user(access_mode)
+        || (oa.attributes & 0x200/* OBJ_KERNEL_HANDLE */) != 0;
+    // SAFETY: `found` holds a reference while opening the handle.
+    let h = match unsafe {
+        handle::open_with(
+            found.body(),
+            granted,
+            nk_ob::handles::Attributes {
+                inherit: (oa.attributes & 0x2/* OBJ_INHERIT */) != 0,
+                protect_from_close: false,
+            },
+            kernel_handle,
+        )
+    } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let written =
+        unsafe { crate::svc::capture::write(handle_out, h as *mut core::ffi::c_void, access_mode) };
+    if let Err(st) = written {
+        let _ = handle::close_for(h, crate::svc::capture::handle_mode(access_mode));
+        return st;
+    }
+    STATUS_SUCCESS
+}
+
 /// Build the full namespace path of `body` (e.g. `\Device\Foo`), or `None` if
 /// `body` is unnamed.
 ///

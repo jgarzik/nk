@@ -1238,3 +1238,55 @@ pub fn protected_close_test(armed: impl FnOnce()) -> &'static str {
     close(handle);
     "kernel mode closed a protected kernel handle and the system went on"
 }
+
+/// [`ObFindHandleForObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obfindhandleforobject):
+/// search `process`'s handle table (or the kernel handle table for the System
+/// process) for a handle referring to `object` (and optional `object_type`).
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`; `handle_out` is null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn ObFindHandleForObject(
+    process: *mut c_void,
+    object: *mut c_void,
+    object_type: *const object::ObjectType,
+    _handle_info: *const c_void,
+    handle_out: *mut *mut c_void,
+) -> u8 {
+    if object.is_null() {
+        return 0;
+    }
+    let body = object.cast::<u8>();
+    if !object_type.is_null() {
+        // SAFETY: `body` is a live object and `object_type` is static.
+        if !core::ptr::eq(unsafe { object::type_of(body) }, object_type) {
+            return 0;
+        }
+    }
+    let is_system = process.is_null() || process.cast::<u8>() == crate::ps::process::system();
+    let table: &HandleTable = if is_system {
+        &TABLE
+    } else {
+        // SAFETY: `process` is a live `EPROCESS`.
+        match unsafe { process_table(process.cast()) } {
+            Some(t) => t,
+            None => return 0,
+        }
+    };
+    let guard = table.0.read();
+    for (idx, h) in guard.iter() {
+        if h.object.0 == body {
+            if !handle_out.is_null() {
+                let val = if is_system {
+                    kernel_handle(idx)
+                } else {
+                    process_handle(idx)
+                };
+                // SAFETY: per the contract.
+                unsafe { handle_out.write_unaligned(val as *mut c_void) };
+            }
+            return 1;
+        }
+    }
+    0
+}

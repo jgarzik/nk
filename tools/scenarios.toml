@@ -791,14 +791,14 @@ tier = "gate"
 paths = ["kernel/export/", "kernel/selftest/neg.rs"]
 cmdline = "test=neg.trap"
 expect = "bugcheck"
-match = "BUGCHECK: ZwCreateIoCompletion: NK does not implement this routine"
+match = "BUGCHECK: ZwCreateResourceManager: NK does not implement this routine"
 
 [aarch64-neg-trap]
 arch = "aarch64"
 tier = "gate"
 cmdline = "test=neg.trap"
 expect = "bugcheck"
-match = "BUGCHECK: ZwCreateIoCompletion: NK does not implement this routine"
+match = "BUGCHECK: ZwCreateResourceManager: NK does not implement this routine"
 
 # FsRtlTeardownPerStreamContexts stops the system at a list of contexts
 # whose links do not lead back, as Windows' fast fail does.

@@ -88,4 +88,6 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, se::ZwSetSecurityObject),
     export!(Implemented, crate::svc::zw::ZwQuerySecurityObject),
     export!(Implemented, se::ObSetSecurityObjectByPointer),
+    export!(Implemented, se::impersonate::PsImpersonateClient),
+    export!(Partial, crate::svc::zw::ZwQuerySecurityAttributesToken),
 ];

@@ -216,6 +216,40 @@ pub extern "C" fn PsRevertToSelf() {
     unsafe { set(thread::current(), None) };
 }
 
+/// [`PsImpersonateClient`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psimpersonateclient):
+/// make `target_thread` impersonate `token` (or revert if `token` is null) at
+/// `impersonation_level`.
+///
+/// # Safety
+/// `target_thread` is a live `ETHREAD`; `token` is null or a live `TOKEN_TYPE`
+/// object.
+pub unsafe extern "C" fn PsImpersonateClient(
+    target_thread: *mut c_void,
+    token: *mut c_void,
+    copy_on_open: u8,
+    effective_only: u8,
+    impersonation_level: u32,
+) -> NTSTATUS {
+    if target_thread.is_null() || impersonation_level > SECURITY_DELEGATION {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let imp = if token.is_null() {
+        None
+    } else {
+        // SAFETY: `token` is a live token object; `set` takes ownership of the ref.
+        unsafe { object::reference(token.cast()) };
+        Some(Impersonation {
+            token: token.cast(),
+            level: impersonation_level,
+            effective_only: effective_only != 0,
+            copy_on_open: copy_on_open != 0,
+        })
+    };
+    // SAFETY: per the contract.
+    unsafe { set(target_thread.cast(), imp) };
+    STATUS_SUCCESS
+}
+
 /// [`SeCreateClientSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-secreateclientsecurity):
 /// record in the caller's `SECURITY_CLIENT_CONTEXT` who a client
 /// thread is, so that a server can act for it later. As the pinned

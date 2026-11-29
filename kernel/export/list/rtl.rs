@@ -270,4 +270,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::counted::RtlSystemTimeToLocalTime),
     export!(Implemented, rtl::image::RtlImageNtHeader),
     export!(Implemented, rtl::image::RtlImageDirectoryEntryToData),
+    export!(Implemented, rtl::counted::RtlQueryPackageIdentity),
 ];

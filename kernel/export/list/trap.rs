@@ -19,7 +19,4 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Traps, trap::ZwAlpcQueryInformationMessage),
     export!(Traps, trap::ZwAlpcSendWaitReceivePort),
     export!(Traps, trap::ZwAlpcSetInformation),
-    export!(Traps, trap::IoSetIoCompletionEx),
-    export!(Traps, trap::ZwCreateIoCompletion),
-    export!(Traps, trap::ZwRemoveIoCompletionEx),
 ];

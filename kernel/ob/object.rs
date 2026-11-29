@@ -1566,6 +1566,26 @@ pub unsafe extern "C" fn ObfDereferenceObjectWithTag(object: *mut c_void, _tag: 
     unsafe { dereference(object.cast()) as isize }
 }
 
+/// [`ObDereferenceObjectDeferDelete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obdereferenceobjectdeferdelete):
+/// drop a reference, deferring deletion to the `PASSIVE_LEVEL` object-reaper
+/// worker whenever this drops the final reference.
+///
+/// # Safety
+/// `object` is a live object the caller holds a reference to.
+pub unsafe extern "C" fn ObDereferenceObjectDeferDelete(object: *mut c_void) {
+    let body: *mut u8 = object.cast();
+    // SAFETY: per the contract.
+    let left = unsafe { pointer_count(body) }.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        // SAFETY: nothing refers to the object any more; defer its deletion.
+        unsafe { defer(body) };
+    } else if left < 0 {
+        crate::kd::bugcheck(format_args!(
+            "0x00000018 REFERENCE_BY_POINTER: an object was dereferenced more often than referenced"
+        ));
+    }
+}
+
 // ---- tests --------------------------------------------------------------
 
 /// A type as a driver holding its address sees it, and an object's

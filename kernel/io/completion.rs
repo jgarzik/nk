@@ -573,3 +573,58 @@ pub unsafe extern "C" fn NtRemoveIoCompletionEx(
         Err(st) => st,
     }
 }
+
+/// [`IoSetIoCompletion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/):
+/// post a completion packet onto an `IO_COMPLETION_TYPE` object from kernel mode.
+///
+/// # Safety
+/// `io_completion` must be a live `IO_COMPLETION_TYPE` object pointer.
+pub unsafe extern "C" fn IoSetIoCompletion(
+    io_completion: *mut c_void,
+    key_context: *mut c_void,
+    apc_context: *mut c_void,
+    io_status: NTSTATUS,
+    io_status_information: usize,
+    _quota: u8,
+) -> NTSTATUS {
+    if io_completion.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        post(
+            io_completion.cast(),
+            key_context.expose_provenance(),
+            apc_context.expose_provenance(),
+            io_status,
+            io_status_information,
+        )
+    }
+}
+
+/// `IoSetIoCompletionEx`: post a completion packet onto an `IO_COMPLETION_TYPE`
+/// object, optionally using a caller-supplied mini completion packet.
+///
+/// # Safety
+/// `io_completion` must be a live `IO_COMPLETION_TYPE` object pointer.
+pub unsafe extern "C" fn IoSetIoCompletionEx(
+    io_completion: *mut c_void,
+    key_context: *mut c_void,
+    apc_context: *mut c_void,
+    io_status: NTSTATUS,
+    io_status_information: usize,
+    quota: u8,
+    _mini_packet: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        IoSetIoCompletion(
+            io_completion,
+            key_context,
+            apc_context,
+            io_status,
+            io_status_information,
+            quota,
+        )
+    }
+}
