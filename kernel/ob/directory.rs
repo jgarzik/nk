@@ -187,7 +187,17 @@ pub extern "C" fn NtMakeTemporaryObject(handle: *mut c_void) -> NTSTATUS {
 /// [`NtMakePermanentObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/):
 /// mark the named object referenced by `handle` permanent (`OBJ_PERMANENT`).
 pub extern "C" fn NtMakePermanentObject(handle: *mut c_void) -> NTSTATUS {
-    let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
+    let raw_mode = crate::svc::capture::mode();
+    if crate::svc::capture::is_user(raw_mode) {
+        let luid = nk_ntabi::se::LUID {
+            LowPart: nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
+            HighPart: 0,
+        };
+        if crate::se::access::SeSinglePrivilegeCheck(luid, raw_mode) == 0 {
+            return nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD;
+        }
+    }
+    let mode = crate::svc::capture::handle_mode(raw_mode);
     let (held, _) = match handle::reference_for(handle as u64, None, 0, mode) {
         Ok(found) => found,
         Err(status) => return status,

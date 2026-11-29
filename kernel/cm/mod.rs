@@ -1361,8 +1361,9 @@ pub unsafe extern "C" fn NtSetInformationKey(
     key_set_information: *const c_void,
     key_set_information_length: u32,
 ) -> NTSTATUS {
+    const KEY_SET_VALUE: u32 = 0x0002;
     let mode = crate::svc::capture::mode();
-    let _held = match key_of(key_handle, 0) {
+    let _held = match key_of(key_handle, KEY_SET_VALUE) {
         Ok(h) => h,
         Err(st) => return st,
     };

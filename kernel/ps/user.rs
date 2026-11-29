@@ -902,6 +902,7 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
             .read();
         super::notify::dispatch_process(proc_ptr.cast(), parent_pid, pid, None);
         super::job::on_process_exit(proc_ptr);
+        crate::ex::wnf::on_process_exit(pid);
         let header = proc_ptr.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         let woken = {
             let _lock = crate::ke::object::ObjectLock::take(header);

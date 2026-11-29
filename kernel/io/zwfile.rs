@@ -1068,13 +1068,21 @@ pub unsafe extern "C" fn NtSetInformationFile(
             if (notif.Flags & !0x7) != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            // SAFETY: `held` keeps `FILE_OBJECT` alive.
-            unsafe {
-                if (notif.Flags & 0x1) != 0 {
-                    (*fo).Flags |= FO_SKIP_COMPLETION_PORT;
-                }
-                if (notif.Flags & 0x2) != 0 {
-                    (*fo).Flags |= FO_SKIP_SET_EVENT;
+            let mut set_flags = 0u32;
+            if (notif.Flags & 0x1) != 0 {
+                set_flags |= FO_SKIP_COMPLETION_PORT;
+            }
+            if (notif.Flags & 0x2) != 0 {
+                set_flags |= FO_SKIP_SET_EVENT;
+            }
+            if set_flags != 0 {
+                // SAFETY: `held` keeps `FILE_OBJECT` alive; `Flags` is 4-byte
+                // aligned. Monotonic `fetch_or` matches Windows semantics
+                // (modes cannot be cleared once enabled) and synchronizes with
+                // `io::irp::complete_request`'s `Acquire` load.
+                unsafe {
+                    core::sync::atomic::AtomicU32::from_ptr(&raw mut (*fo).Flags)
+                        .fetch_or(set_flags, core::sync::atomic::Ordering::Release);
                 }
             }
         } else if file_information_class == FILE_POSITION_INFORMATION {

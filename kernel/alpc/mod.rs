@@ -139,6 +139,7 @@ struct AlpcSection {
     id: u64,
     port_id: PortId,
     section: SendRef,
+    offset: u64,
     size: usize,
     writable: bool,
     remote_view_base: u64,
@@ -718,7 +719,7 @@ fn map_alpc_section_into_current(
     section_id: u64,
     req_size: usize,
 ) -> Result<(*mut c_void, usize), NTSTATUS> {
-    let (sec_ref, sec_size, writable) = {
+    let (sec_ref, sec_offset, sec_size, writable) = {
         let st = STATE.read();
         let sec = st
             .sections
@@ -730,7 +731,7 @@ fn map_alpc_section_into_current(
         }
         // SAFETY: `sec.section` is live under `STATE`.
         let cloned = unsafe { ObRef::new(sec.section.body()) };
-        (cloned, sec.size, sec.writable)
+        (cloned, sec.offset, sec.size, sec.writable)
     };
     let map_size = if req_size == 0 {
         sec_size
@@ -753,7 +754,7 @@ fn map_alpc_section_into_current(
             sec_ref.body(),
             space,
             0,
-            0,
+            sec_offset,
             map_size as u64,
             0,
             protect,
@@ -1957,6 +1958,7 @@ pub unsafe extern "C" fn NtAlpcCreatePortSection(
             id,
             port_id,
             section: SendRef::from_obref(sec_ref),
+            offset: 0,
             size,
             writable,
             remote_view_base: 0,
@@ -2487,7 +2489,9 @@ pub unsafe extern "C" fn NtConnectPort(
     // Optional LPC `ClientView` (`PORT_VIEW`): map the client's section into the
     // caller's address space and attach it as an ALPC `ViewTransfer` so the
     // server (`csrss.exe`) maps the same backing frames into its own space.
-    let mut mapped_client_view: Option<(PORT_VIEW, u64)> = None;
+    const SECTION_MAP_WRITE: u32 = 0x0002;
+    const SECTION_MAP_READ: u32 = 0x0004;
+    let mut mapped_client_view: Option<(PORT_VIEW, u64, u64)> = None;
     let mut view_tx: Option<ViewTransfer> = None;
     if !client_view.is_null() {
         // SAFETY: per the contract.
@@ -2499,7 +2503,7 @@ pub unsafe extern "C" fn NtConnectPort(
             let (sec_ref, _) = match handle::reference_for(
                 pv.SectionHandle as u64,
                 Some(&raw const object::SECTION_TYPE),
-                0,
+                SECTION_MAP_READ | SECTION_MAP_WRITE,
                 capture::handle_mode(mode),
             ) {
                 Ok(found) => found,
@@ -2510,13 +2514,14 @@ pub unsafe extern "C" fn NtConnectPort(
             let Some(space) = (unsafe { ps::process::address_space(cur_proc) }) else {
                 return STATUS_INVALID_HANDLE;
             };
+            let sec_offset = u64::from(pv.SectionOffset);
             // SAFETY: `sec_ref` is a live `SECTION_TYPE` object.
             let (cbase, csize, _) = match unsafe {
                 view::map_view_in_space(
                     sec_ref.body(),
                     space,
                     0,
-                    u64::from(pv.SectionOffset),
+                    sec_offset,
                     pv.ViewSize as u64,
                     0,
                     PAGE_READWRITE,
@@ -2534,6 +2539,7 @@ pub unsafe extern "C" fn NtConnectPort(
                     id,
                     port_id: conn_id,
                     section: SendRef::from_obref(sec_ref),
+                    offset: sec_offset,
                     size: csize as usize,
                     writable: true,
                     remote_view_base: 0,
@@ -2546,9 +2552,19 @@ pub unsafe extern "C" fn NtConnectPort(
                 section_id: sec_id,
                 view_size: csize as usize,
             });
-            mapped_client_view = Some((pv, sec_id));
+            mapped_client_view = Some((pv, sec_id, cbase));
         }
     }
+
+    let cleanup_client_view = |mapped: Option<(PORT_VIEW, u64, u64)>| {
+        if let Some((_, sec_id, cbase)) = mapped {
+            STATE.lock().sections.retain(|s| s.id != sec_id);
+            let _ = crate::svc::zw::ZwUnmapViewOfSection(
+                (-1isize) as *mut c_void,
+                core::ptr::with_exposed_provenance_mut(cbase as usize),
+            );
+        }
+    };
 
     let (pid, tid) = current_ids();
     let waiter = WaiterEvent::new();
@@ -2562,9 +2578,21 @@ pub unsafe extern "C" fn NtConnectPort(
                 .begin_connect(conn_id, pid, tid, conn_payload, view_tx, tok, 0, 0)
             {
                 Ok(r) => r,
-                Err(e) => return alpc_err(e),
+                Err(e) => {
+                    drop(st);
+                    cleanup_client_view(mapped_client_view);
+                    return alpc_err(e);
+                }
             };
         st.engine.set_impersonation_level(cid, qos_imp);
+        if let Some((_, sec_id, _)) = mapped_client_view
+            && let Some(sec) = st.sections.iter_mut().find(|s| s.id == sec_id)
+        {
+            // Key the section to the client communication port so it is
+            // automatically reclaimed when the client port closes rather than
+            // living for the lifetime of the server's listening port.
+            sec.port_id = cid;
+        }
         st.waiters.push((tok, waiter.clone()));
         let rw = ReadyWake::prepare(&mut st, wake);
         (cid, mid, rw)
@@ -2583,6 +2611,7 @@ pub unsafe extern "C" fn NtConnectPort(
             for ht in dropped {
                 release_handle_transfer(ht);
             }
+            cleanup_client_view(mapped_client_view);
             return st;
         }
     };
@@ -2606,7 +2635,7 @@ pub unsafe extern "C" fn NtConnectPort(
 
     match outcome {
         Some(ReplyOutcome::Accepted { payload, .. }) => {
-            if let Some((mut pv, sec_id)) = mapped_client_view {
+            if let Some((mut pv, sec_id, _)) = mapped_client_view {
                 let remote_base = STATE
                     .read()
                     .sections
@@ -2642,18 +2671,31 @@ pub unsafe extern "C" fn NtConnectPort(
             }
             let h = match open_port_handle(client_obj.body(), 0, mode) {
                 Ok(h) => h,
-                Err(st) => return st,
+                Err(st) => {
+                    cleanup_client_view(mapped_client_view);
+                    return st;
+                }
             };
             // SAFETY: per the contract.
             if let Err(st) = unsafe { capture::write(port_handle, h as *mut c_void, mode) } {
                 let _ = handle::close_for(h, capture::handle_mode(mode));
+                cleanup_client_view(mapped_client_view);
                 return st;
             }
             STATUS_SUCCESS
         }
-        Some(ReplyOutcome::Refused { .. }) => STATUS_PORT_CONNECTION_REFUSED,
-        Some(ReplyOutcome::Canceled) => STATUS_CANCELLED,
-        _ => STATUS_PORT_DISCONNECTED,
+        Some(ReplyOutcome::Refused { .. }) => {
+            cleanup_client_view(mapped_client_view);
+            STATUS_PORT_CONNECTION_REFUSED
+        }
+        Some(ReplyOutcome::Canceled) => {
+            cleanup_client_view(mapped_client_view);
+            STATUS_CANCELLED
+        }
+        _ => {
+            cleanup_client_view(mapped_client_view);
+            STATUS_PORT_DISCONNECTED
+        }
     }
 }
 

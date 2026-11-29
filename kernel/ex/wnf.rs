@@ -18,12 +18,26 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ex::wnf;
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
-    STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
+    NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS,
 };
+
+/// Hard maximum WNF state payload size (matches Windows WNF 4 KiB ceiling).
+const MAX_WNF_DATA_SIZE: usize = 4096;
+/// Aggregate cap on dynamically created WNF states to bound kernel memory.
+const MAX_DYN_WNF_STATES: usize = 256;
+/// `WNF_DATA_SCOPE`: `WnfDataScopeProcess` (process-private scope).
+const WNF_DATA_SCOPE_PROCESS: u32 = 3;
+/// `WNF_STATE_NAME_LIFETIME`: `WnfTemporaryStateName` (scoped to creator process).
+const WNF_LIFETIME_TEMPORARY: u32 = 3;
 
 struct DynWnfState {
     name: u64,
+    owner_pid: u64,
+    data_scope: u32,
+    lifetime: u32,
+    max_size: usize,
     change_stamp: u32,
     data: Vec<u8>,
 }
@@ -31,11 +45,41 @@ struct DynWnfState {
 static DYN_STATES: PushLock<Vec<DynWnfState>> = PushLock::new(Vec::new());
 static NEXT_WNF_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn find_dyn(name: u64) -> Option<(u32, Vec<u8>)> {
+fn caller_pid() -> u64 {
+    crate::ps::process::PsGetCurrentProcessId() as u64
+}
+
+fn can_read_state(s: &DynWnfState, pid: u64, kernel: bool) -> bool {
+    kernel
+        || s.owner_pid == pid
+        || (s.data_scope != WNF_DATA_SCOPE_PROCESS && s.lifetime != WNF_LIFETIME_TEMPORARY)
+}
+
+fn can_modify_state(s: &DynWnfState, pid: u64, kernel: bool) -> bool {
+    kernel || s.owner_pid == pid
+}
+
+/// Reclaim process-scoped and temporary dynamic WNF states when `pid` exits.
+pub fn on_process_exit(pid: u64) {
+    let mut g = DYN_STATES.lock();
+    g.retain(|s| {
+        !(s.owner_pid == pid
+            && (s.data_scope == WNF_DATA_SCOPE_PROCESS || s.lifetime == WNF_LIFETIME_TEMPORARY))
+    });
+    if g.is_empty() {
+        g.shrink_to_fit();
+    }
+}
+
+fn find_dyn(name: u64, pid: u64, kernel: bool) -> Result<Option<(u32, Vec<u8>)>, NTSTATUS> {
     let g = DYN_STATES.read();
-    g.iter()
-        .find(|s| s.name == name)
-        .map(|s| (s.change_stamp, s.data.clone()))
+    let Some(s) = g.iter().find(|s| s.name == name) else {
+        return Ok(None);
+    };
+    if !can_read_state(s, pid, kernel) {
+        return Err(STATUS_ACCESS_DENIED);
+    }
+    Ok(Some((s.change_stamp, s.data.clone())))
 }
 
 /// Where the SYSTEM hive lists the well-known and permanent state
@@ -88,37 +132,42 @@ pub unsafe extern "C" fn NtQueryWnfStateData(
         Ok(v) => v,
         Err(status) => return status,
     };
-    if let Some((stamp, data)) = find_dyn(name) {
-        // SAFETY: optional output pointers are writable per the contract.
-        unsafe {
-            if !change_stamp.is_null()
-                && let Err(status) = crate::svc::capture::write(change_stamp, stamp, mode)
-            {
-                return status;
-            }
-            if !buffer_size.is_null() {
-                let cap = match crate::svc::capture::read(buffer_size, mode) {
-                    Ok(v) => v as usize,
-                    Err(status) => return status,
-                };
-                if let Err(status) =
-                    crate::svc::capture::write(buffer_size, data.len() as u32, mode)
+    let is_kernel = !crate::svc::capture::is_user(mode);
+    match find_dyn(name, caller_pid(), is_kernel) {
+        Err(st) => return st,
+        Ok(Some((stamp, data))) => {
+            // SAFETY: optional output pointers are writable per the contract.
+            unsafe {
+                if !change_stamp.is_null()
+                    && let Err(status) = crate::svc::capture::write(change_stamp, stamp, mode)
                 {
                     return status;
                 }
-                if cap < data.len() {
-                    return STATUS_BUFFER_TOO_SMALL;
-                }
-                if !data.is_empty()
-                    && !_buffer.is_null()
-                    && let Err(status) =
-                        crate::svc::capture::copy_to_caller(_buffer.cast(), &data, mode)
-                {
-                    return status;
+                if !buffer_size.is_null() {
+                    let cap = match crate::svc::capture::read(buffer_size, mode) {
+                        Ok(v) => v as usize,
+                        Err(status) => return status,
+                    };
+                    if let Err(status) =
+                        crate::svc::capture::write(buffer_size, data.len() as u32, mode)
+                    {
+                        return status;
+                    }
+                    if cap < data.len() {
+                        return STATUS_BUFFER_TOO_SMALL;
+                    }
+                    if !data.is_empty()
+                        && !_buffer.is_null()
+                        && let Err(status) =
+                            crate::svc::capture::copy_to_caller(_buffer.cast(), &data, mode)
+                    {
+                        return status;
+                    }
                 }
             }
+            return STATUS_SUCCESS;
         }
-        return STATUS_SUCCESS;
+        Ok(None) => {}
     }
     if !is_listed(name) {
         let digits = wnf::value_name(name);
@@ -266,7 +315,9 @@ pub unsafe extern "C" fn NtQueryWnfStateNameInformation(
         Ok(v) => v,
         Err(status) => return status,
     };
-    let exists = is_listed(name) || find_dyn(name).is_some();
+    let is_kernel = !crate::svc::capture::is_user(mode);
+    let dyn_exists = matches!(find_dyn(name, caller_pid(), is_kernel), Ok(Some(_)));
+    let exists = is_listed(name) || dyn_exists;
     let answer = match name_info_class {
         0 => u32::from(exists), // WnfInfoStateNameExist
         1 => 0u32,              // WnfInfoSubscribersPresent
@@ -281,7 +332,8 @@ pub unsafe extern "C" fn NtQueryWnfStateNameInformation(
 }
 
 /// `NtCreateWnfStateName` (7 args / 3 stack): allocate a temporary/volatile
-/// WNF state name in NK's in-memory WNF table.
+/// WNF state name in NK's in-memory WNF table, bounded by creator scope,
+/// maximum payload size, and aggregate state quota.
 ///
 /// # Safety
 /// `state_name` must satisfy `PreviousMode`.
@@ -289,25 +341,41 @@ pub unsafe extern "C" fn NtQueryWnfStateNameInformation(
 pub unsafe extern "C" fn NtCreateWnfStateName(
     state_name: *mut u64,
     name_lifetime: u32,
-    _data_scope: u32,
+    data_scope: u32,
     _persist_data: u8,
     _type_id: *const c_void,
-    _maximum_state_size: u32,
+    maximum_state_size: u32,
     _security_descriptor: *const c_void,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    if state_name.is_null() {
+    if state_name.is_null() || name_lifetime > WNF_LIFETIME_TEMPORARY || data_scope > 6 {
         return STATUS_INVALID_PARAMETER;
     }
+    let max_size = if maximum_state_size == 0 {
+        MAX_WNF_DATA_SIZE
+    } else if (maximum_state_size as usize) > MAX_WNF_DATA_SIZE {
+        return STATUS_INVALID_PARAMETER;
+    } else {
+        maximum_state_size as usize
+    };
     let seq = NEXT_WNF_SEQ.fetch_add(1, Ordering::Relaxed);
-    // Encode version=1 (bits 0..4), lifetime (bits 4..6), scope=0, sequence (bits 12..64),
-    // XORed with Windows' standard WNF state name key `0x41C64E6DA3BC0074`.
-    let raw = 1u64 | (u64::from(name_lifetime & 3) << 4) | (seq << 12);
+    // Encode version=1 (bits 0..4), lifetime (bits 4..6), scope (bits 6..10),
+    // sequence (bits 12..64), XORed with Windows' standard WNF key `0x41C64E6DA3BC0074`.
+    let lifetime = name_lifetime & 3;
+    let raw = 1u64 | (u64::from(lifetime) << 4) | (u64::from(data_scope & 0xF) << 6) | (seq << 12);
     let encoded = raw ^ 0x41C6_4E6D_A3BC_0074;
+    let owner_pid = caller_pid();
     {
         let mut g = DYN_STATES.lock();
+        if g.len() >= MAX_DYN_WNF_STATES {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         g.push(DynWnfState {
             name: encoded,
+            owner_pid,
+            data_scope,
+            lifetime,
+            max_size,
             change_stamp: 0,
             data: Vec::new(),
         });
@@ -315,11 +383,16 @@ pub unsafe extern "C" fn NtCreateWnfStateName(
     // SAFETY: per the contract.
     match unsafe { crate::svc::capture::write(state_name, encoded, mode) } {
         Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
+        Err(st) => {
+            let mut g = DYN_STATES.lock();
+            g.retain(|s| s.name != encoded);
+            st
+        }
     }
 }
 
-/// `NtDeleteWnfStateName`: remove a dynamically created WNF state name.
+/// `NtDeleteWnfStateName`: remove a dynamically created WNF state name owned by
+/// the calling process (or kernel mode).
 ///
 /// # Safety
 /// `state_name` must satisfy `PreviousMode`.
@@ -333,21 +406,26 @@ pub unsafe extern "C" fn NtDeleteWnfStateName(state_name: *const u64) -> NTSTATU
         Ok(v) => v,
         Err(st) => return st,
     };
+    let pid = caller_pid();
+    let is_kernel = !crate::svc::capture::is_user(mode);
     let mut g = DYN_STATES.lock();
-    let before = g.len();
-    g.retain(|s| s.name != name);
+    let Some(pos) = g.iter().position(|s| s.name == name) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+    if !can_modify_state(&g[pos], pid, is_kernel) {
+        return STATUS_ACCESS_DENIED;
+    }
+    g.swap_remove(pos);
     if g.is_empty() {
         g.shrink_to_fit();
     }
-    if g.len() < before {
-        STATUS_SUCCESS
-    } else {
-        STATUS_OBJECT_NAME_NOT_FOUND
-    }
+    STATUS_SUCCESS
 }
 
-/// `NtUpdateWnfStateData`: update an in-memory WNF state (or succeed quietly
-/// for listed quiescent states).
+/// `NtUpdateWnfStateData`: update an existing dynamically created WNF state
+/// (enforcing creator ownership and `max_size`), or succeed quietly for
+/// pre-listed quiescent states. Uncreated names return
+/// `STATUS_OBJECT_NAME_NOT_FOUND`.
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
@@ -358,11 +436,11 @@ pub unsafe extern "C" fn NtUpdateWnfStateData(
     length: u32,
     _type_id: *const c_void,
     _explicit_scope: *const c_void,
-    _matching_change_stamp: u32,
-    _check_stamp: u32,
+    matching_change_stamp: u32,
+    check_stamp: u32,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    if state_name.is_null() || length > 64 * 1024 {
+    if state_name.is_null() || (length as usize) > MAX_WNF_DATA_SIZE {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
@@ -379,18 +457,30 @@ pub unsafe extern "C" fn NtUpdateWnfStateData(
             Err(st) => return st,
         }
     };
-    let mut g = DYN_STATES.lock();
-    if let Some(entry) = g.iter_mut().find(|s| s.name == name) {
-        entry.change_stamp = entry.change_stamp.wrapping_add(1);
-        entry.data = payload;
-    } else {
-        g.push(DynWnfState {
-            name,
-            change_stamp: 1,
-            data: payload,
-        });
+    let pid = caller_pid();
+    let is_kernel = !crate::svc::capture::is_user(mode);
+    {
+        let mut g = DYN_STATES.lock();
+        if let Some(entry) = g.iter_mut().find(|s| s.name == name) {
+            if !can_modify_state(entry, pid, is_kernel) {
+                return STATUS_ACCESS_DENIED;
+            }
+            if check_stamp != 0 && entry.change_stamp != matching_change_stamp {
+                return nk_ntabi::status::STATUS_UNSUCCESSFUL;
+            }
+            if payload.len() > entry.max_size {
+                return STATUS_BUFFER_OVERFLOW;
+            }
+            entry.change_stamp = entry.change_stamp.wrapping_add(1);
+            entry.data = payload;
+            return STATUS_SUCCESS;
+        }
     }
-    STATUS_SUCCESS
+    if is_listed(name) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_OBJECT_NAME_NOT_FOUND
+    }
 }
 
 /// `NtSubscribeWnfStateChange`: subscribe a user-mode process to a WNF state

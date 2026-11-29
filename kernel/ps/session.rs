@@ -101,9 +101,11 @@ struct SessionObject {
 fn parse_session_id_from_name(wide: &[u16]) -> Option<u32> {
     let s = alloc::string::String::from_utf16_lossy(wide);
     let leaf = s.rsplit('\\').next()?;
-    let rest = leaf.strip_prefix("Session").or_else(|| {
-        (leaf.len() >= 7 && leaf[..7].eq_ignore_ascii_case("session")).then(|| &leaf[7..])
-    })?;
+    let prefix = leaf.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("session") {
+        return None;
+    }
+    let rest = &leaf[7..];
     if rest.is_empty() {
         return None;
     }

@@ -177,7 +177,20 @@ impl Pending {
                 core::mem::forget(self);
                 return Err(IoError::NotCompleted { dispatch_status });
             }
-            ke::wait::wait(Some(done.cast()), None);
+            if (*self.irp).RequestorMode != KERNEL_MODE {
+                // Allow process/thread termination to wake a user-mode thread
+                // blocked in synchronous I/O, cancel the pended IRP cleanly,
+                // and then wait uninterruptibly until the driver actually
+                // finishes completing it so `self.waiting.done` stays valid.
+                let wst =
+                    ke::wait::wait_as(Some(done.cast()), None, nk_ntabi::io::USER_MODE, false);
+                if wst != 0 {
+                    let _ = irp::IoCancelIrp(self.irp);
+                    ke::wait::wait(Some(done.cast()), None);
+                }
+            } else {
+                ke::wait::wait(Some(done.cast()), None);
+            }
             // What the driver completed the request with, which final
             // completion leaves in the IRP.
             completed = (*self.irp).IoStatus.Status;

@@ -640,20 +640,30 @@ unsafe fn set_process_tls_information(
     const OP_REPLACE_INDEX: u32 = 0;
     const OP_REPLACE_VECTOR: u32 = 1;
     const FLAG_REPLACED: u32 = 2;
+    const MAX_TLS_INFO_BYTES: usize = 256 * 1024;
+    const MAX_TLS_SLOTS: usize = 4096;
 
-    if (length as usize) < HDR_LEN {
+    let len = length as usize;
+    if len < HDR_LEN {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    let mut buf = alloc::vec![0u8; length as usize];
+    if len > MAX_TLS_INFO_BYTES {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // Capture and validate the 16-byte header on the stack before allocating.
+    let mut hdr = [0u8; HDR_LEN];
     // SAFETY: per the contract; `capture::copy_from_caller` probes user pointers.
-    if let Err(st) = unsafe { capture::copy_from_caller(&mut buf, information.cast(), mode) } {
+    if let Err(st) = unsafe { capture::copy_from_caller(&mut hdr, information.cast(), mode) } {
         return st;
     }
-    let reserved = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    let operation = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    let count = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
-    let index_or_prev_len = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
+    let reserved = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let operation = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    let index_or_prev_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
     if reserved != 0 || (operation != OP_REPLACE_INDEX && operation != OP_REPLACE_VECTOR) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if operation == OP_REPLACE_VECTOR && index_or_prev_len > MAX_TLS_SLOTS {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(expected) = count
@@ -662,8 +672,25 @@ unsafe fn set_process_tls_information(
     else {
         return STATUS_INFO_LENGTH_MISMATCH;
     };
-    if (length as usize) < expected {
+    if len < expected {
         return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    // Fallible allocation for the validated caller buffer.
+    let mut buf: Vec<u8> = Vec::new();
+    if buf.try_reserve_exact(len).is_err() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    buf.resize(len, 0);
+    // SAFETY: per the contract; `capture::copy_from_caller` probes user pointers.
+    if let Err(st) = unsafe { capture::copy_from_caller(&mut buf, information.cast(), mode) } {
+        return st;
+    }
+    // Verify the caller's in/out buffer is writable before mutating any thread's TEB.
+    if mode != nk_ntabi::io::KERNEL_MODE {
+        // SAFETY: `buf` holds the exact bytes we just read from `information`.
+        if let Err(st) = unsafe { capture::copy_to_caller(information.cast(), &buf, mode) } {
+            return st;
+        }
     }
 
     // SAFETY: `proc_body` is a live `EPROCESS`.
@@ -691,6 +718,18 @@ unsafe fn set_process_tls_information(
         }
     }
 
+    // Fallible scratch buffer for `OP_REPLACE_VECTOR` copies (reused across threads).
+    let mut copy_tmp: Vec<u8> = Vec::new();
+    if operation == OP_REPLACE_VECTOR && index_or_prev_len > 0 {
+        let Some(copy_bytes) = index_or_prev_len.checked_mul(8) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if copy_tmp.try_reserve_exact(copy_bytes).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        copy_tmp.resize(copy_bytes, 0);
+    }
+
     let me_proc = process::PsGetCurrentProcess().cast::<u8>();
     let need_attach = me_proc != proc_body;
     let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
@@ -699,7 +738,18 @@ unsafe fn set_process_tls_information(
         unsafe { process::KeStackAttachProcess(proc_body.cast(), apc_state.as_mut_ptr()) };
     }
 
+    // Phase 1 (validate & prepare): read every thread's current TLS pointer,
+    // verify `count` is sufficient, and copy prior vector contents into the
+    // caller's fresh replacement vectors BEFORE modifying any live thread's TEB.
+    struct PlannedUpdate {
+        target_va: usize,
+        new_ptr: u64,
+        old_out: u64,
+        tid: u64,
+        off: usize,
+    }
     let tls_off = core::mem::offset_of!(TEB, ThreadLocalStoragePointer);
+    let mut planned: Vec<PlannedUpdate> = Vec::new();
     let mut status = STATUS_SUCCESS;
     let mut entry_idx = 0usize;
     for &(teb_va, tid) in &live_tebs {
@@ -737,17 +787,12 @@ unsafe fn set_process_tls_information(
         // heap vector so `ntdll` does not attempt to free the TEB.
         let is_sentinel = old_vec == teb_tls_va as u64;
 
-        let old_out = if operation == OP_REPLACE_VECTOR {
-            if !is_sentinel && index_or_prev_len > 0 {
-                let Some(copy_bytes) = index_or_prev_len.checked_mul(8) else {
-                    status = STATUS_INVALID_PARAMETER;
-                    break;
-                };
-                let mut tmp = alloc::vec![0u8; copy_bytes];
+        let (target_va, old_out) = if operation == OP_REPLACE_VECTOR {
+            if !is_sentinel && !copy_tmp.is_empty() {
                 // SAFETY: attached to target process; `capture` probes user VAs.
                 if let Err(st) = unsafe {
                     capture::copy_from_caller(
-                        &mut tmp,
+                        &mut copy_tmp,
                         core::ptr::with_exposed_provenance(old_vec as usize),
                         nk_ntabi::io::USER_MODE,
                     )
@@ -759,7 +804,7 @@ unsafe fn set_process_tls_information(
                 if let Err(st) = unsafe {
                     capture::copy_to_caller(
                         core::ptr::with_exposed_provenance_mut(new_ptr as usize),
-                        &tmp,
+                        &copy_tmp,
                         nk_ntabi::io::USER_MODE,
                     )
                 } {
@@ -767,18 +812,7 @@ unsafe fn set_process_tls_information(
                     break;
                 }
             }
-            // SAFETY: attached to target process; `capture::write` probes user VA.
-            if let Err(st) = unsafe {
-                capture::write::<u64>(
-                    core::ptr::with_exposed_provenance_mut(teb_tls_va),
-                    new_ptr,
-                    nk_ntabi::io::USER_MODE,
-                )
-            } {
-                status = st;
-                break;
-            }
-            if is_sentinel { 0 } else { old_vec }
+            (teb_tls_va, if is_sentinel { 0 } else { old_vec })
         } else {
             // `OP_REPLACE_INDEX`: replace `old_vec[tls_index] = new_ptr`.
             if is_sentinel {
@@ -802,24 +836,41 @@ unsafe fn set_process_tls_information(
                     break;
                 }
             };
+            (slot_va, old_slot)
+        };
+        if planned.try_reserve(1).is_err() {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        planned.push(PlannedUpdate {
+            target_va,
+            new_ptr,
+            old_out,
+            tid,
+            off,
+        });
+        entry_idx += 1;
+    }
+
+    // Phase 2 (commit): only mutate thread TEB/TLS pointers after all entries
+    // validated cleanly.
+    if status == STATUS_SUCCESS {
+        for u in &planned {
             // SAFETY: attached to target process; `capture::write` probes user VA.
             if let Err(st) = unsafe {
                 capture::write::<u64>(
-                    core::ptr::with_exposed_provenance_mut(slot_va),
-                    new_ptr,
+                    core::ptr::with_exposed_provenance_mut(u.target_va),
+                    u.new_ptr,
                     nk_ntabi::io::USER_MODE,
                 )
             } {
                 status = st;
                 break;
             }
-            old_slot
-        };
-
-        buf[off..off + 4].copy_from_slice(&FLAG_REPLACED.to_le_bytes());
-        buf[off + 8..off + 16].copy_from_slice(&old_out.to_le_bytes());
-        buf[off + 16..off + 24].copy_from_slice(&tid.to_le_bytes());
-        entry_idx += 1;
+            buf[u.off..u.off + 4].copy_from_slice(&FLAG_REPLACED.to_le_bytes());
+            buf[u.off + 8..u.off + 16].copy_from_slice(&u.old_out.to_le_bytes());
+            buf[u.off + 16..u.off + 24].copy_from_slice(&u.tid.to_le_bytes());
+        }
     }
 
     if need_attach {

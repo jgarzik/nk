@@ -110,6 +110,9 @@ struct Private {
     /// Optional caller event object held by an asynchronous IRP until
     /// completion runs.
     held_event: *mut u8,
+    /// Issuing thread referenced by an asynchronous IRP until completion runs,
+    /// preventing UAF if the thread exits while a driver holds the pending IRP.
+    held_thread: *mut u8,
     /// Optional user-mode I/O completion APC routine and context.
     apc_routine: usize,
     apc_context: usize,
@@ -265,6 +268,11 @@ pub unsafe fn set_async_completion(
         };
         (*private).held_file = held_file;
         (*private).held_event = held_event;
+        let irp_thread = (*irp).Thread.cast::<u8>();
+        if !irp_thread.is_null() {
+            crate::ob::object::reference(irp_thread);
+            (*private).held_thread = irp_thread;
+        }
         (*private).apc_routine = apc_routine;
         (*private).apc_context = apc_context;
         (*private).user_event_raw = user_event_raw;
@@ -795,6 +803,7 @@ unsafe fn complete_request(irp: *mut IRP) {
             async_tracked,
             held_file,
             held_event,
+            held_thread,
             apc_routine,
             apc_context,
             user_event_raw,
@@ -807,6 +816,7 @@ unsafe fn complete_request(irp: *mut IRP) {
                 (*private).flags & ASYNC_TRACKED != 0,
                 (*private).held_file,
                 (*private).held_event,
+                (*private).held_thread,
                 (*private).apc_routine,
                 (*private).apc_context,
                 (*private).user_event_raw,
@@ -819,6 +829,7 @@ unsafe fn complete_request(irp: *mut IRP) {
                 false,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
+                core::ptr::null_mut(),
                 0,
                 0,
                 0,
@@ -827,6 +838,19 @@ unsafe fn complete_request(irp: *mut IRP) {
         if async_tracked {
             untrack_async(irp);
         }
+        let irp_thread = (*irp).Thread;
+        // User-mode copy-out (buffered output and UserIosb) is only safe when
+        // executing in the requesting process's address space. If the issuing
+        // thread already exited and `finish` fell back to inline completion in
+        // an unrelated process/DPC context, skip user-memory writes rather than
+        // corrupting another process's address space.
+        let can_copy_user = if irp_thread.is_null() || irp_thread.cast() == ke::thread::current() {
+            true
+        } else {
+            let req_proc = crate::ps::process::PsGetThreadProcess(irp_thread.cast());
+            let cur_proc = crate::ps::process::PsGetCurrentProcess();
+            req_proc == cur_proc
+        };
         if flags & IRP_BUFFERED_IO != 0 {
             let buffer = (*irp).SystemBuffer.cast::<u8>();
             // Results are copied out unless the request failed outright
@@ -855,7 +879,8 @@ unsafe fn complete_request(irp: *mut IRP) {
                 let requestor = (*irp).UserBuffer.cast::<u8>();
                 if (*irp).RequestorMode == KERNEL_MODE {
                     core::ptr::copy_nonoverlapping(buffer, requestor, count);
-                } else if crate::mm::user::copy(requestor, buffer, count).is_err() {
+                } else if can_copy_user && crate::mm::user::copy(requestor, buffer, count).is_err()
+                {
                     // User mode's buffer was probed when the request was
                     // made and may be gone by now: the request ends
                     // with the fault, as the exception Windows catches
@@ -871,28 +896,36 @@ unsafe fn complete_request(irp: *mut IRP) {
             }
         }
         super::mdl::release_chain(irp);
-        if !(*irp).UserIosb.is_null() {
+        let pending_returned = (*irp).PendingReturned != 0;
+        // Per Windows `IopCompleteRequest`: an asynchronous request that fails
+        // synchronously (`NT_ERROR` with `PendingReturned == 0`) reports the
+        // error via the syscall return value alone — skip UserIosb, IOCP
+        // completion packet, user APC, and event signaling to avoid double
+        // completion of the caller's OVERLAPPED structure.
+        let sync_error_async = async_tracked && nt_error(result.Status) && !pending_returned;
+        if !(*irp).UserIosb.is_null() && !sync_error_async {
             if user_iosb {
-                let _ = crate::mm::user::copy(
-                    (*irp).UserIosb.cast::<u8>(),
-                    (&raw const result).cast::<u8>(),
-                    size_of::<IO_STATUS_BLOCK>(),
-                );
+                if can_copy_user {
+                    let _ = crate::mm::user::copy(
+                        (*irp).UserIosb.cast::<u8>(),
+                        (&raw const result).cast::<u8>(),
+                        size_of::<IO_STATUS_BLOCK>(),
+                    );
+                }
             } else {
                 (*irp).UserIosb.write(result);
             }
         }
         let event = (*irp).UserEvent;
         let orig_file = (*irp).OriginalFileObject;
-        let irp_thread = (*irp).Thread;
         let req_mode = (*irp).RequestorMode;
-        let pending_returned = (*irp).PendingReturned != 0;
         let user_iosb_ptr = (*irp).UserIosb;
         let (fo_flags, comp_ctx) = if !orig_file.is_null() {
             let ctx = AtomicPtr::from_ptr(&raw mut (*orig_file).CompletionContext)
                 .load(Ordering::Acquire)
                 .cast::<IO_COMPLETION_CONTEXT>();
-            ((*orig_file).Flags, ctx)
+            let fl = AtomicU32::from_ptr(&raw mut (*orig_file).Flags).load(Ordering::Acquire);
+            (fl, ctx)
         } else {
             (0, core::ptr::null_mut())
         };
@@ -915,7 +948,8 @@ unsafe fn complete_request(irp: *mut IRP) {
         }
         // Post to the file object's associated I/O completion port when
         // configured (no APC routine, non-null APC context, event low bit clear).
-        if !comp_ctx.is_null()
+        if !sync_error_async
+            && !comp_ctx.is_null()
             && apc_routine == 0
             && apc_context != 0
             && (user_event_raw & 1) == 0
@@ -932,7 +966,12 @@ unsafe fn complete_request(irp: *mut IRP) {
                     result.Information,
                 );
             }
-        } else if apc_routine != 0 && !irp_thread.is_null() && req_mode != KERNEL_MODE {
+        } else if !sync_error_async
+            && apc_routine != 0
+            && !irp_thread.is_null()
+            && req_mode != KERNEL_MODE
+            && !ke::thread::is_terminating(irp_thread.cast())
+        {
             let _ = ke::apc::queue_user_apc_to_thread(
                 irp_thread.cast(),
                 core::ptr::with_exposed_provenance_mut(apc_routine),
@@ -941,13 +980,19 @@ unsafe fn complete_request(irp: *mut IRP) {
                 core::ptr::null_mut(),
             );
         }
-        if !file_event.is_null() && file_event != event {
+        if !sync_error_async && !file_event.is_null() && file_event != event {
             ke::wait::KeSetEvent(file_event, 0, 0);
         }
-        if !event.is_null() && (event != orig_file_ev || (fo_flags & FO_SKIP_SET_EVENT) == 0) {
+        if !sync_error_async
+            && !event.is_null()
+            && (event != orig_file_ev || (fo_flags & FO_SKIP_SET_EVENT) == 0)
+        {
             // Last: from here a requestor that keeps its IRP may free
             // it, and one that does not may let go of the event.
             ke::wait::KeSetEvent(event, 0, 0);
+        }
+        if !held_thread.is_null() {
+            crate::ob::object::dereference(held_thread);
         }
         if !held_event.is_null() {
             crate::ob::object::dereference(held_event);

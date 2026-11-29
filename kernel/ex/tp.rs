@@ -504,6 +504,11 @@ pub unsafe extern "C" fn NtSetTimer2(
             Err(st) => return st,
         }
     };
+    // Validate `period` before calling `KeSetTimer2`, which bugchecks on
+    // negative or out-of-range periods from trusted kernel callers.
+    if nk_ex::timer::period_ms(per).is_err() {
+        return STATUS_INVALID_PARAMETER;
+    }
     let (held, _) = match handle::reference_for(
         timer_handle as u64,
         Some(&raw const object::TIMER_TYPE),
@@ -513,7 +518,7 @@ pub unsafe extern "C" fn NtSetTimer2(
         Ok(found) => found,
         Err(st) => return st,
     };
-    // SAFETY: `held` keeps the `KTIMER2` alive.
+    // SAFETY: `held` keeps the `KTIMER2` alive; `per` was validated above.
     unsafe {
         timer2::KeSetTimer2(
             held.body().cast::<KTIMER2>(),
@@ -744,7 +749,7 @@ pub unsafe extern "C" fn NtOpenTimer(
 pub unsafe extern "C" fn NtSetTimer(
     timer_handle: *mut c_void,
     due_time: *const i64,
-    _timer_apc_routine: *mut c_void,
+    timer_apc_routine: *mut c_void,
     _timer_context: *mut c_void,
     _resume_timer: u8,
     period: i32,
@@ -753,6 +758,9 @@ pub unsafe extern "C" fn NtSetTimer(
     const TIMER_MODIFY_STATE: u32 = 0x2;
     if period < 0 {
         return STATUS_INVALID_PARAMETER;
+    }
+    if !timer_apc_routine.is_null() {
+        return STATUS_NOT_IMPLEMENTED;
     }
     let mode = capture::mode();
     // SAFETY: per the contract.
@@ -769,13 +777,14 @@ pub unsafe extern "C" fn NtSetTimer(
         Ok(found) => found,
         Err(st) => return st,
     };
-    let period_100ns = i64::from(period).saturating_mul(10_000);
-    // SAFETY: `held` keeps the `KTIMER2` alive.
+    // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
+    // Call `KeSetTimerEx` directly with the millisecond `period` so the full
+    // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
-        timer2::KeSetTimer2(
-            held.body().cast::<KTIMER2>(),
+        crate::ke::timer::KeSetTimerEx(
+            held.body().cast::<nk_ntabi::ke::KTIMER>(),
             due,
-            period_100ns,
+            period,
             core::ptr::null_mut(),
         )
     };
@@ -827,7 +836,13 @@ pub unsafe extern "C" fn NtSetTimerEx(
         Err(st) => return st,
     };
     let due = info.due_time;
-    let period = (info.period.min(i32::MAX as u32)) as i32;
+    if !info.apc_routine.is_null() {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if info.period > i32::MAX as u32 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let period = info.period as i32;
     const TIMER_MODIFY_STATE: u32 = 0x2;
     let (held, _) = match handle::reference_for(
         timer_handle as u64,
@@ -838,13 +853,14 @@ pub unsafe extern "C" fn NtSetTimerEx(
         Ok(found) => found,
         Err(st) => return st,
     };
-    let period_100ns = i64::from(period).saturating_mul(10_000);
-    // SAFETY: `held` keeps the `KTIMER2` alive.
+    // SAFETY: `held` keeps the `UserTimer2` alive (`KTIMER` at offset 0, no DPC).
+    // Call `KeSetTimerEx` directly with the millisecond `period` so the full
+    // `0..=i32::MAX` ms legacy range is preserved without 100ns overflow.
     let prev = unsafe {
-        timer2::KeSetTimer2(
-            held.body().cast::<KTIMER2>(),
+        crate::ke::timer::KeSetTimerEx(
+            held.body().cast::<nk_ntabi::ke::KTIMER>(),
             due,
-            period_100ns,
+            period,
             core::ptr::null_mut(),
         )
     };
