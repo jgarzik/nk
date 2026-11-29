@@ -348,10 +348,28 @@ fn export_address(
                     Symbol::Ordinal(ordinal) => export::resolve_ordinal(KERNEL_NAME, ordinal),
                 };
             }
-            let next = MODULES
-                .lock()
-                .with_stem(stem)
-                .filter(|m| !m.unloading && (m.library || m.exports.size != 0))?;
+            let next = if export::is_api_set(stem) {
+                let contract = core::str::from_utf8(stem).ok()?;
+                let nk_apiset::Resolution::Host(host) = nk_apiset::resolve_default(contract, None)
+                else {
+                    return None;
+                };
+                if export::is_kernel(host.as_bytes()) {
+                    return match symbol {
+                        Symbol::Name(name) => export::resolve(KERNEL_NAME, name),
+                        Symbol::Ordinal(ordinal) => export::resolve_ordinal(KERNEL_NAME, ordinal),
+                    };
+                }
+                MODULES
+                    .lock()
+                    .named(host.as_bytes())
+                    .filter(|m| !m.unloading && (m.library || m.exports.size != 0))?
+            } else {
+                MODULES
+                    .lock()
+                    .with_stem(stem)
+                    .filter(|m| !m.unloading && (m.library || m.exports.size != 0))?
+            };
             hold(next.base, held).ok()?;
             export_address(&next, symbol, held, hops + 1)
         }
@@ -382,9 +400,39 @@ struct PendingInit {
     image: Image,
 }
 
+/// Read a kernel library image by filename: first from the boot loader's
+/// `\NK\drivers` handoff modules, then from `\SystemRoot\System32\drivers\`
+/// and `\SystemRoot\System32\` once the system volume is mounted.
+fn read_library_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+    if let Some(data) = boot_file(name) {
+        return Some(alloc::borrow::Cow::Borrowed(data));
+    }
+    for prefix in [
+        "\\SystemRoot\\System32\\drivers\\",
+        "\\SystemRoot\\System32\\",
+    ] {
+        let path = alloc::format!("{prefix}{name}");
+        if let Ok(bytes) = crate::ps::sysdll::read_file_bytes(&path) {
+            return Some(alloc::borrow::Cow::Owned(bytes));
+        }
+    }
+    None
+}
+
+/// Extension API-set contracts whose mapped host is required whenever imported
+/// (never silently degraded to the importer's fallback stub).
+fn is_mandatory_ext_set(contract: &str) -> bool {
+    const MANDATORY: &[&str] = &["ext-ms-win-core-win32k-", "ext-ms-win-fs-clfs-"];
+    MANDATORY.iter().any(|p| {
+        contract
+            .get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    })
+}
+
 /// The library called `name`, with the image being loaded counted as
 /// one of its importers: the loaded (or currently initializing) one, or
-/// else the boot file of that name, mapped and bound now with its
+/// else the boot/system file of that name, mapped and bound now with its
 /// `DllInitialize` queued in `pending`.
 fn library(
     name: &[u8],
@@ -408,7 +456,7 @@ fn library(
         None => {
             let file = core::str::from_utf8(name)
                 .ok()
-                .and_then(|name| Some((name, boot_file(name)?)));
+                .and_then(|name| Some((name, read_library_bytes(name)?)));
             let Some((name, file)) = file else {
                 return Err(LoadError::NoLibrary {
                     module: lossy(name),
@@ -421,7 +469,7 @@ fn library(
             pending
                 .try_reserve_exact(1)
                 .map_err(|_| LoadError::NoMemory)?;
-            let image = load_image(name, file, true, depth + 1, pending)
+            let image = load_image(name, &file, true, depth + 1, pending)
                 .inspect_err(|error| refused(name, error))?;
             let Some(module) = MODULES.lock().named(name.as_bytes()) else {
                 unreachable!("an image just loaded is in the table of images");
@@ -748,8 +796,49 @@ fn load_image(
                 }
                 .map(Bind::Address);
             }
-            if export::is_extension_api_set(module) {
-                return Some(Bind::Own);
+            if export::is_api_set(module) {
+                let is_ext = export::is_extension_api_set(module);
+                let contract = core::str::from_utf8(module).unwrap_or("");
+                match nk_apiset::resolve_default(contract, Some(name)) {
+                    nk_apiset::Resolution::Host(host) => {
+                        if export::is_kernel(host.as_bytes()) {
+                            return match sym {
+                                Symbol::Name(n) => export::resolve(host.as_bytes(), n),
+                                Symbol::Ordinal(o) => export::resolve_ordinal(host.as_bytes(), o),
+                            }
+                            .map(Bind::Address);
+                        }
+                        match self::library(host.as_bytes(), depth, held, pending) {
+                            Ok(library) => {
+                                return export_address(&library, sym, held, 0).map(Bind::Address);
+                            }
+                            Err(LoadError::NoLibrary { .. })
+                                if is_ext && !is_mandatory_ext_set(contract) =>
+                            {
+                                return Some(Bind::Own);
+                            }
+                            Err(LoadError::NoLibrary { .. }) => {
+                                unusable.get_or_insert(LoadError::NoLibrary {
+                                    module: alloc::format!("{contract} -> {host}"),
+                                });
+                                return None;
+                            }
+                            Err(error) => {
+                                unusable.get_or_insert(error);
+                                return None;
+                            }
+                        }
+                    }
+                    nk_apiset::Resolution::EmptyHost | nk_apiset::Resolution::Unknown => {
+                        if is_ext {
+                            return Some(Bind::Own);
+                        }
+                        unusable.get_or_insert(LoadError::NoLibrary {
+                            module: lossy(module),
+                        });
+                        return None;
+                    }
+                }
             }
             match self::library(module, depth, held, pending) {
                 Ok(library) => export_address(&library, sym, held, 0).map(Bind::Address),

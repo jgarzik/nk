@@ -95,4 +95,6 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, crate::svc::zw::ZwQueryInformationProcess),
     export!(Implemented, ps::process::PsQueryProcessCommandLine),
     export!(Partial, crate::svc::zw::ZwUpdateWnfStateData),
+    export!(Implemented, ps::create::PsCaptureUserProcessParameters),
+    export!(Implemented, crate::svc::zw::ZwCreateUserProcess),
 ];

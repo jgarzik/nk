@@ -143,8 +143,15 @@ pub fn resolve(module: &[u8], name: &[u8]) -> Option<u64> {
 
 /// The routines Microsoft's kernel exports by number alone that a
 /// binary NK loads imports, with the names its public symbols give
-/// them. `acpi.sys` imports number 4.
-const BY_ORDINAL: &[(u16, &str)] = &[(4, "ExAllocateTimerInternal2")];
+/// them:
+/// - `#1`: `PsCaptureUserProcessParameters` (`condrv.sys`)
+/// - `#2`: `ZwCreateUserProcess` (`condrv.sys`, `dxgkrnl.sys`)
+/// - `#4`: `ExAllocateTimerInternal2` (`acpi.sys`)
+const BY_ORDINAL: &[(u16, &str)] = &[
+    (1, "PsCaptureUserProcessParameters"),
+    (2, "ZwCreateUserProcess"),
+    (4, "ExAllocateTimerInternal2"),
+];
 
 /// The address a driver's import of `module!#ordinal` binds to: that
 /// of the export NK has under the routine's name.
@@ -153,17 +160,19 @@ pub fn resolve_ordinal(module: &[u8], ordinal: u16) -> Option<u64> {
     resolve(module, name.as_bytes())
 }
 
-/// Whether `module` names an extension API set
-/// (`ext-ms-win-ntos-ksr-l1-1-3.dll`): a set of routines that a given
-/// Windows may have no module for. Windows finds the host of a set in
-/// its API-set schema; where there is none it leaves each import of the
-/// set bound to the routine the importing image carries for that case,
-/// which the linker put in the import's slot. NK hosts no extension
-/// set, so that is what its loader does with every one.
+/// Whether `module` names an extension API set (`ext-ms-*`).
 pub fn is_extension_api_set(module: &[u8]) -> bool {
     module
         .get(..7)
         .is_some_and(|start| start.eq_ignore_ascii_case(b"ext-ms-"))
+}
+
+/// Whether `module` names any Windows API-set contract (`api-ms-*` or `ext-ms-*`).
+pub fn is_api_set(module: &[u8]) -> bool {
+    is_extension_api_set(module)
+        || module
+            .get(..7)
+            .is_some_and(|start| start.eq_ignore_ascii_case(b"api-ms-"))
 }
 
 /// Whether `module` is a name the kernel's own exports go by: an

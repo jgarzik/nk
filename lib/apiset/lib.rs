@@ -180,6 +180,51 @@ pub fn default_map() -> Vec<u8> {
     build(contracts::CONTRACTS)
 }
 
+/// Result of resolving an `api-ms-*` or `ext-ms-*` contract against the
+/// compiled Windows 10 22H2 v6 API-set schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution<'a> {
+    /// Contract resolves to a concrete host binary (e.g. `"dxgkrnl.sys"`).
+    Host(&'a str),
+    /// Contract exists in the schema with an empty host (use importer fallback).
+    EmptyHost,
+    /// Contract does not appear in the schema.
+    Unknown,
+}
+
+/// Resolve `contract` (with or without `.dll`), optionally for importing
+/// module `parent`, directly against the compiled Windows 10 22H2 v6 contract
+/// table without heap allocation.
+pub fn resolve_default(contract: &str, parent: Option<&str>) -> Resolution<'static> {
+    let want = hashed_prefix(contract);
+    let Some(entry) = contracts::CONTRACTS
+        .iter()
+        .find(|e| hashed_prefix(e.name).eq_ignore_ascii_case(want))
+    else {
+        return Resolution::Unknown;
+    };
+    if entry.hosts.is_empty() {
+        return Resolution::EmptyHost;
+    }
+    if let Some(parent_name) = parent {
+        for host in entry.hosts.iter().skip(1) {
+            if !host.alias.is_empty() && host.alias.eq_ignore_ascii_case(parent_name) {
+                return if host.target.is_empty() {
+                    Resolution::EmptyHost
+                } else {
+                    Resolution::Host(host.target)
+                };
+            }
+        }
+    }
+    let default_target = entry.hosts[0].target;
+    if default_target.is_empty() {
+        Resolution::EmptyHost
+    } else {
+        Resolution::Host(default_target)
+    }
+}
+
 /// Parsed view of a v6 API-set namespace blob.
 #[derive(Debug, Clone, Copy)]
 pub struct Namespace<'a> {
@@ -423,6 +468,46 @@ mod tests {
             ns.resolve("ext-ms-win32-subsystem-query-l1-1-0.dll", None)
                 .as_deref(),
             Some("")
+        );
+    }
+
+    #[test]
+    fn resolve_default_matches_kernel_and_user_contracts() {
+        assert_eq!(
+            resolve_default("ext-ms-win-core-win32k-dxgk-l1-1-0.dll", Some("win32k.sys")),
+            Resolution::Host("dxgkrnl.sys")
+        );
+        assert_eq!(
+            resolve_default("ext-ms-win-core-win32k-flipmgr-l1-1-0.dll", None),
+            Resolution::Host("dxgkrnl.sys")
+        );
+        assert_eq!(
+            resolve_default("ext-ms-win-core-win32k-base-export-l1-1-0.dll", None),
+            Resolution::Host("win32kbase.sys")
+        );
+        assert_eq!(
+            resolve_default("ext-ms-win-core-win32k-common-user-l1-1-0.dll", None),
+            Resolution::Host("win32kfull.sys")
+        );
+        assert_eq!(
+            resolve_default("ext-ms-win-ntos-ksr-l1-1-3.dll", Some("acpi.sys")),
+            Resolution::EmptyHost
+        );
+        // v6 revision-agnostic matching: l1-1-0 matches l1-1-1 entry.
+        assert_eq!(
+            resolve_default("ext-ms-win-ntos-werkernel-l1-1-0.dll", Some("watchdog.sys")),
+            Resolution::Host("werkernel.sys")
+        );
+        assert_eq!(
+            resolve_default(
+                "api-ms-win-core-processthreads-l1-1-4.dll",
+                Some("kernel32.dll")
+            ),
+            Resolution::Host("kernelbase.dll")
+        );
+        assert_eq!(
+            resolve_default("ext-ms-win-does-not-exist-l1-1-0.dll", None),
+            Resolution::Unknown
         );
     }
 

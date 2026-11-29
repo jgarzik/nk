@@ -116,13 +116,14 @@ numbers Microsoft's binaries use, each with the name Microsoft's public
 symbols give the routine: NK's table has names, not Microsoft's
 numbering.
 
-An import from an extension API set (`ext-ms-*`: `acpi.sys` and
-`pci.sys` import `ext-ms-win-ntos-ksr`) is left as the image has it.
-Such a set may have no module on a given Windows, so the linker puts
-in each import's slot a routine of the importing image itself, which
-answers "not supported"; Windows' loader overwrites the slot only when
-its API-set schema names a host. NK hosts no extension set: the slot
-stays, checked to hold an address inside the image (`nk_pe::Bind::Own`).
+An import from an API-set contract (`api-ms-*` or `ext-ms-*`, e.g.
+`win32k.sys`'s `ext-ms-win-core-win32k-*` -> `dxgkrnl.sys`, `acpi.sys`'s
+`ext-ms-win-ntos-ksr-l1-1-3`) is resolved through the compiled Windows 10
+22H2 v6 API-set schema (`nk_apiset::resolve_default`). When the schema names
+a host image, the loader binds to that host (and fails if a required host or
+export is missing). When an extension contract (`ext-ms-*`) has an empty host
+in the schema or names an optional host absent from the image set, the slot
+stays on the importing image's own linker fallback (`nk_pe::Bind::Own`).
 
 A driver can also ask for a routine by name while it runs
 (`MmGetSystemRoutineAddress`) and do without it when the answer is
@@ -241,9 +242,9 @@ or to another loaded library, at most eight in a row; a forwarder does
 not load its target.
 
 - **Where a library comes from.** An image of that file name that is
-  loaded as a library; else the boot file of that name, loaded now. The
-  boot files stand for both places Windows looks, beside the importer
-  and then `System32\drivers`.
+  loaded as a library; else the boot file of that name, or (once
+  `\SystemRoot` is mounted) `\SystemRoot\System32\drivers\<name>` or
+  `\SystemRoot\System32\<name>`.
 - **Loading one.** Two-phase: each image is mapped, relocated, and
   published in the module table (with `initializing = true` and its
   read-only view and export directory live) before binding imports, so
