@@ -798,6 +798,24 @@ pub unsafe fn take_job_ptr(process: *mut u8) -> *mut c_void {
     core::ptr::with_exposed_provenance_mut(raw)
 }
 
+/// Replace `process`'s primary token (`EPROCESS.Token`) with `new_token` and
+/// dereference the previous token.
+///
+/// # Safety
+/// `process` is a newly created `EPROCESS` (before any thread starts running in it).
+pub unsafe fn replace_primary_token(process: *mut u8, new_token: object::ObRef) {
+    // SAFETY: per the contract.
+    unsafe {
+        let slot = process.add(layout::TOKEN).cast::<usize>();
+        let old = slot.read();
+        slot.write(new_token.into_raw().expose_provenance());
+        let old_ptr = (old & !layout::FAST_REF_COUNT_MASK) as *mut u8;
+        if !old_ptr.is_null() {
+            object::dereference(old_ptr);
+        }
+    }
+}
+
 /// `PsGetThreadSessionId` (exported, not in the kit's headers): the
 /// session of the process `thread` belongs to.
 ///

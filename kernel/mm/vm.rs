@@ -1733,3 +1733,14 @@ pub fn handle_fault(va: u64, access: Access, _user_mode: bool) -> UserFault {
     // `ProbeForWrite`), matching Windows' `MmAccessFault`.
     resolve_in_space(space, va, access, true)
 }
+
+/// `NtCreatePagingFile` (slot 181, 4 args): NK does not implement disk-backed
+/// pagefile swapping; returns honest `STATUS_NOT_SUPPORTED`.
+pub extern "C" fn NtCreatePagingFile(
+    _page_file_name: *const nk_ntabi::io::UNICODE_STRING,
+    _minimum_size: *const i64,
+    _maximum_size: *const i64,
+    _priority: u32,
+) -> NTSTATUS {
+    STATUS_NOT_SUPPORTED
+}

@@ -1033,3 +1033,16 @@ pub unsafe extern "C" fn NtRaiseHardError(
     }
     STATUS_SUCCESS
 }
+
+/// `NtSystemDebugControl` (slot 445, 6 args / 2 stack): no kernel debugger is
+/// attached; returns `STATUS_DEBUGGER_INACTIVE`.
+pub extern "C" fn NtSystemDebugControl(
+    _command: u32,
+    _input_buffer: *const c_void,
+    _input_buffer_length: u32,
+    _output_buffer: *mut c_void,
+    _output_buffer_length: u32,
+    _return_length: *mut u32,
+) -> NTSTATUS {
+    STATUS_DEBUGGER_INACTIVE
+}

@@ -131,29 +131,88 @@ unsafe fn create_peb_in_attached(
     sysdll: &MappedSysDll,
     image_path: &str,
     cmd_line: &str,
-) -> Result<u64, NTSTATUS> {
-    // Allocate PEB (1 page) + ProcessParameters + strings + environment (2 pages).
-    let peb_va = alloc_in_attached(PAGE_SIZE, PAGE_READWRITE)?;
-    let params_va = alloc_in_attached(4 * PAGE_SIZE, PAGE_READWRITE)?;
+    caller_params: Option<&super::create::CapturedParams>,
+    session_id: u32,
+) -> Result<(u64, u64), NTSTATUS> {
+    let img_w = match caller_params.filter(|p| !p.image_path.is_empty()) {
+        Some(p) => p.image_path.clone(),
+        None => wide_nul(image_path),
+    };
+    let cmd_w = match caller_params.filter(|p| !p.command_line.is_empty()) {
+        Some(p) => p.command_line.clone(),
+        None => wide_nul(cmd_line),
+    };
+    let cur_dir_w = match caller_params.filter(|p| !p.current_dir.is_empty()) {
+        Some(p) => p.current_dir.clone(),
+        None => wide_nul("C:\\"),
+    };
+    let dll_path_w = match caller_params.filter(|p| !p.dll_path.is_empty()) {
+        Some(p) => p.dll_path.clone(),
+        None => wide_nul("C:\\Windows\\System32"),
+    };
+    let win_title_w = match caller_params.filter(|p| !p.window_title.is_empty()) {
+        Some(p) => p.window_title.clone(),
+        None => wide_nul(image_path),
+    };
+    let desktop_w = caller_params
+        .map(|p| p.desktop_info.clone())
+        .unwrap_or_default();
+    let shell_w = caller_params
+        .map(|p| p.shell_info.clone())
+        .unwrap_or_default();
+    let runtime_w = caller_params
+        .map(|p| p.runtime_data.clone())
+        .unwrap_or_default();
+    let env_w: Vec<u16> = match caller_params.filter(|p| !p.environment.is_empty()) {
+        Some(p) => p.environment.clone(),
+        None => "SystemRoot=C:\\Windows\0Path=C:\\Windows\\System32\0\0"
+            .encode_utf16()
+            .collect(),
+    };
 
-    let img_w = wide_nul(image_path);
-    let cmd_w = wide_nul(cmd_line);
-    let cur_dir_w = wide_nul("C:\\");
-    let dll_path_w = wide_nul("C:\\Windows\\System32");
-    let win_title_w = wide_nul(image_path);
-    let env_w: Vec<u16> = "SystemRoot=C:\\Windows\0Path=C:\\Windows\\System32\0\0"
-        .encode_utf16()
-        .collect();
+    let extra_bytes = (img_w.len()
+        + cmd_w.len()
+        + cur_dir_w.len()
+        + dll_path_w.len()
+        + win_title_w.len()
+        + desktop_w.len()
+        + shell_w.len()
+        + runtime_w.len()
+        + env_w.len())
+        * 2
+        + 512;
+    let params_alloc = (size_of::<RTL_USER_PROCESS_PARAMETERS>() + extra_bytes)
+        .max(4 * PAGE_SIZE)
+        .next_multiple_of(PAGE_SIZE);
+
+    // Allocate PEB (1 page) + ProcessParameters + strings + environment.
+    let peb_va = alloc_in_attached(PAGE_SIZE, PAGE_READWRITE)?;
+    let params_va = alloc_in_attached(params_alloc, PAGE_READWRITE)?;
 
     let mut cursor =
         params_va + (size_of::<RTL_USER_PROCESS_PARAMETERS>() as u64).next_multiple_of(16);
-    // SAFETY: attached to target process; `params_va` has 4 RW pages.
-    let (img_us, cmd_us, cur_us, dll_us, title_us, env_va, env_bytes) = unsafe {
+    // SAFETY: attached to target process; `params_va` has `params_alloc` RW bytes.
+    let (img_us, cmd_us, cur_us, dll_us, title_us, desk_us, shell_us, rt_us, env_va, env_bytes) = unsafe {
         let img_us = write_user_unicode(&mut cursor, &img_w)?;
         let cmd_us = write_user_unicode(&mut cursor, &cmd_w)?;
         let cur_us = write_user_unicode(&mut cursor, &cur_dir_w)?;
         let dll_us = write_user_unicode(&mut cursor, &dll_path_w)?;
         let title_us = write_user_unicode(&mut cursor, &win_title_w)?;
+        let desk_us = if desktop_w.is_empty() {
+            core::mem::zeroed()
+        } else {
+            write_user_unicode(&mut cursor, &desktop_w)?
+        };
+        let shell_us = if shell_w.is_empty() {
+            core::mem::zeroed()
+        } else {
+            write_user_unicode(&mut cursor, &shell_w)?
+        };
+        let rt_us = if runtime_w.is_empty() {
+            core::mem::zeroed()
+        } else {
+            write_user_unicode(&mut cursor, &runtime_w)?
+        };
         let env_va = cursor;
         let env_bytes = env_w.len() * 2;
         mm::user::copy(
@@ -163,13 +222,15 @@ unsafe fn create_peb_in_attached(
         )
         .map_err(|_| STATUS_ACCESS_VIOLATION)?;
         cursor = (env_va + env_bytes as u64).next_multiple_of(8);
-        (img_us, cmd_us, cur_us, dll_us, title_us, env_va, env_bytes)
+        (
+            img_us, cmd_us, cur_us, dll_us, title_us, desk_us, shell_us, rt_us, env_va, env_bytes,
+        )
     };
     let params_len = (cursor - params_va) as u32;
 
     // SAFETY: `RTL_USER_PROCESS_PARAMETERS` is all-zero valid.
     let mut params: RTL_USER_PROCESS_PARAMETERS = unsafe { core::mem::zeroed() };
-    params.MaximumLength = (4 * PAGE_SIZE) as u32;
+    params.MaximumLength = params_alloc as u32;
     params.Length = params_len;
     params.Flags = RTL_USER_PROC_PARAMS_NORMALIZED;
     params.CurrentDirectory.DosPath = cur_us;
@@ -177,8 +238,20 @@ unsafe fn create_peb_in_attached(
     params.ImagePathName = img_us;
     params.CommandLine = cmd_us;
     params.WindowTitle = title_us;
+    params.DesktopInfo = desk_us;
+    params.ShellInfo = shell_us;
+    params.RuntimeData = rt_us;
     params.Environment = core::ptr::with_exposed_provenance_mut(env_va as usize);
     params.EnvironmentSize = env_bytes;
+    if let Some(cp) = caller_params {
+        params.StandardInput = cp.std_input;
+        params.StandardOutput = cp.std_output;
+        params.StandardError = cp.std_error;
+        params.ConsoleHandle = cp.console_handle;
+        params.ConsoleFlags = cp.console_flags;
+        params.WindowFlags = cp.window_flags;
+        params.ShowWindowFlags = cp.show_window_flags;
+    }
 
     // SAFETY: `params_va` is writable user memory in the attached process.
     unsafe {
@@ -214,7 +287,7 @@ unsafe fn create_peb_in_attached(
     peb.ImageSubsystemMajorVersion = u32::from(image_info.SubSystemMajorVersion);
     peb.ImageSubsystemMinorVersion = u32::from(image_info.SubSystemMinorVersion);
     peb.ActiveProcessAffinityMask = crate::ke::smp::online() as usize;
-    peb.SessionId = 0;
+    peb.SessionId = session_id;
     peb.MinimumStackCommit = 0;
 
     // SAFETY: `peb_va` is writable user memory in the attached process.
@@ -227,7 +300,7 @@ unsafe fn create_peb_in_attached(
     }
     .map_err(|_| STATUS_ACCESS_VIOLATION)?;
 
-    Ok(peb_va)
+    Ok((peb_va, params_va))
 }
 
 /// Create a user-mode process backed by the PE32+ image at `image_path`
@@ -241,6 +314,44 @@ pub unsafe fn create_process(
     parent: *mut u8,
     inherit_handles: bool,
 ) -> Result<ObRef, NTSTATUS> {
+    let params = super::create::CapturedParams {
+        image_path: wide_nul(image_path),
+        command_line: wide_nul(cmd_line),
+        current_dir: Vec::new(),
+        dll_path: Vec::new(),
+        window_title: Vec::new(),
+        desktop_info: Vec::new(),
+        shell_info: Vec::new(),
+        runtime_data: Vec::new(),
+        environment: Vec::new(),
+        std_input: core::ptr::null_mut(),
+        std_output: core::ptr::null_mut(),
+        std_error: core::ptr::null_mut(),
+        console_handle: core::ptr::null_mut(),
+        console_flags: 0,
+        window_flags: 0,
+        show_window_flags: 0,
+    };
+    // SAFETY: per the contract.
+    let (proc_ref, _) = unsafe {
+        create_process_with_params(image_path, Some(&params), parent, inherit_handles, 0)
+    }?;
+    Ok(proc_ref)
+}
+
+/// Create a user-mode process with optional caller-captured
+/// `RTL_USER_PROCESS_PARAMETERS` and initial `session_id`, returning
+/// `(process_ref, params_va)`.
+///
+/// # Safety
+/// `parent` is a live `EPROCESS`.
+pub unsafe fn create_process_with_params(
+    image_path: &str,
+    caller_params: Option<&super::create::CapturedParams>,
+    parent: *mut u8,
+    inherit_handles: bool,
+    session_id: u32,
+) -> Result<(ObRef, u64), NTSTATUS> {
     sysdll::ensure_loaded()?;
     let exe_bytes = sysdll::read_file_bytes(image_path)?;
     let entry_rva = nk_pe::Pe::parse(&exe_bytes)
@@ -287,14 +398,16 @@ pub unsafe fn create_process(
     // Allocate & populate PEB + RTL_USER_PROCESS_PARAMETERS inside `proc_body`.
     let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
     // SAFETY: `proc_body` is live; attach, create PEB, detach.
-    let peb_va = unsafe {
+    let (peb_va, params_va) = unsafe {
         super::process::KeStackAttachProcess(proc_body.cast(), apc_state.as_mut_ptr());
         let res = create_peb_in_attached(
             image_base,
             &image_info,
             &mapped_sysdll,
             image_path,
-            cmd_line,
+            image_path,
+            caller_params,
+            session_id,
         );
         super::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
         res
@@ -302,7 +415,18 @@ pub unsafe fn create_process(
 
     // Record `EPROCESS` user fields and `UserProcessState`.
     let cookie = ((arch::counter() ^ 0x55AA_33CC_7788_9911) as u32) | 1;
-    let cmd_w: Vec<u16> = cmd_line.encode_utf16().collect();
+    let cmd_w: Vec<u16> = match caller_params.filter(|p| !p.command_line.is_empty()) {
+        Some(p) => {
+            let len = p
+                .command_line
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(p.command_line.len());
+            p.command_line[..len].to_vec()
+        }
+        None => image_path.encode_utf16().collect(),
+    };
+    let cmd_byte_len = cmd_w.len() * 2;
     let state = Box::new(UserProcessState {
         sysdll: mapped_sysdll,
         peb_va,
@@ -356,8 +480,8 @@ pub unsafe fn create_process(
         },
     };
     let mut cmd_us = UNICODE_STRING {
-        Length: (cmd_line.len() * 2) as u16,
-        MaximumLength: (cmd_line.len() * 2) as u16,
+        Length: cmd_byte_len as u16,
+        MaximumLength: cmd_byte_len as u16,
         // SAFETY: as above.
         Buffer: unsafe {
             super::process::user_state(proc_body)
@@ -387,7 +511,7 @@ pub unsafe fn create_process(
         return Err(notify_st);
     }
 
-    Ok(proc_ref)
+    Ok((proc_ref, params_va))
 }
 
 /// Startup parameters handed to a new user thread's kernel trampoline.

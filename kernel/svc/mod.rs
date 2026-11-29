@@ -1390,6 +1390,42 @@ register_services! {
         token_information: *const u8,
         token_information_length: u32,
     );
+
+    // User process creation and session-manager support syscalls
+    unsafe Implemented, NtCreateUserProcess => crate::ps::create::NtCreateUserProcess, ZwCreateUserProcess(
+        process_handle: *mut *mut c_void,
+        thread_handle: *mut *mut c_void,
+        process_desired_access: u32,
+        thread_desired_access: u32,
+        process_object_attributes: *const OBJECT_ATTRIBUTES,
+        thread_object_attributes: *const OBJECT_ATTRIBUTES,
+        process_flags: u32,
+        thread_flags: u32,
+        process_parameters: *const c_void,
+        create_info: *mut crate::ps::create::PsCreateInfo,
+        attribute_list: *const c_void,
+    );
+    unsafe Implemented, NtQueryEvent => crate::ob::event::NtQueryEvent, ZwQueryEvent(
+        event_handle: *mut c_void,
+        event_information_class: u32,
+        event_information: *mut u8,
+        event_information_length: u32,
+        return_length: *mut u32,
+    );
+    safe Implemented, NtCreatePagingFile => crate::mm::vm::NtCreatePagingFile, ZwCreatePagingFile(
+        page_file_name: *const UNICODE_STRING,
+        minimum_size: *const i64,
+        maximum_size: *const i64,
+        priority: u32,
+    );
+    safe Implemented, NtSystemDebugControl => crate::ps::info::NtSystemDebugControl, ZwSystemDebugControl(
+        command: u32,
+        input_buffer: *const c_void,
+        input_buffer_length: u32,
+        output_buffer: *mut c_void,
+        output_buffer_length: u32,
+        return_length: *mut u32,
+    );
     unsafe Implemented, NtAllocateLocallyUniqueId => crate::ps::info::NtAllocateLocallyUniqueId, ZwAllocateLocallyUniqueId(
         luid: *mut u64,
     );

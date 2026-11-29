@@ -881,6 +881,56 @@ pub unsafe extern "C" fn NtReleaseSemaphore(
     STATUS_SUCCESS
 }
 
+/// `NtQueryEvent` (slot 86, 5 args / 1 stack): return `EVENT_BASIC_INFORMATION`
+/// (`EventType: u32`, `EventState: i32`).
+///
+/// # Safety
+/// Output buffer and `return_length` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtQueryEvent(
+    event_handle: *mut c_void,
+    event_information_class: u32,
+    event_information: *mut u8,
+    event_information_length: u32,
+    return_length: *mut u32,
+) -> NTSTATUS {
+    const EVENT_QUERY_STATE: u32 = 0x0001;
+    let mode = crate::svc::capture::mode();
+    if event_information_class != 0 {
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    let (held, _) = match handle::reference_for(
+        event_handle as u64,
+        Some(&raw const object::EVENT_TYPE),
+        EVENT_QUERY_STATE,
+        crate::svc::capture::handle_mode(mode),
+    ) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    if !return_length.is_null() {
+        // SAFETY: per the contract.
+        let _ = unsafe { crate::svc::capture::write(return_length, 8u32, mode) };
+    }
+    if event_information_length < 8 {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    // SAFETY: `held` is a live `KEVENT` whose first field is `DISPATCHER_HEADER`.
+    let (ev_type, ev_state) = unsafe {
+        let hdr = held.body().cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
+        let ty = u32::from((*hdr).Type != 0);
+        let st = crate::ke::object::signal(hdr).load(core::sync::atomic::Ordering::Acquire);
+        (ty, st)
+    };
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&ev_type.to_le_bytes());
+    out[4..8].copy_from_slice(&ev_state.to_le_bytes());
+    // SAFETY: per the contract.
+    match unsafe { crate::svc::capture::copy_to_caller(event_information, &out, mode) } {
+        Ok(()) => STATUS_SUCCESS,
+        Err(st) => st,
+    }
+}
+
 // ---- tests --------------------------------------------------------------
 
 /// Events made and waited on through handles, as a driver does it, and
