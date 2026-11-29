@@ -2406,3 +2406,229 @@ pub unsafe extern "C" fn NtExtendSection(
     }
     STATUS_SUCCESS
 }
+
+/// Return `(max_size, initially_committed)` for a live `Section` object body.
+///
+/// # Safety
+/// `section_body` must point to a live `SECTION_TYPE` object body.
+pub(super) unsafe fn section_info(section_body: *const u8) -> Option<(u64, bool)> {
+    // SAFETY: per the contract.
+    let user_sec = unsafe { section::user_section(section_body) }?;
+    match user_sec {
+        UserSection::Pagefile(pf) => Some((
+            pf.max_size.load(Ordering::Acquire),
+            (pf.alloc_attrs & SEC_RESERVE) == 0,
+        )),
+        UserSection::DataFile(df) => {
+            Some((df._section_ref.size(), (df.alloc_attrs & SEC_RESERVE) == 0))
+        }
+        UserSection::Image(im) => Some((im.image_size, true)),
+    }
+}
+
+/// Ensure physical backing frame for 4 KiB page `page_index` of `section_body`,
+/// returning its physical address. Currently supports pagefile-backed sections
+/// (used by Win32k/CSRSS shared session views and desktop heaps).
+///
+/// # Safety
+/// `section_body` must point to a live `SECTION_TYPE` object body.
+pub(super) unsafe fn section_ensure_frame(
+    section_body: *const u8,
+    page_index: u64,
+) -> Result<u64, NTSTATUS> {
+    // SAFETY: per the contract.
+    let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    match user_sec {
+        UserSection::Pagefile(pf) => {
+            let max_bytes = pf.max_size.load(Ordering::Acquire);
+            if page_index.saturating_mul(PAGE_SIZE as u64) >= max_bytes {
+                return Err(STATUS_INVALID_VIEW_SIZE);
+            }
+            let mut frames = pf.frames.lock();
+            if let Some(&pa) = frames.get(&page_index)
+                && pa != 0
+            {
+                return Ok(pa);
+            }
+            let pa = alloc_frames(1).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            frames.insert(page_index, pa);
+            Ok(pa)
+        }
+        _ => Err(STATUS_NOT_SUPPORTED),
+    }
+}
+
+/// [`MmCreateSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmcreatesection):
+/// kernel-mode section object creation returning a referenced `SECTION` pointer.
+///
+/// # Safety
+/// `section_object` is writable; `maximum_size` and `object_attributes` are valid
+/// kernel pointers when non-null.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn MmCreateSection(
+    section_object: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    maximum_size: *const i64,
+    section_page_protection: u32,
+    allocation_attributes: u32,
+    file_handle: *mut c_void,
+    file_object: *mut FILE_OBJECT,
+) -> NTSTATUS {
+    if section_object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if !file_object.is_null() && file_handle.is_null() {
+        return STATUS_NOT_SUPPORTED;
+    }
+    let _mode = crate::ke::thread::PreviousModeGuard::kernel();
+    let mut handle_out: *mut c_void = core::ptr::null_mut();
+    // SAFETY: kernel-mode call with valid pointers per contract.
+    let st = unsafe {
+        NtCreateSection(
+            &raw mut handle_out,
+            desired_access,
+            object_attributes,
+            maximum_size,
+            section_page_protection,
+            allocation_attributes,
+            file_handle,
+        )
+    };
+    if !nt_success(st) {
+        return st;
+    }
+    let obj = match handle::reference_for(
+        handle_out.addr() as u64,
+        Some(&raw const object::SECTION_TYPE),
+        0,
+        nk_ob::handles::Mode::Kernel,
+    ) {
+        Ok((r, _)) => r,
+        Err(e) => {
+            let _ = handle::close_for(handle_out.addr() as u64, nk_ob::handles::Mode::Kernel);
+            return e;
+        }
+    };
+    let _ = handle::close_for(handle_out.addr() as u64, nk_ob::handles::Mode::Kernel);
+    // Transfer the single ObRef ownership to the caller (released via ObDereferenceObject).
+    let raw = obj.into_raw();
+    // SAFETY: per the contract.
+    unsafe { section_object.write(raw.cast()) };
+    STATUS_SUCCESS
+}
+
+/// `MmMapViewOfSection`: map a section object pointer directly into a target
+/// `EPROCESS`'s user address space (used by `win32k` to map shared desktop/info
+/// heaps into GUI client processes).
+///
+/// # Safety
+/// `section_object` and `process` are live kernel objects; pointer outputs are
+/// valid kernel pointers.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn MmMapViewOfSection(
+    section_object: *mut c_void,
+    process: *mut c_void,
+    base_address: *mut *mut c_void,
+    zero_bits: usize,
+    commit_size: usize,
+    section_offset: *mut i64,
+    view_size: *mut usize,
+    inherit_disposition: u32,
+    allocation_type: u32,
+    win32_protect: u32,
+) -> NTSTATUS {
+    if section_object.is_null()
+        || process.is_null()
+        || base_address.is_null()
+        || view_size.is_null()
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let _mode = crate::ke::thread::PreviousModeGuard::kernel();
+    // SAFETY: `section_object` is a live kernel object per contract.
+    let sec_h = match unsafe {
+        handle::open_with(
+            section_object.cast(),
+            SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_QUERY,
+            Attributes {
+                inherit: false,
+                protect_from_close: false,
+            },
+            true,
+        )
+    } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    // SAFETY: `process` is a live kernel object per contract.
+    let proc_h = match unsafe {
+        handle::open_with(
+            process.cast(),
+            PROCESS_VM_OPERATION,
+            Attributes {
+                inherit: false,
+                protect_from_close: false,
+            },
+            true,
+        )
+    } {
+        Ok(h) => h,
+        Err(st) => {
+            let _ = handle::close_for(sec_h, nk_ob::handles::Mode::Kernel);
+            return st;
+        }
+    };
+    // SAFETY: kernel-mode call with valid kernel pointers and handles.
+    let st = unsafe {
+        NtMapViewOfSection(
+            sec_h as *mut c_void,
+            proc_h as *mut c_void,
+            base_address,
+            zero_bits,
+            commit_size,
+            section_offset,
+            view_size,
+            inherit_disposition,
+            allocation_type,
+            win32_protect,
+        )
+    };
+    let _ = handle::close_for(proc_h, nk_ob::handles::Mode::Kernel);
+    let _ = handle::close_for(sec_h, nk_ob::handles::Mode::Kernel);
+    st
+}
+
+/// `MmUnmapViewOfSection`: unmap a user-space view from `process`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn MmUnmapViewOfSection(
+    process: *mut c_void,
+    base_address: *mut c_void,
+) -> NTSTATUS {
+    if process.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let _mode = crate::ke::thread::PreviousModeGuard::kernel();
+    // SAFETY: `process` is a live kernel object per contract.
+    let proc_h = match unsafe {
+        handle::open_with(
+            process.cast(),
+            PROCESS_VM_OPERATION,
+            Attributes {
+                inherit: false,
+                protect_from_close: false,
+            },
+            true,
+        )
+    } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    let st = NtUnmapViewOfSection(proc_h as *mut c_void, base_address);
+    let _ = handle::close_for(proc_h, nk_ob::handles::Mode::Kernel);
+    st
+}

@@ -247,6 +247,37 @@ pub fn copy_kernel_half(dst_root: u64) {
     }
 }
 
+/// PML4 slot dedicated to per-session kernel space (`0xFFFF_F900_0000_0000..0xFFFF_F980_0000_0000`).
+pub const SESSION_PML4_SLOT: usize = 498;
+
+/// Install `pdpt` (physical address of a session's PDPT frame) into PML4 slot
+/// [`SESSION_PML4_SLOT`] of the process address space rooted at `root`.
+/// If `root` is currently active on this CPU, flushes non-global TLB entries.
+pub fn set_session_pdpt(root: u64, pdpt: u64) {
+    use nk_mm::pt::Arch;
+    assert!(root != 0 && pdpt != 0, "set_session_pdpt with null table");
+    let entry = pt_arch().table(pdpt);
+    // SAFETY: `root` is a live process PML4 reachable through the direct map;
+    // slot 498 is reserved exclusively for per-session mappings.
+    unsafe {
+        let slot = crate::mm::phys_to_virt(root)
+            .cast::<u64>()
+            .add(SESSION_PML4_SLOT);
+        core::sync::atomic::AtomicU64::from_ptr(slot)
+            .store(entry, core::sync::atomic::Ordering::Release);
+    }
+    if pt_root() == root {
+        flush_tlb_all_local();
+    }
+}
+
+/// Flush all non-global TLB entries on the current CPU by reloading `CR3`.
+fn flush_tlb_all_local() {
+    let root = pt_root();
+    // SAFETY: reloading the current valid CR3 only invalidates non-global TLB entries.
+    unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack)) };
+}
+
 /// Physical address of the root of the table tree that translates `va`:
 /// one tree holds both halves.
 pub fn pt_root_of(_va: u64) -> u64 {

@@ -163,8 +163,26 @@ pub extern "C" fn RtlIsStateSeparationEnabled() -> u8 {
 }
 
 /// [`RtlGetActiveConsoleId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlgetactiveconsoleid):
-/// session id of the active console session. NK has only session 0.
+/// session id of the active local console session.
 pub extern "C" fn RtlGetActiveConsoleId() -> u32 {
+    crate::ps::session::active_console_id()
+}
+
+/// `RtlSetActiveConsoleId`: set the active local console session ID and mirror
+/// it to `KUSER_SHARED_DATA.ActiveConsoleId`.
+pub extern "C" fn RtlSetActiveConsoleId(session_id: u32) {
+    crate::ps::session::set_active_console_id(session_id);
+}
+
+/// `RtlSetConsoleSessionForegroundProcessId`: update the foreground process ID
+/// of the active console session in `KUSER_SHARED_DATA`.
+pub extern "C" fn RtlSetConsoleSessionForegroundProcessId(pid: i64) {
+    crate::ps::session::set_console_foreground_pid(pid as u64);
+}
+
+/// `RtlGetCurrentServiceSessionId`: session ID of the services session (0 in
+/// the host silo).
+pub extern "C" fn RtlGetCurrentServiceSessionId() -> u32 {
     0
 }
 

@@ -5,7 +5,7 @@ use crate::test::{Group, Report};
 use nk_bootinfo::BootInfo;
 
 pub static GROUP: Group = Group {
-    names: &["user.stub", "user.vm", "user.section"],
+    names: &["user.stub", "user.vm", "user.section", "user.session"],
     run,
     manual: false,
 };
@@ -75,6 +75,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
     r.skip("user.stub", format_args!("x86-64 only"));
     r.skip("user.vm", format_args!("x86-64 only"));
     r.skip("user.section", format_args!("x86-64 only"));
+    r.skip("user.session", format_args!("x86-64 only"));
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -1169,6 +1170,214 @@ nk_user_stub_cli_end:
             res
         }
     }
+
+    pub fn run_session() -> Result<(), &'static str> {
+        use crate::mm::session::{
+            MmCommitSessionMappedView, MmMapViewInSessionSpace, MmUnmapViewInSessionSpace,
+            SESSION_VIEW_BASE,
+        };
+        use crate::mm::view::MmCreateSection;
+        use crate::ob::object;
+        use crate::ps::session as ps_session;
+        use crate::rtl::{RtlGetActiveConsoleId, RtlSetActiveConsoleId};
+        use core::ffi::c_void;
+        use nk_mm::protect::PAGE_READWRITE;
+        use nk_ntabi::ke::KAPC_STATE;
+        use nk_ntabi::mm::{SEC_COMMIT, SEC_RESERVE};
+        use nk_ntabi::status::STATUS_SUCCESS;
+
+        // Exercise active console ID round-trip (and restore 0).
+        let saved_console = RtlGetActiveConsoleId();
+        RtlSetActiveConsoleId(1);
+        if RtlGetActiveConsoleId() != 1 {
+            RtlSetActiveConsoleId(saved_console);
+            return Err("RtlSetActiveConsoleId(1) did not take effect");
+        }
+        RtlSetActiveConsoleId(saved_console);
+
+        // SAFETY: `process::system()` is live forever.
+        let p1a_ref = unsafe { process::create_minimal(b"sess1a.exe", process::system(), false) }
+            .map_err(|_| "failed to create sess1a")?;
+        // SAFETY: `process::system()` is live forever.
+        let p1b_ref = unsafe { process::create_minimal(b"sess1b.exe", process::system(), false) }
+            .map_err(|_| "failed to create sess1b")?;
+        // SAFETY: `process::system()` is live forever.
+        let p2_ref = unsafe { process::create_minimal(b"sess2.exe", process::system(), false) }
+            .map_err(|_| "failed to create sess2")?;
+
+        let p1a = p1a_ref.body();
+        let p1b = p1b_ref.body();
+        let p2 = p2_ref.body();
+
+        // Assign p1a, p1b to Session 1 and p2 to Session 2.
+        // SAFETY: all three processes are live via their ObRefs.
+        unsafe {
+            if ps_session::set_process_session(p1a, 1) != STATUS_SUCCESS
+                || ps_session::set_process_session(p1b, 1) != STATUS_SUCCESS
+                || ps_session::set_process_session(p2, 2) != STATUS_SUCCESS
+            {
+                return Err("set_process_session failed");
+            }
+            if process::PsGetProcessSessionIdEx(p1a.cast()) != 1
+                || process::PsGetProcessSessionIdEx(p1b.cast()) != 1
+                || process::PsGetProcessSessionIdEx(p2.cast()) != 2
+            {
+                return Err("PsGetProcessSessionIdEx mismatch");
+            }
+            // Exercise Win32Process setter/getter on p1a and clear before exit.
+            let dummy = 0x1234_5678usize as *mut c_void;
+            if process::PsSetProcessWin32Process(p1a.cast(), dummy, core::ptr::null_mut())
+                != STATUS_SUCCESS
+                || process::PsGetProcessWin32Process(p1a.cast()) != dummy
+                || process::PsSetProcessWin32Process(p1a.cast(), core::ptr::null_mut(), dummy)
+                    != STATUS_SUCCESS
+                || !process::PsGetProcessWin32Process(p1a.cast()).is_null()
+            {
+                return Err("PsSetProcessWin32Process round-trip failed");
+            }
+        }
+
+        // Create two independent 2-page sections: one SEC_RESERVE (Session 1), one SEC_COMMIT (Session 2).
+        let max_sz = (2 * mm::PAGE_SIZE) as i64;
+        let mut sec1: *mut c_void = core::ptr::null_mut();
+        let mut sec2: *mut c_void = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st1 = unsafe {
+            MmCreateSection(
+                &raw mut sec1,
+                0x000F_001F,
+                core::ptr::null(),
+                &raw const max_sz,
+                PAGE_READWRITE,
+                SEC_RESERVE,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        // SAFETY: valid kernel pointers.
+        let st2 = unsafe {
+            MmCreateSection(
+                &raw mut sec2,
+                0x000F_001F,
+                core::ptr::null(),
+                &raw const max_sz,
+                PAGE_READWRITE,
+                SEC_COMMIT,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        if st1 != STATUS_SUCCESS || st2 != STATUS_SUCCESS || sec1.is_null() || sec2.is_null() {
+            if !sec1.is_null() {
+                // SAFETY: owned section reference.
+                unsafe { object::dereference(sec1.cast()) };
+            }
+            if !sec2.is_null() {
+                // SAFETY: owned section reference.
+                unsafe { object::dereference(sec2.cast()) };
+            }
+            return Err("MmCreateSection failed");
+        }
+
+        let mut base1: *mut c_void = core::ptr::null_mut();
+        let mut base2: *mut c_void = core::ptr::null_mut();
+
+        let res = (|| -> Result<(), &'static str> {
+            // SAFETY: `KAPC_STATE` is an all-zero-valid C struct.
+            let mut apc = unsafe { core::mem::zeroed::<KAPC_STATE>() };
+
+            // 1. Attach to p1a (Session 1): map SEC_RESERVE section, commit page 0, write sentinel.
+            // SAFETY: `p1a` is live; detached before returning.
+            unsafe { process::KeStackAttachProcess(p1a.cast(), &raw mut apc) };
+            let mut vs1: usize = 0;
+            // SAFETY: `sec1` is a live section; pointers are valid.
+            let st = unsafe { MmMapViewInSessionSpace(sec1, &raw mut base1, &raw mut vs1) };
+            let step1 = if st != STATUS_SUCCESS || base1.addr() as u64 != SESSION_VIEW_BASE {
+                Err("Session 1 MmMapViewInSessionSpace failed")
+            } else if MmCommitSessionMappedView(base1, mm::PAGE_SIZE) != STATUS_SUCCESS {
+                Err("Session 1 MmCommitSessionMappedView failed")
+            } else {
+                // SAFETY: page 0 of `base1` was just committed in Session 1.
+                unsafe { base1.cast::<u64>().write_volatile(0x5345_5353_0001_1111) };
+                Ok(())
+            };
+            // SAFETY: matching attach above.
+            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            step1?;
+
+            // 2. Attach to p1b (same Session 1): verify same VA sees p1a's write and update it.
+            // SAFETY: `p1b` is live.
+            unsafe { process::KeStackAttachProcess(p1b.cast(), &raw mut apc) };
+            // SAFETY: Session 1 has page 0 committed at `base1`.
+            let seen = unsafe { base1.cast::<u64>().read_volatile() };
+            let step2 = if seen != 0x5345_5353_0001_1111 {
+                Err("Session 1 sibling process did not share session view")
+            } else {
+                // SAFETY: Session 1 writable view.
+                unsafe { base1.cast::<u64>().write_volatile(0x5345_5353_0001_BEEF) };
+                Ok(())
+            };
+            // SAFETY: matching attach above.
+            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            step2?;
+
+            // 3. Attach to p2 (Session 2): map sec2 at the SAME VA and write a distinct value.
+            // SAFETY: `p2` is live.
+            unsafe { process::KeStackAttachProcess(p2.cast(), &raw mut apc) };
+            let mut vs2: usize = 0;
+            // SAFETY: `sec2` is a live section; pointers are valid.
+            let st = unsafe { MmMapViewInSessionSpace(sec2, &raw mut base2, &raw mut vs2) };
+            let step3 = if st != STATUS_SUCCESS || base2 != base1 {
+                Err("Session 2 MmMapViewInSessionSpace did not map same isolated VA")
+            } else {
+                // SAFETY: `sec2` is SEC_COMMIT and mapped at `base2` in Session 2.
+                unsafe { base2.cast::<u64>().write_volatile(0x5345_5353_0002_CAFE) };
+                Ok(())
+            };
+            // SAFETY: matching attach above.
+            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            step3?;
+
+            // 4. Re-attach to p1a (Session 1): confirm Session 2 write did not alias Session 1.
+            // SAFETY: `p1a` is live.
+            unsafe { process::KeStackAttachProcess(p1a.cast(), &raw mut apc) };
+            // SAFETY: Session 1 page 0 still committed at `base1`.
+            let s1_after = unsafe { base1.cast::<u64>().read_volatile() };
+            // SAFETY: matching attach above.
+            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            if s1_after != 0x5345_5353_0001_BEEF {
+                return Err("Session 1 view corrupted by Session 2 mapping at same VA");
+            }
+            Ok(())
+        })();
+
+        // Cleanly unmap both session views so zero section frames leak.
+        // SAFETY: `KAPC_STATE` is an all-zero-valid C struct.
+        let mut apc = unsafe { core::mem::zeroed::<KAPC_STATE>() };
+        if !base1.is_null() {
+            // SAFETY: `p1a` is live.
+            unsafe { process::KeStackAttachProcess(p1a.cast(), &raw mut apc) };
+            let _ = MmUnmapViewInSessionSpace(base1);
+            // SAFETY: matching attach.
+            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+        }
+        if !base2.is_null() {
+            // SAFETY: `p2` is live.
+            unsafe { process::KeStackAttachProcess(p2.cast(), &raw mut apc) };
+            let _ = MmUnmapViewInSessionSpace(base2);
+            // SAFETY: matching attach.
+            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+        }
+        // SAFETY: owned section references from `MmCreateSection`.
+        unsafe {
+            object::dereference(sec1.cast());
+            object::dereference(sec2.cast());
+        }
+        drop(p1a_ref);
+        drop(p1b_ref);
+        drop(p2_ref);
+        res
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1199,6 +1408,15 @@ fn run(r: &mut Report, _info: &BootInfo) {
             ),
         ),
         Err(why) => r.fail("user.section", format_args!("{why}")),
+    }
+    match x64::run_session() {
+        Ok(()) => r.ok_with(
+            "user.session",
+            format_args!(
+                "per-session PML4[498] PDPT sharing + cross-session isolation, SEC_RESERVE commit, active console ID"
+            ),
+        ),
+        Err(why) => r.fail("user.session", format_args!("{why}")),
     }
 }
 

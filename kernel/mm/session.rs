@@ -1,0 +1,461 @@
+//! Per-session kernel mappings (`0xFFFF_F900_0000_0000..0xFFFF_F940_0000_0000`)
+//! and system-space section views (`MmMapViewInSessionSpace{,Ex}`,
+//! `MmUnmapViewInSessionSpace`, `MmCommitSessionMappedView`,
+//! `MmMapViewInSystemSpace`, `MmUnmapViewInSystemSpace`).
+//!
+//! Each session owns a dedicated PDPT frame installed at x86-64 PML4 slot 498
+//! of every member process. Leaf PTEs inside session space clear the x86-64
+//! Global (`G`) bit so switching CR3 across sessions (including via
+//! `KeStackAttachProcess`) automatically invalidates session TLB entries while
+//! leaving global kernel mappings cached.
+
+#![allow(non_snake_case)]
+
+use super::{PAGE_SIZE, map, phys_to_virt, view};
+use crate::arch;
+use crate::ex::pushlock::PushLock;
+use crate::ob::object::{self, ObRef};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicU64, Ordering};
+use nk_mm::pt::{Arch, MapError, Prot, TableMem};
+use nk_mm::space::Space;
+use nk_ntabi::status::*;
+
+/// Base of per-session mapped views (x86-64 PML4 slot 498).
+pub const SESSION_VIEW_BASE: u64 = 0xFFFF_F900_0000_0000;
+/// End of per-session mapped views (256 GiB).
+pub const SESSION_VIEW_END: u64 = 0xFFFF_F940_0000_0000;
+
+/// One active view mapped in a session's address space.
+struct SessionView {
+    base: u64,
+    pages: usize,
+    section: ObRef,
+    first_page: u64,
+    committed: Vec<bool>,
+}
+
+/// Per-session VA allocator and view list, protected by `Session::views`.
+pub struct SessionViews {
+    va: Space,
+    mappings: Vec<SessionView>,
+}
+
+impl SessionViews {
+    pub const fn new() -> Self {
+        Self {
+            va: Space::new(SESSION_VIEW_BASE, SESSION_VIEW_END),
+            mappings: Vec::new(),
+        }
+    }
+
+    /// Pool `(blocks, bytes)` kept by the view table itself (not active views).
+    pub fn storage(&self) -> (usize, usize) {
+        let cap = self.mappings.capacity();
+        if cap == 0 {
+            (0, 0)
+        } else {
+            (1, cap * size_of::<SessionView>())
+        }
+    }
+}
+
+/// Walk `session_pdpt` (level 2 table at PML4 slot 498) and write a non-global
+/// supervisor leaf PTE for 4 KiB page `va -> pa`.
+fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
+    let arch_pt = arch::pt_arch();
+    let pdpt_idx = ((va >> 30) & 0x1FF) as usize;
+    let pd_idx = ((va >> 21) & 0x1FF) as usize;
+    let pt_idx = ((va >> 12) & 0x1FF) as usize;
+
+    let read_slot = |table: u64, idx: usize| -> u64 {
+        // SAFETY: `table` is a live page-table frame reachable through HHDM.
+        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
+            .load(Ordering::Relaxed)
+    };
+    let write_slot = |table: u64, idx: usize, val: u64| {
+        // SAFETY: `table` is a live page-table frame reachable through HHDM.
+        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
+            .store(val, Ordering::Release);
+    };
+
+    let pd = {
+        let e = read_slot(pdpt, pdpt_idx);
+        if !arch_pt.present(e) {
+            let f = map::Tables.alloc_table().ok_or(MapError::NoMemory)?;
+            write_slot(pdpt, pdpt_idx, arch_pt.table(f));
+            f
+        } else {
+            arch_pt.addr(e)
+        }
+    };
+    let pt = {
+        let e = read_slot(pd, pd_idx);
+        if !arch_pt.present(e) {
+            let f = map::Tables.alloc_table().ok_or(MapError::NoMemory)?;
+            write_slot(pd, pd_idx, arch_pt.table(f));
+            f
+        } else {
+            arch_pt.addr(e)
+        }
+    };
+    // Clear the global bit so CR3 switches across sessions invalidate TLB.
+    let leaf = arch_pt.leaf(pa, 0, prot) & !arch_pt.global_bit();
+    write_slot(pt, pt_idx, leaf);
+    Ok(())
+}
+
+/// Clear the leaf PTE for 4 KiB session page `va` in `session_pdpt`.
+fn unmap_session_page(pdpt: u64, va: u64) {
+    let arch_pt = arch::pt_arch();
+    let read_slot = |table: u64, idx: usize| -> u64 {
+        // SAFETY: `table` is a live page-table frame reachable through HHDM.
+        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
+            .load(Ordering::Relaxed)
+    };
+    let pd_e = read_slot(pdpt, ((va >> 30) & 0x1FF) as usize);
+    if !arch_pt.present(pd_e) {
+        return;
+    }
+    let pt_e = read_slot(arch_pt.addr(pd_e), ((va >> 21) & 0x1FF) as usize);
+    if !arch_pt.present(pt_e) {
+        return;
+    }
+    let pt = arch_pt.addr(pt_e);
+    let pt_idx = ((va >> 12) & 0x1FF) as usize;
+    // SAFETY: `pt` is a live leaf page-table frame reachable through HHDM.
+    unsafe { AtomicU64::from_ptr(phys_to_virt(pt).cast::<u64>().add(pt_idx)) }
+        .store(0, Ordering::Release);
+}
+
+/// [`MmMapViewInSessionSpaceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsessionspaceex):
+/// map a section object into the calling process's session address space.
+///
+/// # Safety
+/// `section` must be a live `SECTION_TYPE` object; `mapped_base` and `view_size`
+/// are valid writable kernel pointers; `section_offset` is null or readable.
+pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
+    section: *mut c_void,
+    mapped_base: *mut *mut c_void,
+    view_size: *mut usize,
+    section_offset: *mut i64,
+    _flags: u64,
+) -> NTSTATUS {
+    if section.is_null() || mapped_base.is_null() || view_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let sess = crate::ps::session::current_session();
+    if sess.is_null() {
+        return STATUS_NOT_MAPPED_VIEW;
+    }
+    // SAFETY: `section` is a live `SECTION_TYPE` object per contract.
+    let Some((max_size, initial_commit)) = (unsafe { view::section_info(section.cast()) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let offset = if section_offset.is_null() {
+        0u64
+    } else {
+        // SAFETY: per the contract.
+        let raw = unsafe { section_offset.read() };
+        if raw < 0 || (raw as u64) % PAGE_SIZE as u64 != 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        raw as u64
+    };
+    if offset >= max_size {
+        return STATUS_INVALID_VIEW_SIZE;
+    }
+    // SAFETY: per the contract.
+    let req_size = unsafe { view_size.read() } as u64;
+    let remaining = max_size - offset;
+    let map_bytes = if req_size == 0 {
+        remaining
+    } else {
+        let Some(aligned) = req_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
+            return STATUS_INVALID_VIEW_SIZE;
+        };
+        if aligned > remaining {
+            return STATUS_INVALID_VIEW_SIZE;
+        }
+        aligned
+    };
+    let pages = (map_bytes / PAGE_SIZE as u64) as usize;
+    if pages == 0 {
+        return STATUS_INVALID_VIEW_SIZE;
+    }
+    let first_page = offset / PAGE_SIZE as u64;
+
+    // SAFETY: `section` is a live kernel object; take a reference for the view.
+    let held_section = unsafe {
+        object::reference(section.cast());
+        ObRef::adopt(section.cast())
+    };
+    // SAFETY: `sess` is a permanent `Session` record.
+    let pdpt = unsafe { (*sess).pdpt };
+    // SAFETY: `sess` is a permanent `Session` record.
+    let mut views = unsafe { (*sess).views.lock() };
+    let Some(base) = views.va.take(pages, PAGE_SIZE as u64) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+
+    let mut committed = vec![false; pages];
+    if initial_commit {
+        for (i, slot) in committed.iter_mut().enumerate() {
+            // SAFETY: `held_section` pins the section object.
+            let pa = match unsafe {
+                view::section_ensure_frame(held_section.body(), first_page + i as u64)
+            } {
+                Ok(pa) => pa,
+                Err(st) => {
+                    for j in 0..i {
+                        unmap_session_page(pdpt, base + (j * PAGE_SIZE) as u64);
+                    }
+                    views.va.give_back(base, pages);
+                    return st;
+                }
+            };
+            if map_session_page(pdpt, base + (i * PAGE_SIZE) as u64, pa, Prot::RW).is_err() {
+                for j in 0..i {
+                    unmap_session_page(pdpt, base + (j * PAGE_SIZE) as u64);
+                }
+                views.va.give_back(base, pages);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            *slot = true;
+        }
+        arch::mapping_sync();
+    }
+
+    views.mappings.push(SessionView {
+        base,
+        pages,
+        section: held_section,
+        first_page,
+        committed,
+    });
+    // SAFETY: per the contract.
+    unsafe {
+        mapped_base.write(base as *mut c_void);
+        view_size.write(pages * PAGE_SIZE);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`MmMapViewInSessionSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsessionspace).
+///
+/// # Safety
+/// Same as [`MmMapViewInSessionSpaceEx`].
+pub unsafe extern "C" fn MmMapViewInSessionSpace(
+    section: *mut c_void,
+    mapped_base: *mut *mut c_void,
+    view_size: *mut usize,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { MmMapViewInSessionSpaceEx(section, mapped_base, view_size, core::ptr::null_mut(), 0) }
+}
+
+/// [`MmUnmapViewInSessionSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmunmapviewinsessionspace):
+/// unmap a view previously mapped in the current process's session space.
+pub extern "C" fn MmUnmapViewInSessionSpace(mapped_base: *mut c_void) -> NTSTATUS {
+    let sess = crate::ps::session::current_session();
+    if sess.is_null() {
+        return STATUS_NOT_MAPPED_VIEW;
+    }
+    let base = mapped_base.addr() as u64;
+    // SAFETY: `sess` is a permanent `Session` record.
+    let pdpt = unsafe { (*sess).pdpt };
+    let removed = {
+        // SAFETY: `sess` is a permanent `Session` record.
+        let mut views = unsafe { (*sess).views.lock() };
+        let Some(pos) = views.mappings.iter().position(|v| v.base == base) else {
+            return STATUS_NOT_MAPPED_VIEW;
+        };
+        let entry = views.mappings.swap_remove(pos);
+        for i in 0..entry.pages {
+            if entry.committed[i] {
+                let va = entry.base + (i * PAGE_SIZE) as u64;
+                unmap_session_page(pdpt, va);
+                arch::flush_tlb_page(va);
+            }
+        }
+        views.va.give_back(entry.base, entry.pages);
+        entry
+    };
+    drop(removed);
+    STATUS_SUCCESS
+}
+
+/// [`MmCommitSessionMappedView`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmcommitsessionmappedview):
+/// commit backing frames for `[address, address + view_size)` inside a session
+/// view (commonly used for `SEC_RESERVE` desktop heaps).
+pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usize) -> NTSTATUS {
+    if address.is_null() || view_size == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let sess = crate::ps::session::current_session();
+    if sess.is_null() {
+        return STATUS_NOT_MAPPED_VIEW;
+    }
+    let start = (address.addr() as u64) & !(PAGE_SIZE as u64 - 1);
+    let Some(end) = (address.addr() as u64)
+        .checked_add(view_size as u64)
+        .and_then(|e| e.checked_next_multiple_of(PAGE_SIZE as u64))
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: `sess` is a permanent `Session` record.
+    let pdpt = unsafe { (*sess).pdpt };
+    // SAFETY: `sess` is a permanent `Session` record.
+    let mut views = unsafe { (*sess).views.lock() };
+    let Some(entry) = views
+        .mappings
+        .iter_mut()
+        .find(|v| start >= v.base && end <= v.base + (v.pages * PAGE_SIZE) as u64)
+    else {
+        return STATUS_NOT_MAPPED_VIEW;
+    };
+    let first_idx = ((start - entry.base) / PAGE_SIZE as u64) as usize;
+    let last_idx = ((end - entry.base) / PAGE_SIZE as u64) as usize;
+    for idx in first_idx..last_idx {
+        if entry.committed[idx] {
+            continue;
+        }
+        // SAFETY: `entry.section` pins the section object.
+        let pa = match unsafe {
+            view::section_ensure_frame(entry.section.body(), entry.first_page + idx as u64)
+        } {
+            Ok(pa) => pa,
+            Err(st) => return st,
+        };
+        let va = entry.base + (idx * PAGE_SIZE) as u64;
+        if map_session_page(pdpt, va, pa, Prot::RW).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        entry.committed[idx] = true;
+    }
+    arch::mapping_sync();
+    STATUS_SUCCESS
+}
+
+/// Active global system-space views (`MmMapViewInSystemSpace`).
+struct SystemView {
+    base: u64,
+    pages: usize,
+    _section: ObRef,
+}
+
+// SAFETY: `ObRef` holds a counted reference to a thread-safe kernel section
+// object; `SYSTEM_VIEWS` serializes all access under its push lock.
+unsafe impl Send for SystemView {}
+
+static SYSTEM_VIEWS: PushLock<Vec<SystemView>> = PushLock::new(Vec::new());
+
+/// Pool `(blocks, bytes)` kept by the system-view table itself.
+pub fn system_views_storage() -> (usize, usize) {
+    let cap = SYSTEM_VIEWS.lock().capacity();
+    if cap == 0 {
+        (0, 0)
+    } else {
+        (1, cap * size_of::<SystemView>())
+    }
+}
+
+/// [`MmMapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapviewinsystemspace):
+/// map a section object into global kernel system space.
+///
+/// # Safety
+/// `section` is a live `SECTION_TYPE` object; `mapped_base` and `view_size`
+/// are valid writable kernel pointers.
+pub unsafe extern "C" fn MmMapViewInSystemSpace(
+    section: *mut c_void,
+    mapped_base: *mut *mut c_void,
+    view_size: *mut usize,
+) -> NTSTATUS {
+    if section.is_null() || mapped_base.is_null() || view_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let Some((max_size, _)) = (unsafe { view::section_info(section.cast()) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: per the contract.
+    let req_size = unsafe { view_size.read() } as u64;
+    let map_bytes = if req_size == 0 {
+        max_size
+    } else {
+        let Some(aligned) = req_size.checked_next_multiple_of(PAGE_SIZE as u64) else {
+            return STATUS_INVALID_VIEW_SIZE;
+        };
+        if aligned > max_size {
+            return STATUS_INVALID_VIEW_SIZE;
+        }
+        aligned
+    };
+    let pages = (map_bytes / PAGE_SIZE as u64) as usize;
+    if pages == 0 {
+        return STATUS_INVALID_VIEW_SIZE;
+    }
+    // SAFETY: `section` is a live kernel object.
+    let held_section = unsafe {
+        object::reference(section.cast());
+        ObRef::adopt(section.cast())
+    };
+    let Some(base) = map::alloc_va(pages) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    for i in 0..pages {
+        // SAFETY: `held_section` pins the section object.
+        let pa = match unsafe { view::section_ensure_frame(held_section.body(), i as u64) } {
+            Ok(pa) => pa,
+            Err(st) => {
+                // SAFETY: freshly allocated VA range not yet published.
+                unsafe {
+                    map::unmap(base, i);
+                    map::free_va(base, pages);
+                }
+                return st;
+            }
+        };
+        if map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err() {
+            // SAFETY: freshly allocated VA range not yet published.
+            unsafe {
+                map::unmap(base, i);
+                map::free_va(base, pages);
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    SYSTEM_VIEWS.lock().push(SystemView {
+        base,
+        pages,
+        _section: held_section,
+    });
+    // SAFETY: per the contract.
+    unsafe {
+        mapped_base.write(base as *mut c_void);
+        view_size.write(pages * PAGE_SIZE);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`MmUnmapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmapviewinsystemspace):
+/// unmap a view mapped by [`MmMapViewInSystemSpace`].
+pub extern "C" fn MmUnmapViewInSystemSpace(mapped_base: *mut c_void) -> NTSTATUS {
+    let base = mapped_base.addr() as u64;
+    let removed = {
+        let mut views = SYSTEM_VIEWS.lock();
+        let Some(pos) = views.iter().position(|v| v.base == base) else {
+            return STATUS_NOT_MAPPED_VIEW;
+        };
+        views.swap_remove(pos)
+    };
+    // SAFETY: `removed` owned `[base, base + pages * PAGE_SIZE)`.
+    unsafe {
+        map::unmap(removed.base, removed.pages);
+        map::free_va(removed.base, removed.pages);
+    }
+    drop(removed);
+    STATUS_SUCCESS
+}

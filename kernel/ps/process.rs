@@ -13,10 +13,10 @@ use crate::ke::thread;
 use crate::mm::space::AddressSpace;
 use crate::ob::object;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use nk_ntabi::ke::{KAPC_STATE, KAPC_STATE_NOT_ATTACHED, LIST_ENTRY};
 use nk_ntabi::process as layout;
-use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
+use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
 use nk_ntabi::thread as thread_layout;
 
 /// A variable a driver imports that holds a process: the import is
@@ -888,6 +888,430 @@ pub unsafe extern "C" fn PsGetProcessSessionIdEx(process: *mut c_void) -> u32 {
     }
     // SAFETY: per the contract.
     unsafe { PsGetProcessSessionId(process) }
+}
+
+/// `PsGetProcessWin32Process`: read `EPROCESS.Win32Process`.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessWin32Process(process: *mut c_void) -> *mut c_void {
+    if process.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract; offset `0x508` verified against `ntkrnlmp.pdb`.
+    unsafe {
+        AtomicUsize::from_ptr(process.cast::<u8>().add(layout::WIN32_PROCESS).cast())
+            .load(Ordering::Acquire) as *mut c_void
+    }
+}
+
+/// `PsSetProcessWin32Process`: set `EPROCESS.Win32Process` (optionally CAS
+/// against `old_value` when non-null).
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn PsSetProcessWin32Process(
+    process: *mut c_void,
+    new_value: *mut c_void,
+    old_value: *mut c_void,
+) -> NTSTATUS {
+    if process.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let slot =
+        unsafe { AtomicUsize::from_ptr(process.cast::<u8>().add(layout::WIN32_PROCESS).cast()) };
+    if !old_value.is_null() {
+        if slot
+            .compare_exchange(
+                old_value.addr(),
+                new_value.addr(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return STATUS_UNSUCCESSFUL;
+        }
+    } else {
+        slot.store(new_value.addr(), Ordering::Release);
+    }
+    STATUS_SUCCESS
+}
+
+/// `PsGetCurrentProcessWin32Process`: `EPROCESS.Win32Process` of current process.
+pub extern "C" fn PsGetCurrentProcessWin32Process() -> *mut c_void {
+    // SAFETY: current process is live.
+    unsafe { PsGetProcessWin32Process(PsGetCurrentProcess()) }
+}
+
+/// `PsGetProcessWin32WindowStation`: read `EPROCESS.Win32WindowStation`.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessWin32WindowStation(process: *mut c_void) -> *mut c_void {
+    if process.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract; offset `0x538` verified against `ntkrnlmp.pdb`.
+    unsafe {
+        AtomicUsize::from_ptr(
+            process
+                .cast::<u8>()
+                .add(layout::WIN32_WINDOW_STATION)
+                .cast(),
+        )
+        .load(Ordering::Acquire) as *mut c_void
+    }
+}
+
+/// `PsSetProcessWindowStation`: set `EPROCESS.Win32WindowStation`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn PsSetProcessWindowStation(
+    process: *mut c_void,
+    window_station: *mut c_void,
+) {
+    if process.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        AtomicUsize::from_ptr(
+            process
+                .cast::<u8>()
+                .add(layout::WIN32_WINDOW_STATION)
+                .cast(),
+        )
+        .store(window_station.addr(), Ordering::Release);
+    }
+}
+
+/// `PsGetProcessDxgProcess`: read `EPROCESS.DxgProcess`.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessDxgProcess(process: *mut c_void) -> *mut c_void {
+    if process.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract; offset `0x960` verified against `ntkrnlmp.pdb`.
+    unsafe {
+        AtomicUsize::from_ptr(process.cast::<u8>().add(layout::DXG_PROCESS).cast())
+            .load(Ordering::Acquire) as *mut c_void
+    }
+}
+
+/// `PsSetProcessDxgProcess`: set `EPROCESS.DxgProcess`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn PsSetProcessDxgProcess(process: *mut c_void, dxg_process: *mut c_void) {
+    if process.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        AtomicUsize::from_ptr(process.cast::<u8>().add(layout::DXG_PROCESS).cast())
+            .store(dxg_process.addr(), Ordering::Release);
+    }
+}
+
+/// `PsGetThreadWin32Thread`: read `KTHREAD.Win32Thread`.
+///
+/// # Safety
+/// `thread` is null or a live `ETHREAD`.
+pub unsafe extern "C" fn PsGetThreadWin32Thread(thread: *mut c_void) -> *mut c_void {
+    if thread.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract; offset `0x1C8` verified against `ntkrnlmp.pdb`.
+    unsafe {
+        AtomicUsize::from_ptr(
+            thread
+                .cast::<u8>()
+                .add(nk_ntabi::thread::WIN32_THREAD)
+                .cast(),
+        )
+        .load(Ordering::Acquire) as *mut c_void
+    }
+}
+
+/// `PsSetThreadWin32Thread`: set `KTHREAD.Win32Thread` (with optional CAS).
+///
+/// # Safety
+/// `thread` is a live `ETHREAD`.
+pub unsafe extern "C" fn PsSetThreadWin32Thread(
+    thread: *mut c_void,
+    new_value: *mut c_void,
+    old_value: *mut c_void,
+) -> NTSTATUS {
+    if thread.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let slot = unsafe {
+        AtomicUsize::from_ptr(
+            thread
+                .cast::<u8>()
+                .add(nk_ntabi::thread::WIN32_THREAD)
+                .cast(),
+        )
+    };
+    if !old_value.is_null() {
+        if slot
+            .compare_exchange(
+                old_value.addr(),
+                new_value.addr(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return STATUS_UNSUCCESSFUL;
+        }
+    } else {
+        slot.store(new_value.addr(), Ordering::Release);
+    }
+    STATUS_SUCCESS
+}
+
+/// `PsGetCurrentThreadWin32Thread`: `KTHREAD.Win32Thread` of current thread.
+pub extern "C" fn PsGetCurrentThreadWin32Thread() -> *mut c_void {
+    // SAFETY: current thread is live.
+    unsafe { PsGetThreadWin32Thread(crate::ke::pcr::current_thread().cast()) }
+}
+
+/// `PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion`: enter a kernel
+/// critical region and return `KTHREAD.Win32Thread` of the current thread.
+///
+/// # Safety
+/// `out_process` may be null or a writable pointer receiving `EPROCESS`.
+pub unsafe extern "C" fn PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion(
+    out_process: *mut *mut c_void,
+) -> *mut c_void {
+    crate::ke::mutex::KeEnterCriticalRegion();
+    if !out_process.is_null() {
+        // SAFETY: per the contract.
+        unsafe { out_process.write(PsGetCurrentProcess()) };
+    }
+    PsGetCurrentThreadWin32Thread()
+}
+
+/// `PsGetWin32KFilterSet`: Win32k syscall filter set for `process` (0 = unfiltered).
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetWin32KFilterSet(process: *mut c_void) -> u32 {
+    if process.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        process
+            .cast::<u8>()
+            .add(layout::WIN32K_FILTER_SET)
+            .cast::<u32>()
+            .read()
+    }
+}
+
+pub extern "C" fn PsIsWin32KFilterEnabled() -> u8 {
+    0
+}
+
+pub extern "C" fn PsIsWin32KFilterEnabledForProcess(_process: *mut c_void) -> u8 {
+    0
+}
+
+pub extern "C" fn PsIsWin32KFilterAuditEnabled() -> u8 {
+    0
+}
+
+pub extern "C" fn PsIsWin32KFilterAuditEnabledForProcess(_process: *mut c_void) -> u8 {
+    0
+}
+
+/// `PsGetCurrentThreadProcess`: owning `EPROCESS` of the current thread (not
+/// the attached process).
+pub extern "C" fn PsGetCurrentThreadProcess() -> *mut c_void {
+    // SAFETY: current thread is live.
+    unsafe { PsGetThreadProcess(crate::ke::pcr::current_thread().cast()) }
+}
+
+/// `PsGetCurrentThreadProcessId`: PID of the current thread's owning process.
+pub extern "C" fn PsGetCurrentThreadProcessId() -> *mut c_void {
+    // SAFETY: current thread is live.
+    unsafe { PsGetThreadProcessId(crate::ke::pcr::current_thread().cast()) }
+}
+
+/// `PsGetCurrentThreadPreviousMode`: `PreviousMode` of the current thread.
+pub extern "C" fn PsGetCurrentThreadPreviousMode() -> i8 {
+    crate::ke::thread::ExGetPreviousMode()
+}
+
+/// `PsGetThreadId`: unique thread ID of `thread`.
+///
+/// # Safety
+/// `thread` is null or a live `ETHREAD`.
+pub unsafe extern "C" fn PsGetThreadId(thread: *mut c_void) -> *mut c_void {
+    if thread.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract; `UniqueThread` is the second field of `ETHREAD.Cid`.
+    unsafe {
+        thread
+            .cast::<u8>()
+            .add(nk_ntabi::thread::CID + size_of::<usize>())
+            .cast::<usize>()
+            .read() as *mut c_void
+    }
+}
+
+/// `PsGetProcessPeb`: `EPROCESS.Peb` (null for System process).
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessPeb(process: *mut c_void) -> *mut c_void {
+    if process.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        process
+            .cast::<u8>()
+            .add(layout::PEB)
+            .cast::<*mut c_void>()
+            .read()
+    }
+}
+
+/// `PsGetProcessSectionBaseAddress`: `EPROCESS.SectionBaseAddress`.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessSectionBaseAddress(process: *mut c_void) -> *mut c_void {
+    if process.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        process
+            .cast::<u8>()
+            .add(layout::SECTION_BASE_ADDRESS)
+            .cast::<*mut c_void>()
+            .read()
+    }
+}
+
+/// `PsGetProcessInheritedFromUniqueProcessId`: parent PID of `process`.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessInheritedFromUniqueProcessId(
+    process: *mut c_void,
+) -> *mut c_void {
+    if process.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        process
+            .cast::<u8>()
+            .add(layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
+            .cast::<*mut c_void>()
+            .read()
+    }
+}
+
+/// `PsGetProcessSequenceNumber`: monotonic process sequence number.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessSequenceNumber(process: *mut c_void) -> u64 {
+    if process.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe { PsGetProcessStartKey(process) }
+}
+
+/// `PsGetProcessExitStatus`: `EPROCESS.ExitStatus`.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessExitStatus(process: *mut c_void) -> NTSTATUS {
+    if process.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        process
+            .cast::<u8>()
+            .add(layout::EXIT_STATUS)
+            .cast::<NTSTATUS>()
+            .read()
+    }
+}
+
+/// `PsGetProcessExitProcessCalled`: non-zero once `process` has begun exit.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessExitProcessCalled(process: *mut c_void) -> u8 {
+    if process.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    u8::from(unsafe { is_terminating(process.cast()) })
+}
+
+/// `PsIsSystemProcess`: non-zero if `process` is the Initial System Process.
+pub extern "C" fn PsIsSystemProcess(process: *mut c_void) -> u8 {
+    u8::from(process.cast::<u8>() == system())
+}
+
+/// `PsIsSystemThread`: non-zero if `thread` is a system thread (no TEB / System process).
+///
+/// # Safety
+/// `thread` is null or a live `ETHREAD`.
+pub unsafe extern "C" fn PsIsSystemThread(thread: *mut c_void) -> u8 {
+    if thread.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    u8::from(unsafe { PsGetThreadTeb(thread) }.is_null())
+}
+
+/// `PsIsProtectedProcessLight`: NK runs no PPL processes yet (Phase 14).
+pub extern "C" fn PsIsProtectedProcessLight(_process: *mut c_void) -> u8 {
+    0
+}
+
+/// `PsGetCurrentProcessWow64Process`: NK runs native 64-bit processes (no WOW64).
+pub extern "C" fn PsGetCurrentProcessWow64Process() -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+/// `PsGetProcessWow64Process`: NK runs native 64-bit processes (no WOW64).
+pub extern "C" fn PsGetProcessWow64Process(_process: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+/// `PsWow64GetProcessMachine`: native machine type (`IMAGE_FILE_MACHINE_AMD64` / `ARM64`).
+pub extern "C" fn PsWow64GetProcessMachine(_process: *mut c_void) -> u16 {
+    nk_pe::MACHINE_NATIVE
+}
+
+/// `PsGetServerSiloServiceSessionId`: services session ID for a silo (0 in host silo).
+pub extern "C" fn PsGetServerSiloServiceSessionId(_silo: *mut c_void) -> u32 {
+    0
+}
+
+/// `PsGetProcessServerSilo`: server silo of `process` (host silo = null).
+pub extern "C" fn PsGetProcessServerSilo(_process: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
 }
 
 /// [`PsGetThreadTeb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetthreadteb):

@@ -100,6 +100,10 @@ pub const PRIORITY: usize = 0xC3;
 /// `KTHREAD.SchedulingGroup`: the CPU-rate group the thread runs in;
 /// none of NK's threads is in one.
 pub const SCHEDULING_GROUP: usize = 0x68;
+/// `KTHREAD.Win32Thread`: pointer to `win32k` per-thread state (`W32THREAD`).
+pub const WIN32_THREAD: usize = 0x1C8;
+/// `KTHREAD.CallbackNestingLevel`: current `KeUserModeCallback` nesting depth.
+pub const CALLBACK_NESTING_LEVEL: usize = 0x2DB;
 /// `WaitListEntry`: links the thread into a ready queue.
 pub const WAIT_LIST_ENTRY: usize = 0xD8;
 /// `State`: one byte, a `KTHREAD_STATE`.

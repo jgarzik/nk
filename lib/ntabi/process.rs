@@ -64,12 +64,20 @@ pub const BACKGROUND: u32 = 1 << 20;
 /// The bits of an `EX_FAST_REF` that are a count, not part of the
 /// pointer. Objects are 16-byte aligned, so a pointer has them clear.
 pub const FAST_REF_COUNT_MASK: usize = 0xF;
+/// `Win32Process`: pointer to `win32k` per-process state (`W32PROCESS`).
+pub const WIN32_PROCESS: usize = 0x508;
 /// `Job`: the job the process is in, or null. The silo a thread of the
 /// process is in, unless it is attached to another, is found from
 /// here. The System process is in no job.
 pub const JOB: usize = 0x510;
+/// `Win32WindowStation`: handle to the process's window station.
+pub const WIN32_WINDOW_STATION: usize = 0x538;
 /// `ServerSilo`: the server silo the process is in, or null.
 pub const SERVER_SILO: usize = 0x870;
+/// `DxgProcess`: pointer to `dxgkrnl` per-process state (`DXGPROCESS`).
+pub const DXG_PROCESS: usize = 0x960;
+/// `Win32KFilterSet`: Win32k system-call filter set index.
+pub const WIN32K_FILTER_SET: usize = 0x968;
 /// `Session`: the session the process is in (an `MM_SESSION_SPACE`), or
 /// null for a process in none, which reads as session 0. The System
 /// process is in none.

@@ -50,4 +50,13 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, crate::svc::zw::ZwAllocateVirtualMemory),
     export!(Implemented, crate::svc::zw::ZwFreeVirtualMemory),
     export!(Partial, crate::svc::zw::ZwQueryVirtualMemory),
+    export!(Implemented, mm::view::MmCreateSection),
+    export!(Implemented, mm::view::MmMapViewOfSection),
+    export!(Implemented, mm::view::MmUnmapViewOfSection),
+    export!(Implemented, mm::session::MmMapViewInSessionSpace),
+    export!(Implemented, mm::session::MmMapViewInSessionSpaceEx),
+    export!(Implemented, mm::session::MmUnmapViewInSessionSpace),
+    export!(Implemented, mm::session::MmCommitSessionMappedView),
+    export!(Implemented, mm::session::MmMapViewInSystemSpace),
+    export!(Implemented, mm::session::MmUnmapViewInSystemSpace),
 ];

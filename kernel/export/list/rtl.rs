@@ -6,6 +6,9 @@ use crate::rtl;
 pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::RtlGetVersion),
     export!(Implemented, rtl::RtlGetActiveConsoleId),
+    export!(Implemented, rtl::RtlSetActiveConsoleId),
+    export!(Implemented, rtl::RtlSetConsoleSessionForegroundProcessId),
+    export!(Implemented, rtl::RtlGetCurrentServiceSessionId),
     export!(Implemented, rtl::RtlIsNtDdiVersionAvailable),
     export!(Implemented, rtl::RtlIsStateSeparationEnabled),
     export!(Implemented, rtl::RtlVerifyVersionInfo),

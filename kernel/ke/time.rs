@@ -48,6 +48,38 @@ pub fn shared_data_frame() -> u64 {
     SHARED_DATA_FRAME.load(Ordering::Acquire)
 }
 
+/// Update `KUSER_SHARED_DATA.ActiveConsoleId` (offset `0x2D8`, verified against
+/// Windows 10 19045.2006 `ntkrnlmp.pdb`).
+pub fn set_shared_active_console_id(session_id: u32) {
+    const ACTIVE_CONSOLE_ID_OFFSET: usize = 0x2D8;
+    let frame = SHARED_DATA_FRAME.load(Ordering::Acquire);
+    if frame != 0 {
+        // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
+        unsafe {
+            let p = crate::mm::phys_to_virt(frame)
+                .add(ACTIVE_CONSOLE_ID_OFFSET)
+                .cast::<u32>();
+            core::sync::atomic::AtomicU32::from_ptr(p).store(session_id, Ordering::Release);
+        }
+    }
+}
+
+/// Update `KUSER_SHARED_DATA.ConsoleSessionForegroundProcessId` (offset `0x338`,
+/// verified against Windows 10 19045.2006 `ntkrnlmp.pdb`).
+pub fn set_shared_console_foreground_pid(pid: u64) {
+    const FOREGROUND_PID_OFFSET: usize = 0x338;
+    let frame = SHARED_DATA_FRAME.load(Ordering::Acquire);
+    if frame != 0 {
+        // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
+        unsafe {
+            let p = crate::mm::phys_to_virt(frame)
+                .add(FOREGROUND_PID_OFFSET)
+                .cast::<u64>();
+            core::sync::atomic::AtomicU64::from_ptr(p).store(pid, Ordering::Release);
+        }
+    }
+}
+
 /// The counter's ticks per second.
 static FREQUENCY: AtomicU64 = AtomicU64::new(0);
 /// The counter's value when time began (kernel start).

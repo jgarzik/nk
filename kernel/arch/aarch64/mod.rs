@@ -306,6 +306,9 @@ pub fn firmware_leave(saved: u64) {
     }
 }
 
+/// Per-session PDPT hook (no-op on arm64 while `TTBR1_EL1` is shared globally).
+pub fn set_session_pdpt(_root: u64, _pdpt: u64) {}
+
 /// Page-table entry encoding for this CPU.
 pub fn pt_arch() -> nk_mm::pt::Aarch64 {
     nk_mm::pt::Aarch64 {
