@@ -424,7 +424,7 @@ pub unsafe extern "C" fn RtlInsertEntryHashTable(
     signature: usize,
     context: *mut RTL_DYNAMIC_HASH_TABLE_CONTEXT,
 ) -> u8 {
-    if hash_table.is_null() || entry.is_null() || signature == RTL_HASH_RESERVED_SIGNATURE {
+    if hash_table.is_null() || entry.is_null() {
         return 0;
     }
     // SAFETY: per the contract.
@@ -514,7 +514,7 @@ pub unsafe extern "C" fn RtlLookupEntryHashTable(
     signature: usize,
     context: *mut RTL_DYNAMIC_HASH_TABLE_CONTEXT,
 ) -> *mut RTL_DYNAMIC_HASH_TABLE_ENTRY {
-    if hash_table.is_null() || signature == RTL_HASH_RESERVED_SIGNATURE {
+    if hash_table.is_null() {
         return null_mut();
     }
     // SAFETY: per the contract.

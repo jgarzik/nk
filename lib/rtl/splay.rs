@@ -177,18 +177,21 @@ pub fn delete<L: Links>(t: &mut L, x: L::Node) -> L::Node {
 /// `RtlDeleteNoSplay`: remove `x` from its tree without splaying. Returns
 /// `Some(new_root)` if `x` was the root, or `None` if the root is unchanged.
 pub fn delete_no_splay<L: Links>(t: &mut L, x: L::Node) -> Option<L::Node> {
-    if t.left(x) != L::NULL && t.right(x) != L::NULL {
+    let was_root = is_root(t, x);
+    let swapped_root = if t.left(x) != L::NULL && t.right(x) != L::NULL {
         let before = rightmost(t, t.left(x));
         swap(t, x, before);
-    }
+        was_root.then_some(before)
+    } else {
+        None
+    };
     let child = if t.left(x) != L::NULL {
         t.left(x)
     } else {
         t.right(x)
     };
-    let was_root = is_root(t, x);
     replace_child(t, x, child);
-    was_root.then_some(child)
+    swapped_root.or_else(|| was_root.then_some(child))
 }
 
 #[cfg(test)]
@@ -361,5 +364,35 @@ mod tests {
         b.links[10] = [9, 0, 0];
         let root = delete(&mut b, 9);
         assert_eq!(b.check(root), [1, 5, 6, 7, 8, 10]);
+    }
+
+    #[test]
+    fn delete_no_splay_updates_root_for_two_child_root() {
+        // Direct-child predecessor: root 2 with children 1 and 3.
+        let mut a = Arena::new(3);
+        a.links[2] = [2, 1, 3];
+        a.links[1] = [2, 0, 0];
+        a.links[3] = [2, 0, 0];
+        let new_root = delete_no_splay(&mut a, 2);
+        assert_eq!(new_root, Some(1));
+        assert_eq!(a.check(new_root.unwrap()), [1, 3]);
+
+        // Deep predecessor + full deletion order across a 12-node tree.
+        for order in [
+            KEYS,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1],
+        ] {
+            let (mut t, mut root) = tree();
+            let mut left: std::vec::Vec<usize> = (1..=12).collect();
+            for k in order {
+                if let Some(next_root) = delete_no_splay(&mut t, k) {
+                    root = next_root;
+                }
+                left.retain(|&n| n != k);
+                assert_eq!(t.check(root), left);
+            }
+            assert_eq!(root, 0);
+        }
     }
 }

@@ -275,21 +275,27 @@ pub unsafe extern "system" fn RtlLookupElementGenericTableFullAvl(
 
 /// [`RtlEnumerateGenericTableLikeADirectory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictablelikeadirectory):
 /// in-order enumeration supporting deletion-tolerant resumption via
-/// `restart_key`, `delete_count`, and `buffer`.
+/// `restart_key`, `delete_count`, `buffer`, and optional `match_function`.
 ///
 /// # Safety
 /// `table` was initialised; `restart_key` and `delete_count` are writable;
-/// `buffer` is null or a valid key buffer when resuming across deletions.
+/// `buffer` is null or a valid key buffer; `match_function` is null or a valid
+/// `PRTL_AVL_MATCH_FUNCTION`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "system" fn RtlEnumerateGenericTableLikeADirectory(
     table: *mut RTL_AVL_TABLE,
-    _match_function: *const c_void,
-    _match_data: *mut c_void,
+    match_function: *const c_void,
+    match_data: *mut c_void,
     next_flag: u32,
     restart_key: *mut *mut c_void,
     delete_count: *mut u32,
     buffer: *mut c_void,
 ) -> *mut c_void {
+    use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
+    const STATUS_NO_MATCH: NTSTATUS = 0xC000_0272_u32 as NTSTATUS;
+    type MatchFn =
+        unsafe extern "system" fn(*mut RTL_AVL_TABLE, *mut c_void, *mut c_void) -> NTSTATUS;
+
     let tree = Table(table);
     let head = tree.head();
     // SAFETY: per the contract.
@@ -300,10 +306,12 @@ pub unsafe extern "system" fn RtlEnumerateGenericTableLikeADirectory(
         }
         let key = restart_key.read_unaligned() as usize;
         let current_deletes = (*table).DeleteCount;
-        let node = if key != 0 && delete_count.read_unaligned() == current_deletes {
-            avl::next(&tree, head, key)
-        } else if key == 0 && (next_flag == 0 || buffer.is_null()) {
-            avl::first(&tree, head)
+        let mut node = if key != 0 && delete_count.read_unaligned() == current_deletes {
+            if next_flag != 0 {
+                avl::next(&tree, head, key)
+            } else {
+                key
+            }
         } else if !buffer.is_null() {
             // Find the first node >= `buffer` (or strictly > `buffer` when
             // `next_flag != 0` or resuming after a deletion).
@@ -333,12 +341,36 @@ pub unsafe extern "system" fn RtlEnumerateGenericTableLikeADirectory(
         } else {
             avl::first(&tree, head)
         };
-        if node == 0 {
-            restart_key.write_unaligned(null_mut());
-            return null_mut();
+
+        let matcher: Option<MatchFn> = if match_function.is_null() {
+            None
+        } else {
+            Some(core::mem::transmute::<*const c_void, MatchFn>(
+                match_function,
+            ))
+        };
+
+        while node != 0 {
+            let elem = (node + HEADER) as *mut c_void;
+            if let Some(m) = matcher {
+                let st = m(table, elem, match_data);
+                if st == STATUS_NO_MATCH {
+                    node = avl::next(&tree, head, node);
+                    continue;
+                }
+                restart_key.write_unaligned(node as *mut c_void);
+                delete_count.write_unaligned(current_deletes);
+                return if st == STATUS_SUCCESS {
+                    elem
+                } else {
+                    null_mut()
+                };
+            }
+            restart_key.write_unaligned(node as *mut c_void);
+            delete_count.write_unaligned(current_deletes);
+            return elem;
         }
-        restart_key.write_unaligned(node as *mut c_void);
-        delete_count.write_unaligned(current_deletes);
-        (node + HEADER) as *mut c_void
+        restart_key.write_unaligned(null_mut());
+        null_mut()
     }
 }

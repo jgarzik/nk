@@ -31,6 +31,8 @@ pub static GROUP: Group = Group {
         "ps.thread.no-handle",
         "ob.handle.open-close-race",
         "mm.probe-and-lock.read-only",
+        "rtl.avl.directory-enum",
+        "rtl.hashtable.sig-zero",
     ],
     run,
     manual: false,
@@ -794,6 +796,227 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("thread.wake-at-dispatch", wake_at_dispatch);
     r.check("work.driver-object", driver_object);
     r.check("work.queue-types", queue_types);
+    r.check("rtl.avl.directory-enum", avl_directory_enum);
+    r.check("rtl.hashtable.sig-zero", hashtable_sig_zero);
+}
+
+/// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
+/// (skipping `STATUS_NO_MATCH` and stopping on `STATUS_NO_MORE_MATCHES`),
+/// honor `Buffer` on an initial `NextFlag == 0` call, and re-examine
+/// `RestartKey` when `NextFlag == 0` on a valid key.
+fn avl_directory_enum() -> Result<(), &'static str> {
+    use crate::rtl::avl::{
+        RtlEnumerateGenericTableLikeADirectory, RtlInitializeGenericTableAvl,
+        RtlInsertElementGenericTableAvl,
+    };
+    use nk_ntabi::rtl::{GENERIC_EQUAL, GENERIC_GREATER_THAN, GENERIC_LESS_THAN, RTL_AVL_TABLE};
+    use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
+
+    const STATUS_NO_MATCH: NTSTATUS = 0xC000_0272_u32 as NTSTATUS;
+    const STATUS_NO_MORE_MATCHES: NTSTATUS = 0xC000_0273_u32 as NTSTATUS;
+    const TAG: u32 = u32::from_le_bytes(*b"AvlT");
+
+    /// # Safety
+    /// `a` and `b` point to `u32` AVL table elements.
+    unsafe extern "system" fn cmp(
+        _table: *mut RTL_AVL_TABLE,
+        a: *mut c_void,
+        b: *mut c_void,
+    ) -> u32 {
+        // SAFETY: table elements are `u32`.
+        let (x, y) = unsafe { (a.cast::<u32>().read(), b.cast::<u32>().read()) };
+        if x < y {
+            GENERIC_LESS_THAN
+        } else if x > y {
+            GENERIC_GREATER_THAN
+        } else {
+            GENERIC_EQUAL
+        }
+    }
+    /// # Safety
+    /// Called by the AVL table to allocate `bytes` of node storage.
+    unsafe extern "system" fn alloc_fn(_table: *mut RTL_AVL_TABLE, bytes: u32) -> *mut c_void {
+        pool::alloc(bytes as usize, TAG).cast()
+    }
+    /// # Safety
+    /// `ptr` came from `alloc_fn`.
+    unsafe extern "system" fn free_fn(_table: *mut RTL_AVL_TABLE, ptr: *mut c_void) {
+        let _ = pool::free(ptr.cast());
+    }
+    /// Match only even numbers <= 6; stop with `STATUS_NO_MORE_MATCHES` above 6.
+    ///
+    /// # Safety
+    /// `user_data` points to a `u32` AVL table element.
+    unsafe extern "system" fn match_even_le6(
+        _table: *mut RTL_AVL_TABLE,
+        user_data: *mut c_void,
+        _match_data: *mut c_void,
+    ) -> NTSTATUS {
+        // SAFETY: table elements are `u32`.
+        let v = unsafe { user_data.cast::<u32>().read() };
+        if v > 6 {
+            STATUS_NO_MORE_MATCHES
+        } else if v % 2 == 0 {
+            STATUS_SUCCESS
+        } else {
+            STATUS_NO_MATCH
+        }
+    }
+
+    let mut table = core::mem::MaybeUninit::<RTL_AVL_TABLE>::zeroed();
+    // SAFETY: `table` is stack-owned and initialized before use.
+    let res = unsafe {
+        RtlInitializeGenericTableAvl(
+            table.as_mut_ptr(),
+            Some(cmp),
+            Some(alloc_fn),
+            Some(free_fn),
+            core::ptr::null_mut(),
+        );
+        let t = table.as_mut_ptr();
+        for mut v in 1u32..=8 {
+            let mut new_elem = 0u8;
+            RtlInsertElementGenericTableAvl(
+                t,
+                (&raw mut v).cast(),
+                size_of::<u32>() as u32,
+                &raw mut new_elem,
+            );
+        }
+
+        // 1. Initial call with `Buffer = 3`, `NextFlag = 0`, `MatchFunction`:
+        //    must seek to >= 3 (skipping 1, 2), skip odd 3, match 4, skip 5,
+        //    match 6, and stop at 7 (`STATUS_NO_MORE_MATCHES`).
+        let mut restart = core::ptr::null_mut();
+        let mut del_count = 0u32;
+        let mut start_key = 3u32;
+        let mut got = alloc::vec::Vec::new();
+        let mut next_flag = 0u32;
+        loop {
+            let p = RtlEnumerateGenericTableLikeADirectory(
+                t,
+                match_even_le6 as *const c_void,
+                core::ptr::null_mut(),
+                next_flag,
+                &raw mut restart,
+                &raw mut del_count,
+                (&raw mut start_key).cast(),
+            );
+            if p.is_null() {
+                break;
+            }
+            got.push(p.cast::<u32>().read());
+            next_flag = 1;
+        }
+        if got != [4, 6] {
+            Err("MatchFunction or Buffer seek returned wrong elements")
+        } else {
+            // 2. Valid `RestartKey` with `NextFlag = 0` must re-return the same element.
+            let mut rk = core::ptr::null_mut();
+            let mut dc = 0u32;
+            let first = RtlEnumerateGenericTableLikeADirectory(
+                t,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                0,
+                &raw mut rk,
+                &raw mut dc,
+                core::ptr::null_mut(),
+            );
+            let again = RtlEnumerateGenericTableLikeADirectory(
+                t,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                0,
+                &raw mut rk,
+                &raw mut dc,
+                core::ptr::null_mut(),
+            );
+            if first.is_null() || again != first {
+                Err("NextFlag == 0 on valid RestartKey stepped instead of re-returning")
+            } else {
+                Ok(())
+            }
+        }
+    };
+    // Free all elements cleanly.
+    // SAFETY: table was initialized above.
+    unsafe {
+        let t = table.as_mut_ptr();
+        for mut v in 1u32..=8 {
+            crate::rtl::avl::RtlDeleteElementGenericTableAvl(t, (&raw mut v).cast());
+        }
+    }
+    res
+}
+
+/// `RtlInsertEntryHashTable` must insert and return `TRUE` even for
+/// `Signature == 0` (matching pinned Windows 10 `ntoskrnl.exe`), so callers
+/// that ignore the return value can still safely `RtlRemoveEntryHashTable`,
+/// while `RtlLookupEntryHashTable(..., 0, &ctx)` still initializes `ctx`.
+fn hashtable_sig_zero() -> Result<(), &'static str> {
+    use crate::rtl::hashtable::{
+        RtlCreateHashTable, RtlDeleteHashTable, RtlEndWeakEnumerationHashTable,
+        RtlInitWeakEnumerationHashTable, RtlInsertEntryHashTable, RtlLookupEntryHashTable,
+        RtlRemoveEntryHashTable, RtlWeaklyEnumerateEntryHashTable,
+    };
+    use nk_ntabi::rtl::{
+        RTL_DYNAMIC_HASH_TABLE, RTL_DYNAMIC_HASH_TABLE_CONTEXT, RTL_DYNAMIC_HASH_TABLE_ENTRY,
+        RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
+    };
+
+    let mut ht: *mut RTL_DYNAMIC_HASH_TABLE = core::ptr::null_mut();
+    // SAFETY: kernel pool allocation managed by `RtlCreateHashTable`/`RtlDeleteHashTable`.
+    unsafe {
+        if RtlCreateHashTable(&raw mut ht, 0, 0) == 0 || ht.is_null() {
+            return Err("RtlCreateHashTable failed");
+        }
+        let mut e0 = core::mem::zeroed::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
+        let mut ctx = core::mem::zeroed::<RTL_DYNAMIC_HASH_TABLE_CONTEXT>();
+        if RtlInsertEntryHashTable(ht, &raw mut e0, 0, &raw mut ctx) == 0 {
+            RtlDeleteHashTable(ht);
+            return Err("RtlInsertEntryHashTable rejected Signature == 0");
+        }
+        if (*ht).NumEntries != 1 {
+            RtlRemoveEntryHashTable(ht, &raw mut e0, &raw mut ctx);
+            RtlDeleteHashTable(ht);
+            return Err("NumEntries not incremented for Signature == 0");
+        }
+        let mut lctx = core::mem::zeroed::<RTL_DYNAMIC_HASH_TABLE_CONTEXT>();
+        let found = RtlLookupEntryHashTable(ht, 0, &raw mut lctx);
+        if !found.is_null() || lctx.ChainHead.is_null() {
+            RtlRemoveEntryHashTable(ht, &raw mut e0, &raw mut ctx);
+            RtlDeleteHashTable(ht);
+            return Err("RtlLookupEntryHashTable(0) did not populate context or returned sentinel");
+        }
+        RtlRemoveEntryHashTable(ht, &raw mut e0, &raw mut ctx);
+
+        // Also verify weak enumeration allows removing every returned entry safely.
+        let mut entries = [core::mem::zeroed::<RTL_DYNAMIC_HASH_TABLE_ENTRY>(); 4];
+        for (i, e) in entries.iter_mut().enumerate() {
+            RtlInsertEntryHashTable(ht, e, (i + 1) * 17, core::ptr::null_mut());
+        }
+        let mut en = core::mem::zeroed::<RTL_DYNAMIC_HASH_TABLE_ENUMERATOR>();
+        RtlInitWeakEnumerationHashTable(ht, &raw mut en);
+        let mut removed = 0usize;
+        loop {
+            let p = RtlWeaklyEnumerateEntryHashTable(ht, &raw mut en);
+            if p.is_null() {
+                break;
+            }
+            RtlRemoveEntryHashTable(ht, p, core::ptr::null_mut());
+            removed += 1;
+            if removed > 10 {
+                break;
+            }
+        }
+        RtlEndWeakEnumerationHashTable(ht, &raw mut en);
+        RtlDeleteHashTable(ht);
+        if removed != 4 {
+            return Err("weak enumeration remove-during-iteration missed entries");
+        }
+    }
+    Ok(())
 }
 
 /// This file's test groups, in the order they run.
