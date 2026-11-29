@@ -76,8 +76,8 @@ provides. What the counts say:
 ## Shape of the kernel
 
 The parts of an NT kernel still to build, and the phase that builds
-each. What NK already has (through Phase 8 session manager) is in
-`README.md` and `doc/design/`.
+each. What NK already has (through Phase 9 Win32 base and Stage 3 userspace
+Winsock) is in `README.md` and `doc/design/`.
 
 | NT part | To build | Linux analogue | Phase |
 | --- | --- | --- | --- |
@@ -87,18 +87,20 @@ each. What NK already has (through Phase 8 session manager) is in
 
 ## Phases
 
-Phases 0–8 (foundation, storage/FAT32, USB/HID/KMDF, native user mode with
+Phases 0–9 (foundation, storage/FAT32, USB/HID/KMDF, native user mode with
 unmodified `ntdll.dll` and `autochk.exe`, core networking with unmodified
 `fltmgr.sys`, `ndis.sys`, `netio.sys`, `fwpkclnt.sys`, `tcpip.sys`,
-`tdi.sys`, `afd.sys`, and `e1g6032e.sys`, and Session Manager with
-unmodified `smss.exe`, writable REGF v1.5 hives + Windows 10 `HvLE`
-`.LOG1`/`.LOG2` transaction logs, ALPC, sessions, jobs, and
-`NtCreateUserProcess`) are proven and listed in `README.md`.
+`tdi.sys`, `afd.sys`, and `e1g6032e.sys`, Session Manager with unmodified
+`smss.exe`, writable REGF v1.5 hives + Windows 10 `HvLE` `.LOG1`/`.LOG2`
+transaction logs, ALPC, sessions, jobs, and `NtCreateUserProcess`, and
+Win32 base + Stage 3 userspace Winsock with unmodified `csrss.exe`,
+`csrsrv.dll`, `basesrv.dll`, `kernelbase.dll`, `kernel32.dll`, `cmd.exe`,
+`ws2_32.dll`, `mswsock.dll`, and `wshtcpip.dll`) are proven and listed in
+`README.md`.
 
 | # | Phase | NK gains | Proof (unmodified binaries) |
 | --- | --- | --- | --- |
-| 9 | Win32 base & userspace sockets | what `csrss.exe`, its server DLLs, `kernelbase.dll` and `kernel32.dll` ask, plus userspace Winsock endpoint plumbing over already-running `afd.sys` | `cmd.exe /c ver` redirected to a file; Stage 3 networking: unmodified userspace Winsock (`ws2_32.dll`) TCP/UDP over `afd.sys` |
-| 10 | Window system and console | session space, user-mode callbacks, the second system-call table, display through `dxgkrnl.sys` and `BasicDisplay.sys`, `condrv.sys` and `conhost.exe` | `win32k` loads; an interactive `cmd.exe` in its console window |
+| 10 | Window system and console | session space, user-mode callbacks, the second system-call table, display through `dxgkrnl.sys` and `BasicDisplay.sys`, `condrv.sys`, `conhost.exe`, `winsrv.dll`, and WinSxS GUI manifests (`sxssrv.dll`) | `win32k` loads; an interactive `cmd.exe` in its console window |
 | 11 | Rescue disk | `winlogon`, `winpeshl`, local services, and (Stage 4) DHCP/DNS/IPv6 + stock `wpeinit.exe` + Realtek NDIS on the OptiPlex; release images without boot self-tests | the Destination above (offline `cmd.exe` prompt first, then full stock `wpeinit.exe` with networking on QEMU and OptiPlex) |
 | 12 | NTFS & storage depth | `ntfs.sys`, `clfs.sys` (KTM, FsRtl oplocks, byte-range locking, security descriptors, cache/section coherency — already accelerated by shared Phase 7 symbols); paging to disk; RAM-disk `boot.wim` | unmodified `ntfs.sys` mounts, reads, writes, and crash-recovers a real NTFS volume |
 | 13 | Full Windows boot & PnP installation | normal NTFS system volume boot to interactive logon; Microsoft's own userspace PnP device installation and Driver Store (stage 3 below) | controlled Windows 10 installation reaches logon; previously unseen supported hardware installs through Windows PnP |
@@ -125,8 +127,12 @@ to expose real ACPI, PCI, interrupt, and DMA gaps:
    `afd.sys` + `e1g6032e.sys`, proving loopback (`127.0.0.1:7777`) WSK 1.0
    TCP echo and static IPv4 (`10.0.2.15/24`) DAD/ARP, ICMP Echo, and
    external WSK TCP echo (`10.0.2.15:7778`) against host `tcpip-peer`.
-3. **(Phase 9)** Prove TCP/UDP from unmodified userspace Winsock
-   (`ws2_32.dll`) applications over already-running `afd.sys`.
+3. **(Phase 9 — proven, `x86_64-net-winsock`)** Unmodified Windows 10 22H2
+   userspace Winsock2 (`ws2_32.dll` + `mswsock.dll` + `wshtcpip.dll`) over
+   `afd.sys` + `tcpip.sys` + `e1g6032e.sys` under `smss.exe` -> `csrss.exe`
+   -> `wininit.exe` (`nkws.exe`), proving loopback IPv4 TCP/UDP echo
+   (`127.0.0.1`) and external IPv4 TCP (`10.0.2.15:7778`) + UDP
+   (`10.0.2.15:7779`) echo against host `winsock-peer`.
 4. **(Phase 11)** Bring up DHCP, DNS, IPv6, stock `wpeinit.exe`
    networking initialization, and the physical Realtek Ethernet NDIS
    driver on the OptiPlex.
@@ -149,13 +155,13 @@ Across all phases, closing the kernel-export gaps needed by
 their `shared_gaps` fan-out) is tracked as high-priority work in
 `ledger/x86_64.json` (`corpus.high_priority`).
 
-## Next step: Phase 9 (Win32 base & userspace sockets) and H1 (Early bare-metal boot)
+## Next step: Phase 10 (Window system and console) and H1 (Early bare-metal boot)
 
-The detailed plan for Phase 9 (`csrss.exe`, `kernelbase.dll`,
-`kernel32.dll`, `cmd.exe /c ver`, and Stage 3 userspace Winsock over
-`afd.sys`) — alongside the Dell OptiPlex 3020 hardware inventory for `H1`
-— will be written here when work begins. What NK lacks is listed in
-`doc/design/absent.md`.
+The detailed plan for Phase 10 (`win32k`, session space, user-mode
+callbacks, `dxgkrnl.sys`/`BasicDisplay.sys`, `condrv.sys`, `conhost.exe`,
+`winsrv.dll`, and WinSxS GUI manifests) — alongside the Dell OptiPlex 3020
+hardware inventory for `H1` — will be written here when work begins. What
+NK lacks is listed in `doc/design/absent.md`.
 
 ## Risks
 
