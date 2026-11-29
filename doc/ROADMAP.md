@@ -32,11 +32,12 @@ provides. What the counts say:
   exports.**
 - **Running Microsoft's frameworks is cheap at the kernel boundary.**
   Three Microsoft frameworks act as force multipliers: **Storport**
-  (already proven with `storahci.sys` and `stornvme.sys`, neither of
-  which imports anything directly from `ntoskrnl.exe`), **KMDF**
-  (already proven with `wdf01000.sys` and the 9-driver USB/HID stack),
-  and **NDIS** (Ethernet/Wi-Fi/virtual NICs and `tcpip.sys`). Writing
-  those layers ourselves would cost years and add second ABIs to get wrong.
+  (proven with `storahci.sys` and `stornvme.sys`, neither of which imports
+  anything directly from `ntoskrnl.exe`), **KMDF** (proven with
+  `wdf01000.sys` and the 9-driver USB/HID stack), and **NDIS** (proven
+  with `ndis.sys`, `netio.sys`, `tcpip.sys`, `afd.sys`, and
+  `e1g6032e.sys`). Writing those layers ourselves would cost years and add
+  second ABIs to get wrong.
 - **`hal.dll` is a shell.** In this build every one of its exports
   forwards to `ntoskrnl.exe`. NK is one image answering to both names.
 - **File systems are the widest single step** (FAT alone needs several
@@ -61,10 +62,10 @@ provides. What the counts say:
 - **High-priority Microsoft subsystem imports:** `ledger/x86_64.json`
   (`corpus.high_priority`) explicitly tracks and prioritizes closing the
   kernel-export gaps of five core Microsoft subsystems: `storport.sys`
-  (storage port — already running with `storahci.sys` and `stornvme.sys`,
-  closing remaining `partial`/`traps` entries), `ndis.sys`, `tcpip.sys`,
-  and `afd.sys` (networking and Winsock stack, along with `netio.sys`,
-  `fwpkclnt.sys`, and `tdi.sys`), and `ntfs.sys` (NTFS, along with
+  (storage port — running with `storahci.sys` and `stornvme.sys`),
+  `ndis.sys`, `tcpip.sys`, and `afd.sys` (networking and WSK stack —
+  running with `netio.sys`, `fwpkclnt.sys`, `fltmgr.sys`, `tdi.sys`, and
+  `e1g6032e.sys`, zero missing exports), and `ntfs.sys` (NTFS, along with
   `clfs.sys` via `ext-ms-win-fs-clfs-l1-1-0.dll`), plus `shared_gaps`
   ranking non-implemented exports needed by two or more priority
   subsystems. Run `tools/ledger.py --priority` for the live gap breakdown.
@@ -75,32 +76,29 @@ provides. What the counts say:
 ## Shape of the kernel
 
 The parts of an NT kernel still to build, and the phase that builds
-each. What NK already has (through Phase 6 user mode) is in `README.md`
-and `doc/design/`.
+each. What NK already has (through Phase 7 core networking) is in
+`README.md` and `doc/design/`.
 
 | NT part | To build | Linux analogue | Phase |
 | --- | --- | --- | --- |
-| Rtl, Mm, Ob, Se, Ke (networking & shared driver contracts) | `Rtl*HashTable`, `RtlIpv4/6*`, `Rtl*BitEx`, reserved MDL mappings, object security helpers, callout stacks, high-throughput scatter-gather DMA (`IoGetDmaAdapter`) and chained MDLs | `lib/rhashtable`, `mm/`, `net/` kernel glue, DMA-API | 7 |
 | Cm | a registry that is written back | (none; sysfs + /etc, as a database) | 8 |
 | ALPC | message ports between system processes | AF_UNIX / binder | 8 |
 | Session space, callbacks | what `win32k` needs from the kernel | (none) | 10 |
-| Hal, PnP, Po, Mm (hardware hardening) | PCI BAR/bridge resource arbitration, multi-queue MSI-X affinity & processor groups, DMA bounce-buffering & IOMMU isolation, full device power transitions | PCI core, IRQ affinity, IOMMU/DMA-API | H1, 7, 14 |
+| Hal, PnP, Po, Mm (hardware hardening) | PCI BAR/bridge resource arbitration, multi-queue MSI-X affinity & processor groups, DMA bounce-buffering & IOMMU isolation, full device power transitions | PCI core, IRQ affinity, IOMMU/DMA-API | H1, 14 |
 | Se, Ci (production security) | ACL/security-descriptor enforcement on kernel opens, Code Integrity, Secure Boot integration | LSM, IMA, lockdown | 14 |
 
 ## Phases
 
-In order, prioritizing maximum downstream driver unlock first (completing
-the three-driver force-multiplier triad — `storport.sys`, `ndis.sys`, and
-`tcpip.sys`, alongside already-working KMDF — before Win32 and deferring
-`ntfs.sys` slightly behind networking). Phases 0–6 (foundation for user
-mode and native user mode with unmodified `ntdll.dll` and `autochk.exe`)
-are proven and listed in `README.md`.
+Phases 0–7 (foundation, storage/FAT32, USB/HID/KMDF, native user mode with
+unmodified `ntdll.dll` and `autochk.exe`, and core networking with
+unmodified `fltmgr.sys`, `ndis.sys`, `netio.sys`, `fwpkclnt.sys`,
+`tcpip.sys`, `tdi.sys`, `afd.sys`, and `e1g6032e.sys`) are proven and
+listed in `README.md`.
 
 | # | Phase | NK gains | Proof (unmodified binaries) |
 | --- | --- | --- | --- |
-| 7 | Core networking (`ndis.sys`, `netio.sys`, `tcpip.sys`) | closes the core `missing` + hot `traps` gaps of `ndis.sys`, `netio.sys`, `tcpip.sys`, and `fwpkclnt.sys` (plus `storport.sys`'s 2 remaining traps), and hardens DMA (`IoGetDmaAdapter`), chained MDLs, and NIC PnP interface notifications | Stage 1–2 below: unmodified `ndis.sys` + QEMU NIC miniport (`e1000e` / `netkvm.sys`) TX/RX via WDK protocol sample; unmodified `tcpip.sys` loopback, static IPv4, ICMP, and Microsoft WDK WSK TCP echo server |
 | 8 | Session manager | ALPC, writable registry, sessions, process creation as `smss.exe` drives it | `smss.exe` runs from a real hive up to starting the Windows subsystem |
-| 9 | Win32 base & userspace sockets | what `csrss.exe`, its server DLLs, `kernelbase.dll` and `kernel32.dll` ask, plus `afd.sys` for Winsock endpoints | `cmd.exe /c ver` redirected to a file; Stage 3 networking: unmodified userspace Winsock (`ws2_32.dll`) TCP/UDP over `afd.sys` |
+| 9 | Win32 base & userspace sockets | what `csrss.exe`, its server DLLs, `kernelbase.dll` and `kernel32.dll` ask, plus userspace Winsock endpoint plumbing over already-running `afd.sys` | `cmd.exe /c ver` redirected to a file; Stage 3 networking: unmodified userspace Winsock (`ws2_32.dll`) TCP/UDP over `afd.sys` |
 | 10 | Window system and console | session space, user-mode callbacks, the second system-call table, display through `dxgkrnl.sys` and `BasicDisplay.sys`, `condrv.sys` and `conhost.exe` | `win32k` loads; an interactive `cmd.exe` in its console window |
 | 11 | Rescue disk | `winlogon`, `winpeshl`, local services, and (Stage 4) DHCP/DNS/IPv6 + stock `wpeinit.exe` + Realtek NDIS on the OptiPlex; release images without boot self-tests | the Destination above (offline `cmd.exe` prompt first, then full stock `wpeinit.exe` with networking on QEMU and OptiPlex) |
 | 12 | NTFS & storage depth | `ntfs.sys`, `clfs.sys` (KTM, FsRtl oplocks, byte-range locking, security descriptors, cache/section coherency — already accelerated by shared Phase 7 symbols); paging to disk; RAM-disk `boot.wim` | unmodified `ntfs.sys` mounts, reads, writes, and crash-recovers a real NTFS volume |
@@ -117,81 +115,19 @@ to expose real ACPI, PCI, interrupt, and DMA gaps:
 | H1 | Early bare-metal boot & storage | Dell OptiPlex 3020 SFF (Intel H81, SATA/AHCI via `storahci.sys` rather than NVMe, USB xHCI, Realtek Gigabit Ethernet); capture and check in its reference hardware/PnP inventory (`lspci -nnk`, `lsblk`, `Get-PnpDevice`, `Win32_PnPSignedDriver`) | NK enumerates real ACPI and PCI devices on the OptiPlex and `storahci.sys` + `fastfat.sys` read/write a sacrificial physical SATA disk |
 | H2 | Second physical platform | Inexpensive modern AMD-based or NVMe-equipped PC once `H1` passes, guarding against single-machine overfitting | second PC boots and operates storage/peripherals with unmodified Windows drivers and no hardware-specific NK patches |
 
-### Maximum-unlock import strategy (Phase 7 execution order)
-
-Across `storport.sys` (0 missing, 2 traps, already running), `ndis.sys` +
-`netio.sys` (78 missing), and `tcpip.sys` (+31 missing = 109 total), NK
-optimizes for **downstream driver unlock**, not vanity `Partial` counts:
-
-- **How to treat `Partial`s:** ~85% of the shared `Partial` exports
-  (`ExAllocateTimer`/`ExSetTimer`, `IoWMIRegistrationControl`,
-  `PoRequestPowerIrp`, `PoFxRegisterDevice`, `ZwQuerySystemInformation`,
-  `ZwPowerInformation`, `ZwQueryWnfStateData`, `WheaReport*`) already
-  work for active driver bring-up and bugcheck by name if a new sub-case
-  is hit. Harden only the **three runtime-critical `Partial` areas**
-  stressed by real NICs and storage:
-  1. `IoGetDmaAdapter` (32/64-bit scatter-gather, common buffers, map registers),
-  2. `IoAllocateMdl` / `MmMapLockedPagesSpecifyCache` / `MmProbeAndLockPages` (chained and partial MDLs for NDIS `NET_BUFFER` chains, cache attributes),
-  3. `IoRegisterPlugPlayNotification` / `IoGetDevicePropertyData` (NIC device-interface arrival binding `ndis.sys` -> `tcpip.sys`).
-- **Prioritized `Missing` + `Traps` tiers** (also removes ~35+ shared
-  exports from `ntfs.sys` and `afd.sys` for free):
-  - **Tier 0 — Existing Phase 6 `Zw*` exports & trivial primitives (~22 symbols):**
-    export already-implemented Phase 6 services (`ZwQueryInformationFile`,
-    `ZwReadFile`, `ZwDeviceIoControlFile`, `ZwSetInformationFile`,
-    `ZwQueryDirectoryFile`, `ZwQueryInformationProcess`,
-    `ZwQuerySecurityObject`, `ObCloseHandle`), plus 1–15 line primitives
-    (`KeIsExecutingDpc`, `ExRundownCompleted`, `ExReInitializeRundownProtection`,
-    `ExReleaseRundownProtectionEx`, `ExAcquire/ReleaseRundownProtectionCacheAwareEx`,
-    `KeTestSpinLock`, `ExInterlockedAddUlong`, `ExInterlockedAddLargeInteger`,
-    `ZwAllocateLocallyUniqueId`, `KePulseEvent`, `KeIsAttachedProcess`,
-    `KeShouldYieldProcessor`, `KeQuerySystemTimePrecise`, `MmSystemRangeStart`,
-    `MmMapLockedPages`, and `storport.sys`'s `IoQueryFullDriverPath`).
-  - **Tier 1 — Pure `lib/rtl` families (~36 symbols, 100% host-tested):**
-    `Rtl*HashTable` (17 symbols — shared by `ndis`, `netio`, `tcpip`,
-    `fwpkclnt`, and `ntfs`), `RtlIpv4*`/`RtlIpv6*` string conversion (6),
-    64-bit `Rtl*BitEx` bitmaps (5 — `ndis` + `ntfs`), and small CRT/string
-    helpers (`qsort`, `RtlCompareUnicodeStrings`, `RtlEqualString`,
-    `RtlCreateUnicodeString`, `RtlInt64ToUnicodeString`, `RtlCharToInteger`,
-    `RtlImageDirectoryEntryToData`, `wcsnlen`).
-  - **Tier 2 — `Mm` reserved mappings & non-cached/node allocations (~7 symbols):**
-    `MmAllocateMappingAddress`, `MmFreeMappingAddress`,
-    `MmMapLockedPagesWithReservedMapping`, `MmUnmapReservedMapping`
-    (`ndis` + `netio` + `ntfs`), `MmAllocateNonCachedMemory`,
-    `MmFreeNonCachedMemory`, `MmAllocateNodePagesForMdlEx`.
-  - **Tier 3 — `Ob` / `Se` security helpers (~10 symbols):**
-    `RtlMapGenericMask`, `ObGetObjectSecurity`, `ObReleaseObjectSecurity`,
-    `ObCreateObject`, `SeCaptureSubjectContextEx`, `SeAccessCheckFromState(Ex)`,
-    `SeTokenFromAccessInformation`, `RtlAddAccessAllowedAceEx`, `RtlGetAce`,
-    `RtlValidRelativeSecurityDescriptor`.
-  - **Tier 4 — Small `Ke` / `Ps` / `Ex` runtime helpers (~12 symbols):**
-    `KeAllocateCalloutStack`/`KeFreeCalloutStack`,
-    `KeRegisterBugCheckCallback`/`KeDeregisterBugCheckCallback`,
-    `ExGetCurrentProcessorCounts`/`CpuUsage`, `ExSetTimerResolution`,
-    `KeSetActualBasePriorityThread`, `KeSetIdealProcessorThread`,
-    `KeQueryTotalCycleTimeThread`, `KeSignalCallDpcDone`,
-    `PsGetCurrentProcessSessionId`, `PsGetThreadTeb`.
-  - **Tier 5 — Trap cold paths first, boot immediately:**
-    place cold audit, SRP, silo, container, package-identity, and verifier
-    imports (`SeOpenObjectAuditAlarmForNonObObject`, `SeReportSecurityEvent*`,
-    `SeSrpAccessCheck`, `SeQuerySecurityAttributesToken*`,
-    `PsGetEffectiveContainerId`, `PsGetJobServerSilo`, `Ps*JobProperty`,
-    `RtlQueryPackageIdentity`, `VfQueryDispatchTable`) on `trap_*.rs` and
-    boot `ndis.sys` + `netio.sys` + `tcpip.sys` immediately, letting named
-    trap bugchecks prove which routines are actually reached.
-
 ### Graduated networking proof stages (Phases 7, 9, 11)
 
-Pin a QEMU NIC miniport (such as Intel `e1000e` or VirtIO `netkvm.sys`)
-and WDK NDIS/WSK test samples into `fixtures/` when Phase 7 starts:
-
-1. **(Phase 7)** Load unmodified `ndis.sys` + `netio.sys` and initialize
-   an unmodified Windows NIC miniport under QEMU; transmit and receive
-   Ethernet frames via a WDK protocol test driver.
-2. **(Phase 7)** Load `tcpip.sys` + `fwpkclnt.sys` and verify loopback,
-   static IPv4 addressing, ICMP, and a kernel-mode TCP echo server via
-   Microsoft's WDK Winsock Kernel (WSK) sample.
-3. **(Phase 9)** Load `afd.sys` and prove TCP/UDP from unmodified
-   userspace Winsock (`ws2_32.dll`) applications.
+1. **(Phase 7 — proven, `x86_64-net-ndis`)** Unmodified `ndis.sys` +
+   `netio.sys` + inbox Intel PRO/1000 MT NDIS 6.0 miniport `e1g6032e.sys`
+   on QEMU's `e1000` (`PCI\VEN_8086&DEV_100E`), transmitting and receiving
+   raw Ethernet frames over QEMU `-netdev stream` against host `ndis-echo`.
+2. **(Phase 7 — proven, `x86_64-net-tcpip`)** Unmodified `fltmgr.sys` +
+   `ndis.sys` + `netio.sys` + `fwpkclnt.sys` + `tcpip.sys` + `tdi.sys` +
+   `afd.sys` + `e1g6032e.sys`, proving loopback (`127.0.0.1:7777`) WSK 1.0
+   TCP echo and static IPv4 (`10.0.2.15/24`) DAD/ARP, ICMP Echo, and
+   external WSK TCP echo (`10.0.2.15:7778`) against host `tcpip-peer`.
+3. **(Phase 9)** Prove TCP/UDP from unmodified userspace Winsock
+   (`ws2_32.dll`) applications over already-running `afd.sys`.
 4. **(Phase 11)** Bring up DHCP, DNS, IPv6, stock `wpeinit.exe`
    networking initialization, and the physical Realtek Ethernet NDIS
    driver on the OptiPlex.
@@ -214,13 +150,12 @@ Across all phases, closing the kernel-export gaps needed by
 their `shared_gaps` fan-out) is tracked as high-priority work in
 `ledger/x86_64.json` (`corpus.high_priority`).
 
-## Next step: Phase 7 (Core networking) and H1 (Early bare-metal boot)
+## Next step: Phase 8 (Session manager) and H1 (Early bare-metal boot)
 
-The detailed plan for Phase 7 (Tiers 0–5 above to boot unmodified
-`ndis.sys`, `netio.sys`, `tcpip.sys`, a QEMU NIC miniport, and WDK
-NDIS/WSK samples) — alongside the Dell OptiPlex 3020 hardware inventory
-for `H1` — will be written here when work begins. What NK lacks is
-listed in `doc/design/absent.md`.
+The detailed plan for Phase 8 (ALPC, writable registry, sessions, and
+`smss.exe` process creation) — alongside the Dell OptiPlex 3020 hardware
+inventory for `H1` — will be written here when work begins. What NK lacks
+is listed in `doc/design/absent.md`.
 
 ## Risks
 
