@@ -1451,6 +1451,7 @@ cmdline = "test=user.lowmem"
 arch = "x86_64"
 tier = "gate"
 paths = [
+    "kernel/alpc/",
     "kernel/arch/x86_64/",
     "kernel/cm/",
     "kernel/io/",
@@ -1459,6 +1460,7 @@ paths = [
     "kernel/ps/",
     "kernel/se/",
     "kernel/selftest/hardening.rs",
+    "lib/alpc/",
     "lib/mm/pfn.rs",
     "lib/ob/handles.rs",
 ]

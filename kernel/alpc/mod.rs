@@ -40,7 +40,9 @@ const OBJ_OPENIF: u32 = 0x80;
 const OBJ_KERNEL_HANDLE: u32 = 0x200;
 
 const PAGE_READWRITE: u32 = 0x04;
-const VIEW_UNMAP: u32 = 2;
+const SECTION_MAP_WRITE: u32 = 0x0002;
+const SECTION_MAP_READ: u32 = 0x0004;
+const MAX_ALPC_SECTION_SIZE: usize = 64 * 1024 * 1024;
 const MAX_INLINE_MSG: usize = 65536;
 const RECENT_SENDER_CAP: usize = 256;
 
@@ -138,12 +140,33 @@ struct AlpcSection {
     port_id: PortId,
     section: SendRef,
     size: usize,
+    writable: bool,
 }
 
 struct SecCtx {
     handle: usize,
     port_id: PortId,
     _token: Option<SendRef>,
+}
+
+/// Authenticated sender metadata recorded strictly on message delivery to
+/// `receiving_port` (never trusted from caller-supplied `ClientId`).
+#[derive(Clone, Copy)]
+struct DeliveredSender {
+    receiving_port: PortId,
+    msg_id: u32,
+    pid: usize,
+    tid: usize,
+    impersonation_level: u32,
+}
+
+/// Release the kernel object reference carried by an unconsumed `HandleTransfer`.
+fn release_handle_transfer(ht: HandleTransfer) {
+    if ht.object_body != 0 {
+        let body = core::ptr::with_exposed_provenance_mut::<u8>(ht.object_body);
+        // SAFETY: `HandleTransfer::object_body` owns one reference from `capture_send_attrs`.
+        unsafe { object::dereference(body) };
+    }
 }
 
 struct AlpcState {
@@ -161,9 +184,9 @@ struct AlpcState {
     /// Security contexts (`NtAlpcCreateSecurityContext`).
     sec_ctxs: Vec<SecCtx>,
     next_sec_id: usize,
-    /// Ring buffer of recent `(msg_id, pid, tid)` for `NtAlpcOpenSender*` /
-    /// `NtAlpcImpersonateClientOfPort`.
-    recent_senders: Vec<(u32, usize, usize)>,
+    /// Ring buffer of authenticated delivered messages bound to their receiving
+    /// port for `NtAlpcOpenSender*` / `NtAlpcImpersonateClientOfPort`.
+    delivered_senders: Vec<DeliveredSender>,
 }
 
 impl AlpcState {
@@ -178,23 +201,44 @@ impl AlpcState {
             next_reserve_id: 1,
             sec_ctxs: Vec::new(),
             next_sec_id: 1,
-            recent_senders: Vec::new(),
+            delivered_senders: Vec::new(),
         }
     }
 
-    fn record_sender(&mut self, msg_id: u32, pid: usize, tid: usize) {
-        if self.recent_senders.len() >= RECENT_SENDER_CAP {
-            self.recent_senders.remove(0);
+    fn record_delivered(
+        &mut self,
+        receiving_port: PortId,
+        msg_id: u32,
+        pid: usize,
+        tid: usize,
+        impersonation_level: u32,
+    ) {
+        if msg_id == 0 || pid == 0 {
+            return;
         }
-        self.recent_senders.push((msg_id, pid, tid));
+        if self.delivered_senders.len() >= RECENT_SENDER_CAP {
+            self.delivered_senders.remove(0);
+        }
+        self.delivered_senders.push(DeliveredSender {
+            receiving_port,
+            msg_id,
+            pid,
+            tid,
+            impersonation_level,
+        });
     }
 
-    fn lookup_sender(&self, msg_id: u32) -> Option<(usize, usize)> {
-        self.recent_senders
+    fn lookup_sender(&self, caller_port: PortId, msg_id: u32) -> Option<DeliveredSender> {
+        if msg_id == 0 {
+            return None;
+        }
+        self.delivered_senders
             .iter()
             .rev()
-            .find(|&&(id, _, _)| id == msg_id)
-            .map(|&(_, pid, tid)| (pid, tid))
+            .find(|d| {
+                d.msg_id == msg_id && self.engine.same_server_group(caller_port, d.receiving_port)
+            })
+            .copied()
     }
 
     fn port_body(&self, id: PortId) -> Option<*mut AlpcPort> {
@@ -217,7 +261,7 @@ fn alpc_err(e: AlpcError) -> NTSTATUS {
         AlpcError::MessageTooLong => STATUS_PORT_MESSAGE_TOO_LONG,
         AlpcError::ReplyMismatch => STATUS_REPLY_MESSAGE_MISMATCH,
         AlpcError::NotFound => STATUS_NOT_FOUND,
-        AlpcError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+        AlpcError::NoMemory | AlpcError::QuotaExceeded => STATUS_INSUFFICIENT_RESOURCES,
     }
 }
 
@@ -302,7 +346,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: exclusive access during object deletion.
     let (id, iocp_ptr) = unsafe { ((*p).id, (*p).iocp_ref.swap(0, Ordering::AcqRel)) };
 
-    let ready_wakes = {
+    let (ready_wakes, dropped_handles) = {
         let mut st = STATE.lock();
         st.ports.retain(|&(pid, _)| pid != id);
         if st.ports.is_empty() {
@@ -320,12 +364,23 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         if st.sec_ctxs.is_empty() {
             st.sec_ctxs.shrink_to_fit();
         }
-        let wakes = st.engine.remove_port(id);
-        wakes
+        st.delivered_senders.retain(|d| d.receiving_port != id);
+        if st.delivered_senders.is_empty() {
+            st.delivered_senders.shrink_to_fit();
+        }
+        if st.waiters.is_empty() {
+            st.waiters.shrink_to_fit();
+        }
+        let (wakes, dropped) = st.engine.remove_port(id);
+        let ready = wakes
             .into_iter()
             .map(|w| ReadyWake::prepare(&mut st, w))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (ready, dropped)
     };
+    for ht in dropped_handles {
+        release_handle_transfer(ht);
+    }
     for rw in ready_wakes {
         rw.fire();
     }
@@ -446,11 +501,14 @@ unsafe fn write_port_message(
     Ok(())
 }
 
-/// Capture optional send message attributes (DataView, Handle, Context).
+/// Capture optional send message attributes (DataView, Handle, Context),
+/// validating view section ownership against `port_id` and capping transferred
+/// handle rights by the sender handle's actual granted access mask.
 ///
 /// # Safety
 /// `attr_ptr` is null or satisfies `mode`.
 unsafe fn capture_send_attrs(
+    port_id: PortId,
     attr_ptr: *const ALPC_MESSAGE_ATTRIBUTES,
     mode: i8,
 ) -> Result<(Option<ViewTransfer>, Option<HandleTransfer>, usize), NTSTATUS> {
@@ -468,8 +526,19 @@ unsafe fn capture_send_attrs(
     {
         // SAFETY: per the contract.
         let v = unsafe { capture::read(base.add(off).cast::<ALPC_DATA_VIEW_ATTR>(), mode) }?;
+        let sec_id = v.SectionHandle as u64;
+        let authorized = {
+            let st = STATE.read();
+            st.sections
+                .iter()
+                .find(|s| s.id == sec_id)
+                .is_some_and(|s| st.engine.can_use_section(port_id, s.port_id))
+        };
+        if !authorized {
+            return Err(STATUS_INVALID_HANDLE);
+        }
         view_tx = Some(ViewTransfer {
-            section_id: v.SectionHandle as u64,
+            section_id: sec_id,
             view_size: v.ViewSize,
         });
     }
@@ -481,12 +550,23 @@ unsafe fn capture_send_attrs(
         // SAFETY: per the contract.
         let h = unsafe { capture::read(base.add(off).cast::<ALPC_HANDLE_ATTR>(), mode) }?;
         if !h.Handle.is_null() {
-            let (obj, _) =
+            let (obj, info) =
                 handle::reference_for(h.Handle as u64, None, 0, capture::handle_mode(mode))?;
+            // SAFETY: `obj` is a live referenced object.
+            let ty = unsafe { object::type_of(obj.body()) };
+            let effective_access = if h.DesiredAccess == 0 {
+                info.granted
+            } else {
+                let req = ty.resolve_access(h.DesiredAccess);
+                if capture::is_user(mode) && (req & !info.granted) != 0 {
+                    return Err(STATUS_ACCESS_DENIED);
+                }
+                req & info.granted
+            };
             handle_tx = Some(HandleTransfer {
                 object_body: obj.into_raw().expose_provenance(),
                 object_type: h.ObjectType,
-                desired_access: h.DesiredAccess,
+                granted_access: effective_access,
             });
         }
     }
@@ -496,7 +576,15 @@ unsafe fn capture_send_attrs(
         && let Some(off) = alpc_attr_offset(hdr.AllocatedAttributes, ALPC_MESSAGE_CONTEXT_ATTRIBUTE)
     {
         // SAFETY: per the contract.
-        let c = unsafe { capture::read(base.add(off).cast::<ALPC_CONTEXT_ATTR>(), mode) }?;
+        let c = match unsafe { capture::read(base.add(off).cast::<ALPC_CONTEXT_ATTR>(), mode) } {
+            Ok(c) => c,
+            Err(st) => {
+                if let Some(ht) = handle_tx {
+                    release_handle_transfer(ht);
+                }
+                return Err(st);
+            }
+        };
         msg_ctx = c.MessageContext.addr();
     }
 
@@ -504,157 +592,164 @@ unsafe fn capture_send_attrs(
 }
 
 /// Populate `ReceiveMessageAttributes` in caller memory for a delivered message.
+/// Always consumes and releases any `HandleTransfer` reference on `msg` even if
+/// `attr_ptr` is null, does not request `HANDLE`, or fails to copy out.
 ///
 /// # Safety
 /// `attr_ptr` is null or satisfies `mode`.
 unsafe fn write_recv_attrs(
+    receiving_port: PortId,
     attr_ptr: *mut ALPC_MESSAGE_ATTRIBUTES,
     msg: &Message,
     mode: i8,
 ) -> Result<(), NTSTATUS> {
-    if attr_ptr.is_null() {
-        return Ok(());
-    }
-    // SAFETY: per the contract.
-    let mut hdr = unsafe { capture::read(attr_ptr, mode) }?;
-    let alloc = hdr.AllocatedAttributes;
-    let base = attr_ptr.cast::<u8>();
-    let mut valid = 0u32;
-
-    if let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_CONTEXT_ATTRIBUTE) {
-        let ctx = ALPC_CONTEXT_ATTR {
-            PortContext: core::ptr::with_exposed_provenance_mut(msg.port_context),
-            MessageContext: core::ptr::with_exposed_provenance_mut(msg.message_context),
-            Sequence: msg.sequence,
-            MessageId: msg.id.0,
-            CallbackId: msg.callback_id as u32,
-            _pad: 0,
-        };
-        // SAFETY: per the contract.
-        unsafe { capture::write(base.add(off).cast::<ALPC_CONTEXT_ATTR>(), ctx, mode) }?;
-        valid |= ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
-    }
-
-    if let Some(v) = msg.view
-        && let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_VIEW_ATTRIBUTE)
-        && let Ok((vbase, vsize)) = map_alpc_section_into_current(v.section_id, v.view_size)
-    {
-        let dv = ALPC_DATA_VIEW_ATTR {
-            Flags: 0,
-            _pad: 0,
-            SectionHandle: v.section_id as *mut c_void,
-            ViewBase: vbase,
-            ViewSize: vsize,
-        };
-        // SAFETY: per the contract.
-        unsafe { capture::write(base.add(off).cast::<ALPC_DATA_VIEW_ATTR>(), dv, mode) }?;
-        valid |= ALPC_MESSAGE_VIEW_ATTRIBUTE;
-    }
-
-    if let Some(ht) = msg.handle {
-        let body = core::ptr::with_exposed_provenance_mut::<u8>(ht.object_body);
-        if let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_HANDLE_ATTRIBUTE) {
-            let kernel_handle = !capture::is_user(mode);
-            let access = if ht.desired_access == 0 {
-                0x001F_FFFF
-            } else {
-                ht.desired_access
-            };
-            // SAFETY: `body` carries one reference transferred from sender.
-            let opened = unsafe {
-                handle::open_with(
-                    body,
-                    access,
-                    Attributes {
-                        inherit: false,
-                        protect_from_close: false,
-                    },
-                    kernel_handle,
-                )
-            };
-            // Release the transfer reference (the new handle holds its own ref).
-            // SAFETY: `body` had one reference from `capture_send_attrs`.
-            unsafe { object::dereference(body) };
-            if let Ok(h) = opened {
-                let ha = ALPC_HANDLE_ATTR {
-                    Flags: 0,
-                    _pad: 0,
-                    Handle: h as *mut c_void,
-                    ObjectType: ht.object_type,
-                    DesiredAccess: access,
-                };
-                // SAFETY: per the contract.
-                unsafe { capture::write(base.add(off).cast::<ALPC_HANDLE_ATTR>(), ha, mode) }?;
-                valid |= ALPC_MESSAGE_HANDLE_ATTRIBUTE;
-            }
-        } else {
-            // SAFETY: `body` had one reference from `capture_send_attrs`.
-            unsafe { object::dereference(body) };
+    let mut pending_handle = msg.handle;
+    let res = (|| -> Result<(), NTSTATUS> {
+        if attr_ptr.is_null() {
+            return Ok(());
         }
-    }
+        // SAFETY: per the contract.
+        let mut hdr = unsafe { capture::read(attr_ptr, mode) }?;
+        let alloc = hdr.AllocatedAttributes;
+        let base = attr_ptr.cast::<u8>();
+        let mut valid = 0u32;
 
-    hdr.ValidAttributes = valid;
-    // SAFETY: per the contract.
-    unsafe { capture::write(attr_ptr, hdr, mode) }?;
-    Ok(())
+        if let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_CONTEXT_ATTRIBUTE) {
+            let ctx = ALPC_CONTEXT_ATTR {
+                PortContext: core::ptr::with_exposed_provenance_mut(msg.port_context),
+                MessageContext: core::ptr::with_exposed_provenance_mut(msg.message_context),
+                Sequence: msg.sequence,
+                MessageId: msg.id.0,
+                CallbackId: msg.callback_id as u32,
+                _pad: 0,
+            };
+            // SAFETY: per the contract.
+            unsafe { capture::write(base.add(off).cast::<ALPC_CONTEXT_ATTR>(), ctx, mode) }?;
+            valid |= ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
+        }
+
+        if let Some(v) = msg.view
+            && let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_VIEW_ATTRIBUTE)
+            && let Ok((vbase, vsize)) =
+                map_alpc_section_into_current(receiving_port, v.section_id, v.view_size)
+        {
+            let dv = ALPC_DATA_VIEW_ATTR {
+                Flags: 0,
+                _pad: 0,
+                SectionHandle: v.section_id as *mut c_void,
+                ViewBase: vbase,
+                ViewSize: vsize,
+            };
+            // SAFETY: per the contract.
+            unsafe { capture::write(base.add(off).cast::<ALPC_DATA_VIEW_ATTR>(), dv, mode) }?;
+            valid |= ALPC_MESSAGE_VIEW_ATTRIBUTE;
+        }
+
+        if let Some(ht) = pending_handle.take() {
+            let body = core::ptr::with_exposed_provenance_mut::<u8>(ht.object_body);
+            if let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_HANDLE_ATTRIBUTE) {
+                let kernel_handle = !capture::is_user(mode);
+                let access = ht.granted_access;
+                // SAFETY: `body` carries one reference transferred from sender.
+                let opened = unsafe {
+                    handle::open_with(
+                        body,
+                        access,
+                        Attributes {
+                            inherit: false,
+                            protect_from_close: false,
+                        },
+                        kernel_handle,
+                    )
+                };
+                // Release the transfer reference (the new handle holds its own ref).
+                release_handle_transfer(ht);
+                if let Ok(h) = opened {
+                    let ha = ALPC_HANDLE_ATTR {
+                        Flags: 0,
+                        _pad: 0,
+                        Handle: h as *mut c_void,
+                        ObjectType: ht.object_type,
+                        DesiredAccess: access,
+                    };
+                    // SAFETY: per the contract.
+                    if let Err(st) = unsafe {
+                        capture::write(base.add(off).cast::<ALPC_HANDLE_ATTR>(), ha, mode)
+                    } {
+                        let _ = handle::close_for(h, capture::handle_mode(mode));
+                        return Err(st);
+                    }
+                    valid |= ALPC_MESSAGE_HANDLE_ATTRIBUTE;
+                }
+            } else {
+                release_handle_transfer(ht);
+            }
+        }
+
+        hdr.ValidAttributes = valid;
+        // SAFETY: per the contract.
+        unsafe { capture::write(attr_ptr, hdr, mode) }?;
+        Ok(())
+    })();
+    if let Some(ht) = pending_handle {
+        release_handle_transfer(ht);
+    }
+    res
 }
 
-/// Map an ALPC port section (`section_id`) into the current process.
+/// Map an ALPC port section (`section_id`) authorized for `caller_port` into
+/// the current process directly via `mm::view::map_view_in_space`.
 fn map_alpc_section_into_current(
+    caller_port: PortId,
     section_id: u64,
     req_size: usize,
 ) -> Result<(*mut c_void, usize), NTSTATUS> {
-    let (sec_ref, sec_size) = {
+    let (sec_ref, sec_size, writable) = {
         let st = STATE.read();
         let sec = st
             .sections
             .iter()
             .find(|s| s.id == section_id)
             .ok_or(STATUS_INVALID_HANDLE)?;
+        if !st.engine.can_use_section(caller_port, sec.port_id) {
+            return Err(STATUS_INVALID_HANDLE);
+        }
         // SAFETY: `sec.section` is live under `STATE`.
         let cloned = unsafe { ObRef::new(sec.section.body()) };
-        (cloned, sec.size)
+        (cloned, sec.size, sec.writable)
     };
     let map_size = if req_size == 0 {
         sec_size
     } else {
         req_size.min(sec_size)
     };
-    // SAFETY: `sec_ref` is a live `SECTION_TYPE`.
-    let kh = unsafe {
-        handle::open_with(
+    let proc = ps::process::PsGetCurrentProcess().cast::<u8>();
+    // SAFETY: current process is live.
+    let Some(space) = (unsafe { ps::process::address_space(proc) }) else {
+        return Err(STATUS_INVALID_HANDLE);
+    };
+    let protect = if writable {
+        PAGE_READWRITE
+    } else {
+        nk_mm::protect::PAGE_READONLY
+    };
+    // SAFETY: `sec_ref` is a live `SECTION_TYPE` object and `space` is current process's space.
+    let (base, size, _) = unsafe {
+        view::map_view_in_space(
             sec_ref.body(),
-            0x000F_001F,
-            Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            true,
+            space,
+            0,
+            0,
+            map_size as u64,
+            0,
+            protect,
+            nk_mm::vad::USER_PROBE_VA,
         )
     }?;
-    let mut base = core::ptr::null_mut::<c_void>();
-    let mut size = map_size;
-    let cur_proc = (-1isize) as *mut c_void;
-    // SAFETY: kernel-mode thunk handles mode switching cleanly.
-    let st = unsafe {
-        crate::svc::zw::ZwMapViewOfSection(
-            kh as *mut c_void,
-            cur_proc,
-            &raw mut base,
-            0,
-            0,
-            core::ptr::null_mut(),
-            &raw mut size,
-            VIEW_UNMAP,
-            0,
-            PAGE_READWRITE,
-        )
-    };
-    let _ = handle::close_for(kh, nk_ob::handles::Mode::Kernel);
-    if !nt_success(st) {
-        return Err(st);
-    }
-    Ok((base, size))
+    Ok((
+        core::ptr::with_exposed_provenance_mut(base as usize),
+        size as usize,
+    ))
 }
 
 /// Wait until a message arrives in `port_obj`'s inbox (or `timeout` expires).
@@ -678,13 +773,23 @@ fn wait_for_inbox_message(
             let mut st = STATE.lock();
             match st.engine.try_receive(port_id) {
                 Ok(Some(msg)) => {
-                    let empty = !st.engine.has_messages(port_id);
+                    st.record_delivered(
+                        port_id,
+                        msg.id.0,
+                        msg.client_pid,
+                        msg.client_tid,
+                        msg.impersonation_level,
+                    );
+                    let keep_signaled =
+                        st.engine.has_messages(port_id) || st.engine.is_disconnected(port_id);
                     drop(st);
-                    if empty {
+                    if !keep_signaled {
                         // SAFETY: `port_obj` keeps `AlpcPort` alive.
                         unsafe { wait::KeClearEvent(&raw mut (*p).ready) };
                         // Recheck to prevent lost wakeup between drop and clear.
-                        if STATE.read().engine.has_messages(port_id) {
+                        let rd = STATE.read();
+                        if rd.engine.has_messages(port_id) || rd.engine.is_disconnected(port_id) {
+                            drop(rd);
                             // SAFETY: `port_obj` keeps `AlpcPort` alive.
                             unsafe { wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
                         }
@@ -833,12 +938,19 @@ unsafe fn connect_port_common(
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    let (p_flags, max_len) = if port_attributes.is_null() {
-        (0u32, 0usize)
+    let (p_flags, max_len, qos_imp) = if port_attributes.is_null() {
+        (0u32, 0usize, nk_alpc::SECURITY_IMPERSONATION)
     } else {
         // SAFETY: per the contract.
         match unsafe { capture::read(port_attributes, mode) } {
-            Ok(pa) => (pa.Flags, pa.MaxMessageLength),
+            Ok(pa) => {
+                let imp = if pa.SecurityQos.Length >= 8 {
+                    pa.SecurityQos.ImpersonationLevel
+                } else {
+                    nk_alpc::SECURITY_IMPERSONATION
+                };
+                (pa.Flags, pa.MaxMessageLength, imp)
+            }
             Err(st) => return st,
         }
     };
@@ -860,11 +972,6 @@ unsafe fn connect_port_common(
             Err(st) => return st,
         }
     };
-    // SAFETY: per the contract.
-    let (view_tx, _, _) = match unsafe { capture_send_attrs(out_message_attributes, mode) } {
-        Ok(a) => a,
-        Err(st) => return st,
-    };
 
     // SAFETY: `parse_context` is null.
     let (conn_obj, _) = match unsafe {
@@ -883,6 +990,15 @@ unsafe fn connect_port_common(
     };
     // SAFETY: `conn_obj` is a live `AlpcPort`.
     let conn_id = unsafe { (*conn_obj.body().cast::<AlpcPort>()).id };
+    // SAFETY: per the contract.
+    let (view_tx, handle_tx, _) =
+        match unsafe { capture_send_attrs(conn_id, out_message_attributes, mode) } {
+            Ok(a) => a,
+            Err(st) => return st,
+        };
+    if let Some(ht) = handle_tx {
+        release_handle_transfer(ht);
+    }
     let (pid, tid) = current_ids();
     let waiter = WaiterEvent::new();
     let tok = WaiterEvent::token(&waiter);
@@ -902,8 +1018,8 @@ unsafe fn connect_port_common(
             Ok(r) => r,
             Err(e) => return alpc_err(e),
         };
+        st.engine.set_impersonation_level(cid, qos_imp);
         st.waiters.push((tok, waiter.clone()));
-        st.record_sender(mid.0, pid, tid);
         let rw = ReadyWake::prepare(&mut st, wake);
         (cid, mid, rw)
     };
@@ -913,10 +1029,16 @@ unsafe fn connect_port_common(
     let client_obj = match alloc_port_object(client_id, None) {
         Ok(o) => o,
         Err(st) => {
-            let mut lock = STATE.lock();
-            lock.waiters.retain(|(t, _)| *t != tok);
-            let _ = lock.engine.abandon_pending(msg_id);
-            let _ = lock.engine.remove_port(client_id);
+            let dropped = {
+                let mut lock = STATE.lock();
+                lock.waiters.retain(|(t, _)| *t != tok);
+                let _ = lock.engine.abandon_pending(msg_id);
+                let (_, dropped) = lock.engine.remove_port(client_id);
+                dropped
+            };
+            for ht in dropped {
+                release_handle_transfer(ht);
+            }
             return st;
         }
     };
@@ -962,6 +1084,7 @@ unsafe fn connect_port_common(
                 port_context: 0,
                 message_context: 0,
                 sequence: 0,
+                impersonation_level: nk_alpc::SECURITY_IMPERSONATION,
                 source_port: conn_id,
                 expects_reply: false,
                 payload,
@@ -976,8 +1099,10 @@ unsafe fn connect_port_common(
                     return st;
                 }
             }
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { write_recv_attrs(in_message_attributes, &reply_msg, mode) } {
+            let attrs_res =
+                // SAFETY: per the contract.
+                unsafe { write_recv_attrs(client_id, in_message_attributes, &reply_msg, mode) };
+            if let Err(st) = attrs_res {
                 return st;
             }
             let h = match open_port_handle(client_obj.body(), oa_attrs, mode) {
@@ -1003,6 +1128,7 @@ unsafe fn connect_port_common(
                     port_context: 0,
                     message_context: 0,
                     sequence: 0,
+                    impersonation_level: nk_alpc::SECURITY_IMPERSONATION,
                     source_port: conn_id,
                     expects_reply: false,
                     payload,
@@ -1180,11 +1306,14 @@ pub unsafe extern "C" fn NtAlpcAcceptConnectPort(
         }
     };
     // SAFETY: per the contract.
-    let (reply_view, _, _) =
-        match unsafe { capture_send_attrs(connection_message_attributes, mode) } {
+    let (reply_view, reply_handle, _) =
+        match unsafe { capture_send_attrs(conn_id, connection_message_attributes, mode) } {
             Ok(a) => a,
             Err(st) => return st,
         };
+    if let Some(ht) = reply_handle {
+        release_handle_transfer(ht);
+    }
 
     let (srv_id_opt, ready_wake) = {
         let mut st = STATE.lock();
@@ -1282,7 +1411,7 @@ pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
         };
         // SAFETY: per the contract.
         let (view_tx, handle_tx, msg_ctx) =
-            match unsafe { capture_send_attrs(send_message_attributes, mode) } {
+            match unsafe { capture_send_attrs(port_id, send_message_attributes, mode) } {
                 Ok(a) => a,
                 Err(st) => return st,
             };
@@ -1310,10 +1439,9 @@ pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
                 ) {
                     Ok(w) => w,
                     Err(e) => {
+                        drop(st);
                         if let Some(ht) = handle_tx {
-                            let body = core::ptr::with_exposed_provenance_mut::<u8>(ht.object_body);
-                            // SAFETY: drop unused transfer reference.
-                            unsafe { object::dereference(body) };
+                            release_handle_transfer(ht);
                         }
                         return alpc_err(e);
                     }
@@ -1346,15 +1474,13 @@ pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
                 ) {
                     Ok(r) => r,
                     Err(e) => {
+                        drop(st);
                         if let Some(ht) = handle_tx {
-                            let body = core::ptr::with_exposed_provenance_mut::<u8>(ht.object_body);
-                            // SAFETY: drop unused transfer reference.
-                            unsafe { object::dereference(body) };
+                            release_handle_transfer(ht);
                         }
                         return alpc_err(e);
                     }
                 };
-                st.record_sender(mid.0, pid, tid);
                 if let Some(ref w) = waiter {
                     st.waiters.push((tok, w.clone()));
                 }
@@ -1380,9 +1506,28 @@ pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
             let mut st = STATE.lock();
             st.waiters.retain(|(t, _)| *t != tok);
             if wst == STATUS_SUCCESS {
-                st.engine.take_reply(msg_id)
+                let out = st.engine.take_reply(msg_id);
+                if let Some(ReplyOutcome::Replied(ref m)) = out {
+                    st.record_delivered(
+                        port_id,
+                        m.id.0,
+                        m.client_pid,
+                        m.client_tid,
+                        m.impersonation_level,
+                    );
+                }
+                out
             } else {
-                st.engine.abandon_pending(msg_id)
+                let abandoned = st.engine.abandon_pending(msg_id);
+                if let Some(ReplyOutcome::Replied(m)) = abandoned {
+                    if let Some(ht) = m.handle {
+                        drop(st);
+                        release_handle_transfer(ht);
+                    }
+                    None
+                } else {
+                    abandoned
+                }
             }
         };
         match outcome {
@@ -1408,10 +1553,15 @@ pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
     // SAFETY: per the contract.
     if let Err(st) = unsafe { write_port_message(receive_message, buffer_length, &delivered, mode) }
     {
+        if let Some(ht) = delivered.handle {
+            release_handle_transfer(ht);
+        }
         return st;
     }
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { write_recv_attrs(receive_message_attributes, &delivered, mode) } {
+    let attrs_res =
+        // SAFETY: per the contract.
+        unsafe { write_recv_attrs(port_id, receive_message_attributes, &delivered, mode) };
+    if let Err(st) = attrs_res {
         return st;
     }
     STATUS_SUCCESS
@@ -1458,13 +1608,16 @@ pub unsafe extern "C" fn NtAlpcCancelMessage(
         Ok(c) => c,
         Err(st) => return st,
     };
-    let rw = {
+    let (rw, dropped_handle) = {
         let mut st = STATE.lock();
         match st.engine.cancel_message(MessageId(ctx.MessageId)) {
-            Ok(w) => ReadyWake::prepare(&mut st, w),
+            Ok((w, dropped)) => (ReadyWake::prepare(&mut st, w), dropped),
             Err(e) => return alpc_err(e),
         }
     };
+    if let Some(ht) = dropped_handle {
+        release_handle_transfer(ht);
+    }
     rw.fire();
     STATUS_SUCCESS
 }
@@ -1522,7 +1675,7 @@ pub unsafe extern "C" fn NtAlpcSetInformation(
 
             let p = port_obj.body().cast::<AlpcPort>();
             let new_ptr = new_iocp.map_or(0, |(ptr, _)| ptr);
-            let old_ptr = {
+            let (old_ptr, post_iocp) = {
                 let mut st = STATE.lock();
                 if let Err(e) = st.engine.associate_iocp(port_id, new_iocp) {
                     drop(st);
@@ -1534,7 +1687,19 @@ pub unsafe extern "C" fn NtAlpcSetInformation(
                     return alpc_err(e);
                 }
                 // SAFETY: `port_obj` keeps `AlpcPort` alive.
-                unsafe { (*p).iocp_ref.swap(new_ptr, Ordering::AcqRel) }
+                let old = unsafe { (*p).iocp_ref.swap(new_ptr, Ordering::AcqRel) };
+                // Take an independent `ObRef` while `STATE` holds the association so
+                // a concurrent rebind cannot free the IOCP before `completion::post`.
+                let post = if let Some((iocp_ptr, key)) = new_iocp
+                    && st.engine.has_messages(port_id)
+                {
+                    let ptr = core::ptr::with_exposed_provenance_mut::<u8>(iocp_ptr);
+                    // SAFETY: `iocp_ref` holds a live reference while under `STATE`.
+                    Some((unsafe { ObRef::new(ptr) }, key))
+                } else {
+                    None
+                };
+                (old, post)
             };
             if old_ptr != 0 {
                 let ptr = core::ptr::with_exposed_provenance_mut::<u8>(old_ptr);
@@ -1542,12 +1707,9 @@ pub unsafe extern "C" fn NtAlpcSetInformation(
                 unsafe { object::dereference(ptr) };
             }
             // If messages are already queued, immediately notify the newly associated IOCP.
-            if let Some((iocp_ptr, key)) = new_iocp
-                && STATE.read().engine.has_messages(port_id)
-            {
-                let ptr = core::ptr::with_exposed_provenance_mut::<u8>(iocp_ptr);
-                // SAFETY: `iocp_ref` holds a live reference while port is alive.
-                let _ = unsafe { completion::post(ptr, key, 0, STATUS_SUCCESS, 0) };
+            if let Some((iocp_held, key)) = post_iocp {
+                // SAFETY: `iocp_held` keeps the `IO_COMPLETION_TYPE` object alive.
+                let _ = unsafe { completion::post(iocp_held.body(), key, 0, STATUS_SUCCESS, 0) };
             }
             STATUS_SUCCESS
         }
@@ -1662,10 +1824,18 @@ pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
     return_length: *mut u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    if ref_port(port_handle, mode).is_err() {
+    let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
         return STATUS_INVALID_PORT_HANDLE;
-    }
+    };
     if port_message.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let hdr = match unsafe { capture::read(port_message, mode) } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    if STATE.read().lookup_sender(port_id, hdr.MessageId).is_none() {
         return STATUS_INVALID_PARAMETER;
     }
     match message_information_class {
@@ -1722,20 +1892,25 @@ pub unsafe extern "C" fn NtAlpcCreatePortSection(
         Ok(r) => r,
         Err(st) => return st,
     };
-    let size = (section_size.max(4096) + 4095) & !4095;
-    let sec_ref = if !section_handle.is_null() {
+    if section_size == 0 || section_size > MAX_ALPC_SECTION_SIZE {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(size) = section_size.checked_next_multiple_of(4096) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let (sec_ref, writable) = if !section_handle.is_null() {
         match handle::reference_for(
             section_handle as u64,
             Some(&raw const object::SECTION_TYPE),
-            0,
+            SECTION_MAP_READ,
             capture::handle_mode(mode),
         ) {
-            Ok((r, _)) => r,
+            Ok((r, info)) => (r, (info.granted & SECTION_MAP_WRITE) != 0),
             Err(st) => return st,
         }
     } else {
         match view::create_pagefile_section(size as u64, PAGE_READWRITE, true) {
-            Ok(r) => r,
+            Ok(r) => (r, true),
             Err(st) => return st,
         }
     };
@@ -1749,17 +1924,26 @@ pub unsafe extern "C" fn NtAlpcCreatePortSection(
             port_id,
             section: SendRef::from_obref(sec_ref),
             size,
+            writable,
         });
         id
     };
 
     // SAFETY: per the contract.
     if let Err(st) = unsafe { capture::write(alpc_section_handle, sec_id as *mut c_void, mode) } {
+        STATE
+            .lock()
+            .sections
+            .retain(|s| !(s.id == sec_id && s.port_id == port_id));
         return st;
     }
     if !actual_section_size.is_null() {
         // SAFETY: per the contract.
         if let Err(st) = unsafe { capture::write(actual_section_size, size, mode) } {
+            STATE
+                .lock()
+                .sections
+                .retain(|s| !(s.id == sec_id && s.port_id == port_id));
             return st;
         }
     }
@@ -1804,9 +1988,9 @@ pub unsafe extern "C" fn NtAlpcCreateSectionView(
     view_attributes: *mut ALPC_DATA_VIEW_ATTR,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    if ref_port(port_handle, mode).is_err() {
+    let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
         return STATUS_INVALID_PORT_HANDLE;
-    }
+    };
     if view_attributes.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1815,11 +1999,11 @@ pub unsafe extern "C" fn NtAlpcCreateSectionView(
         Ok(a) => a,
         Err(st) => return st,
     };
-    let (base, size) = match map_alpc_section_into_current(attr.SectionHandle as u64, attr.ViewSize)
-    {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+    let (base, size) =
+        match map_alpc_section_into_current(port_id, attr.SectionHandle as u64, attr.ViewSize) {
+            Ok(r) => r,
+            Err(st) => return st,
+        };
     attr.ViewBase = base;
     attr.ViewSize = size;
     // SAFETY: per the contract.
@@ -1985,9 +2169,9 @@ pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
     _flags: u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    if ref_port(port_handle, mode).is_err() {
+    let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
         return STATUS_INVALID_PORT_HANDLE;
-    }
+    };
     if message.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1996,41 +2180,43 @@ pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
         Ok(h) => h,
         Err(st) => return st,
     };
-    let sender_pid = STATE
-        .read()
-        .lookup_sender(hdr.MessageId)
-        .map(|(pid, _)| pid)
-        .unwrap_or(hdr.ClientId.UniqueProcess.addr());
+    let Some(sender) = STATE.read().lookup_sender(port_id, hdr.MessageId) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if sender.impersonation_level == 0 {
+        // `SecurityAnonymous`: impersonate the anonymous token rather than the
+        // client's real identity.
+        return crate::se::impersonate::ZwImpersonateAnonymousToken((-2isize) as *mut c_void);
+    }
     let mut proc_ptr = core::ptr::null_mut::<c_void>();
     // SAFETY: `proc_ptr` is writable.
     let st = unsafe {
         ps::cid::PsLookupProcessByProcessId(
-            core::ptr::with_exposed_provenance_mut(sender_pid),
+            core::ptr::with_exposed_provenance_mut(sender.pid),
             &raw mut proc_ptr,
         )
     };
-    if !nt_success(st) || proc_ptr.is_null() {
-        return STATUS_SUCCESS;
+    if !nt_success(st) {
+        return st;
+    }
+    if proc_ptr.is_null() {
+        return STATUS_INVALID_CID;
     }
     // SAFETY: `proc_ptr` is a live referenced `EPROCESS`.
     let tok = unsafe { ps::process::PsReferencePrimaryToken(proc_ptr) };
     // SAFETY: drop process reference.
     unsafe { object::dereference(proc_ptr.cast()) };
-    if !tok.is_null() {
-        // SAFETY: current thread and `tok` are live; `PsImpersonateClient` takes its own ref.
-        let _ = unsafe {
-            crate::se::impersonate::PsImpersonateClient(
-                ps::KeGetCurrentThread(),
-                tok,
-                0,
-                0,
-                2, // SecurityImpersonation
-            )
-        };
-        // SAFETY: drop `PsReferencePrimaryToken` ref.
-        unsafe { object::dereference(tok.cast()) };
+    if tok.is_null() {
+        return STATUS_NO_TOKEN;
     }
-    STATUS_SUCCESS
+    let level = sender.impersonation_level.min(2);
+    // SAFETY: current thread and `tok` are live; `PsImpersonateClient` takes its own ref.
+    let ist = unsafe {
+        crate::se::impersonate::PsImpersonateClient(ps::KeGetCurrentThread(), tok, 0, 0, level)
+    };
+    // SAFETY: drop `PsReferencePrimaryToken` ref.
+    unsafe { object::dereference(tok.cast()) };
+    ist
 }
 
 /// `NtAlpcImpersonateClientContainerOfPort`: impersonate the client container
@@ -2061,9 +2247,9 @@ pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    if ref_port(port_handle, mode).is_err() {
+    let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
         return STATUS_INVALID_PORT_HANDLE;
-    }
+    };
     if port_message.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -2072,17 +2258,15 @@ pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
         Ok(h) => h,
         Err(st) => return st,
     };
-    let pid = STATE
-        .read()
-        .lookup_sender(hdr.MessageId)
-        .map(|(p, _)| p)
-        .unwrap_or(hdr.ClientId.UniqueProcess.addr());
+    let Some(sender) = STATE.read().lookup_sender(port_id, hdr.MessageId) else {
+        return STATUS_INVALID_PARAMETER;
+    };
     let _ = object_attributes;
     let mut proc_ptr = core::ptr::null_mut::<c_void>();
     // SAFETY: `proc_ptr` is writable.
     let st = unsafe {
         ps::cid::PsLookupProcessByProcessId(
-            core::ptr::with_exposed_provenance_mut(pid),
+            core::ptr::with_exposed_provenance_mut(sender.pid),
             &raw mut proc_ptr,
         )
     };
@@ -2091,12 +2275,17 @@ pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
     }
     // SAFETY: `proc_ptr` is a live referenced `EPROCESS`.
     let held = unsafe { ObRef::adopt(proc_ptr.cast()) };
+    // SAFETY: `held` keeps `EPROCESS` alive.
+    let granted = match unsafe { ob::check_access(held.body(), desired_access, mode, false) } {
+        Ok(g) => g,
+        Err(st) => return st,
+    };
     let kernel_handle = !capture::is_user(mode);
     // SAFETY: `held` keeps `EPROCESS` alive.
     let h = match unsafe {
         handle::open_with(
             held.body(),
-            desired_access,
+            granted,
             Attributes {
                 inherit: false,
                 protect_from_close: false,
@@ -2129,9 +2318,9 @@ pub unsafe extern "C" fn NtAlpcOpenSenderThread(
     _object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    if ref_port(port_handle, mode).is_err() {
+    let Ok((_obj, port_id)) = ref_port(port_handle, mode) else {
         return STATUS_INVALID_PORT_HANDLE;
-    }
+    };
     if port_message.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -2140,16 +2329,14 @@ pub unsafe extern "C" fn NtAlpcOpenSenderThread(
         Ok(h) => h,
         Err(st) => return st,
     };
-    let tid = STATE
-        .read()
-        .lookup_sender(hdr.MessageId)
-        .map(|(_, t)| t)
-        .unwrap_or(hdr.ClientId.UniqueThread.addr());
+    let Some(sender) = STATE.read().lookup_sender(port_id, hdr.MessageId) else {
+        return STATUS_INVALID_PARAMETER;
+    };
     let mut thr_ptr = core::ptr::null_mut::<c_void>();
     // SAFETY: `thr_ptr` is writable.
     let st = unsafe {
         ps::cid::PsLookupThreadByThreadId(
-            core::ptr::with_exposed_provenance_mut(tid),
+            core::ptr::with_exposed_provenance_mut(sender.tid),
             &raw mut thr_ptr,
         )
     };
@@ -2158,12 +2345,17 @@ pub unsafe extern "C" fn NtAlpcOpenSenderThread(
     }
     // SAFETY: `thr_ptr` is a live referenced `ETHREAD`.
     let held = unsafe { ObRef::adopt(thr_ptr.cast()) };
+    // SAFETY: `held` keeps `ETHREAD` alive.
+    let granted = match unsafe { ob::check_access(held.body(), desired_access, mode, false) } {
+        Ok(g) => g,
+        Err(st) => return st,
+    };
     let kernel_handle = !capture::is_user(mode);
     // SAFETY: `held` keeps `ETHREAD` alive.
     let h = match unsafe {
         handle::open_with(
             held.body(),
-            desired_access,
+            granted,
             Attributes {
                 inherit: false,
                 protect_from_close: false,
@@ -2195,7 +2387,7 @@ pub unsafe extern "C" fn NtAlpcOpenSenderThread(
 pub unsafe extern "C" fn NtConnectPort(
     port_handle: *mut *mut c_void,
     port_name: *const UNICODE_STRING,
-    _security_qos: *const SECURITY_QUALITY_OF_SERVICE,
+    security_qos: *const SECURITY_QUALITY_OF_SERVICE,
     _client_view: *mut PORT_VIEW,
     _server_view: *mut REMOTE_PORT_VIEW,
     max_message_length: *mut u32,
@@ -2203,6 +2395,16 @@ pub unsafe extern "C" fn NtConnectPort(
     connection_information_length: *mut u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
+    let qos_imp = if security_qos.is_null() {
+        nk_alpc::SECURITY_IMPERSONATION
+    } else {
+        // SAFETY: per the contract.
+        match unsafe { capture::read(security_qos, mode) } {
+            Ok(q) if q.Length >= 8 => q.ImpersonationLevel,
+            Ok(_) => nk_alpc::SECURITY_IMPERSONATION,
+            Err(st) => return st,
+        }
+    };
     // SAFETY: per the contract.
     let name = match unsafe { capture::capture_unicode_string(port_name, mode) } {
         Ok(n) => n,
@@ -2259,8 +2461,8 @@ pub unsafe extern "C" fn NtConnectPort(
                 Ok(r) => r,
                 Err(e) => return alpc_err(e),
             };
+        st.engine.set_impersonation_level(cid, qos_imp);
         st.waiters.push((tok, waiter.clone()));
-        st.record_sender(mid.0, pid, tid);
         let rw = ReadyWake::prepare(&mut st, wake);
         (cid, mid, rw)
     };
@@ -2268,10 +2470,16 @@ pub unsafe extern "C" fn NtConnectPort(
     let client_obj = match alloc_port_object(client_id, None) {
         Ok(o) => o,
         Err(st) => {
-            let mut lock = STATE.lock();
-            lock.waiters.retain(|(t, _)| *t != tok);
-            let _ = lock.engine.abandon_pending(msg_id);
-            let _ = lock.engine.remove_port(client_id);
+            let dropped = {
+                let mut lock = STATE.lock();
+                lock.waiters.retain(|(t, _)| *t != tok);
+                let _ = lock.engine.abandon_pending(msg_id);
+                let (_, dropped) = lock.engine.remove_port(client_id);
+                dropped
+            };
+            for ht in dropped {
+                release_handle_transfer(ht);
+            }
             return st;
         }
     };
@@ -2438,6 +2646,9 @@ pub unsafe extern "C" fn NtReplyWaitReceivePortEx(
         Ok(m) => m,
         Err(st) => return st,
     };
+    if let Some(ht) = msg.handle {
+        release_handle_transfer(ht);
+    }
     // SAFETY: per the contract.
     let written = unsafe { write_port_message(receive_message, core::ptr::null_mut(), &msg, mode) };
     if let Err(st) = written {

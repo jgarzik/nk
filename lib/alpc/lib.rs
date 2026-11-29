@@ -53,13 +53,21 @@ pub struct ViewTransfer {
     pub view_size: usize,
 }
 
+/// Default per-port inbox message count limit.
+pub const DEFAULT_MAX_INBOX_MESSAGES: usize = 256;
+/// Default per-port cumulative queued payload byte limit (1 MiB).
+pub const DEFAULT_MAX_INBOX_BYTES: usize = 1024 * 1024;
+/// Default impersonation level (`SecurityImpersonation`).
+pub const SECURITY_IMPERSONATION: u32 = 2;
+
 /// Optional handle transfer metadata attached to a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandleTransfer {
     /// Raw kernel object pointer (referenced by sender until received or dropped).
     pub object_body: usize,
     pub object_type: u32,
-    pub desired_access: u32,
+    /// Validated access mask capped by the sender handle's granted rights.
+    pub granted_access: u32,
 }
 
 /// A queued ALPC message.
@@ -74,6 +82,8 @@ pub struct Message {
     pub port_context: usize,
     pub message_context: usize,
     pub sequence: u32,
+    /// Permitted impersonation level for this message (clamped by sender's QoS).
+    pub impersonation_level: u32,
     /// Port that originated this message (used for sender queries / reply routing).
     pub source_port: PortId,
     /// Reply target if this message expects a reply.
@@ -111,6 +121,7 @@ pub enum AlpcError {
     ReplyMismatch,
     NotFound,
     NoMemory,
+    QuotaExceeded,
 }
 
 /// Per-port state inside [`Engine`].
@@ -119,6 +130,10 @@ struct PortState {
     role: PortRole,
     flags: u32,
     max_message_len: usize,
+    max_inbox_messages: usize,
+    max_inbox_bytes: usize,
+    queued_bytes: usize,
+    impersonation_level: u32,
     sequence_no: u32,
     disconnected: bool,
     /// Incoming messages queued for receivers on this port.
@@ -212,23 +227,108 @@ impl Engine {
         flags: u32,
         max_message_len: usize,
     ) -> Result<PortId, AlpcError> {
+        self.create_connection_port_with_limits(
+            flags,
+            max_message_len,
+            DEFAULT_MAX_INBOX_MESSAGES,
+            DEFAULT_MAX_INBOX_BYTES,
+        )
+    }
+
+    /// Create a listening connection port with explicit inbox limits.
+    pub fn create_connection_port_with_limits(
+        &mut self,
+        flags: u32,
+        max_message_len: usize,
+        max_inbox_messages: usize,
+        max_inbox_bytes: usize,
+    ) -> Result<PortId, AlpcError> {
         let id = self.alloc_port_id();
         self.ports.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
+        let eff_max = if max_message_len == 0 {
+            65536
+        } else {
+            max_message_len
+        };
         self.ports.push(PortState {
             id,
             role: PortRole::Connection,
             flags,
-            max_message_len: if max_message_len == 0 {
-                65536
-            } else {
-                max_message_len
-            },
+            max_message_len: eff_max,
+            max_inbox_messages: max_inbox_messages.max(1),
+            max_inbox_bytes: max_inbox_bytes.max(eff_max),
+            queued_bytes: 0,
+            impersonation_level: SECURITY_IMPERSONATION,
             sequence_no: 0,
             disconnected: false,
             inbox: VecDeque::new(),
             iocp: None,
         });
         Ok(id)
+    }
+
+    /// Set the permitted client impersonation level for `port_id` (clamped to `0..=3`).
+    pub fn set_impersonation_level(&mut self, port_id: PortId, level: u32) {
+        if let Some(p) = self.port_mut(port_id) {
+            p.impersonation_level = level.min(3);
+        }
+    }
+
+    /// Whether `port_id` has been marked disconnected.
+    pub fn is_disconnected(&self, port_id: PortId) -> bool {
+        self.port(port_id).is_none_or(|p| p.disconnected)
+    }
+
+    /// Whether `caller_port` belongs to the same server port group as
+    /// `receiving_port` (the same port, or the listening `Connection` port and
+    /// one of its accepted `ServerComm` ports).
+    pub fn same_server_group(&self, caller_port: PortId, receiving_port: PortId) -> bool {
+        if caller_port == receiving_port {
+            return true;
+        }
+        let Some(caller) = self.port(caller_port) else {
+            return false;
+        };
+        let Some(recv) = self.port(receiving_port) else {
+            return false;
+        };
+        match (caller.role, recv.role) {
+            (PortRole::ServerComm { conn, .. }, PortRole::Connection) => conn == receiving_port,
+            (PortRole::Connection, PortRole::ServerComm { conn, .. }) => conn == caller_port,
+            _ => false,
+        }
+    }
+
+    /// Whether `caller_port` is authorized to map or transfer a section owned
+    /// by `owner_port` (same port, or connected peer / server-group port).
+    pub fn can_use_section(&self, caller_port: PortId, owner_port: PortId) -> bool {
+        if self.same_server_group(caller_port, owner_port) {
+            return true;
+        }
+        let Some(caller) = self.port(caller_port) else {
+            return false;
+        };
+        let Some(owner) = self.port(owner_port) else {
+            return false;
+        };
+        match (caller.role, owner.role) {
+            (
+                PortRole::ClientComm { conn, peer_server },
+                PortRole::ServerComm {
+                    conn: oconn, peer, ..
+                },
+            ) => conn == oconn && (peer == caller_port || peer_server == Some(owner_port)),
+            (
+                PortRole::ServerComm { conn, peer, .. },
+                PortRole::ClientComm {
+                    conn: oconn,
+                    peer_server,
+                },
+            ) => conn == oconn && (peer == owner_port || peer_server == Some(caller_port)),
+            (PortRole::ClientComm { conn, .. }, PortRole::Connection) => conn == owner_port,
+            (PortRole::Connection, PortRole::ClientComm { conn, .. }) => conn == caller_port,
+            _ => false,
+        }
     }
 
     /// Associate an I/O completion port with `port_id`
@@ -279,6 +379,11 @@ impl Engine {
             if c.disconnected || !matches!(c.role, PortRole::Connection) {
                 return Err(AlpcError::Disconnected);
             }
+            if c.inbox.len() >= c.max_inbox_messages
+                || c.queued_bytes.saturating_add(payload.len()) > c.max_inbox_bytes
+            {
+                return Err(AlpcError::QuotaExceeded);
+            }
             (c.max_message_len, c.iocp)
         };
         let eff_max = if max_message_len == 0 {
@@ -302,6 +407,10 @@ impl Engine {
             },
             flags,
             max_message_len: eff_max,
+            max_inbox_messages: DEFAULT_MAX_INBOX_MESSAGES,
+            max_inbox_bytes: DEFAULT_MAX_INBOX_BYTES.max(eff_max),
+            queued_bytes: 0,
+            impersonation_level: SECURITY_IMPERSONATION,
             sequence_no: 0,
             disconnected: false,
             inbox: VecDeque::new(),
@@ -323,6 +432,7 @@ impl Engine {
         let c = self.port_mut(conn_port).expect("validated above");
         c.sequence_no = c.sequence_no.wrapping_add(1);
         let seq = c.sequence_no;
+        c.queued_bytes = c.queued_bytes.saturating_add(payload.len());
         c.inbox.push_back(Message {
             id: msg_id,
             msg_type: LPC_CONNECTION_REQUEST,
@@ -333,6 +443,7 @@ impl Engine {
             port_context: 0,
             message_context: 0,
             sequence: seq,
+            impersonation_level: SECURITY_IMPERSONATION,
             source_port: client_id,
             expects_reply: true,
             payload,
@@ -416,6 +527,10 @@ impl Engine {
             },
             flags,
             max_message_len: eff_max,
+            max_inbox_messages: DEFAULT_MAX_INBOX_MESSAGES,
+            max_inbox_bytes: DEFAULT_MAX_INBOX_BYTES.max(eff_max),
+            queued_bytes: 0,
+            impersonation_level: SECURITY_IMPERSONATION,
             sequence_no: 0,
             disconnected: false,
             inbox: VecDeque::new(),
@@ -445,10 +560,18 @@ impl Engine {
         ))
     }
 
-    /// Pop the next queued message from `port_id`'s inbox (if any).
+    /// Pop the next queued message from `port_id`'s inbox (if any). Once the
+    /// inbox of a disconnected port is drained, returns `Err(Disconnected)`.
     pub fn try_receive(&mut self, port_id: PortId) -> Result<Option<Message>, AlpcError> {
         let p = self.port_mut(port_id).ok_or(AlpcError::InvalidPort)?;
-        Ok(p.inbox.pop_front())
+        if let Some(msg) = p.inbox.pop_front() {
+            p.queued_bytes = p.queued_bytes.saturating_sub(msg.payload.len());
+            return Ok(Some(msg));
+        }
+        if p.disconnected {
+            return Err(AlpcError::Disconnected);
+        }
+        Ok(None)
     }
 
     /// Send a reply to an existing pending request (`msg_id`).
@@ -464,6 +587,7 @@ impl Engine {
         handle: Option<HandleTransfer>,
     ) -> Result<Wake, AlpcError> {
         let sender = self.port(sender_port).ok_or(AlpcError::InvalidPort)?;
+        let sender_imp = sender.impersonation_level;
         let conn_of_sender = match sender.role {
             PortRole::ServerComm { conn, .. } => Some(conn),
             _ => None,
@@ -491,6 +615,7 @@ impl Engine {
             port_context: 0,
             message_context: 0,
             sequence: 0,
+            impersonation_level: sender_imp,
             source_port: sender_port,
             expects_reply: false,
             payload,
@@ -544,7 +669,7 @@ impl Engine {
         expects_reply: bool,
         waiter_token: usize,
     ) -> Result<(MessageId, Wake), AlpcError> {
-        let (dest_port, port_context, max_len) = {
+        let (dest_port, port_context, max_len, sender_imp) = {
             let p = self.port(sender_port).ok_or(AlpcError::InvalidPort)?;
             if p.disconnected {
                 return Err(AlpcError::Disconnected);
@@ -558,9 +683,11 @@ impl Engine {
                             _ => None,
                         })
                         .unwrap_or(0);
-                    (conn, ctx, p.max_message_len)
+                    (conn, ctx, p.max_message_len, p.impersonation_level)
                 }
-                PortRole::ServerComm { peer, .. } => (peer, 0, p.max_message_len),
+                PortRole::ServerComm { peer, .. } => {
+                    (peer, 0, p.max_message_len, p.impersonation_level)
+                }
                 PortRole::Connection => return Err(AlpcError::InvalidPort),
             }
         };
@@ -573,6 +700,11 @@ impl Engine {
             let d = self.port(dest_port).ok_or(AlpcError::Disconnected)?;
             if d.disconnected {
                 return Err(AlpcError::Disconnected);
+            }
+            if d.inbox.len() >= d.max_inbox_messages
+                || d.queued_bytes.saturating_add(payload.len()) > d.max_inbox_bytes
+            {
+                return Err(AlpcError::QuotaExceeded);
             }
             d.iocp
         };
@@ -603,6 +735,7 @@ impl Engine {
         let d = self.port_mut(dest_port).expect("validated above");
         d.sequence_no = d.sequence_no.wrapping_add(1);
         let seq = d.sequence_no;
+        d.queued_bytes = d.queued_bytes.saturating_add(payload.len());
         d.inbox.push_back(Message {
             id: msg_id,
             msg_type: eff_type,
@@ -613,6 +746,7 @@ impl Engine {
             port_context,
             message_context,
             sequence: seq,
+            impersonation_level: sender_imp,
             source_port: sender_port,
             expects_reply,
             payload,
@@ -647,11 +781,19 @@ impl Engine {
     }
 
     /// Cancel an in-flight message (`NtAlpcCancelMessage`). Removes it from any
-    /// inbox if not yet dequeued and wakes any waiting sender with `Canceled`.
-    pub fn cancel_message(&mut self, msg_id: MessageId) -> Result<Wake, AlpcError> {
+    /// inbox if not yet dequeued, wakes any waiting sender with `Canceled`, and
+    /// returns any unconsumed transferred handle so the caller can dereference it.
+    pub fn cancel_message(
+        &mut self,
+        msg_id: MessageId,
+    ) -> Result<(Wake, Option<HandleTransfer>), AlpcError> {
+        let mut dropped_handle = None;
         for p in &mut self.ports {
-            if let Some(pos) = p.inbox.iter().position(|m| m.id == msg_id) {
-                p.inbox.remove(pos);
+            if let Some(pos) = p.inbox.iter().position(|m| m.id == msg_id)
+                && let Some(removed) = p.inbox.remove(pos)
+            {
+                p.queued_bytes = p.queued_bytes.saturating_sub(removed.payload.len());
+                dropped_handle = removed.handle;
                 break;
             }
         }
@@ -661,20 +803,24 @@ impl Engine {
             .find(|s| s.id == msg_id && s.outcome.is_none())
         {
             slot.outcome = Some(ReplyOutcome::Canceled);
-            return Ok(Wake {
-                port: None,
-                iocp: None,
-                waiter_token: Some(slot.waiter_token),
-            });
+            return Ok((
+                Wake {
+                    port: None,
+                    iocp: None,
+                    waiter_token: Some(slot.waiter_token),
+                },
+                dropped_handle,
+            ));
         }
-        Ok(Wake::NONE)
+        Ok((Wake::NONE, dropped_handle))
     }
 
     /// Disconnect a port (`NtAlpcDisconnectPort` or handle teardown).
     ///
-    /// Fails any pending waiters whose responder is this port, and notifies the
-    /// server's connection port with `LPC_PORT_CLOSED` when a `ClientComm`
-    /// disconnects.
+    /// Fails any pending waiters whose responder is this port, wakes any
+    /// receive-only waiters blocked on this port or its disconnected peers, and
+    /// notifies the server's connection port with `LPC_PORT_CLOSED` when a
+    /// `ClientComm` disconnects.
     pub fn disconnect(&mut self, port_id: PortId) -> Vec<Wake> {
         let mut wakes = Vec::new();
         let role = {
@@ -687,6 +833,13 @@ impl Engine {
             p.disconnected = true;
             p.role
         };
+
+        // Wake any receive-only waiter blocked on `port_id` itself.
+        wakes.push(Wake {
+            port: Some(port_id),
+            iocp: None,
+            waiter_token: None,
+        });
 
         // Wake all waiters waiting on replies from `port_id` (or its peer).
         for slot in &mut self.pending {
@@ -712,8 +865,15 @@ impl Engine {
                         _ => None,
                     })
                     .unwrap_or(0);
-                if let Some(sp) = peer_server.and_then(|id| self.port_mut(id)) {
+                if let Some(sp_id) = peer_server
+                    && let Some(sp) = self.port_mut(sp_id)
+                {
                     sp.disconnected = true;
+                    wakes.push(Wake {
+                        port: Some(sp_id),
+                        iocp: None,
+                        waiter_token: None,
+                    });
                 }
                 let msg_id = self.alloc_msg_id();
                 if let Some(c) = self.port_mut(conn)
@@ -732,6 +892,7 @@ impl Engine {
                         port_context: ctx,
                         message_context: 0,
                         sequence: seq,
+                        impersonation_level: 0,
                         source_port: port_id,
                         expects_reply: false,
                         payload: Vec::new(),
@@ -748,10 +909,15 @@ impl Engine {
             PortRole::ServerComm { peer, .. } => {
                 if let Some(cp) = self.port_mut(peer) {
                     cp.disconnected = true;
+                    wakes.push(Wake {
+                        port: Some(peer),
+                        iocp: None,
+                        waiter_token: None,
+                    });
                 }
             }
             PortRole::Connection => {
-                // Mark all child comm ports disconnected as well.
+                // Mark all child comm ports disconnected as well and wake them.
                 let mut child_peers = Vec::new();
                 for p in &mut self.ports {
                     match p.role {
@@ -760,6 +926,11 @@ impl Engine {
                         {
                             p.disconnected = true;
                             child_peers.push(p.id);
+                            wakes.push(Wake {
+                                port: Some(p.id),
+                                iocp: None,
+                                waiter_token: None,
+                            });
                         }
                         _ => {}
                     }
@@ -779,14 +950,42 @@ impl Engine {
         wakes
     }
 
-    /// Permanently remove `port_id` from the engine (on object delete).
-    pub fn remove_port(&mut self, port_id: PortId) -> Vec<Wake> {
+    /// Permanently remove `port_id` from the engine (on object delete),
+    /// returning both wake notifications and any unconsumed `HandleTransfer`s
+    /// from drained inbox or pending-reply messages so the kernel can release
+    /// their object references.
+    pub fn remove_port(&mut self, port_id: PortId) -> (Vec<Wake>, Vec<HandleTransfer>) {
         let wakes = self.disconnect(port_id);
-        self.ports.retain(|p| p.id != port_id);
+        let mut dropped_handles = Vec::new();
+        if let Some(pos) = self.ports.iter().position(|p| p.id == port_id) {
+            let mut removed = self.ports.swap_remove(pos);
+            while let Some(msg) = removed.inbox.pop_front() {
+                if let Some(ht) = msg.handle {
+                    dropped_handles.push(ht);
+                }
+            }
+        }
+        // Drain any orphaned resolved pending replies targeting `port_id`.
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].waiter_port == port_id && self.pending[i].outcome.is_some() {
+                let slot = self.pending.swap_remove(i);
+                if let Some(ReplyOutcome::Replied(msg)) = slot.outcome
+                    && let Some(ht) = msg.handle
+                {
+                    dropped_handles.push(ht);
+                }
+            } else {
+                i += 1;
+            }
+        }
         if self.ports.is_empty() {
             self.ports.shrink_to_fit();
         }
-        wakes
+        if self.pending.is_empty() {
+            self.pending.shrink_to_fit();
+        }
+        (wakes, dropped_handles)
     }
 }
 
@@ -880,13 +1079,17 @@ mod tests {
         assert_eq!(rep.msg_type, LPC_REPLY);
         assert_eq!(rep.payload, b"pong");
 
-        // Client disconnects -> server gets LPC_PORT_CLOSED with PortContext = 0xCAFE.
+        // Client disconnects -> wakes client, peer server, and sends LPC_PORT_CLOSED to conn.
         let wakes = eng.disconnect(client);
-        assert_eq!(wakes.len(), 1);
-        assert_eq!(wakes[0].port, Some(conn));
+        assert!(wakes.iter().any(|w| w.port == Some(conn)));
+        assert!(wakes.iter().any(|w| w.port == Some(srv)));
+        assert!(wakes.iter().any(|w| w.port == Some(client)));
         let closed = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(closed.msg_type, LPC_PORT_CLOSED);
         assert_eq!(closed.port_context, 0xCAFE);
+        // Receive-only waiter on disconnected client/server comm gets Disconnected.
+        assert_eq!(eng.try_receive(client), Err(AlpcError::Disconnected));
+        assert_eq!(eng.try_receive(srv), Err(AlpcError::Disconnected));
     }
 
     #[test]
@@ -918,8 +1121,9 @@ mod tests {
                 0x20,
             )
             .unwrap();
-        let w = eng.cancel_message(m1).unwrap();
+        let (w, dropped) = eng.cancel_message(m1).unwrap();
         assert_eq!(w.waiter_token, Some(0x20));
+        assert!(dropped.is_none());
         assert_eq!(eng.take_reply(m1), Some(ReplyOutcome::Canceled));
         assert!(eng.try_receive(conn).unwrap().is_none());
 
@@ -963,5 +1167,186 @@ mod tests {
                 payload: b"denied".to_vec()
             })
         );
+    }
+
+    #[test]
+    fn inbox_quota_rejects_excess_messages_and_bytes() {
+        let mut eng = Engine::new();
+        let conn = eng
+            .create_connection_port_with_limits(0, 64, 2, 100)
+            .unwrap();
+        let (client, cmid, _) = eng
+            .begin_connect(conn, 1, 2, vec![], None, 0x10, 0, 64)
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap();
+        let _ = eng
+            .accept_connect(conn, cmid, true, 0, vec![], None, 0, 64)
+            .unwrap();
+        let _ = eng.take_reply(cmid);
+
+        eng.send_message(
+            client,
+            LPC_DATAGRAM,
+            0,
+            1,
+            2,
+            0,
+            vec![0xAA; 40],
+            None,
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+        eng.send_message(
+            client,
+            LPC_DATAGRAM,
+            0,
+            1,
+            2,
+            0,
+            vec![0xBB; 40],
+            None,
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            eng.send_message(
+                client,
+                LPC_DATAGRAM,
+                0,
+                1,
+                2,
+                0,
+                vec![0xCC; 1],
+                None,
+                None,
+                false,
+                0,
+            ),
+            Err(AlpcError::QuotaExceeded)
+        );
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(
+            eng.send_message(
+                client,
+                LPC_DATAGRAM,
+                0,
+                1,
+                2,
+                0,
+                vec![0xDD; 64],
+                None,
+                None,
+                false,
+                0,
+            ),
+            Err(AlpcError::QuotaExceeded)
+        );
+        eng.send_message(
+            client,
+            LPC_DATAGRAM,
+            0,
+            1,
+            2,
+            0,
+            vec![0xEE; 60],
+            None,
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cancel_and_remove_port_return_dropped_handle_transfers() {
+        let mut eng = Engine::new();
+        let conn = eng.create_connection_port(0, 1024).unwrap();
+        let (client, cmid, _) = eng
+            .begin_connect(conn, 1, 2, vec![], None, 0x10, 0, 1024)
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap();
+        let _ = eng
+            .accept_connect(conn, cmid, true, 0, vec![], None, 0, 1024)
+            .unwrap();
+        let _ = eng.take_reply(cmid);
+
+        let h1 = HandleTransfer {
+            object_body: 0xDEAD_1000,
+            object_type: 1,
+            granted_access: 0x1,
+        };
+        let (m1, _) = eng
+            .send_message(
+                client,
+                LPC_DATAGRAM,
+                0,
+                1,
+                2,
+                0,
+                b"h1".to_vec(),
+                None,
+                Some(h1),
+                false,
+                0,
+            )
+            .unwrap();
+        let (_, dropped1) = eng.cancel_message(m1).unwrap();
+        assert_eq!(dropped1, Some(h1));
+
+        let h2 = HandleTransfer {
+            object_body: 0xDEAD_2000,
+            object_type: 2,
+            granted_access: 0x3,
+        };
+        let _ = eng
+            .send_message(
+                client,
+                LPC_DATAGRAM,
+                0,
+                1,
+                2,
+                0,
+                b"h2".to_vec(),
+                None,
+                Some(h2),
+                false,
+                0,
+            )
+            .unwrap();
+        let (_, dropped_all) = eng.remove_port(conn);
+        assert_eq!(dropped_all, vec![h2]);
+    }
+
+    #[test]
+    fn section_and_server_group_authorization_rejects_unrelated_ports() {
+        let mut eng = Engine::new();
+        let conn_a = eng.create_connection_port(0, 1024).unwrap();
+        let conn_b = eng.create_connection_port(0, 1024).unwrap();
+        let (client_a, cmid_a, _) = eng
+            .begin_connect(conn_a, 1, 2, vec![], None, 0x10, 0, 1024)
+            .unwrap();
+        let _ = eng.try_receive(conn_a).unwrap();
+        let (srv_a, _) = eng
+            .accept_connect(conn_a, cmid_a, true, 0, vec![], None, 0, 1024)
+            .unwrap();
+        let srv_a = srv_a.unwrap();
+
+        assert!(eng.same_server_group(conn_a, srv_a));
+        assert!(eng.same_server_group(srv_a, conn_a));
+        assert!(!eng.same_server_group(conn_b, conn_a));
+        assert!(!eng.same_server_group(conn_b, srv_a));
+        assert!(!eng.same_server_group(client_a, conn_a));
+
+        assert!(eng.can_use_section(client_a, conn_a));
+        assert!(eng.can_use_section(client_a, srv_a));
+        assert!(eng.can_use_section(srv_a, client_a));
+        assert!(eng.can_use_section(conn_a, client_a));
+        assert!(!eng.can_use_section(conn_b, client_a));
+        assert!(!eng.can_use_section(conn_b, conn_a));
+        assert!(!eng.can_use_section(client_a, conn_b));
     }
 }

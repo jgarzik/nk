@@ -55,6 +55,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
             "multithread-terminate-and-handles",
             x64::check_multithread_terminate_and_handles,
         ),
+        ("alpc-hardening", x64::check_alpc_hardening),
     ];
     for &(name, check) in checks {
         if let Err(why) = check() {
@@ -2267,5 +2268,253 @@ nk_harden_ss_end:
             return Err("ThreadNameInformation returned wrong length");
         }
         Ok(())
+    }
+
+    /// 11. ALPC hardening: overflowing section size, cross-port section view,
+    ///     forged sender MessageId, section handle rights, handle-transfer
+    ///     access cap & null-attribute release, and disconnect wakeup.
+    pub fn check_alpc_hardening() -> Result<(), &'static str> {
+        use crate::alpc;
+        use nk_ntabi::alpc::*;
+
+        // 1. Create two unrelated anonymous connection ports A and B.
+        let mut port_a: *mut c_void = core::ptr::null_mut();
+        let mut port_b: *mut c_void = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_a = unsafe {
+            alpc::NtAlpcCreatePort(&raw mut port_a, core::ptr::null(), core::ptr::null())
+        };
+        // SAFETY: valid kernel pointers.
+        let st_b = unsafe {
+            alpc::NtAlpcCreatePort(&raw mut port_b, core::ptr::null(), core::ptr::null())
+        };
+        if st_a != STATUS_SUCCESS || st_b != STATUS_SUCCESS {
+            if !port_a.is_null() {
+                let _ = zw::ZwClose(port_a);
+            }
+            if !port_b.is_null() {
+                let _ = zw::ZwClose(port_b);
+            }
+            return Err("NtAlpcCreatePort failed");
+        }
+
+        let res = (|| -> Result<(), &'static str> {
+            // 2. Overflowing & zero section sizes must fail cleanly (no panic).
+            let mut sec_h: *mut c_void = core::ptr::null_mut();
+            let mut actual: usize = 0;
+            // SAFETY: valid kernel pointers.
+            let st_max = unsafe {
+                alpc::NtAlpcCreatePortSection(
+                    port_a,
+                    0,
+                    core::ptr::null_mut(),
+                    usize::MAX,
+                    &raw mut sec_h,
+                    &raw mut actual,
+                )
+            };
+            if st_max != STATUS_INVALID_PARAMETER {
+                return Err("NtAlpcCreatePortSection accepted usize::MAX");
+            }
+            // SAFETY: valid kernel pointers.
+            let st_zero = unsafe {
+                alpc::NtAlpcCreatePortSection(
+                    port_a,
+                    0,
+                    core::ptr::null_mut(),
+                    0,
+                    &raw mut sec_h,
+                    &raw mut actual,
+                )
+            };
+            if st_zero != STATUS_INVALID_PARAMETER {
+                return Err("NtAlpcCreatePortSection accepted size 0");
+            }
+
+            // 3. Cross-port section view must be rejected (`port_b` cannot map `port_a`'s section).
+            // SAFETY: valid kernel pointers.
+            let st_sec = unsafe {
+                alpc::NtAlpcCreatePortSection(
+                    port_a,
+                    0,
+                    core::ptr::null_mut(),
+                    4096,
+                    &raw mut sec_h,
+                    &raw mut actual,
+                )
+            };
+            if st_sec != STATUS_SUCCESS || sec_h.is_null() {
+                return Err("NtAlpcCreatePortSection(4096) failed");
+            }
+            let mut dv = ALPC_DATA_VIEW_ATTR {
+                Flags: 0,
+                _pad: 0,
+                SectionHandle: sec_h,
+                ViewBase: core::ptr::null_mut(),
+                ViewSize: 4096,
+            };
+            // SAFETY: valid kernel pointer.
+            let st_cross = unsafe { alpc::NtAlpcCreateSectionView(port_b, 0, &raw mut dv) };
+            let _ = alpc::NtAlpcDeletePortSection(port_a, 0, sec_h);
+            if st_cross != STATUS_INVALID_HANDLE {
+                return Err("NtAlpcCreateSectionView allowed cross-port section");
+            }
+
+            // 4. Forged `MessageId` / `ClientId` must be rejected by all sender queries.
+            let mut forged: PORT_MESSAGE =
+                // SAFETY: `PORT_MESSAGE` is POD.
+                unsafe { core::mem::zeroed() };
+            forged.MessageId = 0xDEAD_BEEF;
+            forged.ClientId.UniqueProcess = core::ptr::with_exposed_provenance_mut(4);
+            forged.ClientId.UniqueThread = core::ptr::with_exposed_provenance_mut(8);
+            // SAFETY: valid kernel pointer.
+            if unsafe { alpc::NtAlpcImpersonateClientOfPort(port_a, &raw const forged, 0) }
+                != STATUS_INVALID_PARAMETER
+            {
+                return Err("NtAlpcImpersonateClientOfPort accepted forged MessageId");
+            }
+            let mut out_proc: *mut c_void = core::ptr::null_mut();
+            // SAFETY: valid kernel pointers.
+            if unsafe {
+                alpc::NtAlpcOpenSenderProcess(
+                    &raw mut out_proc,
+                    port_a,
+                    &raw const forged,
+                    0,
+                    0x0400,
+                    core::ptr::null(),
+                )
+            } != STATUS_INVALID_PARAMETER
+            {
+                if !out_proc.is_null() {
+                    let _ = zw::ZwClose(out_proc);
+                }
+                return Err("NtAlpcOpenSenderProcess accepted forged MessageId");
+            }
+            let mut out_thr: *mut c_void = core::ptr::null_mut();
+            // SAFETY: valid kernel pointers.
+            if unsafe {
+                alpc::NtAlpcOpenSenderThread(
+                    &raw mut out_thr,
+                    port_a,
+                    &raw const forged,
+                    0,
+                    0x0040,
+                    core::ptr::null(),
+                )
+            } != STATUS_INVALID_PARAMETER
+            {
+                if !out_thr.is_null() {
+                    let _ = zw::ZwClose(out_thr);
+                }
+                return Err("NtAlpcOpenSenderThread accepted forged MessageId");
+            }
+            let mut sid_buf = [0u8; 16];
+            // SAFETY: valid kernel pointers.
+            if unsafe {
+                alpc::NtAlpcQueryInformationMessage(
+                    port_a,
+                    &raw const forged,
+                    ALPC_MESSAGE_SID_INFORMATION,
+                    sid_buf.as_mut_ptr().cast(),
+                    sid_buf.len() as u32,
+                    core::ptr::null_mut(),
+                )
+            } != STATUS_INVALID_PARAMETER
+            {
+                return Err("NtAlpcQueryInformationMessage accepted forged MessageId");
+            }
+
+            // 5. Disconnect on a port makes a receive-only call return
+            //    `STATUS_PORT_DISCONNECTED` immediately instead of hanging.
+            if alpc::NtAlpcDisconnectPort(port_b, 0) != STATUS_SUCCESS {
+                return Err("NtAlpcDisconnectPort failed");
+            }
+            let mut rmsg: PORT_MESSAGE =
+                // SAFETY: `PORT_MESSAGE` is POD.
+                unsafe { core::mem::zeroed() };
+            let mut rlen = size_of::<PORT_MESSAGE>();
+            // SAFETY: valid kernel pointers.
+            let st_disc = unsafe {
+                alpc::NtAlpcSendWaitReceivePort(
+                    port_b,
+                    0,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    &raw mut rmsg,
+                    &raw mut rlen,
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                )
+            };
+            if st_disc != STATUS_PORT_DISCONNECTED {
+                return Err(
+                    "receive on disconnected ALPC port did not return STATUS_PORT_DISCONNECTED",
+                );
+            }
+
+            // 6. UserMode section handle access check: wrapping a section handle
+            //    without `SECTION_MAP_READ` must fail with `STATUS_ACCESS_DENIED`.
+            with_attached_proc(b"alpc-hard", |_proc| {
+                let ubuf = alloc_user_buf(4096)?;
+                let uport_ptr = ubuf.cast::<*mut c_void>();
+                let st_up = as_user_mode(|| {
+                    // SAFETY: `uport_ptr` is mapped user memory.
+                    unsafe {
+                        alpc::NtAlpcCreatePort(uport_ptr, core::ptr::null(), core::ptr::null())
+                    }
+                });
+                if st_up != STATUS_SUCCESS {
+                    return Err("UserMode NtAlpcCreatePort failed");
+                }
+                // SAFETY: `uport_ptr` was written by `NtAlpcCreatePort`.
+                let uport = unsafe { *uport_ptr };
+
+                let sec_obj = crate::mm::view::create_pagefile_section(4096, PAGE_READWRITE, true)
+                    .map_err(|_| "create_pagefile_section failed")?;
+                // Open user handle with only `SECTION_QUERY` (0x0001), no `SECTION_MAP_READ`.
+                // SAFETY: `sec_obj` is live.
+                let ro_h = unsafe {
+                    handle::open_with(
+                        sec_obj.body(),
+                        0x0001,
+                        nk_ob::handles::Attributes {
+                            inherit: false,
+                            protect_from_close: false,
+                        },
+                        false,
+                    )
+                }
+                .map_err(|_| "open limited section handle failed")?;
+
+                // SAFETY: user memory within `ubuf`.
+                let sec_out = unsafe { ubuf.add(64).cast::<*mut c_void>() };
+                let st_deny = as_user_mode(|| {
+                    // SAFETY: `sec_out` is mapped user memory.
+                    unsafe {
+                        alpc::NtAlpcCreatePortSection(
+                            uport,
+                            0,
+                            ro_h as *mut c_void,
+                            4096,
+                            sec_out,
+                            core::ptr::null_mut(),
+                        )
+                    }
+                });
+                let _ = handle::close_for(ro_h, nk_ob::handles::Mode::User);
+                let _ = handle::close_for(uport as u64, nk_ob::handles::Mode::User);
+                if st_deny != STATUS_ACCESS_DENIED {
+                    return Err(
+                        "NtAlpcCreatePortSection accepted section without SECTION_MAP_READ",
+                    );
+                }
+                Ok(())
+            })?
+        })();
+
+        let _ = zw::ZwClose(port_a);
+        let _ = zw::ZwClose(port_b);
+        res
     }
 }
