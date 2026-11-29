@@ -360,6 +360,7 @@ fn shared_data_page_matches_the_kernel() {
     assert_eq!(SHARED_NT_MINOR_VERSION, field("NtMinorVersion"));
     assert_eq!(SHARED_PROCESSOR_FEATURES, field("ProcessorFeatures"));
     assert_eq!(SHARED_MITIGATION_POLICIES, field("MitigationPolicies"));
+    assert_eq!(SHARED_CYCLES_PER_YIELD, field("CyclesPerYield"));
     assert_eq!(
         SHARED_NUMBER_OF_PHYSICAL_PAGES,
         field("NumberOfPhysicalPages")
@@ -2693,5 +2694,65 @@ fn token_access_information_matches_pdb() {
     assert_eq!(
         offset_of!(crate::fsrtl::ECP_LIST, EcpList),
         offset(&ecp, "_ECP_LIST", "EcpList")
+    );
+
+    let pm = types.layout("_PORT_MESSAGE").expect("_PORT_MESSAGE");
+    assert_eq!(size_of::<crate::alpc::PORT_MESSAGE>(), pm.size as usize);
+    assert_eq!(
+        offset_of!(crate::alpc::PORT_MESSAGE, ClientId),
+        offset(&pm, "_PORT_MESSAGE", "ClientId")
+    );
+    assert_eq!(
+        offset_of!(crate::alpc::PORT_MESSAGE, MessageId),
+        offset(&pm, "_PORT_MESSAGE", "MessageId")
+    );
+    assert_eq!(
+        offset_of!(crate::alpc::PORT_MESSAGE, ClientViewSizeOrCallbackId),
+        offset(&pm, "_PORT_MESSAGE", "ClientViewSize")
+    );
+
+    let pa = types
+        .layout("_ALPC_PORT_ATTRIBUTES")
+        .expect("_ALPC_PORT_ATTRIBUTES");
+    assert_eq!(
+        size_of::<crate::alpc::ALPC_PORT_ATTRIBUTES>(),
+        pa.size as usize
+    );
+    assert_eq!(
+        offset_of!(crate::alpc::ALPC_PORT_ATTRIBUTES, SecurityQos),
+        offset(&pa, "_ALPC_PORT_ATTRIBUTES", "SecurityQos")
+    );
+    assert_eq!(
+        offset_of!(crate::alpc::ALPC_PORT_ATTRIBUTES, MaxMessageLength),
+        offset(&pa, "_ALPC_PORT_ATTRIBUTES", "MaxMessageLength")
+    );
+    assert_eq!(
+        offset_of!(crate::alpc::ALPC_PORT_ATTRIBUTES, DupObjectTypes),
+        offset(&pa, "_ALPC_PORT_ATTRIBUTES", "DupObjectTypes")
+    );
+
+    let ma = types
+        .layout("_ALPC_MESSAGE_ATTRIBUTES")
+        .expect("_ALPC_MESSAGE_ATTRIBUTES");
+    assert_eq!(
+        size_of::<crate::alpc::ALPC_MESSAGE_ATTRIBUTES>(),
+        ma.size as usize
+    );
+    assert_eq!(
+        offset_of!(crate::alpc::ALPC_MESSAGE_ATTRIBUTES, ValidAttributes),
+        offset(&ma, "_ALPC_MESSAGE_ATTRIBUTES", "ValidAttributes")
+    );
+
+    let rv = types
+        .layout("_REMOTE_PORT_VIEW")
+        .expect("_REMOTE_PORT_VIEW");
+    assert_eq!(size_of::<crate::alpc::REMOTE_PORT_VIEW>(), rv.size as usize);
+    assert_eq!(
+        offset_of!(crate::alpc::REMOTE_PORT_VIEW, ViewSize),
+        offset(&rv, "_REMOTE_PORT_VIEW", "ViewSize")
+    );
+    assert_eq!(
+        offset_of!(crate::alpc::REMOTE_PORT_VIEW, ViewBase),
+        offset(&rv, "_REMOTE_PORT_VIEW", "ViewBase")
     );
 }

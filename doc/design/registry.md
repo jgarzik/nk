@@ -15,8 +15,11 @@ It is built at boot:
    `REG_OPTION_VOLATILE` changes nothing), `\Registry\User`;
 2. the SYSTEM hive the loader read (`doc/BOOT.md`), if it read one,
    copied over `\Registry\Machine\System`: keys, values, classes,
-   security descriptors, times. A hive that is damaged, or that needs
-   its transaction log, fails the boot: nothing replays a log;
+   security descriptors, times. A hive that is damaged fails the boot;
+   once the boot volume is mounted and `NtInitializeRegistry` runs,
+   disk-backed hives replay Windows 10 `.LOG1`/`.LOG2` `HvLE` transaction
+   logs on mount (`lib/cm/log.rs`) and write back dirty bins atomically
+   on flush (`lib/cm/save.rs`, `kernel/cm/hive.rs`);
 3. the registry overlay the loader read, if it read one, laid over
    `\Registry\Machine\System` in turn: a key that is not there is
    made, with the keys above it, and a value takes the place of the
@@ -25,8 +28,12 @@ It is built at boot:
    `Control\Class` and `Services` made if the hive did not bring them,
    and `CurrentControlSet`, a symbolic link to it.
 
-Without a hive and an overlay the registry is 1 and 4 alone. It holds
-what drivers write until power-off; nothing is written back to a file.
+Without a hive and an overlay the registry is 1 and 4 alone. Before
+`NtInitializeRegistry` binds `\Registry\Machine\SYSTEM` to
+`\SystemRoot\System32\Config\SYSTEM`, writes stay in memory; afterwards,
+disk-backed hives flush to disk on `NtFlushKey` / `NtInitializeRegistry`
+and additional hives can be loaded, saved, and unloaded via `NtLoadKey*`,
+`NtSaveKey*`, and `NtUnloadKey*`.
 
 The overlay is NK's own: Windows has nothing like it. The hive is
 written by Windows from a text manifest in nk-fixtures, so a change to
@@ -202,18 +209,43 @@ value written or deleted stamps the key and tells its watchers as
 key that is not there makes the key. A key given by handle is not
 looked at by the check or the create, which succeed.
 
+### Disk-backed hives, `.LOG1`/`.LOG2` logs, and crash recovery
+
+`lib/cm/save.rs` serializes any registry subtree as a clean multi-bin
+4 KiB-aligned REGF v1.5 file (`nk`/`vk`/`lh`/`ri`/`sk`/`db` cells, base
+block header checksum, `PrimarySequence == SecondarySequence`).
+`lib/cm/log.rs` diffs dirty 4 KiB pages against the last flushed primary
+image and writes Windows 10 `FileType = 6` `.LOG1`/`.LOG2` `HvLE`
+transaction log entries protected by Marvin32 hashes (seed
+`0x82EF4D887A4E55C5`, matching `ntoskrnl.exe`). On mount, `log::replay`
+recovers dirty primary hives (`PrimarySequence != SecondarySequence`) by
+validating and applying the highest valid `HvLE` sequence from `.LOG1` /
+`.LOG2`.
+
+`kernel/cm/hive.rs` tracks mounted hives in `MOUNTS` (ordered before
+`cm::HIVE`, never held across `io::file` I/O — see `doc/LOCKING.md`) and
+implements `NtInitializeRegistry`, `NtFlushKey` (`ZwFlushKey`),
+`NtLoadKey`, `NtLoadKey2`, `NtLoadKeyEx`, `NtLoadKey3`, `NtSaveKey`,
+`NtSaveKeyEx`, `NtUnloadKey`, `NtUnloadKey2`, and `NtUnloadKeyEx`.
+Each flush executes Windows' four-step atomic commit: write and flush the
+alternating `.LOG1`/`.LOG2` `HvLE` entry first, bump `PrimarySequence` in
+the primary base block and flush, write the updated data bins and flush,
+then set `SecondarySequence = PrimarySequence` and flush.
+
 ### The machine's description
 
 `\Registry\Machine\Hardware\Description\System` is not in any hive
 file: Windows' loader and kernel write it at every boot from what
 firmware says. NK writes, after the registry is built and before any
 driver starts (`kernel/hal/description.rs`, formats in
-`nk_hal::description`), the keys Microsoft's drivers read: the
-`MultifunctionAdapter` key whose `Identifier` is "ACPI BIOS", with the
+`nk_hal::description`), the keys Microsoft's drivers and `smss.exe` read:
+the `MultifunctionAdapter` key whose `Identifier` is "ACPI BIOS", with the
 root ACPI table's address and the firmware's memory map as an E820 map
 (one range per region of the UEFI map, by kind), without which
-`acpi.sys` stops the system when its device starts; and the one whose
-`Identifier` is "PCI", a bus with nothing more said, as on the
-reference Windows. Drivers find these by `Identifier`. Windows has an
-"ISA" key before them and processor, BIOS and video keys beside them;
-NK writes none of those.
+`acpi.sys` stops the system when its device starts; the one whose
+`Identifier` is "PCI", a bus with nothing more said, as on the reference
+Windows; and `CentralProcessor\<n>` (`Identifier`, `VendorIdentifier`,
+`~MHz`) for each online processor, which `smss.exe` reads to construct the
+system environment's `PROCESSOR_*` variables. Drivers find adapter keys by
+`Identifier`. Windows also writes an "ISA" key and BIOS/video keys beside
+them; NK writes none of those.

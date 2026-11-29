@@ -1048,3 +1048,16 @@ url = "https://msdl.microsoft.com/download/symbols/e1g6032e.sys/4BA92DC024080/e1
 sha256 = "3b0a51e1fc4d5bd3e7ec182799ad712aeeaf1dcd761d7e98bec8a0a67f7334af"
 status = "microsoft-inbox"
 note = "e1g6032e.sys 8.4.13.0, Windows 10 22H2 inbox Intel PRO/1000 MT NDIS 6.0 miniport (nete1g3e.inf, PCI\\VEN_8086&DEV_100E)"
+
+# Phase 8: Session manager (unmodified Windows 10 22H2 smss.exe).
+
+[[fixture]]
+name = "smss"
+arch = "x86_64"
+file = "smss.x64.exe"
+url = "https://msdl.microsoft.com/download/symbols/smss.exe/6234E8FD28000/smss.exe"
+sha256 = "c78955457304419625cacde5eac35c3b4efab0ee24ee564288cdb6e5bdef383a"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "smss.exe 10.0.19041.964 (22H2), Windows Session Manager (Phase 8 user-mode proof)"

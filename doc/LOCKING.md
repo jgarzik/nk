@@ -295,12 +295,31 @@ on contention (bugchecking `IRQL_NOT_LESS_OR_EQUAL` if entered above
 - `ob::NAMESPACE` — the object namespace's directories, entries, and
   named objects' name information (`read()` for look-ups and counts,
   `lock()` for mutations).
+- `cm::hive::FLUSH_LOCK` — serializes disk-backed hive flushes and
+  unloads across `.LOG1`/`.LOG2` and primary hive I/O. Always ordered
+  strictly before `cm::hive::MOUNTS` and `cm::HIVE` (`FLUSH_LOCK` ->
+  `MOUNTS` -> `HIVE`).
+- `cm::hive::MOUNTS` — the table of disk-backed mounted registry hives
+  (`read()` for fast dirty-check and snapshot metadata, `lock()` for
+  mount/unmount/flush metadata updates). Always ordered strictly after
+  `cm::hive::FLUSH_LOCK` and strictly before `cm::HIVE`, and never held
+  across `nk_cm::save::save` or `io::file` I/O.
 - `cm::HIVE` — the registry's keys and values (`read()` for queries,
   `lock()` for mutations; takes `cm::notify::WATCHES` inside when
   collecting triggered watches).
 - `ob::handle::HandleTable` — each process's handle table (including the
   System/kernel table; `read()` for handle look-ups and counts, `lock()`
   for insert/close/teardown; two handle tables are never locked together).
+- `alpc::STATE` — ALPC ports, message queues, pending synchronous reply
+  slots, port sections, and security contexts (`read()` for queries,
+  `lock()` for sends/receives/connects/disconnects). Never held across
+  dispatcher waits, `KeSetEvent`, `io::completion::post`, `ob` namespace
+  insert/open, or `mm::view` mapping.
+- `ps::session::SESSIONS` — permanent session records indexed by
+  `session_id` (leaf passive lock; never acquires another lock inside).
+- `ps::job::Job::inner` — per-job member list, accounting, limits, and
+  optional IOCP binding (`read()` for queries, `lock()` for assignment
+  and exit; never held across process termination or `io::completion::post`).
 - `mm::space::AddressSpace` — each non-System process's user-half page
   tables and `VadTree` (`read()` for translations and VM queries, `lock()`
   for mapping, unmapping, protection edits, and `mm::trim` working-set

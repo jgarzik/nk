@@ -93,4 +93,6 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ps::NtClose),
     export!(Implemented, crate::svc::zw::ZwAllocateLocallyUniqueId),
     export!(Partial, crate::svc::zw::ZwQueryInformationProcess),
+    export!(Implemented, ps::process::PsQueryProcessCommandLine),
+    export!(Partial, crate::svc::zw::ZwUpdateWnfStateData),
 ];

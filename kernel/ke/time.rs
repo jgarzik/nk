@@ -23,14 +23,14 @@ use nk_ke::{
 };
 use nk_mm::pt::Prot;
 use nk_ntabi::ke::{
-    SHARED_ACTIVE_GROUP_COUNT, SHARED_ACTIVE_PROCESSOR_COUNT, SHARED_COOKIE, SHARED_DATA,
-    SHARED_IMAGE_NUMBER_HIGH, SHARED_IMAGE_NUMBER_LOW, SHARED_INTERRUPT_TIME,
-    SHARED_LARGE_PAGE_MINIMUM, SHARED_MITIGATION_POLICIES, SHARED_NATIVE_PROCESSOR_ARCHITECTURE,
-    SHARED_NT_BUILD_NUMBER, SHARED_NT_MAJOR_VERSION, SHARED_NT_MINOR_VERSION,
-    SHARED_NT_PRODUCT_TYPE, SHARED_NT_SYSTEM_ROOT, SHARED_NUMBER_OF_PHYSICAL_PAGES,
-    SHARED_PRODUCT_TYPE_IS_VALID, SHARED_QPC_DATA, SHARED_QPC_FREQUENCY, SHARED_SYSTEM_CALL,
-    SHARED_SYSTEM_TIME, SHARED_TEST_RET_INSTRUCTION, SHARED_TICK_COUNT, SHARED_TICK_MULTIPLIER,
-    SHARED_UNPARKED_PROCESSOR_COUNT,
+    SHARED_ACTIVE_GROUP_COUNT, SHARED_ACTIVE_PROCESSOR_COUNT, SHARED_COOKIE,
+    SHARED_CYCLES_PER_YIELD, SHARED_DATA, SHARED_IMAGE_NUMBER_HIGH, SHARED_IMAGE_NUMBER_LOW,
+    SHARED_INTERRUPT_TIME, SHARED_LARGE_PAGE_MINIMUM, SHARED_MITIGATION_POLICIES,
+    SHARED_NATIVE_PROCESSOR_ARCHITECTURE, SHARED_NT_BUILD_NUMBER, SHARED_NT_MAJOR_VERSION,
+    SHARED_NT_MINOR_VERSION, SHARED_NT_PRODUCT_TYPE, SHARED_NT_SYSTEM_ROOT,
+    SHARED_NUMBER_OF_PHYSICAL_PAGES, SHARED_PRODUCT_TYPE_IS_VALID, SHARED_QPC_DATA,
+    SHARED_QPC_FREQUENCY, SHARED_SYSTEM_CALL, SHARED_SYSTEM_TIME, SHARED_TEST_RET_INSTRUCTION,
+    SHARED_TICK_COUNT, SHARED_TICK_MULTIPLIER, SHARED_UNPARKED_PROCESSOR_COUNT,
 };
 use nk_ntabi::seh::x64::{XSTATE_CONTEXT, XSTATE_SAVE};
 use nk_ntabi::status::{
@@ -203,6 +203,11 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
             .write_volatile(0);
         // NXSupportPolicy = AlwaysOn (2 in bits 0..2).
         page.add(SHARED_MITIGATION_POLICIES).write_volatile(2);
+        // Non-zero `CyclesPerYield` (Windows `KiComputeCyclesPerYield`); ntdll
+        // divides spin counts by this on SMP when contending on SRW/CV locks.
+        page.add(SHARED_CYCLES_PER_YIELD)
+            .cast::<u16>()
+            .write_volatile(10);
         let (phys_pages, _, _) = mm::physical_memory();
         page.add(SHARED_NUMBER_OF_PHYSICAL_PAGES)
             .cast::<u32>()
@@ -531,7 +536,7 @@ pub fn shared_page_test() -> Result<u64, &'static str> {
         // Check static KUSER_SHARED_DATA fields and XState save/restore.
         let page = SHARED_DATA as *const u8;
         // SAFETY: the shared data page is mapped for the life of the kernel.
-        let (major, build, qpc, cpus, cookie) = unsafe {
+        let (major, build, qpc, cpus, cookie, cycles_per_yield) = unsafe {
             (
                 page.add(SHARED_NT_MAJOR_VERSION)
                     .cast::<u32>()
@@ -544,10 +549,18 @@ pub fn shared_page_test() -> Result<u64, &'static str> {
                     .cast::<u32>()
                     .read_volatile(),
                 page.add(SHARED_COOKIE).cast::<u32>().read_volatile(),
+                page.add(SHARED_CYCLES_PER_YIELD)
+                    .cast::<u16>()
+                    .read_volatile(),
             )
         };
         if major != 10 || build != 19045 {
             return Err("shared page OS version mismatch");
+        }
+        if cycles_per_yield == 0 {
+            return Err(
+                "shared page CyclesPerYield is zero (ntdll SRW/CV spin would divide by zero)",
+            );
         }
         if qpc != frequency() {
             return Err("shared page QpcFrequency mismatch");

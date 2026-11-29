@@ -247,6 +247,23 @@ impl ObjectType {
         )
     }
 
+    /// `access` mapped via [`Self::map_generic`] with `MAXIMUM_ALLOWED`
+    /// expanded to this type's `GenericAll` (for `KernelMode` or objects
+    /// without a security descriptor).
+    pub fn resolve_access(&self, access: u32) -> u32 {
+        let mapped = self.map_generic(access);
+        if mapped & nk_se::access::MAXIMUM_ALLOWED != 0 {
+            (mapped & !nk_se::access::MAXIMUM_ALLOWED) | self.0.TypeInfo.GenericMapping.GenericAll
+        } else {
+            mapped
+        }
+    }
+
+    /// This type's `GenericAll` access mask.
+    pub fn generic_all(&self) -> u32 {
+        self.0.TypeInfo.GenericMapping.GenericAll
+    }
+
     /// How many bytes of NK's own an object of this type carries at
     /// the very front of its block, before any header: a silo context
     /// has a record there (`ps::silo`). A multiple of the pool's
@@ -300,6 +317,7 @@ static TIMER_NAME: [u16; 7] = wide(b"IRTimer");
 static WORKER_FACTORY_NAME: [u16; 15] = wide(b"TpWorkerFactory");
 static MUTANT_NAME: [u16; 6] = wide(b"Mutant");
 static SEMAPHORE_NAME: [u16; 9] = wide(b"Semaphore");
+static ALPC_PORT_NAME: [u16; 9] = wide(b"ALPC Port");
 static SILO_CONTEXT_PAGED_NAME: [u16; 18] = wide(b"PsSiloContextPaged");
 static SILO_CONTEXT_NONPAGED_NAME: [u16; 21] = wide(b"PsSiloContextNonPaged");
 
@@ -500,9 +518,20 @@ pub static SILO_CONTEXT_NONPAGED_TYPE: ObjectType = ObjectType::new(
     Some(crate::ps::silo::context_deleted),
 );
 
-/// Jobs (`EJOB`). The type is there for drivers to name: no job is
-/// ever made, so no object has it and no handle names one.
-pub static JOB_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 12, &JOB_NAME, None);
+/// Jobs (`EJOB`, `kernel/ps/job.rs`): generic rights matching Windows'
+/// `PspJobMapping`.
+pub static JOB_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 12,
+    &JOB_NAME,
+    Some(crate::ps::job::deleted),
+)
+.closing(crate::ps::job::closing)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0004,
+    GenericWrite: 0x0002_000B,
+    GenericExecute: 0x0012_0000,
+    GenericAll: 0x001F_001F,
+});
 
 /// Callback objects (`ex::callback`): a list of the routines drivers
 /// registered. A registration holds a reference, so an object that is
@@ -599,8 +628,22 @@ pub static SEMAPHORE_TYPE: ObjectType =
             GenericAll: 0x001F_0003,
         });
 
+/// ALPC ports (`kernel/alpc`): `AlpcPortObjectType` generic rights.
+pub static ALPC_PORT_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 21,
+    &ALPC_PORT_NAME,
+    Some(crate::alpc::deleted),
+)
+.closing(super::event_handle_closed)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0001,
+    GenericWrite: 0x0001_0001,
+    GenericExecute: 0x0000_0000,
+    GenericAll: 0x001F_0001,
+});
+
 /// Every type, by index from `FIRST_TYPE_INDEX`.
-static TYPES: [&ObjectType; 21] = [
+static TYPES: [&ObjectType; 22] = [
     &EVENT_TYPE,
     &THREAD_TYPE,
     &DEVICE_TYPE,
@@ -622,6 +665,7 @@ static TYPES: [&ObjectType; 21] = [
     &WORKER_FACTORY_TYPE,
     &MUTANT_TYPE,
     &SEMAPHORE_TYPE,
+    &ALPC_PORT_TYPE,
 ];
 
 /// How many types drivers may make: Windows' table of types holds 256
@@ -1432,6 +1476,26 @@ impl ObRef {
         Self(body)
     }
 
+    /// Take a new reference to `body` only if its pointer count is still
+    /// greater than zero (atomic CAS, preventing resurrection during teardown).
+    ///
+    /// # Safety
+    /// `body` points to an object whose memory has not yet been freed.
+    pub unsafe fn try_new(body: *mut u8) -> Option<Self> {
+        // SAFETY: per the contract.
+        let count = unsafe { pointer_count(body) };
+        let mut cur = count.load(Ordering::Acquire);
+        loop {
+            if cur <= 0 {
+                return None;
+            }
+            match count.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(body)),
+                Err(next) => cur = next,
+            }
+        }
+    }
+
     /// The object's body.
     pub fn body(&self) -> *mut u8 {
         self.0
@@ -1564,6 +1628,26 @@ pub unsafe extern "C" fn ObfReferenceObjectWithTag(object: *mut c_void, _tag: u3
 pub unsafe extern "C" fn ObfDereferenceObjectWithTag(object: *mut c_void, _tag: u32) -> isize {
     // SAFETY: per the contract.
     unsafe { dereference(object.cast()) as isize }
+}
+
+/// [`ObDereferenceObjectDeferDelete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obdereferenceobjectdeferdelete):
+/// drop a reference, deferring deletion to the `PASSIVE_LEVEL` object-reaper
+/// worker whenever this drops the final reference.
+///
+/// # Safety
+/// `object` is a live object the caller holds a reference to.
+pub unsafe extern "C" fn ObDereferenceObjectDeferDelete(object: *mut c_void) {
+    let body: *mut u8 = object.cast();
+    // SAFETY: per the contract.
+    let left = unsafe { pointer_count(body) }.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        // SAFETY: nothing refers to the object any more; defer its deletion.
+        unsafe { defer(body) };
+    } else if left < 0 {
+        crate::kd::bugcheck(format_args!(
+            "0x00000018 REFERENCE_BY_POINTER: an object was dereferenced more often than referenced"
+        ));
+    }
 }
 
 // ---- tests --------------------------------------------------------------

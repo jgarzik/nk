@@ -20,7 +20,6 @@ trap_list!(
     IoRequestDeviceEjectEx,
     IoRequestDeviceRemovalForReset,
     IoSetFsTrackOffsetState,
-    IoSetIoCompletion,
     IoTestDependency,
     IoVerifyVolume,
     IoVolumeDeviceToDosName,

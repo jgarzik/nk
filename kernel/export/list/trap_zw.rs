@@ -7,19 +7,4 @@
 
 use super::super::{Export, NT, State};
 
-trap_list!(
-    NtDuplicateObject,
-    NtFreeVirtualMemory,
-    ZwAllocateVirtualMemory,
-    ZwCreateResourceManager,
-    ZwCreateTransactionManager,
-    ZwDuplicateObject,
-    ZwFlushKey,
-    ZwFreeVirtualMemory,
-    ZwFsControlFile,
-    ZwOpenSymbolicLinkObject,
-    ZwQuerySecurityAttributesToken,
-    ZwQuerySymbolicLinkObject,
-    ZwQueryVirtualMemory,
-    ZwUpdateWnfStateData,
-);
+trap_list!(ZwCreateResourceManager, ZwCreateTransactionManager,);

@@ -228,8 +228,27 @@ pub unsafe fn create_minimal(
         return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
     };
     let dtb = space.root();
+    // Clone parent's primary token into an independent `TokenBody` so session
+    // and privilege adjustments on the child never mutate the parent's token.
     // SAFETY: `parent` is live per the contract.
-    let token = unsafe { PsReferencePrimaryToken(parent.cast()).cast::<u8>() };
+    let parent_token = unsafe { PsReferencePrimaryToken(parent.cast()).cast::<u8>() };
+    // SAFETY: `parent_token` is a live referenced `TOKEN_TYPE` object.
+    let cloned_token = unsafe {
+        crate::se::token::duplicate(parent_token, nk_se::token::TokenType::Primary, 0, false)
+    };
+    // SAFETY: release temporary reference on `parent_token`.
+    unsafe { object::dereference(parent_token) };
+    let Some(token) = cloned_token else {
+        // SAFETY: newly created process; tear down space and table before dereferencing.
+        unsafe {
+            (&raw mut (*process.cast::<Process>()).space).write(None);
+            (&raw mut (*process.cast::<Process>()).user).write(None);
+            drop(space);
+            crate::ob::handle::destroy_table(process, table);
+            object::dereference(process);
+        }
+        return Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+    };
     // SAFETY: `parent` is live per the contract.
     let parent_pid = unsafe { PsGetProcessId(parent.cast()).addr() as u64 };
     let pid = new_id();
@@ -300,6 +319,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     let process = body.cast::<u8>();
     // SAFETY: per the contract; exclusive access during object deletion.
     unsafe {
+        super::job::on_process_exit(process);
         let pid = process.add(layout::UNIQUE_PROCESS_ID).cast::<u64>().read();
         super::cid::remove(pid);
         let table_slot = process
@@ -730,11 +750,8 @@ pub unsafe extern "C" fn PsGetThreadProcessId(thread: *mut c_void) -> *mut c_voi
     }
 }
 
-/// `PsGetProcessSessionId` (`ntoskrnl.exe` exports it; the kit's
-/// headers do not declare it): the id of the session `process` is in.
-/// A process in no session (`EPROCESS.Session` null) reads as session
-/// 0, as on Windows, and no process is ever in one: there are no
-/// session spaces to point at.
+/// `PsGetProcessSessionId`: the id of the session `process` is in (`0` when
+/// `EPROCESS.Session` is null).
 ///
 /// # Safety
 /// `process` is a process object.
@@ -747,12 +764,100 @@ pub unsafe extern "C" fn PsGetProcessSessionId(process: *mut c_void) -> u32 {
             .cast::<*mut c_void>()
             .read()
     };
-    if !session.is_null() {
-        crate::kd::bugcheck(format_args!(
-            "PsGetProcessSessionId: process {process:p} names a session, and there are none"
-        ));
+    // SAFETY: `EPROCESS.Session` is null or a permanent `ps::session::Session`.
+    unsafe { super::session::id_of(session) }
+}
+
+/// Set `EPROCESS.Session` to `session`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`; `session` is null or a permanent
+/// `ps::session::Session`.
+pub unsafe fn set_session_ptr(process: *mut u8, session: *mut c_void) {
+    // SAFETY: per the contract.
+    unsafe {
+        process
+            .add(layout::SESSION)
+            .cast::<*mut c_void>()
+            .write(session);
     }
-    0
+}
+
+/// Atomically bind `EPROCESS.Job` from `0` to `job`. Returns `true` iff the
+/// process had no prior job and `job` was installed (caller transfers one
+/// reference on success).
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn try_set_job_ptr(process: *mut u8, job: *mut c_void) -> bool {
+    // SAFETY: per the contract.
+    unsafe {
+        process
+            .add(layout::JOB)
+            .cast::<core::sync::atomic::AtomicUsize>()
+            .as_ref()
+            .expect("EPROCESS.Job non-null")
+            .compare_exchange(
+                0,
+                job.expose_provenance(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+/// Whether `process` has already begun termination (`EXIT_STATUS != STATUS_PENDING`).
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn is_terminating(process: *mut u8) -> bool {
+    // SAFETY: per the contract.
+    let st = unsafe {
+        process
+            .add(layout::EXIT_STATUS)
+            .cast::<core::sync::atomic::AtomicU32>()
+            .as_ref()
+            .expect("EPROCESS.ExitStatus non-null")
+            .load(Ordering::Acquire)
+    };
+    st != nk_ntabi::status::STATUS_PENDING as u32
+}
+
+/// Atomically take and clear `EPROCESS.Job`, returning the prior pointer
+/// (or null if none).
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn take_job_ptr(process: *mut u8) -> *mut c_void {
+    // SAFETY: per the contract.
+    let raw = unsafe {
+        process
+            .add(layout::JOB)
+            .cast::<core::sync::atomic::AtomicUsize>()
+            .as_ref()
+            .expect("EPROCESS.Job non-null")
+            .swap(0, Ordering::AcqRel)
+    };
+    core::ptr::with_exposed_provenance_mut(raw)
+}
+
+/// Replace `process`'s primary token (`EPROCESS.Token`) with `new_token` and
+/// dereference the previous token.
+///
+/// # Safety
+/// `process` is a newly created `EPROCESS` (before any thread starts running in it).
+pub unsafe fn replace_primary_token(process: *mut u8, new_token: object::ObRef) {
+    // SAFETY: per the contract.
+    unsafe {
+        let slot = process.add(layout::TOKEN).cast::<usize>();
+        let old = slot.read();
+        slot.write(new_token.into_raw().expose_provenance());
+        let old_ptr = (old & !layout::FAST_REF_COUNT_MASK) as *mut u8;
+        if !old_ptr.is_null() {
+            object::dereference(old_ptr);
+        }
+    }
 }
 
 /// `PsGetThreadSessionId` (exported, not in the kit's headers): the
@@ -823,13 +928,16 @@ pub unsafe extern "C" fn PsGetProcessJob(process: *mut c_void) -> *mut c_void {
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract.
-    unsafe {
+    let raw = unsafe {
         process
             .cast::<u8>()
             .add(layout::JOB)
-            .cast::<*mut c_void>()
-            .read()
-    }
+            .cast::<core::sync::atomic::AtomicUsize>()
+            .as_ref()
+            .expect("EPROCESS.Job non-null")
+            .load(Ordering::Acquire)
+    };
+    core::ptr::with_exposed_provenance_mut(raw)
 }
 
 /// [`PsGetThreadProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetthreadprocess):
@@ -940,6 +1048,55 @@ pub extern "C" fn PsGetProcessExitTime() -> i64 {
             .cast::<i64>()
             .read()
     }
+}
+
+/// `PsQueryProcessCommandLine`: write `process`'s command line as a
+/// `UNICODE_STRING` followed by its UTF-16 buffer into `command_line`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`; `command_line` is null or writable for
+/// `buffer_length` bytes; `return_length` is null or writable.
+pub unsafe extern "C" fn PsQueryProcessCommandLine(
+    process: *mut c_void,
+    command_line: *mut nk_ntabi::io::UNICODE_STRING,
+    buffer_length: u32,
+    _flags: u8,
+    return_length: *mut u32,
+) -> NTSTATUS {
+    if process.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let units: alloc::vec::Vec<u16> = unsafe {
+        user_state(process.cast())
+            .map(|s| s.cmd_line.clone())
+            .unwrap_or_default()
+    };
+    let char_len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    let byte_len = char_len * 2;
+    let hdr = size_of::<nk_ntabi::io::UNICODE_STRING>();
+    let needed = (hdr + byte_len + 2) as u32;
+    if !return_length.is_null() {
+        // SAFETY: per the contract.
+        unsafe { return_length.write_unaligned(needed) };
+    }
+    if command_line.is_null() || buffer_length < needed {
+        return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
+    }
+    // SAFETY: `command_line` has at least `needed` writable bytes.
+    unsafe {
+        let buf = command_line.cast::<u8>().add(hdr).cast::<u16>();
+        if char_len > 0 {
+            buf.copy_from_nonoverlapping(units.as_ptr(), char_len);
+        }
+        buf.add(char_len).write(0);
+        command_line.write_unaligned(nk_ntabi::io::UNICODE_STRING {
+            Length: byte_len as u16,
+            MaximumLength: (byte_len + 2) as u16,
+            Buffer: buf,
+        });
+    }
+    STATUS_SUCCESS
 }
 
 /// [`PsIsThreadTerminating`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psisthreadterminating):

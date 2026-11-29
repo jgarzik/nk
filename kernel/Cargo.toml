@@ -16,6 +16,7 @@ bench = false
 
 [dependencies]
 nk-acpi = { path = "../lib/acpi" }
+nk-alpc = { path = "../lib/alpc" }
 nk-apiset = { path = "../lib/apiset" }
 nk-bootinfo = { path = "../lib/bootinfo" }
 nk-cc = { path = "../lib/cc" }

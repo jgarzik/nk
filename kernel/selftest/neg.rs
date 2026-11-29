@@ -253,35 +253,27 @@ pub static TRAP: Group = Group {
     manual: true,
 };
 
-/// Call `ZwCreateIoCompletion` as `msrpc.sys` would: through the
-/// address its import of the name is bound to, with the routine's four
-/// arguments.
+/// Call `ZwCreateResourceManager` through the address its import of the name is
+/// bound to, verifying that an unimplemented trap stops the system naming itself.
 fn trap(r: &mut Report, _: &BootInfo) {
-    let Some(bound) = crate::export::resolve(b"ntoskrnl.exe", b"ZwCreateIoCompletion") else {
+    let Some(bound) = crate::export::resolve(b"ntoskrnl.exe", b"ZwCreateResourceManager") else {
         return r.fail(
             "neg.trap",
-            format_args!("ZwCreateIoCompletion is not exported"),
+            format_args!("ZwCreateResourceManager is not exported"),
         );
     };
-    type CreateIoCompletion = unsafe extern "C" fn(*mut *mut c_void, u32, *mut c_void, u32) -> i32;
+    type CreateResourceManager =
+        unsafe extern "C" fn(*mut *mut c_void, u32, *mut c_void, u32) -> i32;
     // SAFETY: the address of a function of the driver calling
     // convention, which is what the export table holds for a name.
-    let routine = unsafe { core::mem::transmute::<usize, CreateIoCompletion>(bound as usize) };
-    let mut port = core::ptr::null_mut();
-    const IO_COMPLETION_ALL_ACCESS: u32 = 0x001F_0003;
+    let routine = unsafe { core::mem::transmute::<usize, CreateResourceManager>(bound as usize) };
+    let mut handle = core::ptr::null_mut();
     kprintln!("NK-NEG-ARMED neg.trap");
     // SAFETY: the routine's documented arguments; a trap reads none.
-    let status = unsafe {
-        routine(
-            &raw mut port,
-            IO_COMPLETION_ALL_ACCESS,
-            core::ptr::null_mut(),
-            0,
-        )
-    };
+    let status = unsafe { routine(&raw mut handle, 0, core::ptr::null_mut(), 0) };
     r.fail(
         "neg.trap",
-        format_args!("a trap returned {status:#x} and handle {port:p}"),
+        format_args!("a trap returned {status:#x} and handle {handle:p}"),
     );
 }
 

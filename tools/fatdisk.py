@@ -48,6 +48,8 @@ LAYOUTS = {
                   f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKDATA\"\n"),
     "fat32-sys-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={LENGTH}, "
                       f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
+    "fat32-smss-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={LENGTH}, "
+                       f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
     "fat32-autochk-dirty-gpt": (
         f"label: gpt\nlabel-id: {DISK_GUID}\n"
         f"start={START}, size={LENGTH}, type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"
@@ -56,7 +58,7 @@ LAYOUTS = {
 }
 
 # What a scenario's `disk_expect` may name for such a disk.
-CHECKS = {"fat-unchanged", "fat-written", "fat-lazy", "sys-clean", "autochk-dirty"}
+CHECKS = {"fat-unchanged", "fat-written", "fat-lazy", "sys-clean", "autochk-dirty", "smss-hive"}
 
 
 def pattern(length):
@@ -133,18 +135,27 @@ def _populate_files(path, volume, files):
             _mtools("mcopy", "-i", volume, f.name, "::" + name)
 
 
-def _stage_system32(volume):
-    """Stage Windows user-mode binaries (`ntdll.dll`, `autochk.exe`) and NK's
-    in-tree native test binary (`nkt.exe`) into `\\Windows\\System32`."""
+def _stage_system32(volume, include_smss=False):
+    """Stage Windows user-mode binaries (`ntdll.dll`, `autochk.exe`, optionally
+    `smss.exe` and `Config\\SYSTEM`) and NK's in-tree native test binary
+    (`nkt.exe`) into `\\Windows\\System32`."""
     for d in ("::Windows", "::Windows/System32"):
         _mtools("mmd", "-i", volume, d)
-    for dst_name, src in (
+    items = [
         ("ntdll.dll", mkesp.user_fixture("ntdll")),
         ("autochk.exe", mkesp.user_fixture("autochk")),
         ("nkt.exe", mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkt.efi"),
-    ):
+    ]
+    if include_smss:
+        items.append(("smss.exe", mkesp.user_fixture("smss")))
+    for dst_name, src in items:
         if src is not None and src.exists():
             _mtools("mcopy", "-i", volume, str(src), f"::Windows/System32/{dst_name}")
+    if include_smss:
+        _mtools("mmd", "-i", volume, "::Windows/System32/Config")
+        hive_path, _ = mkesp.hive()
+        if hive_path is not None and hive_path.exists():
+            _mtools("mcopy", "-i", volume, str(hive_path), "::Windows/System32/Config/SYSTEM")
 
 
 def corrupt_fat32_partition(path, start=START2):
@@ -207,8 +218,8 @@ def create(path, layout):
     _mtools("mformat", "-i", volume, "-F", "-c", "1", "-T", str(LENGTH), "-H", str(START),
             "-v", LABEL, "-N", SERIAL, "::")
     _populate_files(path, volume, FILES)
-    if layout in ("fat32-sys-gpt", "fat32-autochk-dirty-gpt"):
-        _stage_system32(volume)
+    if layout in ("fat32-sys-gpt", "fat32-smss-gpt", "fat32-autochk-dirty-gpt"):
+        _stage_system32(volume, include_smss=(layout == "fat32-smss-gpt"))
     if dual:
         vol2 = _volume(path, START2)
         _mtools("mformat", "-i", vol2, "-F", "-c", "1", "-T", str(LENGTH2), "-H", str(START2),
@@ -230,6 +241,97 @@ def _fsck_partition(path, start, length, label):
     return None
 
 
+MARVIN32_SEED = 0x82EF_4D88_7A4E_55C5
+
+
+def _regf_checksum(block: bytes) -> int:
+    words = struct.unpack_from("<127I", block, 0)
+    xor_sum = 0
+    for w in words:
+        xor_sum ^= w
+    if xor_sum == 0:
+        return 1
+    if xor_sum == 0xFFFF_FFFF:
+        return 0xFFFF_FFFE
+    return xor_sum
+
+
+def _marvin32(data: bytes, seed: int = MARVIN32_SEED) -> int:
+    lo = seed & 0xFFFF_FFFF
+    hi = (seed >> 32) & 0xFFFF_FFFF
+
+    def mix(p: int, q: int) -> tuple[int, int]:
+        q ^= p
+        p = ((p << 20) | (p >> 12)) & 0xFFFF_FFFF
+        p = (p + q) & 0xFFFF_FFFF
+        q = ((q << 9) | (q >> 23)) & 0xFFFF_FFFF
+        q ^= p
+        p = ((p << 27) | (p >> 5)) & 0xFFFF_FFFF
+        p = (p + q) & 0xFFFF_FFFF
+        q = ((q << 19) | (q >> 13)) & 0xFFFF_FFFF
+        return p, q
+
+    full = len(data) & ~3
+    for off in range(0, full, 4):
+        lo = (lo + struct.unpack_from("<I", data, off)[0]) & 0xFFFF_FFFF
+        lo, hi = mix(lo, hi)
+
+    tail = data[full:]
+    if len(tail) == 0:
+        final_word = 0x0000_0080
+    elif len(tail) == 1:
+        final_word = 0x0000_8000 | tail[0]
+    elif len(tail) == 2:
+        final_word = 0x0080_0000 | tail[0] | (tail[1] << 8)
+    else:
+        final_word = 0x8000_0000 | tail[0] | (tail[1] << 8) | (tail[2] << 16)
+
+    lo = (lo + final_word) & 0xFFFF_FFFF
+    lo, hi = mix(lo, hi)
+    lo, hi = mix(lo, hi)
+    return lo | (hi << 32)
+
+
+def verify_hvle_log(log_bytes: bytes) -> bool:
+    """Return True iff `log_bytes` is a valid Windows 10 HvLE transaction log
+    with valid base-block checksum, entry framing, and Marvin32 Hash1/Hash2."""
+    if len(log_bytes) < 1024 or log_bytes[:4] != b"regf":
+        return False
+    seq1, seq2 = struct.unpack_from("<II", log_bytes, 4)
+    if seq1 == 0 or seq1 != seq2:
+        return False
+    if struct.unpack_from("<I", log_bytes, 0x1C)[0] != 6:
+        return False
+    if struct.unpack_from("<I", log_bytes, 0x1FC)[0] != _regf_checksum(log_bytes[:512]):
+        return False
+    entry = log_bytes[512:]
+    if len(entry) < 512 or entry[:4] != b"HvLE":
+        return False
+    size, _flags, seq_num, bins_size, dirty_count = struct.unpack_from("<IIIII", entry, 4)
+    if (
+        size < 40
+        or (size % 512) != 0
+        or size > len(entry)
+        or seq_num == 0
+        or bins_size == 0
+        or (bins_size % 4096) != 0
+    ):
+        return False
+    hash1, hash2 = struct.unpack_from("<QQ", entry, 24)
+    if hash1 != _marvin32(entry[40:size]) or hash2 != _marvin32(entry[:32]):
+        return False
+    desc_end = 40 + dirty_count * 8
+    if desc_end > size:
+        return False
+    payload_total = 0
+    for i in range(dirty_count):
+        off, length = struct.unpack_from("<II", entry, 40 + i * 8)
+        if (off % 4096) != 0 or (length % 4096) != 0 or length == 0 or off + length > bins_size:
+            return False
+        payload_total += length
+    return desc_end + payload_total <= size
+
+
 def verify(path, expect):
     """Compare the image with `expect` (a member of CHECKS). Returns the
     problems found; none means it passed."""
@@ -240,6 +342,48 @@ def verify(path, expect):
         problems.append(err)
         return problems
     if expect == "sys-clean":
+        return problems
+    if expect == "smss-hive":
+        volume = _volume(path)
+        try:
+            sys_hiv = _mtools("mtype", "-i", volume, "::Windows/System32/Config/SYSTEM")
+        except subprocess.CalledProcessError:
+            problems.append("FAT disk: Windows/System32/Config/SYSTEM is absent")
+            return problems
+        if len(sys_hiv) < 8192 or sys_hiv[:4] != b"regf":
+            problems.append("FAT disk: SYSTEM hive is truncated or missing regf signature")
+            return problems
+        xor_sum = _regf_checksum(sys_hiv[:512])
+        stored_sum = struct.unpack_from("<I", sys_hiv, 0x1FC)[0]
+        seq1, seq2 = struct.unpack_from("<II", sys_hiv, 4)
+        if stored_sum != xor_sum:
+            problems.append(f"FAT disk: SYSTEM hive bad checksum ({stored_sum:#x} != {xor_sum:#x})")
+        if seq1 != seq2 or seq1 < 2:
+            problems.append(f"FAT disk: SYSTEM hive was not cleanly flushed (seq1={seq1}, seq2={seq2})")
+        # Verify at least one Windows 10 HvLE transaction log (.LOG1 or .LOG2)
+        # exists and passes base-block checksum + Marvin32 Hash1/Hash2 checks.
+        found_hvle = False
+        for log_name in ("SYSTEM.LOG1", "SYSTEM.LOG2"):
+            try:
+                log_bytes = _mtools("mtype", "-i", volume, f"::Windows/System32/Config/{log_name}")
+            except subprocess.CalledProcessError:
+                continue
+            if verify_hvle_log(log_bytes):
+                found_hvle = True
+                break
+        if not found_hvle:
+            problems.append("FAT disk: no valid Windows 10 HvLE .LOG1/.LOG2 transaction log written")
+        for marker, expect_txt in (
+            ("SMSS_BOOTEXEC.TXT", b"BOOTEXEC-OK"),
+            ("SMSS_SUBSYS.TXT", b"SUBSYS-OK"),
+        ):
+            try:
+                data = _mtools("mtype", "-i", volume, f"::{marker}")
+            except subprocess.CalledProcessError:
+                problems.append(f"FAT disk: {marker} was not written")
+                continue
+            if expect_txt not in data:
+                problems.append(f"FAT disk: {marker} missing {expect_txt!r} (got {data!r})")
         return problems
     if expect == "autochk-dirty":
         err2 = _fsck_partition(path, START2, LENGTH2, "part2")

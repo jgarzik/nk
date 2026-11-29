@@ -66,8 +66,9 @@ const THE_LINK: Options = Options {
     ..OPTIONS
 };
 
-/// The directories in the root, as on Windows.
-const DIRECTORIES: [&str; 8] = [
+/// The directories in the root, as on Windows. (`\KnownDlls` is created by
+/// `smss.exe`, not `ntoskrnl.exe`.)
+const DIRECTORIES: [&str; 7] = [
     "Device",
     "Driver",
     "FileSystem",
@@ -75,7 +76,6 @@ const DIRECTORIES: [&str; 8] = [
     "BaseNamedObjects",
     "KernelObjects",
     "Callback",
-    "KnownDlls",
 ];
 
 fn status(error: Error) -> NTSTATUS {
@@ -167,13 +167,6 @@ pub fn init() -> Result<(), &'static str> {
             object::set_permanent(body, true);
             object::entered(body, root);
         }
-    }
-    if insert_link(
-        &wide("\\KnownDlls\\KnownDllPath"),
-        &wide("C:\\Windows\\System32"),
-    ) != STATUS_SUCCESS
-    {
-        return Err(NO_MEMORY);
     }
     // `\FileSystem\Filters` is created by Windows' `IoInitSystem` before
     // boot-start drivers run (`fltmgr.sys` creates `\FileSystem\Filters\FltMgr`).
@@ -501,7 +494,7 @@ pub unsafe fn check_access(
     let ty = unsafe { object::type_of(body) };
     let mapping = ty.generic_mapping();
     if mode == nk_ntabi::io::KERNEL_MODE && !force_access_check {
-        return Ok(ty.map_generic(desired));
+        return Ok(ty.resolve_access(desired));
     }
     if core::ptr::eq(ty, &raw const object::DEVICE_TYPE) {
         // SAFETY: `body` is a live `DEVICE_OBJECT`.
@@ -1008,6 +1001,82 @@ pub unsafe extern "C" fn ObReferenceObjectByName(
     };
     // SAFETY: per the contract; transfer the reference out to `*object`.
     unsafe { object.write_unaligned(found.into_raw().cast()) };
+    STATUS_SUCCESS
+}
+
+/// `ObOpenObjectByName`: resolve `object_attributes` in the object namespace
+/// and open a handle to the resolved object in the current (or kernel) handle
+/// table.
+///
+/// # Safety
+/// `object_attributes` points to a readable `OBJECT_ATTRIBUTES`, `object_type`
+/// is null or a valid `OBJECT_TYPE`, and `handle_out` is writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn ObOpenObjectByName(
+    object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+    object_type: *const object::ObjectType,
+    access_mode: i8,
+    _access_state: *mut core::ffi::c_void,
+    desired_access: u32,
+    parse_context: *mut core::ffi::c_void,
+    handle_out: *mut *mut core::ffi::c_void,
+) -> NTSTATUS {
+    if object_attributes.is_null() || handle_out.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let oa = match unsafe {
+        crate::svc::capture::capture_object_attributes(object_attributes, access_mode)
+    } {
+        Ok(Some(oa)) => oa,
+        Ok(None) => return STATUS_INVALID_PARAMETER,
+        Err(st) => return st,
+    };
+    let name = oa.name.unwrap_or_default();
+    if name.is_empty() {
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+    // SAFETY: driver-passed `OBJECT_TYPE` pointers are static or leaked.
+    let expected = (!object_type.is_null()).then(|| unsafe { &*object_type });
+    // SAFETY: per the contract.
+    let (found, granted) = match unsafe {
+        open_by_name(
+            oa.root,
+            &name,
+            oa.attributes,
+            expected,
+            desired_access,
+            access_mode,
+            parse_context,
+        )
+    } {
+        Ok(res) => res,
+        Err(st) => return st,
+    };
+    let kernel_handle = !crate::svc::capture::is_user(access_mode)
+        || (oa.attributes & 0x200/* OBJ_KERNEL_HANDLE */) != 0;
+    // SAFETY: `found` holds a reference while opening the handle.
+    let h = match unsafe {
+        handle::open_with(
+            found.body(),
+            granted,
+            nk_ob::handles::Attributes {
+                inherit: (oa.attributes & 0x2/* OBJ_INHERIT */) != 0,
+                protect_from_close: false,
+            },
+            kernel_handle,
+        )
+    } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let written =
+        unsafe { crate::svc::capture::write(handle_out, h as *mut core::ffi::c_void, access_mode) };
+    if let Err(st) = written {
+        let _ = handle::close_for(h, crate::svc::capture::handle_mode(access_mode));
+        return st;
+    }
     STATUS_SUCCESS
 }
 

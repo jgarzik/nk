@@ -1,0 +1,749 @@
+//! `NtCreateUserProcess` (slot 200, 11 args / 7 stack): create a new user-mode
+//! process and its initial thread from a PE32+ executable path, caller-supplied
+//! `RTL_USER_PROCESS_PARAMETERS`, `PS_CREATE_INFO`, and `PS_ATTRIBUTE_LIST`.
+
+#![allow(non_snake_case)]
+
+use super::{job, process, session, user};
+use crate::ob::object::ObRef;
+use crate::ob::{handle, object};
+use crate::svc::capture;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ffi::c_void;
+use core::mem::size_of;
+use nk_ntabi::io::UNICODE_STRING;
+use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::status::*;
+use nk_ntabi::user::{CLIENT_ID, RTL_USER_PROCESS_PARAMETERS};
+use nk_ob::handles::Attributes;
+
+const OBJ_INHERIT: u32 = 0x2;
+const OBJ_KERNEL_HANDLE: u32 = 0x200;
+
+const PROCESS_CREATE_FLAGS_INHERIT_HANDLES: u32 = 0x0000_0004;
+const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 0x0000_0001;
+const RTL_USER_PROC_PARAMS_NORMALIZED: u32 = 0x0000_0001;
+
+const PROCESS_CREATE_PROCESS: u32 = 0x0080;
+const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
+const THREAD_ALL_ACCESS: u32 = 0x001F_FFFF;
+const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
+const STATUS_BAD_TOKEN_TYPE: NTSTATUS = 0xC000_00A8u32 as i32;
+
+// `PS_CREATE_STATE`.
+const PS_CREATE_SUCCESS: u32 = 6;
+
+// `PS_ATTRIBUTE` numbers (low 16 bits of `Attribute`).
+const PS_ATTR_PARENT_PROCESS: usize = 0;
+const PS_ATTR_TOKEN: usize = 2;
+const PS_ATTR_CLIENT_ID: usize = 3;
+const PS_ATTR_TEB_ADDRESS: usize = 4;
+const PS_ATTR_IMAGE_NAME: usize = 5;
+const PS_ATTR_IMAGE_INFO: usize = 6;
+const PS_ATTR_JOB_LIST: usize = 19;
+
+/// `PS_CREATE_INFO` (88 bytes on 64-bit).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PsCreateInfo {
+    pub size: usize,
+    pub state: u32,
+    pub _pad0: u32,
+    pub output_flags: u32,
+    pub additional_file_access: u32,
+    pub file_handle: *mut c_void,
+    pub section_handle: *mut c_void,
+    pub user_process_parameters_native: u64,
+    pub user_process_parameters_wow64: u32,
+    pub current_parameter_flags: u32,
+    pub peb_address_native: u64,
+    pub peb_address_wow64: u32,
+    pub _pad1: u32,
+    pub manifest_address: u64,
+    pub manifest_size: u32,
+    pub _pad2: u32,
+}
+
+/// `PS_ATTRIBUTE` (32 bytes on 64-bit).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PsAttribute {
+    attribute: usize,
+    size: usize,
+    value: usize,
+    return_length: *mut usize,
+}
+
+const _: () = {
+    assert!(size_of::<PsCreateInfo>() == 88);
+    assert!(size_of::<PsAttribute>() == 32);
+};
+
+/// Captured `RTL_USER_PROCESS_PARAMETERS` strings and environment from caller.
+pub struct CapturedParams {
+    pub image_path: Vec<u16>,
+    pub command_line: Vec<u16>,
+    pub current_dir: Vec<u16>,
+    pub dll_path: Vec<u16>,
+    pub window_title: Vec<u16>,
+    pub desktop_info: Vec<u16>,
+    pub shell_info: Vec<u16>,
+    pub runtime_data: Vec<u16>,
+    pub environment: Vec<u16>,
+    pub std_input: *mut c_void,
+    pub std_output: *mut c_void,
+    pub std_error: *mut c_void,
+    pub console_handle: *mut c_void,
+    pub console_flags: u32,
+    pub window_flags: u32,
+    pub show_window_flags: u32,
+}
+
+/// Read a UTF-16 `UNICODE_STRING` embedded inside `params` (handling both
+/// normalized absolute pointers and denormalized offsets relative to `base`).
+///
+/// # Safety
+/// `base` satisfies `mode`.
+unsafe fn read_param_string(
+    base: usize,
+    normalized: bool,
+    us: UNICODE_STRING,
+    mode: i8,
+) -> Result<Vec<u16>, NTSTATUS> {
+    if us.Length == 0 || us.Buffer.is_null() {
+        return Ok(Vec::new());
+    }
+    let ptr_addr = if normalized {
+        us.Buffer.addr()
+    } else {
+        base.wrapping_add(us.Buffer.addr())
+    };
+    let units = usize::from(us.Length) / 2;
+    if units > 32768 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    // SAFETY: per the contract.
+    let raw = unsafe {
+        capture::capture_bytes(
+            core::ptr::with_exposed_provenance::<u8>(ptr_addr),
+            units * 2,
+            mode,
+        )
+    }?;
+    let mut out = Vec::with_capacity(units + 1);
+    for c in raw.as_chunks::<2>().0 {
+        out.push(u16::from_le_bytes(*c));
+    }
+    out.push(0);
+    Ok(out)
+}
+
+/// Capture caller's `RTL_USER_PROCESS_PARAMETERS` including strings and environment.
+///
+/// # Safety
+/// `params_ptr` satisfies `mode`.
+unsafe fn capture_process_params(
+    params_ptr: *const c_void,
+    mode: i8,
+) -> Result<Option<CapturedParams>, NTSTATUS> {
+    if params_ptr.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: per the contract.
+    let pp = unsafe { capture::read(params_ptr.cast::<RTL_USER_PROCESS_PARAMETERS>(), mode) }?;
+    let base = params_ptr.addr();
+    let normalized = (pp.Flags & RTL_USER_PROC_PARAMS_NORMALIZED) != 0;
+
+    // SAFETY: per the contract.
+    let image_path = unsafe { read_param_string(base, normalized, pp.ImagePathName, mode) }?;
+    // SAFETY: per the contract.
+    let command_line = unsafe { read_param_string(base, normalized, pp.CommandLine, mode) }?;
+    // SAFETY: per the contract.
+    let current_dir =
+        unsafe { read_param_string(base, normalized, pp.CurrentDirectory.DosPath, mode) }?;
+    // SAFETY: per the contract.
+    let dll_path = unsafe { read_param_string(base, normalized, pp.DllPath, mode) }?;
+    // SAFETY: per the contract.
+    let window_title = unsafe { read_param_string(base, normalized, pp.WindowTitle, mode) }?;
+    // SAFETY: per the contract.
+    let desktop_info = unsafe { read_param_string(base, normalized, pp.DesktopInfo, mode) }?;
+    // SAFETY: per the contract.
+    let shell_info = unsafe { read_param_string(base, normalized, pp.ShellInfo, mode) }?;
+    // SAFETY: per the contract.
+    let runtime_data = unsafe { read_param_string(base, normalized, pp.RuntimeData, mode) }?;
+
+    // Capture environment block (double-NUL-terminated UTF-16).
+    let mut environment = Vec::new();
+    if !pp.Environment.is_null() {
+        let env_addr = if normalized || pp.Environment.addr() > 0x10000 {
+            pp.Environment.addr()
+        } else {
+            base.wrapping_add(pp.Environment.addr())
+        };
+        let env_ptr = core::ptr::with_exposed_provenance::<u16>(env_addr);
+        if pp.EnvironmentSize > 0 && pp.EnvironmentSize <= 256 * 1024 {
+            let bytes_len = pp.EnvironmentSize & !1;
+            // SAFETY: per the contract.
+            let raw = unsafe { capture::capture_bytes(env_ptr.cast::<u8>(), bytes_len, mode) }?;
+            environment.reserve(bytes_len / 2 + 2);
+            for c in raw.as_chunks::<2>().0 {
+                environment.push(u16::from_le_bytes(*c));
+            }
+        } else {
+            // Scan until double-NUL (up to 64 KiB).
+            let mut prev_nul = false;
+            for i in 0..32768usize {
+                // SAFETY: `capture::read` probes user addresses.
+                let ch = unsafe { capture::read(env_ptr.add(i), mode) }?;
+                environment.push(ch);
+                if ch == 0 {
+                    if prev_nul || i == 0 {
+                        break;
+                    }
+                    prev_nul = true;
+                } else {
+                    prev_nul = false;
+                }
+            }
+        }
+        // Guarantee double-NUL termination.
+        if !environment.ends_with(&[0, 0]) {
+            if environment.last() != Some(&0) {
+                environment.push(0);
+            }
+            environment.push(0);
+        }
+    }
+
+    Ok(Some(CapturedParams {
+        image_path,
+        command_line,
+        current_dir,
+        dll_path,
+        window_title,
+        desktop_info,
+        shell_info,
+        runtime_data,
+        environment,
+        std_input: pp.StandardInput,
+        std_output: pp.StandardOutput,
+        std_error: pp.StandardError,
+        console_handle: pp.ConsoleHandle,
+        console_flags: pp.ConsoleFlags,
+        window_flags: pp.WindowFlags,
+        show_window_flags: pp.ShowWindowFlags,
+    }))
+}
+
+/// `NtCreateUserProcess` (slot 200, 11 args / 7 stack).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtCreateUserProcess(
+    process_handle: *mut *mut c_void,
+    thread_handle: *mut *mut c_void,
+    process_desired_access: u32,
+    thread_desired_access: u32,
+    process_object_attributes: *const OBJECT_ATTRIBUTES,
+    thread_object_attributes: *const OBJECT_ATTRIBUTES,
+    process_flags: u32,
+    thread_flags: u32,
+    process_parameters: *const c_void,
+    create_info: *mut PsCreateInfo,
+    attribute_list: *const c_void,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    let hmode = capture::handle_mode(mode);
+
+    // Capture optional object attributes for handle inheritance / kernel-handle bits.
+    let proc_oa_attrs = if process_object_attributes.is_null() {
+        0
+    } else {
+        // SAFETY: per the contract.
+        match unsafe { capture::capture_object_attributes(process_object_attributes, mode) } {
+            Ok(Some(o)) => o.attributes,
+            Ok(None) => 0,
+            Err(st) => return st,
+        }
+    };
+    let thr_oa_attrs = if thread_object_attributes.is_null() {
+        0
+    } else {
+        // SAFETY: per the contract.
+        match unsafe { capture::capture_object_attributes(thread_object_attributes, mode) } {
+            Ok(Some(o)) => o.attributes,
+            Ok(None) => 0,
+            Err(st) => return st,
+        }
+    };
+
+    // Capture caller's `RTL_USER_PROCESS_PARAMETERS`.
+    // SAFETY: per the contract.
+    let captured_params = match unsafe { capture_process_params(process_parameters, mode) } {
+        Ok(p) => p,
+        Err(st) => return st,
+    };
+
+    // Parse `PS_ATTRIBUTE_LIST`.
+    let mut image_name_nt: Option<String> = None;
+    let mut parent_handle: Option<u64> = None;
+    let mut token_handle: Option<u64> = None;
+    let mut job_handles: Vec<u64> = Vec::new();
+    let mut out_client_id: Option<(usize, usize, *mut usize)> = None;
+    let mut out_teb_addr: Option<(usize, usize, *mut usize)> = None;
+    let mut out_image_info: Option<(usize, usize, *mut usize)> = None;
+
+    if !attribute_list.is_null() {
+        // SAFETY: per the contract.
+        let total_len = match unsafe { capture::read(attribute_list.cast::<usize>(), mode) } {
+            Ok(l) => l,
+            Err(st) => return st,
+        };
+        if total_len < size_of::<usize>() || total_len > 64 * 1024 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let count = (total_len - size_of::<usize>()) / size_of::<PsAttribute>();
+        let arr_base = attribute_list.addr() + size_of::<usize>();
+        for i in 0..count {
+            let entry_ptr = core::ptr::with_exposed_provenance::<PsAttribute>(
+                arr_base + i * size_of::<PsAttribute>(),
+            );
+            // SAFETY: per the contract.
+            let attr = match unsafe { capture::read(entry_ptr, mode) } {
+                Ok(a) => a,
+                Err(st) => return st,
+            };
+            let num = attr.attribute & 0xFFFF;
+            match num {
+                PS_ATTR_IMAGE_NAME => {
+                    if attr.size > 0 && attr.size <= 65536 {
+                        // SAFETY: per the contract.
+                        let bytes = match unsafe {
+                            capture::capture_bytes(
+                                core::ptr::with_exposed_provenance::<u8>(attr.value),
+                                attr.size,
+                                mode,
+                            )
+                        } {
+                            Ok(b) => b,
+                            Err(st) => return st,
+                        };
+                        let units: Vec<u16> = bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes(*c))
+                            .take_while(|&c| c != 0)
+                            .collect();
+                        image_name_nt = Some(String::from_utf16_lossy(&units));
+                    }
+                }
+                PS_ATTR_PARENT_PROCESS => {
+                    if attr.value != 0 {
+                        parent_handle = Some(attr.value as u64);
+                    }
+                }
+                PS_ATTR_TOKEN => {
+                    if attr.value != 0 {
+                        token_handle = Some(attr.value as u64);
+                    }
+                }
+                PS_ATTR_JOB_LIST => {
+                    let n_jobs = attr.size / size_of::<usize>();
+                    if n_jobs > 0 && n_jobs <= 64 && attr.value != 0 {
+                        for j in 0..n_jobs {
+                            let hptr = core::ptr::with_exposed_provenance::<usize>(
+                                attr.value + j * size_of::<usize>(),
+                            );
+                            // SAFETY: per the contract.
+                            let h = match unsafe { capture::read(hptr, mode) } {
+                                Ok(v) => v,
+                                Err(st) => return st,
+                            };
+                            if h != 0 {
+                                job_handles.push(h as u64);
+                            }
+                        }
+                    }
+                }
+                PS_ATTR_CLIENT_ID => {
+                    out_client_id = Some((attr.value, attr.size, attr.return_length));
+                }
+                PS_ATTR_TEB_ADDRESS => {
+                    out_teb_addr = Some((attr.value, attr.size, attr.return_length));
+                }
+                PS_ATTR_IMAGE_INFO => {
+                    out_image_info = Some((attr.value, attr.size, attr.return_length));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Determine image path (prefer `PS_ATTRIBUTE_IMAGE_NAME`, fall back to `ImagePathName`).
+    let image_path = match image_name_nt {
+        Some(p) if !p.is_empty() => p,
+        _ => match captured_params
+            .as_ref()
+            .filter(|p| !p.image_path.is_empty())
+        {
+            Some(p) => {
+                let len = p
+                    .image_path
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(p.image_path.len());
+                String::from_utf16_lossy(&p.image_path[..len])
+            }
+            None => return STATUS_INVALID_PARAMETER,
+        },
+    };
+
+    // Resolve parent process (default: current process).
+    let parent_ref: Option<ObRef> = if let Some(ph) = parent_handle {
+        match handle::reference_for(
+            ph,
+            Some(&raw const object::PROCESS_TYPE),
+            PROCESS_CREATE_PROCESS,
+            hmode,
+        ) {
+            Ok((r, _)) => Some(r),
+            Err(st) => return st,
+        }
+    } else {
+        None
+    };
+    let parent_ptr = parent_ref
+        .as_ref()
+        .map_or_else(|| process::PsGetCurrentProcess().cast::<u8>(), ObRef::body);
+
+    // Resolve optional explicit primary token (requires `TOKEN_ASSIGN_PRIMARY`,
+    // `TokenType::Primary`, and `SeAssignPrimaryTokenPrivilege` in `UserMode`).
+    let token_ref: Option<ObRef> = if let Some(th) = token_handle {
+        let (r, _) = match handle::reference_for(
+            th,
+            Some(&raw const object::TOKEN_TYPE),
+            TOKEN_ASSIGN_PRIMARY,
+            hmode,
+        ) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
+        // SAFETY: `r` is a live `TOKEN_TYPE` object.
+        if unsafe { crate::se::token::of(r.body()).token_type } != nk_se::token::TokenType::Primary
+        {
+            return STATUS_BAD_TOKEN_TYPE;
+        }
+        let priv_ok = crate::se::access::SeSinglePrivilegeCheck(
+            nk_ntabi::se::LUID {
+                LowPart: nk_se::token::SE_ASSIGNPRIMARYTOKEN_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            mode,
+        );
+        if priv_ok == 0 {
+            return STATUS_PRIVILEGE_NOT_HELD;
+        }
+        Some(r)
+    } else {
+        None
+    };
+
+    // Resolve optional job list before creating the process.
+    let mut job_refs: Vec<ObRef> = Vec::new();
+    for jh in job_handles {
+        match handle::reference_for(
+            jh,
+            Some(&raw const object::JOB_TYPE),
+            JOB_OBJECT_ASSIGN_PROCESS,
+            hmode,
+        ) {
+            Ok((r, _)) => job_refs.push(r),
+            Err(st) => return st,
+        }
+    }
+
+    // Determine initial session ID (explicit token's session, else parent's session).
+    let initial_session_id = if let Some(ref tr) = token_ref {
+        // SAFETY: `tr` is a live `TOKEN_TYPE` object.
+        unsafe { crate::se::token::get_session_id(tr.body()) }
+    } else {
+        // SAFETY: `parent_ptr` is a live `EPROCESS`.
+        unsafe { process::PsGetProcessSessionId(parent_ptr.cast()) }
+    };
+
+    let inherit_handles = (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES) != 0;
+    // SAFETY: `parent_ptr` is live.
+    let (proc_ref, params_va) = match unsafe {
+        user::create_process_with_params(
+            &image_path,
+            captured_params.as_ref(),
+            parent_ptr,
+            inherit_handles,
+            initial_session_id,
+        )
+    } {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+
+    let caller_suspended = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
+
+    // Run all post-creation setup with the initial thread suspended so any
+    // failure (job assignment, bad output pointers, handle allocation) can roll
+    // back cleanly without leaving a runnable or job-attached orphan process.
+    let setup_res = (|| -> Result<ObRef, NTSTATUS> {
+        // Apply cloned explicit primary token if passed via `PS_ATTRIBUTE_TOKEN`.
+        if let Some(tr) = token_ref {
+            // SAFETY: `tr` is a live `TOKEN_TYPE` object.
+            let Some(dup_ptr) = (unsafe {
+                crate::se::token::duplicate(tr.body(), nk_se::token::TokenType::Primary, 0, false)
+            }) else {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            };
+            // SAFETY: `duplicate` returned one owned reference.
+            let dup_ref = unsafe { ObRef::adopt(dup_ptr) };
+            // SAFETY: `proc_ref` and `dup_ref` are live before any thread runs.
+            unsafe { process::replace_primary_token(proc_ref.body(), dup_ref) };
+        }
+        // Bind process to its session record.
+        if initial_session_id != 0 {
+            // SAFETY: `proc_ref` is live.
+            let st = unsafe { session::set_process_session(proc_ref.body(), initial_session_id) };
+            if !nt_success(st) {
+                return Err(st);
+            }
+        }
+
+        // Assign process to any requested jobs (or inherit parent's job if none listed).
+        if let Some(first_job) = job_refs.first() {
+            // SAFETY: both `first_job` and `proc_ref` are live.
+            let st = unsafe { job::assign_process(first_job.body(), proc_ref.body()) };
+            if !nt_success(st) {
+                return Err(st);
+            }
+        } else {
+            // SAFETY: `parent_ptr` is live.
+            let parent_job = unsafe { process::PsGetProcessJob(parent_ptr.cast()) };
+            if !parent_job.is_null() {
+                // SAFETY: `parent_job` is live while `parent_ptr` is live.
+                if let Some(jr) = unsafe { ObRef::try_new(parent_job.cast()) } {
+                    // SAFETY: both `jr` and `proc_ref` are live.
+                    let st = unsafe { job::assign_process(jr.body(), proc_ref.body()) };
+                    if !nt_success(st) {
+                        return Err(st);
+                    }
+                }
+            }
+        }
+
+        // Always create the initial user thread suspended; resume only after
+        // every output buffer and handle has succeeded.
+        // SAFETY: `proc_ref` is a live user process.
+        let (entry, peb_va, stack_reserve, stack_commit, image_info) =
+            match unsafe { process::user_state(proc_ref.body()) } {
+                Some(s) => (
+                    s.entry_va,
+                    s.peb_va,
+                    s.image_info.MaximumStackSize,
+                    s.image_info.CommittedStackSize,
+                    s.image_info,
+                ),
+                None => return Err(STATUS_UNSUCCESSFUL),
+            };
+        // SAFETY: `proc_ref` is live.
+        let th_ref = unsafe {
+            user::create_thread(
+                proc_ref.body(),
+                entry,
+                peb_va,
+                stack_reserve,
+                stack_commit,
+                true,
+                true,
+            )
+        }?;
+
+        // Read child PID, TID, and TEB VA for output attributes.
+        // SAFETY: `proc_ref` and `th_ref` are live.
+        let (child_pid, child_tid, teb_va) = unsafe {
+            let pid = process::PsGetProcessId(proc_ref.body().cast());
+            let real_tid = crate::ke::thread::object_field::<[u64; 2]>(
+                th_ref.body().cast(),
+                nk_ntabi::thread::CID,
+            )
+            .read()[1];
+            let teb = process::PsGetThreadTeb(th_ref.body().cast());
+            (
+                pid,
+                core::ptr::with_exposed_provenance_mut::<c_void>(real_tid as usize),
+                teb,
+            )
+        };
+
+        // Populate output attributes, propagating copy-out faults.
+        if let Some((addr, size, ret_len)) = out_client_id
+            && addr != 0
+            && size >= size_of::<CLIENT_ID>()
+        {
+            let cid = CLIENT_ID {
+                UniqueProcess: child_pid,
+                UniqueThread: child_tid,
+            };
+            // SAFETY: per the contract.
+            unsafe {
+                capture::write(
+                    core::ptr::with_exposed_provenance_mut::<CLIENT_ID>(addr),
+                    cid,
+                    mode,
+                )
+            }?;
+            if !ret_len.is_null() {
+                // SAFETY: per the contract.
+                unsafe { capture::write(ret_len, size_of::<CLIENT_ID>(), mode) }?;
+            }
+        }
+        if let Some((addr, size, ret_len)) = out_teb_addr
+            && addr != 0
+            && size >= size_of::<*mut c_void>()
+        {
+            // SAFETY: per the contract.
+            unsafe {
+                capture::write(
+                    core::ptr::with_exposed_provenance_mut::<*mut c_void>(addr),
+                    teb_va,
+                    mode,
+                )
+            }?;
+            if !ret_len.is_null() {
+                // SAFETY: per the contract.
+                unsafe { capture::write(ret_len, size_of::<*mut c_void>(), mode) }?;
+            }
+        }
+        if let Some((addr, size, ret_len)) = out_image_info
+            && addr != 0
+            && size >= size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>()
+        {
+            // SAFETY: per the contract.
+            unsafe {
+                capture::write(
+                    core::ptr::with_exposed_provenance_mut::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(
+                        addr,
+                    ),
+                    image_info,
+                    mode,
+                )
+            }?;
+            if !ret_len.is_null() {
+                // SAFETY: per the contract.
+                unsafe {
+                    capture::write(
+                        ret_len,
+                        size_of::<nk_ntabi::mm::SECTION_IMAGE_INFORMATION>(),
+                        mode,
+                    )
+                }?;
+            }
+        }
+
+        // Populate `PS_CREATE_INFO` output fields.
+        if !create_info.is_null() {
+            let out_ci = PsCreateInfo {
+                size: size_of::<PsCreateInfo>(),
+                state: PS_CREATE_SUCCESS,
+                _pad0: 0,
+                output_flags: 0,
+                additional_file_access: 0,
+                file_handle: core::ptr::null_mut(),
+                section_handle: core::ptr::null_mut(),
+                user_process_parameters_native: params_va,
+                user_process_parameters_wow64: 0,
+                current_parameter_flags: 0,
+                peb_address_native: peb_va,
+                peb_address_wow64: 0,
+                _pad1: 0,
+                manifest_address: 0,
+                manifest_size: 0,
+                _pad2: 0,
+            };
+            // SAFETY: per the contract.
+            unsafe { capture::write(create_info, out_ci, mode) }?;
+        }
+
+        // Open handles to the new process and thread in the caller's handle table.
+        let p_kh = !capture::is_user(mode) || (proc_oa_attrs & OBJ_KERNEL_HANDLE) != 0;
+        let t_kh = !capture::is_user(mode) || (thr_oa_attrs & OBJ_KERNEL_HANDLE) != 0;
+        let p_acc = if process_desired_access == 0 {
+            PROCESS_ALL_ACCESS
+        } else {
+            process_desired_access
+        };
+        let t_acc = if thread_desired_access == 0 {
+            THREAD_ALL_ACCESS
+        } else {
+            thread_desired_access
+        };
+        // SAFETY: `proc_ref` keeps the process alive.
+        let ph = unsafe {
+            handle::open_with(
+                proc_ref.body(),
+                p_acc,
+                Attributes {
+                    inherit: (proc_oa_attrs & OBJ_INHERIT) != 0,
+                    protect_from_close: false,
+                },
+                p_kh,
+            )
+        }?;
+        // SAFETY: `th_ref` keeps the thread alive.
+        let th = match unsafe {
+            handle::open_with(
+                th_ref.body(),
+                t_acc,
+                Attributes {
+                    inherit: (thr_oa_attrs & OBJ_INHERIT) != 0,
+                    protect_from_close: false,
+                },
+                t_kh,
+            )
+        } {
+            Ok(h) => h,
+            Err(st) => {
+                let _ = handle::close_for(ph, hmode);
+                return Err(st);
+            }
+        };
+
+        // SAFETY: per the contract.
+        let wr_p = unsafe { capture::write(process_handle, ph as *mut c_void, mode) };
+        // SAFETY: per the contract.
+        let wr_t = unsafe { capture::write(thread_handle, th as *mut c_void, mode) };
+        if let Err(st) = wr_p.and(wr_t) {
+            let _ = handle::close_for(ph, hmode);
+            let _ = handle::close_for(th, hmode);
+            return Err(st);
+        }
+
+        Ok(th_ref)
+    })();
+
+    let th_ref = match setup_res {
+        Ok(t) => t,
+        Err(st) => {
+            // Roll back the partially created process: terminate/reap the
+            // suspended initial thread, close child handles, and detach jobs.
+            // SAFETY: `proc_ref` is a live non-System `EPROCESS`.
+            unsafe { user::mark_process_terminated(proc_ref.body(), STATUS_CANCELLED) };
+            return st;
+        }
+    };
+
+    if !caller_suspended {
+        // SAFETY: `th_ref` is a live suspended `ETHREAD`.
+        unsafe { crate::ke::thread::resume_thread(th_ref.body().cast()) };
+    }
+    STATUS_SUCCESS
+}

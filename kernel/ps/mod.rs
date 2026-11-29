@@ -6,9 +6,12 @@
 #![allow(non_snake_case)]
 
 pub mod cid;
+pub mod create;
 pub mod info;
+pub mod job;
 pub mod notify;
 pub mod process;
+pub mod session;
 pub mod silo;
 pub mod sysdll;
 pub mod user;

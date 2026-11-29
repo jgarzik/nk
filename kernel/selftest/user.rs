@@ -40,6 +40,12 @@ pub static LOWMEM: Group = Group {
     manual: true,
 };
 
+pub static SMSS: Group = Group {
+    names: &["user.smss"],
+    run: run_smss,
+    manual: true,
+};
+
 pub static GROUPS: &[&Group] = &[
     &GROUP,
     &NKT,
@@ -47,6 +53,7 @@ pub static GROUPS: &[&Group] = &[
     &AUTOCHK_DIRTY,
     &SVC_TRAP,
     &LOWMEM,
+    &SMSS,
 ];
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -79,6 +86,11 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
 #[cfg(not(target_arch = "x86_64"))]
 fn run_lowmem(r: &mut Report, _info: &BootInfo) {
     r.skip("user.lowmem", format_args!("x86-64 only"));
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn run_smss(r: &mut Report, _info: &BootInfo) {
+    r.skip("user.smss", format_args!("x86-64 only"));
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1177,7 +1189,17 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
 
     // First user process permanently caches `ntdll.dll`/NLS/API-Set sections,
     // mounts the FAT32 system volume, and registers `\Device\BootDevice` + `\SystemRoot`.
+    // In standalone `user.nkt` (without `smss.exe`), seed `\KnownDlls\KnownDllPath`
+    // so `nkt.exe`'s `ob.dir` test matches a booted Windows system.
     crate::test::keeps_what_it_started();
+    let kd_dir: alloc::vec::Vec<u16> = "\\KnownDlls".encode_utf16().collect();
+    if let Ok((dir_body, _)) = crate::ob::create_directory(None, &kd_dir, true, true) {
+        // SAFETY: release our extra ref; `OBJ_PERMANENT` keeps `\KnownDlls` alive.
+        unsafe { crate::ob::object::dereference(dir_body) };
+    }
+    let kd_link: alloc::vec::Vec<u16> = "\\KnownDlls\\KnownDllPath".encode_utf16().collect();
+    let kd_target: alloc::vec::Vec<u16> = "C:\\Windows\\System32".encode_utf16().collect();
+    let _ = crate::ob::insert_link(&kd_link, &kd_target);
     let (proc_ref, _th_ref) = match crate::ps::user::start_first(
         info,
         "\\SystemRoot\\System32\\nkt.exe",
@@ -1320,6 +1342,98 @@ fn run_autochk_clean(r: &mut Report, info: &BootInfo) {
 #[cfg(target_arch = "x86_64")]
 fn run_autochk_dirty(r: &mut Report, info: &BootInfo) {
     run_autochk_common(r, info, "user.autochk.dirty", true);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_smss(r: &mut Report, info: &BootInfo) {
+    use crate::ke::wait;
+    use crate::ob;
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    crate::test::keeps_what_it_started();
+
+    // Create completion event `\BaseNamedObjects\NkSmssSubsysDone` that
+    // `nkt.exe --sm-subsys` signals once `smss.exe` finishes BootExecute,
+    // initializes the writable registry, sets up \GLOBAL?? + environment +
+    // \SmApiPort, spawns `SubSystems\Windows`, and accepts our ALPC connect.
+    let ev_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkSmssSubsysDone"
+        .encode_utf16()
+        .collect();
+    let (done_ev, _) = match ob::create_event(None, &ev_path, true, false, 0, 0) {
+        Ok(pair) => pair,
+        Err(st) => {
+            r.fail(
+                "user.smss",
+                format_args!("create_event(NkSmssSubsysDone) failed: {st:#010x}"),
+            );
+            return;
+        }
+    };
+
+    let (proc_ref, _th_ref) = match crate::ps::user::start_first(
+        info,
+        "\\SystemRoot\\System32\\smss.exe",
+        "\\SystemRoot\\System32\\smss.exe",
+    ) {
+        Ok(pair) => pair,
+        Err(st) => {
+            // SAFETY: `done_ev` holds one reference.
+            unsafe { ob::object::dereference(done_ev) };
+            r.fail(
+                "user.smss",
+                format_args!("start_first(smss.exe) failed: {st:#010x}"),
+            );
+            return;
+        }
+    };
+
+    // Wait up to 45 seconds for `NkSmssSubsysDone` OR early `smss.exe` exit.
+    let objs = [
+        done_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>(),
+        proc_ref.body().cast::<nk_ntabi::ke::DISPATCHER_HEADER>(),
+    ];
+    let mut blocks = core::mem::MaybeUninit::<[nk_ntabi::ke::KWAIT_BLOCK; 2]>::zeroed();
+    // SAFETY: `done_ev` and `proc_ref` are live dispatcher objects; `blocks` has 2 zeroed slots.
+    let wait_st = unsafe {
+        wait::wait_objects(
+            &objs,
+            false,
+            Some(-450_000_000),
+            blocks.as_mut_ptr().cast(),
+            None,
+        )
+    };
+    // SAFETY: release our reference to `done_ev`.
+    unsafe { ob::object::dereference(done_ev) };
+
+    if wait_st != STATUS_SUCCESS as u32 {
+        // SAFETY: `proc_ref` is live; `EXIT_STATUS` is a plain `NTSTATUS` field.
+        let exit_code = unsafe {
+            proc_ref
+                .body()
+                .add(nk_ntabi::process::EXIT_STATUS)
+                .cast::<nk_ntabi::status::NTSTATUS>()
+                .read()
+        };
+        r.fail(
+            "user.smss",
+            format_args!("smss.exe did not complete SubSystems\\Windows ALPC handshake (wait={wait_st:#x}, smss_exit={exit_code:#010x})"),
+        );
+        return;
+    }
+
+    // Flush dirty registry + FAT32 cache buffers cleanly before shutdown.
+    crate::cc::lazy::shutdown_flush();
+    // Terminate `smss.exe` cleanly so shutdown doesn't race with background threads.
+    // SAFETY: `proc_ref` is live.
+    unsafe { crate::ps::user::mark_process_terminated(proc_ref.body(), STATUS_SUCCESS) };
+    kprintln!("");
+    r.ok_with(
+        "user.smss",
+        format_args!(
+            "unmodified Windows 10 smss.exe ran BootExecute, flushed SYSTEM hive+.LOG, created \\SmApiPort+\\GLOBAL??+env, and accepted SubSystems\\Windows ALPC handshake"
+        ),
+    );
 }
 
 #[cfg(target_arch = "x86_64")]

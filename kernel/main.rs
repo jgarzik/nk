@@ -11,6 +11,7 @@ extern crate alloc;
 
 #[macro_use]
 mod kd;
+mod alpc;
 mod arch;
 mod cc;
 mod cm;

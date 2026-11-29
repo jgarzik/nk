@@ -55,4 +55,11 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, ob::event::ZwWaitForSingleObject),
     export!(Partial, ob::directory::ZwCreateDirectoryObject),
     export!(Partial, ob::directory::ZwMakeTemporaryObject),
+    export!(Implemented, ob::object::ObDereferenceObjectDeferDelete),
+    export!(Implemented, ob::handle::ObFindHandleForObject),
+    export!(Implemented, ob::ObOpenObjectByName),
+    export!(Partial, ob::directory::NtDuplicateObject),
+    export!(Partial, crate::svc::zw::ZwDuplicateObject),
+    export!(Implemented, crate::svc::zw::ZwOpenSymbolicLinkObject),
+    export!(Implemented, crate::svc::zw::ZwQuerySymbolicLinkObject),
 ];

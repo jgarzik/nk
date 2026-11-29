@@ -25,8 +25,13 @@ use crate::export::State;
 use crate::kd;
 use crate::ke::thread::PreviousModeGuard;
 use core::ffi::c_void;
+use nk_ntabi::alpc::{
+    ALPC_CONTEXT_ATTR, ALPC_DATA_VIEW_ATTR, ALPC_MESSAGE_ATTRIBUTES, ALPC_PORT_ATTRIBUTES,
+    ALPC_SECURITY_ATTR, PORT_MESSAGE, PORT_VIEW, REMOTE_PORT_VIEW,
+};
 use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_SYSTEM_SERVICE};
 
 include!(concat!(env!("OUT_DIR"), "/svc_table.rs"));
@@ -267,6 +272,61 @@ register_services! {
     );
     safe Implemented, NtDeleteKey => crate::cm::NtDeleteKey, ZwDeleteKey(
         key_handle: *mut c_void,
+    );
+    safe Implemented, NtFlushKey => crate::cm::hive::NtFlushKey, ZwFlushKey(
+        key_handle: *mut c_void,
+    );
+    safe Implemented, NtInitializeRegistry => crate::cm::hive::NtInitializeRegistry, ZwInitializeRegistry(
+        boot_condition: u16,
+    );
+    unsafe Implemented, NtLoadKey => crate::cm::hive::NtLoadKey, ZwLoadKey(
+        target_key: *const OBJECT_ATTRIBUTES,
+        source_file: *const OBJECT_ATTRIBUTES,
+    );
+    unsafe Implemented, NtLoadKey2 => crate::cm::hive::NtLoadKey2, ZwLoadKey2(
+        target_key: *const OBJECT_ATTRIBUTES,
+        source_file: *const OBJECT_ATTRIBUTES,
+        flags: u32,
+    );
+    unsafe Implemented, NtLoadKeyEx => crate::cm::hive::NtLoadKeyEx, ZwLoadKeyEx(
+        target_key: *const OBJECT_ATTRIBUTES,
+        source_file: *const OBJECT_ATTRIBUTES,
+        flags: u32,
+        trust_class_key: *mut c_void,
+        event: *mut c_void,
+        desired_access: u32,
+        root_handle: *mut *mut c_void,
+        io_status: *mut c_void,
+    );
+    unsafe Implemented, NtLoadKey3 => crate::cm::hive::NtLoadKey3, ZwLoadKey3(
+        target_key: *const OBJECT_ATTRIBUTES,
+        source_file: *const OBJECT_ATTRIBUTES,
+        flags: u32,
+        load_parameters: *const c_void,
+        load_parameter_count: u32,
+        desired_access: u32,
+        root_handle: *mut *mut c_void,
+        reserved: u32,
+    );
+    safe Implemented, NtSaveKey => crate::cm::hive::NtSaveKey, ZwSaveKey(
+        key_handle: *mut c_void,
+        file_handle: *mut c_void,
+    );
+    safe Implemented, NtSaveKeyEx => crate::cm::hive::NtSaveKeyEx, ZwSaveKeyEx(
+        key_handle: *mut c_void,
+        file_handle: *mut c_void,
+        format: u32,
+    );
+    unsafe Implemented, NtUnloadKey => crate::cm::hive::NtUnloadKey, ZwUnloadKey(
+        target_key: *const OBJECT_ATTRIBUTES,
+    );
+    unsafe Implemented, NtUnloadKey2 => crate::cm::hive::NtUnloadKey2, ZwUnloadKey2(
+        target_key: *const OBJECT_ATTRIBUTES,
+        flags: u32,
+    );
+    unsafe Implemented, NtUnloadKeyEx => crate::cm::hive::NtUnloadKeyEx, ZwUnloadKeyEx(
+        target_key: *const OBJECT_ATTRIBUTES,
+        event: *mut c_void,
     );
     unsafe Implemented, NtDeleteValueKey => crate::cm::NtDeleteValueKey, ZwDeleteValueKey(
         key_handle: *mut c_void,
@@ -1093,6 +1153,279 @@ register_services! {
         fields: *const c_void,
     );
     safe Implemented, NtSerializeBoot => crate::ps::info::NtSerializeBoot, ZwSerializeBoot();
+
+    // ALPC and legacy LPC (`kernel/alpc`)
+    unsafe Implemented, NtAlpcCreatePort => crate::alpc::NtAlpcCreatePort, ZwAlpcCreatePort(
+        port_handle: *mut *mut c_void,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        port_attributes: *const ALPC_PORT_ATTRIBUTES,
+    );
+    unsafe Implemented, NtAlpcConnectPort => crate::alpc::NtAlpcConnectPort, ZwAlpcConnectPort(
+        port_handle: *mut *mut c_void,
+        port_name: *const UNICODE_STRING,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        port_attributes: *const ALPC_PORT_ATTRIBUTES,
+        flags: u32,
+        required_server_sid: *const c_void,
+        connection_message: *mut PORT_MESSAGE,
+        buffer_length: *mut usize,
+        out_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
+        in_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
+        timeout: *const i64,
+    );
+    unsafe Implemented, NtAlpcConnectPortEx => crate::alpc::NtAlpcConnectPortEx, ZwAlpcConnectPortEx(
+        port_handle: *mut *mut c_void,
+        connection_port_oa: *const OBJECT_ATTRIBUTES,
+        client_port_oa: *const OBJECT_ATTRIBUTES,
+        port_attributes: *const ALPC_PORT_ATTRIBUTES,
+        flags: u32,
+        server_security_requirements: *const c_void,
+        connection_message: *mut PORT_MESSAGE,
+        buffer_length: *mut usize,
+        out_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
+        in_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
+        timeout: *const i64,
+    );
+    unsafe Implemented, NtAlpcAcceptConnectPort => crate::alpc::NtAlpcAcceptConnectPort, ZwAlpcAcceptConnectPort(
+        port_handle: *mut *mut c_void,
+        connection_port_handle: *mut c_void,
+        flags: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        port_attributes: *const ALPC_PORT_ATTRIBUTES,
+        port_context: *mut c_void,
+        connection_request: *const PORT_MESSAGE,
+        connection_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
+        accept_connection: u8,
+    );
+    unsafe Implemented, NtAlpcSendWaitReceivePort => crate::alpc::NtAlpcSendWaitReceivePort, ZwAlpcSendWaitReceivePort(
+        port_handle: *mut c_void,
+        flags: u32,
+        send_message: *const PORT_MESSAGE,
+        send_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
+        receive_message: *mut PORT_MESSAGE,
+        buffer_length: *mut usize,
+        receive_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES,
+        timeout: *const i64,
+    );
+    safe Implemented, NtAlpcDisconnectPort => crate::alpc::NtAlpcDisconnectPort, ZwAlpcDisconnectPort(
+        port_handle: *mut c_void,
+        flags: u32,
+    );
+    unsafe Implemented, NtAlpcCancelMessage => crate::alpc::NtAlpcCancelMessage, ZwAlpcCancelMessage(
+        port_handle: *mut c_void,
+        flags: u32,
+        message_context: *mut ALPC_CONTEXT_ATTR,
+    );
+    unsafe Implemented, NtAlpcSetInformation => crate::alpc::NtAlpcSetInformation, ZwAlpcSetInformation(
+        port_handle: *mut c_void,
+        port_information_class: u32,
+        port_information: *const c_void,
+        length: u32,
+    );
+    unsafe Implemented, NtAlpcQueryInformation => crate::alpc::NtAlpcQueryInformation, ZwAlpcQueryInformation(
+        port_handle: *mut c_void,
+        port_information_class: u32,
+        port_information: *mut c_void,
+        length: u32,
+        return_length: *mut u32,
+    );
+    unsafe Implemented, NtAlpcQueryInformationMessage => crate::alpc::NtAlpcQueryInformationMessage, ZwAlpcQueryInformationMessage(
+        port_handle: *mut c_void,
+        port_message: *const PORT_MESSAGE,
+        message_information_class: u32,
+        message_information: *mut c_void,
+        length: u32,
+        return_length: *mut u32,
+    );
+    unsafe Implemented, NtAlpcCreatePortSection => crate::alpc::NtAlpcCreatePortSection, ZwAlpcCreatePortSection(
+        port_handle: *mut c_void,
+        flags: u32,
+        section_handle: *mut c_void,
+        section_size: usize,
+        alpc_section_handle: *mut *mut c_void,
+        actual_section_size: *mut usize,
+    );
+    safe Implemented, NtAlpcDeletePortSection => crate::alpc::NtAlpcDeletePortSection, ZwAlpcDeletePortSection(
+        port_handle: *mut c_void,
+        flags: u32,
+        section_handle: *mut c_void,
+    );
+    unsafe Implemented, NtAlpcCreateSectionView => crate::alpc::NtAlpcCreateSectionView, ZwAlpcCreateSectionView(
+        port_handle: *mut c_void,
+        flags: u32,
+        view_attributes: *mut ALPC_DATA_VIEW_ATTR,
+    );
+    safe Implemented, NtAlpcDeleteSectionView => crate::alpc::NtAlpcDeleteSectionView, ZwAlpcDeleteSectionView(
+        port_handle: *mut c_void,
+        flags: u32,
+        view_base: *mut c_void,
+    );
+    unsafe Implemented, NtAlpcCreateResourceReserve => crate::alpc::NtAlpcCreateResourceReserve, ZwAlpcCreateResourceReserve(
+        port_handle: *mut c_void,
+        flags: u32,
+        message_size: usize,
+        resource_id: *mut *mut c_void,
+    );
+    safe Implemented, NtAlpcDeleteResourceReserve => crate::alpc::NtAlpcDeleteResourceReserve, ZwAlpcDeleteResourceReserve(
+        port_handle: *mut c_void,
+        flags: u32,
+        resource_id: *mut c_void,
+    );
+    unsafe Implemented, NtAlpcCreateSecurityContext => crate::alpc::NtAlpcCreateSecurityContext, ZwAlpcCreateSecurityContext(
+        port_handle: *mut c_void,
+        flags: u32,
+        security_attribute: *mut ALPC_SECURITY_ATTR,
+    );
+    safe Implemented, NtAlpcDeleteSecurityContext => crate::alpc::NtAlpcDeleteSecurityContext, ZwAlpcDeleteSecurityContext(
+        port_handle: *mut c_void,
+        flags: u32,
+        context_handle: *mut c_void,
+    );
+    safe Implemented, NtAlpcRevokeSecurityContext => crate::alpc::NtAlpcRevokeSecurityContext, ZwAlpcRevokeSecurityContext(
+        port_handle: *mut c_void,
+        flags: u32,
+        context_handle: *mut c_void,
+    );
+    unsafe Implemented, NtAlpcImpersonateClientOfPort => crate::alpc::NtAlpcImpersonateClientOfPort, ZwAlpcImpersonateClientOfPort(
+        port_handle: *mut c_void,
+        message: *const PORT_MESSAGE,
+        flags: u32,
+    );
+    unsafe Implemented, NtAlpcImpersonateClientContainerOfPort => crate::alpc::NtAlpcImpersonateClientContainerOfPort, ZwAlpcImpersonateClientContainerOfPort(
+        port_handle: *mut c_void,
+        message: *const PORT_MESSAGE,
+        flags: u32,
+    );
+    unsafe Implemented, NtAlpcOpenSenderProcess => crate::alpc::NtAlpcOpenSenderProcess, ZwAlpcOpenSenderProcess(
+        process_handle: *mut *mut c_void,
+        port_handle: *mut c_void,
+        port_message: *const PORT_MESSAGE,
+        flags: u32,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+    );
+    unsafe Implemented, NtAlpcOpenSenderThread => crate::alpc::NtAlpcOpenSenderThread, ZwAlpcOpenSenderThread(
+        thread_handle: *mut *mut c_void,
+        port_handle: *mut c_void,
+        port_message: *const PORT_MESSAGE,
+        flags: u32,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+    );
+    unsafe Implemented, NtConnectPort => crate::alpc::NtConnectPort, ZwConnectPort(
+        port_handle: *mut *mut c_void,
+        port_name: *const UNICODE_STRING,
+        security_qos: *const SECURITY_QUALITY_OF_SERVICE,
+        client_view: *mut PORT_VIEW,
+        server_view: *mut REMOTE_PORT_VIEW,
+        max_message_length: *mut u32,
+        connection_information: *mut u8,
+        connection_information_length: *mut u32,
+    );
+    unsafe Implemented, NtRequestWaitReplyPort => crate::alpc::NtRequestWaitReplyPort, ZwRequestWaitReplyPort(
+        port_handle: *mut c_void,
+        request_message: *const PORT_MESSAGE,
+        reply_message: *mut PORT_MESSAGE,
+    );
+    unsafe Implemented, NtReplyWaitReceivePort => crate::alpc::NtReplyWaitReceivePort, ZwReplyWaitReceivePort(
+        port_handle: *mut c_void,
+        port_context: *mut *mut c_void,
+        reply_message: *const PORT_MESSAGE,
+        receive_message: *mut PORT_MESSAGE,
+    );
+    unsafe Implemented, NtReplyWaitReceivePortEx => crate::alpc::NtReplyWaitReceivePortEx, ZwReplyWaitReceivePortEx(
+        port_handle: *mut c_void,
+        port_context: *mut *mut c_void,
+        reply_message: *const PORT_MESSAGE,
+        receive_message: *mut PORT_MESSAGE,
+        timeout: *const i64,
+    );
+    unsafe Implemented, NtAcceptConnectPort => crate::alpc::NtAcceptConnectPort, ZwAcceptConnectPort(
+        port_handle: *mut *mut c_void,
+        port_context: *mut c_void,
+        connection_request: *const PORT_MESSAGE,
+        accept_connection: u8,
+        server_view: *mut PORT_VIEW,
+        client_view: *mut REMOTE_PORT_VIEW,
+    );
+    safe Implemented, NtCompleteConnectPort => crate::alpc::NtCompleteConnectPort, ZwCompleteConnectPort(
+        port_handle: *mut c_void,
+    );
+
+    // Job objects (`kernel/ps/job.rs`) and token setters (`kernel/se/zwtoken.rs`)
+    unsafe Implemented, NtCreateJobObject => crate::ps::job::NtCreateJobObject, ZwCreateJobObject(
+        job_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+    );
+    unsafe Implemented, NtOpenJobObject => crate::ps::job::NtOpenJobObject, ZwOpenJobObject(
+        job_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+    );
+    safe Implemented, NtAssignProcessToJobObject => crate::ps::job::NtAssignProcessToJobObject, ZwAssignProcessToJobObject(
+        job_handle: *mut c_void,
+        process_handle: *mut c_void,
+    );
+    unsafe Implemented, NtQueryInformationJobObject => crate::ps::job::NtQueryInformationJobObject, ZwQueryInformationJobObject(
+        job_handle: *mut c_void,
+        info_class: u32,
+        info: *mut u8,
+        length: u32,
+        return_length: *mut u32,
+    );
+    unsafe Implemented, NtSetInformationJobObject => crate::ps::job::NtSetInformationJobObject, ZwSetInformationJobObject(
+        job_handle: *mut c_void,
+        info_class: u32,
+        info: *const u8,
+        length: u32,
+    );
+    safe Implemented, NtTerminateJobObject => crate::ps::job::NtTerminateJobObject, ZwTerminateJobObject(
+        job_handle: *mut c_void,
+        exit_status: NTSTATUS,
+    );
+    unsafe Partial, NtSetInformationToken => crate::se::zwtoken::NtSetInformationToken, ZwSetInformationToken(
+        token_handle: *mut c_void,
+        token_information_class: u32,
+        token_information: *const u8,
+        token_information_length: u32,
+    );
+
+    // User process creation and session-manager support syscalls
+    unsafe Implemented, NtCreateUserProcess => crate::ps::create::NtCreateUserProcess, ZwCreateUserProcess(
+        process_handle: *mut *mut c_void,
+        thread_handle: *mut *mut c_void,
+        process_desired_access: u32,
+        thread_desired_access: u32,
+        process_object_attributes: *const OBJECT_ATTRIBUTES,
+        thread_object_attributes: *const OBJECT_ATTRIBUTES,
+        process_flags: u32,
+        thread_flags: u32,
+        process_parameters: *const c_void,
+        create_info: *mut crate::ps::create::PsCreateInfo,
+        attribute_list: *const c_void,
+    );
+    unsafe Implemented, NtQueryEvent => crate::ob::event::NtQueryEvent, ZwQueryEvent(
+        event_handle: *mut c_void,
+        event_information_class: u32,
+        event_information: *mut u8,
+        event_information_length: u32,
+        return_length: *mut u32,
+    );
+    safe Implemented, NtCreatePagingFile => crate::mm::vm::NtCreatePagingFile, ZwCreatePagingFile(
+        page_file_name: *const UNICODE_STRING,
+        minimum_size: *const i64,
+        maximum_size: *const i64,
+        priority: u32,
+    );
+    safe Implemented, NtSystemDebugControl => crate::ps::info::NtSystemDebugControl, ZwSystemDebugControl(
+        command: u32,
+        input_buffer: *const c_void,
+        input_buffer_length: u32,
+        output_buffer: *mut c_void,
+        output_buffer_length: u32,
+        return_length: *mut u32,
+    );
     unsafe Implemented, NtAllocateLocallyUniqueId => crate::ps::info::NtAllocateLocallyUniqueId, ZwAllocateLocallyUniqueId(
         luid: *mut u64,
     );
@@ -1297,6 +1630,83 @@ pub fn self_test() -> Result<(), &'static str> {
         };
         if denied != Err(nk_ntabi::status::STATUS_ACCESS_DENIED) {
             return Err("anonymous user-mode check on default device SD was not denied");
+        }
+        // `MAXIMUM_ALLOWED` on an object without a security descriptor (such as
+        // `\REGISTRY`) and in `KernelMode` must resolve to the type's `GenericAll`
+        // rather than leaving the `MAXIMUM_ALLOWED` bit unexpanded.
+        let reg_path: alloc::vec::Vec<u16> = "\\REGISTRY".encode_utf16().collect();
+        let (reg, _) = crate::ob::lookup(None, &reg_path)
+            .map_err(|_| "\\REGISTRY was not found in the namespace")?;
+        let expected_all = crate::ob::object::KEY_TYPE.generic_all();
+        // SAFETY: `reg` holds a reference to `\REGISTRY`.
+        let max_user = unsafe {
+            crate::ob::check_access(reg.body(), nk_se::access::MAXIMUM_ALLOWED, USER_MODE, false)
+        };
+        // SAFETY: `reg` holds a reference to `\REGISTRY`.
+        let max_kern = unsafe {
+            crate::ob::check_access(
+                reg.body(),
+                nk_se::access::MAXIMUM_ALLOWED,
+                KERNEL_MODE,
+                false,
+            )
+        };
+        if max_user != Ok(expected_all) || max_kern != Ok(expected_all) {
+            return Err("MAXIMUM_ALLOWED did not resolve to KEY_TYPE GenericAll");
+        }
+        // Regression test for `ob::insert_named` refcount handling: creating
+        // and closing named ALPC port, Job, and IoCompletion objects must not
+        // double-dereference or trigger REFERENCE_BY_POINTER.
+        let make_oa = |buf: &mut [u16], us: &mut UNICODE_STRING| -> OBJECT_ATTRIBUTES {
+            let bytes = (buf.len() * 2) as u16;
+            *us = UNICODE_STRING {
+                Length: bytes,
+                MaximumLength: bytes,
+                Buffer: buf.as_mut_ptr(),
+            };
+            OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: core::ptr::from_mut(us),
+                Attributes: 0x40, // OBJ_CASE_INSENSITIVE
+                SecurityDescriptor: core::ptr::null_mut(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            }
+        };
+        let mut us = UNICODE_STRING {
+            Length: 0,
+            MaximumLength: 0,
+            Buffer: core::ptr::null_mut(),
+        };
+        let mut port_name: alloc::vec::Vec<u16> =
+            "\\BaseNamedObjects\\NkSvcAlpcRef".encode_utf16().collect();
+        let oa = make_oa(&mut port_name, &mut us);
+        let mut h = core::ptr::null_mut();
+        // SAFETY: valid local `OBJECT_ATTRIBUTES` and output slot.
+        if unsafe { zw::ZwAlpcCreatePort(&raw mut h, &raw const oa, core::ptr::null_mut()) } != 0
+            || zw::ZwClose(h) != 0
+        {
+            return Err("named ALPC port create+close failed");
+        }
+        let mut job_name: alloc::vec::Vec<u16> =
+            "\\BaseNamedObjects\\NkSvcJobRef".encode_utf16().collect();
+        let oa = make_oa(&mut job_name, &mut us);
+        h = core::ptr::null_mut();
+        // SAFETY: valid local `OBJECT_ATTRIBUTES` and output slot.
+        if unsafe { zw::ZwCreateJobObject(&raw mut h, 0x001F_001F, &raw const oa) } != 0
+            || zw::ZwClose(h) != 0
+        {
+            return Err("named Job object create+close failed");
+        }
+        let mut iocp_name: alloc::vec::Vec<u16> =
+            "\\BaseNamedObjects\\NkSvcIocpRef".encode_utf16().collect();
+        let oa = make_oa(&mut iocp_name, &mut us);
+        h = core::ptr::null_mut();
+        // SAFETY: valid local `OBJECT_ATTRIBUTES` and output slot.
+        if unsafe { zw::ZwCreateIoCompletion(&raw mut h, 0x001F_0003, &raw const oa, 0) } != 0
+            || zw::ZwClose(h) != 0
+        {
+            return Err("named IoCompletion create+close failed");
         }
     }
     Ok(())

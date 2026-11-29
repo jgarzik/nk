@@ -906,5 +906,11 @@ pub fn handle_user_fast_fail(frame: &Frame) -> ! {
         thread::exit();
     }
     super::enable_interrupts();
+    kprintln!(
+        "user: __fastfail(int 0x29) rip={:#x} code={:#x} rsp={:#x}",
+        frame.rip,
+        frame.rcx,
+        frame.rsp
+    );
     crate::ps::user::terminate_current_process(STATUS_STACK_BUFFER_OVERRUN as NTSTATUS);
 }

@@ -20,6 +20,7 @@
 #![allow(non_snake_case)]
 
 mod helper;
+pub mod hive;
 pub mod notify;
 mod table;
 
@@ -689,6 +690,9 @@ pub extern "C" fn NtDeleteKey(key_handle: *mut c_void) -> NTSTATUS {
         .ok()
         .map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
     drop(hive);
+    if let Ok(parent) = deleted {
+        hive::mark_dirty(parent);
+    }
     if let Some(met) = met {
         met.tell();
     }
@@ -823,6 +827,9 @@ fn create_below_id(start: KeyId, path: &[u16], class: &[u8]) -> Result<(KeyId, b
     hive.opened(key);
     let met = new.then(|| new_key_seen(&hive, key));
     drop(hive);
+    if new {
+        hive::mark_dirty(key);
+    }
     if let Some(met) = met {
         met.tell();
     }
@@ -840,6 +847,9 @@ fn set_value(key: KeyId, name: &[u16], kind: u32, data: &[u8]) -> NTSTATUS {
         .is_ok()
         .then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
     drop(hive);
+    if set.is_ok() {
+        hive::mark_dirty(key);
+    }
     if let Some(met) = met {
         met.tell();
     }
@@ -860,6 +870,9 @@ fn delete_value_of(key: KeyId, name: &[u16]) -> NTSTATUS {
         .is_ok()
         .then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
     drop(hive);
+    if deleted.is_ok() {
+        hive::mark_dirty(key);
+    }
     if let Some(met) = met {
         met.tell();
     }

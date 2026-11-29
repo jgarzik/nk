@@ -373,4 +373,37 @@ mod tests {
         assert_eq!(import_file(&mut hive, system, &writer.finish(root)), Ok(()));
         assert_eq!(hive.info(system).unwrap().subkeys, 1);
     }
+
+    #[test]
+    fn staged_import_and_graft_leaves_live_tree_clean_on_corrupt_file() {
+        let (mut live, system) = tree();
+        let corrupt = nested(512);
+        let regf_bad = Regf::parse(&corrupt).unwrap();
+        let mut staged_bad = Hive::new();
+        let sr = staged_bad.root().unwrap();
+        assert_eq!(
+            import(&mut staged_bad, sr, &regf_bad),
+            Err(ImportError::File(RegfError::TooDeep))
+        );
+        // Live tree was never touched.
+        assert_eq!(live.info(system).unwrap().subkeys, 0);
+
+        // Now stage a valid hive with values and subkeys and graft onto `system`.
+        let mut writer = Writer::new();
+        let root = writer.key(NIL, "R", true);
+        let child = writer.key(root, "Sub", true);
+        let val = writer.value("Val", true, 4, &42u32.to_le_bytes());
+        writer.values(child, &[val]);
+        writer.subkeys(root, b"li", &[child]);
+        let good = writer.finish(root);
+        let regf_good = Regf::parse(&good).unwrap();
+        let mut staged_good = Hive::new();
+        let sr = staged_good.root().unwrap();
+        assert_eq!(import(&mut staged_good, sr, &regf_good), Ok(()));
+        assert_eq!(live.graft(system, &staged_good, sr), Ok(()));
+        let opened = live.open(system, &w("Sub")).unwrap();
+        let (_, kind, data) = live.value(opened, &w("Val")).unwrap();
+        assert_eq!(kind, 4);
+        assert_eq!(data, &42u32.to_le_bytes());
+    }
 }

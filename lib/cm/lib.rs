@@ -27,6 +27,7 @@ use core::cmp::Ordering;
 mod fixture_tests;
 mod import;
 mod info;
+pub mod log;
 pub mod manifest;
 #[cfg(test)]
 mod manifest_tests;
@@ -35,6 +36,7 @@ pub mod query;
 pub mod regf;
 #[cfg(test)]
 mod regf_tests;
+pub mod save;
 pub mod services;
 #[cfg(test)]
 mod writer;
@@ -282,6 +284,122 @@ impl Hive {
         gone.values = Vec::new();
         gone.class = Vec::new();
         gone.security = Vec::new();
+        Ok(())
+    }
+
+    /// Whether `candidate` is `ancestor` itself or a descendant of `ancestor`.
+    pub fn is_descendant(&self, ancestor: KeyId, candidate: KeyId) -> bool {
+        let Ok(anc) = self.live(ancestor) else {
+            return false;
+        };
+        let Ok(mut cur) = self.live(candidate) else {
+            return false;
+        };
+        loop {
+            if cur == anc {
+                return true;
+            }
+            if cur == 0 {
+                return false;
+            }
+            cur = self.keys[cur].parent;
+        }
+    }
+
+    /// Whether `root` or any key below it currently has an open handle.
+    pub fn subtree_has_open_handles(&self, root: KeyId) -> Result<bool, Error> {
+        let start = self.live(root)?;
+        let mut stack = Vec::new();
+        stack.try_reserve(16).map_err(|_| Error::NoMemory)?;
+        stack.push(start);
+        while let Some(idx) = stack.pop() {
+            if self.keys[idx].open > 0 {
+                return Ok(true);
+            }
+            for &c in &self.keys[idx].children {
+                stack.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                stack.push(c);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Recursively detach and delete `root` and all its descendants (used by
+    /// `NtUnloadKey`). Refuses to unload the registry root (`KeyId(0)`).
+    pub fn remove_subtree(&mut self, root: KeyId, force: bool) -> Result<(), Error> {
+        let start = self.live(root)?;
+        if start == 0 {
+            return Err(Error::HasSubkeys);
+        }
+        if !force && self.subtree_has_open_handles(root)? {
+            return Err(Error::HasSubkeys);
+        }
+        let mut stack = Vec::new();
+        stack.try_reserve(16).map_err(|_| Error::NoMemory)?;
+        stack.push(start);
+        let mut all = Vec::new();
+        while let Some(idx) = stack.pop() {
+            all.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            all.push(idx);
+            for &c in &self.keys[idx].children {
+                stack.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                stack.push(c);
+            }
+        }
+        let parent = self.keys[start].parent;
+        let above = &mut self.keys[parent];
+        above.children.retain(|&child| child != start);
+        above.children.shrink_to_fit();
+        if above.children.is_empty() {
+            above.longest.name = 0;
+            above.longest.class = 0;
+        }
+        for idx in all {
+            let gone = &mut self.keys[idx];
+            gone.deleted = true;
+            gone.children = Vec::new();
+            gone.name = Vec::new();
+            gone.values = Vec::new();
+            gone.class = Vec::new();
+            gone.security = Vec::new();
+        }
+        Ok(())
+    }
+
+    /// Overlay all keys, values, metadata, and security descriptors from a
+    /// pre-validated staging hive `src` (rooted at `src_root`) onto `under`.
+    pub fn graft(&mut self, under: KeyId, src: &Hive, src_root: KeyId) -> Result<(), Error> {
+        let _ = self.live(under)?;
+        let src_start = src.live(src_root)?;
+        self.keys
+            .try_reserve(src.keys.len())
+            .map_err(|_| Error::NoMemory)?;
+
+        let copy_node = |dst_hive: &mut Hive, dst: KeyId, src_key: &Key| -> Result<(), Error> {
+            dst_hive.set_class(dst, &src_key.class)?;
+            dst_hive.set_security(dst, &src_key.security)?;
+            dst_hive.set_last_write(dst, src_key.last_write)?;
+            dst_hive.set_link(dst, src_key.link)?;
+            for val in &src_key.values {
+                dst_hive.set_value(dst, &val.name, val.kind, &val.data)?;
+            }
+            dst_hive.raise_longest(dst, src_key.longest)?;
+            Ok(())
+        };
+
+        copy_node(self, under, &src.keys[src_start])?;
+        let mut stack = Vec::new();
+        stack.try_reserve(16).map_err(|_| Error::NoMemory)?;
+        stack.push((under, src_start));
+        while let Some((dst_parent, src_parent)) = stack.pop() {
+            for &src_child in &src.keys[src_parent].children {
+                let child_key = &src.keys[src_child];
+                let dst_child = self.subkey_or_new(dst_parent, &child_key.name)?;
+                copy_node(self, dst_child, child_key)?;
+                stack.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                stack.push((dst_child, src_child));
+            }
+        }
         Ok(())
     }
 

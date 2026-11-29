@@ -782,7 +782,7 @@ cmdline = "test=neg.protected-close"
 expect = "bugcheck"
 match = "BUGCHECK: 0x00000093 INVALID_KERNEL_HANDLE"
 
-# A routine exported as a trap (kernel/export/trap.rs) stops the system
+# A routine exported as a trap (trap_list! in kernel/export/mod.rs) stops the system
 # naming itself when called through the address an import of it binds to.
 
 [x86_64-neg-trap]
@@ -791,14 +791,14 @@ tier = "gate"
 paths = ["kernel/export/", "kernel/selftest/neg.rs"]
 cmdline = "test=neg.trap"
 expect = "bugcheck"
-match = "BUGCHECK: ZwCreateIoCompletion: NK does not implement this routine"
+match = "BUGCHECK: ZwCreateResourceManager: NK does not implement this routine"
 
 [aarch64-neg-trap]
 arch = "aarch64"
 tier = "gate"
 cmdline = "test=neg.trap"
 expect = "bugcheck"
-match = "BUGCHECK: ZwCreateIoCompletion: NK does not implement this routine"
+match = "BUGCHECK: ZwCreateResourceManager: NK does not implement this routine"
 
 # FsRtlTeardownPerStreamContexts stops the system at a list of contexts
 # whose links do not lead back, as Windows' fast fail does.
@@ -1451,6 +1451,7 @@ cmdline = "test=user.lowmem"
 arch = "x86_64"
 tier = "gate"
 paths = [
+    "kernel/alpc/",
     "kernel/arch/x86_64/",
     "kernel/cm/",
     "kernel/io/",
@@ -1459,6 +1460,7 @@ paths = [
     "kernel/ps/",
     "kernel/se/",
     "kernel/selftest/hardening.rs",
+    "lib/alpc/",
     "lib/mm/pfn.rs",
     "lib/ob/handles.rs",
 ]
@@ -1498,3 +1500,34 @@ cmdline = "test=net.tcpip.boot"
 registry = ["storage", "crypto", "net", "tcpip"]
 nic = "e1000"
 net_peer = "tcpip-peer"
+
+# Phase 8 Session Manager proof: unmodified Windows 10 22H2 smss.exe boots
+# from a disk-backed REGF hive on FAT32, executes BootExecute, flushes the
+# SYSTEM hive with Windows 10 .LOG1/.LOG2 HvLE transaction logs, sets up
+# \SmApiPort + \Sessions\0 + \GLOBAL?? DOS devices + system environment, and
+# spawns nkt.exe --sm-subsys which completes a live \SmApiPort ALPC handshake.
+
+[x86_64-smss]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/alpc/",
+    "kernel/cm/",
+    "kernel/ps/",
+    "kernel/ob/",
+    "kernel/se/",
+    "kernel/svc/",
+    "kernel/selftest/user.rs",
+    "lib/alpc/",
+    "lib/cm/",
+    "lib/ntabi/alpc.rs",
+    "user/nkt/",
+    "fixtures/registry-smss.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+]
+cmdline = "test=user.smss"
+registry = ["storage", "volumes", "mount", "fat", "smss"]
+disk = "ahci"
+disk_image = "fat32-smss-gpt"
+disk_expect = "smss-hive"

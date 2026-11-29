@@ -563,10 +563,13 @@ pub struct WorkerFactory {
     max_threads: AtomicU32,
     total_workers: AtomicU32,
     ready_workers: AtomicU32,
+    waiting_workers: AtomicU32,
+    release_count: AtomicU32,
     pending_workers: AtomicU32,
     binding_count: AtomicU32,
     shutdown: AtomicBool,
     paused: AtomicBool,
+    wake: core::cell::UnsafeCell<nk_ntabi::ke::KEVENT>,
 }
 
 /// `WORKER_FACTORY_TYPE`'s delete procedure.
@@ -677,11 +680,16 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
             }),
             total_workers: AtomicU32::new(0),
             ready_workers: AtomicU32::new(0),
+            waiting_workers: AtomicU32::new(0),
+            release_count: AtomicU32::new(0),
             pending_workers: AtomicU32::new(0),
             binding_count: AtomicU32::new(0),
             shutdown: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            wake: core::cell::UnsafeCell::new(core::mem::zeroed()),
         });
+        let wf = &*body.cast::<WorkerFactory>();
+        crate::ke::wait::KeInitializeEvent(wf.wake.get(), 1 /* SynchronizationEvent */, 0);
     }
     // SAFETY: `body` starts with 1 reference.
     let held = unsafe { ObRef::adopt(body) };
@@ -797,9 +805,9 @@ pub unsafe extern "C" fn NtQueryInformationWorkerFactory(
         thread_minimum: wf.min_threads.load(Ordering::Acquire),
         thread_maximum: wf.max_threads.load(Ordering::Acquire),
         pending_worker_count: wf.pending_workers.load(Ordering::Acquire),
-        waiting_worker_count: wf.ready_workers.load(Ordering::Acquire),
+        waiting_worker_count: wf.waiting_workers.load(Ordering::Acquire),
         total_worker_count: wf.total_workers.load(Ordering::Acquire),
-        release_count: 0,
+        release_count: wf.release_count.load(Ordering::Acquire),
         infinite_wait_goal: 0,
         start_routine: core::ptr::with_exposed_provenance_mut(wf.start_routine as usize),
         start_parameter: core::ptr::with_exposed_provenance_mut(wf.start_param as usize),
@@ -833,11 +841,13 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
     information: *const c_void,
     length: u32,
 ) -> NTSTATUS {
-    const WF_TIMEOUT: u32 = 2;
+    const WF_TIMEOUT: u32 = 0;
+    const WF_IDLE_TIMEOUT: u32 = 2;
+    const WF_BINDING_COUNT: u32 = 3;
     const WF_THREAD_MINIMUM: u32 = 4;
     const WF_THREAD_MAXIMUM: u32 = 5;
     const WF_PAUSED: u32 = 6;
-    const WF_BINDING_COUNT: u32 = 11;
+    const WF_ADJUST_THREAD_GOAL: u32 = 8;
     let mode = capture::mode();
     let (held, _) = match handle::reference_for(
         wf_handle as u64,
@@ -851,7 +861,7 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
     // SAFETY: `held` is a live `WorkerFactory`.
     let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
     match class {
-        WF_TIMEOUT if length >= 8 => {
+        WF_TIMEOUT | WF_IDLE_TIMEOUT if length >= 8 => {
             // SAFETY: per the contract.
             let v = match unsafe { capture::read(information.cast::<i64>(), mode) } {
                 Ok(v) => v,
@@ -895,13 +905,28 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
                 Err(st) => return st,
             };
             wf.binding_count.store(v, Ordering::Release);
+            if v > 0 {
+                ensure_workers(wf, 1);
+            }
+            STATUS_SUCCESS
+        }
+        WF_ADJUST_THREAD_GOAL if length >= 4 => {
+            // SAFETY: per the contract.
+            let v = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            if v > 0 {
+                ensure_workers(wf, v);
+            }
             STATUS_SUCCESS
         }
         _ => STATUS_SUCCESS,
     }
 }
 
-/// `NtReleaseWorkerFactoryWorker`: ensure a worker thread is available for work.
+/// `NtReleaseWorkerFactoryWorker`: release a waiting worker thread (or spawn
+/// one if none is currently waiting) to drain user-mode threadpool work items.
 pub extern "C" fn NtReleaseWorkerFactoryWorker(wf_handle: *mut c_void) -> NTSTATUS {
     let mode = capture::handle_mode(capture::mode());
     let (held, _) = match handle::reference_for(
@@ -915,7 +940,10 @@ pub extern "C" fn NtReleaseWorkerFactoryWorker(wf_handle: *mut c_void) -> NTSTAT
     };
     // SAFETY: `held` is a live `WorkerFactory`.
     let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
-    if wf.ready_workers.load(Ordering::Acquire) == 0 {
+    wf.release_count.fetch_add(1, Ordering::AcqRel);
+    // SAFETY: `wf.wake` is an initialized `KEVENT`.
+    unsafe { crate::ke::wait::KeSetEvent(wf.wake.get(), 0, 0) };
+    if wf.waiting_workers.load(Ordering::Acquire) == 0 {
         let cur = wf.total_workers.load(Ordering::Acquire);
         ensure_workers(wf, cur.saturating_add(1));
     }
@@ -941,7 +969,8 @@ pub extern "C" fn NtWorkerFactoryWorkerReady(wf_handle: *mut c_void) -> NTSTATUS
 }
 
 /// `NtWaitForWorkViaWorkerFactory`: block a worker thread until packets arrive
-/// on the worker factory's I/O completion port (or shutdown/timeout).
+/// on the worker factory's I/O completion port, a release token is posted via
+/// `NtReleaseWorkerFactoryWorker`, or shutdown/timeout occurs.
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
@@ -967,9 +996,6 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
     };
     // SAFETY: `held` is a live `WorkerFactory`.
     let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
-    if wf.shutdown.load(Ordering::Acquire) {
-        return STATUS_SHUTDOWN_IN_PROGRESS;
-    }
     let capped = (count as usize).min(64);
     let mut entries = alloc::vec![
         FileIoCompletionInformation {
@@ -983,12 +1009,25 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
         capped
     ];
     let timeout = wf.timeout.load(Ordering::Acquire);
-    let timeout_opt = (timeout != 0).then_some(timeout);
-    // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
-    match unsafe { completion::remove_ex(wf.iocp.body(), &mut entries, timeout_opt, true, mode) } {
-        Ok(n) => {
-            let bytes_len = n * size_of::<FileIoCompletionInformation>();
-            // SAFETY: `entries[..n]` is initialized.
+    let deadline =
+        (timeout != 0).then(|| nk_ke::wait::deadline(timeout, crate::ke::time::system_time()));
+    // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object and `wf.wake` is a live `KEVENT`.
+    let objs = [
+        unsafe { completion::ready_event(wf.iocp.body()) },
+        wf.wake.get().cast::<nk_ntabi::ke::DISPATCHER_HEADER>(),
+    ];
+    let mut blocks = core::mem::MaybeUninit::<[nk_ntabi::ke::KWAIT_BLOCK; 2]>::zeroed();
+    loop {
+        if wf.shutdown.load(Ordering::Acquire) {
+            // SAFETY: chain-wake any other sleeping workers on shutdown.
+            unsafe { crate::ke::wait::KeSetEvent(wf.wake.get(), 0, 0) };
+            return STATUS_SHUTDOWN_IN_PROGRESS;
+        }
+        // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
+        let popped = unsafe { completion::try_pop(wf.iocp.body(), &mut entries) };
+        if popped > 0 {
+            let bytes_len = popped * size_of::<FileIoCompletionInformation>();
+            // SAFETY: `entries[..popped]` is initialized.
             let src =
                 unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), bytes_len) };
             // SAFETY: per the contract.
@@ -996,13 +1035,68 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
                 if let Err(st) = capture::copy_to_caller(mini_packets.cast::<u8>(), src, mode) {
                     return st;
                 }
-                if let Err(st) = capture::write(packets_returned, n as u32, mode) {
+                if let Err(st) = capture::write(packets_returned, popped as u32, mode) {
                     return st;
                 }
             }
-            STATUS_SUCCESS
+            return STATUS_SUCCESS;
         }
-        Err(st) => st,
+        if wf
+            .release_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
+            .is_ok()
+        {
+            if wf.release_count.load(Ordering::Acquire) > 0 {
+                // SAFETY: more releases remain; wake another worker too.
+                unsafe { crate::ke::wait::KeSetEvent(wf.wake.get(), 0, 0) };
+            }
+            // `ntdll!TppWorkerThread` indexes `mini_packets[packets_returned - 1]`
+            // unconditionally on `STATUS_SUCCESS` and treats `KeyContext == NULL`
+            // as a worker-release wake to drain the user-mode pool queue.
+            let empty = FileIoCompletionInformation {
+                key_context: core::ptr::null_mut(),
+                apc_context: core::ptr::null_mut(),
+                io_status_block: nk_ntabi::io::IO_STATUS_BLOCK {
+                    Status: 0,
+                    Information: 0,
+                },
+            };
+            // SAFETY: `empty` is plain `#[repr(C)]` data; `count >= 1` verified above.
+            let src = unsafe {
+                core::slice::from_raw_parts(
+                    (&raw const empty).cast::<u8>(),
+                    size_of::<FileIoCompletionInformation>(),
+                )
+            };
+            // SAFETY: per the contract.
+            unsafe {
+                if let Err(st) = capture::copy_to_caller(mini_packets.cast::<u8>(), src, mode) {
+                    return st;
+                }
+                if let Err(st) = capture::write(packets_returned, 1u32, mode) {
+                    return st;
+                }
+            }
+            return STATUS_SUCCESS;
+        }
+        wf.waiting_workers.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: `objs` are live dispatcher headers; `blocks` has 2 slots.
+        let st = unsafe {
+            crate::ke::wait::wait_objects(
+                &objs,
+                false,
+                deadline,
+                blocks.as_mut_ptr().cast(),
+                Some(mode),
+            )
+        };
+        wf.waiting_workers.fetch_sub(1, Ordering::AcqRel);
+        if st == STATUS_TIMEOUT as u32
+            || st == STATUS_ALERTED as u32
+            || st == STATUS_USER_APC as u32
+        {
+            return st as NTSTATUS;
+        }
     }
 }
 
@@ -1027,6 +1121,8 @@ pub unsafe extern "C" fn NtShutdownWorkerFactory(
     // SAFETY: `held` is a live `WorkerFactory`.
     let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
     wf.shutdown.store(true, Ordering::Release);
+    // SAFETY: `wf.wake` is an initialized `KEVENT`.
+    unsafe { crate::ke::wait::KeSetEvent(wf.wake.get(), 0, 0) };
     if !pending_worker_count.is_null() {
         // SAFETY: per the contract.
         if let Err(st) = unsafe { capture::write(pending_worker_count, 0u32, mode) } {

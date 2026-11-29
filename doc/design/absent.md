@@ -19,10 +19,10 @@ aggregate in flight (`kernel/io/irp.rs`, `MAX_SYSTEM_BUFFER` /
 `MAX_AGGREGATE_SYSTEM_BUFFERS`); this is an NK implementation limitation rather
 than an NT ABI limit — `DO_DIRECT_IO` and `METHOD_*_DIRECT` transfers bypass
 it using MDL-backed I/O. No sleep
-states, device power-down ([Power](power.md)), ALPC ports, Win32
-subsystem (`smss.exe`/`csrss.exe`/`win32k`), priority boosts, paging file,
-or registry write-back; the clock ticks at a fixed rate; NK enforces no
-security descriptor on its own opens. Microsoft publishes no arm64
+states, device power-down ([Power](power.md)), Win32
+subsystem (`csrss.exe`/`win32k`), priority boosts, or paging file
+(`NtCreatePagingFile` returns `STATUS_NOT_SUPPORTED`); the clock ticks at
+a fixed rate; NK enforces no security descriptor on its own opens. Microsoft publishes no arm64
 binaries NK may use, so its own drivers and user-mode binaries run on
 x86-64 alone. NK has run on no physical machine. NK applies no errata:
 it has no errata database (Windows' comes from `errata.inf`, which NK
@@ -49,7 +49,7 @@ disk that answers as a virtual disk stops the system by name.
 
 **Traps.** Where a binary imports a routine in territory NK lacks and
 does not reach it on the paths NK runs, the export is `Traps`
-(`kernel/export/trap.rs` and `kernel/export/list/trap_*.rs`, which
+(`kernel/export/list/trap_*.rs`, which
 name them): the import binds, so the
 binary loads, and a call stops the system with `BUGCHECK: <name>: NK
 does not implement this routine`. One macro makes every such routine,
@@ -104,7 +104,6 @@ answers those a binary reaches and stops the system naming any other
 
 | Territory | Imported by | Why |
 | --- | --- | --- |
-| ALPC ports (`ZwAlpc*`) | `msrpc.sys` | `msrpc.sys` is a library, loaded for what it exports; its `DllInitialize` calls none of these, which serve the RPC calls made through it |
 | What Microsoft's inbox drivers import and NK lacks (`kernel/export/list/trap_*.rs`, a list per area) | ACPI, PCI, storage, volume, FAT, crypto, KMDF, serial, USB/HID and networking (`fltmgr`/`ndis`/`netio`/`fwpkclnt`/`tcpip`/`afd`) drivers | the lists drive the work: a boot that reaches one names it, and the commit that implements a routine takes its name off the list. An imported variable has no trap: it is absent until it is real |
 
 The `*-neg-trap` scenarios call one through the address its name

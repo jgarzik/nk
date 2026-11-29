@@ -594,7 +594,7 @@ pub fn open_as(
     if !live {
         return Err(STATUS_NO_SUCH_DEVICE);
     }
-    let desired = object::FILE_TYPE.map_generic(request.desired_access);
+    let desired = object::FILE_TYPE.resolve_access(request.desired_access);
     // A device a file system can be mounted on is opened through the
     // one mounted on it, unless the open is a direct device open
     // (`io::mount`).

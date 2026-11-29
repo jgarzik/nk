@@ -45,7 +45,9 @@ Every `Nt*` service validates and copies caller pointers through
   `MmUserProbeAddress` (`STATUS_ACCESS_VIOLATION` /
   `STATUS_DATATYPE_MISALIGNMENT`), copied into kernel memory before any spin
   lock is taken, and written back through fault-protected copies.
-  `OBJ_KERNEL_HANDLE` is stripped from user-mode `OBJECT_ATTRIBUTES`.
+  `OBJ_KERNEL_HANDLE` is stripped from user-mode `OBJECT_ATTRIBUTES` as
+  well as bare handle-attribute parameters (`ObOpenObjectByPointer`,
+  `NtDuplicateObject`).
 - When `PreviousMode == KernelMode`, caller pointers are trusted directly,
   as on Windows.
 - NK never holds a Rust reference (`&T` / `&mut T`) into user memory.

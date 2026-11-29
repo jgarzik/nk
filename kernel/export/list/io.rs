@@ -187,4 +187,9 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, io::irpinfo::IoWithinStackLimits),
     export!(Implemented, crate::svc::zw::ZwQueryVolumeInformationFile),
     export!(Partial, io::zwfile::ZwSetVolumeInformationFile),
+    export!(Implemented, io::completion::IoSetIoCompletion),
+    export!(Implemented, io::completion::IoSetIoCompletionEx),
+    export!(Implemented, crate::svc::zw::ZwCreateIoCompletion),
+    export!(Implemented, crate::svc::zw::ZwRemoveIoCompletionEx),
+    export!(Implemented, crate::svc::zw::ZwFsControlFile),
 ];

@@ -324,7 +324,7 @@ pub unsafe fn open_in(
 ) -> Result<u64, NTSTATUS> {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
-    let mut granted = ty.map_generic(access);
+    let mut granted = ty.resolve_access(access);
     let owner = if kernel || process.is_null() {
         crate::ps::process::system()
     } else {
@@ -387,7 +387,7 @@ unsafe fn open_in_at(
 ) -> Result<u64, NTSTATUS> {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
-    let mut granted = ty.map_generic(access);
+    let mut granted = ty.resolve_access(access);
     if let Some(open_proc) = ty.open_procedure() {
         // SAFETY: per the contract.
         let count = unsafe { object::handle_count(body).load(Ordering::Acquire) } as u32;
@@ -727,7 +727,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
     _access_state: *mut c_void,
     desired_access: u32,
     object_type: *const ObjectType,
-    _access_mode: i8,
+    access_mode: i8,
     handle: *mut *mut c_void,
 ) -> NTSTATUS {
     let attributes = Attributes {
@@ -740,8 +740,10 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
             handle.write_unaligned(core::ptr::null_mut());
             return STATUS_OBJECT_TYPE_MISMATCH;
         }
-        let kernel = handle_attributes & OBJ_KERNEL_HANDLE != 0
-            || current_process() == crate::ps::process::system();
+        let is_user = access_mode == nk_ntabi::io::USER_MODE;
+        let kernel = !is_user
+            && (handle_attributes & OBJ_KERNEL_HANDLE != 0
+                || current_process() == crate::ps::process::system());
         match open_with(object.cast(), desired_access, attributes, kernel) {
             Ok(opened) => {
                 handle.write_unaligned(opened as *mut c_void);
@@ -1237,4 +1239,56 @@ pub fn protected_close_test(armed: impl FnOnce()) -> &'static str {
     armed();
     close(handle);
     "kernel mode closed a protected kernel handle and the system went on"
+}
+
+/// [`ObFindHandleForObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obfindhandleforobject):
+/// search `process`'s handle table (or the kernel handle table for the System
+/// process) for a handle referring to `object` (and optional `object_type`).
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`; `handle_out` is null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn ObFindHandleForObject(
+    process: *mut c_void,
+    object: *mut c_void,
+    object_type: *const object::ObjectType,
+    _handle_info: *const c_void,
+    handle_out: *mut *mut c_void,
+) -> u8 {
+    if object.is_null() {
+        return 0;
+    }
+    let body = object.cast::<u8>();
+    if !object_type.is_null() {
+        // SAFETY: `body` is a live object and `object_type` is static.
+        if !core::ptr::eq(unsafe { object::type_of(body) }, object_type) {
+            return 0;
+        }
+    }
+    let is_system = process.is_null() || process.cast::<u8>() == crate::ps::process::system();
+    let table: &HandleTable = if is_system {
+        &TABLE
+    } else {
+        // SAFETY: `process` is a live `EPROCESS`.
+        match unsafe { process_table(process.cast()) } {
+            Some(t) => t,
+            None => return 0,
+        }
+    };
+    let guard = table.0.read();
+    for (idx, h) in guard.iter() {
+        if h.object.0 == body {
+            if !handle_out.is_null() {
+                let val = if is_system {
+                    kernel_handle(idx)
+                } else {
+                    process_handle(idx)
+                };
+                // SAFETY: per the contract.
+                unsafe { handle_out.write_unaligned(val as *mut c_void) };
+            }
+            return 1;
+        }
+    }
+    0
 }

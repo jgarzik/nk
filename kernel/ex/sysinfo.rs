@@ -303,6 +303,22 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             // `STATUS_UNSUCCESSFUL` with zero reported length.
             (STATUS_UNSUCCESSFUL, 0)
         }
+        // `SystemProcessorBrandString` (105): NUL-terminated ASCII processor
+        // brand string queried by `acpi.sys` once `CentralProcessor\0` exists.
+        105 => {
+            #[cfg(target_arch = "x86_64")]
+            const BRAND: &[u8] = b"QEMU Virtual CPU\0";
+            #[cfg(target_arch = "aarch64")]
+            const BRAND: &[u8] = b"ARMv8 Virtual CPU\0";
+            let needed = BRAND.len() as u32;
+            if length < needed {
+                (STATUS_INFO_LENGTH_MISMATCH, needed)
+            } else {
+                // SAFETY: `buffer` has at least `BRAND.len()` writable bytes.
+                unsafe { core::ptr::copy_nonoverlapping(BRAND.as_ptr(), buffer, BRAND.len()) };
+                (STATUS_SUCCESS, needed)
+            }
+        }
         SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS => {
             let size = SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE as u32;
             if length == size {
@@ -460,6 +476,35 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             // SAFETY: per the contract; length is 32 bytes.
             unsafe { buffer.write_bytes(0, 32) };
         }),
+        // `SystemFlagsInformation` (9): 4-byte `NtGlobalFlag` (0).
+        9 => fixed(Fixed::Exactly(4), &|| {
+            // SAFETY: per the contract; length is 4 bytes.
+            unsafe { buffer.write_bytes(0, 4) };
+        }),
+        // `SystemPageFileInformation` (18): no paging files active.
+        18 => (STATUS_SUCCESS, 0),
+        // `SystemMemoryListInformation` (80): 176-byte page-list counts.
+        80 => fixed(Fixed::Exactly(176), &|| {
+            let free = crate::mm::free_frame_count();
+            // SAFETY: per the contract; length is 176 bytes.
+            unsafe {
+                buffer.write_bytes(0, 176);
+                buffer.add(8).cast::<u64>().write_unaligned(free); // FreePageCount
+            }
+        }),
+        // `SystemVhdBootInformation` (157): 8 bytes zero (`OsVhdBoot = FALSE`).
+        157 => fixed(Fixed::AtLeast(8), &|| {
+            // SAFETY: per the contract; length >= 8 bytes.
+            unsafe { buffer.write_bytes(0, length as usize) };
+        }),
+        // `SystemMemoryPartitionInformation` / boot partition info (184): 24 bytes zero.
+        184 => fixed(Fixed::Exactly(24), &|| {
+            // SAFETY: per the contract; length is 24 bytes.
+            unsafe { buffer.write_bytes(0, 24) };
+        }),
+        // `SystemBadPageInformation` / `SystemVhdBootInformation` / `SystemPhysicalMemoryInformation`
+        // (133, 138, 195): not present on NK; `smss.exe` handles `STATUS_NOT_SUPPORTED`.
+        133 | 138 | 195 => (STATUS_NOT_SUPPORTED, 0),
         c if c >= MAX_SYSTEM_INFO_CLASS => return STATUS_INVALID_INFO_CLASS,
         other => kd::bugcheck(format_args!(
             "NtQuerySystemInformation: NK does not implement information class {other}"

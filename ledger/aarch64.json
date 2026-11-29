@@ -3351,15 +3351,20 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
   "total": 471,
-  "implemented": 95,
-  "partial": 57,
+  "implemented": 145,
+  "partial": 58,
   "traps": 0,
-  "missing": 319,
+  "missing": 268,
   "registered": [
    {
     "number": 1,
     "name": "NtWorkerFactoryWorkerReady",
     "state": "partial"
+   },
+   {
+    "number": 2,
+    "name": "NtAcceptConnectPort",
+    "state": "implemented"
    },
    {
     "number": 4,
@@ -3389,6 +3394,11 @@
    {
     "number": 10,
     "name": "NtReleaseSemaphore",
+    "state": "implemented"
+   },
+   {
+    "number": 11,
+    "name": "NtReplyWaitReceivePort",
     "state": "implemented"
    },
    {
@@ -3477,6 +3487,11 @@
     "state": "implemented"
    },
    {
+    "number": 34,
+    "name": "NtRequestWaitReplyPort",
+    "state": "implemented"
+   },
+   {
     "number": 35,
     "name": "NtQueryVirtualMemory",
     "state": "partial"
@@ -3509,6 +3524,11 @@
    {
     "number": 42,
     "name": "NtUnmapViewOfSection",
+    "state": "implemented"
+   },
+   {
+    "number": 43,
+    "name": "NtReplyWaitReceivePortEx",
     "state": "implemented"
    },
    {
@@ -3682,6 +3702,11 @@
     "state": "partial"
    },
    {
+    "number": 86,
+    "name": "NtQueryEvent",
+    "state": "implemented"
+   },
+   {
     "number": 88,
     "name": "NtOpenDirectoryObject",
     "state": "implemented"
@@ -3737,6 +3762,126 @@
     "state": "partial"
    },
    {
+    "number": 119,
+    "name": "NtAlpcAcceptConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 120,
+    "name": "NtAlpcCancelMessage",
+    "state": "implemented"
+   },
+   {
+    "number": 121,
+    "name": "NtAlpcConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 122,
+    "name": "NtAlpcConnectPortEx",
+    "state": "implemented"
+   },
+   {
+    "number": 123,
+    "name": "NtAlpcCreatePort",
+    "state": "implemented"
+   },
+   {
+    "number": 124,
+    "name": "NtAlpcCreatePortSection",
+    "state": "implemented"
+   },
+   {
+    "number": 125,
+    "name": "NtAlpcCreateResourceReserve",
+    "state": "implemented"
+   },
+   {
+    "number": 126,
+    "name": "NtAlpcCreateSectionView",
+    "state": "implemented"
+   },
+   {
+    "number": 127,
+    "name": "NtAlpcCreateSecurityContext",
+    "state": "implemented"
+   },
+   {
+    "number": 128,
+    "name": "NtAlpcDeletePortSection",
+    "state": "implemented"
+   },
+   {
+    "number": 129,
+    "name": "NtAlpcDeleteResourceReserve",
+    "state": "implemented"
+   },
+   {
+    "number": 130,
+    "name": "NtAlpcDeleteSectionView",
+    "state": "implemented"
+   },
+   {
+    "number": 131,
+    "name": "NtAlpcDeleteSecurityContext",
+    "state": "implemented"
+   },
+   {
+    "number": 132,
+    "name": "NtAlpcDisconnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 133,
+    "name": "NtAlpcImpersonateClientContainerOfPort",
+    "state": "implemented"
+   },
+   {
+    "number": 134,
+    "name": "NtAlpcImpersonateClientOfPort",
+    "state": "implemented"
+   },
+   {
+    "number": 135,
+    "name": "NtAlpcOpenSenderProcess",
+    "state": "implemented"
+   },
+   {
+    "number": 136,
+    "name": "NtAlpcOpenSenderThread",
+    "state": "implemented"
+   },
+   {
+    "number": 137,
+    "name": "NtAlpcQueryInformation",
+    "state": "implemented"
+   },
+   {
+    "number": 138,
+    "name": "NtAlpcQueryInformationMessage",
+    "state": "implemented"
+   },
+   {
+    "number": 139,
+    "name": "NtAlpcRevokeSecurityContext",
+    "state": "implemented"
+   },
+   {
+    "number": 140,
+    "name": "NtAlpcSendWaitReceivePort",
+    "state": "implemented"
+   },
+   {
+    "number": 141,
+    "name": "NtAlpcSetInformation",
+    "state": "implemented"
+   },
+   {
+    "number": 143,
+    "name": "NtAssignProcessToJobObject",
+    "state": "implemented"
+   },
+   {
     "number": 144,
     "name": "NtAssociateWaitCompletionPacket",
     "state": "implemented"
@@ -3749,6 +3894,16 @@
    {
     "number": 149,
     "name": "NtCancelWaitCompletionPacket",
+    "state": "implemented"
+   },
+   {
+    "number": 158,
+    "name": "NtCompleteConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 160,
+    "name": "NtConnectPort",
     "state": "implemented"
    },
    {
@@ -3767,8 +3922,18 @@
     "state": "implemented"
    },
    {
+    "number": 173,
+    "name": "NtCreateJobObject",
+    "state": "implemented"
+   },
+   {
     "number": 179,
     "name": "NtCreateMutant",
+    "state": "implemented"
+   },
+   {
+    "number": 181,
+    "name": "NtCreatePagingFile",
     "state": "implemented"
    },
    {
@@ -3789,6 +3954,11 @@
    {
     "number": 195,
     "name": "NtCreateTimer2",
+    "state": "implemented"
+   },
+   {
+    "number": 200,
+    "name": "NtCreateUserProcess",
     "state": "implemented"
    },
    {
@@ -3842,6 +4012,11 @@
     "state": "implemented"
    },
    {
+    "number": 233,
+    "name": "NtFlushKey",
+    "state": "implemented"
+   },
+   {
     "number": 235,
     "name": "NtFlushVirtualMemory",
     "state": "partial"
@@ -3867,6 +4042,11 @@
     "state": "partial"
    },
    {
+    "number": 256,
+    "name": "NtInitializeRegistry",
+    "state": "implemented"
+   },
+   {
     "number": 257,
     "name": "NtInitiatePowerAction",
     "state": "partial"
@@ -3882,6 +4062,21 @@
     "state": "partial"
    },
    {
+    "number": 263,
+    "name": "NtLoadKey",
+    "state": "implemented"
+   },
+   {
+    "number": 264,
+    "name": "NtLoadKey2",
+    "state": "implemented"
+   },
+   {
+    "number": 265,
+    "name": "NtLoadKeyEx",
+    "state": "implemented"
+   },
+   {
     "number": 271,
     "name": "NtMakeTemporaryObject",
     "state": "partial"
@@ -3894,6 +4089,11 @@
    {
     "number": 286,
     "name": "NtOpenIoCompletion",
+    "state": "implemented"
+   },
+   {
+    "number": 287,
+    "name": "NtOpenJobObject",
     "state": "implemented"
    },
    {
@@ -3939,6 +4139,11 @@
    {
     "number": 326,
     "name": "NtQueryFullAttributesFile",
+    "state": "implemented"
+   },
+   {
+    "number": 330,
+    "name": "NtQueryInformationJobObject",
     "state": "implemented"
    },
    {
@@ -4022,9 +4227,29 @@
     "state": "implemented"
    },
    {
+    "number": 386,
+    "name": "NtSaveKey",
+    "state": "implemented"
+   },
+   {
+    "number": 387,
+    "name": "NtSaveKeyEx",
+    "state": "implemented"
+   },
+   {
     "number": 390,
     "name": "NtSerializeBoot",
     "state": "implemented"
+   },
+   {
+    "number": 407,
+    "name": "NtSetInformationJobObject",
+    "state": "implemented"
+   },
+   {
+    "number": 411,
+    "name": "NtSetInformationToken",
+    "state": "partial"
    },
    {
     "number": 414,
@@ -4082,6 +4307,16 @@
     "state": "partial"
    },
    {
+    "number": 445,
+    "name": "NtSystemDebugControl",
+    "state": "implemented"
+   },
+   {
+    "number": 447,
+    "name": "NtTerminateJobObject",
+    "state": "implemented"
+   },
+   {
     "number": 448,
     "name": "NtTestAlert",
     "state": "implemented"
@@ -4095,6 +4330,21 @@
     "number": 454,
     "name": "NtUnloadDriver",
     "state": "partial"
+   },
+   {
+    "number": 455,
+    "name": "NtUnloadKey",
+    "state": "implemented"
+   },
+   {
+    "number": 456,
+    "name": "NtUnloadKey2",
+    "state": "implemented"
+   },
+   {
+    "number": 457,
+    "name": "NtUnloadKeyEx",
+    "state": "implemented"
    },
    {
     "number": 460,
@@ -4115,6 +4365,11 @@
     "number": 467,
     "name": "NtWaitForWorkViaWorkerFactory",
     "state": "partial"
+   },
+   {
+    "number": 470,
+    "name": "NtLoadKey3",
+    "state": "implemented"
    }
   ]
  }
