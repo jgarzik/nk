@@ -19,8 +19,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ke::bugcheck::{self as rules, Walk};
 use nk_ntabi::ke::{
     BUFFER_EMPTY, BUFFER_FINISHED, BUFFER_INCOMPLETE, BUFFER_INSERTED, KB_CALLBACK_RESERVED1,
-    KB_CALLBACK_TRIAGE_DUMP_DATA, KBUGCHECK_REASON_CALLBACK_RECORD,
-    KBUGCHECK_REASON_CALLBACK_ROUTINE, KBUGCHECK_TRIAGE_DUMP_DATA, LIST_ENTRY,
+    KB_CALLBACK_TRIAGE_DUMP_DATA, KBUGCHECK_CALLBACK_RECORD, KBUGCHECK_CALLBACK_ROUTINE,
+    KBUGCHECK_REASON_CALLBACK_RECORD, KBUGCHECK_REASON_CALLBACK_ROUTINE,
+    KBUGCHECK_TRIAGE_DUMP_DATA, LIST_ENTRY,
 };
 
 /// `KiBugCheckData`: the code and the four parameters of the stop in
@@ -72,12 +73,23 @@ unsafe impl Send for Head {}
 
 /// The registered records, linked through their `Entry`. Held at
 /// `HIGH_LEVEL`: a record is registered and taken back at any IRQL.
-static RECORDS: SpinLock<Head> = SpinLock::new(
+struct Lists {
+    reason: Head,
+    plain: Head,
+}
+
+static RECORDS: SpinLock<Lists> = SpinLock::new(
     Rank::BugCheckCallbacks,
-    Head(UnsafeCell::new(LIST_ENTRY {
-        Flink: core::ptr::null_mut(),
-        Blink: core::ptr::null_mut(),
-    })),
+    Lists {
+        reason: Head(UnsafeCell::new(LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        })),
+        plain: Head(UnsafeCell::new(LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        })),
+    },
 );
 
 /// The list's head, an empty list made of it if it was never used.
@@ -120,7 +132,7 @@ pub unsafe extern "C" fn KeRegisterBugCheckReasonCallback(
         if (&raw const (*record).State).read() != BUFFER_EMPTY {
             return 0;
         }
-        let head = head(&records);
+        let head = head(&records.reason);
         let entry = record.cast::<LIST_ENTRY>();
         let mut linked = (*head).Flink;
         while linked != head {
@@ -180,6 +192,85 @@ pub unsafe extern "C" fn KeDeregisterBugCheckReasonCallback(
     1
 }
 
+/// [`KeRegisterBugCheckCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keregisterbugcheckcallback):
+/// register a legacy bugcheck callback record.
+///
+/// # Safety
+/// `record` stays valid until deregistered; `buffer` and `component` remain
+/// valid while registered.
+pub unsafe extern "C" fn KeRegisterBugCheckCallback(
+    record: *mut KBUGCHECK_CALLBACK_RECORD,
+    routine: Option<KBUGCHECK_CALLBACK_ROUTINE>,
+    buffer: *mut c_void,
+    length: u32,
+    component: *mut u8,
+) -> u8 {
+    if record.is_null() {
+        return 0;
+    }
+    let records = RECORDS.lock();
+    // SAFETY: per the contract; links belong to `RECORDS`.
+    unsafe {
+        if (&raw const (*record).State).read() != BUFFER_EMPTY {
+            return 0;
+        }
+        let head = head(&records.plain);
+        let entry = record.cast::<LIST_ENTRY>();
+        let mut linked = (*head).Flink;
+        while linked != head {
+            if linked == entry {
+                return 0;
+            }
+            linked = (*linked).Flink;
+        }
+        (&raw mut (*record).CallbackRoutine).write(routine);
+        (&raw mut (*record).Buffer).write(buffer);
+        (&raw mut (*record).Length).write(length);
+        (&raw mut (*record).Component).write(component);
+        (&raw mut (*record).Checksum).write(
+            routine
+                .map_or(0, |r| r as usize)
+                .wrapping_add(buffer.addr())
+                .wrapping_add(length as usize)
+                .wrapping_add(component.addr()),
+        );
+        (&raw mut (*record).State).write(BUFFER_INSERTED);
+        let after = (*head).Flink;
+        entry.write(LIST_ENTRY {
+            Flink: after,
+            Blink: head,
+        });
+        (&raw mut (*head).Flink).write(entry);
+        (&raw mut (*after).Blink).write(entry);
+    }
+    1
+}
+
+/// [`KeDeregisterBugCheckCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kederegisterbugcheckcallback):
+/// remove a previously registered legacy bugcheck callback record.
+///
+/// # Safety
+/// `record` is a callback record.
+pub unsafe extern "C" fn KeDeregisterBugCheckCallback(
+    record: *mut KBUGCHECK_CALLBACK_RECORD,
+) -> u8 {
+    if record.is_null() {
+        return 0;
+    }
+    let _records = RECORDS.lock();
+    // SAFETY: per the contract; links belong to `RECORDS`.
+    unsafe {
+        if (&raw const (*record).State).read() != BUFFER_INSERTED {
+            return 0;
+        }
+        (&raw mut (*record).State).write(BUFFER_EMPTY);
+        let entry = record.cast::<LIST_ENTRY>().read();
+        (&raw mut (*entry.Blink).Flink).write(entry.Flink);
+        (&raw mut (*entry.Flink).Blink).write(entry.Blink);
+    }
+    1
+}
+
 /// Call the routines registered for `reason` with `data`, as the
 /// system stops. `finished` says what a called record's state becomes.
 ///
@@ -190,7 +281,7 @@ unsafe fn call_reason(reason: u32, data: *mut c_void, length: u32, finished: imp
     // whoever held its lock. Records are the drivers' memory, read field
     // by field; one that does not look like a record ends the walk.
     unsafe {
-        let head = head(&RECORDS.force_lock());
+        let head = head(&RECORDS.force_lock().reason);
         let mut previous = head;
         let mut entry = (*head).Flink;
         while entry != head && rules::plausible(entry.addr()) {

@@ -19,9 +19,11 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ex::pcw::PcwUnregister),
     export!(Implemented, ex::absent::HviGetHypervisorFeatures),
     export!(Implemented, ex::absent::HviIsAnyHypervisorPresent),
+    export!(Implemented, ex::absent::VfCheckNxPoolType),
     export!(Implemented, ex::absent::VfFailDeviceNode),
     export!(Implemented, ex::absent::VfFailSystemBIOS),
     export!(Implemented, ex::absent::VfIsVerificationEnabled),
+    export!(Implemented, ex::absent::VfQueryDispatchTable),
     export!(
         Implemented,
         ex::vsl::VslGetSecurePciDeviceAlternateFunctionNumberForVtl0Dma
@@ -64,6 +66,24 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ex::sysinfo::RtlQueryModuleInformation),
     export!(Implemented, ex::pushlock::ExAcquirePushLockExclusiveEx),
     export!(Implemented, ex::pushlock::ExAcquirePushLockSharedEx),
+    export!(
+        Implemented,
+        ex::pushlock::ExAcquireCacheAwarePushLockExclusive
+    ),
+    export!(
+        Implemented,
+        ex::pushlock::ExAcquireCacheAwarePushLockSharedEx
+    ),
+    export!(Implemented, ex::pushlock::ExAllocateCacheAwarePushLock),
+    export!(Implemented, ex::pushlock::ExFreeCacheAwarePushLock),
+    export!(
+        Implemented,
+        ex::pushlock::ExReleaseCacheAwarePushLockExclusive
+    ),
+    export!(
+        Implemented,
+        ex::pushlock::ExReleaseCacheAwarePushLockSharedEx
+    ),
     export!(Implemented, ex::resource::ExAcquireResourceExclusiveLite),
     export!(Implemented, ex::resource::ExAcquireResourceSharedLite),
     export!(Implemented, ex::resource::ExAcquireSharedStarveExclusive),

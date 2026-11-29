@@ -659,6 +659,73 @@ pub unsafe extern "C" fn PsGetThreadSessionId(thread: *mut c_void) -> u32 {
     unsafe { PsGetProcessSessionId(PsGetThreadProcess(thread)) }
 }
 
+/// `PsGetCurrentProcessSessionId`: session ID of the calling thread's current
+/// process (0 on NK's single-session kernel).
+pub extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
+    // SAFETY: current process is live.
+    unsafe { PsGetProcessSessionId(PsGetCurrentProcess()) }
+}
+
+/// `PsGetProcessSessionIdEx`: session ID of `process`, or `0xFFFF_FFFF` (`-1`)
+/// for the System process which belongs to no session.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessSessionIdEx(process: *mut c_void) -> u32 {
+    if process.is_null() || process.cast::<u8>() == system() {
+        return u32::MAX;
+    }
+    // SAFETY: per the contract.
+    unsafe { PsGetProcessSessionId(process) }
+}
+
+/// [`PsGetThreadTeb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetthreadteb):
+/// the user-mode `TEB` pointer of `thread` (`KTHREAD.Teb`), or null for a
+/// system thread.
+///
+/// # Safety
+/// `thread` is a live `ETHREAD`.
+pub unsafe extern "C" fn PsGetThreadTeb(thread: *mut c_void) -> *mut c_void {
+    if thread.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe { thread::object_field::<*mut c_void>(thread.cast(), thread_layout::TEB).read() }
+}
+
+/// `PsGetProcessStartKey`: unique non-zero key identifying a process instance
+/// across a boot.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessStartKey(process: *mut c_void) -> u64 {
+    if process.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let pid = unsafe { PsGetProcessId(process).addr() as u64 };
+    (1u64 << 48) | pid
+}
+
+/// `PsGetProcessJob`: the job object associated with `process`
+/// (`EPROCESS.Job`), or null if none.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessJob(process: *mut c_void) -> *mut c_void {
+    if process.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        process
+            .cast::<u8>()
+            .add(layout::JOB)
+            .cast::<*mut c_void>()
+            .read()
+    }
+}
+
 /// [`PsGetThreadProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetthreadprocess):
 /// the process a thread belongs to (`KTHREAD.Process`), without a
 /// reference, as on Windows.

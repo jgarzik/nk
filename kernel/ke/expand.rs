@@ -138,6 +138,30 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     STATUS_SUCCESS
 }
 
+/// `KeAllocateCalloutStack`: pre-allocate a kernel callout stack segment for
+/// later use with `KeExpandKernelStackAndCalloutEx` / [`KeFreeCalloutStack`].
+pub extern "C" fn KeAllocateCalloutStack(_large_stack: u8) -> *mut c_void {
+    let Some(segment) = stack::alloc() else {
+        return core::ptr::null_mut();
+    };
+    alloc::boxed::Box::into_raw(alloc::boxed::Box::new(segment)).cast()
+}
+
+/// `KeFreeCalloutStack`: release a callout stack previously returned by
+/// [`KeAllocateCalloutStack`].
+///
+/// # Safety
+/// `context` is null or was returned by `KeAllocateCalloutStack` and has not
+/// been freed since.
+pub unsafe extern "C" fn KeFreeCalloutStack(context: *mut c_void) {
+    if context.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    let segment = *unsafe { alloc::boxed::Box::from_raw(context.cast::<Stack>()) };
+    stack::free(segment);
+}
+
 /// Run the callout at `callout` on the segment, guarded: an exception it
 /// lets out takes the thread off the segment as the unwind passes.
 extern "C" fn on_segment(callout: usize) {

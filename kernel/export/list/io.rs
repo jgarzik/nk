@@ -156,4 +156,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, io::irpext::IoSetGenericIrpExtension),
     export!(Implemented, io::irpinfo::IoSetHardErrorOrVerifyDevice),
     export!(Partial, io::wmi::IoWMIOpenBlock),
+    export!(Implemented, io::wmi::WmiGetClock),
 ];

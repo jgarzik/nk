@@ -36,6 +36,8 @@ pub enum Rank {
     DeviceTree = 20,
     /// Making a type of object (`ob::object::MAKING`).
     ObjectTypes = 21,
+    /// Per-thread and per-job key/value properties (`ps::silo::PROPERTIES`).
+    ObjectProperties = 22,
     /// Whether a volume parameter block is mounted, on what, and its
     /// reference count (`io::mount`).
     Vpb = 24,

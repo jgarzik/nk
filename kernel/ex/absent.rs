@@ -31,6 +31,21 @@ pub extern "C" fn VfFailDeviceNode(
 /// routine returns at once.
 pub extern "C" fn VfFailSystemBIOS(_bugcheck_major: u32, _bugcheck_minor: u32) {}
 
+/// `VfQueryDispatchTable` (undocumented): returns null while the driver
+/// verifier is disabled.
+pub extern "C" fn VfQueryDispatchTable(_table_type: u32, _reserved: usize) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+/// `VfCheckNxPoolType` (undocumented): no-op while the driver verifier is
+/// disabled.
+pub extern "C" fn VfCheckNxPoolType(
+    _pool_type: u32,
+    _calling_address: *mut c_void,
+    _pool_tag: u32,
+) {
+}
+
 /// `HeadlessDispatch` (undocumented; `HEADLESS_CMD` in the WDK's
 /// `ntddk.h` of old): one command to the headless terminal. NK has
 /// none, and answers as Windows does while headless operation is not

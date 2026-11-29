@@ -139,6 +139,47 @@ pub(super) fn closed(body: *mut c_void) {
     tell_all(ended, STATUS_NOTIFY_CLEANUP);
 }
 
+/// `CmRegisterMachineHiveLoadedNotification`: register for notification when a
+/// machine hive (e.g. `SYSTEM`, `SOFTWARE`) is loaded. NK's in-memory registry
+/// hives are already loaded at boot, so the callback is invoked immediately.
+///
+/// # Safety
+/// `callback` is a valid callable routine; `hive_name` is a readable
+/// `UNICODE_STRING`; `handle_out` is writable.
+pub unsafe extern "C" fn CmRegisterMachineHiveLoadedNotification(
+    callback: Option<unsafe extern "C" fn(*mut c_void)>,
+    context: *mut c_void,
+    hive_name: *const nk_ntabi::io::UNICODE_STRING,
+    handle_out: *mut *mut c_void,
+) -> NTSTATUS {
+    let Some(callback) = callback else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if hive_name.is_null() || handle_out.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let cookie = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(0u64));
+    // SAFETY: per the contract.
+    unsafe {
+        handle_out.write_unaligned(cookie.cast());
+        callback(context);
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `CmUnregisterMachineHiveLoadedNotification`: release a registration handle
+/// returned by [`CmRegisterMachineHiveLoadedNotification`].
+///
+/// # Safety
+/// `handle` is null or was returned by
+/// `CmRegisterMachineHiveLoadedNotification` and has not been unregistered.
+pub unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut c_void) {
+    if !handle.is_null() {
+        // SAFETY: per the contract.
+        drop(unsafe { alloc::boxed::Box::from_raw(handle.cast::<u64>()) });
+    }
+}
+
 /// [`ZwNotifyChangeKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwnotifychangekey):
 /// ask to be told of the next change to a key, or to the keys below it
 /// too. NK has the form a kernel-mode caller uses, asynchronous: the

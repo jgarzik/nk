@@ -146,6 +146,104 @@ pub extern "C" fn PsGetJobSilo(job: *mut c_void, _silo: *mut *mut c_void) -> NTS
     ))
 }
 
+/// `PsGetJobSessionId`: session ID of a job object (0 on NK's single-session
+/// kernel, `u32::MAX` for null).
+pub extern "C" fn PsGetJobSessionId(job: *mut c_void) -> u32 {
+    if job.is_null() { u32::MAX } else { 0 }
+}
+
+/// `PsGetJobServerSilo`: the server silo a job belongs to (always null = host
+/// silo).
+pub extern "C" fn PsGetJobServerSilo(_job: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+/// Per-object key/value property store backing `Ps{Get,Set}{Thread,Job}Property`.
+static PROPERTIES: SpinLock<alloc::vec::Vec<(usize, usize, usize)>> =
+    SpinLock::new(Rank::ObjectProperties, alloc::vec::Vec::new());
+
+/// Remove all properties attached to `object_addr` when the object is deleted.
+pub fn clear_properties(object_addr: usize) {
+    let mut props = PROPERTIES.lock();
+    props.retain(|&(obj, _, _)| obj != object_addr);
+}
+
+fn get_property(object: *mut c_void, key: *const c_void) -> *mut c_void {
+    if object.is_null() {
+        return core::ptr::null_mut();
+    }
+    let (obj, k) = (object.addr(), key.addr());
+    let props = PROPERTIES.lock();
+    props
+        .iter()
+        .find(|&&(o, key_id, _)| o == obj && key_id == k)
+        .map_or(core::ptr::null_mut(), |&(_, _, val)| {
+            core::ptr::with_exposed_provenance_mut(val)
+        })
+}
+
+fn set_property(object: *mut c_void, key: *const c_void, value: *mut c_void) -> NTSTATUS {
+    if object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (obj, k, v) = (object.addr(), key.addr(), value.addr());
+    let mut props = PROPERTIES.lock();
+    if v == 0 {
+        props.retain(|&(o, key_id, _)| !(o == obj && key_id == k));
+        return STATUS_SUCCESS;
+    }
+    if let Some(slot) = props
+        .iter_mut()
+        .find(|&&mut (o, key_id, _)| o == obj && key_id == k)
+    {
+        slot.2 = v;
+        return STATUS_SUCCESS;
+    }
+    if props.try_reserve(1).is_err() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    props.push((obj, k, v));
+    STATUS_SUCCESS
+}
+
+/// `PsGetJobProperty`: retrieve a property previously attached to `job` under
+/// `key`, or null if absent.
+pub extern "C" fn PsGetJobProperty(job: *mut c_void, key: *const c_void) -> *mut c_void {
+    get_property(job, key)
+}
+
+/// `PsSetJobProperty`: attach or remove (`value == null`) a property on `job`.
+pub extern "C" fn PsSetJobProperty(
+    job: *mut c_void,
+    key: *const c_void,
+    value: *mut c_void,
+) -> NTSTATUS {
+    set_property(job, key, value)
+}
+
+/// `PsGetThreadProperty`: retrieve a property previously attached to `thread`
+/// under `key`, or null if absent.
+pub extern "C" fn PsGetThreadProperty(
+    thread: *mut c_void,
+    key: *const c_void,
+    flags: u32,
+) -> *mut c_void {
+    if flags & !1 != 0 {
+        return core::ptr::null_mut();
+    }
+    get_property(thread, key)
+}
+
+/// `PsSetThreadProperty`: attach or remove (`value == null`) a property on
+/// `thread`.
+pub extern "C" fn PsSetThreadProperty(
+    thread: *mut c_void,
+    key: *const c_void,
+    value: *mut c_void,
+) -> NTSTATUS {
+    set_property(thread, key, value)
+}
+
 // ---- contexts and slots -------------------------------------------------
 
 /// What NK keeps about a silo context, in front of the object

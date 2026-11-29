@@ -710,6 +710,20 @@ unsafe fn unregister(handle: *mut c_void) {
     }
 }
 
+/// `PoFxEnableDStateReporting` (exported, undocumented): enable D-state
+/// reporting for a PoFx device. NK keeps every device in D0, so validation
+/// passes and no transition is ever reported.
+pub extern "C" fn PoFxEnableDStateReporting(
+    device: *mut c_void,
+    _flags: u32,
+    state_info: *mut c_void,
+) -> NTSTATUS {
+    if device.is_null() || state_info.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    STATUS_SUCCESS
+}
+
 /// [`PoFxUnregisterDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxunregisterdevice):
 /// take a device's registration back. Waits for the callbacks a worker
 /// is making for it.

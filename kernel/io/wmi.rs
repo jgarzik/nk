@@ -457,3 +457,21 @@ pub unsafe extern "C" fn IoWMIWriteEvent(event: *mut c_void) -> NTSTATUS {
     unsafe { pool::ExFreePoolWithTag(event, 0) };
     STATUS_SUCCESS
 }
+
+/// [`WmiGetClock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wmistr/nf-wmistr-wmigetclock):
+/// read the requested WMI/ETW timestamp clock (`WmiSystemTime`,
+/// `WmiPerformanceCounter`, or CPU cycle counter).
+pub extern "C" fn WmiGetClock(clock_type: u32, _context: *mut c_void) -> u64 {
+    match clock_type {
+        // WmiSystemTime / WmiClockSystemTime
+        0 | 1 => crate::ke::time::system_time(),
+        // WmiClockPerformanceCounter
+        2 => {
+            // SAFETY: null frequency pointer is permitted.
+            unsafe { crate::ke::time::KeQueryPerformanceCounter(core::ptr::null_mut()) as u64 }
+        }
+        // WmiClockCpuCycleCounter
+        5 => crate::arch::counter(),
+        _ => crate::ke::time::system_time(),
+    }
+}
