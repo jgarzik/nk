@@ -76,28 +76,27 @@ provides. What the counts say:
 ## Shape of the kernel
 
 The parts of an NT kernel still to build, and the phase that builds
-each. What NK already has (through Phase 7 core networking) is in
+each. What NK already has (through Phase 8 session manager) is in
 `README.md` and `doc/design/`.
 
 | NT part | To build | Linux analogue | Phase |
 | --- | --- | --- | --- |
-| Cm | a registry that is written back | (none; sysfs + /etc, as a database) | 8 |
-| ALPC | message ports between system processes | AF_UNIX / binder | 8 |
 | Session space, callbacks | what `win32k` needs from the kernel | (none) | 10 |
 | Hal, PnP, Po, Mm (hardware hardening) | PCI BAR/bridge resource arbitration, multi-queue MSI-X affinity & processor groups, DMA bounce-buffering & IOMMU isolation, full device power transitions | PCI core, IRQ affinity, IOMMU/DMA-API | H1, 14 |
 | Se, Ci (production security) | ACL/security-descriptor enforcement on kernel opens, Code Integrity, Secure Boot integration | LSM, IMA, lockdown | 14 |
 
 ## Phases
 
-Phases 0–7 (foundation, storage/FAT32, USB/HID/KMDF, native user mode with
-unmodified `ntdll.dll` and `autochk.exe`, and core networking with
-unmodified `fltmgr.sys`, `ndis.sys`, `netio.sys`, `fwpkclnt.sys`,
-`tcpip.sys`, `tdi.sys`, `afd.sys`, and `e1g6032e.sys`) are proven and
-listed in `README.md`.
+Phases 0–8 (foundation, storage/FAT32, USB/HID/KMDF, native user mode with
+unmodified `ntdll.dll` and `autochk.exe`, core networking with unmodified
+`fltmgr.sys`, `ndis.sys`, `netio.sys`, `fwpkclnt.sys`, `tcpip.sys`,
+`tdi.sys`, `afd.sys`, and `e1g6032e.sys`, and Session Manager with
+unmodified `smss.exe`, writable REGF v1.5 hives + Windows 10 `HvLE`
+`.LOG1`/`.LOG2` transaction logs, ALPC, sessions, jobs, and
+`NtCreateUserProcess`) are proven and listed in `README.md`.
 
 | # | Phase | NK gains | Proof (unmodified binaries) |
 | --- | --- | --- | --- |
-| 8 | Session manager | ALPC, writable registry, sessions, process creation as `smss.exe` drives it | `smss.exe` runs from a real hive up to starting the Windows subsystem |
 | 9 | Win32 base & userspace sockets | what `csrss.exe`, its server DLLs, `kernelbase.dll` and `kernel32.dll` ask, plus userspace Winsock endpoint plumbing over already-running `afd.sys` | `cmd.exe /c ver` redirected to a file; Stage 3 networking: unmodified userspace Winsock (`ws2_32.dll`) TCP/UDP over `afd.sys` |
 | 10 | Window system and console | session space, user-mode callbacks, the second system-call table, display through `dxgkrnl.sys` and `BasicDisplay.sys`, `condrv.sys` and `conhost.exe` | `win32k` loads; an interactive `cmd.exe` in its console window |
 | 11 | Rescue disk | `winlogon`, `winpeshl`, local services, and (Stage 4) DHCP/DNS/IPv6 + stock `wpeinit.exe` + Realtek NDIS on the OptiPlex; release images without boot self-tests | the Destination above (offline `cmd.exe` prompt first, then full stock `wpeinit.exe` with networking on QEMU and OptiPlex) |
@@ -150,12 +149,13 @@ Across all phases, closing the kernel-export gaps needed by
 their `shared_gaps` fan-out) is tracked as high-priority work in
 `ledger/x86_64.json` (`corpus.high_priority`).
 
-## Next step: Phase 8 (Session manager) and H1 (Early bare-metal boot)
+## Next step: Phase 9 (Win32 base & userspace sockets) and H1 (Early bare-metal boot)
 
-The detailed plan for Phase 8 (ALPC, writable registry, sessions, and
-`smss.exe` process creation) — alongside the Dell OptiPlex 3020 hardware
-inventory for `H1` — will be written here when work begins. What NK lacks
-is listed in `doc/design/absent.md`.
+The detailed plan for Phase 9 (`csrss.exe`, `kernelbase.dll`,
+`kernel32.dll`, `cmd.exe /c ver`, and Stage 3 userspace Winsock over
+`afd.sys`) — alongside the Dell OptiPlex 3020 hardware inventory for `H1`
+— will be written here when work begins. What NK lacks is listed in
+`doc/design/absent.md`.
 
 ## Risks
 

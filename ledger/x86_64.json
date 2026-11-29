@@ -5,9 +5,9 @@
  "summary": {
   "note": "distinct imports of the fixtures loaded at boot",
   "total": 1945,
-  "implemented": 1038,
-  "partial": 112,
-  "traps": 102,
+  "implemented": 1070,
+  "partial": 117,
+  "traps": 65,
   "missing": 15,
   "library": 678
  },
@@ -432,47 +432,47 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcSendWaitReceivePort",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcDeletePortSection",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcDeleteSectionView",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcQueryInformationMessage",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcSetInformation",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcQueryInformation",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcCreatePortSection",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcCreateSectionView",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcDisconnectPort",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -497,7 +497,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwRemoveIoCompletionEx",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -522,7 +522,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwCreateIoCompletion",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -547,7 +547,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoSetIoCompletionEx",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -627,32 +627,32 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcConnectPort",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcConnectPortEx",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcCreateSecurityContext",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcDeleteSecurityContext",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcCancelMessage",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcCreateResourceReserve",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -8415,7 +8415,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwUpdateWnfStateData",
-     "state": "traps"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -8465,7 +8465,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ObDereferenceObjectDeferDelete",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -8894,7 +8894,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwFlushKey",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9217,7 +9217,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwFsControlFile",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9257,7 +9257,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwQuerySymbolicLinkObject",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9367,7 +9367,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwOpenSymbolicLinkObject",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11036,7 +11036,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwUpdateWnfStateData",
-     "state": "traps"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11146,7 +11146,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "PsImpersonateClient",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11206,7 +11206,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwQuerySecurityAttributesToken",
-     "state": "traps"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11650,7 +11650,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwFreeVirtualMemory",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11675,7 +11675,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwDuplicateObject",
-     "state": "traps"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11685,7 +11685,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAllocateVirtualMemory",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11730,7 +11730,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "PsImpersonateClient",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11740,7 +11740,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "NtDuplicateObject",
-     "state": "traps"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11770,7 +11770,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwQueryVirtualMemory",
-     "state": "traps"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11895,7 +11895,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "NtFreeVirtualMemory",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -12943,7 +12943,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoSetIoCompletionEx",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -15363,12 +15363,12 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwUpdateWnfStateData",
-     "state": "traps"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcSendWaitReceivePort",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -15398,7 +15398,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwFlushKey",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -15408,7 +15408,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcConnectPort",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -16081,7 +16081,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcConnectPort",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -16416,7 +16416,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwUpdateWnfStateData",
-     "state": "traps"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -16446,7 +16446,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlpcSendWaitReceivePort",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -16476,7 +16476,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwFlushKey",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -23799,7 +23799,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwUpdateWnfStateData",
-     "state": "traps"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -27791,7 +27791,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwQuerySecurityAttributesToken",
-     "state": "traps"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -28751,7 +28751,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "RtlQueryPackageIdentity",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -28916,7 +28916,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "PsQueryProcessCommandLine",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -31939,7 +31939,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoSetIoCompletion",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -32349,7 +32349,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwUpdateWnfStateData",
-     "state": "traps"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -32509,7 +32509,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ObFindHandleForObject",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -32519,7 +32519,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ObOpenObjectByName",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -32649,7 +32649,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoSetIoCompletionEx",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -33571,15 +33571,20 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
   "total": 471,
-  "implemented": 95,
-  "partial": 57,
+  "implemented": 145,
+  "partial": 58,
   "traps": 0,
-  "missing": 319,
+  "missing": 268,
   "registered": [
    {
     "number": 1,
     "name": "NtWorkerFactoryWorkerReady",
     "state": "partial"
+   },
+   {
+    "number": 2,
+    "name": "NtAcceptConnectPort",
+    "state": "implemented"
    },
    {
     "number": 4,
@@ -33609,6 +33614,11 @@
    {
     "number": 10,
     "name": "NtReleaseSemaphore",
+    "state": "implemented"
+   },
+   {
+    "number": 11,
+    "name": "NtReplyWaitReceivePort",
     "state": "implemented"
    },
    {
@@ -33697,6 +33707,11 @@
     "state": "implemented"
    },
    {
+    "number": 34,
+    "name": "NtRequestWaitReplyPort",
+    "state": "implemented"
+   },
+   {
     "number": 35,
     "name": "NtQueryVirtualMemory",
     "state": "partial"
@@ -33729,6 +33744,11 @@
    {
     "number": 42,
     "name": "NtUnmapViewOfSection",
+    "state": "implemented"
+   },
+   {
+    "number": 43,
+    "name": "NtReplyWaitReceivePortEx",
     "state": "implemented"
    },
    {
@@ -33902,6 +33922,11 @@
     "state": "partial"
    },
    {
+    "number": 86,
+    "name": "NtQueryEvent",
+    "state": "implemented"
+   },
+   {
     "number": 88,
     "name": "NtOpenDirectoryObject",
     "state": "implemented"
@@ -33957,6 +33982,126 @@
     "state": "partial"
    },
    {
+    "number": 119,
+    "name": "NtAlpcAcceptConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 120,
+    "name": "NtAlpcCancelMessage",
+    "state": "implemented"
+   },
+   {
+    "number": 121,
+    "name": "NtAlpcConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 122,
+    "name": "NtAlpcConnectPortEx",
+    "state": "implemented"
+   },
+   {
+    "number": 123,
+    "name": "NtAlpcCreatePort",
+    "state": "implemented"
+   },
+   {
+    "number": 124,
+    "name": "NtAlpcCreatePortSection",
+    "state": "implemented"
+   },
+   {
+    "number": 125,
+    "name": "NtAlpcCreateResourceReserve",
+    "state": "implemented"
+   },
+   {
+    "number": 126,
+    "name": "NtAlpcCreateSectionView",
+    "state": "implemented"
+   },
+   {
+    "number": 127,
+    "name": "NtAlpcCreateSecurityContext",
+    "state": "implemented"
+   },
+   {
+    "number": 128,
+    "name": "NtAlpcDeletePortSection",
+    "state": "implemented"
+   },
+   {
+    "number": 129,
+    "name": "NtAlpcDeleteResourceReserve",
+    "state": "implemented"
+   },
+   {
+    "number": 130,
+    "name": "NtAlpcDeleteSectionView",
+    "state": "implemented"
+   },
+   {
+    "number": 131,
+    "name": "NtAlpcDeleteSecurityContext",
+    "state": "implemented"
+   },
+   {
+    "number": 132,
+    "name": "NtAlpcDisconnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 133,
+    "name": "NtAlpcImpersonateClientContainerOfPort",
+    "state": "implemented"
+   },
+   {
+    "number": 134,
+    "name": "NtAlpcImpersonateClientOfPort",
+    "state": "implemented"
+   },
+   {
+    "number": 135,
+    "name": "NtAlpcOpenSenderProcess",
+    "state": "implemented"
+   },
+   {
+    "number": 136,
+    "name": "NtAlpcOpenSenderThread",
+    "state": "implemented"
+   },
+   {
+    "number": 137,
+    "name": "NtAlpcQueryInformation",
+    "state": "implemented"
+   },
+   {
+    "number": 138,
+    "name": "NtAlpcQueryInformationMessage",
+    "state": "implemented"
+   },
+   {
+    "number": 139,
+    "name": "NtAlpcRevokeSecurityContext",
+    "state": "implemented"
+   },
+   {
+    "number": 140,
+    "name": "NtAlpcSendWaitReceivePort",
+    "state": "implemented"
+   },
+   {
+    "number": 141,
+    "name": "NtAlpcSetInformation",
+    "state": "implemented"
+   },
+   {
+    "number": 143,
+    "name": "NtAssignProcessToJobObject",
+    "state": "implemented"
+   },
+   {
     "number": 144,
     "name": "NtAssociateWaitCompletionPacket",
     "state": "implemented"
@@ -33969,6 +34114,16 @@
    {
     "number": 149,
     "name": "NtCancelWaitCompletionPacket",
+    "state": "implemented"
+   },
+   {
+    "number": 158,
+    "name": "NtCompleteConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 160,
+    "name": "NtConnectPort",
     "state": "implemented"
    },
    {
@@ -33987,8 +34142,18 @@
     "state": "implemented"
    },
    {
+    "number": 173,
+    "name": "NtCreateJobObject",
+    "state": "implemented"
+   },
+   {
     "number": 179,
     "name": "NtCreateMutant",
+    "state": "implemented"
+   },
+   {
+    "number": 181,
+    "name": "NtCreatePagingFile",
     "state": "implemented"
    },
    {
@@ -34009,6 +34174,11 @@
    {
     "number": 195,
     "name": "NtCreateTimer2",
+    "state": "implemented"
+   },
+   {
+    "number": 200,
+    "name": "NtCreateUserProcess",
     "state": "implemented"
    },
    {
@@ -34062,6 +34232,11 @@
     "state": "implemented"
    },
    {
+    "number": 233,
+    "name": "NtFlushKey",
+    "state": "implemented"
+   },
+   {
     "number": 235,
     "name": "NtFlushVirtualMemory",
     "state": "partial"
@@ -34087,6 +34262,11 @@
     "state": "partial"
    },
    {
+    "number": 256,
+    "name": "NtInitializeRegistry",
+    "state": "implemented"
+   },
+   {
     "number": 257,
     "name": "NtInitiatePowerAction",
     "state": "partial"
@@ -34102,6 +34282,21 @@
     "state": "partial"
    },
    {
+    "number": 263,
+    "name": "NtLoadKey",
+    "state": "implemented"
+   },
+   {
+    "number": 264,
+    "name": "NtLoadKey2",
+    "state": "implemented"
+   },
+   {
+    "number": 265,
+    "name": "NtLoadKeyEx",
+    "state": "implemented"
+   },
+   {
     "number": 271,
     "name": "NtMakeTemporaryObject",
     "state": "partial"
@@ -34114,6 +34309,11 @@
    {
     "number": 286,
     "name": "NtOpenIoCompletion",
+    "state": "implemented"
+   },
+   {
+    "number": 287,
+    "name": "NtOpenJobObject",
     "state": "implemented"
    },
    {
@@ -34159,6 +34359,11 @@
    {
     "number": 326,
     "name": "NtQueryFullAttributesFile",
+    "state": "implemented"
+   },
+   {
+    "number": 330,
+    "name": "NtQueryInformationJobObject",
     "state": "implemented"
    },
    {
@@ -34242,9 +34447,29 @@
     "state": "implemented"
    },
    {
+    "number": 386,
+    "name": "NtSaveKey",
+    "state": "implemented"
+   },
+   {
+    "number": 387,
+    "name": "NtSaveKeyEx",
+    "state": "implemented"
+   },
+   {
     "number": 390,
     "name": "NtSerializeBoot",
     "state": "implemented"
+   },
+   {
+    "number": 407,
+    "name": "NtSetInformationJobObject",
+    "state": "implemented"
+   },
+   {
+    "number": 411,
+    "name": "NtSetInformationToken",
+    "state": "partial"
    },
    {
     "number": 414,
@@ -34302,6 +34527,16 @@
     "state": "partial"
    },
    {
+    "number": 445,
+    "name": "NtSystemDebugControl",
+    "state": "implemented"
+   },
+   {
+    "number": 447,
+    "name": "NtTerminateJobObject",
+    "state": "implemented"
+   },
+   {
     "number": 448,
     "name": "NtTestAlert",
     "state": "implemented"
@@ -34315,6 +34550,21 @@
     "number": 454,
     "name": "NtUnloadDriver",
     "state": "partial"
+   },
+   {
+    "number": 455,
+    "name": "NtUnloadKey",
+    "state": "implemented"
+   },
+   {
+    "number": 456,
+    "name": "NtUnloadKey2",
+    "state": "implemented"
+   },
+   {
+    "number": 457,
+    "name": "NtUnloadKeyEx",
+    "state": "implemented"
    },
    {
     "number": 460,
@@ -34335,6 +34585,11 @@
     "number": 467,
     "name": "NtWaitForWorkViaWorkerFactory",
     "state": "partial"
+   },
+   {
+    "number": 470,
+    "name": "NtLoadKey3",
+    "state": "implemented"
    }
   ]
  },
@@ -34343,9 +34598,9 @@
   "binaries": 60,
   "kernel_names": {
    "total": 1740,
-   "implemented": 1039,
-   "partial": 112,
-   "traps": 100,
+   "implemented": 1071,
+   "partial": 117,
+   "traps": 63,
    "missing": 489
   },
   "high_priority": {
@@ -34359,9 +34614,9 @@
    ],
    "kernel_names": {
     "total": 1021,
-    "implemented": 740,
-    "partial": 76,
-    "traps": 37,
+    "implemented": 748,
+    "partial": 78,
+    "traps": 27,
     "missing": 168
    },
    "by_binary": [
@@ -34411,9 +34666,9 @@
      "version": "10.0.19041.2006",
      "kernel": {
       "total": 329,
-      "implemented": 307,
-      "partial": 15,
-      "traps": 7,
+      "implemented": 309,
+      "partial": 16,
+      "traps": 4,
       "missing": 0
      },
      "by_ordinal": 0,
@@ -34429,13 +34684,10 @@
      "not_implemented": {
       "missing": [],
       "traps": [
-       "PsQueryProcessCommandLine",
-       "RtlQueryPackageIdentity",
        "SeOpenObjectAuditAlarmForNonObObject",
        "SeReportSecurityEventWithSubCategory",
        "SeSetAuditParameter",
-       "SeSrpAccessCheck",
-       "ZwQuerySecurityAttributesToken"
+       "SeSrpAccessCheck"
       ],
       "partial": [
        "ExAllocateTimer",
@@ -34450,6 +34702,7 @@
        "PoRegisterPowerSettingCallback",
        "ZwCreateEvent",
        "ZwCreateFile",
+       "ZwQuerySecurityAttributesToken",
        "ZwQuerySystemInformation",
        "ZwQueryWnfStateData",
        "ZwWaitForSingleObject"
@@ -34462,8 +34715,8 @@
      "kernel": {
       "total": 359,
       "implemented": 333,
-      "partial": 25,
-      "traps": 1,
+      "partial": 26,
+      "traps": 0,
       "missing": 0
      },
      "by_ordinal": 0,
@@ -34473,9 +34726,7 @@
      },
      "not_implemented": {
       "missing": [],
-      "traps": [
-       "ZwUpdateWnfStateData"
-      ],
+      "traps": [],
       "partial": [
        "ExAllocatePool2",
        "ExAllocateTimer",
@@ -34501,7 +34752,8 @@
        "ZwPowerInformation",
        "ZwQuerySystemInformation",
        "ZwReadFile",
-       "ZwUnloadDriver"
+       "ZwUnloadDriver",
+       "ZwUpdateWnfStateData"
       ]
      }
     },
@@ -34510,9 +34762,9 @@
      "version": "10.0.19041.1766",
      "kernel": {
       "total": 251,
-      "implemented": 229,
-      "partial": 13,
-      "traps": 9,
+      "implemented": 233,
+      "partial": 14,
+      "traps": 4,
       "missing": 0
      },
      "by_ordinal": 0,
@@ -34527,12 +34779,7 @@
        "FsRtlMdlRead",
        "FsRtlMdlReadComplete",
        "IoInitializeMiniCompletionPacket",
-       "IoQueryFileInformation",
-       "IoSetIoCompletion",
-       "IoSetIoCompletionEx",
-       "ObFindHandleForObject",
-       "ObOpenObjectByName",
-       "ZwUpdateWnfStateData"
+       "IoQueryFileInformation"
       ],
       "partial": [
        "ExCreateCallback",
@@ -34547,7 +34794,8 @@
        "SeCreateClientSecurityFromSubjectContext",
        "ZwCreateEvent",
        "ZwNotifyChangeKey",
-       "ZwQueryWnfStateData"
+       "ZwQueryWnfStateData",
+       "ZwUpdateWnfStateData"
       ]
      }
     },
@@ -34556,9 +34804,9 @@
      "version": "10.0.19041.1949",
      "kernel": {
       "total": 625,
-      "implemented": 383,
-      "partial": 51,
-      "traps": 23,
+      "implemented": 386,
+      "partial": 53,
+      "traps": 18,
       "missing": 168
      },
      "by_ordinal": 0,
@@ -34750,9 +34998,6 @@
        "IoSetFsTrackOffsetState",
        "IoVerifyVolume",
        "IoVolumeDeviceToDosName",
-       "ObDereferenceObjectDeferDelete",
-       "PsImpersonateClient",
-       "RtlQueryPackageIdentity",
        "RtlUpperString",
        "TmCommitComplete",
        "TmCreateEnlistment",
@@ -34762,9 +35007,7 @@
        "TmRollbackComplete",
        "TmRollbackEnlistment",
        "ZwCreateResourceManager",
-       "ZwCreateTransactionManager",
-       "ZwQuerySecurityAttributesToken",
-       "ZwUpdateWnfStateData"
+       "ZwCreateTransactionManager"
       ],
       "partial": [
        "CcCanIWrite",
@@ -34816,7 +35059,9 @@
        "ZwOpenFile",
        "ZwPowerInformation",
        "ZwQueryInformationProcess",
+       "ZwQuerySecurityAttributesToken",
        "ZwQueryWnfStateData",
+       "ZwUpdateWnfStateData",
        "ZwWaitForSingleObject"
       ]
      }
@@ -34986,7 +35231,7 @@
     },
     {
      "name": "ZwUpdateWnfStateData",
-     "state": "traps",
+     "state": "partial",
      "count": 3,
      "binaries": [
       "afd.sys",
@@ -35031,15 +35276,6 @@
      ]
     },
     {
-     "name": "RtlQueryPackageIdentity",
-     "state": "traps",
-     "count": 2,
-     "binaries": [
-      "ntfs.sys",
-      "tcpip.sys"
-     ]
-    },
-    {
      "name": "ZwCreateFile",
      "state": "partial",
      "count": 2,
@@ -35059,7 +35295,7 @@
     },
     {
      "name": "ZwQuerySecurityAttributesToken",
-     "state": "traps",
+     "state": "partial",
      "count": 2,
      "binaries": [
       "ntfs.sys",
@@ -35095,9 +35331,9 @@
     ],
     "kernel_names": {
      "total": 1197,
-     "implemented": 863,
-     "partial": 85,
-     "traps": 71,
+     "implemented": 891,
+     "partial": 90,
+     "traps": 38,
      "missing": 178
     }
    }
@@ -35125,9 +35361,9 @@
     "version": "10.0.19041.1766",
     "kernel": {
      "total": 251,
-     "implemented": 229,
-     "partial": 13,
-     "traps": 9,
+     "implemented": 233,
+     "partial": 14,
+     "traps": 4,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35171,9 +35407,9 @@
     "version": "10.0.19041.1865",
     "kernel": {
      "total": 240,
-     "implemented": 172,
-     "partial": 12,
-     "traps": 6,
+     "implemented": 174,
+     "partial": 13,
+     "traps": 3,
      "missing": 50
     },
     "by_ordinal": 0,
@@ -35254,9 +35490,9 @@
     "version": "10.0.19041.1865",
     "kernel": {
      "total": 486,
-     "implemented": 359,
-     "partial": 28,
-     "traps": 11,
+     "implemented": 367,
+     "partial": 30,
+     "traps": 1,
      "missing": 88
     },
     "by_ordinal": 1,
@@ -35271,9 +35507,9 @@
     "version": "10.0.19041.1826",
     "kernel": {
      "total": 326,
-     "implemented": 271,
-     "partial": 40,
-     "traps": 15,
+     "implemented": 272,
+     "partial": 42,
+     "traps": 12,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35444,9 +35680,9 @@
     "version": "10.0.19041.1586",
     "kernel": {
      "total": 120,
-     "implemented": 104,
-     "partial": 2,
-     "traps": 14,
+     "implemented": 108,
+     "partial": 5,
+     "traps": 7,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35459,9 +35695,9 @@
     "version": "10.0.19041.1",
     "kernel": {
      "total": 91,
-     "implemented": 78,
+     "implemented": 81,
      "partial": 8,
-     "traps": 5,
+     "traps": 2,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35500,9 +35736,9 @@
     "version": "10.0.19041.1706",
     "kernel": {
      "total": 82,
-     "implemented": 61,
+     "implemented": 79,
      "partial": 3,
-     "traps": 18,
+     "traps": 0,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35514,8 +35750,8 @@
     "kernel": {
      "total": 147,
      "implemented": 129,
-     "partial": 5,
-     "traps": 2,
+     "partial": 6,
+     "traps": 1,
      "missing": 11
     },
     "by_ordinal": 0,
@@ -35527,8 +35763,8 @@
     "kernel": {
      "total": 359,
      "implemented": 333,
-     "partial": 25,
-     "traps": 1,
+     "partial": 26,
+     "traps": 0,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35572,9 +35808,9 @@
     "version": "10.0.19041.1949",
     "kernel": {
      "total": 625,
-     "implemented": 383,
-     "partial": 51,
-     "traps": 23,
+     "implemented": 386,
+     "partial": 53,
+     "traps": 18,
      "missing": 168
     },
     "by_ordinal": 0,
@@ -35605,9 +35841,9 @@
     "version": "10.0.19041.1889",
     "kernel": {
      "total": 137,
-     "implemented": 125,
-     "partial": 6,
-     "traps": 6,
+     "implemented": 126,
+     "partial": 7,
+     "traps": 4,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35749,9 +35985,9 @@
     "version": "10.0.19041.2006",
     "kernel": {
      "total": 329,
-     "implemented": 307,
-     "partial": 15,
-     "traps": 7,
+     "implemented": 309,
+     "partial": 16,
+     "traps": 4,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35815,9 +36051,9 @@
     "version": "10.0.19041.1202",
     "kernel": {
      "total": 115,
-     "implemented": 97,
-     "partial": 13,
-     "traps": 5,
+     "implemented": 100,
+     "partial": 14,
+     "traps": 1,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35834,9 +36070,9 @@
     "version": "10.0.19041.1806",
     "kernel": {
      "total": 121,
-     "implemented": 102,
-     "partial": 15,
-     "traps": 4,
+     "implemented": 105,
+     "partial": 16,
+     "traps": 0,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35851,9 +36087,9 @@
     "version": "10.0.19041.1806",
     "kernel": {
      "total": 109,
-     "implemented": 98,
+     "implemented": 99,
      "partial": 8,
-     "traps": 3,
+     "traps": 2,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35924,8 +36160,8 @@
     "kernel": {
      "total": 38,
      "implemented": 36,
-     "partial": 1,
-     "traps": 1,
+     "partial": 2,
+     "traps": 0,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -35957,9 +36193,9 @@
     "version": "10.0.19041.1949",
     "kernel": {
      "total": 451,
-     "implemented": 257,
-     "partial": 21,
-     "traps": 19,
+     "implemented": 268,
+     "partial": 24,
+     "traps": 5,
      "missing": 154
     },
     "by_ordinal": 0,
@@ -35977,9 +36213,9 @@
     "version": "10.0.19041.2006",
     "kernel": {
      "total": 439,
-     "implemented": 255,
-     "partial": 21,
-     "traps": 17,
+     "implemented": 264,
+     "partial": 23,
+     "traps": 6,
      "missing": 146
     },
     "by_ordinal": 0,

@@ -64,8 +64,21 @@ proving raw NDIS 6.0 Ethernet TX/RX, loopback (`127.0.0.1`) WSK 1.0 TCP
 echo, and external static IPv4 (`10.0.2.15/24`) DAD/ARP, ICMP Echo, and
 TCP echo against offline host peers over QEMU `-netdev stream`.
 
-Absent: Win32 subsystem (`smss.exe`, `csrss.exe`, `win32k`), ALPC,
-writable registry, physical hardware, file systems beyond FAT and RAW
+On x86-64, NK boots unmodified Microsoft Windows 10 22H2 `smss.exe`
+(10.0.19041.964) end-to-end (`x86_64-smss`): `smss.exe` creates
+`\KnownDlls`, `\Windows`, `\RPC Control`, `\Sessions`, and `\SmApiPort`,
+runs `BootExecute`, initializes the writable `SYSTEM` hive via
+`NtInitializeRegistry` (flushing valid REGF v1.5 bins and Windows 10
+`HvLE` `.LOG1`/`.LOG2` transaction logs with Marvin32 hashes to FAT32,
+verified afterwards on the host), populates `\GLOBAL??` DOS devices and
+the system environment block, spawns its Session 0 child `smss.exe` via
+`NtCreateUserProcess` with inherited handles, launches
+`SubSystems\Windows`, and accepts a live `\SmApiPort` ALPC connection.
+ALPC (`ZwAlpc*`), sessions, job objects, and shared kernel-export
+promotions also bring `msrpc.sys` to zero traps and zero missing exports.
+
+Absent: Win32 subsystem (`csrss.exe`, `win32k`), paging file, physical
+hardware, file systems beyond FAT and RAW
 ([doc/design/absent.md](doc/design/absent.md)).
 
 ## What it intends to do
