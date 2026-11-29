@@ -385,8 +385,8 @@ unsafe fn byte(target: *mut thread::Thread, offset: usize) -> u8 {
 /// [`KeInsertQueueApc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/types-of-apcs):
 /// queue an initialised APC with its two system arguments, and have its
 /// thread run it as soon as the rules allow. `FALSE` if it is queued
-/// already or the thread takes no more APCs (it is ending). The
-/// priority increment is not applied: NK gives no priority boosts.
+/// already or the thread takes no more APCs (it is ending). Applies
+/// `increment` as a dynamic priority boost to the target thread.
 ///
 /// # Safety
 /// `apc` was initialised by `KeInitializeApc` for a live thread and
@@ -396,7 +396,7 @@ pub unsafe extern "C" fn KeInsertQueueApc(
     apc: *mut KAPC,
     argument1: *mut c_void,
     argument2: *mut c_void,
-    _increment: i32,
+    increment: i32,
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe {
@@ -463,6 +463,10 @@ pub unsafe extern "C" fn KeInsertQueueApc(
                 }
             }
         };
+        let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
+        if boost > 0 {
+            thread::boost_priority(target, boost);
+        }
         match signal {
             Signal::Interrupt => arch::self_interrupt(arch::APC.0),
             Signal::InterruptOther => {

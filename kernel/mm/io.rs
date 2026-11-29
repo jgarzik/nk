@@ -2,19 +2,18 @@
 //! virtual one.
 //!
 //! A mapping made here is of 4 KiB pages in the dynamic region. Memory
-//! that firmware's map does not call RAM is always mapped as device
-//! memory (uncached on x86-64, device attributes on arm64), whatever
-//! caching the caller names: a cached mapping of device registers is
-//! what no driver means. RAM (an ACPI table, say) is mapped cached
-//! unless the caller asks otherwise. Write combining is mapped as
-//! uncached (`nk_mm::protect`).
+//! that firmware's map does not call RAM is mapped uncached unless the
+//! caller explicitly requests write-combining (`PAGE_WRITECOMBINE`), e.g.
+//! for a linear framebuffer BAR; a cached mapping of device registers is
+//! never created. RAM (an ACPI table, say) honors the caller's caching
+//! attribute (`Cached`, `WriteCombine`, or `Uncached`).
 
 #![allow(non_snake_case)]
 
 use super::{PAGE_SIZE, map};
 use core::ffi::c_void;
 use nk_mm::protect::{self, Protection};
-use nk_mm::pt::Prot;
+use nk_mm::pt::{Cache, Prot};
 
 /// The page-aligned span of `bytes` bytes at `address`: its first page
 /// and how many pages. `None` for no bytes or a span that wraps.
@@ -32,11 +31,17 @@ pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mu
         return None;
     }
     let (first, pages) = span(pa, bytes)?;
+    let ram = super::is_ram(first, (pages * PAGE_SIZE) as u64);
+    let cache = match (ram, protection.cache) {
+        (true, c) => c,
+        (false, Cache::WriteCombine) => Cache::WriteCombine,
+        (false, _) => Cache::Uncached,
+    };
     let prot = Prot {
         write: protection.write,
         exec: protection.exec,
         user: false,
-        device: protection.uncached || !super::is_ram(first, (pages * PAGE_SIZE) as u64),
+        cache,
     };
     let va = map::alloc_va(pages)?;
     if map::map(va, first, pages, prot).is_err() {

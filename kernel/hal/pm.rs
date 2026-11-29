@@ -49,7 +49,7 @@ pub fn init() {
                         access: true,
                         write: true,
                         exec: false,
-                        uncached: true,
+                        cache: nk_mm::pt::Cache::Uncached,
                     };
                     // Mapped for good: the block is the machine's.
                     match crate::mm::io::map_physical(at, 8, protection) {

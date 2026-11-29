@@ -163,11 +163,8 @@ pub struct Protection {
     pub access: bool,
     pub write: bool,
     pub exec: bool,
-    /// Not through the processor's caches: `PAGE_NOCACHE`, or
-    /// `PAGE_WRITECOMBINE`, which NK maps the same way. Write combining
-    /// only makes a run of writes cheaper; what is read and written is
-    /// the same.
-    pub uncached: bool,
+    /// Memory caching attribute (`Cached`, `WriteCombine`, or `Uncached`).
+    pub cache: crate::pt::Cache,
 }
 
 /// What `protect`, a system mapping's protection, asks for. `None` for a
@@ -175,6 +172,7 @@ pub struct Protection {
 /// modifiers: copy-on-write, guard pages and unknown bits have no
 /// meaning for a system mapping.
 pub const fn protection(protect: u32) -> Option<Protection> {
+    use crate::pt::Cache;
     let (access, write, exec) = match protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE) {
         PAGE_NOACCESS => (false, false, false),
         PAGE_READONLY => (true, false, false),
@@ -183,24 +181,28 @@ pub const fn protection(protect: u32) -> Option<Protection> {
         PAGE_EXECUTE_READWRITE => (true, true, true),
         _ => return None,
     };
-    let modifiers = protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE);
-    if modifiers == PAGE_NOCACHE | PAGE_WRITECOMBINE {
-        return None;
-    }
+    let cache = match protect & (PAGE_NOCACHE | PAGE_WRITECOMBINE) {
+        0 => Cache::Cached,
+        PAGE_NOCACHE => Cache::Uncached,
+        PAGE_WRITECOMBINE => Cache::WriteCombine,
+        _ => return None,
+    };
     Some(Protection {
         access,
         write,
         exec,
-        uncached: modifiers != 0,
+        cache,
     })
 }
 
-/// Whether a `MEMORY_CACHING_TYPE` asks for a mapping that bypasses the
-/// caches; `None` for a value that is not one.
-pub const fn uncached(cache_type: u32) -> Option<bool> {
+/// Convert a Windows `MEMORY_CACHING_TYPE` into NK's page-table [`Cache`];
+/// `None` for a value that is not a valid caching type.
+pub const fn cache_type(cache_type: u32) -> Option<crate::pt::Cache> {
+    use crate::pt::Cache;
     match cache_type {
-        MM_NON_CACHED | MM_WRITE_COMBINED | MM_NON_CACHED_UNORDERED => Some(true),
-        MM_CACHED | MM_HARDWARE_COHERENT_CACHED | MM_USWC_CACHED => Some(false),
+        MM_NON_CACHED | MM_NON_CACHED_UNORDERED => Some(Cache::Uncached),
+        MM_WRITE_COMBINED | MM_USWC_CACHED => Some(Cache::WriteCombine),
+        MM_CACHED | MM_HARDWARE_COHERENT_CACHED => Some(Cache::Cached),
         _ => None,
     }
 }
@@ -208,39 +210,55 @@ pub const fn uncached(cache_type: u32) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pt::Cache;
 
-    fn p(access: bool, write: bool, exec: bool, uncached: bool) -> Option<Protection> {
+    fn p(access: bool, write: bool, exec: bool, cache: Cache) -> Option<Protection> {
         Some(Protection {
             access,
             write,
             exec,
-            uncached,
+            cache,
         })
     }
 
     #[test]
     fn a_protection_is_one_access_and_at_most_one_caching_modifier() {
-        assert_eq!(protection(PAGE_READWRITE), p(true, true, false, false));
+        assert_eq!(
+            protection(PAGE_READWRITE),
+            p(true, true, false, Cache::Cached)
+        );
         assert_eq!(
             protection(PAGE_READWRITE | PAGE_NOCACHE),
-            p(true, true, false, true)
+            p(true, true, false, Cache::Uncached)
         );
         assert_eq!(
             protection(PAGE_READWRITE | PAGE_WRITECOMBINE),
-            p(true, true, false, true)
+            p(true, true, false, Cache::WriteCombine)
         );
-        assert_eq!(protection(PAGE_READONLY), p(true, false, false, false));
+        assert_eq!(
+            protection(PAGE_READONLY),
+            p(true, false, false, Cache::Cached)
+        );
         assert_eq!(
             protection(PAGE_READONLY | PAGE_NOCACHE),
-            p(true, false, false, true)
+            p(true, false, false, Cache::Uncached)
         );
-        assert_eq!(protection(PAGE_EXECUTE), p(true, false, true, false));
-        assert_eq!(protection(PAGE_EXECUTE_READ), p(true, false, true, false));
+        assert_eq!(
+            protection(PAGE_EXECUTE),
+            p(true, false, true, Cache::Cached)
+        );
+        assert_eq!(
+            protection(PAGE_EXECUTE_READ),
+            p(true, false, true, Cache::Cached)
+        );
         assert_eq!(
             protection(PAGE_EXECUTE_READWRITE),
-            p(true, true, true, false)
+            p(true, true, true, Cache::Cached)
         );
-        assert_eq!(protection(PAGE_NOACCESS), p(false, false, false, false));
+        assert_eq!(
+            protection(PAGE_NOACCESS),
+            p(false, false, false, Cache::Cached)
+        );
     }
 
     #[test]
@@ -262,14 +280,14 @@ mod tests {
     }
 
     #[test]
-    fn a_caching_type_is_cached_or_not() {
-        assert_eq!(uncached(MM_NON_CACHED), Some(true));
-        assert_eq!(uncached(MM_CACHED), Some(false));
-        assert_eq!(uncached(MM_WRITE_COMBINED), Some(true));
-        assert_eq!(uncached(MM_HARDWARE_COHERENT_CACHED), Some(false));
-        assert_eq!(uncached(MM_NON_CACHED_UNORDERED), Some(true));
-        assert_eq!(uncached(MM_USWC_CACHED), Some(false));
-        assert_eq!(uncached(6), None);
-        assert_eq!(uncached(u32::MAX), None);
+    fn a_caching_type_maps_to_cached_wc_or_uncached() {
+        assert_eq!(cache_type(MM_NON_CACHED), Some(Cache::Uncached));
+        assert_eq!(cache_type(MM_CACHED), Some(Cache::Cached));
+        assert_eq!(cache_type(MM_WRITE_COMBINED), Some(Cache::WriteCombine));
+        assert_eq!(cache_type(MM_HARDWARE_COHERENT_CACHED), Some(Cache::Cached));
+        assert_eq!(cache_type(MM_NON_CACHED_UNORDERED), Some(Cache::Uncached));
+        assert_eq!(cache_type(MM_USWC_CACHED), Some(Cache::WriteCombine));
+        assert_eq!(cache_type(6), None);
+        assert_eq!(cache_type(u32::MAX), None);
     }
 }

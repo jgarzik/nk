@@ -70,7 +70,7 @@ pub extern "C" fn MmAllocateContiguousMemorySpecifyCache(
     boundary_address_multiple: i64,
     cache_type: u32,
 ) -> *mut c_void {
-    if protect::uncached(cache_type).is_none() {
+    if protect::cache_type(cache_type).is_none() {
         return core::ptr::null_mut();
     }
     alloc(

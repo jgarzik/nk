@@ -787,7 +787,7 @@ fn load_image(
                     write: flags & nk_pe::SCN_MEM_WRITE != 0,
                     exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
                     user: false,
-                    device: false,
+                    cache: nk_mm::pt::Cache::Cached,
                 };
                 map::map(base + u64::from(rva), phys + u64::from(rva), 1, prot)
                     .map_err(|_| LoadError::NoMemory)?;

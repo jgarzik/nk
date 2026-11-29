@@ -559,12 +559,12 @@ pub unsafe extern "C" fn KeInitializeEvent(event: *mut KEVENT, kind: u32, state:
 }
 
 /// [`KeSetEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetevent).
-/// Returns the previous signal state. There are no priority boosts, and
-/// `wait` changes nothing: it only promises a wait will follow.
+/// Returns the previous signal state. Applies `increment` as a dynamic
+/// priority boost to woken threads; `wait` changes nothing.
 ///
 /// # Safety
 /// `event` is a live, initialised `KEVENT`.
-pub unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, _increment: i32, _wait: u8) -> i32 {
+pub unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, increment: i32, _wait: u8) -> i32 {
     // SAFETY: per the contract.
     unsafe {
         let header = &raw mut (*event).Header;
@@ -573,7 +573,8 @@ pub unsafe extern "C" fn KeSetEvent(event: *mut KEVENT, _increment: i32, _wait: 
             let previous = object::signal(header).swap(1, Ordering::Relaxed);
             (previous, object::satisfy(header))
         };
-        woken.ready();
+        let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
+        woken.ready_with_boost(boost);
         previous
     }
 }

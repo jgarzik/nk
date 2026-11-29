@@ -1394,7 +1394,29 @@ fn dispatch(leaving: Leaving) {
     let me = current();
     let dispatcher = arch::percpu().dispatcher();
     // SAFETY: `me` is the running thread.
-    let (idle_thread, my_priority) = unsafe { ((*me).idle, priority(me)) };
+    let idle_thread = unsafe { (*me).idle };
+    // Decay any active dynamic priority boost by 1 when a thread's quantum
+    // expires, before taking the ready-queue lock (maintaining lock rank order).
+    // SAFETY: `me` is the running thread, at `DISPATCH_LEVEL` with no lock held.
+    if !idle_thread && unsafe { (*me).quantum.load(Ordering::Relaxed) == 0 } {
+        // SAFETY: per above; `PRIORITY_DECREMENT` is protected by the thread's lock.
+        unsafe {
+            if field::<u8>(me, layout::PRIORITY_DECREMENT).read() != 0 {
+                let _lock = super::object::ObjectLock::take(me.cast());
+                let cur = priority(me);
+                let base = field::<u8>(me, layout::BASE_PRIORITY).read();
+                let dec = field::<u8>(me, layout::PRIORITY_DECREMENT).read();
+                if let Some((next, next_dec)) = sched::decay_priority(base, cur, dec) {
+                    field::<u8>(me, layout::PRIORITY_DECREMENT).write(next_dec);
+                    if next != cur {
+                        priority_of(me).store(next, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: `me` is the running thread.
+    let my_priority = unsafe { priority(me) };
     let here = pcr::current_processor() as usize;
     // A thread that changed its affinity (`set_affinity`) may be on a
     // processor it no longer allows: whatever brought it here, it moves.
@@ -2181,9 +2203,36 @@ pub unsafe fn set_priority(thread: *mut Thread, new: u8) -> u8 {
         let old = priority(thread);
         let base = field::<u8>(thread, layout::BASE_PRIORITY).read();
         if let Some(new) = sched::priority_to_set(base, new) {
+            field::<u8>(thread, layout::PRIORITY_DECREMENT).write(0);
             apply_priority(thread, old, new);
         }
         old
+    }
+}
+
+/// Apply a temporary Windows dynamic priority boost (`increment > 0`, e.g.
+/// `IO_DISK_INCREMENT`, `IO_KEYBOARD_INCREMENT`) to `thread`. Boosted priority
+/// stays within `1..=15` and decays by 1 on each quantum expiry back to
+/// `BasePriority`.
+///
+/// # Safety
+/// `thread` is a live thread; no ready-queue lock or thread lock is held.
+pub unsafe fn boost_priority(thread: *mut Thread, increment: i8) {
+    if increment <= 0 {
+        return;
+    }
+    // SAFETY: per the contract; the thread's lock is held at `DISPATCH_LEVEL`.
+    unsafe {
+        if (*thread).idle {
+            return;
+        }
+        let _lock = super::object::ObjectLock::take(thread.cast());
+        let old = priority(thread);
+        let base = field::<u8>(thread, layout::BASE_PRIORITY).read();
+        if let Some((new, dec)) = sched::boost_priority(base, old, increment) {
+            field::<u8>(thread, layout::PRIORITY_DECREMENT).write(dec);
+            apply_priority(thread, old, new);
+        }
     }
 }
 
@@ -2211,6 +2260,7 @@ pub unsafe fn set_base_priority(thread: *mut Thread, increment: i32) -> i32 {
         );
         field::<u8>(thread, layout::BASE_PRIORITY).write(change.base);
         field::<i8>(thread, layout::SATURATION).write(change.saturation);
+        field::<u8>(thread, layout::PRIORITY_DECREMENT).write(0);
         if change.priority != old {
             apply_priority(thread, old, change.priority);
         }

@@ -121,6 +121,9 @@ struct Private {
     /// Lifetime references held by final completion (1) plus any concurrent
     /// `cancel_async_irps` callers; `free` runs when this hits 0.
     live_refs: AtomicU32,
+    /// Dynamic priority boost passed to `IofCompleteRequest`, forwarded to
+    /// event signaling in `complete_request`.
+    priority_boost: i8,
 }
 
 /// Active asynchronous IRP record tracked for `NtCancelIoFile` / `NtCancelIoFileEx`.
@@ -751,6 +754,9 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
             && thread == ke::thread::current()
             && (ke::irql::current() >= nk_ntabi::pcr::APC_LEVEL
                 || ke::apc::special_apcs_blocked(thread));
+        if let Some(priv_block) = private(irp) {
+            (*priv_block).priority_boost = priority_boost;
+        }
         if !thread.is_null()
             && !deferred_inline
             && !same_thread_blocked
@@ -939,6 +945,9 @@ unsafe fn complete_request(irp: *mut IRP) {
         } else {
             core::ptr::null_mut()
         };
+        let boost = private(irp)
+            .map(|p| i32::from((*p).priority_boost))
+            .unwrap_or(0);
         if !keeps {
             if async_tracked {
                 release_async_ref(irp);
@@ -981,7 +990,7 @@ unsafe fn complete_request(irp: *mut IRP) {
             );
         }
         if !sync_error_async && !file_event.is_null() && file_event != event {
-            ke::wait::KeSetEvent(file_event, 0, 0);
+            ke::wait::KeSetEvent(file_event, boost, 0);
         }
         if !sync_error_async
             && !event.is_null()
@@ -989,7 +998,7 @@ unsafe fn complete_request(irp: *mut IRP) {
         {
             // Last: from here a requestor that keeps its IRP may free
             // it, and one that does not may let go of the event.
-            ke::wait::KeSetEvent(event, 0, 0);
+            ke::wait::KeSetEvent(event, boost, 0);
         }
         if !held_thread.is_null() {
             crate::ob::object::dereference(held_thread);

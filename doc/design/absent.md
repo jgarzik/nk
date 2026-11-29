@@ -22,7 +22,7 @@ it using MDL-backed I/O. No sleep
 states, device power-down ([Power](power.md)), window system or interactive
 console (`win32k`, `winsrv.dll`, `condrv.sys`, `conhost.exe`, WinSxS GUI
 manifests; detached Win32 base via `csrss.exe`/`basesrv.dll`/`kernel32.dll`
-runs), priority boosts, or paging file
+runs), or paging file
 (`NtCreatePagingFile` returns `STATUS_NOT_SUPPORTED`); the clock ticks at
 a fixed rate; NK enforces no security descriptor on its own opens. Microsoft publishes no arm64
 binaries NK may use, so its own drivers and user-mode binaries run on

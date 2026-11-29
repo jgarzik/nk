@@ -29,6 +29,7 @@ pub const USER_TEB: u16 = 0x53;
 /// Interrupt-stack-table slot for faults that cannot trust the stack.
 pub const FAULT_IST: u8 = 1;
 const FAULT_STACK_SIZE: usize = 0x4000;
+const MSR_PAT: u32 = 0x0000_0277;
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
 const MSR_LSTAR: u32 = 0xC000_0082;
@@ -311,6 +312,29 @@ pub fn init(number: u32) {
             in("edx") 0u32,
             options(nomem, nostack),
         );
+        // Program `IA32_PAT` so PAT1 (`PWT=1, PCD=0`) is Write-Combining (WC)
+        // while preserving PAT0=WB, PAT2=UC-, PAT3=UC.
+        let pat_edx: u32;
+        core::arch::asm!(
+            "push rbx",
+            "mov eax, 1",
+            "cpuid",
+            "pop rbx",
+            out("edx") pat_edx,
+            out("eax") _,
+            out("ecx") _,
+            options(nomem),
+        );
+        if pat_edx & (1 << 16) != 0 {
+            let pat = nk_mm::pt::IA32_PAT_VALUE;
+            core::arch::asm!(
+                "wrmsr",
+                in("ecx") MSR_PAT,
+                in("eax") pat as u32,
+                in("edx") (pat >> 32) as u32,
+                options(nomem, nostack),
+            );
+        }
     }
 }
 

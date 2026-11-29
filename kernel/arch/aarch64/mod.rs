@@ -154,11 +154,19 @@ pub fn cpu_init() {
 
 /// Indices into firmware's `MAIR_EL1`, which the loader looked up.
 static MAIR_NORMAL: AtomicU8 = AtomicU8::new(0);
+static MAIR_WC: AtomicU8 = AtomicU8::new(0);
 static MAIR_DEVICE: AtomicU8 = AtomicU8::new(0);
 
 pub fn mm_init(info: &BootInfo) {
     MAIR_NORMAL.store(info.mair_normal, Ordering::Relaxed);
     MAIR_DEVICE.store(info.mair_device, Ordering::Relaxed);
+    let mair: u64;
+    // SAFETY: reading `MAIR_EL1` has no side effects.
+    unsafe { core::arch::asm!("mrs {}, mair_el1", out(reg) mair, options(nomem, nostack)) };
+    let wc = nk_mm::pt::Aarch64::from_mair(mair)
+        .map(|a| a.mair_wc)
+        .unwrap_or(info.mair_device);
+    MAIR_WC.store(wc, Ordering::Relaxed);
 }
 
 /// The low 16 bits of `TCR_EL1` describe the lower half of the address
@@ -302,6 +310,7 @@ pub fn firmware_leave(saved: u64) {
 pub fn pt_arch() -> nk_mm::pt::Aarch64 {
     nk_mm::pt::Aarch64 {
         mair_normal: MAIR_NORMAL.load(Ordering::Relaxed),
+        mair_wc: MAIR_WC.load(Ordering::Relaxed),
         mair_device: MAIR_DEVICE.load(Ordering::Relaxed),
     }
 }
