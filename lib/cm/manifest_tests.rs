@@ -569,4 +569,28 @@ fn raw_devprop_type_and_net_registry_file_are_well_formed() {
         read(&hive, system, "ControlSet001\\Services\\E1G60", "Start"),
         (4, 3u32.to_le_bytes().to_vec())
     );
+
+    let mut smss_text = std::fs::read(repository().join("fixtures/registry-overlay.txt")).unwrap();
+    for name in ["storage", "volumes", "mount", "fat", "smss"] {
+        smss_text.extend(
+            std::fs::read(repository().join(format!("fixtures/registry-{name}.txt"))).unwrap(),
+        );
+    }
+    let smss_ops = parse(&smss_text).unwrap_or_else(|e| panic!("fixtures/registry-smss.txt: {e}"));
+    let (mut hive, system) = tree();
+    apply(&mut hive, system, &smss_ops, 0).unwrap();
+    let (ty, val) = read(
+        &hive,
+        system,
+        "ControlSet001\\Control\\Session Manager\\Environment",
+        "NK_SMSS_ENV",
+    );
+    assert_eq!(ty, 1);
+    assert_eq!(
+        val,
+        "phase8_ok\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
 }

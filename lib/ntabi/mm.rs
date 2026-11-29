@@ -78,6 +78,8 @@ pub const VM_PREFETCH_INFORMATION: u32 = 0;
 pub const VM_CFG_CALL_TARGET_INFORMATION: u32 = 2;
 
 /// Section allocation attributes (`SEC_*`, `winnt.h`).
+pub const SEC_BASED: u32 = 0x0020_0000;
+pub const SEC_NO_CHANGE: u32 = 0x0040_0000;
 pub const SEC_FILE: u32 = 0x0080_0000;
 pub const SEC_IMAGE: u32 = 0x0100_0000;
 pub const SEC_PROTECTED_IMAGE: u32 = 0x0200_0000;
@@ -85,6 +87,8 @@ pub const SEC_RESERVE: u32 = 0x0400_0000;
 pub const SEC_COMMIT: u32 = 0x0800_0000;
 pub const SEC_NOCACHE: u32 = 0x1000_0000;
 pub const SEC_IMAGE_NO_EXECUTE: u32 = SEC_IMAGE | SEC_NOCACHE;
+pub const SEC_WRITECOMBINE: u32 = 0x4000_0000;
+pub const SEC_LARGE_PAGES: u32 = 0x8000_0000;
 
 /// Section access rights (`SECTION_*`, `winnt.h`).
 pub const SECTION_QUERY: u32 = 0x0001;

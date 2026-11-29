@@ -651,8 +651,9 @@ pub unsafe extern "C" fn NtDuplicateObject(
             protect_from_close: false,
         }
     };
-    let kernel_handle =
-        !crate::svc::capture::is_user(mode) || (handle_attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = !crate::svc::capture::is_user(mode)
+        && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
+            || dst_proc.body() == crate::ps::process::system());
     // SAFETY: `dst_proc` and `obj` are live references.
     let new_h =
         match unsafe { handle::open_in(dst_proc.body(), obj.body(), access, attrs, kernel_handle) }

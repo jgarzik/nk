@@ -360,6 +360,7 @@ fn shared_data_page_matches_the_kernel() {
     assert_eq!(SHARED_NT_MINOR_VERSION, field("NtMinorVersion"));
     assert_eq!(SHARED_PROCESSOR_FEATURES, field("ProcessorFeatures"));
     assert_eq!(SHARED_MITIGATION_POLICIES, field("MitigationPolicies"));
+    assert_eq!(SHARED_CYCLES_PER_YIELD, field("CyclesPerYield"));
     assert_eq!(
         SHARED_NUMBER_OF_PHYSICAL_PAGES,
         field("NumberOfPhysicalPages")

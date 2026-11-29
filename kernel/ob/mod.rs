@@ -66,8 +66,9 @@ const THE_LINK: Options = Options {
     ..OPTIONS
 };
 
-/// The directories in the root, as on Windows.
-const DIRECTORIES: [&str; 8] = [
+/// The directories in the root, as on Windows. (`\KnownDlls` is created by
+/// `smss.exe`, not `ntoskrnl.exe`.)
+const DIRECTORIES: [&str; 7] = [
     "Device",
     "Driver",
     "FileSystem",
@@ -75,7 +76,6 @@ const DIRECTORIES: [&str; 8] = [
     "BaseNamedObjects",
     "KernelObjects",
     "Callback",
-    "KnownDlls",
 ];
 
 fn status(error: Error) -> NTSTATUS {
@@ -167,13 +167,6 @@ pub fn init() -> Result<(), &'static str> {
             object::set_permanent(body, true);
             object::entered(body, root);
         }
-    }
-    if insert_link(
-        &wide("\\KnownDlls\\KnownDllPath"),
-        &wide("C:\\Windows\\System32"),
-    ) != STATUS_SUCCESS
-    {
-        return Err(NO_MEMORY);
     }
     // `\FileSystem\Filters` is created by Windows' `IoInitSystem` before
     // boot-start drivers run (`fltmgr.sys` creates `\FileSystem\Filters\FltMgr`).
@@ -501,7 +494,7 @@ pub unsafe fn check_access(
     let ty = unsafe { object::type_of(body) };
     let mapping = ty.generic_mapping();
     if mode == nk_ntabi::io::KERNEL_MODE && !force_access_check {
-        return Ok(ty.map_generic(desired));
+        return Ok(ty.resolve_access(desired));
     }
     if core::ptr::eq(ty, &raw const object::DEVICE_TYPE) {
         // SAFETY: `body` is a live `DEVICE_OBJECT`.

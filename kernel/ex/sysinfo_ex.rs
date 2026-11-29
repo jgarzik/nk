@@ -11,7 +11,8 @@ use crate::ke::smp;
 use core::ffi::c_void;
 use nk_ex::sysinfo_ex::{self as rules, Answer, Relationship};
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_PARAMETER,
+    STATUS_SUCCESS,
 };
 use nk_ntabi::sysinfo::{
     GROUP_RELATIONSHIP_ENTRY, NUMA_NODE_RELATIONSHIP_ENTRY,
@@ -131,6 +132,39 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
                 return status;
             }
             if let Err(status) = report(needed) {
+                return status;
+            }
+            STATUS_SUCCESS
+        }
+        // `SystemSupportedProcessorArchitectures` (181): returns a 0-terminated
+        // array of `SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION` (`u32`).
+        // NK supports only its native architecture (no WoW64 guest layer).
+        181 => {
+            if input_length < 8 {
+                return failed(STATUS_INFO_LENGTH_MISMATCH, Some(8));
+            }
+            const NEEDED: u32 = 8;
+            if output_length < NEEDED {
+                return failed(STATUS_BUFFER_TOO_SMALL, Some(NEEDED));
+            }
+            // Bits: low 16 = IMAGE_FILE_MACHINE_*, bit 16 = KernelMode,
+            // bit 17 = UserMode, bit 18 = Native, bit 19 = Process.
+            #[cfg(target_arch = "x86_64")]
+            const NATIVE_ENTRY: u32 = 0x000F_8664;
+            #[cfg(target_arch = "aarch64")]
+            const NATIVE_ENTRY: u32 = 0x000F_AA64;
+            let entries: [u32; 2] = [NATIVE_ENTRY, 0];
+            // SAFETY: `output` has at least 8 writable bytes; fault-protected for `UserMode`.
+            if let Err(status) = unsafe {
+                crate::svc::capture::copy_to_caller(
+                    output.cast::<u8>(),
+                    core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), 8),
+                    mode,
+                )
+            } {
+                return status;
+            }
+            if let Err(status) = report(NEEDED) {
                 return status;
             }
             STATUS_SUCCESS

@@ -247,6 +247,23 @@ impl ObjectType {
         )
     }
 
+    /// `access` mapped via [`Self::map_generic`] with `MAXIMUM_ALLOWED`
+    /// expanded to this type's `GenericAll` (for `KernelMode` or objects
+    /// without a security descriptor).
+    pub fn resolve_access(&self, access: u32) -> u32 {
+        let mapped = self.map_generic(access);
+        if mapped & nk_se::access::MAXIMUM_ALLOWED != 0 {
+            (mapped & !nk_se::access::MAXIMUM_ALLOWED) | self.0.TypeInfo.GenericMapping.GenericAll
+        } else {
+            mapped
+        }
+    }
+
+    /// This type's `GenericAll` access mask.
+    pub fn generic_all(&self) -> u32 {
+        self.0.TypeInfo.GenericMapping.GenericAll
+    }
+
     /// How many bytes of NK's own an object of this type carries at
     /// the very front of its block, before any header: a silo context
     /// has a record there (`ps::silo`). A multiple of the pool's

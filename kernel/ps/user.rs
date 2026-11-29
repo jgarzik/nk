@@ -125,6 +125,7 @@ unsafe fn write_user_unicode(cursor: &mut u64, units: &[u16]) -> Result<UNICODE_
 ///
 /// # Safety
 /// Caller is attached to `process` (`KeStackAttachProcess`).
+#[allow(clippy::too_many_arguments)]
 unsafe fn create_peb_in_attached(
     image_base: u64,
     image_info: &SECTION_IMAGE_INFORMATION,
@@ -133,6 +134,7 @@ unsafe fn create_peb_in_attached(
     cmd_line: &str,
     caller_params: Option<&super::create::CapturedParams>,
     session_id: u32,
+    peb_bit_field: u8,
 ) -> Result<(u64, u64), NTSTATUS> {
     let img_w = match caller_params.filter(|p| !p.image_path.is_empty()) {
         Some(p) => p.image_path.clone(),
@@ -265,6 +267,7 @@ unsafe fn create_peb_in_attached(
 
     // SAFETY: `PEB` is all-zero valid.
     let mut peb: PEB = unsafe { core::mem::zeroed() };
+    peb.BitField = peb_bit_field;
     peb.Mutant = (-1isize) as *mut c_void;
     peb.ImageBaseAddress = core::ptr::with_exposed_provenance_mut(image_base as usize);
     peb.ProcessParameters = core::ptr::with_exposed_provenance_mut(params_va as usize);
@@ -395,6 +398,17 @@ pub unsafe fn create_process_with_params(
     // SAFETY: `proc_body` is a live non-System `EPROCESS`.
     let mapped_sysdll = unsafe { sysdll::map_into_process(proc_body) }?;
 
+    // Kernel-spawned initial boot user processes (Windows' `smss.exe`, or
+    // standalone user-mode selftest binaries run before `smss.exe`) run as
+    // Protected Process Light (`IsProtectedProcess | IsProtectedProcessLight`)
+    // so `ntdll!LdrpInitializeProcess` tolerates `\KnownDlls` not existing yet
+    // — `smss.exe` itself creates `\KnownDlls` during initialization.
+    let peb_bit_field = if core::ptr::eq(parent, super::process::system()) {
+        0x42
+    } else {
+        0
+    };
+
     // Allocate & populate PEB + RTL_USER_PROCESS_PARAMETERS inside `proc_body`.
     let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
     // SAFETY: `proc_body` is live; attach, create PEB, detach.
@@ -408,6 +422,7 @@ pub unsafe fn create_process_with_params(
             image_path,
             caller_params,
             session_id,
+            peb_bit_field,
         );
         super::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
         res
@@ -681,6 +696,17 @@ pub unsafe fn create_thread(
             teb.ProcessEnvironmentBlock = core::ptr::with_exposed_provenance_mut(peb_va as usize);
             teb.CurrentLocale = 0x0409; // en-US
             let act_va = teb_va + core::mem::offset_of!(TEB, ActivationStack) as u64;
+            let flc_va = act_va
+                + core::mem::offset_of!(nk_ntabi::user::ACTIVATION_CONTEXT_STACK, FrameListCache)
+                    as u64;
+            teb.ActivationStack.FrameListCache = nk_ntabi::ke::LIST_ENTRY {
+                Flink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
+                Blink: core::ptr::with_exposed_provenance_mut(flc_va as usize),
+            };
+            // `ACTIVATION_CONTEXT_STACK_FLAG_STATIC` (2): embedded inside TEB,
+            // so `RtlFreeActivationContextStack` must not pass it to `RtlFreeHeap`.
+            teb.ActivationStack.Flags = 2;
+            teb.ActivationStack.NextCookieSequenceNumber = 1;
             teb.ActivationContextStackPointer =
                 core::ptr::with_exposed_provenance_mut(act_va as usize);
             let static_buf_va = teb_va + core::mem::offset_of!(TEB, StaticUnicodeBuffer) as u64;

@@ -368,12 +368,11 @@ pub unsafe extern "C" fn NtCreateJobObject(
                 (attrs & OBJ_OPENIF) != 0,
             )
         } {
-            Ok((found, ex)) => {
-                // SAFETY: `insert_named` returns a referenced object.
-                let adopted = unsafe { ObRef::adopt(found) };
-                drop(held);
-                (adopted, ex)
+            Ok((found, true)) => {
+                // SAFETY: `insert_named` returned a new reference to the existing object.
+                (unsafe { ObRef::adopt(found) }, true)
             }
+            Ok((_, false)) => (held, false),
             Err(st) => return st,
         }
     } else {

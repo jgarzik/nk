@@ -519,6 +519,9 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
             }
             update_hivelist("\\REGISTRY\\MACHINE\\HARDWARE", Some(""));
             update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
+            // Flush SYSTEM immediately once writable so boot/BootExecute
+            // mutations and `hivelist` updates reach disk + `.LOG1`.
+            let _ = flush_mount_by_key(root);
         }
 
         // Load additional standard hives if present on the boot volume.

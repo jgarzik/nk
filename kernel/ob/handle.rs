@@ -324,7 +324,7 @@ pub unsafe fn open_in(
 ) -> Result<u64, NTSTATUS> {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
-    let mut granted = ty.map_generic(access);
+    let mut granted = ty.resolve_access(access);
     let owner = if kernel || process.is_null() {
         crate::ps::process::system()
     } else {
@@ -387,7 +387,7 @@ unsafe fn open_in_at(
 ) -> Result<u64, NTSTATUS> {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
-    let mut granted = ty.map_generic(access);
+    let mut granted = ty.resolve_access(access);
     if let Some(open_proc) = ty.open_procedure() {
         // SAFETY: per the contract.
         let count = unsafe { object::handle_count(body).load(Ordering::Acquire) } as u32;
@@ -727,7 +727,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
     _access_state: *mut c_void,
     desired_access: u32,
     object_type: *const ObjectType,
-    _access_mode: i8,
+    access_mode: i8,
     handle: *mut *mut c_void,
 ) -> NTSTATUS {
     let attributes = Attributes {
@@ -740,8 +740,10 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
             handle.write_unaligned(core::ptr::null_mut());
             return STATUS_OBJECT_TYPE_MISMATCH;
         }
-        let kernel = handle_attributes & OBJ_KERNEL_HANDLE != 0
-            || current_process() == crate::ps::process::system();
+        let is_user = access_mode == nk_ntabi::io::USER_MODE;
+        let kernel = !is_user
+            && (handle_attributes & OBJ_KERNEL_HANDLE != 0
+                || current_process() == crate::ps::process::system());
         match open_with(object.cast(), desired_access, attributes, kernel) {
             Ok(opened) => {
                 handle.write_unaligned(opened as *mut c_void);

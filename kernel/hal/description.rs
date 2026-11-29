@@ -90,7 +90,33 @@ pub fn publish() -> Result<(), &'static str> {
         1,
         "PCI",
         &description::empty_bus(description::INTERFACE_PCI_BUS),
-    )
+    )?;
+    // Publish `\Registry\Machine\Hardware\Description\System\CentralProcessor\<n>`
+    // for every online processor (Windows `CmpInitializeMachineDependentConfiguration`;
+    // `smss.exe` reads `CentralProcessor\0` `Identifier` and `VendorIdentifier` to
+    // construct `PROCESSOR_IDENTIFIER` in the system environment block).
+    #[cfg(target_arch = "x86_64")]
+    const CPU_IDENT: &str = "Intel64 Family 6 Model 6 Stepping 3";
+    #[cfg(target_arch = "x86_64")]
+    const CPU_VENDOR: &str = "GenuineIntel";
+    #[cfg(target_arch = "aarch64")]
+    const CPU_IDENT: &str = "ARMv8 (64-bit) Family 8 Model 0 Revision 0";
+    #[cfg(target_arch = "aarch64")]
+    const CPU_VENDOR: &str = "ARM";
+    let mhz = 2000u32.to_le_bytes();
+    let count = crate::ke::smp::online_count().max(1);
+    for cpu in 0..count {
+        cm::write_path(
+            &alloc::format!("{SYSTEM}\\CentralProcessor\\{cpu}"),
+            &[
+                ("Identifier", REG_SZ, &wide(CPU_IDENT)),
+                ("VendorIdentifier", REG_SZ, &wide(CPU_VENDOR)),
+                ("~MHz", 4 /* REG_DWORD */, &mhz),
+            ],
+        )
+        .map_err(|_| FAILED)?;
+    }
+    Ok(())
 }
 
 /// [`IoQueryDeviceDescription`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioquerydevicedescription):

@@ -1498,3 +1498,34 @@ cmdline = "test=net.tcpip.boot"
 registry = ["storage", "crypto", "net", "tcpip"]
 nic = "e1000"
 net_peer = "tcpip-peer"
+
+# Phase 8 Session Manager proof: unmodified Windows 10 22H2 smss.exe boots
+# from a disk-backed REGF hive on FAT32, executes BootExecute, flushes the
+# SYSTEM hive with Windows 10 .LOG1/.LOG2 HvLE transaction logs, sets up
+# \SmApiPort + \Sessions\0 + \GLOBAL?? DOS devices + system environment, and
+# spawns nkt.exe --sm-subsys which completes a live \SmApiPort ALPC handshake.
+
+[x86_64-smss]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/alpc/",
+    "kernel/cm/",
+    "kernel/ps/",
+    "kernel/ob/",
+    "kernel/se/",
+    "kernel/svc/",
+    "kernel/selftest/user.rs",
+    "lib/alpc/",
+    "lib/cm/",
+    "lib/ntabi/alpc.rs",
+    "user/nkt/",
+    "fixtures/registry-smss.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+]
+cmdline = "test=user.smss"
+registry = ["storage", "volumes", "mount", "fat", "smss"]
+disk = "ahci"
+disk_image = "fat32-smss-gpt"
+disk_expect = "smss-hive"

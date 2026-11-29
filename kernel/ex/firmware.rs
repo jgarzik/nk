@@ -63,6 +63,11 @@ pub unsafe extern "C" fn NtSetSystemInformation(
             )
         };
     }
+    // `SystemCrashDumpStateInformation` (34): `smss.exe` reports paging-file
+    // crash-dump readiness; NK does not write crash dumps.
+    if class == 34 {
+        return STATUS_NOT_SUPPORTED;
+    }
     if class != SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS {
         crate::kd::bugcheck(format_args!(
             "ZwSetSystemInformation: NK does not implement information class {class}"

@@ -1,0 +1,43 @@
+# Registry overlay for Phase 8 Session Manager (smss.exe) boot proof.
+#
+# Configures Control\Session Manager so unmodified Windows 10 22H2 smss.exe:
+# - executes `nkt --boot-exec` during BootExecute,
+# - initializes the writable SYSTEM hive (NtInitializeRegistry + NtFlushKey),
+# - creates `\GLOBAL??` DOS-device symlinks (including `NK_SMSS_DOS`),
+# - builds the system environment block (including `NK_SMSS_ENV=phase8_ok`),
+# - leaves PagingFiles empty (NtCreatePagingFile returns STATUS_NOT_SUPPORTED),
+# - opens `\SmApiPort` and launches `nkt.exe --sm-subsys` as SubSystems\Windows.
+
+key "ControlSet001\\Control\\Session Manager"
+value BootExecute multi_sz "nkt --boot-exec"
+value ObjectDirectories multi_sz "\\Windows" "\\RPC Control"
+value ProtectionMode dword 1
+
+key "ControlSet001\\Control\\Session Manager\\DOS Devices"
+value NUL sz \Device\Null
+value NK_SMSS_DOS sz \Device\Null
+
+key "ControlSet001\\Control\\Session Manager\\Environment"
+value ComSpec expand_sz %SystemRoot%\system32\cmd.exe
+value OS sz Windows_NT
+value Path expand_sz %SystemRoot%\system32;%SystemRoot%
+value NK_SMSS_ENV sz phase8_ok
+
+key "ControlSet001\\Control\\Session Manager\\Memory Management"
+
+key "ControlSet001\\Control\\Session Manager\\SubSystems"
+value Required multi_sz Windows
+value Optional multi_sz Posix
+value Windows expand_sz "%SystemRoot%\\system32\\nkt.exe --sm-subsys"
+
+key "ControlSet001\\Control\\Session Manager\\KnownDLLs"
+
+key "ControlSet001\\Control\\Session Manager\\Executive"
+
+key "ControlSet001\\Control\\Session Manager\\SFC"
+
+key "ControlSet001\\Control\\Session Manager\\Configuration Manager"
+
+key "ControlSet001\\Control\\Session Manager\\FileSystem"
+
+key ControlSet001\Control\SafeBoot\Option

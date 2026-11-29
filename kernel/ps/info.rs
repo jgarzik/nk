@@ -105,15 +105,20 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
     return_length: *mut u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    let (target, _) = match handle::reference_for(
+    let (target, info) = match handle::reference_for(
         process_handle as u64,
         Some(&raw const object::PROCESS_TYPE),
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        0,
         capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
     };
+    if capture::is_user(mode)
+        && (info.granted & (PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)) == 0
+    {
+        return STATUS_ACCESS_DENIED;
+    }
     let proc_body = target.body();
     match class {
         PROCESS_BASIC_INFORMATION_CLASS => {
@@ -521,15 +526,20 @@ pub unsafe extern "C" fn NtQueryInformationThread(
     return_length: *mut u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    let (target, _) = match handle::reference_for(
+    let (target, info) = match handle::reference_for(
         thread_handle as u64,
         Some(&raw const object::THREAD_TYPE),
-        THREAD_QUERY_LIMITED_INFORMATION,
+        0,
         capture::handle_mode(mode),
     ) {
         Ok(found) => found,
         Err(st) => return st,
     };
+    if capture::is_user(mode)
+        && (info.granted & (THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION)) == 0
+    {
+        return STATUS_ACCESS_DENIED;
+    }
     let th = target.body().cast::<thread::Thread>();
     match class {
         THREAD_BASIC_INFORMATION_CLASS => {
@@ -589,6 +599,24 @@ pub unsafe extern "C" fn NtQueryInformationThread(
         }
         THREAD_IS_IO_PENDING_CLASS => {
             let val = 0u32.to_le_bytes();
+            // SAFETY: per the contract.
+            unsafe { write_info_out(information, length, return_length, &val, mode) }
+        }
+        // `ThreadAmILastThread` (12): 1 if this is the only live thread in its process.
+        12 => {
+            // SAFETY: `th` is a live `ETHREAD` referenced by `target`.
+            let proc =
+                unsafe { thread::object_field::<*mut u8>(th, thread_layout::PROCESS).read() };
+            // SAFETY: `proc` is the live owning `EPROCESS` of `th`.
+            let is_last: u32 = match unsafe { process::user_state(proc) } {
+                Some(st) => u32::from(
+                    st.active_threads
+                        .load(core::sync::atomic::Ordering::Acquire)
+                        <= 1,
+                ),
+                None => 0,
+            };
+            let val = is_last.to_le_bytes();
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
         }
@@ -1013,17 +1041,54 @@ pub unsafe extern "C" fn NtRaiseHardError(
 ) -> NTSTATUS {
     const RESPONSE_NOT_HANDLED: u32 = 6;
     let mode = capture::mode();
-    let p0 = if number_of_parameters >= 1 && !parameters.is_null() {
-        // SAFETY: per the contract; probed via `capture::read`.
-        unsafe { capture::read(parameters, mode).unwrap_or(0) }
+    let mut ps = [0usize; 4];
+    for (i, slot) in ps
+        .iter_mut()
+        .enumerate()
+        .take((number_of_parameters as usize).min(4))
+    {
+        if !parameters.is_null() {
+            // SAFETY: per the contract; probed via `capture::read`.
+            *slot = unsafe { capture::read(parameters.add(i), mode).unwrap_or(0) };
+        }
+    }
+    let msg_str = if (_unicode_string_parameter_mask & 1) != 0 && ps[0] != 0 {
+        let us_ptr = core::ptr::with_exposed_provenance::<UNICODE_STRING>(ps[0]);
+        // SAFETY: probed via `capture_unicode_string`.
+        unsafe { capture::capture_unicode_string(us_ptr, mode) }
+            .ok()
+            .map(|u| alloc::string::String::from_utf16_lossy(&u))
+    } else if ps[0] != 0 && error_status as u32 == 0xC000_021A {
+        // `STATUS_SYSTEM_PROCESS_TERMINATED` passes an `ANSI_STRING*` in `p0`.
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct AnsiStr {
+            length: u16,
+            max_length: u16,
+            _pad: u32,
+            buffer: *const u8,
+        }
+        let as_ptr = core::ptr::with_exposed_provenance::<AnsiStr>(ps[0]);
+        // SAFETY: probed via `capture::read` and `capture_bytes`.
+        unsafe { capture::read(as_ptr, mode) }.ok().and_then(|s| {
+            let n = usize::from(s.length).min(256);
+            // SAFETY: probed via `capture_bytes`.
+            unsafe { capture::capture_bytes(s.buffer, n, mode) }
+                .ok()
+                .map(|b| alloc::string::String::from_utf8_lossy(&b).into_owned())
+        })
     } else {
-        0
+        None
     };
     kprintln!(
-        "ps: NtRaiseHardError status={:#010x} nparams={} p0={:#x}",
+        "ps: NtRaiseHardError status={:#010x} nparams={} p0={:#x} p1={:#x} p2={:#x} p3={:#x} msg={:?}",
         error_status as u32,
         number_of_parameters,
-        p0
+        ps[0],
+        ps[1],
+        ps[2],
+        ps[3],
+        msg_str.as_deref().unwrap_or("")
     );
     if !response.is_null() {
         // SAFETY: per the contract.

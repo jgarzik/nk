@@ -120,6 +120,55 @@ pub unsafe fn depth(body: *mut u8) -> u32 {
     unsafe { (*iocp).queue.lock().len() as u32 }
 }
 
+/// Dispatcher header of `body`'s notification event (signaled while non-empty).
+///
+/// # Safety
+/// `body` is a live `IO_COMPLETION_TYPE` object.
+pub unsafe fn ready_event(body: *mut u8) -> *mut nk_ntabi::ke::DISPATCHER_HEADER {
+    let iocp = body.cast::<IoCompletion>();
+    // SAFETY: per the contract; `ready` is a `KEVENT` whose header is at offset 0.
+    unsafe { (&raw mut (*iocp).ready).cast() }
+}
+
+/// Non-blocking pop of up to `out.len()` completion packets from `body`.
+///
+/// # Safety
+/// `body` is a live `IO_COMPLETION_TYPE` object.
+pub unsafe fn try_pop(body: *mut u8, out: &mut [FileIoCompletionInformation]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let iocp = body.cast::<IoCompletion>();
+    // SAFETY: per the contract.
+    let mut q = unsafe { (*iocp).queue.lock() };
+    let mut n = 0usize;
+    while n < out.len() {
+        let Some(pkt) = q.pop_front() else {
+            break;
+        };
+        out[n] = FileIoCompletionInformation {
+            key_context: core::ptr::with_exposed_provenance_mut(pkt.key),
+            apc_context: core::ptr::with_exposed_provenance_mut(pkt.apc_context),
+            io_status_block: IO_STATUS_BLOCK {
+                Status: pkt.status,
+                Information: pkt.information,
+            },
+        };
+        n += 1;
+    }
+    if q.is_empty() {
+        drop(q);
+        // SAFETY: per the contract; clear `ready` only if still empty to avoid lost wakeups.
+        unsafe {
+            wait::KeClearEvent(&raw mut (*iocp).ready);
+            if !(*iocp).queue.lock().is_empty() {
+                wait::KeSetEvent(&raw mut (*iocp).ready, 0, 0);
+            }
+        }
+    }
+    n
+}
+
 /// Dequeue up to `out.len()` completion packets from `body`, blocking until
 /// at least one packet arrives, `timeout` expires, or an alert/user APC wakes
 /// an alertable wait.
@@ -254,12 +303,11 @@ pub unsafe extern "C" fn NtCreateIoCompletion(
                 open_if,
             )
         } {
-            Ok((found, existed)) => {
-                // SAFETY: `insert_named` returned a referenced object; adopt it and drop `held`.
-                let adopted = unsafe { object::ObRef::adopt(found) };
-                drop(held);
-                (adopted, existed)
+            Ok((found, true)) => {
+                // SAFETY: `insert_named` returned a new reference to the existing object.
+                (unsafe { object::ObRef::adopt(found) }, true)
             }
+            Ok((_, false)) => (held, false),
             Err(st) => return st,
         }
     } else {

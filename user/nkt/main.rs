@@ -313,6 +313,35 @@ unsafe extern "system" {
         returned_length: *mut u32,
     ) -> NtStatus;
     fn NtClose(handle: Handle) -> NtStatus;
+    fn NtOpenEvent(
+        handle: *mut Handle,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+    ) -> NtStatus;
+    fn NtOpenKey(
+        key_handle: *mut Handle,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+    ) -> NtStatus;
+    fn NtSetValueKey(
+        key_handle: Handle,
+        value_name: *const UnicodeString,
+        title_index: u32,
+        kind: u32,
+        data: *const u8,
+        data_size: u32,
+    ) -> NtStatus;
+    fn NtFlushKey(key_handle: Handle) -> NtStatus;
+    fn NtConnectPort(
+        port_handle: *mut Handle,
+        port_name: *const UnicodeString,
+        security_qos: *const u8,
+        client_view: *mut c_void,
+        server_view: *mut c_void,
+        max_message_length: *mut u32,
+        connection_information: *mut u8,
+        connection_information_length: *mut u32,
+    ) -> NtStatus;
     fn NtCreateFile(
         handle: *mut Handle,
         desired_access: u32,
@@ -1258,12 +1287,290 @@ fn run_process_and_heap_tests(log: &mut Log, peb: *mut c_void) {
     let _ = writeln!(log, "NKT heap.alloc: ok={}", u8::from(heap_ok));
 }
 
+fn eq_wide_ascii(w: &[u16], ascii: &str) -> bool {
+    if w.len() != ascii.len() {
+        return false;
+    }
+    w.iter().zip(ascii.bytes()).all(|(&u, b)| u == u16::from(b))
+}
+
+fn wide_buf<const N: usize>(ascii: &str) -> ([u16; N], usize) {
+    let mut out = [0u16; N];
+    let n = ascii.len().min(N);
+    for (i, b) in ascii.bytes().take(n).enumerate() {
+        out[i] = u16::from(b);
+    }
+    (out, n)
+}
+
+/// `--boot-exec` mode: invoked by unmodified `smss.exe` via `BootExecute`.
+/// Writes a marker file + registry value, flushes the hive, and exits 0.
+fn run_smss_boot_exec() -> NtStatus {
+    let mut log = Log::new();
+    let _ = writeln!(log, "NKT-SMSS boot-exec start");
+
+    // Write marker registry value under HKLM\SYSTEM\CurrentControlSet\Control\Session Manager.
+    let (kbuf, klen) =
+        wide_buf::<128>("\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Session Manager");
+    let kus = UnicodeString {
+        length: (klen * 2) as u16,
+        maximum_length: (klen * 2) as u16,
+        buffer: kbuf.as_ptr().cast_mut(),
+    };
+    let koa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: &raw const kus,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: core::ptr::null_mut(),
+        security_qos: core::ptr::null_mut(),
+    };
+    let mut kh: Handle = core::ptr::null_mut();
+    // SAFETY: stack structs are live.
+    let st_open = unsafe { NtOpenKey(&raw mut kh, 0x0002_001F, &raw const koa) };
+    let mut st_set = STATUS_SUCCESS;
+    let mut st_flush = STATUS_SUCCESS;
+    if st_open == STATUS_SUCCESS {
+        let (vbuf, vlen) = wide_buf::<32>("NkBootExecDone");
+        let vus = UnicodeString {
+            length: (vlen * 2) as u16,
+            maximum_length: (vlen * 2) as u16,
+            buffer: vbuf.as_ptr().cast_mut(),
+        };
+        let val = 1u32.to_le_bytes();
+        // SAFETY: `kh` is a valid key handle; `vus` and `val` are live.
+        unsafe {
+            st_set = NtSetValueKey(
+                kh,
+                &raw const vus,
+                0,
+                4, /* REG_DWORD */
+                val.as_ptr(),
+                4,
+            );
+            st_flush = NtFlushKey(kh);
+            let _ = NtClose(kh);
+        }
+    }
+    let _ = writeln!(
+        log,
+        "NKT-SMSS boot-exec reg open={:#x} set={:#x} flush={:#x}",
+        st_open as u32, st_set as u32, st_flush as u32
+    );
+    let _ = writeln!(log, "BOOTEXEC-OK");
+    display_ascii(log.as_bytes());
+
+    let (pbuf, plen) = wide_buf::<64>("\\Device\\HarddiskVolume1\\SMSS_BOOTEXEC.TXT");
+    write_transcript_file(&pbuf[..plen], log.as_bytes());
+    STATUS_SUCCESS
+}
+
+/// Scan `PEB.ProcessParameters.Environment` for `needle` (ASCII substring).
+///
+/// # Safety
+/// `peb` is the process's live `PEB`.
+unsafe fn env_contains(peb: *mut c_void, needle: &str) -> bool {
+    if peb.is_null() {
+        return false;
+    }
+    // SAFETY: `PEB.ProcessParameters` at 0x20, `Environment` at 0x80 on x64.
+    let env_ptr = unsafe {
+        let params = peb.cast::<u8>().add(0x20).cast::<*const u8>().read();
+        if params.is_null() {
+            return false;
+        }
+        params.add(0x80).cast::<*const u16>().read()
+    };
+    if env_ptr.is_null() {
+        return false;
+    }
+    let nb = needle.as_bytes();
+    let mut i = 0usize;
+    while i < 16384 {
+        // SAFETY: environment block is double-NUL terminated.
+        let ch = unsafe { env_ptr.add(i).read() };
+        if ch == 0 {
+            // SAFETY: check double NUL.
+            if unsafe { env_ptr.add(i + 1).read() } == 0 {
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        // Check match starting at `i`.
+        let mut matched = true;
+        for (j, &b) in nb.iter().enumerate() {
+            // SAFETY: within environment entry before NUL.
+            let c = unsafe { env_ptr.add(i + j).read() };
+            if c == 0 || c != u16::from(b) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `--sm-subsys` mode: launched by unmodified `smss.exe` as `SubSystems\Windows`.
+/// Verifies `smss.exe`'s environment, `\GLOBAL??\NK_SMSS_DOS` symlink, and
+/// completes a live ALPC connection to `smss.exe`'s `\SmApiPort`, then signals
+/// `\BaseNamedObjects\NkSmssSubsysDone`.
+///
+/// # Safety
+/// `peb` is the process's live `PEB`.
+unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
+    let mut log = Log::new();
+    let session_id = if peb.is_null() {
+        0u32
+    } else {
+        // SAFETY: `PEB.SessionId` is at offset 0x2C0 on x64 Windows 10.
+        unsafe { peb.cast::<u8>().add(0x2C0).cast::<u32>().read() }
+    };
+    // SAFETY: `peb` is live.
+    let env_ok = unsafe { env_contains(peb, "NK_SMSS_ENV=phase8_ok") };
+
+    // Verify `smss.exe` created `\GLOBAL??\NK_SMSS_DOS` from `DOS Devices`.
+    let (lbuf, llen) = wide_buf::<64>("\\GLOBAL??\\NK_SMSS_DOS");
+    let lus = UnicodeString {
+        length: (llen * 2) as u16,
+        maximum_length: (llen * 2) as u16,
+        buffer: lbuf.as_ptr().cast_mut(),
+    };
+    let loa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: &raw const lus,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: core::ptr::null_mut(),
+        security_qos: core::ptr::null_mut(),
+    };
+    let mut lh: Handle = core::ptr::null_mut();
+    // SAFETY: stack structs are live.
+    let st_dos =
+        unsafe { NtOpenSymbolicLinkObject(&raw mut lh, SYMBOLIC_LINK_QUERY, &raw const loa) };
+    if st_dos == STATUS_SUCCESS {
+        // SAFETY: valid handle.
+        unsafe {
+            let _ = NtClose(lh);
+        }
+    }
+
+    // Complete a live ALPC connection handshake to `smss.exe`'s `\SmApiPort`.
+    let (pbuf, plen) = wide_buf::<32>("\\SmApiPort");
+    let pus = UnicodeString {
+        length: (plen * 2) as u16,
+        maximum_length: (plen * 2) as u16,
+        buffer: pbuf.as_ptr().cast_mut(),
+    };
+    let mut qos = [0u8; 12];
+    qos[0..4].copy_from_slice(&12u32.to_le_bytes()); // Length
+    qos[4..8].copy_from_slice(&2u32.to_le_bytes()); // SecurityImpersonation
+    qos[8] = 1; // SECURITY_DYNAMIC_TRACKING
+    qos[9] = 1; // EffectiveOnly
+    let mut conn_info = [0u8; 256];
+    let mut conn_len = 244u32; // sizeof(SM_CONNECT_DATA)
+    let mut max_msg = 0u32;
+    let mut sm_port: Handle = core::ptr::null_mut();
+    // SAFETY: all buffers live on stack.
+    let st_sm = unsafe {
+        NtConnectPort(
+            &raw mut sm_port,
+            &raw const pus,
+            qos.as_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut max_msg,
+            conn_info.as_mut_ptr(),
+            &raw mut conn_len,
+        )
+    };
+    if st_sm == STATUS_SUCCESS && !sm_port.is_null() {
+        // SAFETY: valid handle.
+        unsafe {
+            let _ = NtClose(sm_port);
+        }
+    }
+
+    let _ = writeln!(
+        log,
+        "NKT-SMSS subsys session={} env_ok={} dos={:#x} sm_connect={:#x}",
+        session_id,
+        u8::from(env_ok),
+        st_dos as u32,
+        st_sm as u32
+    );
+    if env_ok && st_dos == STATUS_SUCCESS && st_sm == STATUS_SUCCESS {
+        let _ = writeln!(log, "SUBSYS-OK");
+    }
+    display_ascii(log.as_bytes());
+
+    let (fbuf, flen) = wide_buf::<64>("\\Device\\HarddiskVolume1\\SMSS_SUBSYS.TXT");
+    write_transcript_file(&fbuf[..flen], log.as_bytes());
+
+    // Signal kernel selftest completion event `\BaseNamedObjects\NkSmssSubsysDone`.
+    let (ebuf, elen) = wide_buf::<64>("\\BaseNamedObjects\\NkSmssSubsysDone");
+    let eus = UnicodeString {
+        length: (elen * 2) as u16,
+        maximum_length: (elen * 2) as u16,
+        buffer: ebuf.as_ptr().cast_mut(),
+    };
+    let eoa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: &raw const eus,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: core::ptr::null_mut(),
+        security_qos: core::ptr::null_mut(),
+    };
+    let mut eh: Handle = core::ptr::null_mut();
+    // SAFETY: stack structs are live.
+    if unsafe { NtOpenEvent(&raw mut eh, EVENT_ALL_ACCESS, &raw const eoa) } == STATUS_SUCCESS {
+        // SAFETY: valid handle.
+        unsafe {
+            let _ = NtSetEvent(eh, core::ptr::null_mut());
+            let _ = NtClose(eh);
+        }
+    }
+    STATUS_SUCCESS
+}
+
 /// Native process entry point invoked by `ntdll!LdrInitializeThunk`.
 ///
 /// # Safety
 /// Called by Windows / NK with `peb` pointing to the process's live `PEB`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
+    let mut arg_buf = [0u16; 256];
+    // SAFETY: `peb` is our process's PEB.
+    let arg_len = unsafe { output_path_from_peb(peb, &mut arg_buf) };
+    let arg = &arg_buf[..arg_len];
+
+    if eq_wide_ascii(arg, "--boot-exec") {
+        let st = run_smss_boot_exec();
+        // SAFETY: terminates this process cleanly.
+        unsafe {
+            let _ = NtTerminateProcess(CURRENT_PROCESS, st);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    if eq_wide_ascii(arg, "--sm-subsys") {
+        // SAFETY: `peb` is live.
+        let st = unsafe { run_smss_subsys(peb) };
+        // SAFETY: terminates this process cleanly.
+        unsafe {
+            let _ = NtTerminateProcess(CURRENT_PROCESS, st);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
     let mut log = Log::new();
     let _ = writeln!(log, "NKT start");
     run_vm_tests(&mut log);
@@ -1278,11 +1585,8 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
 
     display_ascii(log.as_bytes());
 
-    let mut path_buf = [0u16; 256];
-    // SAFETY: `peb` is our process's PEB.
-    let path_len = unsafe { output_path_from_peb(peb, &mut path_buf) };
-    if path_len > 0 {
-        write_transcript_file(&path_buf[..path_len], log.as_bytes());
+    if arg_len > 0 {
+        write_transcript_file(arg, log.as_bytes());
     }
 
     // SAFETY: terminates this process cleanly.

@@ -415,11 +415,21 @@ pub unsafe fn check_current_subject(
     // SAFETY: per the contract.
     let map = unsafe { mapping_of(mapping) };
     let mapped = nk_se::access::map_generic(desired, &map);
+    let expand_max = |m: u32| {
+        if m & nk_se::access::MAXIMUM_ALLOWED != 0 {
+            (m & !nk_se::access::MAXIMUM_ALLOWED) | map.all
+        } else {
+            m
+        }
+    };
     if mode == KERNEL_MODE && !force_access_check {
-        return Ok(mapped);
+        return Ok(expand_max(mapped));
     }
-    if sd.is_null() || mapped == 0 {
-        return Ok(mapped);
+    if sd.is_null() {
+        return Ok(expand_max(mapped));
+    }
+    if mapped == 0 {
+        return Ok(0);
     }
     let mut subject = core::mem::MaybeUninit::<SECURITY_SUBJECT_CONTEXT>::zeroed();
     let mut granted = 0u32;

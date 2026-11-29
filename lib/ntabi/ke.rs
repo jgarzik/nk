@@ -506,6 +506,10 @@ pub const SHARED_NT_MINOR_VERSION: usize = 0x270;
 pub const SHARED_PROCESSOR_FEATURES: usize = 0x274;
 /// `MitigationPolicies`, 8 bits.
 pub const SHARED_MITIGATION_POLICIES: usize = 0x2D5;
+/// `CyclesPerYield`, 16 bits: estimated CPU cycles per `pause`/`yield`
+/// (`ntdll!RtlSleepConditionVariableSRW` divides spin count by this when
+/// `UnparkedProcessorCount > 1`, so it must be non-zero).
+pub const SHARED_CYCLES_PER_YIELD: usize = 0x2D6;
 /// `NumberOfPhysicalPages`, 32 bits.
 pub const SHARED_NUMBER_OF_PHYSICAL_PAGES: usize = 0x2E8;
 /// `TestRetInstruction`, 64 bits (`0xC3` on x64).

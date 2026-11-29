@@ -783,6 +783,9 @@ impl Engine {
     pub fn remove_port(&mut self, port_id: PortId) -> Vec<Wake> {
         let wakes = self.disconnect(port_id);
         self.ports.retain(|p| p.id != port_id);
+        if self.ports.is_empty() {
+            self.ports.shrink_to_fit();
+        }
         wakes
     }
 }

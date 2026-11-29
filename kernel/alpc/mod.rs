@@ -305,9 +305,21 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     let ready_wakes = {
         let mut st = STATE.lock();
         st.ports.retain(|&(pid, _)| pid != id);
+        if st.ports.is_empty() {
+            st.ports.shrink_to_fit();
+        }
         st.sections.retain(|s| s.port_id != id);
+        if st.sections.is_empty() {
+            st.sections.shrink_to_fit();
+        }
         st.reserves.retain(|r| r.1 != id);
+        if st.reserves.is_empty() {
+            st.reserves.shrink_to_fit();
+        }
         st.sec_ctxs.retain(|c| c.port_id != id);
+        if st.sec_ctxs.is_empty() {
+            st.sec_ctxs.shrink_to_fit();
+        }
         let wakes = st.engine.remove_port(id);
         wakes
             .into_iter()
@@ -772,12 +784,11 @@ pub unsafe extern "C" fn NtAlpcCreatePort(
                 (attrs & OBJ_OPENIF) != 0,
             )
         } {
-            Ok((found, ex)) => {
-                // SAFETY: `insert_named` returns a referenced object.
-                let adopted = unsafe { ObRef::adopt(found) };
-                drop(obj);
-                (adopted, ex)
+            Ok((found, true)) => {
+                // SAFETY: `insert_named` returned a new reference to the existing object.
+                (unsafe { ObRef::adopt(found) }, true)
             }
+            Ok((_, false)) => (obj, false),
             Err(st) => return st,
         }
     } else {

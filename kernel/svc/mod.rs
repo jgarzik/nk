@@ -1631,6 +1631,83 @@ pub fn self_test() -> Result<(), &'static str> {
         if denied != Err(nk_ntabi::status::STATUS_ACCESS_DENIED) {
             return Err("anonymous user-mode check on default device SD was not denied");
         }
+        // `MAXIMUM_ALLOWED` on an object without a security descriptor (such as
+        // `\REGISTRY`) and in `KernelMode` must resolve to the type's `GenericAll`
+        // rather than leaving the `MAXIMUM_ALLOWED` bit unexpanded.
+        let reg_path: alloc::vec::Vec<u16> = "\\REGISTRY".encode_utf16().collect();
+        let (reg, _) = crate::ob::lookup(None, &reg_path)
+            .map_err(|_| "\\REGISTRY was not found in the namespace")?;
+        let expected_all = crate::ob::object::KEY_TYPE.generic_all();
+        // SAFETY: `reg` holds a reference to `\REGISTRY`.
+        let max_user = unsafe {
+            crate::ob::check_access(reg.body(), nk_se::access::MAXIMUM_ALLOWED, USER_MODE, false)
+        };
+        // SAFETY: `reg` holds a reference to `\REGISTRY`.
+        let max_kern = unsafe {
+            crate::ob::check_access(
+                reg.body(),
+                nk_se::access::MAXIMUM_ALLOWED,
+                KERNEL_MODE,
+                false,
+            )
+        };
+        if max_user != Ok(expected_all) || max_kern != Ok(expected_all) {
+            return Err("MAXIMUM_ALLOWED did not resolve to KEY_TYPE GenericAll");
+        }
+        // Regression test for `ob::insert_named` refcount handling: creating
+        // and closing named ALPC port, Job, and IoCompletion objects must not
+        // double-dereference or trigger REFERENCE_BY_POINTER.
+        let make_oa = |buf: &mut [u16], us: &mut UNICODE_STRING| -> OBJECT_ATTRIBUTES {
+            let bytes = (buf.len() * 2) as u16;
+            *us = UNICODE_STRING {
+                Length: bytes,
+                MaximumLength: bytes,
+                Buffer: buf.as_mut_ptr(),
+            };
+            OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: core::ptr::from_mut(us),
+                Attributes: 0x40, // OBJ_CASE_INSENSITIVE
+                SecurityDescriptor: core::ptr::null_mut(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            }
+        };
+        let mut us = UNICODE_STRING {
+            Length: 0,
+            MaximumLength: 0,
+            Buffer: core::ptr::null_mut(),
+        };
+        let mut port_name: alloc::vec::Vec<u16> =
+            "\\BaseNamedObjects\\NkSvcAlpcRef".encode_utf16().collect();
+        let oa = make_oa(&mut port_name, &mut us);
+        let mut h = core::ptr::null_mut();
+        // SAFETY: valid local `OBJECT_ATTRIBUTES` and output slot.
+        if unsafe { zw::ZwAlpcCreatePort(&raw mut h, &raw const oa, core::ptr::null_mut()) } != 0
+            || zw::ZwClose(h) != 0
+        {
+            return Err("named ALPC port create+close failed");
+        }
+        let mut job_name: alloc::vec::Vec<u16> =
+            "\\BaseNamedObjects\\NkSvcJobRef".encode_utf16().collect();
+        let oa = make_oa(&mut job_name, &mut us);
+        h = core::ptr::null_mut();
+        // SAFETY: valid local `OBJECT_ATTRIBUTES` and output slot.
+        if unsafe { zw::ZwCreateJobObject(&raw mut h, 0x001F_001F, &raw const oa) } != 0
+            || zw::ZwClose(h) != 0
+        {
+            return Err("named Job object create+close failed");
+        }
+        let mut iocp_name: alloc::vec::Vec<u16> =
+            "\\BaseNamedObjects\\NkSvcIocpRef".encode_utf16().collect();
+        let oa = make_oa(&mut iocp_name, &mut us);
+        h = core::ptr::null_mut();
+        // SAFETY: valid local `OBJECT_ATTRIBUTES` and output slot.
+        if unsafe { zw::ZwCreateIoCompletion(&raw mut h, 0x001F_0003, &raw const oa, 0) } != 0
+            || zw::ZwClose(h) != 0
+        {
+            return Err("named IoCompletion create+close failed");
+        }
     }
     Ok(())
 }
