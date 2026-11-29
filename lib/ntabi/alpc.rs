@@ -1,0 +1,302 @@
+//! Advanced Local Procedure Call (ALPC) and legacy LPC structures and constants
+//! for Windows 10 (10.0.19041 x64/arm64).
+//!
+//! Verified against `ntkrnlmp.x64.pdb` (`_PORT_MESSAGE`, `_ALPC_PORT_ATTRIBUTES`,
+//! `_ALPC_MESSAGE_ATTRIBUTES`, `_REMOTE_PORT_VIEW`) and `ntdll.x64.dll`
+//! (`AlpcGetHeaderSize`).
+
+use crate::se::SECURITY_QUALITY_OF_SERVICE;
+use crate::user::CLIENT_ID;
+use core::ffi::c_void;
+use core::mem::{offset_of, size_of};
+
+/// Legacy/ALPC message header (`_PORT_MESSAGE`, 40 bytes on 64-bit).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PORT_MESSAGE {
+    /// Length of payload bytes following this 40-byte header.
+    pub DataLength: u16,
+    /// Total length (`size_of::<PORT_MESSAGE>() + DataLength`).
+    pub TotalLength: u16,
+    /// Low byte: message type (`LPC_*`); high byte: flags (`LPC_CONTINUATION_REQUIRED`, etc.).
+    pub Type: u16,
+    /// Offset to optional `PORT_DATA_INFORMATION` (0 if none).
+    pub DataInfoOffset: u16,
+    pub ClientId: CLIENT_ID,
+    pub MessageId: u32,
+    pub _pad: u32,
+    /// `ClientViewSize` (on connection request) or `CallbackId` (otherwise).
+    pub ClientViewSizeOrCallbackId: usize,
+}
+
+const _: () = {
+    assert!(size_of::<PORT_MESSAGE>() == 40);
+    assert!(offset_of!(PORT_MESSAGE, Type) == 4);
+    assert!(offset_of!(PORT_MESSAGE, ClientId) == 8);
+    assert!(offset_of!(PORT_MESSAGE, MessageId) == 24);
+    assert!(offset_of!(PORT_MESSAGE, ClientViewSizeOrCallbackId) == 32);
+};
+
+// LPC/ALPC message types (low byte of `PORT_MESSAGE.Type`).
+pub const LPC_REQUEST: u16 = 1;
+pub const LPC_REPLY: u16 = 2;
+pub const LPC_DATAGRAM: u16 = 3;
+pub const LPC_LOST_REPLY: u16 = 4;
+pub const LPC_PORT_CLOSED: u16 = 5;
+pub const LPC_CLIENT_DIED: u16 = 6;
+pub const LPC_EXCEPTION: u16 = 7;
+pub const LPC_DEBUG_EVENT: u16 = 8;
+pub const LPC_ERROR_EVENT: u16 = 9;
+pub const LPC_CONNECTION_REQUEST: u16 = 10;
+pub const LPC_CONNECTION_REPLY: u16 = 11;
+pub const LPC_CANCELED: u16 = 12;
+pub const LPC_UNCONTINUABLE_REPLY: u16 = 13;
+
+// High-byte flags of `PORT_MESSAGE.Type`.
+pub const LPC_CONTINUATION_REQUIRED: u16 = 0x2000;
+pub const LPC_NO_IMPERSONATE: u16 = 0x4000;
+pub const LPC_KERNELMODE_MESSAGE: u16 = 0x8000;
+
+/// `_ALPC_PORT_ATTRIBUTES` (72 bytes on 64-bit).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_PORT_ATTRIBUTES {
+    pub Flags: u32,
+    pub SecurityQos: SECURITY_QUALITY_OF_SERVICE,
+    pub MaxMessageLength: usize,
+    pub MemoryBandwidth: usize,
+    pub MaxPoolUsage: usize,
+    pub MaxSectionSize: usize,
+    pub MaxViewSize: usize,
+    pub MaxTotalSectionSize: usize,
+    pub DupObjectTypes: u32,
+    pub Reserved: u32,
+}
+
+const _: () = {
+    assert!(size_of::<ALPC_PORT_ATTRIBUTES>() == 72);
+    assert!(offset_of!(ALPC_PORT_ATTRIBUTES, Flags) == 0);
+    assert!(offset_of!(ALPC_PORT_ATTRIBUTES, SecurityQos) == 4);
+    assert!(offset_of!(ALPC_PORT_ATTRIBUTES, MaxMessageLength) == 16);
+    assert!(offset_of!(ALPC_PORT_ATTRIBUTES, MemoryBandwidth) == 24);
+    assert!(offset_of!(ALPC_PORT_ATTRIBUTES, MaxPoolUsage) == 32);
+    assert!(offset_of!(ALPC_PORT_ATTRIBUTES, MaxSectionSize) == 40);
+    assert!(offset_of!(ALPC_PORT_ATTRIBUTES, MaxViewSize) == 48);
+    assert!(offset_of!(ALPC_PORT_ATTRIBUTES, MaxTotalSectionSize) == 56);
+    assert!(offset_of!(ALPC_PORT_ATTRIBUTES, DupObjectTypes) == 64);
+    assert!(offset_of!(ALPC_PORT_ATTRIBUTES, Reserved) == 68);
+};
+
+/// `_ALPC_MESSAGE_ATTRIBUTES` (8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ALPC_MESSAGE_ATTRIBUTES {
+    pub AllocatedAttributes: u32,
+    pub ValidAttributes: u32,
+}
+
+const _: () = {
+    assert!(size_of::<ALPC_MESSAGE_ATTRIBUTES>() == 8);
+    assert!(offset_of!(ALPC_MESSAGE_ATTRIBUTES, AllocatedAttributes) == 0);
+    assert!(offset_of!(ALPC_MESSAGE_ATTRIBUTES, ValidAttributes) == 4);
+};
+
+// Message attribute bitmasks (verified against `ntdll!AlpcGetHeaderSize`).
+pub const ALPC_MESSAGE_SECURITY_ATTRIBUTE: u32 = 0x8000_0000;
+pub const ALPC_MESSAGE_VIEW_ATTRIBUTE: u32 = 0x4000_0000;
+pub const ALPC_MESSAGE_CONTEXT_ATTRIBUTE: u32 = 0x2000_0000;
+pub const ALPC_MESSAGE_HANDLE_ATTRIBUTE: u32 = 0x1000_0000;
+pub const ALPC_MESSAGE_TOKEN_ATTRIBUTE: u32 = 0x0800_0000;
+pub const ALPC_MESSAGE_DIRECT_ATTRIBUTE: u32 = 0x0400_0000;
+pub const ALPC_MESSAGE_WORK_ON_BEHALF_ATTRIBUTE: u32 = 0x0200_0000;
+
+/// `ALPC_SECURITY_ATTR` (24 bytes, bit 31).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_SECURITY_ATTR {
+    pub Flags: u32,
+    pub _pad: u32,
+    pub QoS: *mut SECURITY_QUALITY_OF_SERVICE,
+    pub ContextHandle: usize,
+}
+
+/// `ALPC_DATA_VIEW_ATTR` (32 bytes, bit 30).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_DATA_VIEW_ATTR {
+    pub Flags: u32,
+    pub _pad: u32,
+    pub SectionHandle: *mut c_void,
+    pub ViewBase: *mut c_void,
+    pub ViewSize: usize,
+}
+
+/// `ALPC_CONTEXT_ATTR` (32 bytes, bit 29).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_CONTEXT_ATTR {
+    pub PortContext: *mut c_void,
+    pub MessageContext: *mut c_void,
+    pub Sequence: u32,
+    pub MessageId: u32,
+    pub CallbackId: u32,
+    pub _pad: u32,
+}
+
+/// `ALPC_HANDLE_ATTR` (24 bytes, bit 28).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_HANDLE_ATTR {
+    pub Flags: u32,
+    pub _pad: u32,
+    pub Handle: *mut c_void,
+    pub ObjectType: u32,
+    pub DesiredAccess: u32,
+}
+
+/// `ALPC_TOKEN_ATTR` (24 bytes, bit 27).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_TOKEN_ATTR {
+    pub TokenId: i64,
+    pub AuthenticationId: i64,
+    pub ModifiedId: i64,
+}
+
+/// `ALPC_PORT_ASSOCIATE_COMPLETION_PORT` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_PORT_ASSOCIATE_COMPLETION_PORT {
+    pub CompletionKey: *mut c_void,
+    pub CompletionPort: *mut c_void,
+}
+
+/// `ALPC_BASIC_INFORMATION` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_BASIC_INFORMATION {
+    pub Flags: u32,
+    pub SequenceNo: u32,
+    pub PortContext: *mut c_void,
+}
+
+/// `_REMOTE_PORT_VIEW` (24 bytes on 64-bit).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct REMOTE_PORT_VIEW {
+    pub Length: u32,
+    pub _pad: u32,
+    pub ViewSize: usize,
+    pub ViewBase: *mut c_void,
+}
+
+/// `PORT_VIEW` (48 bytes on 64-bit).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PORT_VIEW {
+    pub Length: u32,
+    pub _pad: u32,
+    pub SectionHandle: *mut c_void,
+    pub SectionOffset: u32,
+    pub _pad2: u32,
+    pub ViewSize: usize,
+    pub ViewBase: *mut c_void,
+    pub ViewRemoteBase: *mut c_void,
+}
+
+const _: () = {
+    assert!(size_of::<ALPC_SECURITY_ATTR>() == 24);
+    assert!(size_of::<ALPC_DATA_VIEW_ATTR>() == 32);
+    assert!(size_of::<ALPC_CONTEXT_ATTR>() == 32);
+    assert!(size_of::<ALPC_HANDLE_ATTR>() == 24);
+    assert!(size_of::<ALPC_TOKEN_ATTR>() == 24);
+    assert!(size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() == 16);
+    assert!(size_of::<ALPC_BASIC_INFORMATION>() == 16);
+    assert!(size_of::<REMOTE_PORT_VIEW>() == 24);
+    assert!(offset_of!(REMOTE_PORT_VIEW, ViewSize) == 8);
+    assert!(offset_of!(REMOTE_PORT_VIEW, ViewBase) == 16);
+    assert!(size_of::<PORT_VIEW>() == 48);
+};
+
+// `NtAlpcSendWaitReceivePort` flags.
+pub const ALPC_MSGFLG_REPLY_MESSAGE: u32 = 0x0000_0001;
+pub const ALPC_MSGFLG_LPC_MODE: u32 = 0x0000_0002;
+pub const ALPC_MSGFLG_RELEASE_MESSAGE: u32 = 0x0001_0000;
+pub const ALPC_MSGFLG_SYNC_REQUEST: u32 = 0x0002_0000;
+pub const ALPC_MSGFLG_WAIT_USER_MODE: u32 = 0x0010_0000;
+pub const ALPC_MSGFLG_WAIT_ALERTABLE: u32 = 0x0020_0000;
+pub const ALPC_MSGFLG_WOW64_CALL: u32 = 0x8000_0000;
+
+// `ALPC_PORT_ATTRIBUTES.Flags`.
+pub const ALPC_PORFLG_LPC_MODE: u32 = 0x0000_1000;
+pub const ALPC_PORFLG_ALLOW_IMPERSONATION: u32 = 0x0001_0000;
+pub const ALPC_PORFLG_ALLOW_LPC_REQUESTS: u32 = 0x0002_0000;
+pub const ALPC_PORFLG_WAITABLE_PORT: u32 = 0x0004_0000;
+pub const ALPC_PORFLG_SYSTEM_PROCESS: u32 = 0x0010_0000;
+
+// `ALPC_PORT_INFORMATION_CLASS`.
+pub const ALPC_BASIC_INFORMATION_CLASS: u32 = 0;
+pub const ALPC_PORT_INFORMATION_CLASS_ATTR: u32 = 1;
+pub const ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION: u32 = 2;
+pub const ALPC_CONNECTED_SID_INFORMATION: u32 = 3;
+pub const ALPC_SERVER_INFORMATION_CLASS: u32 = 4;
+pub const ALPC_MESSAGE_ZONE_INFORMATION: u32 = 5;
+pub const ALPC_REGISTER_COMPLETION_LIST_INFORMATION: u32 = 6;
+pub const ALPC_UNREGISTER_COMPLETION_LIST_INFORMATION: u32 = 7;
+pub const ALPC_ADJUST_COMPLETION_LIST_CONCURRENCY_COUNT: u32 = 8;
+pub const ALPC_REGISTER_COMPLETION_LIST_WORKER_THREAD: u32 = 9;
+pub const ALPC_DISABLE_COMPLETION_LIST_INFORMATION: u32 = 10;
+pub const ALPC_MAX_ALLOWED_MESSAGE_LENGTH_INFORMATION: u32 = 11;
+
+// `ALPC_MESSAGE_INFORMATION_CLASS`.
+pub const ALPC_MESSAGE_SID_INFORMATION: u32 = 0;
+pub const ALPC_MESSAGE_TOKEN_MODIFIED_ID_INFORMATION: u32 = 1;
+pub const ALPC_MESSAGE_DIRECT_STATUS_INFORMATION: u32 = 2;
+pub const ALPC_MESSAGE_HANDLE_INFORMATION: u32 = 3;
+
+/// Ordered attribute table matching `ntdll!AlpcGetHeaderSize`: `(bit, size)`.
+const ATTR_TABLE: [(u32, usize); 7] = [
+    (ALPC_MESSAGE_SECURITY_ATTRIBUTE, 0x18),
+    (ALPC_MESSAGE_VIEW_ATTRIBUTE, 0x20),
+    (ALPC_MESSAGE_CONTEXT_ATTRIBUTE, 0x20),
+    (ALPC_MESSAGE_HANDLE_ATTRIBUTE, 0x18),
+    (ALPC_MESSAGE_TOKEN_ATTRIBUTE, 0x18),
+    (ALPC_MESSAGE_DIRECT_ATTRIBUTE, 0x08),
+    (ALPC_MESSAGE_WORK_ON_BEHALF_ATTRIBUTE, 0x08),
+];
+
+/// Total byte size of an `ALPC_MESSAGE_ATTRIBUTES` buffer for `allocated` mask
+/// (identical to `ntdll!AlpcGetHeaderSize`).
+pub const fn alpc_header_size(allocated: u32) -> usize {
+    let mut size = size_of::<ALPC_MESSAGE_ATTRIBUTES>();
+    let mut i = 0;
+    while i < ATTR_TABLE.len() {
+        if (allocated & ATTR_TABLE[i].0) != 0 {
+            size += ATTR_TABLE[i].1;
+        }
+        i += 1;
+    }
+    size
+}
+
+/// Byte offset of attribute `attr` within an `ALPC_MESSAGE_ATTRIBUTES` buffer
+/// whose `AllocatedAttributes` is `allocated`, or `None` if `attr` is not
+/// allocated.
+pub const fn alpc_attr_offset(allocated: u32, attr: u32) -> Option<usize> {
+    if (allocated & attr) == 0 {
+        return None;
+    }
+    let mut off = size_of::<ALPC_MESSAGE_ATTRIBUTES>();
+    let mut i = 0;
+    while i < ATTR_TABLE.len() {
+        let (bit, sz) = ATTR_TABLE[i];
+        if bit == attr {
+            return Some(off);
+        }
+        if (allocated & bit) != 0 {
+            off += sz;
+        }
+        i += 1;
+    }
+    None
+}

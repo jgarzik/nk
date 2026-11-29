@@ -1,0 +1,17 @@
+[package]
+name = "nk-alpc"
+description = "Pure state machine for Windows 10 ALPC ports, message routing, and replies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+nk-ntabi = { path = "../ntabi" }
