@@ -389,6 +389,16 @@ pub unsafe extern "C" fn ExTryAcquirePushLockExclusiveEx(
     u8::from(enter(unsafe { word(lock) }, pushlock::acquire_exclusive))
 }
 
+/// `ExTryAcquirePushLockSharedEx`: take the lock shared if no exclusive holder
+/// or waiter blocks it; never waits. Nonzero if taken.
+///
+/// # Safety
+/// `lock` points to a live push lock.
+pub unsafe extern "C" fn ExTryAcquirePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _flags: u32) -> u8 {
+    // SAFETY: per the contract.
+    u8::from(enter(unsafe { word(lock) }, pushlock::acquire_shared))
+}
+
 /// `ExReleasePushLockExclusiveEx`.
 ///
 /// # Safety

@@ -1797,3 +1797,39 @@ pub extern "C" fn NtCreatePagingFile(
 ) -> NTSTATUS {
     STATUS_NOT_SUPPORTED
 }
+
+/// [`MmSecureVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmsecurevirtualmemory):
+/// validate `[address, address + size)` lies in the user range and return an
+/// opaque non-null handle to release via [`MmUnsecureVirtualMemory`].
+#[allow(non_snake_case)]
+pub extern "C" fn MmSecureVirtualMemory(
+    address: *mut c_void,
+    size: usize,
+    _probe_mode: u32,
+) -> *mut c_void {
+    if address.is_null() || size == 0 || !super::user::in_range(address.addr(), size) {
+        return core::ptr::null_mut();
+    }
+    // Return a non-null opaque sentinel token (no pool allocation needed).
+    address
+}
+
+/// [`MmUnsecureVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmunsecurevirtualmemory):
+/// release a handle returned by [`MmSecureVirtualMemory`].
+#[allow(non_snake_case)]
+pub extern "C" fn MmUnsecureVirtualMemory(_secure_handle: *mut c_void) {}
+
+/// [`MmRotatePhysicalView`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmrotatephysicalview):
+/// rotate physical backing pages of a user virtual range (used by WDDM aperture
+/// managers on discrete GPUs; unsupported on linear GOP/WARP adapters).
+#[allow(non_snake_case)]
+pub extern "C" fn MmRotatePhysicalView(
+    _virtual_address: *mut c_void,
+    _number_of_bytes: *mut usize,
+    _new_mdl: *mut c_void,
+    _direction: u32,
+    _copy_function: *mut c_void,
+    _context: *mut c_void,
+) -> NTSTATUS {
+    STATUS_NOT_SUPPORTED
+}

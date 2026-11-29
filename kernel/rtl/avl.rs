@@ -374,3 +374,137 @@ pub unsafe extern "system" fn RtlEnumerateGenericTableLikeADirectory(
         null_mut()
     }
 }
+
+/// Virtual dummy-head token for [`BalancedTree`] (never collides with an
+/// 8-byte-aligned `RTL_BALANCED_NODE`).
+const BALANCED_HEAD: usize = 1;
+
+/// Adapter over an intrusive `RTL_AVL_TREE` (`RTL_BALANCED_NODE`) so
+/// `RtlAvlInsertNodeEx` / `RtlAvlRemoveNode` reuse `nk_rtl::avl` directly.
+struct BalancedTree(*mut RTL_AVL_TREE);
+
+impl BalancedTree {
+    fn node(at: usize) -> *mut RTL_BALANCED_NODE {
+        core::ptr::with_exposed_provenance_mut(at)
+    }
+}
+
+impl Links for BalancedTree {
+    fn parent(&self, at: usize) -> usize {
+        if at == BALANCED_HEAD {
+            return BALANCED_HEAD;
+        }
+        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+        let raw = unsafe { (*Self::node(at)).ParentValue & !3 };
+        if raw == 0 { BALANCED_HEAD } else { raw }
+    }
+
+    fn left(&self, at: usize) -> usize {
+        if at == BALANCED_HEAD {
+            return 0;
+        }
+        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+        unsafe { (*Self::node(at)).Left.addr() }
+    }
+
+    fn right(&self, at: usize) -> usize {
+        if at == BALANCED_HEAD {
+            // SAFETY: `self.0` is a live `RTL_AVL_TREE`.
+            return unsafe { (*self.0).Root.addr() };
+        }
+        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+        unsafe { (*Self::node(at)).Right.addr() }
+    }
+
+    fn balance(&self, at: usize) -> i8 {
+        if at == BALANCED_HEAD {
+            return 0;
+        }
+        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+        let bits = unsafe { (*Self::node(at)).ParentValue & 3 };
+        match bits {
+            1 => 1,
+            3 => -1,
+            _ => 0,
+        }
+    }
+
+    fn set_parent(&mut self, at: usize, to: usize) {
+        if at == BALANCED_HEAD {
+            return;
+        }
+        let parent_bits = if to == BALANCED_HEAD { 0 } else { to & !3 };
+        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+        unsafe {
+            let cur = (*Self::node(at)).ParentValue & 3;
+            (*Self::node(at)).ParentValue = parent_bits | cur;
+        }
+    }
+
+    fn set_left(&mut self, at: usize, to: usize) {
+        if at == BALANCED_HEAD {
+            return;
+        }
+        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+        unsafe { (*Self::node(at)).Left = Self::node(to) };
+    }
+
+    fn set_right(&mut self, at: usize, to: usize) {
+        if at == BALANCED_HEAD {
+            // SAFETY: `self.0` is a live `RTL_AVL_TREE`.
+            unsafe { (*self.0).Root = Self::node(to) };
+            return;
+        }
+        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+        unsafe { (*Self::node(at)).Right = Self::node(to) };
+    }
+
+    fn set_balance(&mut self, at: usize, to: i8) {
+        if at == BALANCED_HEAD {
+            return;
+        }
+        let bits = (to as usize) & 3;
+        // SAFETY: `at` is a live `RTL_BALANCED_NODE`.
+        unsafe {
+            let parent_bits = (*Self::node(at)).ParentValue & !3;
+            (*Self::node(at)).ParentValue = parent_bits | bits;
+        }
+    }
+}
+
+/// `RtlAvlInsertNodeEx`: insert `node` as the left (`right == 0`) or right
+/// (`right != 0`) child of `parent` (or as root when `parent` is null) in `tree`,
+/// and rebalance the AVL tree.
+///
+/// # Safety
+/// `tree` and `node` are valid writable pointers; `parent` is null or a node in `tree`.
+pub unsafe extern "C" fn RtlAvlInsertNodeEx(
+    tree: *mut RTL_AVL_TREE,
+    parent: *mut RTL_BALANCED_NODE,
+    right: u8,
+    node: *mut RTL_BALANCED_NODE,
+) {
+    if tree.is_null() || node.is_null() {
+        return;
+    }
+    let mut t = BalancedTree(tree);
+    let node_addr = node.expose_provenance();
+    let (parent_addr, left) = if parent.is_null() {
+        (BALANCED_HEAD, false)
+    } else {
+        (parent.expose_provenance(), right == 0)
+    };
+    avl::insert(&mut t, BALANCED_HEAD, parent_addr, left, node_addr);
+}
+
+/// `RtlAvlRemoveNode`: remove `node` from `tree` and rebalance.
+///
+/// # Safety
+/// `tree` is a live `RTL_AVL_TREE` containing `node`.
+pub unsafe extern "C" fn RtlAvlRemoveNode(tree: *mut RTL_AVL_TREE, node: *mut RTL_BALANCED_NODE) {
+    if tree.is_null() || node.is_null() {
+        return;
+    }
+    let mut t = BalancedTree(tree);
+    avl::remove(&mut t, BALANCED_HEAD, node.expose_provenance());
+}

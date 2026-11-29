@@ -831,6 +831,99 @@ pub static PsJobType: TypeVariable = TypeVariable(&raw const JOB_TYPE);
 /// to insist on a section object.
 pub static MmSectionObjectType: TypeVariable = TypeVariable(&raw const SECTION_TYPE);
 
+/// `ExSemaphoreObjectType`: semaphore dispatcher object type variable.
+pub static ExSemaphoreObjectType: TypeVariable = TypeVariable(&raw const SEMAPHORE_TYPE);
+
+/// `LpcPortObjectType`: ALPC/LPC port object type variable.
+pub static LpcPortObjectType: TypeVariable = TypeVariable(&raw const ALPC_PORT_TYPE);
+
+/// `ObCheckObjectAccess`: check requested access against an object's security
+/// descriptor. NK currently grants access for System/admin callers.
+///
+/// # Safety
+/// `status_out` is writable when non-null.
+pub unsafe extern "C" fn ObCheckObjectAccess(
+    _object: *mut c_void,
+    _access_state: *mut c_void,
+    _type_mutex_locked: u8,
+    _access_mode: i8,
+    status_out: *mut NTSTATUS,
+) -> u8 {
+    if !status_out.is_null() {
+        // SAFETY: per the contract.
+        unsafe { status_out.write(STATUS_SUCCESS) };
+    }
+    1
+}
+
+/// `ObDeleteCapturedInsertInfo`: free captured object-creation info (no-op).
+pub extern "C" fn ObDeleteCapturedInsertInfo(_object: *mut c_void) {}
+
+/// `ObDuplicateObject`: duplicate `source_handle` from `source_process` into
+/// `target_process` (kernel-object-pointer form of `NtDuplicateObject`).
+///
+/// # Safety
+/// `source_process` and `target_process` are live `EPROCESS` pointers;
+/// `target_handle` is null or writable.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ObDuplicateObject(
+    source_process: *mut c_void,
+    source_handle: *mut c_void,
+    target_process: *mut c_void,
+    target_handle: *mut *mut c_void,
+    desired_access: u32,
+    handle_attributes: u32,
+    options: u32,
+    _previous_mode: i8,
+) -> NTSTATUS {
+    use nk_ob::handles::{Attributes, Mode};
+    if source_process.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let _mode = crate::ke::thread::PreviousModeGuard::kernel();
+    let attrs = Attributes {
+        inherit: false,
+        protect_from_close: false,
+    };
+    // SAFETY: `source_process` is a live `EPROCESS`.
+    let Ok(src_proc_h) =
+        (unsafe { super::handle::open_with(source_process.cast(), 0x0040, attrs, true) })
+    else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let dst_proc_h = if target_process.is_null() {
+        0u64
+    } else if target_process == source_process {
+        src_proc_h
+    } else {
+        // SAFETY: `target_process` is a live `EPROCESS`.
+        match unsafe { super::handle::open_with(target_process.cast(), 0x0040, attrs, true) } {
+            Ok(h) => h,
+            Err(st) => {
+                let _ = super::handle::close_for(src_proc_h, Mode::Kernel);
+                return st;
+            }
+        }
+    };
+    // SAFETY: kernel-mode call with valid handles and pointer.
+    let st = unsafe {
+        super::directory::NtDuplicateObject(
+            src_proc_h as *mut c_void,
+            source_handle,
+            dst_proc_h as *mut c_void,
+            target_handle,
+            desired_access,
+            handle_attributes,
+            options,
+        )
+    };
+    if dst_proc_h != 0 && dst_proc_h != src_proc_h {
+        let _ = super::handle::close_for(dst_proc_h, Mode::Kernel);
+    }
+    let _ = super::handle::close_for(src_proc_h, Mode::Kernel);
+    st
+}
+
 impl TypeVariable {
     /// The address drivers import.
     pub const fn address(&'static self) -> *const () {

@@ -509,6 +509,16 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
                 buffer.add(8).cast::<u64>().write_unaligned(free); // FreePageCount
             }
         }),
+        // `SystemEdidInformation` (156): UEFI GOP EDID block (128 bytes).
+        // QEMU `-vga std` does not supply a firmware EDID block; Windows returns
+        // `STATUS_NOT_FOUND` (`ExpQuerySystemInformation` -> `BgkQueryEdidInformation`).
+        156 => {
+            if length < 0x80 {
+                (STATUS_INFO_LENGTH_MISMATCH, 0x80)
+            } else {
+                (STATUS_NOT_FOUND, 0)
+            }
+        }
         // `SystemVhdBootInformation` (157): 8 bytes zero (`OsVhdBoot = FALSE`).
         157 => fixed(Fixed::AtLeast(8), &|| {
             // SAFETY: per the contract; length >= 8 bytes.

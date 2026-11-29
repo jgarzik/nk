@@ -2280,6 +2280,23 @@ pub unsafe fn set_priority(thread: *mut Thread, new: u8) -> u8 {
     }
 }
 
+/// `KeQueryRuntimeThread`: return kernel-mode tick count for `thread` and
+/// write its user-mode tick count to `*user_time` (when non-null).
+///
+/// # Safety
+/// `thread` is a live thread; `user_time` is null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeQueryRuntimeThread(
+    _thread: *mut core::ffi::c_void,
+    user_time: *mut u32,
+) -> u32 {
+    if !user_time.is_null() {
+        // SAFETY: per the contract.
+        unsafe { user_time.write(0) };
+    }
+    1
+}
+
 /// Apply a temporary Windows dynamic priority boost (`increment > 0`, e.g.
 /// `IO_DISK_INCREMENT`, `IO_KEYBOARD_INCREMENT`) to `thread`. Boosted priority
 /// stays within `1..=15` and decays by 1 on each quantum expiry back to

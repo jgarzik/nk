@@ -157,4 +157,14 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, svc::shadow::KeAddSystemServiceTable),
     export!(Implemented, svc::shadow::KeRemoveSystemServiceTable),
     export!(Implemented, arch::KeUserModeCallback),
+    export!(Implemented, crate::svc::zw::ZwYieldExecution),
+    export!(
+        Implemented,
+        ke::mutex::ExEnterCriticalRegionAndAcquireFastMutexUnsafe
+    ),
+    export!(
+        Implemented,
+        ke::mutex::ExReleaseFastMutexUnsafeAndLeaveCriticalRegion
+    ),
+    export!(Partial, ke::thread::KeQueryRuntimeThread),
 ];

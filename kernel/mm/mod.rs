@@ -171,6 +171,50 @@ pub fn free_frame_count() -> u64 {
     pfn::lock().as_ref().map_or(0, |f| f.bitmap.free_frames())
 }
 
+/// Windows `PHYSICAL_MEMORY_RANGE` returned by [`MmGetPhysicalMemoryRanges`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PhysicalMemoryRange {
+    pub base_address: i64,
+    pub number_of_bytes: i64,
+}
+
+const TAG_PHYS_RANGES: u32 = u32::from_le_bytes(*b"MmPr");
+
+/// [`MmGetPhysicalMemoryRanges`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmgetphysicalmemoryranges):
+/// return a pool-allocated array of coalesced RAM physical ranges terminated by
+/// `{0, 0}`. Caller frees via `ExFreePool`.
+#[allow(non_snake_case)]
+pub extern "C" fn MmGetPhysicalMemoryRanges() -> *mut PhysicalMemoryRange {
+    let mut ranges: alloc::vec::Vec<PhysicalMemoryRange> = alloc::vec::Vec::new();
+    for r in memory_map().filter(|r| r.is_ram() && r.pages > 0) {
+        let base = r.phys as i64;
+        let len = (r.pages * PAGE_SIZE as u64) as i64;
+        if let Some(last) = ranges.last_mut()
+            && last.base_address.saturating_add(last.number_of_bytes) == base
+        {
+            last.number_of_bytes = last.number_of_bytes.saturating_add(len);
+        } else {
+            ranges.push(PhysicalMemoryRange {
+                base_address: base,
+                number_of_bytes: len,
+            });
+        }
+    }
+    ranges.push(PhysicalMemoryRange {
+        base_address: 0,
+        number_of_bytes: 0,
+    });
+    let bytes = ranges.len() * size_of::<PhysicalMemoryRange>();
+    let buf = pool::alloc(bytes, TAG_PHYS_RANGES).cast::<PhysicalMemoryRange>();
+    if buf.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `buf` is freshly allocated for `ranges.len()` entries.
+    unsafe { buf.copy_from_nonoverlapping(ranges.as_ptr(), ranges.len()) };
+    buf
+}
+
 /// Frames: allocate, write, free, and get the same count back.
 pub fn frames_self_test() -> Result<(), &'static str> {
     let before = free_frame_count();

@@ -92,6 +92,114 @@ pub unsafe extern "C" fn RtlFindMessage(
     STATUS_SUCCESS
 }
 
+/// [`RtlFindExportedRoutineByName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/):
+/// look up an exported symbol by NUL-terminated ASCII name in a loaded kernel
+/// image rooted at `dll_base`.
+///
+/// # Safety
+/// `dll_base` is a loaded image base; `routine_name` is a NUL-terminated ASCII C string.
+pub unsafe extern "C" fn RtlFindExportedRoutineByName(
+    dll_base: *mut c_void,
+    routine_name: *const u8,
+) -> *mut c_void {
+    if dll_base.is_null() || routine_name.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    let name = unsafe {
+        let mut len = 0usize;
+        while len < 512 && routine_name.add(len).read() != 0 {
+            len += 1;
+        }
+        core::slice::from_raw_parts(routine_name, len)
+    };
+    let base = dll_base.addr() as u64;
+    let Some(module) = ldr::module_containing(base).filter(|m| m.base == base) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: `module` is live in `ldr`.
+    let image = unsafe { ldr::view(&module) };
+    let Ok(headers) = nk_pe::image_headers(image) else {
+        return core::ptr::null_mut();
+    };
+    let dir = headers.dir(nk_pe::DIR_EXPORT);
+    let Ok(Some(exports)) = nk_pe::exports::Exports::parse(image, dir) else {
+        return core::ptr::null_mut();
+    };
+    match exports.by_name(name) {
+        Ok(Some(nk_pe::exports::Export::Rva(rva))) => {
+            core::ptr::with_exposed_provenance_mut((base + u64::from(rva)) as usize)
+        }
+        _ => core::ptr::null_mut(),
+    }
+}
+
+/// `LdrResFindResource`: locate a resource by integer type/name/language inside
+/// the loaded image at `dll_handle`.
+///
+/// # Safety
+/// `dll_handle` is a loaded image base; `resource_buffer` and `resource_length`
+/// are writable when non-null.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn LdrResFindResource(
+    dll_handle: *mut c_void,
+    type_: usize,
+    name: usize,
+    language: usize,
+    resource_buffer: *mut *mut c_void,
+    resource_length: *mut usize,
+    _culture_name: *mut u16,
+    _culture_name_length: *mut u32,
+    _flags: u32,
+) -> NTSTATUS {
+    let base = dll_handle.addr() as u64;
+    let Some(module) = ldr::module_containing(base).filter(|m| m.base == base) else {
+        return STATUS_RESOURCE_DATA_NOT_FOUND;
+    };
+    if type_ >= 0x10000 || name >= 0x10000 {
+        return STATUS_RESOURCE_NAME_NOT_FOUND;
+    }
+    // SAFETY: `module` is live in `ldr`.
+    let image = unsafe { ldr::view(&module) };
+    let Ok(headers) = nk_pe::image_headers(image) else {
+        return STATUS_RESOURCE_DATA_NOT_FOUND;
+    };
+    let languages = resources::languages(
+        language as u16,
+        SYSTEM_LANGUAGE,
+        SYSTEM_LANGUAGE,
+        SYSTEM_LANGUAGE,
+    );
+    let found = resources::find(
+        image,
+        headers.dir(resources::DIR_RESOURCE),
+        type_ as u32,
+        name as u32,
+        &languages,
+    );
+    let data = match found {
+        Ok(d) => d,
+        Err(ResourceError::NoResources | ResourceError::Malformed) => {
+            return STATUS_RESOURCE_DATA_NOT_FOUND;
+        }
+        Err(ResourceError::Type) => return STATUS_RESOURCE_TYPE_NOT_FOUND,
+        Err(ResourceError::Name) => return STATUS_RESOURCE_NAME_NOT_FOUND,
+        Err(ResourceError::Language) => return STATUS_RESOURCE_LANG_NOT_FOUND,
+    };
+    // SAFETY: per the contract.
+    unsafe {
+        if !resource_buffer.is_null() {
+            resource_buffer.write_unaligned(core::ptr::with_exposed_provenance_mut(
+                (base + u64::from(data.rva)) as usize,
+            ));
+        }
+        if !resource_length.is_null() {
+            resource_length.write_unaligned(data.size as usize);
+        }
+    }
+    STATUS_SUCCESS
+}
+
 /// [`RtlImageNtHeader`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlimagentheader):
 /// locate the `IMAGE_NT_HEADERS` of a PE image mapped at `base`, or null.
 ///

@@ -19,6 +19,7 @@ mod counted;
 mod crypto;
 mod csq;
 mod diskio;
+mod display;
 mod dma;
 mod dpc;
 mod driver_api;
@@ -248,6 +249,7 @@ pub static GROUPS: &[&[&Group]] = &[
     echo::GROUPS,
     serial::GROUPS,
     usb_kbd::GROUPS,
+    display::GROUPS,
     phase5::GROUPS,
     volumes::GROUPS,
     stordirect::GROUPS,

@@ -1339,3 +1339,41 @@ status = "microsoft-inbox"
 kind = "user"
 boot = false
 note = "iphlpapi.dll 10.0.19041.1865 (22H2), IP Helper API"
+
+# Phase 10: WDDM display stack (watchdog, dxgkrnl, BasicDisplay, BasicRender).
+
+[[fixture]]
+name = "watchdog"
+arch = "x86_64"
+file = "watchdog.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/watchdog.sys/F13839AB18000/watchdog.sys"
+sha256 = "98b7a6749634e93534e630eb3dc843b677200d5e1ce7dd9687896add6da534bf"
+status = "microsoft-inbox"
+note = "watchdog.sys 10.0.19041.868, Windows Display Watchdog driver"
+
+[[fixture]]
+name = "dxgkrnl"
+arch = "x86_64"
+file = "dxgkrnl.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/dxgkrnl.sys/0448A9FF3aa000/dxgkrnl.sys"
+sha256 = "cd0c9a90caa674f6a260b4d5c9c942fdba95c13ad1fae730da0a60c79c86a1e7"
+status = "microsoft-inbox"
+note = "dxgkrnl.sys 10.0.19041.1865, DirectX Graphics Kernel (WDDM)"
+
+[[fixture]]
+name = "basicdisplay"
+arch = "x86_64"
+file = "basicdisplay.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/basicdisplay.sys/9AD4156516000/basicdisplay.sys"
+sha256 = "96247a99368036d1da897758c4368a55c2f5b8f5756563f66cb83ec813c7eedf"
+status = "microsoft-inbox"
+note = "BasicDisplay.sys 10.0.19041.1949, Microsoft Basic Display Driver (UEFI GOP)"
+
+[[fixture]]
+name = "basicrender"
+arch = "x86_64"
+file = "basicrender.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/basicrender.sys/C818E6A111000/basicrender.sys"
+sha256 = "0b399c67ff63abab559b28cd0c4590300999796514466ae5d95df2619665269e"
+status = "microsoft-inbox"
+note = "BasicRender.sys 10.0.19041.1, Microsoft Basic Render Driver (WARP)"

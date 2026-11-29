@@ -1586,3 +1586,24 @@ net_peer = "winsock-peer"
 disk = "ahci"
 disk_image = "fat32-winsock-gpt"
 disk_expect = "sys-clean"
+
+# Phase 10 display stack proof: UEFI GOP framebuffer handoff + unmodified
+# Windows 10 22H2 watchdog.sys + dxgkrnl.sys + BasicDisplay.sys + BasicRender.sys
+# on QEMU -vga std.
+
+[x86_64-display]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "boot/",
+    "lib/bootinfo/",
+    "kernel/ex/bootgfx.rs",
+    "kernel/hal/x86bios.rs",
+    "kernel/mm/session.rs",
+    "kernel/pnp/",
+    "kernel/selftest/display.rs",
+    "fixtures/registry-display.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=display.gop"
+registry = ["storage", "display"]

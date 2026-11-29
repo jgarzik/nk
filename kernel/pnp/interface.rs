@@ -409,3 +409,57 @@ pub unsafe extern "C" fn IoSetDeviceInterfacePropertyData(
         Err(status) => status,
     }
 }
+
+/// [`IoGetDeviceInterfaces`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetdeviceinterfaces):
+/// return a pool-allocated `REG_MULTI_SZ` list of symbolic link names for all
+/// registered (and, unless `DEVICE_INTERFACE_INCLUDE_NONACTIVE` is set, enabled)
+/// device interfaces of `class`, optionally filtered by `physical_device_object`.
+///
+/// # Safety
+/// `class` points to a 16-byte GUID; `physical_device_object` is null or a live
+/// PDO; `symlink_list` is writable.
+pub unsafe extern "C" fn IoGetDeviceInterfaces(
+    class: *const [u8; 16],
+    physical_device_object: *mut DEVICE_OBJECT,
+    flags: u32,
+    symlink_list: *mut *mut u16,
+) -> NTSTATUS {
+    const DEVICE_INTERFACE_INCLUDE_NONACTIVE: u32 = 1;
+    if class.is_null() || symlink_list.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let class = unsafe { class.read_unaligned() };
+    let include_nonactive = (flags & DEVICE_INTERFACE_INCLUDE_NONACTIVE) != 0;
+    let filter_pdo = physical_device_object.addr();
+
+    let mut units: Vec<u16> = Vec::new();
+    {
+        let list = INTERFACES.lock();
+        for iface in list.iter() {
+            if iface.class != class {
+                continue;
+            }
+            if !include_nonactive && !iface.enabled {
+                continue;
+            }
+            if filter_pdo != 0 && iface.pdo != filter_pdo {
+                continue;
+            }
+            units.extend(iface.link.encode_utf16());
+            units.push(0);
+        }
+    }
+    units.push(0);
+    let bytes = units.len() * size_of::<u16>();
+    let buf = pool::alloc(bytes, super::TAG).cast::<u16>();
+    if buf.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `buf` is a freshly allocated block of `bytes` bytes.
+    unsafe {
+        buf.copy_from_nonoverlapping(units.as_ptr(), units.len());
+        symlink_list.write(buf);
+    }
+    STATUS_SUCCESS
+}

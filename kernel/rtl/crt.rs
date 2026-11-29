@@ -595,3 +595,75 @@ pub extern "C" fn towlower(c: u16) -> u16 {
         c
     }
 }
+
+/// [`_wcslwr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strlwr-wcslwr-mbslwr-strlwr-l-wcslwr-l-mbslwr-l):
+/// convert a NUL-terminated UTF-16 string to lowercase in place.
+///
+/// # Safety
+/// `s` is null or points to a writable NUL-terminated UTF-16 string.
+pub unsafe extern "C" fn _wcslwr(s: *mut u16) -> *mut u16 {
+    if s.is_null() {
+        return s;
+    }
+    let mut p = s;
+    // SAFETY: per the contract.
+    unsafe {
+        loop {
+            let c = p.read_unaligned();
+            if c == 0 {
+                break;
+            }
+            p.write_unaligned(towlower(c));
+            p = p.add(1);
+        }
+    }
+    s
+}
+
+// IEEE-754 double-precision `sqrt` (`xmm0 -> xmm0` on x86-64, `d0 -> d0` on
+// arm64) exported by `ntoskrnl.exe`. Implemented in assembly so it honors the
+// Windows hardware-FP calling convention even though the kernel itself builds
+// without compiler-emitted SSE/FP instructions.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .text
+    .globl nk_sqrt
+nk_sqrt:
+    .seh_proc nk_sqrt
+    .seh_endprologue
+    sqrtsd xmm0, xmm0
+    ret
+    .seh_endproc
+
+    .globl nk_sqrtf
+nk_sqrtf:
+    .seh_proc nk_sqrtf
+    .seh_endprologue
+    sqrtss xmm0, xmm0
+    ret
+    .seh_endproc
+"#
+);
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    r#"
+    .text
+    .globl nk_sqrt
+nk_sqrt:
+    fsqrt d0, d0
+    ret
+
+    .globl nk_sqrtf
+nk_sqrtf:
+    fsqrt s0, s0
+    ret
+"#
+);
+
+unsafe extern "C" {
+    pub fn nk_sqrt();
+    #[allow(dead_code)]
+    pub fn nk_sqrtf();
+}

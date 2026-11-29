@@ -60,3 +60,63 @@ pub extern "C" fn PoShutdownBugCheck(
 pub extern "C" fn PoEnergyEstimationEnabled() -> u8 {
     0
 }
+
+const TAG_PO_SLEEP: u32 = u32::from_le_bytes(*b"PoSd");
+
+/// `PoDisableSleepStates`: disable system sleep states and return a handle to
+/// release via [`PoReenableSleepStates`]. NK never enters S1–S4.
+///
+/// # Safety
+/// `handle_out` is a writable kernel pointer.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn PoDisableSleepStates(
+    _flags: u32,
+    _reason: u32,
+    handle_out: *mut *mut c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    if handle_out.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    let block = crate::mm::pool::alloc_zeroed(24, TAG_PO_SLEEP);
+    if block.is_null() {
+        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: per the contract.
+    unsafe { handle_out.write(block.cast()) };
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `PoReenableSleepStates`: release a handle from [`PoDisableSleepStates`].
+///
+/// # Safety
+/// `handle` is null or a pointer previously returned by `PoDisableSleepStates`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn PoReenableSleepStates(handle: *mut c_void) {
+    if !handle.is_null() {
+        let _ = crate::mm::pool::free(handle.cast());
+    }
+}
+
+/// `PoNotifyVSyncChange`: display VSync power-policy hint (no-op on NK).
+#[allow(non_snake_case)]
+pub extern "C" fn PoNotifyVSyncChange(_enabled: u8) {}
+
+/// `TtmNotifyDeviceArrival`: Terminal Timeout Manager device arrival (no-op).
+#[allow(non_snake_case)]
+pub extern "C" fn TtmNotifyDeviceArrival(
+    _device_type: u32,
+    _device_name: *const c_void,
+    _session_id: *const c_void,
+    _flags: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `TtmNotifyDeviceDeparture`: Terminal Timeout Manager device departure (no-op).
+#[allow(non_snake_case)]
+pub extern "C" fn TtmNotifyDeviceDeparture(
+    _device_type: u32,
+    _device_name: *const c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    nk_ntabi::status::STATUS_SUCCESS
+}

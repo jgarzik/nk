@@ -15,6 +15,7 @@ pub mod query;
 pub mod sysinfo;
 pub mod target;
 pub mod variables;
+pub mod x86bios;
 
 use crate::arch;
 use core::ffi::c_void;

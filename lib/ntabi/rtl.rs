@@ -342,3 +342,60 @@ const _: () = {
     assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEnumerators) == 28);
     assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE, Directory) == 32);
 };
+
+/// [`RTL_BALANCED_NODE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_rtl_balanced_node):
+/// intrusive AVL/RB tree node used by `RtlAvlInsertNodeEx` / `RtlAvlRemoveNode`.
+/// The low 2 bits of `ParentValue` hold the signed 2-bit balance factor (`0`, `1`, `3` = `-1`).
+#[repr(C)]
+pub struct RTL_BALANCED_NODE {
+    pub Left: *mut RTL_BALANCED_NODE,
+    pub Right: *mut RTL_BALANCED_NODE,
+    pub ParentValue: usize,
+}
+
+/// `RTL_AVL_TREE`: root pointer for `RtlAvlInsertNodeEx` / `RtlAvlRemoveNode`.
+#[repr(C)]
+pub struct RTL_AVL_TREE {
+    pub Root: *mut RTL_BALANCED_NODE,
+}
+
+/// [`RTL_GENERIC_TABLE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_rtl_generic_table):
+/// splay-tree generic table header (Windows 10 x64 layout, 72 bytes).
+#[repr(C)]
+pub struct RTL_GENERIC_TABLE {
+    pub TableRoot: *mut RTL_SPLAY_LINKS,
+    pub InsertOrderList: crate::ke::LIST_ENTRY,
+    pub OrderedPointer: *mut crate::ke::LIST_ENTRY,
+    pub WhichOrderedElement: u32,
+    pub NumberGenericTableElements: u32,
+    pub CompareRoutine: Option<
+        unsafe extern "C" fn(
+            *mut RTL_GENERIC_TABLE,
+            *mut core::ffi::c_void,
+            *mut core::ffi::c_void,
+        ) -> u32,
+    >,
+    pub AllocateRoutine:
+        Option<unsafe extern "C" fn(*mut RTL_GENERIC_TABLE, u32) -> *mut core::ffi::c_void>,
+    pub FreeRoutine: Option<unsafe extern "C" fn(*mut RTL_GENERIC_TABLE, *mut core::ffi::c_void)>,
+    pub TableContext: *mut core::ffi::c_void,
+}
+
+const _: () = {
+    assert!(size_of::<RTL_BALANCED_NODE>() == 24);
+    assert!(offset_of!(RTL_BALANCED_NODE, Left) == 0);
+    assert!(offset_of!(RTL_BALANCED_NODE, Right) == 8);
+    assert!(offset_of!(RTL_BALANCED_NODE, ParentValue) == 16);
+    assert!(size_of::<RTL_AVL_TREE>() == 8);
+    assert!(offset_of!(RTL_AVL_TREE, Root) == 0);
+    assert!(size_of::<RTL_GENERIC_TABLE>() == 0x48);
+    assert!(offset_of!(RTL_GENERIC_TABLE, TableRoot) == 0x00);
+    assert!(offset_of!(RTL_GENERIC_TABLE, InsertOrderList) == 0x08);
+    assert!(offset_of!(RTL_GENERIC_TABLE, OrderedPointer) == 0x18);
+    assert!(offset_of!(RTL_GENERIC_TABLE, WhichOrderedElement) == 0x20);
+    assert!(offset_of!(RTL_GENERIC_TABLE, NumberGenericTableElements) == 0x24);
+    assert!(offset_of!(RTL_GENERIC_TABLE, CompareRoutine) == 0x28);
+    assert!(offset_of!(RTL_GENERIC_TABLE, AllocateRoutine) == 0x30);
+    assert!(offset_of!(RTL_GENERIC_TABLE, FreeRoutine) == 0x38);
+    assert!(offset_of!(RTL_GENERIC_TABLE, TableContext) == 0x40);
+};

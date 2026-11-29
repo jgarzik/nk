@@ -1144,3 +1144,56 @@ pub fn self_test() -> Result<u32, &'static str> {
 }
 
 pub use crate::svc::zw::{ZwCreateEvent, ZwOpenEvent, ZwWaitForSingleObject};
+
+/// [`IoCreateNotificationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatenotificationevent):
+/// open or create a named notification `KEVENT` in the object namespace, writing
+/// its kernel handle to `*event_handle` and returning the `KEVENT` body pointer.
+///
+/// # Safety
+/// `event_name` points to a readable `UNICODE_STRING`; `event_handle` is writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoCreateNotificationEvent(
+    event_name: *const nk_ntabi::io::UNICODE_STRING,
+    event_handle: *mut *mut c_void,
+) -> *mut c_void {
+    if event_name.is_null() || event_handle.is_null() {
+        return core::ptr::null_mut();
+    }
+    let oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: event_name.cast_mut(),
+        Attributes: 0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE, // OBJ_CASE_INSENSITIVE | OBJ_OPENIF | OBJ_KERNEL_HANDLE
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut h: *mut c_void = core::ptr::null_mut();
+    // SAFETY: valid kernel pointers.
+    let st = unsafe {
+        ZwCreateEvent(
+            &raw mut h,
+            0x001F_0003, // EVENT_ALL_ACCESS
+            &raw const oa,
+            0, // NotificationEvent
+            1, // Initially signalled (per WDM IoCreateNotificationEvent spec)
+        )
+    };
+    if !nt_success(st) {
+        return core::ptr::null_mut();
+    }
+    let Ok((obj_ref, _)) = handle::reference_for(
+        h.addr() as u64,
+        Some(&raw const object::EVENT_TYPE),
+        0,
+        nk_ob::handles::Mode::Kernel,
+    ) else {
+        let _ = handle::close_for(h.addr() as u64, nk_ob::handles::Mode::Kernel);
+        return core::ptr::null_mut();
+    };
+    let ptr = obj_ref.body();
+    // The returned pointer is kept alive by `*event_handle` until `ZwClose`.
+    drop(obj_ref);
+    // SAFETY: per the contract.
+    unsafe { event_handle.write(h) };
+    ptr.cast()
+}

@@ -1290,6 +1290,11 @@ pub extern "C" fn PsIsProtectedProcessLight(_process: *mut c_void) -> u8 {
     0
 }
 
+/// `PsIsProcessBeingDebugged`: NK attaches no user-mode debuggers yet.
+pub extern "C" fn PsIsProcessBeingDebugged(_process: *mut c_void) -> u8 {
+    0
+}
+
 /// `PsGetCurrentProcessWow64Process`: NK runs native 64-bit processes (no WOW64).
 pub extern "C" fn PsGetCurrentProcessWow64Process() -> *mut c_void {
     core::ptr::null_mut()

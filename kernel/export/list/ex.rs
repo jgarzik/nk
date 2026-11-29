@@ -237,4 +237,12 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ex::resource::ExSetResourceOwnerPointer),
     export!(Implemented, ex::timezone::ExSystemTimeToLocalTime),
     export!(Implemented, ex::timezone::ExLocalTimeToSystemTime),
+    export!(Implemented, ex::pushlock::ExTryAcquirePushLockSharedEx),
+    export!(Implemented, ex::license::ExQueryFastCacheDevLicense),
+    export!(Implemented, ex::absent::ExGetFirmwareType),
+    export!(Implemented, ex::absent::ExIsManufacturingModeEnabled),
+    export!(Implemented, ex::absent::ExSystemExceptionFilter),
+    export!(Partial, ex::absent::ExShareAddressSpaceWithDevice),
+    export!(Implemented, ex::absent::EtwpDisableStackWalkApc),
+    export!(Implemented, ex::absent::EtwpReenableStackWalkApc),
 ];

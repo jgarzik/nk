@@ -84,6 +84,41 @@ pub extern "C" fn HviIsAnyHypervisorPresent() -> u8 {
     u8::from(crate::arch::platform::hypervisor_present())
 }
 
+/// `ExGetFirmwareType`: returns `FirmwareTypeUefi` (`2`).
+pub extern "C" fn ExGetFirmwareType() -> u32 {
+    2
+}
+
+/// `ExIsManufacturingModeEnabled`: manufacturing mode is off (`FALSE`).
+pub extern "C" fn ExIsManufacturingModeEnabled() -> u8 {
+    0
+}
+
+/// [`ExSystemExceptionFilter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsystemexceptionfilter):
+/// `EXCEPTION_EXECUTE_HANDLER` (`1`) when called on behalf of user mode,
+/// `EXCEPTION_CONTINUE_SEARCH` (`0`) for kernel mode.
+pub extern "C" fn ExSystemExceptionFilter() -> i32 {
+    i32::from(crate::ke::thread::ExGetPreviousMode() == nk_ntabi::io::USER_MODE)
+}
+
+/// `ExShareAddressSpaceWithDevice`: SVM/PASID device address-space sharing is
+/// unavailable on NK.
+pub extern "C" fn ExShareAddressSpaceWithDevice(
+    _process: *mut c_void,
+    _device: *mut c_void,
+    _flags: u32,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_SUPPORTED
+}
+
+/// `EtwpDisableStackWalkApc`: ETW stack-walk APCs are disabled; returns 0.
+pub extern "C" fn EtwpDisableStackWalkApc() -> u8 {
+    0
+}
+
+/// `EtwpReenableStackWalkApc`: ETW stack-walk APCs are disabled; no-op.
+pub extern "C" fn EtwpReenableStackWalkApc(_prev: u8) {}
+
 /// `HviGetHypervisorFeatures` (undocumented): the feature words of a
 /// hypervisor that offers Microsoft's interface, zeros under any other
 /// and under none.

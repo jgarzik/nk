@@ -51,8 +51,21 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         "MmSectionObjectType",
         ob::object::MmSectionObjectType
     ),
+    export_variable!(
+        Implemented,
+        "ExSemaphoreObjectType",
+        ob::object::ExSemaphoreObjectType
+    ),
+    export_variable!(
+        Implemented,
+        "LpcPortObjectType",
+        ob::object::LpcPortObjectType
+    ),
     export!(Implemented, ob::object::ObReferenceObjectByPointer),
     export!(Partial, ob::event::ZwWaitForSingleObject),
+    export!(Implemented, crate::svc::zw::ZwWaitForMultipleObjects),
+    export!(Implemented, crate::svc::zw::ZwSetEvent),
+    export!(Implemented, crate::svc::zw::ZwClearEvent),
     export!(Partial, ob::directory::ZwCreateDirectoryObject),
     export!(Partial, ob::directory::ZwMakeTemporaryObject),
     export!(Implemented, ob::object::ObDereferenceObjectDeferDelete),
@@ -62,4 +75,8 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, crate::svc::zw::ZwDuplicateObject),
     export!(Implemented, crate::svc::zw::ZwOpenSymbolicLinkObject),
     export!(Implemented, crate::svc::zw::ZwQuerySymbolicLinkObject),
+    export!(Implemented, ob::event::IoCreateNotificationEvent),
+    export!(Partial, ob::object::ObCheckObjectAccess),
+    export!(Implemented, ob::object::ObDeleteCapturedInsertInfo),
+    export!(Partial, ob::object::ObDuplicateObject),
 ];

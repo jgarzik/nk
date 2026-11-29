@@ -440,6 +440,29 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
     STATUS_SUCCESS
 }
 
+/// `MmMapViewInSystemSpaceEx`: extended `MmMapViewInSystemSpace` accepting an
+/// optional section offset and flags.
+///
+/// # Safety
+/// Same as [`MmMapViewInSystemSpace`]; `section_offset` is null or readable.
+pub unsafe extern "C" fn MmMapViewInSystemSpaceEx(
+    section: *mut c_void,
+    mapped_base: *mut *mut c_void,
+    view_size: *mut usize,
+    section_offset: *mut i64,
+    _flags: u64,
+) -> NTSTATUS {
+    if !section_offset.is_null() {
+        // SAFETY: per the contract.
+        let off = unsafe { section_offset.read() };
+        if off != 0 {
+            return STATUS_NOT_SUPPORTED;
+        }
+    }
+    // SAFETY: per the contract.
+    unsafe { MmMapViewInSystemSpace(section, mapped_base, view_size) }
+}
+
 /// [`MmUnmapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmapviewinsystemspace):
 /// unmap a view mapped by [`MmMapViewInSystemSpace`].
 pub extern "C" fn MmUnmapViewInSystemSpace(mapped_base: *mut c_void) -> NTSTATUS {

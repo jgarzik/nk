@@ -1,0 +1,89 @@
+# Registry content for Microsoft's inbox WDDM display stack
+# (dxgkrnl.sys + watchdog.sys + BasicDisplay.sys + BasicRender.sys),
+# captured from Windows 10 22H2 build 10.0.19045.2006.
+
+key ControlSet001\Services\DXGKrnl
+value DisplayName sz "LDDM Graphics Subsystem"
+value ErrorControl dword 0
+value Group sz "Video Init"
+value ImagePath expand_sz \SystemRoot\System32\drivers\dxgkrnl.sys
+value Start dword 1
+value Type dword 1
+key ControlSet001\Services\DXGKrnl\Parameters
+
+key ControlSet001\Services\BasicDisplay
+value DisplayName sz "@basicdisplay.inf,%BasicDisplay%;Microsoft Basic Display Driver"
+value ErrorControl dword 0
+value Group sz Video
+value ImagePath expand_sz \SystemRoot\System32\drivers\basicdisplay.sys
+value Owners multi_sz basicdisplay.inf
+value Start dword 1
+value Tag dword 1
+value Type dword 1
+key ControlSet001\Services\BasicDisplay\Parameters
+
+key ControlSet001\Services\BasicRender
+value DisplayName sz "@basicrender.inf,%BasicRender%;Microsoft Basic Render Driver"
+value ErrorControl dword 0
+value Group sz Video
+value ImagePath expand_sz \SystemRoot\System32\drivers\basicrender.sys
+value Owners multi_sz basicrender.inf
+value Start dword 1
+value Tag dword 2
+value Type dword 1
+key ControlSet001\Services\BasicRender\Parameters
+
+key ControlSet001\Control\GraphicsDrivers
+key ControlSet001\Control\GraphicsDrivers\Configuration
+key ControlSet001\Control\GraphicsDrivers\Connectivity
+key ControlSet001\Control\GraphicsDrivers\ScaleFactors
+key ControlSet001\Control\Video
+
+# Display adapter device class GUID {4d36e968-e325-11ce-bfc1-08002be10318}
+key ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}
+value Class sz Display
+value "" sz "Display adapters"
+
+# DriverDatabase: basicdisplay.inf (PCI\CC_0300 -> BasicDisplay)
+key DriverDatabase\DeviceIds\PCI\CC_0300
+value basicdisplay.inf binary hex:02ff0000
+key DriverDatabase\DriverInfFiles\basicdisplay.inf
+value "" multi_sz basicdisplay.inf_amd64_fc93ae411c02f280
+value Active sz basicdisplay.inf_amd64_fc93ae411c02f280
+value Configurations multi_sz MSBDD_Fallback
+key DriverDatabase\DriverPackages\basicdisplay.inf_amd64_fc93ae411c02f280
+value "" sz basicdisplay.inf
+value Provider sz Microsoft
+value SignerScore dword 218103811
+value StatusFlags dword 18
+value Version binary hex:ffff09000000000068e9364d25e3ce11bfc108002be1031800808ca3c594c60100000d00040008000000000000000000
+key DriverDatabase\DriverPackages\basicdisplay.inf_amd64_fc93ae411c02f280\Descriptors\PCI\CC_0300
+value Configuration sz MSBDD_Fallback
+value Description sz %BasicDisplay%
+value Manufacturer sz %Std%
+key DriverDatabase\DriverPackages\basicdisplay.inf_amd64_fc93ae411c02f280\Configurations\MSBDD_Fallback
+value ConfigFlags dword 0
+value ConfigScope dword 7
+value Service sz BasicDisplay
+
+# DriverDatabase: basicrender.inf (ROOT\BasicRender -> BasicRender)
+key DriverDatabase\DeviceIds\ROOT\BasicRender
+value basicrender.inf binary hex:02ff0000
+key DriverDatabase\DriverInfFiles\basicrender.inf
+value "" multi_sz basicrender.inf_amd64_ed345fdc37d65139
+value Active sz basicrender.inf_amd64_ed345fdc37d65139
+value Configurations multi_sz BasicRender
+key DriverDatabase\DriverPackages\basicrender.inf_amd64_ed345fdc37d65139
+value "" sz basicrender.inf
+value Provider sz Microsoft
+value SignerScore dword 218103811
+value StatusFlags dword 18
+value Version binary hex:ffff09000000000068e9364d25e3ce11bfc108002be1031800808ca3c594c60100000d00040008000000000000000000
+key DriverDatabase\DriverPackages\basicrender.inf_amd64_ed345fdc37d65139\Descriptors\ROOT\BasicRender
+value Configuration sz BasicRender
+value Description sz %BasicRender%
+value Manufacturer sz %Std%
+key DriverDatabase\DriverPackages\basicrender.inf_amd64_ed345fdc37d65139\Configurations\BasicRender
+value ConfigFlags dword 0
+value ConfigScope dword 7
+value Service sz BasicRender

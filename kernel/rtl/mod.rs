@@ -8,6 +8,7 @@ pub mod counted;
 pub mod crt;
 pub mod feature;
 pub mod gen83;
+pub mod generic_table;
 pub mod hashtable;
 pub mod image;
 pub mod ip;
@@ -361,6 +362,274 @@ pub unsafe extern "C" fn RtlDeriveCapabilitySidsFromName(
         capability_sid.write_bytes(0, CAPABILITY_SID_ROOM);
         group_sid.copy_from_nonoverlapping(group.as_ptr(), group.len());
         capability_sid.copy_from_nonoverlapping(capability.as_ptr(), capability.len());
+    }
+    STATUS_SUCCESS
+}
+
+/// Static NUL-terminated UTF-16 `C:\Windows` returned by [`RtlGetNtSystemRoot`].
+static NT_SYSTEM_ROOT: [u16; 11] = [
+    b'C' as u16,
+    b':' as u16,
+    b'\\' as u16,
+    b'W' as u16,
+    b'i' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'o' as u16,
+    b'w' as u16,
+    b's' as u16,
+    0,
+];
+
+/// `RtlGetNtSystemRoot`: NUL-terminated UTF-16 Windows directory (`C:\Windows`).
+pub extern "C" fn RtlGetNtSystemRoot() -> *const u16 {
+    NT_SYSTEM_ROOT.as_ptr()
+}
+
+/// [`RtlGetNtProductType`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlgetntproducttype):
+/// writes `NtProductWinNt` (`1`) and returns `TRUE`.
+///
+/// # Safety
+/// `product_type` is writable.
+pub unsafe extern "C" fn RtlGetNtProductType(product_type: *mut u32) -> u8 {
+    if product_type.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe { product_type.write_unaligned(1) };
+    1
+}
+
+/// `RtlGetSuiteMask`: suite bitmask (`VER_SUITE_SINGLEUSERTS = 0x100`).
+pub extern "C" fn RtlGetSuiteMask() -> u32 {
+    0x100
+}
+
+/// `RtlGetProductInfo`: report Windows 10 Pro (`PRODUCT_PROFESSIONAL = 48`).
+///
+/// # Safety
+/// `returned_product_type` is writable.
+pub unsafe extern "C" fn RtlGetProductInfo(
+    _os_major: u32,
+    _os_minor: u32,
+    _sp_major: u32,
+    _sp_minor: u32,
+    returned_product_type: *mut u32,
+) -> u8 {
+    if returned_product_type.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe { returned_product_type.write_unaligned(48) };
+    1
+}
+
+/// `RtlIsMultiSessionSku`: workstation SKU is single-session (`FALSE`).
+pub extern "C" fn RtlIsMultiSessionSku() -> u8 {
+    0
+}
+
+/// [`RtlCopyLuid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcopyluid):
+/// copy an 8-byte `LUID`.
+///
+/// # Safety
+/// `dst` is writable and `src` is readable for 8 bytes.
+pub unsafe extern "C" fn RtlCopyLuid(dst: *mut u64, src: *const u64) {
+    if !dst.is_null() && !src.is_null() {
+        // SAFETY: per the contract.
+        unsafe { dst.write_unaligned(src.read_unaligned()) };
+    }
+}
+
+/// [`RtlCompareMemoryUlong`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcomparememoryulong):
+/// count leading bytes (in multiples of 4) of `source` whose `u32` words equal `pattern`.
+///
+/// # Safety
+/// `source` is readable for `length & !3` bytes.
+pub unsafe extern "C" fn RtlCompareMemoryUlong(
+    source: *const u32,
+    length: usize,
+    pattern: u32,
+) -> usize {
+    if source.is_null() {
+        return 0;
+    }
+    let words = length / 4;
+    for i in 0..words {
+        // SAFETY: per the contract.
+        if unsafe { source.add(i).read_unaligned() } != pattern {
+            return i * 4;
+        }
+    }
+    words * 4
+}
+
+/// [`RtlAppendStringToString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlappendstringtostring):
+/// append `source` `STRING` bytes to `destination`.
+///
+/// # Safety
+/// `destination` and `source` point to valid `STRING` headers and buffers.
+pub unsafe extern "C" fn RtlAppendStringToString(
+    destination: *mut nk_ntabi::rtl::STRING,
+    source: *const nk_ntabi::rtl::STRING,
+) -> NTSTATUS {
+    if destination.is_null() || source.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let src_len = usize::from((*source).Length);
+        if src_len == 0 {
+            return STATUS_SUCCESS;
+        }
+        let dst_len = usize::from((*destination).Length);
+        let dst_max = usize::from((*destination).MaximumLength);
+        let Some(new_len) = dst_len.checked_add(src_len) else {
+            return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
+        };
+        if new_len > dst_max || (*destination).Buffer.is_null() || (*source).Buffer.is_null() {
+            return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
+        }
+        (*destination)
+            .Buffer
+            .add(dst_len)
+            .copy_from_nonoverlapping((*source).Buffer, src_len);
+        (*destination).Length = new_len as u16;
+    }
+    STATUS_SUCCESS
+}
+
+/// [`RtlFormatCurrentUserKeyPath`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlformatcurrentuserkeypath):
+/// allocate `\Registry\User\.DEFAULT` in pool into `current_user_key_path`.
+///
+/// # Safety
+/// `current_user_key_path` is writable.
+pub unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
+    current_user_key_path: *mut UNICODE_STRING,
+) -> NTSTATUS {
+    if current_user_key_path.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const PATH: &str = "\\Registry\\User\\.DEFAULT";
+    let units: alloc::vec::Vec<u16> = PATH.encode_utf16().collect();
+    let byte_len = units.len() * 2;
+    let alloc_len = byte_len + 2;
+    let buf = crate::mm::pool::alloc(alloc_len, u32::from_le_bytes(*b"RtlU")).cast::<u16>();
+    if buf.is_null() {
+        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: freshly allocated pool block of `alloc_len` bytes.
+    unsafe {
+        buf.copy_from_nonoverlapping(units.as_ptr(), units.len());
+        buf.add(units.len()).write(0);
+        current_user_key_path.write_unaligned(UNICODE_STRING {
+            Length: byte_len as u16,
+            MaximumLength: alloc_len as u16,
+            Buffer: buf,
+        });
+    }
+    STATUS_SUCCESS
+}
+
+/// Clean-room RFC 3174 SHA-1 for RFC 4122 v5 UUID generation (`RtlGenerateClass5Guid`).
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = alloc::vec::Vec::with_capacity((data.len() + 9).next_multiple_of(64));
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, &word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// `RtlGenerateClass5Guid`: RFC 4122 version-5 (SHA-1) deterministic UUID from
+/// `namespace_guid` + `input[0..input_len]`.
+///
+/// # Safety
+/// `namespace_guid` and `guid_out` point to 16-byte `GUID`s; `input` is readable
+/// for `input_len` bytes when `input_len > 0`.
+pub unsafe extern "C" fn RtlGenerateClass5Guid(
+    namespace_guid: *const nk_ntabi::rtl::GUID,
+    input: *const u8,
+    input_len: u32,
+    guid_out: *mut nk_ntabi::rtl::GUID,
+) -> NTSTATUS {
+    if namespace_guid.is_null() || guid_out.is_null() || (input_len > 0 && input.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let ns = unsafe { namespace_guid.read_unaligned() };
+    let mut buf = alloc::vec::Vec::with_capacity(16 + input_len as usize);
+    buf.extend_from_slice(&ns.Data1.to_be_bytes());
+    buf.extend_from_slice(&ns.Data2.to_be_bytes());
+    buf.extend_from_slice(&ns.Data3.to_be_bytes());
+    buf.extend_from_slice(&ns.Data4);
+    if input_len > 0 {
+        // SAFETY: per the contract.
+        let slice = unsafe { core::slice::from_raw_parts(input, input_len as usize) };
+        buf.extend_from_slice(slice);
+    }
+    let digest = sha1(&buf);
+    let data1 = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let data2 = u16::from_be_bytes([digest[4], digest[5]]);
+    let data3 = (u16::from_be_bytes([digest[6], digest[7]]) & 0x0FFF) | 0x5000;
+    let mut data4 = [0u8; 8];
+    data4.copy_from_slice(&digest[8..16]);
+    data4[0] = (data4[0] & 0x3F) | 0x80;
+    // SAFETY: per the contract.
+    unsafe {
+        guid_out.write_unaligned(nk_ntabi::rtl::GUID {
+            Data1: data1,
+            Data2: data2,
+            Data3: data3,
+            Data4: data4,
+        });
     }
     STATUS_SUCCESS
 }

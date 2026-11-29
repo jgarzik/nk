@@ -494,3 +494,55 @@ pub unsafe extern "C" fn IoReportDetectedDevice(
         Err(status) => status,
     }
 }
+
+/// [`IoReportRootDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioreportrootdevice):
+/// create a root-enumerated PDO (`ROOT\<service>\0000`) for `driver` so PnP
+/// will invoke the driver's `AddDevice` and `IRP_MN_START_DEVICE` once
+/// `DriverEntry` completes and PnP settles.
+///
+/// Unlike [`IoReportDetectedDevice`], the PDO is NOT marked `reported` — it is
+/// a normal root-enumerated device whose driver stack is built by PnP.
+///
+/// # Safety
+/// `driver` is a live `DRIVER_OBJECT`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoReportRootDevice(driver: *mut nk_ntabi::io::DRIVER_OBJECT) -> NTSTATUS {
+    if driver.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let service: alloc::string::String = unsafe {
+        let name = crate::rtl::copy_unicode(&raw const (*driver).DriverName);
+        let name = alloc::string::String::from_utf16_lossy(&name);
+        name.rsplit('\\').next().unwrap_or("").into()
+    };
+    if service.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let instance = format!("ROOT\\{service}\\0000");
+    if node::by_instance(&instance).is_some() {
+        return STATUS_SUCCESS;
+    }
+    let Some(pdo) = new_device() else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let device_id = format!("ROOT\\{service}");
+    let mut found = Node::new(pdo as usize, root() as usize, 1);
+    found.instance = instance;
+    found.reported = false;
+    found.device_id = device_id.clone();
+    found.hardware_ids = alloc::vec![device_id];
+    let key = registry::enum_key(&found.instance);
+    let hw_bytes: Vec<u8> = ids::to_multi_sz(&found.hardware_ids)
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let written = crate::cm::write_path(&key, &[("HardwareID", REG_MULTI_SZ, &hw_bytes)]);
+    // SAFETY: fresh PDO owned by PnpManager.
+    if written.is_err() || unsafe { adopt(pdo, found) }.is_none() {
+        // SAFETY: never adopted.
+        unsafe { device::IoDeleteDevice(pdo) };
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    STATUS_SUCCESS
+}

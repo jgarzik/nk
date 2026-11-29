@@ -67,6 +67,37 @@ pub extern "C" fn MmSizeOfMdl(base: *mut c_void, length: usize) -> usize {
     mdl_size(base as usize, length)
 }
 
+/// [`MmCreateMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmcreatemdl):
+/// initialize a caller-supplied MDL buffer or allocate one from pool if `mdl` is null.
+///
+/// # Safety
+/// `mdl` is null or writable for `MmSizeOfMdl(base, length)` bytes.
+pub unsafe extern "C" fn MmCreateMdl(mdl: *mut MDL, base: *mut c_void, length: usize) -> *mut MDL {
+    let Ok(len32) = u32::try_from(length) else {
+        return core::ptr::null_mut();
+    };
+    if mdl.is_null() {
+        // SAFETY: null IRP is valid.
+        return unsafe { IoAllocateMdl(base, len32, 0, 0, core::ptr::null_mut()) };
+    }
+    let size = mdl_size(base as usize, length);
+    if size > MAX_MDL_BYTES {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        (*mdl).Next = core::ptr::null_mut();
+        (*mdl).Size = size as i16;
+        (*mdl).MdlFlags = 0;
+        (*mdl).Process = core::ptr::null_mut();
+        (*mdl).MappedSystemVa = core::ptr::null_mut();
+        (*mdl).StartVa = (base as usize & !(PAGE_SIZE - 1)) as PVOID;
+        (*mdl).ByteOffset = (base as usize & (PAGE_SIZE - 1)) as u32;
+        (*mdl).ByteCount = len32;
+    }
+    mdl
+}
+
 /// `IoAllocateMdl`: allocate an MDL describing `length` bytes at
 /// `virtual_address`, and optionally attach it to an IRP.
 ///

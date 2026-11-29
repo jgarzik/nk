@@ -199,4 +199,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, crate::svc::zw::ZwCreateIoCompletion),
     export!(Implemented, crate::svc::zw::ZwRemoveIoCompletionEx),
     export!(Implemented, crate::svc::zw::ZwFsControlFile),
+    export!(Implemented, crate::svc::zw::ZwDeleteFile),
+    export!(Partial, crate::svc::zw::ZwFlushBuffersFileEx),
+    export!(Implemented, io::mdl::MmCreateMdl),
 ];

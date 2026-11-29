@@ -345,6 +345,28 @@ pub unsafe extern "C" fn ExReleaseFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
     }
 }
 
+/// `ExEnterCriticalRegionAndAcquireFastMutexUnsafe`: enter a kernel critical
+/// region and acquire `mutex` without raising IRQL.
+///
+/// # Safety
+/// `mutex` points to an initialized `FAST_MUTEX`; caller is at or below `APC_LEVEL`.
+pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
+    KeEnterCriticalRegion();
+    // SAFETY: per the contract.
+    unsafe { ExAcquireFastMutexUnsafe(mutex) };
+}
+
+/// `ExReleaseFastMutexUnsafeAndLeaveCriticalRegion`: release `mutex` and leave
+/// the kernel critical region.
+///
+/// # Safety
+/// `mutex` is held by the current thread inside a critical region.
+pub unsafe extern "C" fn ExReleaseFastMutexUnsafeAndLeaveCriticalRegion(mutex: *mut FAST_MUTEX) {
+    // SAFETY: per the contract.
+    unsafe { ExReleaseFastMutexUnsafe(mutex) };
+    KeLeaveCriticalRegion();
+}
+
 /// [`ExAcquireFastMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirefastmutex):
 /// take the mutex and raise the IRQL to `APC_LEVEL`.
 ///

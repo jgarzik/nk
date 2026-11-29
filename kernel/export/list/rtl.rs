@@ -274,4 +274,42 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::image::RtlImageNtHeader),
     export!(Implemented, rtl::image::RtlImageDirectoryEntryToData),
     export!(Implemented, rtl::counted::RtlQueryPackageIdentity),
+    export!(Implemented, rtl::RtlGetNtSystemRoot),
+    export!(Implemented, rtl::RtlGetNtProductType),
+    export!(Implemented, rtl::RtlGetSuiteMask),
+    export!(Implemented, rtl::RtlGetProductInfo),
+    export!(Implemented, rtl::RtlIsMultiSessionSku),
+    export!(Implemented, rtl::RtlCopyLuid),
+    export!(Implemented, rtl::RtlCompareMemoryUlong),
+    export!(Implemented, rtl::RtlAppendStringToString),
+    export!(Implemented, rtl::RtlFormatCurrentUserKeyPath),
+    export!(Implemented, rtl::RtlGenerateClass5Guid),
+    export!(Implemented, rtl::image::RtlFindExportedRoutineByName),
+    export!(Partial, rtl::image::LdrResFindResource),
+    export!(Implemented, rtl::crt::_wcslwr),
+    export_entry!(Implemented, "sqrt", rtl::crt::nk_sqrt),
+    export!(Implemented, rtl::avl::RtlAvlInsertNodeEx),
+    export!(Implemented, rtl::avl::RtlAvlRemoveNode),
+    export!(Implemented, rtl::generic_table::RtlInitializeGenericTable),
+    export!(
+        Implemented,
+        rtl::generic_table::RtlInsertElementGenericTable
+    ),
+    export!(
+        Implemented,
+        rtl::generic_table::RtlLookupElementGenericTable
+    ),
+    export!(
+        Implemented,
+        rtl::generic_table::RtlDeleteElementGenericTable
+    ),
+    export!(
+        Implemented,
+        rtl::generic_table::RtlNumberGenericTableElements
+    ),
+    export!(Implemented, rtl::generic_table::RtlGetElementGenericTable),
+    export!(
+        Implemented,
+        rtl::generic_table::RtlEnumerateGenericTableWithoutSplaying
+    ),
 ];

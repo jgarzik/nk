@@ -43,3 +43,9 @@ pub unsafe extern "C" fn NtQueryLicenseValue(
 }
 
 pub use crate::svc::zw::ZwQueryLicenseValue;
+
+/// `ExQueryFastCacheDevLicense`: whether a developer-mode sideload license is
+/// cached (`FALSE` on NK).
+pub extern "C" fn ExQueryFastCacheDevLicense() -> u8 {
+    0
+}

@@ -30,4 +30,10 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         hal::variables::HalEnumerateEnvironmentVariablesEx
     ),
     export!(Implemented, hal::variables::HalSetEnvironmentVariableEx),
+    export!(Implemented, hal::dma::IoGetIommuInterface),
+    export!(Partial, hal::x86bios::x86BiosAllocateBuffer),
+    export!(Partial, hal::x86bios::x86BiosFreeBuffer),
+    export!(Partial, hal::x86bios::x86BiosReadMemory),
+    export!(Partial, hal::x86bios::x86BiosWriteMemory),
+    export!(Partial, hal::x86bios::x86BiosCall),
 ];
