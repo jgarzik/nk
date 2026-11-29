@@ -1,6 +1,7 @@
 //! The executive: services built on the kernel core that drivers use.
 
 pub mod absent;
+pub mod bootgfx;
 pub mod callback;
 pub mod em;
 pub mod entropy;

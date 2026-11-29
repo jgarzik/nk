@@ -321,11 +321,28 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
         }
         SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS => {
             let size = SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE as u32;
-            if length == size {
+            if length != size {
+                (STATUS_INFO_LENGTH_MISMATCH, size)
+            } else if let Some(fb) = super::bootgfx::framebuffer() {
+                let info = SYSTEM_BOOT_GRAPHICS_INFORMATION {
+                    FrameBuffer: fb.phys as i64,
+                    Width: fb.width,
+                    Height: fb.height,
+                    PixelStride: fb.stride,
+                    Flags: 0,
+                    Format: fb.format,
+                    DisplayRotation: 0,
+                };
+                // SAFETY: `buffer` is writable for `SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE` bytes.
+                unsafe {
+                    buffer
+                        .cast::<SYSTEM_BOOT_GRAPHICS_INFORMATION>()
+                        .write_unaligned(info);
+                }
+                (STATUS_SUCCESS, size)
+            } else {
                 // No boot graphics framebuffer (`BgkQueryBootGraphicsInformation`).
                 (STATUS_UNSUCCESSFUL, size)
-            } else {
-                (STATUS_INFO_LENGTH_MISMATCH, size)
             }
         }
         SYSTEM_POOL_ZEROING_INFORMATION_CLASS => fixed(Fixed::Exactly(1), &|| {

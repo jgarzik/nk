@@ -334,6 +334,19 @@ pub fn init(number: u32) {
                 in("edx") (pat >> 32) as u32,
                 options(nomem, nostack),
             );
+            // Flush all TLB entries (including global entries) after modifying
+            // `IA32_PAT`, per Intel SDM Vol. 3A §11.12.4.
+            core::arch::asm!(
+                "mov {t}, cr4",
+                "and {t}, {clear_pge}",
+                "mov cr4, {t}",
+                "or {t}, {set_pge}",
+                "mov cr4, {t}",
+                t = out(reg) _,
+                clear_pge = const !(1u64 << 7),
+                set_pge = const (1u64 << 7),
+                options(nomem, nostack),
+            );
         }
     }
 }

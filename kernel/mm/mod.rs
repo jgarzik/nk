@@ -122,6 +122,9 @@ pub fn alloc_frames_within(count: usize, within: &Within) -> Option<u64> {
 /// any kind: memory firmware's map describes that is not device
 /// registers.
 pub fn is_ram(pa: u64, bytes: u64) -> bool {
+    if crate::ex::bootgfx::overlaps_framebuffer(pa, bytes) {
+        return false;
+    }
     let Some(end) = pa.checked_add(bytes) else {
         return false;
     };

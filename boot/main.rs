@@ -232,6 +232,13 @@ fn load(image: efi::Handle) -> Result<core::convert::Infallible, &'static str> {
             part.number, part.sig_type, part.start_lba
         );
     }
+    if let Some(fb) = efi::find_framebuffer() {
+        info.framebuffer = fb;
+        println!(
+            "nkload: gop {}x{} stride={} fmt={} phys={:#x} size={:#x}",
+            fb.width, fb.height, fb.stride, fb.format, fb.phys, fb.size
+        );
+    }
     load_modules(&root_dir, &mut info)?;
     let hive = info
         .modules()

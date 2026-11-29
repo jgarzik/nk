@@ -61,6 +61,7 @@ unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
         );
     }
     arch::mm_init(info);
+    ex::bootgfx::init(info);
     if let Err(why) = mm::init(info) {
         test::abort("mm.init", format_args!("{why}"));
     }
