@@ -294,15 +294,19 @@ pub extern "C" fn IoSetIoPriorityHintIntoFileObject(
 /// # Safety
 /// `thread` is a live `ETHREAD`.
 pub unsafe extern "C" fn IoSetIoPriorityHintIntoThread(thread: *mut c_void, hint: u32) -> NTSTATUS {
+    use core::sync::atomic::{AtomicU32, Ordering};
     use nk_ntabi::thread::{CROSS_THREAD_FLAGS, THREAD_IO_PRIORITY_SHIFT};
     if thread.is_null() || hint >= 5 {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; `CrossThreadFlags` is a 4-byte aligned `u32`
+    // updated atomically alongside `se::impersonate`.
     unsafe {
         let slot = thread.cast::<u8>().add(CROSS_THREAD_FLAGS).cast::<u32>();
         let mask = !(7u32 << THREAD_IO_PRIORITY_SHIFT);
-        slot.write((slot.read() & mask) | (hint << THREAD_IO_PRIORITY_SHIFT));
+        let _ = AtomicU32::from_ptr(slot).try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some((cur & mask) | (hint << THREAD_IO_PRIORITY_SHIFT))
+        });
     }
     STATUS_SUCCESS
 }

@@ -131,7 +131,7 @@ pub unsafe extern "C" fn FsRtlFreeExtraCreateParameterList(ecp_list: *mut ECP_LI
 pub unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
     ecp_type: *const GUID,
     size_of_context: u32,
-    flags: u32,
+    _flags: u32,
     cleanup_callback: Option<EcpCleanupCallback>,
     pool_tag: u32,
     ecp_context: *mut *mut c_void,
@@ -148,15 +148,13 @@ pub unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     // SAFETY: freshly allocated block of `total` bytes; per contract.
+    // Note: `_flags` holds allocation hints (`FSRTL_ALLOCATE_ECP_FLAG_CHARGE_QUOTA`
+    // = 0x1, `..._NONPAGED_POOL` = 0x2), never user-mode origin.
     unsafe {
         let guid = ecp_type.read_unaligned();
         raw.write(EcpHeader {
             signature: ECP_HEADER_SIGNATURE,
-            flags: if flags & 1 != 0 {
-                ECP_FLAG_USER_MODE
-            } else {
-                0
-            },
+            flags: 0,
             list_entry: LIST_ENTRY {
                 Flink: core::ptr::null_mut(),
                 Blink: core::ptr::null_mut(),

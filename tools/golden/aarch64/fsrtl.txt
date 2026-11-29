@@ -1,1 +1,2 @@
 fsrtl.teardown-stream-contexts ok
+fsrtl.ecp.quota-flag ok

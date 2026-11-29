@@ -161,11 +161,40 @@ pub unsafe extern "C" fn IoRegisterFsRegistrationChangeMountAware(
     STATUS_SUCCESS
 }
 
+/// [`IoUnregisterFsRegistrationChange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iounregisterfsregistrationchange):
+/// remove a previously registered file-system registration-change callback.
+///
+/// # Safety
+/// `driver` is a live `DRIVER_OBJECT`; `routine` was passed to
+/// `IoRegisterFsRegistrationChange*`.
+pub unsafe extern "C" fn IoUnregisterFsRegistrationChange(
+    driver: *mut DRIVER_OBJECT,
+    routine: Option<unsafe extern "C" fn(*mut DEVICE_OBJECT, u8)>,
+) {
+    let Some(routine) = routine else {
+        return;
+    };
+    if driver.is_null() {
+        return;
+    }
+    let mut database = DATABASE.lock();
+    if let Some(pos) = database
+        .notifications
+        .iter()
+        .position(|&(drv, cb)| drv == driver.addr() && cb == routine as usize)
+    {
+        database.notifications.remove(pos);
+        if database.notifications.is_empty() {
+            database.notifications.shrink_to_fit();
+        }
+    }
+}
+
 /// [`IoEnumerateRegisteredFiltersList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioenumerateregisteredfilterslist):
 /// enumerate drivers that registered for FS registration notifications.
 ///
 /// # Safety
-/// `driver_list` is null or writable for `list_size` pointers; `actual_count`
+/// `driver_list` is null or writable for `list_size` bytes; `actual_count`
 /// is writable.
 pub unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
     driver_list: *mut *mut DRIVER_OBJECT,
@@ -185,7 +214,8 @@ pub unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
     };
     // SAFETY: per the contract.
     unsafe { actual_count.write_unaligned(drivers.len() as u32) };
-    if driver_list.is_null() || (list_size as usize) < drivers.len() {
+    let capacity = (list_size as usize) / size_of::<*mut DRIVER_OBJECT>();
+    if driver_list.is_null() || capacity < drivers.len() {
         return if drivers.is_empty() {
             STATUS_SUCCESS
         } else {
@@ -203,7 +233,8 @@ pub unsafe extern "C" fn IoEnumerateRegisteredFiltersList(
 }
 
 /// [`IoUnregisterFileSystem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iounregisterfilesystem):
-/// take a control device off its queue, and give up its count.
+/// take a control device off its queue, notify registered filter callbacks
+/// with `FsActive == 0`, and give up its count.
 ///
 /// # Safety
 /// `device` was registered with `IoRegisterFileSystem`.
@@ -222,8 +253,12 @@ pub unsafe extern "C" fn IoUnregisterFileSystem(device: *mut DEVICE_OBJECT) {
         removed
     };
     if removed {
-        // SAFETY: the count `IoRegisterFileSystem` took.
-        unsafe { device::dereference(device) };
+        // SAFETY: `device` is still alive until our `IoRegisterFileSystem`
+        // reference is released below.
+        unsafe {
+            notify_fs_change(device, 0);
+            device::dereference(device);
+        }
     }
     trace(format_args!("unregistered {device:p}"));
 }

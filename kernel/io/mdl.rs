@@ -200,7 +200,7 @@ pub unsafe fn probe_and_lock(
             let va = start + (i * PAGE_SIZE) as u64;
             if is_user_range {
                 if va >= user::USER_PROBE_ADDRESS {
-                    unlock_locked_pages(mdl, i);
+                    unlock_locked_pages(mdl, i, true);
                     return Err(STATUS_ACCESS_VIOLATION);
                 }
                 match mm::vm::probe_and_lock_user_page(va, operation != IO_READ_ACCESS) {
@@ -209,7 +209,7 @@ pub unsafe fn probe_and_lock(
                         continue;
                     }
                     Err(status) => {
-                        unlock_locked_pages(mdl, i);
+                        unlock_locked_pages(mdl, i, true);
                         return Err(status);
                     }
                 }
@@ -222,7 +222,7 @@ pub unsafe fn probe_and_lock(
                         continue;
                     }
                     Err(status) => {
-                        unlock_locked_pages(mdl, i);
+                        unlock_locked_pages(mdl, i, true);
                         return Err(status);
                     }
                 }
@@ -233,7 +233,7 @@ pub unsafe fn probe_and_lock(
                 None
             };
             let Some((pa, _)) = found.filter(|(_, writable)| allowed(*writable)) else {
-                unlock_locked_pages(mdl, i);
+                unlock_locked_pages(mdl, i, true);
                 return Err(STATUS_ACCESS_VIOLATION);
             };
             pfns(mdl).add(i).write(pa / PAGE_SIZE as u64);
@@ -244,12 +244,13 @@ pub unsafe fn probe_and_lock(
 }
 
 /// Release the PFN pins [`probe_and_lock`] took for the first `count` pages
-/// recorded in `mdl`.
+/// recorded in `mdl`. Clears `MDL.Process` only when `clear_process` is true
+/// (a full unlock), preserving it across partial advances in [`MmAdvanceMdl`].
 ///
 /// # Safety
 /// `mdl` must be a live MDL whose first `count` frame numbers are
 /// recorded.
-unsafe fn unlock_locked_pages(mdl: *mut MDL, count: usize) {
+unsafe fn unlock_locked_pages(mdl: *mut MDL, count: usize, clear_process: bool) {
     // SAFETY: per the contract.
     let user_locked = unsafe { !(*mdl).Process.is_null() };
     for i in 0..count {
@@ -261,7 +262,7 @@ unsafe fn unlock_locked_pages(mdl: *mut MDL, count: usize) {
             mm::cache::unlock_page(frame);
         }
     }
-    if user_locked {
+    if user_locked && clear_process {
         // SAFETY: per the contract.
         unsafe { (*mdl).Process = core::ptr::null_mut() };
     }
@@ -303,7 +304,7 @@ pub unsafe extern "C" fn MmUnlockPages(mdl: *mut MDL) {
         if (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
             unmap(mdl);
         }
-        unlock_locked_pages(mdl, pages(mdl));
+        unlock_locked_pages(mdl, pages(mdl), true);
         (*mdl).MdlFlags &= !(MDL_PAGES_LOCKED | MDL_MAPPED_TO_SYSTEM_VA);
     }
 }
@@ -864,9 +865,13 @@ pub unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32) -> NT
         if skip_pages > 0 {
             if mapped_dynamic {
                 unmap(mdl);
+                (*mdl).MdlFlags &= !(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);
             }
             if flags & MDL_PAGES_LOCKED != 0 {
-                unlock_locked_pages(mdl, skip_pages.min(old_pages));
+                unlock_locked_pages(mdl, skip_pages.min(old_pages), new_count == 0);
+                if new_count == 0 {
+                    (*mdl).MdlFlags &= !MDL_PAGES_LOCKED;
+                }
             }
             let keep_pages = old_pages.saturating_sub(skip_pages);
             if keep_pages > 0 {
@@ -894,7 +899,6 @@ pub unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32) -> NT
                     }
                 } else {
                     (*mdl).MappedSystemVa = core::ptr::null_mut();
-                    (*mdl).MdlFlags &= !(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);
                 }
             } else if flags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL) != 0
                 && !(*mdl).MappedSystemVa.is_null()

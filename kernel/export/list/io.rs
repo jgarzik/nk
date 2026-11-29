@@ -177,6 +177,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         Implemented,
         io::fs::IoRegisterFsRegistrationChangeMountAware
     ),
+    export!(Implemented, io::fs::IoUnregisterFsRegistrationChange),
     export!(Implemented, io::file::IoReplaceFileObjectName),
     export!(Implemented, io::irpext::IoSetActivityIdThread),
     export!(Implemented, io::irpext::IoSetFsZeroingOffsetRequired),

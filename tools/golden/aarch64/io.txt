@@ -75,3 +75,6 @@ io.mount.associated ok
 io.mount.expand-raise ok
 io.mount.close ok
 io.mount.unregister-race ok
+io.mdl.advance-mapped ok
+io.fs.filter-notify ok
+io.cancel-file-open ok
