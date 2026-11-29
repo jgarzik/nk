@@ -3,6 +3,7 @@
 
 import json
 import socket
+import struct
 import threading
 import time
 import unittest
@@ -243,6 +244,63 @@ class Qmp(unittest.TestCase):
             self.assertEqual(got[:len(pong)], pong)
             self.assertEqual(got[len(pong):], bytes(60 - len(pong)))
         finally:
+            a.close()
+            b.close()
+
+    def test_tcpip_peer_packet_builders_and_checksums(self):
+        arp = boot_test.build_arp_frame(
+            1, boot_test.NET_PEER_MAC, boot_test.NET_PEER_IP,
+            bytes(6), boot_test.NET_GUEST_IP,
+        )
+        self.assertEqual(len(arp), 42)
+        self.assertEqual(arp[0:6], b"\xff\xff\xff\xff\xff\xff")
+        self.assertEqual(arp[12:14], b"\x08\x06")
+
+        icmp_frame = boot_test.build_icmp_echo_frame(
+            boot_test.NET_GUEST_MAC, boot_test.NET_PEER_MAC,
+            boot_test.NET_PEER_IP, boot_test.NET_GUEST_IP,
+            0x4E4B, 1, b"NK-ICMP-PING-01",
+        )
+        # IPv4 header checksum validates to 0.
+        self.assertEqual(boot_test.inet_checksum(icmp_frame[14:34]), 0)
+        parsed = boot_test.parse_ipv4_frame(icmp_frame)
+        self.assertIsNotNone(parsed)
+        dst_m, src_m, proto, src_ip, dst_ip, payload = parsed
+        self.assertEqual((dst_m, src_m, proto, src_ip, dst_ip), (
+            boot_test.NET_GUEST_MAC, boot_test.NET_PEER_MAC, 1,
+            boot_test.NET_PEER_IP, boot_test.NET_GUEST_IP,
+        ))
+        self.assertEqual(boot_test.inet_checksum(payload), 0)
+
+        seg = boot_test.build_tcp_segment(
+            boot_test.NET_PEER_IP, boot_test.NET_GUEST_IP,
+            45000, 7778, 0x1000, 0x2000, 0x18, b"NK-TCP-EXTERNAL-PING",
+        )
+        pseudo = struct.pack(
+            "!4s4sBBH", boot_test.NET_PEER_IP, boot_test.NET_GUEST_IP, 0, 6, len(seg),
+        )
+        self.assertEqual(boot_test.inet_checksum(pseudo + seg), 0)
+
+    def test_eth_frame_does_not_desync_when_deadline_expires_mid_frame(self):
+        a, b = socket.socketpair()
+        stop = threading.Event()
+        frame = b"\xff\xff\xff\xff\xff\xff" + b"\x52\x54\x00\x12\x34\x56" + b"\x08\x06" + bytes(46)
+
+        def sender():
+            # Send only the 4-byte length header first, wait past the caller's
+            # short step deadline, then send the broadcast frame body.
+            a.sendall(struct.pack(">I", len(frame)))
+            time.sleep(0.12)
+            a.sendall(frame)
+
+        t = threading.Thread(target=sender, daemon=True)
+        t.start()
+        try:
+            b.settimeout(0.05)
+            got = boot_test.recv_eth_frame(b, stop, time.monotonic() + 0.05)
+            self.assertEqual(got, frame)
+        finally:
+            t.join(timeout=2.0)
             a.close()
             b.close()
 

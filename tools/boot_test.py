@@ -354,14 +354,97 @@ NET_NDIS_ETHERTYPE = b"\x88\xb5"
 NET_NDIS_PING = b"NK-NDIS-PING-01"
 NET_NDIS_PONG = b"NK-NDIS-PONG-01"
 
+NET_GUEST_IP = bytes([10, 0, 2, 15])
+NET_PEER_IP = bytes([10, 0, 2, 2])
+NET_TCP_PORT = 7778
+NET_PEER_PORT = 45000
+NET_ICMP_ID = 0x4E4B
+NET_ICMP_PAYLOAD = b"NK-ICMP-PING-01"
+NET_TCP_PAYLOAD = b"NK-TCP-EXTERNAL-PING"
+NET_TCP_READY_MARKER = b"NK-NET-TCP-READY"
+
+
+def inet_checksum(data):
+    """RFC 1071 16-bit one's complement Internet checksum."""
+    if len(data) & 1:
+        data = data + b"\x00"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def build_arp_frame(op, src_mac, src_ip, dst_mac, dst_ip):
+    eth_dst = b"\xff\xff\xff\xff\xff\xff" if op == 1 else dst_mac
+    arp = struct.pack(
+        "!HHBBH6s4s6s4s",
+        1, 0x0800, 6, 4, op, src_mac, src_ip, dst_mac, dst_ip,
+    )
+    return eth_dst + src_mac + b"\x08\x06" + arp
+
+
+def build_ipv4_frame(dst_mac, src_mac, proto, src_ip, dst_ip, payload, ident=1):
+    total_len = 20 + len(payload)
+    hdr = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45, 0, total_len, ident & 0xFFFF, 0x4000, 64, proto, 0, src_ip, dst_ip,
+    )
+    csum = inet_checksum(hdr)
+    hdr = hdr[:10] + struct.pack("!H", csum) + hdr[12:]
+    return dst_mac + src_mac + b"\x08\x00" + hdr + payload
+
+
+def build_icmp_echo_frame(dst_mac, src_mac, src_ip, dst_ip, ident, seq, payload):
+    icmp = struct.pack("!BBHHH", 8, 0, 0, ident & 0xFFFF, seq & 0xFFFF) + payload
+    csum = inet_checksum(icmp)
+    icmp = icmp[:2] + struct.pack("!H", csum) + icmp[4:]
+    return build_ipv4_frame(dst_mac, src_mac, 1, src_ip, dst_ip, icmp, ident=seq)
+
+
+def build_tcp_segment(src_ip, dst_ip, src_port, dst_port, seq, ack, flags, payload=b"", window=65535):
+    tcp = struct.pack(
+        "!HHIIBBHHH",
+        src_port, dst_port, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF,
+        0x50, flags, window, 0, 0,
+    ) + payload
+    pseudo = struct.pack("!4s4sBBH", src_ip, dst_ip, 0, 6, len(tcp))
+    csum = inet_checksum(pseudo + tcp)
+    return tcp[:16] + struct.pack("!H", csum) + tcp[18:]
+
+
+def parse_ipv4_frame(frame):
+    """Return `(dst_mac, src_mac, proto, src_ip, dst_ip, payload)` or `None`."""
+    if len(frame) < 34 or frame[12:14] != b"\x08\x00":
+        return None
+    ver_ihl = frame[14]
+    if (ver_ihl >> 4) != 4:
+        return None
+    ihl = (ver_ihl & 0x0F) * 4
+    if ihl < 20 or len(frame) < 14 + ihl:
+        return None
+    total_len = struct.unpack("!H", frame[16:18])[0]
+    if total_len < ihl or len(frame) < 14 + total_len:
+        return None
+    proto = frame[23]
+    src_ip = frame[26:30]
+    dst_ip = frame[30:34]
+    payload = frame[14 + ihl:14 + total_len]
+    return frame[0:6], frame[6:12], proto, src_ip, dst_ip, payload
+
 
 def recv_eth_frame(sock, stop_event, deadline):
     """Read one 4-byte big-endian length-prefixed Ethernet frame from QEMU's
-    `-netdev stream` Unix socket. Returns `None` on EOF, stop, or deadline."""
-    def recv_n(n):
+    `-netdev stream` Unix socket. Returns `None` on EOF, stop, or deadline
+    expired before any byte of the next frame arrived. Once a frame header has
+    started arriving, reads the entire frame so the stream never desyncs."""
+    def recv_n(n, allow_idle_deadline):
         buf = bytearray()
+        body_deadline = max(deadline, time.monotonic() + 5.0)
         while len(buf) < n:
-            if stop_event.is_set() or time.monotonic() >= deadline:
+            if stop_event.is_set():
+                return None
+            active_dl = deadline if (allow_idle_deadline and not buf) else body_deadline
+            if time.monotonic() >= active_dl:
                 return None
             try:
                 chunk = sock.recv(n - len(buf))
@@ -372,13 +455,13 @@ def recv_eth_frame(sock, stop_event, deadline):
             buf.extend(chunk)
         return bytes(buf)
 
-    hdr = recv_n(4)
+    hdr = recv_n(4, allow_idle_deadline=True)
     if hdr is None:
         return None
     length = struct.unpack(">I", hdr)[0]
     if length == 0 or length > 65536:
         raise ValueError(f"invalid Ethernet frame length {length}")
-    return recv_n(length)
+    return recv_n(length, allow_idle_deadline=False)
 
 
 def send_eth_frame(sock, frame):
@@ -431,6 +514,226 @@ def run_ndis_echo_peer(directory, stop_event, errors):
         s.close()
     if not replied and not errors:
         errors.append(f"ndis-echo peer did not receive expected guest ping (frames={len(seen)})")
+
+
+def run_tcpip_peer(directory, stop_event, ready_event, errors):
+    """Host IPv4/ARP/ICMP/TCP peer (`10.0.2.2`) for `net_peer = "tcpip-peer"`.
+    Always answers guest ARP requests for `10.0.2.2`. Once `NK-NET-TCP-READY`
+    is printed by the guest, exercises ARP resolution, ICMP Echo, and a TCP
+    3-way handshake + payload echo against `10.0.2.15:7778`."""
+    try:
+        s = _connect_unix(directory, "net.sock", timeout=30.0)
+    except (OSError, TimeoutError) as e:
+        if not stop_event.is_set():
+            errors.append(f"tcpip-peer failed to connect: {e}")
+        return
+    log_lines = []
+
+    def maybe_reply_arp(frame):
+        if len(frame) >= 42 and frame[12:14] == b"\x08\x06":
+            htype, ptype, hlen, plen, op = struct.unpack("!HHBBH", frame[14:22])
+            sha, spa, _tha, tpa = frame[22:28], frame[28:32], frame[32:38], frame[38:42]
+            if htype == 1 and ptype == 0x0800 and hlen == 6 and plen == 4:
+                log_lines.append(
+                    f"rx arp op={op} spa={'.'.join(str(b) for b in spa)} "
+                    f"tpa={'.'.join(str(b) for b in tpa)} sha={sha.hex()}"
+                )
+                if op == 1 and tpa == NET_PEER_IP:
+                    reply = build_arp_frame(2, NET_PEER_MAC, NET_PEER_IP, sha, spa)
+                    send_eth_frame(s, reply)
+                    log_lines.append(f"tx arp-reply to {sha.hex()}")
+                return (op, sha, spa, tpa)
+        return None
+
+    def recv_until(timeout_s, predicate):
+        dl = min(time.monotonic() + timeout_s, overall_deadline)
+        while not stop_event.is_set() and time.monotonic() < dl:
+            frame = recv_eth_frame(s, stop_event, dl)
+            if frame is None:
+                return None
+            arp = maybe_reply_arp(frame)
+            res = predicate(frame, arp)
+            if res is not None:
+                return res
+        return None
+
+    try:
+        s.settimeout(0.2)
+        overall_deadline = time.monotonic() + TIMEOUT
+        # Wait for guest WSK listener on 10.0.2.15:7778 while answering ARP.
+        while not stop_event.is_set() and not ready_event.is_set() and time.monotonic() < overall_deadline:
+            step_dl = min(time.monotonic() + 0.25, overall_deadline)
+            frame = recv_eth_frame(s, stop_event, step_dl)
+            if frame is not None:
+                maybe_reply_arp(frame)
+        if stop_event.is_set() or not ready_event.is_set():
+            if not stop_event.is_set():
+                errors.append("tcpip-peer timed out waiting for NK-NET-TCP-READY")
+            return
+
+        # 1. ARP request for 10.0.2.15 -> expect guest MAC 52:54:00:12:34:56.
+        guest_mac = None
+        for attempt in range(4):
+            req = build_arp_frame(1, NET_PEER_MAC, NET_PEER_IP, bytes(6), NET_GUEST_IP)
+            send_eth_frame(s, req)
+            log_lines.append(f"tx arp-req attempt={attempt}")
+            guest_mac = recv_until(
+                2.0,
+                lambda _f, arp: arp[1]
+                if arp and arp[0] == 2 and arp[2] == NET_GUEST_IP and arp[1] == NET_GUEST_MAC
+                else None,
+            )
+            if guest_mac is not None:
+                break
+        if guest_mac != NET_GUEST_MAC:
+            errors.append(f"tcpip-peer ARP resolution for 10.0.2.15 failed (got {guest_mac!r})")
+            return
+        log_lines.append(f"arp ok mac={guest_mac.hex()}")
+
+        # 2. ICMP Echo Request -> expect matching ICMP Echo Reply.
+        icmp_ok = False
+        for seq in range(1, 5):
+            pkt = build_icmp_echo_frame(
+                NET_GUEST_MAC, NET_PEER_MAC, NET_PEER_IP, NET_GUEST_IP,
+                NET_ICMP_ID, seq, NET_ICMP_PAYLOAD,
+            )
+            send_eth_frame(s, pkt)
+            log_lines.append(f"tx icmp-echo seq={seq}")
+
+            def match_icmp(frame, _arp, expected_seq=seq):
+                parsed = parse_ipv4_frame(frame)
+                if not parsed:
+                    return None
+                dst_m, src_m, proto, src_ip, dst_ip, pay = parsed
+                if (
+                    dst_m == NET_PEER_MAC and src_m == NET_GUEST_MAC
+                    and proto == 1 and src_ip == NET_GUEST_IP and dst_ip == NET_PEER_IP
+                    and len(pay) >= 8 + len(NET_ICMP_PAYLOAD)
+                ):
+                    itype, icode, _csum, iid, iseq = struct.unpack("!BBHHH", pay[:8])
+                    body = pay[8:8 + len(NET_ICMP_PAYLOAD)]
+                    log_lines.append(f"rx icmp type={itype} code={icode} id={iid:#x} seq={iseq} body={body!r}")
+                    if itype == 0 and icode == 0 and iid == NET_ICMP_ID and iseq == expected_seq and body == NET_ICMP_PAYLOAD:
+                        return True
+                return None
+
+            if recv_until(2.0, match_icmp):
+                icmp_ok = True
+                break
+        if not icmp_ok:
+            errors.append("tcpip-peer did not receive matching ICMP Echo Reply from 10.0.2.15")
+            return
+        log_lines.append("icmp ok")
+
+        # 3. TCP 3-way handshake + payload echo against 10.0.2.15:7778.
+        ip_id = 100
+
+        def send_tcp(seq_n, ack_n, flags, payload=b""):
+            nonlocal ip_id
+            ip_id += 1
+            seg = build_tcp_segment(
+                NET_PEER_IP, NET_GUEST_IP, NET_PEER_PORT, NET_TCP_PORT,
+                seq_n, ack_n, flags, payload,
+            )
+            send_eth_frame(
+                s,
+                build_ipv4_frame(NET_GUEST_MAC, NET_PEER_MAC, 6, NET_PEER_IP, NET_GUEST_IP, seg, ident=ip_id),
+            )
+
+        def parse_tcp_from_guest(frame):
+            parsed = parse_ipv4_frame(frame)
+            if not parsed:
+                return None
+            dst_m, src_m, proto, src_ip, dst_ip, pay = parsed
+            if (
+                dst_m != NET_PEER_MAC or src_m != NET_GUEST_MAC
+                or proto != 6 or src_ip != NET_GUEST_IP or dst_ip != NET_PEER_IP
+                or len(pay) < 20
+            ):
+                return None
+            sp, dp, seq_n, ack_n, off_r, flags = struct.unpack("!HHIIBB", pay[:14])
+            hdr_len = (off_r >> 4) * 4
+            if sp != NET_TCP_PORT or dp != NET_PEER_PORT or hdr_len < 20 or len(pay) < hdr_len:
+                return None
+            return (seq_n, ack_n, flags, pay[hdr_len:])
+
+        cli_seq = 0x1000
+        syn_ack = None
+        for attempt in range(4):
+            send_tcp(cli_seq, 0, 0x02)  # SYN
+            log_lines.append(f"tx tcp-syn attempt={attempt}")
+
+            def match_syn_ack(frame, _arp):
+                t = parse_tcp_from_guest(frame)
+                if t is None:
+                    return None
+                seq_n, ack_n, flags, _data = t
+                log_lines.append(f"rx tcp flags={flags:#x} seq={seq_n:#x} ack={ack_n:#x}")
+                if (flags & 0x12) == 0x12 and ack_n == ((cli_seq + 1) & 0xFFFFFFFF):
+                    return seq_n
+                return None
+
+            syn_ack = recv_until(2.0, match_syn_ack)
+            if syn_ack is not None:
+                break
+        if syn_ack is None:
+            errors.append("tcpip-peer TCP SYN to 10.0.2.15:7778 received no SYN+ACK")
+            return
+
+        cli_seq = (cli_seq + 1) & 0xFFFFFFFF
+        srv_next = (syn_ack + 1) & 0xFFFFFFFF
+        send_tcp(cli_seq, srv_next, 0x10)  # ACK
+        send_tcp(cli_seq, srv_next, 0x18, NET_TCP_PAYLOAD)  # PSH+ACK
+        cli_seq = (cli_seq + len(NET_TCP_PAYLOAD)) & 0xFFFFFFFF
+        log_lines.append(f"tx tcp-data len={len(NET_TCP_PAYLOAD)}")
+
+        echoed = bytearray()
+        data_deadline = min(time.monotonic() + 8.0, overall_deadline)
+        while not stop_event.is_set() and time.monotonic() < data_deadline and len(echoed) < len(NET_TCP_PAYLOAD):
+            frame = recv_eth_frame(s, stop_event, data_deadline)
+            if frame is None:
+                break
+            maybe_reply_arp(frame)
+            t = parse_tcp_from_guest(frame)
+            if t is None:
+                continue
+            seq_n, ack_n, flags, data = t
+            log_lines.append(f"rx tcp flags={flags:#x} seq={seq_n:#x} ack={ack_n:#x} len={len(data)}")
+            if data and seq_n == srv_next:
+                echoed.extend(data)
+                srv_next = (srv_next + len(data)) & 0xFFFFFFFF
+                send_tcp(cli_seq, srv_next, 0x10)  # ACK
+            if flags & 0x01:  # FIN
+                srv_next = (srv_next + 1) & 0xFFFFFFFF
+                send_tcp(cli_seq, srv_next, 0x10)
+                break
+            if flags & 0x04:  # RST
+                break
+
+        if bytes(echoed) != NET_TCP_PAYLOAD:
+            errors.append(f"tcpip-peer TCP echo mismatch: got {bytes(echoed)!r}, expected {NET_TCP_PAYLOAD!r}")
+            return
+        log_lines.append("tcp echo ok")
+        send_tcp(cli_seq, srv_next, 0x11)  # FIN+ACK
+        cli_seq = (cli_seq + 1) & 0xFFFFFFFF
+        # Answer any final FIN/ACK while guest finishes teardown.
+        fin_dl = min(time.monotonic() + 2.0, overall_deadline)
+        while not stop_event.is_set() and time.monotonic() < fin_dl:
+            frame = recv_eth_frame(s, stop_event, fin_dl)
+            if frame is None:
+                break
+            maybe_reply_arp(frame)
+            t = parse_tcp_from_guest(frame)
+            if t is not None and (t[2] & 0x01):
+                srv_next = (t[0] + len(t[3]) + 1) & 0xFFFFFFFF
+                send_tcp(cli_seq, srv_next, 0x10)
+                break
+    except (OSError, ValueError) as e:
+        if not stop_event.is_set():
+            errors.append(f"tcpip-peer I/O error: {e}")
+    finally:
+        (directory / "net-peer.log").write_text("\n".join(log_lines) + ("\n" if log_lines else ""))
+        s.close()
 
 
 class QmpSession:
@@ -560,6 +863,7 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
     (timed_out, marks, host_errors)."""
     proc, timed_out, marks, host_errors = None, 0, [], []
     stop_event = threading.Event()
+    net_ready_event = threading.Event()
     peer_thread = None
     net_thread = None
     qmp_queue = []
@@ -588,6 +892,13 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
             if net_peer == "ndis-echo":
                 net_thread = threading.Thread(
                     target=run_ndis_echo_peer, args=(directory, stop_event, host_errors), daemon=True,
+                )
+                net_thread.start()
+            elif net_peer == "tcpip-peer":
+                net_thread = threading.Thread(
+                    target=run_tcpip_peer,
+                    args=(directory, stop_event, net_ready_event, host_errors),
+                    daemon=True,
                 )
                 net_thread.start()
             if hotplug:
@@ -624,6 +935,8 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                     for l in lines:
                         if b"NK-CLOCK-MARK" in l:
                             marks.append(time.monotonic())
+                        if net_peer == "tcpip-peer" and NET_TCP_READY_MARKER in l:
+                            net_ready_event.set()
                         if hotplug and b"NK-QMP-" in l:
                             with qmp_cond:
                                 qmp_queue.append(l)

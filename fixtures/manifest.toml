@@ -1032,6 +1032,15 @@ status = "microsoft-inbox"
 note = "tdi.sys 10.0.19041.1, Transport Driver Interface wrapper"
 
 [[fixture]]
+name = "afd"
+arch = "x86_64"
+file = "afd.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/afd.sys/57314DA5a5000/afd.sys"
+sha256 = "7702901e50c0ac69f71f98aed1ef732a7c50c5915efd4dc4b9bf43301fc1798b"
+status = "microsoft-inbox"
+note = "afd.sys 10.0.19041.1766, Ancillary Function Driver for WinSock (WSK 1.0 provider over tcpip.sys)"
+
+[[fixture]]
 name = "e1g6032e"
 arch = "x86_64"
 file = "e1g6032e.x64.sys"

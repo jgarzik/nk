@@ -1482,3 +1482,19 @@ cmdline = "test=net.ndis.boot"
 registry = ["storage", "crypto", "net"]
 nic = "e1000"
 net_peer = "ndis-echo"
+
+[x86_64-net-tcpip]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "boot/",
+    "fixtures/registry-net.txt",
+    "fixtures/registry-tcpip.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=net.tcpip.boot"
+registry = ["storage", "crypto", "net", "tcpip"]
+nic = "e1000"
+net_peer = "tcpip-peer"
