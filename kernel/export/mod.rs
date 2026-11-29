@@ -8,8 +8,6 @@
 //! `ledger/README.md`. Exports exist because a real driver in the fixture
 //! corpus imports them, not to fill out the Windows export list.
 
-mod trap;
-
 use crate::rtl;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

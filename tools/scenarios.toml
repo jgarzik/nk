@@ -782,7 +782,7 @@ cmdline = "test=neg.protected-close"
 expect = "bugcheck"
 match = "BUGCHECK: 0x00000093 INVALID_KERNEL_HANDLE"
 
-# A routine exported as a trap (kernel/export/trap.rs) stops the system
+# A routine exported as a trap (trap_list! in kernel/export/mod.rs) stops the system
 # naming itself when called through the address an import of it binds to.
 
 [x86_64-neg-trap]

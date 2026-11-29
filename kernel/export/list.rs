@@ -4,6 +4,7 @@
 
 use super::Export;
 
+mod alpc;
 mod arch;
 mod cc;
 mod cm;
@@ -23,7 +24,6 @@ mod po;
 mod ps;
 mod rtl;
 mod se;
-mod trap;
 mod trap_crt;
 mod trap_ex;
 mod trap_fsrtl;
@@ -41,6 +41,7 @@ mod whea;
 
 /// Every list.
 pub(super) static ALL: &[&[Export]] = &[
+    alpc::EXPORTS,
     arch::EXPORTS,
     cc::EXPORTS,
     cm::EXPORTS,
@@ -60,7 +61,6 @@ pub(super) static ALL: &[&[Export]] = &[
     ps::EXPORTS,
     rtl::EXPORTS,
     se::EXPORTS,
-    trap::EXPORTS,
     trap_crt::EXPORTS,
     trap_ex::EXPORTS,
     trap_fsrtl::EXPORTS,

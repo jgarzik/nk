@@ -305,6 +305,11 @@ on contention (bugchecking `IRQL_NOT_LESS_OR_EQUAL` if entered above
 - `ob::handle::HandleTable` — each process's handle table (including the
   System/kernel table; `read()` for handle look-ups and counts, `lock()`
   for insert/close/teardown; two handle tables are never locked together).
+- `alpc::STATE` — ALPC ports, message queues, pending synchronous reply
+  slots, port sections, and security contexts (`read()` for queries,
+  `lock()` for sends/receives/connects/disconnects). Never held across
+  dispatcher waits, `KeSetEvent`, `io::completion::post`, `ob` namespace
+  insert/open, or `mm::view` mapping.
 - `mm::space::AddressSpace` — each non-System process's user-half page
   tables and `VadTree` (`read()` for translations and VM queries, `lock()`
   for mapping, unmapping, protection edits, and `mm::trim` working-set

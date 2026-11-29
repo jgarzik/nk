@@ -300,6 +300,7 @@ static TIMER_NAME: [u16; 7] = wide(b"IRTimer");
 static WORKER_FACTORY_NAME: [u16; 15] = wide(b"TpWorkerFactory");
 static MUTANT_NAME: [u16; 6] = wide(b"Mutant");
 static SEMAPHORE_NAME: [u16; 9] = wide(b"Semaphore");
+static ALPC_PORT_NAME: [u16; 9] = wide(b"ALPC Port");
 static SILO_CONTEXT_PAGED_NAME: [u16; 18] = wide(b"PsSiloContextPaged");
 static SILO_CONTEXT_NONPAGED_NAME: [u16; 21] = wide(b"PsSiloContextNonPaged");
 
@@ -599,8 +600,22 @@ pub static SEMAPHORE_TYPE: ObjectType =
             GenericAll: 0x001F_0003,
         });
 
+/// ALPC ports (`kernel/alpc`): `AlpcPortObjectType` generic rights.
+pub static ALPC_PORT_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 21,
+    &ALPC_PORT_NAME,
+    Some(crate::alpc::deleted),
+)
+.closing(super::event_handle_closed)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0001,
+    GenericWrite: 0x0001_0001,
+    GenericExecute: 0x0000_0000,
+    GenericAll: 0x001F_0001,
+});
+
 /// Every type, by index from `FIRST_TYPE_INDEX`.
-static TYPES: [&ObjectType; 21] = [
+static TYPES: [&ObjectType; 22] = [
     &EVENT_TYPE,
     &THREAD_TYPE,
     &DEVICE_TYPE,
@@ -622,6 +637,7 @@ static TYPES: [&ObjectType; 21] = [
     &WORKER_FACTORY_TYPE,
     &MUTANT_TYPE,
     &SEMAPHORE_TYPE,
+    &ALPC_PORT_TYPE,
 ];
 
 /// How many types drivers may make: Windows' table of types holds 256
@@ -1430,6 +1446,26 @@ impl ObRef {
         // SAFETY: per the contract.
         unsafe { reference(body) };
         Self(body)
+    }
+
+    /// Take a new reference to `body` only if its pointer count is still
+    /// greater than zero (atomic CAS, preventing resurrection during teardown).
+    ///
+    /// # Safety
+    /// `body` points to an object whose memory has not yet been freed.
+    pub unsafe fn try_new(body: *mut u8) -> Option<Self> {
+        // SAFETY: per the contract.
+        let count = unsafe { pointer_count(body) };
+        let mut cur = count.load(Ordering::Acquire);
+        loop {
+            if cur <= 0 {
+                return None;
+            }
+            match count.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(body)),
+                Err(next) => cur = next,
+            }
+        }
     }
 
     /// The object's body.
