@@ -295,6 +295,10 @@ on contention (bugchecking `IRQL_NOT_LESS_OR_EQUAL` if entered above
 - `ob::NAMESPACE` — the object namespace's directories, entries, and
   named objects' name information (`read()` for look-ups and counts,
   `lock()` for mutations).
+- `cm::hive::MOUNTS` — the table of disk-backed mounted registry hives
+  (`read()` for fast dirty-check, `lock()` for mount/unmount/flush
+  metadata). Always ordered strictly before `cm::HIVE` (`MOUNTS` ->
+  `HIVE`), and never held across `io::file` I/O.
 - `cm::HIVE` — the registry's keys and values (`read()` for queries,
   `lock()` for mutations; takes `cm::notify::WATCHES` inside when
   collecting triggered watches).

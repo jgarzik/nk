@@ -7,8 +7,4 @@
 
 use super::super::{Export, NT, State};
 
-trap_list!(
-    ZwCreateResourceManager,
-    ZwCreateTransactionManager,
-    ZwFlushKey,
-);
+trap_list!(ZwCreateResourceManager, ZwCreateTransactionManager,);

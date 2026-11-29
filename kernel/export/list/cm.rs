@@ -17,6 +17,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, cm::ZwCreateKey),
     export!(Implemented, cm::ZwDeleteKey),
     export!(Implemented, cm::ZwDeleteValueKey),
+    export!(Implemented, crate::svc::zw::ZwFlushKey),
     export!(Partial, cm::notify::ZwNotifyChangeKey),
     export!(Implemented, cm::ZwEnumerateKey),
     export!(Implemented, cm::ZwEnumerateValueKey),

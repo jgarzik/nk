@@ -268,6 +268,61 @@ register_services! {
     safe Implemented, NtDeleteKey => crate::cm::NtDeleteKey, ZwDeleteKey(
         key_handle: *mut c_void,
     );
+    safe Implemented, NtFlushKey => crate::cm::hive::NtFlushKey, ZwFlushKey(
+        key_handle: *mut c_void,
+    );
+    safe Implemented, NtInitializeRegistry => crate::cm::hive::NtInitializeRegistry, ZwInitializeRegistry(
+        boot_condition: u16,
+    );
+    unsafe Implemented, NtLoadKey => crate::cm::hive::NtLoadKey, ZwLoadKey(
+        target_key: *const OBJECT_ATTRIBUTES,
+        source_file: *const OBJECT_ATTRIBUTES,
+    );
+    unsafe Implemented, NtLoadKey2 => crate::cm::hive::NtLoadKey2, ZwLoadKey2(
+        target_key: *const OBJECT_ATTRIBUTES,
+        source_file: *const OBJECT_ATTRIBUTES,
+        flags: u32,
+    );
+    unsafe Implemented, NtLoadKeyEx => crate::cm::hive::NtLoadKeyEx, ZwLoadKeyEx(
+        target_key: *const OBJECT_ATTRIBUTES,
+        source_file: *const OBJECT_ATTRIBUTES,
+        flags: u32,
+        trust_class_key: *mut c_void,
+        event: *mut c_void,
+        desired_access: u32,
+        root_handle: *mut *mut c_void,
+        io_status: *mut c_void,
+    );
+    unsafe Implemented, NtLoadKey3 => crate::cm::hive::NtLoadKey3, ZwLoadKey3(
+        target_key: *const OBJECT_ATTRIBUTES,
+        source_file: *const OBJECT_ATTRIBUTES,
+        flags: u32,
+        load_parameters: *const c_void,
+        load_parameter_count: u32,
+        desired_access: u32,
+        root_handle: *mut *mut c_void,
+        reserved: u32,
+    );
+    safe Implemented, NtSaveKey => crate::cm::hive::NtSaveKey, ZwSaveKey(
+        key_handle: *mut c_void,
+        file_handle: *mut c_void,
+    );
+    safe Implemented, NtSaveKeyEx => crate::cm::hive::NtSaveKeyEx, ZwSaveKeyEx(
+        key_handle: *mut c_void,
+        file_handle: *mut c_void,
+        format: u32,
+    );
+    unsafe Implemented, NtUnloadKey => crate::cm::hive::NtUnloadKey, ZwUnloadKey(
+        target_key: *const OBJECT_ATTRIBUTES,
+    );
+    unsafe Implemented, NtUnloadKey2 => crate::cm::hive::NtUnloadKey2, ZwUnloadKey2(
+        target_key: *const OBJECT_ATTRIBUTES,
+        flags: u32,
+    );
+    unsafe Implemented, NtUnloadKeyEx => crate::cm::hive::NtUnloadKeyEx, ZwUnloadKeyEx(
+        target_key: *const OBJECT_ATTRIBUTES,
+        event: *mut c_void,
+    );
     unsafe Implemented, NtDeleteValueKey => crate::cm::NtDeleteValueKey, ZwDeleteValueKey(
         key_handle: *mut c_void,
         value_name: *const UNICODE_STRING,
