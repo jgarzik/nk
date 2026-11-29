@@ -501,9 +501,20 @@ pub static SILO_CONTEXT_NONPAGED_TYPE: ObjectType = ObjectType::new(
     Some(crate::ps::silo::context_deleted),
 );
 
-/// Jobs (`EJOB`). The type is there for drivers to name: no job is
-/// ever made, so no object has it and no handle names one.
-pub static JOB_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 12, &JOB_NAME, None);
+/// Jobs (`EJOB`, `kernel/ps/job.rs`): generic rights matching Windows'
+/// `PspJobMapping`.
+pub static JOB_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 12,
+    &JOB_NAME,
+    Some(crate::ps::job::deleted),
+)
+.closing(crate::ps::job::closing)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0004,
+    GenericWrite: 0x0002_000B,
+    GenericExecute: 0x0012_0000,
+    GenericAll: 0x001F_001F,
+});
 
 /// Callback objects (`ex::callback`): a list of the routines drivers
 /// registered. A registration holds a reference, so an object that is

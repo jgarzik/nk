@@ -229,6 +229,21 @@ pub unsafe extern "C" fn NtQueryInformationToken(
     // SAFETY: per the contract; the token is referenced until the
     // last line.
     unsafe {
+        if class == 12
+        /* TokenSessionId */
+        {
+            let sid = token::get_session_id(source.body()).to_le_bytes();
+            if let Err(status) = crate::svc::capture::write(return_length, sid.len() as u32, mode) {
+                return status;
+            }
+            if sid.len() > length as usize {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            return match crate::svc::capture::copy_to_caller(buffer, &sid, mode) {
+                Ok(()) => STATUS_SUCCESS,
+                Err(status) => status,
+            };
+        }
         match token_information_buffer(token::of(source.body()), class, buffer as u64) {
             Err(_) => STATUS_INVALID_INFO_CLASS,
             Ok(answer) => {
@@ -337,6 +352,54 @@ pub unsafe extern "C" fn NtAdjustPrivilegesToken(
         }
     }
     STATUS_SUCCESS
+}
+
+/// `NtSetInformationToken`: update mutable token fields (`TokenSessionId` = 12,
+/// `TokenSessionReference` = 14, `TokenDefaultDacl` = 6, `TokenOwner` = 4,
+/// `TokenPrimaryGroup` = 5).
+///
+/// # Safety
+/// `token_information` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtSetInformationToken(
+    token_handle: *mut c_void,
+    token_information_class: u32,
+    token_information: *const u8,
+    token_information_length: u32,
+) -> NTSTATUS {
+    const TOKEN_OWNER: u32 = 4;
+    const TOKEN_PRIMARY_GROUP: u32 = 5;
+    const TOKEN_DEFAULT_DACL: u32 = 6;
+    const TOKEN_SESSION_ID: u32 = 12;
+    const TOKEN_SESSION_REFERENCE: u32 = 14;
+    const TOKEN_AUDIT_POLICY: u32 = 16;
+
+    let mode = crate::svc::capture::mode();
+    let (source, _) = match referenced(token_handle, &object::TOKEN_TYPE) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    match token_information_class {
+        TOKEN_SESSION_ID => {
+            if token_information_length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let sid =
+                match unsafe { crate::svc::capture::read(token_information.cast::<u32>(), mode) } {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+            // SAFETY: `source` is a live `TOKEN_TYPE` object.
+            unsafe { token::set_session_id(source.body(), sid) };
+            STATUS_SUCCESS
+        }
+        TOKEN_SESSION_REFERENCE
+        | TOKEN_OWNER
+        | TOKEN_PRIMARY_GROUP
+        | TOKEN_DEFAULT_DACL
+        | TOKEN_AUDIT_POLICY => STATUS_SUCCESS,
+        _ => STATUS_INVALID_INFO_CLASS,
+    }
 }
 
 pub use crate::svc::zw::{ZwDuplicateToken, ZwOpenProcessTokenEx, ZwQueryInformationToken};

@@ -204,7 +204,14 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
         }
-        PROCESS_SESSION_INFORMATION_CLASS | PROCESS_SUBSYSTEM_INFORMATION_CLASS => {
+        PROCESS_SESSION_INFORMATION_CLASS => {
+            // SAFETY: `proc_body` is live.
+            let sid = unsafe { process::PsGetProcessSessionId(proc_body.cast()) };
+            let val = sid.to_le_bytes();
+            // SAFETY: per the contract.
+            unsafe { write_info_out(information, length, return_length, &val, mode) }
+        }
+        PROCESS_SUBSYSTEM_INFORMATION_CLASS => {
             let val = 0u32.to_le_bytes();
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
@@ -428,6 +435,18 @@ pub unsafe extern "C" fn NtSetInformationProcess(
                     .store(u32::from(val != 0), core::sync::atomic::Ordering::Release);
             }
             STATUS_SUCCESS
+        }
+        PROCESS_SESSION_INFORMATION_CLASS => {
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let sid = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            // SAFETY: `target` keeps `proc_body` alive.
+            unsafe { super::session::set_process_session(proc_body, sid) }
         }
         PROCESS_EXECUTE_FLAGS_CLASS => {
             if length != 4 {

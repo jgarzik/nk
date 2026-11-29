@@ -740,6 +740,7 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
             .cast::<u64>()
             .read();
         super::notify::dispatch_process(proc_ptr.cast(), parent_pid, pid, None);
+        super::job::on_process_exit(proc_ptr);
         let header = proc_ptr.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         let woken = {
             let _lock = crate::ke::object::ObjectLock::take(header);
@@ -834,4 +835,27 @@ pub fn start_first(
         )
     }?;
     Ok((proc_ref, th_ref))
+}
+
+/// Write `session_id` into `proc_ptr`'s user-mode `PEB.SessionId` (if it has one).
+///
+/// # Safety
+/// `proc_ptr` must be a live `EPROCESS`.
+pub unsafe fn update_peb_session_id(proc_ptr: *mut u8, session_id: u32) {
+    // SAFETY: per the contract.
+    let Some(peb_va) = unsafe { super::process::user_state(proc_ptr) }.map(|s| s.peb_va) else {
+        return;
+    };
+    if peb_va == 0 {
+        return;
+    }
+    let mut apc = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
+    // SAFETY: `proc_ptr` is a live `EPROCESS`.
+    unsafe {
+        super::process::KeStackAttachProcess(proc_ptr.cast(), apc.as_mut_ptr());
+        let field_va = peb_va + core::mem::offset_of!(PEB, SessionId) as u64;
+        let bytes = session_id.to_le_bytes();
+        let _ = crate::mm::user::copy(field_va as *mut u8, bytes.as_ptr(), bytes.len());
+        super::process::KeUnstackDetachProcess(apc.as_mut_ptr());
+    }
 }

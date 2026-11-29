@@ -18,7 +18,7 @@ use crate::mm::pool;
 use crate::ob::object;
 use crate::ps::process;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::GENERIC_MAPPING;
 use nk_ntabi::process::UNIQUE_PROCESS_ID;
@@ -43,6 +43,9 @@ const MAGIC_ACCESS_INFO: u64 = 0x4E4B_544F_4B4E_4149;
 #[repr(C)]
 struct TokenBody {
     magic: u64,
+    /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
+    /// and `ps::session::set_process_session`.
+    session_id: AtomicU32,
     token: Token,
 }
 
@@ -86,12 +89,14 @@ pub fn allocate_luid() -> u64 {
 pub fn create(mut token: Token) -> Option<*mut u8> {
     token.token_id = allocate_luid();
     token.modified_id = allocate_luid();
+    let initial_session = token.session_id;
     let body = object::create(&object::TOKEN_TYPE, size_of::<TokenBody>())?;
     // SAFETY: a fresh object of `TokenBody` size, which the pool aligns
     // to 16 bytes; nothing else has it yet.
     unsafe {
         body.cast::<TokenBody>().write(TokenBody {
             magic: MAGIC_REAL,
+            session_id: AtomicU32::new(initial_session),
             token,
         });
     }
@@ -171,6 +176,32 @@ pub unsafe extern "C" fn SeFilterToken(
 pub unsafe fn of<'a>(body: *mut u8) -> &'a Token {
     // SAFETY: per the contract.
     unsafe { &(*body.cast::<TokenBody>()).token }
+}
+
+/// Atomically read a real token object's session ID.
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn get_session_id(body: *mut u8) -> u32 {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .session_id
+            .load(Ordering::Acquire)
+    }
+}
+
+/// Atomically update a real token object's session ID (`TokenSessionId`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_session_id(body: *mut u8, session_id: u32) {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .session_id
+            .store(session_id, Ordering::Release);
+    }
 }
 
 /// Parse a `SID_AND_ATTRIBUTES_HASH` into `(entry_0, rest)`. Returns `None`
@@ -730,6 +761,11 @@ pub unsafe extern "C" fn SeQuerySessionIdToken(
     }
     // SAFETY: checked non-null; per the contract.
     unsafe {
+        let magic = token.cast::<u64>().read_unaligned();
+        if magic == MAGIC_REAL {
+            session_id.write_unaligned(get_session_id(token.cast()));
+            return STATUS_SUCCESS;
+        }
         let Some((tok, _)) = resolve(token.cast()) else {
             return STATUS_INVALID_PARAMETER;
         };

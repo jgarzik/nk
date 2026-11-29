@@ -1351,6 +1351,45 @@ register_services! {
     safe Implemented, NtCompleteConnectPort => crate::alpc::NtCompleteConnectPort, ZwCompleteConnectPort(
         port_handle: *mut c_void,
     );
+
+    // Job objects (`kernel/ps/job.rs`) and token setters (`kernel/se/zwtoken.rs`)
+    unsafe Implemented, NtCreateJobObject => crate::ps::job::NtCreateJobObject, ZwCreateJobObject(
+        job_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+    );
+    unsafe Implemented, NtOpenJobObject => crate::ps::job::NtOpenJobObject, ZwOpenJobObject(
+        job_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+    );
+    safe Implemented, NtAssignProcessToJobObject => crate::ps::job::NtAssignProcessToJobObject, ZwAssignProcessToJobObject(
+        job_handle: *mut c_void,
+        process_handle: *mut c_void,
+    );
+    unsafe Implemented, NtQueryInformationJobObject => crate::ps::job::NtQueryInformationJobObject, ZwQueryInformationJobObject(
+        job_handle: *mut c_void,
+        info_class: u32,
+        info: *mut u8,
+        length: u32,
+        return_length: *mut u32,
+    );
+    unsafe Implemented, NtSetInformationJobObject => crate::ps::job::NtSetInformationJobObject, ZwSetInformationJobObject(
+        job_handle: *mut c_void,
+        info_class: u32,
+        info: *const u8,
+        length: u32,
+    );
+    safe Implemented, NtTerminateJobObject => crate::ps::job::NtTerminateJobObject, ZwTerminateJobObject(
+        job_handle: *mut c_void,
+        exit_status: NTSTATUS,
+    );
+    unsafe Partial, NtSetInformationToken => crate::se::zwtoken::NtSetInformationToken, ZwSetInformationToken(
+        token_handle: *mut c_void,
+        token_information_class: u32,
+        token_information: *const u8,
+        token_information_length: u32,
+    );
     unsafe Implemented, NtAllocateLocallyUniqueId => crate::ps::info::NtAllocateLocallyUniqueId, ZwAllocateLocallyUniqueId(
         luid: *mut u64,
     );

@@ -300,6 +300,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     let process = body.cast::<u8>();
     // SAFETY: per the contract; exclusive access during object deletion.
     unsafe {
+        super::job::on_process_exit(process);
         let pid = process.add(layout::UNIQUE_PROCESS_ID).cast::<u64>().read();
         super::cid::remove(pid);
         let table_slot = process
@@ -730,11 +731,8 @@ pub unsafe extern "C" fn PsGetThreadProcessId(thread: *mut c_void) -> *mut c_voi
     }
 }
 
-/// `PsGetProcessSessionId` (`ntoskrnl.exe` exports it; the kit's
-/// headers do not declare it): the id of the session `process` is in.
-/// A process in no session (`EPROCESS.Session` null) reads as session
-/// 0, as on Windows, and no process is ever in one: there are no
-/// session spaces to point at.
+/// `PsGetProcessSessionId`: the id of the session `process` is in (`0` when
+/// `EPROCESS.Session` is null).
 ///
 /// # Safety
 /// `process` is a process object.
@@ -747,12 +745,57 @@ pub unsafe extern "C" fn PsGetProcessSessionId(process: *mut c_void) -> u32 {
             .cast::<*mut c_void>()
             .read()
     };
-    if !session.is_null() {
-        crate::kd::bugcheck(format_args!(
-            "PsGetProcessSessionId: process {process:p} names a session, and there are none"
-        ));
+    // SAFETY: `EPROCESS.Session` is null or a permanent `ps::session::Session`.
+    unsafe { super::session::id_of(session) }
+}
+
+/// Set `EPROCESS.Session` to `session`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`; `session` is null or a permanent
+/// `ps::session::Session`.
+pub unsafe fn set_session_ptr(process: *mut u8, session: *mut c_void) {
+    // SAFETY: per the contract.
+    unsafe {
+        process
+            .add(layout::SESSION)
+            .cast::<*mut c_void>()
+            .write(session);
     }
-    0
+}
+
+/// Set `EPROCESS.Job` to `job`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`; caller transfers one reference to `job`.
+pub unsafe fn set_job_ptr(process: *mut u8, job: *mut c_void) {
+    // SAFETY: per the contract.
+    unsafe {
+        process
+            .add(layout::JOB)
+            .cast::<core::sync::atomic::AtomicUsize>()
+            .as_ref()
+            .expect("EPROCESS.Job non-null")
+            .store(job.expose_provenance(), Ordering::Release);
+    }
+}
+
+/// Atomically take and clear `EPROCESS.Job`, returning the prior pointer
+/// (or null if none).
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn take_job_ptr(process: *mut u8) -> *mut c_void {
+    // SAFETY: per the contract.
+    let raw = unsafe {
+        process
+            .add(layout::JOB)
+            .cast::<core::sync::atomic::AtomicUsize>()
+            .as_ref()
+            .expect("EPROCESS.Job non-null")
+            .swap(0, Ordering::AcqRel)
+    };
+    core::ptr::with_exposed_provenance_mut(raw)
 }
 
 /// `PsGetThreadSessionId` (exported, not in the kit's headers): the

@@ -222,6 +222,7 @@ fn waitable(ty: &ObjectType) -> bool {
         &raw const object::MUTANT_TYPE,
         &raw const object::SEMAPHORE_TYPE,
         &raw const object::ALPC_PORT_TYPE,
+        &raw const object::JOB_TYPE,
     ]
     .iter()
     .any(|&known| core::ptr::eq(ty, known))

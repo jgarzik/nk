@@ -310,6 +310,11 @@ on contention (bugchecking `IRQL_NOT_LESS_OR_EQUAL` if entered above
   `lock()` for sends/receives/connects/disconnects). Never held across
   dispatcher waits, `KeSetEvent`, `io::completion::post`, `ob` namespace
   insert/open, or `mm::view` mapping.
+- `ps::session::SESSIONS` — permanent session records indexed by
+  `session_id` (leaf passive lock; never acquires another lock inside).
+- `ps::job::Job::inner` — per-job member list, accounting, limits, and
+  optional IOCP binding (`read()` for queries, `lock()` for assignment
+  and exit; never held across process termination or `io::completion::post`).
 - `mm::space::AddressSpace` — each non-System process's user-half page
   tables and `VadTree` (`read()` for translations and VM queries, `lock()`
   for mapping, unmapping, protection edits, and `mm::trim` working-set
