@@ -31,6 +31,9 @@ pub const SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS: u32 = 75;
 /// `SystemFirmwareTableInformation`: query a registered firmware table
 /// provider (`ExpGetSystemFirmwareTableInformation`).
 pub const SYSTEM_FIRMWARE_TABLE_INFORMATION_CLASS: u32 = 76;
+/// `SystemModuleInformationEx`: array of `RTL_PROCESS_MODULE_INFORMATION_EX`
+/// terminated by a zero `NextOffset` entry.
+pub const SYSTEM_MODULE_INFORMATION_EX_CLASS: u32 = 77;
 /// Header size of `SYSTEM_FIRMWARE_TABLE_INFORMATION`.
 pub const SYSTEM_FIRMWARE_TABLE_INFORMATION_HEADER: usize = 0x10;
 
@@ -106,6 +109,28 @@ pub struct RTL_PROCESS_MODULE_INFORMATION {
 /// Where the modules begin in `RTL_PROCESS_MODULES`: after the count
 /// and its padding.
 pub const RTL_PROCESS_MODULES_HEADER: usize = 8;
+
+/// `RTL_PROCESS_MODULE_INFORMATION_EX`: one loaded image as class 77
+/// (`SystemModuleInformationEx`) reports it, terminated by an entry whose
+/// `NextOffset` is zero.
+#[repr(C)]
+pub struct RTL_PROCESS_MODULE_INFORMATION_EX {
+    pub NextOffset: u16,
+    pub BaseInfo: RTL_PROCESS_MODULE_INFORMATION,
+    pub ImageChecksum: u32,
+    pub TimeDateStamp: u32,
+    pub DefaultBase: *mut c_void,
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<RTL_PROCESS_MODULE_INFORMATION_EX>() == 0x140);
+    assert!(offset_of!(RTL_PROCESS_MODULE_INFORMATION_EX, NextOffset) == 0x00);
+    assert!(offset_of!(RTL_PROCESS_MODULE_INFORMATION_EX, BaseInfo) == 0x08);
+    assert!(offset_of!(RTL_PROCESS_MODULE_INFORMATION_EX, ImageChecksum) == 0x130);
+    assert!(offset_of!(RTL_PROCESS_MODULE_INFORMATION_EX, TimeDateStamp) == 0x134);
+    assert!(offset_of!(RTL_PROCESS_MODULE_INFORMATION_EX, DefaultBase) == 0x138);
+};
 
 /// `AUX_MODULE_EXTENDED_INFO`: one loaded image, as
 /// `RtlQueryModuleInformation` reports it. `AUX_MODULE_BASIC_INFO` is

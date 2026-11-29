@@ -121,6 +121,44 @@ unsafe fn modules(buffer: *mut u8, length: u32) -> Option<(NTSTATUS, u32)> {
     Some((status, plan.needed))
 }
 
+/// Class 77 (`SystemModuleInformationEx`): an array of
+/// `RTL_PROCESS_MODULE_INFORMATION_EX` entries followed by a zero `NextOffset`
+/// terminator entry.
+///
+/// # Safety
+/// `buffer` is writable for `length` bytes.
+unsafe fn modules_ex(buffer: *mut u8, length: u32) -> Option<(NTSTATUS, u32)> {
+    let list = listed()?;
+    let entry_size = size_of::<RTL_PROCESS_MODULE_INFORMATION_EX>();
+    let needed = (list.len() + 1).checked_mul(entry_size)?;
+    let needed_u32 = u32::try_from(needed).ok()?;
+    if (length as usize) < needed {
+        return Some((STATUS_INFO_LENGTH_MISMATCH, needed_u32));
+    }
+    // SAFETY: per the contract, `buffer` has at least `needed` writable bytes.
+    unsafe {
+        buffer.write_bytes(0, needed);
+        for (index, module) in list.iter().enumerate() {
+            let entry = buffer
+                .cast::<RTL_PROCESS_MODULE_INFORMATION_EX>()
+                .add(index);
+            (&raw mut (*entry).NextOffset).write_unaligned(entry_size as u16);
+            let base = &raw mut (*entry).BaseInfo;
+            (&raw mut (*base).ImageBase).write_unaligned(module.base as *mut c_void);
+            (&raw mut (*base).ImageSize).write_unaligned(module.size);
+            (&raw mut (*base).Flags).write_unaligned(0);
+            (&raw mut (*base).LoadOrderIndex).write_unaligned(index as u16);
+            (&raw mut (*base).InitOrderIndex).write_unaligned(0);
+            (&raw mut (*base).LoadCount).write_unaligned(module.load_count);
+            (&raw mut (*base).OffsetToFileName).write_unaligned(module.file_name);
+            write_path((&raw mut (*base).FullPathName).cast(), &module.path);
+            (&raw mut (*entry).DefaultBase).write_unaligned(module.base as *mut c_void);
+        }
+        // Final entry at `list.len()` already has `NextOffset == 0`.
+    }
+    Some((STATUS_SUCCESS, needed_u32))
+}
+
 /// Class 0, written field by field: the bytes between and after the
 /// fields stay the caller's.
 ///
@@ -312,6 +350,11 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
         }
         // SAFETY: per the contract.
         SYSTEM_MODULE_INFORMATION_CLASS => match unsafe { modules(buffer, length) } {
+            Some(answer) => answer,
+            None => return STATUS_INSUFFICIENT_RESOURCES,
+        },
+        // SAFETY: per the contract.
+        SYSTEM_MODULE_INFORMATION_EX_CLASS => match unsafe { modules_ex(buffer, length) } {
             Some(answer) => answer,
             None => return STATUS_INSUFFICIENT_RESOURCES,
         },

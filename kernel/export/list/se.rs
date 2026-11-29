@@ -9,6 +9,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         se::impersonate::PsDereferenceImpersonationToken
     ),
     export!(Implemented, se::impersonate::PsReferenceImpersonationToken),
+    export!(Implemented, se::impersonate::PsRevertToSelf),
     export!(Implemented, se::RtlAbsoluteToSelfRelativeSD),
     export!(Implemented, se::RtlAddAccessAllowedAce),
     export!(Implemented, se::RtlAddAccessAllowedAceEx),
@@ -49,6 +50,10 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, se::token::SeCaptureSubjectContextEx),
     export!(Implemented, se::token::SeCreateAccessState),
     export!(Partial, se::impersonate::SeCreateClientSecurity),
+    export!(
+        Partial,
+        se::impersonate::SeCreateClientSecurityFromSubjectContext
+    ),
     export!(Implemented, se::descriptor::SeDeassignSecurity),
     export!(Implemented, se::token::SeDeleteAccessState),
     export!(Partial, se::token::SeFilterToken),
@@ -60,9 +65,15 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, se::audit::SeOpenObjectAuditAlarm),
     export!(Implemented, se::access::SePrivilegeCheck),
     export!(Implemented, se::token::SeQueryInformationToken),
+    export!(Implemented, se::SeQuerySecurityAttributesToken),
+    export!(
+        Implemented,
+        se::SeQuerySecurityAttributesTokenAccessInformation
+    ),
     export!(Implemented, se::token::SeQuerySessionIdToken),
     export!(Implemented, se::descriptor::SeQuerySecurityDescriptorInfo),
     export!(Implemented, se::token::SeReleaseSubjectContext),
+    export!(Implemented, se::SeSecurityAttributePresent),
     export!(Implemented, se::descriptor::SeSetSecurityDescriptorInfo),
     export!(Implemented, se::access::SeSinglePrivilegeCheck),
     export!(Implemented, se::token::SeTokenFromAccessInformation),

@@ -86,6 +86,18 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     ),
     export!(Implemented, ex::resource::ExAcquireResourceExclusiveLite),
     export!(Implemented, ex::resource::ExAcquireResourceSharedLite),
+    export!(
+        Implemented,
+        ex::resource::ExEnterCriticalRegionAndAcquireResourceExclusive
+    ),
+    export!(
+        Implemented,
+        ex::resource::ExEnterCriticalRegionAndAcquireResourceShared
+    ),
+    export!(
+        Implemented,
+        ex::resource::ExReleaseResourceAndLeaveCriticalRegion
+    ),
     export!(Implemented, ex::resource::ExAcquireSharedStarveExclusive),
     export!(Implemented, ex::resource::ExAcquireSharedWaitForExclusive),
     export!(Partial, ex::timer::ExAllocateTimer),

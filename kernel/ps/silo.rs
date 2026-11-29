@@ -133,6 +133,14 @@ pub extern "C" fn PsIsHostSilo(silo: *mut c_void) -> u8 {
     u8::from(silo.is_null())
 }
 
+/// `PsGetSiloIdentifier`: numeric identifier of `silo` (0 for the host silo).
+pub extern "C" fn PsGetSiloIdentifier(silo: *mut c_void) -> u32 {
+    if !silo.is_null() {
+        no_such_silo("PsGetSiloIdentifier", silo);
+    }
+    0
+}
+
 /// [`PsGetJobSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetjobsilo):
 /// the silo a job is, or is in. It wants a job
 /// (`STATUS_INVALID_PARAMETER` for none, and nothing is written), and

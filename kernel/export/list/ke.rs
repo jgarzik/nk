@@ -113,6 +113,8 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     ),
     export!(Implemented, ke::kspin::KeAcquireInStackQueuedSpinLockForDpc),
     export!(Implemented, ke::kspin::KeReleaseInStackQueuedSpinLockForDpc),
+    export!(Implemented, ke::kspin::KeAcquireQueuedSpinLock),
+    export!(Implemented, ke::kspin::KeReleaseQueuedSpinLock),
     export!(Implemented, ke::kspin::KeGetEffectiveIrql),
     export!(Implemented, ke::smp::KeGetCurrentProcessorNumberEx),
     export!(Implemented, ke::smp::KeGetProcessorIndexFromNumber),

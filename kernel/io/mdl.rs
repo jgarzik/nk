@@ -832,3 +832,92 @@ pub unsafe extern "C" fn MmProbeAndLockProcessPages(
         unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(status) };
     }
 }
+
+/// [`MmAdvanceMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmadvancemdl):
+/// advance the start of `mdl`'s virtual memory range by `number_of_bytes`,
+/// unlocking any completely skipped pages and shifting the PFN array.
+///
+/// # Safety
+/// `mdl` is a live MDL.
+pub unsafe extern "C" fn MmAdvanceMdl(mdl: *mut MDL, number_of_bytes: u32) -> NTSTATUS {
+    if mdl.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        if number_of_bytes > (*mdl).ByteCount {
+            return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+        }
+        if number_of_bytes == 0 {
+            return STATUS_SUCCESS;
+        }
+        let old_pages = pages(mdl);
+        let new_offset_total = (*mdl).ByteOffset as usize + number_of_bytes as usize;
+        let skip_pages = new_offset_total / PAGE_SIZE;
+        let rem_offset = (new_offset_total % PAGE_SIZE) as u32;
+        let new_count = (*mdl).ByteCount - number_of_bytes;
+        let flags = (*mdl).MdlFlags;
+        let mapped_dynamic = flags & MDL_MAPPED_TO_SYSTEM_VA != 0
+            && flags & MDL_SOURCE_IS_NONPAGED_POOL == 0
+            && flags & (MDL_PARTIAL | MDL_PARTIAL_HAS_BEEN_MAPPED) != MDL_PARTIAL;
+
+        if skip_pages > 0 {
+            if mapped_dynamic {
+                unmap(mdl);
+            }
+            if flags & MDL_PAGES_LOCKED != 0 {
+                unlock_locked_pages(mdl, skip_pages.min(old_pages));
+            }
+            let keep_pages = old_pages.saturating_sub(skip_pages);
+            if keep_pages > 0 {
+                core::ptr::copy(pfns(mdl).add(skip_pages), pfns(mdl), keep_pages);
+            }
+            (*mdl).StartVa = (*mdl)
+                .StartVa
+                .cast::<u8>()
+                .wrapping_add(skip_pages * PAGE_SIZE)
+                .cast();
+            (*mdl).ByteOffset = rem_offset;
+            (*mdl).ByteCount = new_count;
+            if mapped_dynamic {
+                if new_count > 0 {
+                    let mapped = MmMapLockedPagesSpecifyCache(
+                        mdl,
+                        KERNEL_MODE,
+                        1, // MmCached
+                        core::ptr::null_mut(),
+                        0,
+                        0,
+                    );
+                    if mapped.is_null() {
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    }
+                } else {
+                    (*mdl).MappedSystemVa = core::ptr::null_mut();
+                    (*mdl).MdlFlags &= !(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED);
+                }
+            } else if flags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL) != 0
+                && !(*mdl).MappedSystemVa.is_null()
+            {
+                (*mdl).MappedSystemVa = (*mdl)
+                    .MappedSystemVa
+                    .cast::<u8>()
+                    .wrapping_add(number_of_bytes as usize)
+                    .cast();
+            }
+        } else {
+            (*mdl).ByteOffset = rem_offset;
+            (*mdl).ByteCount = new_count;
+            if flags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL) != 0
+                && !(*mdl).MappedSystemVa.is_null()
+            {
+                (*mdl).MappedSystemVa = (*mdl)
+                    .MappedSystemVa
+                    .cast::<u8>()
+                    .wrapping_add(number_of_bytes as usize)
+                    .cast();
+            }
+        }
+    }
+    STATUS_SUCCESS
+}

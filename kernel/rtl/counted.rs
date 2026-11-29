@@ -196,6 +196,55 @@ pub unsafe extern "C" fn RtlIntegerToUnicodeString(
     unsafe { from_narrow(string, text[..count].iter().copied(), false, &ANSI_1252) }
 }
 
+/// `RtlIntegerToUnicode`: format `value` in `base` (0 -> 10, 2, 8, 10, 16) as
+/// UTF-16 into `string`, whose capacity is `length` bytes (negative `length`
+/// requests zero-padding to `(-length) / 2` wide characters).
+///
+/// # Safety
+/// `string` points to writable storage for `length.unsigned_abs()` bytes.
+pub unsafe extern "C" fn RtlIntegerToUnicode(
+    value: u32,
+    base: u32,
+    length: i32,
+    string: *mut u16,
+) -> NTSTATUS {
+    if string.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some((text, count)) = convert::integer_text(value, base) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let (pad, byte_len) = if length < 0 {
+        (true, length.unsigned_abs() as usize)
+    } else {
+        (false, length as usize)
+    };
+    let max_chars = byte_len / 2;
+    if count > max_chars {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    // SAFETY: per the contract; we write at most `max_chars` wide units.
+    unsafe {
+        if pad {
+            let zeros = max_chars - count;
+            for i in 0..zeros {
+                string.add(i).write_unaligned(u16::from(b'0'));
+            }
+            for (i, &b) in text[..count].iter().enumerate() {
+                string.add(zeros + i).write_unaligned(u16::from(b));
+            }
+        } else {
+            for (i, &b) in text[..count].iter().enumerate() {
+                string.add(i).write_unaligned(u16::from(b));
+            }
+            if count < max_chars {
+                string.add(count).write_unaligned(0);
+            }
+        }
+    }
+    STATUS_SUCCESS
+}
+
 /// [`RtlUnicodeStringToInteger`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlunicodestringtointeger).
 /// What the page leaves open is stated in `nk_rtl::convert`.
 ///

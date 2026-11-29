@@ -1398,4 +1398,56 @@ pub unsafe extern "C" fn SeCaptureSecurityDescriptor(
     }
 }
 
+/// `SeSecurityAttributePresent`: return whether a token carries a named
+/// security attribute (`WIN://...` claim). NK tokens carry no custom security
+/// attributes, so this always returns `FALSE` (`0`).
+pub extern "C" fn SeSecurityAttributePresent(_token: *mut c_void, _name: *const c_void) -> u8 {
+    0
+}
+
+/// `SeQuerySecurityAttributesToken`: query named security attributes from a
+/// token. NK tokens carry none, so this writes `*return_length = 0` (when
+/// non-null) and returns `STATUS_NOT_FOUND`.
+///
+/// # Safety
+/// `return_length` is null or writable.
+pub unsafe extern "C" fn SeQuerySecurityAttributesToken(
+    _token: *mut c_void,
+    _attributes: *const c_void,
+    _number_of_attributes: u32,
+    _buffer: *mut c_void,
+    _length: u32,
+    return_length: *mut u32,
+) -> NTSTATUS {
+    const STATUS_NOT_FOUND: NTSTATUS = 0xC000_0225_u32 as NTSTATUS;
+    if !return_length.is_null() {
+        // SAFETY: per the contract, `return_length` is writable.
+        unsafe { return_length.write_unaligned(0) };
+    }
+    STATUS_NOT_FOUND
+}
+
+/// `SeQuerySecurityAttributesTokenAccessInformation`: query named security
+/// attributes from a `TOKEN_ACCESS_INFORMATION` snapshot. NK tokens carry no
+/// custom security attributes, so this writes `*return_length = 0` and returns
+/// `STATUS_NOT_FOUND`.
+///
+/// # Safety
+/// `return_length` is null or writable.
+pub unsafe extern "C" fn SeQuerySecurityAttributesTokenAccessInformation(
+    _access_info: *const c_void,
+    _attributes: *const c_void,
+    _number_of_attributes: u32,
+    _buffer: *mut c_void,
+    _length: u32,
+    return_length: *mut u32,
+) -> NTSTATUS {
+    const STATUS_NOT_FOUND: NTSTATUS = 0xC000_0225_u32 as NTSTATUS;
+    if !return_length.is_null() {
+        // SAFETY: per the contract, `return_length` is writable.
+        unsafe { return_length.write_unaligned(0) };
+    }
+    STATUS_NOT_FOUND
+}
+
 pub use crate::svc::zw::ZwSetSecurityObject;

@@ -8,6 +8,8 @@ use super::super::{Export, NT, State};
 
 trap_list!(
     FsRtlGetSectorSizeInformation,
+    FsRtlMdlRead,
+    FsRtlMdlReadComplete,
     FsRtlNotifyFullChangeDirectory,
     FsRtlOplockFsctrl,
     FsRtlPostPagingFileStackOverflow,

@@ -169,3 +169,38 @@ pub unsafe extern "C" fn IoWriteErrorLogEntry(packet: *mut c_void) {
         OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
     }
 }
+
+/// [`IoFreeErrorLogEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iofreeerrorlogentry):
+/// release an error-log packet allocated by [`IoAllocateErrorLogEntry`] without
+/// logging it.
+///
+/// # Safety
+/// `packet` is null or came from `IoAllocateErrorLogEntry` and has not been
+/// written or freed.
+pub unsafe extern "C" fn IoFreeErrorLogEntry(packet: *mut c_void) {
+    if packet.is_null() {
+        return;
+    }
+    // SAFETY: per the contract; header check turns a bad pointer into a named stop.
+    unsafe {
+        let entry = packet.cast::<ERROR_LOG_ENTRY>().sub(1);
+        if (*entry).Type != IO_TYPE_ERROR_LOG {
+            kd::bugcheck(format_args!(
+                "IoFreeErrorLogEntry: {packet:p} is not an error-log packet"
+            ));
+        }
+        let (device, driver) = ((*entry).DeviceObject, (*entry).DriverObject);
+        let total = (*entry).Size as u32;
+        (*entry).Type = 0;
+        if !device.is_null() {
+            ob::object::dereference(device.cast());
+        }
+        if !driver.is_null() {
+            ob::object::dereference(driver.cast());
+        }
+        if let Err(e) = pool::free(entry.cast()) {
+            kd::bugcheck(format_args!("freeing error-log packet {packet:p}: {e:?}"));
+        }
+        OUTSTANDING.fetch_sub(total, Ordering::AcqRel);
+    }
+}

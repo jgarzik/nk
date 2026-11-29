@@ -21,6 +21,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ob::security::ObReferenceSecurityDescriptor),
     export!(Implemented, ob::object::ObCreateObject),
     export!(Implemented, ob::object::ObCreateObjectType),
+    export!(Implemented, ob::object::ObGetObjectType),
     export!(Implemented, ob::object::ObInsertObject),
     export!(Implemented, ob::ObMakeTemporaryObject),
     export!(Implemented, ob::ObQueryNameString),

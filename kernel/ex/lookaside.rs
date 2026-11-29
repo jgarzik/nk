@@ -23,29 +23,28 @@ use crate::ke::seh::{self, Guard};
 use crate::mm::pool;
 use nk_ex::lookaside::{self, Fields};
 use nk_ntabi::ex::{
-    ALLOCATE_FUNCTION, FREE_FUNCTION, GENERAL_LOOKASIDE, LOOKASIDE_LIST_EX, NPAGED_LOOKASIDE_LIST,
-    PAGED_LOOKASIDE_LIST,
+    ALLOCATE_FUNCTION, FREE_FUNCTION, GENERAL_LOOKASIDE, GENERAL_LOOKASIDE_POOL, LOOKASIDE_LIST_EX,
+    NPAGED_LOOKASIDE_LIST, PAGED_LOOKASIDE_LIST,
 };
 use nk_ntabi::ke::LIST_ENTRY;
 
-/// Fill in a list that keeps nothing yet.
+/// Fill in a lookaside pool block (`0x60` bytes) that keeps nothing yet.
 ///
 /// # Safety
-/// `list` points to writable storage for a `GENERAL_LOOKASIDE` nothing
-/// else is using; the routines, where given, are callable as their
-/// types say.
-unsafe fn initialize(
-    list: *mut GENERAL_LOOKASIDE,
+/// `list` points to writable storage for a `GENERAL_LOOKASIDE_POOL` nothing
+/// else is using; the routines, where given, are callable as their types say.
+unsafe fn initialize_pool(
+    list: *mut GENERAL_LOOKASIDE_POOL,
     allocate: Option<ALLOCATE_FUNCTION>,
     free: Option<FREE_FUNCTION>,
     fields: Fields,
 ) {
-    // SAFETY: per the contract.
+    // SAFETY: per the contract. Only the `0x60`-byte `GENERAL_LOOKASIDE_POOL`
+    // prefix is zeroed so callers embedding context fields immediately after
+    // `LOOKASIDE_LIST_EX` (at `+0x60`) are never clobbered.
     unsafe {
-        // The counters, their `Last...` copies and `Future` start at
-        // zero, and so does an empty list head.
         list.cast::<u8>()
-            .write_bytes(0, size_of::<GENERAL_LOOKASIDE>());
+            .write_bytes(0, size_of::<GENERAL_LOOKASIDE_POOL>());
         (&raw mut (*list).Depth).write(fields.depth);
         (&raw mut (*list).MaximumDepth).write(fields.maximum_depth);
         (&raw mut (*list).Type).write(fields.pool_type);
@@ -58,6 +57,32 @@ unsafe fn initialize(
             Flink: entry,
             Blink: entry,
         });
+    }
+}
+
+/// Fill in a `GENERAL_LOOKASIDE` (`0x80` bytes) that keeps nothing yet.
+///
+/// # Safety
+/// `list` points to writable storage for a `GENERAL_LOOKASIDE` nothing
+/// else is using; the routines, where given, are callable as their
+/// types say.
+unsafe fn initialize(
+    list: *mut GENERAL_LOOKASIDE,
+    allocate: Option<ALLOCATE_FUNCTION>,
+    free: Option<FREE_FUNCTION>,
+    fields: Fields,
+) {
+    // SAFETY: `GENERAL_LOOKASIDE` has identical fields in its first `0x60`
+    // bytes to `GENERAL_LOOKASIDE_POOL`, followed by 32 bytes of alignment padding.
+    unsafe {
+        list.cast::<u8>()
+            .write_bytes(0, size_of::<GENERAL_LOOKASIDE>());
+        initialize_pool(
+            list.cast::<GENERAL_LOOKASIDE_POOL>(),
+            allocate,
+            free,
+            fields,
+        );
     }
 }
 
@@ -189,16 +214,19 @@ pub unsafe extern "C" fn ExInitializeLookasideListEx(
     };
     // SAFETY: per the contract. The routines' slots hold the driver's
     // routines, which take one argument more than the plain forms: the
-    // pool's ignore it, as Windows' do.
+    // pool's ignore it, as Windows' do. Only the 0x60-byte `L` member is written.
     unsafe {
-        initialize(list, None, None, fields);
+        let pool_list = &raw mut (*list).L;
+        initialize_pool(pool_list, None, None, fields);
         if !allocate.is_null() {
-            (&raw mut (*list).Allocate)
+            (&raw mut (*pool_list).Allocate)
                 .cast::<*const c_void>()
                 .write(allocate);
         }
         if !free.is_null() {
-            (&raw mut (*list).Free).cast::<*const c_void>().write(free);
+            (&raw mut (*pool_list).Free)
+                .cast::<*const c_void>()
+                .write(free);
         }
     }
     STATUS_SUCCESS
@@ -214,8 +242,8 @@ pub unsafe extern "C" fn ExDeleteLookasideListEx(list: *mut LOOKASIDE_LIST_EX) {
     // SAFETY: per the contract. As `delete`, with the list as the
     // routine's second argument.
     unsafe {
-        let free = (&raw const (*list).Free).cast::<usize>().read();
-        let mut entry = slist::ExpInterlockedFlushSList(&raw mut (*list).ListHead);
+        let free = (&raw const (*list).L.Free).cast::<usize>().read();
+        let mut entry = slist::ExpInterlockedFlushSList(&raw mut (*list).L.ListHead);
         while !entry.is_null() {
             let next = (&raw const (*entry).Next).read();
             seh::call(free, [entry.addr(), list.addr(), 0, 0], &Guard::Nothing);

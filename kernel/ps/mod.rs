@@ -776,6 +776,47 @@ pub extern "C" fn PsGetHostSilo() -> *mut c_void {
     core::ptr::null_mut()
 }
 
+/// `PsQueryProcessAttributesByToken`: report whether a token belongs to a
+/// packaged or AppContainer process. NK runs no UWP/AppContainer processes, so
+/// both optional outputs are cleared to `FALSE` (`0`).
+///
+/// # Safety
+/// `is_packaged` and `is_app_container` are null or writable `BOOLEAN` pointers.
+pub unsafe extern "C" fn PsQueryProcessAttributesByToken(
+    _token: *mut c_void,
+    is_packaged: *mut u8,
+    is_app_container: *mut u8,
+) -> nk_ntabi::status::NTSTATUS {
+    // SAFETY: per the contract, non-null output pointers are writable.
+    unsafe {
+        if !is_packaged.is_null() {
+            is_packaged.write(0);
+        }
+        if !is_app_container.is_null() {
+            is_app_container.write(0);
+        }
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `PsGetEffectiveContainerId`: return the 16-byte container GUID for a thread.
+/// NK runs in the host silo with no containers, so this writes `GUID_NULL`.
+///
+/// # Safety
+/// `container_id` must be non-null and writable for 16 bytes.
+pub unsafe extern "C" fn PsGetEffectiveContainerId(
+    _flags: u32,
+    _thread: *mut c_void,
+    container_id: *mut [u8; 16],
+) -> nk_ntabi::status::NTSTATUS {
+    if container_id.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract, `container_id` is writable for 16 bytes.
+    unsafe { container_id.write_unaligned([0u8; 16]) };
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
 pub use crate::svc::zw::{
     ZwAlertThread, ZwClose, ZwOpenProcess, ZwOpenThread, ZwSetInformationThread,
 };

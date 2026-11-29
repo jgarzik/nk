@@ -662,7 +662,10 @@ is a driver's kind of lock too: one for the whole system, taken by
 be a guard and has no rank. It is held at `DISPATCH_LEVEL`. NK takes
 none of its ranked locks while holding it, except through what the
 driver's routine calls; the cancel routine of a cancel-safe queue
-releases it before it takes the queue's lock.
+releases it before it takes the queue's lock. System queued spin locks
+(`KeAcquireQueuedSpinLock`, `ke::kspin::QUEUED_LOCKS`, with
+`LockQueueIoCancelLock` sharing `CANCEL_LOCK`) are the same kind of
+driver lock: held at `DISPATCH_LEVEL` with no rank.
 
 A reader/writer spin lock (`EX_SPIN_LOCK`, `kernel/ex/spinlock.rs`) is
 a driver's lock of the same kind: a `LONG` with Windows' bits, changed

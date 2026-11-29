@@ -418,6 +418,47 @@ pub unsafe extern "C" fn ExAcquireResourceSharedLite(resource: *mut ERESOURCE, w
     u8::from(unsafe { acquire(resource, wait != 0, Some(Shared::Plain)) })
 }
 
+/// [`ExEnterCriticalRegionAndAcquireResourceExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exentercriticalregionandacquireresourceexclusive):
+/// enter a critical region, acquire `resource` exclusively (waiting), and
+/// return the calling thread (`KTHREAD`).
+///
+/// # Safety
+/// As `ExAcquireResourceExclusiveLite`.
+pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive(
+    resource: *mut ERESOURCE,
+) -> *mut core::ffi::c_void {
+    crate::ke::mutex::KeEnterCriticalRegion();
+    // SAFETY: per the contract.
+    unsafe { acquire(resource, true, None) };
+    thread::current().cast()
+}
+
+/// [`ExEnterCriticalRegionAndAcquireResourceShared`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exentercriticalregionandacquireresourceshared):
+/// enter a critical region, acquire `resource` shared (waiting), and return
+/// the calling thread (`KTHREAD`).
+///
+/// # Safety
+/// As `ExAcquireResourceExclusiveLite`.
+pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
+    resource: *mut ERESOURCE,
+) -> *mut core::ffi::c_void {
+    crate::ke::mutex::KeEnterCriticalRegion();
+    // SAFETY: per the contract.
+    unsafe { acquire(resource, true, Some(Shared::Plain)) };
+    thread::current().cast()
+}
+
+/// [`ExReleaseResourceAndLeaveCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourceandleavecriticalregion):
+/// release `resource` and leave the critical region entered with it.
+///
+/// # Safety
+/// `resource` points to an initialised `ERESOURCE` owned by the caller.
+pub unsafe extern "C" fn ExReleaseResourceAndLeaveCriticalRegion(resource: *mut ERESOURCE) {
+    // SAFETY: per the contract.
+    unsafe { ExReleaseResourceLite(resource) };
+    crate::ke::mutex::KeLeaveCriticalRegion();
+}
+
 /// [`ExAcquireSharedStarveExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquiresharedstarveexclusive).
 ///
 /// # Safety

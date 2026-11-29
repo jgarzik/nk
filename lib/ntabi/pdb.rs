@@ -839,6 +839,7 @@ fn process_matches_the_kernel() {
     assert_eq!(PEB, field("Peb"));
     assert_eq!(OBJECT_TABLE, field("ObjectTable"));
     assert_eq!(ACTIVE_THREADS, field("ActiveThreads"));
+    assert_eq!(EXIT_TIME, field("ExitTime"));
     assert_eq!(EXIT_STATUS, field("ExitStatus"));
     assert_eq!(VAD_ROOT, field("VadRoot"));
     assert_eq!(SESSION, field("Session"));
@@ -1470,7 +1471,10 @@ fn filter_callbacks_match_the_kernel() {
 
 #[test]
 fn lists_match_the_kernel() {
-    use crate::ex::{GENERAL_LOOKASIDE, NPAGED_LOOKASIDE_LIST, PAGED_LOOKASIDE_LIST, SLIST_HEADER};
+    use crate::ex::{
+        GENERAL_LOOKASIDE, LOOKASIDE_LIST_EX, NPAGED_LOOKASIDE_LIST, PAGED_LOOKASIDE_LIST,
+        SLIST_HEADER,
+    };
     use core::mem::{offset_of, size_of};
     let Some(types) = kernel_types() else { return };
     let header = types.layout("_SLIST_HEADER").expect("_SLIST_HEADER");
@@ -1523,6 +1527,14 @@ fn lists_match_the_kernel() {
         assert_eq!(size, layout.size as usize, "{name}");
         assert_eq!(l, offset(&layout, name, "L"));
     }
+    let ex_layout = types
+        .layout("_LOOKASIDE_LIST_EX")
+        .expect("_LOOKASIDE_LIST_EX");
+    assert_eq!(
+        size_of::<LOOKASIDE_LIST_EX>(),
+        ex_layout.size as usize,
+        "_LOOKASIDE_LIST_EX"
+    );
 }
 
 #[test]

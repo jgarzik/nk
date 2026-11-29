@@ -175,6 +175,52 @@ pub fn init() -> Result<(), &'static str> {
     {
         return Err(NO_MEMORY);
     }
+    // `\FileSystem\Filters` is created by Windows' `IoInitSystem` before
+    // boot-start drivers run (`fltmgr.sys` creates `\FileSystem\Filters\FltMgr`).
+    {
+        let leaf_name = wide("Filters");
+        let path = wide("\\FileSystem\\Filters");
+        let body = object::create_named(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE, &leaf_name)
+            .ok_or(NO_MEMORY)?;
+        let mut ns = NAMESPACE.lock();
+        let parent_dir = ns
+            .tree
+            .lookup(None, &wide("\\FileSystem"), OPTIONS)
+            .ok()
+            .and_then(|outcome| match outcome.found {
+                Found::Directory(d) => Some(directory(&ns, d)),
+                _ => None,
+            })
+            .unwrap_or(root);
+        let dir = ns
+            .tree
+            .create_directory(None, &path, OPTIONS)
+            .map_err(|_| NO_MEMORY)?;
+        if !record(&mut ns, dir, body) {
+            return Err(NO_MEMORY);
+        }
+        // SAFETY: permanent directory object just created and entered under `\FileSystem`.
+        unsafe {
+            object::set_permanent(body, true);
+            object::entered(body, parent_dir);
+        }
+    }
+    // Standard Windows memory-condition notification events in `\KernelObjects`
+    // (created by `MmInitSystem`; opened by `tcpip.sys` and other kernel drivers).
+    for (path, signaled) in [
+        ("\\KernelObjects\\LowMemoryCondition", 0u8),
+        ("\\KernelObjects\\HighMemoryCondition", 1u8),
+        ("\\KernelObjects\\LowPagedPoolCondition", 0u8),
+        ("\\KernelObjects\\HighPagedPoolCondition", 1u8),
+        ("\\KernelObjects\\LowNonPagedPoolCondition", 0u8),
+        ("\\KernelObjects\\HighNonPagedPoolCondition", 1u8),
+    ] {
+        let (body, _) =
+            create_event(None, &wide(path), true, false, 0, signaled).map_err(|_| NO_MEMORY)?;
+        // SAFETY: release the creating reference; the permanent namespace entry
+        // holds the event alive.
+        unsafe { object::dereference(body) };
+    }
     match insert_link(&wide("\\DosDevices"), &wide("\\??")) {
         STATUS_SUCCESS => Ok(()),
         _ => Err(NO_MEMORY),

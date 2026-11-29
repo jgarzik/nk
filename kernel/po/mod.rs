@@ -166,6 +166,11 @@ const SYSTEM_POWER_LOGGING_ENTRY: i32 = 24;
 /// has an always-on, always-connected low-power idle state.
 const PLATFORM_INFORMATION: i32 = 66;
 
+/// `POWER_INFORMATION_LEVEL` `PdcInvocation`: Power Dependency Coordinator
+/// activation request (Modern Standby / AOAC). NK has no PDC or low-power idle
+/// state, so this returns `STATUS_NOT_SUPPORTED`.
+const PDC_INVOCATION: i32 = 67;
+
 /// `POWER_INFORMATION_LEVEL` `FirmwareTableInformationRegistered`: the
 /// firmware's tables can be read now, so what the power manager takes
 /// from them is to be read again.
@@ -284,7 +289,7 @@ pub unsafe extern "C" fn NtPowerInformation(
             }
             STATUS_SUCCESS
         }
-        QUERY_POTENTIAL_DRIPS_CONSTRAINT => STATUS_NOT_SUPPORTED,
+        PDC_INVOCATION | QUERY_POTENTIAL_DRIPS_CONSTRAINT => STATUS_NOT_SUPPORTED,
         INTERNAL => {
             if input_length < 8 {
                 return STATUS_INVALID_PARAMETER;

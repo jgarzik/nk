@@ -118,10 +118,36 @@ pub struct NPAGED_LOOKASIDE_LIST {
     pub L: GENERAL_LOOKASIDE,
 }
 
-/// `LOOKASIDE_LIST_EX`: the same block, whose routines take the list
-/// too (`AllocateEx(PoolType, NumberOfBytes, Tag, Lookaside)`,
-/// `FreeEx(Buffer, Lookaside)`) in the slots of `Allocate` and `Free`.
-pub type LOOKASIDE_LIST_EX = GENERAL_LOOKASIDE;
+/// `GENERAL_LOOKASIDE_POOL`: the 96-byte (`0x60`) non-cache-line-padded
+/// lookaside list embedded in `LOOKASIDE_LIST_EX`. Drivers embed trailing
+/// context fields immediately at offset `0x60` (e.g. `tcpip.sys`), so
+/// `ExInitializeLookasideListEx` must not touch bytes at or past `0x60`.
+#[repr(C, align(16))]
+pub struct GENERAL_LOOKASIDE_POOL {
+    pub ListHead: SLIST_HEADER,
+    pub Depth: u16,
+    pub MaximumDepth: u16,
+    pub TotalAllocates: u32,
+    pub AllocateMisses: u32,
+    pub TotalFrees: u32,
+    pub FreeMisses: u32,
+    pub Type: u32,
+    pub Tag: u32,
+    pub Size: u32,
+    pub Allocate: Option<ALLOCATE_FUNCTION>,
+    pub Free: Option<FREE_FUNCTION>,
+    pub ListEntry: LIST_ENTRY,
+    pub LastTotalAllocates: u32,
+    pub LastAllocateMisses: u32,
+    pub Future: [u32; 2],
+}
+
+/// `LOOKASIDE_LIST_EX`: 96-byte (`0x60`) lookaside list whose `AllocateEx` and
+/// `FreeEx` routines receive the list pointer as an extra parameter.
+#[repr(C)]
+pub struct LOOKASIDE_LIST_EX {
+    pub L: GENERAL_LOOKASIDE_POOL,
+}
 
 /// `OWNER_ENTRY`: one owner of a resource. `Bits` is three flag bits
 /// and, from bit 3, `OwnerCount`; in the first entry of an owner table
@@ -267,6 +293,9 @@ const _: () = {
     assert!(offset_of!(GENERAL_LOOKASIDE, Future) == 0x58);
     assert!(size_of::<PAGED_LOOKASIDE_LIST>() == 0x80);
     assert!(size_of::<NPAGED_LOOKASIDE_LIST>() == 0x80);
+    assert!(size_of::<GENERAL_LOOKASIDE_POOL>() == 0x60);
+    assert!(size_of::<LOOKASIDE_LIST_EX>() == 0x60);
+    assert!(offset_of!(LOOKASIDE_LIST_EX, L) == 0);
 
     assert!(size_of::<OWNER_ENTRY>() == 0x10);
     assert!(offset_of!(OWNER_ENTRY, Bits) == 0x08);

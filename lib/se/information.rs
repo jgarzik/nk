@@ -196,7 +196,9 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     const HASH_SIZE: usize = 272;
     let sid_count = 1 + token.groups.len();
     let hash_off = HDR_SIZE;
-    let attrs_off = hash_off + HASH_SIZE;
+    let restricted_hash_off = hash_off + HASH_SIZE;
+    let caps_hash_off = restricted_hash_off + HASH_SIZE;
+    let attrs_off = caps_hash_off + HASH_SIZE;
     let priv_off = attrs_off + sid_count * 16;
     let priv_len = 4 + token.privileges.len() * 12;
     let sids_off = (priv_off + priv_len + 7) & !7;
@@ -206,7 +208,7 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     let mut block = Vec::with_capacity(sids_off + sids_len);
     // TOKEN_ACCESS_INFORMATION (88 bytes)
     block.extend((base + hash_off as u64).to_le_bytes()); // SidHash @ 0
-    block.extend(0u64.to_le_bytes()); // RestrictedSidHash @ 8
+    block.extend((base + restricted_hash_off as u64).to_le_bytes()); // RestrictedSidHash @ 8
     block.extend((base + priv_off as u64).to_le_bytes()); // Privileges @ 16
     block.extend(token.authentication_id.to_le_bytes()); // AuthenticationId @ 24
     block.extend((token.token_type as u32).to_le_bytes()); // TokenType @ 32
@@ -214,13 +216,22 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     block.extend(0u32.to_le_bytes()); // MandatoryPolicy @ 40
     block.extend(0u32.to_le_bytes()); // Flags @ 44
     block.extend(0u64.to_le_bytes()); // AppContainerNumber @ 48 + pad
-    block.extend([0u8; 32]); // PackageSid, CapabilitiesHash, TrustLevelSid, SecurityAttributes
+    block.extend(0u64.to_le_bytes()); // PackageSid @ 56
+    block.extend((base + caps_hash_off as u64).to_le_bytes()); // CapabilitiesHash @ 64
+    block.extend(0u64.to_le_bytes()); // TrustLevelSid @ 72
+    block.extend(0u64.to_le_bytes()); // SecurityAttributes @ 80
     debug_assert_eq!(block.len(), hash_off);
 
-    // SID_AND_ATTRIBUTES_HASH (272 bytes)
+    // SidHash: SID_AND_ATTRIBUTES_HASH (272 bytes)
     block.extend((sid_count as u64).to_le_bytes()); // SidCount + pad
     block.extend((base + attrs_off as u64).to_le_bytes()); // SidAttr
     block.extend([0u8; 256]); // Hash
+    debug_assert_eq!(block.len(), restricted_hash_off);
+
+    // RestrictedSidHash (empty, 272 bytes) and CapabilitiesHash (empty, 272 bytes)
+    block.extend([0u8; HASH_SIZE]);
+    debug_assert_eq!(block.len(), caps_hash_off);
+    block.extend([0u8; HASH_SIZE]);
     debug_assert_eq!(block.len(), attrs_off);
 
     // SID_AND_ATTRIBUTES array: user first, then groups.
@@ -470,14 +481,25 @@ mod tests {
         let token = Token::system();
         let data = block(&token, TOKEN_ACCESS_INFORMATION_CLASS);
         assert_eq!(u64_at(&data, 0), BASE + 88, "SidHash");
-        assert_eq!(u64_at(&data, 8), 0, "RestrictedSidHash");
+        let restricted = u64_at(&data, 8);
+        assert!(
+            restricted >= BASE && restricted < BASE + data.len() as u64,
+            "RestrictedSidHash"
+        );
+        assert_eq!(u32_at(&data, (restricted - BASE) as usize), 0);
+        let caps = u64_at(&data, 64);
+        assert!(
+            caps >= BASE && caps < BASE + data.len() as u64,
+            "CapabilitiesHash"
+        );
+        assert_eq!(u32_at(&data, (caps - BASE) as usize), 0);
         assert_eq!(u64_at(&data, 24), token.authentication_id);
         assert_eq!(u32_at(&data, 32), token.token_type as u32);
         assert_eq!(u32_at(&data, 88), 1 + token.groups.len() as u32);
-        assert_eq!(u64_at(&data, 96), BASE + 360, "SidAttr");
+        let attrs_off = (u64_at(&data, 96) - BASE) as usize;
         let priv_off = (u64_at(&data, 16) - BASE) as usize;
         assert_eq!(u32_at(&data, priv_off), token.privileges.len() as u32);
-        let user_off = (u64_at(&data, 360) - BASE) as usize;
+        let user_off = (u64_at(&data, attrs_off) - BASE) as usize;
         assert_eq!(&data[user_off..user_off + LOCAL_SYSTEM.len()], LOCAL_SYSTEM);
     }
 

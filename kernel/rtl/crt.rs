@@ -585,3 +585,13 @@ pub unsafe extern "C" fn _wtoi(mut s: *const u16) -> i32 {
         signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 }
+
+/// [`towlower`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/tolower-tolower-towlower-tolower-l-towlower-l):
+/// convert an uppercase wide character to lowercase in the C locale.
+pub extern "C" fn towlower(c: u16) -> u16 {
+    if (u16::from(b'A')..=u16::from(b'Z')).contains(&c) {
+        c + 32
+    } else {
+        c
+    }
+}

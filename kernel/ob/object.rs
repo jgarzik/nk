@@ -1008,6 +1008,20 @@ pub unsafe fn type_of(body: *mut u8) -> &'static ObjectType {
     }
 }
 
+/// [`ObGetObjectType`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obgetobjecttype):
+/// return the `OBJECT_TYPE` pointer of a live kernel object.
+///
+/// # Safety
+/// `object` is a live object body created by the object manager.
+pub unsafe extern "C" fn ObGetObjectType(object: *mut c_void) -> *const OBJECT_TYPE {
+    if object.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: per the contract.
+    let ty = unsafe { type_of(object.cast()) };
+    &raw const ty.0
+}
+
 /// Take a reference. Returns the new count.
 ///
 /// # Safety
