@@ -1620,6 +1620,13 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
         );
         return;
     }
+    if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\locale.nls").is_err() {
+        r.skip(
+            "user.net.winsock",
+            format_args!("locale.nls not staged (run tools/extract_winvm_data.py)"),
+        );
+        return;
+    }
 
     let done_path: alloc::vec::Vec<u16> =
         "\\BaseNamedObjects\\NkWinsockDone".encode_utf16().collect();
