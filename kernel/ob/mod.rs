@@ -175,6 +175,52 @@ pub fn init() -> Result<(), &'static str> {
     {
         return Err(NO_MEMORY);
     }
+    // `\FileSystem\Filters` is created by Windows' `IoInitSystem` before
+    // boot-start drivers run (`fltmgr.sys` creates `\FileSystem\Filters\FltMgr`).
+    {
+        let leaf_name = wide("Filters");
+        let path = wide("\\FileSystem\\Filters");
+        let body = object::create_named(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE, &leaf_name)
+            .ok_or(NO_MEMORY)?;
+        let mut ns = NAMESPACE.lock();
+        let parent_dir = ns
+            .tree
+            .lookup(None, &wide("\\FileSystem"), OPTIONS)
+            .ok()
+            .and_then(|outcome| match outcome.found {
+                Found::Directory(d) => Some(directory(&ns, d)),
+                _ => None,
+            })
+            .unwrap_or(root);
+        let dir = ns
+            .tree
+            .create_directory(None, &path, OPTIONS)
+            .map_err(|_| NO_MEMORY)?;
+        if !record(&mut ns, dir, body) {
+            return Err(NO_MEMORY);
+        }
+        // SAFETY: permanent directory object just created and entered under `\FileSystem`.
+        unsafe {
+            object::set_permanent(body, true);
+            object::entered(body, parent_dir);
+        }
+    }
+    // Standard Windows memory-condition notification events in `\KernelObjects`
+    // (created by `MmInitSystem`; opened by `tcpip.sys` and other kernel drivers).
+    for (path, signaled) in [
+        ("\\KernelObjects\\LowMemoryCondition", 0u8),
+        ("\\KernelObjects\\HighMemoryCondition", 1u8),
+        ("\\KernelObjects\\LowPagedPoolCondition", 0u8),
+        ("\\KernelObjects\\HighPagedPoolCondition", 1u8),
+        ("\\KernelObjects\\LowNonPagedPoolCondition", 0u8),
+        ("\\KernelObjects\\HighNonPagedPoolCondition", 1u8),
+    ] {
+        let (body, _) =
+            create_event(None, &wide(path), true, false, 0, signaled).map_err(|_| NO_MEMORY)?;
+        // SAFETY: release the creating reference; the permanent namespace entry
+        // holds the event alive.
+        unsafe { object::dereference(body) };
+    }
     match insert_link(&wide("\\DosDevices"), &wide("\\??")) {
         STATUS_SUCCESS => Ok(()),
         _ => Err(NO_MEMORY),
@@ -897,6 +943,226 @@ pub unsafe fn make_temporary(body: *mut u8) {
             delete_name_check(body);
         } else {
             delete_object_name_check(body);
+        }
+    }
+}
+
+/// [`ObMakeTemporaryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obmaketemporaryobject):
+/// clear the permanent flag on `object` and remove its name if no handles are
+/// open to it.
+///
+/// # Safety
+/// `object` is null or a live referenced object.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn ObMakeTemporaryObject(object: *mut core::ffi::c_void) {
+    if !object.is_null() {
+        // SAFETY: per the contract.
+        unsafe { make_temporary(object.cast()) };
+    }
+}
+
+/// [`ObReferenceObjectByName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyname):
+/// look up an object in the kernel namespace by its full path and return a
+/// referenced pointer to it.
+///
+/// # Safety
+/// `object_name` points to a readable `UNICODE_STRING`; `object_type` is null
+/// or a valid `OBJECT_TYPE`; `object` is writable.
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub unsafe extern "C" fn ObReferenceObjectByName(
+    object_name: *const UNICODE_STRING,
+    attributes: u32,
+    _access_state: *mut core::ffi::c_void,
+    desired_access: u32,
+    object_type: *const object::ObjectType,
+    access_mode: i8,
+    parse_context: *mut core::ffi::c_void,
+    object: *mut *mut core::ffi::c_void,
+) -> NTSTATUS {
+    if object_name.is_null() || object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe { object.write_unaligned(core::ptr::null_mut()) };
+    // SAFETY: per the contract.
+    let name = unsafe { crate::rtl::copy_unicode(object_name) };
+    if name.is_empty() {
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+    // SAFETY: driver-passed `OBJECT_TYPE` pointers are static or leaked.
+    let expected = (!object_type.is_null()).then(|| unsafe { &*object_type });
+    // SAFETY: per the contract.
+    let (found, _granted) = match unsafe {
+        open_by_name(
+            core::ptr::null_mut(),
+            &name,
+            attributes,
+            expected,
+            desired_access,
+            access_mode,
+            parse_context,
+        )
+    } {
+        Ok(res) => res,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract; transfer the reference out to `*object`.
+    unsafe { object.write_unaligned(found.into_raw().cast()) };
+    STATUS_SUCCESS
+}
+
+/// Build the full namespace path of `body` (e.g. `\Device\Foo`), or `None` if
+/// `body` is unnamed.
+///
+/// # Safety
+/// `body` is a live referenced object.
+pub unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
+    // SAFETY: per the contract.
+    let ty = unsafe { object::type_of(body) };
+    if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
+        // SAFETY: `body` is a live `FILE_OBJECT`.
+        let (dev, file_name) = unsafe {
+            let fo = body.cast::<nk_ntabi::io::FILE_OBJECT>();
+            let dev = (&raw const (*fo).DeviceObject).read().cast::<u8>();
+            let fname = crate::rtl::copy_unicode(&raw const (*fo).FileName);
+            (dev, fname)
+        };
+        let mut out = if !dev.is_null() {
+            // SAFETY: `DeviceObject` is kept alive by the `FILE_OBJECT`.
+            unsafe { query_name(dev) }.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !file_name.is_empty() {
+            if !out.is_empty() && file_name.first() != Some(&u16::from(b'\\')) {
+                out.push(u16::from(b'\\'));
+            }
+            out.extend_from_slice(&file_name);
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+
+    let ns = NAMESPACE.read();
+    if body == ns.root.0 {
+        return Some(alloc::vec![u16::from(b'\\')]);
+    }
+    // Walk `OBJECT_HEADER_NAME_INFO.Directory` up to the root directory.
+    let mut parts: Vec<Vec<u16>> = Vec::new();
+    let mut cur = body;
+    let mut depth = 0usize;
+    while depth < 64 {
+        depth += 1;
+        // SAFETY: `cur` is live (initially caller's ref, then directory refs held under namespace lock).
+        let info = unsafe { object::name_info(cur) };
+        if info.is_null() {
+            break;
+        }
+        // SAFETY: `info` is valid for named objects.
+        let (dir, comp) = unsafe {
+            let dir = (&raw const (*info).Directory).read().cast::<u8>();
+            let comp = crate::rtl::copy_unicode(&raw const (*info).Name);
+            (dir, comp)
+        };
+        if dir.is_null() || comp.is_empty() {
+            break;
+        }
+        parts.push(comp);
+        if dir == ns.root.0 {
+            break;
+        }
+        cur = dir;
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut full = Vec::new();
+    for comp in parts.iter().rev() {
+        full.push(u16::from(b'\\'));
+        full.extend_from_slice(comp);
+    }
+    Some(full)
+}
+
+/// [`ObQueryNameString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obquerynamestring):
+/// format the full namespace path of `object` into an `OBJECT_NAME_INFORMATION`
+/// buffer (`UNICODE_STRING` followed by NUL-terminated UTF-16 characters).
+///
+/// # Safety
+/// `object` is a live referenced object; `object_name_info` is null or writable
+/// for `length` bytes; `return_length` is writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn ObQueryNameString(
+    object: *mut core::ffi::c_void,
+    object_name_info: *mut core::ffi::c_void,
+    length: u32,
+    return_length: *mut u32,
+) -> NTSTATUS {
+    if object.is_null() || return_length.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let body = object.cast::<u8>();
+    // SAFETY: per the contract.
+    if let Some(query_proc) = unsafe { object::type_of(body).query_name_procedure() } {
+        // SAFETY: per the contract; `has_object_name` indicates whether the
+        // object carries a namespace name.
+        let has_name = u8::from(unsafe { object::has_name(body) });
+        // SAFETY: type's `QueryNameProcedure`.
+        return unsafe {
+            query_proc(
+                object,
+                has_name,
+                object_name_info,
+                length,
+                return_length,
+                nk_ntabi::io::KERNEL_MODE,
+            )
+        };
+    }
+    // SAFETY: per the contract.
+    let name = unsafe { query_name(body) };
+    let hdr_size = size_of::<UNICODE_STRING>();
+    match name {
+        None => {
+            let needed = hdr_size as u32;
+            // SAFETY: per the contract.
+            unsafe { return_length.write_unaligned(needed) };
+            if length < needed || object_name_info.is_null() {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: `object_name_info` has at least `hdr_size` bytes.
+            unsafe {
+                object_name_info
+                    .cast::<UNICODE_STRING>()
+                    .write_unaligned(UNICODE_STRING {
+                        Length: 0,
+                        MaximumLength: 0,
+                        Buffer: core::ptr::null_mut(),
+                    });
+            }
+            STATUS_SUCCESS
+        }
+        Some(units) => {
+            let byte_len = units.len() * 2;
+            let needed = (hdr_size + byte_len + 2) as u32;
+            // SAFETY: per the contract.
+            unsafe { return_length.write_unaligned(needed) };
+            if length < needed || object_name_info.is_null() {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: `object_name_info` has at least `needed` writable bytes.
+            unsafe {
+                let buf = object_name_info.cast::<u8>().add(hdr_size).cast::<u16>();
+                buf.copy_from_nonoverlapping(units.as_ptr(), units.len());
+                buf.add(units.len()).write(0);
+                object_name_info
+                    .cast::<UNICODE_STRING>()
+                    .write_unaligned(UNICODE_STRING {
+                        Length: byte_len as u16,
+                        MaximumLength: (byte_len + 2) as u16,
+                        Buffer: buf,
+                    });
+            }
+            STATUS_SUCCESS
         }
     }
 }

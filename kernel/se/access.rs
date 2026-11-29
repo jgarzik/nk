@@ -12,12 +12,12 @@ use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::ob::GENERIC_MAPPING;
 use nk_ntabi::se::{
     ACCESS_STATE, AUX_ACCESS_DATA, INITIAL_PRIVILEGE_COUNT, LUID, LUID_AND_ATTRIBUTES,
-    PRIVILEGE_SET, SECURITY_SUBJECT_CONTEXT,
+    PRIVILEGE_SET, SECURITY_SUBJECT_CONTEXT, TOKEN_ACCESS_INFORMATION,
 };
 use nk_ntabi::status::*;
 use nk_se::access::{GenericMapping, Outcome, Request, Status, access_check};
 use nk_se::privilege::{privilege_check, single_privilege_check};
-use nk_se::token::{Luid, Privilege, SE_PRIVILEGE_USED_FOR_ACCESS};
+use nk_se::token::{Luid, Privilege, SE_PRIVILEGE_USED_FOR_ACCESS, Token};
 
 /// Pool tag of privilege sets, Windows' own (`SePr`).
 const TAG_PRIVILEGES: u32 = u32::from_le_bytes(*b"SePr");
@@ -171,6 +171,227 @@ pub unsafe extern "C" fn SeAccessCheck(
             privileges.write_unaligned(privilege_set(&used));
         }
         1
+    }
+}
+
+/// [`RtlMapGenericMask`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlmapgenericmask):
+/// replace generic access rights in `*access_mask` using `mapping`.
+///
+/// # Safety
+/// `access_mask` is writable; `mapping` points to a `GENERIC_MAPPING`.
+pub unsafe extern "C" fn RtlMapGenericMask(access_mask: *mut u32, mapping: *const GENERIC_MAPPING) {
+    if access_mask.is_null() || mapping.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let mask = access_mask.read_unaligned();
+        let map = mapping_of(mapping);
+        access_mask.write_unaligned(nk_se::access::map_generic(mask, &map));
+    }
+}
+
+/// Shared access check helper for `SeAccessCheckFromState` and
+/// `SeAccessCheckFromStateEx`.
+///
+/// # Safety
+/// Same pointer validity contracts as `SeAccessCheck`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn access_check_with_token(
+    sd: *mut c_void,
+    tok: Option<&Token>,
+    restricted: Option<&Token>,
+    impersonation: Option<u32>,
+    desired: u32,
+    previously_granted: u32,
+    privileges: *mut *mut PRIVILEGE_SET,
+    mapping: *const GENERIC_MAPPING,
+    access_mode: i8,
+    granted: *mut u32,
+    status: *mut NTSTATUS,
+) -> u8 {
+    // SAFETY: per the contract.
+    unsafe {
+        granted.write_unaligned(0);
+        status.write_unaligned(STATUS_ACCESS_DENIED);
+        if !privileges.is_null() {
+            privileges.write_unaligned(core::ptr::null_mut());
+        }
+        let Some(tok) = tok else {
+            return 0;
+        };
+        let kernel_mode = access_mode == KERNEL_MODE;
+        let copies = if kernel_mode {
+            Copies::empty()
+        } else if sd.is_null() {
+            return 0;
+        } else {
+            match Copies::of(sd.cast()) {
+                Some(copies) => copies,
+                None => {
+                    status.write_unaligned(STATUS_INSUFFICIENT_RESOURCES);
+                    return 0;
+                }
+            }
+        };
+        let map = mapping_of(mapping);
+        let Outcome {
+            granted: mut rights,
+            status: mut outcome,
+            privileges: used,
+        } = access_check(&Request {
+            token: tok,
+            impersonation_level: impersonation,
+            descriptor: &copies.parts(),
+            desired,
+            previously_granted,
+            mapping: map,
+            kernel_mode,
+        });
+        if outcome == Status::Success
+            && let Some(r_tok) = restricted
+        {
+            let r_out = access_check(&Request {
+                token: r_tok,
+                impersonation_level: impersonation,
+                descriptor: &copies.parts(),
+                desired,
+                previously_granted,
+                mapping: map,
+                kernel_mode,
+            });
+            if r_out.status != Status::Success {
+                rights = 0;
+                outcome = r_out.status;
+            } else {
+                rights &= r_out.granted;
+                if rights == 0 && (desired != 0 || previously_granted != 0) {
+                    outcome = Status::AccessDenied;
+                }
+            }
+        }
+        granted.write_unaligned(rights);
+        status.write_unaligned(match outcome {
+            Status::Success => STATUS_SUCCESS,
+            Status::AccessDenied => STATUS_ACCESS_DENIED,
+            Status::PrivilegeNotHeld => STATUS_PRIVILEGE_NOT_HELD,
+            Status::BadImpersonationLevel => STATUS_BAD_IMPERSONATION_LEVEL,
+        });
+        if outcome != Status::Success {
+            return 0;
+        }
+        if !privileges.is_null() && !used.is_empty() {
+            privileges.write_unaligned(privilege_set(&used));
+        }
+        1
+    }
+}
+
+/// [`SeAccessCheckFromState`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seaccesscheckfromstate):
+/// perform an access check using `TOKEN_ACCESS_INFORMATION` snapshots rather
+/// than a captured subject context.
+///
+/// # Safety
+/// Same pointer validity contracts as [`SeAccessCheck`]; `primary_info` (and
+/// non-null `client_info`) point to valid `TOKEN_ACCESS_INFORMATION` blocks.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn SeAccessCheckFromState(
+    sd: *mut c_void,
+    primary_info: *const TOKEN_ACCESS_INFORMATION,
+    client_info: *const TOKEN_ACCESS_INFORMATION,
+    desired: u32,
+    previously_granted: u32,
+    privileges: *mut *mut PRIVILEGE_SET,
+    mapping: *const GENERIC_MAPPING,
+    access_mode: i8,
+    granted: *mut u32,
+    status: *mut NTSTATUS,
+) -> u8 {
+    // SAFETY: per the contract.
+    unsafe {
+        let (tok, restricted, imp) = if !client_info.is_null() {
+            match token::from_access_info(client_info) {
+                Some((t, r)) => {
+                    let level = t.impersonation_level;
+                    (Some(t), r, Some(level))
+                }
+                None => (None, None, None),
+            }
+        } else if !primary_info.is_null() {
+            match token::from_access_info(primary_info) {
+                Some((t, r)) => (Some(t), r, None),
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+        access_check_with_token(
+            sd,
+            tok.as_ref(),
+            restricted.as_ref(),
+            imp,
+            desired,
+            previously_granted,
+            privileges,
+            mapping,
+            access_mode,
+            granted,
+            status,
+        )
+    }
+}
+
+/// [`SeAccessCheckFromStateEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seaccesscheckfromstateex):
+/// perform an access check given explicit primary and optional client tokens
+/// (either real `TOKEN_TYPE` objects or buffers from
+/// [`token::SeTokenFromAccessInformation`]).
+///
+/// # Safety
+/// Same pointer validity contracts as [`SeAccessCheck`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn SeAccessCheckFromStateEx(
+    sd: *mut c_void,
+    primary_token: *mut c_void,
+    client_token: *mut c_void,
+    desired: u32,
+    previously_granted: u32,
+    privileges: *mut *mut PRIVILEGE_SET,
+    mapping: *const GENERIC_MAPPING,
+    access_mode: i8,
+    granted: *mut u32,
+    status: *mut NTSTATUS,
+) -> u8 {
+    // SAFETY: per the contract.
+    unsafe {
+        let (tok, restricted, imp) = if !client_token.is_null() {
+            match token::resolve(client_token.cast()) {
+                Some((t, r)) => {
+                    let level = t.impersonation_level;
+                    (Some(t), r, Some(level))
+                }
+                None => (None, None, None),
+            }
+        } else if !primary_token.is_null() {
+            match token::resolve(primary_token.cast()) {
+                Some((t, r)) => (Some(t), r, None),
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
+        access_check_with_token(
+            sd,
+            tok.as_deref(),
+            restricted.as_ref(),
+            imp,
+            desired,
+            previously_granted,
+            privileges,
+            mapping,
+            access_mode,
+            granted,
+            status,
+        )
     }
 }
 

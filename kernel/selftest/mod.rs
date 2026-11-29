@@ -42,6 +42,8 @@ mod mmio;
 mod mslib;
 mod mutex;
 mod neg;
+mod net_ndis;
+mod net_tcpip;
 mod nkfs;
 mod nkfs_cc;
 mod nkfs_mm;
@@ -250,6 +252,8 @@ pub static GROUPS: &[&[&Group]] = &[
     volumes::GROUPS,
     stordirect::GROUPS,
     crypto::GROUPS,
+    net_ndis::GROUPS,
+    net_tcpip::GROUPS,
     user::GROUPS,
     hardening::GROUPS,
 ];

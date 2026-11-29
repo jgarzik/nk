@@ -200,6 +200,21 @@ pub fn running() -> bool {
     arch::percpu().dpcs().running_since.load(Ordering::Relaxed) != 0
 }
 
+/// [`KeIsExecutingDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keisexecutingdpc):
+/// `TRUE` if the current processor is executing a DPC routine.
+pub extern "C" fn KeIsExecutingDpc() -> u8 {
+    u8::from(running())
+}
+
+/// [`KeShouldYieldProcessor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keshouldyieldprocessor):
+/// hint to a DPC whether it has consumed half its watchdog budget and
+/// should yield control back to the dispatcher.
+pub extern "C" fn KeShouldYieldProcessor() -> u8 {
+    let since = arch::percpu().dpcs().running_since.load(Ordering::Relaxed);
+    let limit = TIME_LIMIT.load(Ordering::Relaxed);
+    u8::from(since != 0 && time::interrupt_time().saturating_sub(since) >= limit / 2)
+}
+
 /// Called from the clock tick: stop the system if the DPC running on
 /// this processor has run too long.
 pub fn watchdog() {
@@ -281,6 +296,159 @@ pub unsafe extern "C" fn KeSetImportanceDpc(dpc: *mut KDPC, importance: u32) {
 /// run. For below `DISPATCH_LEVEL`.
 pub extern "C" fn KeFlushQueuedDpcs() {
     flush();
+}
+
+/// Shared synchronization barrier passed as `SystemArgument2` to
+/// [`KeGenericCallDpc`] routines.
+struct CallDpcSync {
+    total: usize,
+    arrived: core::sync::atomic::AtomicUsize,
+    generation: core::sync::atomic::AtomicUsize,
+}
+
+/// Shared state for a single [`KeGenericCallDpc`] broadcast across all active
+/// processors. Lives on the initiator's stack until every CPU has signaled
+/// done AND returned from the driver routine.
+struct GenericCallState {
+    routine: KDEFERRED_ROUTINE,
+    context: *mut c_void,
+    done: core::sync::atomic::AtomicUsize,
+    exited: core::sync::atomic::AtomicUsize,
+    sync: CallDpcSync,
+}
+
+/// Wrapper DPC routine run on remote CPUs for [`KeGenericCallDpc`].
+///
+/// # Safety
+/// `context` points to a live [`GenericCallState`] pinned on the initiator's
+/// stack until `exited` reaches 0.
+unsafe extern "C" fn generic_call_trampoline(
+    dpc: *mut KDPC,
+    context: *mut c_void,
+    _arg1: *mut c_void,
+    _arg2: *mut c_void,
+) {
+    // SAFETY: per the contract.
+    let state = unsafe { &*context.cast::<GenericCallState>() };
+    // SAFETY: calling the driver's DPC routine at DISPATCH_LEVEL.
+    unsafe {
+        (state.routine)(
+            dpc,
+            state.context,
+            (&raw const state.done).cast_mut().cast(),
+            (&raw const state.sync).cast_mut().cast(),
+        );
+    }
+    state.exited.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// [`KeGenericCallDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegenericcalldpc):
+/// run `routine` concurrently at `DISPATCH_LEVEL` on every active processor
+/// and wait until all processors call [`KeSignalCallDpcDone`].
+///
+/// # Safety
+/// `routine` is a valid DPC routine that calls `KeSignalCallDpcDone` on its
+/// `SystemArgument1`.
+pub unsafe extern "C" fn KeGenericCallDpc(
+    routine: Option<KDEFERRED_ROUTINE>,
+    context: *mut c_void,
+) {
+    let Some(routine) = routine else {
+        return;
+    };
+    let old_irql = irql::raise(irql::DISPATCH_LEVEL);
+    let active = super::smp::online_count();
+    let me = super::pcr::current_processor() as usize;
+    let state = GenericCallState {
+        routine,
+        context,
+        done: core::sync::atomic::AtomicUsize::new(active),
+        exited: core::sync::atomic::AtomicUsize::new(active),
+        sync: CallDpcSync {
+            total: active,
+            arrived: core::sync::atomic::AtomicUsize::new(0),
+            generation: core::sync::atomic::AtomicUsize::new(0),
+        },
+    };
+    let mut dpcs = [const { MaybeUninit::<KDPC>::uninit() }; MAX_CPUS];
+    for (cpu, slot) in dpcs.iter_mut().enumerate().take(active) {
+        let dpc = slot.as_mut_ptr();
+        if cpu == me {
+            // SAFETY: local uninit `KDPC`.
+            unsafe { KeInitializeDpc(dpc, Some(routine), context) };
+        } else {
+            // SAFETY: local uninit `KDPC`, live until `state.exited == 0`.
+            unsafe {
+                KeInitializeDpc(
+                    dpc,
+                    Some(generic_call_trampoline),
+                    (&raw const state).cast_mut().cast(),
+                );
+                KeSetImportanceDpc(dpc, u32::from(HIGH_IMPORTANCE));
+                KeSetTargetProcessorDpc(dpc, cpu as i8);
+                KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
+            }
+        }
+    }
+    // Run on the current processor directly.
+    let my_dpc = dpcs[me].as_mut_ptr();
+    // SAFETY: local `KDPC` and `state`; we are at DISPATCH_LEVEL.
+    unsafe {
+        routine(
+            my_dpc,
+            context,
+            (&raw const state.done).cast_mut().cast(),
+            (&raw const state.sync).cast_mut().cast(),
+        );
+    }
+    state.exited.fetch_sub(1, Ordering::AcqRel);
+    while state.done.load(Ordering::Acquire) != 0 || state.exited.load(Ordering::Acquire) != 0 {
+        core::hint::spin_loop();
+    }
+    irql::lower(old_irql);
+}
+
+/// [`KeSignalCallDpcDone`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesignalcalldpcdone):
+/// signal that this processor's [`KeGenericCallDpc`] routine has finished.
+///
+/// # Safety
+/// `system_argument1` is the `SystemArgument1` passed to a `KeGenericCallDpc`
+/// routine.
+pub unsafe extern "C" fn KeSignalCallDpcDone(system_argument1: *mut c_void) {
+    if system_argument1.is_null() {
+        return;
+    }
+    // SAFETY: per the contract, points to `GenericCallState::done`.
+    unsafe { &*system_argument1.cast::<core::sync::atomic::AtomicUsize>() }
+        .fetch_sub(1, Ordering::AcqRel);
+}
+
+/// [`KeSignalCallDpcSynchronize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesignalcalldpcsynchronize):
+/// synchronize all processors participating in [`KeGenericCallDpc`]; returns
+/// nonzero on exactly one processor (the last to arrive).
+///
+/// # Safety
+/// `system_argument2` is the `SystemArgument2` passed to a `KeGenericCallDpc`
+/// routine.
+pub unsafe extern "C" fn KeSignalCallDpcSynchronize(system_argument2: *mut c_void) -> u8 {
+    if system_argument2.is_null() {
+        return 1;
+    }
+    // SAFETY: per the contract, points to `GenericCallState::sync`.
+    let sync = unsafe { &*system_argument2.cast::<CallDpcSync>() };
+    let epoch = sync.generation.load(Ordering::Acquire);
+    let arrived = sync.arrived.fetch_add(1, Ordering::AcqRel) + 1;
+    if arrived == sync.total {
+        sync.arrived.store(0, Ordering::Release);
+        sync.generation
+            .store(epoch.wrapping_add(1), Ordering::Release);
+        1
+    } else {
+        while sync.generation.load(Ordering::Acquire) == epoch {
+            core::hint::spin_loop();
+        }
+        0
+    }
 }
 
 /// [`KeQueryDpcWatchdogInformation`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerydpcwatchdoginformation):

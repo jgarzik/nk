@@ -42,6 +42,8 @@ pub const PEB: usize = 0x550;
 pub const OBJECT_TABLE: usize = 0x570;
 /// `ActiveThreads`: number of non-terminated threads in the process.
 pub const ACTIVE_THREADS: usize = 0x5F0;
+/// `ExitTime`: when the process exited, as system time (0 while alive).
+pub const EXIT_TIME: usize = 0x840;
 /// `ExitStatus`: process exit status (`STATUS_PENDING` while alive).
 pub const EXIT_STATUS: usize = 0x7D4;
 /// `VadRoot`: root of the process's VAD tree.

@@ -13,6 +13,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, po::fx::PoFxCompleteDirectedPowerDown),
     export!(Implemented, po::fx::PoFxCompleteIdleCondition),
     export!(Implemented, po::fx::PoFxCompleteIdleState),
+    export!(Implemented, po::fx::PoFxEnableDStateReporting),
     export!(Implemented, po::fx::PoFxIdleComponent),
     export!(Implemented, po::fx::PoFxNotifySurprisePowerOn),
     export!(Implemented, po::fx::PoFxPowerControl),

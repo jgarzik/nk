@@ -15,7 +15,7 @@ SCENARIOS = tomllib.loads((TOOLS / "scenarios.toml").read_text())
 KEYS = {
     "arch", "tier", "smp", "accel", "cmdline", "expect", "match", "then", "must_fail",
     "golden", "canonical", "disk", "disk_size", "disk_image", "disk_expect", "registry",
-    "paths", "usb", "usb_kbd", "serial2", "hotplug", "memory",
+    "paths", "usb", "usb_kbd", "serial2", "hotplug", "nic", "net_peer", "memory",
 }
 
 
@@ -90,6 +90,12 @@ class Scenarios(unittest.TestCase):
                     self.assertEqual(sc.get("usb"), "xhci")
                 if sc.get("serial2"):
                     self.assertEqual(sc["arch"], "x86_64")
+                if "nic" in sc:
+                    self.assertEqual(sc["nic"], "e1000")
+                    self.assertEqual(sc["arch"], "x86_64")
+                if "net_peer" in sc:
+                    self.assertIn(sc["net_peer"], ("ndis-echo", "tcpip-peer"))
+                    self.assertEqual(sc.get("nic"), "e1000")
 
     def test_each_architecture_has_its_main_scenario(self):
         # `make check` / `check-arm` and the ledger rely on these.

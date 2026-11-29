@@ -56,6 +56,14 @@ mapped-page writeback, and unmodified Microsoft `autochk.exe`
 logs (`BOOTEX.LOG`) a host-corrupted FAT32 volume verified clean by
 `fsck.fat`.
 
+On x86-64, NK runs Microsoft's unmodified Windows 10 22H2 core networking
+stack — `fltmgr.sys`, `ndis.sys`, `netio.sys`, `fwpkclnt.sys`, `tcpip.sys`,
+`tdi.sys`, `afd.sys`, and the inbox Intel PRO/1000 MT NDIS 6.0 miniport
+`e1g6032e.sys` on QEMU's `e1000` NIC with ACPI `_PRT` PCI INTx routing —
+proving raw NDIS 6.0 Ethernet TX/RX, loopback (`127.0.0.1`) WSK 1.0 TCP
+echo, and external static IPv4 (`10.0.2.15/24`) DAD/ARP, ICMP Echo, and
+TCP echo against offline host peers over QEMU `-netdev stream`.
+
 Absent: Win32 subsystem (`smss.exe`, `csrss.exe`, `win32k`), ALPC,
 writable registry, physical hardware, file systems beyond FAT and RAW
 ([doc/design/absent.md](doc/design/absent.md)).

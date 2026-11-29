@@ -338,6 +338,26 @@ mod tests {
     }
 
     #[test]
+    fn mutual_import_modules_bind_each_other() {
+        let mut table = Modules::<4>::new();
+        let mut a = module("ndis.sys", 0x1000, 0x1000);
+        a.exports = DataDir {
+            rva: 0x400,
+            size: 0x80,
+        };
+        let mut b = module("netio.sys", 0x2000, 0x1000);
+        b.library = true;
+        b.exports = DataDir {
+            rva: 0x400,
+            size: 0x80,
+        };
+        table.insert(a).unwrap();
+        table.insert(b).unwrap();
+        assert_eq!(table.count_importer(0x1000, 1), Some(1));
+        assert_eq!(table.count_importer(0x2000, 1), Some(1));
+    }
+
+    #[test]
     fn overlapping_images_are_refused() {
         let mut table = Modules::<4>::new();
         table.insert(module("a.sys", 0x2000, 0x2000)).unwrap();

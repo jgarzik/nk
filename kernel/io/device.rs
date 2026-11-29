@@ -682,6 +682,141 @@ pub unsafe extern "C" fn IoGetAttachedDeviceReference(
     }
 }
 
+/// [`IoGetAttachedDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetattacheddevice):
+/// the highest-level device object attached to `device` (without taking an
+/// extra reference).
+///
+/// # Safety
+/// `device` is a live device object.
+pub unsafe extern "C" fn IoGetAttachedDevice(device: *mut DEVICE_OBJECT) -> *mut DEVICE_OBJECT {
+    // SAFETY: per the contract.
+    unsafe {
+        check(device, "IoGetAttachedDevice");
+        let _database = DATABASE.lock();
+        top_locked(device)
+    }
+}
+
+/// [`IoAttachDeviceToDeviceStackSafe`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioattachdevicetodevicestacksafe):
+/// attach `source` to the top of `target`'s stack and write the previously
+/// highest device into `*attached_to` before returning.
+///
+/// # Safety
+/// `source` and `target` are live device objects; `attached_to` is writable.
+pub unsafe extern "C" fn IoAttachDeviceToDeviceStackSafe(
+    source: *mut DEVICE_OBJECT,
+    target: *mut DEVICE_OBJECT,
+    attached_to: *mut *mut DEVICE_OBJECT,
+) -> NTSTATUS {
+    if source.is_null() || target.is_null() || attached_to.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let lower = unsafe { IoAttachDeviceToDeviceStack(source, target) };
+    if lower.is_null() {
+        return STATUS_NO_SUCH_DEVICE;
+    }
+    // SAFETY: per the contract.
+    unsafe { attached_to.write_unaligned(lower) };
+    STATUS_SUCCESS
+}
+
+/// [`IoGetBaseFileSystemDeviceObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetbasefilesystemdeviceobject):
+/// return the base file system device object associated with `file_object`.
+///
+/// # Safety
+/// `file_object` is a live `FILE_OBJECT`.
+pub unsafe extern "C" fn IoGetBaseFileSystemDeviceObject(
+    file_object: *mut FILE_OBJECT,
+) -> *mut DEVICE_OBJECT {
+    if file_object.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let vpb = (*file_object).Vpb.cast::<VPB>();
+        if !vpb.is_null() && !(*vpb).DeviceObject.is_null() {
+            return (*vpb).DeviceObject;
+        }
+        let dev = (*file_object).DeviceObject;
+        if !dev.is_null() {
+            let dev_vpb = (*dev).Vpb.cast::<VPB>();
+            if !dev_vpb.is_null() && !(*dev_vpb).DeviceObject.is_null() {
+                return (*dev_vpb).DeviceObject;
+            }
+        }
+        dev
+    }
+}
+
+/// [`IoGetDiskDeviceObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetdiskdeviceobject):
+/// return a referenced pointer to the underlying disk/volume real device for a
+/// mounted file system volume device object.
+///
+/// # Safety
+/// `file_system_device` is a live `DEVICE_OBJECT`; `disk_device` is writable.
+pub unsafe extern "C" fn IoGetDiskDeviceObject(
+    file_system_device: *mut DEVICE_OBJECT,
+    disk_device: *mut *mut DEVICE_OBJECT,
+) -> NTSTATUS {
+    if file_system_device.is_null() || disk_device.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let vpb = (*file_system_device).Vpb.cast::<VPB>();
+        if vpb.is_null() || (*vpb).RealDevice.is_null() {
+            disk_device.write_unaligned(core::ptr::null_mut());
+            return STATUS_INVALID_PARAMETER;
+        }
+        let real = (*vpb).RealDevice;
+        ob::object::reference(real.cast());
+        disk_device.write_unaligned(real);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`IoAdjustStackSizeForRedirection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioadjuststacksizeforredirection):
+/// ensure `source`'s stack size is at least `target`'s so an IRP can be
+/// redirected without overflowing stack locations.
+///
+/// # Safety
+/// `source` and `target` are live device objects; `adjusted` is null or
+/// writable.
+pub unsafe extern "C" fn IoAdjustStackSizeForRedirection(
+    source: *mut DEVICE_OBJECT,
+    target: *mut DEVICE_OBJECT,
+    adjusted: *mut u8,
+) -> NTSTATUS {
+    if source.is_null() || target.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let _database = DATABASE.lock();
+        let need = (*target).StackSize;
+        let did = if (*source).StackSize < need {
+            (*source).StackSize = need;
+            let mut cur = (*source).AttachedDevice;
+            let mut size = need;
+            while !cur.is_null() {
+                size = size.saturating_add(1);
+                if (*cur).StackSize < size {
+                    (*cur).StackSize = size;
+                }
+                cur = (*cur).AttachedDevice;
+            }
+            1u8
+        } else {
+            0u8
+        };
+        if !adjusted.is_null() {
+            adjusted.write(did);
+        }
+    }
+    STATUS_SUCCESS
+}
+
 /// [`IoGetDeviceAttachmentBaseRef`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetdeviceattachmentbaseref):
 /// the bottom of the stack `device` is in, with a pointer reference the
 /// caller gives up with `ObDereferenceObject`.

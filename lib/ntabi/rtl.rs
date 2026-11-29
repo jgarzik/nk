@@ -73,6 +73,15 @@ pub struct RTL_BITMAP {
     pub Buffer: *mut u32,
 }
 
+/// [`RTL_BITMAP_EX`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_rtl_bitmap_ex):
+/// 64-bit bitmap header.
+#[repr(C)]
+pub struct RTL_BITMAP_EX {
+    /// In bits.
+    pub SizeOfBitMap: u64,
+    pub Buffer: *mut u64,
+}
+
 /// `RTL_RANGE_LIST` (`ntddk.h` of the Windows 2000 DDK): the header of
 /// a range list. The entries its list holds are the kernel's.
 #[repr(C)]
@@ -190,6 +199,62 @@ pub struct UNICODE_PREFIX_TABLE {
     pub LastNextEntry: *mut UNICODE_PREFIX_TABLE_ENTRY,
 }
 
+/// `RTL_HASH_ALLOCATED_HEADER`: `Flags` bit set when `RtlCreateHashTable*`
+/// allocated the `RTL_DYNAMIC_HASH_TABLE` header from pool.
+pub const RTL_HASH_ALLOCATED_HEADER: u32 = 0x0000_0001;
+/// `RTL_HASH_RESERVED_SIGNATURE`: reserved for enumerator sentinel nodes.
+pub const RTL_HASH_RESERVED_SIGNATURE: usize = 0;
+
+/// [`RTL_DYNAMIC_HASH_TABLE_ENTRY`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_rtl_dynamic_hash_table_entry).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RTL_DYNAMIC_HASH_TABLE_ENTRY {
+    pub Linkage: crate::ke::LIST_ENTRY,
+    pub Signature: usize,
+}
+
+/// [`RTL_DYNAMIC_HASH_TABLE_CONTEXT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_rtl_dynamic_hash_table_context).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RTL_DYNAMIC_HASH_TABLE_CONTEXT {
+    pub ChainHead: *mut crate::ke::LIST_ENTRY,
+    pub PrevLinkage: *mut crate::ke::LIST_ENTRY,
+    pub Signature: usize,
+}
+
+/// Union at offset 0 of `RTL_DYNAMIC_HASH_TABLE_ENUMERATOR`: weak
+/// enumerators link `HashEntry` (signature 0) into the bucket chain, while
+/// strong enumerators store a read-only `CurEntry` pointer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union RTL_DYNAMIC_HASH_TABLE_ENUMERATOR_ENTRY {
+    pub HashEntry: RTL_DYNAMIC_HASH_TABLE_ENTRY,
+    pub CurEntry: *mut RTL_DYNAMIC_HASH_TABLE_ENTRY,
+}
+
+/// [`RTL_DYNAMIC_HASH_TABLE_ENUMERATOR`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_rtl_dynamic_hash_table_enumerator).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RTL_DYNAMIC_HASH_TABLE_ENUMERATOR {
+    pub Entry: RTL_DYNAMIC_HASH_TABLE_ENUMERATOR_ENTRY,
+    pub ChainHead: *mut crate::ke::LIST_ENTRY,
+    pub BucketIndex: u32,
+}
+
+/// [`RTL_DYNAMIC_HASH_TABLE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_rtl_dynamic_hash_table).
+#[repr(C)]
+pub struct RTL_DYNAMIC_HASH_TABLE {
+    pub Flags: u32,
+    pub Shift: u32,
+    pub TableSize: u32,
+    pub Pivot: u32,
+    pub DivisorMask: u32,
+    pub NumEntries: u32,
+    pub NonEmptyBuckets: u32,
+    pub NumEnumerators: u32,
+    pub Directory: *mut core::ffi::c_void,
+}
+
 const _: () = {
     assert!(size_of::<TIME_FIELDS>() == 0x10);
     assert!(offset_of!(TIME_FIELDS, Weekday) == 0xE);
@@ -209,6 +274,9 @@ const _: () = {
     assert!(offset_of!(RTL_RANGE_LIST_ITERATOR, Stamp) == 0x18);
     assert!(size_of::<RTL_BITMAP>() == 0x10);
     assert!(offset_of!(RTL_BITMAP, Buffer) == 8);
+    assert!(size_of::<RTL_BITMAP_EX>() == 0x10);
+    assert!(offset_of!(RTL_BITMAP_EX, SizeOfBitMap) == 0);
+    assert!(offset_of!(RTL_BITMAP_EX, Buffer) == 8);
     assert!(size_of::<RTL_SPLAY_LINKS>() == 0x18);
     assert!(size_of::<RTL_BALANCED_LINKS>() == 0x20);
     assert!(offset_of!(RTL_BALANCED_LINKS, Balance) == 0x18);
@@ -253,4 +321,24 @@ const _: () = {
     assert!(size_of::<STRING>() == 0x10);
     assert!(offset_of!(STRING, MaximumLength) == 2);
     assert!(offset_of!(STRING, Buffer) == 8);
+    assert!(size_of::<RTL_DYNAMIC_HASH_TABLE_ENTRY>() == 0x18);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Linkage) == 0);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature) == 0x10);
+    assert!(size_of::<RTL_DYNAMIC_HASH_TABLE_CONTEXT>() == 0x18);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, ChainHead) == 0);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, PrevLinkage) == 8);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, Signature) == 0x10);
+    assert!(size_of::<RTL_DYNAMIC_HASH_TABLE_ENUMERATOR>() == 0x28);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, Entry) == 0);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, ChainHead) == 0x18);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, BucketIndex) == 0x20);
+    assert!(size_of::<RTL_DYNAMIC_HASH_TABLE>() == 0x28);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE, Shift) == 4);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE, TableSize) == 8);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE, Pivot) == 12);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE, DivisorMask) == 16);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEntries) == 20);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE, NonEmptyBuckets) == 24);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEnumerators) == 28);
+    assert!(offset_of!(RTL_DYNAMIC_HASH_TABLE, Directory) == 32);
 };

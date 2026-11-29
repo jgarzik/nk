@@ -301,10 +301,12 @@ pub fn install(node: &Node, record: &Record) -> Result<(), i32> {
         if let Some(description) = &description {
             values.push(("DriverDesc", REG_SZ, description));
         }
-        cm::write_path(
-            &format!("{CONTROL_SET}\\Control\\Class\\{driver_key}"),
-            &values,
-        )?;
+        let target = format!("{CONTROL_SET}\\Control\\Class\\{driver_key}");
+        cm::write_path(&target, &values)?;
+        let driver_settings = format!("{}\\Driver", record.configuration);
+        if cm::exists(&driver_settings) {
+            cm::copy_tree(&driver_settings, &target)?;
+        }
     }
     let settings = format!("{}\\Device", record.configuration);
     if cm::exists(&settings) {

@@ -8,10 +8,9 @@
 use super::super::{Export, NT, State};
 
 trap_list!(
-    ObCreateObject,
     ObDereferenceObjectDeferDelete,
-    ObInsertObject,
+    ObFindHandleForObject,
     ObIsDosDeviceLocallyMapped,
-    ObQueryNameString,
+    ObOpenObjectByName,
     ObReferenceObjectSafe,
 );

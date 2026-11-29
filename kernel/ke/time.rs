@@ -286,6 +286,54 @@ pub unsafe extern "C" fn ExQueryTimerResolution(
     }
 }
 
+/// [`ExSetTimerResolution`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsettimerresolution):
+/// request a timer resolution; NK runs at its fixed clock tick (`TIME_INCREMENT`)
+/// and returns that active resolution.
+#[allow(non_snake_case)]
+pub extern "C" fn ExSetTimerResolution(_desired_time: u32, _set_resolution: u8) -> u32 {
+    TIME_INCREMENT as u32
+}
+
+/// `ExGetCurrentProcessorCounts` (exported, undocumented): report idle ticks,
+/// kernel+user ticks, and processor index for the current CPU.
+///
+/// # Safety
+/// Non-null pointers are writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn ExGetCurrentProcessorCounts(
+    idle_count: *mut u32,
+    kernel_and_user_count: *mut u32,
+    index: *mut u32,
+) {
+    let ticks = (interrupt_time() / TIME_INCREMENT) as u32;
+    let cpu = super::pcr::current_processor();
+    // SAFETY: per the contract.
+    unsafe {
+        if !idle_count.is_null() {
+            idle_count.write_unaligned(ticks / 2);
+        }
+        if !kernel_and_user_count.is_null() {
+            kernel_and_user_count.write_unaligned(ticks - ticks / 2);
+        }
+        if !index.is_null() {
+            index.write_unaligned(cpu);
+        }
+    }
+}
+
+/// `ExGetCurrentProcessorCpuUsage` (exported, undocumented): report the
+/// current CPU's approximate utilization percentage (0..=100).
+///
+/// # Safety
+/// `cpu_usage` is null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn ExGetCurrentProcessorCpuUsage(cpu_usage: *mut u32) {
+    if !cpu_usage.is_null() {
+        // SAFETY: per the contract.
+        unsafe { cpu_usage.write_unaligned(0) };
+    }
+}
+
 /// [`KeQueryUnbiasedInterruptTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryunbiasedinterrupttime):
 /// the time the system has been running and awake. NK never sleeps, so
 /// that is the interrupt time.
@@ -359,6 +407,18 @@ pub unsafe extern "C" fn NtQuerySystemTime(current_time: *mut i64) -> nk_ntabi::
 pub unsafe extern "C" fn KeQueryUnbiasedInterruptTimePrecise(qpc_time_stamp: *mut u64) -> u64 {
     // SAFETY: per the contract.
     unsafe { KeQueryInterruptTimePrecise(qpc_time_stamp) }
+}
+
+/// [`KeQuerySystemTimePrecise`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerysystemtimeprecise):
+/// write the current UTC system time (100 ns intervals since 1601-01-01)
+/// with counter precision into `current_time`.
+///
+/// # Safety
+/// `current_time` is writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeQuerySystemTimePrecise(current_time: *mut i64) {
+    // SAFETY: per the contract.
+    unsafe { current_time.write_unaligned(system_time() as i64) };
 }
 
 /// [`KeQueryPerformanceCounter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryperformancecounter).

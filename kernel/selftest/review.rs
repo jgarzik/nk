@@ -31,6 +31,13 @@ pub static GROUP: Group = Group {
         "ps.thread.no-handle",
         "ob.handle.open-close-race",
         "mm.probe-and-lock.read-only",
+        "rtl.avl.directory-enum",
+        "rtl.hashtable.sig-zero",
+        "io.mdl.advance-mapped",
+        "io.fs.filter-notify",
+        "fsrtl.ecp.quota-flag",
+        "io.cancel-file-open",
+        "se.access-from-state.empty-sid",
     ],
     run,
     manual: false,
@@ -794,6 +801,771 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("thread.wake-at-dispatch", wake_at_dispatch);
     r.check("work.driver-object", driver_object);
     r.check("work.queue-types", queue_types);
+    r.check("rtl.avl.directory-enum", avl_directory_enum);
+    r.check("rtl.hashtable.sig-zero", hashtable_sig_zero);
+    r.check("io.mdl.advance-mapped", mdl_advance_mapped);
+    r.check("io.fs.filter-notify", fs_filter_notify);
+    r.check("fsrtl.ecp.quota-flag", ecp_quota_flag);
+    r.check("io.cancel-file-open", cancel_file_open);
+    r.check(
+        "se.access-from-state.empty-sid",
+        access_from_state_empty_sid,
+    );
+}
+
+/// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
+/// (skipping `STATUS_NO_MATCH` and stopping on `STATUS_NO_MORE_MATCHES`),
+/// honor `Buffer` on an initial `NextFlag == 0` call, and re-examine
+/// `RestartKey` when `NextFlag == 0` on a valid key.
+fn avl_directory_enum() -> Result<(), &'static str> {
+    use crate::rtl::avl::{
+        RtlEnumerateGenericTableLikeADirectory, RtlInitializeGenericTableAvl,
+        RtlInsertElementGenericTableAvl,
+    };
+    use nk_ntabi::rtl::{GENERIC_EQUAL, GENERIC_GREATER_THAN, GENERIC_LESS_THAN, RTL_AVL_TABLE};
+    use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
+
+    const STATUS_NO_MATCH: NTSTATUS = 0xC000_0272_u32 as NTSTATUS;
+    const STATUS_NO_MORE_MATCHES: NTSTATUS = 0xC000_0273_u32 as NTSTATUS;
+    const TAG: u32 = u32::from_le_bytes(*b"AvlT");
+
+    /// # Safety
+    /// `a` and `b` point to `u32` AVL table elements.
+    unsafe extern "system" fn cmp(
+        _table: *mut RTL_AVL_TABLE,
+        a: *mut c_void,
+        b: *mut c_void,
+    ) -> u32 {
+        // SAFETY: table elements are `u32`.
+        let (x, y) = unsafe { (a.cast::<u32>().read(), b.cast::<u32>().read()) };
+        if x < y {
+            GENERIC_LESS_THAN
+        } else if x > y {
+            GENERIC_GREATER_THAN
+        } else {
+            GENERIC_EQUAL
+        }
+    }
+    /// # Safety
+    /// Called by the AVL table to allocate `bytes` of node storage.
+    unsafe extern "system" fn alloc_fn(_table: *mut RTL_AVL_TABLE, bytes: u32) -> *mut c_void {
+        pool::alloc(bytes as usize, TAG).cast()
+    }
+    /// # Safety
+    /// `ptr` came from `alloc_fn`.
+    unsafe extern "system" fn free_fn(_table: *mut RTL_AVL_TABLE, ptr: *mut c_void) {
+        let _ = pool::free(ptr.cast());
+    }
+    /// Match only even numbers <= 6; stop with `STATUS_NO_MORE_MATCHES` above 6.
+    ///
+    /// # Safety
+    /// `user_data` points to a `u32` AVL table element.
+    unsafe extern "system" fn match_even_le6(
+        _table: *mut RTL_AVL_TABLE,
+        user_data: *mut c_void,
+        _match_data: *mut c_void,
+    ) -> NTSTATUS {
+        // SAFETY: table elements are `u32`.
+        let v = unsafe { user_data.cast::<u32>().read() };
+        if v > 6 {
+            STATUS_NO_MORE_MATCHES
+        } else if v % 2 == 0 {
+            STATUS_SUCCESS
+        } else {
+            STATUS_NO_MATCH
+        }
+    }
+
+    let mut table = core::mem::MaybeUninit::<RTL_AVL_TABLE>::zeroed();
+    // SAFETY: `table` is stack-owned and initialized before use.
+    let res = unsafe {
+        RtlInitializeGenericTableAvl(
+            table.as_mut_ptr(),
+            Some(cmp),
+            Some(alloc_fn),
+            Some(free_fn),
+            core::ptr::null_mut(),
+        );
+        let t = table.as_mut_ptr();
+        for mut v in 1u32..=8 {
+            let mut new_elem = 0u8;
+            RtlInsertElementGenericTableAvl(
+                t,
+                (&raw mut v).cast(),
+                size_of::<u32>() as u32,
+                &raw mut new_elem,
+            );
+        }
+
+        // 1. Initial call with `Buffer = 3`, `NextFlag = 0`, `MatchFunction`:
+        //    must seek to >= 3 (skipping 1, 2), skip odd 3, match 4, skip 5,
+        //    match 6, and stop at 7 (`STATUS_NO_MORE_MATCHES`).
+        let mut restart = core::ptr::null_mut();
+        let mut del_count = 0u32;
+        let mut start_key = 3u32;
+        let mut got = alloc::vec::Vec::new();
+        let mut next_flag = 0u32;
+        loop {
+            let p = RtlEnumerateGenericTableLikeADirectory(
+                t,
+                match_even_le6 as *const c_void,
+                core::ptr::null_mut(),
+                next_flag,
+                &raw mut restart,
+                &raw mut del_count,
+                (&raw mut start_key).cast(),
+            );
+            if p.is_null() {
+                break;
+            }
+            got.push(p.cast::<u32>().read());
+            next_flag = 1;
+        }
+        if got != [4, 6] {
+            Err("MatchFunction or Buffer seek returned wrong elements")
+        } else {
+            // 2. Valid `RestartKey` with `NextFlag = 0` must re-return the same element.
+            let mut rk = core::ptr::null_mut();
+            let mut dc = 0u32;
+            let first = RtlEnumerateGenericTableLikeADirectory(
+                t,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                0,
+                &raw mut rk,
+                &raw mut dc,
+                core::ptr::null_mut(),
+            );
+            let again = RtlEnumerateGenericTableLikeADirectory(
+                t,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                0,
+                &raw mut rk,
+                &raw mut dc,
+                core::ptr::null_mut(),
+            );
+            if first.is_null() || again != first {
+                Err("NextFlag == 0 on valid RestartKey stepped instead of re-returning")
+            } else {
+                Ok(())
+            }
+        }
+    };
+    // Free all elements cleanly.
+    // SAFETY: table was initialized above.
+    unsafe {
+        let t = table.as_mut_ptr();
+        for mut v in 1u32..=8 {
+            crate::rtl::avl::RtlDeleteElementGenericTableAvl(t, (&raw mut v).cast());
+        }
+    }
+    res
+}
+
+/// `RtlInsertEntryHashTable` must insert and return `TRUE` even for
+/// `Signature == 0` (matching pinned Windows 10 `ntoskrnl.exe`), so callers
+/// that ignore the return value can still safely `RtlRemoveEntryHashTable`,
+/// while `RtlLookupEntryHashTable(..., 0, &ctx)` still initializes `ctx`.
+fn hashtable_sig_zero() -> Result<(), &'static str> {
+    use crate::rtl::hashtable::{
+        RtlCreateHashTable, RtlDeleteHashTable, RtlEndWeakEnumerationHashTable,
+        RtlInitWeakEnumerationHashTable, RtlInsertEntryHashTable, RtlLookupEntryHashTable,
+        RtlRemoveEntryHashTable, RtlWeaklyEnumerateEntryHashTable,
+    };
+    use nk_ntabi::rtl::{
+        RTL_DYNAMIC_HASH_TABLE, RTL_DYNAMIC_HASH_TABLE_CONTEXT, RTL_DYNAMIC_HASH_TABLE_ENTRY,
+        RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
+    };
+
+    let mut ht: *mut RTL_DYNAMIC_HASH_TABLE = core::ptr::null_mut();
+    // SAFETY: kernel pool allocation managed by `RtlCreateHashTable`/`RtlDeleteHashTable`.
+    unsafe {
+        if RtlCreateHashTable(&raw mut ht, 0, 0) == 0 || ht.is_null() {
+            return Err("RtlCreateHashTable failed");
+        }
+        let mut e0 = core::mem::zeroed::<RTL_DYNAMIC_HASH_TABLE_ENTRY>();
+        let mut ctx = core::mem::zeroed::<RTL_DYNAMIC_HASH_TABLE_CONTEXT>();
+        if RtlInsertEntryHashTable(ht, &raw mut e0, 0, &raw mut ctx) == 0 {
+            RtlDeleteHashTable(ht);
+            return Err("RtlInsertEntryHashTable rejected Signature == 0");
+        }
+        if (*ht).NumEntries != 1 {
+            RtlRemoveEntryHashTable(ht, &raw mut e0, &raw mut ctx);
+            RtlDeleteHashTable(ht);
+            return Err("NumEntries not incremented for Signature == 0");
+        }
+        let mut lctx = core::mem::zeroed::<RTL_DYNAMIC_HASH_TABLE_CONTEXT>();
+        let found = RtlLookupEntryHashTable(ht, 0, &raw mut lctx);
+        if !found.is_null() || lctx.ChainHead.is_null() {
+            RtlRemoveEntryHashTable(ht, &raw mut e0, &raw mut ctx);
+            RtlDeleteHashTable(ht);
+            return Err("RtlLookupEntryHashTable(0) did not populate context or returned sentinel");
+        }
+        RtlRemoveEntryHashTable(ht, &raw mut e0, &raw mut ctx);
+
+        // Also verify weak enumeration allows removing every returned entry safely.
+        let mut entries = [core::mem::zeroed::<RTL_DYNAMIC_HASH_TABLE_ENTRY>(); 4];
+        for (i, e) in entries.iter_mut().enumerate() {
+            RtlInsertEntryHashTable(ht, e, (i + 1) * 17, core::ptr::null_mut());
+        }
+        let mut en = core::mem::zeroed::<RTL_DYNAMIC_HASH_TABLE_ENUMERATOR>();
+        RtlInitWeakEnumerationHashTable(ht, &raw mut en);
+        let mut removed = 0usize;
+        loop {
+            let p = RtlWeaklyEnumerateEntryHashTable(ht, &raw mut en);
+            if p.is_null() {
+                break;
+            }
+            RtlRemoveEntryHashTable(ht, p, core::ptr::null_mut());
+            removed += 1;
+            if removed > 10 {
+                break;
+            }
+        }
+        RtlEndWeakEnumerationHashTable(ht, &raw mut en);
+        RtlDeleteHashTable(ht);
+        if removed != 4 {
+            return Err("weak enumeration remove-during-iteration missed entries");
+        }
+    }
+    Ok(())
+}
+
+/// `MmAdvanceMdl` on a locked, system-mapped 2-page MDL advanced by one full
+/// page must succeed, re-map the remaining page cleanly, and preserve
+/// `MDL.Process` until the final `MmUnlockPages`.
+fn mdl_advance_mapped() -> Result<(), &'static str> {
+    use crate::io::mdl::{MmAdvanceMdl, MmMapLockedPagesSpecifyCache};
+    use crate::mm::{self, map};
+    use nk_mm::pt::Prot;
+    use nk_ntabi::io::{MDL_MAPPED_TO_SYSTEM_VA, MDL_PAGES_LOCKED};
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    const PAGE: usize = 4096;
+    let Some(f0) = mm::alloc_frames(1) else {
+        return Err("out of frames");
+    };
+    let Some(f1) = mm::alloc_frames(1) else {
+        mm::free_frames(f0, 1);
+        return Err("out of frames");
+    };
+    let Some(va) = map::alloc_va(2) else {
+        mm::free_frames(f0, 1);
+        mm::free_frames(f1, 1);
+        return Err("out of kernel VA");
+    };
+    // SAFETY: `va` is a fresh 2-page kernel VA range; `f0` and `f1` are our frames.
+    unsafe {
+        if map::map(va, f0, 1, Prot::RW).is_err()
+            || map::map(va + PAGE as u64, f1, 1, Prot::RW).is_err()
+        {
+            map::unmap(va, 2);
+            map::free_va(va, 2);
+            mm::free_frames(f0, 1);
+            mm::free_frames(f1, 1);
+            return Err("map failed");
+        }
+        (va as *mut u8).write(0xAA);
+        ((va + PAGE as u64) as *mut u8).write(0x55);
+
+        let mdl = IoAllocateMdl(
+            va as *mut c_void,
+            (2 * PAGE) as u32,
+            0,
+            0,
+            core::ptr::null_mut(),
+        );
+        if mdl.is_null() {
+            map::unmap(va, 2);
+            map::free_va(va, 2);
+            mm::free_frames(f0, 1);
+            mm::free_frames(f1, 1);
+            return Err("IoAllocateMdl failed");
+        }
+        // Lock pages via kernel-mode probe and map into system VA.
+        crate::io::mdl::MmProbeAndLockProcessPages(
+            mdl,
+            crate::ps::process::PsGetCurrentProcess(),
+            KERNEL_MODE,
+            IO_READ_ACCESS,
+        );
+        let mapped = MmMapLockedPagesSpecifyCache(mdl, KERNEL_MODE, 1, core::ptr::null_mut(), 0, 0);
+        let check = if mapped.is_null() || mapped.cast::<u8>().read() != 0xAA {
+            Err("initial system mapping failed")
+        } else {
+            // 1. Mapped advance by one full page must succeed and re-map page 1.
+            let st = MmAdvanceMdl(mdl, PAGE as u32);
+            if st != STATUS_SUCCESS {
+                Err("MmAdvanceMdl failed on mapped MDL advanced by one page")
+            } else if (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA == 0
+                || (*mdl).MappedSystemVa.is_null()
+                || (*mdl).MappedSystemVa.cast::<u8>().read() != 0x55
+            {
+                Err("MmAdvanceMdl left invalid MappedSystemVa after page advance")
+            } else {
+                Ok(())
+            }
+        };
+        if (*mdl).MdlFlags & MDL_PAGES_LOCKED != 0 {
+            if (*mdl).MappedSystemVa.is_null() {
+                (*mdl).MdlFlags &= !MDL_MAPPED_TO_SYSTEM_VA;
+            }
+            MmUnlockPages(mdl);
+        }
+        IoFreeMdl(mdl);
+
+        // 2. Partial unlock of a user-locked MDL (`Process != null`) must
+        //    preserve `MDL.Process` until the final `MmUnlockPages`.
+        let user_check = if check.is_ok() {
+            let umdl = IoAllocateMdl(
+                va as *mut c_void,
+                (2 * PAGE) as u32,
+                0,
+                0,
+                core::ptr::null_mut(),
+            );
+            if umdl.is_null() {
+                Err("IoAllocateMdl (user) failed")
+            } else {
+                // Pin both frames via the user PFN path (`pfn::pin_frame`) and
+                // record them in `umdl` with a non-null `Process`.
+                let p0 = f0 / PAGE as u64;
+                let p1 = f1 / PAGE as u64;
+                let _ = mm::pfn::pin_frame(p0, false);
+                let _ = mm::pfn::pin_frame(p1, false);
+                let pfns = umdl.add(1).cast::<u64>();
+                pfns.add(0).write(p0);
+                pfns.add(1).write(p1);
+                let proc_ptr = crate::ps::process::PsGetCurrentProcess();
+                (*umdl).Process = proc_ptr;
+                (*umdl).MdlFlags |= MDL_PAGES_LOCKED;
+
+                let st = MmAdvanceMdl(umdl, PAGE as u32);
+                let proc_kept = (*umdl).Process == proc_ptr;
+                if (*umdl).MdlFlags & MDL_PAGES_LOCKED != 0 {
+                    MmUnlockPages(umdl);
+                }
+                let proc_cleared = (*umdl).Process.is_null();
+                IoFreeMdl(umdl);
+                if st != STATUS_SUCCESS || !proc_kept || !proc_cleared {
+                    Err("MmAdvanceMdl cleared MDL.Process on partial user-MDL unlock")
+                } else {
+                    Ok(())
+                }
+            }
+        } else {
+            check
+        };
+
+        map::unmap(va, 2);
+        map::free_va(va, 2);
+        mm::free_frames(f0, 1);
+        mm::free_frames(f1, 1);
+        user_check
+    }
+}
+
+/// `IoEnumerateRegisteredFiltersList` takes a byte size (not element count),
+/// and `IoUnregisterFileSystem` must notify registered callbacks with
+/// `FsActive == 0`.
+fn fs_filter_notify() -> Result<(), &'static str> {
+    use crate::io::fs::{
+        IoEnumerateRegisteredFiltersList, IoRegisterFileSystem,
+        IoRegisterFsRegistrationChangeMountAware, IoUnregisterFileSystem,
+        IoUnregisterFsRegistrationChange,
+    };
+    use nk_ntabi::io::FILE_DEVICE_DISK_FILE_SYSTEM;
+    use nk_ntabi::status::{STATUS_BUFFER_TOO_SMALL, STATUS_SUCCESS};
+
+    static ACTIVE_SEEN: AtomicU32 = AtomicU32::new(0);
+    static INACTIVE_SEEN: AtomicU32 = AtomicU32::new(0);
+    static TARGET_DEV: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
+
+    /// # Safety
+    /// Called by `io::fs` with a live control `DEVICE_OBJECT`.
+    unsafe extern "C" fn cb1(dev: *mut DEVICE_OBJECT, active: u8) {
+        if dev == TARGET_DEV.load(Ordering::Acquire) {
+            if active != 0 {
+                ACTIVE_SEEN.fetch_add(1, Ordering::AcqRel);
+            } else {
+                INACTIVE_SEEN.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+    /// # Safety
+    /// Called by `io::fs` with a live control `DEVICE_OBJECT`.
+    unsafe extern "C" fn cb2(_dev: *mut DEVICE_OBJECT, _active: u8) {}
+
+    let drv_size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
+    let Some(drv1_body) = crate::ob::object::create(&crate::ob::object::DRIVER_TYPE, drv_size)
+    else {
+        return Err("no test driver");
+    };
+    let Some(drv2_body) = crate::ob::object::create(&crate::ob::object::DRIVER_TYPE, drv_size)
+    else {
+        // SAFETY: `drv1_body` was created above.
+        unsafe { ObfDereferenceObject(drv1_body.cast()) };
+        return Err("no test driver 2");
+    };
+    let drv1 = drv1_body.cast::<DRIVER_OBJECT>();
+    let drv2 = drv2_body.cast::<DRIVER_OBJECT>();
+    let mut ctrl = core::ptr::null_mut();
+    // SAFETY: `drv1`/`drv2` are live `DRIVER_OBJECT`s; `ctrl` is cleaned up below.
+    unsafe {
+        if IoCreateDevice(
+            drv1,
+            0,
+            core::ptr::null(),
+            FILE_DEVICE_DISK_FILE_SYSTEM,
+            0,
+            0,
+            &raw mut ctrl,
+        ) != STATUS_SUCCESS
+        {
+            ObfDereferenceObject(drv2.cast());
+            ObfDereferenceObject(drv1.cast());
+            return Err("IoCreateDevice failed");
+        }
+        TARGET_DEV.store(ctrl, Ordering::Release);
+        ACTIVE_SEEN.store(0, Ordering::Release);
+        INACTIVE_SEEN.store(0, Ordering::Release);
+
+        let _ = IoRegisterFsRegistrationChangeMountAware(drv1, Some(cb1), 0);
+        let _ = IoRegisterFsRegistrationChangeMountAware(drv2, Some(cb2), 0);
+
+        // Pass an 8-byte buffer (room for 1 pointer) while >= 2 drivers are
+        // registered: must return STATUS_BUFFER_TOO_SMALL and MUST NOT overwrite
+        // sentinel slot [1].
+        let sentinel = core::ptr::without_provenance_mut::<DRIVER_OBJECT>(0xDEAD_BEEF);
+        let mut buf = [core::ptr::null_mut::<DRIVER_OBJECT>(), sentinel];
+        let mut actual = 0u32;
+        let st = IoEnumerateRegisteredFiltersList(
+            buf.as_mut_ptr(),
+            size_of::<*mut DRIVER_OBJECT>() as u32,
+            &raw mut actual,
+        );
+        let enum_ok = st == STATUS_BUFFER_TOO_SMALL && actual >= 2 && buf[1] == sentinel;
+        if buf[1] != sentinel {
+            // Undo any references leaked by an overrun.
+            for &p in &buf {
+                if !p.is_null() && p != sentinel {
+                    ObfDereferenceObject(p.cast());
+                }
+            }
+        }
+
+        IoRegisterFileSystem(ctrl);
+        IoUnregisterFileSystem(ctrl);
+        let active = ACTIVE_SEEN.load(Ordering::Acquire);
+        let inactive = INACTIVE_SEEN.load(Ordering::Acquire);
+
+        IoUnregisterFsRegistrationChange(drv1, Some(cb1));
+        IoUnregisterFsRegistrationChange(drv2, Some(cb2));
+        TARGET_DEV.store(core::ptr::null_mut(), Ordering::Release);
+        IoDeleteDevice(ctrl);
+        ObfDereferenceObject(drv2.cast());
+        ObfDereferenceObject(drv1.cast());
+
+        if !enum_ok {
+            Err(
+                "IoEnumerateRegisteredFiltersList treated byte size as slot count or overran buffer",
+            )
+        } else if active == 0 || inactive == 0 {
+            Err("IoUnregisterFileSystem did not send FsActive == 0 notification")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// `FsRtlAllocateExtraCreateParameter` bit `0x1` is `CHARGE_QUOTA`, not
+/// user-mode origin.
+fn ecp_quota_flag() -> Result<(), &'static str> {
+    use crate::fsrtl::ecp::{
+        FsRtlAllocateExtraCreateParameter, FsRtlFreeExtraCreateParameter, FsRtlIsEcpFromUserMode,
+    };
+    use nk_ntabi::ex::GUID;
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    const FSRTL_ALLOCATE_ECP_FLAG_CHARGE_QUOTA: u32 = 0x1;
+    let guid = GUID {
+        Data1: 0x1122_3344,
+        Data2: 0x5566,
+        Data3: 0x7788,
+        Data4: [1, 2, 3, 4, 5, 6, 7, 8],
+    };
+    let mut ctx = core::ptr::null_mut();
+    // SAFETY: local GUID and output pointer; freed immediately.
+    unsafe {
+        if FsRtlAllocateExtraCreateParameter(
+            &raw const guid,
+            16,
+            FSRTL_ALLOCATE_ECP_FLAG_CHARGE_QUOTA,
+            None,
+            u32::from_le_bytes(*b"EcpT"),
+            &raw mut ctx,
+        ) != STATUS_SUCCESS
+        {
+            return Err("FsRtlAllocateExtraCreateParameter failed");
+        }
+        let from_user = FsRtlIsEcpFromUserMode(ctx);
+        FsRtlFreeExtraCreateParameter(ctx);
+        if from_user != 0 {
+            return Err("CHARGE_QUOTA flag was misinterpreted as user-mode ECP");
+        }
+    }
+    Ok(())
+}
+
+/// `IoCancelFileOpen` must send cleanup/close directly to `device_object`
+/// (never re-entering an attached upper filter) and set
+/// `FO_FILE_OPEN_CANCELLED` rather than `FO_HANDLE_CREATED`.
+fn cancel_file_open() -> Result<(), &'static str> {
+    use crate::io::device::{IoAttachDeviceToDeviceStack, IoDetachDevice};
+    use crate::io::file::IoCancelFileOpen;
+    use crate::io::irp::IofCompleteRequest;
+    use nk_ntabi::io::{
+        FILE_OBJECT, FO_FILE_OPEN_CANCELLED, FO_HANDLE_CREATED, IRP, IRP_MJ_CLEANUP, IRP_MJ_CLOSE,
+    };
+    use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
+    const FILE_DEVICE_UNKNOWN: u32 = 0x22;
+
+    static LOWER_CLEANUP: AtomicU32 = AtomicU32::new(0);
+    static LOWER_CLOSE: AtomicU32 = AtomicU32::new(0);
+    static UPPER_HIT: AtomicU32 = AtomicU32::new(0);
+
+    /// # Safety
+    /// Standard I/O dispatch routine for our lower test device.
+    unsafe extern "C" fn lower_dispatch(_dev: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
+        // SAFETY: IRP is live with a valid current stack location.
+        unsafe {
+            let loc = (*irp).CurrentStackLocation;
+            match (*loc).MajorFunction {
+                IRP_MJ_CLEANUP => {
+                    LOWER_CLEANUP.fetch_add(1, Ordering::AcqRel);
+                }
+                IRP_MJ_CLOSE => {
+                    LOWER_CLOSE.fetch_add(1, Ordering::AcqRel);
+                }
+                _ => {}
+            }
+            (*irp).IoStatus.Status = STATUS_SUCCESS;
+            (*irp).IoStatus.Information = 0;
+            IofCompleteRequest(irp, 0);
+        }
+        STATUS_SUCCESS
+    }
+    /// # Safety
+    /// Standard I/O dispatch routine for our upper filter device.
+    unsafe extern "C" fn upper_dispatch(_dev: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
+        UPPER_HIT.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: complete cleanly so the test finishes even when buggy.
+        unsafe {
+            (*irp).IoStatus.Status = STATUS_SUCCESS;
+            (*irp).IoStatus.Information = 0;
+            IofCompleteRequest(irp, 0);
+        }
+        STATUS_SUCCESS
+    }
+
+    let drv_size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
+    let Some(lower_body) = crate::ob::object::create(&crate::ob::object::DRIVER_TYPE, drv_size)
+    else {
+        return Err("no lower driver");
+    };
+    let Some(upper_body) = crate::ob::object::create(&crate::ob::object::DRIVER_TYPE, drv_size)
+    else {
+        // SAFETY: `lower_body` was created above.
+        unsafe { ObfDereferenceObject(lower_body.cast()) };
+        return Err("no upper driver");
+    };
+    let lower_drv = lower_body.cast::<DRIVER_OBJECT>();
+    let upper_drv = upper_body.cast::<DRIVER_OBJECT>();
+    LOWER_CLEANUP.store(0, Ordering::Release);
+    LOWER_CLOSE.store(0, Ordering::Release);
+    UPPER_HIT.store(0, Ordering::Release);
+
+    let mut lower = core::ptr::null_mut();
+    let mut upper = core::ptr::null_mut();
+    // SAFETY: stack-owned `FILE_OBJECT` and kernel-created devices cleaned up below.
+    unsafe {
+        (*lower_drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(lower_dispatch);
+        (*lower_drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(lower_dispatch);
+        (*upper_drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(upper_dispatch);
+        (*upper_drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(upper_dispatch);
+
+        if IoCreateDevice(
+            lower_drv,
+            0,
+            core::ptr::null(),
+            FILE_DEVICE_UNKNOWN,
+            0,
+            0,
+            &raw mut lower,
+        ) != STATUS_SUCCESS
+            || IoCreateDevice(
+                upper_drv,
+                0,
+                core::ptr::null(),
+                FILE_DEVICE_UNKNOWN,
+                0,
+                0,
+                &raw mut upper,
+            ) != STATUS_SUCCESS
+        {
+            if !lower.is_null() {
+                IoDeleteDevice(lower);
+            }
+            ObfDereferenceObject(upper_drv.cast());
+            ObfDereferenceObject(lower_drv.cast());
+            return Err("IoCreateDevice failed");
+        }
+        (*lower).Flags &= !nk_ntabi::io::DO_DEVICE_INITIALIZING;
+        (*upper).Flags &= !nk_ntabi::io::DO_DEVICE_INITIALIZING;
+        let attached = IoAttachDeviceToDeviceStack(upper, lower);
+        if attached != lower {
+            IoDeleteDevice(upper);
+            IoDeleteDevice(lower);
+            ObfDereferenceObject(upper_drv.cast());
+            ObfDereferenceObject(lower_drv.cast());
+            return Err("IoAttachDeviceToDeviceStack failed");
+        }
+
+        let mut fo = core::mem::zeroed::<FILE_OBJECT>();
+        fo.DeviceObject = lower;
+        crate::ke::wait::KeInitializeEvent(&raw mut fo.Event, 0, 0);
+
+        IoCancelFileOpen(lower, &raw mut fo);
+
+        IoDetachDevice(lower);
+        IoDeleteDevice(upper);
+        IoDeleteDevice(lower);
+        ObfDereferenceObject(upper_drv.cast());
+        ObfDereferenceObject(lower_drv.cast());
+
+        let flags = fo.Flags;
+        if UPPER_HIT.load(Ordering::Acquire) != 0 {
+            return Err("IoCancelFileOpen sent IRPs to the attached upper filter");
+        }
+        if LOWER_CLEANUP.load(Ordering::Acquire) != 1 || LOWER_CLOSE.load(Ordering::Acquire) != 1 {
+            return Err("IoCancelFileOpen did not send cleanup + close to DeviceObject");
+        }
+        if flags & FO_FILE_OPEN_CANCELLED == 0 || flags & FO_HANDLE_CREATED != 0 {
+            return Err("IoCancelFileOpen set wrong FILE_OBJECT flags");
+        }
+    }
+    Ok(())
+}
+
+/// `SeAccessCheckFromState` must never fail open to `LOCAL_SYSTEM` when
+/// `TOKEN_ACCESS_INFORMATION.SidHash` is null/empty, and must enforce
+/// `RestrictedSidHash` when present.
+fn access_from_state_empty_sid() -> Result<(), &'static str> {
+    use crate::se::access::SeAccessCheckFromState;
+    use crate::se::sid::RtlCreateAcl;
+    use crate::se::{
+        RtlAddAccessAllowedAce, RtlCreateSecurityDescriptor, RtlSetDaclSecurityDescriptor,
+        RtlSetOwnerSecurityDescriptor,
+    };
+    use nk_ntabi::io::USER_MODE;
+    use nk_ntabi::ob::GENERIC_MAPPING;
+    use nk_ntabi::se::{
+        SECURITY_DESCRIPTOR, SID_AND_ATTRIBUTES, SID_AND_ATTRIBUTES_HASH, TOKEN_ACCESS_INFORMATION,
+    };
+    use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
+    use nk_se::token::{ANONYMOUS_LOGON, LOCAL_SYSTEM};
+
+    const READ_RIGHT: u32 = 0x0001;
+    let mapping = GENERIC_MAPPING {
+        GenericRead: READ_RIGHT,
+        GenericWrite: 0x0002,
+        GenericExecute: 0x0004,
+        GenericAll: 0x0007,
+    };
+
+    // Build a SYSTEM-only security descriptor.
+    // SAFETY: `SECURITY_DESCRIPTOR` is all-zeros valid before init.
+    let mut sd = unsafe { core::mem::zeroed::<SECURITY_DESCRIPTOR>() };
+    let mut acl = [0u8; 128];
+    let mut sys_sid = LOCAL_SYSTEM;
+    let mut anon_sid = ANONYMOUS_LOGON;
+    // SAFETY: stack-owned SD, ACL, and SIDs.
+    unsafe {
+        let sd_ptr = (&raw mut sd).cast::<c_void>();
+        if RtlCreateSecurityDescriptor(&raw mut sd, 1) != STATUS_SUCCESS
+            || RtlCreateAcl(acl.as_mut_ptr().cast(), acl.len() as u32, 2) != STATUS_SUCCESS
+            || RtlAddAccessAllowedAce(acl.as_mut_ptr(), 2, READ_RIGHT, sys_sid.as_mut_ptr().cast())
+                != STATUS_SUCCESS
+            || RtlSetOwnerSecurityDescriptor(&raw mut sd, sys_sid.as_mut_ptr().cast(), 0)
+                != STATUS_SUCCESS
+            || RtlSetDaclSecurityDescriptor(&raw mut sd, 1, acl.as_mut_ptr().cast(), 0)
+                != STATUS_SUCCESS
+        {
+            return Err("failed to build SYSTEM-only SD");
+        }
+
+        // 1. Empty `TOKEN_ACCESS_INFORMATION` (SidHash == null) must be denied.
+        let empty_tai = core::mem::zeroed::<TOKEN_ACCESS_INFORMATION>();
+        let mut granted = 0u32;
+        let mut status = 0i32;
+        let ok = SeAccessCheckFromState(
+            sd_ptr,
+            &raw const empty_tai,
+            core::ptr::null(),
+            READ_RIGHT,
+            0,
+            core::ptr::null_mut(),
+            &raw const mapping,
+            USER_MODE,
+            &raw mut granted,
+            &raw mut status,
+        );
+        if ok != 0 || status != STATUS_ACCESS_DENIED {
+            return Err("empty TOKEN_ACCESS_INFORMATION failed open as SYSTEM");
+        }
+
+        // 2. SYSTEM primary SID restricted by an ANONYMOUS_LOGON RestrictedSidHash
+        //    must be denied against a SYSTEM-only DACL.
+        let mut normal_attr = SID_AND_ATTRIBUTES {
+            Sid: sys_sid.as_mut_ptr().cast(),
+            Attributes: 0,
+        };
+        let mut normal_hash = core::mem::zeroed::<SID_AND_ATTRIBUTES_HASH>();
+        normal_hash.SidCount = 1;
+        normal_hash.SidAttr = &raw mut normal_attr;
+
+        let mut restr_attr = SID_AND_ATTRIBUTES {
+            Sid: anon_sid.as_mut_ptr().cast(),
+            Attributes: 0,
+        };
+        let mut restr_hash = core::mem::zeroed::<SID_AND_ATTRIBUTES_HASH>();
+        restr_hash.SidCount = 1;
+        restr_hash.SidAttr = &raw mut restr_attr;
+
+        let mut restricted_tai = core::mem::zeroed::<TOKEN_ACCESS_INFORMATION>();
+        restricted_tai.SidHash = &raw mut normal_hash;
+        restricted_tai.RestrictedSidHash = &raw mut restr_hash;
+
+        granted = 0;
+        status = 0;
+        let ok2 = SeAccessCheckFromState(
+            sd_ptr,
+            &raw const restricted_tai,
+            core::ptr::null(),
+            READ_RIGHT,
+            0,
+            core::ptr::null_mut(),
+            &raw const mapping,
+            USER_MODE,
+            &raw mut granted,
+            &raw mut status,
+        );
+        if ok2 != 0 || status != STATUS_ACCESS_DENIED {
+            return Err("RestrictedSidHash was ignored by SeAccessCheckFromState");
+        }
+    }
+    Ok(())
 }
 
 /// This file's test groups, in the order they run.

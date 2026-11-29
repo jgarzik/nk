@@ -417,6 +417,124 @@ pub unsafe extern "C" fn ExReleasePushLockEx(lock: *mut EX_PUSH_LOCK, _flags: u3
     unsafe { release(lock, pushlock::release) }
 }
 
+// ---- cache-aware push locks ---------------------------------------------
+
+/// Number of per-CPU slots in a cache-aware push lock (matching Windows'
+/// 32-pointer `EX_PUSH_LOCK_CACHE_AWARE` header of `0x100` bytes).
+const CACHE_AWARE_SLOTS: usize = 32;
+
+/// Pool tag of cache-aware push locks (`Pclp`).
+const TAG_CACHE_AWARE: u32 = u32::from_le_bytes(*b"Pclp");
+
+/// One cache-line padded push lock slot.
+#[repr(C, align(64))]
+struct PaddedPushLock {
+    lock: EX_PUSH_LOCK,
+    _pad: [u8; 56],
+}
+
+/// Windows' `EX_PUSH_LOCK_CACHE_AWARE`: 32 pointers to per-CPU push locks
+/// followed in the same allocation by the 32 cache-line padded slots.
+#[repr(C, align(64))]
+struct CacheAwarePushLock {
+    locks: [*mut EX_PUSH_LOCK; CACHE_AWARE_SLOTS],
+    slots: [PaddedPushLock; CACHE_AWARE_SLOTS],
+}
+
+/// [`ExAllocateCacheAwarePushLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exallocatecacheawarepushlock):
+/// allocate and initialize a cache-aware push lock (32 per-CPU slots).
+pub extern "C" fn ExAllocateCacheAwarePushLock(_flags: u32) -> *mut core::ffi::c_void {
+    let raw = crate::mm::pool::alloc_zeroed(size_of::<CacheAwarePushLock>(), TAG_CACHE_AWARE)
+        .cast::<CacheAwarePushLock>();
+    if raw.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: fresh zeroed `CacheAwarePushLock` allocation; initialize each
+    // pointer in `locks[i]` to point to `&mut slots[i].lock`.
+    unsafe {
+        for i in 0..CACHE_AWARE_SLOTS {
+            let slot_ptr = &raw mut (*raw).slots[i].lock;
+            (&raw mut (*raw).locks[i]).write(slot_ptr);
+        }
+    }
+    raw.cast()
+}
+
+/// [`ExFreeCacheAwarePushLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exfreecacheawarepushlock):
+/// free a cache-aware push lock allocated by [`ExAllocateCacheAwarePushLock`].
+///
+/// # Safety
+/// `lock` is null or was returned by `ExAllocateCacheAwarePushLock` and is no
+/// longer held.
+pub unsafe extern "C" fn ExFreeCacheAwarePushLock(lock: *mut core::ffi::c_void) {
+    if !lock.is_null() {
+        let _ = crate::mm::pool::free(lock.cast());
+    }
+}
+
+/// [`ExAcquireCacheAwarePushLockExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirecacheawarepushlockexclusive):
+/// acquire all 32 per-CPU push lock slots exclusively in ascending order.
+///
+/// # Safety
+/// `lock` is a live cache-aware push lock.
+pub unsafe extern "C" fn ExAcquireCacheAwarePushLockExclusive(lock: *mut core::ffi::c_void) {
+    let ca = lock.cast::<CacheAwarePushLock>();
+    // SAFETY: per the contract.
+    unsafe {
+        for i in 0..CACHE_AWARE_SLOTS {
+            let slot = (&raw const (*ca).locks[i]).read();
+            acquire(slot, Access::Exclusive);
+        }
+    }
+}
+
+/// [`ExReleaseCacheAwarePushLockExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleasecacheawarepushlockexclusive):
+/// release all 32 per-CPU push lock slots held exclusively.
+///
+/// # Safety
+/// `lock` is a live cache-aware push lock held exclusively by the caller.
+pub unsafe extern "C" fn ExReleaseCacheAwarePushLockExclusive(lock: *mut core::ffi::c_void) {
+    let ca = lock.cast::<CacheAwarePushLock>();
+    // SAFETY: per the contract.
+    unsafe {
+        for i in 0..CACHE_AWARE_SLOTS {
+            let slot = (&raw const (*ca).locks[i]).read();
+            release(slot, pushlock::release_exclusive);
+        }
+    }
+}
+
+/// `ExAcquireCacheAwarePushLockSharedEx`: acquire the current processor's
+/// slot of `lock` shared and return that slot pointer for
+/// [`ExReleaseCacheAwarePushLockSharedEx`].
+///
+/// # Safety
+/// `lock` is a live cache-aware push lock.
+pub unsafe extern "C" fn ExAcquireCacheAwarePushLockSharedEx(
+    lock: *mut core::ffi::c_void,
+    _flags: u32,
+) -> *mut EX_PUSH_LOCK {
+    let ca = lock.cast::<CacheAwarePushLock>();
+    let idx = (crate::ke::pcr::current_processor() as usize) % CACHE_AWARE_SLOTS;
+    // SAFETY: per the contract.
+    unsafe {
+        let slot = (&raw const (*ca).locks[idx]).read();
+        acquire(slot, Access::Shared);
+        slot
+    }
+}
+
+/// `ExReleaseCacheAwarePushLockSharedEx`: release the per-CPU push lock slot
+/// previously returned by [`ExAcquireCacheAwarePushLockSharedEx`].
+///
+/// # Safety
+/// `slot` was returned by `ExAcquireCacheAwarePushLockSharedEx` and is held
+/// shared by the caller.
+pub unsafe extern "C" fn ExReleaseCacheAwarePushLockSharedEx(slot: *mut EX_PUSH_LOCK, _flags: u32) {
+    // SAFETY: per the contract.
+    unsafe { release(slot, pushlock::release_shared) };
+}
+
 // ---- tests --------------------------------------------------------------
 
 use super::stress;

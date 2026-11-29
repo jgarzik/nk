@@ -13,8 +13,19 @@
 #![allow(non_snake_case)]
 
 use super::irql;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use nk_ntabi::ke::{KIRQL, KLOCK_QUEUE_HANDLE, KSPIN_LOCK, KSPIN_LOCK_QUEUE};
+
+/// Maximum `KSPIN_LOCK_QUEUE_NUMBER` (`LockQueueMaximumLock` = 17 on Win10).
+const LOCK_QUEUE_MAX: usize = 17;
+/// `LockQueueIoCancelLock`: shares the system cancel spin lock (`io::irp`).
+const LOCK_QUEUE_IO_CANCEL_LOCK: usize = 7;
+
+/// Pre-allocated system queued spin locks indexed by `KSPIN_LOCK_QUEUE_NUMBER`.
+/// Driver-kind locks (acquired here, released there, like `io::irp::CANCEL_LOCK`),
+/// not ranked `ke::SpinLock`s.
+static QUEUED_LOCKS: [AtomicBool; LOCK_QUEUE_MAX] =
+    [const { AtomicBool::new(false) }; LOCK_QUEUE_MAX];
 
 /// The word of a driver's lock.
 ///
@@ -136,6 +147,17 @@ pub unsafe extern "C" fn KeTryToAcquireSpinLockAtDpcLevel(lock: *mut KSPIN_LOCK)
         .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
         .is_ok();
     u8::from(taken)
+}
+
+/// [`KeTestSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ketestspinlock):
+/// return `TRUE` if `lock` is currently unowned, `FALSE` if held, without
+/// acquiring the lock or changing IRQL.
+///
+/// # Safety
+/// `lock` points to an initialised `KSPIN_LOCK`.
+pub unsafe extern "C" fn KeTestSpinLock(lock: *mut KSPIN_LOCK) -> u8 {
+    // SAFETY: per the contract.
+    u8::from(unsafe { word(lock) }.load(Ordering::Relaxed) == 0)
 }
 
 /// Bit 0 of a waiter's `LockQueue.Lock`: it is still waiting. The
@@ -313,6 +335,53 @@ pub unsafe extern "C" fn KeReleaseInStackQueuedSpinLockForDpc(handle: *mut KLOCK
             crate::arch::set_irql(old);
         }
     }
+}
+
+/// [`KeAcquireQueuedSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquirequeuedspinlock):
+/// raise to `DISPATCH_LEVEL` and acquire the system queued spin lock numbered
+/// `number` (`KSPIN_LOCK_QUEUE_NUMBER`), returning the previous IRQL.
+pub extern "C" fn KeAcquireQueuedSpinLock(number: u32) -> KIRQL {
+    let idx = number as usize;
+    if idx == LOCK_QUEUE_IO_CANCEL_LOCK {
+        let mut old = 0u8;
+        // SAFETY: `&raw mut old` is valid for one `KIRQL`.
+        unsafe { crate::io::irp::IoAcquireCancelSpinLock(&raw mut old) };
+        return old;
+    }
+    if idx >= LOCK_QUEUE_MAX {
+        crate::kd::bugcheck(format_args!(
+            "KeAcquireQueuedSpinLock: invalid lock queue number {idx}"
+        ));
+    }
+    let old = set_irql(irql::DISPATCH_LEVEL, true);
+    while QUEUED_LOCKS[idx]
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    old
+}
+
+/// [`KeReleaseQueuedSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasequeuedspinlock):
+/// release system queued spin lock `number` and lower IRQL to `old_irql`.
+pub extern "C" fn KeReleaseQueuedSpinLock(number: u32, old_irql: KIRQL) {
+    let idx = number as usize;
+    if idx == LOCK_QUEUE_IO_CANCEL_LOCK {
+        crate::io::irp::IoReleaseCancelSpinLock(old_irql);
+        return;
+    }
+    if idx >= LOCK_QUEUE_MAX {
+        crate::kd::bugcheck(format_args!(
+            "KeReleaseQueuedSpinLock: invalid lock queue number {idx}"
+        ));
+    }
+    if !QUEUED_LOCKS[idx].swap(false, Ordering::Release) {
+        crate::kd::verify(format_args!(
+            "KeReleaseQueuedSpinLock: lock queue {idx} released while not held"
+        ));
+    }
+    set_irql(old_irql, false);
 }
 
 /// [`KeGetEffectiveIrql`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegeteffectiveirql):

@@ -33,6 +33,8 @@ unsafe extern "C" {
         format: *const u16,
         ...
     ) -> i32;
+    /// [`swprintf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/sprintf-s-sprintf-s-l-swprintf-s-swprintf-s-l).
+    pub fn nk_variadic_swprintf_s(buffer: *mut u16, size: usize, format: *const u16, ...) -> i32;
 }
 
 /// The arguments of a variadic call, as the entry stub laid them out.
@@ -360,6 +362,61 @@ unsafe extern "C" fn nk_snwprintf_s(args: *const u64) -> i32 {
             |i, c| buffer.add(i).write_unaligned(c),
             |sink| {
                 let mut passed = Passed(args.add(4));
+                format(&mut characters(format_string), true, &mut passed, sink);
+            },
+        )
+    }
+}
+
+/// `swprintf_s`, entered from its variadic stub: buffer, its size in `u16`s,
+/// format, then format arguments.
+///
+/// # Safety
+/// `args` is the argument array of an `swprintf_s` call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nk_swprintf_s(args: *const u64) -> i32 {
+    // SAFETY: per the contract.
+    unsafe {
+        let buffer = args.read() as *mut u16;
+        let size = args.add(1).read() as usize;
+        let format_string = args.add(2).read() as *const u16;
+        print_s(
+            size,
+            size,
+            buffer.is_null(),
+            format_string.is_null(),
+            |i, c| buffer.add(i).write_unaligned(c),
+            |sink| {
+                let mut passed = Passed(args.add(3));
+                format(&mut characters(format_string), true, &mut passed, sink);
+            },
+        )
+    }
+}
+
+/// [`vswprintf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/vsprintf-s-vsprintf-s-l-vswprintf-s-vswprintf-s-l):
+/// format into `buffer` (capacity `size` `u16`s) using `va_list` arguments;
+/// on overflow empties `buffer` and returns `-1`.
+///
+/// # Safety
+/// `buffer` is null or writable for `size` `u16`s; `format_string` is null
+/// or NUL-terminated; `arguments` holds the arguments referenced by the format.
+pub unsafe extern "C" fn vswprintf_s(
+    buffer: *mut u16,
+    size: usize,
+    format_string: *const u16,
+    arguments: *const u64,
+) -> i32 {
+    // SAFETY: per the contract.
+    unsafe {
+        print_s(
+            size,
+            size,
+            buffer.is_null(),
+            format_string.is_null(),
+            |i, c| buffer.add(i).write_unaligned(c),
+            |sink| {
+                let mut passed = Passed(arguments);
                 format(&mut characters(format_string), true, &mut passed, sink);
             },
         )

@@ -451,6 +451,16 @@ pub unsafe extern "C" fn KeStackAttachProcess(process: *mut c_void, apc_state: *
     }
 }
 
+/// [`KeIsAttachedProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keisattachedprocess):
+/// `TRUE` if the calling thread is currently attached to another process's
+/// address space via `KeStackAttachProcess`.
+pub extern "C" fn KeIsAttachedProcess() -> u8 {
+    let me = thread::current();
+    // SAFETY: `me` is the running thread and `APC_STATE_INDEX` is a byte field of KTHREAD.
+    let index = unsafe { thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX).read() };
+    u8::from(index != 0)
+}
+
 /// [`KeUnstackDetachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keunstackdetachprocess):
 /// undo [`KeStackAttachProcess`]. A state marked as an attach that did
 /// nothing needs nothing undone. Any other state on an unattached thread
@@ -507,6 +517,112 @@ pub unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
     if deliver_apc {
         arch::self_interrupt(arch::APC.0);
     }
+}
+
+/// [`KeAttachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keattachprocess):
+/// legacy non-stacking process attach. If the thread is already attached,
+/// bugchecks with `INVALID_PROCESS_ATTACH_ATTEMPT` (`0x00000005`); if already
+/// in `process`, does nothing.
+///
+/// # Safety
+/// `process` is a live process object.
+pub unsafe extern "C" fn KeAttachProcess(process: *mut c_void) {
+    let current = PsGetCurrentProcess();
+    if crate::ke::dpc::running() || process.is_null() {
+        crate::kd::bugcheck(format_args!(
+            "0x00000005 INVALID_PROCESS_ATTACH_ATTEMPT: invalid attach (parameters {process:p}, \
+             {current:p}, 0, {})",
+            u8::from(crate::ke::dpc::running())
+        ));
+    }
+    let me = thread::current();
+    // SAFETY: `me` is the running thread and `process` is a live process.
+    unsafe {
+        let _lock = thread::apc_lock(me).lock();
+        let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
+        if index_ptr.read() != 0 {
+            crate::kd::bugcheck(format_args!(
+                "0x00000005 INVALID_PROCESS_ATTACH_ATTEMPT: already attached (target {process:p}, \
+                 current {current:p})"
+            ));
+        }
+        if process == current {
+            return;
+        }
+        let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
+        let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
+        move_apc_state(active, saved);
+        index_ptr.write(1);
+        (&raw mut (*active).Process).write(process);
+        arch::switch_address_space(directory_table_base(process.cast()));
+    }
+}
+
+/// [`KeDetachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kedetachprocess):
+/// undo [`KeAttachProcess`]. Unlike [`KeUnstackDetachProcess`], detaching
+/// while not attached is a no-op (matching a prior `KeAttachProcess(current)`).
+pub extern "C" fn KeDetachProcess() {
+    let me = thread::current();
+    // SAFETY: `me` is the running thread.
+    let deliver_apc = unsafe {
+        let _lock = thread::apc_lock(me).lock();
+        let index_ptr = thread::object_field::<u8>(me, thread_layout::APC_STATE_INDEX);
+        if index_ptr.read() == 0 {
+            return;
+        }
+        let active = thread::object_field::<KAPC_STATE>(me, thread_layout::APC_STATE);
+        let kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
+        let user_head = kernel_head.add(1);
+        if (*active).InProgressFlags != 0
+            || (*kernel_head).Flink != kernel_head
+            || (*user_head).Flink != user_head
+        {
+            crate::kd::bugcheck(format_args!(
+                "0x00000006 INVALID_PROCESS_DETACH_ATTEMPT: attached APC state not empty on detach"
+            ));
+        }
+        let saved = thread::object_field::<KAPC_STATE>(me, thread_layout::SAVED_APC_STATE);
+        move_apc_state(saved, active);
+        index_ptr.write(0);
+        let restored = (*active).Process;
+        arch::switch_address_space(directory_table_base(restored.cast()));
+        let restored_kernel_head = (&raw mut (*active).ApcListHead).cast::<LIST_ENTRY>();
+        let has_kernel_apc = (*active).KernelApcPending != 0
+            || (*restored_kernel_head).Flink != restored_kernel_head;
+        if has_kernel_apc {
+            (*active).KernelApcPending = 1;
+        }
+        has_kernel_apc
+    };
+    if deliver_apc {
+        arch::self_interrupt(arch::APC.0);
+    }
+}
+
+/// [`PsChargeProcessPoolQuota`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-pschargeprocesspoolquota):
+/// charge `amount` bytes of `pool_type` pool quota to `process`. NK does not
+/// enforce per-process pool quotas; the System process is never charged on
+/// Windows either.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn PsChargeProcessPoolQuota(
+    process: *mut c_void,
+    _pool_type: u32,
+    _amount: usize,
+) -> NTSTATUS {
+    if process.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    STATUS_SUCCESS
+}
+
+/// [`PsReturnPoolQuota`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psreturnpoolquota):
+/// return pool quota previously charged via [`PsChargeProcessPoolQuota`].
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn PsReturnPoolQuota(_process: *mut c_void, _pool_type: u32, _amount: usize) {
 }
 
 /// Stop unless `process` is the System process: quota is asked about
@@ -649,6 +765,73 @@ pub unsafe extern "C" fn PsGetThreadSessionId(thread: *mut c_void) -> u32 {
     unsafe { PsGetProcessSessionId(PsGetThreadProcess(thread)) }
 }
 
+/// `PsGetCurrentProcessSessionId`: session ID of the calling thread's current
+/// process (0 on NK's single-session kernel).
+pub extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
+    // SAFETY: current process is live.
+    unsafe { PsGetProcessSessionId(PsGetCurrentProcess()) }
+}
+
+/// `PsGetProcessSessionIdEx`: session ID of `process`, or `0xFFFF_FFFF` (`-1`)
+/// for the System process which belongs to no session.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessSessionIdEx(process: *mut c_void) -> u32 {
+    if process.is_null() || process.cast::<u8>() == system() {
+        return u32::MAX;
+    }
+    // SAFETY: per the contract.
+    unsafe { PsGetProcessSessionId(process) }
+}
+
+/// [`PsGetThreadTeb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetthreadteb):
+/// the user-mode `TEB` pointer of `thread` (`KTHREAD.Teb`), or null for a
+/// system thread.
+///
+/// # Safety
+/// `thread` is a live `ETHREAD`.
+pub unsafe extern "C" fn PsGetThreadTeb(thread: *mut c_void) -> *mut c_void {
+    if thread.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe { thread::object_field::<*mut c_void>(thread.cast(), thread_layout::TEB).read() }
+}
+
+/// `PsGetProcessStartKey`: unique non-zero key identifying a process instance
+/// across a boot.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessStartKey(process: *mut c_void) -> u64 {
+    if process.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let pid = unsafe { PsGetProcessId(process).addr() as u64 };
+    (1u64 << 48) | pid
+}
+
+/// `PsGetProcessJob`: the job object associated with `process`
+/// (`EPROCESS.Job`), or null if none.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessJob(process: *mut c_void) -> *mut c_void {
+    if process.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        process
+            .cast::<u8>()
+            .add(layout::JOB)
+            .cast::<*mut c_void>()
+            .read()
+    }
+}
+
 /// [`PsGetThreadProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetthreadprocess):
 /// the process a thread belongs to (`KTHREAD.Process`), without a
 /// reference, as on Windows.
@@ -665,6 +848,16 @@ pub unsafe extern "C" fn PsGetThreadProcess(thread: *mut c_void) -> *mut c_void 
             .cast::<*mut c_void>()
             .read()
     }
+}
+
+/// [`IoThreadToProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iothreadtoprocess):
+/// alias of [`PsGetThreadProcess`].
+///
+/// # Safety
+/// `thread` is a live thread object.
+pub unsafe extern "C" fn IoThreadToProcess(thread: *mut c_void) -> *mut c_void {
+    // SAFETY: per the contract.
+    unsafe { PsGetThreadProcess(thread) }
 }
 
 /// [`PsReferencePrimaryToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psreferenceprimarytoken):
@@ -730,6 +923,20 @@ pub unsafe extern "C" fn PsGetProcessCreateTimeQuadPart(process: *mut c_void) ->
         process
             .cast::<u8>()
             .add(layout::CREATE_TIME)
+            .cast::<i64>()
+            .read()
+    }
+}
+
+/// [`PsGetProcessExitTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psgetprocessexittime):
+/// exit time of the current process (`EPROCESS.ExitTime`), or 0 while alive.
+pub extern "C" fn PsGetProcessExitTime() -> i64 {
+    let process = PsGetCurrentProcess();
+    // SAFETY: current process is a live `EPROCESS`.
+    unsafe {
+        process
+            .cast::<u8>()
+            .add(layout::EXIT_TIME)
             .cast::<i64>()
             .read()
     }

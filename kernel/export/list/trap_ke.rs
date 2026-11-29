@@ -6,4 +6,4 @@
 
 use super::super::{Export, NT, State};
 
-trap_list!(KeIsExecutingDpc, KeStartDynamicProcessor,);
+trap_list!(KeStartDynamicProcessor,);

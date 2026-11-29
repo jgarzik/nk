@@ -1631,6 +1631,7 @@ pub unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
     unsafe {
         drop(super::object::ObjectLock::take(body.cast()));
         crate::se::impersonate::thread_deleted(body);
+        crate::ps::silo::clear_properties(body.addr());
         let thread = body.cast::<Thread>();
         let tid = field::<[u64; 2]>(thread, layout::CID).read()[1];
         crate::ps::cid::remove(tid);
@@ -2231,6 +2232,71 @@ pub unsafe extern "C" fn KeSetPriorityThread(thread: *mut core::ffi::c_void, new
     }
     // SAFETY: per the contract.
     i32::from(unsafe { set_priority(thread.cast(), new as u8) })
+}
+
+/// `KeSetActualBasePriorityThread`: set a thread's base and current priority,
+/// returning the previous base priority.
+///
+/// # Safety
+/// `thread` is a live thread object.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeSetActualBasePriorityThread(
+    thread: *mut core::ffi::c_void,
+    new: i32,
+) -> i32 {
+    let clamped = new.clamp(1, 31) as u8;
+    // SAFETY: per the contract.
+    unsafe {
+        let base = object_field::<u8>(thread.cast(), layout::BASE_PRIORITY);
+        let old = i32::from(base.read());
+        base.write(clamped);
+        let _ = set_priority(thread.cast(), clamped);
+        old
+    }
+}
+
+/// [`KeSetIdealProcessorThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kesetidealprocessorthread):
+/// set a thread's preferred processor number and return the previous one.
+///
+/// # Safety
+/// `thread` is a live thread object.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeSetIdealProcessorThread(
+    thread: *mut core::ffi::c_void,
+    processor: i8,
+) -> i8 {
+    let active = super::smp::online_count() as u32;
+    let target = if processor < 0 || (processor as u32) >= active {
+        0u32
+    } else {
+        processor as u32
+    };
+    // SAFETY: per the contract; `IDEAL_PROCESSOR` is a 4-byte aligned field.
+    unsafe {
+        let slot = object_field::<u32>(thread.cast(), layout::IDEAL_PROCESSOR);
+        let old = slot.read() as i8;
+        slot.write(target);
+        old
+    }
+}
+
+/// [`KeQueryTotalCycleTimeThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerytotalcycletimethread):
+/// return accumulated CPU cycles for `thread` and optionally write the
+/// current timestamp counter to `*cycle_time_stamp`.
+///
+/// # Safety
+/// `thread` is a live thread object; `cycle_time_stamp` is null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeQueryTotalCycleTimeThread(
+    _thread: *mut core::ffi::c_void,
+    cycle_time_stamp: *mut u64,
+) -> u64 {
+    let now = arch::counter();
+    if !cycle_time_stamp.is_null() {
+        // SAFETY: per the contract.
+        unsafe { cycle_time_stamp.write_unaligned(now) };
+    }
+    now
 }
 
 /// A thread that changes its own priority gets the old one back, and

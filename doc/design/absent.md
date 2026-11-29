@@ -105,7 +105,7 @@ answers those a binary reaches and stops the system naming any other
 | Territory | Imported by | Why |
 | --- | --- | --- |
 | ALPC ports (`ZwAlpc*`) | `msrpc.sys` | `msrpc.sys` is a library, loaded for what it exports; its `DllInitialize` calls none of these, which serve the RPC calls made through it |
-| What Microsoft's inbox drivers import and NK lacks (`kernel/export/list/trap_*.rs`, a list per area) | ACPI, PCI, storage, volume, FAT, crypto, KMDF, serial and USB/HID drivers | the lists drive the work: a boot that reaches one names it, and the commit that implements a routine takes its name off the list. An imported variable has no trap: it is absent until it is real |
+| What Microsoft's inbox drivers import and NK lacks (`kernel/export/list/trap_*.rs`, a list per area) | ACPI, PCI, storage, volume, FAT, crypto, KMDF, serial, USB/HID and networking (`fltmgr`/`ndis`/`netio`/`fwpkclnt`/`tcpip`/`afd`) drivers | the lists drive the work: a boot that reaches one names it, and the commit that implements a routine takes its name off the list. An imported variable has no trap: it is absent until it is real |
 
 The `*-neg-trap` scenarios call one through the address its name
 resolves to and require the stop that names it.

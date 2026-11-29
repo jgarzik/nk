@@ -9,7 +9,9 @@
 #![allow(non_snake_case)]
 
 pub mod acquire;
+pub mod context;
 pub mod device;
+pub mod ecp;
 pub mod fastio;
 pub mod filter;
 pub mod lock;
@@ -294,4 +296,103 @@ pub unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
              not implement"
         ))
     }
+}
+
+/// [`FsRtlCancellableWaitForSingleObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcancellablewaitforsingleobject).
+///
+/// # Safety
+/// `object` is a dispatcher object; `timeout` is null or readable.
+pub unsafe extern "C" fn FsRtlCancellableWaitForSingleObject(
+    object: *mut core::ffi::c_void,
+    timeout: *const i64,
+    _irp: *mut nk_ntabi::io::IRP,
+) -> nk_ntabi::status::NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        crate::ke::wait::KeWaitForSingleObject(object, 0, nk_ntabi::io::KERNEL_MODE, 0, timeout)
+    }
+}
+
+/// [`FsRtlCancellableWaitForMultipleObjects`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcancellablewaitformultipleobjects).
+///
+/// # Safety
+/// `objects` points to `count` dispatcher objects; `timeout` and `wait_blocks`
+/// satisfy `KeWaitForMultipleObjects`.
+pub unsafe extern "C" fn FsRtlCancellableWaitForMultipleObjects(
+    count: u32,
+    objects: *const *mut core::ffi::c_void,
+    wait_type: u32,
+    timeout: *const i64,
+    wait_blocks: *mut nk_ntabi::ke::KWAIT_BLOCK,
+    _irp: *mut nk_ntabi::io::IRP,
+) -> nk_ntabi::status::NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        crate::ke::wait::KeWaitForMultipleObjects(
+            count,
+            objects,
+            wait_type,
+            0,
+            nk_ntabi::io::KERNEL_MODE,
+            0,
+            timeout,
+            wait_blocks,
+        )
+    }
+}
+
+/// [`FsRtlIsPagingFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlispagingfile):
+/// NK has no paging files.
+pub extern "C" fn FsRtlIsPagingFile(_file_object: *mut nk_ntabi::io::FILE_OBJECT) -> u8 {
+    0
+}
+
+/// `FsRtlIsMobileOS`: NK is not Windows Mobile / Phone OS.
+pub extern "C" fn FsRtlIsMobileOS() -> u8 {
+    0
+}
+
+/// [`FsRtlIsNonEmptyDirectoryReparsePointAllowed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlisnonemptydirectoryreparsepointallowed).
+pub extern "C" fn FsRtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) -> u8 {
+    u8::from((reparse_tag & (1 << 28)) != 0 || reparse_tag == 0x8000_0018)
+}
+
+/// `FsRtlSetDriverBacking`: report driver backing flags accepted.
+pub extern "C" fn FsRtlSetDriverBacking(
+    driver: *mut nk_ntabi::io::DRIVER_OBJECT,
+    _flags: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    if driver.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// [`FsRtlCreateSectionForDataScan`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcreatesectionfordatascan).
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn FsRtlCreateSectionForDataScan(
+    _section_handle: *mut *mut core::ffi::c_void,
+    _section_object: *mut *mut core::ffi::c_void,
+    _section_file_size: *mut i64,
+    _file_object: *mut nk_ntabi::io::FILE_OBJECT,
+    _desired_access: u32,
+    _object_attributes: *mut core::ffi::c_void,
+    _maximum_size: *const i64,
+    _section_page_protection: u32,
+    _allocation_attributes: u32,
+    _flags: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_SUPPORTED
+}
+
+/// `FsRtlSendModernAppTermination`: NK runs no modern/UWP apps.
+pub extern "C" fn FsRtlSendModernAppTermination(
+    sid: *const core::ffi::c_void,
+    sid_length: u32,
+    _reason: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    if sid.is_null() || sid_length == 0 || sid_length > 0x1000 {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    nk_ntabi::status::STATUS_SUCCESS
 }

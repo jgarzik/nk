@@ -849,6 +849,7 @@ pub unsafe extern "C" fn handle_closed(
 /// # Safety
 /// `object` is a file object nothing refers to any more.
 pub unsafe extern "C" fn deleted(object: *mut c_void) {
+    crate::fsrtl::context::file_object_deleted(object.addr());
     let file = object.cast::<FILE_OBJECT>();
     // SAFETY: per the contract; the name's block is the I/O manager's
     // own, or one a file system put in its place from the pool.
@@ -856,13 +857,15 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
         let device = (*file).DeviceObject;
         if !device.is_null() {
             ke::irql::expect_passive("closing a file object");
-            if (*file).Flags & FO_HANDLE_CREATED == 0 {
-                cleanup(file);
+            if (*file).Flags & FO_FILE_OPEN_CANCELLED == 0 {
+                if (*file).Flags & FO_HANDLE_CREATED == 0 {
+                    cleanup(file);
+                }
+                let _ = request(file, IRP_MJ_CLOSE, [0; 4]).and_then(|irp| {
+                    (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
+                    submit(file, irp)
+                });
             }
-            let _ = request(file, IRP_MJ_CLOSE, [0; 4]).and_then(|irp| {
-                (*irp).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
-                submit(file, irp)
-            });
             let vpb = (*file).Vpb.cast::<VPB>();
             if !vpb.is_null() {
                 super::mount::release(vpb);
@@ -874,6 +877,138 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
             let _ = pool::free(name.cast());
         }
         (*file).Type = 0;
+    }
+}
+
+/// [`IoReplaceFileObjectName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioreplacefileobjectname):
+/// replace `file_object.FileName` with a freshly allocated copy of
+/// `new_file_name` (`new_file_name_length` bytes), freeing the previous buffer.
+///
+/// # Safety
+/// `file_object` is a live `FILE_OBJECT`; `new_file_name` is readable for
+/// `new_file_name_length` bytes when non-zero.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoReplaceFileObjectName(
+    file_object: *mut FILE_OBJECT,
+    new_file_name: *const u16,
+    new_file_name_length: u16,
+) -> NTSTATUS {
+    if file_object.is_null() || (new_file_name_length != 0 && new_file_name.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let len = usize::from(new_file_name_length);
+    let buf = if len == 0 {
+        core::ptr::null_mut()
+    } else {
+        let raw = pool::alloc(len, u32::from_le_bytes(*b"IoNm"));
+        if raw.is_null() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        // SAFETY: per the contract.
+        unsafe { raw.copy_from_nonoverlapping(new_file_name.cast::<u8>(), len) };
+        raw.cast::<u16>()
+    };
+    // SAFETY: per the contract.
+    unsafe {
+        let old = (*file_object).FileName.Buffer;
+        (*file_object).FileName = UNICODE_STRING {
+            Length: new_file_name_length,
+            MaximumLength: new_file_name_length,
+            Buffer: buf,
+        };
+        if !old.is_null() {
+            let _ = pool::free(old.cast());
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// Completion routine for [`IoCancelFileOpen`] direct IRPs: signal the
+/// stack-local event and retain the IRP for the caller to free.
+///
+/// # Safety
+/// `context` points to a live initialized `KEVENT`.
+unsafe extern "C" fn cancel_open_complete(
+    _device: *mut DEVICE_OBJECT,
+    _irp: *mut IRP,
+    context: *mut c_void,
+) -> NTSTATUS {
+    if !context.is_null() {
+        // SAFETY: per the contract.
+        unsafe { ke::wait::KeSetEvent(context.cast(), 0, 0) };
+    }
+    STATUS_MORE_PROCESSING_REQUIRED
+}
+
+/// Build and synchronously deliver `major` directly to `device_object`
+/// (bypassing any filters attached above it) for `file_object`.
+///
+/// # Safety
+/// `device_object` and `file_object` are live objects; called at `PASSIVE_LEVEL`.
+unsafe fn send_direct_close_irp(
+    device_object: *mut DEVICE_OBJECT,
+    file_object: *mut FILE_OBJECT,
+    major: u8,
+) {
+    // SAFETY: per the contract.
+    unsafe {
+        let stack_size = (*device_object).StackSize.max(1);
+        let req = irp::alloc(stack_size);
+        if req.is_null() {
+            return;
+        }
+        let mut done = core::mem::zeroed::<KEVENT>();
+        ke::wait::KeInitializeEvent(&raw mut done, 0, 0);
+        (*req).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
+        (*req).OriginalFileObject = file_object;
+        (*req).Thread = crate::ps::KeGetCurrentThread();
+        let next = irp::next_location(req);
+        (*next).MajorFunction = major;
+        (*next).FileObject = file_object;
+        (*next).CompletionRoutine = Some(cancel_open_complete);
+        (*next).Context = (&raw mut done).cast();
+        (*next).Control = 0xE0; // SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL
+        let st = irp::IofCallDriver(device_object, req);
+        if st == STATUS_PENDING {
+            ke::wait::KeWaitForSingleObject(
+                (&raw mut done).cast(),
+                0,
+                KERNEL_MODE,
+                0,
+                core::ptr::null(),
+            );
+        }
+        irp::IoFreeIrp(req);
+    }
+}
+
+/// [`IoCancelFileOpen`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocancelfileopen):
+/// cancel an already-completed create by sending `IRP_MJ_CLEANUP` and
+/// `IRP_MJ_CLOSE` directly to `device_object` (not the top of the stack) for
+/// `file_object`, and mark `FO_FILE_OPEN_CANCELLED`. Bugchecks with
+/// `0xE8 INVALID_CANCEL_OF_FILE_OPEN` if a handle has already been created.
+///
+/// # Safety
+/// `device_object` and `file_object` are live objects. Called at `PASSIVE_LEVEL`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoCancelFileOpen(
+    device_object: *mut DEVICE_OBJECT,
+    file_object: *mut FILE_OBJECT,
+) {
+    if file_object.is_null() || device_object.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        if (*file_object).Flags & FO_HANDLE_CREATED != 0 {
+            crate::kd::bugcheck(format_args!(
+                "0x000000E8 INVALID_CANCEL_OF_FILE_OPEN: handle already created for {file_object:p}"
+            ));
+        }
+        send_direct_close_irp(device_object, file_object, IRP_MJ_CLEANUP);
+        send_direct_close_irp(device_object, file_object, IRP_MJ_CLOSE);
+        ke::wait::KeResetEvent(&raw mut (*file_object).Event);
+        (*file_object).Flags |= FO_FILE_OPEN_CANCELLED;
     }
 }
 

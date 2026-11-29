@@ -71,6 +71,8 @@ already held has a lower rank; two locks of one rank never nest.
 | 20 | `pnp::depend::DEPENDENCIES` | which device depends on which, and the strings devices are bound by; never held with another lock of this rank | DISPATCH |
 | 20 | `pnp::notify::REGISTRATIONS` | the Plug and Play notification registrations and each one's count of callbacks in progress; never held with another lock of this rank, nor across a callback | DISPATCH |
 | 21 | `ob::object::MAKING` | making a type of object: the names and indices of the types drivers have made (read without it) | DISPATCH |
+| 22 | `ps::silo::PROPERTIES` | key/value properties attached to threads and jobs (`Ps{Get,Set}{Thread,Job}Property`) | DISPATCH |
+| 23 | `fsrtl::context::FILEOBJECT_CONTEXTS` | per-file-object filter contexts (`FsRtl{Insert,Lookup,Remove}PerFileObjectContext`) | DISPATCH |
 | 24 | `io::mount::VPB_LOCK` | every volume parameter block's `Flags`, `DeviceObject` and `ReferenceCount`; never held across a device's creation or deletion; file systems take it too, through `IoAcquireVpbSpinLock` | DISPATCH |
 | 25 | `io::device::DATABASE` | every device's reference count, `ExtensionFlags` (delete pending among them), place in a stack (`AttachedDevice`, the extension's `AttachedTo`, and `StackSize` as it is set by attaching) and security descriptor pointer; each driver's list of devices and of driver-object extensions | DISPATCH |
 | 26 | `ex::em::DATABASE` | the entry types and callbacks errata providers have registered | DISPATCH |
@@ -84,6 +86,7 @@ already held has a lower rank; two locks of one rank never nest.
 | 34 | `cm::notify::WATCHES` | which keys are watched for changes, by whom, and how each watcher is told | DISPATCH |
 | 35 | `io::completion::IoCompletion::queue` | FIFO completion packet queues of I/O completion port objects | DISPATCH |
 | 36 | `mm::map::LIVE` | which ranges of the dynamic kernel region are handed out; taken with no lock of the address space held | DISPATCH |
+| 36 | `mm::map::RESERVED` | ranges reserved by `MmAllocateMappingAddress` and their pool tags; never held with `LIVE` | DISPATCH |
 | 37 | `po::POWER` | the power requests made for drivers and which of a device's wait their turn; each device's power block (`DEVOBJ_EXTENSION.Dope`); the registrations for power settings and for coalescing; the devices registered with the runtime power framework, their components' counts and conditions, and which are owed callbacks from a worker | DISPATCH |
 | 38 | `ex::firmware::PROVIDERS` | which firmware table providers drivers have registered, and the reference each holds to its driver object | DISPATCH |
 | 39 | `hal::variables::FIRMWARE` | the firmware's variable services: one call into them at a time, held across the call and nothing else | DISPATCH |
@@ -659,7 +662,10 @@ is a driver's kind of lock too: one for the whole system, taken by
 be a guard and has no rank. It is held at `DISPATCH_LEVEL`. NK takes
 none of its ranked locks while holding it, except through what the
 driver's routine calls; the cancel routine of a cancel-safe queue
-releases it before it takes the queue's lock.
+releases it before it takes the queue's lock. System queued spin locks
+(`KeAcquireQueuedSpinLock`, `ke::kspin::QUEUED_LOCKS`, with
+`LockQueueIoCancelLock` sharing `CANCEL_LOCK`) are the same kind of
+driver lock: held at `DISPATCH_LEVEL` with no rank.
 
 A reader/writer spin lock (`EX_SPIN_LOCK`, `kernel/ex/spinlock.rs`) is
 a driver's lock of the same kind: a `LONG` with Windows' bits, changed

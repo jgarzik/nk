@@ -258,6 +258,78 @@ pub(super) unsafe fn object_freed(body: *mut u8) {
     }
 }
 
+/// [`ObGetObjectSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obgetobjectsecurity):
+/// retrieve the security descriptor of `object`. For device objects whose
+/// descriptor lives in `DEVICE_OBJECT.SecurityDescriptor`, copies it into a
+/// pool block (`*memory_allocated = 1`); for other objects, takes a reference
+/// in the deduplicated descriptor store (`*memory_allocated = 0`).
+///
+/// # Safety
+/// `object` is a live referenced object; `security_descriptor` and
+/// `memory_allocated` are writable.
+pub unsafe extern "C" fn ObGetObjectSecurity(
+    object: *mut c_void,
+    security_descriptor: *mut *mut c_void,
+    memory_allocated: *mut u8,
+) -> NTSTATUS {
+    if object.is_null() || security_descriptor.is_null() || memory_allocated.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let body = object.cast::<u8>();
+        if core::ptr::eq(object::type_of(body), &raw const object::DEVICE_TYPE) {
+            if let Some(copy) = crate::io::device::copy_security(body.cast()) {
+                let block = pool::alloc(copy.len(), TAG);
+                if block.is_null() {
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+                block.copy_from_nonoverlapping(copy.as_ptr(), copy.len());
+                security_descriptor.write_unaligned(block.cast());
+                memory_allocated.write(1);
+                return STATUS_SUCCESS;
+            }
+        } else {
+            let sd = reference(body);
+            if !sd.is_null() {
+                security_descriptor.write_unaligned(sd.cast());
+                memory_allocated.write(0);
+                return STATUS_SUCCESS;
+            }
+        }
+        // Objects created without an explicit descriptor still carry Windows'
+        // default self-relative security descriptor rather than a null pointer.
+        let Some(default_sd) = crate::se::default_device_sd() else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        security_descriptor.write_unaligned(default_sd.cast());
+        memory_allocated.write(1);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`ObReleaseObjectSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obreleaseobjectsecurity):
+/// release a descriptor obtained from [`ObGetObjectSecurity`].
+///
+/// # Safety
+/// `security_descriptor` and `memory_allocated` came from a matching
+/// `ObGetObjectSecurity` call.
+pub unsafe extern "C" fn ObReleaseObjectSecurity(
+    security_descriptor: *mut c_void,
+    memory_allocated: u8,
+) {
+    if security_descriptor.is_null() {
+        return;
+    }
+    if memory_allocated != 0 {
+        let freed = pool::free(security_descriptor.cast());
+        debug_assert!(freed.is_ok());
+    } else {
+        // SAFETY: per the contract, a reference from `reference`.
+        unsafe { release(security_descriptor.cast()) };
+    }
+}
+
 // ---- tests --------------------------------------------------------------
 
 /// The object's descriptor, looked at and let go of again.

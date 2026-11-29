@@ -25,7 +25,9 @@ use crate::ke::{Rank, SpinLock};
 use crate::ob::{handle, object};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
-use nk_ntabi::se::{SECURITY_CLIENT_CONTEXT, SECURITY_QUALITY_OF_SERVICE};
+use nk_ntabi::se::{
+    SECURITY_CLIENT_CONTEXT, SECURITY_QUALITY_OF_SERVICE, SECURITY_SUBJECT_CONTEXT,
+};
 use nk_ntabi::status::*;
 use nk_ntabi::thread::{
     ACTIVE_IMPERSONATION_INFO, CLIENT_SECURITY, COPY_TOKEN_ON_OPEN, CROSS_THREAD_FLAGS,
@@ -207,6 +209,13 @@ pub unsafe extern "C" fn PsDereferenceImpersonationToken(token: *mut c_void) {
     }
 }
 
+/// [`PsRevertToSelf`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-psreverttoself):
+/// end any client impersonation on the calling thread.
+pub extern "C" fn PsRevertToSelf() {
+    // SAFETY: `thread::current()` is the running thread.
+    unsafe { set(thread::current(), None) };
+}
+
 /// [`SeCreateClientSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-secreateclientsecurity):
 /// record in the caller's `SECURITY_CLIENT_CONTEXT` who a client
 /// thread is, so that a server can act for it later. As the pinned
@@ -260,6 +269,73 @@ pub unsafe extern "C" fn SeCreateClientSecurity(
             None => (crate::ps::process::reference_primary_token(), false),
         };
         effective_only |= asked.EffectiveOnly != 0;
+        let dynamic = asked.ContextTrackingMode != 0;
+        let token = if dynamic {
+            client
+        } else {
+            let copy = token::duplicate(
+                client,
+                TokenType::Impersonation,
+                asked.ImpersonationLevel,
+                false,
+            );
+            object::dereference(client);
+            match copy {
+                Some(copy) => copy,
+                None => return STATUS_INSUFFICIENT_RESOURCES,
+            }
+        };
+        (&raw mut (*context).DirectAccessEffectiveOnly).write(u8::from(effective_only));
+        (&raw mut (*context).DirectlyAccessClientToken).write(u8::from(dynamic));
+        (&raw mut (*context).SecurityQos).write_unaligned(SECURITY_QUALITY_OF_SERVICE {
+            Length: size_of::<SECURITY_QUALITY_OF_SERVICE>() as u32,
+            ..asked
+        });
+        (&raw mut (*context).ClientToken).write_unaligned(token.cast());
+        (&raw mut (*context).ServerIsRemote).write(remote_session);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`SeCreateClientSecurityFromSubjectContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-secreateclientsecurityfromsubjectcontext):
+/// build a `SECURITY_CLIENT_CONTEXT` from a captured `SECURITY_SUBJECT_CONTEXT`
+/// rather than a live thread, using its impersonation token when present and
+/// its primary token otherwise.
+///
+/// # Safety
+/// `subject_context` was captured by `SeCaptureSubjectContext(Ex)` and has not
+/// been released; `qos` points to a quality of service; `context` is writable.
+pub unsafe extern "C" fn SeCreateClientSecurityFromSubjectContext(
+    subject_context: *const SECURITY_SUBJECT_CONTEXT,
+    qos: *const SECURITY_QUALITY_OF_SERVICE,
+    remote_session: u8,
+    context: *mut SECURITY_CLIENT_CONTEXT,
+) -> NTSTATUS {
+    if subject_context.is_null() || qos.is_null() || context.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let asked = qos.read_unaligned();
+        if asked.ContextTrackingMode > 1 || asked.ImpersonationLevel > SECURITY_DELEGATION {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let subject = subject_context.read_unaligned();
+        let client = if !subject.ClientToken.is_null() {
+            if subject.ImpersonationLevel < SECURITY_IMPERSONATION
+                || asked.ImpersonationLevel > subject.ImpersonationLevel
+            {
+                return STATUS_BAD_IMPERSONATION_LEVEL;
+            }
+            object::reference(subject.ClientToken.cast());
+            subject.ClientToken.cast::<u8>()
+        } else if !subject.PrimaryToken.is_null() {
+            object::reference(subject.PrimaryToken.cast());
+            subject.PrimaryToken.cast::<u8>()
+        } else {
+            return STATUS_NO_TOKEN;
+        };
+        let effective_only = asked.EffectiveOnly != 0;
         let dynamic = asked.ContextTrackingMode != 0;
         let token = if dynamic {
             client

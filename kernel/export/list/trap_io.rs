@@ -7,14 +7,12 @@
 use super::super::{Export, NT, State};
 
 trap_list!(
-    IoAdjustStackSizeForRedirection,
     IoAllocateMiniCompletionPacket,
     IoAssignResources,
-    IoCancelFileOpen,
-    IoCreateFile,
     IoDuplicateDependency,
     IoFreeMiniCompletionPacket,
-    IoQueryFullDriverPath,
+    IoInitializeMiniCompletionPacket,
+    IoQueryFileInformation,
     IoRaiseHardError,
     IoRaiseInformationalHardError,
     IoReadPartitionTableEx,
@@ -22,6 +20,7 @@ trap_list!(
     IoRequestDeviceEjectEx,
     IoRequestDeviceRemovalForReset,
     IoSetFsTrackOffsetState,
+    IoSetIoCompletion,
     IoTestDependency,
     IoVerifyVolume,
     IoVolumeDeviceToDosName,

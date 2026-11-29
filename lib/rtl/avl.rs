@@ -63,6 +63,40 @@ pub fn depth<L: Links + ?Sized>(tree: &L, head: usize, mut node: usize) -> u32 {
     depth
 }
 
+/// The leftmost (smallest) node in the tree, or `0` if empty.
+pub fn first<L: Links + ?Sized>(tree: &L, head: usize) -> usize {
+    let mut at = tree.right(head);
+    if at == 0 {
+        return 0;
+    }
+    while tree.left(at) != 0 {
+        at = tree.left(at);
+    }
+    at
+}
+
+/// The in-order successor of `node`, or `0` if `node` is the largest.
+pub fn next<L: Links + ?Sized>(tree: &L, head: usize, mut node: usize) -> usize {
+    let r = tree.right(node);
+    if r != 0 {
+        let mut at = r;
+        while tree.left(at) != 0 {
+            at = tree.left(at);
+        }
+        return at;
+    }
+    loop {
+        let parent = tree.parent(node);
+        if parent == head {
+            return 0;
+        }
+        if tree.left(parent) == node {
+            return parent;
+        }
+        node = parent;
+    }
+}
+
 /// Link `node` where a search left off, and restore the balance.
 pub fn insert<L: Links + ?Sized>(
     tree: &mut L,

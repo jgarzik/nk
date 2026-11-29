@@ -574,6 +574,69 @@ pub unsafe extern "C" fn IoOpenDriverRegistryKey(
     }
 }
 
+/// [`IoQueryFullDriverPath`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioqueryfulldriverpath):
+/// allocate a pool-backed counted Unicode string containing the full image
+/// path (`\SystemRoot\System32\drivers\<file>`) of `driver_object`. The
+/// caller frees `full_path_information->Buffer` with `ExFreePool`.
+///
+/// # Safety
+/// `driver_object` is a live driver object; `full_path_information` is
+/// writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoQueryFullDriverPath(
+    driver_object: *mut DRIVER_OBJECT,
+    full_path_information: *mut UNICODE_STRING,
+) -> NTSTATUS {
+    irql::expect_passive("IoQueryFullDriverPath");
+    if driver_object.is_null() || full_path_information.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: checked non-null; per the contract.
+    unsafe {
+        full_path_information.write_unaligned(UNICODE_STRING {
+            Length: 0,
+            MaximumLength: 0,
+            Buffer: core::ptr::null_mut(),
+        });
+    }
+    // SAFETY: `driver_object` is a live driver object per the contract.
+    let start = unsafe { (&raw const (*driver_object).DriverStart).read() } as u64;
+    let Some(module) = (start != 0)
+        .then(|| ldr::module_containing(start))
+        .flatten()
+    else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+    let Ok(file_name) = core::str::from_utf8(module.name()) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+    const PREFIX: &str = "\\SystemRoot\\System32\\drivers\\";
+    let units: Vec<u16> = PREFIX
+        .encode_utf16()
+        .chain(file_name.encode_utf16())
+        .chain([0])
+        .collect();
+    let bytes = units.len() * 2;
+    let Ok(max_len) = u16::try_from(bytes) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let buf = pool::alloc(bytes, TAG_EXTENSION);
+    if buf.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `buf` is a fresh pool allocation of `bytes` bytes;
+    // `full_path_information` is writable per the contract.
+    unsafe {
+        buf.copy_from_nonoverlapping(units.as_ptr().cast(), bytes);
+        full_path_information.write_unaligned(UNICODE_STRING {
+            Length: max_len - 2,
+            MaximumLength: max_len,
+            Buffer: buf.cast(),
+        });
+    }
+    STATUS_SUCCESS
+}
+
 /// [`IoAllocateDriverObjectExtension`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioallocatedriverobjectextension):
 /// give a driver object `size` zeroed bytes that the driver finds again
 /// by `id`, and that go when the driver object does. A second

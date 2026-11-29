@@ -11,6 +11,8 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, mm::contig::MmAllocateContiguousNodeMemory),
     export!(Implemented, mm::contig::MmFreeContiguousMemory),
     export!(Implemented, mm::contig::MmFreeContiguousMemorySpecifyCache),
+    export!(Implemented, mm::contig::MmAllocateNonCachedMemory),
+    export!(Implemented, mm::contig::MmFreeNonCachedMemory),
     export!(Implemented, mm::flush::MmCanFileBeTruncated),
     export!(Implemented, mm::flush::MmDoesFileHaveUserWritableReferences),
     export!(Implemented, mm::flush::MmFlushImageSection),
@@ -37,6 +39,11 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         mm::user::MmHighestUserAddress
     ),
     export_variable!(Implemented, "MmBadPointer", mm::user::MmBadPointer),
+    export_variable!(
+        Implemented,
+        "MmSystemRangeStart",
+        mm::user::MmSystemRangeStart
+    ),
     export!(Implemented, mm::pool::ExAllocatePool),
     export!(Partial, mm::cache::MmPrefetchPages),
 ];

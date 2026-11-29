@@ -720,8 +720,48 @@ pub unsafe extern "C" fn NtQueryObject(
             }
         }
         OBJECT_NAME_INFORMATION => {
-            // Return empty `UNICODE_STRING` when unnamed (16 bytes).
-            let needed = size_of::<UNICODE_STRING>() as u32 + 2;
+            // SAFETY: `held` is a live object.
+            let name = unsafe { super::query_name(held.body()) };
+            let hdr_size = size_of::<UNICODE_STRING>();
+            let (needed, out) = match name {
+                None => {
+                    let needed = hdr_size as u32 + 2;
+                    let mut buf = alloc::vec![0u8; needed as usize];
+                    let us = UNICODE_STRING {
+                        Length: 0,
+                        MaximumLength: 2,
+                        Buffer: core::ptr::with_exposed_provenance_mut(
+                            information.addr() + hdr_size,
+                        ),
+                    };
+                    // SAFETY: `UNICODE_STRING` is plain data.
+                    buf[..hdr_size].copy_from_slice(unsafe {
+                        core::slice::from_raw_parts((&raw const us).cast::<u8>(), hdr_size)
+                    });
+                    (needed, buf)
+                }
+                Some(units) => {
+                    let byte_len = units.len() * 2;
+                    let needed = (hdr_size + byte_len + 2) as u32;
+                    let mut buf = alloc::vec![0u8; needed as usize];
+                    let us = UNICODE_STRING {
+                        Length: byte_len as u16,
+                        MaximumLength: (byte_len + 2) as u16,
+                        Buffer: core::ptr::with_exposed_provenance_mut(
+                            information.addr() + hdr_size,
+                        ),
+                    };
+                    // SAFETY: `UNICODE_STRING` is plain data.
+                    buf[..hdr_size].copy_from_slice(unsafe {
+                        core::slice::from_raw_parts((&raw const us).cast::<u8>(), hdr_size)
+                    });
+                    for (i, &u) in units.iter().enumerate() {
+                        buf[hdr_size + i * 2..hdr_size + i * 2 + 2]
+                            .copy_from_slice(&u.to_le_bytes());
+                    }
+                    (needed, buf)
+                }
+            };
             if !return_length.is_null() {
                 // SAFETY: per the contract.
                 if let Err(st) = unsafe { crate::svc::capture::write(return_length, needed, mode) }
@@ -732,20 +772,6 @@ pub unsafe extern "C" fn NtQueryObject(
             if length < needed {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let buf_va = information.addr() + size_of::<UNICODE_STRING>();
-            let us = UNICODE_STRING {
-                Length: 0,
-                MaximumLength: 2,
-                Buffer: core::ptr::with_exposed_provenance_mut(buf_va),
-            };
-            let mut out = alloc::vec![0u8; needed as usize];
-            // SAFETY: `UNICODE_STRING` is plain data.
-            out[..size_of::<UNICODE_STRING>()].copy_from_slice(unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const us).cast::<u8>(),
-                    size_of::<UNICODE_STRING>(),
-                )
-            });
             // SAFETY: per the contract.
             match unsafe { crate::svc::capture::copy_to_caller(information, &out, mode) } {
                 Ok(()) => STATUS_SUCCESS,

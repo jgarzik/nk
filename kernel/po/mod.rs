@@ -152,14 +152,24 @@ pub unsafe fn run_down(device: *mut DEVICE_OBJECT) {
 }
 
 /// `POWER_INFORMATION_LEVEL` `SystemPowerLoggingEntry`: the input is
-/// a reason code and the sleep states it rules out, two `ULONG`s, to be
-/// logged.
+/// `POWER_INFORMATION_LEVEL` `SystemPowerCapabilities`: a 76-byte
+/// `SYSTEM_POWER_CAPABILITIES` structure describing the machine's sleep
+/// and wake capabilities. NK supports S5 (shutdown) and stays working (S0).
+const SYSTEM_POWER_CAPABILITIES: i32 = 5;
+
+/// `POWER_INFORMATION_LEVEL` `SystemPowerLoggingEntry`: a reason code
+/// and the sleep states it rules out, two `ULONG`s, to be logged.
 const SYSTEM_POWER_LOGGING_ENTRY: i32 = 24;
 
 /// `POWER_INFORMATION_LEVEL` `PlatformInformation`: a
 /// `POWER_PLATFORM_INFORMATION`, one `BOOLEAN`, whether the platform
 /// has an always-on, always-connected low-power idle state.
 const PLATFORM_INFORMATION: i32 = 66;
+
+/// `POWER_INFORMATION_LEVEL` `PdcInvocation`: Power Dependency Coordinator
+/// activation request (Modern Standby / AOAC). NK has no PDC or low-power idle
+/// state, so this returns `STATUS_NOT_SUPPORTED`.
+const PDC_INVOCATION: i32 = 67;
 
 /// `POWER_INFORMATION_LEVEL` `FirmwareTableInformationRegistered`: the
 /// firmware's tables can be read now, so what the power manager takes
@@ -233,6 +243,20 @@ pub unsafe extern "C" fn NtPowerInformation(
     let input_length = if input.is_null() { 0 } else { input_length };
     let output_length = if output.is_null() { 0 } else { output_length };
     match level {
+        SYSTEM_POWER_CAPABILITIES => {
+            const CAPS_SIZE: u32 = 76;
+            if output_length < CAPS_SIZE {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            let mut caps = [0u8; CAPS_SIZE as usize];
+            caps[7] = 1; // SystemS5 = TRUE
+            caps[68..72].copy_from_slice(&1u32.to_le_bytes()); // MinDeviceWakeState = PowerSystemWorking
+            // SAFETY: `output` has at least `CAPS_SIZE` writable bytes per the length check.
+            unsafe {
+                core::ptr::copy_nonoverlapping(caps.as_ptr(), output.cast::<u8>(), caps.len());
+            }
+            STATUS_SUCCESS
+        }
         SYSTEM_POWER_LOGGING_ENTRY => {
             if input_length == 0 || output_length != 0 {
                 return STATUS_INVALID_PARAMETER;
@@ -265,7 +289,7 @@ pub unsafe extern "C" fn NtPowerInformation(
             }
             STATUS_SUCCESS
         }
-        QUERY_POTENTIAL_DRIPS_CONSTRAINT => STATUS_NOT_SUPPORTED,
+        PDC_INVOCATION | QUERY_POTENTIAL_DRIPS_CONSTRAINT => STATUS_NOT_SUPPORTED,
         INTERNAL => {
             if input_length < 8 {
                 return STATUS_INVALID_PARAMETER;
@@ -343,6 +367,23 @@ pub fn test() -> Result<(), &'static str> {
     };
     if status != STATUS_BUFFER_TOO_SMALL {
         return Err("a buffer too small for the answer was not refused");
+    }
+    let mut caps = [0u8; 76];
+    // SAFETY: local buffer of exact `SYSTEM_POWER_CAPABILITIES` size.
+    let status = unsafe {
+        ZwPowerInformation(
+            SYSTEM_POWER_CAPABILITIES,
+            core::ptr::null_mut(),
+            0,
+            caps.as_mut_ptr().cast(),
+            caps.len() as u32,
+        )
+    };
+    if status != STATUS_SUCCESS
+        || caps[7] != 1
+        || u32::from_le_bytes([caps[68], caps[69], caps[70], caps[71]]) != 1
+    {
+        return Err("SystemPowerCapabilities did not report S5 and Working min-wake");
     }
     let mut request = [INTERNAL_SLEEP_STUDY_ROUTINES, 0];
     let mut routines = 0usize;

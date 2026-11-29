@@ -973,3 +973,78 @@ status = "microsoft-inbox"
 kind = "pdb"
 boot = false
 note = "public symbols of ntdll.dll 10.0.19041.1949 (for PEB/TEB layout checks and user backtraces)"
+
+# Phase 7: Core networking (NDIS 6.x, NetIO, WFP, TCP/IP, TDI, FltMgr, and
+# Microsoft's inbox Intel PRO/1000 MT NDIS 6.0 miniport for QEMU e1000).
+
+[[fixture]]
+name = "fltmgr"
+arch = "x86_64"
+file = "fltmgr.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/fltmgr.sys/B57CD7EF6d000/fltmgr.sys"
+sha256 = "a6817db35019ea51db275227b5bd6ac683c04bf730ccc6cb7d98558e46beba0c"
+status = "microsoft-inbox"
+note = "fltmgr.sys 10.0.19041.1806, file system filter manager (imported by tcpip.sys)"
+
+[[fixture]]
+name = "ndis"
+arch = "x86_64"
+file = "ndis.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/ndis.sys/2AE4B05116f000/ndis.sys"
+sha256 = "9268405feacc07b4c64e7d913f41884bb925f15f6b6f56a2d5ee1fa4e9ace947"
+status = "microsoft-inbox"
+note = "ndis.sys 10.0.19041.1387, Network Driver Interface Specification 6.x wrapper"
+
+[[fixture]]
+name = "netio"
+arch = "x86_64"
+file = "netio.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/netio.sys/9495D5BD98000/netio.sys"
+sha256 = "087e1dc103c4e5c4965bc5d565bd2530db9febde72640e81cb1ed75464f44d92"
+status = "microsoft-inbox"
+note = "netio.sys 10.0.19041.1682, Network I/O Subsystem (NMR, WSK, WFP base)"
+
+[[fixture]]
+name = "fwpkclnt"
+arch = "x86_64"
+file = "fwpkclnt.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/fwpkclnt.sys/CCE2A0B17f000/fwpkclnt.sys"
+sha256 = "33eaae020ec4cdaf95b45004aa01ff9b2fbdab58487ae280969f838c05cc7211"
+status = "microsoft-inbox"
+note = "fwpkclnt.sys 10.0.19041.2006, Windows Filtering Platform kernel-mode client (imported by tcpip.sys)"
+
+[[fixture]]
+name = "tcpip"
+arch = "x86_64"
+file = "tcpip.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/tcpip.sys/A332AFFE2ec000/tcpip.sys"
+sha256 = "9c892873e544ae05d3d47b00e3e82ec79b0bb43b5c23e6678ed50b10544809d1"
+status = "microsoft-inbox"
+note = "tcpip.sys 10.0.19041.2006, Microsoft TCP/IP protocol driver"
+
+[[fixture]]
+name = "tdi"
+arch = "x86_64"
+file = "tdi.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/tdi.sys/D1AD2BD410000/tdi.sys"
+sha256 = "7085329aa038a405583c776ecbab29153e54e91053e144d52c88ff95eb9a7817"
+status = "microsoft-inbox"
+note = "tdi.sys 10.0.19041.1, Transport Driver Interface wrapper"
+
+[[fixture]]
+name = "afd"
+arch = "x86_64"
+file = "afd.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/afd.sys/57314DA5a5000/afd.sys"
+sha256 = "7702901e50c0ac69f71f98aed1ef732a7c50c5915efd4dc4b9bf43301fc1798b"
+status = "microsoft-inbox"
+note = "afd.sys 10.0.19041.1766, Ancillary Function Driver for WinSock (WSK 1.0 provider over tcpip.sys)"
+
+[[fixture]]
+name = "e1g6032e"
+arch = "x86_64"
+file = "e1g6032e.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/e1g6032e.sys/4BA92DC024080/e1g6032e.sys"
+sha256 = "3b0a51e1fc4d5bd3e7ec182799ad712aeeaf1dcd761d7e98bec8a0a67f7334af"
+status = "microsoft-inbox"
+note = "e1g6032e.sys 8.4.13.0, Windows 10 22H2 inbox Intel PRO/1000 MT NDIS 6.0 miniport (nete1g3e.inf, PCI\\VEN_8086&DEV_100E)"

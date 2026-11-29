@@ -118,10 +118,36 @@ pub struct NPAGED_LOOKASIDE_LIST {
     pub L: GENERAL_LOOKASIDE,
 }
 
-/// `LOOKASIDE_LIST_EX`: the same block, whose routines take the list
-/// too (`AllocateEx(PoolType, NumberOfBytes, Tag, Lookaside)`,
-/// `FreeEx(Buffer, Lookaside)`) in the slots of `Allocate` and `Free`.
-pub type LOOKASIDE_LIST_EX = GENERAL_LOOKASIDE;
+/// `GENERAL_LOOKASIDE_POOL`: the 96-byte (`0x60`) non-cache-line-padded
+/// lookaside list embedded in `LOOKASIDE_LIST_EX`. Drivers embed trailing
+/// context fields immediately at offset `0x60` (e.g. `tcpip.sys`), so
+/// `ExInitializeLookasideListEx` must not touch bytes at or past `0x60`.
+#[repr(C, align(16))]
+pub struct GENERAL_LOOKASIDE_POOL {
+    pub ListHead: SLIST_HEADER,
+    pub Depth: u16,
+    pub MaximumDepth: u16,
+    pub TotalAllocates: u32,
+    pub AllocateMisses: u32,
+    pub TotalFrees: u32,
+    pub FreeMisses: u32,
+    pub Type: u32,
+    pub Tag: u32,
+    pub Size: u32,
+    pub Allocate: Option<ALLOCATE_FUNCTION>,
+    pub Free: Option<FREE_FUNCTION>,
+    pub ListEntry: LIST_ENTRY,
+    pub LastTotalAllocates: u32,
+    pub LastAllocateMisses: u32,
+    pub Future: [u32; 2],
+}
+
+/// `LOOKASIDE_LIST_EX`: 96-byte (`0x60`) lookaside list whose `AllocateEx` and
+/// `FreeEx` routines receive the list pointer as an extra parameter.
+#[repr(C)]
+pub struct LOOKASIDE_LIST_EX {
+    pub L: GENERAL_LOOKASIDE_POOL,
+}
 
 /// `OWNER_ENTRY`: one owner of a resource. `Bits` is three flag bits
 /// and, from bit 3, `OwnerCount`; in the first entry of an owner table
@@ -187,6 +213,9 @@ pub const NORMAL_WORK_QUEUE: u32 = 3;
 pub const BACKGROUND_WORK_QUEUE: u32 = 4;
 pub const REAL_TIME_WORK_QUEUE: u32 = 5;
 pub const SUPER_CRITICAL_WORK_QUEUE: u32 = 6;
+/// Base of Windows 10's custom-priority work queues (`CustomPriorityWorkQueue + priority`,
+/// where `priority` is `0..32`).
+pub const CUSTOM_PRIORITY_WORK_QUEUE: u32 = 32;
 
 /// The queues NK keeps: critical, delayed and hypercritical, numbered
 /// as their `WORK_QUEUE_TYPE`.
@@ -194,14 +223,26 @@ pub const WORK_QUEUES: usize = 3;
 
 /// The queue that serves a `WORK_QUEUE_TYPE`: critical, delayed and
 /// hypercritical their own; normal and background the delayed one; real
-/// time the hypercritical; supercritical the critical. `None` for a
-/// value Windows does not define.
+/// time the hypercritical; supercritical the critical; and Windows 10's
+/// `CustomPriorityWorkQueue + priority` (`32..64`) mapped by priority to
+/// the nearest of NK's three queues. `None` for a value Windows does not
+/// define.
 pub const fn work_queue(queue_type: u32) -> Option<usize> {
     Some(match queue_type {
         CRITICAL_WORK_QUEUE | DELAYED_WORK_QUEUE | HYPER_CRITICAL_WORK_QUEUE => queue_type as usize,
         NORMAL_WORK_QUEUE | BACKGROUND_WORK_QUEUE => DELAYED_WORK_QUEUE as usize,
         REAL_TIME_WORK_QUEUE => HYPER_CRITICAL_WORK_QUEUE as usize,
         SUPER_CRITICAL_WORK_QUEUE => CRITICAL_WORK_QUEUE as usize,
+        q if q >= CUSTOM_PRIORITY_WORK_QUEUE && q < CUSTOM_PRIORITY_WORK_QUEUE + 32 => {
+            let prio = q - CUSTOM_PRIORITY_WORK_QUEUE;
+            if prio <= 12 {
+                DELAYED_WORK_QUEUE as usize
+            } else if prio <= 14 {
+                CRITICAL_WORK_QUEUE as usize
+            } else {
+                HYPER_CRITICAL_WORK_QUEUE as usize
+            }
+        }
         _ => return None,
     })
 }
@@ -252,6 +293,9 @@ const _: () = {
     assert!(offset_of!(GENERAL_LOOKASIDE, Future) == 0x58);
     assert!(size_of::<PAGED_LOOKASIDE_LIST>() == 0x80);
     assert!(size_of::<NPAGED_LOOKASIDE_LIST>() == 0x80);
+    assert!(size_of::<GENERAL_LOOKASIDE_POOL>() == 0x60);
+    assert!(size_of::<LOOKASIDE_LIST_EX>() == 0x60);
+    assert!(offset_of!(LOOKASIDE_LIST_EX, L) == 0);
 
     assert!(size_of::<OWNER_ENTRY>() == 0x10);
     assert!(offset_of!(OWNER_ENTRY, Bits) == 0x08);
@@ -289,6 +333,24 @@ mod tests {
         for queue_type in 0..=SUPER_CRITICAL_WORK_QUEUE {
             assert!(work_queue(queue_type).is_some_and(|q| q < WORK_QUEUES));
         }
+    }
+
+    #[test]
+    fn custom_priority_work_queues_map_by_priority() {
+        // Windows 10 `CustomPriorityWorkQueue = 32` encodes priority 0..31.
+        assert_eq!(work_queue(32 + 8), Some(DELAYED_WORK_QUEUE as usize));
+        assert_eq!(work_queue(32 + 13), Some(CRITICAL_WORK_QUEUE as usize));
+        assert_eq!(
+            work_queue(32 + 15),
+            Some(HYPER_CRITICAL_WORK_QUEUE as usize)
+        );
+        assert_eq!(
+            work_queue(32 + 31),
+            Some(HYPER_CRITICAL_WORK_QUEUE as usize)
+        );
+        // Out of range around the custom-priority band remains invalid.
+        assert_eq!(work_queue(31), None);
+        assert_eq!(work_queue(64), None);
     }
 
     #[test]

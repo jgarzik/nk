@@ -35,6 +35,7 @@ mod trap_po;
 mod trap_ps;
 mod trap_rtl;
 mod trap_se;
+mod trap_tm;
 mod trap_zw;
 mod whea;
 
@@ -71,6 +72,7 @@ pub(super) static ALL: &[&[Export]] = &[
     trap_ps::EXPORTS,
     trap_rtl::EXPORTS,
     trap_se::EXPORTS,
+    trap_tm::EXPORTS,
     trap_zw::EXPORTS,
     whea::EXPORTS,
 ];

@@ -261,7 +261,7 @@ unsafe fn parts_of(sd: *const u8) -> (u16, [*const u8; 4]) {
 }
 
 /// Copies of a descriptor's parts.
-struct Copies {
+pub(crate) struct Copies {
     control: u16,
     parts: [Option<Vec<u8>>; 4],
 }
@@ -278,7 +278,7 @@ impl Copies {
     /// # Safety
     /// `sd` points to a security descriptor whose parts are where it
     /// says.
-    unsafe fn of(sd: *const u8) -> Option<Self> {
+    pub(crate) unsafe fn of(sd: *const u8) -> Option<Self> {
         // SAFETY: per the contract.
         unsafe {
             let (control, at) = parts_of(sd);
@@ -297,7 +297,7 @@ impl Copies {
         }
     }
 
-    fn parts(&self) -> Parts<'_> {
+    pub(crate) fn parts(&self) -> Parts<'_> {
         let [owner, group, sacl, dacl] = self.parts.each_ref().map(Option::as_deref);
         Parts {
             control: self.control,
@@ -379,6 +379,40 @@ pub unsafe extern "C" fn RtlSetDaclSecurityDescriptor(
         bits = (bits | nk_se::SE_DACL_PRESENT) & !nk_se::SE_DACL_DEFAULTED;
         if defaulted != 0 {
             bits |= nk_se::SE_DACL_DEFAULTED;
+        }
+        control.write_unaligned(bits);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`RtlSetSaclSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsetsaclsecuritydescriptor).
+///
+/// # Safety
+/// `sd` points to a security descriptor the caller may write.
+pub unsafe extern "C" fn RtlSetSaclSecurityDescriptor(
+    sd: *mut SECURITY_DESCRIPTOR,
+    present: u8,
+    sacl: *mut c_void,
+    defaulted: u8,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        if !known_revision(sd.cast()) {
+            return STATUS_UNKNOWN_REVISION;
+        }
+        let control = &raw mut (*sd).Control;
+        let mut bits = control.read_unaligned();
+        if bits & nk_se::SE_SELF_RELATIVE != 0 {
+            return STATUS_INVALID_SECURITY_DESCR;
+        }
+        if present == 0 {
+            control.write_unaligned(bits & !nk_se::SE_SACL_PRESENT);
+            return STATUS_SUCCESS;
+        }
+        (&raw mut (*sd).Sacl).write_unaligned(sacl);
+        bits = (bits | nk_se::SE_SACL_PRESENT) & !nk_se::SE_SACL_DEFAULTED;
+        if defaulted != 0 {
+            bits |= nk_se::SE_SACL_DEFAULTED;
         }
         control.write_unaligned(bits);
     }
@@ -666,6 +700,22 @@ pub unsafe extern "C" fn RtlAddAccessAllowedAce(
     mask: u32,
     sid: PSID,
 ) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { RtlAddAccessAllowedAceEx(acl, revision, 0, mask, sid) }
+}
+
+/// [`RtlAddAccessAllowedAceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtladdaccessallowedaceex).
+///
+/// # Safety
+/// `acl` points to an ACL with the room its `AclSize` says; `sid` to a
+/// SID.
+pub unsafe extern "C" fn RtlAddAccessAllowedAceEx(
+    acl: *mut u8,
+    revision: u32,
+    flags: u32,
+    mask: u32,
+    sid: PSID,
+) -> NTSTATUS {
     // SAFETY: per the contract. The list and the SID are the driver's
     // memory, so the rules run on copies and the result is written back.
     unsafe {
@@ -673,7 +723,7 @@ pub unsafe extern "C" fn RtlAddAccessAllowedAce(
         let (Some(mut list), Some(who)) = (copied(acl, room), copied(sid, sid_length(sid))) else {
             return STATUS_INSUFFICIENT_RESOURCES;
         };
-        match nk_se::add_access_allowed(&mut list, revision, mask, &who) {
+        match nk_se::add_access_allowed_ex(&mut list, revision, flags as u8, mask, &who) {
             Ok(()) => {
                 for (i, &byte) in list.iter().enumerate() {
                     acl.add(i).write(byte);
@@ -686,6 +736,178 @@ pub unsafe extern "C" fn RtlAddAccessAllowedAce(
             Err(AclError::NoRoom) => STATUS_ALLOTTED_SPACE_EXCEEDED,
         }
     }
+}
+
+/// [`RtlGetAce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlgetace):
+/// return a pointer to the `index`-th ACE inside `acl`.
+///
+/// # Safety
+/// `acl` points to a readable ACL; `ace` is writable.
+pub unsafe extern "C" fn RtlGetAce(acl: *const u8, index: u32, ace: *mut *mut c_void) -> NTSTATUS {
+    if acl.is_null() || ace.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let room = acl_length(acl);
+        if room < nk_se::ACL_HEADER {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let Some(list) = copied(acl, room) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        let Some(offset) = nk_se::acl::ace_offset(&list, index as usize) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        ace.write_unaligned(acl.add(offset).cast_mut().cast());
+    }
+    STATUS_SUCCESS
+}
+
+/// [`RtlValidRelativeSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlvalidrelativesecuritydescriptor):
+/// validate that `sd` is a sound self-relative security descriptor within
+/// `length` bytes carrying all parts named by `required_info`.
+///
+/// # Safety
+/// `sd` is null or readable for `length` bytes.
+pub unsafe extern "C" fn RtlValidRelativeSecurityDescriptor(
+    sd: *const c_void,
+    length: u32,
+    required_info: u32,
+) -> u8 {
+    if sd.is_null() || (length as usize) < nk_se::RELATIVE_HEADER {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let Some(bytes) = (unsafe { copied(sd.cast(), length as usize) }) else {
+        return 0;
+    };
+    u8::from(nk_se::valid_relative_sd(&bytes, required_info))
+}
+
+/// [`RtlSelfRelativeToAbsoluteSD`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlselfrelativetoabsolutesd):
+/// unpack a self-relative security descriptor into caller-provided buffers
+/// for the absolute descriptor, DACL, SACL, owner, and group.
+///
+/// # Safety
+/// `self_relative` points to a readable security descriptor; each non-null
+/// size pointer is writable and each non-null output buffer has at least
+/// the bytes indicated by its corresponding size pointer.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD(
+    self_relative: *const c_void,
+    absolute_sd: *mut SECURITY_DESCRIPTOR,
+    absolute_sd_size: *mut u32,
+    dacl: *mut u8,
+    dacl_size: *mut u32,
+    sacl: *mut u8,
+    sacl_size: *mut u32,
+    owner: *mut u8,
+    owner_size: *mut u32,
+    group: *mut u8,
+    group_size: *mut u32,
+) -> NTSTATUS {
+    if self_relative.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        if !known_revision(self_relative.cast()) {
+            return STATUS_UNKNOWN_REVISION;
+        }
+        if parts_of(self_relative.cast()).0 & nk_se::SE_SELF_RELATIVE == 0 {
+            return STATUS_BAD_DESCRIPTOR_FORMAT;
+        }
+        let Some(copies) = Copies::of(self_relative.cast()) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        let parts = copies.parts();
+        let need_abs = nk_se::ABSOLUTE_SIZE as u32;
+        let need_dacl = parts.dacl.map_or(0, <[u8]>::len) as u32;
+        let need_sacl = parts.sacl.map_or(0, <[u8]>::len) as u32;
+        let need_owner = parts.owner.map_or(0, <[u8]>::len) as u32;
+        let need_group = parts.group.map_or(0, <[u8]>::len) as u32;
+
+        let have_abs = if absolute_sd_size.is_null() {
+            0
+        } else {
+            absolute_sd_size.read_unaligned()
+        };
+        let have_dacl = if dacl_size.is_null() {
+            0
+        } else {
+            dacl_size.read_unaligned()
+        };
+        let have_sacl = if sacl_size.is_null() {
+            0
+        } else {
+            sacl_size.read_unaligned()
+        };
+        let have_owner = if owner_size.is_null() {
+            0
+        } else {
+            owner_size.read_unaligned()
+        };
+        let have_group = if group_size.is_null() {
+            0
+        } else {
+            group_size.read_unaligned()
+        };
+
+        let short = have_abs < need_abs
+            || absolute_sd.is_null()
+            || have_dacl < need_dacl
+            || (need_dacl > 0 && dacl.is_null())
+            || have_sacl < need_sacl
+            || (need_sacl > 0 && sacl.is_null())
+            || have_owner < need_owner
+            || (need_owner > 0 && owner.is_null())
+            || have_group < need_group
+            || (need_group > 0 && group.is_null());
+
+        if !absolute_sd_size.is_null() {
+            absolute_sd_size.write_unaligned(need_abs);
+        }
+        if !dacl_size.is_null() {
+            dacl_size.write_unaligned(need_dacl);
+        }
+        if !sacl_size.is_null() {
+            sacl_size.write_unaligned(need_sacl);
+        }
+        if !owner_size.is_null() {
+            owner_size.write_unaligned(need_owner);
+        }
+        if !group_size.is_null() {
+            group_size.write_unaligned(need_group);
+        }
+        if short {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        let copy_part = |dst: *mut u8, src: Option<&[u8]>| -> *mut c_void {
+            let Some(bytes) = src else {
+                return core::ptr::null_mut();
+            };
+            dst.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            dst.cast()
+        };
+
+        let out_owner = copy_part(owner, parts.owner);
+        let out_group = copy_part(group, parts.group);
+        let out_sacl = copy_part(sacl, parts.sacl);
+        let out_dacl = copy_part(dacl, parts.dacl);
+
+        absolute_sd.write_unaligned(SECURITY_DESCRIPTOR {
+            Revision: nk_se::SECURITY_DESCRIPTOR_REVISION,
+            Sbz1: 0,
+            Control: parts.control & !nk_se::SE_SELF_RELATIVE,
+            Owner: out_owner,
+            Group: out_group,
+            Sacl: out_sacl,
+            Dacl: out_dacl,
+        });
+    }
+    STATUS_SUCCESS
 }
 
 /// [`RtlAbsoluteToSelfRelativeSD`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlabsolutetoselfrelativesd):
@@ -1016,11 +1238,54 @@ pub unsafe extern "C" fn NtSetSecurityObject(
     st
 }
 
+/// Replace the parts of a non-device object's security descriptor in the
+/// deduplicated object descriptor store (`ob::security`).
+///
+/// # Safety
+/// `body` is a live referenced non-device object.
+unsafe fn set_object_security(body: *mut u8, new: &Copies, information: u32) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        let old_ref = crate::ob::security::reference(body);
+        let merged = {
+            let old = if old_ref.is_null() {
+                Copies::empty()
+            } else {
+                match Copies::of(old_ref) {
+                    Some(c) => c,
+                    None => {
+                        crate::ob::security::release(old_ref);
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    }
+                }
+            };
+            let result = Copies::block(&old.parts().replaced(&new.parts(), information));
+            if !old_ref.is_null() {
+                crate::ob::security::release(old_ref);
+            }
+            result
+        };
+        let Some(block) = merged else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        let len = RtlLengthSecurityDescriptor(block.cast()) as usize;
+        let bytes = core::slice::from_raw_parts(block, len);
+        let ok = crate::ob::security::set(body, bytes);
+        let _ = crate::mm::pool::free(block);
+        if ok {
+            STATUS_SUCCESS
+        } else {
+            STATUS_INSUFFICIENT_RESOURCES
+        }
+    }
+}
+
 /// `ObSetSecurityObjectByPointer` (`ntifs.h`): replace the parts of
 /// `object`'s security descriptor that `information` names with those
-/// of `descriptor`. Devices have a descriptor (`DEVICE_OBJECT.
-/// SecurityDescriptor`); for other objects NK keeps none and says so
-/// (`STATUS_NOT_SUPPORTED`).
+/// of `descriptor`. Devices store their descriptor in
+/// `DEVICE_OBJECT.SecurityDescriptor`; all other kernel objects store
+/// theirs in `OBJECT_HEADER.SecurityDescriptor` via the deduplicated
+/// descriptor store (`ob::security`).
 ///
 /// # Safety
 /// `object` is a referenced object; `descriptor` points to a security
@@ -1039,7 +1304,7 @@ pub unsafe extern "C" fn ObSetSecurityObjectByPointer(
         };
         let body = object.cast::<u8>();
         if !core::ptr::eq(ob_object::type_of(body), &raw const ob_object::DEVICE_TYPE) {
-            return STATUS_NOT_SUPPORTED;
+            return set_object_security(body, &new, information);
         }
         let replaced = crate::io::device::replace_security(body.cast(), |old| {
             let old = if old.is_null() {
@@ -1131,6 +1396,58 @@ pub unsafe extern "C" fn SeCaptureSecurityDescriptor(
             None => STATUS_INSUFFICIENT_RESOURCES,
         }
     }
+}
+
+/// `SeSecurityAttributePresent`: return whether a token carries a named
+/// security attribute (`WIN://...` claim). NK tokens carry no custom security
+/// attributes, so this always returns `FALSE` (`0`).
+pub extern "C" fn SeSecurityAttributePresent(_token: *mut c_void, _name: *const c_void) -> u8 {
+    0
+}
+
+/// `SeQuerySecurityAttributesToken`: query named security attributes from a
+/// token. NK tokens carry none, so this writes `*return_length = 0` (when
+/// non-null) and returns `STATUS_NOT_FOUND`.
+///
+/// # Safety
+/// `return_length` is null or writable.
+pub unsafe extern "C" fn SeQuerySecurityAttributesToken(
+    _token: *mut c_void,
+    _attributes: *const c_void,
+    _number_of_attributes: u32,
+    _buffer: *mut c_void,
+    _length: u32,
+    return_length: *mut u32,
+) -> NTSTATUS {
+    const STATUS_NOT_FOUND: NTSTATUS = 0xC000_0225_u32 as NTSTATUS;
+    if !return_length.is_null() {
+        // SAFETY: per the contract, `return_length` is writable.
+        unsafe { return_length.write_unaligned(0) };
+    }
+    STATUS_NOT_FOUND
+}
+
+/// `SeQuerySecurityAttributesTokenAccessInformation`: query named security
+/// attributes from a `TOKEN_ACCESS_INFORMATION` snapshot. NK tokens carry no
+/// custom security attributes, so this writes `*return_length = 0` and returns
+/// `STATUS_NOT_FOUND`.
+///
+/// # Safety
+/// `return_length` is null or writable.
+pub unsafe extern "C" fn SeQuerySecurityAttributesTokenAccessInformation(
+    _access_info: *const c_void,
+    _attributes: *const c_void,
+    _number_of_attributes: u32,
+    _buffer: *mut c_void,
+    _length: u32,
+    return_length: *mut u32,
+) -> NTSTATUS {
+    const STATUS_NOT_FOUND: NTSTATUS = 0xC000_0225_u32 as NTSTATUS;
+    if !return_length.is_null() {
+        // SAFETY: per the contract, `return_length` is writable.
+        unsafe { return_length.write_unaligned(0) };
+    }
+    STATUS_NOT_FOUND
 }
 
 pub use crate::svc::zw::ZwSetSecurityObject;

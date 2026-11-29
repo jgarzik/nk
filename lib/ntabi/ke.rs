@@ -569,6 +569,23 @@ pub const BUFFER_INSERTED: u8 = 1;
 pub const BUFFER_FINISHED: u8 = 3;
 pub const BUFFER_INCOMPLETE: u8 = 4;
 
+/// `KBUGCHECK_CALLBACK_ROUTINE`: buffer, length.
+pub type KBUGCHECK_CALLBACK_ROUTINE = unsafe extern "C" fn(*mut c_void, u32);
+
+/// [`KBUGCHECK_CALLBACK_RECORD`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_kbugcheck_callback_record):
+/// legacy bugcheck callback record registered with
+/// `KeRegisterBugCheckCallback`.
+#[repr(C)]
+pub struct KBUGCHECK_CALLBACK_RECORD {
+    pub Entry: LIST_ENTRY,
+    pub CallbackRoutine: Option<KBUGCHECK_CALLBACK_ROUTINE>,
+    pub Buffer: *mut c_void,
+    pub Length: u32,
+    pub Component: *mut u8,
+    pub Checksum: usize,
+    pub State: u8,
+}
+
 /// `KBUGCHECK_REASON_CALLBACK_ROUTINE`: reason, record, data, length.
 pub type KBUGCHECK_REASON_CALLBACK_ROUTINE =
     unsafe extern "C" fn(u32, *mut KBUGCHECK_REASON_CALLBACK_RECORD, *mut c_void, u32);
@@ -602,6 +619,13 @@ pub struct KBUGCHECK_TRIAGE_DUMP_DATA {
 
 const _: () = {
     use core::mem::{offset_of, size_of};
+    assert!(size_of::<KBUGCHECK_CALLBACK_RECORD>() == 0x40);
+    assert!(offset_of!(KBUGCHECK_CALLBACK_RECORD, CallbackRoutine) == 0x10);
+    assert!(offset_of!(KBUGCHECK_CALLBACK_RECORD, Buffer) == 0x18);
+    assert!(offset_of!(KBUGCHECK_CALLBACK_RECORD, Length) == 0x20);
+    assert!(offset_of!(KBUGCHECK_CALLBACK_RECORD, Component) == 0x28);
+    assert!(offset_of!(KBUGCHECK_CALLBACK_RECORD, Checksum) == 0x30);
+    assert!(offset_of!(KBUGCHECK_CALLBACK_RECORD, State) == 0x38);
     assert!(size_of::<KBUGCHECK_REASON_CALLBACK_RECORD>() == 0x30);
     assert!(offset_of!(KBUGCHECK_REASON_CALLBACK_RECORD, CallbackRoutine) == 0x10);
     assert!(offset_of!(KBUGCHECK_REASON_CALLBACK_RECORD, Component) == 0x18);

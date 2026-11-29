@@ -96,3 +96,53 @@ pub extern "C" fn MmFreeContiguousMemorySpecifyCache(
 ) {
     free(base_address.cast());
 }
+
+/// [`MmAllocateNonCachedMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatenoncachedmemory):
+/// allocate physically contiguous whole pages mapped uncached (`Prot::DEVICE`)
+/// into dynamic kernel address space.
+pub extern "C" fn MmAllocateNonCachedMemory(number_of_bytes: usize) -> *mut c_void {
+    if number_of_bytes == 0 {
+        return core::ptr::null_mut();
+    }
+    let pages = number_of_bytes.div_ceil(PAGE_SIZE);
+    let Some(pa) = super::alloc_frames(pages) else {
+        return core::ptr::null_mut();
+    };
+    let Some(va) = super::map::alloc_va(pages) else {
+        super::free_frames(pa, pages);
+        return core::ptr::null_mut();
+    };
+    if super::map::map(va, pa, pages, nk_mm::pt::Prot::DEVICE).is_err() {
+        // SAFETY: freshly reserved VA that failed mapping.
+        unsafe {
+            super::map::unmap(va, pages);
+            super::map::free_va(va, pages);
+        }
+        super::free_frames(pa, pages);
+        return core::ptr::null_mut();
+    }
+    va as *mut c_void
+}
+
+/// [`MmFreeNonCachedMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmfreenoncachedmemory):
+/// unmap and free pages allocated by [`MmAllocateNonCachedMemory`].
+///
+/// # Safety
+/// `base_address` and `number_of_bytes` match a live `MmAllocateNonCachedMemory` call.
+pub unsafe extern "C" fn MmFreeNonCachedMemory(base_address: *mut c_void, number_of_bytes: usize) {
+    if base_address.is_null() || number_of_bytes == 0 {
+        return;
+    }
+    let va = base_address as u64 & !(PAGE_SIZE as u64 - 1);
+    let pages = number_of_bytes.div_ceil(PAGE_SIZE);
+    super::map::check_held(va, pages);
+    let pa = super::map::translate(va);
+    // SAFETY: range verified held by `check_held` and caller releases it.
+    unsafe {
+        super::map::unmap(va, pages);
+        super::map::free_va(va, pages);
+    }
+    if let Some(pa) = pa {
+        super::free_frames(pa, pages);
+    }
+}

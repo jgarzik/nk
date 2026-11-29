@@ -10,7 +10,9 @@
 use crate::ke::smp;
 use core::ffi::c_void;
 use nk_ex::sysinfo_ex::{self as rules, Answer, Relationship};
-use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
+use nk_ntabi::status::{
+    NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+};
 use nk_ntabi::sysinfo::{
     GROUP_RELATIONSHIP_ENTRY, NUMA_NODE_RELATIONSHIP_ENTRY,
     SYSTEM_INTERRUPT_STEERING_INFORMATION_CLASS, SYSTEM_INTERRUPT_STEERING_INFORMATION_INPUT,
@@ -102,6 +104,36 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
                     relationship.unwrap_or(0)
                 )),
             }
+        }
+        // `SystemNodeDistanceInformation` (121): input is a `USHORT` NUMA node
+        // number; output is one `ULONG` SLIT distance per node (10 = local).
+        121 => {
+            if input_length < 2 {
+                return failed(STATUS_INFO_LENGTH_MISMATCH, Some(2));
+            }
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            let node = match unsafe { crate::svc::capture::read(input.cast::<u16>(), mode) } {
+                Ok(v) => v,
+                Err(status) => return status,
+            };
+            let highest = crate::ke::smp::KeQueryHighestNodeNumber();
+            if node > highest {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let needed = (u32::from(highest) + 1) * 4;
+            if output_length < needed {
+                return failed(STATUS_INFO_LENGTH_MISMATCH, Some(needed));
+            }
+            if let Err(status) =
+                // SAFETY: single NUMA node (0), local distance 10; fault-protected.
+                unsafe { crate::svc::capture::write(output.cast::<u32>(), 10u32, mode) }
+            {
+                return status;
+            }
+            if let Err(status) = report(needed) {
+                return status;
+            }
+            STATUS_SUCCESS
         }
         SYSTEM_INTERRUPT_STEERING_INFORMATION_CLASS => {
             let whole =

@@ -538,3 +538,35 @@ fn the_storage_registry_file_is_well_formed() {
         (4, 0u32.to_le_bytes().to_vec())
     );
 }
+
+#[test]
+fn raw_devprop_type_and_net_registry_file_are_well_formed() {
+    let ops = parse(b"key A\nvalue \"\" raw:0xffff0009 hex:0000000080000600").unwrap();
+    let (mut hive, system) = tree();
+    apply(&mut hive, system, &ops, 0).unwrap();
+    assert_eq!(
+        read(&hive, system, "A", ""),
+        (
+            0xffff_0009,
+            vec![0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x06, 0x00]
+        )
+    );
+
+    let mut text = std::fs::read(repository().join("fixtures/registry-overlay.txt")).unwrap();
+    for name in ["storage", "crypto", "net"] {
+        text.extend(
+            std::fs::read(repository().join(format!("fixtures/registry-{name}.txt"))).unwrap(),
+        );
+    }
+    let ops = parse(&text).unwrap_or_else(|e| panic!("fixtures/registry-net.txt: {e}"));
+    let (mut hive, system) = tree();
+    apply(&mut hive, system, &ops, 0).unwrap();
+    assert_eq!(
+        read(&hive, system, "ControlSet001\\Services\\NDIS", "Start"),
+        (4, 0u32.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        read(&hive, system, "ControlSet001\\Services\\E1G60", "Start"),
+        (4, 3u32.to_le_bytes().to_vec())
+    );
+}

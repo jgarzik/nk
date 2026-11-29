@@ -27,3 +27,5 @@ rtl.debug-filter ok
 rtl.run-once ok
 rtl.find-message ok
 rtl.pc-to-file-name ok
+rtl.avl.directory-enum ok
+rtl.hashtable.sig-zero ok

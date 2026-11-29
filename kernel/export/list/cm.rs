@@ -4,6 +4,14 @@ use super::super::{Export, NT, State};
 use crate::cm;
 
 pub(in crate::export) static EXPORTS: &[Export] = &[
+    export!(
+        Implemented,
+        cm::notify::CmRegisterMachineHiveLoadedNotification
+    ),
+    export!(
+        Implemented,
+        cm::notify::CmUnregisterMachineHiveLoadedNotification
+    ),
     export!(Implemented, cm::RtlQueryRegistryValues),
     export!(Implemented, cm::RtlQueryRegistryValuesEx),
     export!(Implemented, cm::ZwCreateKey),

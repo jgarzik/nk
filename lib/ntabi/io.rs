@@ -526,6 +526,8 @@ pub const FO_ALERTABLE_IO: u32 = 0x0000_0004;
 pub const FO_CLEANUP_COMPLETE: u32 = 0x0000_4000;
 /// A handle has been made for the file object.
 pub const FO_HANDLE_CREATED: u32 = 0x0004_0000;
+/// `IoCancelFileOpen` cancelled the open before any handle was created.
+pub const FO_FILE_OPEN_CANCELLED: u32 = 0x0020_0000;
 
 /// `FS_INFORMATION_CLASS` (`wdm.h` / `ntifs.h`).
 pub const FILE_FS_VOLUME_INFORMATION: u32 = 1;

@@ -166,6 +166,9 @@ unsafe extern "C" fn file_system_control(
         let code = (*location).Parameters[2] as u32;
         let file = (*location).FileObject;
         let vcb = vcb(device);
+        if vcb.is_null() {
+            return complete(request, STATUS_INVALID_DEVICE_REQUEST, 0);
+        }
         let status = match code {
             FSCTL_LOCK_VOLUME => {
                 let mut state = (*vcb).state.lock();
@@ -334,6 +337,12 @@ unsafe extern "C" fn create(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> NT
         };
         let share_mode = u32::from(((*location).Parameters[2] >> 16) as u16);
         let vcb = vcb(volume);
+        if vcb.is_null() {
+            // Opening a RAW control device (`\Device\RawDisk`, `\Device\RawCdRom`,
+            // `\Device\RawTape`) has no VCB; `fltmgr.sys` opens them via
+            // `IoGetDeviceObjectPointer` to attach to the RAW file system.
+            return complete(request, STATUS_SUCCESS, FILE_OPENED);
+        }
         let mut state = (*vcb).state.lock();
         if !state.locked_by.is_null() {
             drop(state);
@@ -367,6 +376,9 @@ unsafe extern "C" fn cleanup(volume: *mut DEVICE_OBJECT, request: *mut IRP) -> N
     unsafe {
         let file = (*(*request).CurrentStackLocation).FileObject;
         let vcb = vcb(volume);
+        if vcb.is_null() {
+            return complete(request, STATUS_SUCCESS, 0);
+        }
         let mut state = (*vcb).state.lock();
         if state.open_count > 0 {
             share::IoRemoveShareAccess(file, &raw mut state.share);
@@ -414,6 +426,9 @@ unsafe extern "C" fn query_volume_information(
             return complete(request, STATUS_INVALID_PARAMETER, 0);
         }
         let vcb = vcb(volume);
+        if vcb.is_null() {
+            return complete(request, STATUS_INVALID_DEVICE_REQUEST, 0);
+        }
         match class {
             FILE_FS_VOLUME_INFORMATION => {
                 // `FILE_FS_VOLUME_INFORMATION`: CreationTime(8), Serial(4), LabelLen(4), SupportsObjects(1), pad(1) = 18 B.
@@ -557,6 +572,10 @@ unsafe extern "C" fn pass_down(volume: *mut DEVICE_OBJECT, request: *mut IRP) ->
     // SAFETY: the request has a location below RAW's (the device's
     // stack size is the target's plus one); the target is held.
     unsafe {
+        let vcb = vcb(volume);
+        if vcb.is_null() {
+            return complete(request, STATUS_INVALID_DEVICE_REQUEST, 0);
+        }
         let current = (*request).CurrentStackLocation;
         let next = irp::next_location(request);
         (*next).MajorFunction = (*current).MajorFunction;
@@ -567,7 +586,7 @@ unsafe extern "C" fn pass_down(volume: *mut DEVICE_OBJECT, request: *mut IRP) ->
         (*next).FileObject = (*current).FileObject;
         (*next).CompletionRoutine = None;
         (*next).Context = core::ptr::null_mut();
-        irp::IofCallDriver((*vcb(volume)).target, request)
+        irp::IofCallDriver((*vcb).target, request)
     }
 }
 

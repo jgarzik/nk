@@ -309,6 +309,16 @@ pub unsafe extern "C" fn invalid_device_request(
     STATUS_INVALID_DEVICE_REQUEST
 }
 
+/// [`IoAllocateIrpEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioallocateirpex):
+/// allocate an IRP with `stack_size` locations for `device_object`.
+pub extern "C" fn IoAllocateIrpEx(
+    _device_object: *mut DEVICE_OBJECT,
+    stack_size: i8,
+    charge_quota: u8,
+) -> *mut IRP {
+    IoAllocateIrp(stack_size, charge_quota)
+}
+
 /// Context for a completion routine installed by [`IoSetCompletionRoutineEx`].
 struct CompletionEx {
     device: *mut DEVICE_OBJECT,

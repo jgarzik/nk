@@ -521,6 +521,18 @@ pub fn close(handle: u64) -> NTSTATUS {
     close_for(handle, Mode::Kernel)
 }
 
+/// [`ObCloseHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obclosehandle):
+/// close `handle` honoring `previous_mode` (`KernelMode` or `UserMode`).
+#[allow(non_snake_case)]
+pub extern "C" fn ObCloseHandle(handle: *mut c_void, previous_mode: i8) -> NTSTATUS {
+    let mode = if previous_mode == nk_ntabi::io::KERNEL_MODE {
+        Mode::Kernel
+    } else {
+        Mode::User
+    };
+    close_for(handle as u64, mode)
+}
+
 /// Close a handle on behalf of `mode`: it stops naming its object, the
 /// object's type is told (with the number of handles there were, this
 /// one included), and the handle's reference is given up. What
@@ -608,6 +620,20 @@ pub unsafe fn close_in(process: *mut u8, handle: u64, mode: Mode) -> NTSTATUS {
         object::dereference(body);
     }
     STATUS_SUCCESS
+}
+
+/// [`ObIsKernelHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obiskernelhandle):
+/// whether `handle` is a kernel handle (has `KERNEL_HANDLE` bits set and is
+/// not one of the negative pseudo-handles such as `NtCurrentProcess`).
+pub extern "C" fn ObIsKernelHandle(handle: *mut c_void) -> u8 {
+    let h = handle as u64;
+    let is_pseudo = (h as i64) >= -6 && (h as i64) < 0;
+    u8::from(
+        !is_pseudo
+            && (h & nk_ntabi::ob::KERNEL_HANDLE) == nk_ntabi::ob::KERNEL_HANDLE
+            && h != CURRENT_PROCESS
+            && h != CURRENT_THREAD,
+    )
 }
 
 /// [`ObReferenceObjectByHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle).

@@ -586,3 +586,31 @@ fn a_security_cookie_that_would_be_zero_or_the_default_is_replaced() {
         DEFAULT_SECURITY_COOKIE + 1
     );
 }
+
+#[test]
+fn subpage_section_alignment_unions_overlapping_page_flags() {
+    let mut file = Builder::new().build();
+    // Patch SectionAlignment and FileAlignment to 0x80 (as in WDK /ALIGN:128
+    // drivers like e1g6032e.sys) and place .text (RVA 0x400) and .data
+    // (RVA 0x800) inside the first 4 KiB page alongside the headers.
+    let pe_off = u32_at(&file, 0x3C).unwrap() as usize;
+    let opt = pe_off + 24;
+    file[opt + 32..opt + 36].copy_from_slice(&0x80u32.to_le_bytes());
+    file[opt + 36..opt + 40].copy_from_slice(&0x80u32.to_le_bytes());
+    let sec0 = opt + 240;
+    // .text RVA -> 0x400, virtual size -> 0x200
+    file[sec0 + 8..sec0 + 12].copy_from_slice(&0x200u32.to_le_bytes());
+    file[sec0 + 12..sec0 + 16].copy_from_slice(&0x400u32.to_le_bytes());
+    // .data RVA -> 0x800, virtual size -> 0x200
+    let sec1 = sec0 + SECTION_HEADER_SIZE;
+    file[sec1 + 8..sec1 + 12].copy_from_slice(&0x200u32.to_le_bytes());
+    file[sec1 + 12..sec1 + 16].copy_from_slice(&0x800u32.to_le_bytes());
+    let pe = Pe::parse(&file).unwrap();
+    assert_eq!(pe.headers().section_alignment, 0x80);
+    assert_eq!(pe.headers().file_alignment, 0x80);
+    // Page 0 overlaps headers (R), .text (RX), and .data (RW) -> RWX.
+    assert_eq!(
+        pe.page_flags(0),
+        Some(SCN_MEM_READ | SCN_MEM_WRITE | SCN_MEM_EXECUTE)
+    );
+}

@@ -221,8 +221,9 @@ fn with_libraries<R>(f: impl FnOnce(&mut Vec<Library>) -> R) -> R {
     f(unsafe { &mut *LOADER.libraries.get() })
 }
 
-/// How deep libraries may import from libraries. Images that import
-/// from each other in a circle are refused at this depth.
+/// How deep nested library imports may go. Mutual/circular imports (such
+/// as `ndis.sys` <-> `netio.sys`) resolve against the already-published
+/// in-flight module and do not recurse.
 const MAX_NESTING: usize = 8;
 
 /// How many forwarders in a row lead from an import to an address.
@@ -373,10 +374,24 @@ fn hold(base: u64, held: &mut Vec<u64>) -> Result<(), LoadError> {
     Ok(())
 }
 
+/// A library mapped and bound during a load transaction whose
+/// `DllInitialize` is deferred until every image in the transaction
+/// (including any mutual-import cycle) has bound its imports.
+struct PendingInit {
+    module: Module,
+    image: Image,
+}
+
 /// The library called `name`, with the image being loaded counted as
-/// one of its importers: the loaded one, or else the boot file of that
-/// name, loaded and initialised now.
-fn library(name: &[u8], depth: usize, held: &mut Vec<u64>) -> Result<Module, LoadError> {
+/// one of its importers: the loaded (or currently initializing) one, or
+/// else the boot file of that name, mapped and bound now with its
+/// `DllInitialize` queued in `pending`.
+fn library(
+    name: &[u8],
+    depth: usize,
+    held: &mut Vec<u64>,
+    pending: &mut Vec<PendingInit>,
+) -> Result<Module, LoadError> {
     let found = MODULES.lock().named(name);
     let module = match found {
         Some(module) if !module.unloading && (module.library || module.exports.size != 0) => module,
@@ -399,11 +414,20 @@ fn library(name: &[u8], depth: usize, held: &mut Vec<u64>) -> Result<Module, Loa
                     module: lossy(name),
                 });
             };
-            // Room to count the importer before the library is loaded:
-            // one loaded and then not counted would have nobody to
-            // unload it.
+            // Room to count the importer and record the pending library
+            // before loading: one loaded and then not recorded would have
+            // nobody to initialise or roll it back.
             held.try_reserve_exact(1).map_err(|_| LoadError::NoMemory)?;
-            load_library(name, file, depth + 1).inspect_err(|error| refused(name, error))?
+            pending
+                .try_reserve_exact(1)
+                .map_err(|_| LoadError::NoMemory)?;
+            let image = load_image(name, file, true, depth + 1, pending)
+                .inspect_err(|error| refused(name, error))?;
+            let Some(module) = MODULES.lock().named(name.as_bytes()) else {
+                unreachable!("an image just loaded is in the table of images");
+            };
+            pending.push(PendingInit { module, image });
+            module
         }
     };
     hold(module.base, held)?;
@@ -421,73 +445,144 @@ fn own_export(module: &Module, name: &[u8]) -> Option<u64> {
     }
 }
 
-/// Load the library in `file`, called `name`: as any image is loaded,
-/// and then its `DllInitialize` is called, at `PASSIVE_LEVEL`, with the
-/// path of the key a service of its name would have (the key need not
-/// exist: the library is given the name, as on Windows). Its entry
-/// point is not called. A library whose `DllInitialize` fails is
-/// unloaded again.
-fn load_library(name: &str, file: &[u8], depth: usize) -> Result<Module, LoadError> {
-    let image = load_image(name, file, true, depth)?;
-    let Some(module) = MODULES.lock().named(name.as_bytes()) else {
-        unreachable!("an image just loaded is in the table of images");
-    };
-    // Its place in the list of libraries, before any of its code runs:
-    // without one it is unloaded as an image that was never initialised.
-    let give_up = |image: &Image| {
-        unload_image(image);
-        with_libraries(Vec::shrink_to_fit);
-    };
-    if with_libraries(|libraries| libraries.try_reserve_exact(1)).is_err() {
-        unload_image(&image);
+/// Tear down uninitialised libraries from a failed load transaction.
+/// Removing every rolled-back module from `MODULES` first ensures mutual
+/// references inside a cycle do not stall cleanup; references to
+/// pre-existing libraries are released via [`drop_importer`].
+fn rollback_pending(pending: Vec<PendingInit>) {
+    for entry in &pending {
+        MODULES.lock().remove(entry.image.base);
+    }
+    for entry in pending {
+        release(&entry.image);
+        unmap_view(entry.module.view, entry.image.pages);
+    }
+    with_libraries(Vec::shrink_to_fit);
+}
+
+/// Tear down already-initialised libraries (calling `DllUnload` in reverse
+/// order while every image in the transaction is still mapped so circular-import
+/// IATs remain valid) together with the failed and remaining uninitialised
+/// entries. Performs no heap allocation.
+fn rollback_transaction(
+    initialized: Vec<(PendingInit, Option<u64>)>,
+    failed: PendingInit,
+    remaining: impl Iterator<Item = PendingInit>,
+) {
+    for (_, unload) in initialized.iter().rev() {
+        if let Some(unload) = *unload {
+            // SAFETY: `DllInitialize` succeeded for this library and every
+            // image in the transaction is still mapped.
+            unsafe {
+                seh::call(
+                    unload as usize,
+                    [0; 4],
+                    &Guard::Base(Unhandled::SystemThread),
+                );
+            }
+        }
+    }
+    let mut rem_list: Vec<PendingInit> = Vec::new();
+    for entry in &initialized {
+        MODULES.lock().remove(entry.0.image.base);
+    }
+    MODULES.lock().remove(failed.image.base);
+    for entry in remaining {
+        MODULES.lock().remove(entry.image.base);
+        if rem_list.try_reserve(1).is_ok() {
+            rem_list.push(entry);
+        } else {
+            release(&entry.image);
+            unmap_view(entry.module.view, entry.image.pages);
+        }
+    }
+    for (entry, _) in initialized {
+        release(&entry.image);
+        unmap_view(entry.module.view, entry.image.pages);
+    }
+    release(&failed.image);
+    unmap_view(failed.module.view, failed.image.pages);
+    for entry in rem_list {
+        release(&entry.image);
+        unmap_view(entry.module.view, entry.image.pages);
+    }
+    with_libraries(Vec::shrink_to_fit);
+}
+
+/// Run `DllInitialize` for every library mapped during a load transaction,
+/// in dependency order, once every image's imports are bound. On error,
+/// unloads already-initialised libraries in reverse order while every image in
+/// the transaction is still mapped, then removes and unmaps all of them.
+fn commit_pending(pending: Vec<PendingInit>) -> Result<(), LoadError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut initialized: Vec<(PendingInit, Option<u64>)> = Vec::new();
+    if initialized.try_reserve_exact(pending.len()).is_err()
+        || with_libraries(|libraries| libraries.try_reserve_exact(pending.len())).is_err()
+    {
+        rollback_pending(pending);
         return Err(LoadError::NoMemory);
     }
-    if let Some(initialize) = own_export(&module, b"DllInitialize") {
-        const SERVICES: &str = "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
-        // The file name without its extension, as `Module::stem`.
-        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-        let mut path: Vec<u16> = Vec::new();
-        // No string is longer in UTF-16 units than in UTF-8 bytes.
-        if path
-            .try_reserve_exact(SERVICES.len() + stem.len() + 1)
-            .is_err()
-        {
-            give_up(&image);
-            return Err(LoadError::NoMemory);
+    let mut iter = pending.into_iter();
+    while let Some(entry) = iter.next() {
+        if let Some(initialize) = own_export(&entry.module, b"DllInitialize") {
+            const SERVICES: &str = "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
+            let name = core::str::from_utf8(entry.module.name()).unwrap_or("");
+            let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+            let mut path: Vec<u16> = Vec::new();
+            if path
+                .try_reserve_exact(SERVICES.len() + stem.len() + 1)
+                .is_err()
+            {
+                rollback_transaction(initialized, entry, iter);
+                return Err(LoadError::NoMemory);
+            }
+            path.extend(SERVICES.encode_utf16().chain(stem.encode_utf16()));
+            path.push(0);
+            let bytes = (path.len() - 1) * 2;
+            let mut registry = UNICODE_STRING {
+                Length: bytes as u16,
+                MaximumLength: (bytes + 2) as u16,
+                Buffer: path.as_mut_ptr(),
+            };
+            // SAFETY: the export of that name of an image just mapped,
+            // relocated and bound, which has the signature every library's
+            // `DllInitialize` has; the string outlives the call. The load
+            // mutex is held, so nothing may be unwound through the call:
+            // an exception the library lets out is unhandled, in the system
+            // thread that loads images.
+            let status = unsafe {
+                seh::call(
+                    initialize as usize,
+                    [(&raw mut registry).addr(), 0, 0, 0],
+                    &Guard::Base(Unhandled::SystemThread),
+                ) as u32 as NTSTATUS
+            };
+            if !nt_success(status) {
+                let err = LoadError::LibraryFailed {
+                    module: name.into(),
+                    status,
+                };
+                refused(name, &err);
+                rollback_transaction(initialized, entry, iter);
+                return Err(err);
+            }
         }
-        path.extend(SERVICES.encode_utf16().chain(stem.encode_utf16()));
-        path.push(0);
-        let bytes = (path.len() - 1) * 2;
-        let mut registry = UNICODE_STRING {
-            Length: bytes as u16,
-            MaximumLength: (bytes + 2) as u16,
-            Buffer: path.as_mut_ptr(),
-        };
-        // SAFETY: the export of that name of an image just mapped,
-        // relocated and bound, which has the signature every library's
-        // `DllInitialize` has; the string outlives the call. The load
-        // mutex is held, so nothing may be unwound through the call:
-        // an exception the library lets out is unhandled, in the system
-        // thread that loads images.
-        let status = unsafe {
-            seh::call(
-                initialize as usize,
-                [(&raw mut registry).addr(), 0, 0, 0],
-                &Guard::Base(Unhandled::SystemThread),
-            ) as u32 as NTSTATUS
-        };
-        if !nt_success(status) {
-            give_up(&image);
-            return Err(LoadError::LibraryFailed {
-                module: name.into(),
-                status,
+        let unload = own_export(&entry.module, b"DllUnload");
+        initialized.push((entry, unload));
+    }
+    // Every `DllInitialize` succeeded; commit all libraries atomically in the
+    // room reserved above.
+    with_libraries(|libraries| {
+        for (entry, unload) in initialized {
+            libraries.push(Library {
+                image: entry.image,
+                unload,
             });
         }
-    }
-    let unload = own_export(&module, b"DllUnload");
-    // In the room made above.
-    with_libraries(|libraries| libraries.push(Library { image, unload }));
-    Ok(module)
+    });
+    Ok(())
 }
 
 /// Say in the log why an image was not loaded, with Windows' status.
@@ -504,7 +599,25 @@ fn refused(name: &str, error: &LoadError) {
 /// refused (`STATUS_IMAGE_ALREADY_LOADED`), as Windows refuses to load a
 /// driver whose image is in memory.
 pub fn load(name: &str, file: &[u8]) -> Result<Image, LoadError> {
-    serialised(|| load_image(name, file, false, 0)).inspect_err(|error| refused(name, error))
+    serialised(|| load_top(name, file)).inspect_err(|error| refused(name, error))
+}
+
+/// Load a top-level driver image and initialise every library loaded on
+/// its behalf once all imports (including mutual-import cycles) are bound.
+fn load_top(name: &str, file: &[u8]) -> Result<Image, LoadError> {
+    let mut pending = Vec::new();
+    let image = match load_image(name, file, false, 0, &mut pending) {
+        Ok(image) => image,
+        Err(err) => {
+            rollback_pending(pending);
+            return Err(err);
+        }
+    };
+    if let Err(err) = commit_pending(pending) {
+        unload_image(&image);
+        return Err(err);
+    }
+    Ok(image)
 }
 
 /// As [`load`], for a boot driver: an image already loaded as a library,
@@ -535,7 +648,7 @@ pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
                 });
             }
         }
-        load_image(name, file, false, 0)
+        load_top(name, file)
     })
     .inspect_err(|error| refused(name, error))
 }
@@ -543,7 +656,18 @@ pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
 /// Load an image, as a driver or as a `library`, `depth` libraries deep
 /// in the imports of the image whose load began it. For the holder of
 /// the loader's mutex.
-fn load_image(name: &str, file: &[u8], library: bool, depth: usize) -> Result<Image, LoadError> {
+///
+/// The image is entered into `MODULES` (with `initializing = true` and its
+/// read-only view and export directory live) before binding its imports so
+/// mutually importing images (such as `ndis.sys` and `netio.sys`) can
+/// resolve each other's exports without recursing.
+fn load_image(
+    name: &str,
+    file: &[u8],
+    library: bool,
+    depth: usize,
+    pending: &mut Vec<PendingInit>,
+) -> Result<Image, LoadError> {
     if MODULES.lock().named(name.as_bytes()).is_some() {
         return Err(LoadError::AlreadyLoaded);
     }
@@ -554,7 +678,10 @@ fn load_image(name: &str, file: &[u8], library: bool, depth: usize) -> Result<Im
     if h.subsystem != SUBSYSTEM_NATIVE {
         return Err(LoadError::NotNative(h.subsystem));
     }
-    if h.section_alignment < PAGE_SIZE as u32 {
+    let subpage_valid = h.section_alignment != 0
+        && h.section_alignment.is_power_of_two()
+        && h.section_alignment == h.file_alignment;
+    if h.section_alignment < PAGE_SIZE as u32 && !subpage_valid {
         return Err(LoadError::Unaligned);
     }
     let size = h.size_of_image as usize;
@@ -579,10 +706,37 @@ fn load_image(name: &str, file: &[u8], library: bool, depth: usize) -> Result<Im
     // SAFETY: the frames were just allocated for this image and nothing
     // else references them until they are mapped below.
     let mem = unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(phys), pages * PAGE_SIZE) };
+    if let Err(e) = pe
+        .map_into(mem)
+        .and_then(|()| nk_pe::relocate(mem, &h, base))
+    {
+        release(&image);
+        return Err(LoadError::Pe(e));
+    }
+    let Some(view) = map_view(phys, pages, |rva| pe.page_flags(rva)) else {
+        release(&image);
+        return Err(LoadError::NoMemory);
+    };
+    let entered = Module::new(
+        name.as_bytes(),
+        base,
+        size as u64,
+        h.dir(nk_pe::DIR_EXCEPTION),
+        view,
+    )
+    .is_some_and(|mut module| {
+        module.exports = h.dir(nk_pe::DIR_EXPORT);
+        module.library = library;
+        MODULES.lock().insert(module).is_ok()
+    });
+    if !entered {
+        unmap_view(view, pages);
+        release(&image);
+        return Err(LoadError::TooMany);
+    }
+
     let held = &mut image.libraries;
     let built = (|| {
-        pe.map_into(mem).map_err(LoadError::Pe)?;
-        nk_pe::relocate(mem, &h, base).map_err(LoadError::Pe)?;
         // Why a module could not be imported from at all; an import the
         // module simply lacks is named from the image's own tables.
         let mut unusable = None;
@@ -597,7 +751,7 @@ fn load_image(name: &str, file: &[u8], library: bool, depth: usize) -> Result<Im
             if export::is_extension_api_set(module) {
                 return Some(Bind::Own);
             }
-            match self::library(module, depth, held) {
+            match self::library(module, depth, held, pending) {
                 Ok(library) => export_address(&library, sym, held, 0).map(Bind::Address),
                 Err(error) => {
                     unusable.get_or_insert(error);
@@ -642,31 +796,12 @@ fn load_image(name: &str, file: &[u8], library: bool, depth: usize) -> Result<Im
         Ok(())
     })();
     if let Err(e) = built {
+        MODULES.lock().remove(base);
         release(&image);
+        unmap_view(view, pages);
         return Err(e);
     }
     arch::sync_icache(mem.as_ptr(), mem.len());
-    let Some(view) = map_view(phys, pages, |rva| pe.page_flags(rva)) else {
-        release(&image);
-        return Err(LoadError::NoMemory);
-    };
-    let entered = Module::new(
-        name.as_bytes(),
-        base,
-        size as u64,
-        h.dir(nk_pe::DIR_EXCEPTION),
-        view,
-    )
-    .is_some_and(|mut module| {
-        module.exports = h.dir(nk_pe::DIR_EXPORT);
-        module.library = library;
-        MODULES.lock().insert(module).is_ok()
-    });
-    if !entered {
-        unmap_view(view, pages);
-        release(&image);
-        return Err(LoadError::TooMany);
-    }
     Ok(image)
 }
 
@@ -784,6 +919,54 @@ pub fn module_named(name: &str) -> Option<Module> {
     MODULES.lock().named(name.as_bytes())
 }
 
+/// Resolve an exported symbol by name from a loaded driver/library image
+/// (following forwarders to already-loaded modules or the kernel).
+pub fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
+    fn walk(module: &Module, symbol: Symbol<'_>, hops: usize) -> Option<u64> {
+        // SAFETY: called under `serialised`, so loaded modules stay mapped.
+        let image = unsafe { view(module) };
+        let exports = Exports::parse(image, module.exports).ok()??;
+        let entry = match symbol {
+            Symbol::Name(n) => exports.by_name(n),
+            Symbol::Ordinal(o) => exports.by_ordinal(u32::from(o)),
+        };
+        match entry.ok()?? {
+            Export::Rva(rva) => Some(module.base + u64::from(rva)),
+            Export::Forward(forward) => {
+                if hops == MAX_FORWARDS {
+                    return None;
+                }
+                let (stem, target) = forward_target(forward)?;
+                let next_sym = match target.strip_prefix(b"#") {
+                    Some(digits) => {
+                        Symbol::Ordinal(core::str::from_utf8(digits).ok()?.parse().ok()?)
+                    }
+                    None => Symbol::Name(target),
+                };
+                if [&b"ntoskrnl"[..], b"hal"]
+                    .iter()
+                    .any(|kernel| kernel.eq_ignore_ascii_case(stem))
+                {
+                    return match next_sym {
+                        Symbol::Name(n) => export::resolve(KERNEL_NAME, n),
+                        Symbol::Ordinal(o) => export::resolve_ordinal(KERNEL_NAME, o),
+                    };
+                }
+                let next = MODULES
+                    .lock()
+                    .with_stem(stem)
+                    .filter(|m| !m.unloading && (m.library || m.exports.size != 0))?;
+                walk(&next, next_sym, hops + 1)
+            }
+        }
+    }
+
+    serialised(|| {
+        let module = MODULES.lock().named(module_name.as_bytes())?;
+        walk(&module, Symbol::Name(name), 0)
+    })
+}
+
 /// The image `address` is in: the kernel's own or a loaded driver's.
 pub fn module_containing(address: u64) -> Option<Module> {
     MODULES.lock().containing(address)
@@ -891,7 +1074,21 @@ impl TestImporter {
     pub fn of(name: &str) -> Result<Self, LoadError> {
         serialised(|| {
             let mut held = Vec::new();
-            library(name.as_bytes(), 0, &mut held).map(|_| Self(held))
+            let mut pending = Vec::new();
+            if let Err(err) = library(name.as_bytes(), 0, &mut held, &mut pending) {
+                rollback_pending(pending);
+                for &lib in &held {
+                    drop_importer(lib);
+                }
+                return Err(err);
+            }
+            if let Err(err) = commit_pending(pending) {
+                for &lib in &held {
+                    drop_importer(lib);
+                }
+                return Err(err);
+            }
+            Ok(Self(held))
         })
     }
 }

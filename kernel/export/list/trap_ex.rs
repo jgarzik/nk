@@ -6,7 +6,4 @@
 
 use super::super::{Export, NT, State};
 
-trap_list!(
-    ExInterlockedAddUlong,
-    ExTryConvertPushLockSharedToExclusiveEx,
-);
+trap_list!(ExTryConvertPushLockSharedToExclusiveEx,);

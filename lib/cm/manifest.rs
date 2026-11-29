@@ -424,10 +424,18 @@ fn line(text: &[u8], ops: &mut Vec<Op>, current: &mut bool) -> Result<(), &'stat
         let [name, kind, written @ ..] = args else {
             return Err("expected: value <name> <type> <data...>");
         };
-        let &(_, kind, form) = TYPES
-            .iter()
-            .find(|(word, ..)| is(kind, word))
-            .ok_or("unknown type")?;
+        let (kind, form) = if let Some(raw_type) = after(kind, "raw:") {
+            let num = number(raw_type)
+                .filter(|&n| n <= u64::from(u32::MAX))
+                .ok_or("unknown type")?;
+            (num as u32, Form::Raw)
+        } else {
+            let &(_, kind, form) = TYPES
+                .iter()
+                .find(|(word, ..)| is(kind, word))
+                .ok_or("unknown type")?;
+            (kind, form)
+        };
         if name.len() > MAX_VALUE_NAME {
             return Err("value name too long");
         }

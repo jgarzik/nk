@@ -839,6 +839,7 @@ fn process_matches_the_kernel() {
     assert_eq!(PEB, field("Peb"));
     assert_eq!(OBJECT_TABLE, field("ObjectTable"));
     assert_eq!(ACTIVE_THREADS, field("ActiveThreads"));
+    assert_eq!(EXIT_TIME, field("ExitTime"));
     assert_eq!(EXIT_STATUS, field("ExitStatus"));
     assert_eq!(VAD_ROOT, field("VadRoot"));
     assert_eq!(SESSION, field("Session"));
@@ -1470,7 +1471,10 @@ fn filter_callbacks_match_the_kernel() {
 
 #[test]
 fn lists_match_the_kernel() {
-    use crate::ex::{GENERAL_LOOKASIDE, NPAGED_LOOKASIDE_LIST, PAGED_LOOKASIDE_LIST, SLIST_HEADER};
+    use crate::ex::{
+        GENERAL_LOOKASIDE, LOOKASIDE_LIST_EX, NPAGED_LOOKASIDE_LIST, PAGED_LOOKASIDE_LIST,
+        SLIST_HEADER,
+    };
     use core::mem::{offset_of, size_of};
     let Some(types) = kernel_types() else { return };
     let header = types.layout("_SLIST_HEADER").expect("_SLIST_HEADER");
@@ -1523,6 +1527,14 @@ fn lists_match_the_kernel() {
         assert_eq!(size, layout.size as usize, "{name}");
         assert_eq!(l, offset(&layout, name, "L"));
     }
+    let ex_layout = types
+        .layout("_LOOKASIDE_LIST_EX")
+        .expect("_LOOKASIDE_LIST_EX");
+    assert_eq!(
+        size_of::<LOOKASIDE_LIST_EX>(),
+        ex_layout.size as usize,
+        "_LOOKASIDE_LIST_EX"
+    );
 }
 
 #[test]
@@ -2479,5 +2491,207 @@ fn entropy_timing_state_matches_the_kernel() {
     assert_eq!(
         offset_of!(KENTROPY_TIMING_STATE, LastDeliveredBuffer),
         field("LastDeliveredBuffer")
+    );
+}
+
+#[test]
+fn dynamic_hash_table_matches_the_kernel() {
+    use crate::rtl::{
+        RTL_DYNAMIC_HASH_TABLE, RTL_DYNAMIC_HASH_TABLE_CONTEXT, RTL_DYNAMIC_HASH_TABLE_ENTRY,
+        RTL_DYNAMIC_HASH_TABLE_ENUMERATOR,
+    };
+    use core::mem::{offset_of, size_of};
+    let Some(types) = kernel_types() else { return };
+
+    let ht = types
+        .layout("_RTL_DYNAMIC_HASH_TABLE")
+        .expect("_RTL_DYNAMIC_HASH_TABLE");
+    assert_eq!(size_of::<RTL_DYNAMIC_HASH_TABLE>(), ht.size as usize);
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, Flags),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "Flags")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, Shift),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "Shift")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, TableSize),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "TableSize")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, Pivot),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "Pivot")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, DivisorMask),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "DivisorMask")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEntries),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "NumEntries")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, NonEmptyBuckets),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "NonEmptyBuckets")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, NumEnumerators),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "NumEnumerators")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE, Directory),
+        offset(&ht, "_RTL_DYNAMIC_HASH_TABLE", "Directory")
+    );
+
+    let entry = types
+        .layout("_RTL_DYNAMIC_HASH_TABLE_ENTRY")
+        .expect("_RTL_DYNAMIC_HASH_TABLE_ENTRY");
+    assert_eq!(
+        size_of::<RTL_DYNAMIC_HASH_TABLE_ENTRY>(),
+        entry.size as usize
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Linkage),
+        offset(&entry, "_RTL_DYNAMIC_HASH_TABLE_ENTRY", "Linkage")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_ENTRY, Signature),
+        offset(&entry, "_RTL_DYNAMIC_HASH_TABLE_ENTRY", "Signature")
+    );
+
+    let ctx = types
+        .layout("_RTL_DYNAMIC_HASH_TABLE_CONTEXT")
+        .expect("_RTL_DYNAMIC_HASH_TABLE_CONTEXT");
+    assert_eq!(
+        size_of::<RTL_DYNAMIC_HASH_TABLE_CONTEXT>(),
+        ctx.size as usize
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, ChainHead),
+        offset(&ctx, "_RTL_DYNAMIC_HASH_TABLE_CONTEXT", "ChainHead")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, PrevLinkage),
+        offset(&ctx, "_RTL_DYNAMIC_HASH_TABLE_CONTEXT", "PrevLinkage")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_CONTEXT, Signature),
+        offset(&ctx, "_RTL_DYNAMIC_HASH_TABLE_CONTEXT", "Signature")
+    );
+
+    let en = types
+        .layout("_RTL_DYNAMIC_HASH_TABLE_ENUMERATOR")
+        .expect("_RTL_DYNAMIC_HASH_TABLE_ENUMERATOR");
+    assert_eq!(
+        size_of::<RTL_DYNAMIC_HASH_TABLE_ENUMERATOR>(),
+        en.size as usize
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, Entry),
+        offset(&en, "_RTL_DYNAMIC_HASH_TABLE_ENUMERATOR", "HashEntry")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, ChainHead),
+        offset(&en, "_RTL_DYNAMIC_HASH_TABLE_ENUMERATOR", "ChainHead")
+    );
+    assert_eq!(
+        offset_of!(RTL_DYNAMIC_HASH_TABLE_ENUMERATOR, BucketIndex),
+        offset(&en, "_RTL_DYNAMIC_HASH_TABLE_ENUMERATOR", "BucketIndex")
+    );
+
+    let bm = types.layout("_RTL_BITMAP_EX").expect("_RTL_BITMAP_EX");
+    assert_eq!(size_of::<crate::rtl::RTL_BITMAP_EX>(), bm.size as usize);
+    assert_eq!(
+        offset_of!(crate::rtl::RTL_BITMAP_EX, SizeOfBitMap),
+        offset(&bm, "_RTL_BITMAP_EX", "SizeOfBitMap")
+    );
+    assert_eq!(
+        offset_of!(crate::rtl::RTL_BITMAP_EX, Buffer),
+        offset(&bm, "_RTL_BITMAP_EX", "Buffer")
+    );
+}
+
+#[test]
+fn token_access_information_matches_pdb() {
+    use crate::se::{
+        SID_AND_ATTRIBUTES, SID_AND_ATTRIBUTES_HASH, TOKEN_ACCESS_INFORMATION, TOKEN_PRIVILEGES,
+    };
+    use core::mem::{offset_of, size_of};
+    let Some(types) = kernel_types() else { return };
+
+    let sa = types
+        .layout("_SID_AND_ATTRIBUTES")
+        .expect("_SID_AND_ATTRIBUTES");
+    assert_eq!(size_of::<SID_AND_ATTRIBUTES>(), sa.size as usize);
+    assert_eq!(
+        offset_of!(SID_AND_ATTRIBUTES, Attributes),
+        offset(&sa, "_SID_AND_ATTRIBUTES", "Attributes")
+    );
+
+    let sh = types
+        .layout("_SID_AND_ATTRIBUTES_HASH")
+        .expect("_SID_AND_ATTRIBUTES_HASH");
+    assert_eq!(size_of::<SID_AND_ATTRIBUTES_HASH>(), sh.size as usize);
+    assert_eq!(
+        offset_of!(SID_AND_ATTRIBUTES_HASH, SidAttr),
+        offset(&sh, "_SID_AND_ATTRIBUTES_HASH", "SidAttr")
+    );
+    assert_eq!(
+        offset_of!(SID_AND_ATTRIBUTES_HASH, Hash),
+        offset(&sh, "_SID_AND_ATTRIBUTES_HASH", "Hash")
+    );
+
+    let tp = types
+        .layout("_TOKEN_PRIVILEGES")
+        .expect("_TOKEN_PRIVILEGES");
+    assert_eq!(size_of::<TOKEN_PRIVILEGES>(), tp.size as usize);
+    assert_eq!(
+        offset_of!(TOKEN_PRIVILEGES, Privileges),
+        offset(&tp, "_TOKEN_PRIVILEGES", "Privileges")
+    );
+
+    let tai = types
+        .layout("_TOKEN_ACCESS_INFORMATION")
+        .expect("_TOKEN_ACCESS_INFORMATION");
+    assert_eq!(size_of::<TOKEN_ACCESS_INFORMATION>(), tai.size as usize);
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, RestrictedSidHash),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "RestrictedSidHash")
+    );
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, Privileges),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "Privileges")
+    );
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, AuthenticationId),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "AuthenticationId")
+    );
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, TokenType),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "TokenType")
+    );
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, ImpersonationLevel),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "ImpersonationLevel")
+    );
+    assert_eq!(
+        offset_of!(TOKEN_ACCESS_INFORMATION, SecurityAttributes),
+        offset(&tai, "_TOKEN_ACCESS_INFORMATION", "SecurityAttributes")
+    );
+
+    let ecp = types.layout("_ECP_LIST").expect("_ECP_LIST");
+    assert_eq!(size_of::<crate::fsrtl::ECP_LIST>(), ecp.size as usize);
+    assert_eq!(
+        offset_of!(crate::fsrtl::ECP_LIST, Signature),
+        offset(&ecp, "_ECP_LIST", "Signature")
+    );
+    assert_eq!(
+        offset_of!(crate::fsrtl::ECP_LIST, Flags),
+        offset(&ecp, "_ECP_LIST", "Flags")
+    );
+    assert_eq!(
+        offset_of!(crate::fsrtl::ECP_LIST, EcpList),
+        offset(&ecp, "_ECP_LIST", "EcpList")
     );
 }

@@ -51,13 +51,14 @@ impl Host {
 
 /// `pcw.sys`'s host.
 pub static PCW: Host = Host::new(1, 1, 5, Some(super::pcw::host_notification));
-/// `ksecdd.sys`'s and `cng.sys`'s.
+/// `ksecdd.sys`'s, `cng.sys`'s, and `tcpip.sys`'s hosts.
 static AUTHORIZATION: Host = Host::new(2, 1, 6, None);
 static CRYPTOGRAPHY: Host = Host::new(3, 1, 0x24, None);
+static TCPIP: Host = Host::new(4, 1, 1, None);
 
 /// The hosts NK creates (`ExpInitSystemPhase1`,
 /// `SepInitializeAuthorizationCallbacks`).
-static HOSTS: [&Host; 3] = [&PCW, &AUTHORIZATION, &CRYPTOGRAPHY];
+static HOSTS: [&Host; 4] = [&PCW, &AUTHORIZATION, &CRYPTOGRAPHY, &TCPIP];
 
 /// `(id, version)` of every host the pinned kernel creates
 /// (`ExRegisterHost`'s sixteen callers).

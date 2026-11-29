@@ -17,3 +17,4 @@ se.impersonation ok
 se.client-security ok
 se.anonymous ok
 se.audit ok
+se.access-from-state.empty-sid ok

@@ -249,6 +249,47 @@ const _: () = {
     assert!(offset_of!(FS_FILTER_CALLBACK_DATA, Parameters) == 0x18);
 };
 
+/// `_ECP_LIST` (`ntifs.h` / `ntkrnlmp.x64.pdb`): extra create parameter list
+/// header attached to an `IRP_MJ_CREATE` IRP.
+#[repr(C)]
+pub struct ECP_LIST {
+    pub Signature: u32,
+    pub Flags: u32,
+    pub EcpList: LIST_ENTRY,
+}
+
+/// [`FSRTL_PER_FILE_CONTEXT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_fsrtl_per_file_context).
+#[repr(C)]
+pub struct FSRTL_PER_FILE_CONTEXT {
+    pub Links: LIST_ENTRY,
+    pub OwnerId: *mut c_void,
+    pub InstanceId: *mut c_void,
+    pub FreeCallback: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+/// [`FSRTL_PER_FILEOBJECT_CONTEXT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_fsrtl_per_fileobject_context).
+#[repr(C)]
+pub struct FSRTL_PER_FILEOBJECT_CONTEXT {
+    pub Links: LIST_ENTRY,
+    pub OwnerId: *mut c_void,
+    pub InstanceId: *mut c_void,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<ECP_LIST>() == 24);
+    assert!(offset_of!(ECP_LIST, Signature) == 0);
+    assert!(offset_of!(ECP_LIST, Flags) == 4);
+    assert!(offset_of!(ECP_LIST, EcpList) == 8);
+    assert!(size_of::<FSRTL_PER_FILE_CONTEXT>() == 40);
+    assert!(offset_of!(FSRTL_PER_FILE_CONTEXT, OwnerId) == 16);
+    assert!(offset_of!(FSRTL_PER_FILE_CONTEXT, InstanceId) == 24);
+    assert!(offset_of!(FSRTL_PER_FILE_CONTEXT, FreeCallback) == 32);
+    assert!(size_of::<FSRTL_PER_FILEOBJECT_CONTEXT>() == 32);
+    assert!(offset_of!(FSRTL_PER_FILEOBJECT_CONTEXT, OwnerId) == 16);
+    assert!(offset_of!(FSRTL_PER_FILEOBJECT_CONTEXT, InstanceId) == 24);
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
