@@ -1553,3 +1553,31 @@ registry = ["storage", "volumes", "mount", "fat", "win32"]
 disk = "ahci"
 disk_image = "fat32-win32-gpt"
 disk_expect = "win32-cmd"
+
+# Phase 9 Stage 3 userspace networking proof: unmodified Windows 10 22H2
+# ws2_32.dll + mswsock.dll + wshtcpip.dll over afd.sys + tcpip.sys + e1g6032e.sys
+# proving loopback IPv4 TCP/UDP echo and external IPv4 TCP/UDP echo over QEMU
+# e1000 against host `winsock-peer`.
+
+[x86_64-net-winsock]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "user/nkws/",
+    "fixtures/registry-net.txt",
+    "fixtures/registry-tcpip.txt",
+    "fixtures/registry-win32.txt",
+    "fixtures/registry-winsock.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+    "tools/boot_test.py",
+]
+cmdline = "test=user.net.winsock"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "net", "tcpip", "win32", "winsock"]
+nic = "e1000"
+net_peer = "winsock-peer"
+disk = "ahci"
+disk_image = "fat32-winsock-gpt"
+disk_expect = "sys-clean"

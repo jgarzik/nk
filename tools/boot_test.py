@@ -357,10 +357,13 @@ NET_NDIS_PONG = b"NK-NDIS-PONG-01"
 NET_GUEST_IP = bytes([10, 0, 2, 15])
 NET_PEER_IP = bytes([10, 0, 2, 2])
 NET_TCP_PORT = 7778
+NET_UDP_PORT = 7779
 NET_PEER_PORT = 45000
+NET_UDP_PEER_PORT = 45001
 NET_ICMP_ID = 0x4E4B
 NET_ICMP_PAYLOAD = b"NK-ICMP-PING-01"
 NET_TCP_PAYLOAD = b"NK-TCP-EXTERNAL-PING"
+NET_UDP_PAYLOAD = b"NK-UDP-EXTERNAL-PING"
 NET_TCP_READY_MARKER = b"NK-NET-TCP-READY"
 
 
@@ -410,6 +413,15 @@ def build_tcp_segment(src_ip, dst_ip, src_port, dst_port, seq, ack, flags, paylo
     pseudo = struct.pack("!4s4sBBH", src_ip, dst_ip, 0, 6, len(tcp))
     csum = inet_checksum(pseudo + tcp)
     return tcp[:16] + struct.pack("!H", csum) + tcp[18:]
+
+
+def build_udp_datagram(src_ip, dst_ip, src_port, dst_port, payload=b""):
+    udp = struct.pack("!HHHH", src_port, dst_port, 8 + len(payload), 0) + payload
+    pseudo = struct.pack("!4s4sBBH", src_ip, dst_ip, 0, 17, len(udp))
+    csum = inet_checksum(pseudo + udp)
+    if csum == 0:
+        csum = 0xFFFF
+    return udp[:6] + struct.pack("!H", csum) + udp[8:]
 
 
 def parse_ipv4_frame(frame):
@@ -516,11 +528,12 @@ def run_ndis_echo_peer(directory, stop_event, errors):
         errors.append(f"ndis-echo peer did not receive expected guest ping (frames={len(seen)})")
 
 
-def run_tcpip_peer(directory, stop_event, ready_event, errors):
-    """Host IPv4/ARP/ICMP/TCP peer (`10.0.2.2`) for `net_peer = "tcpip-peer"`.
-    Always answers guest ARP requests for `10.0.2.2`. Once `NK-NET-TCP-READY`
-    is printed by the guest, exercises ARP resolution, ICMP Echo, and a TCP
-    3-way handshake + payload echo against `10.0.2.15:7778`."""
+def run_tcpip_peer(directory, stop_event, ready_event, errors, with_udp=False):
+    """Host IPv4/ARP/ICMP/TCP(/UDP) peer (`10.0.2.2`) for `tcpip-peer` and
+    `winsock-peer`. Always answers guest ARP requests for `10.0.2.2`. Once
+    `NK-NET-TCP-READY` is printed by the guest, exercises ARP resolution,
+    ICMP Echo, TCP 3-way handshake + payload echo against `10.0.2.15:7778`,
+    and (when `with_udp=True`) UDP datagram echo against `10.0.2.15:7779`."""
     try:
         s = _connect_unix(directory, "net.sock", timeout=30.0)
     except (OSError, TimeoutError) as e:
@@ -728,9 +741,43 @@ def run_tcpip_peer(directory, stop_event, ready_event, errors):
                 srv_next = (t[0] + len(t[3]) + 1) & 0xFFFFFFFF
                 send_tcp(cli_seq, srv_next, 0x10)
                 break
-    except (OSError, ValueError) as e:
+
+        if with_udp:
+            # 4. External UDP datagram echo against 10.0.2.15:7779.
+            def match_udp_echo(frame, _arp):
+                ip = parse_ipv4_frame(frame)
+                if ip is None:
+                    return None
+                _, _, proto, sip, dip, pay = ip
+                if proto != 17 or sip != NET_GUEST_IP or dip != NET_PEER_IP or len(pay) < 8:
+                    return None
+                sport, dport, ulen, _ = struct.unpack("!HHHH", pay[:8])
+                if sport != NET_UDP_PORT or dport != NET_UDP_PEER_PORT or ulen < 8:
+                    return None
+                return pay[8:ulen]
+
+            udp_ok = False
+            for _attempt in range(4):
+                ip_id += 1
+                udp = build_udp_datagram(
+                    NET_PEER_IP, NET_GUEST_IP, NET_UDP_PEER_PORT, NET_UDP_PORT, NET_UDP_PAYLOAD,
+                )
+                send_eth_frame(
+                    s, build_ipv4_frame(guest_mac, NET_PEER_MAC, 17, NET_PEER_IP, NET_GUEST_IP, udp, ident=ip_id),
+                )
+                got_udp = recv_until(2.0, match_udp_echo)
+                if got_udp == NET_UDP_PAYLOAD:
+                    udp_ok = True
+                    break
+            if not udp_ok:
+                errors.append(
+                    f"winsock-peer UDP echo against 10.0.2.15:{NET_UDP_PORT} failed"
+                )
+                return
+            log_lines.append("udp echo ok")
+    except Exception as e:
         if not stop_event.is_set():
-            errors.append(f"tcpip-peer I/O error: {e}")
+            errors.append(f"tcpip-peer error: {e}")
     finally:
         (directory / "net-peer.log").write_text("\n".join(log_lines) + ("\n" if log_lines else ""))
         s.close()
@@ -894,10 +941,16 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                     target=run_ndis_echo_peer, args=(directory, stop_event, host_errors), daemon=True,
                 )
                 net_thread.start()
-            elif net_peer == "tcpip-peer":
+            elif net_peer in ("tcpip-peer", "winsock-peer"):
                 net_thread = threading.Thread(
                     target=run_tcpip_peer,
-                    args=(directory, stop_event, net_ready_event, host_errors),
+                    args=(
+                        directory,
+                        stop_event,
+                        net_ready_event,
+                        host_errors,
+                        net_peer == "winsock-peer",
+                    ),
                     daemon=True,
                 )
                 net_thread.start()
@@ -935,7 +988,7 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                     for l in lines:
                         if b"NK-CLOCK-MARK" in l:
                             marks.append(time.monotonic())
-                        if net_peer == "tcpip-peer" and NET_TCP_READY_MARKER in l:
+                        if net_peer in ("tcpip-peer", "winsock-peer") and NET_TCP_READY_MARKER in l:
                             net_ready_event.set()
                         if hotplug and b"NK-QMP-" in l:
                             with qmp_cond:

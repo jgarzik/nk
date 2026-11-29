@@ -53,6 +53,8 @@ LAYOUTS = {
                        f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
     "fat32-win32-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={LENGTH}, "
                         f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
+    "fat32-winsock-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={LENGTH}, "
+                          f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
     "fat32-autochk-dirty-gpt": (
         f"label: gpt\nlabel-id: {DISK_GUID}\n"
         f"start={START}, size={LENGTH}, type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"
@@ -168,11 +170,20 @@ WIN32_SYSTEM32_FIXTURES = (
     ("advapi32.dll", "advapi32"),
 )
 
+WINSOCK_SYSTEM32_FIXTURES = (
+    ("ws2_32.dll", "ws2_32"),
+    ("mswsock.dll", "mswsock"),
+    ("wshtcpip.dll", "wshtcpip"),
+    ("nsi.dll", "nsi"),
+    ("dnsapi.dll", "dnsapi"),
+    ("iphlpapi.dll", "iphlpapi"),
+)
 
-def _stage_system32(volume, include_smss=False, include_win32=False):
+
+def _stage_system32(volume, include_smss=False, include_win32=False, include_winsock=False):
     """Stage Windows user-mode binaries (`ntdll.dll`, `autochk.exe`, optionally
-    `smss.exe`, Win32 base binaries + extracted NLS/MUI files, and `Config\\SYSTEM`)
-    and NK's in-tree native test binary (`nkt.exe`) into `\\Windows\\System32`."""
+    `smss.exe`, Win32 base + Winsock2 binaries + extracted NLS/MUI files, and
+    `Config\\SYSTEM`) and NK's in-tree test binaries into `\\Windows\\System32`."""
     for d in ("::Windows", "::Windows/System32"):
         _mtools("mmd", "-i", volume, d)
     items = [
@@ -180,11 +191,22 @@ def _stage_system32(volume, include_smss=False, include_win32=False):
         ("autochk.exe", mkesp.user_fixture("autochk")),
         ("nkt.exe", mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkt.efi"),
     ]
-    if include_smss or include_win32:
+    win32_like = include_win32 or include_winsock
+    if include_smss or win32_like:
         items.append(("smss.exe", mkesp.user_fixture("smss")))
-    if include_win32:
+    if win32_like:
         for dst_name, fx_name in WIN32_SYSTEM32_FIXTURES:
             items.append((dst_name, mkesp.user_fixture(fx_name)))
+    if include_winsock:
+        for dst_name, fx_name in WINSOCK_SYSTEM32_FIXTURES:
+            items.append((dst_name, mkesp.user_fixture(fx_name)))
+        items.append(
+            (
+                "wininit.exe",
+                mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkws.efi",
+            )
+        )
+    elif include_win32:
         items.append(
             (
                 "wininit.exe",
@@ -194,12 +216,12 @@ def _stage_system32(volume, include_smss=False, include_win32=False):
     for dst_name, src in items:
         if src is not None and src.exists():
             _mtools("mcopy", "-i", volume, str(src), f"::Windows/System32/{dst_name}")
-    if include_smss or include_win32:
+    if include_smss or win32_like:
         _mtools("mmd", "-i", volume, "::Windows/System32/Config")
         hive_path, _ = mkesp.hive()
         if hive_path is not None and hive_path.exists():
             _mtools("mcopy", "-i", volume, str(hive_path), "::Windows/System32/Config/SYSTEM")
-    if include_win32:
+    if win32_like:
         for d in ("::Windows/WinSxS", "::Windows/WinSxS/Manifests"):
             _mtools("mmd", "-i", volume, d)
         extracted = extract_winvm_data.ensure_extracted()
@@ -292,11 +314,18 @@ def create(path, layout):
     _mtools("mformat", "-i", volume, "-F", "-c", "1", "-T", str(LENGTH), "-H", str(START),
             "-v", LABEL, "-N", SERIAL, "::")
     _populate_files(path, volume, FILES)
-    if layout in ("fat32-sys-gpt", "fat32-smss-gpt", "fat32-win32-gpt", "fat32-autochk-dirty-gpt"):
+    if layout in (
+        "fat32-sys-gpt",
+        "fat32-smss-gpt",
+        "fat32-win32-gpt",
+        "fat32-winsock-gpt",
+        "fat32-autochk-dirty-gpt",
+    ):
         _stage_system32(
             volume,
             include_smss=(layout == "fat32-smss-gpt"),
             include_win32=(layout == "fat32-win32-gpt"),
+            include_winsock=(layout == "fat32-winsock-gpt"),
         )
     if dual:
         vol2 = _volume(path, START2)

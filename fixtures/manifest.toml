@@ -1273,3 +1273,69 @@ status = "microsoft-inbox"
 kind = "user"
 boot = false
 note = "advapi32.dll 10.0.19041.1682 (22H2), Advanced Windows 32 Base API"
+
+[[fixture]]
+name = "ws2_32"
+arch = "x86_64"
+file = "ws2_32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/ws2_32.dll/AFF3315B6b000/ws2_32.dll"
+sha256 = "1f996574f38219cdd848375f517f8d86e17542bc84d64cce63aa0c64cc15f22d"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "ws2_32.dll 10.0.19041.546 (22H2), Windows Socket 2.0 32-Bit DLL"
+
+[[fixture]]
+name = "mswsock"
+arch = "x86_64"
+file = "mswsock.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/mswsock.dll/F42C9C216a000/mswsock.dll"
+sha256 = "055f34466511dbeba4f082b110216ce9c1c7f056d4f1440d62d5442971a7b1cc"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "mswsock.dll 10.0.19041.546 (22H2), Microsoft Windows Sockets 2.0 Service Provider"
+
+[[fixture]]
+name = "wshtcpip"
+arch = "x86_64"
+file = "wshtcpip.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/wshtcpip.dll/0B15C8628000/wshtcpip.dll"
+sha256 = "311f67a18f9b9a0a979a77ebb4cef240154345e850d74f9f8661b1131c70be5f"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "wshtcpip.dll 10.0.19041.546 (22H2), Winsock2 Helper DLL (TL/IPv4)"
+
+[[fixture]]
+name = "nsi"
+arch = "x86_64"
+file = "nsi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/nsi.dll/AA9C85818000/nsi.dll"
+sha256 = "21293c3d3ba83ccc45135f33d2c70bffae7a347e9f0b9fd556622cef99291923"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "nsi.dll 10.0.19041.610 (22H2), NSI User-mode interface DLL"
+
+[[fixture]]
+name = "dnsapi"
+arch = "x86_64"
+file = "dnsapi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dnsapi.dll/7CF9F0A8ca000/dnsapi.dll"
+sha256 = "bca211583cff649e8743f71680c29f2e129bbcc18ccee4dbb60fd3fa5b896433"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dnsapi.dll 10.0.19041.1865 (22H2), DNS Client API DLL"
+
+[[fixture]]
+name = "iphlpapi"
+arch = "x86_64"
+file = "iphlpapi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/iphlpapi.dll/BCFC43713b000/iphlpapi.dll"
+sha256 = "87efeabcf56167b39ec12335a3d1bcb81b497c94ea1aecf613b8fe9e497191d6"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "iphlpapi.dll 10.0.19041.1865 (22H2), IP Helper API"

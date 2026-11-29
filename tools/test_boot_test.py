@@ -281,6 +281,21 @@ class Qmp(unittest.TestCase):
         )
         self.assertEqual(boot_test.inet_checksum(pseudo + seg), 0)
 
+        udp = boot_test.build_udp_datagram(
+            boot_test.NET_PEER_IP, boot_test.NET_GUEST_IP,
+            boot_test.NET_UDP_PEER_PORT, boot_test.NET_UDP_PORT,
+            boot_test.NET_UDP_PAYLOAD,
+        )
+        udp_pseudo = struct.pack(
+            "!4s4sBBH", boot_test.NET_PEER_IP, boot_test.NET_GUEST_IP, 0, 17, len(udp),
+        )
+        self.assertEqual(boot_test.inet_checksum(udp_pseudo + udp), 0)
+        sp, dp, ulen, _ = struct.unpack("!HHHH", udp[:8])
+        self.assertEqual((sp, dp, ulen), (
+            boot_test.NET_UDP_PEER_PORT, boot_test.NET_UDP_PORT, 8 + len(boot_test.NET_UDP_PAYLOAD),
+        ))
+        self.assertEqual(udp[8:], boot_test.NET_UDP_PAYLOAD)
+
     def test_eth_frame_does_not_desync_when_deadline_expires_mid_frame(self):
         a, b = socket.socketpair()
         stop = threading.Event()

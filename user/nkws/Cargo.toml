@@ -1,0 +1,18 @@
+[package]
+name = "nkws"
+description = "NK Stage 3 Winsock2 proof binary (raw-dylib ws2_32.dll + kernel32.dll over afd.sys)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "nkws"
+path = "main.rs"
+test = false
+bench = false
+
+[lints]
+workspace = true

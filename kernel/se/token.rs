@@ -925,6 +925,12 @@ pub unsafe extern "C" fn SeLocateProcessImageName(
     }
     let units: alloc::vec::Vec<u16> = if process.cast::<u8>() == process::system() {
         alloc::vec::Vec::new()
+    } else if let Some(path) =
+        // SAFETY: `process` is a live `EPROCESS` per contract.
+        unsafe { process::user_state(process.cast()) }
+            .filter(|s| !s.image_path.is_empty())
+    {
+        path.image_path.clone()
     } else {
         // SAFETY: `process` is a live `EPROCESS` per contract.
         let raw = unsafe {

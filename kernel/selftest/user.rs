@@ -52,6 +52,12 @@ pub static WIN32_CMD: Group = Group {
     manual: true,
 };
 
+pub static NET_WINSOCK: Group = Group {
+    names: &["user.net.winsock"],
+    run: run_net_winsock,
+    manual: true,
+};
+
 pub static GROUPS: &[&Group] = &[
     &GROUP,
     &NKT,
@@ -61,6 +67,7 @@ pub static GROUPS: &[&Group] = &[
     &LOWMEM,
     &SMSS,
     &WIN32_CMD,
+    &NET_WINSOCK,
 ];
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -103,6 +110,11 @@ fn run_smss(r: &mut Report, _info: &BootInfo) {
 #[cfg(not(target_arch = "x86_64"))]
 fn run_win32_cmd(r: &mut Report, _info: &BootInfo) {
     r.skip("user.win32.cmd", format_args!("x86-64 only"));
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn run_net_winsock(r: &mut Report, _info: &BootInfo) {
+    r.skip("user.net.winsock", format_args!("x86-64 only"));
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1565,6 +1577,142 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
         "user.win32.cmd",
         format_args!(
             "unmodified Windows 10 smss.exe -> csrss.exe (basesrv) -> detached cmd.exe (ver, echo/dir/type, CreateProcessW cmd /c ver, exit 7)"
+        ),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_net_winsock(r: &mut Report, info: &BootInfo) {
+    use crate::io::service;
+    use crate::ke::wait;
+    use crate::ob;
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    crate::pnp::settle();
+    crate::test::keeps_what_it_started();
+
+    let fltmgr_ok = service::running("FltMgr");
+    let ndis_ok = service::running("NDIS");
+    let tcpip_ok = service::running("Tcpip");
+    let afd_ok = service::running("AFD");
+    let e1g60_ok = service::running("E1G60");
+    if !(fltmgr_ok && ndis_ok && tcpip_ok && afd_ok && e1g60_ok) {
+        r.fail(
+            "user.net.winsock",
+            format_args!(
+                "Stage 2 network stack not ready (fltmgr={fltmgr_ok} ndis={ndis_ok} tcpip={tcpip_ok} afd={afd_ok} e1g60={e1g60_ok})"
+            ),
+        );
+        return;
+    }
+
+    if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
+        r.fail(
+            "user.net.winsock",
+            format_args!("ensure_system_root failed: {st:#010x}"),
+        );
+        return;
+    }
+    if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\ws2_32.dll").is_err() {
+        r.skip(
+            "user.net.winsock",
+            format_args!("ws2_32.dll not staged on system volume"),
+        );
+        return;
+    }
+
+    let done_path: alloc::vec::Vec<u16> =
+        "\\BaseNamedObjects\\NkWinsockDone".encode_utf16().collect();
+    let ok_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkWinsockOk".encode_utf16().collect();
+    let (done_ev, _) = match ob::create_event(None, &done_path, true, false, 0, 0) {
+        Ok(pair) => pair,
+        Err(st) => {
+            r.fail(
+                "user.net.winsock",
+                format_args!("create_event(NkWinsockDone) failed: {st:#010x}"),
+            );
+            return;
+        }
+    };
+    let (ok_ev, _) = match ob::create_event(None, &ok_path, true, false, 0, 0) {
+        Ok(pair) => pair,
+        Err(st) => {
+            // SAFETY: release `done_ev`.
+            unsafe { ob::object::dereference(done_ev) };
+            r.fail(
+                "user.net.winsock",
+                format_args!("create_event(NkWinsockOk) failed: {st:#010x}"),
+            );
+            return;
+        }
+    };
+
+    // Boot `smss.exe` -> `csrss.exe` -> `wininit.exe` (`nkws.exe`), which
+    // exercises unmodified Microsoft `ws2_32.dll` + `mswsock.dll` + `wshtcpip.dll`
+    // over `afd.sys` + `tcpip.sys` + `e1g6032e.sys`.
+    let (smss_proc, _smss_th) = match crate::ps::user::start_first(
+        info,
+        "\\SystemRoot\\System32\\smss.exe",
+        "\\SystemRoot\\System32\\smss.exe",
+    ) {
+        Ok(pair) => pair,
+        Err(st) => {
+            // SAFETY: release both events.
+            unsafe {
+                ob::object::dereference(ok_ev);
+                ob::object::dereference(done_ev);
+            }
+            r.fail(
+                "user.net.winsock",
+                format_args!("start_first(smss.exe) failed: {st:#010x}"),
+            );
+            return;
+        }
+    };
+
+    let objs = [
+        done_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>(),
+        smss_proc.body().cast::<nk_ntabi::ke::DISPATCHER_HEADER>(),
+    ];
+    let mut blocks = core::mem::MaybeUninit::<[nk_ntabi::ke::KWAIT_BLOCK; 2]>::zeroed();
+    // SAFETY: `done_ev` and `smss_proc` are live dispatcher objects.
+    let wait_st = unsafe {
+        wait::wait_objects(
+            &objs,
+            false,
+            Some(-600_000_000),
+            blocks.as_mut_ptr().cast(),
+            None,
+        )
+    };
+    // SAFETY: `ok_ev` is a live `KEVENT`.
+    let all_ok = unsafe {
+        crate::ke::object::signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>())
+            .load(core::sync::atomic::Ordering::Acquire)
+            > 0
+    };
+    // SAFETY: release our references to both events.
+    unsafe {
+        ob::object::dereference(ok_ev);
+        ob::object::dereference(done_ev);
+    }
+
+    crate::cc::lazy::shutdown_flush();
+    // SAFETY: `smss_proc` is live.
+    unsafe { crate::ps::user::mark_process_terminated(smss_proc.body(), STATUS_SUCCESS) };
+
+    if wait_st != STATUS_SUCCESS as u32 || !all_ok {
+        r.fail(
+            "user.net.winsock",
+            format_args!("winsock proofs failed (wait={wait_st:#x}, all_ok={all_ok})"),
+        );
+        return;
+    }
+    kprintln!("");
+    r.ok_with(
+        "user.net.winsock",
+        format_args!(
+            "unmodified ws2_32.dll + mswsock.dll + wshtcpip.dll over afd.sys + tcpip.sys + e1g6032e.sys (loopback TCP/UDP + external TCP/UDP echo)"
         ),
     );
 }

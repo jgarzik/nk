@@ -620,3 +620,30 @@ fn raw_devprop_type_and_net_registry_file_are_well_formed() {
     );
     assert!(win_cmd.contains("csrss.exe") && win_cmd.contains("ServerDll=basesrv,1"));
 }
+
+#[test]
+fn winsock_overlay_is_valid_and_combines() {
+    let mut text = std::fs::read(repository().join("fixtures/registry-overlay.txt")).unwrap();
+    for name in [
+        "storage", "volumes", "mount", "fat", "crypto", "net", "tcpip", "win32", "winsock",
+    ] {
+        text.extend(
+            std::fs::read(repository().join(format!("fixtures/registry-{name}.txt"))).unwrap(),
+        );
+    }
+    let ops = parse(&text).unwrap_or_else(|e| panic!("fixtures/registry-winsock.txt: {e}"));
+    let (mut hive, system) = tree();
+    apply(&mut hive, system, &ops, 0).unwrap();
+    for entry in ["000000000001", "000000000002"] {
+        let (ty, val) = read(
+            &hive,
+            system,
+            &format!(
+                "ControlSet001\\Services\\WinSock2\\Parameters\\Protocol_Catalog9\\Catalog_Entries64\\{entry}"
+            ),
+            "PackedCatalogItem",
+        );
+        assert_eq!(ty, 3, "PackedCatalogItem must be REG_BINARY");
+        assert_eq!(val.len(), 888, "PackedCatalogItem must be 888 bytes");
+    }
+}
