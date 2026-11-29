@@ -460,21 +460,69 @@ fn rollback_pending(pending: Vec<PendingInit>) {
     with_libraries(Vec::shrink_to_fit);
 }
 
+/// Tear down already-initialised libraries (calling `DllUnload` in reverse
+/// order while every image in the transaction is still mapped so circular-import
+/// IATs remain valid) together with the failed and remaining uninitialised
+/// entries. Performs no heap allocation.
+fn rollback_transaction(
+    initialized: Vec<(PendingInit, Option<u64>)>,
+    failed: PendingInit,
+    remaining: impl Iterator<Item = PendingInit>,
+) {
+    for (_, unload) in initialized.iter().rev() {
+        if let Some(unload) = *unload {
+            // SAFETY: `DllInitialize` succeeded for this library and every
+            // image in the transaction is still mapped.
+            unsafe {
+                seh::call(
+                    unload as usize,
+                    [0; 4],
+                    &Guard::Base(Unhandled::SystemThread),
+                );
+            }
+        }
+    }
+    let mut rem_list: Vec<PendingInit> = Vec::new();
+    for entry in &initialized {
+        MODULES.lock().remove(entry.0.image.base);
+    }
+    MODULES.lock().remove(failed.image.base);
+    for entry in remaining {
+        MODULES.lock().remove(entry.image.base);
+        if rem_list.try_reserve(1).is_ok() {
+            rem_list.push(entry);
+        } else {
+            release(&entry.image);
+            unmap_view(entry.module.view, entry.image.pages);
+        }
+    }
+    for (entry, _) in initialized {
+        release(&entry.image);
+        unmap_view(entry.module.view, entry.image.pages);
+    }
+    release(&failed.image);
+    unmap_view(failed.module.view, failed.image.pages);
+    for entry in rem_list {
+        release(&entry.image);
+        unmap_view(entry.module.view, entry.image.pages);
+    }
+    with_libraries(Vec::shrink_to_fit);
+}
+
 /// Run `DllInitialize` for every library mapped during a load transaction,
 /// in dependency order, once every image's imports are bound. On error,
-/// tears down any remaining uninitialised libraries; the caller still
-/// releases its own image/holds so already-initialised libraries with no
-/// other importers unload cleanly.
+/// unloads already-initialised libraries in reverse order while every image in
+/// the transaction is still mapped, then removes and unmaps all of them.
 fn commit_pending(pending: Vec<PendingInit>) -> Result<(), LoadError> {
     if pending.is_empty() {
         return Ok(());
     }
-    if with_libraries(|libraries| libraries.try_reserve_exact(pending.len())).is_err() {
+    let mut initialized: Vec<(PendingInit, Option<u64>)> = Vec::new();
+    if initialized.try_reserve_exact(pending.len()).is_err()
+        || with_libraries(|libraries| libraries.try_reserve_exact(pending.len())).is_err()
+    {
         rollback_pending(pending);
         return Err(LoadError::NoMemory);
-    }
-    for entry in &pending {
-        MODULES.lock().mark_ready(entry.module.base);
     }
     let mut iter = pending.into_iter();
     while let Some(entry) = iter.next() {
@@ -487,18 +535,7 @@ fn commit_pending(pending: Vec<PendingInit>) -> Result<(), LoadError> {
                 .try_reserve_exact(SERVICES.len() + stem.len() + 1)
                 .is_err()
             {
-                let mut rest = Vec::new();
-                if rest.try_reserve_exact(1 + iter.len()).is_ok() {
-                    rest.push(entry);
-                    rest.extend(iter);
-                    rollback_pending(rest);
-                } else {
-                    unload_image(&entry.image);
-                    for remaining in iter {
-                        unload_image(&remaining.image);
-                    }
-                    with_libraries(Vec::shrink_to_fit);
-                }
+                rollback_transaction(initialized, entry, iter);
                 return Err(LoadError::NoMemory);
             }
             path.extend(SERVICES.encode_utf16().chain(stem.encode_utf16()));
@@ -528,30 +565,23 @@ fn commit_pending(pending: Vec<PendingInit>) -> Result<(), LoadError> {
                     status,
                 };
                 refused(name, &err);
-                let mut rest = Vec::new();
-                if rest.try_reserve_exact(1 + iter.len()).is_ok() {
-                    rest.push(entry);
-                    rest.extend(iter);
-                    rollback_pending(rest);
-                } else {
-                    unload_image(&entry.image);
-                    for remaining in iter {
-                        unload_image(&remaining.image);
-                    }
-                    with_libraries(Vec::shrink_to_fit);
-                }
+                rollback_transaction(initialized, entry, iter);
                 return Err(err);
             }
         }
         let unload = own_export(&entry.module, b"DllUnload");
-        // In the room reserved above.
-        with_libraries(|libraries| {
+        initialized.push((entry, unload));
+    }
+    // Every `DllInitialize` succeeded; commit all libraries atomically in the
+    // room reserved above.
+    with_libraries(|libraries| {
+        for (entry, unload) in initialized {
             libraries.push(Library {
                 image: entry.image,
                 unload,
-            })
-        });
-    }
+            });
+        }
+    });
     Ok(())
 }
 
@@ -583,7 +613,6 @@ fn load_top(name: &str, file: &[u8]) -> Result<Image, LoadError> {
             return Err(err);
         }
     };
-    MODULES.lock().mark_ready(image.base);
     if let Err(err) = commit_pending(pending) {
         unload_image(&image);
         return Err(err);
@@ -698,7 +727,6 @@ fn load_image(
     .is_some_and(|mut module| {
         module.exports = h.dir(nk_pe::DIR_EXPORT);
         module.library = library;
-        module.initializing = true;
         MODULES.lock().insert(module).is_ok()
     });
     if !entered {

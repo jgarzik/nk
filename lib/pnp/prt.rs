@@ -59,7 +59,7 @@ pub const fn eval_input(method: [u8; 4]) -> [u8; 8] {
     ]
 }
 
-/// Build an `ACPI_EVAL_INPUT_BUFFER_EX` (260 bytes: 4-byte `'AeiC'` signature +
+/// Build an `ACPI_EVAL_INPUT_BUFFER_EX` (260 bytes: 4-byte `'AeiA'` signature +
 /// 256-byte NUL-terminated path) for evaluating a relative ACPI method path such
 /// as `"GSIH._CRS"`.
 pub fn eval_input_ex(method_path: &str) -> Option<[u8; 260]> {

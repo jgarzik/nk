@@ -29,7 +29,7 @@ use nk_ntabi::se::{
 use nk_ntabi::status::*;
 use nk_se::information::{Information, QueryError, token_information};
 use nk_se::token::{
-    ADMINISTRATORS, LOCAL_SYSTEM, Privilege, SE_CHANGE_NOTIFY_PRIVILEGE, SE_GROUP_ENABLED,
+    ADMINISTRATORS, Privilege, SE_CHANGE_NOTIFY_PRIVILEGE, SE_GROUP_ENABLED,
     SE_GROUP_USE_FOR_DENY_ONLY, SidAndAttributes, Token, TokenType,
 };
 
@@ -173,48 +173,79 @@ pub unsafe fn of<'a>(body: *mut u8) -> &'a Token {
     unsafe { &(*body.cast::<TokenBody>()).token }
 }
 
-/// Reconstruct an `nk_se::token::Token` snapshot from a driver-supplied
+/// Parse a `SID_AND_ATTRIBUTES_HASH` into `(entry_0, rest)`. Returns `None`
+/// if `hash` is null, empty, or entry 0 is null or not a valid SID.
+///
+/// # Safety
+/// `hash` is null or points to a readable `SID_AND_ATTRIBUTES_HASH` whose
+/// `SidAttr` array is readable for `SidCount` entries.
+unsafe fn parse_sid_hash(
+    hash: *const nk_ntabi::se::SID_AND_ATTRIBUTES_HASH,
+) -> Option<(SidAndAttributes, alloc::vec::Vec<SidAndAttributes>)> {
+    if hash.is_null() {
+        return None;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let count = (&raw const (*hash).SidCount).read_unaligned() as usize;
+        let arr = (&raw const (*hash).SidAttr).read_unaligned();
+        if arr.is_null() || count == 0 {
+            return None;
+        }
+        let mut user = None;
+        let mut groups = alloc::vec::Vec::new();
+        for i in 0..count {
+            let entry: SID_AND_ATTRIBUTES = arr.add(i).read_unaligned();
+            if entry.Sid.is_null() {
+                if i == 0 {
+                    return None;
+                }
+                continue;
+            }
+            let len = super::RtlLengthSid(entry.Sid.cast()) as usize;
+            if len == 0 || len > nk_se::SID_MAX_SIZE {
+                if i == 0 {
+                    return None;
+                }
+                continue;
+            }
+            let sid_bytes = core::slice::from_raw_parts(entry.Sid.cast::<u8>(), len).to_vec();
+            let sa = SidAndAttributes {
+                sid: sid_bytes,
+                attributes: entry.Attributes,
+            };
+            if i == 0 {
+                user = Some(sa);
+            } else {
+                groups.push(sa);
+            }
+        }
+        Some((user?, groups))
+    }
+}
+
+/// Reconstruct an `nk_se::token::Token` snapshot (plus an optional restricted
+/// SID token when `RestrictedSidHash` is non-empty) from a driver-supplied
 /// `TOKEN_ACCESS_INFORMATION`.
+///
+/// Returns `None` (fail-closed) if `SidHash` is null, empty, or entry 0 is
+/// invalid, or if `RestrictedSidHash` claims `SidCount > 0` with an invalid
+/// entry 0. Never synthesizes `LOCAL_SYSTEM`.
 ///
 /// # Safety
 /// `info` points to a readable `TOKEN_ACCESS_INFORMATION` whose non-null
-/// sub-pointers (`SidHash`, `Privileges`) are valid for the counts they state.
-pub unsafe fn from_access_info(info: *const TOKEN_ACCESS_INFORMATION) -> Token {
+/// sub-pointers (`SidHash`, `RestrictedSidHash`, `Privileges`) are valid for
+/// the counts they state.
+pub unsafe fn from_access_info(
+    info: *const TOKEN_ACCESS_INFORMATION,
+) -> Option<(Token, Option<Token>)> {
+    if info.is_null() {
+        return None;
+    }
     // SAFETY: per the contract.
     unsafe {
         let tai = info.read_unaligned();
-        let mut user = SidAndAttributes {
-            sid: LOCAL_SYSTEM.to_vec(),
-            attributes: 0,
-        };
-        let mut groups = alloc::vec::Vec::new();
-        if !tai.SidHash.is_null() {
-            let count = (&raw const (*tai.SidHash).SidCount).read_unaligned() as usize;
-            let arr = (&raw const (*tai.SidHash).SidAttr).read_unaligned();
-            if !arr.is_null() && count > 0 {
-                for i in 0..count {
-                    let entry: SID_AND_ATTRIBUTES = arr.add(i).read_unaligned();
-                    if entry.Sid.is_null() {
-                        continue;
-                    }
-                    let len = super::RtlLengthSid(entry.Sid.cast()) as usize;
-                    if len == 0 || len > nk_se::SID_MAX_SIZE {
-                        continue;
-                    }
-                    let sid_bytes =
-                        core::slice::from_raw_parts(entry.Sid.cast::<u8>(), len).to_vec();
-                    let sa = SidAndAttributes {
-                        sid: sid_bytes,
-                        attributes: entry.Attributes,
-                    };
-                    if i == 0 {
-                        user = sa;
-                    } else {
-                        groups.push(sa);
-                    }
-                }
-            }
-        }
+        let (user, groups) = parse_sid_hash(tai.SidHash)?;
         let mut privileges = alloc::vec::Vec::new();
         if !tai.Privileges.is_null() {
             let count = (&raw const (*tai.Privileges).PrivilegeCount).read_unaligned() as usize;
@@ -235,11 +266,39 @@ pub unsafe fn from_access_info(info: *const TOKEN_ACCESS_INFORMATION) -> Token {
         };
         let auth_id = u64::from(tai.AuthenticationId.LowPart)
             | (u64::from(tai.AuthenticationId.HighPart as u32) << 32);
+        let restricted = if !tai.RestrictedSidHash.is_null()
+            && (&raw const (*tai.RestrictedSidHash).SidCount).read_unaligned() > 0
+        {
+            let (r_user, r_groups) = parse_sid_hash(tai.RestrictedSidHash)?;
+            let r_owner = r_user.sid.clone();
+            let r_primary_group = r_groups
+                .first()
+                .map_or_else(|| r_user.sid.clone(), |g| g.sid.clone());
+            Some(Token {
+                user: r_user,
+                groups: r_groups,
+                privileges: privileges.clone(),
+                owner: r_owner,
+                primary_group: r_primary_group,
+                default_dacl: None,
+                token_type,
+                impersonation_level: tai.ImpersonationLevel,
+                token_id: 0,
+                authentication_id: auth_id,
+                modified_id: 0,
+                expiration_time: nk_se::token::SYSTEM_TOKEN_EXPIRATION,
+                session_id: 0,
+                dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
+                dynamic_available: 0,
+            })
+        } else {
+            None
+        };
         let owner = user.sid.clone();
         let primary_group = groups
             .first()
             .map_or_else(|| user.sid.clone(), |g| g.sid.clone());
-        Token {
+        let primary = Token {
             user,
             groups,
             privileges,
@@ -255,25 +314,28 @@ pub unsafe fn from_access_info(info: *const TOKEN_ACCESS_INFORMATION) -> Token {
             session_id: 0,
             dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
             dynamic_available: 0,
-        }
+        };
+        Some((primary, restricted))
     }
 }
 
 /// Resolve either a real `TOKEN_TYPE` object or a pseudo-token buffer filled
-/// by [`SeTokenFromAccessInformation`].
+/// by [`SeTokenFromAccessInformation`]. Returns `None` if an access-info
+/// pseudo-token has no valid SIDs (fail-closed).
 ///
 /// # Safety
 /// `ptr` is a live `TOKEN_TYPE` body or a buffer initialized by
 /// `SeTokenFromAccessInformation`.
-pub unsafe fn resolve<'a>(ptr: *mut u8) -> TokenRef<'a> {
+pub unsafe fn resolve<'a>(ptr: *mut u8) -> Option<(TokenRef<'a>, Option<Token>)> {
     // SAFETY: both `TokenBody` and `AccessInfoToken` start with `magic: u64`.
     unsafe {
         let magic = ptr.cast::<u64>().read_unaligned();
         if magic == MAGIC_ACCESS_INFO {
             let info_ptr = &raw const (*ptr.cast::<AccessInfoToken>()).info;
-            TokenRef::Owned(from_access_info(info_ptr))
+            let (tok, restricted) = from_access_info(info_ptr)?;
+            Some((TokenRef::Owned(tok), restricted))
         } else {
-            TokenRef::Borrowed(&(*ptr.cast::<TokenBody>()).token)
+            Some((TokenRef::Borrowed(&(*ptr.cast::<TokenBody>()).token), None))
         }
     }
 }
@@ -595,8 +657,12 @@ const TAG_INFORMATION: u32 = u32::from_le_bytes(*b"Se  ");
 /// # Safety
 /// `token` is a token object the caller holds a reference to.
 pub unsafe extern "C" fn SeTokenType(token: *mut c_void) -> u32 {
+    if token.is_null() {
+        return TokenType::Primary as u32;
+    }
     // SAFETY: per the contract.
-    unsafe { resolve(token.cast()) }.token_type as u32
+    unsafe { resolve(token.cast()) }
+        .map_or(TokenType::Primary as u32, |(tok, _)| tok.token_type as u32)
 }
 
 /// [`SeQueryInformationToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequeryinformationtoken):
@@ -618,7 +684,9 @@ pub unsafe extern "C" fn SeQueryInformationToken(
 ) -> NTSTATUS {
     // SAFETY: per the contract.
     unsafe {
-        let token = resolve(token.cast());
+        let Some((token, _)) = resolve(token.cast()) else {
+            return STATUS_INVALID_PARAMETER;
+        };
         // Once for the length, then again with the address the block
         // has: its pointers are made from it.
         let length = match token_information(&token, class, 0) {
@@ -661,7 +729,12 @@ pub unsafe extern "C" fn SeQuerySessionIdToken(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: checked non-null; per the contract.
-    unsafe { session_id.write_unaligned(resolve(token.cast()).session_id) };
+    unsafe {
+        let Some((tok, _)) = resolve(token.cast()) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        session_id.write_unaligned(tok.session_id);
+    }
     STATUS_SUCCESS
 }
 
@@ -676,7 +749,9 @@ pub unsafe extern "C" fn SeTokenIsAdmin(token: *mut c_void) -> u8 {
         return 0;
     }
     // SAFETY: per the contract.
-    let tok = unsafe { resolve(token.cast()) };
+    let Some((tok, _)) = (unsafe { resolve(token.cast()) }) else {
+        return 0;
+    };
     let is_admin = tok.groups.iter().any(|g| {
         g.sid.as_slice() == ADMINISTRATORS
             && (g.attributes & SE_GROUP_ENABLED) != 0

@@ -420,7 +420,8 @@ pub unsafe extern "C" fn ExAcquireResourceSharedLite(resource: *mut ERESOURCE, w
 
 /// [`ExEnterCriticalRegionAndAcquireResourceExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exentercriticalregionandacquireresourceexclusive):
 /// enter a critical region, acquire `resource` exclusively (waiting), and
-/// return the calling thread (`KTHREAD`).
+/// return the calling thread's Win32 thread pointer (`KTHREAD.Win32Thread`,
+/// null in NK).
 ///
 /// # Safety
 /// As `ExAcquireResourceExclusiveLite`.
@@ -430,12 +431,12 @@ pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceExclusive(
     crate::ke::mutex::KeEnterCriticalRegion();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, None) };
-    thread::current().cast()
+    core::ptr::null_mut()
 }
 
 /// [`ExEnterCriticalRegionAndAcquireResourceShared`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exentercriticalregionandacquireresourceshared):
 /// enter a critical region, acquire `resource` shared (waiting), and return
-/// the calling thread (`KTHREAD`).
+/// the calling thread's Win32 thread pointer (`KTHREAD.Win32Thread`, null in NK).
 ///
 /// # Safety
 /// As `ExAcquireResourceExclusiveLite`.
@@ -445,7 +446,7 @@ pub unsafe extern "C" fn ExEnterCriticalRegionAndAcquireResourceShared(
     crate::ke::mutex::KeEnterCriticalRegion();
     // SAFETY: per the contract.
     unsafe { acquire(resource, true, Some(Shared::Plain)) };
-    thread::current().cast()
+    core::ptr::null_mut()
 }
 
 /// [`ExReleaseResourceAndLeaveCriticalRegion`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourceandleavecriticalregion):

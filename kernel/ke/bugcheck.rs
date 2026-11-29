@@ -316,10 +316,53 @@ unsafe fn call_reason(reason: u32, data: *mut c_void, length: u32, finished: imp
     }
 }
 
+/// Call legacy callbacks registered via [`KeRegisterBugCheckCallback`].
+///
+/// # Safety
+/// Every other processor is stopped, and this one is at `HIGH_LEVEL`.
+unsafe fn call_plain() {
+    // SAFETY: per the contract, nothing else runs; records are driver memory.
+    unsafe {
+        let head = head(&RECORDS.force_lock().plain);
+        let mut previous = head;
+        let mut entry = (*head).Flink;
+        while entry != head && rules::plausible(entry.addr()) {
+            let record = entry.cast::<KBUGCHECK_CALLBACK_RECORD>();
+            let blink = (*entry).Blink;
+            let next = (*entry).Flink;
+            let routine = (&raw const (*record).CallbackRoutine).read();
+            let buffer = (&raw const (*record).Buffer).read();
+            let length = (&raw const (*record).Length).read();
+            let component = (&raw const (*record).Component).read();
+            let checksum = (&raw const (*record).Checksum).read();
+            let state = (&raw const (*record).State).read();
+            let expected = routine
+                .map_or(0, |r| r as usize)
+                .wrapping_add(buffer.addr())
+                .wrapping_add(length as usize)
+                .wrapping_add(component.addr());
+            if blink != previous || state != BUFFER_INSERTED || checksum != expected {
+                return;
+            }
+            if let Some(routine) = routine {
+                seh::call(
+                    routine as usize,
+                    [buffer.addr(), length as usize, 0, 0],
+                    &Guard::Base(Unhandled::KernelMode),
+                );
+            }
+            (&raw mut (*record).State).write(BUFFER_FINISHED);
+            previous = entry;
+            entry = next;
+        }
+    }
+}
+
 /// Call the drivers' bugcheck callbacks that Windows calls on a system
-/// that writes no crash dump: those registered as `KbCallbackReserved1`,
-/// with no data, then those registered as `KbCallbackTriageDumpData`,
-/// each shown the code and parameters of the stop.
+/// that writes no crash dump: legacy callbacks (`KeRegisterBugCheckCallback`),
+/// those registered as `KbCallbackReserved1`, with no data, then those
+/// registered as `KbCallbackTriageDumpData`, each shown the code and
+/// parameters of the stop.
 ///
 /// # Safety
 /// Called once, by the processor that stops the system, with every
@@ -327,6 +370,7 @@ unsafe fn call_reason(reason: u32, data: *mut c_void, length: u32, finished: imp
 pub unsafe fn run_callbacks() {
     // SAFETY: per the contract.
     unsafe {
+        call_plain();
         call_reason(KB_CALLBACK_RESERVED1, core::ptr::null_mut(), 0, || {
             BUFFER_FINISHED
         });

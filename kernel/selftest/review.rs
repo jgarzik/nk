@@ -37,6 +37,7 @@ pub static GROUP: Group = Group {
         "io.fs.filter-notify",
         "fsrtl.ecp.quota-flag",
         "io.cancel-file-open",
+        "se.access-from-state.empty-sid",
     ],
     run,
     manual: false,
@@ -806,6 +807,10 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("io.fs.filter-notify", fs_filter_notify);
     r.check("fsrtl.ecp.quota-flag", ecp_quota_flag);
     r.check("io.cancel-file-open", cancel_file_open);
+    r.check(
+        "se.access-from-state.empty-sid",
+        access_from_state_empty_sid,
+    );
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -1448,6 +1453,116 @@ fn cancel_file_open() -> Result<(), &'static str> {
         }
         if flags & FO_FILE_OPEN_CANCELLED == 0 || flags & FO_HANDLE_CREATED != 0 {
             return Err("IoCancelFileOpen set wrong FILE_OBJECT flags");
+        }
+    }
+    Ok(())
+}
+
+/// `SeAccessCheckFromState` must never fail open to `LOCAL_SYSTEM` when
+/// `TOKEN_ACCESS_INFORMATION.SidHash` is null/empty, and must enforce
+/// `RestrictedSidHash` when present.
+fn access_from_state_empty_sid() -> Result<(), &'static str> {
+    use crate::se::access::SeAccessCheckFromState;
+    use crate::se::sid::RtlCreateAcl;
+    use crate::se::{
+        RtlAddAccessAllowedAce, RtlCreateSecurityDescriptor, RtlSetDaclSecurityDescriptor,
+        RtlSetOwnerSecurityDescriptor,
+    };
+    use nk_ntabi::io::USER_MODE;
+    use nk_ntabi::ob::GENERIC_MAPPING;
+    use nk_ntabi::se::{
+        SECURITY_DESCRIPTOR, SID_AND_ATTRIBUTES, SID_AND_ATTRIBUTES_HASH, TOKEN_ACCESS_INFORMATION,
+    };
+    use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
+    use nk_se::token::{ANONYMOUS_LOGON, LOCAL_SYSTEM};
+
+    const READ_RIGHT: u32 = 0x0001;
+    let mapping = GENERIC_MAPPING {
+        GenericRead: READ_RIGHT,
+        GenericWrite: 0x0002,
+        GenericExecute: 0x0004,
+        GenericAll: 0x0007,
+    };
+
+    // Build a SYSTEM-only security descriptor.
+    // SAFETY: `SECURITY_DESCRIPTOR` is all-zeros valid before init.
+    let mut sd = unsafe { core::mem::zeroed::<SECURITY_DESCRIPTOR>() };
+    let mut acl = [0u8; 128];
+    let mut sys_sid = LOCAL_SYSTEM;
+    let mut anon_sid = ANONYMOUS_LOGON;
+    // SAFETY: stack-owned SD, ACL, and SIDs.
+    unsafe {
+        let sd_ptr = (&raw mut sd).cast::<c_void>();
+        if RtlCreateSecurityDescriptor(&raw mut sd, 1) != STATUS_SUCCESS
+            || RtlCreateAcl(acl.as_mut_ptr().cast(), acl.len() as u32, 2) != STATUS_SUCCESS
+            || RtlAddAccessAllowedAce(acl.as_mut_ptr(), 2, READ_RIGHT, sys_sid.as_mut_ptr().cast())
+                != STATUS_SUCCESS
+            || RtlSetOwnerSecurityDescriptor(&raw mut sd, sys_sid.as_mut_ptr().cast(), 0)
+                != STATUS_SUCCESS
+            || RtlSetDaclSecurityDescriptor(&raw mut sd, 1, acl.as_mut_ptr().cast(), 0)
+                != STATUS_SUCCESS
+        {
+            return Err("failed to build SYSTEM-only SD");
+        }
+
+        // 1. Empty `TOKEN_ACCESS_INFORMATION` (SidHash == null) must be denied.
+        let empty_tai = core::mem::zeroed::<TOKEN_ACCESS_INFORMATION>();
+        let mut granted = 0u32;
+        let mut status = 0i32;
+        let ok = SeAccessCheckFromState(
+            sd_ptr,
+            &raw const empty_tai,
+            core::ptr::null(),
+            READ_RIGHT,
+            0,
+            core::ptr::null_mut(),
+            &raw const mapping,
+            USER_MODE,
+            &raw mut granted,
+            &raw mut status,
+        );
+        if ok != 0 || status != STATUS_ACCESS_DENIED {
+            return Err("empty TOKEN_ACCESS_INFORMATION failed open as SYSTEM");
+        }
+
+        // 2. SYSTEM primary SID restricted by an ANONYMOUS_LOGON RestrictedSidHash
+        //    must be denied against a SYSTEM-only DACL.
+        let mut normal_attr = SID_AND_ATTRIBUTES {
+            Sid: sys_sid.as_mut_ptr().cast(),
+            Attributes: 0,
+        };
+        let mut normal_hash = core::mem::zeroed::<SID_AND_ATTRIBUTES_HASH>();
+        normal_hash.SidCount = 1;
+        normal_hash.SidAttr = &raw mut normal_attr;
+
+        let mut restr_attr = SID_AND_ATTRIBUTES {
+            Sid: anon_sid.as_mut_ptr().cast(),
+            Attributes: 0,
+        };
+        let mut restr_hash = core::mem::zeroed::<SID_AND_ATTRIBUTES_HASH>();
+        restr_hash.SidCount = 1;
+        restr_hash.SidAttr = &raw mut restr_attr;
+
+        let mut restricted_tai = core::mem::zeroed::<TOKEN_ACCESS_INFORMATION>();
+        restricted_tai.SidHash = &raw mut normal_hash;
+        restricted_tai.RestrictedSidHash = &raw mut restr_hash;
+
+        granted = 0;
+        status = 0;
+        let ok2 = SeAccessCheckFromState(
+            sd_ptr,
+            &raw const restricted_tai,
+            core::ptr::null(),
+            READ_RIGHT,
+            0,
+            core::ptr::null_mut(),
+            &raw const mapping,
+            USER_MODE,
+            &raw mut granted,
+            &raw mut status,
+        );
+        if ok2 != 0 || status != STATUS_ACCESS_DENIED {
+            return Err("RestrictedSidHash was ignored by SeAccessCheckFromState");
         }
     }
     Ok(())

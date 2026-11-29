@@ -199,7 +199,8 @@ pub unsafe extern "C" fn RtlMapGenericMask(access_mask: *mut u32, mapping: *cons
 #[allow(clippy::too_many_arguments)]
 unsafe fn access_check_with_token(
     sd: *mut c_void,
-    tok: &Token,
+    tok: Option<&Token>,
+    restricted: Option<&Token>,
     impersonation: Option<u32>,
     desired: u32,
     previously_granted: u32,
@@ -216,6 +217,9 @@ unsafe fn access_check_with_token(
         if !privileges.is_null() {
             privileges.write_unaligned(core::ptr::null_mut());
         }
+        let Some(tok) = tok else {
+            return 0;
+        };
         let kernel_mode = access_mode == KERNEL_MODE;
         let copies = if kernel_mode {
             Copies::empty()
@@ -230,9 +234,10 @@ unsafe fn access_check_with_token(
                 }
             }
         };
+        let map = mapping_of(mapping);
         let Outcome {
-            granted: rights,
-            status: outcome,
+            granted: mut rights,
+            status: mut outcome,
             privileges: used,
         } = access_check(&Request {
             token: tok,
@@ -240,9 +245,31 @@ unsafe fn access_check_with_token(
             descriptor: &copies.parts(),
             desired,
             previously_granted,
-            mapping: mapping_of(mapping),
+            mapping: map,
             kernel_mode,
         });
+        if outcome == Status::Success
+            && let Some(r_tok) = restricted
+        {
+            let r_out = access_check(&Request {
+                token: r_tok,
+                impersonation_level: impersonation,
+                descriptor: &copies.parts(),
+                desired,
+                previously_granted,
+                mapping: map,
+                kernel_mode,
+            });
+            if r_out.status != Status::Success {
+                rights = 0;
+                outcome = r_out.status;
+            } else {
+                rights &= r_out.granted;
+                if rights == 0 && (desired != 0 || previously_granted != 0) {
+                    outcome = Status::AccessDenied;
+                }
+            }
+        }
         granted.write_unaligned(rights);
         status.write_unaligned(match outcome {
             Status::Success => STATUS_SUCCESS,
@@ -282,18 +309,26 @@ pub unsafe extern "C" fn SeAccessCheckFromState(
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe {
-        let (tok, imp) = if !client_info.is_null() {
-            let t = token::from_access_info(client_info);
-            let level = t.impersonation_level;
-            (t, Some(level))
+        let (tok, restricted, imp) = if !client_info.is_null() {
+            match token::from_access_info(client_info) {
+                Some((t, r)) => {
+                    let level = t.impersonation_level;
+                    (Some(t), r, Some(level))
+                }
+                None => (None, None, None),
+            }
         } else if !primary_info.is_null() {
-            (token::from_access_info(primary_info), None)
+            match token::from_access_info(primary_info) {
+                Some((t, r)) => (Some(t), r, None),
+                None => (None, None, None),
+            }
         } else {
-            (Token::anonymous(), None)
+            (None, None, None)
         };
         access_check_with_token(
             sd,
-            &tok,
+            tok.as_ref(),
+            restricted.as_ref(),
             imp,
             desired,
             previously_granted,
@@ -328,18 +363,26 @@ pub unsafe extern "C" fn SeAccessCheckFromStateEx(
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe {
-        let (tok, imp) = if !client_token.is_null() {
-            let t = token::resolve(client_token.cast());
-            let level = t.impersonation_level;
-            (t, Some(level))
+        let (tok, restricted, imp) = if !client_token.is_null() {
+            match token::resolve(client_token.cast()) {
+                Some((t, r)) => {
+                    let level = t.impersonation_level;
+                    (Some(t), r, Some(level))
+                }
+                None => (None, None, None),
+            }
         } else if !primary_token.is_null() {
-            (token::resolve(primary_token.cast()), None)
+            match token::resolve(primary_token.cast()) {
+                Some((t, r)) => (Some(t), r, None),
+                None => (None, None, None),
+            }
         } else {
-            (token::TokenRef::Owned(Token::anonymous()), None)
+            (None, None, None)
         };
         access_check_with_token(
             sd,
-            &tok,
+            tok.as_deref(),
+            restricted.as_ref(),
             imp,
             desired,
             previously_granted,
