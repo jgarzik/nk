@@ -930,6 +930,7 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     if proc_ptr.is_null() || proc_ptr == super::process::system() {
         return;
     }
+    crate::alpc::notify_thread_terminated(me.addr());
     super::notify::dispatch_thread(pid, tid, false);
     // SAFETY: `proc_ptr` is kept alive by `me`'s process reference.
     let Some(state) = (unsafe { super::process::user_state(proc_ptr) }) else {

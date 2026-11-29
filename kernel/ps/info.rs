@@ -893,33 +893,91 @@ pub extern "C" fn NtIsUILanguageComitted() -> NTSTATUS {
     STATUS_SUCCESS
 }
 
-/// `NtInitializeNlsFiles`: NLS `locale.nls` mapping (absent on NK; `ntdll` falls
-/// back to built-in en-US resources when `STATUS_OBJECT_NAME_NOT_FOUND` is returned).
+/// `NtInitializeNlsFiles`: map `\SystemRoot\System32\locale.nls` read-only into
+/// the calling process when present on disk, returning its base address, default
+/// locale (`0x0409` en-US), and size; returns `STATUS_OBJECT_NAME_NOT_FOUND`
+/// when `locale.nls` is absent so `ntdll` falls back to built-in tables.
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtInitializeNlsFiles(
-    _base_address: *mut *mut c_void,
+    base_address: *mut *mut c_void,
     default_locale_id: *mut u32,
-    _default_casing_table_size: *mut i64,
+    default_casing_table_size: *mut i64,
 ) -> NTSTATUS {
     let mode = capture::mode();
     if !default_locale_id.is_null() {
         // SAFETY: per the contract.
-        let _ = unsafe { capture::write(default_locale_id, 0x0409u32, mode) };
+        if let Err(st) = unsafe { capture::write(default_locale_id, 0x0409u32, mode) } {
+            return st;
+        }
     }
-    STATUS_OBJECT_NAME_NOT_FOUND
+    let me = process::PsGetCurrentProcess().cast::<u8>();
+    // SAFETY: `me` is the current live `EPROCESS`.
+    let (base, size) = match unsafe { super::sysdll::map_locale_nls_into(me) } {
+        Ok(mapped) => mapped,
+        Err(st) => return st,
+    };
+    if !base_address.is_null() {
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe {
+            capture::write(
+                base_address,
+                core::ptr::with_exposed_provenance_mut::<c_void>(base as usize),
+                mode,
+            )
+        } {
+            return st;
+        }
+    }
+    if !default_casing_table_size.is_null() {
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe { capture::write(default_casing_table_size, size as i64, mode) } {
+            return st;
+        }
+    }
+    STATUS_SUCCESS
 }
 
-/// `NtGetNlsSectionPtr`: query a named NLS section (not mapped on NK).
-pub extern "C" fn NtGetNlsSectionPtr(
-    _nls_type: u32,
-    _code_page: u32,
+/// `NtGetNlsSectionPtr`: map a read-only NLS section (code page `11`, sort
+/// table `14`/`15`) into the calling process.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtGetNlsSectionPtr(
+    nls_type: u32,
+    code_page: u32,
     _context_data: *mut c_void,
-    _section_pointer: *mut *mut c_void,
-    _section_size: *mut u32,
+    section_pointer: *mut *mut c_void,
+    section_size: *mut u32,
 ) -> NTSTATUS {
-    STATUS_OBJECT_NAME_NOT_FOUND
+    let mode = capture::mode();
+    let me = process::PsGetCurrentProcess().cast::<u8>();
+    // SAFETY: `me` is the current live `EPROCESS`.
+    let (base, size) = match unsafe { super::sysdll::map_nls_section_into(me, nls_type, code_page) }
+    {
+        Ok(mapped) => mapped,
+        Err(st) => return st,
+    };
+    if !section_pointer.is_null() {
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe {
+            capture::write(
+                section_pointer,
+                core::ptr::with_exposed_provenance_mut::<c_void>(base as usize),
+                mode,
+            )
+        } {
+            return st;
+        }
+    }
+    if !section_size.is_null() {
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe { capture::write(section_size, size, mode) } {
+            return st;
+        }
+    }
+    STATUS_SUCCESS
 }
 
 /// `NtFlushInstructionCache`: no-op on x86-64 (coherent icache).
@@ -987,18 +1045,63 @@ pub unsafe extern "C" fn NtAllocateLocallyUniqueId(luid: *mut u64) -> NTSTATUS {
     }
 }
 
-/// `NtUpdateWnfStateData`: update a WNF state name (no user subscribers on NK).
-#[allow(clippy::too_many_arguments)]
-pub extern "C" fn NtUpdateWnfStateData(
-    _state_name: *const u64,
-    _buffer: *const c_void,
-    _length: u32,
-    _type_id: *const c_void,
-    _explicit_scope: *const c_void,
-    _matching_change_stamp: u32,
-    _check_stamp: u32,
+/// `NtQueryDebugFilterState`: report whether debug output is enabled for
+/// `(component_id, level)` (returns `0` / `FALSE`).
+pub extern "C" fn NtQueryDebugFilterState(_component_id: u32, _level: u32) -> NTSTATUS {
+    0
+}
+
+/// `NtManagePartition`: memory partition query/management stub for `csrss.exe`.
+///
+/// # Safety
+/// `partition_information` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtManagePartition(
+    _target_handle: *mut c_void,
+    _source_handle: *mut c_void,
+    partition_information_class: u32,
+    partition_information: *mut c_void,
+    partition_information_length: u32,
 ) -> NTSTATUS {
+    let mode = capture::mode();
+    if partition_information_class == 0
+        && !partition_information.is_null()
+        && partition_information_length > 0
+    {
+        let n = (partition_information_length as usize).min(256);
+        let zeros = [0u8; 256];
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe {
+            capture::copy_to_caller(partition_information.cast::<u8>(), &zeros[..n], mode)
+        } {
+            return st;
+        }
+    }
     STATUS_SUCCESS
+}
+
+/// `NtPlugPlayControl`: user-mode Plug and Play control interface for `csrss.exe`.
+///
+/// # Safety
+/// `pnp_control_data` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtPlugPlayControl(
+    _pnp_control_class: u32,
+    pnp_control_data: *mut c_void,
+    pnp_control_data_length: u32,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    if !pnp_control_data.is_null()
+        && pnp_control_data_length > 0
+        && capture::is_user(mode)
+        && !crate::mm::user::in_range(pnp_control_data.addr(), pnp_control_data_length as usize)
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtVdmControl`: 16-bit VDM subsystem is unsupported on x86-64 Windows.
+pub extern "C" fn NtVdmControl(_service: u32, _service_data: *mut c_void) -> NTSTATUS {
+    STATUS_NOT_SUPPORTED
 }
 
 /// `NtDrawText`: draw native boot-time text (routed to serial console via `NtDisplayString`).

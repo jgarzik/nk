@@ -607,6 +607,232 @@ pub unsafe extern "C" fn SeAppendPrivileges(
     STATUS_SUCCESS
 }
 
+/// [`NtAccessCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
+/// check whether `client_token` is granted `desired_access` by
+/// `security_descriptor` under `generic_mapping`.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtAccessCheck(
+    security_descriptor: *const c_void,
+    client_token: *mut c_void,
+    desired_access: u32,
+    generic_mapping: *const GENERIC_MAPPING,
+    privilege_set: *mut PRIVILEGE_SET,
+    privilege_set_length: *mut u32,
+    granted_access: *mut u32,
+    access_status: *mut NTSTATUS,
+) -> NTSTATUS {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const SE_SELF_RELATIVE: u16 = 0x8000;
+    let mode = crate::svc::capture::mode();
+    let hmode = crate::svc::capture::handle_mode(mode);
+    if security_descriptor.is_null()
+        || generic_mapping.is_null()
+        || privilege_set_length.is_null()
+        || granted_access.is_null()
+        || access_status.is_null()
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (tok_ref, _) = match crate::ob::handle::reference_for(
+        client_token as u64,
+        Some(&raw const crate::ob::object::TOKEN_TYPE),
+        TOKEN_QUERY,
+        hmode,
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let mapping = match unsafe { crate::svc::capture::read(generic_mapping, mode) } {
+        Ok(m) => m,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let priv_buf_len = match unsafe { crate::svc::capture::read(privilege_set_length, mode) } {
+        Ok(l) => l,
+        Err(st) => return st,
+    };
+    if priv_buf_len < size_of::<PRIVILEGE_SET>() as u32 {
+        // SAFETY: per the contract.
+        let _ = unsafe {
+            crate::svc::capture::write(
+                privilege_set_length,
+                size_of::<PRIVILEGE_SET>() as u32,
+                mode,
+            )
+        };
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    // Capture a self-relative security descriptor header fault-safely.
+    let mut hdr = [0u8; 20];
+    // SAFETY: per the contract.
+    let cap_hdr = unsafe {
+        crate::svc::capture::copy_from_caller(&mut hdr, security_descriptor.cast(), mode)
+    };
+    if let Err(st) = cap_hdr {
+        return st;
+    }
+    if hdr[0] != 1 {
+        return STATUS_UNKNOWN_REVISION;
+    }
+    let control = u16::from_le_bytes([hdr[2], hdr[3]]);
+    let owner_off = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+    let group_off = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    let dacl_off = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
+
+    let (owner_bytes, group_bytes, dacl_bytes) = if (control & SE_SELF_RELATIVE) != 0 {
+        let cap_sid = |off: usize| -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
+            if off == 0 {
+                return Ok(None);
+            }
+            let base = security_descriptor
+                .addr()
+                .checked_add(off)
+                .ok_or(STATUS_ACCESS_VIOLATION)?;
+            let mut shdr = [0u8; 8];
+            // SAFETY: fault-protected user/kernel copy.
+            unsafe {
+                crate::svc::capture::copy_from_caller(
+                    &mut shdr,
+                    core::ptr::with_exposed_provenance::<u8>(base),
+                    mode,
+                )
+            }?;
+            let sub_cnt = usize::from(shdr[1]);
+            if sub_cnt > 15 {
+                return Err(STATUS_INVALID_SID);
+            }
+            let sz = 8 + sub_cnt * 4;
+            // SAFETY: fault-protected copy.
+            let b = unsafe {
+                crate::svc::capture::capture_bytes(
+                    core::ptr::with_exposed_provenance::<u8>(base),
+                    sz,
+                    mode,
+                )
+            }?;
+            Ok(Some(b))
+        };
+        let cap_acl = |off: usize| -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
+            if off == 0 {
+                return Ok(None);
+            }
+            let base = security_descriptor
+                .addr()
+                .checked_add(off)
+                .ok_or(STATUS_ACCESS_VIOLATION)?;
+            let mut ahdr = [0u8; 8];
+            // SAFETY: fault-protected copy.
+            unsafe {
+                crate::svc::capture::copy_from_caller(
+                    &mut ahdr,
+                    core::ptr::with_exposed_provenance::<u8>(base),
+                    mode,
+                )
+            }?;
+            let sz = usize::from(u16::from_le_bytes([ahdr[2], ahdr[3]]));
+            if sz < 8 {
+                return Err(STATUS_INVALID_ACL);
+            }
+            // SAFETY: fault-protected copy.
+            let b = unsafe {
+                crate::svc::capture::capture_bytes(
+                    core::ptr::with_exposed_provenance::<u8>(base),
+                    sz,
+                    mode,
+                )
+            }?;
+            Ok(Some(b))
+        };
+        let o = match cap_sid(owner_off) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        let g = match cap_sid(group_off) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        let d = match cap_acl(dacl_off) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        (o, g, d)
+    } else {
+        // Absolute SD: treat missing DACL as full access when SE_DACL_PRESENT is clear.
+        (None, None, None)
+    };
+    let dacl_present = (control & 0x0004) != 0;
+    let desc = nk_se::Parts {
+        control,
+        owner: owner_bytes.as_deref(),
+        group: group_bytes.as_deref(),
+        sacl: None,
+        dacl: if dacl_present {
+            dacl_bytes.as_deref()
+        } else {
+            None
+        },
+    };
+    // SAFETY: `tok_ref` holds a live `TOKEN_TYPE` object.
+    let tok = unsafe { token::of(tok_ref.body()) };
+    let imp_level = (tok.token_type == nk_se::token::TokenType::Impersonation)
+        .then_some(tok.impersonation_level);
+    // SAFETY: `mapping` is a local `GENERIC_MAPPING` on the stack.
+    let gen_map = unsafe { mapping_of(&raw const mapping) };
+    let outcome = access_check(&Request {
+        token: tok,
+        impersonation_level: imp_level,
+        descriptor: &desc,
+        desired: desired_access,
+        previously_granted: 0,
+        mapping: gen_map,
+        kernel_mode: false,
+    });
+    let nt_status = match outcome.status {
+        Status::Success => STATUS_SUCCESS,
+        Status::AccessDenied => STATUS_ACCESS_DENIED,
+        Status::PrivilegeNotHeld => STATUS_PRIVILEGE_NOT_HELD,
+        Status::BadImpersonationLevel => STATUS_BAD_IMPERSONATION_LEVEL,
+    };
+    // Write outputs fault-safely.
+    let empty_ps = PRIVILEGE_SET {
+        PrivilegeCount: 0,
+        Control: 0,
+        Privilege: [nk_ntabi::se::LUID_AND_ATTRIBUTES {
+            Luid: nk_ntabi::se::LUID {
+                LowPart: 0,
+                HighPart: 0,
+            },
+            Attributes: 0,
+        }],
+    };
+    // SAFETY: per the contract.
+    unsafe {
+        if !privilege_set.is_null() {
+            let ps_bytes = core::slice::from_raw_parts(
+                (&raw const empty_ps).cast::<u8>(),
+                size_of::<PRIVILEGE_SET>(),
+            );
+            let _ = crate::svc::capture::copy_to_caller(privilege_set.cast::<u8>(), ps_bytes, mode);
+        }
+        let _ = crate::svc::capture::write(
+            privilege_set_length,
+            size_of::<PRIVILEGE_SET>() as u32,
+            mode,
+        );
+        if let Err(st) = crate::svc::capture::write(granted_access, outcome.granted, mode) {
+            return st;
+        }
+        if let Err(st) = crate::svc::capture::write(access_status, nt_status, mode) {
+            return st;
+        }
+    }
+    STATUS_SUCCESS
+}
+
 /// [`SeFreePrivileges`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sefreeprivileges):
 /// free the privilege set [`SeAccessCheck`] handed out.
 ///

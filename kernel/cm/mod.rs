@@ -1301,6 +1301,152 @@ pub unsafe extern "C" fn NtQueryValueKey(
     status
 }
 
+/// [`NtSetInformationKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetinformationkey):
+/// update key metadata/handle-tag classes (`KeyWriteTimeInformation`,
+/// `KeyWow64FlagsInformation`, `KeyControlFlagsInformation`,
+/// `KeySetHandleTagsInformation`, `KeySetLayerInformation`).
+///
+/// # Safety
+/// `key_set_information` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtSetInformationKey(
+    key_handle: *mut c_void,
+    key_set_information_class: u32,
+    key_set_information: *const c_void,
+    key_set_information_length: u32,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    let _held = match key_of(key_handle, 0) {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    let min_len = match key_set_information_class {
+        0 => 8u32, // KeyWriteTimeInformation
+        1 | 2 | 4 | 5 => 4u32,
+        _ => return STATUS_INVALID_INFO_CLASS,
+    };
+    if key_set_information_length < min_len || key_set_information.is_null() {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    // SAFETY: per the contract; verify readability for UserMode callers.
+    if let Err(st) = unsafe {
+        crate::svc::capture::capture_bytes(
+            key_set_information.cast(),
+            key_set_information_length as usize,
+            mode,
+        )
+    } {
+        return st;
+    }
+    STATUS_SUCCESS
+}
+
+/// `_KEY_VALUE_ENTRY` (24 bytes on 64-bit) used by [`NtQueryMultipleValueKey`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KeyValueEntry {
+    value_name: *mut UNICODE_STRING,
+    data_length: u32,
+    data_offset: u32,
+    value_type: u32,
+    _pad: u32,
+}
+
+/// [`NtQueryMultipleValueKey`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntquerymultiplevaluekey):
+/// query multiple named values of `key_handle` in a single call, packing data
+/// 4-byte-aligned into `value_buffer`.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtQueryMultipleValueKey(
+    key_handle: *mut c_void,
+    value_entries: *mut c_void,
+    entry_count: u32,
+    value_buffer: *mut u8,
+    buffer_length: *mut u32,
+    required_buffer_length: *mut u32,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    let held = match key_of(key_handle, KEY_QUERY_VALUE) {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    if buffer_length.is_null() || (entry_count != 0 && value_entries.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let buf_cap = match unsafe { crate::svc::capture::read(buffer_length, mode) } {
+        Ok(v) => v as usize,
+        Err(st) => return st,
+    };
+    let count = (entry_count as usize).min(256);
+    let mut entries = Vec::with_capacity(count);
+    let mut names = Vec::with_capacity(count);
+    let entries_ptr = value_entries.cast::<KeyValueEntry>();
+    for i in 0..count {
+        // SAFETY: per the contract.
+        let e = match unsafe { crate::svc::capture::read(entries_ptr.add(i), mode) } {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        // SAFETY: per the contract.
+        let n = match unsafe { crate::svc::capture::capture_unicode_string(e.value_name, mode) } {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        entries.push(e);
+        names.push(n);
+    }
+
+    let key = held.key();
+    let mut packed = Vec::new();
+    {
+        let hive = HIVE.lock();
+        for (i, n) in names.iter().enumerate() {
+            let (_, kind, data) = match hive.value(key, n) {
+                Ok(v) => v,
+                Err(e) => return status(e),
+            };
+            while !packed.len().is_multiple_of(4) {
+                packed.push(0);
+            }
+            entries[i].data_offset = packed.len() as u32;
+            entries[i].data_length = data.len() as u32;
+            entries[i].value_type = kind;
+            packed.extend_from_slice(data);
+        }
+    }
+
+    let needed = packed.len();
+    if !required_buffer_length.is_null() {
+        // SAFETY: per the contract.
+        let r = unsafe { crate::svc::capture::write(required_buffer_length, needed as u32, mode) };
+        if let Err(st) = r {
+            return st;
+        }
+    }
+    if needed > buf_cap {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        if needed != 0
+            && !value_buffer.is_null()
+            && let Err(st) = crate::svc::capture::copy_to_caller(value_buffer, &packed, mode)
+        {
+            return st;
+        }
+        for (i, e) in entries.iter().enumerate() {
+            if let Err(st) = crate::svc::capture::write(entries_ptr.add(i), *e, mode) {
+                return st;
+            }
+        }
+        if let Err(st) = crate::svc::capture::write(buffer_length, needed as u32, mode) {
+            return st;
+        }
+    }
+    STATUS_SUCCESS
+}
+
 // ---- tests --------------------------------------------------------------
 
 /// A hive file that needs its log, or whose base block is damaged, or

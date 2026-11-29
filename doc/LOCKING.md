@@ -318,6 +318,14 @@ on contention (bugchecking `IRQL_NOT_LESS_OR_EQUAL` if entered above
   insert/open, or `mm::view` mapping.
 - `ps::session::SESSIONS` — permanent session records indexed by
   `session_id` (leaf passive lock; never acquires another lock inside).
+- `ps::sysdll::SYSDLL`, `ps::sysdll::LOCALE_NLS`, and
+  `ps::sysdll::SORT_DEFAULT_NLS` — lazily cached read-only sections for
+  `ntdll.dll`, built-in NLS/API-Set blobs, `locale.nls`, and
+  `SortDefault.nls` (`read()` to map into a process, `lock()` once on first
+  load; never held across file I/O).
+- `ex::wnf::DYN_STATES` — dynamic user-mode WNF state names and payloads
+  (`NtCreateWnfStateName` / `NtUpdateWnfStateData` / `NtQueryWnfStateData`
+  / `NtDeleteWnfStateName`; leaf passive lock).
 - `ps::job::Job::inner` — per-job member list, accounting, limits, and
   optional IOCP binding (`read()` for queries, `lock()` for assignment
   and exit; never held across process termination or `io::completion::post`).

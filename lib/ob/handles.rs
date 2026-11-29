@@ -161,6 +161,21 @@ impl<T> Handles<T> {
         }
     }
 
+    /// Update `index`'s `inherit` and `protect_from_close` attributes.
+    pub fn set_attributes(
+        &mut self,
+        index: usize,
+        attributes: Attributes,
+    ) -> Result<(), HandleError> {
+        let slot = self
+            .slots
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(HandleError::Invalid)?;
+        slot.attributes = attributes;
+        Ok(())
+    }
+
     /// Open handles.
     pub fn count(&self) -> usize {
         self.slots.iter().flatten().count()
@@ -393,5 +408,17 @@ mod tests {
         let drained = handles.drain_all();
         assert_eq!(drained, alloc::vec!['a', 'b']);
         assert_eq!(handles.count(), 0);
+    }
+
+    #[test]
+    fn set_attributes_toggles_inherit_and_protect() {
+        let mut handles = Handles::new();
+        let h = handles.insert('x', READ, PLAIN).unwrap();
+        assert_eq!(handles.set_attributes(h, PROTECTED), Ok(()));
+        assert_eq!(handles.close(h), Err(HandleError::Protected));
+        assert_eq!(handles.set_attributes(h, INHERIT), Ok(()));
+        assert!(handles.get(h).unwrap().attributes.inherit);
+        assert_eq!(handles.close(h), Ok('x'));
+        assert_eq!(handles.set_attributes(h, PLAIN), Err(HandleError::Invalid));
     }
 }

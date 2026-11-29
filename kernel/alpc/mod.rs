@@ -187,6 +187,10 @@ struct AlpcState {
     /// Ring buffer of authenticated delivered messages bound to their receiving
     /// port for `NtAlpcOpenSender*` / `NtAlpcImpersonateClientOfPort`.
     delivered_senders: Vec<DeliveredSender>,
+    /// Per-thread terminate notification ports (`NtRegisterThreadTerminatePort`).
+    terminate_ports: Vec<(usize, PortId)>,
+    /// System default hard-error port (`NtSetDefaultHardErrorPort`).
+    hard_error_port: Option<PortId>,
 }
 
 impl AlpcState {
@@ -202,6 +206,8 @@ impl AlpcState {
             sec_ctxs: Vec::new(),
             next_sec_id: 1,
             delivered_senders: Vec::new(),
+            terminate_ports: Vec::new(),
+            hard_error_port: None,
         }
     }
 
@@ -367,6 +373,13 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         st.delivered_senders.retain(|d| d.receiving_port != id);
         if st.delivered_senders.is_empty() {
             st.delivered_senders.shrink_to_fit();
+        }
+        st.terminate_ports.retain(|&(_, pid)| pid != id);
+        if st.terminate_ports.is_empty() {
+            st.terminate_ports.shrink_to_fit();
+        }
+        if st.hard_error_port == Some(id) {
+            st.hard_error_port = None;
         }
         if st.waiters.is_empty() {
             st.waiters.shrink_to_fit();
@@ -822,31 +835,17 @@ fn wait_for_inbox_message(
 // 23 NtAlpc* system services
 // ============================================================================
 
-/// `NtAlpcCreatePort`: create a listening ALPC connection port (named or unnamed).
+/// Common port creation path for `NtAlpcCreatePort` and legacy `NtCreatePort`.
 ///
 /// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAlpcCreatePort(
+/// `port_handle` must satisfy `mode`.
+unsafe fn create_port_with_params(
     port_handle: *mut *mut c_void,
-    object_attributes: *const OBJECT_ATTRIBUTES,
-    port_attributes: *const ALPC_PORT_ATTRIBUTES,
+    oa: Option<capture::CapturedObjectAttributes>,
+    flags: u32,
+    max_len: usize,
+    mode: i8,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    };
-    let (flags, max_len) = if port_attributes.is_null() {
-        (0u32, 65536usize)
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { capture::read(port_attributes, mode) } {
-            Ok(pa) => (pa.Flags, pa.MaxMessageLength),
-            Err(st) => return st,
-        }
-    };
-
     let (root, name, attrs) = match oa {
         Some(o) => (o.root, o.name.unwrap_or_default(), o.attributes),
         None => (core::ptr::null_mut(), Vec::new(), 0),
@@ -914,6 +913,34 @@ pub unsafe extern "C" fn NtAlpcCreatePort(
     } else {
         STATUS_SUCCESS
     }
+}
+
+/// `NtAlpcCreatePort`: create a listening ALPC connection port (named or unnamed).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtAlpcCreatePort(
+    port_handle: *mut *mut c_void,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    port_attributes: *const ALPC_PORT_ATTRIBUTES,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    // SAFETY: per the contract.
+    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    };
+    let (flags, max_len) = if port_attributes.is_null() {
+        (0u32, 65536usize)
+    } else {
+        // SAFETY: per the contract.
+        match unsafe { capture::read(port_attributes, mode) } {
+            Ok(pa) => (pa.Flags, pa.MaxMessageLength),
+            Err(st) => return st,
+        }
+    };
+    // SAFETY: per the contract.
+    unsafe { create_port_with_params(port_handle, oa, flags, max_len, mode) }
 }
 
 /// Common implementation for `NtAlpcConnectPort` and `NtAlpcConnectPortEx`.
@@ -2541,6 +2568,67 @@ pub unsafe extern "C" fn NtConnectPort(
         Some(ReplyOutcome::Canceled) => STATUS_CANCELLED,
         _ => STATUS_PORT_DISCONNECTED,
     }
+}
+
+/// `NtCreatePort` (5 args, 1 stack): legacy LPC connection port creation,
+/// backed directly by [`NtAlpcCreatePort`].
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtCreatePort(
+    port_handle: *mut *mut c_void,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    max_connection_info_length: u32,
+    max_message_length: u32,
+    _max_pool_usage: u32,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    let max_len = (usize::try_from(max_message_length).unwrap_or(256))
+        .max(usize::try_from(max_connection_info_length).unwrap_or(0) + size_of::<PORT_MESSAGE>())
+        .clamp(size_of::<PORT_MESSAGE>(), MAX_INLINE_MSG);
+    // SAFETY: per the contract.
+    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+        Ok(o) => o,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    unsafe { create_port_with_params(port_handle, oa, 0, max_len, mode) }
+}
+
+/// `NtRegisterThreadTerminatePort`: register `port_handle` to receive an
+/// `LPC_CLIENT_DIED` notification when the current thread terminates.
+pub extern "C" fn NtRegisterThreadTerminatePort(port_handle: *mut c_void) -> NTSTATUS {
+    let mode = capture::mode();
+    let (_port_obj, port_id) = match ref_port(port_handle, mode) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    let tid = crate::ke::pcr::current_thread().addr();
+    let mut st = STATE.lock();
+    st.terminate_ports.push((tid, port_id));
+    STATUS_SUCCESS
+}
+
+/// Clean up any terminate ports registered by `thread_addr` on thread exit.
+pub fn notify_thread_terminated(thread_addr: usize) {
+    let mut st = STATE.lock();
+    st.terminate_ports.retain(|&(t, _)| t != thread_addr);
+    if st.terminate_ports.is_empty() {
+        st.terminate_ports.shrink_to_fit();
+    }
+}
+
+/// `NtSetDefaultHardErrorPort`: register the system default hard-error port
+/// (called by `csrss.exe` during initialization).
+pub extern "C" fn NtSetDefaultHardErrorPort(default_hard_error_port: *mut c_void) -> NTSTATUS {
+    let mode = capture::mode();
+    let (_port_obj, port_id) = match ref_port(default_hard_error_port, mode) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    let mut st = STATE.lock();
+    st.hard_error_port = Some(port_id);
+    STATUS_SUCCESS
 }
 
 /// `NtRequestWaitReplyPort` (3 args): legacy synchronous LPC request/reply.

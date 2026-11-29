@@ -69,6 +69,19 @@ unsafe impl Sync for CachedSysDll {}
 
 static SYSDLL: PushLock<Option<CachedSysDll>> = PushLock::new(None);
 
+struct CachedNlsBlob {
+    section: ObRef,
+    size: usize,
+}
+
+// SAFETY: `ObRef` points to a kernel section object safe to share across threads.
+unsafe impl Send for CachedNlsBlob {}
+// SAFETY: guarded by `PushLock`.
+unsafe impl Sync for CachedNlsBlob {}
+
+static LOCALE_NLS: PushLock<Option<CachedNlsBlob>> = PushLock::new(None);
+static SORT_DEFAULT_NLS: PushLock<Option<CachedNlsBlob>> = PushLock::new(None);
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
@@ -434,4 +447,136 @@ pub unsafe fn map_into_process(process: *mut u8) -> Result<MappedSysDll, NTSTATU
         unicode_case_va: nls_base + case_off,
         apiset_va: apiset_base,
     })
+}
+
+/// Load a read-only NLS file section into `cache` (if not already loaded) and
+/// map a read-only view into `process`.
+///
+/// # Safety
+/// `process` must be a live user `EPROCESS` with an initialized `AddressSpace`.
+unsafe fn map_cached_nls_file(
+    process: *mut u8,
+    cache: &PushLock<Option<CachedNlsBlob>>,
+    paths: &[&str],
+) -> Result<(u64, usize), NTSTATUS> {
+    // SAFETY: per the contract.
+    let space =
+        unsafe { super::process::address_space(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
+    if cache.read().is_none() {
+        let mut loaded: Option<Vec<u8>> = None;
+        for path in paths {
+            if let Ok(bytes) = read_file_bytes(path)
+                && !bytes.is_empty()
+            {
+                loaded = Some(bytes);
+                break;
+            }
+        }
+        let Some(bytes) = loaded else {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        };
+        let size = bytes.len();
+        let section = mm::view::create_pagefile_section_from_bytes(&bytes, PAGE_READONLY)?;
+        let mut guard = cache.lock();
+        if guard.is_none() {
+            *guard = Some(CachedNlsBlob { section, size });
+        }
+    }
+    let guard = cache.read();
+    let cached = guard.as_ref().ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+    // SAFETY: `cached.section` is a live `SECTION_TYPE` object held by `guard`.
+    let (base, _, _) = unsafe {
+        mm::view::map_view_in_space(
+            cached.section.body(),
+            space,
+            0,
+            0,
+            0,
+            0,
+            PAGE_READONLY,
+            USER_PROBE_VA,
+        )
+    }?;
+    Ok((base, cached.size))
+}
+
+/// Map `\SystemRoot\System32\locale.nls` read-only into `process`.
+///
+/// # Safety
+/// `process` must be a live user `EPROCESS`.
+pub unsafe fn map_locale_nls_into(process: *mut u8) -> Result<(u64, usize), NTSTATUS> {
+    // SAFETY: per the contract.
+    unsafe {
+        map_cached_nls_file(
+            process,
+            &LOCALE_NLS,
+            &["\\SystemRoot\\System32\\locale.nls"],
+        )
+    }
+}
+
+/// Map a requested NLS section (`nls_type`, `code_page`) read-only into `process`.
+///
+/// # Safety
+/// `process` must be a live user `EPROCESS`.
+pub unsafe fn map_nls_section_into(
+    process: *mut u8,
+    nls_type: u32,
+    code_page: u32,
+) -> Result<(u64, u32), NTSTATUS> {
+    // SAFETY: per the contract.
+    let space =
+        unsafe { super::process::address_space(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
+    match nls_type {
+        // Code page section (`C_<cp>.NLS`).
+        11 => {
+            // Fast-path built-in 1252 / 437 tables already mapped in every user process.
+            // SAFETY: per the contract.
+            if let Some(state) = unsafe { super::process::user_state(process) } {
+                if code_page == 1252 && state.sysdll.ansi_cp_va != 0 {
+                    return Ok((state.sysdll.ansi_cp_va, nk_nls::c_1252().len() as u32));
+                }
+                if code_page == 437 && state.sysdll.oem_cp_va != 0 {
+                    return Ok((state.sysdll.oem_cp_va, nk_nls::c_437().len() as u32));
+                }
+            }
+            let path = format!("\\SystemRoot\\System32\\C_{code_page}.NLS");
+            let bytes = read_file_bytes(&path).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
+            if bytes.is_empty() {
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            }
+            let len = bytes.len() as u32;
+            let section = mm::view::create_pagefile_section_from_bytes(&bytes, PAGE_READONLY)?;
+            // SAFETY: `section` is live.
+            let (base, _, _) = unsafe {
+                mm::view::map_view_in_space(
+                    section.body(),
+                    space,
+                    0,
+                    0,
+                    0,
+                    0,
+                    PAGE_READONLY,
+                    USER_PROBE_VA,
+                )
+            }?;
+            Ok((base, len))
+        }
+        // SortDefault table (NLS sort keys / default sort table).
+        14 | 15 => {
+            // SAFETY: per the contract.
+            let (base, size) = unsafe {
+                map_cached_nls_file(
+                    process,
+                    &SORT_DEFAULT_NLS,
+                    &[
+                        "\\SystemRoot\\Globalization\\Sorting\\SortDefault.nls",
+                        "\\SystemRoot\\System32\\SortDefault.nls",
+                    ],
+                )
+            }?;
+            Ok((base, size as u32))
+        }
+        _ => Err(STATUS_OBJECT_NAME_NOT_FOUND),
+    }
 }

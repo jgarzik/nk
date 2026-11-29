@@ -318,6 +318,7 @@ static WORKER_FACTORY_NAME: [u16; 15] = wide(b"TpWorkerFactory");
 static MUTANT_NAME: [u16; 6] = wide(b"Mutant");
 static SEMAPHORE_NAME: [u16; 9] = wide(b"Semaphore");
 static ALPC_PORT_NAME: [u16; 9] = wide(b"ALPC Port");
+static SESSION_NAME: [u16; 7] = wide(b"Session");
 static SILO_CONTEXT_PAGED_NAME: [u16; 18] = wide(b"PsSiloContextPaged");
 static SILO_CONTEXT_NONPAGED_NAME: [u16; 21] = wide(b"PsSiloContextNonPaged");
 
@@ -587,6 +588,7 @@ pub static TIMER_TYPE: ObjectType = ObjectType::new(
     &TIMER_NAME,
     Some(crate::ex::tp::timer2_deleted),
 )
+.closing(super::event_handle_closed)
 .rights(GENERIC_MAPPING {
     GenericRead: 0x0002_0001,
     GenericWrite: 0x0002_0002,
@@ -642,8 +644,18 @@ pub static ALPC_PORT_TYPE: ObjectType = ObjectType::new(
     GenericAll: 0x001F_0001,
 });
 
+/// Session objects (`kernel/ps/session.rs`): `MmSessionObjectType` generic rights.
+pub static SESSION_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 22, &SESSION_NAME, None)
+    .closing(super::event_handle_closed)
+    .rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0012_0000,
+        GenericAll: 0x001F_0003,
+    });
+
 /// Every type, by index from `FIRST_TYPE_INDEX`.
-static TYPES: [&ObjectType; 22] = [
+static TYPES: [&ObjectType; 23] = [
     &EVENT_TYPE,
     &THREAD_TYPE,
     &DEVICE_TYPE,
@@ -666,6 +678,7 @@ static TYPES: [&ObjectType; 22] = [
     &MUTANT_TYPE,
     &SEMAPHORE_TYPE,
     &ALPC_PORT_TYPE,
+    &SESSION_TYPE,
 ];
 
 /// How many types drivers may make: Windows' table of types holds 256
