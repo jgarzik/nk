@@ -568,6 +568,23 @@ pub fn open(request: &OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
 static DEVICE_OBJECT_HINTS: ke::SpinLock<alloc::collections::BTreeMap<usize, usize>> =
     ke::SpinLock::new(ke::Rank::FsContexts, alloc::collections::BTreeMap::new());
 
+/// Per-`FILE_OBJECT` KTM transaction parameter block recorded from
+/// `IO_DRIVER_CREATE_CONTEXT.TxnParameters` and queried by
+/// `IoGetTransactionParameterBlock`, keyed by `FILE_OBJECT` address.
+static TXN_PARAMETERS: ke::SpinLock<alloc::collections::BTreeMap<usize, usize>> =
+    ke::SpinLock::new(ke::Rank::FsContexts, alloc::collections::BTreeMap::new());
+
+/// Return the KTM `TXN_PARAMETER_BLOCK` pointer associated with `file`, or null.
+pub fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
+    if file.is_null() {
+        return core::ptr::null_mut();
+    }
+    TXN_PARAMETERS.lock().get(&file.addr()).copied().map_or(
+        core::ptr::null_mut(),
+        core::ptr::with_exposed_provenance_mut,
+    )
+}
+
 /// What `ZwCreateFile` takes beyond an [`OpenRequest`].
 #[derive(Default)]
 pub struct Extra {
@@ -593,6 +610,8 @@ pub struct Extra {
     pub ecp_list: usize,
     /// Optional device-object hint (`IO_DRIVER_CREATE_CONTEXT.DeviceObjectHint`).
     pub device_object_hint: usize,
+    /// Optional KTM transaction parameter block (`IO_DRIVER_CREATE_CONTEXT.TxnParameters`).
+    pub txn_parameters: usize,
 }
 
 /// As [`open`], with the name as the counted string it was given in
@@ -766,6 +785,11 @@ pub fn open_as(
                 .lock()
                 .insert(file.addr(), extra.device_object_hint);
         }
+        if extra.txn_parameters != 0 {
+            TXN_PARAMETERS
+                .lock()
+                .insert(file.addr(), extra.txn_parameters);
+        }
         let result = if named {
             self::request(file, major, parameters).and_then(|irp| {
                 (*irp).Flags = IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API | IRP_DEFER_IO_COMPLETION;
@@ -921,6 +945,7 @@ pub unsafe extern "C" fn handle_closed(
 pub unsafe extern "C" fn deleted(object: *mut c_void) {
     crate::fsrtl::context::file_object_deleted(object.addr());
     DEVICE_OBJECT_HINTS.lock().remove(&object.addr());
+    TXN_PARAMETERS.lock().remove(&object.addr());
     let file = object.cast::<FILE_OBJECT>();
     // SAFETY: per the contract; the name's block is the I/O manager's
     // own, or one a file system put in its place from the pool.

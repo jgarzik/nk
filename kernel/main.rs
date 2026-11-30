@@ -34,6 +34,7 @@ mod se;
 mod selftest;
 mod svc;
 mod test;
+mod tm;
 mod whea;
 
 use nk_bootinfo::BootInfo;

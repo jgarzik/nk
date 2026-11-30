@@ -1,0 +1,572 @@
+//! Pure KTM 2-Phase Commit (2PC) transaction and enlistment state machine.
+
+use alloc::vec::Vec;
+
+/// Windows `TRANSACTION_NOTIFY_*` bitmask constants (`ktmtypes.h`).
+pub const TRANSACTION_NOTIFY_PREPREPARE: u32 = 0x0000_0001;
+pub const TRANSACTION_NOTIFY_PREPARE: u32 = 0x0000_0002;
+pub const TRANSACTION_NOTIFY_COMMIT: u32 = 0x0000_0004;
+pub const TRANSACTION_NOTIFY_ROLLBACK: u32 = 0x0000_0008;
+pub const TRANSACTION_NOTIFY_PREPREPARE_COMPLETE: u32 = 0x0000_0010;
+pub const TRANSACTION_NOTIFY_PREPARE_COMPLETE: u32 = 0x0000_0020;
+pub const TRANSACTION_NOTIFY_COMMIT_COMPLETE: u32 = 0x0000_0040;
+pub const TRANSACTION_NOTIFY_ROLLBACK_COMPLETE: u32 = 0x0000_0080;
+pub const TRANSACTION_NOTIFY_RECOVER: u32 = 0x0000_0100;
+pub const TRANSACTION_NOTIFY_SINGLE_PHASE_COMMIT: u32 = 0x0000_0200;
+pub const TRANSACTION_NOTIFY_DELEGATE_COMMIT: u32 = 0x0000_0400;
+pub const TRANSACTION_NOTIFY_RECOVER_QUERY: u32 = 0x0000_0800;
+pub const TRANSACTION_NOTIFY_ENLIST_PREPREPARE: u32 = 0x0000_1000;
+pub const TRANSACTION_NOTIFY_LAST_RECOVER: u32 = 0x0000_2000;
+pub const TRANSACTION_NOTIFY_INDOUBT: u32 = 0x0000_4000;
+pub const TRANSACTION_NOTIFY_PROPAGATE_PULL: u32 = 0x0000_8000;
+pub const TRANSACTION_NOTIFY_PROPAGATE_PUSH: u32 = 0x0001_0000;
+pub const TRANSACTION_NOTIFY_MARSHAL: u32 = 0x0002_0000;
+pub const TRANSACTION_NOTIFY_ENLIST_MASK: u32 = 0x0004_0000;
+pub const TRANSACTION_NOTIFY_RM_DISCONNECTED: u32 = 0x0100_0000;
+pub const TRANSACTION_NOTIFY_TM_ONLINE: u32 = 0x0200_0000;
+pub const TRANSACTION_NOTIFY_COMMIT_REQUEST: u32 = 0x0400_0000;
+pub const TRANSACTION_NOTIFY_PROMOTE: u32 = 0x0800_0000;
+pub const TRANSACTION_NOTIFY_PROMOTE_NEW: u32 = 0x1000_0000;
+pub const TRANSACTION_NOTIFY_REQUEST_OUTCOME: u32 = 0x2000_0000;
+pub const TRANSACTION_NOTIFY_COMMIT_FINALIZE: u32 = 0x4000_0000;
+
+/// Windows `TRANSACTION_OUTCOME` enum values (`wdm.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Outcome {
+    Undetermined = 1,
+    Committed = 2,
+    Aborted = 3,
+}
+
+/// Windows `TRANSACTION_STATE` enum values (`wdm.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TxState {
+    Normal = 1,
+    Indoubt = 2,
+    CommittedNotify = 3,
+}
+
+/// Internal 2PC phase of a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Active,
+    PrePreparing,
+    Preparing,
+    Committing,
+    Committed,
+    RollingBack,
+    RolledBack,
+}
+
+/// Per-enlistment 2PC state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnlistmentPhase {
+    Active,
+    PrePreparing,
+    PrePrepared,
+    Preparing,
+    Prepared,
+    Committing,
+    Committed,
+    RollingBack,
+    RolledBack,
+    ReadOnly,
+}
+
+/// State transition errors mapped directly to `STATUS_TRANSACTION_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxError {
+    AlreadyCommitted,
+    AlreadyAborted,
+    NotActive,
+    InvalidState,
+    UnknownEnlistment,
+}
+
+/// One notification to dispatch to an enlistment's resource manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotifyAction {
+    pub enlistment_id: u64,
+    pub mask: u32,
+}
+
+#[derive(Debug, Clone)]
+struct EnlistmentEntry {
+    id: u64,
+    mask: u32,
+    phase: EnlistmentPhase,
+}
+
+/// Pure 2-Phase Commit state machine for a single transaction.
+#[derive(Debug, Clone)]
+pub struct TransactionMachine {
+    phase: Phase,
+    outcome: Outcome,
+    next_id: u64,
+    enlistments: Vec<EnlistmentEntry>,
+}
+
+impl TransactionMachine {
+    pub fn new() -> Self {
+        Self {
+            phase: Phase::Active,
+            outcome: Outcome::Undetermined,
+            next_id: 1,
+            enlistments: Vec::new(),
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    pub fn tx_state(&self) -> TxState {
+        match self.phase {
+            Phase::Committed => TxState::CommittedNotify,
+            _ => TxState::Normal,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.phase == Phase::Active
+    }
+
+    pub fn is_finished(&self) -> bool {
+        matches!(self.phase, Phase::Committed | Phase::RolledBack)
+    }
+
+    /// Enroll a new enlistment with `notification_mask`.
+    pub fn enlist(&mut self, notification_mask: u32) -> Result<u64, TxError> {
+        match self.phase {
+            Phase::Active | Phase::PrePreparing => {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.enlistments.push(EnlistmentEntry {
+                    id,
+                    mask: notification_mask,
+                    phase: EnlistmentPhase::Active,
+                });
+                Ok(id)
+            }
+            Phase::Committed => Err(TxError::AlreadyCommitted),
+            Phase::RollingBack | Phase::RolledBack => Err(TxError::AlreadyAborted),
+            Phase::Preparing | Phase::Committing => Err(TxError::NotActive),
+        }
+    }
+
+    /// Begin commit (`NtCommitTransaction`). Returns the first wave of
+    /// notifications to dispatch to resource managers.
+    pub fn begin_commit(&mut self) -> Result<Vec<NotifyAction>, TxError> {
+        match self.phase {
+            Phase::Active => {}
+            Phase::Committed | Phase::Committing => return Err(TxError::AlreadyCommitted),
+            Phase::RollingBack | Phase::RolledBack => return Err(TxError::AlreadyAborted),
+            Phase::PrePreparing | Phase::Preparing => return Err(TxError::NotActive),
+        }
+        Ok(self.enter_pre_prepare())
+    }
+
+    /// Begin rollback (`NtRollbackTransaction`). Returns `ROLLBACK`
+    /// notifications for all non-read-only enlistments.
+    pub fn begin_rollback(&mut self) -> Result<Vec<NotifyAction>, TxError> {
+        match self.phase {
+            Phase::Committed | Phase::Committing => return Err(TxError::AlreadyCommitted),
+            Phase::RollingBack | Phase::RolledBack => return Err(TxError::AlreadyAborted),
+            Phase::Active | Phase::PrePreparing | Phase::Preparing => {}
+        }
+        Ok(self.enter_rollback(None))
+    }
+
+    /// An enlistment completed `PREPREPARE`.
+    pub fn pre_prepare_complete(&mut self, id: u64) -> Result<Vec<NotifyAction>, TxError> {
+        if self.phase != Phase::PrePreparing {
+            return Err(TxError::InvalidState);
+        }
+        let en = self
+            .enlistments
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or(TxError::UnknownEnlistment)?;
+        if en.phase != EnlistmentPhase::PrePreparing {
+            return Err(TxError::InvalidState);
+        }
+        en.phase = EnlistmentPhase::PrePrepared;
+        if self
+            .enlistments
+            .iter()
+            .all(|e| e.phase != EnlistmentPhase::PrePreparing)
+        {
+            return Ok(self.enter_prepare());
+        }
+        Ok(Vec::new())
+    }
+
+    /// An enlistment voted ready on `PREPARE`.
+    pub fn prepare_complete(&mut self, id: u64) -> Result<Vec<NotifyAction>, TxError> {
+        if self.phase != Phase::Preparing {
+            return Err(TxError::InvalidState);
+        }
+        let en = self
+            .enlistments
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or(TxError::UnknownEnlistment)?;
+        if en.phase != EnlistmentPhase::Preparing {
+            return Err(TxError::InvalidState);
+        }
+        en.phase = EnlistmentPhase::Prepared;
+        if self
+            .enlistments
+            .iter()
+            .all(|e| e.phase != EnlistmentPhase::Preparing)
+        {
+            return Ok(self.enter_commit());
+        }
+        Ok(Vec::new())
+    }
+
+    /// An enlistment finished `COMMIT`.
+    pub fn commit_complete(&mut self, id: u64) -> Result<Vec<NotifyAction>, TxError> {
+        if self.phase != Phase::Committing {
+            return Err(TxError::InvalidState);
+        }
+        let en = self
+            .enlistments
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or(TxError::UnknownEnlistment)?;
+        if en.phase != EnlistmentPhase::Committing {
+            return Err(TxError::InvalidState);
+        }
+        en.phase = EnlistmentPhase::Committed;
+        if self
+            .enlistments
+            .iter()
+            .all(|e| e.phase != EnlistmentPhase::Committing)
+        {
+            self.phase = Phase::Committed;
+            self.outcome = Outcome::Committed;
+        }
+        Ok(Vec::new())
+    }
+
+    /// An enlistment finished `ROLLBACK`.
+    pub fn rollback_complete(&mut self, id: u64) -> Result<Vec<NotifyAction>, TxError> {
+        if self.phase != Phase::RollingBack {
+            return Err(TxError::InvalidState);
+        }
+        let en = self
+            .enlistments
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or(TxError::UnknownEnlistment)?;
+        if en.phase != EnlistmentPhase::RollingBack {
+            return Err(TxError::InvalidState);
+        }
+        en.phase = EnlistmentPhase::RolledBack;
+        if self
+            .enlistments
+            .iter()
+            .all(|e| e.phase != EnlistmentPhase::RollingBack)
+        {
+            self.phase = Phase::RolledBack;
+            self.outcome = Outcome::Aborted;
+        }
+        Ok(Vec::new())
+    }
+
+    /// An enlistment votes to abort the transaction (`TmRollbackEnlistment`).
+    pub fn rollback_enlistment(&mut self, id: u64) -> Result<Vec<NotifyAction>, TxError> {
+        if !self.enlistments.iter().any(|e| e.id == id) {
+            return Err(TxError::UnknownEnlistment);
+        }
+        match self.phase {
+            Phase::Committed | Phase::Committing => return Err(TxError::AlreadyCommitted),
+            Phase::RolledBack => return Err(TxError::AlreadyAborted),
+            Phase::Active | Phase::PrePreparing | Phase::Preparing | Phase::RollingBack => {}
+        }
+        Ok(self.enter_rollback(Some(id)))
+    }
+
+    /// Mark an enlistment read-only (`TmReadOnlyEnlistment`), removing it from
+    /// remaining phases and advancing the transaction if it was the last waiter.
+    pub fn read_only(&mut self, id: u64) -> Result<Vec<NotifyAction>, TxError> {
+        let en = self
+            .enlistments
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or(TxError::UnknownEnlistment)?;
+        en.phase = EnlistmentPhase::ReadOnly;
+        match self.phase {
+            Phase::PrePreparing
+                if self
+                    .enlistments
+                    .iter()
+                    .all(|e| e.phase != EnlistmentPhase::PrePreparing) =>
+            {
+                Ok(self.enter_prepare())
+            }
+            Phase::Preparing
+                if self
+                    .enlistments
+                    .iter()
+                    .all(|e| e.phase != EnlistmentPhase::Preparing) =>
+            {
+                Ok(self.enter_commit())
+            }
+            Phase::Committing
+                if self
+                    .enlistments
+                    .iter()
+                    .all(|e| e.phase != EnlistmentPhase::Committing) =>
+            {
+                self.phase = Phase::Committed;
+                self.outcome = Outcome::Committed;
+                Ok(Vec::new())
+            }
+            Phase::RollingBack
+                if self
+                    .enlistments
+                    .iter()
+                    .all(|e| e.phase != EnlistmentPhase::RollingBack) =>
+            {
+                self.phase = Phase::RolledBack;
+                self.outcome = Outcome::Aborted;
+                Ok(Vec::new())
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn enter_pre_prepare(&mut self) -> Vec<NotifyAction> {
+        let mut actions = Vec::new();
+        for en in &mut self.enlistments {
+            if en.phase != EnlistmentPhase::ReadOnly
+                && (en.mask & TRANSACTION_NOTIFY_PREPREPARE) != 0
+            {
+                en.phase = EnlistmentPhase::PrePreparing;
+                actions.push(NotifyAction {
+                    enlistment_id: en.id,
+                    mask: TRANSACTION_NOTIFY_PREPREPARE,
+                });
+            }
+        }
+        if actions.is_empty() {
+            return self.enter_prepare();
+        }
+        self.phase = Phase::PrePreparing;
+        actions
+    }
+
+    fn enter_prepare(&mut self) -> Vec<NotifyAction> {
+        let mut actions = Vec::new();
+        for en in &mut self.enlistments {
+            if en.phase != EnlistmentPhase::ReadOnly && (en.mask & TRANSACTION_NOTIFY_PREPARE) != 0
+            {
+                en.phase = EnlistmentPhase::Preparing;
+                actions.push(NotifyAction {
+                    enlistment_id: en.id,
+                    mask: TRANSACTION_NOTIFY_PREPARE,
+                });
+            }
+        }
+        if actions.is_empty() {
+            return self.enter_commit();
+        }
+        self.phase = Phase::Preparing;
+        actions
+    }
+
+    fn enter_commit(&mut self) -> Vec<NotifyAction> {
+        // Point of no return: outcome is Committed once we enter Commit.
+        self.outcome = Outcome::Committed;
+        let mut actions = Vec::new();
+        for en in &mut self.enlistments {
+            if en.phase != EnlistmentPhase::ReadOnly && (en.mask & TRANSACTION_NOTIFY_COMMIT) != 0 {
+                en.phase = EnlistmentPhase::Committing;
+                actions.push(NotifyAction {
+                    enlistment_id: en.id,
+                    mask: TRANSACTION_NOTIFY_COMMIT,
+                });
+            }
+        }
+        if actions.is_empty() {
+            self.phase = Phase::Committed;
+        } else {
+            self.phase = Phase::Committing;
+        }
+        actions
+    }
+
+    fn enter_rollback(&mut self, initiator: Option<u64>) -> Vec<NotifyAction> {
+        self.outcome = Outcome::Aborted;
+        let mut actions = Vec::new();
+        for en in &mut self.enlistments {
+            if Some(en.id) == initiator {
+                en.phase = EnlistmentPhase::RolledBack;
+                continue;
+            }
+            if matches!(
+                en.phase,
+                EnlistmentPhase::ReadOnly
+                    | EnlistmentPhase::RollingBack
+                    | EnlistmentPhase::RolledBack
+            ) {
+                continue;
+            }
+            if (en.mask & TRANSACTION_NOTIFY_ROLLBACK) != 0 {
+                en.phase = EnlistmentPhase::RollingBack;
+                actions.push(NotifyAction {
+                    enlistment_id: en.id,
+                    mask: TRANSACTION_NOTIFY_ROLLBACK,
+                });
+            } else {
+                en.phase = EnlistmentPhase::RolledBack;
+            }
+        }
+        if self
+            .enlistments
+            .iter()
+            .all(|e| e.phase != EnlistmentPhase::RollingBack)
+        {
+            self.phase = Phase::RolledBack;
+        } else {
+            self.phase = Phase::RollingBack;
+        }
+        actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL_MASK: u32 = TRANSACTION_NOTIFY_PREPREPARE
+        | TRANSACTION_NOTIFY_PREPARE
+        | TRANSACTION_NOTIFY_COMMIT
+        | TRANSACTION_NOTIFY_ROLLBACK;
+
+    #[test]
+    fn empty_transaction_commits_and_rolls_back_immediately() {
+        let mut tx = TransactionMachine::new();
+        assert!(tx.is_active());
+        let acts = tx.begin_commit().unwrap();
+        assert!(acts.is_empty());
+        assert_eq!(tx.phase(), Phase::Committed);
+        assert_eq!(tx.outcome(), Outcome::Committed);
+        assert_eq!(tx.begin_commit(), Err(TxError::AlreadyCommitted));
+        assert_eq!(tx.begin_rollback(), Err(TxError::AlreadyCommitted));
+
+        let mut tx2 = TransactionMachine::new();
+        let acts2 = tx2.begin_rollback().unwrap();
+        assert!(acts2.is_empty());
+        assert_eq!(tx2.phase(), Phase::RolledBack);
+        assert_eq!(tx2.outcome(), Outcome::Aborted);
+        assert_eq!(tx2.begin_commit(), Err(TxError::AlreadyAborted));
+    }
+
+    #[test]
+    fn two_phase_commit_full_sequence() {
+        let mut tx = TransactionMachine::new();
+        let e1 = tx.enlist(FULL_MASK).unwrap();
+        let e2 = tx
+            .enlist(
+                TRANSACTION_NOTIFY_PREPARE
+                    | TRANSACTION_NOTIFY_COMMIT
+                    | TRANSACTION_NOTIFY_ROLLBACK,
+            )
+            .unwrap();
+
+        let a = tx.begin_commit().unwrap();
+        assert_eq!(
+            a,
+            alloc::vec![NotifyAction {
+                enlistment_id: e1,
+                mask: TRANSACTION_NOTIFY_PREPREPARE
+            }]
+        );
+        assert_eq!(tx.phase(), Phase::PrePreparing);
+
+        let a = tx.pre_prepare_complete(e1).unwrap();
+        assert_eq!(tx.phase(), Phase::Preparing);
+        assert_eq!(a.len(), 2);
+        assert_eq!(
+            a[0],
+            NotifyAction {
+                enlistment_id: e1,
+                mask: TRANSACTION_NOTIFY_PREPARE
+            }
+        );
+        assert_eq!(
+            a[1],
+            NotifyAction {
+                enlistment_id: e2,
+                mask: TRANSACTION_NOTIFY_PREPARE
+            }
+        );
+
+        assert!(tx.prepare_complete(e1).unwrap().is_empty());
+        assert_eq!(tx.phase(), Phase::Preparing);
+        let a = tx.prepare_complete(e2).unwrap();
+        assert_eq!(tx.phase(), Phase::Committing);
+        assert_eq!(tx.outcome(), Outcome::Committed);
+        assert_eq!(a.len(), 2);
+
+        assert!(tx.commit_complete(e1).unwrap().is_empty());
+        assert!(tx.commit_complete(e2).unwrap().is_empty());
+        assert_eq!(tx.phase(), Phase::Committed);
+    }
+
+    #[test]
+    fn vote_abort_during_prepare_rolls_back_peers() {
+        let mut tx = TransactionMachine::new();
+        let e1 = tx
+            .enlist(
+                TRANSACTION_NOTIFY_PREPARE
+                    | TRANSACTION_NOTIFY_COMMIT
+                    | TRANSACTION_NOTIFY_ROLLBACK,
+            )
+            .unwrap();
+        let e2 = tx
+            .enlist(
+                TRANSACTION_NOTIFY_PREPARE
+                    | TRANSACTION_NOTIFY_COMMIT
+                    | TRANSACTION_NOTIFY_ROLLBACK,
+            )
+            .unwrap();
+
+        let _ = tx.begin_commit().unwrap();
+        assert!(tx.prepare_complete(e1).unwrap().is_empty());
+        let rb = tx.rollback_enlistment(e2).unwrap();
+        assert_eq!(tx.phase(), Phase::RollingBack);
+        assert_eq!(tx.outcome(), Outcome::Aborted);
+        assert_eq!(
+            rb,
+            alloc::vec![NotifyAction {
+                enlistment_id: e1,
+                mask: TRANSACTION_NOTIFY_ROLLBACK
+            }]
+        );
+        assert!(tx.rollback_complete(e1).unwrap().is_empty());
+        assert_eq!(tx.phase(), Phase::RolledBack);
+    }
+
+    #[test]
+    fn read_only_enlistment_advances_quorum() {
+        let mut tx = TransactionMachine::new();
+        let e1 = tx
+            .enlist(TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT)
+            .unwrap();
+        let _ = tx.begin_commit().unwrap();
+        let a = tx.read_only(e1).unwrap();
+        assert!(a.is_empty());
+        assert_eq!(tx.phase(), Phase::Committed);
+        assert_eq!(tx.outcome(), Outcome::Committed);
+    }
+}

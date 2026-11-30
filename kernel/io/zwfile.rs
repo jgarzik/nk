@@ -68,6 +68,7 @@ unsafe fn create_file_inner(
     ea_length: u32,
     ecp_list: usize,
     device_object_hint: usize,
+    txn_parameters: usize,
     mode: i8,
 ) -> NTSTATUS {
     // SAFETY: per the contract; captured fault-safely when `UserMode`.
@@ -137,6 +138,7 @@ unsafe fn create_file_inner(
         qos: oa.qos,
         ecp_list,
         device_object_hint,
+        txn_parameters,
     };
     match file::open_as(&request, &name, &extra) {
         Ok((handle, result)) => {
@@ -197,6 +199,7 @@ pub unsafe extern "C" fn NtCreateFile(
             create_options,
             ea_buffer,
             ea_length,
+            0,
             0,
             0,
             mode,
@@ -650,6 +653,7 @@ pub unsafe extern "C" fn IoCreateFile(
             ea_length,
             0,
             0,
+            0,
             KERNEL_MODE,
         )
     }
@@ -681,8 +685,8 @@ pub unsafe extern "C" fn IoCreateFileEx(
     if create_file_type != 0 {
         return STATUS_NOT_SUPPORTED;
     }
-    let (ecp_list, device_object_hint) = if driver_context.is_null() {
-        (0, 0)
+    let (ecp_list, device_object_hint, txn_parameters) = if driver_context.is_null() {
+        (0, 0, 0)
     } else {
         // SAFETY: caller supplies a live `IO_DRIVER_CREATE_CONTEXT`.
         let ctx = unsafe { &*driver_context.cast::<IO_DRIVER_CREATE_CONTEXT>() };
@@ -692,6 +696,7 @@ pub unsafe extern "C" fn IoCreateFileEx(
         (
             ctx.ExtraCreateParameter.expose_provenance(),
             ctx.DeviceObjectHint.expose_provenance(),
+            ctx.TxnParameters.expose_provenance(),
         )
     };
     // SAFETY: per the contract.
@@ -710,6 +715,7 @@ pub unsafe extern "C" fn IoCreateFileEx(
             ea_length,
             ecp_list,
             device_object_hint,
+            txn_parameters,
             KERNEL_MODE,
         )
     }
@@ -2024,6 +2030,7 @@ pub unsafe extern "C" fn NtCreateNamedPipeFile(
         qos: oa.qos,
         ecp_list: 0,
         device_object_hint: 0,
+        txn_parameters: 0,
     };
     match file::open_as(&req, &name, &extra) {
         Ok((handle, result)) => {

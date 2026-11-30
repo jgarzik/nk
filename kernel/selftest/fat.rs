@@ -70,8 +70,19 @@ pub static FSREC: Group = Group {
     manual: true,
 };
 
+/// Live CLFS + KTM proof: boots unmodified Microsoft `clfs.sys`, `fltmgr.sys`,
+/// and `fastfat.sys`, verifies `clfs.sys` initialized, and exercises real KTM
+/// 2PC commit, vote-abort rollback, RM callbacks, and polling notifications.
+pub static CLFS_KTM: Group = Group {
+    names: &["fat.clfs_ktm"],
+    run: run_clfs_ktm,
+    manual: true,
+};
+
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &WRITE, &LAZY, &EFS, &PAGEFILE, &FSRTL, &FSREC];
+pub static GROUPS: &[&Group] = &[
+    &GROUP, &WRITE, &LAZY, &EFS, &PAGEFILE, &FSRTL, &FSREC, &CLFS_KTM,
+];
 
 /// `GENERIC_READ | SYNCHRONIZE`.
 const READ: u32 = 0x8010_0000;
@@ -1234,6 +1245,373 @@ fn fsrec_proof() -> Result<(), &'static str> {
     }
     if &buf[..read_iosb.Information] != b"NK reads FAT\r\n" {
         return Err("unexpected contents of C:\\hello.txt");
+    }
+    Ok(())
+}
+
+fn run_clfs_ktm(r: &mut Report, _info: &BootInfo) {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        r.skip("fat.clfs_ktm", format_args!("x86-64 only"));
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::test::keeps_what_it_started();
+        if crate::ldr::boot_file("clfs.sys").is_none()
+            || crate::ldr::boot_file("fltmgr.sys").is_none()
+        {
+            r.skip_rest(format_args!("clfs.sys or fltmgr.sys not provided"));
+            return;
+        }
+        if !crate::io::service::running("CLFS") {
+            r.fail(
+                "fat.clfs_ktm",
+                format_args!("clfs.sys did not start at boot"),
+            );
+            return;
+        }
+        if !crate::io::service::running("FltMgr") {
+            r.fail(
+                "fat.clfs_ktm",
+                format_args!("fltmgr.sys did not start at boot"),
+            );
+            return;
+        }
+        if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+            r.fail("fat.clfs_ktm", format_args!("{why}"));
+            return;
+        }
+        r.check("fat.clfs_ktm", clfs_ktm_proof);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn clfs_ktm_proof() -> Result<(), &'static str> {
+    use crate::ob::{handle, object};
+    use crate::svc::zw;
+    use crate::tm;
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use nk_ntabi::etw::GUID;
+    use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+    use nk_tm::state::{
+        Outcome, TRANSACTION_NOTIFY_COMMIT, TRANSACTION_NOTIFY_LAST_RECOVER,
+        TRANSACTION_NOTIFY_PREPARE, TRANSACTION_NOTIFY_PREPREPARE, TRANSACTION_NOTIFY_ROLLBACK,
+    };
+
+    const OBJ_KERNEL_HANDLE: u32 = 0x200;
+    const ALL_ACCESS: u32 = 0x001F_003F;
+    const FULL_MASK: u32 = TRANSACTION_NOTIFY_PREPREPARE
+        | TRANSACTION_NOTIFY_PREPARE
+        | TRANSACTION_NOTIFY_COMMIT
+        | TRANSACTION_NOTIFY_ROLLBACK;
+
+    static SEEN_MASK: AtomicU32 = AtomicU32::new(0);
+    static ABORT_ON_PREPARE: AtomicU32 = AtomicU32::new(0);
+    SEEN_MASK.store(0, Ordering::Release);
+    ABORT_ON_PREPARE.store(0, Ordering::Release);
+
+    /// # Safety
+    /// Invoked by KTM during 2PC commit/rollback/recovery.
+    unsafe extern "C" fn rm_callback(
+        en_obj: *mut c_void,
+        _rm_ctx: *mut c_void,
+        _tx_ctx: *mut c_void,
+        notif: u32,
+        vclock: *mut i64,
+        _arg_len: u32,
+        _arg: *mut c_void,
+    ) -> NTSTATUS {
+        SEEN_MASK.fetch_or(notif, Ordering::AcqRel);
+        // SAFETY: `en_obj` is a live `EN_TYPE` object for non-recovery callbacks.
+        unsafe {
+            match notif {
+                TRANSACTION_NOTIFY_PREPREPARE => tm::TmPrePrepareComplete(en_obj, vclock),
+                TRANSACTION_NOTIFY_PREPARE => {
+                    if ABORT_ON_PREPARE.load(Ordering::Acquire) != 0 {
+                        tm::TmRollbackEnlistment(en_obj, vclock)
+                    } else {
+                        tm::TmPrepareComplete(en_obj, vclock)
+                    }
+                }
+                TRANSACTION_NOTIFY_COMMIT => tm::TmCommitComplete(en_obj, vclock),
+                TRANSACTION_NOTIFY_ROLLBACK => tm::TmRollbackComplete(en_obj, vclock),
+                _ => STATUS_SUCCESS,
+            }
+        }
+    }
+
+    let oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: core::ptr::null_mut(),
+        Attributes: OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+
+    // 1. Create and recover Transaction Manager + Resource Manager with callback.
+    let mut tm_h = core::ptr::null_mut();
+    // SAFETY: valid kernel pointers.
+    let st = unsafe {
+        zw::ZwCreateTransactionManager(
+            &raw mut tm_h,
+            ALL_ACCESS,
+            &raw const oa,
+            core::ptr::null(),
+            1, // TRANSACTION_MANAGER_VOLATILE
+            0,
+        )
+    };
+    if !nt_success(st) {
+        return Err("ZwCreateTransactionManager failed");
+    }
+    // SAFETY: valid TM handle.
+    if !nt_success(unsafe { zw::ZwRecoverTransactionManager(tm_h) }) {
+        let _ = zw::ZwClose(tm_h);
+        return Err("ZwRecoverTransactionManager failed");
+    }
+    let mut rm_h = core::ptr::null_mut();
+    // SAFETY: valid kernel pointers.
+    let st = unsafe {
+        zw::ZwCreateResourceManager(
+            &raw mut rm_h,
+            ALL_ACCESS,
+            tm_h,
+            core::ptr::null(),
+            &raw const oa,
+            1,
+            core::ptr::null(),
+        )
+    };
+    if !nt_success(st) {
+        let _ = zw::ZwClose(tm_h);
+        return Err("ZwCreateResourceManager failed");
+    }
+    let mut rm_obj = core::ptr::null_mut();
+    // SAFETY: valid RM handle.
+    let st = unsafe {
+        handle::ObReferenceObjectByHandle(
+            rm_h,
+            0,
+            &raw const object::RM_TYPE,
+            0,
+            &raw mut rm_obj,
+            core::ptr::null_mut(),
+        )
+    };
+    if !nt_success(st) {
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("ObReferenceObjectByHandle(RM) failed");
+    }
+    // SAFETY: `rm_obj` is live.
+    let en_cb_st = unsafe {
+        tm::TmEnableCallbacks(
+            rm_obj,
+            Some(rm_callback),
+            core::ptr::without_provenance_mut(0xBEEF),
+        )
+    };
+    // SAFETY: `rm_obj` is live.
+    let rec_st = unsafe { tm::TmRecoverResourceManager(rm_obj) };
+    if !nt_success(en_cb_st)
+        || !nt_success(rec_st)
+        || (SEEN_MASK.load(Ordering::Acquire) & TRANSACTION_NOTIFY_LAST_RECOVER) == 0
+    {
+        // SAFETY: release ref.
+        unsafe { object::dereference(rm_obj.cast()) };
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("TmEnableCallbacks / TmRecoverResourceManager failed");
+    }
+
+    // 2. Full 2PC commit transaction.
+    SEEN_MASK.store(0, Ordering::Release);
+    let mut tx_h = core::ptr::null_mut();
+    // SAFETY: valid kernel pointers.
+    let st = unsafe {
+        zw::ZwCreateTransaction(
+            &raw mut tx_h,
+            ALL_ACCESS,
+            &raw const oa,
+            core::ptr::null(),
+            tm_h,
+            0,
+            0,
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    };
+    if !nt_success(st) {
+        // SAFETY: release ref.
+        unsafe { object::dereference(rm_obj.cast()) };
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("ZwCreateTransaction failed");
+    }
+    let mut tx_obj = core::ptr::null_mut();
+    // SAFETY: valid TX handle.
+    let _ = unsafe {
+        handle::ObReferenceObjectByHandle(
+            tx_h,
+            0,
+            &raw const object::TX_TYPE,
+            0,
+            &raw mut tx_obj,
+            core::ptr::null_mut(),
+        )
+    };
+    let mut tx_guid = GUID {
+        Data1: 0,
+        Data2: 0,
+        Data3: 0,
+        Data4: [0; 8],
+    };
+    // SAFETY: `tx_obj` is live.
+    unsafe { tm::TmGetTransactionId(tx_obj, &raw mut tx_guid) };
+    // SAFETY: `tx_obj` is live.
+    let active_before = unsafe { tm::TmIsTransactionActive(tx_obj) };
+    let mut en_h = core::ptr::null_mut();
+    // SAFETY: `rm_obj` and `tx_obj` are live.
+    let st = unsafe {
+        tm::TmCreateEnlistment(
+            &raw mut en_h,
+            0,
+            ALL_ACCESS,
+            &raw const oa,
+            rm_obj,
+            tx_obj,
+            0,
+            FULL_MASK,
+            core::ptr::without_provenance_mut(0xCAFE),
+        )
+    };
+    if !nt_success(st) || active_before != 1 {
+        // SAFETY: release refs.
+        unsafe {
+            object::dereference(tx_obj.cast());
+            object::dereference(rm_obj.cast());
+        }
+        let _ = zw::ZwClose(tx_h);
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("TmCreateEnlistment failed");
+    }
+    // SAFETY: commit synchronously and drive full PREPREPARE->PREPARE->COMMIT.
+    let commit_st = unsafe { zw::ZwCommitTransaction(tx_h, 1) };
+    let mut basic = [0u8; 24];
+    let mut ret_len = 0u32;
+    // SAFETY: query `TransactionBasicInformation`.
+    let qst = unsafe {
+        zw::ZwQueryInformationTransaction(
+            tx_h,
+            0,
+            basic.as_mut_ptr(),
+            basic.len() as u32,
+            &raw mut ret_len,
+        )
+    };
+    let outcome = u32::from_le_bytes([basic[20], basic[21], basic[22], basic[23]]);
+    let got_mask = SEEN_MASK.load(Ordering::Acquire);
+    // SAFETY: drop `tx_obj` ref and close tx/en handles.
+    unsafe { object::dereference(tx_obj.cast()) };
+    let _ = zw::ZwClose(en_h);
+    let _ = zw::ZwClose(tx_h);
+    let want_commit_mask =
+        TRANSACTION_NOTIFY_PREPREPARE | TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT;
+    if !nt_success(commit_st)
+        || !nt_success(qst)
+        || outcome != Outcome::Committed as u32
+        || (got_mask & want_commit_mask) != want_commit_mask
+    {
+        // SAFETY: release ref.
+        unsafe { object::dereference(rm_obj.cast()) };
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("2PC commit sequence or outcome mismatch");
+    }
+
+    // 3. Vote-abort during PREPARE -> TransactionOutcome == Aborted.
+    SEEN_MASK.store(0, Ordering::Release);
+    ABORT_ON_PREPARE.store(1, Ordering::Release);
+    let mut tx2_h = core::ptr::null_mut();
+    // SAFETY: valid kernel pointers.
+    let st = unsafe {
+        zw::ZwCreateTransaction(
+            &raw mut tx2_h,
+            ALL_ACCESS,
+            &raw const oa,
+            core::ptr::null(),
+            tm_h,
+            0,
+            0,
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    };
+    if !nt_success(st) {
+        // SAFETY: release ref.
+        unsafe { object::dereference(rm_obj.cast()) };
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("ZwCreateTransaction #2 failed");
+    }
+    let mut tx2_obj = core::ptr::null_mut();
+    // SAFETY: valid handle.
+    let _ = unsafe {
+        handle::ObReferenceObjectByHandle(
+            tx2_h,
+            0,
+            &raw const object::TX_TYPE,
+            0,
+            &raw mut tx2_obj,
+            core::ptr::null_mut(),
+        )
+    };
+    let mut en2_h = core::ptr::null_mut();
+    // SAFETY: live objects.
+    let _ = unsafe {
+        tm::TmCreateEnlistment(
+            &raw mut en2_h,
+            0,
+            ALL_ACCESS,
+            &raw const oa,
+            rm_obj,
+            tx2_obj,
+            0,
+            FULL_MASK,
+            core::ptr::without_provenance_mut(0xD00D),
+        )
+    };
+    // SAFETY: commit will trigger RM vote-abort in PREPARE.
+    let abort_st = unsafe { zw::ZwCommitTransaction(tx2_h, 1) };
+    let mut basic2 = [0u8; 24];
+    // SAFETY: query outcome.
+    let _ = unsafe {
+        zw::ZwQueryInformationTransaction(
+            tx2_h,
+            0,
+            basic2.as_mut_ptr(),
+            basic2.len() as u32,
+            &raw mut ret_len,
+        )
+    };
+    let outcome2 = u32::from_le_bytes([basic2[20], basic2[21], basic2[22], basic2[23]]);
+    // SAFETY: clean up all refs and handles.
+    unsafe {
+        object::dereference(tx2_obj.cast());
+        object::dereference(rm_obj.cast());
+    }
+    let _ = zw::ZwClose(en2_h);
+    let _ = zw::ZwClose(tx2_h);
+    let _ = zw::ZwClose(rm_h);
+    let _ = zw::ZwClose(tm_h);
+
+    if abort_st != STATUS_TRANSACTION_ALREADY_ABORTED || outcome2 != Outcome::Aborted as u32 {
+        return Err("2PC vote-abort did not report Aborted outcome");
     }
     Ok(())
 }

@@ -1,18 +1,8 @@
-//! Kernel Transaction Manager (KTM) routines imported by `fltmgr.sys`
-//! (Phase 12): each stops the system, naming itself, if called. A name leaves
-//! this list in the commit that implements the routine.
+//! Kernel Transaction Manager (KTM) routines: all previously trapped `Tm*`
+//! exports are now implemented in `kernel/tm/`.
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
-use super::super::{Export, NT, State};
+use super::super::Export;
 
-trap_list!(
-    TmCommitComplete,
-    TmCreateEnlistment,
-    TmEnableCallbacks,
-    TmPrePrepareComplete,
-    TmPrepareComplete,
-    TmReadOnlyEnlistment,
-    TmRollbackComplete,
-    TmRollbackEnlistment,
-);
+pub(in crate::export) static EXPORTS: &[Export] = &[];
