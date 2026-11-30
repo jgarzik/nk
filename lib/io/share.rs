@@ -247,4 +247,64 @@ mod tests {
         assert_eq!(lc.open, 1);
         assert_eq!(lc.shared_delete, 0);
     }
+
+    #[test]
+    fn allowed_link_checks_read_write_stream_delete_and_flags() {
+        // Existing open holds READ | WRITE | DELETE without sharing any of them.
+        let excl = Open::new(READ | WRITE | DELETE, 0);
+        let sc = counted(&[excl]);
+
+        // Read and write conflicts fail unless bypassed by DONT_CHECK flags.
+        let req_r = Open::new(READ, 7);
+        assert!(!allowed_link(&req_r, &sc, None, 0));
+        assert!(allowed_link(
+            &req_r,
+            &sc,
+            None,
+            IO_SHARE_ACCESS_DONT_CHECK_READ
+        ));
+
+        let req_w = Open::new(WRITE, 7);
+        assert!(!allowed_link(&req_w, &sc, None, 0));
+        assert!(allowed_link(
+            &req_w,
+            &sc,
+            None,
+            IO_SHARE_ACCESS_DONT_CHECK_WRITE
+        ));
+
+        // Stream-only delete check (link_counts == None) conflicts on DELETE
+        // and when existing deleter does not allow non-shared-delete open.
+        let req_d = Open::new(DELETE, 7);
+        assert!(!allowed_link(&req_d, &sc, None, 0));
+        assert!(allowed_link(
+            &req_d,
+            &sc,
+            None,
+            IO_SHARE_ACCESS_DONT_CHECK_DELETE
+        ));
+
+        let no_share_del = Open::new(0, 3); // no DELETE, no shared_delete
+        assert!(!allowed_link(&no_share_del, &sc, None, 0));
+
+        // With link_counts == Some(&lc), primary add/remove tracks deleters.
+        let mut lc = LinkCounts::default();
+        let del_open = Open::new(DELETE, 7);
+        add_link(&del_open, &mut lc, 0);
+        assert_eq!(lc.deleters, 1);
+        assert!(!allowed_link(
+            &no_share_del,
+            &Counts::default(),
+            Some(&lc),
+            0
+        ));
+        assert!(allowed_link(
+            &Open::new(DELETE, 7),
+            &Counts::default(),
+            Some(&lc),
+            0
+        ));
+        remove_link(&del_open, &mut lc, 0);
+        assert_eq!(lc, LinkCounts::default());
+    }
 }

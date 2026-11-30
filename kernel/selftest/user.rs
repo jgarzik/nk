@@ -519,6 +519,13 @@ nk_user_stub_main:
     svc #54                             // nr::NtQuerySystemInformation
     str w0, [x19, #0x28]
 
+    // 6b. Re-verify x18 (user TEB) survived every `svc` / `eret` round-trip.
+    mrs x1, tpidr_el0
+    cmp x1, x18
+    b.ne 3f
+    ldr x0, [x18, #0x30]
+    str x0, [x19, #0x10]
+
     // 7. Verify non-volatile GPRs x20..x24 survived all syscalls.
     movz x9, #0x4444
     movk x9, #0x3333, lsl #16
@@ -1451,15 +1458,15 @@ nk_user_stub_cb_end:
                     &raw mut count2,
                     &raw mut gran,
                 );
-                // Write again to already-present clean page 0 via ZwWriteVirtualMemory
-                // (direct-map path) and verify NtGetWriteWatch + NtResetWriteWatch track it.
+                // Write again to already-present clean page 0 via a direct user-VA
+                // store (exercises hardware dirty bit on x86-64 and software
+                // AP_RO write-watch fault on arm64) and verify NtGetWriteWatch +
+                // NtResetWriteWatch track and clear it.
                 let ww_val2 = 0xDEAD_BEEFu32;
-                let _ = zw::ZwWriteVirtualMemory(
-                    cur,
-                    ww_base,
-                    (&raw const ww_val2).cast(),
+                let _ = crate::mm::user::copy(
+                    ww_base.cast::<u8>(),
+                    (&raw const ww_val2).cast::<u8>(),
                     4,
-                    &raw mut ww_written,
                 );
                 let mut count3 = addrs.len();
                 let st_gw3 = zw::ZwGetWriteWatch(

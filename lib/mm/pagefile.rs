@@ -430,4 +430,52 @@ mod tests {
         assert_eq!(pool.stats().used_pages, 1);
         assert_eq!(pool.alloc_slot(), Some((pf, 1)));
     }
+
+    #[test]
+    fn edge_cases_extend_across_word_and_pin_unpin_hint() {
+        let mut pool = PagefilePool::default();
+        assert!(!pool.has_pagefile());
+        assert_eq!(pool.remove_pagefile(0), Err(PagefileError::NotFound));
+        assert_eq!(pool.remove_pagefile(16), Err(PagefileError::NotFound));
+        assert!(!pool.free_slot(0, 1));
+        assert!(!pool.free_slot(16, 1));
+        assert!(!pool.pin_slot(0, 1));
+        assert!(!pool.extend_pagefile(0, 8));
+
+        // Add two pagefiles with same priority; alloc picks the one with more free pages.
+        let pf0 = pool.add_pagefile(10, 128, 1).unwrap();
+        let pf1 = pool.add_pagefile(20, 20, 1).unwrap();
+        assert!(pool.has_pagefile());
+        assert_eq!(pool.alloc_cluster(0), None);
+        let (picked, first, count) = pool.alloc_cluster(2).unwrap();
+        assert_eq!((picked, first, count), (pf1, 1, 2));
+
+        // Freeing a slot below the current hint pulls hint back down.
+        assert!(pool.free_slot(pf1, 1));
+        assert_eq!(pool.alloc_slot(), Some((pf1, 1)));
+
+        // Pin/unpin edge cases: invalid slot, unpinned slot, unpin without free,
+        // and deferred free pulling hint down on last unpin.
+        assert!(!pool.pin_slot(pf1, 0));
+        assert!(!pool.pin_slot(pf1, 99));
+        assert!(!pool.pin_slot(pf1, 5)); // not allocated
+        pool.unpin_slot(pf1, 5); // not pinned: no-op
+        assert!(pool.pin_slot(pf1, 1));
+        pool.unpin_slot(pf1, 1); // unpinned without pending_free
+        assert_eq!(pool.stats().used_pages, 2);
+
+        // Pin slot 1 while hint > 1, defer-free slot 1, then unpin so hint rewinds.
+        assert_eq!(pool.alloc_slot(), Some((pf1, 3)));
+        assert!(pool.pin_slot(pf1, 1));
+        assert!(pool.free_slot(pf1, 1));
+        pool.unpin_slot(pf1, 1);
+        assert_eq!(pool.alloc_slot(), Some((pf1, 1)));
+
+        // Extend rejections (shrinking, same size, > max_pages) and growth across 64-bit word.
+        assert!(!pool.extend_pagefile(pf0, 10));
+        assert!(!pool.extend_pagefile(pf0, 5));
+        assert!(!pool.extend_pagefile(pf0, 129));
+        assert!(pool.extend_pagefile(pf0, 80));
+        assert_eq!(pool.stats().total_pages, (80 - 1) + (20 - 1));
+    }
 }

@@ -1,0 +1,6 @@
+# arm64 EL0 trap exit leaves kernel KPCR in x18 instead of restoring user TEB.
+scenario: aarch64
+fails: user.stub
+file: kernel/arch/aarch64/trap.rs
+replace:     ldp x18, x19, [sp, #144]
+with:     ldr x19, [sp, #152]

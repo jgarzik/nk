@@ -300,3 +300,65 @@ pub const fn alpc_attr_offset(allocated: u32, attr: u32) -> Option<usize> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_size_sums_selected_attributes() {
+        assert_eq!(alpc_header_size(0), 8);
+        assert_eq!(alpc_header_size(ALPC_MESSAGE_SECURITY_ATTRIBUTE), 8 + 0x18);
+        assert_eq!(alpc_header_size(ALPC_MESSAGE_VIEW_ATTRIBUTE), 8 + 0x20);
+        assert_eq!(alpc_header_size(ALPC_MESSAGE_CONTEXT_ATTRIBUTE), 8 + 0x20);
+        assert_eq!(alpc_header_size(ALPC_MESSAGE_HANDLE_ATTRIBUTE), 8 + 0x18);
+        assert_eq!(alpc_header_size(ALPC_MESSAGE_TOKEN_ATTRIBUTE), 8 + 0x18);
+        assert_eq!(alpc_header_size(ALPC_MESSAGE_DIRECT_ATTRIBUTE), 8 + 0x08);
+        assert_eq!(
+            alpc_header_size(ALPC_MESSAGE_WORK_ON_BEHALF_ATTRIBUTE),
+            8 + 0x08
+        );
+        let all = ALPC_MESSAGE_SECURITY_ATTRIBUTE
+            | ALPC_MESSAGE_VIEW_ATTRIBUTE
+            | ALPC_MESSAGE_CONTEXT_ATTRIBUTE
+            | ALPC_MESSAGE_HANDLE_ATTRIBUTE
+            | ALPC_MESSAGE_TOKEN_ATTRIBUTE
+            | ALPC_MESSAGE_DIRECT_ATTRIBUTE
+            | ALPC_MESSAGE_WORK_ON_BEHALF_ATTRIBUTE;
+        assert_eq!(
+            alpc_header_size(all),
+            8 + 0x18 + 0x20 + 0x20 + 0x18 + 0x18 + 0x08 + 0x08
+        );
+        // Unknown attribute bits contribute nothing.
+        assert_eq!(alpc_header_size(0x0000_0001), 8);
+    }
+
+    #[test]
+    fn attr_offset_follows_ntdll_attribute_order() {
+        let mask = ALPC_MESSAGE_SECURITY_ATTRIBUTE
+            | ALPC_MESSAGE_CONTEXT_ATTRIBUTE
+            | ALPC_MESSAGE_HANDLE_ATTRIBUTE
+            | ALPC_MESSAGE_WORK_ON_BEHALF_ATTRIBUTE;
+        assert_eq!(
+            alpc_attr_offset(mask, ALPC_MESSAGE_SECURITY_ATTRIBUTE),
+            Some(8)
+        );
+        assert_eq!(
+            alpc_attr_offset(mask, ALPC_MESSAGE_CONTEXT_ATTRIBUTE),
+            Some(8 + 0x18)
+        );
+        assert_eq!(
+            alpc_attr_offset(mask, ALPC_MESSAGE_HANDLE_ATTRIBUTE),
+            Some(8 + 0x18 + 0x20)
+        );
+        assert_eq!(
+            alpc_attr_offset(mask, ALPC_MESSAGE_WORK_ON_BEHALF_ATTRIBUTE),
+            Some(8 + 0x18 + 0x20 + 0x18)
+        );
+        // Unallocated attribute returns None.
+        assert_eq!(alpc_attr_offset(mask, ALPC_MESSAGE_VIEW_ATTRIBUTE), None);
+        assert_eq!(alpc_attr_offset(0, ALPC_MESSAGE_SECURITY_ATTRIBUTE), None);
+        // Unknown bit even if set in allocated returns None.
+        assert_eq!(alpc_attr_offset(0x0000_0001, 0x0000_0001), None);
+    }
+}

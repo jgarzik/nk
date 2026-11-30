@@ -467,5 +467,23 @@ mod tests {
                 left: false
             }
         );
+        assert_eq!(tree.check(), Vec::<usize>::new());
+        assert_eq!(first(&tree, HEAD), 0);
+    }
+
+    #[test]
+    fn first_and_next_walk_tree_in_order() {
+        let mut tree = Arena::new(15);
+        assert_eq!(first(&tree, HEAD), 0);
+        for k in [7, 3, 11, 1, 5, 9, 13, 0, 2, 4, 6, 8, 10, 12, 14] {
+            assert!(tree.add(k));
+        }
+        let mut seen = Vec::new();
+        let mut cur = first(&tree, HEAD);
+        while cur != 0 {
+            seen.push(cur - 2);
+            cur = next(&tree, HEAD, cur);
+        }
+        assert_eq!(seen, (0..15).collect::<Vec<_>>());
     }
 }

@@ -1563,4 +1563,525 @@ mod tests {
         assert_eq!(n, 10);
         assert_eq!(&out[..10], b"aaaaaaaaaa");
     }
+
+    #[test]
+    fn api_validation_engines_and_fragment_boundaries() {
+        // Remaining valid (format, engine) workspace combinations.
+        assert_eq!(
+            workspace_size(COMPRESSION_FORMAT_LZNT1 | COMPRESSION_ENGINE_MAXIMUM),
+            Ok((0x1_0020, 0x1000))
+        );
+        assert_eq!(
+            workspace_size(COMPRESSION_FORMAT_XPRESS | COMPRESSION_ENGINE_MAXIMUM),
+            Ok((0x1_0000, 0x0000))
+        );
+        assert_eq!(
+            workspace_size(COMPRESSION_FORMAT_XPRESS | COMPRESSION_ENGINE_HIBER),
+            Ok((0xEF27, 0x0000))
+        );
+        assert_eq!(
+            workspace_size(COMPRESSION_FORMAT_XPRESS_HUFF | COMPRESSION_ENGINE_MAXIMUM),
+            Ok((0x2_8A5F, 0x1429))
+        );
+        assert_eq!(
+            workspace_size(COMPRESSION_FORMAT_XPRESS_HUFF | COMPRESSION_ENGINE_HIBER),
+            Ok((0x2_8A5F, 0x1429))
+        );
+
+        let mut buf = [0u8; 64];
+        // compress_buffer validation errors.
+        assert_eq!(
+            compress_buffer(COMPRESSION_FORMAT_NONE, b"abc", &mut buf, 4096),
+            Err(CompressError::InvalidParameter)
+        );
+        assert_eq!(
+            compress_buffer(5, b"abc", &mut buf, 4096),
+            Err(CompressError::UnsupportedCompression)
+        );
+        assert_eq!(
+            compress_buffer(COMPRESSION_FORMAT_LZNT1 | 0x0500, b"abc", &mut buf, 4096),
+            Err(CompressError::NotSupported)
+        );
+
+        // decompress_buffer validation errors.
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_DEFAULT, b"abc", &mut buf, 4096),
+            Err(CompressError::InvalidParameter)
+        );
+        assert_eq!(
+            decompress_buffer(5, b"abc", &mut buf, 4096),
+            Err(CompressError::UnsupportedCompression)
+        );
+
+        // decompress_fragment validation errors & non-standard chunk_size fallback.
+        assert_eq!(
+            decompress_fragment(COMPRESSION_FORMAT_NONE, b"abc", &mut buf, 0, 4096),
+            Err(CompressError::InvalidParameter)
+        );
+        assert_eq!(
+            decompress_fragment(5, b"abc", &mut buf, 0, 4096),
+            Err(CompressError::UnsupportedCompression)
+        );
+        assert_eq!(normalize_lznt1_chunk(0), DEFAULT_CHUNK_SIZE);
+        assert_eq!(normalize_lznt1_chunk(1234), DEFAULT_CHUNK_SIZE);
+
+        // Fragment past end of decompressed stream returns Ok(0).
+        let payload = b"hello world hello world hello world!";
+        for fmt in [
+            COMPRESSION_FORMAT_LZNT1,
+            COMPRESSION_FORMAT_XPRESS,
+            COMPRESSION_FORMAT_XPRESS_HUFF,
+        ] {
+            let mut comp = vec![0u8; 512];
+            let r = compress_buffer(fmt, payload, &mut comp, 0).unwrap();
+            let mut frag = [0u8; 16];
+            let got = decompress_fragment(fmt, &comp[..r.written], &mut frag, 100, 0).unwrap();
+            assert_eq!(got, 0, "fmt={fmt}");
+        }
+
+        // Prefix decompression stopping at exact dst boundary (allow_prefix=true)
+        // across literals and matches for XPRESS and XPRESS_HUFF.
+        let mut xpress_comp = vec![0u8; 512];
+        let xr =
+            compress_buffer(COMPRESSION_FORMAT_XPRESS, payload, &mut xpress_comp, 4096).unwrap();
+        let mut small = [0u8; 5];
+        assert_eq!(
+            decompress_fragment(
+                COMPRESSION_FORMAT_XPRESS,
+                &xpress_comp[..xr.written],
+                &mut small,
+                0,
+                4096
+            ),
+            Ok(5)
+        );
+        assert_eq!(&small, &payload[..5]);
+
+        // Decompress XPRESS Huffman into an oversized buffer to exercise explicit EOF symbol 256.
+        let mut huff_comp = vec![0u8; 512];
+        let hr = compress_buffer(
+            COMPRESSION_FORMAT_XPRESS_HUFF,
+            payload,
+            &mut huff_comp,
+            4096,
+        )
+        .unwrap();
+        let mut oversized = vec![0u8; payload.len() + 32];
+        let got = decompress_buffer(
+            COMPRESSION_FORMAT_XPRESS_HUFF,
+            &huff_comp[..hr.written],
+            &mut oversized,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(got, payload.len());
+        assert_eq!(&oversized[..got], payload);
+    }
+
+    #[test]
+    fn lznt1_error_and_fragment_edge_cases() {
+        assert_eq!(lznt1_compress_chunk(&[], &mut []), Some(0));
+        // Space exhausted right before emitting a 2-byte copy token.
+        assert_eq!(lznt1_compress_chunk(b"aaaaaa", &mut [0u8; 2]), None);
+
+        // BufferTooSmall for compressed and uncompressed chunks.
+        let rep = vec![b'A'; 64];
+        let mut tiny = [0u8; 4];
+        assert_eq!(
+            compress_buffer(COMPRESSION_FORMAT_LZNT1, &rep, &mut tiny, 4096),
+            Err(CompressError::BufferTooSmall)
+        );
+        let uncomp = b"abcdefgh";
+        assert_eq!(
+            compress_buffer(COMPRESSION_FORMAT_LZNT1, uncomp, &mut tiny, 4096),
+            Err(CompressError::BufferTooSmall)
+        );
+
+        // Uncompressed chunk exceeding output buffer.
+        let mut out = [0u8; 2];
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_LZNT1,
+                &[0x03, 0x30, b'a', b'b', b'c', b'd'],
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        // Compressed chunk literal overflow.
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_LZNT1,
+                &[0x03, 0xB0, 0x00, b'a', b'b', b'c'],
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        // Compressed chunk match exceeding output buffer.
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_LZNT1,
+                &[0x03, 0xB0, 0x02, b'a', 0x06, 0x00],
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        // Fragment decompression: 0x0000 terminator, bad signature, truncated chunk.
+        let mut frag = [0u8; 32];
+        let wire_term = [0x03, 0xB0, 0x02, b'a', 0x06, 0x00, 0x00, 0x00];
+        assert_eq!(
+            decompress_fragment(COMPRESSION_FORMAT_LZNT1, &wire_term, &mut frag, 0, 4096),
+            Ok(10)
+        );
+        assert_eq!(
+            decompress_fragment(
+                COMPRESSION_FORMAT_LZNT1,
+                &[0x01, 0xF0, 0x00, 0x41],
+                &mut frag,
+                0,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        assert_eq!(
+            decompress_fragment(
+                COMPRESSION_FORMAT_LZNT1,
+                &[0x10, 0xB0, 0x00],
+                &mut frag,
+                0,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+    }
+
+    #[test]
+    fn xpress_lz_buffer_too_small_and_malformed_and_32bit_len() {
+        // Payload containing literals, short match, nibble match, 1-byte ext match, and u16 ext match.
+        let mut src = Vec::new();
+        src.extend_from_slice(b"abc");
+        src.extend_from_slice(&[b'a'; 12]); // short + nibble
+        src.extend_from_slice(&[b'b'; 40]); // 1-byte extra length
+        src.extend_from_slice(&[b'c'; 320]); // 255 + u16 extra length
+        let mut full = vec![0u8; 1024];
+        let written = compress_buffer(COMPRESSION_FORMAT_XPRESS, &src, &mut full, 4096)
+            .unwrap()
+            .written;
+        // Every capacity smaller than `written` must fail with BufferTooSmall.
+        for cap in 0..written {
+            let mut small = vec![0u8; cap];
+            assert_eq!(
+                compress_buffer(COMPRESSION_FORMAT_XPRESS, &src, &mut small, 4096),
+                Err(CompressError::BufferTooSmall),
+                "cap={cap}"
+            );
+        }
+
+        // Decompress error paths.
+        let mut out = [0u8; 64];
+        // Truncated indicator (< 4 bytes).
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_XPRESS, &[1, 2], &mut out, 4096),
+            Err(CompressError::BadBuffer)
+        );
+        // Literal overflow into 0-byte dst (allow_prefix=false).
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS,
+                &[0x00, 0x00, 0x00, 0x00, b'a'],
+                &mut [],
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        // Truncated 2-byte match token (MSB bit = 1 -> match).
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS,
+                &[0x00, 0x00, 0x00, 0x80, 0x00],
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        // Truncated nibble byte (literal 'a', then match with low_len=7, missing nibble).
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS,
+                &[0x00, 0x00, 0x00, 0x40, b'a', 0x07, 0x00],
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        // Truncated extra length byte (nib == 15, missing byte).
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS,
+                &[0x00, 0x00, 0x00, 0x40, b'a', 0x07, 0x00, 0x0F],
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        // Truncated u16 length (b == 255, missing u16).
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS,
+                &[0x00, 0x00, 0x00, 0x40, b'a', 0x07, 0x00, 0x0F, 0xFF, 0x00],
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        // Truncated u32 length (b == 255, u16 == 0, missing u32).
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS,
+                &[
+                    0x00, 0x00, 0x00, 0x40, b'a', 0x07, 0x00, 0x0F, 0xFF, 0x00, 0x00, 0x01
+                ],
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        // Invalid 32-bit length (< 22).
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS,
+                &[
+                    0x00, 0x00, 0x00, 0x40, b'a', 0x07, 0x00, 0x0F, 0xFF, 0x00, 0x00, 10, 0, 0, 0
+                ],
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        // Valid 32-bit extended length (MS-XCA): literal 'a' + match off=1, len_minus_3=30 -> 34 'a's.
+        let valid_u32 = [
+            0x00, 0x00, 0x00, 0x40, b'a', 0x07, 0x00, 0x0F, 0xFF, 0x00, 0x00, 30, 0, 0, 0,
+        ];
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_XPRESS, &valid_u32, &mut out, 4096),
+            Ok(34)
+        );
+        assert_eq!(&out[..34], &[b'a'; 34]);
+        // Match offset > out_pos.
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS,
+                &[0x00, 0x00, 0x00, 0x80, 0x00, 0x00],
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+        // Match expanding past dst.len().
+        let mut tiny_out = [0u8; 10];
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_XPRESS, &valid_u32, &mut tiny_out, 4096),
+            Err(CompressError::BadBuffer)
+        );
+    }
+
+    #[test]
+    fn xpress_huff_edge_cases_kraft_repair_and_32bit_len() {
+        // build_huff_lengths with 0 and 1 active symbols.
+        let empty = build_huff_lengths(&[0u32; HUFF_SYMBOLS]);
+        assert_eq!(empty[0], 1);
+        assert_eq!(empty[256], 1);
+
+        let mut single0 = [0u32; HUFF_SYMBOLS];
+        single0[0] = 5;
+        let l0 = build_huff_lengths(&single0);
+        assert_eq!(l0[0], 1);
+        assert_eq!(l0[256], 1);
+
+        let mut single_a = [0u32; HUFF_SYMBOLS];
+        single_a[b'A' as usize] = 5;
+        let la = build_huff_lengths(&single_a);
+        assert_eq!(la[b'A' as usize], 1);
+        assert_eq!(la[0], 1);
+
+        // Fibonacci frequencies for 20 symbols produce an unclamped Huffman depth > 15,
+        // exercising depth clamping and Kraft-sum repair.
+        let mut fib_freqs = [0u32; HUFF_SYMBOLS];
+        let (mut f0, mut f1) = (1u32, 1u32);
+        for slot in fib_freqs.iter_mut().take(20) {
+            *slot = f0;
+            let next = f0 + f1;
+            f0 = f1;
+            f1 = next;
+        }
+        let clamped = build_huff_lengths(&fib_freqs);
+        let kraft: u32 = clamped
+            .iter()
+            .filter(|&&b| b > 0)
+            .map(|&b| {
+                assert!(b as usize <= HUFF_MAX_BITS);
+                1u32 << (HUFF_MAX_BITS - b as usize)
+            })
+            .sum();
+        assert_eq!(kraft, 1u32 << HUFF_MAX_BITS);
+
+        // Compress buffer too small for XPRESS Huffman.
+        let mut tiny = [0u8; 10];
+        assert_eq!(
+            compress_buffer(
+                COMPRESSION_FORMAT_XPRESS_HUFF,
+                b"hello world",
+                &mut tiny,
+                4096
+            ),
+            Err(CompressError::BufferTooSmall)
+        );
+
+        // Truncated header (< 256 bytes) and missing initial 4 bitstream bytes.
+        let mut out = [0u8; 64];
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_XPRESS_HUFF, &[0u8; 100], &mut out, 4096),
+            Err(CompressError::BadBuffer)
+        );
+        let mut valid_hdr = [0u8; 256];
+        // Symbols 0 ('\0') and 256 (EOF) both length 1.
+        valid_hdr[0] = 0x01;
+        valid_hdr[128] = 0x01;
+        let mut short_stream = valid_hdr.to_vec();
+        short_stream.extend_from_slice(&[0u8; 2]);
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS_HUFF,
+                &short_stream,
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+
+        // Hand-craft a valid XPRESS Huffman stream with:
+        //   sym b'a' (len 2, code 00), sym 256 (EOF, len 2, code 01),
+        //   sym 256+15 (off_bits=0 => off=1, len_code=15 => extended len, len 1, code 1).
+        let mut lens = [0u8; HUFF_SYMBOLS];
+        lens[b'a' as usize] = 2;
+        lens[256] = 2;
+        lens[256 + 15] = 1;
+        let codes = build_canonical_codes(&lens);
+        let mut hdr = [0u8; 256];
+        for (i, byte) in hdr.iter_mut().enumerate() {
+            *byte = (lens[2 * i] & 0x0F) | ((lens[2 * i + 1] & 0x0F) << 4);
+        }
+
+        // Encode literal 'a' + 32-bit extended match (len_minus_3 = 20 => 23 bytes) + EOF.
+        let mut w = HuffBitWriter::new(&hdr);
+        w.write_bits(0, 0); // no-op coverage
+        w.write_bits(u32::from(codes[b'a' as usize]), 2);
+        w.write_bits(u32::from(codes[256 + 15]), 1);
+        w.write_u8(255);
+        w.write_u16(0);
+        w.write_u32(20);
+        w.write_bits(u32::from(codes[256]), 2);
+        let wire_u32 = w.finish();
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_XPRESS_HUFF, &wire_u32, &mut out, 4096),
+            Ok(24)
+        );
+        assert_eq!(&out[..24], &[b'a'; 24]);
+
+        // Same stream into a too-small dst fails with BadBuffer (match overflow).
+        let mut too_small = [0u8; 10];
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS_HUFF,
+                &wire_u32,
+                &mut too_small,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+
+        // Invalid u32 extended length (< 15) -> BadBuffer.
+        let mut w_bad_len = HuffBitWriter::new(&hdr);
+        w_bad_len.write_bits(u32::from(codes[b'a' as usize]), 2);
+        w_bad_len.write_bits(u32::from(codes[256 + 15]), 1);
+        w_bad_len.write_u8(255);
+        w_bad_len.write_u16(0);
+        w_bad_len.write_u32(5);
+        let bad_len_wire = w_bad_len.finish();
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS_HUFF,
+                &bad_len_wire,
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+
+        // Truncated u8, u16, u32 extended lengths -> BadBuffer.
+        let mut w_trunc = HuffBitWriter::new(&hdr);
+        w_trunc.write_bits(u32::from(codes[b'a' as usize]), 2);
+        w_trunc.write_bits(u32::from(codes[256 + 15]), 1);
+        let trunc_u8 = w_trunc.finish();
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_XPRESS_HUFF, &trunc_u8, &mut out, 4096),
+            Err(CompressError::BadBuffer)
+        );
+        let mut trunc_u16 = trunc_u8.clone();
+        trunc_u16.push(255);
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_XPRESS_HUFF, &trunc_u16, &mut out, 4096),
+            Err(CompressError::BadBuffer)
+        );
+        let mut trunc_u32 = trunc_u16.clone();
+        trunc_u32.extend_from_slice(&[0, 0, 1]);
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_XPRESS_HUFF, &trunc_u32, &mut out, 4096),
+            Err(CompressError::BadBuffer)
+        );
+
+        // Match before start of output (offset > out_pos) -> BadBuffer.
+        let mut w_bad_off = HuffBitWriter::new(&hdr);
+        w_bad_off.write_bits(u32::from(codes[256 + 15]), 1);
+        w_bad_off.write_u8(0);
+        let bad_off_wire = w_bad_off.finish();
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS_HUFF,
+                &bad_off_wire,
+                &mut out,
+                4096
+            ),
+            Err(CompressError::BadBuffer)
+        );
+
+        // Literal overflow into 0-byte dst (allow_prefix=false) -> BadBuffer.
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_XPRESS_HUFF, &wire_u32, &mut [], 4096),
+            Err(CompressError::BadBuffer)
+        );
+
+        // Odd-length bitstream refill (triggers the 1-byte tail branch in HuffBitReader::consume).
+        let mut w_odd = HuffBitWriter::new(&hdr);
+        for _ in 0..10 {
+            w_odd.write_bits(u32::from(codes[b'a' as usize]), 2);
+        }
+        w_odd.write_bits(u32::from(codes[256]), 2);
+        let mut odd_wire = w_odd.finish();
+        // Truncate final trailing zero padding byte so bitstream has odd length after header+4.
+        odd_wire.pop();
+        let mut odd_out = [0u8; 16];
+        assert_eq!(
+            decompress_buffer(
+                COMPRESSION_FORMAT_XPRESS_HUFF,
+                &odd_wire,
+                &mut odd_out,
+                4096
+            ),
+            Ok(10)
+        );
+        assert_eq!(&odd_out[..10], &[b'a'; 10]);
+    }
 }

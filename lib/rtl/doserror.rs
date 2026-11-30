@@ -187,4 +187,44 @@ mod tests {
             0xC000_000Du32 as i32
         );
     }
+
+    #[test]
+    fn all_security_status_codes_map_to_expected_ntstatus() {
+        let cases: &[(u32, u32)] = &[
+            (0x0009_0313, 0x0009_0313), // SEC_I_COMPLETE_NEEDED
+            (0x0009_0314, 0x0009_0314), // SEC_I_COMPLETE_AND_CONTINUE
+            (0x0009_0315, 0x0009_0315), // SEC_I_LOCAL_LOGON
+            (0x0009_0317, 0x0009_0317), // SEC_I_CONTEXT_EXPIRED
+            (0x0009_0320, 0x0009_0320), // SEC_I_INCOMPLETE_CREDENTIALS
+            (0x0009_0321, 0x0009_0321), // SEC_I_RENEGOTIATE
+            (0x8009_0303, 0xC000_00DF), // SEC_E_TARGET_UNKNOWN
+            (0x8009_0304, 0xC000_00E5), // SEC_E_INTERNAL_ERROR
+            (0x8009_0306, 0xC000_009A), // SEC_E_NOT_OWNER
+            (0x8009_0308, 0xC000_000D), // SEC_E_INVALID_TOKEN
+            (0x8009_030B, 0xC000_0022), // SEC_E_NO_IMPERSONATION
+            (0x8009_030D, 0xC000_005E), // SEC_E_UNKNOWN_CREDENTIALS
+            (0x8009_030E, 0xC000_006D), // SEC_E_NO_CREDENTIALS
+            (0x8009_030F, 0xC000_000D), // SEC_E_MESSAGE_ALTERED
+            (0x8009_0310, 0xC000_000D), // SEC_E_OUT_OF_SEQUENCE
+            (0x8009_0311, 0xC000_005E), // SEC_E_NO_AUTHENTICATING_AUTHORITY
+            (0x8009_0316, 0xC000_000D), // SEC_E_BAD_PKGID
+            (0x8009_0317, 0xC000_0193), // SEC_E_CONTEXT_EXPIRED
+            (0x8009_0318, 0xC000_0023), // SEC_E_INCOMPLETE_MESSAGE
+            (0x8009_0320, 0xC000_0023), // SEC_E_INCOMPLETE_CREDENTIALS
+            (0x8009_0322, 0xC000_006D), // SEC_E_WRONG_PRINCIPAL
+            (0x8009_0325, 0xC000_018B), // SEC_E_UNTRUSTED_ROOT
+            (0x8009_0326, 0xC000_000D), // SEC_E_ILLEGAL_MESSAGE
+            (0x8009_0327, 0xC000_006D), // SEC_E_CERT_UNKNOWN
+            (0x8009_0328, 0xC000_0193), // SEC_E_CERT_EXPIRED
+            (0x8009_0329, 0xC000_0001), // SEC_E_ENCRYPT_FAILURE
+            (0x8009_0330, 0xC000_0001), // SEC_E_DECRYPT_FAILURE
+            (0x8009_0331, 0xC000_00BB), // SEC_E_ALGORITHM_MISMATCH
+            (0x8009_0332, 0xC000_006D), // SEC_E_SECURITY_QOS_FAILED
+            (0x8009_0342, 0xC000_0022), // SEC_E_SMARTCARD_LOGON_REQUIRED
+            (0x8009_035C, 0xC000_005E), // SEC_E_NO_PA_DATA
+        ];
+        for &(sec, nt) in cases {
+            assert_eq!(map_security_error(sec as i32), nt as i32, "{sec:#010x}");
+        }
+    }
 }

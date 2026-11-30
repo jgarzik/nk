@@ -494,4 +494,120 @@ mod tests {
         assert_eq!(&ex[4..14], b"GSIH._CRS\0");
         assert_eq!(eval_input_ex(""), None);
     }
+
+    #[test]
+    fn prt_handles_64bit_addr_non_package_entries_and_invalid_sources() {
+        // 64-bit integer address (> u32::MAX) still masks slot bits [20:16].
+        let prt64 = build_prt(&[(0x0000_0001_0003_FFFF, 0, None, 21)]);
+        assert_eq!(lookup_gsi(&prt64, 3, 1), Some(21));
+
+        // Non-package top-level entry is skipped before the matching package.
+        let mut out = Vec::new();
+        out.extend_from_slice(&ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        push_int(&mut out, 0xDEAD_BEEF);
+        let mut pkg = Vec::new();
+        push_int(&mut pkg, 0x0005_FFFF);
+        push_int(&mut pkg, 0);
+        push_int(&mut pkg, 0);
+        push_int(&mut pkg, 19);
+        push_arg(&mut out, ACPI_METHOD_ARGUMENT_PACKAGE, &pkg);
+        let len = out.len() as u32;
+        out[4..8].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(lookup_gsi(&out, 5, 1), Some(19));
+
+        // Invalid Source (non-zero integer) returns None.
+        let mut bad_src = Vec::new();
+        bad_src.extend_from_slice(&ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE.to_le_bytes());
+        bad_src.extend_from_slice(&0u32.to_le_bytes());
+        bad_src.extend_from_slice(&1u32.to_le_bytes());
+        let mut pkg = Vec::new();
+        push_int(&mut pkg, 0x0003_FFFF);
+        push_int(&mut pkg, 0);
+        push_int(&mut pkg, 7); // non-zero integer Source is invalid
+        push_int(&mut pkg, 23);
+        push_arg(&mut bad_src, ACPI_METHOD_ARGUMENT_PACKAGE, &pkg);
+        let len = bad_src.len() as u32;
+        bad_src[4..8].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(lookup_route(&bad_src, 3, 1), None);
+
+        // Non-integer or wrong-size integer address fails arg_u64 cleanly.
+        for (kind, data) in [
+            (ACPI_METHOD_ARGUMENT_STRING, b"bad\0".as_slice()),
+            (ACPI_METHOD_ARGUMENT_INTEGER, &[1u8, 2u8]),
+        ] {
+            let mut bad_addr = Vec::new();
+            bad_addr.extend_from_slice(&ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE.to_le_bytes());
+            bad_addr.extend_from_slice(&0u32.to_le_bytes());
+            bad_addr.extend_from_slice(&1u32.to_le_bytes());
+            let mut pkg = Vec::new();
+            push_arg(&mut pkg, kind, data);
+            push_int(&mut pkg, 0);
+            push_int(&mut pkg, 0);
+            push_int(&mut pkg, 16);
+            push_arg(&mut bad_addr, ACPI_METHOD_ARGUMENT_PACKAGE, &pkg);
+            let len = bad_addr.len() as u32;
+            bad_addr[4..8].copy_from_slice(&len.to_le_bytes());
+            assert_eq!(lookup_route(&bad_addr, 0, 1), None);
+        }
+    }
+
+    #[test]
+    fn crs_parsing_edge_cases_and_append_routed_gsi() {
+        // count == 0 and non-buffer argument both return None.
+        let mut zero_count = Vec::new();
+        zero_count.extend_from_slice(&ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE.to_le_bytes());
+        zero_count.extend_from_slice(&12u32.to_le_bytes());
+        zero_count.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_crs_irq(&zero_count, 0), None);
+
+        let mut int_arg = Vec::new();
+        int_arg.extend_from_slice(&ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE.to_le_bytes());
+        int_arg.extend_from_slice(&20u32.to_le_bytes());
+        int_arg.extend_from_slice(&1u32.to_le_bytes());
+        push_int(&mut int_arg, 42);
+        assert_eq!(parse_crs_irq(&int_arg, 0), None);
+
+        // 2-byte Small IRQ Descriptor (0x22, no flags byte -> edge=true, active_low=false)
+        // with two bits set (IRQ 5 and IRQ 10), followed by a non-0x89 large descriptor
+        // (0x86, len=2) and a truncated 0x89 descriptor (count=2, only 1 GSI), then End Tag.
+        let tmpl = [
+            0x22, 0x20, 0x04, // Small IRQ mask = (1<<5)|(1<<10)
+            0x86, 0x02, 0x00, 0xAA, 0xBB, // Non-0x89 large descriptor, skipped
+            0x89, 0x06, 0x00, 0x0F, 0x02, 24, 0, 0, 0, // count=2, only 1 u32 present
+            0x79, 0x00, // End Tag
+        ];
+        assert_eq!(
+            parse_resource_template_irq(&tmpl, 0),
+            Some(PrtIrq {
+                gsi: 5,
+                edge: true,
+                active_low: false,
+            })
+        );
+        assert_eq!(
+            parse_resource_template_irq(&tmpl, 1),
+            Some(PrtIrq {
+                gsi: 10,
+                edge: true,
+                active_low: false,
+            })
+        );
+        // source_index=2 misses the 2-bit small IRQ and hits the truncated 0x89.
+        assert_eq!(parse_resource_template_irq(&tmpl, 2), None);
+
+        // Truncated small item and truncated large item return None.
+        assert_eq!(parse_resource_template_irq(&[0x22, 0x01], 0), None);
+        assert_eq!(
+            parse_resource_template_irq(&[0x89, 0x06, 0x00, 0x0D], 0),
+            None
+        );
+
+        // apply_routed_gsi appends when boot has no existing line interrupt.
+        let mut boot = alloc::vec![Partial::range(TYPE_MEMORY, 1, 0, 0xFEBC_0000, 0x20000)];
+        apply_routed_gsi(&mut boot, 23);
+        assert_eq!(boot.len(), 2);
+        assert_eq!(boot[1].as_interrupt(), Some((23, 0, 23, u64::MAX)));
+    }
 }

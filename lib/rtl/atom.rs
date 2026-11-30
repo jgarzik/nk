@@ -266,5 +266,41 @@ mod tests {
         assert_eq!(parse_integer_atom_str(&wide("#")), None);
         assert_eq!(parse_integer_atom_str(&wide("#12a")), None);
         assert_eq!(parse_integer_atom_str(&wide("abc")), None);
+        assert_eq!(parse_integer_atom_str(&wide("#12345678901")), None);
+    }
+
+    #[test]
+    fn pin_delete_lookup_and_query_edge_cases() {
+        let mut t = AtomTable::new();
+        assert_eq!(t.lookup(&[]), None);
+        assert_eq!(t.lookup(&wide("Missing")), None);
+        assert!(!t.pin(0));
+        assert!(t.pin(42));
+        assert!(!t.pin(MIN_STRING_ATOM));
+
+        assert_eq!(t.delete(0), DeleteResult::InvalidHandle);
+        assert_eq!(t.delete(42), DeleteResult::Deleted);
+        assert_eq!(t.delete(MIN_STRING_ATOM), DeleteResult::InvalidHandle);
+        assert!(t.query(0).is_none());
+        assert!(t.query(42).is_none());
+
+        assert!(!eq_case_insensitive(&wide("ab"), &wide("abc")));
+
+        // Add unpinned, then re-add with pinned=true to upgrade in place.
+        let a = t.add(wide("UpgradePin"), false).unwrap();
+        assert!(!t.query(a).unwrap().pinned);
+        assert_eq!(t.add(wide("upgradepin"), true).unwrap(), a);
+        assert!(t.query(a).unwrap().pinned);
+        assert_eq!(t.delete(a), DeleteResult::WasLocked);
+
+        // Pin via pin(), delete a second unpinned atom, then verify stale slot rejects pin/delete.
+        let b = t.add(wide("Second"), false).unwrap();
+        let c = t.add(wide("Third"), false).unwrap();
+        assert!(t.pin(b));
+        assert_eq!(t.delete(b), DeleteResult::WasLocked);
+        assert_eq!(t.delete(c), DeleteResult::Deleted);
+        assert_eq!(t.delete(c), DeleteResult::InvalidHandle);
+        assert!(!t.pin(c));
+        assert_eq!(t.lookup(&wide("Third")), None);
     }
 }

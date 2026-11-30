@@ -657,4 +657,130 @@ mod tests {
             Some("ntdll.dll")
         );
     }
+
+    #[test]
+    fn parser_and_resolver_edge_cases_and_malformed_blobs() {
+        // Contract without '-', entry with empty hosts (val_cnt == 0), and odd-length
+        // UTF-16 target forcing 4-byte alignment padding before the hash table.
+        let blob = build(&[
+            Entry {
+                name: "nohyphen",
+                sealed: false,
+                hosts: &[
+                    Host {
+                        alias: "",
+                        target: "a.dll", // 5 UTF-16 units = 10 bytes (not 4-byte aligned)
+                    },
+                    Host {
+                        alias: "foo.dll",
+                        target: "bar.dll",
+                    },
+                ],
+            },
+            Entry {
+                name: "api-ms-win-empty-l1-1-0",
+                sealed: true,
+                hosts: &[],
+            },
+        ]);
+        let ns = Namespace::parse(&blob).expect("valid blob");
+        assert_eq!(ns.resolve("nohyphen", None).as_deref(), Some("a.dll"));
+        // Non-matching parent (same length mismatch + different length mismatch) falls back to default.
+        assert_eq!(
+            ns.resolve("nohyphen", Some("fxx.dll")).as_deref(),
+            Some("a.dll")
+        );
+        assert_eq!(
+            ns.resolve("nohyphen", Some("longer.dll")).as_deref(),
+            Some("a.dll")
+        );
+        // Entry with zero value entries resolves to None.
+        assert_eq!(ns.resolve("api-ms-win-empty-l1-1-0", None), None);
+
+        // resolve_default with non-matching parent falls back to default host.
+        assert_eq!(
+            resolve_default(
+                "api-ms-win-core-processthreads-l1-1-4.dll",
+                Some("unrelated.dll")
+            ),
+            Resolution::Host("kernel32.dll")
+        );
+
+        // Namespace::parse rejects short header, wrong version, and truncated size.
+        assert!(Namespace::parse(&[0u8; HEADER_SIZE - 1]).is_none());
+        let mut bad_ver = blob.clone();
+        write_u32(&mut bad_ver, 0, VERSION + 1);
+        assert!(Namespace::parse(&bad_ver).is_none());
+        let mut bad_size = blob.clone();
+        write_u32(&mut bad_size, 4, (blob.len() + 4) as u32);
+        assert!(Namespace::parse(&bad_size).is_none());
+
+        // Hash collision probe: set hash_factor = 0 and hash = 0 for two entries so
+        // binary search scans past the non-matching first entry to find the second.
+        let mut collide = build(&[
+            Entry {
+                name: "api-ms-win-aaa-l1-1-0",
+                sealed: true,
+                hosts: &[Host {
+                    alias: "",
+                    target: "first.dll",
+                }],
+            },
+            Entry {
+                name: "api-ms-win-bbb-l1-1-0",
+                sealed: true,
+                hosts: &[Host {
+                    alias: "",
+                    target: "second.dll",
+                }],
+            },
+        ]);
+        let h_off = u32::from_le_bytes(collide[20..24].try_into().unwrap()) as usize;
+        write_u32(&mut collide, 24, 0); // hash_factor = 0 -> all hashes equal last char!
+        let h_a = hash_name("api-ms-win-aaa-l1-1-0", 0);
+        write_u32(&mut collide, h_off, h_a);
+        write_u32(&mut collide, h_off + 4, 0);
+        write_u32(&mut collide, h_off + 8, h_a);
+        write_u32(&mut collide, h_off + 12, 1);
+        let ns_col = Namespace::parse(&collide).unwrap();
+        assert_eq!(
+            ns_col.resolve("api-ms-win-bbb-l1-1-0", None).as_deref(),
+            Some("second.dll")
+        );
+        // Unmatched name with same hash scans both entries and returns None.
+        assert_eq!(ns_col.resolve("api-ms-win-ccc-l1-1-0", None), None);
+
+        // Corrupted entry offsets/lengths: OOB name offset, odd name length, odd target length.
+        let mut oob_name = blob.clone();
+        write_u32(&mut oob_name, HEADER_SIZE + 4, (blob.len() + 8) as u32);
+        assert_eq!(
+            Namespace::parse(&oob_name)
+                .unwrap()
+                .resolve("nohyphen", None),
+            None
+        );
+
+        let mut odd_name = blob.clone();
+        write_u32(&mut odd_name, HEADER_SIZE + 12, 3); // odd hashed_len
+        assert_eq!(
+            Namespace::parse(&odd_name)
+                .unwrap()
+                .resolve("nohyphen", None),
+            None
+        );
+
+        let mut odd_target = blob.clone();
+        let val_off = u32::from_le_bytes(
+            odd_target[HEADER_SIZE + 16..HEADER_SIZE + 20]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        write_u32(&mut odd_target, val_off + 16, 3); // odd target_len
+        assert_eq!(
+            Namespace::parse(&odd_target)
+                .unwrap()
+                .resolve("nohyphen", None),
+            None
+        );
+    }
 }

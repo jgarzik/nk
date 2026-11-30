@@ -1,0 +1,6 @@
+# arm64 EL0 svc dispatch drops the syscall return value instead of writing x0.
+scenario: aarch64
+fails: user.stub
+file: kernel/arch/aarch64/user.rs
+replace:         frame.x[0] = ret_x0;
+with:         frame.x[0] = 0;

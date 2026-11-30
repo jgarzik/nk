@@ -642,5 +642,68 @@ mod tests {
         );
         assert!(parse_ipv6_ex(&w("[fe80::1")).is_none());
         assert!(parse_ipv6_ex(&w("fe80::1%")).is_none());
+        assert!(parse_ipv6_ex(&w("")).is_none());
+        assert!(parse_ipv6_ex(&w("[::1]junk")).is_none());
+        assert!(parse_ipv6_ex(&w("fe80::1/64")).is_none());
+        assert!(parse_ipv4_ex(&w("10.0.2.15:"), true).is_none());
+        assert_eq!(
+            parse_ipv4_ex(&w("10.0.2.15:0x1f90"), true),
+            Some(([10, 0, 2, 15], 8080u16.to_be()))
+        );
+        assert!(parse_ipv4_ex(&w("10.0.2.15:80a"), true).is_none());
+    }
+
+    #[test]
+    fn ipv4_ipv6_and_altitude_edge_cases() {
+        // IPv4: empty, trailing dot, uppercase hex, bad octal digit, overflow, 3-part, 2/3/4-part range errors.
+        assert!(parse_ipv4(&w(""), true).is_err());
+        assert!(parse_ipv4(&w("1.2.3.4."), true).is_err());
+        assert_eq!(
+            parse_ipv4(&w("0xAB.0.0.1"), false),
+            Ok(([0xAB, 0, 0, 1], 10))
+        );
+        assert!(parse_ipv4(&w("08.0.0.1"), false).is_err());
+        assert!(parse_ipv4(&w("4294967296"), false).is_err());
+        assert!(parse_ipv4(&w("0x"), false).is_err());
+        assert!(parse_ipv4(&w("256.1"), false).is_err());
+        assert!(parse_ipv4(&w("1.16777216"), false).is_err());
+        assert_eq!(parse_ipv4(&w("10.1.258"), false), Ok(([10, 1, 1, 2], 8)));
+        assert!(parse_ipv4(&w("10.1.70000"), false).is_err());
+        assert!(parse_ipv4(&w("256.0.0.1"), true).is_err());
+
+        // IPv6: leading single colon, full embedded IPv4 (no ::), uppercase hex,
+        // :: followed by non-hex, bad group, >4 hex digits, double ::, 8 groups + ':',
+        // trailing single ':', wrong group count.
+        assert_eq!(parse_ipv6(&w(":1::2")), Err(0));
+        assert_eq!(
+            parse_ipv6(&w("0:0:0:0:0:ffff:10.0.2.15")),
+            Ok(([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 2, 15], 24))
+        );
+        assert_eq!(
+            parse_ipv6(&w("FE80::ABCD")),
+            Ok((
+                [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xab, 0xcd],
+                10
+            ))
+        );
+        assert_eq!(parse_ipv6(&w("::/64")), Ok(([0; 16], 2)));
+        assert!(parse_ipv6(&w("1:g")).is_err());
+        assert!(parse_ipv6(&w("12345::1")).is_err());
+        assert!(parse_ipv6(&w("1::2::3")).is_err());
+        assert!(parse_ipv6(&w("1:2:")).is_err());
+        assert!(parse_ipv6(&w("1:2:3")).is_err());
+        assert!(parse_ipv6(&w("1:2:3:4:5:6:7::8")).is_err());
+        // 8 full groups stop at trailing ':'.
+        let full = "1:2:3:4:5:6:7:8:9";
+        let (addr, used) = parse_ipv6(&w(full)).unwrap();
+        assert_eq!(used, 15);
+        assert_eq!(addr[15], 8);
+        let (addr2, used2) = parse_ipv6(&w("1:2:3:4:5:6:7:8/64")).unwrap();
+        assert_eq!(used2, 15);
+        assert_eq!(addr2, addr);
+
+        // Altitudes with equal integer length but different digits.
+        assert_eq!(compare_altitudes(&w("310000"), &w("320000")), -1);
+        assert_eq!(compare_altitudes(&w("320000"), &w("310000")), 1);
     }
 }

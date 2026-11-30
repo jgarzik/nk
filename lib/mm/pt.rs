@@ -859,4 +859,51 @@ mod tests {
         assert_ne!(urx & (1 << 53), 0, "PXN set on user RX");
         assert_eq!(urx & (1 << 54), 0, "UXN clear on user RX");
     }
+
+    #[test]
+    fn executable_cow_clean_and_leaf_table_edge_cases() {
+        let x = X86_64;
+        assert!(x.executable(x.leaf(0x5000, 0, Prot::RX)));
+        assert!(!x.executable(x.leaf(0x5000, 0, Prot::RW)));
+        assert!(x.executable(x.leaf(0x5000, 0, Prot::USER_RX)));
+        assert!(!x.executable(x.leaf(0x5000, 0, Prot::USER_RO)));
+        assert_eq!(x.cow_bit(), crate::pte::X64_COW_BIT);
+
+        let a = ARM;
+        assert!(a.executable(a.leaf(0x5000, 0, Prot::RX)));
+        assert!(!a.executable(a.leaf(0x5000, 0, Prot::RW)));
+        assert!(a.executable(a.leaf(0x5000, 0, Prot::USER_RX)));
+        assert!(!a.executable(a.leaf(0x5000, 0, Prot::USER_RW)));
+        assert_eq!(a.cow_bit(), crate::pte::ARM64_COW_BIT);
+        let arm_rw = a.leaf(0x5000, 0, Prot::RW);
+        assert_eq!(a.clean(arm_rw), arm_rw);
+        assert_eq!(a.user_table_bit(), 0);
+        assert_eq!(a.global_bit(), 0);
+
+        // leaf_table_for upgrades existing kernel tables to user on x86-64,
+        // and rejects mapping through a 2 MiB block leaf.
+        let mut m = Mem::default();
+        let root = m.root();
+        map(&mut m, &X86_64, root, 0x1_0000, 0x2_0000, 0, Prot::RW).unwrap();
+        let l0 = leaf_table_for(&mut m, &X86_64, root, 0x1_0000, true).unwrap();
+        assert_ne!(l0, 0);
+        assert_ne!(m.read(root, 0) & (1 << 2), 0);
+
+        // 2 MiB block rejects leaf_table_for and unmap(4 KiB).
+        map(&mut m, &X86_64, root, 0x40_0000, 0x40_0000, 1, Prot::RW).unwrap();
+        assert_eq!(
+            leaf_table_for(&mut m, &X86_64, root, 0x40_1000, false),
+            Err(MapError::AlreadyMapped)
+        );
+        assert_eq!(unmap(&mut m, &X86_64, root, 0x40_1000), None);
+        // Unmapping an address whose intermediate table doesn't exist returns None.
+        assert_eq!(unmap(&mut m, &X86_64, root, 0x8000_0000), None);
+
+        // ARM user mapping under an existing low-half kernel mapping exercises default Arch hooks.
+        let mut am = Mem::default();
+        let aroot = am.root();
+        map(&mut am, &ARM, aroot, 0x1_0000, 0x2_0000, 0, Prot::RW).unwrap();
+        map(&mut am, &ARM, aroot, 0x1_1000, 0x2_1000, 0, Prot::USER_RW).unwrap();
+        assert_eq!(translate(&am, &ARM, aroot, 0x1_1000), Some(0x2_1000));
+    }
 }

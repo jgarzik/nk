@@ -176,7 +176,7 @@ mod tests {
         let mut p0: [u8; 4096] = image[0..4096].try_into().unwrap();
         let mut p1: [u8; 4096] = image[4096..8192].try_into().unwrap();
 
-        let reader = |rva: u32, dst: &mut [u8]| -> bool {
+        let mut reader = |rva: u32, dst: &mut [u8]| -> bool {
             let s = rva as usize;
             if s + dst.len() > image.len() {
                 return false;
@@ -185,8 +185,22 @@ mod tests {
             true
         };
 
-        apply_page_relocs(&relocs, 0x0000, delta2, &mut p0, reader).unwrap();
-        apply_page_relocs(&relocs, 0x1000, delta2, &mut p1, reader).unwrap();
+        apply_page_relocs(
+            &relocs,
+            0x0000,
+            delta2,
+            &mut p0,
+            &mut reader as &mut dyn FnMut(u32, &mut [u8]) -> bool,
+        )
+        .unwrap();
+        apply_page_relocs(
+            &relocs,
+            0x1000,
+            delta2,
+            &mut p1,
+            &mut reader as &mut dyn FnMut(u32, &mut [u8]) -> bool,
+        )
+        .unwrap();
 
         let got_in = u64::from_le_bytes(p0[0x10..0x18].try_into().unwrap());
         assert_eq!(got_in, 0x0000_0001_4000_1234u64.wrapping_add(delta2));
@@ -198,5 +212,139 @@ mod tests {
 
         let got_hl = u32::from_le_bytes(p1[0x20..0x24].try_into().unwrap());
         assert_eq!(got_hl, 0x1000_0050u32.wrapping_add(delta2 as u32));
+        // Out-of-bounds read returns false.
+        let mut tmp = [0u8; 8];
+        assert!(!reader(8190, &mut tmp));
+    }
+
+    #[test]
+    fn cross_page_highlow_and_edge_cases() {
+        let mut fail_read = |_: u32, _: &mut [u8]| false;
+
+        // Helper bounds checks.
+        assert_eq!(u16_le(&[1], 0), None);
+        assert_eq!(u16_le(&[1, 2], usize::MAX), None);
+        assert_eq!(u32_le(&[1, 2, 3], 0), None);
+        assert_eq!(u32_le(&[1, 2, 3, 4], usize::MAX), None);
+
+        // Zero delta or empty relocs is a no-op.
+        let mut page = [0xAAu8; 4096];
+        apply_page_relocs(
+            &[],
+            0,
+            0x1000,
+            &mut page,
+            &mut fail_read as &mut dyn FnMut(u32, &mut [u8]) -> bool,
+        )
+        .unwrap();
+        apply_page_relocs(
+            &[1, 2, 3, 4],
+            0,
+            0,
+            &mut page,
+            &mut fail_read as &mut dyn FnMut(u32, &mut [u8]) -> bool,
+        )
+        .unwrap();
+        assert_eq!(page[0], 0xAA);
+
+        // Zero block_size terminates cleanly.
+        let zero_term = [0u8; 8];
+        apply_page_relocs(
+            &zero_term,
+            0,
+            0x1000,
+            &mut page,
+            &mut fail_read as &mut dyn FnMut(u32, &mut [u8]) -> bool,
+        )
+        .unwrap();
+
+        // Malformed blocks: size < 8 or size exceeding buffer.
+        let mut bad_small = alloc::vec::Vec::new();
+        bad_small.extend_from_slice(&0u32.to_le_bytes());
+        bad_small.extend_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            apply_page_relocs(
+                &bad_small,
+                0,
+                0x1000,
+                &mut page,
+                &mut fail_read as &mut dyn FnMut(u32, &mut [u8]) -> bool,
+            ),
+            Err(RelocError::MalformedBlock)
+        );
+        let mut bad_trunc = alloc::vec::Vec::new();
+        bad_trunc.extend_from_slice(&0u32.to_le_bytes());
+        bad_trunc.extend_from_slice(&16u32.to_le_bytes());
+        assert_eq!(
+            apply_page_relocs(
+                &bad_trunc,
+                0,
+                0x1000,
+                &mut page,
+                &mut fail_read as &mut dyn FnMut(u32, &mut [u8]) -> bool,
+            ),
+            Err(RelocError::MalformedBlock)
+        );
+
+        // Unsupported relocation type returns UnsupportedType.
+        let mut unsupported = alloc::vec::Vec::new();
+        push_block(&mut unsupported, 0x0000, &[(5u16 << 12) | 0x004]);
+        assert_eq!(
+            apply_page_relocs(
+                &unsupported,
+                0,
+                0x1000,
+                &mut page,
+                &mut fail_read as &mut dyn FnMut(u32, &mut [u8]) -> bool,
+            ),
+            Err(RelocError::UnsupportedType(5))
+        );
+
+        // Cross-page HIGHLOW straddling 0x0FFE..0x1002 + ReadFailed when reader fails.
+        let mut image = alloc::vec![0u8; 8192];
+        let orig_hl: u32 = 0x1234_FFFF;
+        image[0x0FFE..0x1002].copy_from_slice(&orig_hl.to_le_bytes());
+        let mut hl_relocs = alloc::vec::Vec::new();
+        push_block(&mut hl_relocs, 0x0000, &[(REL_HIGHLOW << 12) | 0xFFE]);
+
+        let mut p0: [u8; 4096] = image[0..4096].try_into().unwrap();
+        let mut p1: [u8; 4096] = image[4096..8192].try_into().unwrap();
+        assert_eq!(
+            apply_page_relocs(
+                &hl_relocs,
+                0x0000,
+                0x0001_0002,
+                &mut p0,
+                &mut fail_read as &mut dyn FnMut(u32, &mut [u8]) -> bool,
+            ),
+            Err(RelocError::ReadFailed)
+        );
+
+        let mut reader = |rva: u32, dst: &mut [u8]| -> bool {
+            let s = rva as usize;
+            dst.copy_from_slice(&image[s..s + dst.len()]);
+            true
+        };
+        apply_page_relocs(
+            &hl_relocs,
+            0x0000,
+            0x0001_0002,
+            &mut p0,
+            &mut reader as &mut dyn FnMut(u32, &mut [u8]) -> bool,
+        )
+        .unwrap();
+        apply_page_relocs(
+            &hl_relocs,
+            0x1000,
+            0x0001_0002,
+            &mut p1,
+            &mut reader as &mut dyn FnMut(u32, &mut [u8]) -> bool,
+        )
+        .unwrap();
+        let joined = [p0[0xFFE], p0[0xFFF], p1[0x000], p1[0x001]];
+        assert_eq!(
+            u32::from_le_bytes(joined),
+            orig_hl.wrapping_add(0x0001_0002)
+        );
     }
 }

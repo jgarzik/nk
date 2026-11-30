@@ -880,4 +880,529 @@ mod tests {
         assert!(!m.is_breaking());
         assert!(!m.has_any());
     }
+
+    #[test]
+    fn request_validation_conflicts_and_shared_breaks_exclusive() {
+        let mut m = OplockMachine::new();
+        let key_a = [0x11; 16];
+        let key_b = [0x22; 16];
+
+        // Invalid granular level rejected.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 1,
+                file_id: 1,
+                process_id: 10,
+                key: None,
+                kind: OplockKind::Granular(LEVEL_HANDLE),
+                open_count: 1,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Rejected(RejectReason::InvalidParameter)
+        );
+
+        // Grant exclusive Level1 on file_id 1 with key_a.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 1,
+                file_id: 1,
+                process_id: 10,
+                key: Some(key_a),
+                kind: OplockKind::Level1,
+                open_count: 1,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Granted
+        );
+        assert!(m.has_process(10));
+        assert!(!m.has_process(99));
+
+        // Same file_id requesting again while unbroken -> InvalidProtocol.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 2,
+                file_id: 1,
+                process_id: 10,
+                key: Some(key_a),
+                kind: OplockKind::Level2,
+                open_count: 1,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Rejected(RejectReason::InvalidProtocol)
+        );
+
+        // Different file_id requesting exclusive while another holder exists -> NotGranted.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 3,
+                file_id: 2,
+                process_id: 20,
+                key: Some(key_a),
+                kind: OplockKind::Granular(LEVEL_RW),
+                open_count: 2,
+                all_keys_match: true,
+            }),
+            RequestOutcome::Rejected(RejectReason::NotGranted)
+        );
+
+        // Shared request with matching oplock key -> NotGranted.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 4,
+                file_id: 2,
+                process_id: 20,
+                key: Some(key_a),
+                kind: OplockKind::Granular(LEVEL_R),
+                open_count: 2,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Rejected(RejectReason::NotGranted)
+        );
+
+        // Shared request with different key breaks exclusive holder down to LEVEL_R.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 5,
+                file_id: 3,
+                process_id: 30,
+                key: Some(key_b),
+                kind: OplockKind::Level2,
+                open_count: 2,
+                all_keys_match: false,
+            }),
+            RequestOutcome::BreakNeeded {
+                breaks: alloc::vec![BreakCompletion {
+                    id: 1,
+                    original_level: LEVEL_RW,
+                    new_level: LEVEL_R,
+                    granular: false,
+                    ack_required: true,
+                    handle_closed: false,
+                }],
+                must_wait: true,
+            }
+        );
+
+        // Second shared request while exclusive is already breaking waits without duplicate break.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 6,
+                file_id: 4,
+                process_id: 40,
+                key: None,
+                kind: OplockKind::Granular(LEVEL_R),
+                open_count: 3,
+                all_keys_match: false,
+            }),
+            RequestOutcome::BreakNeeded {
+                breaks: alloc::vec![],
+                must_wait: true,
+            }
+        );
+    }
+
+    #[test]
+    fn acknowledge_protocol_errors_and_completion_paths() {
+        let mut m = OplockMachine::new();
+        // Ack with no breaking holder -> InvalidProtocol.
+        assert_eq!(
+            m.acknowledge(1, AckKind::LegacyAck),
+            AckOutcome::InvalidProtocol
+        );
+        // set_holder_id on unknown file_id is a no-op.
+        m.set_holder_id(999, 123);
+
+        // Legacy holder broken to None: GranularAck rejected, LegacyAck completes to None.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 1,
+                file_id: 10,
+                process_id: 1,
+                key: None,
+                kind: OplockKind::Level1,
+                open_count: 1,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Granted
+        );
+        let _ = m.check(CheckOp::Write, 20, None, 0);
+        assert_eq!(
+            m.acknowledge(
+                10,
+                AckKind::GranularAck {
+                    new_id: 2,
+                    requested_level: LEVEL_R,
+                    complete_on_close: false,
+                }
+            ),
+            AckOutcome::InvalidProtocol
+        );
+        assert_eq!(
+            m.acknowledge(10, AckKind::LegacyAck),
+            AckOutcome::CompletedToNone { wake_waiters: true }
+        );
+        assert!(!m.has_any());
+
+        // LegacyAckNo2 and LegacyClosePending drop directly to None.
+        for ack_kind in [AckKind::LegacyAckNo2, AckKind::LegacyClosePending] {
+            assert_eq!(
+                m.request(RequestParams {
+                    id: 10,
+                    file_id: 10,
+                    process_id: 1,
+                    key: None,
+                    kind: OplockKind::Batch,
+                    open_count: 1,
+                    all_keys_match: false,
+                }),
+                RequestOutcome::Granted
+            );
+            let _ = m.check(CheckOp::Read, 20, None, 0);
+            assert_eq!(
+                m.acknowledge(10, ack_kind),
+                AckOutcome::CompletedToNone { wake_waiters: true }
+            );
+            assert!(!m.has_any());
+        }
+
+        // Granular holder: LegacyAck rejected; GranularAck to LEVEL_NONE completes to None.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 20,
+                file_id: 11,
+                process_id: 2,
+                key: None,
+                kind: OplockKind::Granular(LEVEL_RWH),
+                open_count: 1,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Granted
+        );
+        let _ = m.check(CheckOp::BreakToNone, 22, None, 0);
+        assert_eq!(
+            m.acknowledge(11, AckKind::LegacyAck),
+            AckOutcome::InvalidProtocol
+        );
+        assert_eq!(
+            m.acknowledge(
+                11,
+                AckKind::GranularAck {
+                    new_id: 21,
+                    requested_level: LEVEL_R,
+                    complete_on_close: true,
+                }
+            ),
+            AckOutcome::CompletedToNone { wake_waiters: true }
+        );
+    }
+
+    #[test]
+    fn check_ops_cleanup_ignore_keys_tightening_and_uninitialize() {
+        let mut m = OplockMachine::new();
+        let key_a = [0xAA; 16];
+
+        // Empty machine proceeds immediately.
+        assert_eq!(m.check(CheckOp::Write, 1, None, 0), CheckOutcome::Proceed);
+
+        // Granular RWH: FLAG_OPLOCK_KEY_CHECK_ONLY proceeds; Read breaks RWH -> RH;
+        // Write while already breaking tightens target from RH to NONE.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 1,
+                file_id: 1,
+                process_id: 1,
+                key: Some(key_a),
+                kind: OplockKind::Granular(LEVEL_RWH),
+                open_count: 1,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Granted
+        );
+        assert_eq!(
+            m.check(CheckOp::Write, 2, None, FLAG_OPLOCK_KEY_CHECK_ONLY),
+            CheckOutcome::Proceed
+        );
+        assert_eq!(
+            m.check(CheckOp::Read, 2, None, 0),
+            CheckOutcome::Broken {
+                breaks: alloc::vec![BreakCompletion {
+                    id: 1,
+                    original_level: LEVEL_RWH,
+                    new_level: LEVEL_RH,
+                    granular: true,
+                    ack_required: true,
+                    handle_closed: false,
+                }],
+                must_wait: true,
+                complete_if_oplocked: false,
+            }
+        );
+        // Tightening break while already breaking produces empty breaks + must_wait.
+        assert_eq!(
+            m.check(CheckOp::Write, 3, None, 0),
+            CheckOutcome::Broken {
+                breaks: alloc::vec![],
+                must_wait: true,
+                complete_if_oplocked: false,
+            }
+        );
+        // Acking with LEVEL_RH now yields CompletedToNone because target was tightened to NONE.
+        assert_eq!(
+            m.acknowledge(
+                1,
+                AckKind::GranularAck {
+                    new_id: 2,
+                    requested_level: LEVEL_RH,
+                    complete_on_close: false,
+                }
+            ),
+            AckOutcome::CompletedToNone { wake_waiters: true }
+        );
+
+        // Create variants: overwrite/supersede, share_conflict/write_or_delete, and read-only create.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 10,
+                file_id: 1,
+                process_id: 1,
+                key: Some(key_a),
+                kind: OplockKind::Batch,
+                open_count: 1,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Granted
+        );
+        // Non-conflicting read create on Batch breaks to LEVEL_R even with same key when IGNORE_OPLOCK_KEYS is set.
+        assert_eq!(
+            m.check(
+                CheckOp::Create {
+                    is_write_or_delete: false,
+                    is_overwrite_or_supersede: false,
+                    is_share_conflict: false,
+                },
+                1,
+                Some(key_a),
+                FLAG_IGNORE_OPLOCK_KEYS,
+            ),
+            CheckOutcome::Broken {
+                breaks: alloc::vec![BreakCompletion {
+                    id: 10,
+                    original_level: LEVEL_RWH,
+                    new_level: LEVEL_R,
+                    granular: false,
+                    ack_required: true,
+                    handle_closed: false,
+                }],
+                must_wait: true,
+                complete_if_oplocked: false,
+            }
+        );
+        // Cleanup on a breaking holder removes it without emitting a duplicate break completion.
+        assert_eq!(m.check(CheckOp::Cleanup, 1, None, 0), CheckOutcome::Proceed);
+        assert!(!m.has_any());
+
+        // Test Create on Granular(RWH): read create -> RH; share conflict -> R; overwrite -> NONE.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 11,
+                file_id: 1,
+                process_id: 1,
+                key: None,
+                kind: OplockKind::Granular(LEVEL_RWH),
+                open_count: 1,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Granted
+        );
+        assert_eq!(
+            m.check(
+                CheckOp::Create {
+                    is_write_or_delete: false,
+                    is_overwrite_or_supersede: false,
+                    is_share_conflict: false,
+                },
+                2,
+                None,
+                0,
+            ),
+            CheckOutcome::Broken {
+                breaks: alloc::vec![BreakCompletion {
+                    id: 11,
+                    original_level: LEVEL_RWH,
+                    new_level: LEVEL_RH,
+                    granular: true,
+                    ack_required: true,
+                    handle_closed: false,
+                }],
+                must_wait: true,
+                complete_if_oplocked: false,
+            }
+        );
+        assert_eq!(
+            m.acknowledge(
+                1,
+                AckKind::GranularAck {
+                    new_id: 12,
+                    requested_level: LEVEL_RH,
+                    complete_on_close: false,
+                }
+            ),
+            AckOutcome::ContinuedWithLevel {
+                new_level: LEVEL_RH,
+                wake_waiters: true,
+            }
+        );
+        // Read-only create does not break RH -> Proceed.
+        assert_eq!(
+            m.check(
+                CheckOp::Create {
+                    is_write_or_delete: false,
+                    is_overwrite_or_supersede: false,
+                    is_share_conflict: false,
+                },
+                2,
+                None,
+                0,
+            ),
+            CheckOutcome::Proceed
+        );
+        // Share-conflict create strips H -> R.
+        assert_eq!(
+            m.check(
+                CheckOp::Create {
+                    is_write_or_delete: false,
+                    is_overwrite_or_supersede: false,
+                    is_share_conflict: true,
+                },
+                2,
+                None,
+                0,
+            ),
+            CheckOutcome::Broken {
+                breaks: alloc::vec![BreakCompletion {
+                    id: 12,
+                    original_level: LEVEL_RH,
+                    new_level: LEVEL_R,
+                    granular: true,
+                    ack_required: true,
+                    handle_closed: false,
+                }],
+                must_wait: true,
+                complete_if_oplocked: false,
+            }
+        );
+        assert_eq!(
+            m.acknowledge(
+                1,
+                AckKind::GranularAck {
+                    new_id: 13,
+                    requested_level: LEVEL_R,
+                    complete_on_close: false,
+                }
+            ),
+            AckOutcome::ContinuedWithLevel {
+                new_level: LEVEL_R,
+                wake_waiters: true,
+            }
+        );
+        // RenameOrDelete does not break pure R, whereas overwrite create breaks R -> NONE.
+        assert_eq!(
+            m.check(CheckOp::RenameOrDelete, 2, None, 0),
+            CheckOutcome::Proceed
+        );
+        assert_eq!(
+            m.check(
+                CheckOp::Create {
+                    is_write_or_delete: false,
+                    is_overwrite_or_supersede: true,
+                    is_share_conflict: false,
+                },
+                2,
+                None,
+                0,
+            ),
+            CheckOutcome::Broken {
+                breaks: alloc::vec![BreakCompletion {
+                    id: 13,
+                    original_level: LEVEL_R,
+                    new_level: LEVEL_NONE,
+                    granular: true,
+                    ack_required: false,
+                    handle_closed: false,
+                }],
+                must_wait: false,
+                complete_if_oplocked: false,
+            }
+        );
+
+        // Two shared RH holders: RenameOrDelete breaks non-matching, Cleanup removes own,
+        // and uninitialize drains remaining unbroken holders.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 30,
+                file_id: 10,
+                process_id: 1,
+                key: None,
+                kind: OplockKind::Granular(LEVEL_RH),
+                open_count: 2,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Granted
+        );
+        assert_eq!(
+            m.request(RequestParams {
+                id: 31,
+                file_id: 20,
+                process_id: 2,
+                key: None,
+                kind: OplockKind::Granular(LEVEL_RH),
+                open_count: 2,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Granted
+        );
+        // Cleanup of file_id 20 skips file_id 10 and returns handle_closed completion for 20.
+        assert_eq!(
+            m.check(CheckOp::Cleanup, 20, None, 0),
+            CheckOutcome::Broken {
+                breaks: alloc::vec![BreakCompletion {
+                    id: 31,
+                    original_level: LEVEL_RH,
+                    new_level: LEVEL_NONE,
+                    granular: true,
+                    ack_required: false,
+                    handle_closed: true,
+                }],
+                must_wait: false,
+                complete_if_oplocked: false,
+            }
+        );
+        // Add another RH holder, break file_id 10 via RenameOrDelete, then uninitialize.
+        assert_eq!(
+            m.request(RequestParams {
+                id: 32,
+                file_id: 30,
+                process_id: 3,
+                key: None,
+                kind: OplockKind::Granular(LEVEL_RH),
+                open_count: 2,
+                all_keys_match: false,
+            }),
+            RequestOutcome::Granted
+        );
+        let _ = m.check(CheckOp::RenameOrDelete, 30, None, 0);
+        // file_id 10 is breaking, file_id 30 is unbroken -> uninitialize only emits completion for 30.
+        assert_eq!(
+            m.uninitialize(),
+            alloc::vec![BreakCompletion {
+                id: 32,
+                original_level: LEVEL_RH,
+                new_level: LEVEL_NONE,
+                granular: true,
+                ack_required: false,
+                handle_closed: true,
+            }]
+        );
+        assert!(!m.has_any());
+    }
 }

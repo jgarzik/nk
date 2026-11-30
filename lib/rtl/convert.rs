@@ -657,5 +657,29 @@ mod tests {
         assert_eq!(unicode_to_int64(&w("0o755"), 0), Some((0o755, 5)));
         assert_eq!(unicode_to_int64(&w("100"), 16), Some((0x100, 3)));
         assert!(unicode_to_int64(&w("10"), 7).is_none());
+        // Base 0 decimal (with and without leading zero), uppercase hex, invalid digit stop, empty/space.
+        assert_eq!(unicode_to_int64(&w("017"), 0), Some((17, 3)));
+        assert_eq!(unicode_to_int64(&w("42"), 0), Some((42, 2)));
+        assert_eq!(unicode_to_int64(&w("0XABCD"), 0), Some((0xABCD, 6)));
+        assert_eq!(unicode_to_int64(&w("0b102"), 0), Some((2, 4)));
+        assert_eq!(unicode_to_int64(&w("   "), 10), Some((0, 3)));
+    }
+
+    #[test]
+    fn int64_text_formats_all_valid_bases_and_rejects_invalid() {
+        let fmt = |v: u64, base: u32| {
+            int64_text(v, base).map(|(buf, len)| String::from_utf8(buf[..len].to_vec()).unwrap())
+        };
+        assert_eq!(fmt(0, 0).as_deref(), Some("0"));
+        assert_eq!(fmt(123456789012345, 10).as_deref(), Some("123456789012345"));
+        assert_eq!(
+            fmt(0xDEAD_BEEF_CAFE_BABE, 16).as_deref(),
+            Some("DEADBEEFCAFEBABE")
+        );
+        assert_eq!(fmt(0o76543210, 8).as_deref(), Some("76543210"));
+        assert_eq!(fmt(u64::MAX, 2).as_deref(), Some("1".repeat(64).as_str()));
+        for bad in [1, 3, 7, 9, 36] {
+            assert_eq!(int64_text(42, bad), None);
+        }
     }
 }

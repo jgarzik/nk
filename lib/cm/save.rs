@@ -605,4 +605,45 @@ mod tests {
         snapshot_tree(&h2, sys2, 0, &mut s2);
         assert_eq!(s1, s2);
     }
+
+    #[test]
+    fn save_handles_edge_cases_and_errors() {
+        // Deleted root converts Tree Error into SaveError::Tree.
+        let mut h = Hive::new();
+        let root = h.root().unwrap();
+        let (gone, _) = h.create(root, &w("Gone")).unwrap();
+        h.delete(gone).unwrap();
+        assert_eq!(save(&h, gone, 1), Err(SaveError::Tree(Error::Deleted)));
+
+        // Sequence 0 defaults to 1, multiple distinct + shared SDs link properly,
+        // and non-Latin1 key/value names round-trip cleanly.
+        let (mnt, _) = h.create(root, &w("Mount")).unwrap();
+        let (a, _) = h.create(mnt, &w("Alpha")).unwrap();
+        let (b, _) = h.create(mnt, &w("\u{03B1}\u{03B2}")).unwrap();
+        let (c, _) = h.create(mnt, &w("Gamma")).unwrap();
+        h.set_security(a, &[1, 2, 3, 4]).unwrap();
+        h.set_security(b, &[5, 6, 7, 8]).unwrap();
+        h.set_security(c, &[1, 2, 3, 4]).unwrap();
+        h.set_value(b, &w("\u{043A}\u{043B}"), 4, &9u32.to_le_bytes())
+            .unwrap();
+        let saved = save(&h, mnt, 0).unwrap();
+        assert_eq!(u32::from_le_bytes(saved[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(saved[8..12].try_into().unwrap()), 1);
+        assert!(Regf::parse(&saved).is_ok());
+
+        // Empty subkey list yields NIL.
+        let mut bb = BinBuilder::new().unwrap();
+        assert_eq!(write_subkey_index(&mut bb, &[]), Ok(NIL));
+
+        // Exceeding MAX_DEPTH returns SaveError::TooLarge.
+        let mut deep = Hive::new();
+        let dr = deep.root().unwrap();
+        let (top, _) = deep.create(dr, &w("Top")).unwrap();
+        let mut cur = top;
+        for _ in 0..=MAX_DEPTH {
+            let (next, _) = deep.create(cur, &w("N")).unwrap();
+            cur = next;
+        }
+        assert_eq!(save(&deep, top, 1), Err(SaveError::TooLarge));
+    }
 }
