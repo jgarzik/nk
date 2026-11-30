@@ -199,12 +199,25 @@ What needs no file, lock or page lives in `lib/cc`, tested on the host:
   A purge that collides with I/O in progress fails rather than waiting
   and trying again. **`CcCoherencyFlushAndPurgeCache`** flushes, then
   purges unless told not to; a refused purge makes the status
-  `STATUS_CACHE_PAGE_LOCKED`. NK maps files in no user view, so there is
-  no user view's dirt to gather.
-- **`CcZeroData`** zeroes through the cache, reading no page it zeroes
-  whole, and marks the range dirty. Zeroing a file that is not cached
-  (on disk, `MmZeroPageWrite`) is not built and stops the system by
-  name.
+  `STATUS_CACHE_PAGE_LOCKED`.
+- **Multi-view pins, remapping, and LSN log flushing.** Pins spanning
+  more than one 256 KiB VACB view allocate a multi-view overlay BCB
+  (`Obcb`) backed by child per-view BCBs and a contiguous kernel VA
+  mapping. `CcRemapBcb` returns a read-only mapped handle (`Handle::Mapped`
+  or resource-free `Obcb` clone) without acquiring BCB resources so any
+  thread may unpin it later. `CcPreparePinWrite` with
+  `PIN_CALLER_TRACKS_DIRTY_DATA` (`0x20`) likewise returns a mapped VACB
+  handle without acquiring a BCB resource (matching Windows NTFS LFS
+  semantics). `CcSetLogHandleForFile` / `CcSetLogHandleForFileEx` record
+  the file system's `FlushToLsn` callback; `CcSetDirtyPinnedData` records
+  oldest/newest LSNs on each BCB and `flush_scm` calls `FlushToLsn`
+  before issuing paging writes for dirty pinned runs.
+  `CcSetBcbOwnerPointer` transfers BCB resource ownership via
+  `ExSetResourceOwnerPointer`.
+- **`CcZeroData`** zeroes through the cache when the file is cached
+  (reading no page it zeroes whole and marking the range dirty) and
+  issues non-cached zero paging writes (`MmZeroPageWrite`) when the file
+  is not cached.
 - **Attributes.** `CcSetReadAheadGranularity` sets the file object's
   read-ahead mask unchecked. `CcSetAdditionalCacheAttributes` sets the
   map's no-read-ahead and no-write-behind flags; turning write-behind off

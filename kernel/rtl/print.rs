@@ -405,14 +405,22 @@ unsafe fn print_s(
 /// `args` is the argument array of an `_snprintf_s` call.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nk_snprintf_s(args: *const u64) -> i32 {
-    // SAFETY: per the contract; forwards to `_vsnprintf_s`.
+    // SAFETY: per the contract; the buffer holds `size` bytes.
     unsafe {
-        _vsnprintf_s(
-            args.read() as *mut u8,
-            args.add(1).read() as usize,
-            args.add(2).read() as usize,
-            args.add(3).read() as *const u8,
-            args.add(4),
+        let buffer = args.read() as *mut u8;
+        let size = args.add(1).read() as usize;
+        let count = args.add(2).read() as usize;
+        let format_string = args.add(3).read() as *const u8;
+        print_s(
+            size,
+            count,
+            buffer.is_null(),
+            format_string.is_null(),
+            |i, c| buffer.add(i).write(c as u8),
+            |sink| {
+                let mut passed = Passed(args.add(4));
+                format(&mut characters(format_string), false, &mut passed, sink);
+            },
         )
     }
 }

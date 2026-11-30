@@ -34,13 +34,14 @@ acquisition leaves the critical region; a post-operation callback
 follows a pre-operation callback that succeeded. The device asked is
 the file system's own; NK attaches no filter to a file system.
 
-The lazy writer's deletion of a cache map takes the file the same way
-through `FsRtlAcquireFileExclusive` and `FsRtlReleaseFile`: the file
-system's `PreAcquireForSectionSynchronization` (asked for a section of
-no particular kind), then `AcquireFileForNtCreateSection` of its fast-I/O
-table, then the main resource exclusive. The acquisitions for the
-modified-page writer and for creating a section are not built: nothing
-in NK calls them yet.
+The lazy writer's deletion of a cache map and section creation take the
+file the same way through `FsRtlAcquireFileExclusive` /
+`FsRtlAcquireFileForModWriteEx` / `FsRtlReleaseFileForModWrite` and
+`FsRtlReleaseFile`: the file system's `PreAcquireForSectionSynchronization`
+or `PreAcquireForModifiedPageWriter` callback, then the fast-I/O table
+entry, then the FCB header's resources. Filter Manager hooks register via
+`FsRtlRegisterFltMgrCalls` so `fltmgr.sys` and minifilters such as
+`wimmount.sys` intercept create, section, flush, and I/O operations.
 
 ## Fast I/O through the cache
 
@@ -95,22 +96,29 @@ and which failures mean the device is gone are Windows' lists
 
 ## Oplocks
 
-NK grants no opportunistic locks: `FsRtlOplockFsctrl`, the only routine
-that creates one, is a trap. The rest do what the pinned kernel does
-with a stream that has none (`kernel/fsrtl/oplock.rs`): checks and
-breaks let the operation go on, fast I/O is possible, no batch or
-handle oplock is held. No oplock keys are recorded. An oplock field
-that is not null stops the system by name, so those exports are
-partial.
+Full Windows opportunistic locking (`lib/fsrtl/oplock.rs`,
+`kernel/fsrtl/oplock.rs`): `FsRtlInitializeOplock`, `FsRtlUninitializeOplock`,
+`FsRtlOplockFsctrl`, `FsRtlOplockFsctrlEx`, `FsRtlCheckOplock`,
+`FsRtlCheckOplockEx`, `FsRtlCheckOplockEx2`, `FsRtlOplockBreakH`,
+`FsRtlOplockBreakToNone`, `FsRtlOplockBreakToNoneEx`,
+`FsRtlCurrentBatchOplock`, `FsRtlCurrentOplock`, `FsRtlCurrentOplockH`,
+`FsRtlOplockIsFastIoPossible`, `FsRtlOplockIsSharedRequest`, and
+`FsRtlOplockKeysEqual`. Supports Level 1, Level 2, Batch, Filter, and
+Windows 7+ `R`/`RH`/`RWH` oplocks with parent/target oplock keys,
+asynchronous break IRPs, cancel routines, and waiter queues.
 
 ## Byte-range locks
 
-NK takes no byte-range locks: `FsRtlProcessFileLock` and
-`FsRtlPrivateLock`, which lock, are traps. A `FILE_LOCK` is initialised
-as Windows initialises it, and the other routines do what the pinned
-kernel does with no record of locks (`kernel/fsrtl/lock.rs`): every
-access is allowed, nothing waits, an unlock finds no range locked. A
-record that is not null stops the system by name.
+Full byte-range file locking (`lib/fsrtl/lock.rs`, `kernel/fsrtl/lock.rs`):
+`FsRtlAllocateFileLock`, `FsRtlFreeFileLock`, `FsRtlInitializeFileLock`,
+`FsRtlUninitializeFileLock`, `FsRtlProcessFileLock`, `FsRtlPrivateLock`,
+`FsRtlFastLock`, `FsRtlFastUnlockSingle`, `FsRtlFastUnlockAll`,
+`FsRtlFastUnlockAllByKey`, `FsRtlCheckLockForReadAccess`,
+`FsRtlCheckLockForWriteAccess`, `FsRtlCheckLockForOplockRequest`,
+`FsRtlGetNextFileLock`, and `FsRtlAreThereCurrentFileLocks`. Tracks
+shared and exclusive byte ranges with conflict detection, blocking waiter
+IRPs with `IoSetCancelRoutine` cancellation, and unlock-triggered waiter
+grant callbacks.
 
 ## Tunnel caches
 
@@ -127,11 +135,24 @@ the routines; NK's record of the entries hangs on its `Cache` field.
 
 ## Change notification
 
-The per-volume synchronisation object is Windows' (a fast mutex its
-owner may take again, from the pool). A directory watch is registered
-only by `FsRtlNotifyFullChangeDirectory`, a trap, so the list is always
-empty: reporting a change or cleaning up a handle finds nothing to
-complete, and a watch on the list stops the system by name.
+Full directory change notification (`lib/fsrtl/notify.rs`,
+`kernel/fsrtl/notify.rs`): per-volume notify synchronization objects,
+`FsRtlNotifyFullChangeDirectory`, `FsRtlNotifyFilterChangeDirectory`,
+`FsRtlNotifyFullReportChange`, `FsRtlNotifyFilterReportChange`,
+`FsRtlNotifyCleanup`, `FsRtlNotifyCleanupAll`, and cancel-safe pending
+`IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_NOTIFY_CHANGE_DIRECTORY` IRPs with
+`FILE_NOTIFY_INFORMATION` buffers and overflow handling.
+
+## Stack overflow threads and Extra Create Parameters (ECPs)
+
+`FsRtlPostStackOverflow` and `FsRtlPostPagingFileStackOverflow`
+(`kernel/fsrtl/overflow.rs`) dispatch overflow callbacks on dedicated
+normal and paging-file worker threads. `FsRtlAllocateExtraCreateParameterList`,
+`FsRtlAllocateExtraCreateParameter`, `FsRtlInsertExtraCreateParameter`,
+`FsRtlFindExtraCreateParameter`, `FsRtlRemoveExtraCreateParameter`,
+`FsRtlFreeExtraCreateParameterList`, and `FsRtlGetEcpListFromIrp`
+(`kernel/fsrtl/ecp.rs`) attach and look up typed Extra Create Parameters
+on `IRP_MJ_CREATE` requests.
 
 ## Volume events
 

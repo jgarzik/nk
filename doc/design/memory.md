@@ -152,32 +152,34 @@ Windows' x64 software PTE formats, `lib/mm/pte.rs`).
   writes with `IoAsynchronousPageWrite` (flags `IRP_NOCACHE |
   IRP_PAGING_IO`, 0x3, no event). Completion is a special kernel APC to
   the writer thread (`IopCompletePageWrite`), which settles the pages as
-  a flush does. It never writes modified-no-write pages. With no paging
-  file, the modified-page writer has nothing to write and does not
-  exist. The trimmer takes valid pages out of system-cache views the
-  cache manager holds inactive, oldest first, when available pages fall
-  below a low mark; the cache manager's own unmapping of inactive views
-  is the first relief. Both wait for kernel APCs and for the thresholds
-  and aging read from the pinned kernel (`MiMappedPageWriter`,
-  `MiGatherMappedPages`, `MiTrimWorkingSet`).
+  a flush does. It never writes modified-no-write pages. Active disk
+  paging files (`ZwCreatePagingFile`, `lib/mm/pagefile.rs`,
+  `kernel/mm/pagefile.rs`) back anonymous private pages via swap-slot
+  bitmaps (`PagefilePool`) and non-cached paging I/O; working-set
+  trimming (`kernel/mm/trim.rs`) writes dirty private pages to the active
+  paging file, installs swap-slot non-present PTEs, and reclaims physical
+  frames, while demand faults (`kernel/mm/fault.rs`) read the swapped
+  pages back bit-for-bit on both FAT32 and NTFS volumes. The trimmer
+  also takes valid pages out of system-cache views the cache manager
+  holds inactive, oldest first, when available pages fall below a low
+  mark; the cache manager's own unmapping of inactive views is the first
+  relief.
 - **Image sections.** A separate control area hangs from
-  `SectionObjectPointer->ImageSectionObject`. The PE headers are read at
-  creation through a paging read; each PE section becomes a subsection
-  with its protection; pages are shared read-only across mappings and
-  writable sections are copy-on-write; relocation happens as pages are
-  read when the image cannot load at its preferred base. Views go
-  through VADs. NK's loader keeps loading drivers itself unless a binary
-  can tell. Until then `ImageSectionObject` is always null, and the
-  routines that would delete an image section (`MmFlushImageSection`,
-  the first step of `MmCanFileBeTruncated`) find none.
+  `SectionObjectPointer->ImageSectionObject` (`kernel/mm/view.rs`,
+  `MmCreateSection`, `MmExtendSection`). PE headers are read at creation
+  through paging I/O; each PE section maps with its protection, writable
+  sections are copy-on-write, and `SEC_IMAGE` relocation applies when an
+  image cannot load at its preferred base. `MmFlushImageSection` and
+  `MmCanFileBeTruncated` coordinate teardown and truncation checks across
+  both data and image sections. System-space (`MmMapViewInSystemSpace`)
+  and per-session (`MmMapViewInSessionSpace`) section views are supported
+  alongside user-space views.
 - **User address spaces (VADs).** One address space per process: the
   page-table root (`KPROCESS.DirectoryTableBase`), an AVL tree of VADs
   keyed by page number (private, mapped, image), a working set, and the
   address-creation push lock taken before the PFN lock. Faults in the
   user half go through the same resolver; one with no VAD raises
   `STATUS_ACCESS_VIOLATION`. `Nt/ZwAllocateVirtualMemory`,
-  `MmMapViewOfSection` and their kin build on VADs. Paging-file-backed
-  sections are anonymous memory committed against RAM: with no paging
-  file, anonymous pages are never written out or trimmed, and a commit
-  beyond physical memory less a reserve fails with
-  `STATUS_COMMITMENT_LIMIT`.
+  `MmMapViewOfSection` and their kin build on VADs. Private anonymous
+  memory commits against RAM plus active paging-file capacity, failing
+  beyond the commit limit with `STATUS_COMMITMENT_LIMIT`.

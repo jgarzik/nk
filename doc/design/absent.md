@@ -4,12 +4,15 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## What is absent
 
-**File systems.** Only `fastfat.sys`, RAW and the ones NK's tests make
-register; no file system recognizer (`fs_rec.sys`) is loaded, so RAW
-takes any volume no other file system claims, whatever is opened on it
-([I/O](io.md), Mounting). RAW enforces no share access between opens of
-a volume, and its answers to information queries and to file-system
-control requests other than mounting stop the system by name.
+**File systems.** Unmodified Microsoft `fastfat.sys`, `ntfs.sys`, `fs_rec.sys`,
+`clfs.sys`, `fltmgr.sys`, `ramdisk.sys`, `wimmount.sys`, and NK's built-in
+RAW file system (enforcing share access, volume/file information queries, and
+volume FSCTLs) all load and run; `fs_rec.sys` recognizes disk volumes and
+demand-loads the matching file system driver via `IRP_MN_LOAD_FILE_SYSTEM` +
+`ZwLoadDriver` ([I/O](io.md), Mounting). Disk paging files (`ZwCreatePagingFile`)
+and working-set swap-out/demand-fault page-in run on both FAT32 and NTFS
+([Memory](memory.md)). File systems outside this set (e.g. `exfat.sys`,
+`udfs.sys`, `cdfs.sys`, network redirectors) are not yet exercised.
 
 Unavoidable buffered-I/O kernel bounce buffers (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, and
 information queries) scale dynamically with installed physical RAM
@@ -92,8 +95,7 @@ states (`kernel/ex/wnf.rs`: well-known or permanent states listed under
 `ControlSet001\Control\Notifications` exist as empty quiescent states
 that drivers such as `sleepstudyhelper.sys` can query and subscribe to,
 while any unlisted state returns `STATUS_OBJECT_NAME_NOT_FOUND` as on
-Windows), no paging
-file, and a hypervisor only as far as the processor's CPUID names one
+Windows), and a hypervisor only as far as the processor's CPUID names one
 (`HviIsAnyHypervisorPresent`, `HviGetHypervisorFeatures`: arm64 says
 none). A routine with many sub-functions
 answers those a binary reaches and stops the system naming any other

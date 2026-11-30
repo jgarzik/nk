@@ -508,6 +508,41 @@ check to that without booting.
   `pcw.sys`, `cng.sys` and `ksecdd.sys`, as on Windows; requires its
   reinitialisation routine to finish EFS initialisation (`\EFSInitEvent`
   present) and `C:` to mount and read cleanly.
+- `x86_64-fat-pagefile` (`test=fat.pagefile`): activates
+  `\??\C:\pagefile.sys` via `ZwCreatePagingFile`, forces working-set
+  swap-out of private pages to disk, verifies RAM reclamation, and
+  demand-faults every page back bit-for-bit.
+- `x86_64-fsrec-fat` (`test=fat.fsrec`, `registry = ["storage", "volumes",
+  "mount", "fsrec"]`): boots unmodified `fs_rec.sys` without `fastfat.sys`
+  pre-started; opening `C:` triggers `STATUS_FS_DRIVER_REQUIRED`,
+  `IRP_MN_LOAD_FILE_SYSTEM`, and `ZwLoadDriver` demand-loading of
+  `fastfat.sys`.
+- `x86_64-clfs-ktm` (`test=fat.clfs_ktm`, `registry = [..., "clfs"]`):
+  boots unmodified `clfs.sys` and `fltmgr.sys` alongside `fastfat.sys` and
+  proves Kernel Transaction Manager (KTM) 2PC commit and vote-abort.
+- **NTFS (`tools/ntfsdisk.py` + `tools/test_ntfsdisk.py`)**: builds a
+  64 MiB GPT NTFS 3.1 volume unprivileged via `mkfs.ntfs` + `ntfscp` and
+  independently verifies mutated volumes offline with `ntfsfix -n`, `fls`,
+  and `ntfscat`:
+  - `x86_64-ntfs-read` (`test=ntfs.read`): mounts NTFS 3.1 via unmodified
+    `ntfs.sys` (10.0.19041.1949), reads resident `$DATA`, non-resident
+    `$DATA`, Alternate Data Streams (`HELLO.TXT:stream1`), long filenames,
+    and directory listings.
+  - `x86_64-ntfs-write` (`test=ntfs.write`, `disk_expect = "ntfs-written"`):
+    mkdir, create, 96 KiB hole+pattern write, overwrite, truncate, EA
+    set/query, hard link (`FileLinkInformation`), rename, delete, clean
+    dismount, and host verification.
+  - `x86_64-ntfs-recovery` (`test=ntfs.recovery`,
+    `disk_expect = "ntfs-recovery"`): KTM + `clfs.sys` + `$LogFile` clean
+    dismount/remount recovery verified on host.
+  - `x86_64-ntfs-pagefile` (`test=ntfs.pagefile`,
+    `disk_expect = "ntfs-pagefile"`): live 16 MiB `C:\pagefile.sys` on
+    unmodified `ntfs.sys` with 1024-page swap-out/demand-fault round-trip.
+- `x86_64-ramdisk-wim` (`test=ramdisk.load`, `registry = [..., "ramdisk"]`):
+  boots unmodified `ramdisk.sys` + `fltmgr.sys` + `wimmount.sys`, verifying
+  `ROOT\Ramdisk\0000` and `\Device\Ramdisk` live `DeviceControl` dispatch,
+  `wimmount.sys` Filter Manager communication port (`\PFPort`), and
+  filtered file reads on `C:`.
 
 - `x86_64-crypto-boot` (`test=crypto.boot`, `registry = ["crypto"]`,
   `kernel/selftest/crypto.rs`): Microsoft's performance-counter,

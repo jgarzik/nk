@@ -84,26 +84,32 @@ block's `DeviceObject` and label; the I/O manager then marks it mounted
 device's stack, points its extension at the block, and counts the
 mount as a reference, as `IopMountInitializeVpb` does. Mounting clears
 the device's `DO_VERIFY_VOLUME`; after the file systems' shutdown
-nothing mounts (`STATUS_TOO_LATE`). NK has no file system recognizers
-(`fs_rec.sys` is not among its boot drivers), so RAW alone on the disk
-queue takes any open of a disk or volume, where Windows' recognizers
-would answer first.
+nothing mounts (`STATUS_TOO_LATE`). Microsoft's inbox file system
+recognizer (`fs_rec.sys`) is supported: when a recognizer answers
+`IRP_MN_MOUNT_VOLUME` with `STATUS_FS_DRIVER_REQUIRED`, NK sends
+`IRP_MN_LOAD_FILE_SYSTEM` to the recognizer so it demand-loads the
+real file system driver via `ZwLoadDriver`, then retries the mount.
 
-RAW takes every volume it is asked to (its serial number all ones, no
-label, as Windows' `RawMountVolume` leaves them). Its volume device
-takes the buffering of the device beneath, lets the volume itself be
-opened and nothing in it (a name, a related file, a disposition other
-than "open", or a directory is `STATUS_INVALID_PARAMETER`, as Windows'
-RAW answers), and passes reads, writes, control requests and flushes
-down unchanged; NK's own disk tests read `\Device\Harddisk0\DR0`
-through it. Plug and Play requests go down too, the target-device
-relation among them, so a registration for a file on a RAW volume finds
-the device's physical device object, except a query to remove the
-device, which RAW refuses (`STATUS_DEVICE_BUSY`), as Windows' RAW
-does. A target-device registration asks the stack a request on the file
-goes to, as Windows' `IoGetRelatedTargetDevice` does. A RAW volume stays mounted until its device is deleted
-(`VPB_REMOVE_PENDING`) and nothing but the mount holds its block; then
-RAW's device goes. Another file system's volume is its own to dismount.
+RAW (`io/raw.rs`) takes every volume it is asked to (its serial number
+all ones, no label, as Windows' `RawMountVolume` leaves them). Its
+volume device takes the buffering of the device beneath, enforces share
+access (`IoCheckShareAccess` / `IoSetShareAccess` / `IoRemoveShareAccess`)
+across opens, answers `IRP_MJ_QUERY_INFORMATION`, `IRP_MJ_SET_INFORMATION`,
+`IRP_MJ_QUERY_VOLUME_INFORMATION`, and volume FSCTLs (`FSCTL_LOCK_VOLUME`,
+`FSCTL_UNLOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`, `FSCTL_IS_VOLUME_MOUNTED`),
+lets the volume itself be opened and nothing in it (a name, a related
+file, a disposition other than "open", or a directory is
+`STATUS_INVALID_PARAMETER`, as Windows' RAW answers), and passes reads,
+writes, control requests and flushes down unchanged; NK's own disk tests
+read `\Device\Harddisk0\DR0` through it. Plug and Play requests go down
+too, the target-device relation among them, so a registration for a file
+on a RAW volume finds the device's physical device object, except a
+query to remove the device, which RAW refuses (`STATUS_DEVICE_BUSY`), as
+Windows' RAW does. A target-device registration asks the stack a request
+on the file goes to, as Windows' `IoGetRelatedTargetDevice` does. A RAW
+volume stays mounted until its device is deleted (`VPB_REMOVE_PENDING`)
+and nothing but the mount holds its block; then RAW's device goes.
+Another file system's volume is its own to dismount.
 
 `IoSetCompletionRoutineEx` allocates a wrapper trampoline that
 references the device object and pins the owning driver's unload

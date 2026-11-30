@@ -126,8 +126,33 @@ console end-to-end with unmodified Microsoft binaries:
   resulting FAT32 witness files (`nk/p10.txt`, `nk/con_log.txt`,
   `exit 7`) offline.
 
-Absent: DWM desktop composition (`dwm.exe`), paging file, physical
-hardware, file systems beyond FAT and RAW
+On x86-64, NK runs Microsoft's unmodified NTFS, filesystem recognizer,
+transaction logging, RAM-disk, and WIM minifilter stack alongside disk
+paging files:
+
+- Unmodified Microsoft `ntfs.sys` (10.0.19041.1949) mounts, reads,
+  writes, recovers, and hosts paging files on real NTFS 3.1 GPT volumes
+  (`x86_64-ntfs-read`, `x86_64-ntfs-write`, `x86_64-ntfs-recovery`,
+  `x86_64-ntfs-pagefile`), verified offline with `ntfsfix -n`, `fls`, and
+  `ntfscat` — exercising resident/non-resident `$DATA`, Alternate Data
+  Streams, EAs, hard links, multi-view Cache Manager pins and LSN log
+  flushing, full `FsRtl` oplocks, byte-range locking, directory change
+  notifications, tunneling, ECPs, and LZNT1/XPRESS compression.
+- Unmodified `fs_rec.sys` recognizes disk volumes and demand-loads the
+  matching file system driver via `IRP_MN_LOAD_FILE_SYSTEM` +
+  `ZwLoadDriver` (`x86_64-fsrec-fat`), while NK's built-in RAW file system
+  enforces share access, information queries, and volume FSCTLs.
+- Unmodified `clfs.sys` (10.0.19041.2006) boots alongside NK's Kernel
+  Transaction Manager (`ZwCreateTransaction*`, 2PC commit/rollback,
+  `x86_64-clfs-ktm`), and unmodified `ramdisk.sys` + `wimmount.sys` boot
+  with `fltmgr.sys` (`x86_64-ramdisk-wim`), bringing up `\Device\Ramdisk`
+  and the `\PFPort` filter communication port.
+- Disk paging files (`ZwCreatePagingFile`) and working-set trimming swap
+  private pages out to `C:\pagefile.sys` and demand-fault them back
+  bit-for-bit on both FAT32 (`x86_64-fat-pagefile`) and NTFS
+  (`x86_64-ntfs-pagefile`).
+
+Absent: DWM desktop composition (`dwm.exe`), physical hardware
 ([doc/design/absent.md](doc/design/absent.md)).
 
 ## What it intends to do
