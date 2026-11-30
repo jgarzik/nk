@@ -91,8 +91,10 @@ class Scenarios(unittest.TestCase):
                 if "usb" in sc:
                     self.assertEqual(sc["usb"], "xhci")
                     self.assertEqual(sc["arch"], "x86_64")
-                if sc.get("usb_kbd") or sc.get("hotplug"):
+                if sc.get("usb_kbd"):
                     self.assertEqual(sc.get("usb"), "xhci")
+                if sc.get("hotplug"):
+                    self.assertEqual(sc["arch"], "x86_64")
                 if sc.get("serial2"):
                     self.assertEqual(sc["arch"], "x86_64")
                 if "nic" in sc:

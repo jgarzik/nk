@@ -7,6 +7,7 @@
 
 pub mod build;
 pub mod completion;
+pub mod controller;
 pub mod csq;
 pub mod device;
 pub mod driver;

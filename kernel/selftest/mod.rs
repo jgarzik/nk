@@ -61,6 +61,7 @@ mod phase5;
 mod pnp;
 mod po;
 mod pofx;
+mod ps2_kbd;
 mod ramdisk;
 mod range;
 mod rawfs;
@@ -252,6 +253,7 @@ pub static GROUPS: &[&[&Group]] = &[
     nvme::GROUPS,
     echo::GROUPS,
     serial::GROUPS,
+    ps2_kbd::GROUPS,
     usb_kbd::GROUPS,
     display::GROUPS,
     phase5::GROUPS,

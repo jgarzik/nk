@@ -1849,3 +1849,20 @@ paths = [
     "fixtures/manifest.toml",
 ]
 cmdline = "test=ms.kdcom"
+
+# Live unmodified Microsoft PS/2 keyboard stack (i8042prt.sys + kbdclass.sys)
+# on QEMU q35 i8042 with live QMP send-key scancode verification.
+
+[x86_64-ps2-kbd]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/io/controller.rs",
+    "kernel/kd/debugger.rs",
+    "kernel/selftest/ps2_kbd.rs",
+    "fixtures/registry-i8042.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=ps2.kbd"
+registry = ["storage", "kmdf", "serial", "i8042"]
+hotplug = true

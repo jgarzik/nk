@@ -510,7 +510,8 @@ fn deferred() -> Result<u32, &'static str> {
             return Err("deferred start left word of a call that was carried out");
         }
     }
-    Ok(6)
+    super::ps2_kbd::controller_unit_test()?;
+    Ok(7)
 }
 
 fn run(report: &mut Report, _: &BootInfo) {
