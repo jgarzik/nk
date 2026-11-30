@@ -1,77 +1,67 @@
-# Window system, sessions, and interactive console
+# Window System, Sessions & Interactive Console (`win32k`, `condrv`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
-## Per-session address space
+## Purpose & Boundary
 
-On x86-64, each non-System session (`ps::session::Session`) owns a dedicated
-high-half page-directory-pointer table installed in PML4 slot `498`
-(`0xFFFF_F900_0000_0000..0xFFFF_F980_0000_0000`, `mm::session`). Processes
-belonging to the same session share PML4[498] across their `CR3` roots while
-remaining isolated from other sessions. `MmMapViewInSessionSpace`,
-`MmUnmapViewInSessionSpace`, `MmSessionCreate`, `MmSessionDelete`, and
-`MmAttachSession`/`MmDetachSession` manage session-mapped views and Win32k
-session pool/heap regions (`kernel/rtl/heap.rs`, keyed by `(session_id, base)`).
-On arm64, `arch::session_space_supported()` returns `false` and session-view
-mapping fails closed with `STATUS_NOT_SUPPORTED`.
+Documents the kernel infrastructure that lets unmodified Windows 10 22H2 display, window-system, and console binaries (`watchdog.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`, `BasicRender.sys`, `win32k*.sys`, `cdd.dll`, `condrv.sys`, `csrss.exe`, `winlogon.exe`, `fontdrvhost.exe`, `conhost.exe`, `cmd.exe`) boot and run interactively over UEFI GOP and USB HID.
 
-## Shadow SSDT, Win32 callouts, and user-mode callbacks
+- **Kernel implementation:** `kernel/mm/session.rs`, `kernel/ps/{session,win32}.rs`, `kernel/svc/shadow.rs`, `kernel/ke/callback.rs`, `kernel/ldr/mod.rs` (session images), `kernel/rtl/heap.rs` (session heaps), `kernel/io/file.rs` (`try_fast_device_control`, `\Device\ConDrv\Server` sub-paths).
 
-- **Shadow SSDT (`kernel/svc/shadow.rs`):** `win32k.sys` loads through
-  `NtSetSystemInformation(SystemExtendServiceTableInformation)` and registers
-  table 1 (`W32pServiceTable`, 1,316 entries `0x1000..=0x1523`) and table 2
-  (`W32pServiceTableFilter`) via `KeAddSystemServiceTable`. `PRIMARY_TABLE`
-  and `FILTER_TABLE` store `Arc<ShadowTable>` behind passive `PushLock`s so
-  active syscalls pin their table snapshot through handler return.
-- **Win32 callouts (`kernel/ps/win32.rs`):** `PsEstablishWin32Callouts` /
-  `PsEstablishWin32CalloutsEx` register `win32kbase.sys`'s process, thread,
-  window-station, desktop, and global-atom-table callouts (`CALLOUT_PROCESS`,
-  `CALLOUT_THREAD`, `CALLOUT_GLOBAL_ATOM_TABLE`, etc.), storing per-process
-  and per-thread Win32 pointers (`EPROCESS.Win32Process`,
-  `ETHREAD.Win32Thread`, `W32PROCESS` / `W32THREAD` accessors).
-- **User-mode callbacks (`kernel/ke/callback.rs`):** `KeUserModeCallback`
-  switches from kernel mode back to Ring 3 `ntdll!KiUserCallbackDispatcher`
-  with an argument payload copied onto the user stack and nested `KTRAP_FRAME`
-  / `KCALLOUT_FRAME` preservation, unwinding back to the kernel caller when
-  user mode invokes `NtCallbackReturn` (supporting nested callbacks).
+---
 
-## Display handoff and WDDM basic display
+## Architecture & Flows
 
-`nkload` captures the UEFI Graphics Output Protocol (GOP) framebuffer
-geometry, pixel format, and physical address in `BootInfo` (`lib/bootinfo`).
-NK exposes it via `NtQuerySystemInformation(SystemBootGraphicsInformation)`
-and the `Bgk*`/`Inbv*` boot graphics routines, with PAT/MAIR write-combining
-(`MmWriteCombined`) for framebuffer mappings. Unmodified `watchdog.sys`,
-`dxgkrnl.sys`, `BasicDisplay.sys`, and `BasicRender.sys` bind on top of this
-handoff (`x86_64-display`), providing the display adapter and surfaces that
-`win32kfull.sys` and `cdd.dll` paint to.
+### Session 0 -> Session 1 Boot & Interactive Console Input/Output Pipeline
 
-## Interactive console (`condrv.sys`, `conhost.exe`, USB HID)
+```mermaid
+flowchart TB
+    SMSS["smss.exe (Session 0)"] -->|"Create Session 1 + load win32k*.sys"| CSR1["csrss.exe (Session 1)<br/>winsrv.dll · winsrvext.dll · sxssrv.dll"]
+    SMSS --> WL["winlogon.exe -> fontdrvhost.exe -> WinSta0\\Default"]
+    WL --> CMD["cmd.exe (CREATE_NEW_CONSOLE)"]
+    CMD <-->|"FastIoDeviceControl + Waitable FILE_OBJECT<br/>\Device\ConDrv\Server"| CONDRV["condrv.sys"]
+    CONDRV <-->|"Spawns & resumes (PsResumeProcess)"| CONHOST["conhost.exe (user32/gdi32/win32u)"]
+    CONHOST -->|"Shadow SSDT (0x1000..=0x1523)<br/>& KeUserModeCallback"| W32K["win32k.sys / win32kbase.sys / win32kfull.sys"]
+    W32K -->|"cdd.dll + dxgkrnl.sys + BasicDisplay.sys"| GOP["UEFI GOP Linear Framebuffer<br/>(PAT1 Write-Combined MMIO)"]
+    USB["USB HID Keyboard (qemu-xhci + usb-kbd)"] -->|"kbdhid -> kbdclass -> kernel APC rimInputApc"| W32K
+```
 
-Unmodified `condrv.sys` (`FILE_DEVICE_CONSOLE = 0x50`, `Start = 1` in
-`fixtures/registry-win32-console.txt`) mediates console I/O between
-unredirected `cmd.exe` (`CREATE_NEW_CONSOLE`) and `conhost.exe` on
-`WinSta0\Default`:
+### Per-Session Virtual Address Space (`x86-64`, `PML4[498]`)
 
-- Relative opens against `\Device\ConDrv\Server` accept leading-backslash
-  sub-paths (`\Reference`, `\Connect`, `\Input`, `\Output`) in
-  `io::file::parse_file`.
-- `io::file::try_fast_device_control` dispatches `FAST_IO_DEVICE_CONTROL`
-  (slot 9) with user-mode buffer probing for non-`METHOD_NEITHER` IOCTLs,
-  `Wait = TRUE`, and IOCP posting while preserving `FILE_OBJECT.Event` state
-  for multi-thread async sharing on `\Device\ConDrv\Server`.
-- `FILE_OBJECT` handles are waitable via `&FILE_OBJECT.Event` in
-  `NtWaitForSingleObject`, `NtWaitForMultipleObjects`, and
-  `ObWaitForMultipleObjects`.
-- `PsResumeProcess` resumes the suspended `conhost.exe` process created by
-  `condrv.sys`.
-- Keyboard input reaches `win32kbase.sys`'s Raw Input Thread exclusively
-  over USB HID (`-machine q35,i8042=off`, `qemu-xhci` + `usb-kbd`,
-  `kbdclass.sys`), with kernel-mode I/O completion APC delivery
-  (`ke::apc::queue_kernel_apc_to_thread`) delivering `rimInputApc` on
-  `\Device\KeyboardClass0` and `ZwPowerInformation(68)` acknowledging user
-  presence.
-- `x86_64-win32-console` verifies the live interactive console end-to-end
-  using QMP `send-key` + `screendump`, deterministic 8x16 monochrome glyph
-  decoding (`tools/screendump.py`, calibrated against live `conhost.exe`
-  output), and offline FAT32 witness inspection (`tools/fatdisk.py`).
+```mermaid
+flowchart LR
+    P4["PML4[498]<br/>0xFFFF_F900_0000_0000 .. 0xFFFF_F980_0000_0000"] --> V1["0xFFFF_F900_0000_0000 .. 0xFFFF_F940_0000_0000<br/>Session-mapped section views (MmMapViewInSessionSpace)<br/>& Win32k session RTL heaps (session_id, base)"]
+    P4 --> V2["0xFFFF_F940_0000_0000 .. 0xFFFF_F980_0000_0000<br/>Per-session driver images<br/>(win32k.sys, win32kbase.sys, win32kfull.sys, cdd.dll)"]
+```
+
+Processes in the same `ps::session::Session` share one dedicated `PML4[498]` PDPT across their `CR3` roots while staying isolated from every other session. `MmAttachSession`/`MmDetachSession` switch `PML4[498]` temporarily when a kernel thread operates across sessions.
+
+---
+
+## Key Design Decisions & Invariants
+
+- **Session-space driver images (`ldr::SESSION_IMAGES`, `mm::session::SESSION_IMAGE_VA`):** `win32k*.sys` and `cdd.dll` are loaded via `NtSetSystemInformation(SystemExtendServiceTableInformation / SystemLoadGdiDriverInSystemSpace)` into session-scoped VA mappings so each session gets isolated writable data sections while sharing read-only code templates.
+- **Shadow SSDT & GUI-thread promotion (`kernel/svc/shadow.rs`, `kernel/ps/win32.rs`):** `win32k.sys` registers the 1,316-entry shadow service table (`0x1000..=0x1523`) and its filter companion via `KeAddSystemServiceTable{,Ex}` (`Arc<ShadowTable>` behind passive `PushLock`s). On a thread's first shadow syscall (`nr >= 0x1000`), `ensure_gui_thread` runs Win32k's process/thread callouts registered via `PsEstablishWin32Callouts{,Ex}`, populating `EPROCESS.Win32Process` and `ETHREAD.Win32Thread`.
+- **Nested user-mode callbacks (`kernel/ke/callback.rs`):** `KeUserModeCallback` saves the current kernel trap/callout frame (`KTRAP_FRAME`/`KCALLOUT_FRAME`), copies the argument payload onto the Ring 3 stack, and returns to `ntdll!KiUserCallbackDispatcher`. When user mode invokes `NtCallbackReturn`, NK unwinds cleanly back to the exact kernel caller (supporting arbitrary nesting, as `user32` window creation and painting require).
+- **Display handoff (`BootInfo::framebuffer` -> `dxgkrnl.sys`):** `nkload` passes UEFI GOP framebuffer geometry, pixel format, and physical base in `BootInfo`; NK exposes it via `SystemBootGraphicsInformation` and `Bgk*`/`Inbv*` routines mapped Write-Combined (`MmWriteCombined`, [devices.md](devices.md)) so unmodified `watchdog.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`, and `BasicRender.sys` bind directly.
+- **Console & Raw Input Thread (`condrv.sys`, `kbdclass.sys`):**
+  - Relative opens against `\Device\ConDrv\Server` accept leading-backslash sub-paths (`\Reference`, `\Connect`, `\Input`, `\Output`).
+  - `io::file::try_fast_device_control` dispatches `FAST_IO_DEVICE_CONTROL` with user probing and IOCP posting while preserving `FILE_OBJECT.Event` for multi-thread async sharing, and `FILE_OBJECT` handles are directly waitable.
+  - USB HID keyboard input (`i8042=off`) reaches `win32kbase.sys`'s Raw Input Thread via `kbdclass.sys` completing reads through kernel-mode I/O completion APCs (`rimInputApc`), paired with `ZwPowerInformation(68)` user-presence acks.
+
+---
+
+## Departures from Windows & Limits
+
+| Area | NK Behavior vs. Windows 10 |
+| --- | --- |
+| DWM composition | `dwm.exe` / DirectComposition is not run; rendering goes through `win32kfull.sys` + `cdd.dll` + `BasicDisplay.sys` directly to the GOP framebuffer. |
+| arm64 session space | `arch::session_space_supported()` returns `false`; session-view mapping fails closed with `STATUS_NOT_SUPPORTED`. |
+| Hardware GPU drivers | Basic Display / Basic Render only; vendor WDDM GPU miniports are out of scope. |
+
+---
+
+## Pointers
+
+- Session memory & heaps: `kernel/mm/session.rs`, `kernel/rtl/heap.rs`, `kernel/ldr/mod.rs`
+- Win32 callouts, callbacks & shadow SSDT: `kernel/ps/{session,win32}.rs`, `kernel/svc/shadow.rs`, `kernel/ke/callback.rs`

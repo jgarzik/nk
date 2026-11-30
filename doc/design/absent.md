@@ -1,111 +1,56 @@
-# What is absent
+# What Is Absent
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
-## What is absent
+## Purpose & Boundary
 
-**File systems.** Unmodified Microsoft `fastfat.sys`, `ntfs.sys`, `fs_rec.sys`,
-`clfs.sys`, `fltmgr.sys`, `ramdisk.sys`, `wimmount.sys`, and NK's built-in
-RAW file system (enforcing share access, volume/file information queries, and
-volume FSCTLs) all load and run; `fs_rec.sys` recognizes disk volumes and
-demand-loads the matching file system driver via `IRP_MN_LOAD_FILE_SYSTEM` +
-`ZwLoadDriver` ([I/O](io.md), Mounting). Disk paging files (`ZwCreatePagingFile`)
-and working-set swap-out/demand-fault page-in run on both FAT32 and NTFS
-([Memory](memory.md)). File systems outside this set (e.g. `exfat.sys`,
-`udfs.sys`, `cdfs.sys`, network redirectors) are not yet exercised.
+NK's core rule is **no fake success**: anything NK does not implement either returns Windows' exact documented "not present / not supported" contract answer, fails closed with `STATUS_NOT_IMPLEMENTED`, or binds a named trap that stops the machine if ever reached. This document is the authoritative inventory of what is absent today.
 
-Unavoidable buffered-I/O kernel bounce buffers (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, and
-information queries) scale dynamically with installed physical RAM
-(`lib/io/budget.rs`, `kernel/io/irp.rs`), while `DO_DIRECT_IO` and
-`METHOD_*_DIRECT` transfers bypass bounce buffers entirely using MDL-backed I/O. No sleep states, device power-down ([Power](power.md)), DWM desktop
-composition (`dwm.exe`; the Phase 10 window system and interactive
-console — `win32k*.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`,
-`winsrv.dll`, `condrv.sys`, `conhost.exe`, `fontdrvhost.exe`,
-`winlogon.exe`, WinSxS ComCtl v6 — all run); the clock ticks at
-a fixed rate; NK enforces security descriptors via `SeAccessCheck` on
-user-mode opens and on kernel-mode opens carrying `OBJ_FORCE_ACCESS_CHECK`,
-while ordinary kernel-mode opens bypass access checks as on Windows. Microsoft publishes no arm64
-binaries NK may use, so its own drivers and user-mode binaries run on
-x86-64 alone. NK has run on no physical machine. NK applies no errata:
-it has no errata database (Windows' comes from `errata.inf`, which NK
-does not read), and every rule a driver asks the errata manager about
-is reported as defined and not applying, where Windows evaluates the
-rules of that file; so the workarounds for the hardware it lists are
-not made.
+---
 
-**Plug and Play** (the section of that name says what NK does). No
-device installation: a driver-database record is applied when a device
-is first seen. No arbiters or translators of bus drivers are asked: NK
-assigns resources itself. No query-remove, eject, stop or rebalance
-(surprise removal and remove-complete notifications are supported; see
-[Plug and Play](pnp.md)). A filter driver
-that is registered for a device or its class and has no image among
-the boot files is left out of the stack, where Windows fails the
-device: the reference machine registers `EhStorClass` (a KMDF driver
-outside the corpus) for disks, and `volsnap` for volumes, which NK's
-volume overlay leaves out of the class. `IoCreateArcName` names no disk: the
-loader's table of ARC disks is empty (UEFI names none), and the answer
-is Windows' for a disk not in it, `STATUS_NOT_SUPPORTED`.
-`FsRtlGetVirtualDiskNestingLevel` asks the disk as Windows does; a
-disk that answers as a virtual disk stops the system by name.
+## Absent Platform & Subsystem Capabilities
 
-**Traps.** Where a binary imports a routine in territory NK lacks and
-does not reach it on the paths NK runs, the export is `Traps`
-(`kernel/export/list/trap_*.rs`, which
-name them): the import binds, so the
-binary loads, and a call stops the system with `BUGCHECK: <name>: NK
-does not implement this routine`. One macro makes every such routine,
-so none can return. The ledger lists them in the state `traps`, apart
-from `implemented`.
-
-**Services NK does not have.** Where Windows' own routine has an
-answer for a service that is absent, off or empty, NK gives that
-answer, found in the pinned kernel: no feature configuration
-(`kernel/rtl/feature.rs`: every feature unconfigured, change
-notifications registered and never made), no product policy
-(`kernel/ex/license.rs`: every licence value unknown, each name asked
-for logged), no shim engine (`kernel/ex/shim.rs`: registration fails as
-when Windows' engine is not running), no errata rules
-(`kernel/ex/em.rs`: Windows reads the errata manager's database from
-an errata file at boot; NK reads none. `pci.sys` does not load unless
-it registers as a provider and every rule it asks about is answered,
-so NK's database takes its entry types and callbacks from the
-providers that register them, checked as Windows checks a registration
-whose GUIDs it knows, and answers every rule as Windows answers one
-whose conditions do not hold: `STATUS_SUCCESS`, the state false. Each
-rule asked about is logged once. Nothing calls a provider's
-callbacks), no
-driver verifier (`kernel/ex/absent.rs`: nothing is verified, a failure
-reported to it goes nowhere), no headless terminal (the same file:
-it cannot be enabled, questions are answered with zeros, output
-succeeds unseen), no secure kernel (`kernel/ex/vsl.rs`:
-`SkIsSecureKernel` says `STATUS_NOT_IMPLEMENTED`, the other `Sk*`
-routines stop the system with 0x123 as the normal kernel's one routine
-for them does, and `VslExchangeEntropy` fails with
-`STATUS_DEVICE_NOT_CONNECTED`, the buffer untouched), no performance counter
-sets of the kernel's own (when `pcw.sys` registers, Windows' kernel
-registers its synchronization, processor, thermal, event-tracing and
-file-system counter sets with it; NK registers none, `kernel/ex/pcw.rs`),
-boot entropy
-without a TPM and, on arm64, without the processor's generator (the
-loader reports those sources as Windows' loader reports an absent or
-failed one: `doc/BOOT.md`, Boot entropy),
-the extended processor state limited to the legacy x87 and SSE state
-(the shared data page's `XState.EnabledFeatures`, which
-`RtlGetEnabledExtendedFeatures` reads), quiescent WNF notification
-states (`kernel/ex/wnf.rs`: well-known or permanent states listed under
-`ControlSet001\Control\Notifications` exist as empty quiescent states
-that drivers such as `sleepstudyhelper.sys` can query and subscribe to,
-while any unlisted state returns `STATUS_OBJECT_NAME_NOT_FOUND` as on
-Windows), and a hypervisor only as far as the processor's CPUID names one
-(`HviIsAnyHypervisorPresent`, `HviGetHypervisorFeatures`: arm64 says
-none). A routine with many sub-functions
-answers those a binary reaches and stops the system naming any other
-(`kernel/po/mod.rs`, `ZwPowerInformation`).
-
-| Territory | Imported by | Why |
+| Capability | Current Status | Where Tracked |
 | --- | --- | --- |
-| What Microsoft's inbox drivers import and NK lacks (`kernel/export/list/trap_*.rs`, a list per area) | remaining unreached imports in ACPI, PCI, storage (`storport.sys`), crypto, KMDF, serial, USB/HID, and networking (`tcpip.sys`); `fastfat.sys`, `ntfs.sys`, `clfs.sys`, `ndis.sys`, `afd.sys`, `msrpc.sys`, `ramdisk.sys`, and `wimmount.sys` have zero traps | the lists drive the work: a boot that reaches one names it, and the commit that implements a routine takes its name off the list. An imported variable has no trap: it is absent until it is real |
+| Physical bare-metal bring-up | QEMU only so far (Dell OptiPlex 3020 SFF is Track `H1`) | [ROADMAP.md](../ROADMAP.md) |
+| Desktop Window Manager (`dwm.exe`) | Deferred; `win32kfull.sys` + `BasicDisplay.sys` paint directly to the GOP framebuffer | [win32.md](win32.md) |
+| Sleep states & device power-down | Always S0/D0; no S3/S4/Modern Standby or idle power-down | [power.md](power.md) |
+| IOMMU & DMA remapping | No IOMMU driver; bus addresses equal physical addresses (Phase 14) | [devices.md](devices.md) |
+| Code Integrity, Secure Boot & MAC | Deferred to Phase 14 (`SeAccessCheck` runs on UserMode and `OBJ_FORCE_ACCESS_CHECK` opens) | [security.md](security.md) |
+| 32-bit / WoW64 & arm64 MS binaries | 64-bit only; Microsoft publishes no arm64 Windows 10 binaries NK may use | [processes.md](processes.md) |
+| Secondary filesystems | FAT32, NTFS 3.1, RAW, `npfs`, `msfs`, `wimmount` run; `exfat`/`udfs`/`cdfs`/network redirectors unexercised | [io.md](io.md) |
+| Persistent KTM log replay & dirty NTFS crash replay | In-memory KTM 2PC and clean NTFS lock/dismount/remount are proven; crash-log replay is Phase 13 | [tm.md](tm.md) |
+| Dynamic clock tick & multi-group CPUs | Fixed 64 Hz tick; single processor group (`<= 64` CPUs) | [processors.md](processors.md) |
+| PnP query-remove, eject, stop, rebalance & INF install | Surprise removal and driver-database matching work; userspace PnP install is Phase 13 | [pnp.md](pnp.md) |
 
-The `*-neg-trap` scenarios call one through the address its name
-resolves to and require the stop that names it.
+---
+
+## Absent Kernel Services & Exact Contract Answers
+
+Where Windows itself has a defined answer for a service that is absent, disabled, or empty, NK returns that exact answer rather than pretending the service exists:
+
+| Absent Service | NK's Contract Answer | Source |
+| --- | --- | --- |
+| **Feature configuration** | Every feature reports unconfigured; change notifications register and never fire. | `kernel/rtl/feature.rs` |
+| **Product policy / licensing** | Every license value reports unknown; each queried name is logged once. | `kernel/ex/license.rs` |
+| **Application shim engine** | Registration fails as when Windows' shim engine is stopped. | `kernel/ex/shim.rs` |
+| **Errata manager (`errata.inf`)** | Accepts provider registrations (`pci.sys`), logs each queried rule once, and answers `STATUS_SUCCESS` / rule-does-not-apply (`false`); callbacks never run. | `kernel/ex/em.rs` |
+| **Driver Verifier** | Reports nothing verifying (`MmIsDriverVerifying = false`); verifier reports are no-ops. | `kernel/ex/absent.rs` |
+| **Headless terminal** | Cannot be enabled; queries return zeros; output succeeds silently. | `kernel/ex/absent.rs` |
+| **Secure Kernel / VSL** | `SkIsSecureKernel` returns `STATUS_NOT_IMPLEMENTED`; other `Sk*` bugcheck `0x123`; `VslExchangeEntropy` returns `STATUS_DEVICE_NOT_CONNECTED`. | `kernel/ex/vsl.rs` |
+| **Kernel-owned PCW counter sets** | `pcw.sys` hosts driver counter sets; NK registers none of the kernel's own counter sets with it. | `kernel/ex/pcw.rs` |
+| **Hypervisor** | Reports only what CPUID advertises (`HviIsAnyHypervisorPresent`; always none on arm64). | `kernel/ex/sysinfo.rs` |
+| **Quiescent WNF states** | Permanent states listed in `Control\Notifications` exist as empty quiescent states (`sleepstudyhelper.sys`); unlisted states return `STATUS_OBJECT_NAME_NOT_FOUND`. | `kernel/ex/wnf.rs` |
+| **TPM & arm64 HW RNG** | Reported absent/unsupported in `BootInfo::entropy` per `winload` status codes. | [BOOT.md](../BOOT.md) |
+| **ARC disk names** | `IoCreateArcName` returns `STATUS_NOT_SUPPORTED` (UEFI provides no ARC table). | `kernel/io/` |
+| **Missing PnP filter images** | Filters without a boot image (`EhStorClass`, `volsnap`) are logged and omitted from the device stack rather than failing device start. | [pnp.md](pnp.md) |
+
+---
+
+## Named Traps (`kernel/export/list/trap_*.rs`)
+
+When an inbox binary imports a routine in territory NK has not built and does not reach on current paths, the export is marked **`Traps`**:
+- The import binds so the binary loads, and the ledger counts it strictly as `traps` (never `implemented`).
+- Calling a trap stops the machine immediately with `BUGCHECK: <name>: NK does not implement this routine`.
+- Every trap is generated by one macro so no trap can ever return. An imported variable never gets a trap.
+- `fastfat.sys`, `ntfs.sys`, `clfs.sys`, `ndis.sys`, `afd.sys`, `msrpc.sys`, `ramdisk.sys`, and `wimmount.sys` all currently have **zero traps**; remaining traps cover unreached paths in ACPI, PCI, `storport.sys`, crypto, KMDF, serial, USB/HID, and `tcpip.sys` ([ledger/README.md](../../ledger/README.md)).

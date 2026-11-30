@@ -21,7 +21,7 @@ flowchart TD
     ENTRY --> KIND{"nr range?"}
     KIND -->|"0..471 (NT SSDT)"| NT["Look up SERVICE_META[nr]<br/>Copy stack args via mm::user::copy -> invoke Nt*"]
     KIND -->|"0x1000..=0x1523 (Shadow SSDT)"| GUI["ps::win32::ensure_gui_thread()<br/>(first call invokes Win32k callouts)"]
-    GUI --> W32["Pin Arc<ShadowTable> -> invoke win32k*.sys handler"]
+    GUI --> W32["Pin ShadowTable snapshot (Arc) -> invoke win32k*.sys handler"]
     KIND -->|"Out of range"| INV["Return STATUS_INVALID_SYSTEM_SERVICE"]
     NT & W32 & INV --> EXIT["Check pending User APC -> KiUserApcDispatcher if any<br/>Restore PreviousMode & frame -> SWAPGS -> SYSRETQ"]
 ```

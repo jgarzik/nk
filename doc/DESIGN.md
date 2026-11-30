@@ -57,8 +57,8 @@ flowchart TB
     subgraph NK["nkkrnl.exe (ntoskrnl.exe + hal.dll)"]
         SVC["kernel/svc — SSDT (471) & Shadow SSDT (1,316), PreviousMode, capture"]
         EXP["kernel/export — PE export table, API sets, named traps"]
-        SUB["kernel/<part> — ke · ex · mm · ob · io · cc · fsrtl · pnp · po · ps · se · cm · alpc · tm · rtl · hal · ldr · kd"]
-        LIB["lib/<part> — pure no_std state machines, parsers & lib/ntabi layouts (host-tested)"]
+        SUB["kernel/* — ke · ex · mm · ob · io · cc · fsrtl · pnp · po · ps · se · cm · alpc · tm · rtl · hal · ldr · kd"]
+        LIB["lib/* — pure no_std state machines, parsers & lib/ntabi layouts (host-tested)"]
         ARCH["kernel/arch/{x86_64,aarch64} — traps, paging, APIC/GIC, context switch, SEH, SMP"]
     end
 
