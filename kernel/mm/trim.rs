@@ -259,9 +259,11 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
 
         // Phase 1: gather candidates under `space.lock()`.
         {
-            let inner = space.lock();
+            let mut inner = space.lock();
             let mut flush_lo = u64::MAX;
             let mut flush_hi = 0u64;
+            let mut dirty_ww = [(0u64, 0u64); pagefile::SWAP_WRITE_CLUSTER];
+            let mut n_dirty_ww = 0usize;
 
             for vad in inner.vads.iter() {
                 if ncands >= want {
@@ -287,7 +289,11 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
                                     (pte & arch_pt.cow_bit()) != 0,
                                 );
                                 let trans_raw = UserSwPte::Transition { pfn, mm_prot }.encode();
-                                if space.exchange_existing_pte(va, trans_raw).is_some() {
+                                if let Some(old) = space.exchange_existing_pte(va, trans_raw) {
+                                    if vad.write_watch && arch_pt.dirty(old) {
+                                        dirty_ww[n_dirty_ww] = (vad.start, va);
+                                        n_dirty_ww += 1;
+                                    }
                                     flush_lo = flush_lo.min(va);
                                     flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
                                     cands[ncands] = SwapCandidate {
@@ -307,6 +313,9 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
                     va += PAGE_SIZE as u64;
                     cursor_va = va;
                 }
+            }
+            for &(vad_start, va) in &dirty_ww[..n_dirty_ww] {
+                inner.record_write_watch(vad_start, va);
             }
             if flush_hi > flush_lo {
                 arch::flush_tlb_range(

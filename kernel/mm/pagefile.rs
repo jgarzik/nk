@@ -289,6 +289,8 @@ pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
         object::dereference(file_ptr.cast());
         if nt_error(sent) && sent != STATUS_PENDING {
             sent
+        } else if !nt_error(iosb.Status) && iosb.Information < pfns.len() * PAGE_SIZE {
+            STATUS_IO_DEVICE_ERROR
         } else {
             iosb.Status
         }
@@ -344,6 +346,8 @@ pub fn read_page(pf_index: u8, page_offset: u32, pa: u64) -> NTSTATUS {
         object::dereference(file_ptr.cast());
         if nt_error(sent) && sent != STATUS_PENDING {
             sent
+        } else if !nt_error(iosb.Status) && iosb.Information < PAGE_SIZE {
+            STATUS_IO_DEVICE_ERROR
         } else {
             iosb.Status
         }
