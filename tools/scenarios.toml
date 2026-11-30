@@ -101,6 +101,12 @@ arch = "aarch64"
 tier = "gate"
 cmdline = "test=ke.apc.*"
 
+[aarch64-ke-apc-smp1]
+arch = "aarch64"
+tier = "gate"
+smp = 1
+cmdline = "test=ke.apc.*"
+
 # The mount path with nkfs's mount half: a file system registered on the
 # disk queue mounted by a first open, its stream file object's cleanup
 # and close, a create on a 0x6000 stack expansion, a raise across one,
@@ -112,6 +118,11 @@ tier = "gate"
 paths = ["kernel/io/", "lib/io/", "kernel/ke/expand.rs", "kernel/selftest/nkfs_mount.rs"]
 cmdline = "test=io.mount.* trace=mount"
 
+[aarch64-io-mount]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=io.mount.* trace=mount"
+
 # A data disk on the machine changes nothing for a kernel that does not
 # write it: the boot passes, and the disk is as it was made. This is the
 # harness's own proof that the disk is attached, kept and compared.
@@ -120,6 +131,14 @@ cmdline = "test=io.mount.* trace=mount"
 arch = "x86_64"
 tier = "gate"
 paths = ["tools/"]
+smp = 1
+cmdline = "test=mm.frames"
+disk = "ahci"
+disk_expect = "unchanged"
+
+[aarch64-disk-present]
+arch = "aarch64"
+tier = "gate"
 smp = 1
 cmdline = "test=mm.frames"
 disk = "ahci"
@@ -267,6 +286,12 @@ paths = [
 cmdline = "test=mm.section trace=mm"
 golden = "x86_64-mm-section"
 
+[aarch64-mm-section]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=mm.section trace=mm"
+golden = "aarch64-mm-section"
+
 # The cache manager over nkfs, called as a file system calls it: cache
 # maps made and deleted, maps and pins, and what each reads and writes.
 
@@ -285,6 +310,12 @@ paths = [
 cmdline = "test=cc.* trace=cc"
 golden = "x86_64-cc"
 
+[aarch64-cc]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=cc.* trace=cc"
+golden = "aarch64-cc"
+
 # Unmapping system address space a mapping does not hold stops the
 # system as Windows does.
 
@@ -292,6 +323,13 @@ golden = "x86_64-cc"
 arch = "x86_64"
 tier = "gate"
 paths = ["kernel/mm/", "lib/mm/", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.unmap-io-space"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000DA SYSTEM_PTE_MISUSE"
+
+[aarch64-neg-unmap-io-space]
+arch = "aarch64"
+tier = "gate"
 cmdline = "test=neg.unmap-io-space"
 expect = "bugcheck"
 match = "BUGCHECK: 0x000000DA SYSTEM_PTE_MISUSE"
