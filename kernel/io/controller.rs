@@ -28,8 +28,12 @@ const _: () = {
     assert!(size_of::<KDEVICE_QUEUE_ENTRY>() <= size_of::<[u64; 3]>());
     assert!(offset_of!(WAIT_CONTEXT_BLOCK, WaitQueueEntry) == 0);
     assert!(offset_of!(DEVICE_OBJECT, Queue) == 0x50);
-    assert!(offset_of!(DEVICE_OBJECT, Queue) + offset_of!(WAIT_CONTEXT_BLOCK, DeviceRoutine) == 0x68);
-    assert!(offset_of!(DEVICE_OBJECT, Queue) + offset_of!(WAIT_CONTEXT_BLOCK, DeviceContext) == 0x70);
+    assert!(
+        offset_of!(DEVICE_OBJECT, Queue) + offset_of!(WAIT_CONTEXT_BLOCK, DeviceRoutine) == 0x68
+    );
+    assert!(
+        offset_of!(DEVICE_OBJECT, Queue) + offset_of!(WAIT_CONTEXT_BLOCK, DeviceContext) == 0x70
+    );
 };
 
 /// [`IoCreateController`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatecontroller):

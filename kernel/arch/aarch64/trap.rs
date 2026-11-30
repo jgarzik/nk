@@ -784,21 +784,13 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
         match class {
             Some(EC_PC_ALIGNMENT | EC_SP_ALIGNMENT) => {
                 super::enable_interrupts();
-                super::user::handle_user_exception(
-                    frame,
-                    STATUS_DATATYPE_MISALIGNMENT as u32,
-                    &[],
-                );
+                super::user::handle_user_exception(frame, STATUS_DATATYPE_MISALIGNMENT as u32, &[]);
                 super::disable_interrupts();
                 return;
             }
             Some(EC_DATA_ABORT_LOWER) if frame.esr & ABORT_STATUS == DFSC_ALIGNMENT => {
                 super::enable_interrupts();
-                super::user::handle_user_exception(
-                    frame,
-                    STATUS_DATATYPE_MISALIGNMENT as u32,
-                    &[],
-                );
+                super::user::handle_user_exception(frame, STATUS_DATATYPE_MISALIGNMENT as u32, &[]);
                 super::disable_interrupts();
                 return;
             }

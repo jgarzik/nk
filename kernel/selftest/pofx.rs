@@ -832,11 +832,15 @@ fn verify_eject_sequence() -> Result<(), &'static str> {
                 || MINORS[0].load(Ordering::Acquire) != u32::from(IRP_MN_QUERY_REMOVE_DEVICE)
                 || MINORS[1].load(Ordering::Acquire) != u32::from(IRP_MN_CANCEL_REMOVE_DEVICE)
             {
-                return Err("IoRequestDeviceEjectEx veto did not send query-remove then cancel-remove");
+                return Err(
+                    "IoRequestDeviceEjectEx veto did not send query-remove then cancel-remove",
+                );
             }
         } else {
             if CB_STATUS.load(Ordering::Acquire) != STATUS_SUCCESS as u32 {
-                return Err("IoRequestDeviceEjectEx success did not pass STATUS_SUCCESS to callback");
+                return Err(
+                    "IoRequestDeviceEjectEx success did not pass STATUS_SUCCESS to callback",
+                );
             }
             if MINOR_N.load(Ordering::Acquire) != 2
                 || MINORS[0].load(Ordering::Acquire) != u32::from(IRP_MN_QUERY_REMOVE_DEVICE)

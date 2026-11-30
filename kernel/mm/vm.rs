@@ -2458,8 +2458,12 @@ fn resolve_in_space(
                 free_frames(pa, 1);
                 return UserFault::AccessViolation;
             };
-            let new_pte =
-                valid_user_pte_for_vad(pa, hw_prot, cow, vad.write_watch && access != Access::Write);
+            let new_pte = valid_user_pte_for_vad(
+                pa,
+                hw_prot,
+                cow,
+                vad.write_watch && access != Access::Write,
+            );
             if space.write_pte(page, new_pte).is_err() {
                 free_frames(pa, 1);
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);

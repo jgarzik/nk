@@ -961,8 +961,14 @@ mod tests {
         assert!(a.logical_writable(arw) && !a.is_write_watch_armed(arw));
         assert!(!a.logical_writable(aro) && a.arm_write_watch(aro) == aro);
         let a_armed = a.arm_write_watch(arw);
-        assert!(!a.writable(a_armed), "armed arm64 page traps writes via AP_RO");
-        assert!(a.logical_writable(a_armed), "armed arm64 page stays logically writable");
+        assert!(
+            !a.writable(a_armed),
+            "armed arm64 page traps writes via AP_RO"
+        );
+        assert!(
+            a.logical_writable(a_armed),
+            "armed arm64 page stays logically writable"
+        );
         assert!(a.is_write_watch_armed(a_armed));
         assert!(!a.dirty(a_armed), "clean armed arm64 page is not dirty");
         let a_disarmed = a.disarm_write_watch(a_armed);

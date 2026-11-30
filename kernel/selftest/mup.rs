@@ -35,7 +35,9 @@ pub fn address_wait_unit_test() -> Result<(), &'static str> {
 
     // Non-matching compare returns immediately without blocking.
     let mut cmp = 2u32;
-    let lock_ptr = (&raw const WAIT_LOCK).cast_mut().cast::<nk_ntabi::ex::EX_PUSH_LOCK>();
+    let lock_ptr = (&raw const WAIT_LOCK)
+        .cast_mut()
+        .cast::<nk_ntabi::ex::EX_PUSH_LOCK>();
     // SAFETY: static lock and local compare value valid for 4 bytes.
     let st = unsafe {
         ExBlockOnAddressPushLock(
@@ -71,7 +73,9 @@ pub fn address_wait_unit_test() -> Result<(), &'static str> {
     // the exact Windows 2-argument `ExUnblockOnAddressPushLockEx(PushLock, 0)`.
     fn waiter(_: usize) {
         let mut c = 1u32;
-        let lp = (&raw const WAIT_LOCK).cast_mut().cast::<nk_ntabi::ex::EX_PUSH_LOCK>();
+        let lp = (&raw const WAIT_LOCK)
+            .cast_mut()
+            .cast::<nk_ntabi::ex::EX_PUSH_LOCK>();
         // SAFETY: `WAIT_LOCK` and `CELL` are static; `c` is local to this thread.
         let st = unsafe {
             ExBlockOnAddressPushLock(
