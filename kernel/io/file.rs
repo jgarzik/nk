@@ -434,9 +434,21 @@ pub unsafe extern "C" fn parse_file(
     }
     // SAFETY: per the contract; an open file holds a reference on its device.
     unsafe {
+        let dev = (*parse_object.cast::<FILE_OBJECT>()).DeviceObject;
+        // Relative opens against a `FILE_OBJECT` reject a leading `\` with
+        // `STATUS_OBJECT_PATH_SYNTAX_BAD`, except for `FILE_DEVICE_CONSOLE`
+        // (`0x50`, `condrv.sys`), which expects leading-backslash sub-paths
+        // (`\Reference`, `\Connect`, `\Input`, `\Output`, `\CurrentIn`, `\CurrentOut`).
+        if !remaining_name.is_null()
+            && (*remaining_name).Length >= 2
+            && !(*remaining_name).Buffer.is_null()
+            && (*remaining_name).Buffer.read() == u16::from(b'\\')
+            && (dev.is_null() || (*dev).DeviceType != 0x50)
+        {
+            return STATUS_OBJECT_PATH_SYNTAX_BAD;
+        }
         let ctx = &mut *context.cast::<FileParseContext>();
         ctx.related = Some(ObRef::new(parse_object.cast()));
-        let dev = (*parse_object.cast::<FILE_OBJECT>()).DeviceObject;
         parse_device(
             dev.cast(),
             object_type,
@@ -1575,6 +1587,47 @@ pub fn query_volume_information_as(
     output: Buffer,
     mode: i8,
 ) -> Result<IoResult, IoError> {
+    // `FileFsDeviceInformation` (class 4) is answered directly by the I/O
+    // Manager from `FileObject->DeviceObject` without sending an IRP (e.g.
+    // `conhost.exe` queries `FileFsDeviceInformation` on its inherited
+    // `\Device\ConDrv\Server` handle to verify `FILE_DEVICE_CONSOLE = 0x50`).
+    const FILE_FS_DEVICE_INFORMATION: u32 = 4;
+    if class == FILE_FS_DEVICE_INFORMATION {
+        if output.len < 8 {
+            return Ok(IoResult {
+                status: STATUS_INFO_LENGTH_MISMATCH,
+                information: 0,
+            });
+        }
+        let (file, _) = file_for(handle, mode, Needs::All(0))?;
+        // SAFETY: `file` is live and referenced by `file_for`; its
+        // `DeviceObject` stays live while `file` is open.
+        let (dev_type, chars) = unsafe {
+            let dev = (*file).DeviceObject;
+            let info = if dev.is_null() {
+                (0u32, 0u32)
+            } else {
+                ((*dev).DeviceType, (*dev).Characteristics)
+            };
+            object::dereference(file.cast());
+            info
+        };
+        let payload = [dev_type, chars];
+        // SAFETY: `capture::write` probes and writes `output` per `mode`.
+        if let Err(st) = unsafe {
+            crate::svc::capture::write(
+                core::ptr::with_exposed_provenance_mut::<[u32; 2]>(output.address),
+                payload,
+                mode,
+            )
+        } {
+            return Err(IoError::Refused(st));
+        }
+        return Ok(IoResult {
+            status: STATUS_SUCCESS,
+            information: 8,
+        });
+    }
     // SAFETY: user-mode buffer is probed before sending; kernel-mode buffer
     // stays live until waited for here.
     let pending = unsafe {
@@ -1814,7 +1867,6 @@ pub unsafe fn transfer_async(
     // SAFETY: `file` and optional `event_ref` ownership transfers to `irp`'s
     // `IopCompleteRequest` APC, which signals and dereferences them on completion.
     unsafe {
-        ke::wait::KeResetEvent(&raw mut (*file).Event);
         let held_event = match event_ref {
             Some(ev) => {
                 let ptr = ev.into_raw();
@@ -1823,6 +1875,7 @@ pub unsafe fn transfer_async(
                 ptr
             }
             None => {
+                ke::wait::KeResetEvent(&raw mut (*file).Event);
                 (*irp).UserEvent = &raw mut (*file).Event;
                 core::ptr::null_mut()
             }
@@ -2004,7 +2057,6 @@ pub unsafe fn control_async(
     }
     // SAFETY: `file` and optional `event_ref` ownership transfers to `irp`.
     unsafe {
-        ke::wait::KeResetEvent(&raw mut (*file).Event);
         let held_event = match event_ref {
             Some(ev) => {
                 let ptr = ev.into_raw();
@@ -2013,6 +2065,7 @@ pub unsafe fn control_async(
                 ptr
             }
             None => {
+                ke::wait::KeResetEvent(&raw mut (*file).Event);
                 (*irp).UserEvent = &raw mut (*file).Event;
                 core::ptr::null_mut()
             }
@@ -2416,6 +2469,167 @@ pub fn fs_control(
         )
     }?
     .wait()
+}
+
+/// Attempt `DRIVER_OBJECT.FastIoDispatch->FastIoDeviceControl` for an
+/// `NtDeviceIoControlFile` request before building an IRP (used by
+/// `condrv.sys` for `IOCTL_CONDRV_*`). Returns `Ok(Some(IoResult))` if the
+/// driver handled the request via Fast I/O, `Ok(None)` to fall back to the
+/// IRP path, or `Err(status)` on handle/access failure.
+///
+/// # Safety
+/// For `KERNEL_MODE`, `input` and `output` must be readable/writable as
+/// expected by the driver.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn try_fast_device_control(
+    handle: u64,
+    code: u32,
+    input: Buffer,
+    output: Buffer,
+    event: Option<u64>,
+    user_event_raw: usize,
+    apc_routine: usize,
+    apc_context: usize,
+    mode: i8,
+) -> Result<Option<IoResult>, NTSTATUS> {
+    let (file, _) = match file_for(handle, mode, Needs::All(ctl_access(code))) {
+        Ok(pair) => pair,
+        Err(IoError::Handle(st) | IoError::Refused(st)) => return Err(st),
+        Err(_) => return Err(STATUS_INVALID_HANDLE),
+    };
+    let res = (|| -> Result<Option<IoResult>, NTSTATUS> {
+        // SAFETY: `file` is referenced for the duration of this call.
+        let device = unsafe { related_device(file) };
+        if device.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `device` is live; its `DriverObject` is valid.
+        let driver = unsafe { (*device).DriverObject };
+        if driver.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `driver` is a live `DRIVER_OBJECT`.
+        let fast_io = unsafe { (*driver).FastIoDispatch.cast::<FAST_IO_DISPATCH>() };
+        if fast_io.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `fast_io` is non-null; verify `SizeOfFastIoDispatch` covers `FastIoDeviceControl`.
+        let size = unsafe { (*fast_io).SizeOfFastIoDispatch };
+        if fast_io_routine_offset(size, FAST_IO_DEVICE_CONTROL).is_none() {
+            return Ok(None);
+        }
+        // SAFETY: bounds verified by `fast_io_routine_offset`.
+        let raw = unsafe { (*fast_io).Routines[FAST_IO_DEVICE_CONTROL] };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        // Per Windows `IopXxxControlFile`: probe user-mode input and output
+        // buffers for non-`METHOD_NEITHER` control codes before calling
+        // `FastIoDeviceControl` (buffered/direct fast handlers rely on the
+        // I/O Manager having already validated the user address range).
+        if mode != KERNEL_MODE {
+            let method = code & 3;
+            let probe_res = match method {
+                METHOD_BUFFERED => {
+                    probe_read(input.if_present()).and_then(|()| probe_write(output.if_present()))
+                }
+                METHOD_IN_DIRECT => {
+                    probe_read(input.if_present()).and_then(|()| probe_read(output))
+                }
+                METHOD_OUT_DIRECT => {
+                    probe_read(input.if_present()).and_then(|()| probe_write(output))
+                }
+                _ => Ok(()),
+            };
+            if let Err(IoError::Refused(st)) = probe_res {
+                return Err(st);
+            }
+        }
+        // SAFETY: `FastIoDeviceControl` slot has type `FAST_IO_DEVICE_CONTROL_ROUTINE`.
+        let fast_fn: FAST_IO_DEVICE_CONTROL_ROUTINE = unsafe { core::mem::transmute(raw) };
+        let event_ref = match event {
+            Some(eh) => {
+                let hmode = if mode == KERNEL_MODE {
+                    Mode::Kernel
+                } else {
+                    Mode::User
+                };
+                match handle::reference_for(
+                    eh,
+                    Some(&raw const object::EVENT_TYPE),
+                    0x2, // EVENT_MODIFY_STATE
+                    hmode,
+                ) {
+                    Ok((ev, _)) => {
+                        // SAFETY: `ev` is a live `KEVENT`.
+                        unsafe { ke::wait::KeResetEvent(ev.body().cast()) };
+                        Some(ev)
+                    }
+                    Err(st) => return Err(st),
+                }
+            }
+            None => None,
+        };
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: STATUS_SUCCESS,
+            Information: 0,
+        };
+        // SAFETY: `file`, `device`, and `iosb` are live; non-`METHOD_NEITHER`
+        // user buffers have been probed above and `METHOD_NEITHER` buffers are
+        // probed by the driver under SEH. Windows `IopXxxControlFile` passes
+        // `Wait = TRUE`.
+        let handled = unsafe {
+            fast_fn(
+                file,
+                1,
+                core::ptr::with_exposed_provenance_mut(input.address),
+                input.len as u32,
+                core::ptr::with_exposed_provenance_mut(output.address),
+                output.len as u32,
+                code,
+                &raw mut iosb,
+                device,
+            )
+        };
+        if handled == 0 {
+            return Ok(None);
+        }
+        if let Some(ev) = event_ref {
+            // SAFETY: `ev` is a live `KEVENT`.
+            unsafe { ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+        }
+        if apc_routine == 0 && apc_context != 0 && (user_event_raw & 1) == 0 {
+            // SAFETY: `file` is live; check associated IOCP (`CompletionContext`).
+            let comp_ctx = unsafe {
+                core::sync::atomic::AtomicPtr::from_ptr(&raw mut (*file).CompletionContext)
+                    .load(core::sync::atomic::Ordering::Acquire)
+                    .cast::<IO_COMPLETION_CONTEXT>()
+            };
+            if !comp_ctx.is_null() {
+                // SAFETY: `comp_ctx` is a live `IO_COMPLETION_CONTEXT`.
+                let (port, key) = unsafe { ((*comp_ctx).Port, (*comp_ctx).Key) };
+                if !port.is_null() {
+                    // SAFETY: `port` is a live `IO_COMPLETION_TYPE` object.
+                    unsafe {
+                        super::completion::post(
+                            port.cast(),
+                            key.addr(),
+                            apc_context,
+                            iosb.Status,
+                            iosb.Information,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(Some(IoResult {
+            status: iosb.Status,
+            information: iosb.Information,
+        }))
+    })();
+    // SAFETY: `file_for` took one reference on `file`.
+    unsafe { object::dereference(file.cast()) };
+    res
 }
 
 /// Mode-aware device or file-system control request on behalf of `mode`.

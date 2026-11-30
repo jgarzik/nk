@@ -315,7 +315,7 @@ pub unsafe extern "C" fn NtPowerInformation(
         // `PlatformRole`/`WakeTimerList` = 65, `SystemPowerStateNotifyHandler` = 79,
         // `PowerRequestAction`/`ScreenOff`/session notifications = 29, 36, 53, 62, 75, 76, 81):
         // NK keeps the display powered on in S0; accept notifications and zero any output.
-        15 | 28 | 29 | 36 | 42 | 47 | 53 | 61 | 62 | 63 | 64 | 65 | 71 | 75 | 76 | 79 | 81 => {
+        15 | 28 | 29 | 36 | 42 | 47 | 53 | 61 | 62 | 63 | 64 | 65 | 68 | 71 | 75 | 76 | 79 | 81 => {
             if !output.is_null() && output_length > 0 {
                 // SAFETY: `output` is writable for `output_length` bytes.
                 unsafe { output.cast::<u8>().write_bytes(0, output_length as usize) };

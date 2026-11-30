@@ -1,0 +1,12 @@
+# Registry overlay delta for Phase 10 interactive console proof:
+# overrides Setup\CmdLine from registry-win32-gui.txt to launch nkcon.exe
+# in Session 1 on WinSta0\Default, which starts unmodified cmd.exe with
+# CREATE_NEW_CONSOLE (live condrv.sys + conhost.exe).
+
+key Setup
+value CmdLine sz "C:\\Windows\\System32\\nkcon.exe --session1"
+
+# Start ConDrv at boot (SERVICE_SYSTEM_START = 1, matching Windows 10) so
+# \Device\ConDrv is live before cmd.exe opens \Device\ConDrv\Server.
+key ControlSet001\Services\ConDrv
+value Start dword 1

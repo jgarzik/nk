@@ -194,7 +194,11 @@ pub fn alloc(stack_size: i8) -> *mut IRP {
     }
     // SAFETY: `irp` is a fresh zeroed block large enough for the IRP and
     // its stack locations, which follow it directly.
-    unsafe { init(irp, size as u16, locations as i8) };
+    unsafe {
+        init(irp, size as u16, locations as i8);
+        let priv_block = irp.cast::<u8>().add(size).cast::<Private>();
+        (*priv_block).live_refs.store(1, Ordering::Relaxed);
+    }
     irp
 }
 
@@ -315,12 +319,12 @@ fn untrack_async(irp: *mut IRP) {
     }
 }
 
-/// Drop one lifetime reference on an async IRP, freeing it when the last
-/// reference (completion + any concurrent cancellers) releases.
+/// Drop one lifetime reference on an NK-allocated IRP, freeing it when the last
+/// reference (owner/completion + any concurrent cancellers) releases.
 ///
 /// # Safety
-/// `irp` is a live NK-allocated IRP configured with `set_async_completion`.
-unsafe fn release_async_ref(irp: *mut IRP) {
+/// `irp` is a live NK-allocated IRP whose `live_refs` was previously incremented.
+unsafe fn release_irp_ref(irp: *mut IRP) {
     // SAFETY: per the contract.
     let should_free = unsafe {
         match private(irp) {
@@ -330,7 +334,7 @@ unsafe fn release_async_ref(irp: *mut IRP) {
     };
     if should_free {
         // SAFETY: last reference dropped.
-        unsafe { free(irp) };
+        unsafe { free_now(irp) };
     }
 }
 
@@ -388,7 +392,7 @@ pub unsafe fn cancel_async_irps(
             if IoCancelIrp(irp) != 0 {
                 cancelled += 1;
             }
-            release_async_ref(irp);
+            release_irp_ref(irp);
         }
     }
     cancelled
@@ -823,6 +827,11 @@ pub unsafe extern "C" fn IoQueueThreadIrp(irp: *mut IRP) {
         if (*irp).Thread.is_null() {
             bind_current_thread(irp);
         }
+        // Only track NK-allocated IRPs (which carry `Private.live_refs`) so
+        // `cancel_thread_irps` can pin each IRP across `IoCancelIrp` without UAF.
+        if private(irp).is_none() {
+            return;
+        }
         let irp_addr = irp.expose_provenance();
         let thread_addr = (*irp).Thread.expose_provenance();
         let mut queued = THREAD_QUEUED_IRPS.lock();
@@ -865,7 +874,24 @@ pub unsafe fn cancel_thread_irps(thread: *mut u8) {
         while i < queued.len() {
             if queued[i].1 == tid {
                 let (irp_addr, _) = queued.swap_remove(i);
-                targets.push(core::ptr::with_exposed_provenance_mut::<IRP>(irp_addr));
+                let irp = core::ptr::with_exposed_provenance_mut::<IRP>(irp_addr);
+                // SAFETY: `irp` is still in `THREAD_QUEUED_IRPS` under the lock,
+                // so neither `complete_request` nor `free` can release it until
+                // `live_refs` drops to 0.
+                let pinned = unsafe {
+                    if let Some(p) = private(irp) {
+                        (*p).live_refs
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                (n > 0).then(|| n + 1)
+                            })
+                            .is_ok()
+                    } else {
+                        false
+                    }
+                };
+                if pinned {
+                    targets.push(irp);
+                }
             } else {
                 i += 1;
             }
@@ -876,8 +902,11 @@ pub unsafe fn cancel_thread_irps(thread: *mut u8) {
         THREAD_QUEUED_COUNT.store(queued.len(), Ordering::Release);
     }
     for irp in targets {
-        // SAFETY: `irp` was queued on this exiting thread and has not completed/freed.
-        unsafe { IoCancelIrp(irp) };
+        // SAFETY: `live_refs` pin keeps `irp` alive across `IoCancelIrp`.
+        unsafe {
+            let _ = IoCancelIrp(irp);
+            release_irp_ref(irp);
+        }
     }
 }
 
@@ -1044,11 +1073,7 @@ unsafe fn complete_request(irp: *mut IRP) {
             .map(|p| i32::from((*p).priority_boost))
             .unwrap_or(0);
         if !keeps {
-            if async_tracked {
-                release_async_ref(irp);
-            } else {
-                free(irp);
-            }
+            free(irp);
         }
         // Post to the file object's associated I/O completion port when
         // configured (no APC routine, non-null APC context, event low bit clear).
@@ -1073,16 +1098,26 @@ unsafe fn complete_request(irp: *mut IRP) {
         } else if !sync_error_async
             && apc_routine != 0
             && !irp_thread.is_null()
-            && req_mode != KERNEL_MODE
             && !ke::thread::is_terminating(irp_thread.cast())
         {
-            let _ = ke::apc::queue_user_apc_to_thread(
-                irp_thread.cast(),
-                core::ptr::with_exposed_provenance_mut(apc_routine),
-                core::ptr::with_exposed_provenance_mut(apc_context),
-                user_iosb_ptr.cast(),
-                core::ptr::null_mut(),
-            );
+            if req_mode == KERNEL_MODE {
+                let _ = ke::apc::queue_kernel_apc_to_thread(
+                    irp_thread.cast(),
+                    core::ptr::with_exposed_provenance_mut(apc_routine),
+                    core::ptr::with_exposed_provenance_mut(apc_context),
+                    user_iosb_ptr.cast(),
+                    core::ptr::null_mut(),
+                    boost,
+                );
+            } else {
+                let _ = ke::apc::queue_user_apc_to_thread(
+                    irp_thread.cast(),
+                    core::ptr::with_exposed_provenance_mut(apc_routine),
+                    core::ptr::with_exposed_provenance_mut(apc_context),
+                    user_iosb_ptr.cast(),
+                    core::ptr::null_mut(),
+                );
+            }
         }
         if !sync_error_async && !file_event.is_null() && file_event != event {
             ke::wait::KeSetEvent(file_event, boost, 0);
@@ -1198,18 +1233,40 @@ pub unsafe extern "C" fn IoMakeAssociatedIrp(master: *mut IRP, stack_size: i8) -
 ///
 /// # Safety
 /// `irp` must be a live IRP that no driver still holds.
-pub unsafe fn free(irp: *mut IRP) {
+/// Immediately release `irp`'s pool allocation once its last reference is gone.
+///
+/// # Safety
+/// `irp` must have no remaining references or cancellers.
+unsafe fn free_now(irp: *mut IRP) {
     // SAFETY: per the contract; clearing Type makes a stale pointer fail
     // the check in `IofCompleteRequest`. The IRP's extension block, if
     // it has one, goes with it.
     unsafe {
-        untrack_thread_irp(irp);
         release_all_completion_ex(irp);
         super::irpext::freed(irp);
         (*irp).Type = 0;
     }
     if let Err(e) = pool::free(irp.cast()) {
         kd::bugcheck(format_args!("freeing IRP {irp:p}: {e:?}"));
+    }
+}
+
+/// Release the owner's reference on `irp`, freeing it immediately unless a
+/// concurrent `cancel_async_irps` or `cancel_thread_irps` holds a temporary pin.
+///
+/// # Safety
+/// `irp` must be an NK-allocated IRP no longer used by its owner.
+pub unsafe fn free(irp: *mut IRP) {
+    // SAFETY: per the contract.
+    unsafe {
+        untrack_thread_irp(irp);
+        let should_free = match private(irp) {
+            Some(p) => (*p).live_refs.fetch_sub(1, Ordering::AcqRel) <= 1,
+            None => true,
+        };
+        if should_free {
+            free_now(irp);
+        }
     }
 }
 

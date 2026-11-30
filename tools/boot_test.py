@@ -61,6 +61,7 @@ import concurrent.futures
 import ctypes
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
@@ -77,6 +78,7 @@ import datadisk  # noqa: E402
 import fatdisk  # noqa: E402
 import judge  # noqa: E402
 import mkesp  # noqa: E402
+import screendump  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
@@ -199,14 +201,17 @@ def extra_devices(arch, usb=None, usb_kbd=False, serial2=False, nic=None):
 
 
 def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, serial2=False,
-                 nic=None, memory=None):
+                 nic=None, memory=None, no_i8042=False, vga=None):
     """The command line. Paths are relative to the scenario directory, where
     QEMU is started, so the QMP socket path stays short."""
     code, _ = FIRMWARE[arch]
     if arch == "x86_64":
-        cmd = ["qemu-system-x86_64", "-machine", "q35"]
+        machine = "q35,i8042=off" if no_i8042 else "q35"
+        cmd = ["qemu-system-x86_64", "-machine", machine]
         cmd += ["-enable-kvm", "-cpu", "host"] if kvm_usable() else ["-cpu", "max"]
     else:
+        if no_i8042:
+            raise ValueError("no_i8042 is supported on x86_64 only")
         # TCG on an x86 host. gic-version=3 and ACPI are what Windows on
         # arm64 expects of the `virt` machine.
         cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "neoverse-n1"]
@@ -219,6 +224,8 @@ def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, ser
     ]
     if nic is None:
         cmd += ["-nic", "none"]
+    if vga is not None:
+        cmd += ["-vga", vga]
     cmd += ["-display", "none", "-no-reboot"]
     cmd += disk_devices(arch, disk)
     cmd += extra_devices(arch, usb=usb, usb_kbd=usb_kbd, serial2=serial2, nic=nic)
@@ -876,7 +883,16 @@ class QmpSession:
                 self.events.append(msg)
 
 
-def handle_qmp_marker(session, line, errors, actions):
+def _qmp_type_ascii(session, text):
+    for chord in screendump.ascii_to_qcodes(text):
+        session.execute("send-key", {
+            "keys": [{"type": "qcode", "data": k} for k in chord],
+            "hold-time": 40,
+        })
+        time.sleep(0.06)
+
+
+def handle_qmp_marker(session, line, errors, actions, directory=None, console_nonce=None):
     """Execute one host QMP step requested by a guest serial marker."""
     text = line.decode(errors="replace").strip()
     try:
@@ -889,6 +905,24 @@ def handle_qmp_marker(session, line, errors, actions):
             session.execute("device_del", {"id": "kbd0"})
             session.wait_event("DEVICE_DELETED", device_id="kbd0", timeout=20.0)
             actions.append("del-kbd")
+        elif "NK-QMP-CON-READY" in text:
+            if directory is None or not console_nonce:
+                errors.append("NK-QMP-CON-READY received without console_nonce/directory")
+                return
+            f0 = directory / "frame0_ready.ppm"
+            f1 = directory / "frame1_vid.ppm"
+            f2 = directory / "frame2_type.ppm"
+            session.execute("screendump", {"filename": str(f0.resolve())})
+            _qmp_type_ascii(session, f"echo NKVID_{console_nonce}\n")
+            time.sleep(1.5)
+            session.execute("screendump", {"filename": str(f1.resolve())})
+            _qmp_type_ascii(session, f"echo NKDISK_{console_nonce}>p10.txt\n")
+            time.sleep(1.0)
+            _qmp_type_ascii(session, "type p10.txt\n")
+            time.sleep(1.5)
+            session.execute("screendump", {"filename": str(f2.resolve())})
+            _qmp_type_ascii(session, "exit 7\n")
+            actions.append("con-session")
         elif "NK-QMP-KEYS " in text:
             seq_name = text.split("NK-QMP-KEYS ", 1)[1].split()[0]
             keys = QMP_KEY_SEQS.get(seq_name)
@@ -907,7 +941,8 @@ def handle_qmp_marker(session, line, errors, actions):
 
 
 def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
-         serial2=False, hotplug=False, nic=None, net_peer=None, memory=None):
+         serial2=False, hotplug=False, nic=None, net_peer=None, memory=None,
+         no_i8042=False, vga=None, console_nonce=None):
     """Run QEMU in `directory` (which holds esp.img, vars.fd and, for a
     scenario with a disk, data.img). Returns
     (timed_out, marks, host_errors)."""
@@ -921,7 +956,8 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
     qmp_thread = None
     qmp_actions = []
     cmd = qemu_command(arch, smp, interactive, disk=disk, usb=usb,
-                       usb_kbd=usb_kbd, serial2=serial2, nic=nic, memory=memory)
+                       usb_kbd=usb_kbd, serial2=serial2, nic=nic, memory=memory,
+                       no_i8042=no_i8042, vga=vga)
     try:
         if interactive:
             proc = subprocess.Popen(cmd, cwd=directory)
@@ -973,7 +1009,10 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                                 if stop_event.is_set():
                                     return
                                 marker = qmp_queue.pop(0)
-                            handle_qmp_marker(session, marker, host_errors, qmp_actions)
+                            handle_qmp_marker(
+                                session, marker, host_errors, qmp_actions,
+                                directory=directory, console_nonce=console_nonce,
+                            )
                     finally:
                         session.close()
 
@@ -1025,7 +1064,10 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                 if qmp_thread:
                     qmp_thread.join(timeout=5)
         if hotplug and not qmp_actions and not host_errors and not timed_out:
-            host_errors.append("hotplug scenario performed no host QMP actions")
+            # When an interactive console scenario skips cleanly (no local WinVM
+            # data staged), the guest never emits NK-QMP-CON-READY.
+            if console_nonce is None:
+                host_errors.append("hotplug scenario performed no host QMP actions")
         return timed_out, marks, host_errors
     finally:
         stop_event.set()
@@ -1052,10 +1094,10 @@ def make_disk(sc, data):
         datadisk.create(data, sc.get("disk_size", datadisk.DEFAULT_MIB))
 
 
-def check_disk(sc, data):
+def check_disk(sc, data, console_nonce=None):
     """What is wrong with the data disk after the boot."""
     if "disk_image" in sc:
-        return fatdisk.verify(data, sc["disk_expect"])
+        return fatdisk.verify(data, sc["disk_expect"], console_nonce=console_nonce)
     return datadisk.verify(data, sc["disk_expect"], sc.get("disk_size", datadisk.DEFAULT_MIB))
 
 
@@ -1095,10 +1137,14 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         nic = sc.get("nic")
         net_peer = sc.get("net_peer")
         memory = sc.get("memory")
+        no_i8042 = bool(sc.get("no_i8042", False))
+        vga = sc.get("vga")
+        console_nonce = secrets.token_hex(3).upper() if sc.get("disk_expect") == "win32-console" else None
         timed_out, marks, host_errors = boot(
             arch, smp_of(sc), directory, interactive, disk=disk,
             usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
             nic=nic, net_peer=net_peer, memory=memory,
+            no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
         )
         if interactive:
             passed = True
@@ -1120,6 +1166,7 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 arch, smp_of(sc), directory, interactive, disk=disk,
                 usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
                 nic=nic, net_peer=net_peer, memory=memory,
+                no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
             )
             text = (directory / "serial.log").read_text(errors="replace")
         log = judge.Log(text)
@@ -1145,10 +1192,19 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 problems.append(f"{net_peer} did not record 'tcp echo ok' in net-peer.log")
             if net_peer == "winsock-peer" and "udp echo ok" not in peer_log:
                 problems.append("winsock-peer did not record 'udp echo ok' in net-peer.log")
+        if expect == "ok" and counts[0] > 0 and console_nonce is not None:
+            save_dir = ROOT / "target" / "screenshots" / name
+            problems += screendump.verify_console_frames(
+                directory / "frame0_ready.ppm",
+                directory / "frame1_vid.ppm",
+                directory / "frame2_type.ppm",
+                console_nonce,
+                save_dir=save_dir,
+            )
         if disk:
             # QEMU has exited, or been killed: either way what it wrote
             # is in the file.
-            wrong = check_disk(sc, data)
+            wrong = check_disk(sc, data, console_nonce=console_nonce)
             disk_wrong = bool(wrong)
             problems += wrong
         if sc.get("canonical") and not image:

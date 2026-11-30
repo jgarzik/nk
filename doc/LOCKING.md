@@ -62,10 +62,12 @@ already held has a lower rank; two locks of one rank never nest.
 | Rank | Lock | Protects | Level |
 | --- | --- | --- | --- |
 | 10 | `io::driver::DRIVERS` | records of loaded drivers | DISPATCH |
+| 10 | `io::driver::EXTENDED_SERVICES` | extended kernel service images loaded via `SystemExtendServiceTableInformation` (`win32k.sys`); never held with `DRIVERS` or `REINITIALIZE` | DISPATCH |
 | 10 | `io::driver::REINITIALIZE` | the routines drivers registered for reinitialisation, boot and other, and whether the boot queue has been run; never held with `DRIVERS` | DISPATCH |
 | 11 | `io::shutdown::QUEUES` | the devices registered for a shutdown request, before the file systems and last chance; never held across a driver's routine | DISPATCH |
 | 12 | `io::fs::DATABASE` | the queues of registered file systems' control devices and the count of registrations; never held across a request; takes `io::device::DATABASE` (25) inside it to count a control device before releasing the queue | DISPATCH |
 | 13 | `io::irp::ACTIVE_ASYNC_IRPS` | live in-flight asynchronous user/kernel IRPs tracked for `NtCancelIoFile` / `NtCancelIoFileEx`; never held across `IoCancelIrp`, `completion::post`, or `KeSetEvent` | DISPATCH |
+| 13 | `io::irp::THREAD_QUEUED_IRPS` | per-thread IRPs enrolled via `IoQueueThreadIrp` for exit-time cancellation; never held with `ACTIVE_ASYNC_IRPS` or across `IoCancelIrp` | DISPATCH |
 | 20 | `pnp::node::TREE` | the device tree: every node and its place | DISPATCH |
 | 20 | `pnp::engine::REQUESTS` | what drivers asked the Plug and Play manager for and its thread has yet to do; which boot drivers failed; never held with `TREE` | DISPATCH |
 | 20 | `pnp::interface::INTERFACES` | the device interfaces registered, and which are enabled; never held with another lock of this rank | DISPATCH |
@@ -322,9 +324,22 @@ on contention (bugchecking `IRQL_NOT_LESS_OR_EQUAL` if entered above
   and mapped views (x86-64 PML4 slot 498) and global system-space views;
   may acquire a section's `PagefileBacking::frames` lock beneath them,
   never `ps::session::SESSIONS`.
-- `svc::shadow::TABLE_LOCK` — serializes `KeAddSystemServiceTable` and
-  `KeRemoveSystemServiceTable` mutations; shadow syscall dispatch reads the
-  published snapshot lock-free via atomic acquire.
+- `svc::shadow::PRIMARY_TABLE` and `svc::shadow::FILTER_TABLE` —
+  shadow SSDT registration tables (`KeAddSystemServiceTable` /
+  `KeAddSystemServiceTableEx` / `KeRemoveSystemServiceTable`). Shared
+  `read()` clones the immutable `Arc<ShadowTable>` on shadow syscall
+  dispatch; exclusive `lock()` installs or removes a table (leaf passive
+  push lock; never acquires another lock inside).
+- `ob::object::EXCLUSIVE_OWNERS` — tracks `OBJ_EXCLUSIVE` (`OB_FLAG_EXCLUSIVE_OBJECT`)
+  owner PIDs for live exclusive objects (leaf passive push lock; never acquires
+  another lock inside).
+- `rtl::heap::REGION_HEAPS` and `rtl::heap::KernelHeap::backing` — kernel
+  RTL heap registry (`RtlCreateHeap` / `RtlDestroyHeap` / `RtlAllocateHeap` /
+  `RtlFreeHeap`); `REGION_HEAPS` is a leaf lookup lock and is always dropped
+  before acquiring a `KernelHeap::backing` lock.
+- `rtl::atom::AtomTable::inner` (including `rtl::atom::GLOBAL_ATOMS`) —
+  per-atom-table slot array, reference counts, and pin flags (leaf passive push
+  lock; never acquires another lock inside).
 - `ps::sysdll::SYSDLL`, `ps::sysdll::LOCALE_NLS`, and
   `ps::sysdll::SORT_DEFAULT_NLS` — lazily cached read-only sections for
   `ntdll.dll`, built-in NLS/API-Set blobs, `locale.nls`, and

@@ -2,8 +2,10 @@
 `make test`; no image is built."""
 
 import re
+import tempfile
 import tomllib
 import unittest
+from pathlib import Path
 
 import mkesp
 import negpe
@@ -62,6 +64,39 @@ class BootNames(unittest.TestCase):
                     self.assertLessEqual(len(name), limit("MODULE_NAME_LEN"), name)
                 # Plus the hive and overlay.
                 self.assertLessEqual(len(names) + 2, limit("MAX_MODULES"))
+
+    def test_merge_overlays_combines_duplicate_keys_and_overrides_values(self):
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "a.txt"
+            p2 = Path(td) / "b.txt"
+            p1.write_text(
+                '# comment\n'
+                'key "ControlSet001\\\\Control\\\\Notifications"\n'
+                'value 41C6013DA3BC0875 binary hex:01\n'
+                'key Setup\n'
+                'value SystemSetupInProgress dword 1\n'
+                'value CmdLine sz "C:\\\\Windows\\\\System32\\\\nkgui.exe --session1"\n',
+                encoding="utf-8",
+            )
+            p2.write_text(
+                'key ControlSet001\\Control\\Notifications\n'
+                'value 0096003DA3BC0875 binary hex:02\n'
+                'key setup\n'
+                'value CmdLine sz "C:\\\\Windows\\\\System32\\\\nkcon.exe --session1"\n',
+                encoding="utf-8",
+            )
+            merged = mkesp.merge_overlays([p1, p2]).decode("utf-8")
+            self.assertEqual(
+                merged.splitlines(),
+                [
+                    'key "ControlSet001\\\\Control\\\\Notifications"',
+                    'value 41C6013DA3BC0875 binary hex:01',
+                    'value 0096003DA3BC0875 binary hex:02',
+                    'key Setup',
+                    'value SystemSetupInProgress dword 1',
+                    'value CmdLine sz "C:\\\\Windows\\\\System32\\\\nkcon.exe --session1"',
+                ],
+            )
 
 
 if __name__ == "__main__":

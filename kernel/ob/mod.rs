@@ -588,7 +588,11 @@ pub unsafe fn open_by_name_with_state(
         if core::ptr::eq(root_ty, &raw const object::DIRECTORY_TYPE) {
             lookup_with(Some(root_ref.body()), path, open_link)?
         } else if root_ty.parse_procedure().is_some() {
-            if path.first() == Some(&u16::from(b'\\')) {
+            // `FILE_TYPE` roots delegate leading-backslash validation to
+            // `IopParseFile` (`io::file::parse_file`), matching Windows'
+            // `ObpLookupObjectName`.
+            let is_file = core::ptr::eq(root_ty, &raw const object::FILE_TYPE);
+            if path.first() == Some(&u16::from(b'\\')) && !is_file {
                 return Err(STATUS_OBJECT_PATH_SYNTAX_BAD);
             }
             (root_ref, path.to_vec())

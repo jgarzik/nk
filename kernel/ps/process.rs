@@ -1294,8 +1294,22 @@ pub unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mut c_voi
     }
 }
 
-/// `PsResumeProcess`: resume a suspended process.
-pub extern "C" fn PsResumeProcess(_process: *mut c_void) -> NTSTATUS {
+/// `PsResumeProcess`: resume every suspended thread of `process` (used by
+/// `condrv.sys` after creating `conhost.exe` with `THREAD_CREATE_FLAGS_CREATE_SUSPENDED`).
+///
+/// # Safety
+/// `process` must be null or point to a live `EPROCESS`.
+pub unsafe extern "C" fn PsResumeProcess(process: *mut c_void) -> NTSTATUS {
+    if process.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let pid = unsafe { PsGetProcessId(process) }.addr() as u64;
+    let threads = super::cid::snapshot_process_threads(pid);
+    for th_ref in &threads {
+        // SAFETY: `th_ref` keeps the `ETHREAD` alive.
+        unsafe { crate::ke::thread::resume_thread(th_ref.body().cast()) };
+    }
     STATUS_SUCCESS
 }
 

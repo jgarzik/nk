@@ -10,6 +10,7 @@
 #![allow(non_snake_case)]
 
 use super::splay::{RtlDelete, RtlSplay};
+use core::cmp::Ordering;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use core::ptr::null_mut;
@@ -17,6 +18,39 @@ use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::rtl::{
     GENERIC_EQUAL, GENERIC_GREATER_THAN, GENERIC_LESS_THAN, RTL_GENERIC_TABLE, RTL_SPLAY_LINKS,
 };
+use nk_rtl::generic_table::{self as core_gt, Search};
+use nk_rtl::splay::Links;
+
+struct RawSplayLinks;
+
+impl Links for RawSplayLinks {
+    type Node = *mut RTL_SPLAY_LINKS;
+    const NULL: Self::Node = null_mut();
+    fn parent(&self, n: Self::Node) -> Self::Node {
+        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
+        unsafe { (*n).Parent }
+    }
+    fn left(&self, n: Self::Node) -> Self::Node {
+        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
+        unsafe { (*n).LeftChild }
+    }
+    fn right(&self, n: Self::Node) -> Self::Node {
+        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
+        unsafe { (*n).RightChild }
+    }
+    fn set_parent(&mut self, n: Self::Node, to: Self::Node) {
+        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
+        unsafe { (*n).Parent = to };
+    }
+    fn set_left(&mut self, n: Self::Node, to: Self::Node) {
+        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
+        unsafe { (*n).LeftChild = to };
+    }
+    fn set_right(&mut self, n: Self::Node, to: Self::Node) {
+        // SAFETY: caller guarantees `n` is a live `RTL_SPLAY_LINKS`.
+        unsafe { (*n).RightChild = to };
+    }
+}
 
 /// Header preceding the caller's element inside each `RTL_GENERIC_TABLE` node.
 #[repr(C)]
@@ -73,40 +107,30 @@ pub unsafe extern "C" fn RtlInitializeGenericTable(
     }
 }
 
-/// Search `table` for `buffer`; returns `(result_code, matched_or_parent_node)`.
-/// `0` = empty, `1` = found, `2` = insert as left child, `3` = insert as right child.
+/// Search `table` for `buffer` via `nk_rtl::generic_table::find_node`.
 ///
 /// # Safety
 /// `table` is an initialized `RTL_GENERIC_TABLE`.
-unsafe fn find_node(table: *mut RTL_GENERIC_TABLE, buffer: *mut c_void) -> (u8, *mut EntryHeader) {
+unsafe fn find_node(
+    table: *mut RTL_GENERIC_TABLE,
+    buffer: *mut c_void,
+) -> Search<*mut RTL_SPLAY_LINKS> {
     // SAFETY: per the contract.
     unsafe {
-        let mut node = (*table).TableRoot.cast::<EntryHeader>();
-        if node.is_null() {
-            return (0, null_mut());
+        let root = (*table).TableRoot;
+        if root.is_null() {
+            return Search::Empty;
         }
         let compare = (*table)
             .CompareRoutine
             .expect("RTL_GENERIC_TABLE CompareRoutine");
-        loop {
-            match compare(table, buffer, elem_ptr(node)) {
-                GENERIC_LESS_THAN => {
-                    let left = (*node).splay.LeftChild.cast::<EntryHeader>();
-                    if left.is_null() {
-                        return (2, node);
-                    }
-                    node = left;
-                }
-                GENERIC_GREATER_THAN => {
-                    let right = (*node).splay.RightChild.cast::<EntryHeader>();
-                    if right.is_null() {
-                        return (3, node);
-                    }
-                    node = right;
-                }
-                _ => return (1, node),
+        core_gt::find_node(&RawSplayLinks, root, |node| {
+            match compare(table, buffer, elem_ptr(node.cast::<EntryHeader>())) {
+                GENERIC_LESS_THAN => Ordering::Less,
+                GENERIC_GREATER_THAN => Ordering::Greater,
+                _ => Ordering::Equal,
             }
-        }
+        })
     }
 }
 
@@ -125,13 +149,13 @@ pub unsafe extern "C" fn RtlInsertElementGenericTable(
     }
     // SAFETY: per the contract.
     unsafe {
-        let (kind, parent) = find_node(table, buffer);
-        if kind == 1 {
-            (*table).TableRoot = RtlSplay(&raw mut (*parent).splay);
+        let pos = find_node(table, buffer);
+        if let Search::Found(existing) = pos {
+            (*table).TableRoot = RtlSplay(existing);
             if !new_element.is_null() {
                 new_element.write(0);
             }
-            return elem_ptr(parent);
+            return elem_ptr(existing.cast::<EntryHeader>());
         }
         let alloc_fn = (*table)
             .AllocateRoutine
@@ -147,29 +171,13 @@ pub unsafe extern "C" fn RtlInsertElementGenericTable(
             }
             return null_mut();
         }
-        (*raw).splay.LeftChild = null_mut();
-        (*raw).splay.RightChild = null_mut();
-        (*raw).splay.Parent = &raw mut (*raw).splay;
         if buffer_size > 0 && !buffer.is_null() {
             elem_ptr(raw)
                 .cast::<u8>()
                 .copy_from_nonoverlapping(buffer.cast::<u8>(), buffer_size as usize);
         }
-        match kind {
-            0 => {
-                (*table).TableRoot = &raw mut (*raw).splay;
-            }
-            2 => {
-                (*parent).splay.LeftChild = &raw mut (*raw).splay;
-                (*raw).splay.Parent = &raw mut (*parent).splay;
-                (*table).TableRoot = RtlSplay(&raw mut (*raw).splay);
-            }
-            _ => {
-                (*parent).splay.RightChild = &raw mut (*raw).splay;
-                (*raw).splay.Parent = &raw mut (*parent).splay;
-                (*table).TableRoot = RtlSplay(&raw mut (*raw).splay);
-            }
-        }
+        let mut links = RawSplayLinks;
+        (*table).TableRoot = core_gt::link_and_splay(&mut links, pos, &raw mut (*raw).splay);
         // Append to `InsertOrderList` tail.
         let head = &raw mut (*table).InsertOrderList;
         let tail = (*head).Blink;
@@ -199,10 +207,9 @@ pub unsafe extern "C" fn RtlLookupElementGenericTable(
     }
     // SAFETY: per the contract.
     unsafe {
-        let (kind, node) = find_node(table, buffer);
-        if kind == 1 {
-            (*table).TableRoot = RtlSplay(&raw mut (*node).splay);
-            elem_ptr(node)
+        if let Search::Found(node) = find_node(table, buffer) {
+            (*table).TableRoot = RtlSplay(node);
+            elem_ptr(node.cast::<EntryHeader>())
         } else {
             null_mut()
         }
@@ -222,11 +229,11 @@ pub unsafe extern "C" fn RtlDeleteElementGenericTable(
     }
     // SAFETY: per the contract.
     unsafe {
-        let (kind, node) = find_node(table, buffer);
-        if kind != 1 {
+        let Search::Found(splay_node) = find_node(table, buffer) else {
             return 0;
-        }
-        (*table).TableRoot = RtlDelete(&raw mut (*node).splay);
+        };
+        let node = splay_node.cast::<EntryHeader>();
+        (*table).TableRoot = RtlDelete(splay_node);
         // Unlink from `InsertOrderList`.
         let entry = &raw mut (*node).list;
         let prev = (*entry).Blink;
@@ -309,34 +316,7 @@ pub unsafe extern "C" fn RtlEnumerateGenericTableWithoutSplaying(
             return null_mut();
         }
         let prev = restart_key.read().cast::<RTL_SPLAY_LINKS>();
-        let next = if prev.is_null() {
-            let mut n = root;
-            while !(*n).LeftChild.is_null() {
-                n = (*n).LeftChild;
-            }
-            n
-        } else if !(*prev).RightChild.is_null() {
-            let mut n = (*prev).RightChild;
-            while !(*n).LeftChild.is_null() {
-                n = (*n).LeftChild;
-            }
-            n
-        } else {
-            let mut cur = prev;
-            loop {
-                let parent = (*cur).Parent;
-                if parent.is_null() || parent == cur {
-                    cur = null_mut();
-                    break;
-                }
-                if (*parent).LeftChild == cur {
-                    cur = parent;
-                    break;
-                }
-                cur = parent;
-            }
-            cur
-        };
+        let next = core_gt::next_in_order(&RawSplayLinks, root, prev);
         restart_key.write(next.cast());
         if next.is_null() {
             null_mut()

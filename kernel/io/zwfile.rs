@@ -730,6 +730,38 @@ unsafe fn nt_control_file(
     } else {
         IRP_MJ_DEVICE_CONTROL
     };
+    if !is_fsctl {
+        let ev_opt = (!event.is_null()).then_some(event as u64);
+        // SAFETY: per the contract.
+        match unsafe {
+            file::try_fast_device_control(
+                h,
+                control_code,
+                input,
+                output,
+                ev_opt,
+                event.expose_provenance(),
+                apc_routine.expose_provenance(),
+                apc_context.expose_provenance(),
+                mode,
+            )
+        } {
+            Ok(Some(r)) => {
+                let iosb = IO_STATUS_BLOCK {
+                    Status: r.status,
+                    Information: r.information,
+                };
+                // SAFETY: per the contract.
+                if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) }
+                {
+                    return st;
+                }
+                return r.status;
+            }
+            Ok(None) => {}
+            Err(st) => return st,
+        }
+    }
     if is_async_file(h, mode) {
         let ev_opt = (!event.is_null()).then_some(event as u64);
         // SAFETY: per the contract.

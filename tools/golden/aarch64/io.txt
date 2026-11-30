@@ -15,6 +15,9 @@ io.open-delete ok
 io.mdl.advance-mapped ok
 io.fs.filter-notify ok
 io.cancel-file-open ok
+io.fast-ioctl.user-probe ok
+io.thread-irp.cancel-pin ok
+io.wmi.query-block ok
 io.pend-dpc ok
 io.pend-timer ok
 io.pend-work ok

@@ -345,6 +345,8 @@ static RAW_INPUT_MANAGER_NAME: [u16; 15] = wide(b"RawInputManager");
 static CORE_MESSAGING_NAME: [u16; 13] = wide(b"CoreMessaging");
 static ACTIVATION_NAME: [u16; 16] = wide(b"ActivationObject");
 static RESERVE_OBJECT_NAME: [u16; 14] = wide(b"UserApcReserve");
+static PARTITION_NAME: [u16; 9] = wide(b"Partition");
+static WMI_GUID_NAME: [u16; 7] = wide(b"WmiGuid");
 
 /// Events (`KEVENT`): a temporary named event loses its name when its
 /// last handle closes. The generic rights are Windows'
@@ -784,8 +786,26 @@ pub static RESERVE_OBJECT_TYPE: ObjectType =
         GenericAll: 0x001F_0003,
     });
 
+/// Memory partition objects (`PsPartitionType`, imported by `dxgmms2.sys`).
+pub static PARTITION_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 30, &PARTITION_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0002_0000,
+        GenericAll: 0x001F_0003,
+    });
+
+/// WMI data block objects returned by `IoWMIOpenBlock`.
+pub static WMI_GUID_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 31, &WMI_GUID_NAME, None)
+    .rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0002_0010,
+        GenericAll: 0x001F_0FFF,
+    });
+
 /// Every type, by index from `FIRST_TYPE_INDEX`.
-static TYPES: [&ObjectType; 30] = [
+static TYPES: [&ObjectType; 32] = [
     &EVENT_TYPE,
     &THREAD_TYPE,
     &DEVICE_TYPE,
@@ -816,6 +836,8 @@ static TYPES: [&ObjectType; 30] = [
     &CORE_MESSAGING_TYPE,
     &ACTIVATION_TYPE,
     &RESERVE_OBJECT_TYPE,
+    &PARTITION_TYPE,
+    &WMI_GUID_TYPE,
 ];
 
 /// How many types drivers may make: Windows' table of types holds 256
@@ -996,22 +1018,6 @@ pub static ExActivationObjectType: TypeVariable = TypeVariable(&raw const ACTIVA
 /// `ExTimerObjectType`: timer object type variable.
 pub static ExTimerObjectType: TypeVariable = TypeVariable(&raw const TIMER_TYPE);
 
-static PARTITION_NAME: [u16; 9] = [
-    b'P' as u16,
-    b'a' as u16,
-    b'r' as u16,
-    b't' as u16,
-    b'i' as u16,
-    b't' as u16,
-    b'i' as u16,
-    b'o' as u16,
-    b'n' as u16,
-];
-
-/// Memory partition objects (`PsPartitionType`, imported by `dxgmms2.sys`).
-pub static PARTITION_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 29, &PARTITION_NAME, None);
-
 /// `PsPartitionType`: memory partition object type variable.
 pub static PsPartitionType: TypeVariable = TypeVariable(&raw const PARTITION_TYPE);
 
@@ -1042,14 +1048,16 @@ pub unsafe extern "C" fn ObCheckObjectAccess(
         return 0;
     }
     let body = object.cast::<u8>();
-    // SAFETY: `body` is a live OB object; `access_state` is a valid `ACCESS_STATE`.
-    let (ty, as_ref) = unsafe {
+    let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+    // SAFETY: `body` is a live OB object; `as_ptr` points to caller-owned `ACCESS_STATE`.
+    let (ty, desired, prev_granted, subject_ctx) = unsafe {
         (
             type_of(body),
-            &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>(),
+            (&raw const (*as_ptr).RemainingDesiredAccess).read_unaligned(),
+            (&raw const (*as_ptr).PreviouslyGrantedAccess).read_unaligned(),
+            &raw mut (*as_ptr).SubjectSecurityContext,
         )
     };
-    let desired = as_ref.RemainingDesiredAccess;
     if desired == 0 {
         // SAFETY: per the contract.
         unsafe { status_out.write(STATUS_SUCCESS) };
@@ -1057,10 +1065,12 @@ pub unsafe extern "C" fn ObCheckObjectAccess(
     }
     if access_mode == nk_ntabi::io::KERNEL_MODE {
         let granted = ty.resolve_access(desired);
-        as_ref.PreviouslyGrantedAccess |= granted;
-        as_ref.RemainingDesiredAccess = 0;
-        // SAFETY: per the contract.
-        unsafe { status_out.write(STATUS_SUCCESS) };
+        // SAFETY: `as_ptr` is writable per the contract.
+        unsafe {
+            (&raw mut (*as_ptr).PreviouslyGrantedAccess).write_unaligned(prev_granted | granted);
+            (&raw mut (*as_ptr).RemainingDesiredAccess).write_unaligned(0);
+            status_out.write(STATUS_SUCCESS);
+        }
         return 1;
     }
     let mapping = ty.generic_mapping();
@@ -1070,14 +1080,14 @@ pub unsafe extern "C" fn ObCheckObjectAccess(
         // SAFETY: `body` is a live `DEVICE_OBJECT`.
         let copy = unsafe { crate::io::device::copy_security(body.cast()) };
         if let Some(ref bytes) = copy {
-            // SAFETY: `bytes` is a valid self-relative SD; `as_ref` holds a live subject context.
+            // SAFETY: `bytes` is a valid self-relative SD; `subject_ctx` is a live subject context.
             unsafe {
                 crate::se::access::SeAccessCheck(
                     bytes.as_ptr().cast_mut().cast(),
-                    &raw mut as_ref.SubjectSecurityContext,
+                    subject_ctx,
                     0,
                     desired,
-                    as_ref.PreviouslyGrantedAccess,
+                    prev_granted,
                     core::ptr::null_mut(),
                     mapping,
                     access_mode,
@@ -1102,10 +1112,10 @@ pub unsafe extern "C" fn ObCheckObjectAccess(
             unsafe {
                 crate::se::access::SeAccessCheck(
                     sd.cast(),
-                    &raw mut as_ref.SubjectSecurityContext,
+                    subject_ctx,
                     0,
                     desired,
-                    as_ref.PreviouslyGrantedAccess,
+                    prev_granted,
                     core::ptr::null_mut(),
                     mapping,
                     access_mode,
@@ -1121,10 +1131,13 @@ pub unsafe extern "C" fn ObCheckObjectAccess(
         res
     };
     if allowed != 0 {
-        as_ref.PreviouslyGrantedAccess |= granted;
-        as_ref.RemainingDesiredAccess = 0;
-        // SAFETY: per the contract.
-        unsafe { status_out.write(STATUS_SUCCESS) };
+        // SAFETY: `as_ptr` and `status_out` are writable per the contract.
+        unsafe {
+            let cur_prev = (&raw const (*as_ptr).PreviouslyGrantedAccess).read_unaligned();
+            (&raw mut (*as_ptr).PreviouslyGrantedAccess).write_unaligned(cur_prev | granted);
+            (&raw mut (*as_ptr).RemainingDesiredAccess).write_unaligned(0);
+            status_out.write(STATUS_SUCCESS);
+        }
         1
     } else {
         // SAFETY: per the contract.
@@ -1161,13 +1174,9 @@ pub unsafe extern "C" fn ObCheckCreateObjectAccess(
         return 1;
     }
     let body = directory_object.cast::<u8>();
-    // SAFETY: `body` is a live OB object and `access_state` is valid per contract.
-    let (ty, as_ref) = unsafe {
-        (
-            type_of(body),
-            &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>(),
-        )
-    };
+    let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+    // SAFETY: `body` is a live OB object and `as_ptr` is valid per contract.
+    let (ty, subject_ctx) = unsafe { (type_of(body), &raw mut (*as_ptr).SubjectSecurityContext) };
     // SAFETY: `body` is a live OB object.
     let sd = unsafe { super::security::reference(body) };
     let mut granted = 0u32;
@@ -1180,7 +1189,7 @@ pub unsafe extern "C" fn ObCheckCreateObjectAccess(
         unsafe {
             crate::se::access::SeAccessCheck(
                 sd.cast(),
-                &raw mut as_ref.SubjectSecurityContext,
+                subject_ctx,
                 0,
                 create_access,
                 0,
@@ -1217,24 +1226,26 @@ pub unsafe extern "C" fn ObAssignSecurity(
         return STATUS_INVALID_PARAMETER;
     }
     let body = object.cast::<u8>();
-    // SAFETY: per the contract.
-    let (ty, as_ref) = unsafe {
+    let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+    // SAFETY: `object_type` is a `'static` kernel `ObjectType`; `as_ptr` is caller-owned `ACCESS_STATE`.
+    let (ty, explicit_sd, subject_ctx) = unsafe {
         (
             &*object_type,
-            &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>(),
+            (&raw const (*as_ptr).SecurityDescriptor).read_unaligned(),
+            &raw mut (*as_ptr).SubjectSecurityContext,
         )
     };
     let is_dir = u8::from(core::ptr::eq(object_type, &raw const DIRECTORY_TYPE));
     let mut new_sd = core::ptr::null_mut();
-    // SAFETY: `parent_descriptor` and `as_ref.SecurityDescriptor` are null or
-    // valid security descriptors; `as_ref.SubjectSecurityContext` is captured.
+    // SAFETY: `parent_descriptor` and `explicit_sd` are null or valid security
+    // descriptors; `subject_ctx` is a live subject security context.
     let st = unsafe {
         crate::se::descriptor::SeAssignSecurity(
             parent_descriptor,
-            as_ref.SecurityDescriptor,
+            explicit_sd,
             &raw mut new_sd,
             is_dir,
-            &raw mut as_ref.SubjectSecurityContext,
+            subject_ctx,
             ty.generic_mapping(),
             1, // PagedPool
         )
@@ -1435,60 +1446,64 @@ pub unsafe extern "C" fn ObWaitForSingleObject(
 
 /// `ObWaitForMultipleObjects`: wait on an array of object handles.
 ///
+/// Windows 8+ exports this 6-argument Object Manager wait helper with an
+/// explicit `wait_mode` (`KernelMode = 0`, `UserMode = 1`) before `alertable`
+/// and `timeout`.
+///
 /// # Safety
 /// `handles` points to `count` handles; `timeout` is null or readable.
 pub unsafe extern "C" fn ObWaitForMultipleObjects(
     count: u32,
     handles: *const *mut c_void,
     wait_type: u32,
+    wait_mode: i8,
     alertable: u8,
     timeout: *const i64,
 ) -> NTSTATUS {
-    if count == 0 || count > 64 || handles.is_null() {
+    const MAX_WAIT: usize = 64;
+    let n = count as usize;
+    if n == 0 || n > MAX_WAIT || wait_type > 1 || handles.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut objs = [core::ptr::null_mut::<c_void>(); 64];
-    for i in 0..count as usize {
+    let mut held: alloc::vec::Vec<ObRef> = alloc::vec::Vec::with_capacity(n);
+    let mut ptrs: alloc::vec::Vec<*mut c_void> = alloc::vec::Vec::with_capacity(n);
+    for i in 0..n {
         // SAFETY: per the contract.
-        let h = unsafe { handles.add(i).read() };
-        let mut obj = core::ptr::null_mut();
-        // SAFETY: valid output pointer.
-        let st = unsafe {
-            super::handle::ObReferenceObjectByHandle(
-                h,
-                0,
-                core::ptr::null(),
-                nk_ntabi::io::KERNEL_MODE,
-                &raw mut obj,
-                core::ptr::null_mut(),
-            )
+        let h = unsafe { handles.add(i).read_unaligned() };
+        let (obj, _) =
+            match super::handle::reference_for(h as u64, None, 0, nk_ob::handles::Mode::Kernel) {
+                Ok(found) => found,
+                Err(st) => return st,
+            };
+        // SAFETY: `obj` is a live referenced object.
+        let ty = unsafe { type_of(obj.body()) };
+        // SAFETY: `obj` is live of type `ty`.
+        let Some(disp) = (unsafe { super::event::waitable_dispatcher(obj.body(), ty) }) else {
+            return STATUS_INVALID_HANDLE;
         };
-        if !nk_ntabi::status::nt_success(st) {
-            for prev in objs.iter().take(i) {
-                // SAFETY: previously referenced above.
-                unsafe { dereference((*prev).cast()) };
-            }
-            return st;
+        if wait_type == 0 && ptrs.contains(&disp) {
+            return STATUS_INVALID_PARAMETER_2;
         }
-        objs[i] = obj;
+        ptrs.push(disp);
+        held.push(obj);
     }
-    // SAFETY: `objs[..count]` are live dispatcher objects; `timeout` is per contract.
+    // SAFETY: `KWAIT_BLOCK` is all-zero valid.
+    let mut blocks: [nk_ntabi::ke::KWAIT_BLOCK; MAX_WAIT] = unsafe { core::mem::zeroed() };
+    // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`;
+    // `timeout` is null or readable per the contract.
     let st = unsafe {
         crate::ke::wait::KeWaitForMultipleObjects(
             count,
-            objs.as_mut_ptr(),
+            ptrs.as_ptr(),
             wait_type,
             0,
-            nk_ntabi::io::KERNEL_MODE,
+            wait_mode,
             alertable,
             timeout,
-            core::ptr::null_mut(),
+            blocks.as_mut_ptr(),
         )
     };
-    for obj in objs.iter().take(count as usize) {
-        // SAFETY: referenced above.
-        unsafe { dereference((*obj).cast()) };
-    }
+    drop(held);
     st
 }
 

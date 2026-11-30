@@ -16,4 +16,6 @@ ob.current-thread ok
 ob.handle.open-close-race ok
 ob.signal-wait.full-sem ok
 ob.auth.access-and-assign ok
+ob.partition-type ok
+ob.wait-multiple-abi ok
 ob.reference-by-pointer ok

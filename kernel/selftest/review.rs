@@ -43,6 +43,11 @@ pub static GROUP: Group = Group {
         "se.filter-token",
         "mm.session.arch-capability",
         "rtl.atom.win32-callout",
+        "ob.partition-type",
+        "ob.wait-multiple-abi",
+        "io.fast-ioctl.user-probe",
+        "io.thread-irp.cancel-pin",
+        "io.wmi.query-block",
     ],
     run,
     manual: false,
@@ -821,6 +826,11 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("se.filter-token", se_filter_token);
     r.check("mm.session.arch-capability", mm_session_arch_capability);
     r.check("rtl.atom.win32-callout", rtl_atom_win32_callout);
+    r.check("ob.partition-type", ob_partition_type);
+    r.check("ob.wait-multiple-abi", ob_wait_multiple_abi);
+    r.check("io.fast-ioctl.user-probe", io_fast_ioctl_user_probe);
+    r.check("io.thread-irp.cancel-pin", io_thread_irp_cancel_pin);
+    r.check("io.wmi.query-block", io_wmi_query_block);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -1991,6 +2001,476 @@ fn rtl_atom_win32_callout() -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+/// `PARTITION_TYPE` and `WMI_GUID_TYPE` must each occupy a distinct registered
+/// slot in `ob::object::TYPES` so `type_of` resolves them accurately instead of
+/// aliasing `RESERVE_OBJECT_TYPE`.
+fn ob_partition_type() -> Result<(), &'static str> {
+    use crate::ob::object::{self, PARTITION_TYPE, RESERVE_OBJECT_TYPE, WMI_GUID_TYPE};
+    let part = object::create(&PARTITION_TYPE, 16).ok_or("create partition failed")?;
+    let Some(wmi) = object::create(&WMI_GUID_TYPE, 16) else {
+        // SAFETY: `part` is owned by this test.
+        unsafe { object::dereference(part) };
+        return Err("create wmi guid failed");
+    };
+    // SAFETY: both `part` and `wmi` are live objects created above.
+    let (part_ty, wmi_ty) = unsafe { (object::type_of(part), object::type_of(wmi)) };
+    // SAFETY: release our references.
+    unsafe {
+        object::dereference(wmi);
+        object::dereference(part);
+    }
+    if !core::ptr::eq(part_ty, &raw const PARTITION_TYPE)
+        || core::ptr::eq(part_ty, &raw const RESERVE_OBJECT_TYPE)
+    {
+        return Err("PARTITION_TYPE did not round-trip through ob::object::type_of");
+    }
+    if !core::ptr::eq(wmi_ty, &raw const WMI_GUID_TYPE)
+        || core::ptr::eq(wmi_ty, &raw const PARTITION_TYPE)
+    {
+        return Err("WMI_GUID_TYPE did not round-trip through ob::object::type_of");
+    }
+    Ok(())
+}
+
+/// `ObWaitForMultipleObjects` must accept the Windows 8+ 6-argument ABI
+/// `(count, handles, wait_type, wait_mode, alertable, timeout)` without
+/// misinterpreting `alertable = 1` as `timeout = 0x1`.
+fn ob_wait_multiple_abi() -> Result<(), &'static str> {
+    use crate::ob::object::{EVENT_TYPE, ObWaitForMultipleObjects};
+    use nk_ntabi::io::USER_MODE;
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    let ev =
+        crate::ob::object::create(&EVENT_TYPE, size_of::<KEVENT>()).ok_or("create event failed")?;
+    // SAFETY: `ev` is a newly created `KEVENT`; initialize it signaled.
+    unsafe { wait::KeInitializeEvent(ev.cast(), 0, 1) };
+    // SAFETY: `ev` is a live `KEVENT` object.
+    let h = unsafe { handle::open(ev, 0x001F_0003) }.map_err(|_| {
+        // SAFETY: release creator reference on error.
+        unsafe { crate::ob::object::dereference(ev) };
+        "open handle failed"
+    })?;
+    // SAFETY: handle now owns the reference.
+    unsafe { crate::ob::object::dereference(ev) };
+
+    let handles = [h as *mut c_void];
+    let zero_timeout: i64 = 0;
+    // SAFETY: `handles` has 1 valid handle; `zero_timeout` is readable.
+    let st = unsafe {
+        ObWaitForMultipleObjects(
+            1,
+            handles.as_ptr(),
+            1,         // WaitAny
+            USER_MODE, // wait_mode = 1
+            1,         // alertable = TRUE (1)
+            &raw const zero_timeout,
+        )
+    };
+    let _ = handle::close(h);
+    if st != STATUS_SUCCESS {
+        return Err("ObWaitForMultipleObjects(6-arg ABI) failed on signaled event");
+    }
+    Ok(())
+}
+
+static FAST_IOCTL_CALLED: AtomicBool = AtomicBool::new(false);
+
+/// # Safety
+/// Matches `FAST_IO_DEVICE_CONTROL_ROUTINE`.
+unsafe extern "C" fn review_fast_ioctl(
+    _file: *mut nk_ntabi::io::FILE_OBJECT,
+    _wait: u8,
+    _in_buf: *mut c_void,
+    _in_len: u32,
+    _out_buf: *mut c_void,
+    _out_len: u32,
+    _code: u32,
+    iosb: *mut nk_ntabi::io::IO_STATUS_BLOCK,
+    _device: *mut DEVICE_OBJECT,
+) -> u8 {
+    FAST_IOCTL_CALLED.store(true, Ordering::Release);
+    if !iosb.is_null() {
+        // SAFETY: `iosb` is a live caller-owned `IO_STATUS_BLOCK`.
+        unsafe {
+            (*iosb).Status = nk_ntabi::status::STATUS_SUCCESS;
+            (*iosb).Information = 42;
+        }
+    }
+    1
+}
+
+/// # Safety
+/// Matches `PDRIVER_DISPATCH`.
+unsafe extern "C" fn review_create_close(
+    _dev: *mut DEVICE_OBJECT,
+    irp: *mut nk_ntabi::io::IRP,
+) -> nk_ntabi::status::NTSTATUS {
+    // SAFETY: `irp` is a live IRP dispatched to this test driver.
+    unsafe {
+        (*irp).IoStatus.Status = nk_ntabi::status::STATUS_SUCCESS;
+        (*irp).IoStatus.Information = 0;
+        crate::io::irp::IofCompleteRequest(irp, 0);
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `try_fast_device_control` must probe user-mode buffers for non-`METHOD_NEITHER`
+/// IOCTLs BEFORE calling a driver's `FastIoDeviceControl`, rejecting kernel-space
+/// addresses with `STATUS_ACCESS_VIOLATION`.
+fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
+    use crate::io::file::{self, Buffer};
+    use nk_ntabi::io::{
+        DO_DEVICE_INITIALIZING, FAST_IO_DEVICE_CONTROL, FAST_IO_DISPATCH, IRP_MJ_CLEANUP,
+        IRP_MJ_CLOSE, IRP_MJ_CREATE, USER_MODE,
+    };
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    const METHOD_BUFFERED_IOCTL: u32 = 0x0022_0000; // FILE_DEVICE_UNKNOWN, METHOD_BUFFERED, FILE_ANY_ACCESS
+    let drv_size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
+    let driver = pool::alloc_zeroed(drv_size, u32::from_le_bytes(*b"Test")).cast::<DRIVER_OBJECT>();
+    if driver.is_null() {
+        return Err("no memory for test driver");
+    }
+    let mut fast = FAST_IO_DISPATCH {
+        SizeOfFastIoDispatch: size_of::<FAST_IO_DISPATCH>() as u32,
+        Routines: [core::ptr::null_mut(); 27],
+    };
+    fast.Routines[FAST_IO_DEVICE_CONTROL] = review_fast_ioctl as *mut c_void;
+
+    let mut device: *mut DEVICE_OBJECT = core::ptr::null_mut();
+    let name_u16: alloc::vec::Vec<u16> = "\\Device\\NkReviewFastIoctl".encode_utf16().collect();
+    let name = nk_ntabi::io::UNICODE_STRING {
+        Length: (name_u16.len() * 2) as u16,
+        MaximumLength: (name_u16.len() * 2) as u16,
+        Buffer: name_u16.as_ptr().cast_mut(),
+    };
+    let verdict = (|| -> Result<(), &'static str> {
+        // SAFETY: `driver` and `fast` live for the duration of this test.
+        unsafe {
+            (*driver).MajorFunction[IRP_MJ_CREATE as usize] = Some(review_create_close);
+            (*driver).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(review_create_close);
+            (*driver).MajorFunction[IRP_MJ_CLOSE as usize] = Some(review_create_close);
+            (*driver).FastIoDispatch = (&raw mut fast).cast();
+            if IoCreateDevice(driver, 0, &raw const name, 0x22, 0, 0, &raw mut device)
+                != STATUS_SUCCESS
+            {
+                return Err("IoCreateDevice failed");
+            }
+            (*device).Flags &= !DO_DEVICE_INITIALIZING;
+        }
+        let (fh, _) = file::open(&file::OpenRequest {
+            name: "\\Device\\NkReviewFastIoctl",
+            root: None,
+            desired_access: 0x0012_019F,
+            share_access: 7,
+            create_options: 0,
+            disposition: 1,
+            kind: file::Kind::File,
+            requestor_mode: USER_MODE,
+        })
+        .map_err(|_| "file::open failed")?;
+
+        let before_fast = pool::usage().blocks;
+        let mut kbuf = [0u8; 16];
+        let k_out = Buffer {
+            address: kbuf.as_mut_ptr().addr(),
+            len: kbuf.len(),
+        };
+        FAST_IOCTL_CALLED.store(false, Ordering::Release);
+        // SAFETY: probing user-mode rejection of a kernel buffer address.
+        let user_res = unsafe {
+            file::try_fast_device_control(
+                fh,
+                METHOD_BUFFERED_IOCTL,
+                Buffer::NONE,
+                k_out,
+                None,
+                0,
+                0,
+                0,
+                USER_MODE,
+            )
+        };
+        let called_on_user_err = FAST_IOCTL_CALLED.load(Ordering::Acquire);
+
+        // Now verify `KERNEL_MODE` reaches `FastIoDeviceControl` and returns `Information = 42`.
+        // SAFETY: kernel-mode call with valid local buffer.
+        let kern_res = unsafe {
+            file::try_fast_device_control(
+                fh,
+                METHOD_BUFFERED_IOCTL,
+                Buffer::NONE,
+                k_out,
+                None,
+                0,
+                0,
+                0,
+                KERNEL_MODE,
+            )
+        };
+        let called_on_kern = FAST_IOCTL_CALLED.load(Ordering::Acquire);
+        let fast_leaked = pool::usage().blocks != before_fast;
+        let _ = handle::close_for(fh, nk_ob::handles::Mode::User);
+
+        if user_res != Err(STATUS_ACCESS_VIOLATION as i32) || called_on_user_err {
+            return Err(
+                "USER_MODE FastIoDeviceControl did not reject kernel buffer before dispatch",
+            );
+        }
+        match kern_res {
+            Ok(Some(res))
+                if called_on_kern && res.status == STATUS_SUCCESS && res.information == 42 => {}
+            _ => return Err("KERNEL_MODE FastIoDeviceControl did not dispatch cleanly"),
+        }
+        if fast_leaked {
+            return Err("try_fast_device_control leaked pool blocks");
+        }
+        Ok(())
+    })();
+
+    if !device.is_null() {
+        // SAFETY: `device` was created above and its handle is closed.
+        unsafe { IoDeleteDevice(device) };
+    }
+    let _ = pool::free(driver.cast());
+    verdict
+}
+
+static THREAD_IRP_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// # Safety
+/// Matches `PDRIVER_CANCEL`.
+unsafe extern "C" fn review_thread_irp_cancel(
+    _dev: *mut DEVICE_OBJECT,
+    irp: *mut nk_ntabi::io::IRP,
+) {
+    // SAFETY: `irp` is pinned by `cancel_thread_irps`'s `live_refs` pin; freeing
+    // it inside the cancel routine exercises the UAF window fixed by `live_refs`.
+    unsafe {
+        crate::io::irp::IoReleaseCancelSpinLock((*irp).CancelIrql);
+        THREAD_IRP_CANCELLED.store(true, Ordering::Release);
+        crate::io::irp::IoFreeIrp(irp);
+    }
+}
+
+/// `cancel_thread_irps` must pin each queued IRP via `live_refs` across
+/// `IoCancelIrp` so a cancel routine that frees the IRP does not trigger UAF
+/// or leak pool blocks.
+fn io_thread_irp_cancel_pin() -> Result<(), &'static str> {
+    let before = pool::usage().blocks;
+    THREAD_IRP_CANCELLED.store(false, Ordering::Release);
+    // SAFETY: allocate a single-stack IRP, enroll it on the current thread, and cancel it.
+    unsafe {
+        let irp = crate::io::irp::IoAllocateIrp(1, 0);
+        if irp.is_null() {
+            return Err("IoAllocateIrp failed");
+        }
+        (*irp).Thread = thread::current().cast();
+        (*irp).CancelRoutine = review_thread_irp_cancel as *mut c_void;
+        crate::io::irp::IoQueueThreadIrp(irp);
+        crate::io::irp::cancel_thread_irps(thread::current().cast());
+    }
+    if !THREAD_IRP_CANCELLED.load(Ordering::Acquire) {
+        return Err("cancel_thread_irps did not invoke queued IRP cancel routine");
+    }
+    if pool::usage().blocks != before {
+        return Err("io.thread-irp.cancel-pin leaked pool blocks");
+    }
+    Ok(())
+}
+
+const REVIEW_WMI_GUID_BYTES: [u8; 16] = [
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x10,
+];
+const REVIEW_WMI_PAYLOAD: [u8; 8] = *b"NkWmiOk!";
+
+/// # Safety
+/// Matches `PDRIVER_DISPATCH` for `IRP_MJ_SYSTEM_CONTROL`.
+unsafe extern "C" fn review_wmi_sysctrl(
+    dev: *mut DEVICE_OBJECT,
+    irp: *mut nk_ntabi::io::IRP,
+) -> nk_ntabi::status::NTSTATUS {
+    use nk_ntabi::status::{STATUS_INVALID_DEVICE_REQUEST, STATUS_SUCCESS};
+    const IRP_MN_QUERY_ALL_DATA: u8 = 0;
+    const IRP_MN_QUERY_SINGLE_INSTANCE: u8 = 1;
+    const IRP_MN_REGINFO: u8 = 8;
+    const IRP_MN_REGINFO_EX: u8 = 11;
+
+    // SAFETY: `irp` has a valid current stack location.
+    unsafe {
+        let loc = (*irp).CurrentStackLocation;
+        let minor = (*loc).MinorFunction;
+        let buf_size = (*loc).Parameters[2] as usize;
+        let buf = (*loc).Parameters[3] as *mut u8;
+        let (st, info) = match minor {
+            IRP_MN_REGINFO | IRP_MN_REGINFO_EX => {
+                // One WMIREGINFOW (0x18) + one WMIREGGUIDW (0x20) = 0x38 bytes.
+                if buf.is_null() || buf_size < 0x38 {
+                    (nk_ntabi::status::STATUS_BUFFER_TOO_SMALL, 4)
+                } else {
+                    buf.write_bytes(0, 0x38);
+                    buf.cast::<u32>().write_unaligned(0x38); // BufferSize
+                    buf.add(16).cast::<u32>().write_unaligned(1); // GuidCount
+                    let entry = buf.add(0x18);
+                    core::ptr::copy_nonoverlapping(REVIEW_WMI_GUID_BYTES.as_ptr(), entry, 16);
+                    entry.add(16).cast::<u32>().write_unaligned(0); // Flags (no PDO ref)
+                    entry.add(20).cast::<u32>().write_unaligned(1); // InstanceCount
+                    (STATUS_SUCCESS, 0x38usize)
+                }
+            }
+            IRP_MN_QUERY_ALL_DATA => {
+                let off = 0x48usize;
+                let total = off + REVIEW_WMI_PAYLOAD.len();
+                if buf.is_null() || buf_size < total {
+                    (nk_ntabi::status::STATUS_BUFFER_TOO_SMALL, 4)
+                } else {
+                    buf.cast::<u32>().write_unaligned(total as u32);
+                    buf.add(0x30).cast::<u32>().write_unaligned(off as u32);
+                    buf.add(0x34).cast::<u32>().write_unaligned(1); // InstanceCount
+                    buf.add(0x38)
+                        .cast::<u32>()
+                        .write_unaligned(REVIEW_WMI_PAYLOAD.len() as u32);
+                    core::ptr::copy_nonoverlapping(
+                        REVIEW_WMI_PAYLOAD.as_ptr(),
+                        buf.add(off),
+                        REVIEW_WMI_PAYLOAD.len(),
+                    );
+                    (STATUS_SUCCESS, total)
+                }
+            }
+            IRP_MN_QUERY_SINGLE_INSTANCE => {
+                let data_off = buf.add(0x38).cast::<u32>().read_unaligned() as usize;
+                let total = data_off + REVIEW_WMI_PAYLOAD.len();
+                if buf.is_null() || buf_size < total {
+                    (nk_ntabi::status::STATUS_BUFFER_TOO_SMALL, 4)
+                } else {
+                    buf.cast::<u32>().write_unaligned(total as u32);
+                    buf.add(0x3C)
+                        .cast::<u32>()
+                        .write_unaligned(REVIEW_WMI_PAYLOAD.len() as u32);
+                    core::ptr::copy_nonoverlapping(
+                        REVIEW_WMI_PAYLOAD.as_ptr(),
+                        buf.add(data_off),
+                        REVIEW_WMI_PAYLOAD.len(),
+                    );
+                    (STATUS_SUCCESS, total)
+                }
+            }
+            _ => {
+                let _ = dev;
+                (STATUS_INVALID_DEVICE_REQUEST, 0)
+            }
+        };
+        (*irp).IoStatus.Status = st;
+        (*irp).IoStatus.Information = info;
+        crate::io::irp::IofCompleteRequest(irp, 0);
+        st
+    }
+}
+
+/// `IoWMIOpenBlock` + `IoWMIQueryAllData` + `IoWMIQuerySingleInstance` must
+/// dispatch `IRP_MN_QUERY_ALL_DATA` / `IRP_MN_QUERY_SINGLE_INSTANCE` to the
+/// registered WMI provider and return its payload without leaking pool blocks.
+fn io_wmi_query_block() -> Result<(), &'static str> {
+    use crate::io::wmi::{
+        IoWMIOpenBlock, IoWMIQueryAllData, IoWMIQuerySingleInstance, IoWMIRegistrationControl,
+    };
+    use nk_ntabi::io::{DO_DEVICE_INITIALIZING, IRP_MJ_SYSTEM_CONTROL, UNICODE_STRING};
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    const WMIREG_ACTION_REGISTER: u32 = 1;
+    const WMIREG_ACTION_DEREGISTER: u32 = 2;
+
+    let before = pool::usage().blocks;
+    let drv_size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
+    let driver = pool::alloc_zeroed(drv_size, u32::from_le_bytes(*b"Test")).cast::<DRIVER_OBJECT>();
+    if driver.is_null() {
+        return Err("no memory for wmi test driver");
+    }
+    let mut device: *mut DEVICE_OBJECT = core::ptr::null_mut();
+    let verdict = (|| -> Result<(), &'static str> {
+        // SAFETY: `driver` lives until cleanup below.
+        unsafe {
+            (*driver).MajorFunction[IRP_MJ_SYSTEM_CONTROL as usize] = Some(review_wmi_sysctrl);
+            if IoCreateDevice(driver, 0, core::ptr::null(), 0x22, 0, 0, &raw mut device)
+                != STATUS_SUCCESS
+            {
+                return Err("IoCreateDevice failed");
+            }
+            (*device).Flags &= !DO_DEVICE_INITIALIZING;
+            if IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_REGISTER) != STATUS_SUCCESS {
+                return Err("IoWMIRegistrationControl(REGISTER) failed");
+            }
+            // Wait up to 200ms for the WMI worker to send `IRP_MN_REGINFO_EX`.
+            let mut block: *mut c_void = core::ptr::null_mut();
+            let mut opened = false;
+            for _ in 0..40 {
+                if IoWMIOpenBlock(REVIEW_WMI_GUID_BYTES.as_ptr().cast(), 0, &raw mut block)
+                    == STATUS_SUCCESS
+                    && !block.is_null()
+                {
+                    opened = true;
+                    break;
+                }
+                let _ = wait::wait(None, Some(-50_000)); // 5 ms
+            }
+            if !opened {
+                let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
+                return Err("IoWMIOpenBlock did not find registered test GUID");
+            }
+
+            let mut all_buf = [0u8; 256];
+            let mut all_size = all_buf.len() as u32;
+            let all_st = IoWMIQueryAllData(block, &raw mut all_size, all_buf.as_mut_ptr().cast());
+
+            let inst_u16: [u16; 4] = [u16::from(b'T'), u16::from(b's'), u16::from(b't'), 0];
+            let inst_name = UNICODE_STRING {
+                Length: 6,
+                MaximumLength: 8,
+                Buffer: inst_u16.as_ptr().cast_mut(),
+            };
+            let mut single_buf = [0u8; 256];
+            let mut single_size = single_buf.len() as u32;
+            let single_st = IoWMIQuerySingleInstance(
+                block,
+                &raw const inst_name,
+                &raw mut single_size,
+                single_buf.as_mut_ptr().cast(),
+            );
+
+            ObfDereferenceObject(block);
+            let _ = IoWMIRegistrationControl(device.cast(), WMIREG_ACTION_DEREGISTER);
+
+            if all_st != STATUS_SUCCESS
+                || (all_size as usize) < 0x48 + REVIEW_WMI_PAYLOAD.len()
+                || all_buf[0x48..0x48 + REVIEW_WMI_PAYLOAD.len()] != REVIEW_WMI_PAYLOAD
+            {
+                return Err("IoWMIQueryAllData did not return provider payload");
+            }
+            let single_off =
+                u32::from_le_bytes(single_buf[0x38..0x3C].try_into().unwrap_or([0; 4])) as usize;
+            if single_st != STATUS_SUCCESS
+                || single_off + REVIEW_WMI_PAYLOAD.len() > single_size as usize
+                || single_buf[single_off..single_off + REVIEW_WMI_PAYLOAD.len()]
+                    != REVIEW_WMI_PAYLOAD
+            {
+                return Err("IoWMIQuerySingleInstance did not return provider payload");
+            }
+        }
+        Ok(())
+    })();
+
+    if !device.is_null() {
+        // SAFETY: `device` was deregistered above.
+        unsafe { IoDeleteDevice(device) };
+    }
+    let _ = pool::free(driver.cast());
+    if verdict.is_ok() && pool::usage().blocks != before {
+        return Err("io.wmi.query-block leaked pool blocks");
+    }
+    verdict
 }
 
 /// This file's test groups, in the order they run.

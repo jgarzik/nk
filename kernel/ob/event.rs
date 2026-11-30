@@ -224,9 +224,19 @@ pub unsafe extern "C" fn NtOpenEvent(
     }
 }
 
-/// Whether an object of type `ty` begins with a dispatcher header, so
-/// that a wait on the object is a wait on its body.
-fn waitable(ty: &ObjectType) -> bool {
+/// Return the dispatcher header pointer to wait on for an object of type `ty`:
+/// most waitable objects begin with `DISPATCHER_HEADER`; `FILE_OBJECT` waits on
+/// its embedded `FILE_OBJECT.Event` (matching Windows `IoFileObjectType.DefaultObject`).
+///
+/// # Safety
+/// `body` must point to a live object of type `ty`.
+pub(super) unsafe fn waitable_dispatcher(body: *mut u8, ty: &ObjectType) -> Option<*mut c_void> {
+    if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
+        // SAFETY: `body` is a live `FILE_OBJECT`.
+        return Some(unsafe {
+            (&raw mut (*body.cast::<nk_ntabi::io::FILE_OBJECT>()).Event).cast()
+        });
+    }
     [
         &raw const object::EVENT_TYPE,
         &raw const object::THREAD_TYPE,
@@ -239,6 +249,7 @@ fn waitable(ty: &ObjectType) -> bool {
     ]
     .iter()
     .any(|&known| core::ptr::eq(ty, known))
+    .then(|| body.cast())
 }
 
 /// [`ZwWaitForSingleObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwwaitforsingleobject):
@@ -283,7 +294,7 @@ pub unsafe extern "C" fn NtWaitForSingleObject(
     // type says its body is a dispatcher object.
     unsafe {
         let ty = object::type_of(body);
-        if !waitable(ty) {
+        let Some(disp) = waitable_dispatcher(body, ty) else {
             let name: alloc::string::String = char::decode_utf16(ty.name().iter().copied())
                 .map(|c| c.unwrap_or('?'))
                 .collect();
@@ -291,8 +302,8 @@ pub unsafe extern "C" fn NtWaitForSingleObject(
                 "ZwWaitForSingleObject: waiting on a handle to an object of type {name} is not \
                  implemented"
             ));
-        }
-        wait::wait_as(Some(body.cast()), timeout_val, mode, alertable != 0) as NTSTATUS
+        };
+        wait::wait_as(Some(disp.cast()), timeout_val, mode, alertable != 0) as NTSTATUS
     }
 }
 
@@ -430,10 +441,10 @@ pub unsafe extern "C" fn NtWaitForMultipleObjects(
         };
         // SAFETY: `held` is a live object.
         let ty = unsafe { object::type_of(held.body()) };
-        if !waitable(ty) {
+        // SAFETY: `held` is a live object of type `ty`.
+        let Some(p) = (unsafe { waitable_dispatcher(held.body(), ty) }) else {
             return STATUS_INVALID_HANDLE;
-        }
-        let p = held.body().cast::<c_void>();
+        };
         if wait_type == 0 && ptrs.contains(&p) {
             return STATUS_INVALID_PARAMETER_2;
         }

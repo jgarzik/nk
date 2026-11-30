@@ -373,25 +373,33 @@ pub unsafe extern "C" fn IoWMIRegistrationControl(device: *mut c_void, action: u
 const WMIGUID_NOTIFICATION: u32 = 0x4;
 const TRACELOG_REGISTER_GUIDS: u32 = 0x0004_0000;
 
+/// Body of a `WMI_GUID_TYPE` object handed out by [`IoWMIOpenBlock`].
+#[repr(C)]
+struct WmiGuidBlock {
+    guid: [u8; 16],
+}
+
 /// [`IoWMIOpenBlock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiopenblock):
 /// open a WMI data block, by its GUID, to query it, set it or run its
 /// methods. A block no registered device's registration names is not
 /// there: `STATUS_WMI_GUID_NOT_FOUND`, as the pinned kernel answers
 /// such an open (`WmipOpenBlock`), and nothing is written.
 ///
-/// NK is no WMI consumer: it keeps the names of the blocks devices
-/// register and never asks a device for one. Opening a block that is
-/// registered, or opening one for its events (which Windows allows
-/// before anyone registers it), stops the system by name: the
-/// ledger's "partial".
+/// For a block registered by a live driver (e.g. `kbdclass.sys`
+/// `MSKeyboard_ExtendedID` queried by `win32kbase.sys` when attaching a USB
+/// HID keyboard), returns a referenced `WMI_GUID_TYPE` object so the caller
+/// can proceed through `IoWMIHandleToInstanceName` / `ObDereferenceObject`.
 ///
 /// # Safety
 /// `guid` is readable; `data_block_object` is writable.
 pub unsafe extern "C" fn IoWMIOpenBlock(
     guid: *const GUID,
     desired_access: u32,
-    _data_block_object: *mut *mut c_void,
+    data_block_object: *mut *mut c_void,
 ) -> NTSTATUS {
+    if guid.is_null() || data_block_object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
     // SAFETY: per the contract: a GUID is sixteen bytes.
     let name = unsafe { guid.cast::<[u8; 16]>().read_unaligned() };
     if desired_access & (WMIGUID_NOTIFICATION | TRACELOG_REGISTER_GUIDS) != 0 {
@@ -403,10 +411,17 @@ pub unsafe extern "C" fn IoWMIOpenBlock(
     if !WMI.lock().registers(&name) {
         return STATUS_WMI_GUID_NOT_FOUND;
     }
-    kd::bugcheck(format_args!(
-        "IoWMIOpenBlock: the WMI data block {name:02x?} is registered by a driver, and querying \
-         a registered block is not implemented"
-    ))
+    let Some(body) = ob::object::create(&ob::object::WMI_GUID_TYPE, size_of::<WmiGuidBlock>())
+    else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // SAFETY: `body` is a freshly allocated `WmiGuidBlock`.
+    unsafe {
+        body.cast::<WmiGuidBlock>()
+            .write(WmiGuidBlock { guid: name });
+        data_block_object.write(body.cast());
+    }
+    STATUS_SUCCESS
 }
 
 /// [`IoWMIDeviceObjectToProviderId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmideviceobjecttoproviderid):
@@ -416,34 +431,381 @@ pub extern "C" fn IoWMIDeviceObjectToProviderId(device: *mut DEVICE_OBJECT) -> u
     WMI.lock().provider_id(device.addr())
 }
 
-/// `IoWMIHandleToInstanceName`: WMI handle instance-name lookup (not implemented
-/// for absent WMI data blocks; returns `STATUS_WMI_INSTANCE_NOT_FOUND`).
-pub extern "C" fn IoWMIHandleToInstanceName(
-    _data_block_object: *mut c_void,
-    _device_handle: *mut c_void,
-    _instance_name: *mut nk_ntabi::io::UNICODE_STRING,
+/// `IRP_MJ_SYSTEM_CONTROL` query minor functions (`wmistr.h`).
+const IRP_MN_QUERY_ALL_DATA: u8 = 0;
+const IRP_MN_QUERY_SINGLE_INSTANCE: u8 = 1;
+const WNODE_FLAG_ALL_DATA: u32 = 0x0000_0001;
+const WNODE_FLAG_SINGLE_INSTANCE: u32 = 0x0000_0002;
+const WNODE_FLAG_PDO_INSTANCE_NAMES: u32 = 0x0000_0400;
+
+/// Send one `IRP_MJ_SYSTEM_CONTROL` query (`IRP_MN_QUERY_ALL_DATA` or
+/// `IRP_MN_QUERY_SINGLE_INSTANCE`) to `device`, passing `guid` as
+/// `Parameters.WMI.DataPath` and `buffer`/`size` as the WNODE buffer.
+///
+/// # Safety
+/// `device` is a live referenced device object; `buffer` is `size` bytes of pool.
+unsafe fn send_query(
+    device: *mut DEVICE_OBJECT,
+    minor: u8,
+    guid: &[u8; 16],
+    buffer: *mut u8,
+    size: usize,
+) -> Option<(NTSTATUS, usize)> {
+    // SAFETY: per the contract; `local_guid` stays live until the synchronous wait returns.
+    unsafe {
+        let local_guid = guid.as_ptr().cast::<GUID>().read_unaligned();
+        let held = ObRef::adopt(device::IoGetAttachedDeviceReference(device).cast());
+        let top = held.cast::<DEVICE_OBJECT>();
+        let request = irp::alloc((*top).StackSize.saturating_add(1));
+        if request.is_null() {
+            return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
+        }
+        let done = pool::alloc(size_of::<KEVENT>(), TAG).cast::<KEVENT>();
+        if done.is_null() {
+            irp::free(request);
+            return Some((STATUS_INSUFFICIENT_RESOURCES, 0));
+        }
+        wait::KeInitializeEvent(done, 0, 0);
+        (*request).CurrentLocation -= 1;
+        (*request).CurrentStackLocation = (*request).CurrentStackLocation.sub(1);
+        (*request).SystemBuffer = buffer.cast();
+        irp::bind_current_thread(request);
+        (*request).IoStatus.Status = STATUS_NOT_SUPPORTED;
+        let location = irp::next_location(request);
+        (*location).MajorFunction = IRP_MJ_SYSTEM_CONTROL;
+        (*location).MinorFunction = minor;
+        (*location).Parameters = [
+            device.addr() as u64,
+            (&raw const local_guid).addr() as u64,
+            size as u64,
+            buffer.addr() as u64,
+        ];
+        (*location).CompletionRoutine = Some(completed);
+        (*location).Context = done.cast();
+        (*location).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
+        let returned = irp::call_driver(top, request, &Guard::Nothing);
+        if returned != STATUS_PENDING && wait::KeReadStateEvent(done) == 0 {
+            held.into_raw();
+            return None;
+        }
+        wait::wait(Some(done.cast()), None);
+        let result = ((*request).IoStatus.Status, (*request).IoStatus.Information);
+        irp::free(request);
+        let _ = pool::free(done.cast());
+        Some(result)
+    }
+}
+
+/// Snapshot and reference all active provider devices registered for `guid`.
+fn referenced_providers(guid: &[u8; 16]) -> Vec<(ObRef, u32)> {
+    let mut out = Vec::new();
+    let guard = WMI.lock();
+    for (dev_addr, prov_id) in guard.providers_for(guid) {
+        let dev = core::ptr::with_exposed_provenance_mut::<u8>(dev_addr);
+        // SAFETY: `WMI` holds a reference on every registered non-leaving device.
+        let held = unsafe { ObRef::new(dev) };
+        out.push((held, prov_id));
+    }
+    out
+}
+
+/// Read the `GUID` stored in a `WMI_GUID_TYPE` object, returning `None` if
+/// `data_block_object` is null or not a `WMI_GUID_TYPE` object.
+///
+/// # Safety
+/// `data_block_object` must be null or point to a live OB object body.
+unsafe fn block_guid(data_block_object: *mut c_void) -> Option<[u8; 16]> {
+    if data_block_object.is_null() {
+        return None;
+    }
+    let body = data_block_object.cast::<u8>();
+    // SAFETY: per the contract.
+    let ty = unsafe { ob::object::type_of(body) };
+    if !core::ptr::eq(ty, &raw const ob::object::WMI_GUID_TYPE) {
+        return None;
+    }
+    // SAFETY: `body` is a live `WmiGuidBlock`.
+    Some(unsafe { (*body.cast::<WmiGuidBlock>()).guid })
+}
+
+/// [`IoWMIHandleToInstanceName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmihandletoinstancename):
+/// resolve a device `FILE_OBJECT` handle to its PnP WMI instance name
+/// (`<DeviceInstanceId>_0`), verifying a device in the handle's stack
+/// registered `data_block_object`'s GUID.
+///
+/// # Safety
+/// `data_block_object` is a `WMI_GUID_TYPE` object; `instance_name` is writable.
+pub unsafe extern "C" fn IoWMIHandleToInstanceName(
+    data_block_object: *mut c_void,
+    device_handle: *mut c_void,
+    instance_name: *mut nk_ntabi::io::UNICODE_STRING,
 ) -> NTSTATUS {
+    if instance_name.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let Some(guid) = (unsafe { block_guid(data_block_object) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let (file_ref, _) = match ob::handle::reference_for(
+        device_handle as u64,
+        Some(&raw const ob::object::FILE_TYPE),
+        0,
+        nk_ob::handles::Mode::Kernel,
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    // SAFETY: `file_ref` holds a live `FILE_OBJECT`.
+    let dev = unsafe { (*file_ref.body().cast::<FILE_OBJECT>()).DeviceObject };
+    if dev.is_null() {
+        return STATUS_WMI_INSTANCE_NOT_FOUND;
+    }
+    // Find the stack's base PDO and verify at least one device in the stack
+    // registered `guid`.
+    // SAFETY: `dev` is live while `file_ref` is held.
+    let pdo = unsafe { device::IoGetDeviceAttachmentBaseRef(dev) };
+    if pdo.is_null() {
+        return STATUS_WMI_INSTANCE_NOT_FOUND;
+    }
+    let providers = referenced_providers(&guid);
+    let mut stack_matches = false;
+    for (prov_ref, _) in &providers {
+        let prov_dev = prov_ref.body().cast::<DEVICE_OBJECT>();
+        // SAFETY: `prov_dev` is held by `prov_ref`.
+        let prov_pdo = unsafe { device::IoGetDeviceAttachmentBaseRef(prov_dev) };
+        let same = prov_pdo == pdo;
+        if !prov_pdo.is_null() {
+            // SAFETY: balances `IoGetDeviceAttachmentBaseRef`.
+            unsafe { ob::object::dereference(prov_pdo.cast()) };
+        }
+        if same {
+            stack_matches = true;
+            break;
+        }
+    }
+    let node_opt = if stack_matches {
+        crate::pnp::node::get(pdo.addr())
+    } else {
+        None
+    };
+    // SAFETY: balances `IoGetDeviceAttachmentBaseRef(dev)`.
+    unsafe { ob::object::dereference(pdo.cast()) };
+    let Some(node) = node_opt else {
+        return STATUS_WMI_INSTANCE_NOT_FOUND;
+    };
+    let mut units: Vec<u16> = node.instance.encode_utf16().collect();
+    units.push(u16::from(b'_'));
+    units.push(u16::from(b'0'));
+    let byte_len = units.len() * 2;
+    let max_len = byte_len + 2;
+    let buf = pool::alloc(max_len, TAG).cast::<u16>();
+    if buf.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `buf` holds `max_len` bytes (`units.len() + 1` u16s); `instance_name` is writable.
+    unsafe {
+        core::ptr::copy_nonoverlapping(units.as_ptr(), buf, units.len());
+        buf.add(units.len()).write(0);
+        instance_name.write_unaligned(nk_ntabi::io::UNICODE_STRING {
+            Length: byte_len as u16,
+            MaximumLength: max_len as u16,
+            Buffer: buf,
+        });
+    }
+    STATUS_SUCCESS
+}
+
+/// [`IoWMIQuerySingleInstance`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiquerysingleinstance):
+/// send `IRP_MN_QUERY_SINGLE_INSTANCE` to the registered provider(s) for
+/// `data_block_object`'s GUID and copy the resulting `WNODE_SINGLE_INSTANCE`
+/// into `out_buffer`.
+///
+/// # Safety
+/// Pointer arguments must satisfy the WDM `IoWMIQuerySingleInstance` contract.
+pub unsafe extern "C" fn IoWMIQuerySingleInstance(
+    data_block_object: *mut c_void,
+    instance_name: *const nk_ntabi::io::UNICODE_STRING,
+    in_out_buffer_size: *mut u32,
+    out_buffer: *mut c_void,
+) -> NTSTATUS {
+    if instance_name.is_null() || in_out_buffer_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let Some(guid) = (unsafe { block_guid(data_block_object) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: `instance_name` and `in_out_buffer_size` are readable per the contract.
+    let (name_us, caller_size) = unsafe {
+        (
+            instance_name.read_unaligned(),
+            in_out_buffer_size.read_unaligned() as usize,
+        )
+    };
+    if name_us.Length == 0 || name_us.Buffer.is_null() || (name_us.Length & 1) != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let name_bytes = usize::from(name_us.Length);
+    // `WNODE_SINGLE_INSTANCE`: 0x40-byte header + 2-byte length + UTF-16 name, aligned to 8.
+    let offset_instance_name: usize = 0x40;
+    let data_block_offset = (offset_instance_name + 2 + name_bytes).next_multiple_of(8);
+    let buf_size = caller_size.max(data_block_offset + 64);
+
+    let providers = referenced_providers(&guid);
+    if providers.is_empty() {
+        return STATUS_WMI_INSTANCE_NOT_FOUND;
+    }
+    for (prov_ref, prov_id) in providers {
+        let buf = pool::alloc_zeroed(buf_size, TAG);
+        if buf.is_null() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        // SAFETY: `buf` is zeroed for `buf_size >= data_block_offset + 64` bytes.
+        unsafe {
+            let hdr = buf.cast::<WNODE_HEADER>();
+            (*hdr).BufferSize = buf_size as u32;
+            (*hdr).ProviderId = prov_id;
+            (*hdr).Guid = guid.as_ptr().cast::<GUID>().read_unaligned();
+            (*hdr).Flags = WNODE_FLAG_SINGLE_INSTANCE;
+            buf.add(0x30)
+                .cast::<u32>()
+                .write_unaligned(offset_instance_name as u32);
+            buf.add(0x34).cast::<u32>().write_unaligned(0); // InstanceIndex
+            buf.add(0x38)
+                .cast::<u32>()
+                .write_unaligned(data_block_offset as u32);
+            buf.add(0x3C).cast::<u32>().write_unaligned(0); // SizeDataBlock
+            buf.add(offset_instance_name)
+                .cast::<u16>()
+                .write_unaligned(name_us.Length);
+            core::ptr::copy_nonoverlapping(
+                name_us.Buffer.cast::<u8>(),
+                buf.add(offset_instance_name + 2),
+                name_bytes,
+            );
+        }
+        let dev = prov_ref.body().cast::<DEVICE_OBJECT>();
+        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool.
+        let answered =
+            unsafe { send_query(dev, IRP_MN_QUERY_SINGLE_INSTANCE, &guid, buf, buf_size) };
+        let Some((status, written)) = answered else {
+            let _ = pool::free(buf);
+            return STATUS_UNSUCCESSFUL;
+        };
+        if status == STATUS_WMI_INSTANCE_NOT_FOUND || status == STATUS_WMI_GUID_NOT_FOUND {
+            let _ = pool::free(buf);
+            continue;
+        }
+        if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
+            // SAFETY: `buf` holds at least 4 bytes.
+            let needed = unsafe { buf.cast::<u32>().read_unaligned() };
+            let _ = pool::free(buf);
+            // SAFETY: per the contract.
+            unsafe { in_out_buffer_size.write_unaligned(needed) };
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if nt_success(status) {
+            let total = written.min(buf_size);
+            if total > caller_size || out_buffer.is_null() {
+                let _ = pool::free(buf);
+                // SAFETY: per the contract.
+                unsafe { in_out_buffer_size.write_unaligned(total as u32) };
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            // SAFETY: `out_buffer` holds at least `caller_size >= total` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(buf.cast_const(), out_buffer.cast::<u8>(), total);
+                in_out_buffer_size.write_unaligned(total as u32);
+            }
+            let _ = pool::free(buf);
+            return STATUS_SUCCESS;
+        }
+        let _ = pool::free(buf);
+        return status;
+    }
     STATUS_WMI_INSTANCE_NOT_FOUND
 }
 
-/// `IoWMIQuerySingleInstance`: query a single WMI instance (returns
-/// `STATUS_WMI_INSTANCE_NOT_FOUND`).
-pub extern "C" fn IoWMIQuerySingleInstance(
-    _data_block_object: *mut c_void,
-    _instance_name: *const nk_ntabi::io::UNICODE_STRING,
-    _in_out_buffer_size: *mut u32,
-    _out_buffer: *mut c_void,
+/// [`IoWMIQueryAllData`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiqueryalldata):
+/// send `IRP_MN_QUERY_ALL_DATA` to the registered provider(s) for
+/// `data_block_object`'s GUID and copy the resulting `WNODE_ALL_DATA` into
+/// `out_buffer`.
+///
+/// # Safety
+/// Pointer arguments must satisfy the WDM `IoWMIQueryAllData` contract.
+pub unsafe extern "C" fn IoWMIQueryAllData(
+    data_block_object: *mut c_void,
+    in_out_buffer_size: *mut u32,
+    out_buffer: *mut c_void,
 ) -> NTSTATUS {
-    STATUS_WMI_INSTANCE_NOT_FOUND
-}
-
-/// `IoWMIQueryAllData`: query all instances of a WMI data block (returns
-/// `STATUS_WMI_INSTANCE_NOT_FOUND`).
-pub extern "C" fn IoWMIQueryAllData(
-    _data_block_object: *mut c_void,
-    _in_out_buffer_size: *mut u32,
-    _out_buffer: *mut c_void,
-) -> NTSTATUS {
+    if in_out_buffer_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let Some(guid) = (unsafe { block_guid(data_block_object) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: per the contract.
+    let caller_size = unsafe { in_out_buffer_size.read_unaligned() as usize };
+    let providers = referenced_providers(&guid);
+    if providers.is_empty() {
+        return STATUS_WMI_INSTANCE_NOT_FOUND;
+    }
+    // `WNODE_ALL_DATA` fixed header is 0x48 bytes (WNODE_HEADER 0x30 + 6 u32s).
+    let buf_size = caller_size.max(0x100);
+    for (prov_ref, prov_id) in providers {
+        let buf = pool::alloc_zeroed(buf_size, TAG);
+        if buf.is_null() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        // SAFETY: `buf` is zeroed for `buf_size >= 0x100` bytes.
+        unsafe {
+            let hdr = buf.cast::<WNODE_HEADER>();
+            (*hdr).BufferSize = buf_size as u32;
+            (*hdr).ProviderId = prov_id;
+            (*hdr).Guid = guid.as_ptr().cast::<GUID>().read_unaligned();
+            (*hdr).Flags = WNODE_FLAG_ALL_DATA | WNODE_FLAG_PDO_INSTANCE_NAMES;
+            buf.add(0x30).cast::<u32>().write_unaligned(0x48); // DataBlockOffset
+        }
+        let dev = prov_ref.body().cast::<DEVICE_OBJECT>();
+        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool.
+        let answered = unsafe { send_query(dev, IRP_MN_QUERY_ALL_DATA, &guid, buf, buf_size) };
+        let Some((status, written)) = answered else {
+            let _ = pool::free(buf);
+            return STATUS_UNSUCCESSFUL;
+        };
+        if status == STATUS_WMI_GUID_NOT_FOUND || status == STATUS_WMI_INSTANCE_NOT_FOUND {
+            let _ = pool::free(buf);
+            continue;
+        }
+        if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
+            // SAFETY: `buf` holds at least 4 bytes.
+            let needed = unsafe { buf.cast::<u32>().read_unaligned() };
+            let _ = pool::free(buf);
+            // SAFETY: per the contract.
+            unsafe { in_out_buffer_size.write_unaligned(needed) };
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if nt_success(status) {
+            let total = written.min(buf_size);
+            if total > caller_size || out_buffer.is_null() {
+                let _ = pool::free(buf);
+                // SAFETY: per the contract.
+                unsafe { in_out_buffer_size.write_unaligned(total as u32) };
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            // SAFETY: `out_buffer` holds at least `caller_size >= total` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(buf.cast_const(), out_buffer.cast::<u8>(), total);
+                in_out_buffer_size.write_unaligned(total as u32);
+            }
+            let _ = pool::free(buf);
+            return STATUS_SUCCESS;
+        }
+        let _ = pool::free(buf);
+        return status;
+    }
     STATUS_WMI_INSTANCE_NOT_FOUND
 }
 
