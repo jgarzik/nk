@@ -47,14 +47,17 @@ const EC_SVC64: u64 = 0x15;
 const EC_SYSREG: u64 = 0x18;
 const EC_INSTRUCTION_ABORT_LOWER: u64 = 0x20;
 const EC_INSTRUCTION_ABORT: u64 = 0x21;
+const EC_PC_ALIGNMENT: u64 = 0x22;
 const EC_DATA_ABORT_LOWER: u64 = 0x24;
 const EC_DATA_ABORT: u64 = 0x25;
+const EC_SP_ALIGNMENT: u64 = 0x26;
 const EC_BRK: u64 = 0x3C;
 /// ESR_EL1 of an abort: bits 5:0 say why, and below this value the page
 /// tables did: no translation, no permission, or an address they do not
 /// cover. Bit 6: the access was a write.
 const ABORT_STATUS: u64 = 0x3F;
 const ABORT_BY_TABLES: u64 = 0x10;
+const DFSC_ALIGNMENT: u64 = 0x21;
 const ABORT_WRITE: u64 = 1 << 6;
 /// SPSR_EL1: interrupts were masked; the condition flags, which are all
 /// of it a handler's context may change.
@@ -758,7 +761,7 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
         ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT,
         STATUS_ILLEGAL_INSTRUCTION, STATUS_IN_PAGE_ERROR, STATUS_INTEGER_DIVIDE_BY_ZERO,
     };
-    use nk_ntabi::status::STATUS_PRIVILEGED_INSTRUCTION;
+    use nk_ntabi::status::{STATUS_DATATYPE_MISALIGNMENT, STATUS_PRIVILEGED_INSTRUCTION};
     let from_user = frame.spsr & SPSR_M == 0;
     // Vectors come in fours: synchronous, IRQ, FIQ, SError.
     let class = (vector & 3 == 0).then_some(frame.esr >> 26);
@@ -768,7 +771,9 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
     }
 
     // EL0 synchronous traps: `svc` system calls and user-mode exceptions.
-    if from_user {
+    // FIQ (vector & 3 == 2) and SError (vector & 3 == 3) are hardware errors,
+    // not user exceptions, and fall through to the fatal stop below.
+    if from_user && vector & 3 == 0 {
         if class == Some(EC_SVC64) {
             super::enable_interrupts();
             super::user::syscall_dispatch(frame);
@@ -777,6 +782,26 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
         }
         let brk = (class == Some(EC_BRK)).then_some(frame.esr & 0xFFFF);
         match class {
+            Some(EC_PC_ALIGNMENT | EC_SP_ALIGNMENT) => {
+                super::enable_interrupts();
+                super::user::handle_user_exception(
+                    frame,
+                    STATUS_DATATYPE_MISALIGNMENT as u32,
+                    &[],
+                );
+                super::disable_interrupts();
+                return;
+            }
+            Some(EC_DATA_ABORT_LOWER) if frame.esr & ABORT_STATUS == DFSC_ALIGNMENT => {
+                super::enable_interrupts();
+                super::user::handle_user_exception(
+                    frame,
+                    STATUS_DATATYPE_MISALIGNMENT as u32,
+                    &[],
+                );
+                super::disable_interrupts();
+                return;
+            }
             Some(abort @ (EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER))
                 if frame.esr & ABORT_STATUS < ABORT_BY_TABLES =>
             {

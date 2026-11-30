@@ -1458,6 +1458,47 @@ nk_user_stub_cb_end:
                     &raw mut count2,
                     &raw mut gran,
                 );
+                // Read-touch page 1 so it becomes a clean resident page (mapped
+                // `AP_RO | ARM64_WW_BIT` on arm64) and verify that `VirtualQuery`
+                // still reports `PAGE_READWRITE` on both clean page 0 (post-reset)
+                // and read-faulted page 1, and that `VirtualProtect` preserves
+                // both the reported `old_protect` and write-watch tracking.
+                let mut ww_read = 0u32;
+                let _ = crate::mm::user::copy(
+                    (&raw mut ww_read).cast::<u8>(),
+                    ww_base.cast::<u8>().wrapping_add(mm::PAGE_SIZE),
+                    4,
+                );
+                let mut ww_mbi = core::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
+                let mut ww_ret = 0usize;
+                let st_q0 = zw::ZwQueryVirtualMemory(
+                    cur,
+                    ww_base,
+                    0,
+                    (&raw mut ww_mbi).cast(),
+                    core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    &raw mut ww_ret,
+                );
+                if st_q0 != STATUS_SUCCESS
+                    || ww_mbi.Protect != PAGE_READWRITE
+                    || ww_mbi.RegionSize < 2 * mm::PAGE_SIZE as u64
+                {
+                    return Err("MEM_WRITE_WATCH VirtualQuery lost PAGE_READWRITE");
+                }
+                let mut prot_base = ww_base;
+                let mut prot_size = mm::PAGE_SIZE;
+                let mut prot_old = 0u32;
+                let st_pr = zw::ZwProtectVirtualMemory(
+                    cur,
+                    &raw mut prot_base,
+                    &raw mut prot_size,
+                    PAGE_READWRITE,
+                    &raw mut prot_old,
+                );
+                if st_pr != STATUS_SUCCESS || prot_old != PAGE_READWRITE {
+                    return Err("MEM_WRITE_WATCH VirtualProtect lost PAGE_READWRITE");
+                }
+
                 // Write again to already-present clean page 0 via a direct user-VA
                 // store (exercises hardware dirty bit on x86-64 and software
                 // AP_RO write-watch fault on arm64) and verify NtGetWriteWatch +

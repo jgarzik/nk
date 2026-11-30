@@ -135,6 +135,11 @@ pub trait Arch {
     fn is_leaf(&self, entry: u64, level: u8) -> bool;
     /// True if a leaf entry lets the kernel write what it maps.
     fn writable(&self, entry: u64) -> bool;
+    /// True if the page's logical protection allows writes (including pages
+    /// temporarily write-protected by software write-watch tracking on arm64).
+    fn logical_writable(&self, entry: u64) -> bool {
+        self.writable(entry)
+    }
     /// True if a leaf entry is accessible from user mode.
     fn user(&self, entry: u64) -> bool;
     /// True if a valid leaf entry allows instruction execution (NX/UXN clear).
@@ -146,6 +151,21 @@ pub trait Arch {
     fn dirty(&self, entry: u64) -> bool;
     /// The entry with its record of writes cleared.
     fn clean(&self, entry: u64) -> u64;
+    /// True if this valid leaf entry is armed for software write-watch faults.
+    fn is_write_watch_armed(&self, entry: u64) -> bool {
+        let _ = entry;
+        false
+    }
+    /// Arm write-watch tracking on a valid leaf entry: clears the hardware
+    /// dirty bit on x86-64, or sets software write-protection (`AP_RO | WW`)
+    /// on writable arm64 pages.
+    fn arm_write_watch(&self, entry: u64) -> u64 {
+        self.clean(entry)
+    }
+    /// Disarm software write-watch protection after recording a write fault.
+    fn disarm_write_watch(&self, entry: u64) -> u64 {
+        entry
+    }
     /// Physical address held in a present entry.
     fn addr(&self, entry: u64) -> u64 {
         entry & 0x0000_FFFF_FFFF_F000
@@ -343,6 +363,10 @@ impl Arch for Aarch64 {
         entry & (1 << 7) == 0
     }
 
+    fn logical_writable(&self, entry: u64) -> bool {
+        self.writable(entry) || (entry & crate::pte::ARM64_WW_BIT) != 0
+    }
+
     fn user(&self, entry: u64) -> bool {
         // AP[1]: EL0 access permitted.
         entry & (1 << 6) != 0
@@ -363,12 +387,30 @@ impl Arch for Aarch64 {
     /// NK does not turn on the processor's dirty-state management, so
     /// nothing records a write: a writable entry counts as written,
     /// which may write a clean page out but never loses a dirty one.
+    /// Pages armed with `AP_RO | ARM64_WW_BIT` have `AP_RO` set and
+    /// therefore report `dirty == false` until a write fault disarms them.
     fn dirty(&self, entry: u64) -> bool {
         self.writable(entry)
     }
 
     fn clean(&self, entry: u64) -> u64 {
         entry
+    }
+
+    fn is_write_watch_armed(&self, entry: u64) -> bool {
+        (entry & crate::pte::ARM64_WW_BIT) != 0
+    }
+
+    fn arm_write_watch(&self, entry: u64) -> u64 {
+        if self.writable(entry) {
+            entry | (1 << 7) | crate::pte::ARM64_WW_BIT
+        } else {
+            entry
+        }
+    }
+
+    fn disarm_write_watch(&self, entry: u64) -> u64 {
+        entry & !((1 << 7) | crate::pte::ARM64_WW_BIT)
     }
 }
 
@@ -905,5 +947,26 @@ mod tests {
         map(&mut am, &ARM, aroot, 0x1_0000, 0x2_0000, 0, Prot::RW).unwrap();
         map(&mut am, &ARM, aroot, 0x1_1000, 0x2_1000, 0, Prot::USER_RW).unwrap();
         assert_eq!(translate(&am, &ARM, aroot, 0x1_1000), Some(0x2_1000));
+
+        // Write-watch Arch hooks on both x86-64 and arm64.
+        let xrw_dirty = x.leaf(0x5000, 0, Prot::USER_RW) | (1 << 6);
+        assert!(x.logical_writable(xrw_dirty));
+        assert!(!x.is_write_watch_armed(xrw_dirty));
+        let xrw_armed = x.arm_write_watch(xrw_dirty);
+        assert!(!x.dirty(xrw_armed));
+        assert_eq!(x.disarm_write_watch(xrw_armed), xrw_armed);
+
+        let arw = a.leaf(0x5000, 0, Prot::USER_RW);
+        let aro = a.leaf(0x5000, 0, Prot::USER_RO);
+        assert!(a.logical_writable(arw) && !a.is_write_watch_armed(arw));
+        assert!(!a.logical_writable(aro) && a.arm_write_watch(aro) == aro);
+        let a_armed = a.arm_write_watch(arw);
+        assert!(!a.writable(a_armed), "armed arm64 page traps writes via AP_RO");
+        assert!(a.logical_writable(a_armed), "armed arm64 page stays logically writable");
+        assert!(a.is_write_watch_armed(a_armed));
+        assert!(!a.dirty(a_armed), "clean armed arm64 page is not dirty");
+        let a_disarmed = a.disarm_write_watch(a_armed);
+        assert_eq!(a_disarmed, arw);
+        assert!(a.writable(a_disarmed) && !a.is_write_watch_armed(a_disarmed));
     }
 }
