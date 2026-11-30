@@ -2510,9 +2510,21 @@ unsafe fn scatter_gather_io(
     if n_segs > 4096 {
         return STATUS_INVALID_PARAMETER;
     }
+    let Some(array_bytes) = n_segs.checked_mul(size_of::<u64>()) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if segment_array.addr().checked_add(array_bytes).is_none() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if let Err(st) =
+        crate::svc::capture::probe_read(segment_array.addr(), array_bytes, align_of::<u64>(), mode)
+    {
+        return st;
+    }
     let mut segs = alloc::vec::Vec::with_capacity(n_segs);
     for i in 0..n_segs {
-        // SAFETY: per caller contract.
+        // SAFETY: full `[segment_array .. segment_array + n_segs]` range was
+        // checked for wraparound and probed for `mode` above.
         let seg = match unsafe { crate::svc::capture::read(segment_array.add(i), mode) } {
             Ok(v) => v as usize,
             Err(st) => return st,

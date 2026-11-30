@@ -500,7 +500,10 @@ pub fn push_segment(fresh: Stack) -> Result<(), Stack> {
 /// segment is freed. An unwind out of a segment still runs on it: the
 /// segment is kept, walkable, until no frame can be left on it
 /// (`reap_stranded`).
-pub fn pop_segment(unwinding: bool) {
+/// Pop the top expanded-stack segment and return it when `!unwinding` so
+/// callers that lent a pre-allocated segment (e.g. `CalloutStackPool`) can
+/// recycle it instead of freeing it.
+pub fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
     let me = current();
     let sp = stack_pointer();
     // SAFETY: the running thread, which alone changes its segments; at
@@ -522,7 +525,11 @@ pub fn pop_segment(unwinding: bool) {
         (segment, dead)
     };
     dead.free();
-    if !unwinding {
+    (!unwinding).then_some(segment)
+}
+
+pub fn pop_segment(unwinding: bool) {
+    if let Some(segment) = pop_segment_returning(unwinding) {
         mm::stack::free(segment);
     }
 }

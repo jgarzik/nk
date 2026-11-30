@@ -1298,7 +1298,7 @@ unsafe fn discard(irp: *mut IRP) {
     // SAFETY: per the contract.
     unsafe {
         let system = (*irp).SystemBuffer;
-        if !system.is_null() {
+        if !system.is_null() && ((*irp).Flags & IRP_DEALLOCATE_BUFFER) != 0 {
             irp::release_system_buffer_charge(irp);
             let _ = pool::free(system.cast());
         }
@@ -2238,7 +2238,15 @@ pub unsafe fn transfer_scatter_gather_async(
                 } else {
                     (&raw mut (*file).Event).cast()
                 };
-                let _ = ke::wait::wait_as(Some(ev_ptr), None, mode, false);
+                let wst = ke::wait::wait_as(Some(ev_ptr), None, mode, false);
+                if wst != 0 {
+                    // Cancel the in-flight IRP for this thread/IOSB, then wait
+                    // uninterruptibly until completion runs so `UserIosb` and
+                    // the locked scatter/gather MDL are never observed mid-flight.
+                    let _ =
+                        irp::cancel_async_irps(file, Some(cur_thread.addr()), Some(iosb.addr()));
+                    ke::wait::wait(Some(ev_ptr), None);
+                }
             }
             if !wait_event.is_null() {
                 object::dereference(wait_event);

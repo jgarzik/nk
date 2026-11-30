@@ -12,10 +12,18 @@
 #![allow(non_snake_case)]
 
 use super::object::{self, ObjectLock};
-use super::{thread, time, wait};
+use super::{Rank, SpinLock, thread, time, wait};
 use core::sync::atomic::Ordering;
+use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::ke::{KQUEUE, LIST_ENTRY, QUEUE_OBJECT};
-use nk_ntabi::status::{STATUS_ABANDONED_WAIT_0, STATUS_TIMEOUT, STATUS_USER_APC};
+use nk_ntabi::status::{STATUS_ABANDONED_WAIT_0, STATUS_ALERTED, STATUS_TIMEOUT, STATUS_USER_APC};
+
+/// Serializes `Thread::queue` / `KQUEUE.ThreadListHead` transitions between
+/// [`KeRemoveQueue`], [`thread_exit`], and [`KeRundownQueue`]. Always taken
+/// before a queue's [`ObjectLock`] and never held across `woken.ready()` or
+/// blocking waits, guaranteeing `KeRundownQueue` cannot return while another
+/// processor is still accessing the queue in `release_active_slot_locked`.
+static QUEUE_ATTACH_LOCK: SpinLock<()> = SpinLock::new(Rank::FsContexts, ());
 
 /// Flag stored in `KQUEUE.Header.TimerMiscFlags` once [`KeRundownQueue`] has
 /// run down the queue; waiting and subsequent [`KeRemoveQueue`] callers receive
@@ -52,14 +60,15 @@ unsafe fn unlink_if_linked(entry: *mut LIST_ENTRY) {
 }
 
 /// Decrement `queue.CurrentCount` when a thread leaves `queue` (switching to a
-/// different queue or exiting), unlink its `ThreadListHead` node, and wake one
-/// waiting worker if entries remain and concurrency allows.
+/// different queue or exiting), unlink its `ThreadListHead` node, and return
+/// any woken waiter to be readied after dropping locks.
 ///
 /// # Safety
-/// `queue` is a live `KQUEUE` previously associated with the calling thread.
-unsafe fn release_active_slot(queue: *mut KQUEUE) {
+/// Caller holds [`QUEUE_ATTACH_LOCK`]; `queue` was read from `thread::active_queue()`
+/// under that lock and is therefore guaranteed live.
+unsafe fn release_active_slot_locked(queue: *mut KQUEUE) -> object::Woken {
     // SAFETY: per caller contract.
-    let woken = unsafe {
+    unsafe {
         let header = &raw mut (*queue).Header;
         let _lock = ObjectLock::take(header);
         unlink_if_linked(thread::queue_link_ptr());
@@ -72,19 +81,25 @@ unsafe fn release_active_slot(queue: *mut KQUEUE) {
         } else {
             object::Woken::none()
         }
-    };
-    woken.ready();
+    }
 }
 
 /// Called from `ke::thread::exit`: release this thread's active `KQUEUE`
 /// concurrency slot (if any) so another blocked worker can run.
 pub(super) fn thread_exit() {
-    let q = thread::active_queue();
-    if !q.is_null() {
-        thread::set_active_queue(core::ptr::null_mut());
-        // SAFETY: `q` was recorded by `KeRemoveQueue` for this thread.
-        unsafe { release_active_slot(q) };
-    }
+    let woken = {
+        let _attach = QUEUE_ATTACH_LOCK.lock();
+        let q = thread::active_queue();
+        if !q.is_null() {
+            thread::set_active_queue(core::ptr::null_mut());
+            // SAFETY: `QUEUE_ATTACH_LOCK` prevents `KeRundownQueue(q)` from
+            // completing while we hold it, so `q` is guaranteed live.
+            unsafe { release_active_slot_locked(q) }
+        } else {
+            object::Woken::none()
+        }
+    };
+    woken.ready();
 }
 
 /// # Safety
@@ -252,14 +267,19 @@ pub unsafe extern "C" fn KeRemoveQueue(
     };
 
     // If this thread was previously active on a different queue, release its
-    // concurrency slot there first.
-    let prev_q = thread::active_queue();
-    if !prev_q.is_null() && prev_q != queue {
-        thread::set_active_queue(core::ptr::null_mut());
-        // SAFETY: `prev_q` was recorded for this thread.
-        unsafe { release_active_slot(prev_q) };
-    }
-    let mut counted = prev_q == queue;
+    // concurrency slot there first under `QUEUE_ATTACH_LOCK`.
+    let prev_woken = {
+        let _attach = QUEUE_ATTACH_LOCK.lock();
+        let prev_q = thread::active_queue();
+        if !prev_q.is_null() && prev_q != queue {
+            thread::set_active_queue(core::ptr::null_mut());
+            // SAFETY: `QUEUE_ATTACH_LOCK` keeps `prev_q` live until released.
+            unsafe { release_active_slot_locked(prev_q) }
+        } else {
+            object::Woken::none()
+        }
+    };
+    prev_woken.ready();
 
     loop {
         enum Step {
@@ -269,12 +289,12 @@ pub unsafe extern "C" fn KeRemoveQueue(
         }
         // SAFETY: `queue` is live per caller contract.
         let (step, woken) = unsafe {
+            let _attach = QUEUE_ATTACH_LOCK.lock();
             let header = &raw mut (*queue).Header;
             let _lock = ObjectLock::take(header);
-            if counted {
+            if thread::active_queue() == queue {
                 unlink_if_linked(thread::queue_link_ptr());
                 (*queue).CurrentCount = (*queue).CurrentCount.saturating_sub(1);
-                counted = false;
                 thread::set_active_queue(core::ptr::null_mut());
             }
             if is_rundown(queue) {
@@ -318,13 +338,14 @@ pub unsafe extern "C" fn KeRemoveQueue(
                 Some(&raw mut (*queue).Header),
                 step_timeout,
                 wait_mode,
-                false,
+                wait_mode != KERNEL_MODE,
             )
         };
         if st == wait::STATUS_TIMEOUT {
             return core::ptr::without_provenance_mut(STATUS_TIMEOUT as usize);
         }
-        if st == STATUS_USER_APC as u32 {
+        if st == STATUS_USER_APC as u32 || (wait_mode != KERNEL_MODE && st == STATUS_ALERTED as u32)
+        {
             return core::ptr::without_provenance_mut(STATUS_USER_APC as usize);
         }
         if st == STATUS_ABANDONED_WAIT_0 as u32 {
@@ -353,6 +374,7 @@ pub unsafe extern "C" fn KeReadStateQueue(queue: *const KQUEUE) -> i32 {
 pub unsafe extern "C" fn KeRundownQueue(queue: *mut KQUEUE) -> *mut LIST_ENTRY {
     // SAFETY: per caller contract.
     let (first, woken) = unsafe {
+        let _attach = QUEUE_ATTACH_LOCK.lock();
         let header = &raw mut (*queue).Header;
         let _lock = ObjectLock::take(header);
         (*queue).Header.TimerMiscFlags |= QUEUE_RUNDOWN;

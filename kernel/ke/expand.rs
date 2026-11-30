@@ -150,10 +150,9 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
                 unsafe {
                     arch::call_on_stack(segment.top, on_segment, (&raw const callout).addr())
                 };
-                thread::pop_segment(false);
-                // Re-allocate is not needed; `pop_segment` freed it — wait: we must not
-                // double-free! Instead allocate fresh segments only on PASSIVE_LEVEL, so
-                // a pre-allocated segment is consumed by `pop_segment`.
+                if let Some(returned) = thread::pop_segment_returning(false) {
+                    pool.give_back(returned);
+                }
                 return STATUS_SUCCESS;
             }
         }
@@ -168,25 +167,41 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     let need = size.saturating_add(SWITCH_FRAMES);
     // Use a pre-allocated callout segment if caller supplied `context`, else
     // allocate a dynamically sized segment (supporting >32 KiB up to `MAXIMUM_EXPANSION`).
-    let segment = if !context.is_null() {
+    let (segment, from_pool) = if !context.is_null() {
         // SAFETY: caller supplied a handle from `KeAllocateCalloutStack{,Ex}`.
         let pool = unsafe { &*context.cast::<CalloutStackPool>() };
-        pool.take_fitting(need).or_else(|| stack::alloc_sized(need))
+        if let Some(seg) = pool.take_fitting(need) {
+            (Some(seg), true)
+        } else {
+            (stack::alloc_sized(need), false)
+        }
     } else {
-        stack::alloc_sized(need)
+        (stack::alloc_sized(need), false)
     };
     let Some(segment) = segment else {
         return STATUS_NO_MEMORY;
     };
     if let Err(segment) = thread::push_segment(segment) {
-        stack::free(segment);
+        if from_pool {
+            // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
+            unsafe { (*context.cast::<CalloutStackPool>()).give_back(segment) };
+        } else {
+            stack::free(segment);
+        }
         return STATUS_NO_MEMORY;
     }
     let callout = Callout { routine, parameter };
     // SAFETY: the segment is mapped, the thread's own and unused; the
     // callout outlives the call.
     unsafe { arch::call_on_stack(segment.top, on_segment, (&raw const callout).addr()) };
-    thread::pop_segment(false);
+    if let Some(returned) = thread::pop_segment_returning(false) {
+        if from_pool {
+            // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
+            unsafe { (*context.cast::<CalloutStackPool>()).give_back(returned) };
+        } else {
+            stack::free(returned);
+        }
+    }
     STATUS_SUCCESS
 }
 

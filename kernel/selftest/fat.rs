@@ -1347,7 +1347,10 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         return Err("KeAllocateCalloutStackEx(large, 1) failed");
     }
     // SAFETY: valid callout routine and pre-allocated large callout pool.
-    let st_ex = unsafe {
+    // Call twice (including at DISPATCH_LEVEL) to prove the single pre-allocated
+    // segment is returned to `CalloutStackPool` after each callout instead of
+    // being destroyed on first use.
+    let st_ex1 = unsafe {
         expand::KeExpandKernelStackAndCalloutEx(
             big_stack_cb,
             core::ptr::null_mut(),
@@ -1356,10 +1359,39 @@ fn fsrtl_proof() -> Result<(), &'static str> {
             callout_ctx,
         )
     };
+    let span1 = CALLOUT_SPAN.swap(0, Ordering::AcqRel);
+    // SAFETY: raise to DISPATCH_LEVEL briefly and invoke twice on the same
+    // pre-allocated 1-segment pool (wait = 0).
+    let (st_ex2, st_ex3) = unsafe {
+        let old = crate::ke::irql::raise(crate::ke::irql::DISPATCH_LEVEL);
+        let s2 = expand::KeExpandKernelStackAndCalloutEx(
+            big_stack_cb,
+            core::ptr::null_mut(),
+            0x10000,
+            0,
+            callout_ctx,
+        );
+        let s3 = expand::KeExpandKernelStackAndCalloutEx(
+            big_stack_cb,
+            core::ptr::null_mut(),
+            0x10000,
+            0,
+            callout_ctx,
+        );
+        crate::ke::irql::lower(old);
+        (s2, s3)
+    };
     // SAFETY: free callout stack pool.
     unsafe { expand::KeFreeCalloutStack(callout_ctx) };
-    if st_ex != STATUS_SUCCESS || CALLOUT_SPAN.load(Ordering::Acquire) < 0x10000 {
-        return Err("KeExpandKernelStackAndCalloutEx(64 KiB) did not run on >32 KiB segment");
+    if st_ex1 != STATUS_SUCCESS
+        || st_ex2 != STATUS_SUCCESS
+        || st_ex3 != STATUS_SUCCESS
+        || span1 < 0x10000
+        || CALLOUT_SPAN.load(Ordering::Acquire) < 0x10000
+    {
+        return Err(
+            "KeExpandKernelStackAndCalloutEx(64 KiB) failed or did not recycle pool segment",
+        );
     }
 
     Ok(())
