@@ -13,39 +13,11 @@ use crate::ob::object;
 use crate::pnp::query;
 use alloc::boxed::Box;
 use core::ffi::c_void;
-use nk_ntabi::ex::GUID;
 use nk_ntabi::io::DEVICE_OBJECT;
 use nk_ntabi::pnp::{IRP_MN_QUERY_INTERFACE, query_interface_parameters};
+use nk_ntabi::po::{GUID_THERMAL_COOLING_INTERFACE, THERMAL_COOLING_INTERFACE};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_SUCCESS, nt_success,
-};
-
-/// `GUID_THERMAL_COOLING_INTERFACE`: `{ECBE493A-0908-4E21-98E9-2B9E70371A49}` (`wdmguid.h`).
-const GUID_THERMAL_COOLING_INTERFACE: GUID = GUID {
-    Data1: 0xECBE_493A,
-    Data2: 0x0908,
-    Data3: 0x4E21,
-    Data4: [0x98, 0xE9, 0x2B, 0x9E, 0x70, 0x37, 0x1A, 0x49],
-};
-
-/// `THERMAL_COOLING_INTERFACE` (`wdm.h`): standard `INTERFACE` header (32 bytes)
-/// followed by `Flags` (4 bytes + pad), `ActiveCooling`, and `PassiveCooling`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ThermalCoolingInterface {
-    size: u16,
-    version: u16,
-    context: *mut c_void,
-    interface_reference: *mut c_void,
-    interface_dereference: *mut c_void,
-    flags: u32,
-    _pad: u32,
-    active_cooling: *mut c_void,
-    passive_cooling: *mut c_void,
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<ThermalCoolingInterface>() == 0x38);
 };
 
 /// `PoThermalRequestTypeActive = 0`, `PoThermalRequestTypePassive = 1`.
@@ -54,7 +26,7 @@ const THERMAL_REQUEST_PASSIVE: u32 = 1;
 
 struct ThermalRequest {
     target: *mut DEVICE_OBJECT,
-    iface: Option<ThermalCoolingInterface>,
+    iface: Option<THERMAL_COOLING_INTERFACE>,
 }
 
 /// [`PoCreateThermalRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pocreatethermalrequest):
@@ -77,22 +49,22 @@ pub unsafe extern "C" fn PoCreateThermalRequest(
     // SAFETY: caller supplied a live `DEVICE_OBJECT`.
     unsafe { object::ObfReferenceObject(target_device_object.cast()) };
 
-    let mut iface = ThermalCoolingInterface {
-        size: core::mem::size_of::<ThermalCoolingInterface>() as u16,
-        version: 1,
-        context: core::ptr::null_mut(),
-        interface_reference: core::ptr::null_mut(),
-        interface_dereference: core::ptr::null_mut(),
-        flags: 0,
+    let mut iface = THERMAL_COOLING_INTERFACE {
+        Size: core::mem::size_of::<THERMAL_COOLING_INTERFACE>() as u16,
+        Version: 1,
+        Context: core::ptr::null_mut(),
+        InterfaceReference: core::ptr::null_mut(),
+        InterfaceDereference: core::ptr::null_mut(),
+        Flags: 0,
         _pad: 0,
-        active_cooling: core::ptr::null_mut(),
-        passive_cooling: core::ptr::null_mut(),
+        ActiveCooling: core::ptr::null_mut(),
+        PassiveCooling: core::ptr::null_mut(),
     };
     let guid = GUID_THERMAL_COOLING_INTERFACE;
     let params = query_interface_parameters(
         (&raw const guid).addr() as u64,
-        iface.size,
-        iface.version,
+        iface.Size,
+        iface.Version,
         (&raw mut iface).addr() as u64,
         0,
     );
@@ -123,13 +95,13 @@ pub unsafe extern "C" fn PoDeleteThermalRequest(thermal_request: *mut c_void) {
     // SAFETY: allocated by `Box::into_raw` in `PoCreateThermalRequest`.
     let req = unsafe { Box::from_raw(thermal_request.cast::<ThermalRequest>()) };
     if let Some(iface) = req.iface
-        && !iface.interface_dereference.is_null()
+        && !iface.InterfaceDereference.is_null()
     {
         // SAFETY: `InterfaceDereference(Context)` per WDM interface contract.
         unsafe {
             seh::call(
-                iface.interface_dereference.addr(),
-                [iface.context.addr(), 0, 0, 0],
+                iface.InterfaceDereference.addr(),
+                [iface.Context.addr(), 0, 0, 0],
                 &Guard::Nothing,
             );
         }
@@ -157,8 +129,8 @@ pub unsafe extern "C" fn PoGetThermalRequestSupport(
         return 0;
     };
     let supported = match request_type {
-        THERMAL_REQUEST_ACTIVE => !iface.active_cooling.is_null(),
-        THERMAL_REQUEST_PASSIVE => !iface.passive_cooling.is_null(),
+        THERMAL_REQUEST_ACTIVE => !iface.ActiveCooling.is_null(),
+        THERMAL_REQUEST_PASSIVE => !iface.PassiveCooling.is_null(),
         _ => false,
     };
     u8::from(supported)
@@ -181,14 +153,14 @@ pub unsafe extern "C" fn PoSetThermalActiveCooling(
     let Some(iface) = req.iface else {
         return STATUS_NOT_SUPPORTED;
     };
-    if iface.active_cooling.is_null() {
+    if iface.ActiveCooling.is_null() {
         return STATUS_NOT_SUPPORTED;
     }
     // SAFETY: `DEVICE_ACTIVE_COOLING(Context, Engaged)` per WDM contract.
     unsafe {
         seh::call(
-            iface.active_cooling.addr(),
-            [iface.context.addr(), usize::from(engaged != 0), 0, 0],
+            iface.ActiveCooling.addr(),
+            [iface.Context.addr(), usize::from(engaged != 0), 0, 0],
             &Guard::Nothing,
         );
     }
@@ -212,14 +184,14 @@ pub unsafe extern "C" fn PoSetThermalPassiveCooling(
     let Some(iface) = req.iface else {
         return STATUS_NOT_SUPPORTED;
     };
-    if iface.passive_cooling.is_null() {
+    if iface.PassiveCooling.is_null() {
         return STATUS_NOT_SUPPORTED;
     }
     // SAFETY: `DEVICE_PASSIVE_COOLING(Context, Percentage)` per WDM contract.
     unsafe {
         seh::call(
-            iface.passive_cooling.addr(),
-            [iface.context.addr(), usize::from(throttle), 0, 0],
+            iface.PassiveCooling.addr(),
+            [iface.Context.addr(), usize::from(throttle), 0, 0],
             &Guard::Nothing,
         );
     }

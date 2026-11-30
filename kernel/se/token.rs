@@ -894,7 +894,8 @@ pub unsafe extern "C" fn SeQuerySessionIdToken(
 }
 
 /// `SeSetSessionIdTokenWithLinked`: update the session identifier on a real
-/// `TOKEN_TYPE` object (and its linked token, if any; `ksecdd.sys`).
+/// `TOKEN_TYPE` object (`ksecdd.sys`). NK tokens do not currently model linked
+/// UAC tokens, so only the supplied token's session ID is updated.
 ///
 /// # Safety
 /// `token` is null or a live token object.

@@ -11,7 +11,7 @@ use crate::mm::pool::ExAllocatePoolWithTag;
 use alloc::vec;
 use core::ffi::c_void;
 use nk_disk::partition::{
-    build_gpt_layout_ex, build_mbr_layout_ex, is_protective_mbr, parse_gpt_header,
+    build_gpt_layout_ex, build_mbr_layout_ex_with_reader, is_protective_mbr, parse_gpt_header,
 };
 use nk_ntabi::io::{DEVICE_OBJECT, IO_STATUS_BLOCK, IRP_MJ_READ};
 use nk_ntabi::ke::KEVENT;
@@ -137,6 +137,16 @@ pub unsafe extern "C" fn IoReadPartitionTableEx(
         return st;
     }
 
+    let read_mbr = || {
+        build_mbr_layout_ex_with_reader(&mbr, bps, |lba| {
+            let off = lba.checked_mul(bps)?;
+            let mut sec = vec![0u8; bps as usize];
+            // SAFETY: `device_object` is live per contract.
+            unsafe { read_sectors(device_object, off, &mut sec) }.ok()?;
+            Some(sec)
+        })
+    };
+
     let layout = if is_protective_mbr(&mbr) {
         let mut gpt_hdr = vec![0u8; bps as usize];
         // SAFETY: `device_object` is live.
@@ -144,14 +154,16 @@ pub unsafe extern "C" fn IoReadPartitionTableEx(
             return st;
         }
         if let Some((entry_lba, num_entries, entry_size)) = parse_gpt_header(&gpt_hdr) {
+            let Some(table_off) = entry_lba.checked_mul(bps) else {
+                return STATUS_UNSUCCESSFUL;
+            };
             let raw_len = (num_entries as usize)
                 .saturating_mul(entry_size as usize)
                 .min(256 * 1024);
             let read_len = raw_len.next_multiple_of(bps as usize);
             let mut table = vec![0u8; read_len];
             // SAFETY: `device_object` is live.
-            let res =
-                unsafe { read_sectors(device_object, entry_lba.saturating_mul(bps), &mut table) };
+            let res = unsafe { read_sectors(device_object, table_off, &mut table) };
             if let Err(st) = res {
                 return st;
             }
@@ -160,10 +172,10 @@ pub unsafe extern "C" fn IoReadPartitionTableEx(
                 None => return STATUS_UNSUCCESSFUL,
             }
         } else {
-            build_mbr_layout_ex(&mbr, bps)
+            read_mbr()
         }
     } else {
-        build_mbr_layout_ex(&mbr, bps)
+        read_mbr()
     };
 
     // Pool allocation freed by the caller with `ExFreePool`.

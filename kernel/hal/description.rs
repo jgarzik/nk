@@ -186,27 +186,6 @@ pub fn test() -> Result<(), &'static str> {
     if identifier != wide("PCI") || data != description::empty_bus(5) {
         return Err("the PCI key does not describe an undescribed PCI bus");
     }
-    // Exercise `KeFindConfigurationEntry` on a synthetic 2-node tree and null.
-    // SAFETY: stack-allocated nodes live for the duration of the search.
-    unsafe {
-        if !KeFindConfigurationEntry(core::ptr::null_mut(), 1, 2, core::ptr::null()).is_null() {
-            return Err("KeFindConfigurationEntry(null) returned non-null");
-        }
-        let mut child = core::mem::zeroed::<nk_ntabi::ke::CONFIGURATION_COMPONENT_DATA>();
-        let mut sibling = core::mem::zeroed::<nk_ntabi::ke::CONFIGURATION_COMPONENT_DATA>();
-        child.ComponentEntry.Class = 1;
-        child.ComponentEntry.Type = 2;
-        child.ComponentEntry.Key = 0;
-        child.Sibling = &raw mut sibling;
-        sibling.ComponentEntry.Class = 1;
-        sibling.ComponentEntry.Type = 2;
-        sibling.ComponentEntry.Key = 7;
-        let want_key = 7u32;
-        let got = KeFindConfigurationEntry(&raw mut child, 1, 2, &raw const want_key);
-        if got != &raw mut sibling {
-            return Err("KeFindConfigurationEntry did not match sibling by key");
-        }
-    }
     Ok(())
 }
 

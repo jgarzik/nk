@@ -991,8 +991,13 @@ pub unsafe extern "C" fn IoWMIExecuteMethod(
                 unsafe { out_buffer_size.write_unaligned(out_len as u32) };
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            if out_len > 0 && out_off.saturating_add(out_len) <= buf_size {
-                // SAFETY: `in_out_buffer` has `caller_out_size >= out_len` bytes.
+            if out_len > 0 {
+                if out_off.saturating_add(out_len) > buf_size {
+                    let _ = pool::free(buf);
+                    return STATUS_UNSUCCESSFUL;
+                }
+                // SAFETY: `in_out_buffer` has `caller_out_size >= out_len` bytes,
+                // and `out_off + out_len <= buf_size`.
                 unsafe {
                     core::ptr::copy_nonoverlapping(buf.add(out_off), in_out_buffer, out_len);
                 }
