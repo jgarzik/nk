@@ -7,7 +7,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 `ps` owns process and thread objects (`EPROCESS`/`ETHREAD`), Ring 3 process creation (`NtCreateUserProcess`, `NtCreateProcessEx`), PEB/TEB construction, `ntdll.dll` and API-Set Schema v6 mapping, Ring 3 trap/APC/exception return, process attachment (`KeStackAttachProcess`), job objects, host silos, sessions, and process/thread/image notify callbacks.
 
 - **Pure logic (`lib/ps/`, `lib/apiset/`, `lib/nls/`):** silo slot allocation (`lib/ps/silo.rs`), Windows 10 22H2 API-Set Schema v6 binary builder & resolver (`lib/apiset/`), NLS case/codepage tables (`lib/nls/`), and PDB-checked `EPROCESS`/`ETHREAD`/`PEB`/`TEB` layouts (`lib/ntabi/`).
-- **Kernel glue (`kernel/ps/`, `kernel/arch/x86_64/user.rs`):** `process.rs`, `user.rs`, `sysdll.rs`, `job.rs`, `session.rs`, `silo.rs`, `notify.rs`, `cid.rs`, `win32.rs`.
+- **Kernel glue (`kernel/ps/`, `kernel/arch/{x86_64,aarch64}/user.rs`):** `process.rs`, `user.rs`, `sysdll.rs`, `job.rs`, `session.rs`, `silo.rs`, `notify.rs`, `cid.rs`, `win32.rs`. On arm64, `kernel/arch/aarch64/user.rs` implements EL0 `eret` entry (`TPIDR_EL0`/`x18` TEB), Windows ARM64 `svc #<nr>` SSDT & shadow SSDT dispatch (`x0..x7` + stack args), EL0 exception/APC delivery, `NtContinue`/`NtContinueEx`/`NtRaiseException`, and nested `KeUserModeCallback`/`NtCallbackReturn`.
 
 ---
 
