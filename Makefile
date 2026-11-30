@@ -7,14 +7,14 @@ CARGO ?= cargo
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 DIST := target/dist
 
-.PHONY: help dist build build-arm check check-arm boot-fast boot-gate boot-full run run-arm test clippy clippy-arm fmt fmt-check fixtures ledger ledger-check unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-full clean
+.PHONY: help dist build build-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test clippy clippy-arm fmt fmt-check fixtures ledger ledger-check unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
 
 help:
 	@echo "NK make targets:"
 	@echo "  build      loader + kernel for x86-64      (build-arm: arm64)"
 	@echo "  check      boot test under QEMU, x86-64    (check-arm: arm64)"
 	@echo "  boot-fast  the boots of the fast gate: x86-64, the main scenario and those the change selects"
-	@echo "  boot-gate  the boots of the batch gate: x86-64 (boot-full: every gate scenario, both architectures)"
+	@echo "  boot-gate  the boots of the batch gate: x86-64 (boot-arm: arm64; boot-full: both)"
 	@echo "  run        boot with a serial console      (run-arm: arm64)"
 	@echo "  dist       release boot images for both architectures (target/dist/)"
 	@echo "  test       host unit tests (library crates and the test harness)"
@@ -32,6 +32,7 @@ help:
 	@echo "  coverage   unit-test coverage of lib/, with a floor (needs cargo-llvm-cov)"
 	@echo "  gate-fast  what every commit must pass; prints GATE-FAST-OK"
 	@echo "  gate       what the merged tip of updates must pass; prints GATE-OK"
+	@echo "  gate-arm   arm64 gate (clippy-arm, host test, all arm64 boots, unwind-check-arm); prints GATE-ARM-OK"
 	@echo "  gate-full  both architectures, every scenario (nightly, milestones); prints GATE-FULL-OK"
 	@echo "  clean      remove all build and test output"
 
@@ -74,6 +75,9 @@ boot-fast: build fixtures
 
 boot-gate: build fixtures
 	@tools/boot_test.py --gate batch
+
+boot-arm: build-arm fixtures
+	@tools/boot_test.py --gate arm
 
 boot-full: build build-arm fixtures
 	@tools/boot_test.py --gate full
@@ -169,6 +173,9 @@ gate-fast:
 
 gate:
 	@tools/gate.sh batch
+
+gate-arm:
+	@tools/gate.sh arm
 
 gate-full:
 	@tools/gate.sh full

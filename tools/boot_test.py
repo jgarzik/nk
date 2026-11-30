@@ -4,7 +4,7 @@
 Usage:
   boot_test.py <scenario>            run one scenario from tools/scenarios.toml
   boot_test.py --tier <tier>         run every scenario of a tier, in parallel
-  boot_test.py --gate fast|batch|full
+  boot_test.py --gate fast|batch|arm|full
                                      run the gate tier's scenarios that this
                                      gate selects (below), in parallel
   boot_test.py <scenario> --run      serial console on this terminal, no verdict
@@ -61,6 +61,7 @@ import concurrent.futures
 import ctypes
 import json
 import os
+import platform
 import secrets
 import shutil
 import signal
@@ -131,8 +132,20 @@ def load_golden(name):
     return golden
 
 
-def kvm_usable():
-    return os.access("/dev/kvm", os.R_OK | os.W_OK) and not os.environ.get("NO_KVM")
+def host_arch():
+    """Normalize `platform.machine()` to the scenario architecture name."""
+    m = platform.machine().lower()
+    if m in ("x86_64", "amd64"):
+        return "x86_64"
+    if m in ("aarch64", "arm64"):
+        return "aarch64"
+    return m
+
+
+def kvm_usable(arch=None):
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK) or os.environ.get("NO_KVM"):
+        return False
+    return arch is None or host_arch() == arch
 
 
 def smp_of(sc):
@@ -209,13 +222,15 @@ def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, ser
     if arch == "x86_64":
         machine = "q35,i8042=off" if no_i8042 else "q35"
         cmd = ["qemu-system-x86_64", "-machine", machine]
-        cmd += ["-enable-kvm", "-cpu", "host"] if kvm_usable() else ["-cpu", "max"]
+        cmd += ["-enable-kvm", "-cpu", "host"] if kvm_usable("x86_64") else ["-cpu", "max"]
     else:
         if no_i8042:
             raise ValueError("no_i8042 is supported on x86_64 only")
-        # TCG on an x86 host. gic-version=3 and ACPI are what Windows on
-        # arm64 expects of the `virt` machine.
-        cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "neoverse-n1"]
+        # gic-version=3 and ACPI are what Windows on arm64 expects of the
+        # `virt` machine. Use KVM when running natively on a KVM-capable arm64
+        # host; otherwise fall back to TCG neoverse-n1 emulation.
+        cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3"]
+        cmd += ["-enable-kvm", "-cpu", "host"] if kvm_usable("aarch64") else ["-cpu", "neoverse-n1"]
     cmd += [
         "-m", memory or MEM, "-smp", str(smp),
         "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
@@ -1757,8 +1772,8 @@ def matches(paths, changed):
 
 
 def select(scenarios, gate, changed):
-    """The names of the gate tier's scenarios that `gate` ("fast", "batch"
-    or "full") boots, given the changed files (None: all of them)."""
+    """The names of the gate tier's scenarios that `gate` ("fast", "batch",
+    "arm" or "full") boots, given the changed files (None: all of them)."""
     names = []
     for name, sc in scenarios.items():
         if sc.get("tier") != "gate":
@@ -1769,6 +1784,8 @@ def select(scenarios, gate, changed):
         elif gate == "batch":
             run = sc["arch"] == "x86_64" and (
                 sc.get("expect", "ok") == "ok" or changed is None or selected)
+        elif gate == "arm":
+            run = sc["arch"] == "aarch64"
         else:
             run = True
         if run:
@@ -1815,6 +1832,10 @@ def run_gate(gate, scenarios):
     """Run what `gate` selects of the gate tier, and say what that was."""
     if gate == "full":
         return run_tier("gate", scenarios)
+    if gate == "arm":
+        names = select(scenarios, "arm", None)
+        print(f"arm gate: {len(names)} aarch64 scenarios")
+        return run_tier("gate", scenarios, label="tier gate (arm)", names=names)
     total = sum(sc.get("tier") == "gate" for sc in scenarios.values())
     base = gate_base(gate)
     changed = changed_files(base)
@@ -1955,7 +1976,7 @@ def main():
         signal.signal(sig, lambda n, _: sys.exit(128 + n))
     OUT.mkdir(parents=True, exist_ok=True)
     if gate:
-        if args or flags or image or tier or repeat != 1 or gate not in ("fast", "batch", "full"):
+        if args or flags or image or tier or repeat != 1 or gate not in ("fast", "batch", "arm", "full"):
             sys.exit(__doc__)
         return run_gate(gate, scenarios)
     if tier:

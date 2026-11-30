@@ -16,16 +16,17 @@ The authoritative lists of runnable scenarios and pinned binaries live in **`too
 
 ---
 
-## The Three Gates
+## The Gates
 
 ```mermaid
 flowchart LR
     GF["make gate-fast<br/>(every commit)"] -->|"fmt · clippy (x64) · cargo test<br/>unwind-check (x64) · changed x64 boots"| OK1["GATE-FAST-OK"]
-    G["make gate<br/>(merged tip / CI)"] -->|"same + clippy-arm<br/>all x64 ok-scenarios + changed neg-scenarios"| OK2["GATE-OK"]
+    G["make gate<br/>(merged tip / x64 CI)"] -->|"same + clippy-arm<br/>all x64 ok-scenarios + changed neg-scenarios"| OK2["GATE-OK"]
+    GARM["make gate-arm<br/>(arm64 CI)"] -->|"clippy-arm · native arm64 cargo test<br/>all arm64 gate scenarios · unwind-check-arm"| OKA["GATE-ARM-OK"]
     GFULL["make gate-full<br/>(nightly / milestones)"] -->|"all checks + all x64 & arm64 scenarios<br/>+ unwind-check-arm"| OK3["GATE-FULL-OK"]
 ```
 
-`tools/gate.sh` runs each gate's steps (overlapping host tests with QEMU boots) and stops at the first failure. Changed-file selection compares the working tree against `updates` (override with `GATE_BASE=<commit>`) for `gate-fast`, or `target/gate-passed` for `gate`; in CI (neither present), `make gate` boots every x86-64 gate scenario under emulation with `NK_REQUIRE_FIXTURES=1`.
+`tools/gate.sh` runs each gate's steps (overlapping host tests with QEMU boots) and stops at the first failure. Changed-file selection compares the working tree against `updates` (override with `GATE_BASE=<commit>`) for `gate-fast`, or `target/gate-passed` for `gate`; in CI (`.github/workflows/ci.yml`), `gate` runs on `ubuntu-24.04` and `gate-arm` runs in parallel on `ubuntu-24.04-arm`, both with `NK_REQUIRE_FIXTURES=1`.
 
 | Target | Purpose | Gated? |
 | --- | --- | --- |
