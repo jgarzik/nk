@@ -359,6 +359,9 @@ on contention (bugchecking `IRQL_NOT_LESS_OR_EQUAL` if entered above
 - `mm::view::PagefileBacking::frames` and `mm::view::ImageBacking::proto_frames`
   — per-section backing frame tables (`lock()` for on-demand page allocation
   and section teardown; never held across `AddressSpace::lock`).
+- `mm::pagefile::PAGEFILES` — active disk paging files (`NtCreatePagingFile`)
+  and their swap-slot bitmaps (`nk_mm::pagefile::PagefilePool`); leaf passive
+  push lock, never held across file I/O or `AddressSpace::lock`.
 
 Because `DIRECTORY_TYPE`, `KEY_TYPE`, and `PROCESS_TYPE` delete
 procedures take these passive locks, `ob::object::ObjectType::deletes_at_passive`

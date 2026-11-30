@@ -394,9 +394,20 @@ impl AddressSpace {
                         if old != 0 {
                             if arch_pt.present(old) {
                                 free_frames(arch_pt.addr(old), 1);
-                            } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old)
-                            {
-                                free_frames(pfn * PAGE_SIZE as u64, 1);
+                            } else {
+                                match UserSwPte::decode(old) {
+                                    UserSwPte::Transition { pfn, .. } => {
+                                        free_frames(pfn * PAGE_SIZE as u64, 1);
+                                    }
+                                    UserSwPte::Pagefile {
+                                        pf_index,
+                                        page_offset,
+                                        ..
+                                    } => {
+                                        super::pagefile::free_slot(pf_index, page_offset);
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         va += PAGE_SIZE as u64;

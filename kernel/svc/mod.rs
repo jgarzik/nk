@@ -1490,7 +1490,7 @@ register_services! {
         event_information_length: u32,
         return_length: *mut u32,
     );
-    safe Implemented, NtCreatePagingFile => crate::mm::vm::NtCreatePagingFile, ZwCreatePagingFile(
+    unsafe Implemented, NtCreatePagingFile => crate::mm::vm::NtCreatePagingFile, ZwCreatePagingFile(
         page_file_name: *const UNICODE_STRING,
         minimum_size: *const i64,
         maximum_size: *const i64,

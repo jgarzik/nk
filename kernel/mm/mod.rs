@@ -14,6 +14,7 @@ pub mod fault;
 pub mod flush;
 pub mod io;
 pub mod map;
+pub mod pagefile;
 pub mod pfn;
 pub mod pool;
 pub mod section;

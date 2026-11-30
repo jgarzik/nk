@@ -166,9 +166,9 @@ fn pte_state_and_protect(vad: Vad, page: u64, raw: u64) -> (u32, u32) {
     }
     match UserSwPte::decode(raw) {
         UserSwPte::Zero => (MEM_RESERVE, 0),
-        UserSwPte::DemandZero { mm_prot } | UserSwPte::Transition { mm_prot, .. } => {
-            (MEM_COMMIT, mm_to_win32(mm_prot))
-        }
+        UserSwPte::DemandZero { mm_prot }
+        | UserSwPte::Pagefile { mm_prot, .. }
+        | UserSwPte::Transition { mm_prot, .. } => (MEM_COMMIT, mm_to_win32(mm_prot)),
         UserSwPte::Prototype { .. } => (MEM_COMMIT, super::view::prototype_page_protect(vad, page)),
     }
 }
@@ -261,6 +261,22 @@ fn protect_one_page(
             UserSwPte::Zero => Err(STATUS_NOT_COMMITTED),
             UserSwPte::DemandZero { mm_prot } => {
                 let new_entry = UserSwPte::DemandZero {
+                    mm_prot: new_mm_prot,
+                }
+                .encode();
+                space
+                    .write_pte(va, new_entry)
+                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                Ok((mm_to_win32(mm_prot), false))
+            }
+            UserSwPte::Pagefile {
+                pf_index,
+                page_offset,
+                mm_prot,
+            } => {
+                let new_entry = UserSwPte::Pagefile {
+                    pf_index,
+                    page_offset,
                     mm_prot: new_mm_prot,
                 }
                 .encode();
@@ -705,10 +721,19 @@ fn decommit_private_range(space: &AddressSpace, start: u64, end: u64) -> u64 {
                 flush_lo = flush_lo.min(va);
                 flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
                 Some(arch_pt.addr(old))
-            } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
-                Some(pfn * PAGE_SIZE as u64)
             } else {
-                None
+                match UserSwPte::decode(old) {
+                    UserSwPte::Transition { pfn, .. } => Some(pfn * PAGE_SIZE as u64),
+                    UserSwPte::Pagefile {
+                        pf_index,
+                        page_offset,
+                        ..
+                    } => {
+                        super::pagefile::free_slot(pf_index, page_offset);
+                        None
+                    }
+                    _ => None,
+                }
             };
             if let Some(pa) = pa_to_free {
                 batch[batch_len] = pa;
@@ -2310,9 +2335,98 @@ fn resolve_in_space(
             arch::mapping_sync();
             UserFault::Resolved
         }
+        UserSwPte::Pagefile {
+            pf_index,
+            page_offset,
+            mm_prot,
+        } => {
+            if mm_prot == MM_PROT_EMPTY || mm_prot == MM_PROT_NOACCESS {
+                return UserFault::AccessViolation;
+            }
+            let is_guard = mm_is_guard(mm_prot);
+            let base_prot = mm_prot & !MM_PROT_GUARD;
+            if !is_guard && !access_allowed(base_prot, access) {
+                return UserFault::AccessViolation;
+            }
+            // Drop `space.lock()` before performing synchronous paging-file disk read.
+            drop(inner);
+            let Some(pa) = alloc_frames(1) else {
+                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+            };
+            let st = super::pagefile::read_page(pf_index, page_offset, pa);
+            if nt_error(st) {
+                free_frames(pa, 1);
+                return UserFault::InPageError(st);
+            }
+            let mut inner = space.lock();
+            // Re-verify PTE is still the exact same Pagefile slot (no concurrent
+            // fault, protect, or decommit raced while reading from disk).
+            if space.read_pte(page) != raw {
+                free_frames(pa, 1);
+                return UserFault::Resolved;
+            }
+            let eff_prot = if access == Access::Write && mm_is_cow(base_prot) {
+                mm_break_cow(base_prot)
+            } else {
+                base_prot
+            };
+            let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) {
+                valid_user_pte(pa, hw_prot, cow)
+            } else {
+                UserSwPte::Transition {
+                    pfn: pa / PAGE_SIZE as u64,
+                    mm_prot: eff_prot,
+                }
+                .encode()
+            };
+            if space.write_pte(page, new_entry).is_err() {
+                free_frames(pa, 1);
+                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+            }
+            if access == Access::Write && vad.write_watch {
+                inner.record_write_watch(vad.start, page);
+            }
+            super::pagefile::free_slot(pf_index, page_offset);
+            arch::mapping_sync();
+            if is_guard {
+                if allow_stack_growth
+                    && let Some(outcome) = try_grow_user_stack(page, vad, space, &mut inner)
+                {
+                    return outcome;
+                }
+                UserFault::GuardViolation
+            } else {
+                UserFault::Resolved
+            }
+        }
         UserSwPte::Transition { pfn, mm_prot } => {
             if !mm_is_guard(mm_prot) {
-                return UserFault::AccessViolation;
+                // Soft transition fault (e.g., private page demoted to Transition
+                // during swap-out, or PAGE_NOACCESS): validate access and promote
+                // back to a valid hardware PTE with zero disk I/O!
+                if mm_prot == MM_PROT_EMPTY
+                    || mm_prot == MM_PROT_NOACCESS
+                    || !access_allowed(mm_prot, access)
+                {
+                    return UserFault::AccessViolation;
+                }
+                let eff_prot = if access == Access::Write && mm_is_cow(mm_prot) {
+                    mm_break_cow(mm_prot)
+                } else {
+                    mm_prot
+                };
+                let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
+                    return UserFault::AccessViolation;
+                };
+                let new_entry = valid_user_pte(pfn * PAGE_SIZE as u64, hw_prot, cow);
+                if space.write_pte(page, new_entry).is_err() {
+                    return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                }
+                if access == Access::Write && vad.write_watch {
+                    inner.record_write_watch(vad.start, page);
+                }
+                arch::mapping_sync();
+                return UserFault::Resolved;
             }
             let base_prot = mm_prot & !MM_PROT_GUARD;
             let pa = pfn * PAGE_SIZE as u64;
@@ -2378,15 +2492,39 @@ pub fn handle_fault(va: u64, access: Access, _user_mode: bool) -> UserFault {
     resolve_in_space(space, va, access, true)
 }
 
-/// `NtCreatePagingFile` (slot 181, 4 args): NK does not implement disk-backed
-/// pagefile swapping; returns honest `STATUS_NOT_SUPPORTED`.
-pub extern "C" fn NtCreatePagingFile(
-    _page_file_name: *const nk_ntabi::io::UNICODE_STRING,
-    _minimum_size: *const i64,
-    _maximum_size: *const i64,
-    _priority: u32,
+/// [`NtCreatePagingFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/)
+/// (slot 181, 4 args): create and activate a disk-backed OS paging file.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtCreatePagingFile(
+    page_file_name: *const nk_ntabi::io::UNICODE_STRING,
+    minimum_size: *const i64,
+    maximum_size: *const i64,
+    priority: u32,
 ) -> NTSTATUS {
-    STATUS_NOT_SUPPORTED
+    if page_file_name.is_null() || minimum_size.is_null() || maximum_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mode = capture::mode();
+    // SAFETY: per the contract; `capture` probes user pointers.
+    let name = match unsafe { capture::capture_unicode_string(page_file_name, mode) } {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let min_val = match unsafe { capture::read(minimum_size, mode) } {
+        Ok(v) if v <= 0 => return STATUS_INVALID_PARAMETER_2,
+        Ok(v) => v as u64,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let max_val = match unsafe { capture::read(maximum_size, mode) } {
+        Ok(v) if v < min_val as i64 => return STATUS_INVALID_PARAMETER_3,
+        Ok(v) => v as u64,
+        Err(st) => return st,
+    };
+    super::pagefile::create_paging_file(&name, min_val, max_val, priority)
 }
 
 /// Heap-owned handle returned by [`MmSecureVirtualMemory`] and freed by
