@@ -184,6 +184,16 @@ pub const STATUS_USER_APC: NTSTATUS = 0x0000_00C0;
 pub const STATUS_ALREADY_WIN32: NTSTATUS = 0x4000_001B;
 /// `NtCallbackReturn` was called when no kernel-to-user callback is active.
 pub const STATUS_NO_CALLBACK_ACTIVE: NTSTATUS = err(0xC000_0258);
+/// Requested opportunistic lock cannot be granted.
+pub const STATUS_OPLOCK_NOT_GRANTED: NTSTATUS = err(0xC000_00E2);
+/// Invalid opportunistic lock protocol operation or state transition.
+pub const STATUS_INVALID_OPLOCK_PROTOCOL: NTSTATUS = err(0xC000_00E3);
+/// An oplock break is in progress (informational success for `COMPLETE_IF_OPLOCKED`).
+pub const STATUS_OPLOCK_BREAK_IN_PROGRESS: NTSTATUS = 0x0000_0108;
+/// Oplock could not be broken because caller holds conflicting handle/flags.
+pub const STATUS_CANNOT_BREAK_OPLOCK: NTSTATUS = err(0xC000_0909);
+/// Oplock handle was closed while an oplock was held.
+pub const STATUS_OPLOCK_HANDLE_CLOSED: NTSTATUS = 0x0000_0216;
 
 #[cfg(test)]
 mod tests {
