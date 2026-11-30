@@ -36,20 +36,18 @@ If unsure whether something qualifies, ask before writing it.
   its list under `kernel/export/list/`, with the gap in its doc comment.
 - **Be driven by a real driver.** An export is added because a binary in
   the pinned corpus or a pinned fixture imports it.
-- **Do not reimplement Windows drivers or stacks.** NK implements NT
-  kernel and HAL primitives so unmodified Microsoft and vendor drivers
-  (via Storport, KMDF, and NDIS) run directly. Native Rust reimplementations
-  of TCP/IP, NDIS, Storport, AHCI, NVMe, USB, ACPI, NTFS, production GPU
-  drivers, or Linux driver compatibility layers are out of scope (only
-  bootstrap code and test fixtures like `nkfs` are exempt). Treat a driver
-  failure as evidence of a missing kernel contract (`doc/DESIGN.md`).
+- **Do not reimplement Windows drivers or stacks.** NK provides NT kernel
+  and HAL primitives only; treat a driver failure as a missing kernel
+  contract, not an invitation to reimplement the driver ([doc/DESIGN.md](doc/DESIGN.md#scope)).
 - **Stay portable.** CPU-specific code lives in `kernel/arch/`; pure
-  logic in `lib/`. arm64 is paused until x86-64 reaches `cmd.exe`: it
-  must compile (`make clippy-arm`, part of `make gate`), and is booted
-  only by `make gate-full`.
-- **Document as it goes,** in the same commit. Record NK's decisions;
-  link to Microsoft's documentation rather than restating it. Docs state
-  the present, not the history.
+  logic in `lib/`. arm64 boot testing is deferred until x86-64 completes
+  the Phase 11 WinPE rescue-disk milestone: arm64 must still compile
+  cleanly (`make clippy-arm` in `make gate`) and is booted by `make gate-full`.
+- **Document design decisions, not symbol dumps.** Update docs in the same
+  commit: explain *why*, invariants, end-to-end flows, and departures from
+  Windows — link to Microsoft's docs rather than restating NT textbooks,
+  and leave exhaustive inventories to code, `tools/scenarios.toml`, and
+  `ledger/`. Docs state the present, not history.
 
 Conventions: `doc/UNSAFE.md`, `doc/LOCKING.md`, `doc/DESIGN.md` (and the part documents in `doc/design/`).
 Driver-visible structures and routines keep their Windows names.

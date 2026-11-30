@@ -16,8 +16,9 @@ NK is a research kernel, not a system to deploy.
   (full security hardening is Phase 14).
 - **Known weaknesses** in the memory layout are listed under "Known
   limits" in `doc/BOOT.md`: for example, the direct map is a writable
-  alias of kernel text, and the stack cookies given to drivers are
-  seeded from the CPU cycle counter rather than a real random source.
+  alias of kernel text, and driver stack cookies are seeded from the CPU
+  cycle counter (separate from the loader's `BootInfo::entropy` block
+  supplied to `cng.sys`).
 
 Checks such as pool guard bytes and bad-free detection exist to catch
 bugs during development. They are not security mitigations.

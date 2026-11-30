@@ -1,197 +1,123 @@
 # NK
 
-A Windows NT-compatible kernel written in Rust, for x86-64 and arm64.
+**A clean-room Windows NT kernel and HAL written in stable Rust, targeting x86-64 and arm64.**
 
-## What it does
+NK replaces two binaries of Windows 10 — `ntoskrnl.exe` and `hal.dll` — plus a small UEFI loader (`nkload`), and nothing else. Everything above that line is unmodified Microsoft Windows 10 (2004–22H2, NT 10.0.19041–19045): inbox bus, storage, filesystem, USB, network, and graphics drivers, all the way up through `ntdll.dll`, `smss.exe`, `csrss.exe`, `win32k*.sys`, `conhost.exe`, and interactive `cmd.exe`.
 
-NK replaces the Windows 10 kernel and HAL, and nothing else. Its rule: an
-unmodified Windows kernel-mode driver cannot tell NK from Windows. The
-same `.sys` file that loads on Windows 10 (2004-22H2) loads on NK.
+> **Design rule:** an unmodified Windows 10 kernel-mode driver cannot tell NK from Windows.
 
-Under QEMU on x86-64 and arm64, NK boots from UEFI through its own
-loader, runs every processor with preemptive threads, waits, timers,
-DPCs and work items, and loads unmodified driver binaries: on x86-64
-Microsoft's own, among them the named pipe and mailslot file systems
-and the libraries drivers import from; on both architectures
-Microsoft's WDM samples and NK's conformance drivers
-([ledger/](ledger/README.md) lists them). It reads its registry from a
-hive file Windows wrote and starts the boot drivers that hive names.
-Drivers and the files they open are objects in an NT object namespace,
-opened by handle, with tokens and access checks behind them; a driver
-may import from another driver and send it requests. NK sends drivers
-real IRPs, which they may pend, complete later or have cancelled, and
-what they answer matches a recording made on real Windows 10, request
-by request. Their `__try` blocks work: exceptions, kernel-raised or
-from a processor fault, are dispatched and unwound as on Windows.
+---
 
-On x86-64, Microsoft's `acpi.sys` and `pci.sys` enumerate QEMU's q35
-machine through NK's Plug and Play and power managers;
-`storport.sys`, `storahci.sys`, `stornvme.sys` and `disk.sys` read and
-write AHCI and PCIe NVMe disks with device interrupts and DMA;
-`partmgr.sys`, `volmgr.sys` and `mountmgr.sys` find the volume on them
-and name it `C:`; Microsoft's `fastfat.sys` mounts that FAT32 volume
-through NK's cache manager, memory sections, paging I/O, `FsRtl` and
-kernel APCs, reading and writing files verified afterwards by host
-tools; `pcw.sys`, `cng.sys` and `ksecdd.sys` start as boot drivers with
-boot entropy gathered by `nkload`; Microsoft's KMDF runtime
-(`wdfldr.sys`, `wdf01000.sys`, `sleepstudyhelper.sys`) runs the WDK
-`echo.x64.sys` sample on `ROOT\ECHO\0000`, `msisadrv.sys`, `serial.sys`
-and `serenum.sys` drive COM2 bidirectionally while COM1 stays NK's log
-port, and Microsoft's nine-driver USB 3.0 xHCI and HID keyboard stack
-(`usbxhci.sys`, `ucx01000.sys`, `usbhub3.sys`, `usbd.sys`, `hidusb.sys`,
-`hidclass.sys`, `hidparse.sys`, `kbdhid.sys`, `kbdclass.sys`) handles
-live QMP hotplug, keystroke delivery, surprise removal with in-flight
-I/O, and reattach.
+## Why NK?
 
-On x86-64, NK runs unmodified Ring 3 native user-mode binaries on
-unmodified Microsoft `ntdll.dll` (10.0.19041.1949) via `SYSCALL`/`SYSRETQ`,
-per-process address spaces, VAD trees, copy-on-write and `SEC_IMAGE`
-relocation, mapped-page writeback and working-set trimming, per-process
-handle tables, user-mode APC and VEH/SEH exception dispatch, I/O completion
-ports, and threadpool primitives: `nkt.exe` matches a live Windows 10
-19045.2006 oracle transcript byte-for-byte, `user.lowmem` streams 72 MiB
-RW+RO mapped views through a 96 MiB VM with automatic trimming and
-mapped-page writeback, and unmodified Microsoft `autochk.exe`
-(10.0.19041.1266) verifies a clean FAT32 volume and scans, repairs, and
-logs (`BOOTEX.LOG`) a host-corrupted FAT32 volume verified clean by
-`fsck.fat`.
+Reimplementing a modern OS driver ecosystem from scratch is a multi-decade trap. Windows already separates its kernel/HAL from almost every hardware and protocol stack behind three major driver frameworks — **Storport** (SATA, NVMe, SAS, VirtIO), **KMDF** (USB, HID, modern peripherals), and **NDIS** (Ethernet, Wi-Fi, virtual NICs) — plus modular filesystems (`fastfat.sys`, `ntfs.sys`) and the Win32 subsystem (`win32k*.sys`, `condrv.sys`, `dxgkrnl.sys`).
 
-On x86-64, NK runs Microsoft's unmodified Windows 10 22H2 core networking
-stack — `fltmgr.sys`, `ndis.sys`, `netio.sys`, `fwpkclnt.sys`, `tcpip.sys`,
-`tdi.sys`, `afd.sys`, and the inbox Intel PRO/1000 MT NDIS 6.0 miniport
-`e1g6032e.sys` on QEMU's `e1000` NIC with ACPI `_PRT` PCI INTx routing —
-proving raw NDIS 6.0 Ethernet TX/RX, loopback (`127.0.0.1`) WSK 1.0 TCP
-echo, and external static IPv4 (`10.0.2.15/24`) DAD/ARP, ICMP Echo, and
-TCP echo against offline host peers over QEMU `-netdev stream`.
+By implementing the exact NT kernel ABI — exports, calling conventions, documented *and* private structure layouts, IRQL/SMP semantics, and SEH unwinding — NK runs Microsoft's own unmodified drivers and user-mode binaries directly, with **zero Windows code committed or shipped** and **zero external Rust crates**.
 
-On x86-64, NK boots unmodified Microsoft Windows 10 22H2 `smss.exe`
-(10.0.19041.964) end-to-end (`x86_64-smss`): `smss.exe` creates
-`\KnownDlls`, `\Windows`, `\RPC Control`, `\Sessions`, and `\SmApiPort`,
-runs `BootExecute`, initializes the writable `SYSTEM` hive via
-`NtInitializeRegistry` (flushing valid REGF v1.5 bins and Windows 10
-`HvLE` `.LOG1`/`.LOG2` transaction logs with Marvin32 hashes to FAT32,
-verified afterwards on the host), populates `\GLOBAL??` DOS devices and
-the system environment block, spawns its Session 0 child `smss.exe` via
-`NtCreateUserProcess` with inherited handles, launches
-`SubSystems\Windows`, and accepts a live `\SmApiPort` ALPC connection.
-ALPC (`ZwAlpc*`), sessions, job objects, and shared kernel-export
-promotions also bring `msrpc.sys` to zero traps and zero missing exports.
+## Architecture at a Glance
 
-On x86-64, NK boots the Win32 base subsystem end-to-end with unmodified
-Microsoft Windows 10 22H2 binaries (`x86_64-win32-cmd`): `smss.exe`
-launches `csrss.exe` (`csrsrv.dll` + `basesrv.dll`), which brings up the
-`\Sessions\0\Windows\ApiPort` CSR ALPC server and `BaseNamedObjects`
-namespace, then launches `wininit.exe` (`user/nkwin/`), which runs
-detached unmodified `cmd.exe` (`10.0.19041.746`) backed by unmodified
-`kernelbase.dll`, `kernel32.dll`, `msvcrt.dll`, `ucrtbase.dll`,
-`cmdext.dll`, and the full Windows 10 22H2 API-Set Schema v6 contract
-table — proving `cmd /c ver` (`Microsoft Windows [Version 10.0.19045.2006]`),
-`echo`/`dir`/`type` file I/O verified afterwards on FAT32, `kernel32!CreateProcessW(DETACHED_PROCESS)`
-through `basesrv`, and `exit 7`. Over the same boot chain and core
-networking stack (`x86_64-net-winsock`), unmodified Microsoft
-`ws2_32.dll`, `mswsock.dll`, and `wshtcpip.dll` run over `afd.sys`
-(zero traps, zero missing exports), `tcpip.sys`, and `e1g6032e.sys`,
-proving loopback IPv4 TCP/UDP echo (`127.0.0.1`) and external IPv4
-TCP (`10.0.2.15:7778`) and UDP (`10.0.2.15:7779`) echo against an
-offline host peer over QEMU `-netdev stream`.
+```mermaid
+flowchart TB
+    subgraph R3["Unmodified Windows 10 User Mode (Ring 3)"]
+        APPS["cmd.exe · autochk.exe · conhost.exe · fontdrvhost.exe"]
+        SUBSYS["smss.exe · csrss.exe (csrsrv/basesrv/winsrv/sxssrv) · winlogon.exe"]
+        DLLS["ntdll.dll · kernelbase/kernel32 · user32/gdi32/win32u · ws2_32/mswsock"]
+    end
 
-On x86-64, NK boots the Windows 10 22H2 window system and interactive
-console end-to-end with unmodified Microsoft binaries:
+    subgraph DRV["Unmodified Microsoft Kernel Drivers (Ring 0)"]
+        WIN32K["win32k*.sys · dxgkrnl.sys · BasicDisplay · condrv.sys"]
+        FS["ntfs.sys · fastfat.sys · fs_rec.sys · fltmgr.sys · clfs.sys · wimmount.sys · ramdisk.sys"]
+        NET["ndis.sys · netio.sys · tcpip.sys · afd.sys · tdi.sys · fwpkclnt.sys · e1g6032e.sys"]
+        BUS["acpi.sys · pci.sys · storport/storahci/stornvme · wdf01000 · usbxhci/hid/kbd · cng/ksecdd"]
+    end
 
-- `x86_64-display` boots unmodified `watchdog.sys`, `dxgkrnl.sys`,
-  `BasicDisplay.sys`, and `BasicRender.sys` on UEFI GOP framebuffer
-  handoff (`SystemBootGraphicsInformation` + `Bgk`/`Inbv`), creating
-  `DXGKRNL` and Microsoft Basic Display adapters.
-- `x86_64-win32-gui` and `x86_64-win32-console` load unmodified
-  `condrv.sys`, `win32k.sys`, `win32kbase.sys`, and `win32kfull.sys`,
-  registering the 1,316-entry shadow SSDT (`0x1000..=0x1523`) via
-  `KeAddSystemServiceTable` and Win32k process/thread/desktop/atom
-  callouts via `PsEstablishWin32Callouts`.
-- `x86_64-win32-gui` brings up a full Session 1 GUI desktop under
-  `smss.exe` -> `win32k*.sys` -> `csrss.exe` (`winsrv.dll`,
-  `winsrvext.dll`, `sxssrv.dll`) -> `winlogon.exe` -> `fontdrvhost.exe`
-  -> `nkgui.exe` on `WinSta0\Default`, exercising `user32.dll`,
-  `gdi32.dll`, `win32u.dll`, WinSxS `comctl32.dll` v6, window creation,
-  `KeUserModeCallback`/`NtCallbackReturn`, GDI painting, and message
-  dispatch.
-- `x86_64-win32-console` boots an interactive Session 1 Win32 console
-  (`smss.exe` -> `win32k*.sys` -> `csrss.exe` -> `winlogon.exe` ->
-  `fontdrvhost.exe` -> `nkcon.exe` -> unredirected `cmd.exe` with
-  `CREATE_NEW_CONSOLE` -> live `condrv.sys` + `conhost.exe`) with PS/2
-  disabled (`-machine q35,i8042=off`) and live USB HID keyboard input
-  (`qemu-xhci` + `usb-kbd`). The host harness drives `cmd.exe` over QMP
-  `send-key` with a per-run random nonce, verifies live `conhost.exe`
-  framebuffer output via QMP `screendump` and calibrated 8x16 raster
-  glyph matching (distinct from echoed commands), and verifies the
-  resulting FAT32 witness files (`nk/p10.txt`, `nk/con_log.txt`,
-  `exit 7`) offline.
+    subgraph NK["NK Kernel & HAL (nkkrnl.exe, stable Rust, no_std)"]
+        ABI["PE Export Table · SSDT (471) & Shadow SSDT (1,316) · SEH/Unwind"]
+        CORE["kernel/* — Ke · Ex · Mm · Ob · Io · Cc · FsRtl · PnP · Po · Ps · Se · Cm · Alpc · Tm · Hal"]
+        LIB["lib/* — Pure no_std State Machines & ABI Layouts (host unit-tested)"]
+        ARCH["kernel/arch/{x86_64,aarch64} — Traps · Paging · APIC/GIC · Context Switch · SMP"]
+    end
 
-On x86-64, NK runs Microsoft's unmodified NTFS, filesystem recognizer,
-transaction logging, RAM-disk, and WIM minifilter stack alongside disk
-paging files:
+    BOOT["nkload (UEFI Loader) — ACPI · GOP Framebuffer · Entropy · Boot Files"]
 
-- Unmodified Microsoft `ntfs.sys` (10.0.19041.1949) mounts, reads,
-  writes, recovers, and hosts paging files on real NTFS 3.1 GPT volumes
-  (`x86_64-ntfs-read`, `x86_64-ntfs-write`, `x86_64-ntfs-recovery`,
-  `x86_64-ntfs-pagefile`), verified offline with `ntfsfix -n`, `fls`, and
-  `ntfscat` — exercising resident/non-resident `$DATA`, Alternate Data
-  Streams, EAs, hard links, multi-view Cache Manager pins and LSN log
-  flushing, full `FsRtl` oplocks, byte-range locking, directory change
-  notifications, tunneling, ECPs, and LZNT1/XPRESS compression.
-- Unmodified `fs_rec.sys` recognizes disk volumes and demand-loads the
-  matching file system driver via `IRP_MN_LOAD_FILE_SYSTEM` +
-  `ZwLoadDriver` (`x86_64-fs-rec`), while NK's built-in RAW file system
-  enforces share access, information queries, and volume FSCTLs.
-- Unmodified `clfs.sys` (10.0.19041.2006) boots alongside NK's Kernel
-  Transaction Manager (`ZwCreateTransaction*`, 2PC commit/rollback,
-  `x86_64-clfs-ktm`), and unmodified `ramdisk.sys` + `wimmount.sys` boot
-  with `fltmgr.sys` (`x86_64-ramdisk-wim`), bringing up `\Device\Ramdisk`
-  and the `\PFPort` filter communication port.
-- Disk paging files (`ZwCreatePagingFile`) and working-set trimming swap
-  private pages out to `C:\pagefile.sys` and demand-fault them back
-  bit-for-bit on both FAT32 (`x86_64-mm-pagefile`) and NTFS
-  (`x86_64-ntfs-pagefile`).
-
-Absent: DWM desktop composition (`dwm.exe`), physical hardware
-([doc/design/absent.md](doc/design/absent.md)).
-
-## What it intends to do
-
-Boot the rest of Windows on top of NK, unmodified: Microsoft's user mode
-(native processes, session manager, Win32 base, window system and
-console), up to a Windows rescue disk at a `cmd.exe` prompt. NK contains
-and ships no Windows code. The phases are in [doc/ROADMAP.md](doc/ROADMAP.md).
-
-## Quick start
-
-On Ubuntu 24.04:
-
-```sh
-sudo apt-get install make qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 mtools dosfstools ntfs-3g sleuthkit fdisk python3
-# Rust: install rustup from https://rustup.rs; the repository selects the toolchain.
-
-make check        # build, boot x86-64 under QEMU, run the driver tests
-make check-arm    # the same for arm64
-make run          # boot with the serial console attached (Ctrl-A X to quit)
+    APPS --> SUBSYS --> DLLS
+    DLLS -->|"SYSCALL / SYSRETQ"| ABI
+    WIN32K & FS & NET & BUS -->|"PE Imports / IRPs / Fast I/O"| ABI
+    ABI --> CORE
+    CORE --> LIB
+    CORE --> ARCH
+    BOOT -->|"ExitBootServices + BootInfo"| NK
 ```
 
-The first run downloads the test drivers and verifies their SHA-256. A
-passing boot ends with `NK-TEST-COMPLETE pass=<n> fail=0 skip=<n>`.
+**Core architectural split:**
+- **Pure logic in `lib/`:** every algorithm, state machine, binary format parser, and `#[repr(C)]` NT layout lives in a `no_std` crate under `lib/` and is exhaustively unit-tested on the Linux host.
+- **Hardware & glue in `kernel/`:** `kernel/<part>/` wires `lib/` to real hardware, IRQLs, and driver memory; all CPU-specific code is strictly isolated in `kernel/arch/{x86_64,aarch64}/`.
+- **Windows-shaped at the boundary, Rust-native inside:** objects a driver can inspect match Windows 10 19045.2006 field offsets (checked against Microsoft PDBs and WDK probes); internal tables and algorithms are NK's own.
+
+---
+
+## What Runs Today
+
+All components below run as **unmodified Microsoft Windows 10 x86-64 binaries** booted under QEMU (with arm64 continuously compiled and verified via WDK/conformance drivers):
+
+| Domain | Unmodified Microsoft Stack Running on NK | Key Kernel Capabilities Exercised |
+| --- | --- | --- |
+| **Platform, PnP & KMDF** | `acpi.sys`, `pci.sys`, `wdfldr.sys`, `wdf01000.sys`, `sleepstudyhelper.sys`, `msisadrv.sys`, `serial.sys`, `serenum.sys` | ACPI/PCI enumeration, INTx/MSI routing, DMA, PnP DevNode lifecycle, surprise removal, KMDF WDF runtime |
+| **USB & HID** | `usbxhci.sys`, `ucx01000.sys`, `usbhub3.sys`, `usbd.sys`, `hidusb.sys`, `hidclass.sys`, `hidparse.sys`, `kbdhid.sys`, `kbdclass.sys` | xHCI USB 3.0 hot-attach/unplug with in-flight IRP cancellation, live keystroke delivery |
+| **Storage, FAT32 & NTFS** | `storport.sys`, `storahci.sys`, `stornvme.sys`, `disk.sys`, `partmgr.sys`, `volmgr.sys`, `mountmgr.sys`, `fastfat.sys`, `ntfs.sys`, `fs_rec.sys`, `fltmgr.sys`, `clfs.sys`, `ramdisk.sys`, `wimmount.sys` | AHCI & NVMe DMA, Cache Manager (`Cc`) + lazy writer + multi-view `Obcb` pins, full `FsRtl` (oplocks, byte-range locks, directory notify, tunneling, ECPs), LZNT1/XPRESS, Kernel Transaction Manager (KTM) 2PC, `fs_rec` demand loading |
+| **Virtual Memory & Paging** | User-mode mapped views, `SEC_IMAGE`, `C:\pagefile.sys` on FAT32 & NTFS | Per-process `CR3` + VAD trees, COW, working-set trimming, mapped-page writeback, disk paging files (swap-out + demand-fault page-in) |
+| **Networking & Winsock** | `ndis.sys`, `netio.sys`, `fwpkclnt.sys`, `tcpip.sys`, `tdi.sys`, `afd.sys`, `e1g6032e.sys`, `ws2_32.dll`, `mswsock.dll`, `wshtcpip.dll` | NDIS 6.0 Ethernet TX/RX, ARP/ICMP/TCP/UDP over loopback and external host peers, WSK 1.0 & overlapped Winsock sockets |
+| **Native & Win32 Subsystem** | `ntdll.dll`, `autochk.exe`, `smss.exe`, `csrss.exe` (`csrsrv`/`basesrv`/`winsrv`/`sxssrv`), `winlogon.exe`, `kernelbase.dll`, `kernel32.dll`, `cmd.exe`, `msrpc.sys` | 471-entry SSDT, writable REGF v1.5 registry hives + `HvLE` transaction logs, ALPC, multi-session (`Session 0`/`1`), job objects, API-Set Schema v6, user APCs & VEH/SEH |
+| **Display, GUI & Console** | `watchdog.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`, `BasicRender.sys`, `win32k*.sys`, `condrv.sys`, `conhost.exe`, `fontdrvhost.exe`, `user32`/`gdi32`/`win32u`/`comctl32` | UEFI GOP framebuffer handoff, per-session address space (`PML4[498]`), 1,316-entry shadow SSDT, `KeUserModeCallback`, interactive `cmd.exe` over USB HID + live framebuffer verification |
+| **Crypto & Security** | `pcw.sys`, `cng.sys`, `ksecdd.sys` | Loader boot entropy, tokens & impersonation, SDDL, deduplicated security descriptors, `SeAccessCheck` |
+
+**Not yet implemented / next milestones:** Windows PE rescue-disk boot (`winpeshl` / `wpeinit.exe` + DHCP/DNS), bare-metal bring-up (Dell OptiPlex 3020 SFF), DWM desktop composition (`dwm.exe`), and production security hardening — see [doc/ROADMAP.md](doc/ROADMAP.md) and [doc/design/absent.md](doc/design/absent.md).
+
+---
+
+## How Correctness Is Proven
+
+NK avoids hand-waved compatibility claims ("no fake success"):
+
+1. **Compile-time ABI verification:** every driver-visible struct in `lib/ntabi` carries `const` size and offset assertions verified against Microsoft's public PDB symbols and WDK ABI probes ([doc/ABI.md](doc/ABI.md)).
+2. **Real Windows 10 oracle:** native and kernel test suites replay identically on a reference Windows 10 19045.2006 VM and on NK, diffing transcripts request by request ([oracle/README.md](oracle/README.md)).
+3. **Unmodified binaries + independent offline verification:** QEMU boot scenarios run Microsoft's actual binaries and verify mutated disk images offline with host `fsck.fat`, `ntfsfix -n`, `fls`, `ntfscat`, and REGF hive parsers ([doc/TESTING.md](doc/TESTING.md)).
+4. **Live compatibility ledger:** [ledger/](ledger/README.md) is machine-generated from booted kernels and tracks every import across the Windows driver corpus (`implemented`, `partial`, `traps`, `missing`) — trapped imports stop the machine by name rather than faking success.
+
+---
+
+## Quick Start
+
+On Ubuntu 24.04 (see [DEVELOPMENT.md](DEVELOPMENT.md) for details):
+
+```sh
+sudo apt-get install make qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 \
+    mtools dosfstools ntfs-3g sleuthkit fdisk python3
+# Rust: install rustup (https://rustup.rs); rust-toolchain.toml selects stable + UEFI targets.
+
+make check        # build, boot x86-64 under QEMU, run kernel & driver tests
+make check-arm    # the same for arm64
+make run          # interactive serial console (Ctrl-A X to quit)
+make gate-fast    # fast pre-commit gate (fmt, clippy, unit tests, targeted boots)
+```
+
+The first run fetches pinned test fixtures from Microsoft's symbol server and verifies their SHA-256 (`fixtures/manifest.toml`). No Windows binaries are committed to this repository.
+
+---
 
 ## Documentation
 
-- [DEVELOPMENT.md](DEVELOPMENT.md): setup, everyday commands, debugging a failed boot, releases
-- [CONTRIBUTING.md](CONTRIBUTING.md): where code may come from, what a change must do
-- [SECURITY.md](SECURITY.md): what NK does not protect against
-- [doc/DESIGN.md](doc/DESIGN.md): scope, principles, source map, and an index of
-  [doc/design/](doc/design/), how each part works
-- [doc/BOOT.md](doc/BOOT.md): from firmware to the kernel's first instruction
-- [doc/LOCKING.md](doc/LOCKING.md): IRQL, locks and their order, the SMP rules
-- [doc/ABI.md](doc/ABI.md): compiler and layout facts
-- [doc/TESTING.md](doc/TESTING.md): unit tests, boot tests, fixtures, the Windows oracle
-- [doc/ROADMAP.md](doc/ROADMAP.md): the phases to a Windows rescue disk
-- [doc/UNSAFE.md](doc/UNSAFE.md): rules for `unsafe`
-- [ledger/](ledger/README.md): every import of every test driver, and what NK does about it
+| Guide | Purpose |
+| --- | --- |
+| [doc/DESIGN.md](doc/DESIGN.md) | Scope, principles, architecture, memory map, boot flow, and index of all [doc/design/](doc/design/) subsystem docs |
+| [doc/BOOT.md](doc/BOOT.md) | UEFI loader (`nkload`) handoff contract to `nk_entry` |
+| [doc/LOCKING.md](doc/LOCKING.md) | IRQL model, lock rank bands, cross-subsystem ordering invariants, and SMP protocols |
+| [doc/ABI.md](doc/ABI.md) | UEFI-target calling conventions, XMM/SEH ABI, and PDB/WDK layout verification |
+| [doc/TESTING.md](doc/TESTING.md) | Test philosophy, 3-tier gates, harness mechanics, oracle, and mutation/unwind checks |
+| [doc/ROADMAP.md](doc/ROADMAP.md) | Remaining phases to WinPE rescue disk, bare-metal bring-up, and open risks |
+| [doc/UNSAFE.md](doc/UNSAFE.md) | Rules for `unsafe` code and foreign driver memory |
+| [ledger/README.md](ledger/README.md) | Compatibility ledger format and high-priority driver corpus tracking |
+| [DEVELOPMENT.md](DEVELOPMENT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) | Setup, provenance/contribution rules, and threat model |
 
 ## License
 

@@ -51,10 +51,18 @@ make clean      # remove target/
 ```
 
 All build and test output goes under `target/`, including downloaded test
-drivers (`target/fixtures/`) and QEMU logs (`target/qemu/`).
+drivers (`target/fixtures/`), NK's `no_std` user-mode test binaries
+(`user/{nkt,nkwin,nkws,nkgui,nkcon}`, built automatically by `make build`),
+and QEMU logs (`target/qemu/`).
 
 x86-64 boot tests use KVM when `/dev/kvm` is usable and fall back to
-emulation otherwise; `NO_KVM=1` forces emulation.
+emulation otherwise; `NO_KVM=1` forces emulation. Set `NK_REQUIRE_FIXTURES=1`
+to fail instead of skipping if a symbol-server fixture cannot be fetched.
+Win32/GUI/console scenarios also read non-symbol-server Windows data files
+(`.mui`, `.nls`, fonts, `apisetschema.dll`, WinSxS manifests) extracted from
+the local reference VM into `~/.cache/nk/extracted/` via
+`python3 tools/extract_winvm_data.py`; set `NK_REQUIRE_WINVM=1` on milestone
+runs to require those files instead of skipping.
 
 ## When a boot test fails
 
