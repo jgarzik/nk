@@ -67,10 +67,14 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, fsrtl::lock::FsRtlCheckLockForOplockRequest),
     export!(Implemented, fsrtl::lock::FsRtlFastCheckLockForRead),
     export!(Implemented, fsrtl::lock::FsRtlFastCheckLockForWrite),
-    export!(Partial, fsrtl::lock::FsRtlAreThereWaitingFileLocks),
-    export!(Partial, fsrtl::lock::FsRtlFastUnlockSingle),
-    export!(Partial, fsrtl::lock::FsRtlFastUnlockAll),
-    export!(Partial, fsrtl::lock::FsRtlFastUnlockAllByKey),
+    export!(Implemented, fsrtl::lock::FsRtlAreThereWaitingFileLocks),
+    export!(
+        Implemented,
+        fsrtl::lock::FsRtlAreThereCurrentOrInProgressFileLocks
+    ),
+    export!(Implemented, fsrtl::lock::FsRtlFastUnlockSingle),
+    export!(Implemented, fsrtl::lock::FsRtlFastUnlockAll),
+    export!(Implemented, fsrtl::lock::FsRtlFastUnlockAllByKey),
     export!(Implemented, fsrtl::oplock::FsRtlInitializeOplock),
     export!(Implemented, fsrtl::oplock::FsRtlUninitializeOplock),
     export!(Implemented, fsrtl::oplock::FsRtlCheckOplock),
