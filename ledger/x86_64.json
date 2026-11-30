@@ -52317,7 +52317,7 @@
   {
    "name": "cdd",
    "file": "cdd.x64.dll",
-   "sha256": "33c652f7d0b60b084d44c8c1524a49b2ccf111cdd0d107e700a62f921ad29a0d",
+   "sha256": "53c88eedc3f9b95a748b8fea3674284b05d504536768b0c28d52851b54108a34",
    "status": "microsoft-inbox",
    "loaded_at_boot": false,
    "imports": [
@@ -53066,7 +53066,7 @@
   {
    "name": "dxgmms1",
    "file": "dxgmms1.x64.sys",
-   "sha256": "7227b521280884ea37d4fcc526f5d307109dfdf384fd24373571661fbba57795",
+   "sha256": "8eacc7b27a0a0ea139893b993ffad6a1ae83f3375b5c1a62e3d1012613a35b47",
    "status": "microsoft-inbox",
    "loaded_at_boot": false,
    "imports": [
@@ -53965,7 +53965,7 @@
   {
    "name": "dxgmms2",
    "file": "dxgmms2.x64.sys",
-   "sha256": "2fb544534e9141d5560b8b476533959d5c8569665f15fd9745eb135540fa04c0",
+   "sha256": "7b91756b7b73c5d6bf74921171c82e402958b515b1798109eefa2ec8183cc762",
    "status": "microsoft-inbox",
    "loaded_at_boot": false,
    "imports": [
