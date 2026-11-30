@@ -8,10 +8,12 @@ NK is a research kernel, not a system to deploy.
   access to all memory. NK checks that an image is well formed and that
   its imports resolve; it does not verify signatures or restrict what a
   driver does. Load only drivers you trust, in a virtual machine.
-- **No user-mode code runs**, so there is no boundary between
-  applications and the kernel to defend. Requests made on behalf of user
-  mode (the oracle's) are probed and held to their handle's access for
-  compatibility, not for protection.
+- **Not hardened against untrusted user-mode code.** NK runs unmodified
+  Windows 10 Ring 3 binaries (`ntdll.dll`, `smss.exe`, `csrss.exe`,
+  `cmd.exe`, etc.) in per-process address spaces and enforces `PreviousMode`
+  probing, privilege checks, and `SeAccessCheck` handle/object access
+  checks for NT compatibility, not as a production security boundary
+  (full security hardening is Phase 14).
 - **Known weaknesses** in the memory layout are listed under "Known
   limits" in `doc/BOOT.md`: for example, the direct map is a writable
   alias of kernel text, and the stack cookies given to drivers are

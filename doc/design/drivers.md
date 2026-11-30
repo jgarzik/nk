@@ -65,9 +65,9 @@ an image. `RtlPcToFileName` names the loaded image an address is in.
 A driver is started from its service key, as on Windows
 (`kernel/io/service.rs`): `...\Services\<name>\ImagePath` names the
 image, and a key without that value means `System32\drivers\<name>.sys`.
-The last part of the path is looked up among the boot files, the
-contents of `\NK\drivers`, which stand for `System32\drivers`: NK
-reads no file system. Nothing else starts a driver; a library is
+The last part of the path is looked up among the boot files (`\NK\drivers`),
+falling back to `\SystemRoot\System32\drivers\` and `\SystemRoot\System32\`
+once the system volume is mounted. Nothing else starts a driver; a library is
 loaded when an image imports from it ([Exports](image.md)). The driver's entry
 point is given the path to its key, and its record is entered before
 `DriverEntry` runs (marked unready so `IoOpenDriverRegistryKey` works

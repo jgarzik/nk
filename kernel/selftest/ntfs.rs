@@ -10,11 +10,15 @@
 //!   `NKWRITE.BIN`, create hard link `HARDLINK.BIN` (`FileLinkInformation`),
 //!   rename `EMPTY.TXT` -> `RENAMED.TXT`, delete `HELLO.TXT`, set & query EAs,
 //!   flush & dismount cleanly; host `ntfsfix -n` + `fls` + `ntfscat` verifies.
-//! - `ntfs.recovery`: write + commit file alongside live KTM 2PC commit/rollback
-//!   and `clfs.sys`, dismount & re-open (`$LogFile` clean recovery), verified on host.
+//! - `ntfs.recovery`: write + flush `COMMITTED.TXT` alongside live `clfs.sys`,
+//!   verify `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME`, force and verify a
+//!   fresh NTFS remount (`io::mount::mount_count()` increments) with `$LogFile`
+//!   restart, confirm persisted bytes across remount, cleanly dismount, and
+//!   verify on host (`ntfsfix -n` + `ntfscat`).
 //! - `ntfs.pagefile`: activate `\??\C:\pagefile.sys` (16 MiB) via
-//!   `ZwCreatePagingFile` over live `ntfs.sys`, swap out 1024 private pages,
-//!   verify RAM reclamation, demand-fault back bit-for-bit, clean teardown.
+//!   `ZwCreatePagingFile` over live `ntfs.sys`, swap out 512 private pages
+//!   (2 MiB), verify RAM reclamation, demand-fault back bit-for-bit, clean
+//!   teardown.
 
 use crate::io::file::{self, OpenRequest};
 use crate::test::{Group, Report};
@@ -229,11 +233,28 @@ fn lock_and_dismount_c() -> Result<(), &'static str> {
         kprintln!("ntfs: open \\??\\C: for dismount failed: {st:#x}");
         "could not open volume C: for dismount"
     })?;
-    let _ = file::flush(vol);
-    let _ = file::fs_control(vol, FSCTL_LOCK_VOLUME, &[], &mut []);
-    let _ = file::fs_control(vol, FSCTL_DISMOUNT_VOLUME, &[], &mut []);
+    let res = (|| -> Result<(), &'static str> {
+        let fl = file::flush(vol).map_err(|_| "flush volume C: failed")?;
+        if !nt_success(fl.status) {
+            kprintln!("ntfs: flush \\??\\C: returned {:#x}", fl.status);
+            return Err("flush volume C: returned error");
+        }
+        let lk = file::fs_control(vol, FSCTL_LOCK_VOLUME, &[], &mut [])
+            .map_err(|_| "FSCTL_LOCK_VOLUME on C: failed")?;
+        if !nt_success(lk.status) {
+            kprintln!("ntfs: FSCTL_LOCK_VOLUME returned {:#x}", lk.status);
+            return Err("FSCTL_LOCK_VOLUME on C: returned error");
+        }
+        let dm = file::fs_control(vol, FSCTL_DISMOUNT_VOLUME, &[], &mut [])
+            .map_err(|_| "FSCTL_DISMOUNT_VOLUME on C: failed")?;
+        if !nt_success(dm.status) {
+            kprintln!("ntfs: FSCTL_DISMOUNT_VOLUME returned {:#x}", dm.status);
+            return Err("FSCTL_DISMOUNT_VOLUME on C: returned error");
+        }
+        Ok(())
+    })();
     file::close(vol);
-    Ok(())
+    res
 }
 
 fn build_rename_or_link_info(target: &str, replace_if_exists: bool) -> Vec<u8> {
@@ -434,19 +455,31 @@ fn recovery_proof() -> Result<(), &'static str> {
         file::close(h);
         return Err("write COMMITTED.TXT returned error");
     }
-    let _ = file::flush(h);
+    let fl = file::flush(h).map_err(|_| "flush COMMITTED.TXT failed");
     file::close(h);
+    let fl = fl?;
+    if !nt_success(fl.status) {
+        return Err("flush COMMITTED.TXT returned error");
+    }
 
-    // 2. Dismount volume C: and force a fresh NTFS mount + $LogFile replay!
+    // 2. Verify clean flush, lock, and dismount of volume C:, then re-open
+    // COMMITTED.TXT and confirm a fresh NTFS mount (`IRP_MN_MOUNT_VOLUME`)
+    // occurred before reading the persisted bytes back.
+    let mounts_before = crate::io::mount::mount_count();
     lock_and_dismount_c()?;
 
-    // 3. Re-open COMMITTED.TXT after remount and verify persisted bytes.
+    // 3. Re-open COMMITTED.TXT after dismount -> must trigger fresh mount.
     let got = read_all("\\??\\C:\\COMMITTED.TXT", 1024)?;
+    let mounts_after = crate::io::mount::mount_count();
+    if mounts_after <= mounts_before {
+        kprintln!("ntfs.recovery: mount count did not advance ({mounts_before} -> {mounts_after})");
+        return Err("C: was not freshly remounted after FSCTL_DISMOUNT_VOLUME");
+    }
     if got != b"ntfs-committed-record-v1\r\n" {
         return Err("COMMITTED.TXT lost across dismount/remount");
     }
 
-    // 4. Clean dismount for host verification.
+    // 4. Verified clean dismount for offline host ntfsfix/ntfscat check.
     lock_and_dismount_c()?;
     Ok(())
 }

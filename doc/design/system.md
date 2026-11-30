@@ -6,20 +6,21 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 `kernel/ex/sysinfo.rs`, with the length rules in `nk_ex::sysinfo`.
 
-`ZwQuerySystemInformation` and `NtQuerySystemInformation` are one
-routine: every caller is in kernel mode. It answers the classes the
-binaries NK runs ask for; any other is `STATUS_INVALID_INFO_CLASS`.
+`ZwQuerySystemInformation` (kernel mode) and `NtQuerySystemInformation`
+(user or kernel mode, with `PreviousMode` probing) share the implementation
+in `kernel/ex/sysinfo.rs`. It answers the classes the binaries NK runs ask
+for (basic info, process/thread/handle lists, module lists, firmware tables,
+boot graphics, code integrity, hypervisor, boot entropy, isolated user mode,
+etc.); any unsupported class returns `STATUS_INVALID_INFO_CLASS`.
 Lengths, and what is reported as the length needed, are the pinned
 kernel's, class by class.
 
-`ZwSetSystemInformation` takes two classes. `acpi.sys` sets the
-registration of a firmware table provider (75), kept by the pinned
-kernel's rules with a reference to the provider's driver object
-(`kernel/ex/firmware.rs`, `nk_ex::firmware`). Nothing asks a provider
-for a table: the class that would is not among those answered.
-`cng.sys` registers its routine for the times of interrupts (0x83,
-[Processors](processors.md), Interrupts). Any other class set stops
-the system naming it.
+`ZwSetSystemInformation` / `NtSetSystemInformation` (`kernel/ex/firmware.rs`)
+handles firmware table provider registration (75, `acpi.sys`), interrupt-time
+callback registration (0x83, `cng.sys`), GDI/session driver loading (26, 54),
+crash-dump state (34), and extended service table loading (38, `win32k.sys`).
+Any other unsupported class stops the system naming it (or fails per its
+contract).
 
 | Class | Answer |
 | --- | --- |

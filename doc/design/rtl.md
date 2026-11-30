@@ -109,9 +109,10 @@ balancing is `nk_rtl::avl`, written against a store of nodes as the
 prefix table's is and checked on the host against a set over random
 sequences. Insertion and deletion keep the element count, the delete
 count and the depth the header declares, and forget its place of an
-ordered walk. The caller serialises the calls on one table. The walks
-(`RtlEnumerateGenericTableAvl` and its kin) are not exported: no binary
-NK runs imports them.
+ordered walk. The caller serialises the calls on one table. The full AVL
+table suite (`RtlEnumerateGenericTableAvl`,
+`RtlEnumerateGenericTableWithoutSplayingAvl`, `RtlGetElementGenericTableAvl`,
+etc.) is implemented and exported (`kernel/rtl/avl.rs`).
 
 ### Bitmaps
 
@@ -156,13 +157,20 @@ lowers it and frees the block at zero, as the pinned kernel does. An
 alignment of zero is refused by `RtlFindRange`; Windows divides by it.
 The caller serialises the calls on one list.
 
-### Status codes and persisted state
+### Status codes, compression and persisted state
 
 `RtlNtStatusToDosError` and its `NoTeb` form give the Windows error
 code of a status code by the pinned kernel's rules and its own table
 (`nk_rtl::doserror`; `lib/rtl/doserror_table.rs` is written from the
-pinned `ntoskrnl.exe` by `tools/doserror.py`). NK's threads have no
-TEB, so the first keeps no last status, as for Windows' system threads.
+pinned `ntoskrnl.exe` by `tools/doserror.py`). System threads have no
+TEB, so the first stores no last status for them, as on Windows.
+
+Compression (`lib/rtl/compress.rs`, `kernel/rtl/compress.rs`) implements
+LZNT1, XPRESS LZ77, and XPRESS Huffman (`RtlGetCompressionWorkSpaceSize`,
+`RtlCompressBuffer`, `RtlDecompressBuffer`, `RtlDecompressBufferEx`,
+`RtlDecompressFragment`) in pure host-tested Rust for NTFS and WIM. CRC
+routines (`lib/rtl/crc.rs`) and wide-string helpers (`_wcsupr`,
+`kernel/rtl/crt.rs`) are exported alongside them.
 
 `RtlGetPersistedStateLocation` (`kernel/rtl/persist.rs`) follows the
 state-separation redirection maps under

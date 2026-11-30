@@ -508,18 +508,24 @@ check to that without booting.
   `pcw.sys`, `cng.sys` and `ksecdd.sys`, as on Windows; requires its
   reinitialisation routine to finish EFS initialisation (`\EFSInitEvent`
   present) and `C:` to mount and read cleanly.
-- `x86_64-fat-pagefile` (`test=fat.pagefile`): activates
-  `\??\C:\pagefile.sys` via `ZwCreatePagingFile`, forces working-set
-  swap-out of private pages to disk, verifies RAM reclamation, and
-  demand-faults every page back bit-for-bit.
-- `x86_64-fsrec-fat` (`test=fat.fsrec`, `registry = ["storage", "volumes",
+- `x86_64-mm-pagefile` (`test=fat.pagefile`): activates
+  `\??\C:\PAGEFILE.SYS` via `ZwCreatePagingFile`, forces working-set
+  swap-out of 1,024 private pages (4 MiB) to disk, verifies RAM
+  reclamation, and demand-faults every page back bit-for-bit.
+- `x86_64-fat-fsrtl` (`test=fat.fsrtl`): live `FsRtl` integration proof
+  over unmodified `fastfat.sys` — Level 1 oplock grant/break/ack,
+  directory change notification and cancellation, scatter/gather I/O,
+  blocking byte-range lock wait/wakeup, stack-overflow workers, and >32
+  KiB callout stack expansion.
+- `x86_64-fs-rec` (`test=fat.fsrec`, `registry = ["storage", "volumes",
   "mount", "fsrec"]`): boots unmodified `fs_rec.sys` without `fastfat.sys`
   pre-started; opening `C:` triggers `STATUS_FS_DRIVER_REQUIRED`,
   `IRP_MN_LOAD_FILE_SYSTEM`, and `ZwLoadDriver` demand-loading of
   `fastfat.sys`.
 - `x86_64-clfs-ktm` (`test=fat.clfs_ktm`, `registry = [..., "clfs"]`):
   boots unmodified `clfs.sys` and `fltmgr.sys` alongside `fastfat.sys` and
-  proves Kernel Transaction Manager (KTM) 2PC commit and vote-abort.
+  proves Kernel Transaction Manager (KTM) 2PC commit, vote-abort, property
+  updates, and freeze/thaw gating.
 - **NTFS (`tools/ntfsdisk.py` + `tools/test_ntfsdisk.py`)**: builds a
   64 MiB GPT NTFS 3.1 volume unprivileged via `mkfs.ntfs` + `ntfscp` and
   independently verifies mutated volumes offline with `ntfsfix -n`, `fls`,
@@ -530,14 +536,18 @@ check to that without booting.
     and directory listings.
   - `x86_64-ntfs-write` (`test=ntfs.write`, `disk_expect = "ntfs-written"`):
     mkdir, create, 96 KiB hole+pattern write, overwrite, truncate, EA
-    set/query, hard link (`FileLinkInformation`), rename, delete, clean
-    dismount, and host verification.
+    set/query, hard link (`FileLinkInformation`), rename, delete, verified
+    clean lock/dismount, and host verification.
   - `x86_64-ntfs-recovery` (`test=ntfs.recovery`,
-    `disk_expect = "ntfs-recovery"`): KTM + `clfs.sys` + `$LogFile` clean
-    dismount/remount recovery verified on host.
+    `disk_expect = "ntfs-recovery"`): writes and flushes `COMMITTED.TXT`
+    alongside live `clfs.sys`, checks `FSCTL_LOCK_VOLUME` +
+    `FSCTL_DISMOUNT_VOLUME`, confirms a fresh NTFS remount
+    (`io::mount::mount_count()` advances) with `$LogFile` restart, reads
+    the persisted bytes back, cleanly dismounts, and verifies on host.
   - `x86_64-ntfs-pagefile` (`test=ntfs.pagefile`,
     `disk_expect = "ntfs-pagefile"`): live 16 MiB `C:\pagefile.sys` on
-    unmodified `ntfs.sys` with 1024-page swap-out/demand-fault round-trip.
+    unmodified `ntfs.sys` with 512-page (2 MiB) swap-out/demand-fault
+    round-trip.
 - `x86_64-ramdisk-wim` (`test=ramdisk.load`, `registry = [..., "ramdisk"]`):
   boots unmodified `ramdisk.sys` + `fltmgr.sys` + `wimmount.sys`, verifying
   `ROOT\Ramdisk\0000` and `\Device\Ramdisk` live `DeviceControl` dispatch,
@@ -563,25 +573,25 @@ controller), `usb_kbd = true` (pre-attached `usb-kbd`), `serial2 = true`
 serial markers):
 
 - `x86_64-nvme-fat` (`disk = "nvme"`, `disk_image = "fat32-gpt"`,
-  `disk_expect = "fat-written"`, `test=nvme.boot,nvme.fat-write`):
+  `disk_expect = "fat-written"`, `test=nvme.load`):
   Microsoft's `stornvme.sys` + storage/volume/mountmgr/`fastfat.sys`
   stack on QEMU NVMe with GPT FAT32 writeback verified by `fsck.fat`.
-- `x86_64-kmdf-echo` (`test=kmdf.echo`): Microsoft's `wdfldr.sys`,
+- `x86_64-kmdf-echo` (`test=echo.load`): Microsoft's `wdfldr.sys`,
   `wdf01000.sys`, and `sleepstudyhelper.sys` hosting the WDK KMDF
   `echo.x64.sys` sample on `ROOT\ECHO\0000` with full write/readback.
-- `x86_64-serial` (`serial2 = true`, `test=serial.com2`): Microsoft's
+- `x86_64-serial` (`serial2 = true`, `test=serial.load`): Microsoft's
   `msisadrv.sys`, `serial.sys`, and `serenum.sys` on COM2 (`0x2F8`/IRQ 3)
   with full-duplex framing and host socket peer loopback.
 - `x86_64-usb-kbd-hotplug` (`usb = "xhci"`, `hotplug = true`,
-  `test=usb.boot,usb.hotplug`): Microsoft's `usbxhci.sys`, `ucx01000.sys`,
+  `test=usb.boot`): Microsoft's `usbxhci.sys`, `ucx01000.sys`,
   `usbhub3.sys`, `usbd.sys`, `hidusb.sys`, `hidclass.sys`, `hidparse.sys`,
   `kbdhid.sys`, and `kbdclass.sys` with QMP hot-attach, scancode seq1,
   hot-unplug with an in-flight read (`SurpriseRemoved` + `STATUS_CANCELLED`),
   reattach, and scancode seq2.
 - `x86_64-phase5-q35` (`disk = "nvme"`, `usb = "xhci"`, `serial2 = true`,
   `hotplug = true`): integrated single-boot proof exercising NVMe GPT
-  FAT32, KMDF Echo, COM2 Serial, and xHCI USB HID keyboard hotplug
-  together on one q35 machine.
+  FAT32, COM2 Serial, and xHCI USB HID keyboard hotplug together on one
+  q35 machine.
 
 ### Soak
 
@@ -633,7 +643,7 @@ None is committed. An absent fixture makes its tests SKIP.
 | `msfs.sys` | Microsoft's mailslot file system (x86-64 only) | started at boot from its key in the hive; a mailslot is created, clients write messages, its creator peeks at and reads them, and names, sharing, sizes and closing behave as on Windows |
 | `wpprecorder.sys` | Microsoft's WPP trace recorder, an export driver (x86-64 only) | loads as a library, its `DllInitialize` succeeds with every routine it looks up by name found, and it unloads without leaks |
 | `wmilib.sys` | Microsoft's WMI library, an export driver (x86-64 only) | likewise loads as a library, initialises and unloads without leaks |
-| `msrpc.sys` | Microsoft's kernel RPC run-time, an export driver (x86-64 only) | likewise loads as a library, initialises and unloads without leaks; its ALPC and completion-port imports are bound to traps it does not reach |
+| `msrpc.sys` | Microsoft's kernel RPC run-time, an export driver (x86-64 only) | likewise loads as a library, initialises and unloads without leaks, with all imports resolved and zero traps |
 | `sioctl.sys` | Microsoft's WDM IOCTL sample | opens by device name and symbolic link; buffered, direct and `METHOD_NEITHER` control requests return the sample's data; bad requests fail with its status codes, and buffers that are not there with an access violation its `__try` catches; repeated load/exercise/unload cycles leak nothing |
 | `event.sys` | Microsoft's WDM event sample | with a debugger, its timer's DPC completes pended requests; without, its opening breakpoint stops the system |
 | `cancel.sys` | Microsoft's WDM cancel sample | creates its device through Microsoft's device-security library (SDDL, registry, descriptor); its own thread serves a cancel-safe queue; reads are cancelled while queued; repeated cycles leak nothing |

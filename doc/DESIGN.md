@@ -99,12 +99,12 @@ into memory a driver can write.
 | `boot/` | `nkload`, the UEFI loader |
 | `kernel/main.rs` | entry and boot order |
 | `kernel/arch/{x86_64,aarch64}/` | everything CPU-specific: traps, thread switch, interrupt controller, clock, processor start. The only place `cfg(target_arch)` appears |
-| `kernel/<part>/` | one directory per NT part: `ke`, `ex`, `mm`, `ob`, `io`, `cc`, `fsrtl`, `pnp`, `po`, `ps`, `se`, `cm`, `rtl`, `etw`, `whea`, `svc` (SSDT, `Zw*` thunks, argument capture), plus `hal`, `ldr` (image loading, boot files), `kd` (console, bugcheck) |
+| `kernel/<part>/` | one directory per NT part: `ke`, `ex`, `mm`, `ob`, `io`, `cc`, `fsrtl`, `pnp`, `po`, `ps`, `se`, `cm`, `rtl`, `alpc`, `tm`, `etw`, `whea`, `svc` (SSDT, `Zw*` thunks, argument capture), plus `hal`, `ldr` (image loading, boot files), `kd` (console, bugcheck) |
 | `kernel/export/` | the export table, and the traps |
 | `kernel/rt.rs` | Rust's allocator on the kernel pool |
 | `kernel/test.rs`, `kernel/selftest/` | the boot-test runner and the test groups |
-| `user/nkt/` | `no_std` Rust `/subsystem:native` user-mode test binary run on both NK and reference Windows 10 |
-| `lib/` | pure, host-tested crates, each named for the kernel part whose rules it holds (`ke`, `ex`, `mm`, `ob`, `io`, `cc`, `fsrtl`, `po`, `ps`, `se`, `cm`, `rtl`, `etw`, `hal`, `whea`, `pnp`), and: `pe` and `pdb` (image and symbol-file readers), `unwind` (function tables, unwinding, exception decisions), `ntabi` (structure layouts), `acpi` (firmware tables), `bootinfo` (the loader's hand-off block), `oracle` (the script and transcript format), `disk` (the data disk's pattern, a disk's answers to its control codes and the transfers it takes), `selftest` (the test runner's bookkeeping). A crate's top comment says what it holds |
+| `user/` | `no_std` Rust user-mode test binaries (`nkt`, `nkwin`, `nkws`, `nkgui`, `nkcon`) run on NK and reference Windows 10 |
+| `lib/` | pure, host-tested crates, each named for the kernel part whose rules it holds (`ke`, `ex`, `mm`, `ob`, `io`, `cc`, `fsrtl`, `po`, `ps`, `se`, `cm`, `rtl`, `alpc`, `tm`, `etw`, `hal`, `whea`, `pnp`), and: `apiset`, `nls`, `pe` and `pdb` (image and symbol-file readers), `unwind` (function tables, unwinding, exception decisions), `ntabi` (structure layouts), `acpi` (firmware tables), `bootinfo` (the loader's hand-off block), `oracle` (the script and transcript format), `disk` (the data disk's pattern, a disk's answers to its control codes and the transfers it takes), `selftest` (the test runner's bookkeeping). A crate's top comment says what it holds |
 | `tools/` | the gate; boot harness and judge; ESP image builder; fixture and corpus fetchers; ledger; oracle VM and its debugger stub; mutants; coverage of `lib/` and of the kernel's unwind tables; `peinfo` and `pdbinfo` |
 | `fixtures/`, `ledger/`, `oracle/` | fixture manifests; generated compatibility ledger; oracle scripts and Windows transcripts |
 
@@ -139,17 +139,17 @@ Firmware starts `nkload`, which loads the kernel and drivers and jumps to
    them IRPs; the machine powers off. The boot context becomes processor
    0's idle loop.
 
-Any step that fails prints a `FAIL` line and stops. Native Ring 3
-user-mode binaries (`ntdll.dll` with `nkt.exe` or Microsoft's
-`autochk.exe`) run inside the user-mode test scenarios on x86-64.
+Any step that fails prints a `FAIL` line and stops. Native and Win32
+Ring 3 user-mode binaries (`ntdll.dll`, `nkt.exe`, `autochk.exe`,
+`smss.exe`, `csrss.exe`, `winlogon.exe`, `fontdrvhost.exe`, `conhost.exe`,
+`cmd.exe`) run inside the user-mode test scenarios on x86-64.
 
 ## Address space
 
 | Range | Contents |
 | --- | --- |
-| low half (`0x1_0000`..`0x7FFF_FFFF_0000`) | per-process user address space (`mm::space::AddressSpace`), backed by a VAD tree (`nk_mm::vad::VadTree`), demand-zero / copy-on-write / `PAGE_GUARD` / section views, and a read-only user mapping of `KUSER_SHARED_DATA` at `0x7FFE_0000`. Nothing at address zero |
+| low half (`0x1_0000`..`0x7FFF_FFFF_0000`) | per-process user address space (`mm::space::AddressSpace`), backed by a VAD tree (`nk_mm::vad::VadTree`), demand-zero / copy-on-write / `PAGE_GUARD` / section views, and a read-only user mapping of `KUSER_SHARED_DATA` at `0x7FFE_0000`. In the System address space only, UEFI runtime service regions are kept identity-mapped for firmware calls (`doc/BOOT.md`); NK never calls `SetVirtualAddressMap`. Nothing at address zero |
 | `0xFFFF_8000_0000_0000` + phys | direct map of physical memory: 2 MiB blocks, not executable; ranges without RAM as device memory |
-| `0xFFFF_F600_0000_0000`..`0xFFFF_F680_0000_0000` | relocated UEFI runtime service mappings (`SetVirtualAddressMap`, `doc/BOOT.md`), keeping firmware completely out of the user low half |
 | `0xFFFF_F780_0000_0000` | `KUSER_SHARED_DATA`, one page, Windows' kernel address |
 | `0xFFFF_F800_0000_0000` | the kernel image: 4 KiB pages, each section's own protection |
 | `0xFFFF_F880_0000_0000` to `0xFFFF_F900_0000_0000` | dynamic mappings: driver images and the views of images, kernel stacks, MDL views |

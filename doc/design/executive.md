@@ -106,8 +106,10 @@ for each routine. NK's decisions:
   without the diagnostics Windows prints.
 - Releasing or converting a resource the thread does not own stops the
   system (`RESOURCE_NOT_OWNED`).
-- `ExEnterCriticalRegionAndAcquireResource...` are not exported: what
-  they return is not documented.
+- `ExEnterCriticalRegionAndAcquireResourceExclusive` and
+  `ExEnterCriticalRegionAndAcquireResourceShared` enter a critical region,
+  acquire the resource, and return the owning thread pointer
+  (`kernel/ex/resource.rs`).
 
 An owner may pass what it holds to an owner pointer
 (`ExSetResourceOwnerPointer`), an address with its low two bits set

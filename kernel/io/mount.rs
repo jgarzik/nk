@@ -17,8 +17,19 @@
 
 use super::raw;
 use crate::ke::{Rank, SpinLock};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
+
+/// Monotonic count of successful non-RAW volume mounts completed via
+/// [`mounted_by`], used by tests to confirm a fresh remount occurred after a
+/// volume dismount.
+static MOUNT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of successful non-RAW filesystem mounts since boot.
+pub fn mount_count() -> u64 {
+    MOUNT_COUNT.load(Ordering::Acquire)
+}
 
 /// The lock Windows keeps for every block (`IopVpbSpinLock`): each
 /// block's `Flags`, `DeviceObject` and `ReferenceCount` change under it.
@@ -113,6 +124,9 @@ pub unsafe fn mounted_by(
         (*vpb).ReferenceCount += 1;
         volume
     };
+    if !last {
+        MOUNT_COUNT.fetch_add(1, Ordering::Release);
+    }
     super::fs::trace(format_args!("{real:p} mounted, volume device {volume:p}"));
 }
 

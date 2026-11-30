@@ -73,7 +73,9 @@ already held has a lower rank; two locks of one rank never nest.
 | 20 | `pnp::interface::INTERFACES` | the device interfaces registered, and which are enabled; never held with another lock of this rank | DISPATCH |
 | 20 | `pnp::depend::DEPENDENCIES` | which device depends on which, and the strings devices are bound by; never held with another lock of this rank | DISPATCH |
 | 20 | `pnp::notify::REGISTRATIONS` | the Plug and Play notification registrations and each one's count of callbacks in progress; never held with another lock of this rank, nor across a callback | DISPATCH |
+| 20 | `pnp::notify::DISPATCH_QUEUE` | serialized FIFO queue of asynchronous Plug and Play notification events; never held with another lock of this rank | DISPATCH |
 | 21 | `ob::object::MAKING` | making a type of object: the names and indices of the types drivers have made (read without it) | DISPATCH |
+| 21 | `ob::object::EXCLUSIVE_OWNERS` | tracks `OBJ_EXCLUSIVE` (`OB_FLAG_EXCLUSIVE_OBJECT`) owner PIDs for live exclusive objects; never held with `MAKING` | DISPATCH |
 | 22 | `ps::silo::PROPERTIES` | key/value properties attached to threads and jobs (`Ps{Get,Set}{Thread,Job}Property`) | DISPATCH |
 | 23 | `fsrtl::context::FILEOBJECT_CONTEXTS` | per-file-object filter contexts (`FsRtl{Insert,Lookup,Remove}PerFileObjectContext`) | DISPATCH |
 | 23 | `io::file::DEVICE_OBJECT_HINTS` | per-file-object device-object hints (`IoCreateFileEx`, `IoCreateFileSpecifyDeviceObjectHint`, `IoCopyDeviceObjectHint`); cleaned up on file-object deletion; never held across I/O | DISPATCH |
@@ -339,9 +341,15 @@ on contention (bugchecking `IRQL_NOT_LESS_OR_EQUAL` if entered above
   `read()` clones the immutable `Arc<ShadowTable>` on shadow syscall
   dispatch; exclusive `lock()` installs or removes a table (leaf passive
   push lock; never acquires another lock inside).
-- `ob::object::EXCLUSIVE_OWNERS` — tracks `OBJ_EXCLUSIVE` (`OB_FLAG_EXCLUSIVE_OBJECT`)
-  owner PIDs for live exclusive objects (leaf passive push lock; never acquires
-  another lock inside).
+- `io::raw::Vcb::state` — RAW volume control block share access, open
+  count, and volume lock owner (leaf passive push lock).
+- `ldr::SESSION_IMAGES` — session-space driver image templates and
+  per-session mappings (`win32k*.sys`, `cdd.dll`).
+- `mm::session::SESSION_IMAGE_VA` — global VA allocator in
+  `0xFFFF_F940_0000_0000..0xFFFF_F980_0000_0000` for per-session driver
+  images (leaf passive push lock).
+- `ke::thread::Thread::thread_name` — per-thread description string
+  (`ThreadNameInformation`; leaf passive push lock).
 - `rtl::heap::REGION_HEAPS` and `rtl::heap::KernelHeap::backing` — kernel
   RTL heap registry (`RtlCreateHeap` / `RtlDestroyHeap` / `RtlAllocateHeap` /
   `RtlFreeHeap`); `REGION_HEAPS` is a leaf lookup lock and is always dropped
@@ -372,9 +380,10 @@ on contention (bugchecking `IRQL_NOT_LESS_OR_EQUAL` if entered above
   and their swap-slot bitmaps (`nk_mm::pagefile::PagefilePool`); leaf passive
   push lock, never held across file I/O or `AddressSpace::lock`.
 
-Because `DIRECTORY_TYPE`, `KEY_TYPE`, and `PROCESS_TYPE` delete
-procedures take these passive locks, `ob::object::ObjectType::deletes_at_passive`
-defers their final deletion to a passive worker thread whenever the last
+Because `DIRECTORY_TYPE`, `FILE_TYPE`, `KEY_TYPE`, and `PROCESS_TYPE`
+delete procedures take passive locks or call file-system drivers at
+`PASSIVE_LEVEL`, `ob::object::ObjectType::deletes_at_passive` defers
+their final deletion to a passive worker thread whenever the last
 reference drops above `PASSIVE_LEVEL`.
 
 ### The loader's mutex
@@ -554,10 +563,12 @@ two always sees the other:
 ### Object locks
 
 Every object a thread can wait on (event, semaphore, timer, mutex,
-thread) has a lock of
+queue, thread) has a lock of
 its own, bit 7 of its header's type byte, as on Windows. It covers the
 object's signal state, its list of wait blocks, and the blocks linked
-there. It is taken at `DISPATCH_LEVEL`, before any ranked lock. These
+there (and for a `KQUEUE`, its `EntryListHead`, `CurrentCount`,
+`ThreadListHead`, and rundown state). It is taken at `DISPATCH_LEVEL`,
+before any ranked lock. These
 locks are in the driver's memory and are not ranked or recorded. (The
 lock in an object's header is another matter: rank 235 above.) Nothing
 holds two, with one exception: a wait for all of several objects holds
@@ -599,11 +610,12 @@ else can reach it any more.
 
 ### Tokens
 
-A token is written once, before anything else can reach it, and never
-again, so it has no lock: whoever holds a reference reads it freely.
-What Windows guards with the token's lock (`SeLockSubjectContext`,
-`SeQueryInformationToken`) NK reads without one. `SeLockSubjectContext`
-still enters the critical regions a driver can observe.
+Most token fields (SIDs, owner, groups, default DACL) are written once
+before publication and read lock-free thereafter. Privilege enable bits
+(`luid < 64`) are updated lock-free via an atomic bitmask (`AtomicU64`)
+in `NtAdjustPrivilegesToken`. What Windows guards with the token's lock
+(`SeLockSubjectContext`, `SeQueryInformationToken`) NK reads without a
+lock while still entering the critical regions a driver can observe.
 
 ### Waiting and waking
 

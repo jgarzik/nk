@@ -107,14 +107,17 @@ idle state is not supported (`QueryPotentialDripsConstraint`, asked by
 `pci.sys` as it starts a device), and the notice that the firmware's
 tables can be read (`FirmwareTableInformationRegistered`, from
 `acpi.sys`) changes nothing: Windows reads from them again whether the
-platform has that state. Any other level stops the system, naming
+platform has that state. Additional levels handled in `kernel/po/mod.rs`
+include `SystemPowerCapabilities`, user presence (level 68), and
+sleep-study helper requests. Any unhandled level stops the system, naming
 itself.
 
 **Shutting down.** A driver's request for a shutdown that ends with
 the power off (`ZwInitiatePowerAction`: `acpi.sys`, for the power button
-and for a critical temperature) powers the machine off at once, by the
-path the kernel ends a run by: there is no user mode to ask and nothing
-to flush. That path first sends `IRP_MJ_SHUTDOWN` to the devices
+and for a critical temperature) powers the machine off via `io::shutdown`:
+it sends `IRP_MJ_SHUTDOWN` to registered devices and base file systems,
+then flushes dirty cache maps (`cc::lazy::shutdown_flush()`), and finally
+notifies the last-chance queue. That path first sends `IRP_MJ_SHUTDOWN` to the devices
 registered for it (`io::shutdown`), to the top of each one's stack, one
 at a time and waited for, newest first: the
 `IoRegisterShutdownNotification` queue; then each file system

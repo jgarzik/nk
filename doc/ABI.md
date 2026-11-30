@@ -139,8 +139,11 @@ architectures and against the kernel's symbols on x86-64.
 - A WDK-built driver's real entry point is a compiler wrapper that
   validates the stack cookie before the author's `DriverEntry` runs. See
   "Loading a driver" in `doc/design/drivers.md`.
-- `null.sys` writes a `FAST_IO_DISPATCH` table into its device extension.
-  NK never calls fast I/O routines; every request is an IRP.
+- Drivers such as `null.sys`, `fastfat.sys`, `ntfs.sys`, and `afd.sys`
+  install `FAST_IO_DISPATCH` tables; NK invokes fast I/O routines where
+  required (`FastIoDeviceControl`, `AcquireForCcFlush`/`ReleaseForCcFlush`,
+  `AcquireForModWrite`/`ReleaseForModWrite`, `MdlReadComplete`/
+  `MdlWriteComplete`, and `FastIoDetachDevice`) and sends IRPs otherwise.
 
 ## Structure layouts
 

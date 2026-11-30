@@ -31,8 +31,9 @@ default: the FCB header's main resource exclusive (shared again by a
 thread that holds it shared), then the paging resource shared; the
 release gives back the paging resource, then the main one. A failed
 acquisition leaves the critical region; a post-operation callback
-follows a pre-operation callback that succeeded. The device asked is
-the file system's own; NK attaches no filter to a file system.
+follows a pre-operation callback that succeeded. File-system filters
+(`fltmgr.sys` and minifilters such as `wimmount.sys`) attach above
+mounted volumes and participate through `FsRtlRegisterFltMgrCalls`.
 
 The lazy writer's deletion of a cache map and section creation take the
 file the same way through `FsRtlAcquireFileExclusive` /
@@ -83,12 +84,10 @@ never shrinks.
 ## Names and statuses
 
 Taking a path apart (`FsRtlDissectName`), comparing names, finding
-wildcards and judging a FAT short name (`FsRtlIsFatDbcsLegal`) follow
-the pinned kernel (`nk_rtl::fatname`); the OEM page has no double-byte
-characters, so Windows' double-byte branches never apply. The branches
-of `FsRtlIsFatDbcsLegal` that permit a path or a leading backslash were
-not read, and no binary NK runs asks for them: asking stops the system
-by name, and the export is partial. `FsRtlAreNamesEqual` compares a
+wildcards and judging a FAT short name (`FsRtlIsFatDbcsLegal`, including
+path splitting and leading-backslash handling) follow the pinned kernel
+(`nk_rtl::fatname`); the OEM page has no double-byte characters, so
+Windows' double-byte branches never apply. `FsRtlAreNamesEqual` compares a
 unit at a time where Windows upper-cases copies, so it needs no memory
 and never raises. Which exception statuses a file system lets through
 and which failures mean the device is gone are Windows' lists
@@ -156,13 +155,12 @@ on `IRP_MJ_CREATE` requests.
 
 ## Volume events
 
-`FsRtlNotifyVolumeEvent` reports a mount (from a worker), a dismount, a
-lock or an unlock (before it returns) as a target-device change of the
-volume's physical device object, found as Windows finds it: the
-target-device relation of the top of the stack a request on the file
-goes to, the file system's own volume device on a mounted volume. Its
-status is that of finding the device, as on Windows. Other events were
-not read and stop the system by name.
+`FsRtlNotifyVolumeEvent` and `FsRtlNotifyVolumeEventEx` (`kernel/fsrtl/volume.rs`)
+report mount (from a worker), dismount, lock, unlock, failed dismount/lock,
+chkdsk-needed, WORM-near-full, and wearing-out notifications as target-device
+changes on the volume's physical device object (found via the target-device
+relation of the stack's top), returning `STATUS_INVALID_PARAMETER` for unknown
+event codes.
 
 ## Asking the volume
 
@@ -171,8 +169,7 @@ device named, not the top of its stack, as Windows'
 `FsRtlIssueDeviceIoControl` sends them (`kernel/fsrtl/device.rs`). A
 volume's correlation id is its answer to
 `IOCTL_MOUNTDEV_QUERY_STABLE_GUID`, or for one that does not answer the
-GUID of its name (`IoVolumeDeviceToGuid`), as Windows falls back. A create request's extra create parameters are
-none. The volume start-up applications have not run (user mode reports
+GUID of its name (`IoVolumeDeviceToGuid`), as Windows falls back. The volume start-up applications have not run (user mode reports
 them), as on Windows before they do. The disk counters file systems add
 to are kept, and read by nothing, as on Windows; a process's own
 counters are added to where it has them.

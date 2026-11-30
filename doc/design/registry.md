@@ -122,9 +122,10 @@ deleted: gone by name at once, open handles good only for closing. A
 call that was given a handle keeps the key's object until it returns,
 so a handle closed under it, and a key deleted and another made
 meanwhile, leave the call with the key it was asked about
-(`STATUS_KEY_DELETED`) and not with whichever key has its place. No
-access checks or notification. Leak checks leave out the
-registry's memory, as they do the handle table's.
+(`STATUS_KEY_DELETED`) and not with whichever key has its place.
+User-mode opens run `ob::check_access` (`SeAccessCheck`), and key-change
+watches are supported (`### Watching a key` below). Leak checks leave out
+the registry's memory, as they do the handle table's.
 
 ### Watching a key
 

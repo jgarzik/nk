@@ -130,10 +130,12 @@ What needs no file, lock or page lives in `lib/cc`, tested on the host:
   synchronously (the file taken for the flush through FsRtl,
   [FsRtl](fsrtl.md)), never raises, and leaves the range dirty again after a
   failure the memory manager does not call fatal.
-- **Not built**: a map or pin across a view's end stops the system by
-  name (Windows reads past the view for a map and gives an OBCB for a
-  pin; no file system of the set does either), as does
-  `PIN_CALLER_TRACKS_DIRTY_DATA`.
+- **Multi-view pins and `PIN_CALLER_TRACKS_DIRTY_DATA`**: pins spanning
+  a 256 KiB view boundary (`CcPinRead`, `CcPinMappedData`,
+  `CcPreparePinWrite`) allocate an `Obcb` wrapping per-view child BCBs
+  (see "Multi-view pins, log flushing and dirty pages" below), and
+  `CcPreparePinWrite` supports `PIN_CALLER_TRACKS_DIRTY_DATA`. Only
+  `CcMapData` across a view boundary still bugchecks.
 
 ## Copies, MDLs and dirty data
 

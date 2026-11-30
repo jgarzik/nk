@@ -77,54 +77,48 @@ writes it out, and only then makes the thread ready, as Windows does.
 A thread that cannot be given its handle is taken back unstarted, so
 the routine reports failure only for a thread that never ran.
 
-## The System process
+## Processes, sessions and jobs
 
-There is one process, System, with Windows' id for it (4). Its block has
-`EPROCESS`'s size and Windows' layout for the fields NK keeps; the rest
-is zero. Every thread belongs to it, the idle threads included (Windows
-gives those a process of their own), and carries a client id: the
-process id and a thread id from the same sequence of multiples of four.
-The id routines read those fields (`PsGetCurrentProcessId`,
-`PsGetThreadProcessId`, ...). There are no sessions: the process's
-`Session` is null, which Windows reads as session 0, and so do
-`PsGetProcessSessionId` and `PsGetThreadSessionId`.
+System (PID 4, `PsInitialSystemProcess`) is created at boot; user-mode
+processes are created via `NtCreateUserProcess` and `NtCreateProcessEx`
+(`kernel/ps/process.rs`, `kernel/ps/user.rs`) with their own low-half
+address space (`DirectoryTableBase`), handle table (`EPROCESS.ObjectTable`),
+and PEB. Each process block has `EPROCESS`'s size and Windows' layout for
+the fields NK keeps, and every thread carries a client id (PID and TID
+from multiples of four). Multi-session support (`kernel/ps/session.rs`,
+`ps::session::SESSIONS`) hosts Session 0 and Session 1 (and arbitrary
+sessions created by `smss.exe`) with per-session address spaces and
+`PsGetProcessSessionId` / `PsGetThreadSessionId`.
 
-The System process is charged no quota, as on Windows, where the quota
-routines know it by `PsInitialSystemProcess` and answer success
-without a look at a quota block: `PsChargeProcessPagedPoolQuota`
-succeeds for any amount and `PsReturnProcessPagedPoolQuota` does
-nothing. Its `QuotaBlock` is null.
+The System process is charged no quota, as on Windows (`QuotaBlock` is
+null; `PsChargeProcessPagedPoolQuota` succeeds and
+`PsReturnProcessPagedPoolQuota` is a no-op).
 
-A thread attaching to a process (`KeStackAttachProcess`) can only name
-the one it is in. Windows saves nothing then and marks the caller's
-`KAPC_STATE` with a 1 where the process would be; NK does exactly that,
-and `KeUnstackDetachProcess` accepts exactly that mark. Any other
-process pointer names no process, and a detach with any other state
-was preceded by no attach: both stop the system, the second with
-Windows' `INVALID_PROCESS_DETACH_ATTEMPT`, as does an attach from a DPC
-routine (`INVALID_PROCESS_ATTACH_ATTEMPT`).
-The kernel handle table is its handle table. `EPROCESS.Token` holds its
-primary token the way Windows stores it, as a fast reference: a pointer
-whose low four bits count references handed out in advance. NK hands out
-none, so the bits are zero: `PsReferencePrimaryToken` takes each
-reference on the token itself. `PsInitialSystemProcess` holds the
-process, and the current process (`PsGetCurrentProcess`,
-`IoGetCurrentProcess`) is the one the calling thread says it is attached
-to, `KTHREAD.ApcState.Process`.
+`KeStackAttachProcess` and `KeUnstackDetachProcess` attach a thread to
+another process's address space (switching `CR3` and updating
+`KTHREAD.ApcState.Process` / `SavedApcState`), or record the no-op marker
+when already in the target process; detaching without a matching attach
+bugchecks with `INVALID_PROCESS_DETACH_ATTEMPT` and attaching from a DPC
+bugchecks with `INVALID_PROCESS_ATTACH_ATTEMPT`. The kernel handle table
+is System's handle table; `EPROCESS.Token` holds each process's primary
+token, and `PsGetCurrentProcess` / `IoGetCurrentProcess` return
+`KTHREAD.ApcState.Process`.
 
-### Silos
+### Jobs and silos
+
+Job objects (`kernel/ps/job.rs`, `PsJobType`) implement `NtCreateJobObject`,
+`NtOpenJobObject`, `NtAssignProcessToJobObject`, `NtTerminateJobObject`,
+`NtQueryInformationJobObject`, and `NtSetInformationJobObject` (member
+tracking, accounting, limits, and IOCP notification binding).
 
 A silo is a job that isolates what runs in it
 ([silo DDIs](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/)).
-NK has no jobs, so there is one silo, the host, which Windows too names
-by a null pointer. For that silo the routines do what they do on
-Windows (`kernel/ps/silo.rs`):
+NK runs drivers in the host silo (named by a null pointer, `kernel/ps/silo.rs`):
 
 - A thread is attached to a silo through `ETHREAD.Silo`, which starts
   out as Windows' mark for "none; use the process's" (-3).
   `PsAttachSiloToCurrentThread` returns what was there for the detach
-  to put back. The current silo is the attached one, else that of the
-  process's job: the host, the System process having no job.
+  to put back. The current silo is the attached one, else the host silo.
 - A silo context is an object of one of two types, as on Windows
   (`PsSiloContextPaged`, `PsSiloContextNonPaged`), with the driver's
   bytes as its body. Its cleanup routine is called when its last
@@ -144,12 +138,6 @@ Windows (`kernel/ps/silo.rs`):
   create callback is never started; a failing create callback is undone
   by the terminate callback) are Windows 10's.
 
-A silo pointer that is not null, or a job, names nothing that exists:
-where Windows would read the job behind it, NK stops by name. The job
-type itself is real (`PsJobType`): a driver that asks for the job
-behind a handle is told the handle names another type of object, which
-is true of every handle there is.
-
 ### Process notify routines
 
 Drivers register routines for process creation in a table of 64, as on
@@ -157,12 +145,12 @@ Windows (`kernel/ps/notify.rs`): `PsSetCreateProcessNotifyRoutine`
 takes a routine of any loaded image, the `Ex2` form one of an image
 linked with `/INTEGRITYCHECK` (`STATUS_ACCESS_DENIED` otherwise),
 removal names the routine and its kind (`STATUS_PROCEDURE_NOT_FOUND`
-otherwise), and a full table is `STATUS_INVALID_PARAMETER`. NK creates
-no process but System, so no routine is called yet.
+otherwise), and a full table is `STATUS_INVALID_PARAMETER`. Registered
+callbacks fire on user process creation and exit.
 
-## Waits
+## Waits and kernel queues
 
-A thread waits on an event, semaphore, timer, mutex or thread by linking
+A thread waits on an event, semaphore, timer, mutex, queue or thread by linking
 one of its four built-in wait blocks on the object's wait list and
 sleeping until a waker claims it. A time limit sets the thread's own
 timer and links a second block there with key `STATUS_TIMEOUT`: the
@@ -170,19 +158,20 @@ limit is one more object, and the first signalled ends the wait. A wait
 may name up to 64 objects (the caller's wait blocks beyond three), for
 any one (it reports which) or for all (it takes all or none).
 
-A wait by handle (`ZwWaitForSingleObject`) is a wait on the object the
-handle names, referenced for as long: an event, a thread, or the
-process, which never ends. Windows waits on an object of any other
-type through that type's default object; NK does not, and stops by
-name. `ZwCreateEvent` makes an event object (unnamed, or named in the
-namespace, temporary or `OBJ_PERMANENT`, with `OBJ_OPENIF` supported;
-`OBJ_EXCLUSIVE` is refused with `STATUS_NOT_IMPLEMENTED`, so it stays
-`Partial`) and hands back a handle. `ZwOpenEvent` looks the name up
-(absolute or relative to a directory handle) and hands back a handle to
-an event found there; what it finds otherwise is answered as the
-namespace answers it (`mountmgr.sys` asks for an event that only the
-session manager makes, and it is not found). `ZwWaitForSingleObject`
-stays `Partial` in the ledger.
+A wait by handle (`ZwWaitForSingleObject`, `ZwWaitForMultipleObjects`)
+waits on events, semaphores, mutants, timers, files (via `FILE_OBJECT.Event`),
+threads, processes, and jobs. `ZwCreateEvent` makes an event object
+(unnamed, or named in the namespace, temporary or `OBJ_PERMANENT`, with
+`OBJ_OPENIF` and `OBJ_EXCLUSIVE` supported) and hands back a handle.
+`ZwOpenEvent` looks the name up (absolute or relative to a directory
+handle) and hands back a handle to an event found there.
+
+**Kernel queues (`KQUEUE`, `kernel/ke/queue.rs`).** `KeInitializeQueue`,
+`KeInsertQueue`, `KeInsertHeadQueue`, `KeRemoveQueue`, `KeReadStateQueue`,
+and `KeRundownQueue` implement Windows' LIFO/FIFO dispatcher queue with
+concurrency accounting (`CurrentCount < MaximumCount`), per-thread active
+queue tracking (`ThreadListHead` + release on thread exit), and rundown
+waking blocked `KeRemoveQueue` waiters with `STATUS_ABANDONED_WAIT_0`.
 
 A wait that would block at `DISPATCH_LEVEL` stops the system
 (`ATTEMPTED_SWITCH_FROM_DPC` from a DPC). Releasing a semaphore past
@@ -257,7 +246,9 @@ the decisions are `lib/ke/apc.rs`, tested on the host:
   system (`KERNEL_APC_PENDING_DURING_EXIT`), as Windows'
   `KeRundownApcQueues` does.
 
-User-mode APCs are queued but never delivered; see [absent](absent.md).
+User-mode APCs are delivered on x86-64 when returning to Ring 3 from an
+alertable wait or `NtTestAlert`, dispatching through `ntdll!KiUserApcDispatcher`
+(`kernel/ke/apc.rs`, `kernel/arch/x86_64/user.rs`).
 
 ## Stack expansion
 
@@ -283,12 +274,13 @@ segment, still under the unwind, stays walkable and is never handed
 out again; it is freed once neither the stack pointer nor the place a
 segment in use was entered from is on it, or the thread ends. A segment is allocated before it is installed, and the counts
 change at `DISPATCH_LEVEL`, so an APC that expands the stack meanwhile
-finds them whole. A segment is never larger than a
-thread's stack, so a size it cannot hold fails with
-`STATUS_INSUFFICIENT_RESOURCES`, as does one at `DISPATCH_LEVEL` the
-current stack cannot hold (Windows may switch there), and a thread runs
-on at most six segments at once; beyond, and when no memory is left,
-the call fails with `STATUS_NO_MEMORY`, as Windows' does.
+finds them whole. Segments are dynamically sized up to `MAXIMUM_EXPANSION`
+(`0x11800`) to support >32 KiB callouts (`ntfs.sys`, `fltmgr.sys`), and
+`KeAllocateCalloutStack` / `KeAllocateCalloutStackEx` / `KeFreeCalloutStack`
+provide pre-allocated 64 KiB callout stacks that can be switched onto even
+at `DISPATCH_LEVEL`; a thread runs on at most six segments at once; beyond,
+and when no memory is left, the call fails with `STATUS_NO_MEMORY`, as
+Windows' does.
 
 ## Deferred procedure calls
 

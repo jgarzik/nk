@@ -68,8 +68,9 @@ provides. What the counts say:
   (storage port — running with `storahci.sys` and `stornvme.sys`),
   `ndis.sys`, `tcpip.sys`, and `afd.sys` (networking and WSK stack —
   running with `netio.sys`, `fwpkclnt.sys`, `fltmgr.sys`, `tdi.sys`, and
-  `e1g6032e.sys`, zero missing exports), and `ntfs.sys` (NTFS, along with
-  `clfs.sys` via `ext-ms-win-fs-clfs-l1-1-0.dll`), plus `shared_gaps`
+  `e1g6032e.sys`, zero missing exports), and `ntfs.sys` (NTFS — running
+  with `clfs.sys` via `ext-ms-win-fs-clfs-l1-1-0.dll`, zero missing
+  exports and zero traps), plus `shared_gaps`
   ranking non-implemented exports needed by two or more priority
   subsystems. Run `tools/ledger.py --priority` for the live gap breakdown.
 - Besides drivers that export to drivers, which NK binds, the loader
@@ -79,8 +80,8 @@ provides. What the counts say:
 ## Shape of the kernel
 
 The parts of an NT kernel still to build, and the phase that builds
-each. What NK already has (through Phase 10 window system and
-interactive Win32 console) is in `README.md` and `doc/design/`.
+each. What NK already has (Phases 0–10 plus pulled-forward Phase 12 NTFS,
+storage depth, and paging files) is in `README.md` and `doc/design/`.
 
 | NT part | To build | Linux analogue | Phase |
 | --- | --- | --- | --- |
@@ -100,8 +101,10 @@ Phase 10 window system and interactive console with unmodified
 `watchdog.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`, `BasicRender.sys`,
 `condrv.sys`, `win32k*.sys`, `winsrv.dll`, `sxssrv.dll`,
 `fontdrvhost.exe`, `winlogon.exe`, `conhost.exe`, and interactive
-`cmd.exe` over UEFI GOP display and USB HID) are proven and listed in
-`README.md`.
+`cmd.exe` over UEFI GOP display and USB HID) plus pulled-forward Phase 12
+(unmodified `ntfs.sys`, `clfs.sys`, `fs_rec.sys`, `ramdisk.sys`,
+`wimmount.sys`, KTM, full `FsRtl`, multi-view Cache Manager, and disk
+paging files) are proven and listed in `README.md`.
 
 | # | Phase | NK gains | Proof (unmodified binaries) |
 | --- | --- | --- | --- |
@@ -177,11 +180,12 @@ What NK lacks is listed in `doc/design/absent.md`.
   NDIS miniports stresses MSI-X affinity, processor groups, PCI BAR and
   bridge-window arbitration, DMA bounce buffering, cache coherency, and
   device power states.
-- **NTFS depth beyond static imports.** `ntfs.sys` imports over 600
-  kernel routines and exercises cache coherency, lazy writing, paging I/O,
-  mapped-section synchronization, byte-range locking, oplocks, security
-  descriptors, filesystem filters, and KTM/CLFS transaction logging and
-  crash recovery. FAT comes first for that reason.
+- **NTFS long-tail depth beyond current scenarios.** Phase 12 proves
+  unmodified `ntfs.sys` mounting, read/write/ADS/EA/hardlink/rename/delete,
+  clean dismount/remount persistence, and paging files alongside `clfs.sys`
+  and in-memory KTM 2PC. Persistent log-backed KTM crash recovery and
+  unclean NTFS `$LogFile` replay across power loss remain follow-on work
+  for full Windows system-volume boot (Phase 13).
 - **The exact build.** System-call numbers changed inside the 19041
   family (471 calls at release, 473 later), so user mode and the kernel's
   tables must come from one revision: the pinned 19045.2006.

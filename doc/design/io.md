@@ -130,9 +130,8 @@ does.
 last-chance one (`io/shutdown.rs`, [Power](power.md)), each base file
 system's control device is sent `IRP_MJ_SHUTDOWN` and mounting stops.
 RAW's answer, as Windows' `RawShutdown`, unregisters and deletes its
-three control devices. Windows' `PopGracefulShutdown` waits for the
-cache manager's lazy writer right after this step; that is where NK's
-cache manager is to do the same.
+three control devices. Right after this step, `io::shutdown` flushes all
+dirty cache maps via `cc::lazy::shutdown_flush()`.
 
 **Share access** (`io/share.rs`, rules in `lib/io/share.rs`).
 `IoCheckShareAccess`, `IoSetShareAccess`, `IoUpdateShareAccess` and
@@ -151,7 +150,8 @@ output as it was, as Windows does.
 **File system services** (`io/fs.rs`, `io/file.rs`). `IoGetTopLevelIrp`
 and `IoSetTopLevelIrp` read and write `ETHREAD.TopLevelIrp`;
 `IoGetDeviceToVerify` and `IoSetDeviceToVerify` its `DeviceToVerify`;
-`IoIsSystemThread` reads `KTHREAD.SystemThread`, set on every NK thread;
+`IoIsSystemThread` reads `KTHREAD.SystemThread` (set on kernel/system
+threads and clear on user-mode threads);
 `IoIsOperationSynchronous` decides as the pinned kernel does.
 `IoCreateStreamFileObject` makes a file object marked `FO_STREAM_FILE`
 on the device (and block, referenced) of the file or device it is
@@ -223,10 +223,10 @@ be case-sensitive or the access checked. The handle is the kernel
 handle if `OBJ_KERNEL_HANDLE` asks for one, else the System process's
 own; it and the status block are written only when the open succeeds.
 A name that leads nowhere fails with what the namespace says
-(`\Device\RESOURCE_HUB`, which `acpi.sys` looks for, is not found; a
-`\SystemRoot` path has no `\SystemRoot` to start at). An
-extended-attribute buffer and a security quality of service are
-refused, not ignored.
+(`\Device\RESOURCE_HUB`, which `acpi.sys` looks for, is not found);
+`\SystemRoot` is bound at boot when a system partition exists
+(`doc/BOOT.md`). Extended-attribute buffers are captured, validated
+(`IoCheckEaBufferValidity`), and passed in `IRP_MJ_CREATE`.
 
 A driver also has the I/O manager build a request for it
 ([`IoBuildSynchronousFsdRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iobuildsynchronousfsdrequest),
@@ -305,9 +305,8 @@ free-build layout, and the `Ex` routines are what the documented macros
 expand to.
 
 A driver asks whose request it has with `IoGetRequestorProcess`: the
-process of the thread in the IRP, which for every request NK sends is
-the System process, and none for an IRP a driver allocated and gave no
-thread. `IoGetFileObjectGenericMapping` hands a file system the file
+process of the thread in the IRP (the issuing user process or System),
+and none for an IRP a driver allocated and gave no thread. `IoGetFileObjectGenericMapping` hands a file system the file
 type's own generic mapping, the one an open's desired access is mapped
 with.
 
@@ -350,7 +349,7 @@ The create request (`IRP_MJ_CREATE`, or `IRP_MJ_CREATE_NAMED_PIPE` with
 the pipe's `NAMED_PIPE_CREATE_PARAMETERS`, or `IRP_MJ_CREATE_MAILSLOT`
 with the mailslot's `MAILSLOT_CREATE_PARAMETERS`) carries what Windows' does:
 `Parameters.Create` with the disposition and create options, the share
-access, no attributes and no extended attributes; an
+access, file attributes, and any extended-attribute buffer; an
 `IO_SECURITY_CONTEXT` with the desired access and an `ACCESS_STATE` for
 the System process, generic rights mapped to the file rights in both;
 the requestor's mode in the IRP. What the driver leaves in
@@ -378,14 +377,15 @@ mark back if no handle is made: once the handle is there, another
 thread may close it, and the flags are that close's to write.
 
 **Pending.** A driver may return `STATUS_PENDING` and complete later from
-a DPC, timer or worker; the requestor waits on an event completion sets.
-The requestor owns the IRP and frees it after seeing completion, so
-cancelling is safe until then. Windows finishes a request in the
-requesting thread by APC; NK finishes it wherever it was completed, at
-`DISPATCH_LEVEL` or below. There is one address space, so a user-mode
-requestor's buffer is there to copy to from any thread; the copy is the
-one that may fail, and a buffer gone by then makes the access violation
-the request's final status, in its status block. That is what the
+a DPC, timer or worker. Synchronous requests wait on an event completion
+sets while keeping the IRP until completion returns; asynchronous user
+and kernel requests (`transfer_async`, `transfer_scatter_gather_async`,
+`control_async`, `ZwNotifyChangeDirectoryFile`) complete via a special
+kernel APC (`IopCompleteRequest`) in the issuing thread's address space,
+copying buffered output, writing `UserIosb`, queuing user/kernel APCs or
+posting to an associated I/O completion port, and signalling the caller's
+event. A fault writing a user-mode buffer makes the access violation the
+request's final status in its status block. That is what the
 request returns if the driver pended it; one completed before the
 dispatch routine returned returns the routine's status, as Windows'
 system services do. The driver is held to the status it completed the
@@ -473,9 +473,10 @@ until the list is empty. A list found empty is not locked. A list whose
 links do not lead back stops the system (`0x139`). NK differs in one
 thing no correct file system can see: a header whose flags say it is
 not advanced or supports no filter contexts is not read further, where
-Windows reads the list regardless. Nothing in NK attaches a context:
-no binary NK loads imports the routines that do
-(`FsRtlInsertPerStreamContext`), so they are not exported. The test
+Windows reads the list regardless. `FsRtlInsertPerStreamContext`,
+`FsRtlLookupPerStreamContextInternal`, `FsRtlRemovePerStreamContext`, and
+per-file-object context routines (`kernel/fsrtl/context.rs`) are exported
+and used by `fltmgr.sys` and minifilters. The test
 `fsrtl.teardown-stream-contexts` attaches them by hand to headers set
 up as the two drivers' code sets them up; the
 `*-neg-stream-context-list` scenarios break a list.

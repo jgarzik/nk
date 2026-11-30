@@ -66,8 +66,9 @@ Where a descriptor lives:
   (`kernel/ob/security.rs`): a reference to a copy in the store below,
   set, referenced and released by kernel routines, given up with the
   object or when replaced. The field is Windows' fast reference with
-  its count bits zero. No object type gives its objects a descriptor:
-  NK has no types' security procedures.
+  its count bits zero. Device objects receive a default security
+  descriptor (`se::default_device_sd`, `io::device::security_procedure`)
+  and `IoCreateDeviceSecure` applies SDDL descriptors.
 - The store (`nk_ob::descriptors`) keeps one counted, self-relative
   copy of each distinct descriptor, as Windows' does: logging the same
   bytes again, from whatever address, returns the same copy with more
@@ -125,7 +126,8 @@ the client's token itself when tracked dynamically, a copy at the
 level asked when tracked statically) and later takes it on
 (`SeImpersonateClientEx`). Windows
 lowers the level of an impersonation its process is not entitled to;
-the System process, the only one, is entitled to all.
+the System process (and tokens cloned from it) hold full impersonation
+privileges.
 
 A driver asks a token about itself with
 [`SeQueryInformationToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequeryinformationtoken)
@@ -146,11 +148,12 @@ bytes, and none of it available, as Windows' do. An effective-only
 copy leaves out the privileges and groups not in effect
 (`Token::duplicate`).
 
-A token never changes once it is made: NK exports nothing that adjusts
-one. So a token has no lock, and
+Most token fields are immutable after creation; privilege enable bits
+(`luid < 64`) are updated lock-free via `NtAdjustPrivilegesToken`
+(`kernel/se/zwtoken.rs`).
 [`SeLockSubjectContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-selocksubjectcontext)
-is what is left of Windows' routine when the token lock cannot be
-contended: a critical region for each token of the subject.
+enters a critical region for each token of the subject without taking a
+token lock.
 
 What an open carries about its requestor has Windows' layout, because a
 file system reads it in line (`kernel/se/token.rs`):

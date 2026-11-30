@@ -31,7 +31,8 @@ it is the default path for a volume with no boot entry.
    virtual base. The kernel links at a low default base on purpose, so the
    relocation path runs on every boot.
 3. Finds the serial console (ACPI SPCR table; a per-architecture default
-   if there is none) and the ACPI RSDP.
+   if there is none), the ACPI RSDP, and the UEFI Graphics Output
+   Protocol (GOP) linear framebuffer (`BootInfo::framebuffer`).
 4. Scans UEFI `SimpleFileSystem` volumes for `\Windows\System32\ntdll.dll`;
    when found, records its GPT partition GUID or MBR signature and LBA in
    `BootInfo::system_partition` so the kernel can bind `\Device\BootDevice`

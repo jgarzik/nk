@@ -22,7 +22,9 @@ composition (`dwm.exe`; the Phase 10 window system and interactive
 console — `win32k*.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`,
 `winsrv.dll`, `condrv.sys`, `conhost.exe`, `fontdrvhost.exe`,
 `winlogon.exe`, WinSxS ComCtl v6 — all run); the clock ticks at
-a fixed rate; NK enforces no security descriptor on its own opens. Microsoft publishes no arm64
+a fixed rate; NK enforces security descriptors via `SeAccessCheck` on
+user-mode opens and on kernel-mode opens carrying `OBJ_FORCE_ACCESS_CHECK`,
+while ordinary kernel-mode opens bypass access checks as on Windows. Microsoft publishes no arm64
 binaries NK may use, so its own drivers and user-mode binaries run on
 x86-64 alone. NK has run on no physical machine. NK applies no errata:
 it has no errata database (Windows' comes from `errata.inf`, which NK
@@ -103,7 +105,7 @@ answers those a binary reaches and stops the system naming any other
 
 | Territory | Imported by | Why |
 | --- | --- | --- |
-| What Microsoft's inbox drivers import and NK lacks (`kernel/export/list/trap_*.rs`, a list per area) | ACPI, PCI, storage, volume, FAT, crypto, KMDF, serial, USB/HID and networking (`fltmgr`/`ndis`/`netio`/`fwpkclnt`/`tcpip`/`afd`) drivers | the lists drive the work: a boot that reaches one names it, and the commit that implements a routine takes its name off the list. An imported variable has no trap: it is absent until it is real |
+| What Microsoft's inbox drivers import and NK lacks (`kernel/export/list/trap_*.rs`, a list per area) | remaining unreached imports in ACPI, PCI, storage (`storport.sys`), crypto, KMDF, serial, USB/HID, and networking (`tcpip.sys`); `fastfat.sys`, `ntfs.sys`, `clfs.sys`, `ndis.sys`, `afd.sys`, `msrpc.sys`, `ramdisk.sys`, and `wimmount.sys` have zero traps | the lists drive the work: a boot that reaches one names it, and the commit that implements a routine takes its name off the list. An imported variable has no trap: it is absent until it is real |
 
 The `*-neg-trap` scenarios call one through the address its name
 resolves to and require the stop that names it.

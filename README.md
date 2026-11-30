@@ -102,11 +102,11 @@ console end-to-end with unmodified Microsoft binaries:
   `BasicDisplay.sys`, and `BasicRender.sys` on UEFI GOP framebuffer
   handoff (`SystemBootGraphicsInformation` + `Bgk`/`Inbv`), creating
   `DXGKRNL` and Microsoft Basic Display adapters.
-- `x86_64-win32k` loads unmodified `condrv.sys`, `win32k.sys`,
-  `win32kbase.sys`, and `win32kfull.sys`, registering the 1,316-entry
-  shadow SSDT (`0x1000..=0x1523`) via `KeAddSystemServiceTable` and
-  Win32k process/thread/desktop/atom callouts via
-  `PsEstablishWin32Callouts`.
+- `x86_64-win32-gui` and `x86_64-win32-console` load unmodified
+  `condrv.sys`, `win32k.sys`, `win32kbase.sys`, and `win32kfull.sys`,
+  registering the 1,316-entry shadow SSDT (`0x1000..=0x1523`) via
+  `KeAddSystemServiceTable` and Win32k process/thread/desktop/atom
+  callouts via `PsEstablishWin32Callouts`.
 - `x86_64-win32-gui` brings up a full Session 1 GUI desktop under
   `smss.exe` -> `win32k*.sys` -> `csrss.exe` (`winsrv.dll`,
   `winsrvext.dll`, `sxssrv.dll`) -> `winlogon.exe` -> `fontdrvhost.exe`
@@ -140,7 +140,7 @@ paging files:
   notifications, tunneling, ECPs, and LZNT1/XPRESS compression.
 - Unmodified `fs_rec.sys` recognizes disk volumes and demand-loads the
   matching file system driver via `IRP_MN_LOAD_FILE_SYSTEM` +
-  `ZwLoadDriver` (`x86_64-fsrec-fat`), while NK's built-in RAW file system
+  `ZwLoadDriver` (`x86_64-fs-rec`), while NK's built-in RAW file system
   enforces share access, information queries, and volume FSCTLs.
 - Unmodified `clfs.sys` (10.0.19041.2006) boots alongside NK's Kernel
   Transaction Manager (`ZwCreateTransaction*`, 2PC commit/rollback,
@@ -149,7 +149,7 @@ paging files:
   and the `\PFPort` filter communication port.
 - Disk paging files (`ZwCreatePagingFile`) and working-set trimming swap
   private pages out to `C:\pagefile.sys` and demand-fault them back
-  bit-for-bit on both FAT32 (`x86_64-fat-pagefile`) and NTFS
+  bit-for-bit on both FAT32 (`x86_64-mm-pagefile`) and NTFS
   (`x86_64-ntfs-pagefile`).
 
 Absent: DWM desktop composition (`dwm.exe`), physical hardware
@@ -167,7 +167,7 @@ and ships no Windows code. The phases are in [doc/ROADMAP.md](doc/ROADMAP.md).
 On Ubuntu 24.04:
 
 ```sh
-sudo apt-get install make qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 mtools dosfstools python3
+sudo apt-get install make qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 mtools dosfstools ntfs-3g sleuthkit fdisk python3
 # Rust: install rustup from https://rustup.rs; the repository selects the toolchain.
 
 make check        # build, boot x86-64 under QEMU, run the driver tests

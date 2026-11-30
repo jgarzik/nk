@@ -296,9 +296,10 @@ importers remain loaded.
 
 Not handled:
 
-- API sets that must have a host (`api-ms-*`);
-- images that import from each other in a circle: refused, at eight
-  libraries deep.
+- images nested more than eight libraries deep in a single load chain
+  (mutually importing pairs such as `ndis.sys` <-> `netio.sys` are
+  resolved via two-phase loading above, and `api-ms-*` / `ext-ms-*`
+  API sets resolve through `nk_apiset`).
 
 ## ABI structures
 

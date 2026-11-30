@@ -41,14 +41,14 @@ granted and its
 attributes (inherit, protect from close). A handle protected from close
 stays open: user mode closing it is refused
 (`STATUS_HANDLE_NOT_CLOSABLE`), kernel mode closing it stops the system
-(`INVALID_KERNEL_HANDLE`), as on Windows. Nothing decides what a subject
-may have: a handle is granted what its opener asked for, generic rights
-turned into what they mean for the object's type. A use of a handle on
+(`INVALID_KERNEL_HANDLE`), as on Windows. User-mode opens and
+kernel-mode opens carrying `OBJ_FORCE_ACCESS_CHECK` are checked against
+the object's security descriptor via `SeAccessCheck`; normal kernel-mode
+opens are granted what the opener asked for, with generic rights mapped
+through each object type's Windows generic mapping. A use of a handle on
 behalf of user mode is refused (`STATUS_ACCESS_DENIED`) access the handle
 lacks; kernel mode is not held to it, as `ObReferenceObjectByHandle`
-documents. A type's generic rights are Windows' for files, directories, events
-and registry keys; the other types have none recorded, and a generic
-right asked of them grants nothing. `NtCurrentThread()` (-2) names the caller and
+documents. `NtCurrentThread()` (-2) names the caller and
 `NtCurrentProcess()` (-1) its process, with every access.
 `ObReferenceObjectByPointer` takes a reference to an object the caller
 already has, if it is of the type named (`STATUS_OBJECT_TYPE_MISMATCH`
@@ -74,8 +74,8 @@ stops at a breakpoint and is then `STATUS_INVALID_PARAMETER`, a name
 with a backslash `STATUS_OBJECT_NAME_INVALID`, a name already taken
 `STATUS_OBJECT_NAME_COLLISION`), and the type, a copy of the caller's
 initializer under the next free index, lives for ever, as on Windows.
-NK makes no object of a driver's type: `ObCreateObject` stops the
-system by name, so none of such a type's procedures is called yet.
+`ObCreateObject` allocates and initializes objects of both built-in and
+driver-created types (`kernel/ob/object.rs`).
 
 ### The namespace
 
@@ -83,9 +83,9 @@ A tree of directories holding named objects and symbolic links
 (`nk_ob::tree`, under one lock; `kernel/ob/mod.rs`). The root and the
 directories every Windows system has (`\Device`, `\Driver`,
 `\FileSystem`, `\GLOBAL??`, `\BaseNamedObjects`, `\KernelObjects`) are
-directory objects made at boot. `\??`
-is `\GLOBAL??`, there being one session, and `\DosDevices` is a symbolic
-link to `\??`. A named device is an entry in the directory its name puts
+directory objects made at boot. `\??` resolves to `\GLOBAL??` (with
+per-session directories under `\Sessions\<id>\BaseNamedObjects` for
+Session 0, Session 1, etc.), and `\DosDevices` is a symbolic link to `\??`. A named device is an entry in the directory its name puts
 it in, a symbolic link is a symbolic-link object there, a loaded
 driver's object is `\Driver\<service>`, and `\Registry` is the
 registry's root key.

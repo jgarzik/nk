@@ -54,9 +54,11 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## Files in memory
 
-NK has pageable memory of one kind: a file's pages, mapped in the
-system cache for the cache manager. Pool stays non-paged and driver
-images stay resident. Microsoft's file systems see the memory manager
+NK manages pageable memory across system-cache file views, user-mode
+mapped data and image sections, and anonymous private memory backed by
+disk paging files (`C:\PAGEFILE.SYS` / `C:\pagefile.sys`). Pool stays
+non-paged and driver images stay resident. Microsoft's file systems see
+the memory manager
 only through `SECTION_OBJECT_POINTERS`, paging IRPs, MDLs and a few
 exports; the rest is NK's design, following Windows' semantics (and
 Windows' x64 software PTE formats, `lib/mm/pte.rs`).
@@ -132,8 +134,8 @@ Windows' x64 software PTE formats, `lib/mm/pte.rs`).
   failed write leaves its pages modified, and one that failed for want
   of memory or over a bad sector is tried again page by page
   (`MiIsRetryIoStatus`). `MmCanFileBeTruncated`, `MmFlushImageSection`
-  and `MmDoesFileHaveUserWritableReferences` follow Windows' checks; NK
-  makes no image sections.
+  and `MmDoesFileHaveUserWritableReferences` follow Windows' checks
+  across both data and image sections (see below).
 - **Purge** (`kernel/mm/flush.rs`): Windows' rule
   (`MiCanFileBeTruncatedInternal` with the purge's checks, host-tested
   in `lib/mm/section.rs`) decides; a page a view still maps leaves the
@@ -142,28 +144,23 @@ Windows' x64 software PTE formats, `lib/mm/pte.rs`).
   page is taken from its file. What that leaves unused is freed by the
   next memory-manager call, never under the PFN lock.
 
-## Designed, not yet built
+## Page writers, image sections and user address spaces
 
-- **Page writers and trimming.** The mapped-page writer is a system
-  thread woken when the modified list passes a threshold or on a timer.
-  It takes pages of control areas without `NoModifiedWriting` off the
-  modified list, clustered by file offset (at most 16 pages per
-  write), acquires the file through FsRtl's acquire-for-mod-write, and
-  writes with `IoAsynchronousPageWrite` (flags `IRP_NOCACHE |
-  IRP_PAGING_IO`, 0x3, no event). Completion is a special kernel APC to
-  the writer thread (`IopCompletePageWrite`), which settles the pages as
-  a flush does. It never writes modified-no-write pages. Active disk
-  paging files (`ZwCreatePagingFile`, `lib/mm/pagefile.rs`,
-  `kernel/mm/pagefile.rs`) back anonymous private pages via swap-slot
-  bitmaps (`PagefilePool`) and non-cached paging I/O; working-set
-  trimming (`kernel/mm/trim.rs`) writes dirty private pages to the active
-  paging file, installs swap-slot non-present PTEs, and reclaims physical
-  frames, while demand faults (`kernel/mm/fault.rs`) read the swapped
-  pages back bit-for-bit on both FAT32 and NTFS volumes. The trimmer
-  also takes valid pages out of system-cache views the cache manager
-  holds inactive, oldest first, when available pages fall below a low
-  mark; the cache manager's own unmapping of inactive views is the first
-  relief.
+- **Page writers, trimming and paging files.** The mapped-page writer
+  (`kernel/mm/writer.rs`) flushes dirty `Location::Modified` pages in
+  contiguous clusters back to their backing files, acquiring the file
+  through FsRtl's acquire-for-mod-write and skipping modified-no-write
+  pages. Active disk paging files (`ZwCreatePagingFile`,
+  `lib/mm/pagefile.rs`, `kernel/mm/pagefile.rs`) back anonymous private
+  pages via swap-slot bitmaps (`PagefilePool`) with deferred slot free
+  while a concurrent page-in pins a slot, and non-cached paging I/O;
+  working-set trimming (`kernel/mm/trim.rs`) writes dirty private pages
+  to the active paging file, installs swap-slot non-present PTEs, and
+  reclaims physical frames, while demand faults (`kernel/mm/fault.rs`,
+  `kernel/mm/vm.rs`) read the swapped pages back bit-for-bit on both
+  FAT32 and NTFS volumes. The trimmer also demotes mapped data-file PTEs
+  and takes valid pages out of inactive system-cache views under memory
+  pressure.
 - **Image sections.** A separate control area hangs from
   `SectionObjectPointer->ImageSectionObject` (`kernel/mm/view.rs`,
   `MmCreateSection`, `MmExtendSection`). PE headers are read at creation
