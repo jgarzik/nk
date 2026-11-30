@@ -302,6 +302,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::image::RtlFindExportedRoutineByName),
     export!(Partial, rtl::image::LdrResFindResource),
     export!(Implemented, rtl::crt::_wcslwr),
+    export!(Implemented, rtl::crt::_wcsupr),
     export_entry!(Implemented, "sqrt", rtl::crt::nk_sqrt),
     export!(Implemented, rtl::avl::RtlAvlInsertNodeEx),
     export!(Implemented, rtl::avl::RtlAvlRemoveNode),

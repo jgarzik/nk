@@ -1,0 +1,29 @@
+# Registry content for Microsoft's inbox RAM disk driver (`ramdisk.sys`) and
+# WIM image mount minifilter (`wimmount.sys`), layered alongside storage,
+# volumes, mount, fat, and clfs (`fltmgr.sys`).
+
+key ControlSet001\Services\Ramdisk
+value ImagePath expand_sz System32\drivers\ramdisk.sys
+value Type dword 1
+value Start dword 0
+value ErrorControl dword 1
+value Group sz "Boot Bus Extender"
+
+key ControlSet001\Services\Ramdisk\Parameters
+value ReportDetectedDevice dword 1
+value MarkRamdisksAsRemovable dword 0
+
+key ControlSet001\Services\WimMount
+value ImagePath expand_sz System32\drivers\wimmount.sys
+value Type dword 2
+value Start dword 0
+value ErrorControl dword 1
+value Group sz "FSFilter Infrastructure"
+value DependOnService multi_sz FltMgr
+
+key ControlSet001\Services\WimMount\Instances
+value DefaultInstance sz "WimMountInstance"
+
+key ControlSet001\Services\WimMount\Instances\WimMountInstance
+value Altitude sz "180700"
+value Flags dword 0

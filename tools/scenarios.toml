@@ -1816,3 +1816,23 @@ registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
 disk = "ahci"
 disk_image = "ntfs-gpt"
 disk_expect = "ntfs-pagefile"
+
+# Live unmodified ramdisk.sys + fltmgr.sys + wimmount.sys + fastfat.sys:
+# verifies RAM disk controller device creation/IOCTL dispatch and WIM mount
+# minifilter registration (\PFPort) + filtered volume I/O on C:.
+
+[x86_64-ramdisk-wim]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/rtl/crt.rs",
+    "kernel/io/",
+    "kernel/mm/",
+    "kernel/selftest/ramdisk.rs",
+    "fixtures/registry-ramdisk.txt",
+]
+cmdline = "test=ramdisk.load"
+registry = ["storage", "volumes", "mount", "fat", "clfs", "ramdisk"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"

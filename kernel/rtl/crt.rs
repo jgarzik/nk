@@ -602,6 +602,16 @@ pub extern "C" fn towlower(c: u16) -> u16 {
     }
 }
 
+/// [`towupper`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/toupper-toupper-towupper-toupper-l-towupper-l):
+/// convert a lowercase wide character to uppercase in the C locale.
+pub extern "C" fn towupper(c: u16) -> u16 {
+    if (u16::from(b'a')..=u16::from(b'z')).contains(&c) {
+        c - 32
+    } else {
+        c
+    }
+}
+
 /// [`_wcslwr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strlwr-wcslwr-mbslwr-strlwr-l-wcslwr-l-mbslwr-l):
 /// convert a NUL-terminated UTF-16 string to lowercase in place.
 ///
@@ -620,6 +630,30 @@ pub unsafe extern "C" fn _wcslwr(s: *mut u16) -> *mut u16 {
                 break;
             }
             p.write_unaligned(towlower(c));
+            p = p.add(1);
+        }
+    }
+    s
+}
+
+/// [`_wcsupr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strupr-strupr-l-mbsupr-mbsupr-l-wcsupr-l-wcsupr):
+/// convert a NUL-terminated UTF-16 string to uppercase in place.
+///
+/// # Safety
+/// `s` is null or points to a writable NUL-terminated UTF-16 string.
+pub unsafe extern "C" fn _wcsupr(s: *mut u16) -> *mut u16 {
+    if s.is_null() {
+        return s;
+    }
+    let mut p = s;
+    // SAFETY: per the contract.
+    unsafe {
+        loop {
+            let c = p.read_unaligned();
+            if c == 0 {
+                break;
+            }
+            p.write_unaligned(towupper(c));
             p = p.add(1);
         }
     }
