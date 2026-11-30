@@ -9,18 +9,22 @@
 
 #![allow(non_snake_case)]
 
-use crate::kd;
 use crate::ob::object;
 use crate::pnp::notify;
 use nk_ntabi::io::{DEVICE_OBJECT, FILE_OBJECT};
 use nk_ntabi::pnp::{TARGET_DEVICE_CUSTOM_HEADER, TARGET_DEVICE_CUSTOM_NOTIFICATION};
-use nk_ntabi::status::NTSTATUS;
+use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 /// `FSRTL_VOLUME_*`, the events a file system reports.
 const DISMOUNT: u32 = 1;
+const DISMOUNT_FAILED: u32 = 2;
 const LOCK: u32 = 3;
+const LOCK_FAILED: u32 = 4;
 const UNLOCK: u32 = 5;
 const MOUNT: u32 = 6;
+const NEEDS_CHKDSK: u32 = 7;
+const WORM_NEAR_FULL: u32 = 8;
+const WEARING_OUT: u32 = 9;
 
 /// The events' GUIDs, as `GUID_IO_VOLUME_*` in the pinned kernel.
 const GUID_IO_VOLUME_DISMOUNT: [u8; 16] = guid(
@@ -29,11 +33,23 @@ const GUID_IO_VOLUME_DISMOUNT: [u8; 16] = guid(
     0x11d2,
     [0x8f, 0xfd, 0x00, 0xa0, 0xc9, 0xa0, 0x6d, 0x32],
 );
+const GUID_IO_VOLUME_DISMOUNT_FAILED: [u8; 16] = guid(
+    0xe3c5b178,
+    0x105d,
+    0x11d2,
+    [0x8f, 0xfd, 0x00, 0xa0, 0xc9, 0xa0, 0x6d, 0x32],
+);
 const GUID_IO_VOLUME_LOCK: [u8; 16] = guid(
     0x50708874,
     0xc9af,
     0x11d1,
     [0x8f, 0xef, 0x00, 0xa0, 0xc9, 0xa0, 0x6d, 0x32],
+);
+const GUID_IO_VOLUME_LOCK_FAILED: [u8; 16] = guid(
+    0xae2eed10,
+    0x0ba8,
+    0x11d2,
+    [0x8f, 0xfb, 0x00, 0xa0, 0xc9, 0xa0, 0x6d, 0x32],
 );
 const GUID_IO_VOLUME_UNLOCK: [u8; 16] = guid(
     0x9a8c3d68,
@@ -47,6 +63,24 @@ const GUID_IO_VOLUME_MOUNT: [u8; 16] = guid(
     0x11d2,
     [0x8f, 0xfd, 0x00, 0xa0, 0xc9, 0xa0, 0x6d, 0x32],
 );
+const GUID_IO_VOLUME_NEED_CHKDSK: [u8; 16] = guid(
+    0x799a0960,
+    0x0a0b,
+    0x4e03,
+    [0xad, 0x88, 0x2f, 0xd7, 0x37, 0x81, 0xaf, 0x4a],
+);
+const GUID_IO_VOLUME_WORM_NEAR_FULL: [u8; 16] = guid(
+    0xf3bfff82,
+    0xf3de,
+    0x484c,
+    [0xb9, 0x95, 0x2a, 0x05, 0x5c, 0x11, 0x1e, 0x4b],
+);
+const GUID_IO_VOLUME_WEARING_OUT: [u8; 16] = guid(
+    0x873113ca,
+    0x1486,
+    0x4508,
+    [0x82, 0xac, 0xc3, 0xb2, 0xe5, 0x29, 0x7a, 0xaa],
+);
 
 /// A GUID's bytes as they lie in memory.
 const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
@@ -57,29 +91,41 @@ const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
     ]
 }
 
-/// `FsRtlNotifyVolumeEvent`. The events other than these four, which no
-/// binary NK runs was seen to report, were not read from the pinned
-/// kernel: reporting one stops the system by name.
+fn event_guid_and_sync(event: u32) -> Option<([u8; 16], bool)> {
+    match event {
+        DISMOUNT => Some((GUID_IO_VOLUME_DISMOUNT, true)),
+        DISMOUNT_FAILED => Some((GUID_IO_VOLUME_DISMOUNT_FAILED, true)),
+        LOCK => Some((GUID_IO_VOLUME_LOCK, true)),
+        LOCK_FAILED => Some((GUID_IO_VOLUME_LOCK_FAILED, true)),
+        UNLOCK => Some((GUID_IO_VOLUME_UNLOCK, true)),
+        MOUNT => Some((GUID_IO_VOLUME_MOUNT, false)),
+        NEEDS_CHKDSK => Some((GUID_IO_VOLUME_NEED_CHKDSK, false)),
+        WORM_NEAR_FULL => Some((GUID_IO_VOLUME_WORM_NEAR_FULL, false)),
+        WEARING_OUT => Some((GUID_IO_VOLUME_WEARING_OUT, false)),
+        _ => None,
+    }
+}
+
+/// [`FsRtlNotifyVolumeEventEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyvolumeeventex):
+/// report a volume event with a caller-provided custom notification payload.
 ///
 /// # Safety
-/// `file` is an open file object on the volume; called at
-/// `PASSIVE_LEVEL`.
-pub unsafe extern "C" fn FsRtlNotifyVolumeEvent(file: *mut FILE_OBJECT, event: u32) -> NTSTATUS {
-    let (guid, now) = match event {
-        MOUNT => (GUID_IO_VOLUME_MOUNT, false),
-        DISMOUNT => (GUID_IO_VOLUME_DISMOUNT, true),
-        LOCK => (GUID_IO_VOLUME_LOCK, true),
-        UNLOCK => (GUID_IO_VOLUME_UNLOCK, true),
-        _ => kd::bugcheck(format_args!(
-            "FsRtlNotifyVolumeEvent: NK does not implement volume event {event}"
-        )),
+/// `file` is an open file object on the volume; `event_notification` is null or
+/// points to a valid `TARGET_DEVICE_CUSTOM_NOTIFICATION`. Called at `PASSIVE_LEVEL`.
+pub unsafe extern "C" fn FsRtlNotifyVolumeEventEx(
+    file: *mut FILE_OBJECT,
+    event: u32,
+    event_notification: *mut TARGET_DEVICE_CUSTOM_NOTIFICATION,
+) -> NTSTATUS {
+    let Some((guid, now)) = event_guid_and_sync(event) else {
+        return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: per the contract.
     let device = match unsafe { notify::related_target(file) } {
         Ok(device) => device as *mut DEVICE_OBJECT,
         Err(status) => return status,
     };
-    let notification = TARGET_DEVICE_CUSTOM_NOTIFICATION {
+    let default_notif = TARGET_DEVICE_CUSTOM_NOTIFICATION {
         Version: 1,
         Size: TARGET_DEVICE_CUSTOM_HEADER as u16,
         Event: guid,
@@ -87,16 +133,34 @@ pub unsafe extern "C" fn FsRtlNotifyVolumeEvent(file: *mut FILE_OBJECT, event: u
         NameBufferOffset: -1,
         CustomDataBuffer: [0],
     };
-    // SAFETY: the device is referenced, the structure the routine's own.
+    let notif_ptr = if event_notification.is_null() {
+        &raw const default_notif
+    } else {
+        // SAFETY: caller supplied a writable `TARGET_DEVICE_CUSTOM_NOTIFICATION`.
+        unsafe {
+            (*event_notification).Event = guid;
+        }
+        event_notification.cast_const()
+    };
+    // SAFETY: `device` is referenced and `notif_ptr` is valid.
     unsafe {
         if now {
-            notify::report_target_change(device, &raw const notification);
+            notify::report_target_change(device, notif_ptr);
         } else {
-            notify::IoReportTargetDeviceChangeAsynchronous(device, &raw const notification, 0, 0);
+            notify::IoReportTargetDeviceChangeAsynchronous(device, notif_ptr, 0, 0);
         }
         object::dereference(device.cast());
     }
-    nk_ntabi::status::STATUS_SUCCESS
+    STATUS_SUCCESS
+}
+
+/// [`FsRtlNotifyVolumeEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnotifyvolumeevent).
+///
+/// # Safety
+/// `file` is an open file object on the volume; called at `PASSIVE_LEVEL`.
+pub unsafe extern "C" fn FsRtlNotifyVolumeEvent(file: *mut FILE_OBJECT, event: u32) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { FsRtlNotifyVolumeEventEx(file, event, core::ptr::null_mut()) }
 }
 
 /// [`FsRtlDismountComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtldismountcomplete):

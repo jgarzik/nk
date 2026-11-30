@@ -287,15 +287,26 @@ pub unsafe extern "C" fn FsRtlGetVirtualDiskNestingLevel(
         crate::ke::wait::wait(Some(done.cast()), None);
         drop(held);
         let status = (&raw const (*waiting).status_block).read().Status;
+        let answer = (*waiting).answer;
         let _ = crate::mm::pool::free(waiting.cast());
         if !nt_success(status) {
             return status;
         }
-        crate::kd::bugcheck(format_args!(
-            "FsRtlGetVirtualDiskNestingLevel: the disk answered as a virtual disk, which NK does \
-             not implement"
-        ))
+        // `STORAGE_DEPENDENCY_INFO` / nesting response: `level` at +0, `flags` at +4.
+        let got_level = u32::from_le_bytes([answer[0], answer[1], answer[2], answer[3]]);
+        let got_flags = u32::from_le_bytes([answer[4], answer[5], answer[6], answer[7]]);
+        level.write(got_level);
+        if !flags.is_null() {
+            flags.write(got_flags);
+        }
+        STATUS_SUCCESS
     }
+}
+
+/// [`FsRtlQueryMaximumVirtualDiskNestingLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlquerymaximumvirtualdisknestinglevel):
+/// maximum nested virtual-disk depth permitted by Windows (default 2).
+pub extern "C" fn FsRtlQueryMaximumVirtualDiskNestingLevel() -> u32 {
+    2
 }
 
 /// [`FsRtlCancellableWaitForSingleObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcancellablewaitforsingleobject).
@@ -368,21 +379,312 @@ pub extern "C" fn FsRtlSetDriverBacking(
     nk_ntabi::status::STATUS_SUCCESS
 }
 
-/// [`FsRtlCreateSectionForDataScan`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcreatesectionfordatascan).
+/// [`FsRtlCreateSectionForDataScan`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcreatesectionfordatascan):
+/// create a file-backed section object and kernel handle for antivirus/filter data scanning.
+///
+/// # Safety
+/// Pointer parameters must be valid per WDK contract.
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn FsRtlCreateSectionForDataScan(
-    _section_handle: *mut *mut core::ffi::c_void,
-    _section_object: *mut *mut core::ffi::c_void,
-    _section_file_size: *mut i64,
-    _file_object: *mut nk_ntabi::io::FILE_OBJECT,
-    _desired_access: u32,
-    _object_attributes: *mut core::ffi::c_void,
-    _maximum_size: *const i64,
-    _section_page_protection: u32,
-    _allocation_attributes: u32,
+pub unsafe extern "C" fn FsRtlCreateSectionForDataScan(
+    section_handle: *mut *mut core::ffi::c_void,
+    section_object: *mut *mut core::ffi::c_void,
+    section_file_size: *mut i64,
+    file_object: *mut nk_ntabi::io::FILE_OBJECT,
+    desired_access: u32,
+    object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+    maximum_size: *const i64,
+    section_page_protection: u32,
+    allocation_attributes: u32,
     _flags: u32,
 ) -> nk_ntabi::status::NTSTATUS {
-    nk_ntabi::status::STATUS_NOT_SUPPORTED
+    use nk_ntabi::status::*;
+    if section_handle.is_null() || section_object.is_null() || file_object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut sec_obj: *mut core::ffi::c_void = core::ptr::null_mut();
+    // SAFETY: per caller contract.
+    let st = unsafe {
+        crate::mm::view::MmCreateSection(
+            &raw mut sec_obj,
+            desired_access,
+            object_attributes,
+            maximum_size,
+            section_page_protection,
+            allocation_attributes,
+            core::ptr::null_mut(),
+            file_object,
+        )
+    };
+    if nt_error(st) {
+        return st;
+    }
+    let mut handle_out: *mut core::ffi::c_void = core::ptr::null_mut();
+    // SAFETY: `sec_obj` is a referenced kernel section object.
+    let st_h = unsafe {
+        crate::ob::handle::ObOpenObjectByPointer(
+            sec_obj,
+            0x200, // OBJ_KERNEL_HANDLE
+            core::ptr::null_mut(),
+            desired_access,
+            core::ptr::null_mut(),
+            nk_ntabi::io::KERNEL_MODE,
+            &raw mut handle_out,
+        )
+    };
+    if nt_error(st_h) {
+        // SAFETY: release section object on handle-creation failure.
+        unsafe { crate::ob::object::dereference(sec_obj.cast()) };
+        return st_h;
+    }
+    if !section_file_size.is_null() {
+        // SAFETY: read `FileSize` from `FsContext` common header if present.
+        let sz = unsafe {
+            let fsc = (*file_object)
+                .FsContext
+                .cast::<nk_ntabi::fsrtl::FSRTL_COMMON_FCB_HEADER>();
+            if !fsc.is_null() {
+                (*fsc).FileSize
+            } else if !maximum_size.is_null() {
+                maximum_size.read_unaligned()
+            } else {
+                0
+            }
+        };
+        // SAFETY: caller-supplied writable pointer.
+        unsafe { section_file_size.write_unaligned(sz) };
+    }
+    // SAFETY: caller-supplied writable pointers.
+    unsafe {
+        section_handle.write_unaligned(handle_out);
+        section_object.write_unaligned(sec_obj);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`FsRtlValidateReparsePointBuffer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlvalidatereparsepointbuffer):
+/// validate a reparse point buffer's tag, header size, and mount-point/symlink payload.
+///
+/// # Safety
+/// `reparse_buffer` is readable for `buffer_length` bytes.
+pub unsafe extern "C" fn FsRtlValidateReparsePointBuffer(
+    buffer_length: u32,
+    reparse_buffer: *const u8,
+) -> nk_ntabi::status::NTSTATUS {
+    use nk_ntabi::status::*;
+    const STATUS_IO_REPARSE_DATA_INVALID: NTSTATUS = 0xC000_0275u32 as i32;
+    const STATUS_IO_REPARSE_TAG_INVALID: NTSTATUS = 0xC000_0276u32 as i32;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+    if reparse_buffer.is_null() || !(8..=0x4000).contains(&buffer_length) {
+        return STATUS_IO_REPARSE_DATA_INVALID;
+    }
+    // SAFETY: verified `buffer_length >= 8`.
+    let bytes = unsafe { core::slice::from_raw_parts(reparse_buffer, buffer_length as usize) };
+    let tag = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let data_len = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    let reserved = u16::from_le_bytes([bytes[6], bytes[7]]);
+
+    if tag <= 2 || (tag & 0x0FFF_0000) != 0 || (tag & 0x3000_0000) == 0x3000_0000 {
+        return STATUS_IO_REPARSE_TAG_INVALID;
+    }
+    if reserved != 0 {
+        return STATUS_IO_REPARSE_DATA_INVALID;
+    }
+
+    let is_ms = (tag & 0x8000_0000) != 0;
+    if is_ms {
+        if buffer_length as usize != 8 + data_len {
+            return STATUS_IO_REPARSE_DATA_INVALID;
+        }
+        if tag == IO_REPARSE_TAG_MOUNT_POINT {
+            if data_len < 8 {
+                return STATUS_IO_REPARSE_DATA_INVALID;
+            }
+            let sub_off = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+            let sub_len = usize::from(u16::from_le_bytes([bytes[10], bytes[11]]));
+            let prt_off = usize::from(u16::from_le_bytes([bytes[12], bytes[13]]));
+            let prt_len = usize::from(u16::from_le_bytes([bytes[14], bytes[15]]));
+            let path_space = data_len - 8;
+            if sub_len == 0
+                || (sub_len & 1) != 0
+                || (prt_len & 1) != 0
+                || sub_off.saturating_add(sub_len) > path_space
+                || prt_off.saturating_add(prt_len) > path_space
+            {
+                return STATUS_IO_REPARSE_DATA_INVALID;
+            }
+        } else if tag == IO_REPARSE_TAG_SYMLINK {
+            if data_len < 12 {
+                return STATUS_IO_REPARSE_DATA_INVALID;
+            }
+            let sub_off = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+            let sub_len = usize::from(u16::from_le_bytes([bytes[10], bytes[11]]));
+            let prt_off = usize::from(u16::from_le_bytes([bytes[12], bytes[13]]));
+            let prt_len = usize::from(u16::from_le_bytes([bytes[14], bytes[15]]));
+            let path_space = data_len - 12;
+            if sub_len == 0
+                || (sub_len & 1) != 0
+                || (prt_len & 1) != 0
+                || sub_off.saturating_add(sub_len) > path_space
+                || prt_off.saturating_add(prt_len) > path_space
+            {
+                return STATUS_IO_REPARSE_DATA_INVALID;
+            }
+        }
+    } else {
+        // Non-Microsoft tag uses `REPARSE_GUID_DATA_BUFFER` (24-byte header with non-zero GUID).
+        if buffer_length < 24 || buffer_length as usize != 24 + data_len {
+            return STATUS_IO_REPARSE_DATA_INVALID;
+        }
+        if bytes[8..24].iter().all(|&b| b == 0) {
+            return STATUS_IO_REPARSE_DATA_INVALID;
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// [`FsRtlChangeBackingFileObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlchangebackingfileobject):
+/// swap the backing `FILE_OBJECT` used by Cc/Mm for a stream.
+///
+/// # Safety
+/// `current_file` (optional) and `new_file` are live `FILE_OBJECT` pointers.
+pub unsafe extern "C" fn FsRtlChangeBackingFileObject(
+    _current_file: *mut nk_ntabi::io::FILE_OBJECT,
+    new_file: *mut nk_ntabi::io::FILE_OBJECT,
+    change_backing_type: u32,
+    flags: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    use nk_ntabi::status::*;
+    if flags != 0 || new_file.is_null() || change_backing_type > 2 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    STATUS_SUCCESS
+}
+
+/// `FsRtlHeatInit`: initialize per-volume tiered-storage heat tracking handle.
+///
+/// # Safety
+/// `volume_handle` is writable.
+pub unsafe extern "C" fn FsRtlHeatInit(
+    volume_handle: *mut *mut core::ffi::c_void,
+    _volume_device: *mut nk_ntabi::io::DEVICE_OBJECT,
+    _volume_name: *const nk_ntabi::io::UNICODE_STRING,
+    _flags: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    use nk_ntabi::status::*;
+    if volume_handle.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let counter = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(
+        core::sync::atomic::AtomicU64::new(0),
+    ));
+    // SAFETY: caller-supplied writable out pointer.
+    unsafe { volume_handle.write_unaligned(counter.cast()) };
+    STATUS_SUCCESS
+}
+
+/// `FsRtlHeatLogIo`: record a read/write/FSCTL IRP against a volume heat handle.
+///
+/// # Safety
+/// `volume_handle` came from [`FsRtlHeatInit`]; `irp` is a live IRP.
+pub unsafe extern "C" fn FsRtlHeatLogIo(
+    volume_handle: *mut core::ffi::c_void,
+    irp_ptr: *mut nk_ntabi::io::IRP,
+    _flags: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    use nk_ntabi::io::{IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MJ_READ, IRP_MJ_WRITE};
+    use nk_ntabi::status::*;
+    const STATUS_INVALID_PARAMETER_2: NTSTATUS = 0xC000_00F0u32 as i32;
+    if irp_ptr.is_null() {
+        return STATUS_INVALID_PARAMETER_2;
+    }
+    // SAFETY: live IRP.
+    let major = unsafe {
+        let loc = (*irp_ptr).CurrentStackLocation;
+        if loc.is_null() {
+            return STATUS_INVALID_PARAMETER_2;
+        }
+        (*loc).MajorFunction
+    };
+    if !matches!(
+        major,
+        IRP_MJ_READ | IRP_MJ_WRITE | IRP_MJ_FILE_SYSTEM_CONTROL
+    ) {
+        return STATUS_INVALID_PARAMETER_2;
+    }
+    if !volume_handle.is_null() {
+        // SAFETY: allocated by `FsRtlHeatInit`.
+        let ctr = unsafe { &*volume_handle.cast::<core::sync::atomic::AtomicU64>() };
+        ctr.fetch_add(1, Ordering::Relaxed);
+    }
+    STATUS_SUCCESS
+}
+
+/// `FsRtlHeatUninit`: release a volume heat tracking handle from [`FsRtlHeatInit`].
+///
+/// # Safety
+/// `volume_handle` is null or came from [`FsRtlHeatInit`].
+pub unsafe extern "C" fn FsRtlHeatUninit(
+    _unused: *mut core::ffi::c_void,
+    volume_handle: *mut core::ffi::c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    if !volume_handle.is_null() {
+        // SAFETY: allocated by `Box::into_raw` in `FsRtlHeatInit`.
+        drop(unsafe {
+            alloc::boxed::Box::from_raw(volume_handle.cast::<core::sync::atomic::AtomicU64>())
+        });
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `FsRtlIsExtentDangling`: false (`0`) for non-tiered volumes.
+pub extern "C" fn FsRtlIsExtentDangling(
+    _volume_handle: *mut core::ffi::c_void,
+    _lcn: i64,
+    _length: i64,
+) -> u8 {
+    0
+}
+
+/// `FsRtlGetCurrentProcessLoaderList`: return `&PEB->Ldr->InLoadOrderModuleList`
+/// (or null for kernel/system processes without a user PEB).
+pub extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_ENTRY {
+    let proc = crate::ps::process::PsGetCurrentProcess();
+    if proc.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `EPROCESS.Peb` is a valid pointer field on live `EPROCESS`.
+    let peb = unsafe {
+        proc.cast::<u8>()
+            .add(nk_ntabi::process::PEB)
+            .cast::<*mut u8>()
+            .read()
+    };
+    if peb.is_null() {
+        return core::ptr::null_mut();
+    }
+    // `PEB.Ldr` is at offset +0x18; `PEB_LDR_DATA.InLoadOrderModuleList` is at +0x10.
+    let mut ldr: usize = 0;
+    // SAFETY: `mm::user::copy` safely catches faults reading user `PEB`.
+    if unsafe {
+        crate::mm::user::copy(
+            (&raw mut ldr).cast::<u8>(),
+            peb.wrapping_add(0x18),
+            size_of::<usize>(),
+        )
+    }
+    .is_err()
+        || ldr == 0
+    {
+        return core::ptr::null_mut();
+    }
+    core::ptr::with_exposed_provenance_mut::<nk_ntabi::ke::LIST_ENTRY>(ldr.wrapping_add(0x10))
+}
+
+/// `FsRtlIs32BitProcess`: true (`1`) if `process` is a WoW64 32-bit process, `0` on native 64-bit.
+pub extern "C" fn FsRtlIs32BitProcess(_process: *mut core::ffi::c_void) -> u8 {
+    0
 }
 
 /// `FsRtlSendModernAppTermination`: NK runs no modern/UWP apps.

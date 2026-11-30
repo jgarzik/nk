@@ -23,6 +23,9 @@ const ECP_HEADER_SIGNATURE: u32 = u32::from_le_bytes(*b"HpcE");
 const ECP_FLAG_ACKNOWLEDGED: u32 = 0x1;
 const ECP_FLAG_USER_MODE: u32 = 0x2;
 const ECP_FLAG_INSERTED: u32 = 0x4;
+/// Caller-allocated (e.g. stack-backed) ECP initialized via
+/// `FsRtlInitializeExtraCreateParameter`; must not be passed to `pool::free`.
+const ECP_FLAG_CALLER_OWNED: u32 = 0x8000_0000;
 
 /// `IRP_CREATE_OPERATION` in `IRP.Flags`.
 const IRP_CREATE_OPERATION: u32 = 0x80;
@@ -33,19 +36,28 @@ const FSRTL_ECP_LOOKASIDE_FLAG_NONPAGED_POOL: u32 = 0x2;
 /// `PFSRTL_EXTRA_CREATE_PARAMETER_CLEANUP_CALLBACK`.
 pub type EcpCleanupCallback = unsafe extern "C" fn(*mut c_void, *const GUID);
 
-/// Internal header placed directly before every ECP context buffer.
-#[repr(C, align(16))]
-struct EcpHeader {
+/// Internal header (`0x48` bytes, matching Win10 `ntoskrnl.exe` `ECP_HEADER`
+/// layout) placed directly before every ECP context buffer.
+#[repr(C)]
+pub struct EcpHeader {
     signature: u32,
-    flags: u32,
+    _pad0: u32,
     list_entry: LIST_ENTRY,
     ecp_type: GUID,
     cleanup: Option<EcpCleanupCallback>,
+    flags: u32,
     size: u32,
-    _pad: u32,
+    list_allocated_from: *mut c_void,
+    reserved: *mut c_void,
 }
 
-const _: () = assert!(size_of::<EcpHeader>() % 16 == 0);
+const _: () = assert!(size_of::<EcpHeader>() == 0x48);
+const _: () = assert!(offset_of!(EcpHeader, list_entry) == 0x08);
+const _: () = assert!(offset_of!(EcpHeader, ecp_type) == 0x18);
+const _: () = assert!(offset_of!(EcpHeader, cleanup) == 0x28);
+const _: () = assert!(offset_of!(EcpHeader, flags) == 0x30);
+const _: () = assert!(offset_of!(EcpHeader, size) == 0x34);
+const _: () = assert!(offset_of!(EcpHeader, list_allocated_from) == 0x38);
 
 /// Convert a driver-visible ECP context pointer back to its [`EcpHeader`].
 fn header_of(ctx: *const c_void) -> *mut EcpHeader {
@@ -154,19 +166,82 @@ pub unsafe extern "C" fn FsRtlAllocateExtraCreateParameter(
         let guid = ecp_type.read_unaligned();
         raw.write(EcpHeader {
             signature: ECP_HEADER_SIGNATURE,
-            flags: 0,
+            _pad0: 0,
             list_entry: LIST_ENTRY {
                 Flink: core::ptr::null_mut(),
                 Blink: core::ptr::null_mut(),
             },
             ecp_type: guid,
             cleanup: cleanup_callback,
+            flags: 0,
             size: size_of_context,
-            _pad: 0,
+            list_allocated_from: core::ptr::null_mut(),
+            reserved: core::ptr::null_mut(),
         });
         ecp_context.write_unaligned(context_of(raw));
     }
     STATUS_SUCCESS
+}
+
+/// `FsRtlInitializeExtraCreateParameterList`: initialize caller-allocated
+/// `ECP_LIST` storage (ABI verified against Win10 `ntoskrnl.exe`).
+///
+/// # Safety
+/// `ecp_list` is null or writable `ECP_LIST` storage.
+pub unsafe extern "C" fn FsRtlInitializeExtraCreateParameterList(
+    ecp_list: *mut ECP_LIST,
+) -> NTSTATUS {
+    if ecp_list.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        (&raw mut (*ecp_list).Signature).write(ECP_LIST_SIGNATURE);
+        (&raw mut (*ecp_list).Flags).write(0);
+        let head = &raw mut (*ecp_list).EcpList;
+        head.write(LIST_ENTRY {
+            Flink: head,
+            Blink: head,
+        });
+    }
+    STATUS_SUCCESS
+}
+
+/// `FsRtlInitializeExtraCreateParameter`: initialize a caller-allocated
+/// `0x48`-byte `ECP_HEADER` immediately preceding a caller's ECP context
+/// (ABI verified against Win10 `ntoskrnl.exe`, used by `clfs.sys`).
+///
+/// # Safety
+/// `ecp` points to writable `0x48`-byte `EcpHeader` storage; `ecp_type` is readable.
+pub unsafe extern "C" fn FsRtlInitializeExtraCreateParameter(
+    ecp: *mut EcpHeader,
+    flags: u32,
+    cleanup_callback: Option<EcpCleanupCallback>,
+    size_of_context: u32,
+    ecp_type: *const GUID,
+    list_allocated_from: *mut c_void,
+) {
+    if ecp.is_null() || ecp_type.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let guid = ecp_type.read_unaligned();
+        ecp.write(EcpHeader {
+            signature: ECP_HEADER_SIGNATURE,
+            _pad0: 0,
+            list_entry: LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+            ecp_type: guid,
+            cleanup: cleanup_callback,
+            flags: flags | ECP_FLAG_CALLER_OWNED,
+            size: size_of_context,
+            list_allocated_from,
+            reserved: core::ptr::null_mut(),
+        });
+    }
 }
 
 /// [`FsRtlFreeExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfreeextracreateparameter).
@@ -181,11 +256,14 @@ pub unsafe extern "C" fn FsRtlFreeExtraCreateParameter(ecp_context: *mut c_void)
     let hdr = header_of(ecp_context);
     // SAFETY: per the contract.
     unsafe {
+        let caller_owned = ((*hdr).flags & ECP_FLAG_CALLER_OWNED) != 0;
         if let Some(cb) = (*hdr).cleanup {
             let guid = (*hdr).ecp_type;
             cb(ecp_context, &raw const guid);
         }
-        let _ = pool::free(hdr.cast());
+        if !caller_owned {
+            let _ = pool::free(hdr.cast());
+        }
     }
 }
 

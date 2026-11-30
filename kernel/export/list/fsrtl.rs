@@ -9,16 +9,30 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, fsrtl::fastio::FsRtlCopyRead),
     export!(Implemented, fsrtl::fastio::FsRtlCopyWrite),
     export!(Implemented, fsrtl::fastio::FsRtlMdlRead),
+    export!(Implemented, fsrtl::fastio::FsRtlMdlReadEx),
     export!(Implemented, fsrtl::fastio::FsRtlMdlReadComplete),
     export!(Implemented, fsrtl::fastio::FsRtlMdlReadDev),
     export!(Implemented, fsrtl::fastio::FsRtlMdlReadCompleteDev),
     export!(Implemented, fsrtl::fastio::FsRtlPrepareMdlWriteDev),
+    export!(Implemented, fsrtl::fastio::FsRtlPrepareMdlWriteEx),
+    export!(Implemented, fsrtl::fastio::FsRtlIncrementCcFastMdlReadWait),
+    export!(Implemented, fsrtl::fastio::FsRtlIncrementCcFastReadNoWait),
+    export!(
+        Implemented,
+        fsrtl::fastio::FsRtlIncrementCcFastReadNotPossible
+    ),
+    export!(
+        Implemented,
+        fsrtl::fastio::FsRtlIncrementCcFastReadResourceMiss
+    ),
+    export!(Implemented, fsrtl::fastio::FsRtlIncrementCcFastReadWait),
     export_entry!(
         Implemented,
         "FsRtlMdlWriteCompleteDev",
         arch::seh::nk_entry_FsRtlMdlWriteCompleteDev
     ),
-    export!(Partial, fsrtl::FsRtlGetVirtualDiskNestingLevel),
+    export!(Implemented, fsrtl::FsRtlGetVirtualDiskNestingLevel),
+    export!(Implemented, fsrtl::FsRtlQueryMaximumVirtualDiskNestingLevel),
     export!(Implemented, fsrtl::FsRtlTeardownPerStreamContexts),
     export!(
         Implemented,
@@ -81,8 +95,9 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, fsrtl::name::FsRtlDissectName),
     export!(Implemented, fsrtl::name::FsRtlAreNamesEqual),
     export!(Implemented, fsrtl::name::FsRtlDoesNameContainWildCards),
-    export!(Partial, fsrtl::name::FsRtlIsFatDbcsLegal),
+    export!(Implemented, fsrtl::name::FsRtlIsFatDbcsLegal),
     export!(Implemented, fsrtl::name::FsRtlIsDbcsInExpression),
+    export!(Implemented, fsrtl::name::FsRtlIsNameInUnUpcasedExpression),
     export!(Implemented, fsrtl::lock::FsRtlInitializeFileLock),
     export!(Implemented, fsrtl::lock::FsRtlUninitializeFileLock),
     export!(Implemented, fsrtl::lock::FsRtlProcessFileLock),
@@ -132,11 +147,15 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, fsrtl::tunnel::FsRtlInitializeTunnelCache),
     export!(Implemented, fsrtl::tunnel::FsRtlDeleteTunnelCache),
     export!(Implemented, fsrtl::tunnel::FsRtlAddToTunnelCache),
+    export!(Implemented, fsrtl::tunnel::FsRtlAddToTunnelCacheEx),
     export!(Implemented, fsrtl::tunnel::FsRtlFindInTunnelCache),
+    export!(Implemented, fsrtl::tunnel::FsRtlFindInTunnelCacheEx),
     export!(Implemented, fsrtl::tunnel::FsRtlDeleteKeyFromTunnelCache),
-    export!(Partial, fsrtl::volume::FsRtlNotifyVolumeEvent),
+    export!(Implemented, fsrtl::volume::FsRtlNotifyVolumeEvent),
+    export!(Implemented, fsrtl::volume::FsRtlNotifyVolumeEventEx),
     export!(Implemented, fsrtl::volume::FsRtlDismountComplete),
     export!(Implemented, fsrtl::device::FsRtlVolumeDeviceToCorrelationId),
+    export!(Implemented, fsrtl::device::FsRtlGetSectorSizeInformation),
     export!(Implemented, fsrtl::device::FsRtlGetEcpListFromIrp),
     export!(
         Implemented,
@@ -151,8 +170,13 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         Implemented,
         fsrtl::ecp::FsRtlAllocateExtraCreateParameterList
     ),
+    export!(
+        Implemented,
+        fsrtl::ecp::FsRtlInitializeExtraCreateParameterList
+    ),
     export!(Implemented, fsrtl::ecp::FsRtlFreeExtraCreateParameterList),
     export!(Implemented, fsrtl::ecp::FsRtlAllocateExtraCreateParameter),
+    export!(Implemented, fsrtl::ecp::FsRtlInitializeExtraCreateParameter),
     export!(Implemented, fsrtl::ecp::FsRtlFreeExtraCreateParameter),
     export!(Implemented, fsrtl::ecp::FsRtlInsertExtraCreateParameter),
     export!(Implemented, fsrtl::ecp::FsRtlFindExtraCreateParameter),
@@ -184,6 +208,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, fsrtl::context::FsRtlInsertPerFileContext),
     export!(Implemented, fsrtl::context::FsRtlLookupPerFileContext),
     export!(Implemented, fsrtl::context::FsRtlRemovePerFileContext),
+    export!(Implemented, fsrtl::context::FsRtlTeardownPerFileContexts),
     export!(Implemented, fsrtl::context::FsRtlInsertPerFileObjectContext),
     export!(Implemented, fsrtl::context::FsRtlLookupPerFileObjectContext),
     export!(Implemented, fsrtl::context::FsRtlRemovePerFileObjectContext),
@@ -205,6 +230,14 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         fsrtl::FsRtlIsNonEmptyDirectoryReparsePointAllowed
     ),
     export!(Implemented, fsrtl::FsRtlSetDriverBacking),
-    export!(Partial, fsrtl::FsRtlCreateSectionForDataScan),
+    export!(Implemented, fsrtl::FsRtlCreateSectionForDataScan),
+    export!(Implemented, fsrtl::FsRtlValidateReparsePointBuffer),
+    export!(Implemented, fsrtl::FsRtlChangeBackingFileObject),
+    export!(Implemented, fsrtl::FsRtlHeatInit),
+    export!(Implemented, fsrtl::FsRtlHeatLogIo),
+    export!(Implemented, fsrtl::FsRtlHeatUninit),
+    export!(Implemented, fsrtl::FsRtlIsExtentDangling),
+    export!(Implemented, fsrtl::FsRtlGetCurrentProcessLoaderList),
+    export!(Implemented, fsrtl::FsRtlIs32BitProcess),
     export!(Implemented, fsrtl::FsRtlSendModernAppTermination),
 ];
