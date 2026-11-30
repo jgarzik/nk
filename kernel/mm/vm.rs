@@ -1630,6 +1630,14 @@ pub unsafe extern "C" fn NtUnlockVirtualMemory(
     unsafe { lock_or_unlock_range(process_handle, base_address, region_size, map_type, false) }
 }
 
+/// Software-available PTE bit 56 on arm64 marking a clean writable page in a
+/// `MEM_WRITE_WATCH` VAD that has been hardware write-protected (`AP_RO`) so
+/// the next write faults and records the page in `AddressSpaceInner::write_watch`.
+#[cfg(target_arch = "aarch64")]
+const ARM64_WW_BIT: u64 = 1 << 56;
+#[cfg(target_arch = "aarch64")]
+const ARM64_AP_RO: u64 = 1 << 7;
+
 /// [`NtGetWriteWatch`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-getwritewatch):
 /// retrieve the addresses of pages written in a `MEM_WRITE_WATCH` private region
 /// since allocation or last reset, optionally resetting the watch state.
@@ -1689,11 +1697,13 @@ pub unsafe extern "C" fn NtGetWriteWatch(
         if end > vad.end || !vad.write_watch {
             return STATUS_INVALID_PARAMETER;
         }
-        // Harvest hardware Dirty bits across `[start, end)` and clear them on reset.
+        // Harvest hardware Dirty bits (x86-64) or re-arm software write-watch
+        // write-protection (arm64) across `[start, end)` on reset.
         let mut va = start;
         let mut flushed = false;
         while va < end {
             let pte = space.read_pte(va);
+            #[cfg(target_arch = "x86_64")]
             if arch_pt.present(pte) && arch_pt.dirty(pte) {
                 inner.record_write_watch(vad.start, va);
                 if reset {
@@ -1703,6 +1713,11 @@ pub unsafe extern "C" fn NtGetWriteWatch(
                         flushed = true;
                     }
                 }
+            }
+            #[cfg(target_arch = "aarch64")]
+            if reset && arch_pt.present(pte) && arch_pt.writable(pte) {
+                let _ = space.write_pte(va, pte | ARM64_AP_RO | ARM64_WW_BIT);
+                flushed = true;
             }
             va += PAGE_SIZE as u64;
         }
@@ -1790,12 +1805,18 @@ pub extern "C" fn NtResetWriteWatch(
     let mut flushed = false;
     while va < end {
         let pte = space.read_pte(va);
+        #[cfg(target_arch = "x86_64")]
         if arch_pt.present(pte) && arch_pt.dirty(pte) {
             let clear_bits = pte ^ arch_pt.clean(pte);
             if clear_bits != 0 {
                 let _ = space.fetch_and_pte(va, !clear_bits);
                 flushed = true;
             }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if arch_pt.present(pte) && arch_pt.writable(pte) {
+            let _ = space.write_pte(va, pte | ARM64_AP_RO | ARM64_WW_BIT);
+            flushed = true;
         }
         va += PAGE_SIZE as u64;
     }
@@ -2321,6 +2342,18 @@ fn resolve_in_space(
             Access::Execute => executable,
         };
         if already_ok {
+            if access == Access::Write && vad.write_watch {
+                inner.record_write_watch(vad.start, page);
+            }
+            return UserFault::Resolved;
+        }
+        // Software write-watch trap on arm64: clean writable page in a
+        // `MEM_WRITE_WATCH` VAD was write-protected with `ARM64_AP_RO | ARM64_WW_BIT`.
+        #[cfg(target_arch = "aarch64")]
+        if access == Access::Write && !writable && vad.write_watch && (raw & ARM64_WW_BIT) != 0 {
+            let _ = space.fetch_and_pte(page, !(ARM64_AP_RO | ARM64_WW_BIT));
+            arch::flush_tlb_page(page);
+            inner.record_write_watch(vad.start, page);
             return UserFault::Resolved;
         }
         // Copy-on-Write break on write fault to a COW-marked valid page.
@@ -2412,6 +2445,17 @@ fn resolve_in_space(
                 free_frames(pa, 1);
                 return UserFault::AccessViolation;
             };
+            #[cfg(target_arch = "aarch64")]
+            let new_pte = if vad.write_watch && hw_prot.write && access != Access::Write {
+                let ro = nk_mm::pt::Prot {
+                    write: false,
+                    ..hw_prot
+                };
+                valid_user_pte(pa, ro, cow) | ARM64_WW_BIT
+            } else {
+                valid_user_pte(pa, hw_prot, cow)
+            };
+            #[cfg(not(target_arch = "aarch64"))]
             let new_pte = valid_user_pte(pa, hw_prot, cow);
             if space.write_pte(page, new_pte).is_err() {
                 free_frames(pa, 1);

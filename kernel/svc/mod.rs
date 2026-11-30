@@ -1117,11 +1117,11 @@ register_services! {
         handle: *mut c_void,
     );
     unsafe Implemented, NtContinue => crate::arch::NtContinue, ZwContinue(
-        context_record: *const nk_ntabi::seh::x64::CONTEXT,
+        context_record: *const crate::arch::seh::Context,
         test_alert: u8,
     );
     unsafe Implemented, NtContinueEx => crate::arch::NtContinueEx, ZwContinueEx(
-        context_record: *const nk_ntabi::seh::x64::CONTEXT,
+        context_record: *const crate::arch::seh::Context,
         continue_argument: *const c_void,
     );
     unsafe Partial, NtCreateThreadEx => crate::ps::info::NtCreateThreadEx, ZwCreateThreadEx(
@@ -1197,7 +1197,7 @@ register_services! {
     );
     unsafe Implemented, NtRaiseException => crate::arch::NtRaiseException, ZwRaiseException(
         exception_record: *const nk_ntabi::seh::EXCEPTION_RECORD,
-        context_record: *const nk_ntabi::seh::x64::CONTEXT,
+        context_record: *const crate::arch::seh::Context,
         first_chance: u8,
     );
     unsafe Implemented, NtCallbackReturn => crate::arch::NtCallbackReturn, ZwCallbackReturn(

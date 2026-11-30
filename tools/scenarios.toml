@@ -1523,6 +1523,13 @@ cmdline = "test=user.svc_trap"
 expect = "bugcheck"
 match = "BUGCHECK: NtAddAtom: NK does not implement this service"
 
+[aarch64-neg-svc-trap]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=user.svc_trap"
+expect = "bugcheck"
+match = "BUGCHECK: NtAddAtom: NK does not implement this service"
+
 # Phase 6 low-memory proof: 72 MiB RW + RO mapped data-file views backed by
 # \Device\NkFsLarge inside a memory-constrained VM prove working-set trimming,
 # mapped-page writer flushing without explicit NtFlushVirtualMemory, and

@@ -39,11 +39,15 @@ const _: () = assert!(size_of::<Frame>() == 816);
 const _: () = assert!(core::mem::offset_of!(Frame, q) == 256);
 const _: () = assert!(core::mem::offset_of!(Frame, sp) == 768);
 
-/// Exception classes (ESR_EL1 bits 31:26): an instruction the processor
-/// does not know; an instruction fetch and a data access that faulted,
-/// taken from this exception level; a `brk` instruction.
+/// Exception classes (ESR_EL1 bits 31:26): unknown/privileged instruction,
+/// `svc` from AArch64 EL0, trapped MSR/MRS system instruction, instruction/data
+/// aborts from EL0 and EL1, and `brk`.
 const EC_UNKNOWN: u64 = 0x00;
+const EC_SVC64: u64 = 0x15;
+const EC_SYSREG: u64 = 0x18;
+const EC_INSTRUCTION_ABORT_LOWER: u64 = 0x20;
 const EC_INSTRUCTION_ABORT: u64 = 0x21;
+const EC_DATA_ABORT_LOWER: u64 = 0x24;
 const EC_DATA_ABORT: u64 = 0x25;
 const EC_BRK: u64 = 0x3C;
 /// ESR_EL1 of an abort: bits 5:0 say why, and below this value the page
@@ -370,7 +374,13 @@ nk_trap_common:
     .seh_save_fplr 232
     add x11, sp, #768
     .seh_nop
-    add x9, sp, #816
+    tst x10, #0xf
+    .seh_nop
+    mrs x9, sp_el0
+    .seh_nop
+    add x12, sp, #816
+    .seh_nop
+    csel x9, x9, x12, eq
     .seh_nop
     mrs x10, elr_el1
     .seh_nop
@@ -421,6 +431,7 @@ nk_trap_common:
     stp x9, x10, [x11, #32]
     .seh_nop
     .seh_endprologue
+    mrs x18, tpidr_el1
     msr fpcr, xzr
     mov x0, sp
     bl {handler}
@@ -449,6 +460,8 @@ nk_trap_common:
     msr elr_el1, x9
     msr spsr_el1, x10
     ldr x30, [sp, #240]
+    tst x10, #0xf
+    b.eq 2f
     ldp x0, x1, [sp, #0]
     ldp x2, x3, [sp, #16]
     ldp x4, x5, [sp, #32]
@@ -479,6 +492,28 @@ nk_trap_common:
     str x28, [x29, #-8]
     mov sp, x29
     ldp x28, x29, [sp, #-16]
+    eret
+2:
+    // Returning to EL0: restore SP_EL0 from frame.sp, user x18 (TEB) from
+    // frame.x[18], and pop the 816-byte trap frame off SP_EL1.
+    ldr x9, [sp, #768]
+    msr sp_el0, x9
+    ldp x0, x1, [sp, #0]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldp x18, x19, [sp, #144]
+    ldp x20, x21, [sp, #160]
+    ldp x22, x23, [sp, #176]
+    ldp x24, x25, [sp, #192]
+    ldp x26, x27, [sp, #208]
+    ldp x28, x29, [sp, #224]
+    add sp, sp, #816
     eret
     .seh_endproc
 
@@ -723,8 +758,115 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
         ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, STATUS_ACCESS_VIOLATION, STATUS_BREAKPOINT,
         STATUS_ILLEGAL_INSTRUCTION, STATUS_IN_PAGE_ERROR, STATUS_INTEGER_DIVIDE_BY_ZERO,
     };
+    use nk_ntabi::status::STATUS_PRIVILEGED_INSTRUCTION;
+    let from_user = frame.spsr & SPSR_M == 0;
     // Vectors come in fours: synchronous, IRQ, FIQ, SError.
     let class = (vector & 3 == 0).then_some(frame.esr >> 26);
+
+    if vector & 3 == 1 {
+        return super::gic::interrupt();
+    }
+
+    // EL0 synchronous traps: `svc` system calls and user-mode exceptions.
+    if from_user {
+        if class == Some(EC_SVC64) {
+            super::enable_interrupts();
+            super::user::syscall_dispatch(frame);
+            super::disable_interrupts();
+            return;
+        }
+        let brk = (class == Some(EC_BRK)).then_some(frame.esr & 0xFFFF);
+        match class {
+            Some(abort @ (EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER))
+                if frame.esr & ABORT_STATUS < ABORT_BY_TABLES =>
+            {
+                let access = match abort {
+                    EC_INSTRUCTION_ABORT_LOWER => ACCESS_EXECUTE,
+                    _ if frame.esr & ABORT_WRITE != 0 => ACCESS_WRITE,
+                    _ => ACCESS_READ,
+                };
+                match crate::mm::fault::page_fault(
+                    frame.far,
+                    access,
+                    true,
+                    frame.spsr & SPSR_I == 0,
+                ) {
+                    Some(Ok(())) => return,
+                    Some(Err(status)) => {
+                        super::enable_interrupts();
+                        super::user::handle_user_exception(
+                            frame,
+                            STATUS_IN_PAGE_ERROR,
+                            &[access, frame.far, u64::from(status as u32)],
+                        );
+                        super::disable_interrupts();
+                        return;
+                    }
+                    None => {
+                        super::enable_interrupts();
+                        super::user::handle_user_exception(
+                            frame,
+                            STATUS_ACCESS_VIOLATION,
+                            &[access, frame.far],
+                        );
+                        super::disable_interrupts();
+                        return;
+                    }
+                }
+            }
+            Some(EC_SYSREG) => {
+                super::enable_interrupts();
+                super::user::handle_user_exception(
+                    frame,
+                    STATUS_PRIVILEGED_INSTRUCTION as u32,
+                    &[],
+                );
+                super::disable_interrupts();
+                return;
+            }
+            Some(EC_UNKNOWN) => {
+                super::enable_interrupts();
+                // Distinguish privileged EL1 system instructions (MSR/MRS, 0xD5xx_xxxx)
+                // from genuinely undefined opcodes.
+                let mut insn = 0u32;
+                // SAFETY: `mm::user::copy` fault-protects the read from user PC.
+                let code = if unsafe {
+                    crate::mm::user::copy(
+                        (&raw mut insn).cast::<u8>(),
+                        core::ptr::with_exposed_provenance(frame.elr as usize),
+                        4,
+                    )
+                    .is_ok()
+                } && (insn & 0xFFC0_0000) == 0xD500_0000
+                {
+                    STATUS_PRIVILEGED_INSTRUCTION as u32
+                } else {
+                    STATUS_ILLEGAL_INSTRUCTION
+                };
+                super::user::handle_user_exception(frame, code, &[]);
+                super::disable_interrupts();
+                return;
+            }
+            Some(EC_BRK) => {
+                super::enable_interrupts();
+                let code = match brk {
+                    Some(BRK_DIVIDE_BY_ZERO) => STATUS_INTEGER_DIVIDE_BY_ZERO,
+                    Some(BRK_FAST_FAIL) => 0xC000_0409,
+                    _ => STATUS_BREAKPOINT,
+                };
+                super::user::handle_user_exception(frame, code, &[0]);
+                super::disable_interrupts();
+                return;
+            }
+            _ => {
+                super::enable_interrupts();
+                super::user::handle_user_exception(frame, STATUS_ILLEGAL_INSTRUCTION, &[]);
+                super::disable_interrupts();
+                return;
+            }
+        }
+    }
+
     let brk = (class == Some(EC_BRK)).then_some(frame.esr & 0xFFFF);
     if brk == Some(BRK_BREAKPOINT) {
         if crate::kd::breakpoint(frame.elr) {
@@ -740,9 +882,6 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
             return;
         }
         return deliver(frame, STATUS_BREAKPOINT, &[0]);
-    }
-    if vector & 3 == 1 {
-        return super::gic::interrupt();
     }
     let mut stop = None;
     match class {
