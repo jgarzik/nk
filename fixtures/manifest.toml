@@ -2433,3 +2433,12 @@ status = "microsoft-inbox"
 kind = "user"
 boot = false
 note = "kbdus.dll (Windows 10 22H2), US English Keyboard Layout"
+
+[[fixture]]
+name = "kdcom"
+arch = "x86_64"
+file = "kdcom.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/kdcom.dll/4A2C3F8Ce000/kdcom.dll"
+sha256 = "65a2794d12aceeb14cbc6bafab6328d5f174b34d2e29ab20bdb194c3594a901c"
+status = "microsoft-inbox"
+note = "kdcom.dll 10.0.19041.1, Serial Kernel Debugger Transport DLL"

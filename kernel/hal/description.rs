@@ -186,5 +186,82 @@ pub fn test() -> Result<(), &'static str> {
     if identifier != wide("PCI") || data != description::empty_bus(5) {
         return Err("the PCI key does not describe an undescribed PCI bus");
     }
+    // Exercise `KeFindConfigurationEntry` on a synthetic 2-node tree and null.
+    // SAFETY: stack-allocated nodes live for the duration of the search.
+    unsafe {
+        if !KeFindConfigurationEntry(core::ptr::null_mut(), 1, 2, core::ptr::null()).is_null() {
+            return Err("KeFindConfigurationEntry(null) returned non-null");
+        }
+        let mut child = core::mem::zeroed::<nk_ntabi::ke::CONFIGURATION_COMPONENT_DATA>();
+        let mut sibling = core::mem::zeroed::<nk_ntabi::ke::CONFIGURATION_COMPONENT_DATA>();
+        child.ComponentEntry.Class = 1;
+        child.ComponentEntry.Type = 2;
+        child.ComponentEntry.Key = 0;
+        child.Sibling = &raw mut sibling;
+        sibling.ComponentEntry.Class = 1;
+        sibling.ComponentEntry.Type = 2;
+        sibling.ComponentEntry.Key = 7;
+        let want_key = 7u32;
+        let got = KeFindConfigurationEntry(&raw mut child, 1, 2, &raw const want_key);
+        if got != &raw mut sibling {
+            return Err("KeFindConfigurationEntry did not match sibling by key");
+        }
+    }
     Ok(())
+}
+
+/// [`KeFindConfigurationEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kefindconfigurationentry):
+/// depth-first search of an ARC `CONFIGURATION_COMPONENT_DATA` tree starting
+/// at `child` for a node matching `(class, kind)` and optional `*key`
+/// (`kdcom.dll`).
+///
+/// # Safety
+/// `child` is null or the root of a valid `CONFIGURATION_COMPONENT_DATA` tree;
+/// `key` is null or points to a readable `u32`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeFindConfigurationEntry(
+    child: *mut nk_ntabi::ke::CONFIGURATION_COMPONENT_DATA,
+    class: u32,
+    kind: u32,
+    key: *const u32,
+) -> *mut nk_ntabi::ke::CONFIGURATION_COMPONENT_DATA {
+    if child.is_null() {
+        return core::ptr::null_mut();
+    }
+    let want_key = if key.is_null() {
+        None
+    } else {
+        // SAFETY: checked non-null; per the contract.
+        let v = unsafe { key.read_unaligned() };
+        Some(v)
+    };
+    let mut stack = alloc::vec![child];
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        if node.is_null() || visited >= 4096 {
+            continue;
+        }
+        visited += 1;
+        // SAFETY: per the contract, `node` is a valid tree node.
+        let (n_class, n_type, n_key, n_child, n_sibling) = unsafe {
+            (
+                (&raw const (*node).ComponentEntry.Class).read_unaligned(),
+                (&raw const (*node).ComponentEntry.Type).read_unaligned(),
+                (&raw const (*node).ComponentEntry.Key).read_unaligned(),
+                (&raw const (*node).Child).read_unaligned(),
+                (&raw const (*node).Sibling).read_unaligned(),
+            )
+        };
+        if n_class == class && n_type == kind && want_key.is_none_or(|k| n_key == k) {
+            return node;
+        }
+        // Push sibling first so child is visited before sibling (pre-order DFS).
+        if !n_sibling.is_null() {
+            stack.push(n_sibling);
+        }
+        if !n_child.is_null() {
+            stack.push(n_child);
+        }
+    }
+    core::ptr::null_mut()
 }

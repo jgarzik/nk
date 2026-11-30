@@ -55,5 +55,43 @@ fn run(r: &mut Report, _: &BootInfo) {
     report(r, "ms.msrpc", "msrpc.sys");
 }
 
+pub static KDCOM: Group = Group {
+    names: &["ms.kdcom"],
+    run: run_kdcom,
+    manual: true,
+};
+
+fn kdcom_load() -> Result<(), &'static str> {
+    // Verify `atol` directly (the CRT export required by `kdcom.dll`).
+    // SAFETY: static NUL-terminated ASCII strings.
+    unsafe {
+        if crate::rtl::crt::atol(c"  -42x".as_ptr().cast()) != -42
+            || crate::rtl::crt::atol(c"115200".as_ptr().cast()) != 115200
+            || crate::rtl::crt::atol(core::ptr::null()) != 0
+        {
+            return Err("atol returned wrong result");
+        }
+    }
+    let absent = export::absent_lookups();
+    let _importer =
+        TestImporter::of("kdcom.dll").map_err(|_| "kdcom.dll failed to load or bind imports")?;
+    if ldr::module_named("kdcom.dll").is_none() {
+        return Err("kdcom.dll is not among the loaded modules");
+    }
+    if export::absent_lookups() != absent {
+        return Err("kdcom.dll asked by name for a routine NK does not export");
+    }
+    Ok(())
+}
+
+fn run_kdcom(r: &mut Report, _: &BootInfo) {
+    crate::test::keeps_what_it_started();
+    if ldr::boot_file("kdcom.dll").is_none() {
+        r.skip("ms.kdcom", format_args!("module kdcom.dll not provided"));
+    } else {
+        r.check("ms.kdcom", kdcom_load);
+    }
+}
+
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub static GROUPS: &[&Group] = &[&GROUP, &KDCOM];

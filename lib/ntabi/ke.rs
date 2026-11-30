@@ -645,8 +645,47 @@ pub struct KBUGCHECK_TRIAGE_DUMP_DATA {
     pub BugCheckParameter4: usize,
 }
 
+/// [`CONFIGURATION_COMPONENT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_configuration_component)
+/// (`ntkrnlmp.x64.pdb`: `sizeof = 40`, `Class @ 0`, `Type @ 4`, `Key @ 16`).
+#[repr(C)]
+pub struct CONFIGURATION_COMPONENT {
+    pub Class: u32,
+    pub Type: u32,
+    pub Flags: u32,
+    pub Version: u16,
+    pub Revision: u16,
+    pub Key: u32,
+    pub AffinityMask: u32,
+    pub ConfigurationDataLength: u32,
+    pub IdentifierLength: u32,
+    pub Identifier: *mut u8,
+}
+
+/// [`CONFIGURATION_COMPONENT_DATA`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_configuration_component_data)
+/// (`ntkrnlmp.x64.pdb`: `sizeof = 72`, `Parent @ 0`, `Child @ 8`, `Sibling @ 16`,
+/// `ComponentEntry @ 24`, `ConfigurationData @ 64`).
+#[repr(C)]
+pub struct CONFIGURATION_COMPONENT_DATA {
+    pub Parent: *mut CONFIGURATION_COMPONENT_DATA,
+    pub Child: *mut CONFIGURATION_COMPONENT_DATA,
+    pub Sibling: *mut CONFIGURATION_COMPONENT_DATA,
+    pub ComponentEntry: CONFIGURATION_COMPONENT,
+    pub ConfigurationData: *mut c_void,
+}
+
 const _: () = {
     use core::mem::{offset_of, size_of};
+    assert!(size_of::<CONFIGURATION_COMPONENT>() == 40);
+    assert!(offset_of!(CONFIGURATION_COMPONENT, Class) == 0);
+    assert!(offset_of!(CONFIGURATION_COMPONENT, Type) == 4);
+    assert!(offset_of!(CONFIGURATION_COMPONENT, Key) == 16);
+    assert!(offset_of!(CONFIGURATION_COMPONENT, Identifier) == 32);
+    assert!(size_of::<CONFIGURATION_COMPONENT_DATA>() == 72);
+    assert!(offset_of!(CONFIGURATION_COMPONENT_DATA, Parent) == 0);
+    assert!(offset_of!(CONFIGURATION_COMPONENT_DATA, Child) == 8);
+    assert!(offset_of!(CONFIGURATION_COMPONENT_DATA, Sibling) == 16);
+    assert!(offset_of!(CONFIGURATION_COMPONENT_DATA, ComponentEntry) == 24);
+    assert!(offset_of!(CONFIGURATION_COMPONENT_DATA, ConfigurationData) == 64);
     assert!(size_of::<KBUGCHECK_CALLBACK_RECORD>() == 0x40);
     assert!(offset_of!(KBUGCHECK_CALLBACK_RECORD, CallbackRoutine) == 0x10);
     assert!(offset_of!(KBUGCHECK_CALLBACK_RECORD, Buffer) == 0x18);

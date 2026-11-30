@@ -1836,3 +1836,16 @@ registry = ["storage", "volumes", "mount", "fat", "clfs", "ramdisk"]
 disk = "ahci"
 disk_image = "fat32-mbr"
 disk_expect = "fat-unchanged"
+
+# Live unmodified Microsoft kdcom.dll (10.0.19041.1) import & load proof.
+
+[x86_64-kdcom]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/rtl/crt.rs",
+    "kernel/hal/description.rs",
+    "kernel/selftest/mslib.rs",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=ms.kdcom"

@@ -401,6 +401,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::RtlFreeNonVolatileToken),
     export!(Implemented, rtl::RtlFillNonVolatileMemory),
     export!(Implemented, rtl::crt::isprint),
+    export!(Implemented, rtl::crt::atol),
     export_entry!(
         Implemented,
         "_snprintf_s",

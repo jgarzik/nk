@@ -365,6 +365,36 @@ pub fn strtok(string: impl Fn(usize) -> u8, delimiters: impl Iterator<Item = u8>
     }
 }
 
+/// Parse a signed base-10 integer matching C `atol` on LLP64 Windows (`long`
+/// is 32-bit `i32`): skips leading ASCII whitespace, accepts an optional sign,
+/// and accumulates decimal digits until the first non-digit or NUL.
+pub fn parse_atol(bytes: &[u8]) -> i32 {
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < bytes.len() {
+        match bytes[i] {
+            b'-' => {
+                neg = true;
+                i += 1;
+            }
+            b'+' => {
+                i += 1;
+            }
+            _ => {}
+        }
+    }
+    let mut acc: i32 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let d = i32::from(bytes[i] - b'0');
+        acc = acc.wrapping_mul(10).wrapping_add(d);
+        i += 1;
+    }
+    if neg { acc.wrapping_neg() } else { acc }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +794,16 @@ mod tests {
             strcpy_s(None::<fn(usize, u16)>, 4, Some(|i: usize| src[i])),
             EINVAL
         );
+    }
+
+    #[test]
+    fn parse_atol_handles_whitespace_signs_and_trailing() {
+        assert_eq!(parse_atol(b""), 0);
+        assert_eq!(parse_atol(b"   0"), 0);
+        assert_eq!(parse_atol(b"  +42abc"), 42);
+        assert_eq!(parse_atol(b"\t\n-12345 "), -12345);
+        assert_eq!(parse_atol(b"2147483647"), i32::MAX);
+        assert_eq!(parse_atol(b"-2147483648"), i32::MIN);
+        assert_eq!(parse_atol(b"xyz"), 0);
     }
 }
