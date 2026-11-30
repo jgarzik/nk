@@ -105,8 +105,22 @@ pub struct PO_FX_COMPONENT_V2 {
     pub Providers: *mut u32,
 }
 
+/// [`PO_FX_PERF_STATE_CHANGE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_po_fx_perf_state_change):
+/// one performance-state transition passed to `PoFxIssueComponentPerfStateChange`.
+/// Layout verified against `ntkrnlmp.x64.pdb` (`sizeof = 16`, `Set @ 0`, `StateIndex/StateValue @ 8`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PO_FX_PERF_STATE_CHANGE {
+    pub Set: u32,
+    pub _pad: u32,
+    pub StateValue: u64,
+}
+
 const _: () = {
     use core::mem::offset_of;
+    assert!(size_of::<PO_FX_PERF_STATE_CHANGE>() == 16);
+    assert!(offset_of!(PO_FX_PERF_STATE_CHANGE, Set) == 0);
+    assert!(offset_of!(PO_FX_PERF_STATE_CHANGE, StateValue) == 8);
     assert!(size_of::<PO_FX_CALLBACKS>() == 0x30);
     assert!(offset_of!(PO_FX_DEVICE_V1, ComponentCount) == 0x04);
     assert!(offset_of!(PO_FX_DEVICE_V1, Callbacks) == 0x08);

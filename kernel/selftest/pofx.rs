@@ -608,9 +608,75 @@ fn no_extension() -> Result<u32, &'static str> {
         {
             return Err("performance states were not answered as with no extension");
         }
+        // Issue performance state changes on component 1 with a callback.
+        static PERF_SEEN: AtomicU32 = AtomicU32::new(0);
+        static PERF_LAST_OK: AtomicU32 = AtomicU32::new(0xFF);
+        static PERF_LAST_REQ: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn perf_cb(
+            dev_ctx: *mut c_void,
+            comp: u32,
+            succeeded: u8,
+            req_ctx: *mut c_void,
+        ) {
+            if dev_ctx.addr() != CONTEXT || comp != 1 {
+                WRONG.fetch_add(1, Ordering::AcqRel);
+            }
+            PERF_LAST_OK.store(u32::from(succeeded), Ordering::Release);
+            PERF_LAST_REQ.store(req_ctx.addr(), Ordering::Release);
+            PERF_SEEN.fetch_add(1, Ordering::AcqRel);
+        }
+        let two = sets(2);
+        PERF_SEEN.store(0, Ordering::Release);
+        if fx::PoFxRegisterComponentPerfStates(
+            handle,
+            1,
+            1,
+            perf_cb as *const () as *mut c_void,
+            (&raw const two).cast(),
+            core::ptr::null_mut(),
+        ) != STATUS_SUCCESS
+        {
+            return Err("component 1 perf states failed to register");
+        }
+        let req_ok = PO_FX_PERF_STATE_CHANGE {
+            Set: 1,
+            _pad: 0,
+            StateValue: 0,
+        };
+        fx::PoFxIssueComponentPerfStateChange(
+            handle,
+            0,
+            1,
+            &raw const req_ok,
+            core::ptr::without_provenance_mut(0xBEEF),
+        );
+        if PERF_SEEN.load(Ordering::Acquire) != 1
+            || PERF_LAST_OK.load(Ordering::Acquire) != 1
+            || PERF_LAST_REQ.load(Ordering::Acquire) != 0xBEEF
+        {
+            return Err("valid PoFxIssueComponentPerfStateChange did not complete via callback");
+        }
+        let req_bad = PO_FX_PERF_STATE_CHANGE {
+            Set: 5,
+            _pad: 0,
+            StateValue: 0,
+        };
+        fx::PoFxIssueComponentPerfStateChange(
+            handle,
+            0,
+            1,
+            &raw const req_bad,
+            core::ptr::without_provenance_mut(0xCAFE),
+        );
+        if PERF_SEEN.load(Ordering::Acquire) != 2
+            || PERF_LAST_OK.load(Ordering::Acquire) != 0
+            || PERF_LAST_REQ.load(Ordering::Acquire) != 0xCAFE
+        {
+            return Err("out-of-range PoFxIssueComponentPerfStateChange did not report failure");
+        }
         if WRONG.load(Ordering::Acquire) != 0 || !logged().is_empty() {
             return Err("a callback was made for what is only recorded");
         }
     }
-    Ok(8)
+    Ok(9)
 }

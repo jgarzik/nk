@@ -1046,6 +1046,54 @@ pub unsafe extern "C" fn PoFxRegisterComponentPerfStates(
     })
 }
 
+/// [`PoFxIssueComponentPerfStateChange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxissuecomponentperfstatechange):
+/// request a performance-state transition on a component whose performance
+/// states were registered with [`PoFxRegisterComponentPerfStates`].
+///
+/// Validates the registered device handle, component index, and performance
+/// set index. When the driver registered a `ComponentPerfStateCallback`, it is
+/// invoked with `(DeviceContext, Component, Succeeded, RequestContext)` outside
+/// the PoFx spinlock (matching Windows' self-managed perf-state path without a
+/// PEP).
+///
+/// # Safety
+/// `handle` came from `PoFxRegisterDevice`; `perf_change` points to a readable
+/// `PO_FX_PERF_STATE_CHANGE`.
+pub unsafe extern "C" fn PoFxIssueComponentPerfStateChange(
+    handle: *mut c_void,
+    _flags: u32,
+    component: u32,
+    perf_change: *const PO_FX_PERF_STATE_CHANGE,
+    context: *mut c_void,
+) {
+    let (dev_ctx, callback, succeeded) =
+        with("PoFxIssueComponentPerfStateChange", handle, |_, fx| {
+            let p = part(fx, handle, component);
+            let Some((sets, cb)) = p.perf_states else {
+                return (fx.context, 0usize, false);
+            };
+            let valid = if perf_change.is_null() {
+                false
+            } else {
+                // SAFETY: per the contract, readable driver memory.
+                let set = unsafe { (&raw const (*perf_change).Set).read_unaligned() };
+                set < sets
+            };
+            (fx.context, cb, valid)
+        });
+    if callback != 0 {
+        let args = [
+            dev_ctx,
+            component as usize,
+            usize::from(succeeded),
+            context.addr(),
+        ];
+        // SAFETY: the `PO_FX_COMPONENT_PERF_STATE_CALLBACK` the driver
+        // registered via `PoFxRegisterComponentPerfStates`. No lock is held.
+        unsafe { seh::call(callback, args, &Guard::Nothing) };
+    }
+}
+
 /// [`PoFxRegisterCrashdumpDevice`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pofxregistercrashdumpdevice):
 /// ask that the platform extension can power the device up for a crash
 /// dump. With no extension for the device the pinned kernel answers

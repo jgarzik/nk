@@ -152,4 +152,10 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         Implemented,
         se::audit::SeOpenObjectForDeleteAuditAlarmWithTransaction
     ),
+    export!(Implemented, se::audit::SeAuditFipsCryptoSelftests),
+    export!(Implemented, se::audit::SeOpenObjectAuditAlarmForNonObObject),
+    export!(Implemented, se::audit::SeReportSecurityEventWithSubCategory),
+    export!(Implemented, se::audit::SeSetAuditParameter),
+    export!(Implemented, se::token::SeSetSessionIdTokenWithLinked),
+    export!(Implemented, se::access::SeSrpAccessCheck),
 ];
