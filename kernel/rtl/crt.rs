@@ -652,13 +652,19 @@ core::arch::global_asm!(
     .text
     .globl nk_sqrt
 nk_sqrt:
+    .seh_proc nk_sqrt
+    .seh_endprologue
     fsqrt d0, d0
     ret
+    .seh_endproc
 
     .globl nk_sqrtf
 nk_sqrtf:
+    .seh_proc nk_sqrtf
+    .seh_endprologue
     fsqrt s0, s0
     ret
+    .seh_endproc
 "#
 );
 

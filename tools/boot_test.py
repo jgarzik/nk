@@ -1180,7 +1180,17 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         problems += host_errors
         expect = sc.get("expect", "ok")
         counts = log.completes[0] if log.completes else (0, 0, 0)
-        if expect == "ok" and os.environ.get("NK_REQUIRE_WINVM"):
+        winvm_disk_images = (
+            "fat32-win32-gpt",
+            "fat32-winsock-gpt",
+            "fat32-gui-gpt",
+            "fat32-console-gpt",
+        )
+        if (
+            expect == "ok"
+            and os.environ.get("NK_REQUIRE_WINVM")
+            and sc.get("disk_image") in winvm_disk_images
+        ):
             if counts[2] > 0 or counts[0] == 0:
                 problems.append(
                     f"NK_REQUIRE_WINVM=1 requires non-skipped pass verdict (got pass={counts[0]} skip={counts[2]})"

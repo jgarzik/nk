@@ -1511,9 +1511,12 @@ fn dispatch(leaving: Leaving) {
     // SAFETY: `me` is the running thread.
     let idle_thread = unsafe { (*me).idle };
     // Decay any active dynamic priority boost by 1 when a thread's quantum
-    // expires, before taking the ready-queue lock (maintaining lock rank order).
+    // expires or when it voluntarily yields (`Leaving::Yield`, matching Windows'
+    // `NtYieldExecution`), before taking the ready-queue lock (maintaining lock
+    // rank order).
     // SAFETY: `me` is the running thread, at `DISPATCH_LEVEL` with no lock held.
-    if !idle_thread && unsafe { (*me).quantum.load(Ordering::Relaxed) == 0 } {
+    let quantum_expired = unsafe { (*me).quantum.load(Ordering::Relaxed) == 0 };
+    if !idle_thread && (leaving == Leaving::Yield || quantum_expired) {
         // SAFETY: per above; `PRIORITY_DECREMENT` is protected by the thread's lock.
         unsafe {
             if field::<u8>(me, layout::PRIORITY_DECREMENT).read() != 0 {
@@ -1558,12 +1561,16 @@ fn dispatch(leaving: Leaving) {
         let quantum = unsafe { &(*me).quantum };
         let spent = quantum.load(Ordering::Relaxed) == 0;
         let floor = leaving.floor(idle_thread, spent, my_priority);
-        if leaving.new_turn(spent) {
-            // Whether or not anyone is waiting, a new turn begins.
-            quantum.store(QUANTUM_TICKS, Ordering::Relaxed);
-        }
         // SAFETY: queued threads are live.
         let taken = unsafe { dequeue(&mut ready, floor) };
+        // Start a fresh quantum when the previous quantum expired, when the
+        // thread is leaving the processor, or when a yield actually hands the
+        // processor to another thread. Never reset the quantum on a no-op
+        // `Leaving::Yield` that keeps running, or a spin-yielding thread would
+        // never hit quantum expiry.
+        if spent || leaving.vacates() || (taken.is_some() && leaving.new_turn(spent)) {
+            quantum.store(QUANTUM_TICKS, Ordering::Relaxed);
+        }
         let busy = taken.is_some_and(|thread| {
             // SAFETY: as above.
             unsafe { (*thread).swap_busy.load(Ordering::Acquire) }

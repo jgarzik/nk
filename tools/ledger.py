@@ -99,6 +99,57 @@ def kernel_services(arch):
     return parse_services(path.read_text().splitlines()) if path.exists() else None
 
 
+SHADOW_SERVICES = ROOT / "kernel" / "svc" / "w32_services.tsv"
+
+
+def parse_shadow_services(lines):
+    """Parse `kernel/svc/w32_services.tsv` into a shadow SSDT metadata dict.
+
+    Keeps the 471 NT SSDT entries in `services` separate from the 1,316 Win32k
+    shadow system services (`0x1000..=0x1523`) registered dynamically by
+    `win32k.sys` via `KeAddSystemServiceTable`.
+    """
+    numbers = []
+    win32u_stubs = 0
+    max_stack_args = 0
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 4:
+            continue
+        num = int(parts[0], 0)
+        stack_args = int(parts[2])
+        win32u_stub = parts[3].strip().lower() == "yes"
+        numbers.append(num)
+        if win32u_stub:
+            win32u_stubs += 1
+        if stack_args > max_stack_args:
+            max_stack_args = stack_args
+    if not numbers:
+        return None
+    numbers.sort()
+    return {
+        "note": "Win32k shadow system service table (KeAddSystemServiceTable table 1) "
+                "registered dynamically by unmodified win32k.sys; metadata pinned and "
+                "verified against win32u.dll and win32k.sys W32pArgumentTable in "
+                "kernel/svc/w32_services.tsv",
+        "total": len(numbers),
+        "first": f"0x{numbers[0]:04x}",
+        "last": f"0x{numbers[-1]:04x}",
+        "win32u_stubs": win32u_stubs,
+        "max_stack_args": max_stack_args,
+        "dispatch": "dynamic (KeAddSystemServiceTable)",
+    }
+
+
+def shadow_services():
+    if not SHADOW_SERVICES.exists():
+        return None
+    return parse_shadow_services(SHADOW_SERVICES.read_text().splitlines())
+
+
 def peinfo(path):
     return subprocess.run([PEINFO, path], check=True, capture_output=True, text=True).stdout
 
@@ -384,6 +435,7 @@ def build(arch, fixtures):
         },
         "fixtures": entries,
         **({"services": svcs} if (svcs := kernel_services(arch)) is not None else {}),
+        **({"shadow_services": sh} if arch == "x86_64" and (sh := shadow_services()) is not None else {}),
         # No source offers Windows 10 arm64 binaries, so only x86-64 has one.
         **({"corpus": corpus(exports, CORPUS.read_text())} if arch == "x86_64" else {}),
     }

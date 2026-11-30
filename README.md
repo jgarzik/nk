@@ -95,8 +95,38 @@ proving loopback IPv4 TCP/UDP echo (`127.0.0.1`) and external IPv4
 TCP (`10.0.2.15:7778`) and UDP (`10.0.2.15:7779`) echo against an
 offline host peer over QEMU `-netdev stream`.
 
-Absent: window system and interactive console (`win32k`, `winsrv.dll`,
-`condrv.sys`, `conhost.exe`, WinSxS GUI manifests), paging file, physical
+On x86-64, NK boots the Windows 10 22H2 window system and interactive
+console end-to-end with unmodified Microsoft binaries:
+
+- `x86_64-display` boots unmodified `watchdog.sys`, `dxgkrnl.sys`,
+  `BasicDisplay.sys`, and `BasicRender.sys` on UEFI GOP framebuffer
+  handoff (`SystemBootGraphicsInformation` + `Bgk`/`Inbv`), creating
+  `DXGKRNL` and Microsoft Basic Display adapters.
+- `x86_64-win32k` loads unmodified `condrv.sys`, `win32k.sys`,
+  `win32kbase.sys`, and `win32kfull.sys`, registering the 1,316-entry
+  shadow SSDT (`0x1000..=0x1523`) via `KeAddSystemServiceTable` and
+  Win32k process/thread/desktop/atom callouts via
+  `PsEstablishWin32Callouts`.
+- `x86_64-win32-gui` brings up a full Session 1 GUI desktop under
+  `smss.exe` -> `win32k*.sys` -> `csrss.exe` (`winsrv.dll`,
+  `winsrvext.dll`, `sxssrv.dll`) -> `winlogon.exe` -> `fontdrvhost.exe`
+  -> `nkgui.exe` on `WinSta0\Default`, exercising `user32.dll`,
+  `gdi32.dll`, `win32u.dll`, WinSxS `comctl32.dll` v6, window creation,
+  `KeUserModeCallback`/`NtCallbackReturn`, GDI painting, and message
+  dispatch.
+- `x86_64-win32-console` boots an interactive Session 1 Win32 console
+  (`smss.exe` -> `win32k*.sys` -> `csrss.exe` -> `winlogon.exe` ->
+  `fontdrvhost.exe` -> `nkcon.exe` -> unredirected `cmd.exe` with
+  `CREATE_NEW_CONSOLE` -> live `condrv.sys` + `conhost.exe`) with PS/2
+  disabled (`-machine q35,i8042=off`) and live USB HID keyboard input
+  (`qemu-xhci` + `usb-kbd`). The host harness drives `cmd.exe` over QMP
+  `send-key` with a per-run random nonce, verifies live `conhost.exe`
+  framebuffer output via QMP `screendump` and calibrated 8x16 raster
+  glyph matching (distinct from echoed commands), and verifies the
+  resulting FAT32 witness files (`nk/p10.txt`, `nk/con_log.txt`,
+  `exit 7`) offline.
+
+Absent: DWM desktop composition (`dwm.exe`), paging file, physical
 hardware, file systems beyond FAT and RAW
 ([doc/design/absent.md](doc/design/absent.md)).
 
