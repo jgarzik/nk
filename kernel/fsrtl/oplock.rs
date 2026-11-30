@@ -124,6 +124,39 @@ struct OplockObject {
     pending_irps: Vec<PendingIrp>,
     /// Waiters blocked on an in-progress oplock break acknowledgement.
     waiters: Vec<Waiter>,
+    /// Referenced `EPROCESS` pointers for active/breaking holders so
+    /// [`FsRtlOplockGetAnyBreakOwnerProcess`] can safely take a reference
+    /// under `OPLOCK_LOCK` without UAF if the owning process exits.
+    holder_procs: Vec<*mut u8>,
+}
+
+/// Prune `obj.holder_procs` to only processes still referenced by active or
+/// breaking holders in `obj.machine`, returning the dropped `EPROCESS` pointers
+/// to be dereferenced after releasing `OPLOCK_LOCK`.
+fn prune_holder_procs(obj: &mut OplockObject) -> Vec<*mut u8> {
+    let mut dropped = Vec::new();
+    let mut i = 0;
+    while i < obj.holder_procs.len() {
+        let p = obj.holder_procs[i];
+        if obj.machine.has_process(p.addr() as u64) {
+            i += 1;
+        } else {
+            obj.holder_procs.swap_remove(i);
+            dropped.push(p);
+        }
+    }
+    dropped
+}
+
+/// Drop `EPROCESS` references collected outside `OPLOCK_LOCK`.
+///
+/// # Safety
+/// Every pointer in `procs` holds one OB reference owned by the caller.
+unsafe fn deref_procs(procs: Vec<*mut u8>) {
+    for p in procs {
+        // SAFETY: per caller contract; `PROCESS_TYPE` uses `deletes_at_passive`.
+        unsafe { object::dereference(p) };
+    }
 }
 
 /// Global oplock subsystem state guarded by [`OPLOCK_LOCK`].
@@ -337,9 +370,8 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
     // before acquiring `OPLOCK_LOCK` to preserve lock ordering.
     unsafe { irp::IoReleaseCancelSpinLock((*irp_ptr).CancelIrql) };
 
-    let mut found_holder = false;
-    let mut found_waiter = false;
     let mut waiters_to_wake = Vec::new();
+    let mut dropped_procs = Vec::new();
     let irp_id = irp_ptr as usize as u64;
 
     {
@@ -350,11 +382,11 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
             if let Some(pos) = obj.pending_irps.iter().position(|p| p.irp == irp_ptr) {
                 obj.pending_irps.remove(pos);
                 let wake = obj.machine.cancel_holder(irp_id);
+                dropped_procs = prune_holder_procs(obj);
                 if wake {
                     // SAFETY: holding `OPLOCK_LOCK`.
                     waiters_to_wake = unsafe { drain_claimable_waiters(obj) };
                 }
-                found_holder = true;
                 break;
             }
             if let Some(pos) = obj.waiters.iter().position(|w| match w {
@@ -362,23 +394,27 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
                 Waiter::Sync { .. } => false,
             }) {
                 obj.waiters.remove(pos);
-                found_waiter = true;
                 break;
             }
         }
     }
 
-    if found_holder || found_waiter {
-        // SAFETY: cancel routine claimed exclusive ownership of `irp_ptr`.
-        unsafe {
-            (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
-            (*irp_ptr).IoStatus.Information = 0;
-            irp::IofCompleteRequest(irp_ptr, 1);
-        }
+    // `IoCancelIrp` atomically cleared `CancelRoutine` to null before calling us,
+    // transferring exclusive completion ownership even if `FsRtlUninitializeOplock`
+    // concurrently unlinked `obj` from `g.objects`.
+    // SAFETY: cancel routine claimed exclusive ownership of `irp_ptr`.
+    unsafe {
+        (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
+        (*irp_ptr).IoStatus.Information = 0;
+        irp::IofCompleteRequest(irp_ptr, 1);
     }
     if !waiters_to_wake.is_empty() {
         // SAFETY: drained under `OPLOCK_LOCK`.
         unsafe { wake_waiters(waiters_to_wake) };
+    }
+    if !dropped_procs.is_empty() {
+        // SAFETY: pruned under `OPLOCK_LOCK`.
+        unsafe { deref_procs(dropped_procs) };
     }
 }
 
@@ -475,6 +511,7 @@ unsafe fn get_or_create_object<'a>(
         machine: OplockMachine::new(),
         pending_irps: Vec::new(),
         waiters: Vec::new(),
+        holder_procs: Vec::new(),
     });
     let raw = Box::into_raw(obj);
     // SAFETY: write back opaque pointer to caller's `OPLOCK` field.
@@ -523,7 +560,7 @@ pub unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void) {
     if oplock.is_null() {
         return;
     }
-    let (to_complete, to_wake, boxed_ptr) = {
+    let (to_complete, to_wake, to_deref, boxed_ptr) = {
         let mut g = OPLOCK_LOCK.lock();
         // SAFETY: per caller contract.
         let ptr = unsafe { oplock.read_unaligned() };
@@ -541,12 +578,14 @@ pub unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void) {
         let irps = unsafe { collect_break_irps(obj, breaks) };
         // SAFETY: holding `OPLOCK_LOCK`.
         let waiters = unsafe { drain_claimable_waiters(obj) };
-        (irps, waiters, ptr.cast::<OplockObject>())
+        let procs = core::mem::take(&mut obj.holder_procs);
+        (irps, waiters, procs, ptr.cast::<OplockObject>())
     };
     // SAFETY: `boxed_ptr` is unlinked from `g.objects` and `*oplock`.
     unsafe {
         finish_break_completions(to_complete);
         wake_waiters(to_wake);
+        deref_procs(to_deref);
         drop(Box::from_raw(boxed_ptr));
     }
 }
@@ -684,7 +723,7 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
         }
 
         Action::Ack(ack) => {
-            let (status, waiters_to_wake) = {
+            let (status, waiters_to_wake, dropped_procs) = {
                 let g = OPLOCK_LOCK.lock();
                 // SAFETY: holding `OPLOCK_LOCK`.
                 let Some(obj) = (unsafe { get_object(oplock) }) else {
@@ -692,7 +731,9 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
                     return complete_now(STATUS_INVALID_OPLOCK_PROTOCOL, 0);
                 };
                 match obj.machine.acknowledge(file_id, ack) {
-                    AckOutcome::InvalidProtocol => (STATUS_INVALID_OPLOCK_PROTOCOL, Vec::new()),
+                    AckOutcome::InvalidProtocol => {
+                        (STATUS_INVALID_OPLOCK_PROTOCOL, Vec::new(), Vec::new())
+                    }
                     AckOutcome::CompletedToNone { wake_waiters } => {
                         let w = if wake_waiters {
                             // SAFETY: holding `OPLOCK_LOCK`.
@@ -700,7 +741,8 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
                         } else {
                             Vec::new()
                         };
-                        (STATUS_SUCCESS, w)
+                        let procs = prune_holder_procs(obj);
+                        (STATUS_SUCCESS, w, procs)
                     }
                     AckOutcome::ContinuedWithLevel { wake_waiters, .. } => {
                         if matches!(ack, AckKind::LegacyAck) {
@@ -715,10 +757,11 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
                         // SAFETY: `irp_ptr` becomes the new pending oplock IRP.
                         if unsafe { mark_pending_and_arm_cancel(irp_ptr) } {
                             obj.pending_irps.push(PendingIrp { irp: irp_ptr });
-                            (STATUS_PENDING, w)
+                            (STATUS_PENDING, w, Vec::new())
                         } else {
                             let _ = obj.machine.cancel_holder(irp_id);
-                            (STATUS_CANCELLED, w)
+                            let procs = prune_holder_procs(obj);
+                            (STATUS_CANCELLED, w, procs)
                         }
                     }
                 }
@@ -726,6 +769,10 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
             if !waiters_to_wake.is_empty() {
                 // SAFETY: drained under `OPLOCK_LOCK`.
                 unsafe { wake_waiters(waiters_to_wake) };
+            }
+            if !dropped_procs.is_empty() {
+                // SAFETY: pruned under `OPLOCK_LOCK`.
+                unsafe { deref_procs(dropped_procs) };
             }
             if status == STATUS_PENDING {
                 STATUS_PENDING
@@ -758,6 +805,13 @@ pub unsafe extern "C" fn FsRtlOplockFsctrlEx(
                         RequestOutcome::Granted => {
                             // SAFETY: `irp_ptr` is owned by us.
                             if unsafe { mark_pending_and_arm_cancel(irp_ptr) } {
+                                let proc_ptr = proc_id as usize as *mut u8;
+                                if !proc_ptr.is_null() && !obj.holder_procs.contains(&proc_ptr) {
+                                    // SAFETY: `PsGetCurrentProcess()` is live; retain an OB
+                                    // reference while this process holds an oplock on `obj`.
+                                    unsafe { object::reference(proc_ptr) };
+                                    obj.holder_procs.push(proc_ptr);
+                                }
                                 obj.pending_irps.push(PendingIrp { irp: irp_ptr });
                                 (Ok(()), Vec::new(), false)
                             } else {
@@ -1324,19 +1378,22 @@ pub unsafe extern "C" fn FsRtlCurrentOplockH(oplock: *const *mut c_void) -> u8 {
 pub unsafe extern "C" fn FsRtlOplockGetAnyBreakOwnerProcess(
     oplock: *const *mut c_void,
 ) -> *mut c_void {
-    let proc_ptr = {
-        let _g = OPLOCK_LOCK.lock();
-        // SAFETY: holding `OPLOCK_LOCK`.
-        unsafe { get_object(oplock) }
-            .and_then(|obj| obj.machine.any_break_owner_process())
-            .map_or(core::ptr::null_mut(), |addr| addr as usize as *mut c_void)
+    let _g = OPLOCK_LOCK.lock();
+    // SAFETY: holding `OPLOCK_LOCK`.
+    let Some(obj) = (unsafe { get_object(oplock) }) else {
+        return core::ptr::null_mut();
     };
-    if !proc_ptr.is_null() {
-        // SAFETY: holder's `EPROCESS` is live while its oplock IRP is pending; caller
-        // must `ObDereferenceObject` the returned pointer per WDK contract.
-        unsafe { object::reference(proc_ptr.cast()) };
-    }
-    proc_ptr
+    let Some(addr) = obj.machine.any_break_owner_process() else {
+        return core::ptr::null_mut();
+    };
+    let Some(&proc_ptr) = obj.holder_procs.iter().find(|p| p.addr() == addr as usize) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: `obj.holder_procs` holds a live OB reference to `proc_ptr` while
+    // `OPLOCK_LOCK` is held; `object::reference` is a lock-free atomic increment.
+    // Caller must `ObDereferenceObject` the returned pointer per WDK contract.
+    unsafe { object::reference(proc_ptr) };
+    proc_ptr.cast()
 }
 
 /// [`FsRtlOplockIsSharedRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockissharedrequest).
@@ -1356,7 +1413,7 @@ pub unsafe extern "C" fn FsRtlOplockIsSharedRequest(irp_ptr: *mut IRP) -> u8 {
         let code = (*loc).Parameters[2] as u32;
         match code {
             FSCTL_REQUEST_OPLOCK => {
-                if (*irp_ptr).SystemBuffer.is_null() {
+                if (*irp_ptr).SystemBuffer.is_null() || ((*loc).Parameters[1] as usize) < 8 {
                     return 0;
                 }
                 let input = (*irp_ptr).SystemBuffer.cast::<u32>();

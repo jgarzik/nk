@@ -459,7 +459,19 @@ pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, len
     if is_cache_va(va as u64) {
         return u8::from(set_range_modified(va, length));
     }
-    // Also support user-space mapped views in the current process.
+    // Also support user-space mapped views in the current process; reject
+    // non-cache kernel addresses and any wraparound before walking user PTEs.
+    let user_limit = super::user::USER_PROBE_ADDRESS;
+    let va_u64 = va as u64;
+    let Some(raw_end) = va_u64.checked_add(length as u64) else {
+        return 0;
+    };
+    let Some(end) = raw_end.checked_next_multiple_of(PAGE_SIZE as u64) else {
+        return 0;
+    };
+    if va_u64 >= user_limit || end > user_limit {
+        return 0;
+    }
     let proc = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
     if proc.is_null() {
         return 0;
@@ -468,11 +480,7 @@ pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, len
     let Some(space) = (unsafe { crate::ps::process::address_space(proc) }) else {
         return 0;
     };
-    let Some(raw_end) = (va as u64).checked_add(length as u64) else {
-        return 0;
-    };
-    let start = (va as u64) & !(PAGE_SIZE as u64 - 1);
-    let end = raw_end.next_multiple_of(PAGE_SIZE as u64);
+    let start = va_u64 & !(PAGE_SIZE as u64 - 1);
     let a = arch::pt_arch();
     let _guard = space.read();
     let mut marked = false;

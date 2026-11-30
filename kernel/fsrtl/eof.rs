@@ -305,7 +305,7 @@ pub unsafe extern "C" fn FsRtlGetIoAtEof(
         let end_off = if starting_offset < 0 {
             starting_offset
         } else {
-            starting_offset.saturating_add(length as i64)
+            starting_offset.saturating_add(i64::try_from(length).unwrap_or(i64::MAX))
         };
         let hdr = (*eof).header;
         let vdl = if hdr.is_null() {

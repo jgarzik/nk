@@ -16,7 +16,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nk_ntabi::fsrtl::FILE_LOCK;
 use nk_ntabi::io::{
     DEVICE_OBJECT, IO_STATUS_BLOCK, IRP, IRP_MN_LOCK, IRP_MN_UNLOCK_SINGLE, SL_EXCLUSIVE_LOCK,
@@ -90,6 +90,10 @@ impl RangeLock {
     }
 }
 
+/// Monotonic lock-record ID generator so global waiting-IRP queues never alias
+/// freed or recycled `LockRecord` heap addresses.
+static NEXT_LOCK_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A blocked lock-control IRP waiting for conflicting byte-range locks to be released.
 #[derive(Clone, Copy)]
 struct WaitingLock {
@@ -97,19 +101,32 @@ struct WaitingLock {
     irp: *mut IRP,
     context: *mut c_void,
     file_lock: *mut FILE_LOCK,
+    complete_cb: *mut c_void,
+}
+
+/// Metadata stored by value for an armed waiting lock IRP so [`cancel_lock_irp`]
+/// can complete the IRP safely even if [`FsRtlUninitializeFileLock`] has already
+/// freed `LockRecord` and `FILE_LOCK`.
+#[derive(Clone, Copy)]
+struct ArmedLockIrp {
+    lock_id: u64,
+    complete_cb: *mut c_void,
+    context: *mut c_void,
 }
 
 /// Per-stream byte-range lock state pointed to by `FILE_LOCK.LockInformation`.
+/// Pending wait queues live in [`FileLockGlobal::waiting_by_id`] (keyed by `id`)
+/// rather than inside `LockRecord` so cancel routines never touch a freed record.
 struct LockRecord {
+    id: u64,
     locks: Vec<RangeLock>,
-    waiting: Vec<WaitingLock>,
 }
 
 impl LockRecord {
     fn new() -> Self {
         Self {
+            id: NEXT_LOCK_ID.fetch_add(1, Ordering::Relaxed),
             locks: Vec::new(),
-            waiting: Vec::new(),
         }
     }
 
@@ -120,18 +137,39 @@ impl LockRecord {
     }
 }
 
-/// Global registry mapping armed waiting lock IRPs (`irp as usize`) to their
-/// owning `LockRecord` address (`rec as usize`), protected by [`FILE_LOCK_SPIN`].
+/// Global registry owning armed waiting lock IRPs and per-record waiting queues,
+/// protected by [`FILE_LOCK_SPIN`].
 struct FileLockGlobal {
-    /// Armed waiting IRPs: `irp_addr -> rec_addr`.
-    armed_irps: BTreeMap<usize, usize>,
+    /// Armed waiting IRPs: `irp_addr -> ArmedLockIrp`.
+    armed_irps: BTreeMap<usize, ArmedLockIrp>,
+    /// Per-record waiting queues keyed by monotonic `LockRecord::id`.
+    waiting_by_id: BTreeMap<u64, Vec<WaitingLock>>,
 }
+
+// SAFETY: all pointers stored in `FileLockGlobal` are kernel-mode IRP,
+// `FILE_LOCK`, context, and callback pointers serialized by `FILE_LOCK_SPIN`.
+unsafe impl Send for FileLockGlobal {}
 
 impl FileLockGlobal {
     const fn new() -> Self {
         Self {
             armed_irps: BTreeMap::new(),
+            waiting_by_id: BTreeMap::new(),
         }
+    }
+
+    fn has_waiters(&self, lock_id: u64) -> bool {
+        self.waiting_by_id
+            .get(&lock_id)
+            .is_some_and(|v| !v.is_empty())
+    }
+
+    fn remove_armed(&mut self, irp_addr: usize) -> Option<ArmedLockIrp> {
+        let entry = self.armed_irps.remove(&irp_addr);
+        if self.armed_irps.is_empty() {
+            self.armed_irps.clear();
+        }
+        entry
     }
 }
 
@@ -190,7 +228,7 @@ unsafe fn claim_waiting_irp(g: &mut FileLockGlobal, irp_ptr: *mut IRP) -> bool {
             .swap(core::ptr::null_mut(), Ordering::SeqCst)
     };
     if !prev.is_null() {
-        g.armed_irps.remove(&(irp_ptr as usize));
+        g.remove_armed(irp_ptr as usize);
         true
     } else {
         false
@@ -201,9 +239,22 @@ unsafe fn claim_waiting_irp(g: &mut FileLockGlobal, irp_ptr: *mut IRP) -> bool {
 /// already cancelled before arming.
 ///
 /// # Safety
-/// Caller holds `FILE_LOCK_SPIN`; `irp_ptr` and `rec` are live.
-unsafe fn arm_waiting_irp(g: &mut FileLockGlobal, rec: *mut LockRecord, irp_ptr: *mut IRP) -> bool {
-    g.armed_irps.insert(irp_ptr as usize, rec as usize);
+/// Caller holds `FILE_LOCK_SPIN`; `irp_ptr` is live.
+unsafe fn arm_waiting_irp(
+    g: &mut FileLockGlobal,
+    lock_id: u64,
+    complete_cb: *mut c_void,
+    context: *mut c_void,
+    irp_ptr: *mut IRP,
+) -> bool {
+    g.armed_irps.insert(
+        irp_ptr as usize,
+        ArmedLockIrp {
+            lock_id,
+            complete_cb,
+            context,
+        },
+    );
     // SAFETY: matches `IoCancelIrp` SeqCst protocol.
     unsafe {
         let loc = (*irp_ptr).CurrentStackLocation;
@@ -218,7 +269,7 @@ unsafe fn arm_waiting_irp(g: &mut FileLockGlobal, rec: *mut LockRecord, irp_ptr:
             let prev = AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
                 .swap(core::ptr::null_mut(), Ordering::SeqCst);
             if !prev.is_null() {
-                g.armed_irps.remove(&(irp_ptr as usize));
+                g.remove_armed(irp_ptr as usize);
                 return false;
             }
             return true;
@@ -235,24 +286,65 @@ unsafe extern "C" fn cancel_lock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mut 
     // SAFETY: release `IoCancelSpinLock` before taking `FILE_LOCK_SPIN`.
     unsafe { irp::IoReleaseCancelSpinLock((*irp_ptr).CancelIrql) };
 
-    let removed = {
+    let armed = {
         let mut g = FILE_LOCK_SPIN.lock();
-        if let Some(rec_addr) = g.armed_irps.remove(&(irp_ptr as usize)) {
-            // SAFETY: `rec_addr` stays live while `irp_ptr` is in `armed_irps`.
-            let rec = unsafe { &mut *(rec_addr as *mut LockRecord) };
-            rec.waiting
-                .iter()
-                .position(|w| w.irp == irp_ptr)
-                .map(|pos| rec.waiting.remove(pos))
-        } else {
-            None
+        let entry = g.remove_armed(irp_ptr as usize);
+        if let Some(meta) = entry {
+            let mut drop_key = false;
+            if let Some(queue) = g.waiting_by_id.get_mut(&meta.lock_id) {
+                if let Some(pos) = queue.iter().position(|w| w.irp == irp_ptr) {
+                    queue.remove(pos);
+                }
+                drop_key = queue.is_empty();
+            }
+            if drop_key {
+                g.waiting_by_id.remove(&meta.lock_id);
+                if g.waiting_by_id.is_empty() {
+                    g.waiting_by_id.clear();
+                }
+            }
         }
+        entry
     };
 
-    if let Some(w) = removed {
-        // SAFETY: cancel routine claimed exclusive ownership of `w.irp`.
-        unsafe {
-            let _ = complete_lock_irp(w.file_lock, w.context, w.irp, STATUS_CANCELLED);
+    // `IoCancelIrp` atomically transferred exclusive completion ownership to us
+    // by clearing `CancelRoutine` to null, so we always complete `irp_ptr`
+    // without touching any potentially-freed `LockRecord` or `FILE_LOCK`.
+    let (complete_cb, context) = match armed {
+        Some(meta) => (meta.complete_cb, meta.context),
+        None => (core::ptr::null_mut(), core::ptr::null_mut()),
+    };
+    // SAFETY: cancel routine owns exclusive completion of `irp_ptr`.
+    unsafe {
+        let _ = complete_lock_irp_raw(complete_cb, context, irp_ptr, STATUS_CANCELLED);
+    }
+}
+
+/// Complete `irp` with `status` through a pre-captured `CompleteLockIrpRoutine`
+/// pointer if non-null, or `IofCompleteRequest` otherwise.
+///
+/// # Safety
+/// `irp_ptr` is a live lock-control IRP owned by the caller; `complete_cb` is
+/// null or a valid `PCOMPLETE_LOCK_IRP_ROUTINE` function pointer.
+unsafe fn complete_lock_irp_raw(
+    complete_cb: *mut c_void,
+    context: *mut c_void,
+    irp_ptr: *mut IRP,
+    status: NTSTATUS,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        (*irp_ptr).IoStatus = IO_STATUS_BLOCK {
+            Status: status,
+            Information: 0,
+        };
+        if !complete_cb.is_null() {
+            let f: unsafe extern "C" fn(*mut c_void, *mut IRP) -> NTSTATUS =
+                core::mem::transmute(complete_cb);
+            f(context, irp_ptr)
+        } else {
+            irp::IofCompleteRequest(irp_ptr, 0);
+            status
         }
     }
 }
@@ -269,21 +361,9 @@ unsafe fn complete_lock_irp(
     status: NTSTATUS,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe {
-        (*irp_ptr).IoStatus = IO_STATUS_BLOCK {
-            Status: status,
-            Information: 0,
-        };
-        let complete = (&raw const (*lock).CompleteLockIrpRoutine).read_unaligned();
-        if !complete.is_null() {
-            let f: unsafe extern "C" fn(*mut c_void, *mut IRP) -> NTSTATUS =
-                core::mem::transmute(complete);
-            f(context, irp_ptr)
-        } else {
-            irp::IofCompleteRequest(irp_ptr, 0);
-            status
-        }
-    }
+    let complete = unsafe { (&raw const (*lock).CompleteLockIrpRoutine).read_unaligned() };
+    // SAFETY: per the contract.
+    unsafe { complete_lock_irp_raw(complete, context, irp_ptr, status) }
 }
 
 /// Promote any FIFO waiting locks on `rec` that no longer conflict with granted
@@ -297,19 +377,25 @@ unsafe fn promote_waiters(
     rec: &mut LockRecord,
 ) -> Vec<WaitingLock> {
     let mut granted = Vec::new();
+    let mut queue = g.waiting_by_id.remove(&rec.id).unwrap_or_default();
     let mut i = 0;
-    while i < rec.waiting.len() {
-        let w = rec.waiting[i];
+    while i < queue.len() {
+        let w = queue[i];
         if !rec.conflicts(w.range.start, w.range.length, w.range.exclusive) {
             // SAFETY: `w.irp` was armed under `FILE_LOCK_SPIN`.
             if unsafe { claim_waiting_irp(g, w.irp) } {
-                rec.waiting.remove(i);
+                queue.remove(i);
                 rec.locks.push(w.range);
                 granted.push(w);
                 continue;
             }
         }
         i += 1;
+    }
+    if !queue.is_empty() {
+        g.waiting_by_id.insert(rec.id, queue);
+    } else if g.waiting_by_id.is_empty() {
+        g.waiting_by_id.clear();
     }
     // SAFETY: `lock` is live; keep `FastIoIsQuestionable` accurate.
     unsafe {
@@ -389,9 +475,13 @@ pub unsafe extern "C" fn FsRtlUninitializeFileLock(lock: *mut FILE_LOCK) {
     let abandoned: Vec<WaitingLock> = {
         let mut g = FILE_LOCK_SPIN.lock();
         // SAFETY: `rec_ptr` was unlinked from `lock` and is exclusively owned here.
-        let rec = unsafe { &mut *rec_ptr };
+        let lock_id = unsafe { (*rec_ptr).id };
+        let queued = g.waiting_by_id.remove(&lock_id).unwrap_or_default();
+        if g.waiting_by_id.is_empty() {
+            g.waiting_by_id.clear();
+        }
         let mut out = Vec::new();
-        for w in rec.waiting.drain(..) {
+        for w in queued {
             // SAFETY: holding `FILE_LOCK_SPIN`.
             if unsafe { claim_waiting_irp(&mut g, w.irp) } {
                 out.push(w);
@@ -402,7 +492,7 @@ pub unsafe extern "C" fn FsRtlUninitializeFileLock(lock: *mut FILE_LOCK) {
     for w in abandoned {
         // SAFETY: claimed under `FILE_LOCK_SPIN`.
         unsafe {
-            let _ = complete_lock_irp(w.file_lock, w.context, w.irp, STATUS_RANGE_NOT_LOCKED);
+            let _ = complete_lock_irp_raw(w.complete_cb, w.context, w.irp, STATUS_RANGE_NOT_LOCKED);
         }
     }
     // SAFETY: `rec_ptr` came from `Box::into_raw` in `ensure_record`.
@@ -501,14 +591,22 @@ pub unsafe extern "C" fn FsRtlPrivateLock(
             // Fast I/O cannot block; tell the caller to take the IRP path.
             Outcome::FastIoFallback
         } else {
+            // SAFETY: `lock` is live; capture callback pointer before arming.
+            let complete_cb =
+                unsafe { (&raw const (*lock).CompleteLockIrpRoutine).read_unaligned() };
+            let lock_id = rec.id;
             // SAFETY: holding `FILE_LOCK_SPIN` and `irp_ptr` is owned by us.
-            if unsafe { arm_waiting_irp(&mut g, rec_ptr, irp_ptr) } {
-                rec.waiting.push(WaitingLock {
-                    range: entry,
-                    irp: irp_ptr,
-                    context,
-                    file_lock: lock,
-                });
+            if unsafe { arm_waiting_irp(&mut g, lock_id, complete_cb, context, irp_ptr) } {
+                g.waiting_by_id
+                    .entry(lock_id)
+                    .or_default()
+                    .push(WaitingLock {
+                        range: entry,
+                        irp: irp_ptr,
+                        context,
+                        file_lock: lock,
+                        complete_cb,
+                    });
                 Outcome::Pended
             } else {
                 Outcome::Complete(STATUS_CANCELLED)
@@ -758,10 +856,10 @@ pub unsafe extern "C" fn FsRtlCheckLockForOplockRequest(
     if rec_ptr.is_null() {
         return 1;
     }
-    let _g = FILE_LOCK_SPIN.lock();
+    let g = FILE_LOCK_SPIN.lock();
     // SAFETY: `rec_ptr` is live and guarded by `FILE_LOCK_SPIN`.
     let rec = unsafe { &*rec_ptr };
-    u8::from(rec.locks.is_empty() && rec.waiting.is_empty())
+    u8::from(rec.locks.is_empty() && !g.has_waiters(rec.id))
 }
 
 /// [`FsRtlFastCheckLockForRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfastchecklockforread).
@@ -830,9 +928,9 @@ pub unsafe extern "C" fn FsRtlAreThereWaitingFileLocks(lock: *mut FILE_LOCK) -> 
     if rec_ptr.is_null() {
         return 0;
     }
-    let _g = FILE_LOCK_SPIN.lock();
+    let g = FILE_LOCK_SPIN.lock();
     // SAFETY: `rec_ptr` is live and guarded by `FILE_LOCK_SPIN`.
-    u8::from(!unsafe { &*rec_ptr }.waiting.is_empty())
+    u8::from(g.has_waiters(unsafe { (*rec_ptr).id }))
 }
 
 /// [`FsRtlAreThereCurrentOrInProgressFileLocks`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlaretherecurrentorinprogressfilelocks):
@@ -853,10 +951,10 @@ pub unsafe extern "C" fn FsRtlAreThereCurrentOrInProgressFileLocks(lock: *mut FI
     if rec_ptr.is_null() {
         return 0;
     }
-    let _g = FILE_LOCK_SPIN.lock();
+    let g = FILE_LOCK_SPIN.lock();
     // SAFETY: `rec_ptr` is live and guarded by `FILE_LOCK_SPIN`.
     let rec = unsafe { &*rec_ptr };
-    u8::from(!rec.locks.is_empty() || !rec.waiting.is_empty())
+    u8::from(!rec.locks.is_empty() || g.has_waiters(rec.id))
 }
 
 /// [`FsRtlFastUnlockSingle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlfastunlocksingle).

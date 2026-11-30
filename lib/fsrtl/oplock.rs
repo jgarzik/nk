@@ -299,6 +299,11 @@ impl OplockMachine {
             .map(|h| h.process_id)
     }
 
+    /// True if any active or breaking holder belongs to `process_id`.
+    pub fn has_process(&self, process_id: u64) -> bool {
+        self.holders.iter().any(|h| h.process_id == process_id)
+    }
+
     /// Drain all active holders on `FsRtlUninitializeOplock`, returning completions
     /// for any still-pending oplock IRPs.
     pub fn uninitialize(&mut self) -> Vec<BreakCompletion> {

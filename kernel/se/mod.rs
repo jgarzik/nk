@@ -1359,13 +1359,19 @@ pub unsafe extern "C" fn RtlReplaceSidInSd(
         let new_slice = core::slice::from_raw_parts(new_sid.cast::<u8>(), new_len);
         let (control, [owner, group, sacl, dacl]) = parts_of(sd.cast());
         let mut changes = 0u32;
-        if !owner.is_null() && core::slice::from_raw_parts(owner, old_len) == old_slice {
+        if !owner.is_null()
+            && RtlLengthSid(owner.cast_mut().cast()) as usize == old_len
+            && core::slice::from_raw_parts(owner, old_len) == old_slice
+        {
             owner
                 .cast_mut()
                 .copy_from_nonoverlapping(new_slice.as_ptr(), new_len);
             changes += 1;
         }
-        if !group.is_null() && core::slice::from_raw_parts(group, old_len) == old_slice {
+        if !group.is_null()
+            && RtlLengthSid(group.cast_mut().cast()) as usize == old_len
+            && core::slice::from_raw_parts(group, old_len) == old_slice
+        {
             group
                 .cast_mut()
                 .copy_from_nonoverlapping(new_slice.as_ptr(), new_len);

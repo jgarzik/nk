@@ -139,7 +139,7 @@ pub fn purge(
     uninitialize: bool,
 ) -> bool {
     // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
-    let Some(scm) = (unsafe { super::acquire_map(sop) }) else {
+    let Some(scm) = (unsafe { super::acquire_map(sop.cast()) }) else {
         return flush::purge_section(sop, range, false);
     };
     if uninitialize {
@@ -220,12 +220,20 @@ pub unsafe extern "C" fn CcUnmapFileOffsetFromSystemCache(
         return;
     }
     // SAFETY: per caller contract.
-    let Some(scm) = (unsafe { scm_of(file).as_ref() }) else {
+    let sop = unsafe { (*file).SectionObjectPointer };
+    if sop.is_null() {
+        return;
+    }
+    // Acquire a counted reference on the `SharedCacheMap` under `MASTER` so
+    // a concurrent `CcUninitializeCacheMap` cannot free `scm` during unmap.
+    // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
+    let Some(scm) = (unsafe { super::acquire_map(sop.cast()) }) else {
         return;
     };
     // SAFETY: per caller contract.
     let off = unsafe { offset.read_unaligned() as u64 };
     let _ = vacb::unmap_views(scm, (off / VIEW_BYTES) as usize, Busy::Fail);
+    dereference(scm);
 }
 
 /// [`CcPurgeCacheSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccpurgecachesection):
