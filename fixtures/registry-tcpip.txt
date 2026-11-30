@@ -94,3 +94,27 @@ value Start dword 0
 value Tag dword 4
 value Type dword 1
 key ControlSet001\Services\AFD\Parameters
+
+key ControlSet001\Services\Tcpip6
+value DependOnService multi_sz Tcpip
+value Description sz "@todo.dll,-100;Microsoft IPv6 Protocol Driver"
+value DisplayName sz "@todo.dll,-100;Microsoft IPv6 Protocol Driver"
+value ErrorControl dword 1
+value ImagePath expand_sz System32\drivers\tcpip.sys
+value Start dword 3
+value Tag dword 3
+value TextModeFlags dword 1
+value Type dword 1
+value NdisMajorVersion dword 6
+value NdisMinorVersion dword 0x28
+value DriverMajorVersion dword 0
+value DriverMinorVersion dword 0
+key ControlSet001\Services\Tcpip6\Linkage
+value Export multi_sz \Device\Tcpip6_{ABC39EBC-8142-44AA-B2F9-130DBA598B65}
+value Bind multi_sz \Device\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}
+value Route multi_sz "\"{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\""
+key ControlSet001\Services\Tcpip6\Parameters
+value DisabledComponents dword 0
+value PerformRouterDiscovery dword 1
+key ControlSet001\Services\Tcpip6\Parameters\Interfaces
+key ControlSet001\Services\Tcpip6\Parameters\Interfaces\{abc39ebc-8142-44aa-b2f9-130dba598b65}

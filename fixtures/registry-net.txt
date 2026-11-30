@@ -70,6 +70,7 @@ key ControlSet001\Control\NetworkSetup2\Protocols
 key ControlSet001\Control\NetworkSetup2\Protocols\Lookup
 value NkNdisTest binary hex:11111111222233334444555555555555
 value Tcpip binary hex:22222222333344445555666666666666
+value Tcpip6 binary hex:33333333444455556666777777777777
 key ControlSet001\Control\NetworkSetup2\Protocols\{11111111-2222-3333-4444-555555555555}
 key ControlSet001\Control\NetworkSetup2\Protocols\{11111111-2222-3333-4444-555555555555}\Properties
 key ControlSet001\Control\NetworkSetup2\Protocols\{11111111-2222-3333-4444-555555555555}\Properties\{a111f1f5-5923-47c0-9a68-d0bafb577901}
@@ -80,10 +81,15 @@ key ControlSet001\Control\NetworkSetup2\Protocols\{22222222-3333-4444-5555-66666
 key ControlSet001\Control\NetworkSetup2\Protocols\{22222222-3333-4444-5555-666666666666}\Properties\{a111f1f5-5923-47c0-9a68-d0bafb577901}
 key ControlSet001\Control\NetworkSetup2\Protocols\{22222222-3333-4444-5555-666666666666}\Properties\{a111f1f5-5923-47c0-9a68-d0bafb577901}\0002
 value "" raw:0xffff0011 hex:01
+key ControlSet001\Control\NetworkSetup2\Protocols\{33333333-4444-5555-6666-777777777777}
+key ControlSet001\Control\NetworkSetup2\Protocols\{33333333-4444-5555-6666-777777777777}\Properties
+key ControlSet001\Control\NetworkSetup2\Protocols\{33333333-4444-5555-6666-777777777777}\Properties\{a111f1f5-5923-47c0-9a68-d0bafb577901}
+key ControlSet001\Control\NetworkSetup2\Protocols\{33333333-4444-5555-6666-777777777777}\Properties\{a111f1f5-5923-47c0-9a68-d0bafb577901}\0002
+value "" raw:0xffff0011 hex:01
 key ControlSet001\Control\NetworkSetup2\Interfaces
 key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}
 key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Kernel
-value ProtocolList multi_sz NkNdisTest Tcpip
+value ProtocolList multi_sz NkNdisTest Tcpip Tcpip6
 key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties
 key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}
 key ControlSet001\Control\NetworkSetup2\Interfaces\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}\Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}\0004
@@ -165,7 +171,7 @@ value VlanFiltering sz 1
 key DriverDatabase\DriverPackages\nete1g3e.inf_amd64_af58b4e19562a3f9\Configurations\E100E\Driver\Linkage
 value Export multi_sz \Device\{ABC39EBC-8142-44AA-B2F9-130DBA598B65}
 value RootDevice multi_sz {ABC39EBC-8142-44AA-B2F9-130DBA598B65}
-value UpperBind multi_sz NkNdisTest Tcpip
+value UpperBind multi_sz NkNdisTest Tcpip Tcpip6
 key DriverDatabase\DriverPackages\nete1g3e.inf_amd64_af58b4e19562a3f9\Configurations\E100E\Driver\Ndi
 value Service sz E1G60
 key DriverDatabase\DriverPackages\nete1g3e.inf_amd64_af58b4e19562a3f9\Configurations\E100E\Driver\Ndi\Interfaces

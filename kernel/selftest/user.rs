@@ -3021,7 +3021,7 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
     r.ok_with(
         "user.net.winsock",
         format_args!(
-            "unmodified ws2_32.dll + mswsock.dll + wshtcpip.dll over afd.sys + tcpip.sys + e1g6032e.sys (loopback TCP/UDP + external TCP/UDP echo)"
+            "unmodified ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll over afd.sys + tcpip.sys + e1g6032e.sys (dual-stack IPv4/IPv6 loopback + external TCP/UDP echo)"
         ),
     );
 }

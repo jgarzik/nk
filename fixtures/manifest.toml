@@ -1353,6 +1353,17 @@ boot = false
 note = "wshtcpip.dll 10.0.19041.546 (22H2), Winsock2 Helper DLL (TL/IPv4)"
 
 [[fixture]]
+name = "wship6"
+arch = "x86_64"
+file = "wship6.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/wship6.dll/17EBDF788000/wship6.dll"
+sha256 = "00f13a80e45ebcdff8969b3060e8daa1bfafb221708875b63d9aa1be21d488e9"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "wship6.dll 10.0.19041.546 (22H2), Winsock2 Helper DLL (TL/IPv6)"
+
+[[fixture]]
 name = "nsi"
 arch = "x86_64"
 file = "nsi.x64.dll"

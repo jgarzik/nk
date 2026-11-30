@@ -376,6 +376,14 @@ NET_ICMP_PAYLOAD = b"NK-ICMP-PING-01"
 NET_TCP_PAYLOAD = b"NK-TCP-EXTERNAL-PING"
 NET_UDP_PAYLOAD = b"NK-UDP-EXTERNAL-PING"
 NET_TCP_READY_MARKER = b"NK-NET-TCP-READY"
+NET_TCP6_READY_MARKER = b"NK-NET-TCP6-READY"
+NET_TCP6_PORT = 7780
+NET_UDP6_PORT = 7781
+NET_PEER_IPV6 = bytes.fromhex("fe80000000000000505400fffe123457")
+NET_ALL_NODES_IPV6 = bytes.fromhex("ff020000000000000000000000000001")
+NET_ALL_NODES_MAC = b"\x33\x33\x00\x00\x00\x01"
+NET_TCP6_PAYLOAD = b"NK-TCP6-EXTERNAL-PING"
+NET_UDP6_PAYLOAD = b"NK-UDP6-EXTERNAL-PING"
 
 
 def inet_checksum(data):
@@ -453,6 +461,67 @@ def parse_ipv4_frame(frame):
     dst_ip = frame[30:34]
     payload = frame[14 + ihl:14 + total_len]
     return frame[0:6], frame[6:12], proto, src_ip, dst_ip, payload
+
+
+def ipv6_upper_checksum(src_ip, dst_ip, next_hdr, payload):
+    pseudo = src_ip + dst_ip + struct.pack("!IBBBB", len(payload), 0, 0, 0, next_hdr)
+    return inet_checksum(pseudo + payload)
+
+
+def build_ipv6_frame(dst_mac, src_mac, next_hdr, src_ip, dst_ip, payload, hop_limit=64):
+    hdr = struct.pack("!IHBB16s16s", 0x60000000, len(payload), next_hdr, hop_limit, src_ip, dst_ip)
+    return dst_mac + src_mac + b"\x86\xdd" + hdr + payload
+
+
+def parse_ipv6_frame(frame):
+    """Return `(dst_mac, src_mac, next_hdr, src_ip, dst_ip, payload)` or `None`."""
+    if len(frame) < 54 or frame[12:14] != b"\x86\xdd":
+        return None
+    if (frame[14] >> 4) != 6:
+        return None
+    plen = struct.unpack("!H", frame[18:20])[0]
+    next_hdr = frame[20]
+    if len(frame) < 54 + plen:
+        return None
+    return frame[0:6], frame[6:12], next_hdr, frame[22:38], frame[38:54], frame[54:54 + plen]
+
+
+def build_icmpv6_packet(src_ip, dst_ip, icmp_type, code, body):
+    pkt = struct.pack("!BBH", icmp_type, code, 0) + body
+    csum = ipv6_upper_checksum(src_ip, dst_ip, 58, pkt)
+    return pkt[:2] + struct.pack("!H", csum) + pkt[4:]
+
+
+def build_icmpv6_na_frame(dst_mac, src_mac, src_ip, dst_ip, target_ip, solicited=True):
+    flags = 0x60000000 if solicited else 0x20000000  # S+O or O
+    opt = b"\x02\x01" + src_mac  # Target Link-Layer Address option
+    icmp = build_icmpv6_packet(src_ip, dst_ip, 136, 0, struct.pack("!I", flags) + target_ip + opt)
+    return build_ipv6_frame(dst_mac, src_mac, 58, src_ip, dst_ip, icmp, hop_limit=255)
+
+
+def build_icmpv6_echo_frame(dst_mac, src_mac, src_ip, dst_ip, ident, seq, payload):
+    icmp = build_icmpv6_packet(
+        src_ip, dst_ip, 128, 0, struct.pack("!HH", ident & 0xFFFF, seq & 0xFFFF) + payload,
+    )
+    return build_ipv6_frame(dst_mac, src_mac, 58, src_ip, dst_ip, icmp)
+
+
+def build_tcp6_segment(src_ip, dst_ip, src_port, dst_port, seq, ack, flags, payload=b"", window=65535):
+    tcp = struct.pack(
+        "!HHIIBBHHH",
+        src_port, dst_port, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF,
+        0x50, flags, window, 0, 0,
+    ) + payload
+    csum = ipv6_upper_checksum(src_ip, dst_ip, 6, tcp)
+    return tcp[:16] + struct.pack("!H", csum) + tcp[18:]
+
+
+def build_udp6_datagram(src_ip, dst_ip, src_port, dst_port, payload=b""):
+    udp = struct.pack("!HHHH", src_port, dst_port, 8 + len(payload), 0) + payload
+    csum = ipv6_upper_checksum(src_ip, dst_ip, 17, udp)
+    if csum == 0:
+        csum = 0xFFFF
+    return udp[:6] + struct.pack("!H", csum) + udp[8:]
 
 
 def recv_eth_frame(sock, stop_event, deadline):
@@ -539,12 +608,10 @@ def run_ndis_echo_peer(directory, stop_event, errors):
         errors.append(f"ndis-echo peer did not receive expected guest ping (frames={len(seen)})")
 
 
-def run_tcpip_peer(directory, stop_event, ready_event, errors, with_udp=False):
-    """Host IPv4/ARP/ICMP/TCP(/UDP) peer (`10.0.2.2`) for `tcpip-peer` and
-    `winsock-peer`. Always answers guest ARP requests for `10.0.2.2`. Once
-    `NK-NET-TCP-READY` is printed by the guest, exercises ARP resolution,
-    ICMP Echo, TCP 3-way handshake + payload echo against `10.0.2.15:7778`,
-    and (when `with_udp=True`) UDP datagram echo against `10.0.2.15:7779`."""
+def run_tcpip_peer(directory, stop_event, ready_event, errors, with_udp=False, ready6_event=None):
+    """Host IPv4/ARP/ICMP/TCP(/UDP) and IPv6/NDP/ICMPv6/TCPv6/UDPv6 peer
+    (`10.0.2.2` / `fe80::5054:ff:fe12:3457`) for `tcpip-peer` and
+    `winsock-peer`."""
     try:
         s = _connect_unix(directory, "net.sock", timeout=30.0)
     except (OSError, TimeoutError) as e:
@@ -552,8 +619,31 @@ def run_tcpip_peer(directory, stop_event, ready_event, errors, with_udp=False):
             errors.append(f"tcpip-peer failed to connect: {e}")
         return
     log_lines = []
+    guest_ipv6 = [None]
+
+    def maybe_handle_ipv6_ndp(frame):
+        v6 = parse_ipv6_frame(frame)
+        if v6 is None:
+            return None
+        _dmac, smac, nh, sip, dip, pay = v6
+        extra = f" icmp6={pay[0]}" if nh == 58 and pay else ""
+        log_lines.append(f"rx ipv6 nh={nh}{extra} sip={sip.hex()} dip={dip.hex()}")
+        if smac == NET_GUEST_MAC and sip[:2] == b"\xfe\x80" and guest_ipv6[0] is None:
+            guest_ipv6[0] = sip
+            log_lines.append(f"learned guest ipv6={sip.hex()} from src")
+        if nh == 58 and len(pay) >= 24 and pay[0] == 135:  # Neighbor Solicitation
+            target = pay[8:24]
+            if smac == NET_GUEST_MAC and sip == bytes(16) and target[:2] == b"\xfe\x80" and guest_ipv6[0] is None:
+                guest_ipv6[0] = target
+                log_lines.append(f"learned guest ipv6={target.hex()} from DAD NS")
+            if target == NET_PEER_IPV6 and sip != bytes(16):
+                na = build_icmpv6_na_frame(smac, NET_PEER_MAC, NET_PEER_IPV6, sip, NET_PEER_IPV6, solicited=True)
+                send_eth_frame(s, na)
+                log_lines.append(f"tx ndp-na to {sip.hex()}")
+        return v6
 
     def maybe_reply_arp(frame):
+        maybe_handle_ipv6_ndp(frame)
         if len(frame) >= 42 and frame[12:14] == b"\x08\x06":
             htype, ptype, hlen, plen, op = struct.unpack("!HHBBH", frame[14:22])
             sha, spa, _tha, tpa = frame[22:28], frame[28:32], frame[32:38], frame[38:42]
@@ -786,6 +876,141 @@ def run_tcpip_peer(directory, stop_event, ready_event, errors, with_udp=False):
                 )
                 return
             log_lines.append("udp echo ok")
+
+            if ready6_event is not None:
+                # 5. Wait for guest IPv6 listeners (`NK-NET-TCP6-READY`), answering ARP/NDP.
+                while not stop_event.is_set() and not ready6_event.is_set() and time.monotonic() < overall_deadline:
+                    step_dl = min(time.monotonic() + 0.25, overall_deadline)
+                    frame = recv_eth_frame(s, stop_event, step_dl)
+                    if frame is not None:
+                        maybe_reply_arp(frame)
+                if stop_event.is_set() or not ready6_event.is_set():
+                    if not stop_event.is_set():
+                        errors.append("winsock-peer timed out waiting for NK-NET-TCP6-READY")
+                    return
+
+                # 6. ICMPv6 Echo Request (discovers guest link-local if not yet learned).
+                icmp6_ok = False
+                for seq in range(1, 5):
+                    dst6 = guest_ipv6[0] or NET_ALL_NODES_IPV6
+                    dmac6 = guest_mac if guest_ipv6[0] else NET_ALL_NODES_MAC
+                    pkt = build_icmpv6_echo_frame(
+                        dmac6, NET_PEER_MAC, NET_PEER_IPV6, dst6, NET_ICMP_ID, seq, NET_ICMP_PAYLOAD,
+                    )
+                    send_eth_frame(s, pkt)
+
+                    def match_icmp6_reply(frame, _arp, expected_seq=seq):
+                        v6 = parse_ipv6_frame(frame)
+                        if v6 is None:
+                            return None
+                        _, smac, nh, sip, dip, pay = v6
+                        if smac != guest_mac or nh != 58 or dip != NET_PEER_IPV6 or len(pay) < 8:
+                            return None
+                        itype, icode, _, rid, rseq = struct.unpack("!BBHHH", pay[:8])
+                        if itype == 129 and icode == 0 and rid == NET_ICMP_ID and rseq == expected_seq and pay[8:] == NET_ICMP_PAYLOAD:
+                            if guest_ipv6[0] is None:
+                                guest_ipv6[0] = sip
+                            return True
+                        return None
+
+                    if recv_until(2.0, match_icmp6_reply):
+                        icmp6_ok = True
+                        break
+                if not icmp6_ok or guest_ipv6[0] is None:
+                    errors.append("winsock-peer ICMPv6 Echo Reply failed")
+                    return
+                g6 = guest_ipv6[0]
+                log_lines.append(f"icmp6 ok addr={g6.hex()}")
+
+                # 7. External IPv6 TCP 3-way handshake + payload echo against [g6]:7780.
+                cseq6 = 0x20001000
+                snext6 = None
+
+                def send_tcp6(seq_n, ack_n, flags, payload=b""):
+                    seg = build_tcp6_segment(
+                        NET_PEER_IPV6, g6, NET_PEER_PORT + 10, NET_TCP6_PORT, seq_n, ack_n, flags, payload,
+                    )
+                    send_eth_frame(s, build_ipv6_frame(guest_mac, NET_PEER_MAC, 6, NET_PEER_IPV6, g6, seg))
+
+                def parse_tcp6_from_guest(frame):
+                    v6 = parse_ipv6_frame(frame)
+                    if v6 is None:
+                        return None
+                    _, _, nh, sip, dip, pay = v6
+                    if nh != 6 or sip != g6 or dip != NET_PEER_IPV6 or len(pay) < 20:
+                        return None
+                    sport, dport, tseq, tack, doff_res, tflags = struct.unpack("!HHIIBB", pay[:14])
+                    hdr_len = (doff_res >> 4) * 4
+                    if sport != NET_TCP6_PORT or dport != NET_PEER_PORT + 10 or hdr_len < 20 or len(pay) < hdr_len:
+                        return None
+                    return tseq, tack, tflags, pay[hdr_len:]
+
+                for _ in range(4):
+                    send_tcp6(cseq6, 0, 0x02)  # SYN
+                    synack = recv_until(
+                        2.0,
+                        lambda f, _a: t if (t := parse_tcp6_from_guest(f)) and (t[2] & 0x12) == 0x12 and t[1] == cseq6 + 1 else None,
+                    )
+                    if synack is not None:
+                        snext6 = (synack[0] + 1) & 0xFFFFFFFF
+                        break
+                if snext6 is None:
+                    errors.append("winsock-peer IPv6 TCP SYN received no SYN+ACK")
+                    return
+                cseq6 = (cseq6 + 1) & 0xFFFFFFFF
+                send_tcp6(cseq6, snext6, 0x10)
+                send_tcp6(cseq6, snext6, 0x18, NET_TCP6_PAYLOAD)
+                cseq6 = (cseq6 + len(NET_TCP6_PAYLOAD)) & 0xFFFFFFFF
+
+                echoed6 = bytearray()
+                echo6_dl = min(time.monotonic() + 8.0, overall_deadline)
+                while len(echoed6) < len(NET_TCP6_PAYLOAD) and time.monotonic() < echo6_dl:
+                    pkt = recv_until(1.5, lambda f, _a: parse_tcp6_from_guest(f))
+                    if pkt is None:
+                        break
+                    tseq, _tack, tflags, tpay = pkt
+                    if tpay:
+                        echoed6.extend(tpay)
+                        snext6 = (tseq + len(tpay)) & 0xFFFFFFFF
+                        send_tcp6(cseq6, snext6, 0x10)
+                    if tflags & 0x01:
+                        snext6 = (snext6 + 1) & 0xFFFFFFFF
+                        send_tcp6(cseq6, snext6, 0x10)
+                        break
+                    if tflags & 0x04:
+                        break
+                if bytes(echoed6) != NET_TCP6_PAYLOAD:
+                    errors.append(f"winsock-peer IPv6 TCP echo mismatch: got {bytes(echoed6)!r}")
+                    return
+                send_tcp6(cseq6, snext6, 0x11)
+                log_lines.append("tcp6 echo ok")
+
+                # 8. External IPv6 UDP datagram echo against [g6]:7781.
+                def match_udp6_echo(frame, _arp):
+                    v6 = parse_ipv6_frame(frame)
+                    if v6 is None:
+                        return None
+                    _, _, nh, sip, dip, pay = v6
+                    if nh != 17 or sip != g6 or dip != NET_PEER_IPV6 or len(pay) < 8:
+                        return None
+                    sport, dport, ulen, _ = struct.unpack("!HHHH", pay[:8])
+                    if sport != NET_UDP6_PORT or dport != NET_UDP_PEER_PORT + 10 or ulen < 8:
+                        return None
+                    return pay[8:ulen]
+
+                udp6_ok = False
+                for _ in range(4):
+                    udp6 = build_udp6_datagram(
+                        NET_PEER_IPV6, g6, NET_UDP_PEER_PORT + 10, NET_UDP6_PORT, NET_UDP6_PAYLOAD,
+                    )
+                    send_eth_frame(s, build_ipv6_frame(guest_mac, NET_PEER_MAC, 17, NET_PEER_IPV6, g6, udp6))
+                    if recv_until(2.0, match_udp6_echo) == NET_UDP6_PAYLOAD:
+                        udp6_ok = True
+                        break
+                if not udp6_ok:
+                    errors.append("winsock-peer IPv6 UDP echo failed")
+                    return
+                log_lines.append("ipv6 echo ok")
     except Exception as e:
         if not stop_event.is_set():
             errors.append(f"tcpip-peer error: {e}")
@@ -982,6 +1207,7 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                 )
                 net_thread.start()
             elif net_peer in ("tcpip-peer", "winsock-peer"):
+                net_ready6_event = threading.Event() if net_peer == "winsock-peer" else None
                 net_thread = threading.Thread(
                     target=run_tcpip_peer,
                     args=(
@@ -990,6 +1216,7 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                         net_ready_event,
                         host_errors,
                         net_peer == "winsock-peer",
+                        net_ready6_event,
                     ),
                     daemon=True,
                 )
@@ -1033,6 +1260,8 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                             marks.append(time.monotonic())
                         if net_peer in ("tcpip-peer", "winsock-peer") and NET_TCP_READY_MARKER in l:
                             net_ready_event.set()
+                        if net_peer == "winsock-peer" and NET_TCP6_READY_MARKER in l:
+                            net_ready6_event.set()
                         if hotplug and b"NK-QMP-" in l:
                             with qmp_cond:
                                 qmp_queue.append(l)
@@ -1208,6 +1437,8 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 problems.append(f"{net_peer} did not record 'tcp echo ok' in net-peer.log")
             if net_peer == "winsock-peer" and "udp echo ok" not in peer_log:
                 problems.append("winsock-peer did not record 'udp echo ok' in net-peer.log")
+            if net_peer == "winsock-peer" and "ipv6 echo ok" not in peer_log:
+                problems.append("winsock-peer did not record 'ipv6 echo ok' in net-peer.log")
         if expect == "ok" and counts[0] > 0 and console_nonce is not None:
             save_dir = ROOT / "target" / "screenshots" / name
             problems += screendump.verify_console_frames(

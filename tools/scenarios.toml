@@ -1614,10 +1614,11 @@ disk = "ahci"
 disk_image = "fat32-win32-gpt"
 disk_expect = "win32-cmd"
 
-# Phase 9 Stage 3 userspace networking proof: unmodified Windows 10 22H2
-# ws2_32.dll + mswsock.dll + wshtcpip.dll over afd.sys + tcpip.sys + e1g6032e.sys
-# proving loopback IPv4 TCP/UDP echo and external IPv4 TCP/UDP echo over QEMU
-# e1000 against host `winsock-peer`.
+# Phase 9 Stage 3 / Phase 11 Stage 4 dual-stack userspace networking proof:
+# unmodified Windows 10 22H2 ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll
+# over afd.sys + tcpip.sys + e1g6032e.sys proving loopback and external IPv4 &
+# IPv6 (NDP + ICMPv6 + TCPv6 + UDPv6) echo over QEMU e1000 against host
+# `winsock-peer`.
 # Requires WinVM-extracted `locale.nls` (`python3 tools/extract_winvm_data.py`);
 # skips cleanly when absent unless `NK_REQUIRE_WINVM=1` is set.
 
