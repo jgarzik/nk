@@ -290,4 +290,110 @@ mod tests {
         assert_eq!(cache_type(6), None);
         assert_eq!(cache_type(u32::MAX), None);
     }
+
+    #[test]
+    fn win32_mm_protection_round_trip_and_validation() {
+        let bases = [
+            (PAGE_NOACCESS, MM_PROT_NOACCESS),
+            (PAGE_READONLY, MM_PROT_READONLY),
+            (PAGE_READWRITE, MM_PROT_READWRITE),
+            (PAGE_WRITECOPY, MM_PROT_WRITECOPY),
+            (PAGE_EXECUTE, MM_PROT_EXECUTE),
+            (PAGE_EXECUTE_READ, MM_PROT_EXECUTE_READ),
+            (PAGE_EXECUTE_READWRITE, MM_PROT_EXECUTE_READWRITE),
+            (PAGE_EXECUTE_WRITECOPY, MM_PROT_EXECUTE_WRITECOPY),
+        ];
+        for (w, mm) in bases {
+            assert_eq!(win32_to_mm(w), Some(mm), "{w:#x}");
+            assert_eq!(mm_to_win32(mm), w, "{mm:#x}");
+            assert!(!mm_is_guard(mm));
+            if w != PAGE_NOACCESS {
+                assert_eq!(win32_to_mm(w | PAGE_GUARD), Some(mm | MM_PROT_GUARD));
+                assert_eq!(mm_to_win32(mm | MM_PROT_GUARD), w | PAGE_GUARD);
+                assert!(mm_is_guard(mm | MM_PROT_GUARD));
+                assert_eq!(win32_to_mm(w | PAGE_NOCACHE), Some(mm));
+                assert_eq!(win32_to_mm(w | PAGE_WRITECOMBINE), Some(mm));
+                assert_eq!(
+                    win32_to_mm(w | PAGE_GUARD | PAGE_NOCACHE),
+                    Some(mm | MM_PROT_GUARD)
+                );
+            }
+        }
+        assert_eq!(mm_to_win32(MM_PROT_EMPTY), 0);
+        assert_eq!(mm_to_win32(0x0F), 0);
+
+        // Invalid combinations are rejected.
+        for bad in [
+            0,
+            PAGE_NOACCESS | PAGE_GUARD,
+            PAGE_NOACCESS | PAGE_NOCACHE,
+            PAGE_NOACCESS | PAGE_WRITECOMBINE,
+            PAGE_READWRITE | PAGE_NOCACHE | PAGE_WRITECOMBINE,
+            PAGE_READONLY | PAGE_READWRITE,
+            PAGE_READWRITE | 0x8000_0000,
+        ] {
+            assert_eq!(win32_to_mm(bad), None, "{bad:#x}");
+        }
+    }
+
+    #[test]
+    fn cow_and_user_hw_protection_helpers() {
+        use crate::pt::Prot;
+
+        assert!(mm_is_cow(MM_PROT_WRITECOPY));
+        assert!(mm_is_cow(MM_PROT_EXECUTE_WRITECOPY));
+        assert!(mm_is_cow(MM_PROT_WRITECOPY | MM_PROT_GUARD));
+        assert!(!mm_is_cow(MM_PROT_READWRITE));
+        assert!(!mm_is_cow(MM_PROT_EXECUTE_READWRITE));
+
+        assert_eq!(mm_break_cow(MM_PROT_WRITECOPY), MM_PROT_READWRITE);
+        assert_eq!(
+            mm_break_cow(MM_PROT_EXECUTE_WRITECOPY),
+            MM_PROT_EXECUTE_READWRITE
+        );
+        assert_eq!(
+            mm_break_cow(MM_PROT_WRITECOPY | MM_PROT_GUARD),
+            MM_PROT_READWRITE
+        );
+        assert_eq!(mm_break_cow(MM_PROT_READONLY), MM_PROT_READONLY);
+
+        assert_eq!(mm_to_user_hw(MM_PROT_EMPTY), None);
+        assert_eq!(mm_to_user_hw(MM_PROT_NOACCESS), None);
+        assert_eq!(mm_to_user_hw(MM_PROT_READWRITE | MM_PROT_GUARD), None);
+        assert_eq!(mm_to_user_hw(0x0F), None);
+        assert_eq!(
+            mm_to_user_hw(MM_PROT_READONLY),
+            Some((Prot::USER_RO, false))
+        );
+        assert_eq!(mm_to_user_hw(MM_PROT_EXECUTE), Some((Prot::USER_RX, false)));
+        assert_eq!(
+            mm_to_user_hw(MM_PROT_EXECUTE_READ),
+            Some((Prot::USER_RX, false))
+        );
+        assert_eq!(
+            mm_to_user_hw(MM_PROT_READWRITE),
+            Some((Prot::USER_RW, false))
+        );
+        assert_eq!(
+            mm_to_user_hw(MM_PROT_WRITECOPY),
+            Some((Prot::USER_RO, true))
+        );
+        assert_eq!(
+            mm_to_user_hw(MM_PROT_EXECUTE_READWRITE),
+            Some((Prot::USER_RWX, false))
+        );
+        assert_eq!(
+            mm_to_user_hw(MM_PROT_EXECUTE_WRITECOPY),
+            Some((Prot::USER_RX, true))
+        );
+
+        assert_eq!(user_hw_to_mm(false, false, false), MM_PROT_READONLY);
+        assert_eq!(user_hw_to_mm(false, false, true), MM_PROT_WRITECOPY);
+        assert_eq!(user_hw_to_mm(true, false, false), MM_PROT_READWRITE);
+        assert_eq!(user_hw_to_mm(true, false, true), MM_PROT_READWRITE);
+        assert_eq!(user_hw_to_mm(false, true, false), MM_PROT_EXECUTE_READ);
+        assert_eq!(user_hw_to_mm(false, true, true), MM_PROT_EXECUTE_WRITECOPY);
+        assert_eq!(user_hw_to_mm(true, true, false), MM_PROT_EXECUTE_READWRITE);
+        assert_eq!(user_hw_to_mm(true, true, true), MM_PROT_EXECUTE_READWRITE);
+    }
 }

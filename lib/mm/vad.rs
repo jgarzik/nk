@@ -547,4 +547,195 @@ mod tests {
         assert!(tree.remove(0x20_0000).is_some());
         assert_eq!(tree.len(), 1);
     }
+
+    #[test]
+    fn vad_kind_helpers_accessors_and_drain() {
+        use crate::protect::{
+            MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_READONLY,
+            PAGE_READWRITE, PAGE_WRITECOPY,
+        };
+
+        assert_eq!(VadKind::Private.mem_type(), MEM_PRIVATE);
+        assert_eq!(
+            VadKind::Mapped {
+                section: 1,
+                offset: 0,
+                is_image: true,
+                share_write: false,
+            }
+            .mem_type(),
+            MEM_IMAGE
+        );
+        assert_eq!(
+            VadKind::Mapped {
+                section: 2,
+                offset: 0x1000,
+                is_image: false,
+                share_write: true,
+            }
+            .mem_type(),
+            MEM_MAPPED
+        );
+
+        let v = priv_vad(0x10_0000, 0x10_4000);
+        assert_eq!(v.len(), 0x4000);
+        assert!(!v.is_empty());
+        assert_eq!(v.pages(), 4);
+        let empty = priv_vad(0x10_0000, 0x10_0000);
+        assert!(empty.is_empty());
+
+        // SecureRange::allows_protect across all probe modes.
+        let sr = |mode| SecureRange {
+            id: 1,
+            start: 0x10_0000,
+            end: 0x10_4000,
+            probe_mode: mode,
+        };
+        assert!(sr(PAGE_NOACCESS).allows_protect(PAGE_NOACCESS));
+        assert!(sr(PAGE_EXECUTE).allows_protect(PAGE_EXECUTE));
+        assert!(sr(PAGE_EXECUTE).allows_protect(PAGE_EXECUTE_WRITECOPY));
+        assert!(!sr(PAGE_EXECUTE).allows_protect(PAGE_READWRITE));
+        assert!(sr(PAGE_EXECUTE_READ).allows_protect(PAGE_EXECUTE_READ));
+        assert!(!sr(PAGE_EXECUTE_READ).allows_protect(PAGE_EXECUTE));
+        assert!(sr(PAGE_EXECUTE_READWRITE).allows_protect(PAGE_EXECUTE_READWRITE));
+        assert!(!sr(PAGE_EXECUTE_READWRITE).allows_protect(PAGE_EXECUTE_READ));
+        assert!(sr(PAGE_WRITECOPY).allows_protect(PAGE_READONLY));
+        assert!(!sr(PAGE_WRITECOPY).allows_protect(PAGE_NOACCESS));
+
+        // Tree helpers: is_empty, get, find_containing_mut, overlaps(empty), iter, drain_all.
+        let mut tree = VadTree::new();
+        assert!(tree.is_empty());
+        assert!(tree.overlaps(0x20_0000, 0x20_0000));
+        tree.insert(v).unwrap();
+        assert!(!tree.is_empty());
+        assert_eq!(tree.get(0x10_0000), Some(&v));
+        assert_eq!(tree.get(0x10_1000), None);
+        tree.find_containing_mut(0x10_2000).unwrap().committed_pages = 2;
+        assert_eq!(tree.get(0x10_0000).unwrap().committed_pages, 2);
+        assert_eq!(tree.iter().count(), 1);
+        let drained = tree.drain_all();
+        assert_eq!(drained.len(), 1);
+        assert!(tree.is_empty());
+    }
+
+    #[test]
+    fn find_gap_edge_cases_and_kusd_interleaving() {
+        let mut tree = VadTree::new();
+        // Invalid size / alignment / bounds.
+        assert_eq!(
+            tree.find_gap(0, ALLOC_GRANULARITY, false, MIN_USER_VA, USER_PROBE_VA),
+            None
+        );
+        assert_eq!(
+            tree.find_gap(PAGE_SIZE, 0x3000, false, MIN_USER_VA, USER_PROBE_VA),
+            None
+        );
+        assert_eq!(
+            tree.find_gap(PAGE_SIZE, 0x800, false, MIN_USER_VA, USER_PROBE_VA),
+            None
+        );
+        assert_eq!(
+            tree.find_gap(0x4_0000, ALLOC_GRANULARITY, false, 0x10_0000, 0x12_0000),
+            None
+        );
+
+        // Unaligned size and min_va exercise align_up non-zero remainder.
+        let u = tree
+            .find_gap(0x1234, ALLOC_GRANULARITY, false, 0x10_1000, 0x20_0000)
+            .unwrap();
+        assert_eq!(u, 0x11_0000);
+
+        // Bottom-up with VADs below and above KUSD.
+        tree.insert(priv_vad(0x20_0000, 0x22_0000)).unwrap();
+        tree.insert(priv_vad(KUSD_WINDOW_END, KUSD_WINDOW_END + 0x2_0000))
+            .unwrap();
+
+        // Fits before the first VAD at 0x20_0000.
+        assert_eq!(
+            tree.find_gap(0x1_0000, ALLOC_GRANULARITY, false, 0x10_0000, 0x30_0000),
+            Some(0x10_0000)
+        );
+        // Bottom-up hitting a VAD above KUSD: fits below KUSD.
+        assert_eq!(
+            tree.find_gap(
+                0x1_0000,
+                ALLOC_GRANULARITY,
+                false,
+                KUSD_WINDOW_START - 0x2_0000,
+                KUSD_WINDOW_END + 0x4_0000,
+            ),
+            Some(KUSD_WINDOW_START - 0x2_0000)
+        );
+        // Bottom-up hitting a VAD above KUSD: must jump over KUSD and over VAD at KUSD_WINDOW_END.
+        assert_eq!(
+            tree.find_gap(
+                0x2_0000,
+                ALLOC_GRANULARITY,
+                false,
+                KUSD_WINDOW_START - 0x1_0000,
+                KUSD_WINDOW_END + 0x4_0000,
+            ),
+            Some(KUSD_WINDOW_END + 0x2_0000)
+        );
+        // Bottom-up exhausted when cursor reaches high.
+        assert_eq!(
+            tree.find_gap(
+                0x2_0000,
+                ALLOC_GRANULARITY,
+                false,
+                KUSD_WINDOW_END,
+                KUSD_WINDOW_END + 0x3_0000,
+            ),
+            None
+        );
+
+        // Top-down with VADs below and above KUSD.
+        // VAD above ceiling skipped, VAD below ceiling shrinks ceiling, KUSD skipped in-loop.
+        assert_eq!(
+            tree.find_gap(
+                0x2_0000,
+                ALLOC_GRANULARITY,
+                true,
+                0x10_0000,
+                KUSD_WINDOW_END + 0x1_0000,
+            ),
+            Some(KUSD_WINDOW_START - 0x2_0000)
+        );
+        // Top-down exhausted when ceiling drops to low.
+        assert_eq!(
+            tree.find_gap(0x2_0000, ALLOC_GRANULARITY, true, 0x1F_0000, 0x22_0000),
+            None
+        );
+
+        // Top-down when only VADs above KUSD exist (kusd_pending handled after loop).
+        let mut high_only = VadTree::new();
+        high_only
+            .insert(priv_vad(
+                KUSD_WINDOW_END + 0x4_0000,
+                KUSD_WINDOW_END + 0x6_0000,
+            ))
+            .unwrap();
+        assert_eq!(
+            high_only.find_gap(
+                0x2_0000,
+                ALLOC_GRANULARITY,
+                true,
+                KUSD_WINDOW_START - 0x2_0000,
+                KUSD_WINDOW_END + 0x1_0000,
+            ),
+            Some(KUSD_WINDOW_START - 0x2_0000)
+        );
+        // Top-down where ceiling < size inside try_gap_above (size > KUSD_WINDOW_START).
+        assert_eq!(
+            high_only.find_gap(
+                0x8000_0000,
+                ALLOC_GRANULARITY,
+                true,
+                MIN_USER_VA,
+                KUSD_WINDOW_END + 0x4000_0000,
+            ),
+            None
+        );
+    }
 }

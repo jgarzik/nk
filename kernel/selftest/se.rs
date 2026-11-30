@@ -56,6 +56,111 @@ fn well_known() -> Result<(), &'static str> {
         if (*table).SeLoadDriverPrivilege.LowPart != 10 {
             return Err("the load-driver privilege is not number 10");
         }
+
+        // Exercise SeSetAuditParameter, SeReportSecurityEventWithSubCategory,
+        // SeAuditFipsCryptoSelftests, SeSrpAccessCheck, and
+        // SeSetSessionIdTokenWithLinked.
+        let mut params = core::mem::zeroed::<nk_ntabi::se::SE_ADT_PARAMETER_ARRAY>();
+        let mut val = 0x1234_5678u32;
+        if audit::SeSetAuditParameter(&raw mut params, 3, 0, (&raw mut val).cast()) != 0
+            || params.ParameterCount != 1
+            || params.Parameters[0].Type != 3
+            || params.Parameters[0].Length != 4
+            || params.Parameters[0].Data[0] != 0x1234_5678
+        {
+            return Err("SeSetAuditParameter did not populate ULONG slot");
+        }
+        let sys_sid = (*table).SeLocalSystemSid;
+        if audit::SeSetAuditParameter(&raw mut params, 4, 2, sys_sid.cast_mut().cast()) != 0
+            || params.ParameterCount != 3
+            || params.Parameters[2].Length != RtlLengthSid(sys_sid)
+        {
+            return Err("SeSetAuditParameter did not populate SID slot");
+        }
+        if audit::SeSetAuditParameter(&raw mut params, 3, 32, (&raw mut val).cast()) == 0
+            || audit::SeSetAuditParameter(core::ptr::null_mut(), 3, 0, (&raw mut val).cast()) == 0
+        {
+            return Err("SeSetAuditParameter accepted invalid index or null array");
+        }
+        let src = nk_ntabi::io::UNICODE_STRING {
+            Length: 0,
+            MaximumLength: 0,
+            Buffer: core::ptr::null_mut(),
+        };
+        if audit::SeReportSecurityEventWithSubCategory(
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+            &raw const params,
+            1,
+        ) == 0
+            || audit::SeReportSecurityEventWithSubCategory(
+                0,
+                &raw const src,
+                core::ptr::null(),
+                &raw const params,
+                1,
+            ) != 0
+        {
+            return Err("SeReportSecurityEventWithSubCategory validation failed");
+        }
+        audit::SeAuditFipsCryptoSelftests(1);
+        let mut gen_close = 1u8;
+        audit::SeOpenObjectAuditAlarmForNonObObject(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            0,
+            1,
+            0, // KernelMode
+            &raw mut gen_close,
+        );
+        if access::SeSrpAccessCheck(
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        ) == 0
+            || access::SeSrpAccessCheck(
+                core::ptr::without_provenance_mut(1),
+                0,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            ) != 0
+        {
+            return Err("SeSrpAccessCheck validation failed");
+        }
+        if token::SeSetSessionIdTokenWithLinked(core::ptr::null_mut(), 1) == 0 {
+            return Err("SeSetSessionIdTokenWithLinked accepted null token");
+        }
+        let mut trust_acl = empty_acl(ACL_ROOM);
+        if RtlAddProcessTrustLabelAce(
+            trust_acl.as_mut_ptr(),
+            u32::from(nk_se::ACL_REVISION),
+            0,
+            sys_sid,
+            0x0002_0000,
+        ) != 0
+            || trust_acl[8] != nk_se::SYSTEM_PROCESS_TRUST_LABEL_ACE
+        {
+            return Err("RtlAddProcessTrustLabelAce did not append trust label ACE");
+        }
+        if crate::rtl::RtlMapSecurityErrorToNtStatus(0x8009_030Cu32 as i32) != 0xC000_006Du32 as i32
+        {
+            return Err("RtlMapSecurityErrorToNtStatus did not map SEC_E_LOGON_DENIED");
+        }
+        if crate::rtl::RtlCreateSystemVolumeInformationFolder(core::ptr::null())
+            != nk_ntabi::status::STATUS_INVALID_PARAMETER
+        {
+            return Err("RtlCreateSystemVolumeInformationFolder accepted null path");
+        }
+        if !crate::ps::process::PsGetProcessSecurityPort(crate::ps::process::system().cast())
+            .is_null()
+        {
+            return Err("PsGetProcessSecurityPort was non-null for System process");
+        }
     }
     Ok(())
 }

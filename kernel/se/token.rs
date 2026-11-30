@@ -893,6 +893,31 @@ pub unsafe extern "C" fn SeQuerySessionIdToken(
     STATUS_SUCCESS
 }
 
+/// `SeSetSessionIdTokenWithLinked`: update the session identifier on a real
+/// `TOKEN_TYPE` object (`ksecdd.sys`). NK tokens do not currently model linked
+/// UAC tokens, so only the supplied token's session ID is updated.
+///
+/// # Safety
+/// `token` is null or a live token object.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn SeSetSessionIdTokenWithLinked(
+    token: *mut c_void,
+    session_id: u32,
+) -> NTSTATUS {
+    if token.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: checked non-null; per the contract.
+    unsafe {
+        let magic = token.cast::<u64>().read_unaligned();
+        if magic != MAGIC_REAL {
+            return STATUS_INVALID_PARAMETER;
+        }
+        set_session_id(token.cast(), session_id);
+    }
+    STATUS_SUCCESS
+}
+
 /// [`SeTokenIsAdmin`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-setokenisadmin):
 /// whether `token` carries an enabled `BUILTIN\Administrators` group SID.
 ///

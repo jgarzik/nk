@@ -1462,4 +1462,205 @@ mod tests {
         assert_eq!(received.id, msg_id);
         assert_eq!(received.payload, b"kmode");
     }
+
+    #[test]
+    fn port_info_impersonation_defaults_and_authorization_edges() {
+        let mut eng = Engine::default();
+        // max_message_len == 0 defaults to 65536.
+        let conn = eng.create_connection_port(0x10, 0).unwrap();
+        assert_eq!(eng.basic_info(conn), Ok((0x10, 0, 0, 65536)));
+        assert_eq!(eng.basic_info(PortId(999)), Err(AlpcError::InvalidPort));
+        assert!(!eng.has_messages(conn));
+        assert!(!eng.has_messages(PortId(999)));
+        assert!(!eng.is_disconnected(conn));
+        assert!(eng.is_disconnected(PortId(999)));
+
+        // same_server_group & can_use_section edge cases (same port and unknown ports).
+        assert!(eng.same_server_group(conn, conn));
+        assert!(!eng.same_server_group(PortId(999), conn));
+        assert!(!eng.same_server_group(conn, PortId(999)));
+        assert!(eng.can_use_section(conn, conn));
+        assert!(!eng.can_use_section(PortId(999), conn));
+        assert!(!eng.can_use_section(conn, PortId(999)));
+        assert!(!eng.is_pending_reply(PortId(999), MessageId(1)));
+
+        // set_impersonation_level clamps > 3 and ignores unknown ports.
+        eng.set_impersonation_level(conn, 9);
+        eng.set_impersonation_level(PortId(999), 1);
+
+        // begin_connect with max_message_len == 0 inherits conn max; payload > eff_max fails.
+        assert_eq!(
+            eng.begin_connect(conn, 1, 2, vec![0; 17], None, 1, 0, 16),
+            Err(AlpcError::MessageTooLong)
+        );
+        let (client, cmid, _) = eng
+            .begin_connect(conn, 1, 2, b"hi".to_vec(), None, 0x10, 0, 0)
+            .unwrap();
+        assert!(eng.has_messages(conn));
+        let _ = eng.try_receive(conn).unwrap();
+        assert!(!eng.has_messages(conn));
+
+        // begin_connect onto a non-Connection port returns Disconnected.
+        assert_eq!(
+            eng.begin_connect(client, 1, 2, vec![], None, 1, 0, 64),
+            Err(AlpcError::Disconnected)
+        );
+
+        // accept_connect with max_message_len == 0 inherits conn max.
+        let (srv, _) = eng
+            .accept_connect(conn, cmid, true, 0xBEEF, vec![], None, 0x20, 0)
+            .unwrap();
+        let srv = srv.unwrap();
+        assert_eq!(eng.basic_info(srv), Ok((0x20, 0, 0xBEEF, 65536)));
+        assert_eq!(eng.basic_info(client), Ok((0, 0, 0, 65536)));
+        let _ = eng.take_reply(cmid);
+
+        // begin_connect quota rejection on a small-quota connection port.
+        let tight = eng
+            .create_connection_port_with_limits(0, 32, 1, 32)
+            .unwrap();
+        let _ = eng
+            .begin_connect(tight, 1, 2, vec![1; 8], None, 1, 0, 32)
+            .unwrap();
+        assert_eq!(
+            eng.begin_connect(tight, 1, 2, vec![2; 8], None, 2, 0, 32),
+            Err(AlpcError::QuotaExceeded)
+        );
+    }
+
+    #[test]
+    fn server_comm_messaging_default_types_abandon_and_cleanup() {
+        let mut eng = Engine::new();
+        let conn = eng.create_connection_port(0, 64).unwrap();
+        let (client, cmid, _) = eng
+            .begin_connect(conn, 1, 2, vec![], None, 1, 0, 64)
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap();
+        let (srv, _) = eng
+            .accept_connect(conn, cmid, true, 0x42, vec![], None, 0, 64)
+            .unwrap();
+        let srv = srv.unwrap();
+        let _ = eng.take_reply(cmid);
+
+        // msg_type == 0 defaults to LPC_REQUEST when expects_reply, LPC_DATAGRAM otherwise.
+        let (req_id, _) = eng
+            .send_message(
+                client,
+                0,
+                0,
+                1,
+                2,
+                0,
+                b"req".to_vec(),
+                None,
+                None,
+                true,
+                0x50,
+            )
+            .unwrap();
+        let m = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(m.msg_type, LPC_REQUEST);
+        // Server replies using its ServerComm port (not conn).
+        let h_reply = HandleTransfer {
+            object_body: 0xFACE_0001,
+            object_type: 3,
+            granted_access: 0xF,
+        };
+        let wake_r = eng
+            .send_reply(srv, req_id, 4, 8, b"ok".to_vec(), None, Some(h_reply))
+            .unwrap();
+        assert_eq!(wake_r.waiter_token, Some(0x50));
+
+        // Client sends datagram with msg_type == 0 -> LPC_DATAGRAM.
+        let (dg_id, _) = eng
+            .send_message(client, 0, 0, 1, 2, 0, b"dg".to_vec(), None, None, false, 0)
+            .unwrap();
+        let dg = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(dg.msg_type, LPC_DATAGRAM);
+        // Canceling an already-dequeued non-pending message returns Wake::NONE.
+        let (cw, ch) = eng.cancel_message(dg_id).unwrap();
+        assert_eq!(cw.waiter_token, None);
+        assert!(ch.is_none());
+
+        // MessageTooLong check.
+        assert_eq!(
+            eng.send_message(client, 0, 0, 1, 2, 0, vec![0; 65], None, None, false, 0),
+            Err(AlpcError::MessageTooLong)
+        );
+
+        // ServerComm sends a synchronous request to ClientComm; test abandon_pending.
+        let (sreq1, _) = eng
+            .send_message(srv, 0, 0, 4, 8, 0, b"cb1".to_vec(), None, None, true, 0x60)
+            .unwrap();
+        let cmsg = eng.try_receive(client).unwrap().unwrap();
+        assert_eq!(cmsg.id, sreq1);
+        assert_eq!(cmsg.msg_type, LPC_REQUEST);
+        assert_eq!(eng.abandon_pending(sreq1), None);
+        assert_eq!(eng.abandon_pending(MessageId(9999)), None);
+
+        // Second ServerComm -> ClientComm request remains pending across disconnect(conn),
+        // exercising child-peer pending wake on Connection disconnect.
+        let (sreq2, _) = eng
+            .send_message(srv, 0, 0, 4, 8, 0, b"cb2".to_vec(), None, None, true, 0x70)
+            .unwrap();
+        // Keep `req_id` resolved (with `h_reply`) on `client` until `remove_port(client)`.
+        // Also test removing `client` drains its orphaned resolved reply handle while
+        // leaving `sreq2` (whose waiter is `srv`) untouched.
+        let (_, dropped_client) = eng.remove_port(client);
+        assert_eq!(dropped_client, vec![h_reply]);
+        // Sending on a disconnected/removed peer fails cleanly.
+        assert_eq!(
+            eng.send_message(srv, 0, 0, 4, 8, 0, b"x".to_vec(), None, None, false, 0),
+            Err(AlpcError::Disconnected)
+        );
+        // Disconnecting unknown or already-disconnected port returns empty wakes.
+        assert!(eng.disconnect(PortId(999)).is_empty());
+        assert!(eng.disconnect(srv).is_empty());
+        let _ = eng.abandon_pending(sreq2);
+        let _ = eng.remove_port(srv);
+        let _ = eng.remove_port(conn);
+
+        // Separate lifecycle: disconnect(ServerComm) marks peer ClientComm disconnected,
+        // and disconnect(Connection) wakes pending ServerComm child waiters.
+        let conn2 = eng.create_connection_port(0, 64).unwrap();
+        let (c1, m1, _) = eng
+            .begin_connect(conn2, 1, 2, vec![], None, 1, 0, 64)
+            .unwrap();
+        let _ = eng.try_receive(conn2).unwrap();
+        let (s1, _) = eng
+            .accept_connect(conn2, m1, true, 0, vec![], None, 0, 64)
+            .unwrap();
+        let s1 = s1.unwrap();
+        let _ = eng.take_reply(m1);
+        let w_srv = eng.disconnect(s1);
+        assert!(w_srv.iter().any(|w| w.port == Some(c1)));
+        assert!(eng.is_disconnected(c1));
+        assert_eq!(
+            eng.send_message(c1, 0, 0, 1, 2, 0, b"x".to_vec(), None, None, false, 0),
+            Err(AlpcError::Disconnected)
+        );
+
+        let (c2, m2, _) = eng
+            .begin_connect(conn2, 1, 2, vec![], None, 2, 0, 64)
+            .unwrap();
+        let _ = eng.try_receive(conn2).unwrap();
+        let (s2, _) = eng
+            .accept_connect(conn2, m2, true, 0, vec![], None, 0, 64)
+            .unwrap();
+        let s2 = s2.unwrap();
+        let _ = eng.take_reply(m2);
+        let (child_req, _) = eng
+            .send_message(s2, 0, 0, 4, 8, 0, b"hi".to_vec(), None, None, true, 0x88)
+            .unwrap();
+        let w_conn = eng.disconnect(conn2);
+        assert!(w_conn.iter().any(|w| w.waiter_token == Some(0x88)));
+        assert_eq!(eng.take_reply(child_req), Some(ReplyOutcome::Disconnected));
+        // Sending to a disconnected destination when sender is still open:
+        // create a fresh pair, disconnect conn3 without disconnecting client? Covered via remove_port cleanup.
+        let _ = eng.remove_port(c1);
+        let _ = eng.remove_port(s1);
+        let _ = eng.remove_port(c2);
+        let _ = eng.remove_port(s2);
+        let _ = eng.remove_port(conn2);
+    }
 }

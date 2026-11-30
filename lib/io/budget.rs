@@ -83,4 +83,45 @@ mod tests {
             (1024 * MIB as usize, 2048 * MIB as usize)
         );
     }
+
+    #[test]
+    fn boundary_alignment_and_monotonicity() {
+        // Zero and tiny RAM still clamp cleanly to the 16 MiB / 32 MiB floor.
+        let floor = (16 * MIB as usize, 32 * MIB as usize);
+        assert_eq!(system_buffer_limits(0), floor);
+        assert_eq!(system_buffer_limits(PAGE), floor);
+
+        // At 256 MiB, quarter == 64 MiB reserve knee: usable = 192 MiB,
+        // agg = 48 MiB, single = 24 MiB.
+        assert_eq!(
+            system_buffer_limits(256 * MIB),
+            (24 * MIB as usize, 48 * MIB as usize)
+        );
+
+        // Unaligned RAM sizes always produce page-aligned limits with agg == 2 * single.
+        let (s_unaligned, a_unaligned) = system_buffer_limits(512 * MIB + 12_345);
+        assert_eq!(s_unaligned % PAGE as usize, 0);
+        assert_eq!(a_unaligned, 2 * s_unaligned);
+
+        // Ceiling knee (8 GiB + 64 MiB) and u64::MAX stay capped without overflow.
+        let ceiling = (1024 * MIB as usize, 2048 * MIB as usize);
+        assert_eq!(system_buffer_limits((8192 + 64) * MIB), ceiling);
+        assert_eq!(system_buffer_limits(u64::MAX), ceiling);
+
+        // Budgets grow monotonically with installed RAM.
+        let sizes = [
+            0,
+            64 * MIB,
+            256 * MIB,
+            512 * MIB,
+            1024 * MIB,
+            4096 * MIB,
+            16 * 1024 * MIB,
+        ];
+        for pair in sizes.windows(2) {
+            let (s0, a0) = system_buffer_limits(pair[0]);
+            let (s1, a1) = system_buffer_limits(pair[1]);
+            assert!(s0 <= s1 && a0 <= a1);
+        }
+    }
 }

@@ -105,8 +105,56 @@ pub struct PO_FX_COMPONENT_V2 {
     pub Providers: *mut u32,
 }
 
+/// [`PO_FX_PERF_STATE_CHANGE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_po_fx_perf_state_change):
+/// one performance-state transition passed to `PoFxIssueComponentPerfStateChange`.
+/// Layout verified against `ntkrnlmp.x64.pdb` (`sizeof = 16`, `Set @ 0`, `StateIndex/StateValue @ 8`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PO_FX_PERF_STATE_CHANGE {
+    pub Set: u32,
+    pub _pad: u32,
+    pub StateValue: u64,
+}
+
+/// `GUID_THERMAL_COOLING_INTERFACE`: `{ECBE493A-0908-4E21-98E9-2B9E70371A49}` (`wdmguid.h`).
+pub const GUID_THERMAL_COOLING_INTERFACE: crate::ex::GUID = crate::ex::GUID {
+    Data1: 0xECBE_493A,
+    Data2: 0x0908,
+    Data3: 0x4E21,
+    Data4: [0x98, 0xE9, 0x2B, 0x9E, 0x70, 0x37, 0x1A, 0x49],
+};
+
+/// `THERMAL_COOLING_INTERFACE` (`wdm.h`): standard `INTERFACE` header (32 bytes)
+/// followed by `Flags` (4 bytes + pad), `ActiveCooling`, and `PassiveCooling`,
+/// exchanged with drivers via `IRP_MN_QUERY_INTERFACE`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct THERMAL_COOLING_INTERFACE {
+    pub Size: u16,
+    pub Version: u16,
+    pub Context: *mut core::ffi::c_void,
+    pub InterfaceReference: *mut core::ffi::c_void,
+    pub InterfaceDereference: *mut core::ffi::c_void,
+    pub Flags: u32,
+    pub _pad: u32,
+    pub ActiveCooling: *mut core::ffi::c_void,
+    pub PassiveCooling: *mut core::ffi::c_void,
+}
+
 const _: () = {
     use core::mem::offset_of;
+    assert!(size_of::<THERMAL_COOLING_INTERFACE>() == 0x38);
+    assert!(offset_of!(THERMAL_COOLING_INTERFACE, Size) == 0x00);
+    assert!(offset_of!(THERMAL_COOLING_INTERFACE, Version) == 0x02);
+    assert!(offset_of!(THERMAL_COOLING_INTERFACE, Context) == 0x08);
+    assert!(offset_of!(THERMAL_COOLING_INTERFACE, InterfaceReference) == 0x10);
+    assert!(offset_of!(THERMAL_COOLING_INTERFACE, InterfaceDereference) == 0x18);
+    assert!(offset_of!(THERMAL_COOLING_INTERFACE, Flags) == 0x20);
+    assert!(offset_of!(THERMAL_COOLING_INTERFACE, ActiveCooling) == 0x28);
+    assert!(offset_of!(THERMAL_COOLING_INTERFACE, PassiveCooling) == 0x30);
+    assert!(size_of::<PO_FX_PERF_STATE_CHANGE>() == 16);
+    assert!(offset_of!(PO_FX_PERF_STATE_CHANGE, Set) == 0);
+    assert!(offset_of!(PO_FX_PERF_STATE_CHANGE, StateValue) == 8);
     assert!(size_of::<PO_FX_CALLBACKS>() == 0x30);
     assert!(offset_of!(PO_FX_DEVICE_V1, ComponentCount) == 0x04);
     assert!(offset_of!(PO_FX_DEVICE_V1, Callbacks) == 0x08);

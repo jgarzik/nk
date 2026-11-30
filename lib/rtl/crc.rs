@@ -44,6 +44,8 @@ mod tests {
 
     #[test]
     fn table_matches_windows_ntoskrnl() {
+        let runtime_table = make_table();
+        assert_eq!(runtime_table, TABLE);
         assert_eq!(TABLE[0], 0);
         assert_eq!(TABLE[1], 0x7F6E_F0C8_3035_8979);
         assert_eq!(TABLE[2], 0xFEDD_E190_606B_12F2);

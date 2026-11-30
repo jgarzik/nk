@@ -1232,3 +1232,13 @@ pub fn smp_test() -> Result<u32, &'static str> {
     }
     Ok(lived)
 }
+
+/// [`IoGetSiloParameters`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetsiloparameters):
+/// return the `IO_DRIVER_CREATE_CONTEXT` silo parameters attached to
+/// `file_object` (`mup.sys`). In NK's host silo, no server-silo override is
+/// attached, so this returns null.
+pub extern "C" fn IoGetSiloParameters(
+    _file_object: *mut core::ffi::c_void,
+) -> *mut core::ffi::c_void {
+    core::ptr::null_mut()
+}

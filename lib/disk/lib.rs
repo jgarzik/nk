@@ -16,4 +16,5 @@ extern crate alloc;
 
 pub mod answer;
 pub mod model;
+pub mod partition;
 pub mod pattern;

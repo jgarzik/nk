@@ -87,6 +87,16 @@ pub struct Process {
     win32_callout_state: core::sync::atomic::AtomicU8,
 }
 
+/// `PsGetProcessSecurityPort`: return `process`'s security port pointer
+/// (`null` until a security-port setter is needed; `ksecdd.sys`).
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn PsGetProcessSecurityPort(_process: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
 /// Access the per-process Win32 callout initialization state (`0`/`1`/`2`).
 ///
 /// # Safety

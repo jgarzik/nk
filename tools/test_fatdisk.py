@@ -49,7 +49,7 @@ class FatDisk(unittest.TestCase):
     def test_winsock_layout_is_registered(self):
         self.assertIn("fat32-winsock-gpt", fatdisk.LAYOUTS)
         staged = {dest for dest, _fixture in fatdisk.WINSOCK_SYSTEM32_FIXTURES}
-        for name in ("ws2_32.dll", "mswsock.dll", "wshtcpip.dll", "nsi.dll", "dnsapi.dll", "iphlpapi.dll"):
+        for name in ("ws2_32.dll", "mswsock.dll", "wshtcpip.dll", "wship6.dll", "nsi.dll", "winnsi.dll", "dnsapi.dll", "iphlpapi.dll"):
             self.assertIn(name, staged)
 
     def test_the_volume_is_fat32(self):

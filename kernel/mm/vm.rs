@@ -150,6 +150,18 @@ pub(super) fn zero_bits_ceiling(zero_bits: usize) -> Result<u64, NTSTATUS> {
     }
 }
 
+/// Build a valid user leaf PTE, arming write-watch tracking when `arm_ww` is
+/// set (no-op on fresh x86-64 PTEs; sets `AP_RO | ARM64_WW_BIT` on writable
+/// arm64 pages).
+fn valid_user_pte_for_vad(pa: u64, prot: nk_mm::pt::Prot, cow: bool, arm_ww: bool) -> u64 {
+    let pte = valid_user_pte(pa, prot, cow);
+    if arm_ww {
+        arch::pt_arch().arm_write_watch(pte)
+    } else {
+        pte
+    }
+}
+
 /// Extract `(state, win32_protect)` of one page inside a known VAD from its raw PTE.
 fn pte_state_and_protect(vad: Vad, page: u64, raw: u64) -> (u32, u32) {
     let arch_pt = arch::pt_arch();
@@ -158,7 +170,7 @@ fn pte_state_and_protect(vad: Vad, page: u64, raw: u64) -> (u32, u32) {
     }
     if arch_pt.present(raw) {
         let mm = user_hw_to_mm(
-            arch_pt.writable(raw),
+            arch_pt.logical_writable(raw),
             arch_pt.executable(raw),
             (raw & arch_pt.cow_bit()) != 0,
         );
@@ -192,6 +204,7 @@ fn access_allowed(mm_prot: u8, access: Access) -> bool {
 /// tables cannot be allocated. Also returns `(old_win32_prot, needs_tlb_flush)`.
 fn protect_one_page(
     space: &AddressSpace,
+    inner: &mut AddressSpaceInner,
     vad: Vad,
     va: u64,
     new_mm_prot: u8,
@@ -203,7 +216,7 @@ fn protect_one_page(
     }
     if arch_pt.present(old) {
         let old_mm = user_hw_to_mm(
-            arch_pt.writable(old),
+            arch_pt.logical_writable(old),
             arch_pt.executable(old),
             (old & arch_pt.cow_bit()) != 0,
         );
@@ -228,7 +241,7 @@ fn protect_one_page(
             new_mm_prot
         };
         let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_mm) {
-            valid_user_pte(pa, hw_prot, cow)
+            valid_user_pte_for_vad(pa, hw_prot, cow, vad.write_watch)
         } else {
             // `PAGE_NOACCESS` or `PAGE_GUARD` on a resident frame: preserve the
             // physical frame in a Transition software PTE!
@@ -239,11 +252,14 @@ fn protect_one_page(
             .encode()
         };
         // Atomically exchange the live PTE so any hardware Dirty bit set by a
-        // concurrent write is captured and preserved in the PFN database before
-        // `new_entry` (e.g. `PAGE_READONLY` or `UserSwPte::Transition`) replaces it.
+        // concurrent write is captured and preserved in the PFN database (and
+        // write-watch set) before `new_entry` replaces it.
         let swapped = space
             .exchange_existing_pte(va, new_entry)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        if vad.write_watch && arch_pt.dirty(swapped) {
+            inner.record_write_watch(vad.start, va);
+        }
         if arch_pt.dirty(swapped)
             && matches!(
                 vad.kind,
@@ -404,7 +420,7 @@ fn allocate_vm(
         if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
             return Err(STATUS_CONFLICTING_ADDRESSES);
         }
-        let Some(vad) = inner.vads.find_containing(start) else {
+        let Some(&vad) = inner.vads.find_containing(start) else {
             return Err(STATUS_CONFLICTING_ADDRESSES);
         };
         if end > vad.end {
@@ -448,7 +464,7 @@ fn allocate_vm(
                 newly_committed += 1;
             } else {
                 // Already committed: Windows updates its protection to `protect`.
-                let (_, need_flush) = protect_one_page(space, *vad, va, mm_prot)?;
+                let (_, need_flush) = protect_one_page(space, &mut inner, vad, va, mm_prot)?;
                 flushed |= need_flush;
             }
             va += PAGE_SIZE as u64;
@@ -1007,7 +1023,7 @@ pub unsafe extern "C" fn NtProtectVirtualMemory(
         }
     }
 
-    let inner = space.lock();
+    let mut inner = space.lock();
     let Some(&vad) = inner.vads.find_containing(start) else {
         return STATUS_CONFLICTING_ADDRESSES;
     };
@@ -1030,7 +1046,7 @@ pub unsafe extern "C" fn NtProtectVirtualMemory(
     let mut flushed = false;
     let mut va = start;
     while va < end {
-        let (old_w32, need_flush) = match protect_one_page(space, vad, va, new_mm) {
+        let (old_w32, need_flush) = match protect_one_page(space, &mut inner, vad, va, new_mm) {
             Ok(v) => v,
             Err(st) => return st,
         };
@@ -1630,6 +1646,25 @@ pub unsafe extern "C" fn NtUnlockVirtualMemory(
     unsafe { lock_or_unlock_range(process_handle, base_address, region_size, map_type, false) }
 }
 
+/// Arm write-watch tracking on one present PTE (clears hardware dirty on
+/// x86-64 via atomic `fetch_and_pte`, or writes software `AP_RO | WW` on
+/// arm64). Returns `true` if the PTE changed and requires a TLB flush.
+fn arm_write_watch_pte(space: &AddressSpace, va: u64, pte: u64) -> bool {
+    let arch_pt = arch::pt_arch();
+    let armed = arch_pt.arm_write_watch(pte);
+    if armed == pte {
+        return false;
+    }
+    let set_bits = armed & !pte;
+    let clear_bits = pte & !armed;
+    if set_bits == 0 {
+        let _ = space.fetch_and_pte(va, !clear_bits);
+    } else {
+        let _ = space.write_pte(va, armed);
+    }
+    true
+}
+
 /// [`NtGetWriteWatch`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-getwritewatch):
 /// retrieve the addresses of pages written in a `MEM_WRITE_WATCH` private region
 /// since allocation or last reset, optionally resetting the watch state.
@@ -1689,19 +1724,18 @@ pub unsafe extern "C" fn NtGetWriteWatch(
         if end > vad.end || !vad.write_watch {
             return STATUS_INVALID_PARAMETER;
         }
-        // Harvest hardware Dirty bits across `[start, end)` and clear them on reset.
+        // Harvest dirty pages and, when resetting, re-arm write-watch tracking
+        // across `[start, end)` via the arch `pt::Arch` hooks.
         let mut va = start;
         let mut flushed = false;
         while va < end {
             let pte = space.read_pte(va);
-            if arch_pt.present(pte) && arch_pt.dirty(pte) {
-                inner.record_write_watch(vad.start, va);
-                if reset {
-                    let clear_bits = pte ^ arch_pt.clean(pte);
-                    if clear_bits != 0 {
-                        let _ = space.fetch_and_pte(va, !clear_bits);
-                        flushed = true;
-                    }
+            if arch_pt.present(pte) {
+                if arch_pt.dirty(pte) {
+                    inner.record_write_watch(vad.start, va);
+                }
+                if reset && arm_write_watch_pte(space, va, pte) {
+                    flushed = true;
                 }
             }
             va += PAGE_SIZE as u64;
@@ -1790,12 +1824,8 @@ pub extern "C" fn NtResetWriteWatch(
     let mut flushed = false;
     while va < end {
         let pte = space.read_pte(va);
-        if arch_pt.present(pte) && arch_pt.dirty(pte) {
-            let clear_bits = pte ^ arch_pt.clean(pte);
-            if clear_bits != 0 {
-                let _ = space.fetch_and_pte(va, !clear_bits);
-                flushed = true;
-            }
+        if arch_pt.present(pte) && arm_write_watch_pte(space, va, pte) {
+            flushed = true;
         }
         va += PAGE_SIZE as u64;
     }
@@ -2321,6 +2351,22 @@ fn resolve_in_space(
             Access::Execute => executable,
         };
         if already_ok {
+            if access == Access::Write && vad.write_watch {
+                inner.record_write_watch(vad.start, page);
+            }
+            return UserFault::Resolved;
+        }
+        // Software write-watch trap (arm64): clean writable page in a
+        // `MEM_WRITE_WATCH` VAD was write-protected via `arm_write_watch`.
+        if access == Access::Write
+            && !writable
+            && vad.write_watch
+            && arch_pt.is_write_watch_armed(raw)
+        {
+            let disarmed = arch_pt.disarm_write_watch(raw);
+            let _ = space.fetch_and_pte(page, !(raw ^ disarmed));
+            arch::flush_tlb_page(page);
+            inner.record_write_watch(vad.start, page);
             return UserFault::Resolved;
         }
         // Copy-on-Write break on write fault to a COW-marked valid page.
@@ -2376,7 +2422,7 @@ fn resolve_in_space(
                     base_prot
                 };
                 let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) {
-                    valid_user_pte(pa, hw_prot, cow)
+                    valid_user_pte_for_vad(pa, hw_prot, cow, vad.write_watch)
                 } else {
                     UserSwPte::Transition {
                         pfn: pa / PAGE_SIZE as u64,
@@ -2412,7 +2458,12 @@ fn resolve_in_space(
                 free_frames(pa, 1);
                 return UserFault::AccessViolation;
             };
-            let new_pte = valid_user_pte(pa, hw_prot, cow);
+            let new_pte = valid_user_pte_for_vad(
+                pa,
+                hw_prot,
+                cow,
+                vad.write_watch && access != Access::Write,
+            );
             if space.write_pte(page, new_pte).is_err() {
                 free_frames(pa, 1);
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
@@ -2473,7 +2524,12 @@ fn resolve_in_space(
                 base_prot
             };
             let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) {
-                valid_user_pte(pa, hw_prot, cow)
+                valid_user_pte_for_vad(
+                    pa,
+                    hw_prot,
+                    cow,
+                    vad.write_watch && (is_guard || access != Access::Write),
+                )
             } else {
                 UserSwPte::Transition {
                     pfn: pa / PAGE_SIZE as u64,
@@ -2485,7 +2541,7 @@ fn resolve_in_space(
                 free_frames(pa, 1);
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
-            if access == Access::Write && vad.write_watch {
+            if !is_guard && access == Access::Write && vad.write_watch {
                 inner.record_write_watch(vad.start, page);
             }
             super::pagefile::free_slot(pf_index, page_offset);
@@ -2520,7 +2576,12 @@ fn resolve_in_space(
                 let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
                     return UserFault::AccessViolation;
                 };
-                let new_entry = valid_user_pte(pfn * PAGE_SIZE as u64, hw_prot, cow);
+                let new_entry = valid_user_pte_for_vad(
+                    pfn * PAGE_SIZE as u64,
+                    hw_prot,
+                    cow,
+                    vad.write_watch && access != Access::Write,
+                );
                 if space.write_pte(page, new_entry).is_err() {
                     return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                 }
@@ -2538,7 +2599,7 @@ fn resolve_in_space(
                 base_prot
             };
             let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) {
-                valid_user_pte(pa, hw_prot, cow)
+                valid_user_pte_for_vad(pa, hw_prot, cow, vad.write_watch)
             } else {
                 UserSwPte::Transition {
                     pfn,

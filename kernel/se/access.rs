@@ -1038,3 +1038,23 @@ pub extern "C" fn SeShouldCheckForAccessRightsFromParent(
 ) -> u8 {
     0
 }
+
+/// `SeSrpAccessCheck`: Windows Information Protection / Software Restriction
+/// Policy access check (`tcpip.sys`). Validates the token argument; when no
+/// enterprise SRP/EDP policy is configured, access is unrestricted
+/// (`STATUS_SUCCESS`).
+///
+/// # Safety
+/// `token` is null or a live `TOKEN_TYPE` object.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn SeSrpAccessCheck(
+    token: *mut c_void,
+    _flags: u32,
+    _enterprise_id: *const c_void,
+    _context: *mut c_void,
+) -> NTSTATUS {
+    if token.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    STATUS_SUCCESS
+}

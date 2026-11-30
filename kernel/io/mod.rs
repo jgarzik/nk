@@ -7,6 +7,7 @@
 
 pub mod build;
 pub mod completion;
+pub mod controller;
 pub mod csq;
 pub mod device;
 pub mod driver;
@@ -21,6 +22,7 @@ pub mod irpinfo;
 pub mod mdl;
 pub mod mount;
 pub mod paging;
+pub mod partition;
 pub mod priority;
 pub mod raw;
 pub mod remlock;

@@ -181,4 +181,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, crate::svc::zw::ZwQueryInformationJobObject),
     export!(Partial, crate::svc::zw::ZwQueryInformationThread),
     export!(Partial, crate::svc::zw::ZwSetInformationProcess),
+    export!(Implemented, ps::process::PsGetProcessSecurityPort),
 ];

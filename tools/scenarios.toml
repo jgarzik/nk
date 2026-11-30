@@ -101,6 +101,12 @@ arch = "aarch64"
 tier = "gate"
 cmdline = "test=ke.apc.*"
 
+[aarch64-ke-apc-smp1]
+arch = "aarch64"
+tier = "gate"
+smp = 1
+cmdline = "test=ke.apc.*"
+
 # The mount path with nkfs's mount half: a file system registered on the
 # disk queue mounted by a first open, its stream file object's cleanup
 # and close, a create on a 0x6000 stack expansion, a raise across one,
@@ -112,6 +118,11 @@ tier = "gate"
 paths = ["kernel/io/", "lib/io/", "kernel/ke/expand.rs", "kernel/selftest/nkfs_mount.rs"]
 cmdline = "test=io.mount.* trace=mount"
 
+[aarch64-io-mount]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=io.mount.* trace=mount"
+
 # A data disk on the machine changes nothing for a kernel that does not
 # write it: the boot passes, and the disk is as it was made. This is the
 # harness's own proof that the disk is attached, kept and compared.
@@ -120,6 +131,14 @@ cmdline = "test=io.mount.* trace=mount"
 arch = "x86_64"
 tier = "gate"
 paths = ["tools/"]
+smp = 1
+cmdline = "test=mm.frames"
+disk = "ahci"
+disk_expect = "unchanged"
+
+[aarch64-disk-present]
+arch = "aarch64"
+tier = "gate"
 smp = 1
 cmdline = "test=mm.frames"
 disk = "ahci"
@@ -267,6 +286,12 @@ paths = [
 cmdline = "test=mm.section trace=mm"
 golden = "x86_64-mm-section"
 
+[aarch64-mm-section]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=mm.section trace=mm"
+golden = "aarch64-mm-section"
+
 # The cache manager over nkfs, called as a file system calls it: cache
 # maps made and deleted, maps and pins, and what each reads and writes.
 
@@ -285,6 +310,12 @@ paths = [
 cmdline = "test=cc.* trace=cc"
 golden = "x86_64-cc"
 
+[aarch64-cc]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=cc.* trace=cc"
+golden = "aarch64-cc"
+
 # Unmapping system address space a mapping does not hold stops the
 # system as Windows does.
 
@@ -292,6 +323,13 @@ golden = "x86_64-cc"
 arch = "x86_64"
 tier = "gate"
 paths = ["kernel/mm/", "lib/mm/", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.unmap-io-space"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000DA SYSTEM_PTE_MISUSE"
+
+[aarch64-neg-unmap-io-space]
+arch = "aarch64"
+tier = "gate"
 cmdline = "test=neg.unmap-io-space"
 expect = "bugcheck"
 match = "BUGCHECK: 0x000000DA SYSTEM_PTE_MISUSE"
@@ -1485,6 +1523,13 @@ cmdline = "test=user.svc_trap"
 expect = "bugcheck"
 match = "BUGCHECK: NtAddAtom: NK does not implement this service"
 
+[aarch64-neg-svc-trap]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=user.svc_trap"
+expect = "bugcheck"
+match = "BUGCHECK: NtAddAtom: NK does not implement this service"
+
 # Phase 6 low-memory proof: 72 MiB RW + RO mapped data-file views backed by
 # \Device\NkFsLarge inside a memory-constrained VM prove working-set trimming,
 # mapped-page writer flushing without explicit NtFlushVirtualMemory, and
@@ -1614,10 +1659,11 @@ disk = "ahci"
 disk_image = "fat32-win32-gpt"
 disk_expect = "win32-cmd"
 
-# Phase 9 Stage 3 userspace networking proof: unmodified Windows 10 22H2
-# ws2_32.dll + mswsock.dll + wshtcpip.dll over afd.sys + tcpip.sys + e1g6032e.sys
-# proving loopback IPv4 TCP/UDP echo and external IPv4 TCP/UDP echo over QEMU
-# e1000 against host `winsock-peer`.
+# Phase 9 Stage 3 / Phase 11 Stage 4 dual-stack userspace networking proof:
+# unmodified Windows 10 22H2 ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll
+# over afd.sys + tcpip.sys + e1g6032e.sys proving loopback and external IPv4 &
+# IPv6 (NDP + ICMPv6 + TCPv6 + UDPv6) echo over QEMU e1000 against host
+# `winsock-peer`.
 # Requires WinVM-extracted `locale.nls` (`python3 tools/extract_winvm_data.py`);
 # skips cleanly when absent unless `NK_REQUIRE_WINVM=1` is set.
 
@@ -1640,6 +1686,36 @@ cmdline = "test=user.net.winsock"
 registry = ["storage", "volumes", "mount", "fat", "crypto", "net", "tcpip", "win32", "winsock"]
 nic = "e1000"
 net_peer = "winsock-peer"
+disk = "ahci"
+disk_image = "fat32-winsock-gpt"
+disk_expect = "sys-clean"
+
+# Phase 11 Stage 4 networking proof: nsiproxy.sys (\Device\Nsi) + iphlpapi.dll +
+# dnsapi.dll + ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll over
+# afd.sys + tcpip.sys + e1g6032e.sys proving live DHCPv4 DORA lease acquisition,
+# AddIPAddress lease activation, live DNS A + AAAA resolution (DnsQuery_W and
+# getaddrinfo), and outbound IPv4 TCP + IPv6 UDP echo against host `stage4-peer`.
+
+[x86_64-net-stage4]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "user/nkws/",
+    "fixtures/registry-net.txt",
+    "fixtures/registry-tcpip.txt",
+    "fixtures/registry-win32.txt",
+    "fixtures/registry-winsock.txt",
+    "fixtures/registry-net-stage4.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+    "tools/boot_test.py",
+]
+cmdline = "test=user.net.stage4"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "net", "tcpip", "win32", "winsock", "net-stage4"]
+nic = "e1000"
+net_peer = "stage4-peer"
 disk = "ahci"
 disk_image = "fat32-winsock-gpt"
 disk_expect = "sys-clean"
@@ -1836,3 +1912,53 @@ registry = ["storage", "volumes", "mount", "fat", "clfs", "ramdisk"]
 disk = "ahci"
 disk_image = "fat32-mbr"
 disk_expect = "fat-unchanged"
+
+# Live unmodified Microsoft kdcom.dll (10.0.19041.1) import & load proof.
+
+[x86_64-kdcom]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/rtl/crt.rs",
+    "kernel/hal/description.rs",
+    "kernel/selftest/mslib.rs",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=ms.kdcom"
+
+# Live unmodified Microsoft PS/2 keyboard stack (i8042prt.sys + kbdclass.sys)
+# on QEMU q35 i8042 with live QMP send-key scancode verification.
+
+[x86_64-ps2-kbd]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/io/controller.rs",
+    "kernel/kd/debugger.rs",
+    "kernel/selftest/ps2_kbd.rs",
+    "fixtures/registry-i8042.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=ps2.kbd"
+registry = ["storage", "kmdf", "serial", "i8042"]
+hotplug = true
+
+# Live unmodified Microsoft Multiple UNC Provider (mup.sys 10.0.19041.844):
+# verifies \Device\Mup creation, FsRtlRegisterMupCalls, and live open/close.
+
+[x86_64-mup]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/ex/pushlock.rs",
+    "kernel/fsrtl/mod.rs",
+    "kernel/ps/silo.rs",
+    "kernel/rtl/ip.rs",
+    "kernel/rtl/prefix.rs",
+    "kernel/rtl/mod.rs",
+    "kernel/selftest/mup.rs",
+    "fixtures/registry-mup.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=mup.load"
+registry = ["mup"]

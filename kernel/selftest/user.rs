@@ -64,6 +64,12 @@ pub static NET_WINSOCK: Group = Group {
     manual: true,
 };
 
+pub static NET_STAGE4: Group = Group {
+    names: &["user.net.stage4"],
+    run: run_net_stage4,
+    manual: true,
+};
+
 pub static WIN32_GUI: Group = Group {
     names: &["user.win32.gui"],
     run: run_win32_gui,
@@ -86,17 +92,18 @@ pub static GROUPS: &[&Group] = &[
     &SMSS,
     &WIN32_CMD,
     &NET_WINSOCK,
+    &NET_STAGE4,
     &WIN32_GUI,
     &WIN32_CONSOLE,
 ];
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn run(r: &mut Report, _info: &BootInfo) {
-    r.skip("user.stub", format_args!("x86-64 only"));
-    r.skip("user.vm", format_args!("x86-64 only"));
-    r.skip("user.section", format_args!("x86-64 only"));
-    r.skip("user.session", format_args!("x86-64 only"));
-    r.skip("user.callback", format_args!("x86-64 only"));
+    r.skip("user.stub", format_args!("unsupported arch"));
+    r.skip("user.vm", format_args!("unsupported arch"));
+    r.skip("user.section", format_args!("unsupported arch"));
+    r.skip("user.session", format_args!("unsupported arch"));
+    r.skip("user.callback", format_args!("unsupported arch"));
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -114,9 +121,9 @@ fn run_autochk_dirty(r: &mut Report, _info: &BootInfo) {
     r.skip("user.autochk.dirty", format_args!("x86-64 only"));
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
-    r.skip("user.svc_trap", format_args!("x86-64 only"));
+    r.skip("user.svc_trap", format_args!("unsupported arch"));
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -140,6 +147,11 @@ fn run_net_winsock(r: &mut Report, _info: &BootInfo) {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
+fn run_net_stage4(r: &mut Report, _info: &BootInfo) {
+    r.skip("user.net.stage4", format_args!("x86-64 only"));
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 fn run_win32_gui(r: &mut Report, _info: &BootInfo) {
     r.skip("user.win32.gui", format_args!("x86-64 only"));
 }
@@ -149,7 +161,7 @@ fn run_win32_console(r: &mut Report, _info: &BootInfo) {
     r.skip("user.win32.console", format_args!("x86-64 only"));
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod x64 {
     use crate::arch;
     use crate::ke::{thread, wait};
@@ -158,6 +170,7 @@ mod x64 {
     use crate::ps::process;
     use core::arch::global_asm;
     use nk_mm::pt::Prot;
+    #[cfg(target_arch = "x86_64")]
     use nk_ntabi::ke::XSTATE_MASK_AVX;
     use nk_ntabi::status::{
         STATUS_ACCESS_VIOLATION, STATUS_INVALID_HANDLE, STATUS_PRIVILEGED_INSTRUCTION,
@@ -169,8 +182,9 @@ mod x64 {
     const STACK_RSP: u64 = DATA_VA + 0xF00;
     const TEB_VA: u64 = DATA_VA + 0x100;
 
-    // Assemble Ring 3 user-mode test stubs in `.rdata` (copied into a `USER_RX`
-    // page in the test process's isolated `AddressSpace`).
+    // Assemble Ring 3 / EL0 user-mode test stubs in `.rdata` (copied into a
+    // `USER_RX` page in the test process's isolated `AddressSpace`).
+    #[cfg(target_arch = "x86_64")]
     global_asm!(
         r#"
     .section .rdata
@@ -428,6 +442,303 @@ nk_user_stub_cb_end:
 "#
     );
 
+    #[cfg(target_arch = "aarch64")]
+    global_asm!(
+        r#"
+    .section .rdata
+    .balign 16
+    .globl nk_user_stub_main
+nk_user_stub_main:
+    // x0 = DATA_VA (0x0041_0000)
+    mov x19, x0
+    // Load distinct sentinel values into non-volatile GPRs x20..x24 to verify
+    // `svc` / `eret` preserves all of them.
+    movz x20, #0x4444
+    movk x20, #0x3333, lsl #16
+    movk x20, #0x2222, lsl #32
+    movk x20, #0x1111, lsl #48
+    movz x21, #0x5555
+    movk x21, #0x4444, lsl #16
+    movk x21, #0x3333, lsl #32
+    movk x21, #0x2222, lsl #48
+    movz x22, #0x6666
+    movk x22, #0x5555, lsl #16
+    movk x22, #0x4444, lsl #32
+    movk x22, #0x3333, lsl #48
+    movz x23, #0x7777
+    movk x23, #0x6666, lsl #16
+    movk x23, #0x5555, lsl #32
+    movk x23, #0x4444, lsl #48
+    movz x24, #0x8888
+    movk x24, #0x7777, lsl #16
+    movk x24, #0x6666, lsl #32
+    movk x24, #0x5555, lsl #48
+
+    // 1. Read KUSER_SHARED_DATA read-only alias at 0x7FFE_0000.
+    movz x11, #0x7ffe, lsl #16
+    ldr w0, [x11, #0x26c]               // NtMajorVersion
+    str w0, [x19, #0x00]
+    ldr w0, [x11, #0x260]               // NtBuildNumber
+    str w0, [x19, #0x04]
+    ldr w0, [x11, #0x330]               // Cookie
+    str w0, [x19, #0x08]
+
+    // 2. Read user TEB self-pointer via x18 + 0x30 (and confirm tpidr_el0 == x18).
+    mrs x1, tpidr_el0
+    cmp x1, x18
+    b.ne 1f
+    ldr x0, [x18, #0x30]
+    str x0, [x19, #0x10]
+1:
+
+    // 3. Syscall #1: NtClose(0x1234) -> STATUS_INVALID_HANDLE.
+    movz x0, #0x1234
+    svc #15                             // nr::NtClose
+    str w0, [x19, #0x18]
+
+    // 4. Syscall #2: NtCreateEvent(&handle, 0x1F0003, NULL, 0, 1) (5th arg in x4).
+    add x0, x19, #0x20
+    movz x1, #0x0003
+    movk x1, #0x001f, lsl #16
+    mov x2, xzr
+    mov x3, xzr
+    mov x4, #1
+    svc #72                             // nr::NtCreateEvent
+    str w0, [x19, #0x1c]
+
+    // 5. Syscall #3: NtClose(handle) -> STATUS_SUCCESS.
+    ldr x0, [x19, #0x20]
+    svc #15                             // nr::NtClose
+    str w0, [x19, #0x24]
+
+    // 6. Syscall #4: NtQuerySystemInformation(0, DATA+0x200, 64, DATA+0x2C).
+    mov x0, xzr
+    add x1, x19, #0x200
+    mov x2, #64
+    add x3, x19, #0x2c
+    svc #54                             // nr::NtQuerySystemInformation
+    str w0, [x19, #0x28]
+
+    // 6b. Re-verify x18 (user TEB) survived every `svc` / `eret` round-trip.
+    mrs x1, tpidr_el0
+    cmp x1, x18
+    b.ne 3f
+    ldr x0, [x18, #0x30]
+    str x0, [x19, #0x10]
+
+    // 7. Verify non-volatile GPRs x20..x24 survived all syscalls.
+    movz x9, #0x4444
+    movk x9, #0x3333, lsl #16
+    movk x9, #0x2222, lsl #32
+    movk x9, #0x1111, lsl #48
+    cmp x20, x9
+    b.ne 3f
+    movz x9, #0x5555
+    movk x9, #0x4444, lsl #16
+    movk x9, #0x3333, lsl #32
+    movk x9, #0x2222, lsl #48
+    cmp x21, x9
+    b.ne 3f
+    movz x9, #0x6666
+    movk x9, #0x5555, lsl #16
+    movk x9, #0x4444, lsl #32
+    movk x9, #0x3333, lsl #48
+    cmp x22, x9
+    b.ne 3f
+    movz x9, #0x7777
+    movk x9, #0x6666, lsl #16
+    movk x9, #0x5555, lsl #32
+    movk x9, #0x4444, lsl #48
+    cmp x23, x9
+    b.ne 3f
+    movz x9, #0x8888
+    movk x9, #0x7777, lsl #16
+    movk x9, #0x6666, lsl #32
+    movk x9, #0x5555, lsl #48
+    cmp x24, x9
+    b.ne 3f
+    mov w0, #1
+    str w0, [x19, #0x30]
+3:
+
+    // 8. Syscall #5: NtTerminateThread(0, 0) -> cleanly exits this thread.
+    mov x0, xzr
+    mov x1, xzr
+    svc #83                             // nr::NtTerminateThread
+    brk #0
+    .globl nk_user_stub_main_end
+nk_user_stub_main_end:
+
+    .balign 16
+    .globl nk_user_stub_write_kusd
+nk_user_stub_write_kusd:
+    movz x0, #0x7ffe, lsl #16
+    mov w1, #1
+    str w1, [x0]
+    brk #0
+    .globl nk_user_stub_write_kusd_end
+nk_user_stub_write_kusd_end:
+
+    .balign 16
+    .globl nk_user_stub_read_kernel
+nk_user_stub_read_kernel:
+    movz x0, #0xf780, lsl #32
+    movk x0, #0xffff, lsl #48
+    ldr w1, [x0]
+    brk #0
+    .globl nk_user_stub_read_kernel_end
+nk_user_stub_read_kernel_end:
+
+    .balign 16
+    .globl nk_user_stub_cli
+nk_user_stub_cli:
+    msr daifset, #2
+    brk #0
+    .globl nk_user_stub_cli_end
+nk_user_stub_cli_end:
+
+    .balign 16
+    .globl nk_user_stub_cb_main
+// EL0 test program exercising shadow SSDT (0x1000 / 0x1001), nested
+// KeUserModeCallback (depth 1 -> depth 2), nested NT syscall, and NtCallbackReturn.
+// Entry: x0 = DATA_VA (0x0041_0000).
+nk_user_stub_cb_main:
+    mov x19, x0
+    movz x20, #0x4444
+    movk x20, #0x3333, lsl #16
+    movk x20, #0x2222, lsl #32
+    movk x20, #0x1111, lsl #48
+    movz x21, #0x6666
+    movk x21, #0x5555, lsl #16
+    movk x21, #0x4444, lsl #32
+    movk x21, #0x3333, lsl #48
+    movz x22, #0x7777
+    movk x22, #0x6666, lsl #16
+    movk x22, #0x5555, lsl #32
+    movk x22, #0x4444, lsl #48
+    movz x23, #0x8888
+    movk x23, #0x7777, lsl #16
+    movk x23, #0x6666, lsl #32
+    movk x23, #0x5555, lsl #48
+
+    // 1. NtCallbackReturn(0, 0, 0) with no active callback -> STATUS_NO_CALLBACK_ACTIVE.
+    mov x0, xzr
+    mov x1, xzr
+    mov x2, xzr
+    svc #5                              // nr::NtCallbackReturn
+    str w0, [x19, #0x00]
+
+    // 2. Shadow syscall 0x1000(0xAA, 0xBB, 0xCC, 0xDD).
+    mov x0, #0xaa
+    mov x1, #0xbb
+    mov x2, #0xcc
+    mov x3, #0xdd
+    svc #0x1000
+    str x0, [x19, #0x20]
+
+    // Verify callee-saved registers survived the whole shadow syscall + nested callbacks.
+    movz x9, #0x4444
+    movk x9, #0x3333, lsl #16
+    movk x9, #0x2222, lsl #32
+    movk x9, #0x1111, lsl #48
+    cmp x20, x9
+    b.ne 9f
+    movz x9, #0x6666
+    movk x9, #0x5555, lsl #16
+    movk x9, #0x4444, lsl #32
+    movk x9, #0x3333, lsl #48
+    cmp x21, x9
+    b.ne 9f
+    movz x9, #0x7777
+    movk x9, #0x6666, lsl #16
+    movk x9, #0x5555, lsl #32
+    movk x9, #0x4444, lsl #48
+    cmp x22, x9
+    b.ne 9f
+    movz x9, #0x8888
+    movk x9, #0x7777, lsl #16
+    movk x9, #0x6666, lsl #32
+    movk x9, #0x5555, lsl #48
+    cmp x23, x9
+    b.ne 9f
+    mov w0, #1
+    str w0, [x19, #0x28]
+9:
+    mov x0, xzr
+    mov x1, xzr
+    svc #83                             // nr::NtTerminateThread
+    brk #0
+
+    .balign 16
+    .globl nk_user_stub_cb_dispatch
+// Synthetic KiUserCallbackDispatcher entered from KeUserModeCallback:
+//   [sp + 0x00] = Buffer, [sp + 0x08] = Length, [sp + 0x0C] = ApiNumber.
+nk_user_stub_cb_dispatch:
+    movz x24, #0x0041, lsl #16          // DATA_VA = 0x0041_0000
+    mov x9, sp
+    tst x9, #0xf
+    b.ne 8f
+    ldr x25, [sp, #0x00]                // Buffer
+    ldr w1, [sp, #0x08]                 // Length
+    ldr w2, [sp, #0x0c]                 // ApiNumber
+    cmp w1, #8
+    b.ne 8f
+    cmp w2, #1
+    b.eq 1f
+    cmp w2, #2
+    b.eq 2f
+    b 8f
+
+1:  // Depth-1 callback (ApiNumber == 1):
+    ldr x3, [x25]
+    str x3, [x24, #0x08]                // record depth-1 input
+    // Issue nested NT syscall: NtYieldExecution (#70).
+    svc #70
+    // Issue nested depth-2 shadow syscall 0x1001(10, 20, 30, 40, 50, 60) -> 6 reg args.
+    mov x0, #10
+    mov x1, #20
+    mov x2, #30
+    mov x3, #40
+    mov x4, #50
+    mov x5, #60
+    svc #0x1001
+    str x0, [x24, #0x38]                // record depth-2 64-bit shadow return
+
+    // Prepare depth-1 output buffer and invoke NtCallbackReturn(DATA_VA+0x30, 8, 0).
+    movz x9, #0x0011
+    movk x9, #0xeeff, lsl #16
+    movk x9, #0xccdd, lsl #32
+    movk x9, #0xaabb, lsl #48
+    str x9, [x24, #0x30]
+    add x0, x24, #0x30
+    mov x1, #8
+    mov x2, xzr
+    svc #5                              // nr::NtCallbackReturn
+    brk #0
+
+2:  // Depth-2 callback (ApiNumber == 2):
+    ldr x0, [x25]                       // input = sum (210)
+    add x0, x0, #0x55                   // 210 + 85 = 295 (0x127)
+    str x0, [x24, #0x40]
+    add x0, x24, #0x40
+    mov x1, #8
+    mov x2, xzr
+    svc #5                              // nr::NtCallbackReturn
+    brk #0
+
+8:  // Error fallback: return STATUS_UNSUCCESSFUL via NtCallbackReturn.
+    mov x0, xzr
+    mov x1, xzr
+    movz x2, #0x0001
+    movk x2, #0xc000, lsl #16
+    svc #5
+    brk #0
+    .globl nk_user_stub_cb_end
+nk_user_stub_cb_end:
+    .text
+"#
+    );
+
     unsafe extern "C" {
         static nk_user_stub_main: u8;
         static nk_user_stub_main_end: u8;
@@ -457,6 +768,7 @@ nk_user_stub_cb_end:
             let dst = mm::phys_to_virt(code_pa);
             core::ptr::write_bytes(dst, 0xCC, mm::PAGE_SIZE);
             core::ptr::copy_nonoverlapping(start, dst, len);
+            arch::sync_icache(dst, mm::PAGE_SIZE);
         }
 
         fn enter_trampoline(arg: usize) {
@@ -583,11 +895,14 @@ nk_user_stub_cb_end:
                 return Err("Ring 3 NtQuerySystemInformation failed");
             }
             if nonvol != 1 {
-                return Err("non-volatile GPRs were clobbered across SYSCALL/SYSRETQ");
+                return Err("non-volatile GPRs were clobbered across user syscall");
             }
+            #[cfg(target_arch = "x86_64")]
             if (arch::xstate_enabled_mask() & XSTATE_MASK_AVX) != 0 && avx_out != avx_pattern {
                 return Err("Ring 3 AVX vmovdqu round-trip mismatch");
             }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = (&avx_out, &avx_pattern);
 
             // Isolation check 1: write to read-only KUSER_SHARED_DATA -> #PF AV.
             arch::user::set_exception_observer(true);
@@ -1143,15 +1458,56 @@ nk_user_stub_cb_end:
                     &raw mut count2,
                     &raw mut gran,
                 );
-                // Write again to already-present clean page 0 via ZwWriteVirtualMemory
-                // (direct-map path) and verify NtGetWriteWatch + NtResetWriteWatch track it.
-                let ww_val2 = 0xDEAD_BEEFu32;
-                let _ = zw::ZwWriteVirtualMemory(
+                // Read-touch page 1 so it becomes a clean resident page (mapped
+                // `AP_RO | ARM64_WW_BIT` on arm64) and verify that `VirtualQuery`
+                // still reports `PAGE_READWRITE` on both clean page 0 (post-reset)
+                // and read-faulted page 1, and that `VirtualProtect` preserves
+                // both the reported `old_protect` and write-watch tracking.
+                let mut ww_read = 0u32;
+                let _ = crate::mm::user::copy(
+                    (&raw mut ww_read).cast::<u8>(),
+                    ww_base.cast::<u8>().wrapping_add(mm::PAGE_SIZE),
+                    4,
+                );
+                let mut ww_mbi = core::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
+                let mut ww_ret = 0usize;
+                let st_q0 = zw::ZwQueryVirtualMemory(
                     cur,
                     ww_base,
-                    (&raw const ww_val2).cast(),
+                    0,
+                    (&raw mut ww_mbi).cast(),
+                    core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    &raw mut ww_ret,
+                );
+                if st_q0 != STATUS_SUCCESS
+                    || ww_mbi.Protect != PAGE_READWRITE
+                    || ww_mbi.RegionSize < 2 * mm::PAGE_SIZE as u64
+                {
+                    return Err("MEM_WRITE_WATCH VirtualQuery lost PAGE_READWRITE");
+                }
+                let mut prot_base = ww_base;
+                let mut prot_size = mm::PAGE_SIZE;
+                let mut prot_old = 0u32;
+                let st_pr = zw::ZwProtectVirtualMemory(
+                    cur,
+                    &raw mut prot_base,
+                    &raw mut prot_size,
+                    PAGE_READWRITE,
+                    &raw mut prot_old,
+                );
+                if st_pr != STATUS_SUCCESS || prot_old != PAGE_READWRITE {
+                    return Err("MEM_WRITE_WATCH VirtualProtect lost PAGE_READWRITE");
+                }
+
+                // Write again to already-present clean page 0 via a direct user-VA
+                // store (exercises hardware dirty bit on x86-64 and software
+                // AP_RO write-watch fault on arm64) and verify NtGetWriteWatch +
+                // NtResetWriteWatch track and clear it.
+                let ww_val2 = 0xDEAD_BEEFu32;
+                let _ = crate::mm::user::copy(
+                    ww_base.cast::<u8>(),
+                    (&raw const ww_val2).cast::<u8>(),
                     4,
-                    &raw mut ww_written,
                 );
                 let mut count3 = addrs.len();
                 let st_gw3 = zw::ZwGetWriteWatch(
@@ -1591,6 +1947,7 @@ nk_user_stub_cb_end:
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub fn run_session() -> Result<(), &'static str> {
         use crate::mm::session::{
             MmCommitSessionMappedView, MmMapViewInSessionSpace, MmUnmapViewInSessionSpace,
@@ -2135,14 +2492,12 @@ nk_user_stub_cb_end:
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run(r: &mut Report, _info: &BootInfo) {
     match x64::run() {
         Ok(()) => r.ok_with(
             "user.stub",
-            format_args!(
-                "Ring 3 iretq, KUSD RO, TEB gs, SYSCALL/SYSRETQ (0..5 args), AVX, isolation"
-            ),
+            format_args!("user-mode entry, KUSD RO, TEB, syscall (0..5 args), isolation"),
         ),
         Err(why) => r.fail("user.stub", format_args!("{why}")),
     }
@@ -2164,6 +2519,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
         ),
         Err(why) => r.fail("user.section", format_args!("{why}")),
     }
+    #[cfg(target_arch = "x86_64")]
     match x64::run_session() {
         Ok(()) => r.ok_with(
             "user.session",
@@ -2173,6 +2529,8 @@ fn run(r: &mut Report, _info: &BootInfo) {
         ),
         Err(why) => r.fail("user.session", format_args!("{why}")),
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    r.skip("user.session", format_args!("x86-64 only"));
     match x64::run_callback() {
         Ok(()) => r.ok_with(
             "user.callback",
@@ -2885,10 +3243,26 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn run_net_winsock(r: &mut Report, info: &BootInfo) {
+    run_net_winsock_inner(r, info, false);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_net_stage4(r: &mut Report, info: &BootInfo) {
+    run_net_winsock_inner(r, info, true);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
     use crate::io::service;
     use crate::ke::wait;
     use crate::ob;
     use nk_ntabi::status::STATUS_SUCCESS;
+
+    let test_name = if stage4 {
+        "user.net.stage4"
+    } else {
+        "user.net.winsock"
+    };
 
     crate::pnp::settle();
     crate::test::keeps_what_it_started();
@@ -2898,11 +3272,12 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
     let tcpip_ok = service::running("Tcpip");
     let afd_ok = service::running("AFD");
     let e1g60_ok = service::running("E1G60");
-    if !(fltmgr_ok && ndis_ok && tcpip_ok && afd_ok && e1g60_ok) {
+    let nsiproxy_ok = !stage4 || service::running("nsiproxy");
+    if !(fltmgr_ok && ndis_ok && tcpip_ok && afd_ok && e1g60_ok && nsiproxy_ok) {
         r.fail(
-            "user.net.winsock",
+            test_name,
             format_args!(
-                "Stage 2 network stack not ready (fltmgr={fltmgr_ok} ndis={ndis_ok} tcpip={tcpip_ok} afd={afd_ok} e1g60={e1g60_ok})"
+                "network stack not ready (fltmgr={fltmgr_ok} ndis={ndis_ok} tcpip={tcpip_ok} afd={afd_ok} e1g60={e1g60_ok} nsiproxy={nsiproxy_ok})"
             ),
         );
         return;
@@ -2910,21 +3285,21 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
 
     if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
         r.fail(
-            "user.net.winsock",
+            test_name,
             format_args!("ensure_system_root failed: {st:#010x}"),
         );
         return;
     }
     if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\ws2_32.dll").is_err() {
         r.skip(
-            "user.net.winsock",
+            test_name,
             format_args!("ws2_32.dll not staged on system volume"),
         );
         return;
     }
     if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\locale.nls").is_err() {
         r.skip(
-            "user.net.winsock",
+            test_name,
             format_args!("locale.nls not staged (run tools/extract_winvm_data.py)"),
         );
         return;
@@ -2937,7 +3312,7 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
         Ok(pair) => pair,
         Err(st) => {
             r.fail(
-                "user.net.winsock",
+                test_name,
                 format_args!("create_event(NkWinsockDone) failed: {st:#010x}"),
             );
             return;
@@ -2949,16 +3324,37 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
             // SAFETY: release `done_ev`.
             unsafe { ob::object::dereference(done_ev) };
             r.fail(
-                "user.net.winsock",
+                test_name,
                 format_args!("create_event(NkWinsockOk) failed: {st:#010x}"),
             );
             return;
         }
     };
+    let mode_ev = if stage4 {
+        let mode_path: alloc::vec::Vec<u16> =
+            "\\BaseNamedObjects\\NkStage4Mode".encode_utf16().collect();
+        match ob::create_event(None, &mode_path, true, true, 0, 0) {
+            Ok((ev, _)) => Some(ev),
+            Err(st) => {
+                // SAFETY: release both events.
+                unsafe {
+                    ob::object::dereference(ok_ev);
+                    ob::object::dereference(done_ev);
+                }
+                r.fail(
+                    test_name,
+                    format_args!("create_event(NkStage4Mode) failed: {st:#010x}"),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     // Boot `smss.exe` -> `csrss.exe` -> `wininit.exe` (`nkws.exe`), which
-    // exercises unmodified Microsoft `ws2_32.dll` + `mswsock.dll` + `wshtcpip.dll`
-    // over `afd.sys` + `tcpip.sys` + `e1g6032e.sys`.
+    // exercises unmodified Microsoft WinSock2 / IP Helper / DNS Client APIs
+    // over `afd.sys` + `tcpip.sys` + `e1g6032e.sys` (+ `nsiproxy.sys` in Stage 4).
     let (smss_proc, _smss_th) = match crate::ps::user::start_first(
         info,
         "\\SystemRoot\\System32\\smss.exe",
@@ -2966,13 +3362,16 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
     ) {
         Ok(pair) => pair,
         Err(st) => {
-            // SAFETY: release both events.
+            // SAFETY: release created events.
             unsafe {
+                if let Some(ev) = mode_ev {
+                    ob::object::dereference(ev);
+                }
                 ob::object::dereference(ok_ev);
                 ob::object::dereference(done_ev);
             }
             r.fail(
-                "user.net.winsock",
+                test_name,
                 format_args!("start_first(smss.exe) failed: {st:#010x}"),
             );
             return;
@@ -3000,8 +3399,11 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
             .load(core::sync::atomic::Ordering::Acquire)
             > 0
     };
-    // SAFETY: release our references to both events.
+    // SAFETY: release our references to created events.
     unsafe {
+        if let Some(ev) = mode_ev {
+            ob::object::dereference(ev);
+        }
         ob::object::dereference(ok_ev);
         ob::object::dereference(done_ev);
     }
@@ -3012,21 +3414,30 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
 
     if wait_st != STATUS_SUCCESS as u32 || !all_ok {
         r.fail(
-            "user.net.winsock",
+            test_name,
             format_args!("winsock proofs failed (wait={wait_st:#x}, all_ok={all_ok})"),
         );
         return;
     }
     kprintln!("");
-    r.ok_with(
-        "user.net.winsock",
-        format_args!(
-            "unmodified ws2_32.dll + mswsock.dll + wshtcpip.dll over afd.sys + tcpip.sys + e1g6032e.sys (loopback TCP/UDP + external TCP/UDP echo)"
-        ),
-    );
+    if stage4 {
+        r.ok_with(
+            test_name,
+            format_args!(
+                "unmodified nsiproxy.sys + iphlpapi.dll + dnsapi.dll + ws2_32.dll + mswsock.dll + wship6.dll (DHCPv4 DORA lease + live DNS A/AAAA + resolved IPv4/IPv6 echo)"
+            ),
+        );
+    } else {
+        r.ok_with(
+            test_name,
+            format_args!(
+                "unmodified ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll over afd.sys + tcpip.sys + e1g6032e.sys (dual-stack IPv4/IPv6 loopback + external TCP/UDP echo)"
+            ),
+        );
+    }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     use crate::arch;
     use crate::ke::{thread, wait};
@@ -3035,15 +3446,22 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     use crate::ps::process;
     use nk_mm::pt::Prot;
 
-    // Assemble a minimal Ring 3 stub that executes `syscall` with SSDT slot
-    // #0x91 (`NtAddAtom`, unimplemented) to verify named bugcheck enforcement.
+    // Assemble a minimal user-mode stub that invokes SSDT slot #0x47
+    // (`NtAddAtom`, unimplemented) to verify named bugcheck enforcement.
     const CODE_VA: u64 = 0x0040_0000;
     const STACK_VA: u64 = 0x0041_0000;
+    #[cfg(target_arch = "x86_64")]
     #[rustfmt::skip]
     const STUB: [u8; 9] = [
         0xB8, 0x47, 0x00, 0x00, 0x00, // mov eax, 0x47 (NtAddAtom)
         0x0F, 0x05,                   // syscall
         0x0F, 0x0B,                   // ud2
+    ];
+    #[cfg(target_arch = "aarch64")]
+    #[rustfmt::skip]
+    const STUB: [u8; 8] = [
+        0xE1, 0x08, 0x00, 0xD4, // svc #0x47 (NtAddAtom)
+        0x00, 0x00, 0x20, 0xD4, // brk #0
     ];
 
     // SAFETY: `process::system()` is live forever.
@@ -3073,6 +3491,7 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     unsafe {
         let dst = mm::phys_to_virt(code_pa);
         core::ptr::copy_nonoverlapping(STUB.as_ptr(), dst, STUB.len());
+        arch::sync_icache(dst, STUB.len());
     }
     fn enter(_: usize) {
         // SAFETY: `CODE_VA` is mapped `USER_RX`, `STACK_VA + 0xF00` is writable.

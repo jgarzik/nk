@@ -20,6 +20,11 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, pnp::depend::IoReserveDependency),
     export!(Partial, pnp::depend::IoResolveDependency),
     export!(Partial, pnp::depend::IoSetDependency),
+    export!(Implemented, pnp::depend::IoDuplicateDependency),
+    export!(Implemented, pnp::depend::IoTestDependency),
+    export!(Implemented, pnp::export::IoRequestDeviceEject),
+    export!(Implemented, pnp::export::IoRequestDeviceEjectEx),
+    export!(Implemented, pnp::export::IoRequestDeviceRemovalForReset),
     export!(Partial, pnp::notify::IoRegisterPlugPlayNotification),
     export!(
         Implemented,

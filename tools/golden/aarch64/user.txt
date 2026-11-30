@@ -1,5 +1,5 @@
-user.stub skip
-user.vm skip
-user.section skip
+user.stub ok
+user.vm ok
+user.section ok
 user.session skip
-user.callback skip
+user.callback ok

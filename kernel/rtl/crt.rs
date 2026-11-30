@@ -894,3 +894,25 @@ pub unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut base: i3
 pub extern "C" fn isprint(c: i32) -> i32 {
     i32::from((0x20..=0x7E).contains(&c))
 }
+
+/// `atol`: parse a NUL-terminated ASCII decimal integer into a 32-bit Windows
+/// `long` (`kdcom.dll`).
+///
+/// # Safety
+/// `s` is null or points to a NUL-terminated ASCII byte string.
+pub unsafe extern "C" fn atol(s: *const u8) -> i32 {
+    if s.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    while len < 64 {
+        // SAFETY: caller guarantees NUL-terminated string.
+        if unsafe { s.add(len).read() } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    // SAFETY: `len` bytes precede the NUL terminator.
+    let slice = unsafe { core::slice::from_raw_parts(s, len) };
+    nk_rtl::crt::parse_atol(slice)
+}

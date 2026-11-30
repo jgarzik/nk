@@ -193,6 +193,41 @@ pub fn add_access_allowed_ex(
     Ok(())
 }
 
+/// `SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE` (`winnt.h`).
+pub const SYSTEM_PROCESS_TRUST_LABEL_ACE: u8 = 0x14;
+
+/// Append a `SYSTEM_PROCESS_TRUST_LABEL_ACE` entry to `acl`
+/// (`RtlAddProcessTrustLabelAce`).
+pub fn add_process_trust_label_ace(
+    acl: &mut [u8],
+    revision: u32,
+    ace_flags: u8,
+    sid: &[u8],
+    mask: u32,
+) -> Result<(), AclError> {
+    let sid_len = valid_sid(sid).ok_or(AclError::InvalidSid)?;
+    if acl.first().is_none_or(|&r| r > ACL_REVISION4)
+        || revision < u32::from(ACL_REVISION)
+        || revision > u32::from(ACL_REVISION4)
+    {
+        return Err(AclError::RevisionMismatch);
+    }
+    let (size, count) = acl_header(acl).ok_or(AclError::InvalidAcl)?;
+    let at = acl_used(acl).ok_or(AclError::InvalidAcl)?;
+    let entry = 8 + sid_len;
+    if at + entry > size {
+        return Err(AclError::NoRoom);
+    }
+    acl[at] = SYSTEM_PROCESS_TRUST_LABEL_ACE;
+    acl[at + 1] = ace_flags;
+    acl[at + 2..at + 4].copy_from_slice(&(entry as u16).to_le_bytes());
+    acl[at + 4..at + 8].copy_from_slice(&mask.to_le_bytes());
+    acl[at + 8..at + entry].copy_from_slice(&sid[..sid_len]);
+    acl[4..6].copy_from_slice(&(count as u16 + 1).to_le_bytes());
+    acl[0] = acl[0].max(revision as u8);
+    Ok(())
+}
+
 /// Round up to a multiple of four, as the parts of a descriptor are.
 pub const fn aligned(length: usize) -> usize {
     (length + 3) & !3
@@ -828,5 +863,37 @@ mod tests {
         assert!(!valid_relative_sd(&buf, SACL_SECURITY_INFORMATION));
         // Truncated descriptor fails validation.
         assert!(!valid_relative_sd(&buf[..buf.len() - 4], 0));
+    }
+
+    #[test]
+    fn process_trust_label_ace_appends_and_validates() {
+        // S-1-19-512-4096 (protected process light / Windows trust label SID).
+        let mut sid = vec![1u8, 2, 0, 0, 0, 0, 0, 19];
+        sid.extend_from_slice(&512u32.to_le_bytes());
+        sid.extend_from_slice(&4096u32.to_le_bytes());
+        let mut acl = empty_acl(64);
+        add_process_trust_label_ace(&mut acl, u32::from(ACL_REVISION), 0x02, &sid, 0x0002_0000)
+            .unwrap();
+        assert_eq!(acl[4..6], 1u16.to_le_bytes());
+        assert_eq!(acl[8], SYSTEM_PROCESS_TRUST_LABEL_ACE);
+        assert_eq!(acl[9], 0x02);
+        assert_eq!(acl[10..12], ((8 + sid.len()) as u16).to_le_bytes());
+        assert_eq!(acl[12..16], 0x0002_0000u32.to_le_bytes());
+        assert_eq!(&acl[16..16 + sid.len()], sid.as_slice());
+
+        // Error paths: bad revision, invalid SID, insufficient room.
+        let mut small = empty_acl(12);
+        assert_eq!(
+            add_process_trust_label_ace(&mut small, u32::from(ACL_REVISION), 0, &sid, 0),
+            Err(AclError::NoRoom)
+        );
+        assert_eq!(
+            add_process_trust_label_ace(&mut acl, 1, 0, &sid, 0),
+            Err(AclError::RevisionMismatch)
+        );
+        assert_eq!(
+            add_process_trust_label_ace(&mut acl, u32::from(ACL_REVISION), 0, &[0, 0], 0),
+            Err(AclError::InvalidSid)
+        );
     }
 }

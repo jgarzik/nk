@@ -4,5 +4,6 @@
 scenario: aarch64
 fails: scenario
 file: kernel/arch/aarch64/trap.rs
+occurrence: 2
 replace:     mrs x18, tpidr_el1
 with:     ldr x18, [sp, #144]

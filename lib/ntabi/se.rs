@@ -150,6 +150,49 @@ const _: () = {
     assert!(offset_of!(SECURITY_CLIENT_CONTEXT, ClientTokenControl) == 0x1C);
 };
 
+/// Maximum entries in [`SE_ADT_PARAMETER_ARRAY`] (`SE_MAX_AUDIT_PARAMETERS`).
+pub const SE_MAX_AUDIT_PARAMETERS: usize = 32;
+
+/// [`SE_ADT_PARAMETER_ARRAY_ENTRY`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_se_adt_parameter_array_entry):
+/// one parameter slot populated by `SeSetAuditParameter`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SE_ADT_PARAMETER_ARRAY_ENTRY {
+    pub Type: u32,
+    pub Length: u32,
+    pub Data: [usize; 2],
+    pub Address: *mut c_void,
+}
+
+/// [`SE_ADT_PARAMETER_ARRAY`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_se_adt_parameter_array):
+/// audit event parameter array populated by `SeSetAuditParameter` and passed
+/// to `SeReportSecurityEventWithSubCategory`.
+#[repr(C)]
+pub struct SE_ADT_PARAMETER_ARRAY {
+    pub CategoryId: u32,
+    pub AuditId: u32,
+    pub ParameterCount: u32,
+    pub Length: u32,
+    pub FlatSubStatus: u16,
+    pub Type: u16,
+    pub Flags: u32,
+    pub Parameters: [SE_ADT_PARAMETER_ARRAY_ENTRY; SE_MAX_AUDIT_PARAMETERS],
+}
+
+const _: () = {
+    assert!(size_of::<SE_ADT_PARAMETER_ARRAY_ENTRY>() == 0x20);
+    assert!(offset_of!(SE_ADT_PARAMETER_ARRAY_ENTRY, Type) == 0x00);
+    assert!(offset_of!(SE_ADT_PARAMETER_ARRAY_ENTRY, Length) == 0x04);
+    assert!(offset_of!(SE_ADT_PARAMETER_ARRAY_ENTRY, Data) == 0x08);
+    assert!(offset_of!(SE_ADT_PARAMETER_ARRAY_ENTRY, Address) == 0x18);
+    assert!(offset_of!(SE_ADT_PARAMETER_ARRAY, ParameterCount) == 0x08);
+    assert!(offset_of!(SE_ADT_PARAMETER_ARRAY, Parameters) == 0x18);
+    assert!(
+        size_of::<SE_ADT_PARAMETER_ARRAY>()
+            == 0x18 + SE_MAX_AUDIT_PARAMETERS * size_of::<SE_ADT_PARAMETER_ARRAY_ENTRY>()
+    );
+};
+
 /// [`LUID_AND_ATTRIBUTES`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_luid_and_attributes):
 /// a privilege and its `SE_PRIVILEGE_*` bits. Twelve bytes: the header
 /// packs it to four.

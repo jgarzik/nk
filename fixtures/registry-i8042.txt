@@ -1,0 +1,66 @@
+# Registry overlay for Microsoft's inbox PS/2 keyboard port driver
+# (i8042prt.sys) and keyboard class driver (kbdclass.sys) on QEMU q35 i8042.
+# Use alongside registry-storage.txt, registry-kmdf.txt, and registry-serial.txt
+# (which provides msisadrv.sys for the LPC/ISA bridge under which ACPI\PNP0303
+# enumerates). Disjoint from registry-usb.txt.
+
+key ControlSet001\Services\i8042prt
+value DisplayName sz "@keyboard.inf,%i8042prt.SvcDesc%;i8042 Keyboard and PS/2 Mouse Port Driver"
+value ErrorControl dword 1
+value Group sz "Keyboard Port"
+value ImagePath expand_sz \SystemRoot\System32\drivers\i8042prt.sys
+value Owners multi_sz keyboard.inf
+value Start dword 3
+value Tag dword 1
+value Type dword 1
+key ControlSet001\Services\i8042prt\Parameters
+value "LayerDriver JPN" sz kbd101.dll
+value "LayerDriver KOR" sz kbd101a.dll
+value OverrideKeyboardIdentifier sz PCAT_101KEY
+value OverrideKeyboardSubtype dword 0
+value OverrideKeyboardType dword 7
+value PollingIterations dword 12000
+value PollingIterationsMaximum dword 12000
+value PollStatusIterations dword 1
+value ResendIterations dword 3
+
+key ControlSet001\Services\kbdclass
+value DisplayName sz "@keyboard.inf,%kbdclass.SvcDesc%;Keyboard Class Driver"
+value ErrorControl dword 1
+value ImagePath expand_sz \SystemRoot\System32\drivers\kbdclass.sys
+value Owners multi_sz keyboard.inf
+value Start dword 3
+value Type dword 1
+key ControlSet001\Services\kbdclass\Parameters
+value ConnectMultiplePorts dword 0
+value KeyboardDataQueueSize dword 100
+value KeyboardDeviceBaseName sz KeyboardClass
+value MaximumPortsServiced dword 3
+value SendOutputToAllPorts dword 1
+
+key ControlSet001\Control\Class\{4d36e96b-e325-11ce-bfc1-08002be10318}
+value Class sz Keyboard
+value ClassDesc sz "@%SystemRoot%\\System32\\SysClass.Dll,-3002"
+value NoInstallClass sz 1
+value UpperFilters multi_sz kbdclass
+
+key DriverDatabase\DeviceIds\*PNP0303
+value keyboard.inf binary hex:01800000
+key DriverDatabase\DriverInfFiles\keyboard.inf
+value "" multi_sz keyboard.inf_amd64_ps2_nk
+value Active sz keyboard.inf_amd64_ps2_nk
+value Configurations multi_sz STANDARD_Inst
+key DriverDatabase\DriverPackages\keyboard.inf_amd64_ps2_nk
+value "" sz keyboard.inf
+value Provider sz Microsoft
+value SignerScore dword 0xd000003
+value StatusFlags dword 18
+value Version binary hex:ffff0900000000006be9364d25e3ce11bfc108002be1031800808ca3c594c6010100614a00000a008000000000000000
+key DriverDatabase\DriverPackages\keyboard.inf_amd64_ps2_nk\Descriptors\*PNP0303
+value Configuration sz STANDARD_Inst
+value Description sz "Standard PS/2 Keyboard"
+value Manufacturer sz "(Standard keyboards)"
+key DriverDatabase\DriverPackages\keyboard.inf_amd64_ps2_nk\Configurations\STANDARD_Inst
+value ConfigFlags dword 0
+value ConfigScope dword 7
+value Service sz i8042prt

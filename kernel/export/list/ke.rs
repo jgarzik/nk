@@ -180,4 +180,9 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ke::KeInvalidateAllCaches),
     export!(Implemented, ke::thread::KeQueryPriorityThread),
     export!(Implemented, ke::mutex::KeTryToAcquireGuardedMutex),
+    export!(Implemented, ke::smp::KeStartDynamicProcessor),
+    export!(
+        Implemented,
+        crate::hal::description::KeFindConfigurationEntry
+    ),
 ];

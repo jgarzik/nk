@@ -237,4 +237,34 @@ mod tests {
         assert_eq!(complete(&word, false, false, 0x3000), CompleteResult::Ok);
         assert_eq!(step_begin(&word, false, false), BeginStep::Done(0x3000));
     }
+
+    #[test]
+    fn invalid_flag_combinations_check_only_and_bad_context() {
+        let word = AtomicUsize::new(NEW);
+        // CHECK_ONLY combined with ASYNC is rejected.
+        assert_eq!(step_begin(&word, true, true), BeginStep::Invalid);
+        // CHECK_ONLY on NEW returns NotReady without mutating state.
+        assert_eq!(step_begin(&word, true, false), BeginStep::NotReady);
+        assert_eq!(word.load(Ordering::Acquire), NEW);
+        // Completing sync on NEW fails as Invalid.
+        assert_eq!(
+            complete(&word, false, false, 0x1000),
+            CompleteResult::Invalid
+        );
+        // ASYNC + FAILED is rejected.
+        assert_eq!(complete(&word, true, true, 0), CompleteResult::Invalid);
+
+        // Move to RUNNING; CHECK_ONLY sees NotReady and misaligned context is rejected.
+        assert_eq!(step_begin(&word, false, false), BeginStep::Pending);
+        assert_eq!(step_begin(&word, true, false), BeginStep::NotReady);
+        assert_eq!(
+            complete(&word, false, false, 0x1001),
+            CompleteResult::BadContext
+        );
+        assert_eq!(
+            complete(&word, false, false, 0x1002),
+            CompleteResult::BadContext
+        );
+        assert_eq!(word.load(Ordering::Acquire), RUNNING);
+    }
 }

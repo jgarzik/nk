@@ -1,7 +1,10 @@
 # The releaser of a push lock that threads wait for takes the duty to
 # wake them and then wakes nobody: the waiters sleep for ever.
 scenario: x86_64
-fails: ex.pushlock.hand-over
+# Kernel subsystems (cm, ob) now acquire PushLock before ex.pushlock.*
+# runs, so a contended registry race (cm.delete.closed-in-call) deadlocks
+# the boot on timeout before ex.pushlock.hand-over can report FAIL.
+fails: scenario
 file: kernel/ex/pushlock.rs
 replace:     if then == Release::Wake {
 with:     if then == Release::Wake && lock.is_null() {

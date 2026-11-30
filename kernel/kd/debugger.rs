@@ -136,3 +136,18 @@ pub extern "C" fn KdRefreshDebuggerNotPresent() -> u8 {
         .0
         .load(core::sync::atomic::Ordering::Relaxed)
 }
+
+/// [`KdChangeOption`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kdchangeoption):
+/// query or update kernel debugger state (`i8042prt.sys`). NK has no active
+/// kernel debugger transport, so this honestly reports
+/// `STATUS_DEBUGGER_INACTIVE`.
+pub extern "C" fn KdChangeOption(
+    _option: u32,
+    _in_buffer_bytes: u32,
+    _in_buffer: *mut c_void,
+    _out_buffer_bytes: u32,
+    _out_buffer: *mut c_void,
+    _out_buffer_needed: *mut u32,
+) -> NTSTATUS {
+    0xC000_0354u32 as NTSTATUS // STATUS_DEBUGGER_INACTIVE
+}

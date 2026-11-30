@@ -1,0 +1,6 @@
+# IoTestDependency always reports no matching PnP dependency.
+scenario: x86_64
+fails: pnp.dependency
+file: kernel/pnp/depend.rs
+replace:             .test(dependent as usize, provider as usize, flags),
+with:             .test(dependent as usize, provider as usize, 0) && false,

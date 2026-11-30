@@ -2,7 +2,7 @@
 
 The remaining phases from NK's current state to a full Windows PE rescue disk, bare-metal PC bring-up, and production hardening.
 
-**Rule of this file:** a phase gets a detailed plan when it starts and leaves this file once proven. What already runs (Phases 0–10 plus pulled-forward Phase 12: ACPI/PCI, AHCI/NVMe, FAT32 & NTFS, CLFS/KTM, `fs_rec`, `ramdisk`/`wimmount`, KMDF/USB/HID, NDIS/TCP/IP/Winsock, `ntdll`/`autochk`/`smss`/`csrss`, writable REGF/`HvLE` hives, ALPC, disk paging files, `dxgkrnl`/`win32k*.sys`, and interactive `cmd.exe` + `conhost.exe`) is summarized in [README.md](../README.md) and documented in [doc/design/](design/).
+**Rule of this file:** a phase gets a detailed plan when it starts and leaves this file once proven. What already runs (Phases 0–10, Stage 4 networking, plus pulled-forward Phase 12: ACPI/PCI, AHCI/NVMe, FAT32 & NTFS, `mup.sys`, CLFS/KTM, `fs_rec`, `ramdisk`/`wimmount`, KMDF/USB/HID/PS2 `i8042prt`, `kdcom`, NDIS/TCP/IP dual-stack IPv4+IPv6/DHCPv4/DNS/`nsiproxy`/Winsock, `ntdll`/`autochk`/`smss`/`csrss`, writable REGF/`HvLE` hives, ALPC, disk paging files, `dxgkrnl`/`win32k*.sys`, interactive `cmd.exe` + `conhost.exe`, and `aarch64` EL0 user-mode/`svc` parity) is summarized in [README.md](../README.md) and documented in [doc/design/](design/).
 
 ---
 
@@ -25,7 +25,7 @@ flowchart LR
 
 | Phase | Scope (What NK Gains) | Measurable Proof (Unmodified Binaries) |
 | --- | --- | --- |
-| **11 — Rescue disk** | `winpeshl`, local services, Stage 4 networking (DHCP, DNS, IPv6, stock `wpeinit.exe`), Realtek NDIS miniport on OptiPlex, and self-test-free release boot images | Flat-boot WinPE reaches `X:\windows\system32>` (offline first, then full stock `wpeinit.exe` with live networking on QEMU and OptiPlex) |
+| **11 — Rescue disk** | `winpeshl`, local services, stock `wpeinit.exe` over live Stage 4 networking (IPv6 dual-stack, DHCPv4, DNS, and `nsiproxy.sys` are already proven), Realtek NDIS miniport on OptiPlex, and self-test-free release boot images | Flat-boot WinPE reaches `X:\windows\system32>` (offline first, then full stock `wpeinit.exe` with live networking on QEMU and OptiPlex) |
 | **13 — Full Windows boot & PnP install** | Normal NTFS system-volume boot to interactive logon; persistent log-backed KTM & crash-replay NTFS `$LogFile`; Microsoft's own userspace PnP device installation & Driver Store | Controlled Windows 10 install reaches logon; previously unseen supported hardware installs via Windows PnP |
 | **14 — Production security & hardening** | Full ACL/SD enforcement, Code Integrity, Secure Boot integration, PCI BAR/bridge arbitration, multi-queue MSI-X affinity & processor groups, DMA bounce buffering & IOMMU isolation | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
 

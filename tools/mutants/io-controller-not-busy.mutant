@@ -1,0 +1,6 @@
+# IoAllocateController forgets to mark the controller queue busy, allowing concurrent entry.
+scenario: x86_64-ps2-kbd
+fails: ps2.kbd
+file: kernel/io/controller.rs
+replace:             busy.write(1);
+with:             busy.write(0);

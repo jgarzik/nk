@@ -6,13 +6,4 @@
 
 use super::super::{Export, NT, State};
 
-trap_list!(
-    IoAssignResources,
-    IoDuplicateDependency,
-    IoReadPartitionTableEx,
-    IoRequestDeviceEject,
-    IoRequestDeviceEjectEx,
-    IoRequestDeviceRemovalForReset,
-    IoTestDependency,
-    IoWMIExecuteMethod,
-);
+trap_list!(IoAssignResources,);

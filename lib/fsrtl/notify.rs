@@ -297,7 +297,67 @@ mod tests {
         let mut small = NotifyBuffer::new(16);
         assert!(!small.push_record(FILE_ACTION_REMOVED, &u16s("longname.txt")));
         assert!(small.is_overflowed());
+        // Pushing again while already overflowed stays false.
+        assert!(!small.push_record(FILE_ACTION_ADDED, &u16s("a")));
         assert!(small.drain_into(&mut out).is_none());
         assert!(!small.has_pending());
+    }
+
+    #[test]
+    fn match_edge_cases_and_pack_single() {
+        // Trailing slashes trimmed on both watch_dir and full_target.
+        assert_eq!(
+            match_watch_path(&u16s("\\Dir\\"), false, &u16s("\\dir\\item.txt\\"), None),
+            Some(u16s("item.txt"))
+        );
+        // Empty target after trimming returns None.
+        assert_eq!(match_watch_path(&u16s("\\"), true, &u16s("\\"), None), None);
+        assert_eq!(
+            match_watch_path(&u16s("\\dir"), true, &u16s(""), None),
+            None
+        );
+        // Target shorter than or equal to watch_dir returns None.
+        assert_eq!(
+            match_watch_path(&u16s("\\dir\\sub"), true, &u16s("\\dir"), None),
+            None
+        );
+        assert_eq!(
+            match_watch_path(&u16s("\\dir"), true, &u16s("\\dir"), None),
+            None
+        );
+        // Mismatching directory prefix returns None.
+        assert_eq!(
+            match_watch_path(&u16s("\\alpha"), true, &u16s("\\beta\\file.txt"), None),
+            None
+        );
+        // Stream name already prefixed with `:` does not duplicate the colon.
+        assert_eq!(
+            match_watch_path(
+                &u16s("\\dir"),
+                false,
+                &u16s("\\dir\\f.txt"),
+                Some(&u16s(":stream"))
+            ),
+            Some(u16s("f.txt:stream"))
+        );
+
+        // pack_single encodes header + UTF-16 name and rejects undersized buffers.
+        let mut tiny = [0u8; 14];
+        assert_eq!(
+            NotifyBuffer::pack_single(&mut tiny, FILE_ACTION_RENAMED_NEW_NAME, &u16s("ab")),
+            None
+        );
+        let mut dst = [0u8; 32];
+        let written =
+            NotifyBuffer::pack_single(&mut dst, FILE_ACTION_RENAMED_OLD_NAME, &u16s("hi"))
+                .expect("fits");
+        assert_eq!(written, 16);
+        assert_eq!(u32::from_le_bytes(dst[0..4].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(dst[4..8].try_into().unwrap()),
+            FILE_ACTION_RENAMED_OLD_NAME
+        );
+        assert_eq!(u32::from_le_bytes(dst[8..12].try_into().unwrap()), 4);
+        assert_eq!(&dst[12..16], &[b'h', 0, b'i', 0]);
     }
 }

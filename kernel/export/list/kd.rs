@@ -7,6 +7,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, debugger::DbgBreakPoint),
     export!(Implemented, debugger::DbgBreakPointWithStatus),
     export!(Implemented, debugger::KdAcquireDebuggerLock),
+    export!(Implemented, debugger::KdChangeOption),
     export!(Implemented, debugger::KdDeregisterPowerHandler),
     export!(Implemented, debugger::KdDisableDebugger),
     export!(Implemented, debugger::KdEnableDebugger),

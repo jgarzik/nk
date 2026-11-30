@@ -1687,7 +1687,9 @@ fn run(r: &mut Report, _: &BootInfo) {
     // The worker thread does the rest: wait for it by doing the same.
     pnp::settle();
     r.check("pnp.dependency", || {
-        use pnp::depend::{IoReserveDependency, IoResolveDependency, IoSetDependency};
+        use pnp::depend::{
+            IoReserveDependency, IoResolveDependency, IoSetDependency, IoTestDependency,
+        };
         if reserved != STATUS_SUCCESS {
             return Err("the dependency was not reserved");
         }
@@ -1715,6 +1717,9 @@ fn run(r: &mut Report, _: &BootInfo) {
             // the second no longer waits.
             if IoResolveDependency(&raw const provider, first) != STATUS_SUCCESS {
                 return Err("the string could not be bound to a device");
+            }
+            if IoTestDependency(second, first, 1) == 0 || IoTestDependency(first, second, 1) != 0 {
+                return Err("IoTestDependency did not report the resolved dependency");
             }
         }
         pnp::settle();

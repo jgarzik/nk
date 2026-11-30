@@ -684,4 +684,244 @@ mod tests {
         assert_eq!(tx.outcome(), Outcome::Committed);
         assert!(tx.is_finished());
     }
+
+    #[test]
+    fn tx_state_and_enlist_and_begin_error_transitions() {
+        let mut tx = TransactionMachine::new();
+        assert_eq!(tx.tx_state(), TxState::Normal);
+        let e1 = tx.enlist(FULL_MASK).unwrap();
+        let e2 = tx.enlist(FULL_MASK).unwrap();
+
+        // Enter PrePreparing: enlist is still allowed; begin_commit fails NotActive.
+        let acts = tx.begin_commit().unwrap();
+        assert_eq!(acts.len(), 2);
+        assert_eq!(tx.phase(), Phase::PrePreparing);
+        assert_eq!(tx.tx_state(), TxState::Normal);
+        assert_eq!(tx.begin_commit(), Err(TxError::NotActive));
+        let e3 = tx.enlist(TRANSACTION_NOTIFY_COMMIT).unwrap();
+
+        // Invalid phase calls while PrePreparing.
+        assert_eq!(tx.prepare_complete(e1), Err(TxError::InvalidState));
+        assert_eq!(tx.commit_complete(e1), Err(TxError::InvalidState));
+        assert_eq!(tx.rollback_complete(e1), Err(TxError::InvalidState));
+        assert_eq!(
+            tx.pre_prepare_complete(999),
+            Err(TxError::UnknownEnlistment)
+        );
+        // e3 wasn't sent PREPREPARE so pre_prepare_complete rejects it.
+        assert_eq!(tx.pre_prepare_complete(e3), Err(TxError::InvalidState));
+
+        // Partial PrePrepare completion leaves transaction in PrePreparing.
+        assert!(tx.pre_prepare_complete(e1).unwrap().is_empty());
+        assert_eq!(tx.phase(), Phase::PrePreparing);
+        // Duplicate pre_prepare_complete is rejected.
+        assert_eq!(tx.pre_prepare_complete(e1), Err(TxError::InvalidState));
+
+        // Completing second moves to Preparing (e3 has no PREPARE bit -> skipped).
+        let prep = tx.pre_prepare_complete(e2).unwrap();
+        assert_eq!(tx.phase(), Phase::Preparing);
+        assert_eq!(prep.len(), 2);
+        assert_eq!(tx.enlist(FULL_MASK), Err(TxError::NotActive));
+        assert_eq!(tx.begin_commit(), Err(TxError::NotActive));
+        assert_eq!(tx.pre_prepare_complete(e1), Err(TxError::InvalidState));
+        assert_eq!(tx.prepare_complete(999), Err(TxError::UnknownEnlistment));
+        assert_eq!(tx.prepare_complete(e3), Err(TxError::InvalidState));
+
+        assert!(tx.prepare_complete(e1).unwrap().is_empty());
+        assert_eq!(tx.prepare_complete(e1), Err(TxError::InvalidState));
+        let comm = tx.prepare_complete(e2).unwrap();
+        assert_eq!(tx.phase(), Phase::Committing);
+        assert_eq!(comm.len(), 3);
+
+        // While Committing, enlist/begin_commit/begin_rollback/rollback_enlistment fail.
+        assert_eq!(tx.enlist(FULL_MASK), Err(TxError::NotActive));
+        assert_eq!(tx.begin_commit(), Err(TxError::AlreadyCommitted));
+        assert_eq!(tx.begin_rollback(), Err(TxError::AlreadyCommitted));
+        assert_eq!(tx.rollback_enlistment(e1), Err(TxError::AlreadyCommitted));
+        assert_eq!(tx.commit_complete(999), Err(TxError::UnknownEnlistment));
+
+        assert!(tx.commit_complete(e1).unwrap().is_empty());
+        assert_eq!(tx.commit_complete(e1), Err(TxError::InvalidState));
+        assert!(tx.commit_complete(e2).unwrap().is_empty());
+        assert!(tx.commit_complete(e3).unwrap().is_empty());
+        assert_eq!(tx.phase(), Phase::Committed);
+        assert_eq!(tx.tx_state(), TxState::CommittedNotify);
+        assert_eq!(tx.enlist(FULL_MASK), Err(TxError::AlreadyCommitted));
+        assert_eq!(tx.rollback_enlistment(e1), Err(TxError::AlreadyCommitted));
+        assert_eq!(tx.commit_complete(e1), Err(TxError::InvalidState));
+    }
+
+    #[test]
+    fn rollback_paths_errors_and_partial_completions() {
+        let mut tx = TransactionMachine::new();
+        let e1 = tx.enlist(FULL_MASK).unwrap();
+        let e2 = tx.enlist(FULL_MASK).unwrap();
+        let e3 = tx.enlist(TRANSACTION_NOTIFY_PREPARE).unwrap(); // no ROLLBACK bit
+        let e4 = tx.enlist(FULL_MASK).unwrap();
+        assert!(tx.read_only(e4).unwrap().is_empty()); // ReadOnly skipped on rollback
+        assert_eq!(tx.rollback_enlistment(999), Err(TxError::UnknownEnlistment));
+
+        // Rollback directly from Active: e1 and e2 get ROLLBACK, e3 completes silently, e4 skipped.
+        let rb = tx.begin_rollback().unwrap();
+        assert_eq!(tx.phase(), Phase::RollingBack);
+        assert_eq!(rb.len(), 2);
+        assert_eq!(tx.enlist(FULL_MASK), Err(TxError::AlreadyAborted));
+        assert_eq!(tx.begin_commit(), Err(TxError::AlreadyAborted));
+        assert_eq!(tx.begin_rollback(), Err(TxError::AlreadyAborted));
+        assert_eq!(tx.rollback_complete(999), Err(TxError::UnknownEnlistment));
+        assert_eq!(tx.rollback_complete(e3), Err(TxError::InvalidState));
+
+        // Second rollback_enlistment while already RollingBack marks initiator rolled back
+        // and skips peers already RollingBack / RolledBack / ReadOnly.
+        let rb2 = tx.rollback_enlistment(e1).unwrap();
+        assert!(rb2.is_empty());
+        assert_eq!(tx.phase(), Phase::RollingBack);
+        // e1 is now RolledBack, so rollback_complete(e1) is invalid.
+        assert_eq!(tx.rollback_complete(e1), Err(TxError::InvalidState));
+
+        // Complete rollback for e2 -> RolledBack.
+        assert!(tx.rollback_complete(e2).unwrap().is_empty());
+        assert_eq!(tx.phase(), Phase::RolledBack);
+        assert_eq!(tx.enlist(FULL_MASK), Err(TxError::AlreadyAborted));
+        assert_eq!(tx.begin_rollback(), Err(TxError::AlreadyAborted));
+        assert_eq!(tx.rollback_enlistment(e1), Err(TxError::AlreadyAborted));
+        assert_eq!(tx.rollback_complete(e2), Err(TxError::InvalidState));
+
+        // Partial rollback_complete with two RollingBack enlistments.
+        let mut tx2 = TransactionMachine::new();
+        let a = tx2.enlist(TRANSACTION_NOTIFY_ROLLBACK).unwrap();
+        let b = tx2.enlist(TRANSACTION_NOTIFY_ROLLBACK).unwrap();
+        assert_eq!(tx2.begin_rollback().unwrap().len(), 2);
+        assert!(tx2.rollback_complete(a).unwrap().is_empty());
+        assert_eq!(tx2.phase(), Phase::RollingBack);
+        assert!(tx2.rollback_complete(b).unwrap().is_empty());
+        assert_eq!(tx2.phase(), Phase::RolledBack);
+    }
+
+    #[test]
+    fn read_only_advances_every_active_phase() {
+        // PrePreparing -> Preparing -> Committing -> Committed via read_only.
+        let mut tx = TransactionMachine::new();
+        assert_eq!(tx.read_only(999), Err(TxError::UnknownEnlistment));
+        let e1 = tx.enlist(FULL_MASK).unwrap();
+        let e2 = tx.enlist(FULL_MASK).unwrap();
+        let _ = tx.begin_commit().unwrap();
+        assert_eq!(tx.phase(), Phase::PrePreparing);
+        // First read_only leaves e2 still PrePreparing.
+        assert!(tx.read_only(e1).unwrap().is_empty());
+        assert_eq!(tx.phase(), Phase::PrePreparing);
+        // Second read_only finishes PrePreparing; both are ReadOnly so commit finishes immediately.
+        assert!(tx.read_only(e2).unwrap().is_empty());
+        assert_eq!(tx.phase(), Phase::Committed);
+
+        // PrePreparing -> Preparing (when another enlistment still needs PREPARE).
+        let mut tx_pp = TransactionMachine::new();
+        let p1 = tx_pp.enlist(TRANSACTION_NOTIFY_PREPREPARE).unwrap();
+        let p2 = tx_pp
+            .enlist(TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT)
+            .unwrap();
+        let _ = tx_pp.begin_commit().unwrap();
+        assert_eq!(tx_pp.phase(), Phase::PrePreparing);
+        let prep_acts = tx_pp.read_only(p1).unwrap();
+        assert_eq!(tx_pp.phase(), Phase::Preparing);
+        assert_eq!(
+            prep_acts,
+            alloc::vec![NotifyAction {
+                enlistment_id: p2,
+                mask: TRANSACTION_NOTIFY_PREPARE
+            }]
+        );
+        // Committing -> Committed via read_only.
+        let comm_acts = tx_pp.prepare_complete(p2).unwrap();
+        assert_eq!(tx_pp.phase(), Phase::Committing);
+        assert_eq!(comm_acts.len(), 1);
+        assert!(tx_pp.read_only(p2).unwrap().is_empty());
+        assert_eq!(tx_pp.phase(), Phase::Committed);
+        assert_eq!(tx_pp.outcome(), Outcome::Committed);
+
+        // RollingBack -> RolledBack via read_only.
+        let mut tx_rb = TransactionMachine::new();
+        let r1 = tx_rb.enlist(TRANSACTION_NOTIFY_ROLLBACK).unwrap();
+        let r2 = tx_rb.enlist(TRANSACTION_NOTIFY_ROLLBACK).unwrap();
+        let _ = tx_rb.begin_rollback().unwrap();
+        assert!(tx_rb.read_only(r1).unwrap().is_empty());
+        assert_eq!(tx_rb.phase(), Phase::RollingBack);
+        assert!(tx_rb.read_only(r2).unwrap().is_empty());
+        assert_eq!(tx_rb.phase(), Phase::RolledBack);
+        assert_eq!(tx_rb.outcome(), Outcome::Aborted);
+    }
+
+    #[test]
+    fn remove_enlistment_across_all_phases() {
+        // Unknown id and Active / Committed / RolledBack removals are no-ops.
+        let mut tx = TransactionMachine::new();
+        assert!(tx.remove_enlistment(42).is_empty());
+        let e_act = tx.enlist(FULL_MASK).unwrap();
+        assert!(tx.remove_enlistment(e_act).is_empty());
+        assert_eq!(tx.phase(), Phase::Active);
+
+        // PrePreparing: removing non-PrePreparing peer is a no-op; removing
+        // a PrePreparing peer aborts and notifies surviving peers.
+        let e1 = tx.enlist(FULL_MASK).unwrap();
+        let e2 = tx
+            .enlist(TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_ROLLBACK)
+            .unwrap();
+        let e3 = tx.enlist(TRANSACTION_NOTIFY_ROLLBACK).unwrap();
+        let _ = tx.begin_commit().unwrap();
+        assert_eq!(tx.phase(), Phase::PrePreparing);
+        // e3 is Active (not PrePreparing), so removing it keeps PrePreparing.
+        assert!(tx.remove_enlistment(e3).is_empty());
+        assert_eq!(tx.phase(), Phase::PrePreparing);
+        // Removing e1 (PrePreparing) aborts and notifies e2.
+        let rb = tx.remove_enlistment(e1);
+        assert_eq!(tx.phase(), Phase::RollingBack);
+        assert_eq!(
+            rb,
+            alloc::vec![NotifyAction {
+                enlistment_id: e2,
+                mask: TRANSACTION_NOTIFY_ROLLBACK
+            }]
+        );
+        assert!(tx.rollback_complete(e2).unwrap().is_empty());
+        assert_eq!(tx.phase(), Phase::RolledBack);
+        // Removing already-finished or remaining enlistment is a no-op.
+        assert!(tx.remove_enlistment(e2).is_empty());
+
+        // Preparing: removing an already-Prepared peer while another is still Preparing.
+        let mut tx2 = TransactionMachine::new();
+        let p1 = tx2
+            .enlist(TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT)
+            .unwrap();
+        let p2 = tx2
+            .enlist(TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT)
+            .unwrap();
+        let _ = tx2.begin_commit().unwrap();
+        assert!(tx2.prepare_complete(p1).unwrap().is_empty());
+        // p1 is Prepared (not Preparing), so removing it leaves p2 Preparing.
+        assert!(tx2.remove_enlistment(p1).is_empty());
+        assert_eq!(tx2.phase(), Phase::Preparing);
+        assert_eq!(tx2.prepare_complete(p2).unwrap().len(), 1);
+        assert_eq!(tx2.phase(), Phase::Committing);
+
+        // Committing with 2 enlistments: removing first keeps Committing, removing second commits.
+        let mut tx3 = TransactionMachine::new();
+        let c1 = tx3.enlist(TRANSACTION_NOTIFY_COMMIT).unwrap();
+        let c2 = tx3.enlist(TRANSACTION_NOTIFY_COMMIT).unwrap();
+        let _ = tx3.begin_commit().unwrap();
+        assert_eq!(tx3.phase(), Phase::Committing);
+        assert!(tx3.remove_enlistment(c1).is_empty());
+        assert_eq!(tx3.phase(), Phase::Committing);
+        assert!(tx3.remove_enlistment(c2).is_empty());
+        assert_eq!(tx3.phase(), Phase::Committed);
+
+        // RollingBack with 2 enlistments: removing first keeps RollingBack, removing second finishes.
+        let mut tx4 = TransactionMachine::new();
+        let r1 = tx4.enlist(TRANSACTION_NOTIFY_ROLLBACK).unwrap();
+        let r2 = tx4.enlist(TRANSACTION_NOTIFY_ROLLBACK).unwrap();
+        let _ = tx4.begin_rollback().unwrap();
+        assert!(tx4.remove_enlistment(r1).is_empty());
+        assert_eq!(tx4.phase(), Phase::RollingBack);
+        assert!(tx4.remove_enlistment(r2).is_empty());
+        assert_eq!(tx4.phase(), Phase::RolledBack);
+    }
 }

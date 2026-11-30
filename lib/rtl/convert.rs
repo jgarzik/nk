@@ -85,6 +85,68 @@ pub fn unicode_to_integer(
     })
 }
 
+/// `RtlUnicodeStringToInt64`: parse a signed 64-bit integer from `units` in
+/// `base` (`0`, `2`, `8`, `10`, or `16`), returning `(value, units_consumed)`.
+pub fn unicode_to_int64(units: &[u16], base: u32) -> Option<(i64, usize)> {
+    if !matches!(base, 0 | 2 | 8 | 10 | 16) {
+        return None;
+    }
+    let mut i = 0;
+    while i < units.len() && units[i] <= 0x20 {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < units.len() {
+        if units[i] == u16::from(b'-') {
+            neg = true;
+            i += 1;
+        } else if units[i] == u16::from(b'+') {
+            i += 1;
+        }
+    }
+    let radix: u64 = if base != 0 {
+        u64::from(base)
+    } else if i + 1 < units.len() && units[i] == u16::from(b'0') {
+        match units[i + 1] {
+            0x78 | 0x58 => {
+                i += 2;
+                16
+            }
+            0x6F | 0x4F => {
+                i += 2;
+                8
+            }
+            0x62 | 0x42 => {
+                i += 2;
+                2
+            }
+            _ => 10,
+        }
+    } else {
+        10
+    };
+    let mut acc: u64 = 0;
+    while i < units.len() {
+        let d = match units[i] {
+            0x30..=0x39 => u64::from(units[i] - 0x30),
+            0x41..=0x46 => u64::from(units[i] - 0x41 + 10),
+            0x61..=0x66 => u64::from(units[i] - 0x61 + 10),
+            _ => break,
+        };
+        if d >= radix {
+            break;
+        }
+        acc = acc.wrapping_mul(radix).wrapping_add(d);
+        i += 1;
+    }
+    let val = if neg {
+        (acc as i64).wrapping_neg()
+    } else {
+        acc as i64
+    };
+    Some((val, i))
+}
+
 /// The longest text [`integer_text`] produces: 32 binary digits.
 pub const INTEGER_TEXT_MAX: usize = 32;
 
@@ -578,5 +640,46 @@ mod tests {
         let first = crc32(0, b"1234".iter().copied());
         assert_eq!(crc32(first, b"56789".iter().copied()), 0xCBF4_3926);
         assert_eq!(crc32(0x1234_5678, core::iter::empty()), 0x1234_5678);
+    }
+
+    #[test]
+    fn unicode_to_int64_handles_bases_signs_and_end_pointer() {
+        let w = |s: &str| s.encode_utf16().collect::<alloc::vec::Vec<u16>>();
+        assert_eq!(
+            unicode_to_int64(&w("  -9223372036854775808"), 10),
+            Some((i64::MIN, 22))
+        );
+        assert_eq!(
+            unicode_to_int64(&w("+0x1234abcdZ"), 0),
+            Some((0x1234_ABCD, 11))
+        );
+        assert_eq!(unicode_to_int64(&w("0b10101"), 0), Some((21, 7)));
+        assert_eq!(unicode_to_int64(&w("0o755"), 0), Some((0o755, 5)));
+        assert_eq!(unicode_to_int64(&w("100"), 16), Some((0x100, 3)));
+        assert!(unicode_to_int64(&w("10"), 7).is_none());
+        // Base 0 decimal (with and without leading zero), uppercase hex, invalid digit stop, empty/space.
+        assert_eq!(unicode_to_int64(&w("017"), 0), Some((17, 3)));
+        assert_eq!(unicode_to_int64(&w("42"), 0), Some((42, 2)));
+        assert_eq!(unicode_to_int64(&w("0XABCD"), 0), Some((0xABCD, 6)));
+        assert_eq!(unicode_to_int64(&w("0b102"), 0), Some((2, 4)));
+        assert_eq!(unicode_to_int64(&w("   "), 10), Some((0, 3)));
+    }
+
+    #[test]
+    fn int64_text_formats_all_valid_bases_and_rejects_invalid() {
+        let fmt = |v: u64, base: u32| {
+            int64_text(v, base).map(|(buf, len)| String::from_utf8(buf[..len].to_vec()).unwrap())
+        };
+        assert_eq!(fmt(0, 0).as_deref(), Some("0"));
+        assert_eq!(fmt(123456789012345, 10).as_deref(), Some("123456789012345"));
+        assert_eq!(
+            fmt(0xDEAD_BEEF_CAFE_BABE, 16).as_deref(),
+            Some("DEADBEEFCAFEBABE")
+        );
+        assert_eq!(fmt(0o76543210, 8).as_deref(), Some("76543210"));
+        assert_eq!(fmt(u64::MAX, 2).as_deref(), Some("1".repeat(64).as_str()));
+        for bad in [1, 3, 7, 9, 36] {
+            assert_eq!(int64_text(42, bad), None);
+        }
     }
 }

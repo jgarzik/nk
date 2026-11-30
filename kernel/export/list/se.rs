@@ -13,6 +13,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, se::RtlAbsoluteToSelfRelativeSD),
     export!(Implemented, se::RtlAddAccessAllowedAce),
     export!(Implemented, se::RtlAddAccessAllowedAceEx),
+    export!(Implemented, se::RtlAddProcessTrustLabelAce),
     export!(Implemented, se::sid::RtlConvertSidToUnicodeString),
     export!(Implemented, se::sid::RtlCopySid),
     export!(Implemented, se::sid::RtlCreateAcl),
@@ -152,4 +153,10 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         Implemented,
         se::audit::SeOpenObjectForDeleteAuditAlarmWithTransaction
     ),
+    export!(Implemented, se::audit::SeAuditFipsCryptoSelftests),
+    export!(Implemented, se::audit::SeOpenObjectAuditAlarmForNonObObject),
+    export!(Implemented, se::audit::SeReportSecurityEventWithSubCategory),
+    export!(Implemented, se::audit::SeSetAuditParameter),
+    export!(Implemented, se::token::SeSetSessionIdTokenWithLinked),
+    export!(Implemented, se::access::SeSrpAccessCheck),
 ];

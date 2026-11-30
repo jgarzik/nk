@@ -1075,4 +1075,65 @@ mod tests {
             (Fit::All, 8)
         );
     }
+
+    #[test]
+    fn descendant_check_walks_parents_and_rejects_deleted_keys() {
+        let (mut hive, system) = hive();
+        let root = hive.root().unwrap();
+        let machine = hive.open(root, &w("Machine")).unwrap();
+        let (services, _) = hive.create(system, &w("Services")).unwrap();
+        let (software, _) = hive.create(root, &w("Software")).unwrap();
+
+        assert!(hive.is_descendant(root, root));
+        assert!(hive.is_descendant(root, services));
+        assert!(hive.is_descendant(machine, services));
+        assert!(hive.is_descendant(services, services));
+        assert!(!hive.is_descendant(services, root));
+        assert!(!hive.is_descendant(machine, software));
+        assert!(!hive.is_descendant(software, services));
+
+        hive.delete(software).unwrap();
+        assert!(!hive.is_descendant(software, root));
+        assert!(!hive.is_descendant(root, software));
+    }
+
+    #[test]
+    fn subtree_open_handles_and_remove_subtree() {
+        let (mut hive, system) = hive();
+        let root = hive.root().unwrap();
+        let (branch, _) = hive.create(system, &w("Branch")).unwrap();
+        let (child, _) = hive.create(branch, &w("Child")).unwrap();
+        let (leaf, _) = hive.create(child, &w("Leaf")).unwrap();
+        hive.set_value(leaf, &w("V"), 4, &1u32.to_le_bytes())
+            .unwrap();
+
+        assert_eq!(hive.subtree_has_open_handles(branch), Ok(false));
+        hive.opened(leaf);
+        assert_eq!(hive.subtree_has_open_handles(branch), Ok(true));
+
+        // Root cannot be removed; open handles block non-forced removal.
+        assert_eq!(hive.remove_subtree(root, true), Err(Error::HasSubkeys));
+        assert_eq!(hive.remove_subtree(branch, false), Err(Error::HasSubkeys));
+        assert_eq!(hive.open(system, &w("Branch\\Child\\Leaf")), Ok(leaf));
+
+        // Forced removal detaches and deletes the entire subtree even with open handles.
+        assert_eq!(hive.remove_subtree(branch, true), Ok(()));
+        assert_eq!(hive.open(system, &w("Branch")), Err(Error::NotFound));
+        assert_eq!(hive.open(leaf, &[]), Err(Error::Deleted));
+        assert_eq!(hive.subtree_has_open_handles(branch), Err(Error::Deleted));
+        assert_eq!(hive.remove_subtree(branch, false), Err(Error::Deleted));
+        // Parent's longest subkey lengths reset when its last child is removed.
+        let sys_info = hive.info(system).unwrap();
+        assert_eq!(sys_info.subkeys, 0);
+        assert_eq!(sys_info.max_name_len, 0);
+        assert_eq!(sys_info.max_class_len, 0);
+
+        // Non-forced removal succeeds when no handles are open and preserves siblings.
+        let (keep, _) = hive.create(system, &w("Keep")).unwrap();
+        let (drop_me, _) = hive.create(system, &w("DropMe")).unwrap();
+        let (nested, _) = hive.create(drop_me, &w("Nested")).unwrap();
+        assert_eq!(hive.remove_subtree(drop_me, false), Ok(()));
+        assert_eq!(hive.open(system, &w("Keep")), Ok(keep));
+        assert_eq!(hive.open(nested, &[]), Err(Error::Deleted));
+    }
 }

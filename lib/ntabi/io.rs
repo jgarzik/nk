@@ -132,6 +132,24 @@ pub struct KDEVICE_QUEUE_ENTRY {
     pub Inserted: u8,
 }
 
+/// `IO_TYPE_CONTROLLER` (`wdm.h`).
+pub const IO_TYPE_CONTROLLER: i16 = 2;
+
+/// [`CONTROLLER_OBJECT`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_controller_object)
+/// (`ntkrnlmp.x64.pdb`: `sizeof = 72`, `Type @ 0`, `Size @ 2`,
+/// `ControllerExtension @ 8`, `DeviceWaitQueue @ 16`, `Spare1 @ 56`, `Spare2 @ 64`).
+#[repr(C)]
+pub struct CONTROLLER_OBJECT {
+    pub Type: i16,
+    pub Size: i16,
+    pub _pad0: u32,
+    pub ControllerExtension: PVOID,
+    pub DeviceWaitQueue: KDEVICE_QUEUE,
+    pub Spare1: u32,
+    pub _pad1: u32,
+    pub Spare2: u64,
+}
+
 #[repr(C)]
 pub struct KDPC {
     pub TargetInfoAsUlong: u32,
@@ -1329,6 +1347,13 @@ const _: () = {
     assert!(offset_of!(KDEVICE_QUEUE, DeviceListHead) == 0x08);
     assert!(offset_of!(KDEVICE_QUEUE, Lock) == 0x18);
     assert!(offset_of!(KDEVICE_QUEUE, Busy) == 0x20);
+    assert!(size_of::<CONTROLLER_OBJECT>() == 72);
+    assert!(offset_of!(CONTROLLER_OBJECT, Type) == 0);
+    assert!(offset_of!(CONTROLLER_OBJECT, Size) == 2);
+    assert!(offset_of!(CONTROLLER_OBJECT, ControllerExtension) == 8);
+    assert!(offset_of!(CONTROLLER_OBJECT, DeviceWaitQueue) == 16);
+    assert!(offset_of!(CONTROLLER_OBJECT, Spare1) == 56);
+    assert!(offset_of!(CONTROLLER_OBJECT, Spare2) == 64);
     assert!(size_of::<KDEVICE_QUEUE_ENTRY>() == 0x18);
     assert!(offset_of!(KDEVICE_QUEUE_ENTRY, SortKey) == 0x10);
     assert!(offset_of!(KDEVICE_QUEUE_ENTRY, Inserted) == 0x14);

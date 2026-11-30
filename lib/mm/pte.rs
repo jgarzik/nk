@@ -32,6 +32,10 @@ const PROT_MASK: u64 = 0x1F << PROT_SHIFT;
 /// bit 9 (AVL) on x86-64, bit 55 (SW) on arm64 (checked via `pt::Arch`).
 pub const X64_COW_BIT: u64 = 1 << 9;
 pub const ARM64_COW_BIT: u64 = 1 << 55;
+/// Software-available write-watch bit in a valid arm64 leaf PTE (bit 56).
+/// Set together with `AP_RO` on clean writable pages in a `MEM_WRITE_WATCH`
+/// VAD so the next write faults, records the page, and restores write access.
+pub const ARM64_WW_BIT: u64 = 1 << 56;
 
 /// Decoded state of a user-mode leaf PTE when bit 0 (`VALID`) is clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

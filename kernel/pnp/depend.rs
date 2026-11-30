@@ -126,3 +126,45 @@ pub fn blocked(pdo: usize) -> bool {
 pub fn forget(pdo: usize) {
     DEPENDENCIES.lock().forget(pdo);
 }
+
+/// `IoDuplicateDependency`: copy all PnP dependencies of `source` onto
+/// `target` (`acpi.sys`).
+///
+/// # Safety
+/// Both arguments are null or live `DEVICE_OBJECT` pointers.
+pub unsafe extern "C" fn IoDuplicateDependency(
+    source: *mut DEVICE_OBJECT,
+    target: *mut DEVICE_OBJECT,
+) -> NTSTATUS {
+    if source.is_null() || target.is_null() || source == target {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if DEPENDENCIES
+        .lock()
+        .duplicate(source as usize, target as usize)
+    {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INSUFFICIENT_RESOURCES
+    }
+}
+
+/// `IoTestDependency`: test whether `dependent` has a PnP dependency on
+/// `provider` matching `flags` (`acpi.sys`).
+///
+/// # Safety
+/// Both arguments are null or live `DEVICE_OBJECT` pointers.
+pub unsafe extern "C" fn IoTestDependency(
+    dependent: *mut DEVICE_OBJECT,
+    provider: *mut DEVICE_OBJECT,
+    flags: u32,
+) -> u8 {
+    if dependent.is_null() || provider.is_null() {
+        return 0;
+    }
+    u8::from(
+        DEPENDENCIES
+            .lock()
+            .test(dependent as usize, provider as usize, flags),
+    )
+}

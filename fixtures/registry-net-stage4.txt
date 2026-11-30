@@ -1,0 +1,36 @@
+# Registry overlay for Phase 11 Stage 4 networking: NSI Proxy (\Device\Nsi),
+# WinSock2 DNS NameSpace_Catalog5 (mswsock.dll NS_DNS=12), and DNS server
+# configuration for DHCPv4 + DNS resolution over e1g6032e + tcpip + afd +
+# ws2_32 + dnsapi + iphlpapi.
+# Layered after registry-tcpip.txt and registry-winsock.txt.
+
+key ControlSet001\Services\nsiproxy
+value Description sz @%SystemRoot%\system32\drivers\nsiproxy.sys,-1
+value DisplayName sz @%SystemRoot%\system32\drivers\nsiproxy.sys,-2
+value ErrorControl dword 1
+value Group sz PNP_TDI
+value ImagePath expand_sz system32\drivers\nsiproxy.sys
+value Start dword 0
+value Tag dword 5
+value Type dword 1
+
+key ControlSet001\Services\Tcpip\Parameters
+value NameServer sz 10.0.2.2
+
+key ControlSet001\Services\Tcpip\Parameters\Interfaces\{abc39ebc-8142-44aa-b2f9-130dba598b65}
+value NameServer sz 10.0.2.2
+
+key "ControlSet001\\Services\\WinSock2\\Parameters\\NameSpace_Catalog5"
+value Num_Catalog_Entries dword 1
+value Num_Catalog_Entries64 dword 1
+value Serial_Access_Num dword 2
+
+key "ControlSet001\\Services\\WinSock2\\Parameters\\NameSpace_Catalog5\\Catalog_Entries64\\000000000001"
+value LibraryPath sz "%SystemRoot%\\System32\\mswsock.dll"
+value DisplayString sz "@%SystemRoot%\\system32\\wshtcpip.dll,-60103"
+value ProviderId binary hex:409d05229e7ecf11ae5a00aa00a7112b
+value SupportedNameSpace dword 12
+value Enabled dword 1
+value Version dword 0
+value StoresServiceClassInfo dword 0
+value ProviderInfo binary hex:

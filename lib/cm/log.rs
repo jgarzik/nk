@@ -526,4 +526,240 @@ mod tests {
         let mut clean = save(&h, sys, 5).unwrap();
         assert_eq!(replay(&mut clean, None, None), Ok(0));
     }
+
+    #[test]
+    fn marvin32_covers_all_tail_lengths() {
+        let h0 = marvin32(b"abcd", MARVIN32_SEED);
+        let h1 = marvin32(b"abcde", MARVIN32_SEED);
+        let h2 = marvin32(b"abcdef", MARVIN32_SEED);
+        let h3 = marvin32(b"abcdefg", MARVIN32_SEED);
+        assert_ne!(h0, h1);
+        assert_ne!(h1, h2);
+        assert_ne!(h2, h3);
+        assert_eq!(marvin32(b"a", MARVIN32_SEED), marvin32(b"a", MARVIN32_SEED));
+        assert_eq!(
+            marvin32(b"ab", MARVIN32_SEED),
+            marvin32(b"ab", MARVIN32_SEED)
+        );
+    }
+
+    #[test]
+    fn diff_and_build_validate_inputs_and_merge_ranges() {
+        // Truncated, empty bins, or non-page-aligned bins are rejected.
+        assert_eq!(
+            diff_dirty_pages(None, &[0u8; 100]),
+            Err(LogError::BadPrimary)
+        );
+        assert_eq!(
+            diff_dirty_pages(None, &[0u8; BASE_BLOCK]),
+            Err(LogError::BadPrimary)
+        );
+        assert_eq!(
+            diff_dirty_pages(None, &[0u8; BASE_BLOCK + 100]),
+            Err(LogError::BadPrimary)
+        );
+        assert_eq!(
+            build_log_file(&[0u8; BASE_BLOCK], 1, &[]),
+            Err(LogError::BadPrimary)
+        );
+        assert_eq!(
+            build_log_file(&[0u8; BASE_BLOCK + 512], 1, &[]),
+            Err(LogError::BadPrimary)
+        );
+
+        // Two separated dirty pages produce two distinct DirtyRanges, while None marks all.
+        let old = alloc::vec![0u8; BASE_BLOCK + 3 * PAGE_SIZE];
+        let mut new = old.clone();
+        new[BASE_BLOCK] = 0xAA;
+        new[BASE_BLOCK + 2 * PAGE_SIZE] = 0xBB;
+        let ranges = diff_dirty_pages(Some(&old), &new).unwrap();
+        assert_eq!(
+            ranges,
+            alloc::vec![
+                DirtyRange {
+                    offset: 0,
+                    size: PAGE_SIZE as u32
+                },
+                DirtyRange {
+                    offset: (2 * PAGE_SIZE) as u32,
+                    size: PAGE_SIZE as u32
+                },
+            ]
+        );
+        let all = diff_dirty_pages(None, &new).unwrap();
+        assert_eq!(
+            all,
+            alloc::vec![DirtyRange {
+                offset: 0,
+                size: (3 * PAGE_SIZE) as u32
+            }]
+        );
+
+        // Bad dirty descriptors rejected by build_log_file.
+        assert_eq!(
+            build_log_file(
+                &new,
+                1,
+                &[DirtyRange {
+                    offset: 1,
+                    size: PAGE_SIZE as u32
+                }]
+            ),
+            Err(LogError::BadPrimary)
+        );
+        assert_eq!(
+            build_log_file(
+                &new,
+                1,
+                &[DirtyRange {
+                    offset: 0,
+                    size: 512
+                }]
+            ),
+            Err(LogError::BadPrimary)
+        );
+        assert_eq!(
+            build_log_file(
+                &new,
+                1,
+                &[DirtyRange {
+                    offset: (3 * PAGE_SIZE) as u32,
+                    size: PAGE_SIZE as u32
+                }]
+            ),
+            Err(LogError::BadPrimary)
+        );
+    }
+
+    #[test]
+    fn parse_log_entries_rejects_malformed_headers_and_entries() {
+        let mut h = Hive::new();
+        let root = h.root().unwrap();
+        let (sys, _) = h.create(root, &w("System")).unwrap();
+        let v1 = save(&h, sys, 1).unwrap();
+        let dirty = diff_dirty_pages(None, &v1).unwrap();
+        let valid_log = build_log_file(&v1, 2, &dirty).unwrap();
+
+        // Helper to re-sign an HvLE entry at LOG_SECTOR after mutating fields.
+        let resign = |buf: &mut [u8]| {
+            let entry = &mut buf[LOG_SECTOR..];
+            let h1 = marvin32(&entry[HVLE_HEADER..], MARVIN32_SEED);
+            entry[0x18..0x20].copy_from_slice(&h1.to_le_bytes());
+            let h2 = marvin32(&entry[..0x20], MARVIN32_SEED);
+            entry[0x20..0x28].copy_from_slice(&h2.to_le_bytes());
+        };
+
+        // Too short base block.
+        assert!(parse_log_entries(&[0u8; 64]).is_empty());
+
+        // Bad regf signature in log.
+        let mut bad_sig = valid_log.clone();
+        bad_sig[0..4].copy_from_slice(b"XXXX");
+        assert!(parse_log_entries(&bad_sig).is_empty());
+
+        // Bad checksum in log base block.
+        let mut bad_sum = valid_log.clone();
+        bad_sum[0x1FC] ^= 0xFF;
+        assert!(parse_log_entries(&bad_sum).is_empty());
+
+        // Wrong FileType in log base block.
+        let mut bad_type = valid_log.clone();
+        bad_type[0x1C..0x20].copy_from_slice(&0u32.to_le_bytes());
+        let sum = checksum(&bad_type[..LOG_SECTOR]);
+        bad_type[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
+        assert!(parse_log_entries(&bad_type).is_empty());
+
+        // Bad HvLE signature.
+        let mut bad_hvle = valid_log.clone();
+        bad_hvle[LOG_SECTOR..LOG_SECTOR + 4].copy_from_slice(b"NOPE");
+        assert!(parse_log_entries(&bad_hvle).is_empty());
+
+        // Unaligned / out-of-bounds entry size.
+        let mut bad_size = valid_log.clone();
+        bad_size[LOG_SECTOR + 4..LOG_SECTOR + 8].copy_from_slice(&123u32.to_le_bytes());
+        assert!(parse_log_entries(&bad_size).is_empty());
+
+        // Bad Hash2.
+        let mut bad_h2 = valid_log.clone();
+        bad_h2[LOG_SECTOR + 0x20] ^= 1;
+        assert!(parse_log_entries(&bad_h2).is_empty());
+
+        // Valid hashes, bad bins_size (0 or unaligned).
+        let mut bad_bins = valid_log.clone();
+        bad_bins[LOG_SECTOR + 0x10..LOG_SECTOR + 0x14].copy_from_slice(&0u32.to_le_bytes());
+        resign(&mut bad_bins);
+        assert!(parse_log_entries(&bad_bins).is_empty());
+
+        // Valid hashes, payload_start > size (dirty_count too large for entry).
+        let mut bad_count = valid_log.clone();
+        bad_count[LOG_SECTOR + 0x14..LOG_SECTOR + 0x18].copy_from_slice(&1000u32.to_le_bytes());
+        resign(&mut bad_count);
+        assert!(parse_log_entries(&bad_count).is_empty());
+
+        // Valid hashes, invalid descriptor (unaligned offset).
+        let mut bad_desc = valid_log.clone();
+        bad_desc[LOG_SECTOR + HVLE_HEADER..LOG_SECTOR + HVLE_HEADER + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        resign(&mut bad_desc);
+        assert!(parse_log_entries(&bad_desc).is_empty());
+
+        // Valid hashes, valid descriptors whose total_dirty exceeds entry size.
+        let mut over_dirty = valid_log.clone();
+        over_dirty[LOG_SECTOR + 0x10..LOG_SECTOR + 0x14]
+            .copy_from_slice(&((16 * PAGE_SIZE) as u32).to_le_bytes());
+        over_dirty[LOG_SECTOR + HVLE_HEADER + 4..LOG_SECTOR + HVLE_HEADER + 8]
+            .copy_from_slice(&((16 * PAGE_SIZE) as u32).to_le_bytes());
+        resign(&mut over_dirty);
+        assert!(parse_log_entries(&over_dirty).is_empty());
+    }
+
+    #[test]
+    fn replay_validates_primary_and_chains_log1_and_log2() {
+        // Invalid primary: too short, bad magic, bad checksum.
+        let mut short = alloc::vec![0u8; 64];
+        assert_eq!(replay(&mut short, None, None), Err(LogError::BadPrimary));
+        let mut bad_magic = alloc::vec![0u8; BASE_BLOCK];
+        assert_eq!(
+            replay(&mut bad_magic, None, None),
+            Err(LogError::BadPrimary)
+        );
+        let mut bad_sum = alloc::vec![0u8; BASE_BLOCK];
+        bad_sum[0..4].copy_from_slice(b"regf");
+        bad_sum[0x1FC..0x200].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(replay(&mut bad_sum, None, None), Err(LogError::BadPrimary));
+
+        // Chain seq 2 from log1 and seq 3 from log2.
+        let mut h = Hive::new();
+        let root = h.root().unwrap();
+        let (sys, _) = h.create(root, &w("System")).unwrap();
+        let v1 = save(&h, sys, 1).unwrap();
+
+        h.set_value(sys, &w("Step"), 4, &2u32.to_le_bytes())
+            .unwrap();
+        let v2 = save(&h, sys, 2).unwrap();
+        let log1 = build_log_file(&v2, 2, &diff_dirty_pages(Some(&v1), &v2).unwrap()).unwrap();
+
+        h.set_value(sys, &w("Step"), 4, &3u32.to_le_bytes())
+            .unwrap();
+        let v3 = save(&h, sys, 3).unwrap();
+        let log2 = build_log_file(&v3, 3, &diff_dirty_pages(Some(&v2), &v3).unwrap()).unwrap();
+
+        let mut torn = v1.clone();
+        torn[0x04..0x08].copy_from_slice(&3u32.to_le_bytes());
+        torn[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        torn[0x24..0x28].copy_from_slice(&v3[0x24..0x28]);
+        let sum = checksum(&torn[..BASE_BLOCK]);
+        torn[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
+
+        assert_eq!(replay(&mut torn, Some(&log1), Some(&log2)), Ok(2));
+        let parsed = Regf::parse(&torn).unwrap();
+        let mut h_rec = Hive::new();
+        let rr = h_rec.root().unwrap();
+        let (sys_r, _) = h_rec.create(rr, &w("System")).unwrap();
+        import(&mut h_rec, sys_r, &parsed).unwrap();
+        assert_eq!(
+            h_rec.value(sys_r, &w("Step")).unwrap().2,
+            &3u32.to_le_bytes()
+        );
+    }
 }

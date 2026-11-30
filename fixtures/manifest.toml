@@ -1353,6 +1353,17 @@ boot = false
 note = "wshtcpip.dll 10.0.19041.546 (22H2), Winsock2 Helper DLL (TL/IPv4)"
 
 [[fixture]]
+name = "wship6"
+arch = "x86_64"
+file = "wship6.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/wship6.dll/17EBDF788000/wship6.dll"
+sha256 = "00f13a80e45ebcdff8969b3060e8daa1bfafb221708875b63d9aa1be21d488e9"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "wship6.dll 10.0.19041.546 (22H2), Winsock2 Helper DLL (TL/IPv6)"
+
+[[fixture]]
 name = "nsi"
 arch = "x86_64"
 file = "nsi.x64.dll"
@@ -1384,6 +1395,26 @@ status = "microsoft-inbox"
 kind = "user"
 boot = false
 note = "iphlpapi.dll 10.0.19041.1865 (22H2), IP Helper API"
+
+[[fixture]]
+name = "winnsi"
+arch = "x86_64"
+file = "winnsi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/winnsi.dll/7EAEF63Eb000/winnsi.dll"
+sha256 = "4824fce965b9dec8d78842cdc3ebcdf8d2d2ed15de05d5007fb18c1b2de79e11"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "winnsi.dll 10.0.19041.546 (22H2), Network Store Information RPC/user client"
+
+[[fixture]]
+name = "nsiproxy"
+arch = "x86_64"
+file = "nsiproxy.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/nsiproxy.sys/F6E3177912000/nsiproxy.sys"
+sha256 = "4e6e391847b90c796bc7b208614f66f48bd0a6ce253295dc24dfa47e9d214151"
+status = "microsoft-inbox"
+note = "nsiproxy.sys 10.0.19041.610 (22H2), NSI Proxy Driver (\\Device\\Nsi)"
 
 # Phase 10: WDDM display stack (watchdog, dxgkrnl, BasicDisplay, BasicRender).
 
@@ -2433,3 +2464,30 @@ status = "microsoft-inbox"
 kind = "user"
 boot = false
 note = "kbdus.dll (Windows 10 22H2), US English Keyboard Layout"
+
+[[fixture]]
+name = "kdcom"
+arch = "x86_64"
+file = "kdcom.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/kdcom.dll/4A2C3F8Ce000/kdcom.dll"
+sha256 = "65a2794d12aceeb14cbc6bafab6328d5f174b34d2e29ab20bdb194c3594a901c"
+status = "microsoft-inbox"
+note = "kdcom.dll 10.0.19041.1, Serial Kernel Debugger Transport DLL"
+
+[[fixture]]
+name = "i8042prt"
+arch = "x86_64"
+file = "i8042prt.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/i8042prt.sys/515D28B121000/i8042prt.sys"
+sha256 = "13e5e0adf3074d2bfea9beb9ee8298d7fa7d932f7dc4ab3fec7d4724ac9cd737"
+status = "microsoft-inbox"
+note = "i8042prt.sys 10.0.19041.1, i8042 PS/2 Keyboard and Mouse Port Driver"
+
+[[fixture]]
+name = "mup"
+arch = "x86_64"
+file = "mup.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/mup.sys/71933DBD26000/mup.sys"
+sha256 = "757e91d214b38d75819b8fe0e0d9d10e648660244cbea79c588c9e62cb71ac74"
+status = "microsoft-inbox"
+note = "mup.sys 10.0.19041.844, Multiple UNC Provider Driver"

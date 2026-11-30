@@ -1,0 +1,6 @@
+# arm64 MEM_WRITE_WATCH reset fails to re-arm software write protection.
+scenario: aarch64
+fails: user.vm
+file: lib/mm/pt.rs
+replace:             entry | (1 << 7) | crate::pte::ARM64_WW_BIT
+with:             entry

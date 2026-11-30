@@ -14,6 +14,7 @@ mod smp;
 mod switch;
 mod trap;
 pub mod unwind;
+pub mod user;
 mod variadic;
 
 pub use atomic::swap_pair;
@@ -23,6 +24,10 @@ pub use device::{
     interrupt_message, isa_line, level_line_polarity, line_enable, line_route, line_set,
 };
 pub use pci::{AML_FORBIDDEN_PORTS, PCI_PORTS, PciPorts, port_read, port_write};
+pub use user::{
+    KeUserModeCallback, NtCallbackReturn, NtContinue, NtContinueEx, NtRaiseException,
+    enter_user_mode,
+};
 
 pub use gic::{
     TEST_HIGH, TEST_LOW, TEST_STRAY, disable_interrupts, enable_interrupts,
@@ -143,7 +148,10 @@ pub fn smp_finish() {}
 pub fn set_kernel_stack(_base: u64, _top: u64) {}
 
 /// Set the user-mode thread-local base (`TPIDR_EL0` / x86 `KERNEL_GS_BASE`).
-pub fn set_user_gs_base(_base: u64) {}
+pub fn set_user_gs_base(base: u64) {
+    // SAFETY: writing `TPIDR_EL0` updates the current thread's EL0 TEB register.
+    unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) base, options(nomem, nostack)) };
+}
 
 /// Take over the boot CPU, processor 0: exception vectors, PCR. Prints
 /// nothing and takes no lock: it runs before either works.
@@ -491,82 +499,6 @@ pub unsafe fn write_kusd_xstate(_page: *mut u8) {}
 
 pub fn xstate_self_test() -> Result<(), &'static str> {
     Ok(())
-}
-
-/// Transition to user mode (not yet implemented on arm64).
-///
-/// # Safety
-/// Never returns on arm64.
-#[allow(dead_code)]
-pub unsafe fn enter_user_mode(_rip: u64, _rsp: u64, _arg0: u64, _arg1: u64) -> ! {
-    crate::kd::bugcheck(format_args!(
-        "arm64 user-mode transition is not implemented"
-    ))
-}
-
-/// `NtContinue` stub on arm64.
-///
-/// # Safety
-/// Not supported on arm64.
-#[allow(non_snake_case, dead_code)]
-pub unsafe extern "C" fn NtContinue(
-    _context: *const nk_ntabi::seh::x64::CONTEXT,
-    _test_alert: u8,
-) -> nk_ntabi::status::NTSTATUS {
-    nk_ntabi::status::STATUS_NOT_IMPLEMENTED
-}
-
-/// `NtContinueEx` stub on arm64.
-///
-/// # Safety
-/// Not supported on arm64.
-#[allow(non_snake_case, dead_code)]
-pub unsafe extern "C" fn NtContinueEx(
-    _context: *const nk_ntabi::seh::x64::CONTEXT,
-    _continue_arg: *const core::ffi::c_void,
-) -> nk_ntabi::status::NTSTATUS {
-    nk_ntabi::status::STATUS_NOT_IMPLEMENTED
-}
-
-/// `NtRaiseException` stub on arm64.
-///
-/// # Safety
-/// Not supported on arm64.
-#[allow(non_snake_case, dead_code)]
-pub unsafe extern "C" fn NtRaiseException(
-    _exc: *const nk_ntabi::seh::EXCEPTION_RECORD,
-    _context: *const nk_ntabi::seh::x64::CONTEXT,
-    _first_chance: u8,
-) -> nk_ntabi::status::NTSTATUS {
-    nk_ntabi::status::STATUS_NOT_IMPLEMENTED
-}
-
-/// `KeUserModeCallback` stub on arm64.
-///
-/// # Safety
-/// Not supported on arm64.
-#[allow(non_snake_case, dead_code)]
-pub unsafe extern "C" fn KeUserModeCallback(
-    _api_number: u32,
-    _input_buffer: *const core::ffi::c_void,
-    _input_length: u32,
-    _output_buffer: *mut *mut core::ffi::c_void,
-    _output_length: *mut u32,
-) -> nk_ntabi::status::NTSTATUS {
-    nk_ntabi::status::STATUS_NOT_IMPLEMENTED
-}
-
-/// `NtCallbackReturn` stub on arm64.
-///
-/// # Safety
-/// Not supported on arm64.
-#[allow(non_snake_case, dead_code)]
-pub unsafe extern "C" fn NtCallbackReturn(
-    _output_buffer: *mut core::ffi::c_void,
-    _output_length: u32,
-    _status: nk_ntabi::status::NTSTATUS,
-) -> nk_ntabi::status::NTSTATUS {
-    nk_ntabi::status::STATUS_NOT_IMPLEMENTED
 }
 
 /// Make memory hold what the data cache holds of a range, and drop

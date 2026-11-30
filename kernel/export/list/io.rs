@@ -244,4 +244,11 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, io::wmi::IoWMIHandleToInstanceName),
     export!(Partial, io::wmi::IoWMIQuerySingleInstance),
     export!(Partial, io::wmi::IoWMIQueryAllData),
+    export!(Implemented, io::wmi::IoWMIExecuteMethod),
+    export!(Implemented, io::partition::IoReadPartitionTableEx),
+    export!(Implemented, io::controller::IoCreateController),
+    export!(Implemented, io::controller::IoDeleteController),
+    export!(Implemented, io::controller::IoAllocateController),
+    export!(Implemented, io::controller::IoFreeController),
+    export!(Implemented, crate::ps::silo::IoGetSiloParameters),
 ];

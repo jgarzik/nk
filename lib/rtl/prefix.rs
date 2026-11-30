@@ -111,6 +111,10 @@ pub trait Nodes {
     fn name(&self, entry: Self::Node) -> Self::Name;
     /// Forget where an enumeration was (`LastNextEntry` of the table).
     fn forget_enumeration(&mut self);
+    /// Current enumeration cursor (`LastNextEntry` of the table).
+    fn last_next(&self) -> Option<Self::Node>;
+    /// Update enumeration cursor (`LastNextEntry` of the table).
+    fn set_last_next(&mut self, entry: Option<Self::Node>);
 }
 
 /// How many components a name has: one, and one more for each
@@ -484,6 +488,66 @@ pub fn remove<N: Nodes>(nodes: &mut N, entry: N::Node) {
     }
 }
 
+/// Descend left children to the smallest node in a prefix tree.
+fn leftmost<N: Nodes>(nodes: &N, mut n: N::Node) -> N::Node {
+    while let Some(l) = nodes.left(n) {
+        n = l;
+    }
+    n
+}
+
+/// Advance from `cur` to the next tree node in-order across prefix trees.
+fn next_tree_node<N: Nodes>(nodes: &N, cur: N::Node) -> Option<N::Node> {
+    // Walk from a `NTC_CASE_MATCH` sibling back to its tree node.
+    let mut rep = cur;
+    if nodes.kind(rep) == NTC_CASE_MATCH {
+        let start = rep;
+        loop {
+            rep = nodes.case_match(rep);
+            if nodes.kind(rep) != NTC_CASE_MATCH || rep == start {
+                break;
+            }
+        }
+    }
+    if let Some(r) = nodes.right(rep) {
+        return Some(leftmost(nodes, r));
+    }
+    let mut n = rep;
+    loop {
+        let p = nodes.parent(n);
+        if p == n {
+            // Reached the root of this length's prefix tree; move to the next tree.
+            let next = nodes.next_tree(n)?;
+            return (next != nodes.table()).then(|| leftmost(nodes, next));
+        }
+        if nodes.left(p) == Some(n) {
+            return Some(p);
+        }
+        n = p;
+    }
+}
+
+/// [`RtlNextUnicodePrefix`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlnextunicodeprefix):
+/// enumerate every entry in `nodes`, restarting from the first tree when
+/// `restart` is `true` or no enumeration is in progress.
+pub fn next<N: Nodes>(nodes: &mut N, restart: bool) -> Option<N::Node> {
+    let result = if restart || nodes.last_next().is_none() {
+        let first = nodes.next_tree(nodes.table())?;
+        (first != nodes.table()).then(|| leftmost(nodes, first))
+    } else if let Some(prev) = nodes.last_next() {
+        let cm = nodes.case_match(prev);
+        if nodes.kind(cm) == NTC_CASE_MATCH {
+            Some(cm)
+        } else {
+            next_tree_node(nodes, prev)
+        }
+    } else {
+        None
+    };
+    nodes.set_last_next(result);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,6 +752,12 @@ mod tests {
         }
         fn forget_enumeration(&mut self) {
             self.enumeration = None;
+        }
+        fn last_next(&self) -> Option<usize> {
+            self.enumeration
+        }
+        fn set_last_next(&mut self, entry: Option<usize>) {
+            self.enumeration = entry;
         }
     }
 
@@ -1057,5 +1127,27 @@ mod tests {
             hanging > 200,
             "and insert names alike but for case: {hanging}"
         );
+    }
+
+    #[test]
+    fn next_enumerates_all_trees_and_case_variants() {
+        let mut t = Arena::new();
+        assert_eq!(next(&mut t, true), None);
+        for name in ["\\a", "\\b", "\\B", "\\a\\x", "\\a\\y\\z"] {
+            assert!(t.add(name).is_some());
+        }
+        let mut seen = Vec::new();
+        let mut restart = true;
+        while let Some(node) = next(&mut t, restart) {
+            restart = false;
+            seen.push(alloc::string::String::from_utf16(&t.nodes[node].name).unwrap());
+        }
+        seen.sort();
+        assert_eq!(
+            seen,
+            alloc::vec!["\\B", "\\a", "\\a\\x", "\\a\\y\\z", "\\b"]
+        );
+        // Restart enumerates from the beginning again.
+        assert!(next(&mut t, true).is_some());
     }
 }

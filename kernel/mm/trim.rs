@@ -284,7 +284,7 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
                             let pfn = pa / PAGE_SIZE as u64;
                             if !pfn::is_pinned(pfn) && pfn::pin_frame(pfn, false).is_ok() {
                                 let mm_prot = user_hw_to_mm(
-                                    arch_pt.writable(pte),
+                                    arch_pt.logical_writable(pte),
                                     arch_pt.executable(pte),
                                     (pte & arch_pt.cow_bit()) != 0,
                                 );

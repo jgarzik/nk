@@ -882,5 +882,19 @@ pub fn queries_test() -> Result<u32, &'static str> {
     if buffer != [0x5A; 200] {
         return Err("flushing a buffer for a device changed it");
     }
+    if KeStartDynamicProcessor(0, core::ptr::null_mut()) != nk_ntabi::status::STATUS_NOT_SUPPORTED {
+        return Err("KeStartDynamicProcessor did not return STATUS_NOT_SUPPORTED");
+    }
     Ok(processors)
+}
+
+/// `KeStartDynamicProcessor`: dynamic CPU hot-add (`acpi.sys`). NK uses a
+/// static SMP processor topology discovered at boot, so hot-adding processors
+/// at runtime honestly reports `STATUS_NOT_SUPPORTED`.
+#[allow(non_snake_case)]
+pub extern "C" fn KeStartDynamicProcessor(
+    _processor_number: u32,
+    _proc_number: *mut core::ffi::c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_SUPPORTED
 }

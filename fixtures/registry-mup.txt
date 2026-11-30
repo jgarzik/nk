@@ -1,0 +1,12 @@
+# Registry overlay for Microsoft's inbox Multiple UNC Provider (mup.sys).
+
+key ControlSet001\Services\Mup
+value Description sz "Multiple UNC Provider"
+value DisplayName sz Mup
+value ErrorControl dword 1
+value Group sz Network
+value ImagePath expand_sz System32\drivers\mup.sys
+value Start dword 0
+value Tag dword 1
+value Type dword 2
+key ControlSet001\Services\Mup\Parameters
