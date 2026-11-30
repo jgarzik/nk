@@ -222,6 +222,9 @@ fn read_proof() -> Result<(), &'static str> {
 }
 
 fn lock_and_dismount_c() -> Result<(), &'static str> {
+    const LOCK_RETRY_DELAY_100NS: i64 = -(20 * 10_000); // 20 ms relative
+    const LOCK_MAX_ATTEMPTS: usize = 250; // up to 5 s under emulated TCG
+
     let req = OpenRequest {
         desired_access: GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
         share_access: SHARE_ALL,
@@ -239,10 +242,28 @@ fn lock_and_dismount_c() -> Result<(), &'static str> {
             kprintln!("ntfs: flush \\??\\C: returned {:#x}", fl.status);
             return Err("flush volume C: returned error");
         }
-        let lk = file::fs_control(vol, FSCTL_LOCK_VOLUME, &[], &mut [])
-            .map_err(|_| "FSCTL_LOCK_VOLUME on C: failed")?;
-        if !nt_success(lk.status) {
-            kprintln!("ntfs: FSCTL_LOCK_VOLUME returned {:#x}", lk.status);
+        // Unmodified ntfs.sys spawns asynchronous mount-time workers (such as
+        // $Extend\$Deleted scanning and $TxfLog cleanup) that briefly hold
+        // handles on the volume after IRP_MN_MOUNT_VOLUME completes, causing
+        // FSCTL_LOCK_VOLUME to return STATUS_ACCESS_DENIED until they close.
+        let mut lk_status = STATUS_ACCESS_DENIED;
+        for attempt in 0..LOCK_MAX_ATTEMPTS {
+            let lk = file::fs_control(vol, FSCTL_LOCK_VOLUME, &[], &mut [])
+                .map_err(|_| "FSCTL_LOCK_VOLUME on C: failed")?;
+            lk_status = lk.status;
+            if nt_success(lk_status) || lk_status != STATUS_ACCESS_DENIED {
+                break;
+            }
+            if attempt + 1 < LOCK_MAX_ATTEMPTS {
+                let retry_delay = LOCK_RETRY_DELAY_100NS;
+                // SAFETY: relative delay at PASSIVE_LEVEL with no dispatcher object.
+                unsafe {
+                    crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const retry_delay);
+                }
+            }
+        }
+        if !nt_success(lk_status) {
+            kprintln!("ntfs: FSCTL_LOCK_VOLUME returned {:#x}", lk_status);
             return Err("FSCTL_LOCK_VOLUME on C: returned error");
         }
         let dm = file::fs_control(vol, FSCTL_DISMOUNT_VOLUME, &[], &mut [])
@@ -479,8 +500,56 @@ fn recovery_proof() -> Result<(), &'static str> {
         return Err("COMMITTED.TXT lost across dismount/remount");
     }
 
-    // 4. Verified clean dismount for offline host ntfsfix/ntfscat check.
-    lock_and_dismount_c()?;
+    // 4. Reproduce the mount-time background handle race (ntfs.sys's own
+    // asynchronous $TxfLog / $Extend\$Deleted workers can still hold handles
+    // on C: briefly after remount) by holding a transient handle across
+    // lock_and_dismount_c() and releasing it 40 ms later on a worker thread,
+    // then verify clean dismount for the offline host ntfsfix/ntfscat check.
+    let holder_req = OpenRequest {
+        desired_access: GENERIC_READ | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_OPEN,
+        create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+        ..OpenRequest::new("\\??\\C:\\COMMITTED.TXT")
+    };
+    let (transient_h, _) =
+        file::open(&holder_req).map_err(|_| "open COMMITTED.TXT for transient holder failed")?;
+    struct CloseCtx {
+        item: nk_ntabi::ex::WORK_QUEUE_ITEM,
+        handle: u64,
+        done: nk_ntabi::ke::KEVENT,
+    }
+    /// # Safety
+    /// `param` points to a live `CloseCtx` that remains valid until `done` is set.
+    unsafe extern "C" fn close_later(param: *mut core::ffi::c_void) {
+        // SAFETY: `param` points to `CloseCtx` kept alive until `done` is set.
+        let ctx = unsafe { &mut *param.cast::<CloseCtx>() };
+        let delay: i64 = -(40 * 10_000);
+        // SAFETY: passive-level relative delay with no dispatcher object.
+        unsafe { crate::ke::wait::KeDelayExecutionThread(0, 0, &raw const delay) };
+        file::close(ctx.handle);
+        // SAFETY: `done` is an initialized notification event owned by caller.
+        unsafe { crate::ke::wait::KeSetEvent(&raw mut ctx.done, 0, 0) };
+    }
+    let mut ctx = CloseCtx {
+        // SAFETY: `WORK_QUEUE_ITEM` is an all-zero-valid C struct initialized below.
+        item: unsafe { core::mem::zeroed() },
+        handle: transient_h,
+        // SAFETY: `KEVENT` is an all-zero-valid C struct initialized by `KeInitializeEvent`.
+        done: unsafe { core::mem::zeroed() },
+    };
+    // SAFETY: `ctx.done` is valid stack storage until waited on below.
+    unsafe { crate::ke::wait::KeInitializeEvent(&raw mut ctx.done, 0, 0) };
+    ctx.item.WorkerRoutine = Some(close_later);
+    ctx.item.Parameter = (&raw mut ctx).cast();
+    // SAFETY: `ctx` remains pinned on stack until `ctx.done` is signaled.
+    unsafe {
+        crate::ex::work::ExQueueWorkItem(&raw mut ctx.item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
+    }
+    let dismount_res = lock_and_dismount_c();
+    // SAFETY: always wait for the worker before `ctx` leaves scope.
+    unsafe { crate::ke::wait::wait(Some((&raw mut ctx.done).cast()), None) };
+    dismount_res?;
     Ok(())
 }
 
