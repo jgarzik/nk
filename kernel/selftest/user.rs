@@ -1008,7 +1008,8 @@ nk_user_stub_cb_end:
                     return Err("MmSecureVirtualMemory did not block free/downgrade");
                 }
 
-                // 8d. ZwLockVirtualMemory / ZwUnlockVirtualMemory tracking.
+                // 8d. ZwLockVirtualMemory / ZwUnlockVirtualMemory residency &
+                // idempotent MAP_PROCESS semantics + PAGE_NOACCESS rejection.
                 let mut lb = ebase;
                 let mut ls = mm::PAGE_SIZE;
                 if zw::ZwUnlockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1)
@@ -1018,23 +1019,84 @@ nk_user_stub_cb_end:
                         "ZwUnlockVirtualMemory on unlocked page did not return STATUS_NOT_LOCKED",
                     );
                 }
-                lb = ebase;
+                // Fresh committed demand-zero page: locking must establish
+                // hardware residency (present PTE) without touching it first.
+                let mut dz_base: *mut c_void = core::ptr::null_mut();
+                let mut dz_size: usize = mm::PAGE_SIZE;
+                if zw::ZwAllocateVirtualMemory(
+                    cur,
+                    &raw mut dz_base,
+                    0,
+                    &raw mut dz_size,
+                    0x3000, // MEM_COMMIT | MEM_RESERVE
+                    0x04,   // PAGE_READWRITE
+                ) != STATUS_SUCCESS
+                {
+                    return Err("ZwAllocateVirtualMemory for lock residency test failed");
+                }
+                lb = dz_base;
                 ls = mm::PAGE_SIZE;
                 if zw::ZwLockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1) != STATUS_SUCCESS {
-                    return Err("ZwLockVirtualMemory failed");
+                    return Err("ZwLockVirtualMemory on demand-zero page failed");
                 }
-                lb = ebase;
+                // Verify PTE is now hardware-present!
+                let present_after_lock = {
+                    let proc = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
+                    let sp = crate::ps::process::address_space(proc)
+                        .ok_or("no address space in lock residency check")?;
+                    let _g = sp.lock();
+                    nk_mm::pt::Arch::present(
+                        &crate::arch::pt_arch(),
+                        sp.read_pte(dz_base.addr() as u64),
+                    )
+                };
+                if !present_after_lock {
+                    return Err("ZwLockVirtualMemory did not establish hardware residency");
+                }
+                // Second MAP_PROCESS lock is idempotent: a single unlock must
+                // clear it, and a second unlock must return STATUS_NOT_LOCKED.
+                lb = dz_base;
+                ls = mm::PAGE_SIZE;
+                if zw::ZwLockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1) != STATUS_SUCCESS {
+                    return Err("repeated ZwLockVirtualMemory(MAP_PROCESS) failed");
+                }
+                lb = dz_base;
                 ls = mm::PAGE_SIZE;
                 if zw::ZwUnlockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1) != STATUS_SUCCESS {
-                    return Err("ZwUnlockVirtualMemory failed");
+                    return Err("ZwUnlockVirtualMemory after repeated lock failed");
                 }
-                lb = ebase;
+                lb = dz_base;
                 ls = mm::PAGE_SIZE;
                 if zw::ZwUnlockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1)
                     != nk_ntabi::status::STATUS_NOT_LOCKED
                 {
                     return Err("second ZwUnlockVirtualMemory did not return STATUS_NOT_LOCKED");
                 }
+                // PAGE_NOACCESS committed page must be rejected by ZwLockVirtualMemory.
+                let mut na_base = dz_base;
+                let mut na_size = mm::PAGE_SIZE;
+                let mut old_prot = 0u32;
+                if zw::ZwProtectVirtualMemory(
+                    cur,
+                    &raw mut na_base,
+                    &raw mut na_size,
+                    0x01, // PAGE_NOACCESS
+                    &raw mut old_prot,
+                ) != STATUS_SUCCESS
+                {
+                    return Err("ZwProtectVirtualMemory(PAGE_NOACCESS) failed");
+                }
+                lb = dz_base;
+                ls = mm::PAGE_SIZE;
+                if zw::ZwLockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1)
+                    != nk_ntabi::status::STATUS_ACCESS_VIOLATION
+                {
+                    return Err("ZwLockVirtualMemory on PAGE_NOACCESS did not fail with AV");
+                }
+                let mut free_base = dz_base;
+                let mut free_size = 0usize;
+                let _ =
+                    zw::ZwFreeVirtualMemory(cur, &raw mut free_base, &raw mut free_size, 0x8000);
 
                 // 8e. MEM_WRITE_WATCH + ZwGetWriteWatch + ZwResetWriteWatch.
                 let mut ww_base: *mut c_void = core::ptr::null_mut();

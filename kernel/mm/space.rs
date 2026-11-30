@@ -54,6 +54,23 @@ const USER_ROOT_SLOTS: usize = 256;
 #[cfg(target_arch = "aarch64")]
 const USER_ROOT_SLOTS: usize = 512;
 
+/// Per-page working-set lock state (`NtLockVirtualMemory` / `NtUnlockVirtualMemory`).
+///
+/// Process locks (`MAP_PROCESS`, `VirtualLock`) are idempotent per page (matching
+/// Windows' `VirtualLock` contract: repeated locks require only one unlock), while
+/// system locks (`MAP_SYSTEM`) track an explicit count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageLockState {
+    pub process: bool,
+    pub system_count: u32,
+}
+
+impl PageLockState {
+    pub fn is_locked(self) -> bool {
+        self.process || self.system_count > 0
+    }
+}
+
 /// Mutable virtual-memory state protected by [`AddressSpace::lock`].
 pub struct AddressSpaceInner {
     pub vads: VadTree,
@@ -62,8 +79,8 @@ pub struct AddressSpaceInner {
     /// Ranges secured via `MmSecureVirtualMemory`.
     pub secured: Vec<SecureRange>,
     next_secure_id: u64,
-    /// Working-set locked pages (`NtLockVirtualMemory` page VA -> lock count).
-    pub locked_pages: BTreeMap<u64, u32>,
+    /// Working-set locked pages (`NtLockVirtualMemory` page VA -> lock state).
+    pub locked_pages: BTreeMap<u64, PageLockState>,
     /// Per-VAD written-page sets for `MEM_WRITE_WATCH` private regions (VAD base -> page VAs).
     pub write_watch: BTreeMap<u64, BTreeSet<u64>>,
 }
@@ -118,7 +135,9 @@ impl AddressSpaceInner {
 
     /// True if `page` is locked in the working set via `NtLockVirtualMemory`.
     pub fn is_page_locked(&self, page: u64) -> bool {
-        self.locked_pages.get(&page).is_some_and(|&c| c > 0)
+        self.locked_pages
+            .get(&page)
+            .is_some_and(|state| state.is_locked())
     }
 
     /// Drop any working-set lock records inside `[start, end)`.

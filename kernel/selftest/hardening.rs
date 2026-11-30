@@ -2599,6 +2599,98 @@ nk_harden_ss_end:
             if st_unload != STATUS_PRIVILEGE_NOT_HELD {
                 return Err("NtUnloadKey2 succeeded without SeRestorePrivilege");
             }
+            // Temporarily disable `SeCreatePagefilePrivilege` (15) and
+            // `SeLockMemoryPrivilege` (4) on the process token, verify UserMode
+            // `NtCreatePagingFile` and `NtLockVirtualMemory(MAP_SYSTEM)` fail
+            // with `STATUS_PRIVILEGE_NOT_HELD`, then restore both privileges.
+            {
+                #[repr(C)]
+                struct MmPrivs {
+                    count: u32,
+                    p0: LUID_AND_ATTRIBUTES,
+                    p1: LUID_AND_ATTRIBUTES,
+                }
+                let mk = |attrs: u32| MmPrivs {
+                    count: 2,
+                    p0: LUID_AND_ATTRIBUTES {
+                        Luid: LUID {
+                            LowPart: 15, // SeCreatePagefilePrivilege
+                            HighPart: 0,
+                        },
+                        Attributes: attrs,
+                    },
+                    p1: LUID_AND_ATTRIBUTES {
+                        Luid: LUID {
+                            LowPart: 4, // SeLockMemoryPrivilege
+                            HighPart: 0,
+                        },
+                        Attributes: attrs,
+                    },
+                };
+                let dis = mk(0);
+                let en = mk(SE_PRIVILEGE_ENABLED);
+                // SAFETY: valid kernel buffer passed in `KernelMode`.
+                let adj_dis = unsafe {
+                    crate::se::zwtoken::NtAdjustPrivilegesToken(
+                        (-4isize) as *mut c_void,
+                        0,
+                        (&raw const dis).cast(),
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                };
+                if adj_dis != STATUS_SUCCESS {
+                    return Err("NtAdjustPrivilegesToken(disable mm privs) failed");
+                }
+                let min_pf = ubuf.wrapping_add(720).cast::<i64>();
+                let max_pf = ubuf.wrapping_add(728).cast::<i64>();
+                let lk_base = ubuf.wrapping_add(736).cast::<*mut c_void>();
+                let lk_size = ubuf.wrapping_add(744).cast::<usize>();
+                // SAFETY: mapped writable user memory.
+                unsafe {
+                    min_pf.write(2 * 4096);
+                    max_pf.write(4 * 4096);
+                    lk_base.write(ubuf.cast());
+                    lk_size.write(4096);
+                }
+                let st_pf = as_user_mode(|| {
+                    // SAFETY: `oa_file->ObjectName`, `min_pf`, `max_pf` are mapped user memory.
+                    unsafe {
+                        crate::mm::vm::NtCreatePagingFile((*oa_file).ObjectName, min_pf, max_pf, 0)
+                    }
+                });
+                let st_sys_lock = as_user_mode(|| {
+                    // SAFETY: `lk_base` and `lk_size` are mapped user memory.
+                    unsafe {
+                        crate::mm::vm::NtLockVirtualMemory(
+                            (-1isize) as *mut c_void,
+                            lk_base,
+                            lk_size,
+                            2, // MAP_SYSTEM
+                        )
+                    }
+                });
+                // SAFETY: restore both privileges unconditionally.
+                let _ = unsafe {
+                    crate::se::zwtoken::NtAdjustPrivilegesToken(
+                        (-4isize) as *mut c_void,
+                        0,
+                        (&raw const en).cast(),
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                };
+                if st_pf != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err("NtCreatePagingFile succeeded without SeCreatePagefilePrivilege");
+                }
+                if st_sys_lock != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err(
+                        "NtLockVirtualMemory(MAP_SYSTEM) succeeded without SeLockMemoryPrivilege",
+                    );
+                }
+            }
 
             // 2. Open key with KEY_READ and a read-only file handle (FILE_READ_DATA).
             let key_out = ubuf.wrapping_add(800).cast::<*mut c_void>();

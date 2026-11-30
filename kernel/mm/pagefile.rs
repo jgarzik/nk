@@ -171,13 +171,20 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
 
     // Set explicit EndOfFile so paging writes across [0, min_aligned) succeed.
     let eof_bytes = (min_aligned as i64).to_le_bytes();
-    if let Err(err) = file::set_information(h, FILE_END_OF_FILE_INFORMATION, &eof_bytes) {
-        let _ = handle::close_for(h, Mode::Kernel);
-        return match err {
-            file::IoError::Refused(st) | file::IoError::Handle(st) => st,
-            file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-            _ => STATUS_UNSUCCESSFUL,
-        };
+    match file::set_information(h, FILE_END_OF_FILE_INFORMATION, &eof_bytes) {
+        Ok(res) if !nt_error(res.status) => {}
+        Ok(res) => {
+            let _ = handle::close_for(h, Mode::Kernel);
+            return res.status;
+        }
+        Err(err) => {
+            let _ = handle::close_for(h, Mode::Kernel);
+            return match err {
+                file::IoError::Refused(st) | file::IoError::Handle(st) => st,
+                file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+                _ => STATUS_UNSUCCESSFUL,
+            };
+        }
     }
 
     let (file_ob, _) =
@@ -219,6 +226,23 @@ pub fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
         return None;
     }
     PAGEFILES.lock().pool.alloc_cluster(max_count)
+}
+
+/// Pin a swap slot for the duration of an in-flight disk page-in read so
+/// concurrent decommit or swap-out cannot recycle it before PTE validation.
+pub fn pin_slot(pf_index: u8, page_offset: u32) -> bool {
+    if !has_pagefile() {
+        return false;
+    }
+    PAGEFILES.lock().pool.pin_slot(pf_index, page_offset)
+}
+
+/// Release an in-flight pin acquired via [`pin_slot`].
+pub fn unpin_slot(pf_index: u8, page_offset: u32) {
+    if !has_pagefile() {
+        return;
+    }
+    PAGEFILES.lock().pool.unpin_slot(pf_index, page_offset);
 }
 
 /// Free one swap slot previously allocated by [`alloc_cluster`].

@@ -1435,6 +1435,15 @@ unsafe fn lock_or_unlock_range(
         return STATUS_INVALID_PARAMETER;
     }
     let mode = capture::mode();
+    if (map_type & MAP_SYSTEM) != 0 {
+        let luid = nk_ntabi::se::LUID {
+            LowPart: 4, // SeLockMemoryPrivilege
+            HighPart: 0,
+        };
+        if crate::se::access::SeSinglePrivilegeCheck(luid, mode) == 0 {
+            return STATUS_PRIVILEGE_NOT_HELD;
+        }
+    }
     let target = match TargetProcess::resolve(process_handle, PROCESS_VM_OPERATION, mode) {
         Ok(t) => t,
         Err(st) => return st,
@@ -1466,28 +1475,107 @@ unsafe fn lock_or_unlock_range(
         Ok(s) => s,
         Err(st) => return st,
     };
-    {
+    let arch_pt = arch::pt_arch();
+    if lock {
+        // Fault in every committed page in `[start, end)` and verify residency
+        // atomically under `space.lock()` before committing lock flags so no
+        // demand-zero, paged-out, or inaccessible page can be marked locked.
+        let mut locked = false;
+        for _ in 0..8 {
+            let mut fault_va: Option<u64> = None;
+            {
+                let mut inner = space.lock();
+                let mut va = start;
+                while va < end {
+                    if inner.vads.find_containing(va).is_none() {
+                        return STATUS_NOT_COMMITTED;
+                    }
+                    let pte = space.read_pte(va);
+                    if pte == 0 {
+                        return STATUS_NOT_COMMITTED;
+                    }
+                    if !arch_pt.present(pte) {
+                        fault_va = Some(va);
+                        break;
+                    }
+                    va += PAGE_SIZE as u64;
+                }
+                if fault_va.is_none() {
+                    let mut va = start;
+                    while va < end {
+                        let entry = inner.locked_pages.entry(va).or_default();
+                        if (map_type & MAP_PROCESS) != 0 {
+                            entry.process = true;
+                        }
+                        if (map_type & MAP_SYSTEM) != 0 {
+                            entry.system_count = entry.system_count.saturating_add(1);
+                        }
+                        va += PAGE_SIZE as u64;
+                    }
+                    locked = true;
+                }
+            }
+            if locked {
+                break;
+            }
+            if let Some(mut va) = fault_va {
+                while va < end {
+                    let need_fault = {
+                        let inner = space.lock();
+                        if inner.vads.find_containing(va).is_none() {
+                            return STATUS_NOT_COMMITTED;
+                        }
+                        let pte = space.read_pte(va);
+                        if pte == 0 {
+                            return STATUS_NOT_COMMITTED;
+                        }
+                        !arch_pt.present(pte)
+                    };
+                    if need_fault {
+                        match resolve_in_space(space, va, Access::Read, false) {
+                            UserFault::Resolved => {}
+                            UserFault::GuardViolation | UserFault::StackOverflow => {
+                                return STATUS_GUARD_PAGE_VIOLATION;
+                            }
+                            UserFault::AccessViolation | UserFault::NotUser => {
+                                return STATUS_ACCESS_VIOLATION;
+                            }
+                            UserFault::InPageError(st) => return st,
+                        }
+                    }
+                    va += PAGE_SIZE as u64;
+                }
+            }
+        }
+        if !locked {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    } else {
         let mut inner = space.lock();
         let mut va = start;
         while va < end {
             if inner.vads.find_containing(va).is_none() || space.read_pte(va) == 0 {
                 return STATUS_NOT_COMMITTED;
             }
-            if !lock && !inner.is_page_locked(va) {
+            let state = inner.locked_pages.get(&va).copied().unwrap_or_default();
+            if ((map_type & MAP_PROCESS) != 0 && !state.process)
+                || ((map_type & MAP_SYSTEM) != 0 && state.system_count == 0)
+            {
                 return STATUS_NOT_LOCKED;
             }
             va += PAGE_SIZE as u64;
         }
         let mut va = start;
         while va < end {
-            if lock {
-                let entry = inner.locked_pages.entry(va).or_insert(0);
-                *entry = entry.saturating_add(1);
-            } else if let Some(count) = inner.locked_pages.get_mut(&va) {
-                if *count <= 1 {
+            if let Some(state) = inner.locked_pages.get_mut(&va) {
+                if (map_type & MAP_PROCESS) != 0 {
+                    state.process = false;
+                }
+                if (map_type & MAP_SYSTEM) != 0 {
+                    state.system_count = state.system_count.saturating_sub(1);
+                }
+                if !state.is_locked() {
                     inner.locked_pages.remove(&va);
-                } else {
-                    *count -= 1;
                 }
             }
             va += PAGE_SIZE as u64;
@@ -2348,6 +2436,19 @@ fn resolve_in_space(
             if !is_guard && !access_allowed(base_prot, access) {
                 return UserFault::AccessViolation;
             }
+            // Pin the swap slot while holding `space.lock()` so a concurrent
+            // decommit or competing fault cannot free and recycle this slot
+            // before our final PTE validation completes.
+            if !super::pagefile::pin_slot(pf_index, page_offset) {
+                return UserFault::InPageError(STATUS_IO_DEVICE_ERROR);
+            }
+            struct SlotPin(u8, u32);
+            impl Drop for SlotPin {
+                fn drop(&mut self) {
+                    super::pagefile::unpin_slot(self.0, self.1);
+                }
+            }
+            let _slot_pin = SlotPin(pf_index, page_offset);
             // Drop `space.lock()` before performing synchronous paging-file disk read.
             drop(inner);
             let Some(pa) = alloc_frames(1) else {
@@ -2359,8 +2460,9 @@ fn resolve_in_space(
                 return UserFault::InPageError(st);
             }
             let mut inner = space.lock();
-            // Re-verify PTE is still the exact same Pagefile slot (no concurrent
-            // fault, protect, or decommit raced while reading from disk).
+            // Re-verify PTE is still the exact same Pagefile slot. Because
+            // `_slot_pin` keeps `(pf_index, page_offset)` allocated in the
+            // bitmap, no newly swapped page can reuse it and cause an ABA match.
             if space.read_pte(page) != raw {
                 free_frames(pa, 1);
                 return UserFault::Resolved;
@@ -2507,6 +2609,13 @@ pub unsafe extern "C" fn NtCreatePagingFile(
         return STATUS_INVALID_PARAMETER;
     }
     let mode = capture::mode();
+    let priv_luid = nk_ntabi::se::LUID {
+        LowPart: 15, // SeCreatePagefilePrivilege
+        HighPart: 0,
+    };
+    if crate::se::access::SeSinglePrivilegeCheck(priv_luid, mode) == 0 {
+        return STATUS_PRIVILEGE_NOT_HELD;
+    }
     // SAFETY: per the contract; `capture` probes user pointers.
     let name = match unsafe { capture::capture_unicode_string(page_file_name, mode) } {
         Ok(s) => s,

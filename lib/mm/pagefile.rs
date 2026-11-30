@@ -5,6 +5,7 @@
 //! `page_offset` is `>= 1`, allowing `PageFileHigh == 0` in `UserSwPte` to
 //! distinguish `DemandZero` from `Pagefile` unambiguously.
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -37,6 +38,11 @@ struct SlotMap {
     /// Next-fit scan hint (in 4 KiB pages, always `>= 1`).
     hint: u32,
     words: Vec<u64>,
+    /// Active in-flight page-in pins: `page_offset -> (pin_count, pending_free)`.
+    /// While `pin_count > 0`, the slot remains set in `words` and counted in
+    /// `used_pages` so it cannot be recycled (preventing PTE ABA races) nor
+    /// can the pagefile be removed until every in-flight read finishes.
+    pins: BTreeMap<u32, (u32, bool)>,
 }
 
 impl SlotMap {
@@ -54,6 +60,7 @@ impl SlotMap {
             priority,
             hint: 1,
             words,
+            pins: BTreeMap::new(),
         }
     }
 
@@ -116,18 +123,61 @@ impl SlotMap {
         None
     }
 
-    /// Release one previously allocated slot (`page >= 1`). Returns `true` if
-    /// the slot was allocated and freed.
-    fn free_slot(&mut self, page: u32) -> bool {
+    /// Pin an allocated slot (`page >= 1`) so concurrent `free_slot` defers
+    /// recycling it until every matching [`unpin_slot`] runs.
+    fn pin_slot(&mut self, page: u32) -> bool {
         if page == 0 || page >= self.total_pages || !self.is_set(page) {
             return false;
+        }
+        let entry = self.pins.entry(page).or_insert((0, false));
+        entry.0 = entry.0.saturating_add(1);
+        true
+    }
+
+    /// Release one in-flight pin on `page`. Returns `true` if the last pin
+    /// dropped and a deferred `free_slot` was finalized (bitmap cleared).
+    fn unpin_slot(&mut self, page: u32) -> bool {
+        let Some(entry) = self.pins.get_mut(&page) else {
+            return false;
+        };
+        if entry.0 > 1 {
+            entry.0 -= 1;
+            return false;
+        }
+        let pending_free = entry.1;
+        self.pins.remove(&page);
+        if pending_free && page != 0 && page < self.total_pages && self.is_set(page) {
+            self.clear(page);
+            self.used_pages = self.used_pages.saturating_sub(1);
+            if page < self.hint {
+                self.hint = page;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Release one previously allocated slot (`page >= 1`). Returns `true` if
+    /// the slot was actually cleared from the bitmap immediately; if pinned by
+    /// an in-flight read, marks it `pending_free` and returns `false` so
+    /// `total_used` is decremented when the last [`unpin_slot`] clears it.
+    fn free_slot(&mut self, page: u32) -> (bool, bool) {
+        if page == 0 || page >= self.total_pages || !self.is_set(page) {
+            return (false, false);
+        }
+        if let Some(entry) = self.pins.get_mut(&page) {
+            if entry.1 {
+                return (false, false);
+            }
+            entry.1 = true;
+            return (true, false);
         }
         self.clear(page);
         self.used_pages = self.used_pages.saturating_sub(1);
         if page < self.hint {
             self.hint = page;
         }
-        true
+        (true, true)
     }
 
     /// Extend the slot map up to `new_total_pages` (capped at `max_pages`).
@@ -253,17 +303,35 @@ impl PagefilePool {
         Some((pf, off))
     }
 
-    /// Free a previously allocated swap slot.
+    /// Pin an allocated swap slot during an in-flight disk page-in so it cannot
+    /// be recycled by a concurrent decommit or swap-out until [`unpin_slot`].
+    pub fn pin_slot(&mut self, pf_index: u8, page_offset: u32) -> bool {
+        self.slots
+            .get_mut(pf_index as usize)
+            .and_then(Option::as_mut)
+            .is_some_and(|map| map.pin_slot(page_offset))
+    }
+
+    /// Release an in-flight pin acquired by [`pin_slot`], finalizing any
+    /// deferred free once the last pin drops.
+    pub fn unpin_slot(&mut self, pf_index: u8, page_offset: u32) {
+        if let Some(Some(map)) = self.slots.get_mut(pf_index as usize)
+            && map.unpin_slot(page_offset)
+        {
+            self.total_used = self.total_used.saturating_sub(1);
+        }
+    }
+
+    /// Free a previously allocated swap slot (or defer recycling if pinned).
     pub fn free_slot(&mut self, pf_index: u8, page_offset: u32) -> bool {
         let Some(Some(map)) = self.slots.get_mut(pf_index as usize) else {
             return false;
         };
-        if map.free_slot(page_offset) {
+        let (accepted, cleared_now) = map.free_slot(page_offset);
+        if cleared_now {
             self.total_used = self.total_used.saturating_sub(1);
-            true
-        } else {
-            false
         }
+        accepted
     }
 
     /// Aggregate statistics across all active paging files.
@@ -329,5 +397,37 @@ mod tests {
         let (pf, off) = pool.alloc_slot().unwrap();
         assert_eq!(pf, 15);
         assert_eq!(off, 1);
+    }
+
+    #[test]
+    fn pinned_slot_is_not_recycled_until_last_unpin() {
+        let mut pool = PagefilePool::new();
+        // 3 total pages -> 2 usable slots: 1 and 2.
+        let pf = pool.add_pagefile(3, 3, 0).unwrap();
+        let (p0, off0) = pool.alloc_slot().unwrap();
+        assert_eq!((p0, off0), (pf, 1));
+
+        // Two concurrent page-in faults pin slot 1.
+        assert!(pool.pin_slot(pf, 1));
+        assert!(pool.pin_slot(pf, 1));
+
+        // Decommit or winning fault frees slot 1 while both reads are in flight.
+        assert!(pool.free_slot(pf, 1));
+        // Duplicate free while pending_free is rejected.
+        assert!(!pool.free_slot(pf, 1));
+        // Slot 1 MUST NOT be recycled; next allocation must pick slot 2.
+        assert_eq!(pool.alloc_slot(), Some((pf, 2)));
+        assert_eq!(pool.alloc_slot(), None);
+        assert_eq!(pool.stats().used_pages, 2);
+
+        // First unpin still leaves one reader active; slot 1 still held.
+        pool.unpin_slot(pf, 1);
+        assert_eq!(pool.alloc_slot(), None);
+        assert_eq!(pool.remove_pagefile(pf), Err(PagefileError::InUse));
+
+        // Second unpin finalizes the deferred free -> slot 1 is now reusable.
+        pool.unpin_slot(pf, 1);
+        assert_eq!(pool.stats().used_pages, 1);
+        assert_eq!(pool.alloc_slot(), Some((pf, 1)));
     }
 }
