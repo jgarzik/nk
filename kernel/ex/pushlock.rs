@@ -648,6 +648,205 @@ pub unsafe extern "C" fn ExReleaseAutoExpandPushLockShared(token: usize, _flags:
     unsafe { release(lock, pushlock::release_shared) };
 }
 
+/// Waiter entry for `ExBlockOnAddressPushLock` / `ExUnblockOnAddressPushLockEx`.
+/// Linked intrusively under `ADDR_WAITERS` so no heap allocation or free ever
+/// happens while holding `Rank::PushLock` (rank 215 > `Rank::Pool` 40).
+struct AddrWaitSlot {
+    addr: usize,
+    event: UnsafeCell<KEVENT>,
+    next: UnsafeCell<*const AddrWaitSlot>,
+}
+
+// SAFETY: `event` is initialized once before insertion into `ADDR_WAITERS` and
+// accessed only via `KeWaitForSingleObject` / `KeSetEvent` while `Arc` keeps
+// the slot alive; `next` is touched only under `ADDR_WAITERS` or exclusively
+// after unlinking.
+unsafe impl Sync for AddrWaitSlot {}
+// SAFETY: same as `Sync`; moving an `Arc<AddrWaitSlot>` across threads is safe.
+unsafe impl Send for AddrWaitSlot {}
+
+struct AddrWaitList {
+    head: *const AddrWaitSlot,
+}
+
+// SAFETY: all access is serialized by `ADDR_WAITERS`.
+unsafe impl Send for AddrWaitList {}
+
+static ADDR_WAITERS: SpinLock<AddrWaitList> = SpinLock::new(
+    Rank::PushLock,
+    AddrWaitList {
+        head: core::ptr::null(),
+    },
+);
+
+/// Compare `size` bytes (`1`, `2`, `4`, or `8`) at `a` and `b`.
+///
+/// # Safety
+/// `a` and `b` must be readable for `size` bytes.
+unsafe fn addr_bytes_equal(
+    a: *const core::ffi::c_void,
+    b: *const core::ffi::c_void,
+    size: usize,
+) -> bool {
+    // SAFETY: per the contract.
+    unsafe {
+        match size {
+            1 => a.cast::<u8>().read_unaligned() == b.cast::<u8>().read_unaligned(),
+            2 => a.cast::<u16>().read_unaligned() == b.cast::<u16>().read_unaligned(),
+            4 => a.cast::<u32>().read_unaligned() == b.cast::<u32>().read_unaligned(),
+            8 => a.cast::<u64>().read_unaligned() == b.cast::<u64>().read_unaligned(),
+            _ => false,
+        }
+    }
+}
+
+/// [`ExBlockOnAddressPushLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exblockonaddresspushlock):
+/// wait until `*address != *compare_address` or woken by
+/// [`ExUnblockOnAddressPushLockEx`] (`mup.sys`).
+///
+/// # Safety
+/// `address` and `compare_address` are readable for `address_size` bytes;
+/// `timeout` is null or points to a readable `i64`.
+pub unsafe extern "C" fn ExBlockOnAddressPushLock(
+    _lock: *mut EX_PUSH_LOCK,
+    address: *mut core::ffi::c_void,
+    compare_address: *mut core::ffi::c_void,
+    address_size: usize,
+    timeout: *const i64,
+) -> nk_ntabi::status::NTSTATUS {
+    use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_TIMEOUT};
+
+    if address.is_null() || compare_address.is_null() || !matches!(address_size, 1 | 2 | 4 | 8) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // SAFETY: initialize a notification event inside an `Arc` before acquiring
+    // `ADDR_WAITERS` so no allocation happens under `Rank::PushLock`.
+    let mut ev = unsafe { core::mem::zeroed::<KEVENT>() };
+    // SAFETY: local `KEVENT` initialized before moving into `Arc`.
+    unsafe {
+        wait::KeInitializeEvent(&raw mut ev, 0 /* NotificationEvent */, 0)
+    };
+    let slot = alloc::sync::Arc::new(AddrWaitSlot {
+        addr: address.addr(),
+        event: UnsafeCell::new(ev),
+        next: UnsafeCell::new(core::ptr::null()),
+    });
+    let list_ref = alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&slot));
+
+    let inserted = {
+        let mut list = ADDR_WAITERS.lock();
+        // SAFETY: checked non-null and valid `address_size` above.
+        let same = unsafe { addr_bytes_equal(address, compare_address, address_size) };
+        if same {
+            // SAFETY: `list_ref` is not yet in any list; `ADDR_WAITERS` is held.
+            unsafe { (*list_ref).next.get().write(list.head) };
+            list.head = list_ref;
+            true
+        } else {
+            false
+        }
+    };
+    if !inserted {
+        // SAFETY: `list_ref` was never linked; drop outside `ADDR_WAITERS`.
+        drop(unsafe { alloc::sync::Arc::from_raw(list_ref) });
+        return STATUS_SUCCESS;
+    }
+
+    // SAFETY: `slot` stays alive via `Arc` for the entire wait.
+    let st = unsafe { wait::KeWaitForSingleObject(slot.event.get().cast(), 0, 0, 0, timeout) };
+    let unlinked = {
+        let mut list = ADDR_WAITERS.lock();
+        let mut prev: *const AddrWaitSlot = core::ptr::null();
+        let mut cur = list.head;
+        let mut found = false;
+        while !cur.is_null() {
+            // SAFETY: every linked node holds an `Arc` ref under `ADDR_WAITERS`.
+            let next = unsafe { (*cur).next.get().read() };
+            if cur == list_ref {
+                if prev.is_null() {
+                    list.head = next;
+                } else {
+                    // SAFETY: `prev` is a live linked node under `ADDR_WAITERS`.
+                    unsafe { (*prev).next.get().write(next) };
+                }
+                // SAFETY: `cur` is unlinked under `ADDR_WAITERS`.
+                unsafe { (*cur).next.get().write(core::ptr::null()) };
+                found = true;
+                break;
+            }
+            prev = cur;
+            cur = next;
+        }
+        found
+    };
+    if unlinked {
+        // SAFETY: we reclaimed the list's `Arc` ref; drop outside the lock.
+        drop(unsafe { alloc::sync::Arc::from_raw(list_ref) });
+    }
+    if st == STATUS_TIMEOUT {
+        STATUS_TIMEOUT
+    } else {
+        STATUS_SUCCESS
+    }
+}
+
+/// [`ExUnblockOnAddressPushLockEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exunblockonaddresspushlockex):
+/// wake thread(s) blocked on `address` via [`ExBlockOnAddressPushLock`]
+/// (`mup.sys`). When bit 0 of `flags` is set, wakes one waiter; otherwise wakes
+/// all waiters on `address`.
+pub extern "C" fn ExUnblockOnAddressPushLockEx(
+    _lock: *mut EX_PUSH_LOCK,
+    address: *mut core::ffi::c_void,
+    flags: u32,
+) {
+    if address.is_null() {
+        return;
+    }
+    let key = address.addr();
+    let single = (flags & 1) != 0;
+    let mut taken_head: *const AddrWaitSlot = core::ptr::null();
+    {
+        let mut list = ADDR_WAITERS.lock();
+        let mut prev: *const AddrWaitSlot = core::ptr::null();
+        let mut cur = list.head;
+        while !cur.is_null() {
+            // SAFETY: every linked node holds an `Arc` ref under `ADDR_WAITERS`.
+            let next = unsafe { (*cur).next.get().read() };
+            // SAFETY: `cur` is live under `ADDR_WAITERS`.
+            let matches = unsafe { (*cur).addr == key };
+            if matches {
+                if prev.is_null() {
+                    list.head = next;
+                } else {
+                    // SAFETY: `prev` is live under `ADDR_WAITERS`.
+                    unsafe { (*prev).next.get().write(next) };
+                }
+                // SAFETY: detach `cur` onto local `taken_head` chain.
+                unsafe { (*cur).next.get().write(taken_head) };
+                taken_head = cur;
+                if single {
+                    break;
+                }
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
+    }
+    let mut cur = taken_head;
+    while !cur.is_null() {
+        // SAFETY: `cur` is exclusively owned by this chain via its `Arc` ref.
+        let next = unsafe { (*cur).next.get().read() };
+        // SAFETY: `KeSetEvent` runs outside `ADDR_WAITERS`; `cur` stays alive
+        // until `Arc::from_raw` drops it below.
+        unsafe { wait::KeSetEvent((*cur).event.get().cast(), 0, 0) };
+        // SAFETY: balances `Arc::into_raw` from `ExBlockOnAddressPushLock`.
+        drop(unsafe { alloc::sync::Arc::from_raw(cur) });
+        cur = next;
+    }
+}
+
 // ---- tests --------------------------------------------------------------
 
 use super::stress;
@@ -822,7 +1021,8 @@ pub fn words_test() -> Result<(), &'static str> {
         Ok(())
     })();
     KeLeaveCriticalRegion();
-    result
+    result?;
+    crate::selftest::mup::address_wait_unit_test()
 }
 
 /// This thread holds the lock one way and a helper wants it another.

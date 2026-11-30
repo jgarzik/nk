@@ -409,4 +409,8 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     ),
     export!(Implemented, rtl::RtlMapSecurityErrorToNtStatus),
     export!(Implemented, rtl::RtlCreateSystemVolumeInformationFolder),
+    export!(Implemented, rtl::ip::RtlIpv4StringToAddressExW),
+    export!(Implemented, rtl::ip::RtlIpv6StringToAddressExW),
+    export!(Implemented, rtl::prefix::RtlNextUnicodePrefix),
+    export!(Implemented, rtl::RtlUnicodeStringToInt64),
 ];

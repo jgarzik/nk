@@ -1866,3 +1866,23 @@ paths = [
 cmdline = "test=ps2.kbd"
 registry = ["storage", "kmdf", "serial", "i8042"]
 hotplug = true
+
+# Live unmodified Microsoft Multiple UNC Provider (mup.sys 10.0.19041.844):
+# verifies \Device\Mup creation, FsRtlRegisterMupCalls, and live open/close.
+
+[x86_64-mup]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/ex/pushlock.rs",
+    "kernel/fsrtl/mod.rs",
+    "kernel/ps/silo.rs",
+    "kernel/rtl/ip.rs",
+    "kernel/rtl/prefix.rs",
+    "kernel/rtl/mod.rs",
+    "kernel/selftest/mup.rs",
+    "fixtures/registry-mup.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=mup.load"
+registry = ["mup"]

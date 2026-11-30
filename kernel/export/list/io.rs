@@ -250,4 +250,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, io::controller::IoDeleteController),
     export!(Implemented, io::controller::IoAllocateController),
     export!(Implemented, io::controller::IoFreeController),
+    export!(Implemented, crate::ps::silo::IoGetSiloParameters),
 ];

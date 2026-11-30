@@ -240,4 +240,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, fsrtl::FsRtlGetCurrentProcessLoaderList),
     export!(Implemented, fsrtl::FsRtlIs32BitProcess),
     export!(Implemented, fsrtl::FsRtlSendModernAppTermination),
+    export!(Implemented, fsrtl::FsRtlRegisterMupCalls),
 ];

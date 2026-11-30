@@ -280,4 +280,6 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         Implemented,
         ex::pushlock::ExTryConvertPushLockSharedToExclusiveEx
     ),
+    export!(Implemented, ex::pushlock::ExBlockOnAddressPushLock),
+    export!(Implemented, ex::pushlock::ExUnblockOnAddressPushLockEx),
 ];

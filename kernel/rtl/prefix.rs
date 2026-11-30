@@ -134,6 +134,16 @@ impl Nodes for Driver {
     fn forget_enumeration(&mut self) {
         field!(self.0, LastNextEntry = core::ptr::null_mut());
     }
+    fn last_next(&self) -> Option<Entry> {
+        let p = field!(self.0, LastNextEntry);
+        (!p.is_null()).then_some(p)
+    }
+    fn set_last_next(&mut self, entry: Option<Entry>) {
+        field!(
+            self.0,
+            LastNextEntry = entry.unwrap_or(core::ptr::null_mut())
+        );
+    }
 }
 
 /// [`RtlInitializeUnicodePrefix`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlinitializeunicodeprefix):
@@ -196,4 +206,20 @@ pub unsafe extern "C" fn RtlRemoveUnicodePrefix(
 ) {
     // SAFETY: per the contract.
     prefix::remove(&mut unsafe { Driver::of(table) }, entry);
+}
+
+/// [`RtlNextUnicodePrefix`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlnextunicodeprefix):
+/// enumerate entries in `table` (`mup.sys`).
+///
+/// # Safety
+/// `table` is an initialized `UNICODE_PREFIX_TABLE` whose entries remain valid.
+pub unsafe extern "C" fn RtlNextUnicodePrefix(
+    table: *mut UNICODE_PREFIX_TABLE,
+    restart: u8,
+) -> *mut UNICODE_PREFIX_TABLE_ENTRY {
+    if table.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    prefix::next(&mut unsafe { Driver::of(table) }, restart != 0).unwrap_or(core::ptr::null_mut())
 }

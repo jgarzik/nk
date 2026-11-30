@@ -698,3 +698,23 @@ pub extern "C" fn FsRtlSendModernAppTermination(
     }
     nk_ntabi::status::STATUS_SUCCESS
 }
+
+/// Registered MUP callback table (`FsRtlRegisterMupCalls`, `mup.sys`).
+static MUP_CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Returns whether `mup.sys` has registered its UNC callback table.
+pub fn mup_calls_registered() -> bool {
+    MUP_CALLS.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// `FsRtlRegisterMupCalls`: register the Multiple UNC Provider dispatch table
+/// (`mup.sys`).
+pub extern "C" fn FsRtlRegisterMupCalls(
+    mup_calls: *const core::ffi::c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    if mup_calls.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    MUP_CALLS.store(mup_calls.addr(), core::sync::atomic::Ordering::Release);
+    nk_ntabi::status::STATUS_SUCCESS
+}

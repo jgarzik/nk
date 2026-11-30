@@ -41,6 +41,7 @@ mod library;
 mod loader;
 mod mmio;
 mod mslib;
+pub mod mup;
 mod mutex;
 mod neg;
 mod net_ndis;
@@ -235,6 +236,7 @@ pub static GROUPS: &[&[&Group]] = &[
     fat::GROUPS,
     ntfs::GROUPS,
     ramdisk::GROUPS,
+    mup::GROUPS,
     nkfs_mm::GROUPS,
     nkfs_cc::GROUPS,
     service::GROUPS,

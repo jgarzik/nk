@@ -383,6 +383,93 @@ pub fn parse_ipv6(units: &[u16]) -> Result<([u8; 16], usize), usize> {
     Ok((out, i))
 }
 
+/// Parse an unsigned 16-bit port number (decimal or `0x` hex) into big-endian
+/// network byte order, matching Windows `RtlIpv{4,6}StringToAddressExW`.
+fn parse_port_be(units: &[u16]) -> Option<u16> {
+    if units.is_empty() {
+        return None;
+    }
+    let (radix, digits) = if units.len() > 2
+        && units[0] == u16::from(b'0')
+        && (units[1] == u16::from(b'x') || units[1] == u16::from(b'X'))
+    {
+        (16u32, &units[2..])
+    } else {
+        (10u32, units)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &u in digits {
+        let d = match u {
+            0x30..=0x39 => u32::from(u - 0x30),
+            0x41..=0x46 if radix == 16 => u32::from(u - 0x41 + 10),
+            0x61..=0x66 if radix == 16 => u32::from(u - 0x61 + 10),
+            _ => return None,
+        };
+        val = val.checked_mul(radix)?.checked_add(d)?;
+        if val > u32::from(u16::MAX) {
+            return None;
+        }
+    }
+    Some((val as u16).to_be())
+}
+
+/// `RtlIpv4StringToAddressExW`: parse `a.b.c.d[:port]` into `(addr, port_be)`.
+pub fn parse_ipv4_ex(units: &[u16], strict: bool) -> Option<([u8; 4], u16)> {
+    let (addr, used) = parse_ipv4(units, strict).ok()?;
+    if used == units.len() {
+        return Some((addr, 0));
+    }
+    if units[used] == u16::from(b':') {
+        let port = parse_port_be(&units[used + 1..])?;
+        Some((addr, port))
+    } else {
+        None
+    }
+}
+
+/// `RtlIpv6StringToAddressExW`: parse `addr[%scope]` or `[addr[%scope]][:port]`
+/// into `(addr, scope_id, port_be)`.
+pub fn parse_ipv6_ex(units: &[u16]) -> Option<([u8; 16], u32, u16)> {
+    if units.is_empty() {
+        return None;
+    }
+    let bracketed = units[0] == u16::from(b'[');
+    let inner = if bracketed { &units[1..] } else { units };
+    let (addr, mut pos) = parse_ipv6(inner).ok()?;
+    let mut scope_id = 0u32;
+    if pos < inner.len() && inner[pos] == u16::from(b'%') {
+        pos += 1;
+        let start = pos;
+        while pos < inner.len() && (0x30..=0x39).contains(&inner[pos]) {
+            let d = u32::from(inner[pos] - 0x30);
+            scope_id = scope_id.checked_mul(10)?.checked_add(d)?;
+            pos += 1;
+        }
+        if pos == start {
+            return None;
+        }
+    }
+    let mut port = 0u16;
+    if bracketed {
+        if pos >= inner.len() || inner[pos] != u16::from(b']') {
+            return None;
+        }
+        pos += 1;
+        if pos < inner.len() {
+            if inner[pos] != u16::from(b':') {
+                return None;
+            }
+            port = parse_port_be(&inner[pos + 1..])?;
+        }
+    } else if pos != inner.len() {
+        return None;
+    }
+    Some((addr, scope_id, port))
+}
+
 /// `RtlHashUnicodeString` x65599 hash (`HASH_STRING_ALGORITHM_DEFAULT` /
 /// `HASH_STRING_ALGORITHM_X65599`).
 pub fn hash_unicode_x65599(units: impl Iterator<Item = u16>, case_insensitive: bool) -> u32 {
@@ -516,5 +603,44 @@ mod tests {
         let c = hash_unicode_x65599(w("tcpip").into_iter(), false);
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_ex_parse_ports_and_scopes() {
+        assert_eq!(
+            parse_ipv4_ex(&w("10.0.2.15"), true),
+            Some(([10, 0, 2, 15], 0))
+        );
+        assert_eq!(
+            parse_ipv4_ex(&w("10.0.2.15:8080"), true),
+            Some(([10, 0, 2, 15], 8080u16.to_be()))
+        );
+        assert_eq!(
+            parse_ipv4_ex(&w("10.0.2.15:0x1F90"), true),
+            Some(([10, 0, 2, 15], 8080u16.to_be()))
+        );
+        assert!(parse_ipv4_ex(&w("10.0.2.15:99999"), true).is_none());
+        assert!(parse_ipv4_ex(&w("10.0.2.15/24"), true).is_none());
+
+        let mut want6 = [0u8; 16];
+        want6[0] = 0xfe;
+        want6[1] = 0x80;
+        want6[15] = 1;
+        assert_eq!(parse_ipv6_ex(&w("fe80::1")), Some((want6, 0, 0)));
+        assert_eq!(parse_ipv6_ex(&w("fe80::1%7")), Some((want6, 7, 0)));
+        assert_eq!(
+            parse_ipv6_ex(&w("[fe80::1%7]:443")),
+            Some((want6, 7, 443u16.to_be()))
+        );
+        assert_eq!(
+            parse_ipv6_ex(&w("[::1]:53")),
+            Some((
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                0,
+                53u16.to_be()
+            ))
+        );
+        assert!(parse_ipv6_ex(&w("[fe80::1")).is_none());
+        assert!(parse_ipv6_ex(&w("fe80::1%")).is_none());
     }
 }

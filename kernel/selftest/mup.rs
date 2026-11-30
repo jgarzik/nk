@@ -1,0 +1,155 @@
+//! Live unmodified Microsoft Multiple UNC Provider (`mup.sys`) verification,
+//! plus kernel-level verification of `ExBlockOnAddressPushLock` /
+//! `ExUnblockOnAddressPushLockEx`, `FsRtlRegisterMupCalls`, and
+//! `RtlUnicodeStringToInt64`.
+
+use crate::ex::pushlock::{ExBlockOnAddressPushLock, ExUnblockOnAddressPushLockEx};
+use crate::io::file::{self, OpenRequest};
+use crate::ke::thread;
+use crate::ldr;
+use crate::ob::handle;
+use crate::test::{Group, Report};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+use nk_bootinfo::BootInfo;
+use nk_ntabi::io::UNICODE_STRING;
+use nk_ntabi::status::{STATUS_SUCCESS, STATUS_TIMEOUT};
+
+pub static GROUP: Group = Group {
+    names: &["mup.load"],
+    run,
+    manual: true,
+};
+
+pub static GROUPS: &[&Group] = &[&GROUP];
+
+/// Exercise `ExBlockOnAddressPushLock` / `ExUnblockOnAddressPushLockEx` and
+/// `RtlUnicodeStringToInt64` across both x86-64 and aarch64.
+pub fn address_wait_unit_test() -> Result<(), &'static str> {
+    static CELL: AtomicU32 = AtomicU32::new(1);
+    static WOKEN: AtomicU32 = AtomicU32::new(0);
+    CELL.store(1, Ordering::Release);
+    WOKEN.store(0, Ordering::Release);
+
+    // Non-matching compare returns immediately without blocking.
+    let mut cmp = 2u32;
+    let mut lock: nk_ntabi::ex::EX_PUSH_LOCK = 0;
+    // SAFETY: local pointers valid for 4 bytes.
+    let st = unsafe {
+        ExBlockOnAddressPushLock(
+            &raw mut lock,
+            (&raw const CELL).cast_mut().cast(),
+            (&raw mut cmp).cast(),
+            4,
+            core::ptr::null(),
+        )
+    };
+    if st != STATUS_SUCCESS {
+        return Err("ExBlockOnAddressPushLock did not return immediately on mismatch");
+    }
+
+    // Matching compare with short timeout times out cleanly.
+    cmp = 1;
+    let short_timeout = -50_000i64; // 5 ms
+    // SAFETY: local pointers valid for 4 bytes.
+    let st_to = unsafe {
+        ExBlockOnAddressPushLock(
+            &raw mut lock,
+            (&raw const CELL).cast_mut().cast(),
+            (&raw mut cmp).cast(),
+            4,
+            &raw const short_timeout,
+        )
+    };
+    if st_to != STATUS_TIMEOUT {
+        return Err("ExBlockOnAddressPushLock did not time out on matching value");
+    }
+
+    // Helper thread wakes waiter via `ExUnblockOnAddressPushLockEx`.
+    fn waiter(_: usize) {
+        let mut c = 1u32;
+        let mut l: nk_ntabi::ex::EX_PUSH_LOCK = 0;
+        // SAFETY: `CELL` is static and `c` is local to this thread.
+        let st = unsafe {
+            ExBlockOnAddressPushLock(
+                &raw mut l,
+                (&raw const CELL).cast_mut().cast(),
+                (&raw mut c).cast(),
+                4,
+                core::ptr::null(),
+            )
+        };
+        if st == STATUS_SUCCESS {
+            WOKEN.store(1, Ordering::Release);
+        }
+    }
+    let before_threads = thread::count();
+    thread::create(waiter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)
+        .map_err(|_| "failed to spawn address-wait thread")?;
+    for _ in 0..200 {
+        if WOKEN.load(Ordering::Acquire) != 0 {
+            break;
+        }
+        CELL.store(2, Ordering::Release);
+        ExUnblockOnAddressPushLockEx(&raw mut lock, (&raw const CELL).cast_mut().cast(), 0);
+        thread::yield_now();
+        crate::ke::time::stall(2_000);
+    }
+    thread::settle(before_threads);
+    if WOKEN.load(Ordering::Acquire) != 1 {
+        return Err("ExUnblockOnAddressPushLockEx did not wake blocked waiter");
+    }
+
+    // Check `RtlUnicodeStringToInt64` kernel export.
+    let wide: Vec<u16> = "0x1234abcd".encode_utf16().collect();
+    let us = UNICODE_STRING {
+        Length: (wide.len() * 2) as u16,
+        MaximumLength: (wide.len() * 2) as u16,
+        Buffer: wide.as_ptr().cast_mut(),
+    };
+    let mut out = 0i64;
+    let mut end = core::ptr::null();
+    // SAFETY: valid `UNICODE_STRING` and stack outputs.
+    let st_i64 = unsafe {
+        crate::rtl::RtlUnicodeStringToInt64(&raw const us, 0, &raw mut out, &raw mut end)
+    };
+    if st_i64 != STATUS_SUCCESS || out != 0x1234_ABCD || end.is_null() {
+        return Err("RtlUnicodeStringToInt64 returned wrong result");
+    }
+    Ok(())
+}
+
+fn exists(name: &str) -> bool {
+    let wide: Vec<u16> = name.encode_utf16().collect();
+    crate::ob::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty())
+}
+
+fn mup_live() -> Result<(), &'static str> {
+    address_wait_unit_test()?;
+
+    if !crate::io::service::running("Mup") {
+        return Err("Mup boot service is not running");
+    }
+    if !exists("\\Device\\Mup") {
+        return Err("mup.sys did not create \\Device\\Mup");
+    }
+    if !crate::fsrtl::mup_calls_registered() {
+        return Err("mup.sys did not register with FsRtlRegisterMupCalls");
+    }
+    // Open `\Device\Mup` directly to exercise live `IRP_MJ_CREATE` + `IRP_MJ_CLOSE`.
+    let (h, _) = file::open(&OpenRequest::new("\\Device\\Mup")).map_err(|st| {
+        kprintln!("mup: open \\Device\\Mup failed: {st:#x}");
+        "failed to open \\Device\\Mup"
+    })?;
+    handle::close(h);
+    Ok(())
+}
+
+fn run(r: &mut Report, _: &BootInfo) {
+    crate::test::keeps_what_it_started();
+    if ldr::boot_file("mup.sys").is_none() {
+        r.skip("mup.load", format_args!("module mup.sys not provided"));
+        return;
+    }
+    r.check("mup.load", mup_live);
+}

@@ -1209,6 +1209,45 @@ pub extern "C" fn RtlMapSecurityErrorToNtStatus(security_error: i32) -> NTSTATUS
     nk_rtl::doserror::map_security_error(security_error)
 }
 
+/// [`RtlUnicodeStringToInt64`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlunicodestringtoint64):
+/// parse a signed 64-bit integer from a counted UTF-16 string (`mup.sys`).
+///
+/// # Safety
+/// `string` points to a valid `UNICODE_STRING`; `value` is writable;
+/// `end_pointer` is null or writable.
+pub unsafe extern "C" fn RtlUnicodeStringToInt64(
+    string: *const UNICODE_STRING,
+    base: u32,
+    value: *mut i64,
+    end_pointer: *mut *const u16,
+) -> NTSTATUS {
+    if string.is_null() || value.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let us = unsafe { string.read_unaligned() };
+    // SAFETY: per the contract.
+    let units = unsafe { copy_unicode(string) };
+    match nk_rtl::convert::unicode_to_int64(&units, base) {
+        Some((v, consumed)) => {
+            // SAFETY: checked non-null.
+            unsafe {
+                value.write_unaligned(v);
+                if !end_pointer.is_null() {
+                    let end = if us.Buffer.is_null() {
+                        core::ptr::null()
+                    } else {
+                        us.Buffer.add(consumed)
+                    };
+                    end_pointer.write_unaligned(end);
+                }
+            }
+            STATUS_SUCCESS
+        }
+        None => STATUS_INVALID_PARAMETER,
+    }
+}
+
 /// [`RtlCreateSystemVolumeInformationFolder`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcreatesystemvolumeinformationfolder):
 /// create `<VolumeRootPath>\System Volume Information` with a `SYSTEM`-only
 /// `FILE_ALL_ACCESS` DACL and hidden/system attributes (`mountmgr.sys`).

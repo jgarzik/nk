@@ -210,6 +210,65 @@ pub unsafe extern "C" fn RtlIpv6StringToAddressW(
     }
 }
 
+/// [`RtlIpv4StringToAddressExW`](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlipv4stringtoaddressexw)
+/// (`mup.sys`).
+///
+/// # Safety
+/// `address_string` is NUL-terminated; `address` and `port` are writable.
+pub unsafe extern "C" fn RtlIpv4StringToAddressExW(
+    address_string: *const u16,
+    strict: u8,
+    address: *mut [u8; 4],
+    port: *mut u16,
+) -> NTSTATUS {
+    if address_string.is_null() || address.is_null() || port.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let (buf, len) = unsafe { scan_wstr(address_string) };
+    match ip::parse_ipv4_ex(&buf[..len], strict != 0) {
+        Some((bytes, p)) => {
+            // SAFETY: checked non-null.
+            unsafe {
+                address.write_unaligned(bytes);
+                port.write_unaligned(p);
+            }
+            STATUS_SUCCESS
+        }
+        None => STATUS_INVALID_PARAMETER,
+    }
+}
+
+/// [`RtlIpv6StringToAddressExW`](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlipv6stringtoaddressexw)
+/// (`mup.sys`).
+///
+/// # Safety
+/// `address_string` is NUL-terminated; `address`, `scope_id`, and `port` are writable.
+pub unsafe extern "C" fn RtlIpv6StringToAddressExW(
+    address_string: *const u16,
+    address: *mut [u8; 16],
+    scope_id: *mut u32,
+    port: *mut u16,
+) -> NTSTATUS {
+    if address_string.is_null() || address.is_null() || scope_id.is_null() || port.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let (buf, len) = unsafe { scan_wstr(address_string) };
+    match ip::parse_ipv6_ex(&buf[..len]) {
+        Some((bytes, scope, p)) => {
+            // SAFETY: checked non-null.
+            unsafe {
+                address.write_unaligned(bytes);
+                scope_id.write_unaligned(scope);
+                port.write_unaligned(p);
+            }
+            STATUS_SUCCESS
+        }
+        None => STATUS_INVALID_PARAMETER,
+    }
+}
+
 /// [`RtlHashUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlhashunicodestring):
 /// hash `string` using `HASH_STRING_ALGORITHM_DEFAULT` (0) or `X65599` (1).
 ///

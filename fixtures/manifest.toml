@@ -2451,3 +2451,12 @@ url = "https://msdl.microsoft.com/download/symbols/i8042prt.sys/515D28B121000/i8
 sha256 = "13e5e0adf3074d2bfea9beb9ee8298d7fa7d932f7dc4ab3fec7d4724ac9cd737"
 status = "microsoft-inbox"
 note = "i8042prt.sys 10.0.19041.1, i8042 PS/2 Keyboard and Mouse Port Driver"
+
+[[fixture]]
+name = "mup"
+arch = "x86_64"
+file = "mup.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/mup.sys/71933DBD26000/mup.sys"
+sha256 = "757e91d214b38d75819b8fe0e0d9d10e648660244cbea79c588c9e62cb71ac74"
+status = "microsoft-inbox"
+note = "mup.sys 10.0.19041.844, Multiple UNC Provider Driver"
