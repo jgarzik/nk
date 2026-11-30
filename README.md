@@ -1,8 +1,6 @@
 # NK
 
-**A clean-room Windows NT kernel and HAL written in stable Rust, targeting x86-64 and arm64.**
-
-NK replaces two binaries of Windows 10 — `ntoskrnl.exe` and `hal.dll` — plus a small UEFI loader (`nkload`), and nothing else. Everything above that line is unmodified Microsoft Windows 10 (2004–22H2, NT 10.0.19041–19045): inbox bus, storage, filesystem, USB, network, and graphics drivers, all the way up through `ntdll.dll`, `smss.exe`, `csrss.exe`, `win32k*.sys`, `conhost.exe`, and interactive `cmd.exe`.
+**`NK` (`nkkrnl.exe` + `nkload`) is a clean-room, MIT-licensed `#![no_std]` Rust Windows NT kernel and HAL for x86-64 and arm64** — built from scratch as a drop-in replacement for `ntoskrnl.exe` and `hal.dll`. Everything above the kernel boundary is unmodified Microsoft Windows 10 (2004–22H2, NT 10.0.19041–19045): inbox bus, storage, filesystem, USB, network, and graphics drivers, all the way up through `ntdll.dll`, `smss.exe`, `csrss.exe`, `win32k*.sys`, `conhost.exe`, and interactive `cmd.exe`.
 
 > **Design rule:** an unmodified Windows 10 kernel-mode driver cannot tell NK from Windows.
 
@@ -10,9 +8,11 @@ NK replaces two binaries of Windows 10 — `ntoskrnl.exe` and `hal.dll` — plus
 
 ## Why NK?
 
-Reimplementing a modern OS driver ecosystem from scratch is a multi-decade trap. Windows already separates its kernel/HAL from almost every hardware and protocol stack behind three major driver frameworks — **Storport** (SATA, NVMe, SAS, VirtIO), **KMDF** (USB, HID, modern peripherals), and **NDIS** (Ethernet, Wi-Fi, virtual NICs) — plus modular filesystems (`fastfat.sys`, `ntfs.sys`) and the Win32 subsystem (`win32k*.sys`, `condrv.sys`, `dxgkrnl.sys`).
-
-By implementing the exact NT kernel ABI — exports, calling conventions, documented *and* private structure layouts, IRQL/SMP semantics, and SEH unwinding — NK runs Microsoft's own unmodified drivers and user-mode binaries directly, with **zero Windows code committed or shipped** and **zero external Rust crates**.
+- **Clean-Room Build & Strict Provenance:** Written 100% from scratch under the MIT license — **zero Windows source code**, zero leaked or Windows Research Kernel (WRK) material, zero code translated or adapted from ReactOS, Wine, or GPL projects, and **zero Microsoft binaries committed or shipped**. Every interface is derived solely from Microsoft's published documentation, WDK headers and samples, public symbol metadata, and black-box behavioral observation of licensed binaries ([CONTRIBUTING.md](CONTRIBUTING.md#provenance)).
+- **Drop-In NT Kernel & HAL Compatibility:** Reimplementing a modern OS driver ecosystem from scratch is a multi-decade trap. Windows isolates almost every hardware and protocol stack behind **Storport** (SATA, NVMe, SAS, VirtIO), **KMDF** (USB, HID, modern peripherals), **NDIS** (Ethernet, Wi-Fi, virtual NICs), modular filesystems (`ntfs.sys`, `fastfat.sys`), and the Win32 subsystem (`win32k*.sys`, `condrv.sys`, `dxgkrnl.sys`). By matching the exact NT kernel ABI — exports, calling conventions, documented *and* private structure layouts, IRQL/SMP semantics, and SEH unwinding — NK runs Microsoft's own unmodified drivers and user-mode binaries directly.
+- **Pure `#![no_std]` Stable Rust, Zero External Crates:** Compiles with stable Rust and **zero third-party crate dependencies**, enforcing strict kernel hygiene: zero `static mut`, a `// SAFETY:` invariant on every `unsafe` block, compile-time ABI size/offset assertions, unwind-table verification, and explicit lock-rank ordering across IRQLs and SMP CPUs.
+- **Portable Core (`lib/`) & Dual-Architecture (`x86-64` / `arm64`):** Every state machine, binary format parser, and `#[repr(C)]` NT layout lives in pure `no_std` crates under `lib/` and is exhaustively unit-tested on the Linux host; all CPU-specific code is strictly isolated in `kernel/arch/{x86_64,aarch64}/`.
+- **Oracle-Verified Correctness ("No Fake Success"):** No export reports success for work it did not perform. Unimplemented imports trap loudly by name, ABI structs are asserted at compile time against public PDBs, and behaviors are diffed request-by-request against a real Windows 10 19045.2006 VM oracle and independent offline filesystem/registry checkers.
 
 ## Architecture at a Glance
 
@@ -49,10 +49,7 @@ flowchart TB
     BOOT -->|"ExitBootServices + BootInfo"| NK
 ```
 
-**Core architectural split:**
-- **Pure logic in `lib/`:** every algorithm, state machine, binary format parser, and `#[repr(C)]` NT layout lives in a `no_std` crate under `lib/` and is exhaustively unit-tested on the Linux host.
-- **Hardware & glue in `kernel/`:** `kernel/<part>/` wires `lib/` to real hardware, IRQLs, and driver memory; all CPU-specific code is strictly isolated in `kernel/arch/{x86_64,aarch64}/`.
-- **Windows-shaped at the boundary, Rust-native inside:** objects a driver can inspect match Windows 10 19045.2006 field offsets (checked against Microsoft PDBs and WDK probes); internal tables and algorithms are NK's own.
+**Windows-shaped at the boundary, Rust-native inside:** objects a driver can inspect match Windows 10 19045.2006 field offsets (checked against Microsoft PDBs and WDK probes); internal tables, locking, and algorithms are NK's own.
 
 ---
 
@@ -75,9 +72,15 @@ All components below run as **unmodified Microsoft Windows 10 x86-64 binaries** 
 
 ---
 
-## How Correctness Is Proven
+## Clean-Room Provenance & Verification
 
-NK avoids hand-waved compatibility claims ("no fake success"):
+NK is built as a strict clean-room implementation — compatible at the binary boundary, independent in everything behind it:
+
+- **Allowed inputs:** Microsoft's published documentation, WDK headers and driver samples, public PDB type/offset metadata, and black-box behavioral observation of binaries you are licensed to run.
+- **Strictly excluded:** leaked Windows source code, the Windows Research Kernel (WRK), and any code translated or adapted from ReactOS, Wine, or GPL-licensed projects.
+- **Zero Windows binaries in git:** this repository contains only original Rust, Python, and TOML source. Test runs fetch unmodified Windows fixtures on demand from Microsoft's public symbol server and verify SHA-256 digests against [fixtures/manifest.toml](fixtures/manifest.toml) (see [CONTRIBUTING.md](CONTRIBUTING.md#provenance)).
+
+Because a clean-room kernel lives or dies on behavioral fidelity, NK avoids hand-waved compatibility claims ("no fake success"):
 
 1. **Compile-time ABI verification:** every driver-visible struct in `lib/ntabi` carries `const` size and offset assertions verified against Microsoft's public PDB symbols and WDK ABI probes ([doc/ABI.md](doc/ABI.md)).
 2. **Real Windows 10 oracle:** native and kernel test suites replay identically on a reference Windows 10 19045.2006 VM and on NK, diffing transcripts request by request ([oracle/README.md](oracle/README.md)).
@@ -101,7 +104,24 @@ make run          # interactive serial console (Ctrl-A X to quit)
 make gate-fast    # fast pre-commit gate (fmt, clippy, unit tests, targeted boots)
 ```
 
-The first run fetches pinned test fixtures from Microsoft's symbol server and verifies their SHA-256 (`fixtures/manifest.toml`). No Windows binaries are committed to this repository.
+The first run fetches pinned test fixtures from Microsoft's symbol server and verifies their SHA-256 ([fixtures/manifest.toml](fixtures/manifest.toml)). No Windows binaries are committed to this repository.
+
+---
+
+## Repository Layout
+
+```text
+.
+├── boot/                     # nkload — UEFI loader (ACPI, GOP framebuffer, entropy, boot files)
+├── kernel/                   # nkkrnl.exe — NT kernel & HAL subsystems + kernel/arch/{x86_64,aarch64}
+├── lib/                      # Pure #![no_std] state machines, parsers & #[repr(C)] NT ABI layouts
+├── user/                     # Minimal native/Win32 test harnesses (nkt, nkcon, nkgui, nkwin, nkws)
+├── fixtures/                 # SHA-256 fixture manifest, driver corpus & test registry overlays
+├── oracle/                   # Real Windows 10 19045.2006 VM behavioral oracle & transcript differ
+├── ledger/                   # Machine-generated import compatibility ledger across Windows drivers
+├── tools/                    # QEMU test harness, scenario definitions, disk/hive builders & linters
+└── doc/                      # Architecture, locking, ABI, testing, roadmap & subsystem design docs
+```
 
 ---
 
