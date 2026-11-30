@@ -5,6 +5,7 @@
 pub mod atom;
 pub mod avl;
 pub mod bitmap;
+pub mod compress;
 pub mod counted;
 pub mod crt;
 pub mod feature;

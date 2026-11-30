@@ -204,6 +204,12 @@ pub const STATUS_OPLOCK_BREAK_IN_PROGRESS: NTSTATUS = 0x0000_0108;
 pub const STATUS_CANNOT_BREAK_OPLOCK: NTSTATUS = err(0xC000_0909);
 /// Oplock handle was closed while an oplock was held.
 pub const STATUS_OPLOCK_HANDLE_CLOSED: NTSTATUS = 0x0000_0216;
+/// The buffer passed to `RtlCompressBuffer` contained only zero bytes.
+pub const STATUS_BUFFER_ALL_ZEROS: NTSTATUS = 0x0000_0117;
+/// The compressed buffer is malformed or truncated.
+pub const STATUS_BAD_COMPRESSION_BUFFER: NTSTATUS = err(0xC000_0242);
+/// The requested compression format or engine is not supported.
+pub const STATUS_UNSUPPORTED_COMPRESSION: NTSTATUS = err(0xC000_025F);
 
 #[cfg(test)]
 mod tests {

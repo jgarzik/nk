@@ -1,0 +1,293 @@
+//! Kernel wrappers for NT runtime compression and decompression (`Rtl*Compress*`,
+//! `Rtl*Decompress*`), delegating to the pure `lib/rtl/compress.rs` engine.
+
+#![allow(non_snake_case)]
+
+use core::ffi::c_void;
+use nk_ntabi::status::{
+    NTSTATUS, STATUS_BAD_COMPRESSION_BUFFER, STATUS_BUFFER_ALL_ZEROS, STATUS_BUFFER_TOO_SMALL,
+    STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_SUCCESS, STATUS_UNSUPPORTED_COMPRESSION,
+};
+use nk_rtl::compress::{self, CompressError};
+
+fn map_err(e: CompressError) -> NTSTATUS {
+    match e {
+        CompressError::InvalidParameter => STATUS_INVALID_PARAMETER,
+        CompressError::UnsupportedCompression => STATUS_UNSUPPORTED_COMPRESSION,
+        CompressError::NotSupported => STATUS_NOT_SUPPORTED,
+        CompressError::BufferTooSmall => STATUS_BUFFER_TOO_SMALL,
+        CompressError::BadBuffer => STATUS_BAD_COMPRESSION_BUFFER,
+    }
+}
+
+/// `RtlGetCompressionWorkSpaceSize`: query required workspace sizes for a
+/// compression format and engine.
+///
+/// # Safety
+/// `compress_buffer_ws` and `compress_fragment_ws` must be valid writable pointers.
+pub unsafe extern "system" fn RtlGetCompressionWorkSpaceSize(
+    compression_format_and_engine: u16,
+    compress_buffer_ws: *mut u32,
+    compress_fragment_ws: *mut u32,
+) -> NTSTATUS {
+    match compress::workspace_size(compression_format_and_engine) {
+        Ok((buf_ws, frag_ws)) => {
+            if !compress_buffer_ws.is_null() {
+                // SAFETY: caller-provided writable pointer.
+                unsafe { compress_buffer_ws.write(buf_ws) };
+            }
+            if !compress_fragment_ws.is_null() {
+                // SAFETY: caller-provided writable pointer.
+                unsafe { compress_fragment_ws.write(frag_ws) };
+            }
+            STATUS_SUCCESS
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+/// `RtlCompressBuffer`: compress `uncompressed_buffer` into `compressed_buffer`.
+///
+/// # Safety
+/// Buffer pointers must be valid for their respective byte lengths, and
+/// `final_compressed_size` must be writable when non-null.
+pub unsafe extern "system" fn RtlCompressBuffer(
+    compression_format_and_engine: u16,
+    uncompressed_buffer: *const u8,
+    uncompressed_buffer_size: u32,
+    compressed_buffer: *mut u8,
+    compressed_buffer_size: u32,
+    uncompressed_chunk_size: u32,
+    final_compressed_size: *mut u32,
+    _work_space: *mut c_void,
+) -> NTSTATUS {
+    if (uncompressed_buffer_size > 0 && uncompressed_buffer.is_null())
+        || (compressed_buffer_size > 0 && compressed_buffer.is_null())
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let src = if uncompressed_buffer_size == 0 {
+        &[][..]
+    } else {
+        // SAFETY: caller supplied valid input buffer per NT ABI.
+        unsafe {
+            core::slice::from_raw_parts(uncompressed_buffer, uncompressed_buffer_size as usize)
+        }
+    };
+    let dst = if compressed_buffer_size == 0 {
+        &mut [][..]
+    } else {
+        // SAFETY: caller supplied valid output buffer per NT ABI.
+        unsafe {
+            core::slice::from_raw_parts_mut(compressed_buffer, compressed_buffer_size as usize)
+        }
+    };
+    match compress::compress_buffer(
+        compression_format_and_engine,
+        src,
+        dst,
+        uncompressed_chunk_size,
+    ) {
+        Ok(outcome) => {
+            if !final_compressed_size.is_null() {
+                // SAFETY: caller-provided writable pointer.
+                unsafe { final_compressed_size.write(outcome.written as u32) };
+            }
+            if outcome.all_zeros {
+                STATUS_BUFFER_ALL_ZEROS
+            } else {
+                STATUS_SUCCESS
+            }
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+/// `RtlDecompressBufferEx2`: decompress `compressed_buffer` into
+/// `uncompressed_buffer` with explicit chunk size and workspace.
+///
+/// # Safety
+/// Buffer pointers must be valid for their lengths and `final_uncompressed_size`
+/// must be writable when non-null.
+pub unsafe extern "system" fn RtlDecompressBufferEx2(
+    compression_format: u16,
+    uncompressed_buffer: *mut u8,
+    uncompressed_buffer_size: u32,
+    compressed_buffer: *const u8,
+    compressed_buffer_size: u32,
+    uncompressed_chunk_size: u32,
+    final_uncompressed_size: *mut u32,
+    _work_space: *mut c_void,
+) -> NTSTATUS {
+    if (uncompressed_buffer_size > 0 && uncompressed_buffer.is_null())
+        || (compressed_buffer_size > 0 && compressed_buffer.is_null())
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let src = if compressed_buffer_size == 0 {
+        &[][..]
+    } else {
+        // SAFETY: caller supplied valid compressed buffer.
+        unsafe { core::slice::from_raw_parts(compressed_buffer, compressed_buffer_size as usize) }
+    };
+    let dst = if uncompressed_buffer_size == 0 {
+        &mut [][..]
+    } else {
+        // SAFETY: caller supplied valid uncompressed output buffer.
+        unsafe {
+            core::slice::from_raw_parts_mut(uncompressed_buffer, uncompressed_buffer_size as usize)
+        }
+    };
+    match compress::decompress_buffer(compression_format, src, dst, uncompressed_chunk_size) {
+        Ok(written) => {
+            if !final_uncompressed_size.is_null() {
+                // SAFETY: caller-provided writable pointer.
+                unsafe { final_uncompressed_size.write(written as u32) };
+            }
+            STATUS_SUCCESS
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+/// `RtlDecompressBufferEx`: decompress using default chunk size.
+///
+/// # Safety
+/// Same as [`RtlDecompressBufferEx2`].
+pub unsafe extern "system" fn RtlDecompressBufferEx(
+    compression_format: u16,
+    uncompressed_buffer: *mut u8,
+    uncompressed_buffer_size: u32,
+    compressed_buffer: *const u8,
+    compressed_buffer_size: u32,
+    final_uncompressed_size: *mut u32,
+    work_space: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: delegates with the same caller pointers.
+    unsafe {
+        RtlDecompressBufferEx2(
+            compression_format,
+            uncompressed_buffer,
+            uncompressed_buffer_size,
+            compressed_buffer,
+            compressed_buffer_size,
+            compress::DEFAULT_CHUNK_SIZE as u32,
+            final_uncompressed_size,
+            work_space,
+        )
+    }
+}
+
+/// `RtlDecompressBuffer`: decompress without workspace argument.
+///
+/// # Safety
+/// Same as [`RtlDecompressBufferEx2`].
+pub unsafe extern "system" fn RtlDecompressBuffer(
+    compression_format: u16,
+    uncompressed_buffer: *mut u8,
+    uncompressed_buffer_size: u32,
+    compressed_buffer: *const u8,
+    compressed_buffer_size: u32,
+    final_uncompressed_size: *mut u32,
+) -> NTSTATUS {
+    // SAFETY: delegates with the same caller pointers.
+    unsafe {
+        RtlDecompressBufferEx2(
+            compression_format,
+            uncompressed_buffer,
+            uncompressed_buffer_size,
+            compressed_buffer,
+            compressed_buffer_size,
+            compress::DEFAULT_CHUNK_SIZE as u32,
+            final_uncompressed_size,
+            core::ptr::null_mut(),
+        )
+    }
+}
+
+/// `RtlDecompressFragmentEx`: decompress a sub-range starting at
+/// `fragment_offset` with an explicit chunk size.
+///
+/// # Safety
+/// Buffer pointers must be valid for their lengths and `final_uncompressed_size`
+/// must be writable when non-null.
+pub unsafe extern "system" fn RtlDecompressFragmentEx(
+    compression_format: u16,
+    uncompressed_fragment: *mut u8,
+    uncompressed_fragment_size: u32,
+    compressed_buffer: *const u8,
+    compressed_buffer_size: u32,
+    fragment_offset: u32,
+    uncompressed_chunk_size: u32,
+    final_uncompressed_size: *mut u32,
+    _work_space: *mut c_void,
+) -> NTSTATUS {
+    if (uncompressed_fragment_size > 0 && uncompressed_fragment.is_null())
+        || (compressed_buffer_size > 0 && compressed_buffer.is_null())
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let src = if compressed_buffer_size == 0 {
+        &[][..]
+    } else {
+        // SAFETY: caller supplied valid compressed buffer.
+        unsafe { core::slice::from_raw_parts(compressed_buffer, compressed_buffer_size as usize) }
+    };
+    let dst = if uncompressed_fragment_size == 0 {
+        &mut [][..]
+    } else {
+        // SAFETY: caller supplied valid fragment output buffer.
+        unsafe {
+            core::slice::from_raw_parts_mut(
+                uncompressed_fragment,
+                uncompressed_fragment_size as usize,
+            )
+        }
+    };
+    match compress::decompress_fragment(
+        compression_format,
+        src,
+        dst,
+        fragment_offset,
+        uncompressed_chunk_size,
+    ) {
+        Ok(written) => {
+            if !final_uncompressed_size.is_null() {
+                // SAFETY: caller-provided writable pointer.
+                unsafe { final_uncompressed_size.write(written as u32) };
+            }
+            STATUS_SUCCESS
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+/// `RtlDecompressFragment`: decompress a sub-range using default chunk size.
+///
+/// # Safety
+/// Same as [`RtlDecompressFragmentEx`].
+pub unsafe extern "system" fn RtlDecompressFragment(
+    compression_format: u16,
+    uncompressed_fragment: *mut u8,
+    uncompressed_fragment_size: u32,
+    compressed_buffer: *const u8,
+    compressed_buffer_size: u32,
+    fragment_offset: u32,
+    final_uncompressed_size: *mut u32,
+    work_space: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: delegates with the same caller pointers.
+    unsafe {
+        RtlDecompressFragmentEx(
+            compression_format,
+            uncompressed_fragment,
+            uncompressed_fragment_size,
+            compressed_buffer,
+            compressed_buffer_size,
+            fragment_offset,
+            compress::DEFAULT_CHUNK_SIZE as u32,
+            final_uncompressed_size,
+            work_space,
+        )
+    }
+}

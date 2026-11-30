@@ -17,6 +17,7 @@ pub mod atom;
 pub mod avl;
 pub mod bitmap;
 pub mod codepage;
+pub mod compress;
 pub mod convert;
 pub mod counted;
 pub mod crt;

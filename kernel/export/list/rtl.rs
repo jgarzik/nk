@@ -379,4 +379,11 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::bitmap::RtlIntersectBitMapsEx),
     export!(Implemented, rtl::bitmap::RtlAreBitsClearEx),
     export!(Implemented, rtl::bitmap::RtlFindSetBitsEx),
+    export!(Implemented, rtl::compress::RtlGetCompressionWorkSpaceSize),
+    export!(Implemented, rtl::compress::RtlCompressBuffer),
+    export!(Implemented, rtl::compress::RtlDecompressBuffer),
+    export!(Implemented, rtl::compress::RtlDecompressBufferEx),
+    export!(Implemented, rtl::compress::RtlDecompressBufferEx2),
+    export!(Implemented, rtl::compress::RtlDecompressFragment),
+    export!(Implemented, rtl::compress::RtlDecompressFragmentEx),
 ];
