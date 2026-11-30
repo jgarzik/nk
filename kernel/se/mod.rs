@@ -1205,46 +1205,47 @@ pub unsafe extern "C" fn RtlFindAceByType(
     core::ptr::null_mut()
 }
 
-/// `RtlOwnerAcesPresent`: return `1` if `sd`'s DACL contains an ACE whose SID
-/// is `OWNER_RIGHTS` (`S-1-3-4`), else `0`.
+/// `RtlOwnerAcesPresent`: return `1` if `acl` contains a non-inherit-only ACE
+/// whose SID is `OWNER_RIGHTS` (`S-1-3-4`), else `0`.
 ///
 /// # Safety
-/// `sd` is null or points to a valid security descriptor.
-pub unsafe extern "C" fn RtlOwnerAcesPresent(sd: *const c_void) -> u8 {
+/// `acl` is null or points to a valid `ACL`.
+pub unsafe extern "C" fn RtlOwnerAcesPresent(acl: *const u8) -> u8 {
     // S-1-3-4 (Creator Authority 3, SubAuthority 4 = Owner Rights).
     const OWNER_RIGHTS_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
-    if sd.is_null() {
+    const INHERIT_ONLY_ACE: u8 = 0x08;
+    if acl.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    let Some(copies) = (unsafe { Copies::of(sd.cast()) }) else {
-        return 0;
-    };
-    let Some(dacl) = copies.parts().dacl else {
-        return 0;
-    };
-    if dacl.len() < 8 {
-        return 0;
-    }
-    let ace_count = usize::from(u16::from_le_bytes([dacl[4], dacl[5]]));
-    let mut off = 8usize;
-    for _ in 0..ace_count {
-        if off + 4 > dacl.len() {
-            break;
+    // SAFETY: per the contract, `acl` starts with an 8-byte `ACL` header.
+    unsafe {
+        let acl_size = usize::from(acl.add(2).cast::<u16>().read_unaligned());
+        let ace_count = usize::from(acl.add(4).cast::<u16>().read_unaligned());
+        if acl_size < 8 {
+            return 0;
         }
-        let ace_type = dacl[off];
-        let ace_size = usize::from(u16::from_le_bytes([dacl[off + 2], dacl[off + 3]]));
-        if ace_size < 4 || off + ace_size > dacl.len() {
-            break;
-        }
-        // Standard ACE types (0..=3) store the SID at offset +8.
-        if ace_type <= 3 && ace_size >= 8 + OWNER_RIGHTS_SID.len() {
-            let sid = &dacl[off + 8..off + 8 + OWNER_RIGHTS_SID.len()];
-            if sid == OWNER_RIGHTS_SID {
-                return 1;
+        let mut off = 8usize;
+        for _ in 0..ace_count {
+            if off + 4 > acl_size {
+                break;
             }
+            let ace_type = acl.add(off).read();
+            let ace_flags = acl.add(off + 1).read();
+            let ace_size = usize::from(acl.add(off + 2).cast::<u16>().read_unaligned());
+            if ace_size < 4 || off + ace_size > acl_size {
+                break;
+            }
+            if (ace_flags & INHERIT_ONLY_ACE) == 0
+                && ace_type <= 3
+                && ace_size >= 8 + OWNER_RIGHTS_SID.len()
+            {
+                let sid = core::slice::from_raw_parts(acl.add(off + 8), OWNER_RIGHTS_SID.len());
+                if sid == OWNER_RIGHTS_SID {
+                    return 1;
+                }
+            }
+            off += ace_size;
         }
-        off += ace_size;
     }
     0
 }
@@ -1287,27 +1288,39 @@ pub unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
             return 0;
         }
         let cur_bytes = core::slice::from_raw_parts(cur.cast::<u8>(), sd_length as usize);
-        if cur_bytes == canonical.as_slice() {
+        let changed = cur_bytes != canonical.as_slice();
+        if check_only != 0 {
+            return u8::from(changed);
+        }
+        let caller_buf = if !new_sd.is_null() {
+            new_sd.read_unaligned()
+        } else {
+            core::ptr::null_mut()
+        };
+        if !caller_buf.is_null() {
+            // Windows populates a caller-supplied `*new_sd` buffer even when
+            // the input descriptor is already in canonical layout.
+            caller_buf
+                .cast::<u8>()
+                .copy_from_nonoverlapping(canonical.as_ptr(), canonical_len);
+            if changed && !new_sd_length.is_null() {
+                new_sd_length.write_unaligned(canonical_len as u32);
+            }
+            return u8::from(changed);
+        }
+        if !changed {
             return 0;
         }
-        if check_only != 0 {
-            return 1;
+        let block = pool::alloc(canonical_len, TAG);
+        if block.is_null() {
+            return 0;
         }
-        let dst = if !new_sd.is_null() && !new_sd.read_unaligned().is_null() {
-            new_sd.read_unaligned().cast::<u8>()
-        } else {
-            let block = pool::alloc(canonical_len, TAG);
-            if block.is_null() {
-                return 0;
-            }
-            block
-        };
-        dst.copy_from_nonoverlapping(canonical.as_ptr(), canonical_len);
+        block.copy_from_nonoverlapping(canonical.as_ptr(), canonical_len);
         if !new_sd.is_null() {
-            new_sd.write_unaligned(dst.cast());
+            new_sd.write_unaligned(block.cast());
         } else {
             pool::ExFreePoolWithTag(cur, 0);
-            sd.write_unaligned(dst.cast());
+            sd.write_unaligned(block.cast());
         }
         if !new_sd_length.is_null() {
             new_sd_length.write_unaligned(canonical_len as u32);

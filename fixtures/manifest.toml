@@ -399,6 +399,15 @@ status = "microsoft-inbox"
 note = "clfs.sys 10.0.19041.2006, the Common Log File System (CLFS) boot driver used by KTM and transactional filesystems"
 
 [[fixture]]
+name = "ntfs"
+arch = "x86_64"
+file = "ntfs.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/ntfs.sys/0635DCD22d7000/ntfs.sys"
+sha256 = "988d805c1e03f2d868d9bb9defae7bfee2b23d3df4602ec54707fe84b9afe3a6"
+status = "microsoft-inbox"
+note = "ntfs.sys 10.0.19041.1949, Microsoft's NTFS file system driver"
+
+[[fixture]]
 name = "ksecdd"
 arch = "x86_64"
 file = "ksecdd.x64.sys"

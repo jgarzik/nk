@@ -1,0 +1,14 @@
+# Registry content for Microsoft's NTFS file system driver (`ntfs.sys`),
+# laid over the SYSTEM hive alongside storage, volumes, mount, crypto, and
+# clfs (`registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]`).
+
+key ControlSet001\Services\Ntfs
+value ImagePath expand_sz System32\drivers\ntfs.sys
+value Type dword 2
+value Start dword 0
+value ErrorControl dword 1
+value Group sz "Boot File System"
+
+key ControlSet001\Control\FileSystem
+value NtfsDisableLastAccessUpdate dword 1
+value NtfsDisable8dot3NameCreation dword 2

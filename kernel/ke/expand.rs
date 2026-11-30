@@ -160,7 +160,7 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     let forced = size == KERNEL_STACK_SIZE as usize || size == FILE_SYSTEM_SIZE;
-    if !forced && room >= size {
+    if !forced && room >= size.saturating_add(0x2000) {
         // SAFETY: per the contract.
         unsafe { routine(parameter) };
         return STATUS_SUCCESS;

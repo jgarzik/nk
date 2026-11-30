@@ -2787,17 +2787,35 @@ pub fn query_ea_as(
             mode,
             Needs::All(0),
             |_, irp, _| {
-                (*irp::next_location(irp)).Flags = sl_flags;
+                let next = irp::next_location(irp);
+                (*next).Flags = sl_flags;
                 if mode != KERNEL_MODE {
                     probe_write(output)?;
                 }
-                system_buffer(irp, Buffer::NONE, output.len).map(|()| {
+                let dev_flags = (*(*next).DeviceObject).Flags;
+                if dev_flags & DO_BUFFERED_IO != 0 {
+                    system_buffer(irp, Buffer::NONE, output.len).map(|()| {
+                        if output.len != 0 {
+                            (*irp).Flags |= IRP_INPUT_OPERATION;
+                            (*irp).UserBuffer = output.ptr().cast();
+                            irp::set_requestor_room(irp, output.len);
+                        }
+                    })
+                } else if dev_flags & DO_DIRECT_IO != 0 {
                     if output.len != 0 {
-                        (*irp).Flags |= IRP_INPUT_OPERATION;
-                        (*irp).UserBuffer = output.ptr().cast();
-                        irp::set_requestor_room(irp, output.len);
+                        let described =
+                            mdl::IoAllocateMdl(output.ptr().cast(), output.len as u32, 0, 0, irp);
+                        if described.is_null() {
+                            return Err(IoError::NoMemory);
+                        }
+                        mdl::probe_and_lock(described, mode, IO_WRITE_ACCESS)
+                            .map_err(IoError::Refused)?;
                     }
-                })
+                    Ok(())
+                } else {
+                    (*irp).UserBuffer = output.ptr().cast();
+                    Ok(())
+                }
             },
         )
     };
@@ -2819,7 +2837,27 @@ pub fn set_ea_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, I
             |_| [u64::from(input.len as u32), 0, 0, 0],
             mode,
             Needs::All(0),
-            |_, irp, _| system_buffer(irp, input, input.len),
+            |_, irp, _| {
+                let next = irp::next_location(irp);
+                let dev_flags = (*(*next).DeviceObject).Flags;
+                if dev_flags & DO_BUFFERED_IO != 0 {
+                    system_buffer(irp, input, input.len)
+                } else if dev_flags & DO_DIRECT_IO != 0 {
+                    if input.len != 0 {
+                        let described =
+                            mdl::IoAllocateMdl(input.ptr().cast(), input.len as u32, 0, 0, irp);
+                        if described.is_null() {
+                            return Err(IoError::NoMemory);
+                        }
+                        mdl::probe_and_lock(described, KERNEL_MODE, IO_READ_ACCESS)
+                            .map_err(IoError::Refused)?;
+                    }
+                    Ok(())
+                } else {
+                    (*irp).UserBuffer = input.ptr().cast();
+                    Ok(())
+                }
+            },
         )
     };
     refused(pending.and_then(Pending::wait))
@@ -2862,17 +2900,35 @@ pub fn query_quota_as(
             mode,
             Needs::All(0),
             |_, irp, _| {
-                (*irp::next_location(irp)).Flags = sl_flags;
+                let next = irp::next_location(irp);
+                (*next).Flags = sl_flags;
                 if mode != KERNEL_MODE {
                     probe_write(output)?;
                 }
-                system_buffer(irp, Buffer::NONE, output.len).map(|()| {
+                let dev_flags = (*(*next).DeviceObject).Flags;
+                if dev_flags & DO_BUFFERED_IO != 0 {
+                    system_buffer(irp, Buffer::NONE, output.len).map(|()| {
+                        if output.len != 0 {
+                            (*irp).Flags |= IRP_INPUT_OPERATION;
+                            (*irp).UserBuffer = output.ptr().cast();
+                            irp::set_requestor_room(irp, output.len);
+                        }
+                    })
+                } else if dev_flags & DO_DIRECT_IO != 0 {
                     if output.len != 0 {
-                        (*irp).Flags |= IRP_INPUT_OPERATION;
-                        (*irp).UserBuffer = output.ptr().cast();
-                        irp::set_requestor_room(irp, output.len);
+                        let described =
+                            mdl::IoAllocateMdl(output.ptr().cast(), output.len as u32, 0, 0, irp);
+                        if described.is_null() {
+                            return Err(IoError::NoMemory);
+                        }
+                        mdl::probe_and_lock(described, mode, IO_WRITE_ACCESS)
+                            .map_err(IoError::Refused)?;
                     }
-                })
+                    Ok(())
+                } else {
+                    (*irp).UserBuffer = output.ptr().cast();
+                    Ok(())
+                }
             },
         )
     };
@@ -2894,7 +2950,27 @@ pub fn set_quota_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult
             |_| [u64::from(input.len as u32), 0, 0, 0],
             mode,
             Needs::All(0),
-            |_, irp, _| system_buffer(irp, input, input.len),
+            |_, irp, _| {
+                let next = irp::next_location(irp);
+                let dev_flags = (*(*next).DeviceObject).Flags;
+                if dev_flags & DO_BUFFERED_IO != 0 {
+                    system_buffer(irp, input, input.len)
+                } else if dev_flags & DO_DIRECT_IO != 0 {
+                    if input.len != 0 {
+                        let described =
+                            mdl::IoAllocateMdl(input.ptr().cast(), input.len as u32, 0, 0, irp);
+                        if described.is_null() {
+                            return Err(IoError::NoMemory);
+                        }
+                        mdl::probe_and_lock(described, KERNEL_MODE, IO_READ_ACCESS)
+                            .map_err(IoError::Refused)?;
+                    }
+                    Ok(())
+                } else {
+                    (*irp).UserBuffer = input.ptr().cast();
+                    Ok(())
+                }
+            },
         )
     };
     refused(pending.and_then(Pending::wait))

@@ -3,10 +3,13 @@
 //! The registry lives in memory and changes there: drivers and NK set
 //! and delete values and make and delete keys. A driver that watches a
 //! key (`nk_cm::notify`) is told once, by the change that meets its
-//! watch; the watch ends, untold, when the handle it was made through
-//! is closed. Telling is what the kernel-mode form of the routine asks
-//! for: the status block is written, the event set, the caller's work
-//! item queued.
+//! watch; the watch ends when the handle it was made through is closed.
+//! For asynchronous kernel-mode watches (`PostAsyncKernel`), Windows
+//! signals the event and queues the caller's work item without storing
+//! or asynchronously writing `IoStatusBlock` (drivers like `ntfs.sys`
+//! pass a stack-allocated `IO_STATUS_BLOCK` and return on
+//! `STATUS_PENDING`). Synchronous watches (`asynchronous == 0`) write
+//! `IoStatusBlock` before returning.
 
 #![allow(non_snake_case)]
 
@@ -105,11 +108,13 @@ unsafe fn tell(telling: Telling, status: NTSTATUS) {
             sync.status.store(status, Ordering::Release);
         }
         if telling.status_block != 0 {
-            core::ptr::with_exposed_provenance_mut::<IO_STATUS_BLOCK>(telling.status_block)
-                .write_unaligned(IO_STATUS_BLOCK {
-                    Status: status,
-                    Information: 0,
-                });
+            let iosb = IO_STATUS_BLOCK {
+                Status: status,
+                Information: 0,
+            };
+            let ptr =
+                core::ptr::with_exposed_provenance_mut::<IO_STATUS_BLOCK>(telling.status_block);
+            let _ = crate::svc::capture::write(ptr, iosb, nk_ntabi::io::USER_MODE);
         }
         if telling.event != 0 {
             let event = core::ptr::with_exposed_provenance_mut::<u8>(telling.event);
@@ -206,13 +211,15 @@ pub unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut 
 
 /// [`ZwNotifyChangeKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwnotifychangekey):
 /// ask to be told of the next change to a key, or to the keys below it
-/// too. NK has the form a kernel-mode caller uses, asynchronous: the
-/// routine returns `STATUS_PENDING`, and when a change of a kind in
-/// `filter` is made the status block is given `STATUS_NOTIFY_ENUM_DIR`,
-/// the event is set, and the work item `work_item` is queued on the
-/// queue `queue`; any of the three may be absent. The watch is met
-/// once. Closing the handle ends it, telling the same way with
-/// `STATUS_NOTIFY_CLEANUP`.
+/// too.
+///
+/// For asynchronous kernel-mode callers (`PreviousMode == KernelMode`
+/// and `asynchronous != 0`, matching Windows `PostAsyncKernel`), the
+/// routine returns `STATUS_PENDING` and does **not** retain or
+/// asynchronously write `status_block`; when a matching change occurs
+/// or the handle is closed, `event` is signalled and `work_item` is
+/// queued on `queue`. Synchronous calls (`asynchronous == 0`) block
+/// until signalled and write `status_block` before returning.
 ///
 /// The changes seen are those made through `ZwSetValueKey`,
 /// `ZwDeleteValueKey` (last set), `ZwCreateKey` and `ZwDeleteKey` (a
@@ -225,12 +232,9 @@ pub unsafe extern "C" fn CmUnregisterMachineHiveLoadedNotification(handle: *mut 
 /// | a handle that is not a key's, or an event handle that is not an event's | what the handle look-up says |
 /// | no memory | `STATUS_INSUFFICIENT_RESOURCES` |
 ///
-/// A synchronous request, which waits for the change, stops the system
-/// by name.
-///
 /// # Safety
-/// `status_block` and `work_item` are null or stay valid until the
-/// watcher is told.
+/// `work_item` is null or stays valid until the watcher is told; for
+/// synchronous or user-mode calls `status_block` is null or writable.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn NtNotifyChangeKey(
     key_handle: *mut c_void,
@@ -312,15 +316,32 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
         }
         return final_status;
     }
+    // On Windows (`CM_ASYNC_KERNEL_POST_BLOCK` / `PostAsyncKernel`),
+    // asynchronous kernel-mode `ZwNotifyChangeKey` never stores or
+    // asynchronously writes `IoStatusBlock` — callers such as `ntfs.sys`
+    // pass a stack-local `IO_STATUS_BLOCK` and return on `STATUS_PENDING`.
+    // Conversely, user-mode async callers pass an APC routine rather than a
+    // kernel `WORK_QUEUE_ITEM`.
+    let is_user = crate::svc::capture::is_user(mode);
+    let async_status_block = if is_user {
+        status_block.expose_provenance()
+    } else {
+        0
+    };
+    let async_work_item = if is_user {
+        0
+    } else {
+        work_item.expose_provenance()
+    };
     let watch = Watch {
         key: held.key().index(),
         owner: held.body().addr(),
         filter,
         subtree: watch_tree != 0,
         what: Telling {
-            status_block: status_block.expose_provenance(),
+            status_block: async_status_block,
             event: event.expose_provenance(),
-            work_item: work_item.expose_provenance(),
+            work_item: async_work_item,
             // A `WORK_QUEUE_TYPE`, passed in a pointer's place.
             queue: queue.addr() as u32,
             sync: None,

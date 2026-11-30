@@ -1736,3 +1736,83 @@ no_i8042 = true
 vga = "std"
 hotplug = true
 memory = "1536M"
+
+# Live unmodified Microsoft NTFS (ntfs.sys 10.0.19041.1949) scenarios.
+
+[x86_64-ntfs-read]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cc/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/mm/",
+    "kernel/rtl/",
+    "kernel/se/",
+    "kernel/tm/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.read"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-unchanged"
+
+[x86_64-ntfs-write]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cc/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/mm/",
+    "kernel/rtl/",
+    "kernel/se/",
+    "kernel/tm/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.write"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-written"
+
+[x86_64-ntfs-recovery]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cc/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/tm/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.recovery"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-recovery"
+
+[x86_64-ntfs-pagefile]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/mm/",
+    "kernel/cc/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.pagefile"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-pagefile"

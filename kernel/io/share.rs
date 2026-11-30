@@ -220,7 +220,11 @@ pub unsafe extern "C" fn IoCheckLinkShareAccess(
         if !open.counts() && !force {
             return STATUS_SUCCESS;
         }
-        let mut c = read(counts);
+        let mut c = if counts.is_null() {
+            Counts::default()
+        } else {
+            read(counts)
+        };
         let mut lc = if link_counts.is_null() {
             None
         } else {
@@ -230,8 +234,10 @@ pub unsafe extern "C" fn IoCheckLinkShareAccess(
             return STATUS_SHARING_VIOLATION;
         }
         if (flags & share::IO_SHARE_ACCESS_UPDATE) != 0 && open.counts() {
-            share::add(&open, &mut c);
-            write(counts, c);
+            if !counts.is_null() {
+                share::add(&open, &mut c);
+                write(counts, c);
+            }
             if let Some(ref mut l) = lc {
                 share::add_link(&open, l, flags);
                 write_link(link_counts, *l);
@@ -266,8 +272,12 @@ pub unsafe extern "C" fn IoSetLinkShareAccess(
     }
     // SAFETY: per the contract.
     unsafe {
-        set_fields(file, &open);
-        write(counts, c);
+        if !file.is_null() {
+            set_fields(file, &open);
+        }
+        if !counts.is_null() {
+            write(counts, c);
+        }
         if !link_counts.is_null() {
             write_link(link_counts, l);
         }
@@ -278,7 +288,7 @@ pub unsafe extern "C" fn IoSetLinkShareAccess(
 /// add `file`'s recorded share access to `counts` and optional `link_counts`.
 ///
 /// # Safety
-/// `file` and `counts` are live; `link_counts` is null or live.
+/// `file` is live; `counts` and `link_counts` are null or live.
 pub unsafe extern "C" fn IoUpdateLinkShareAccessEx(
     file: *mut FILE_OBJECT,
     counts: *mut SHARE_ACCESS,
@@ -289,9 +299,11 @@ pub unsafe extern "C" fn IoUpdateLinkShareAccessEx(
     unsafe {
         let open = open_of(file);
         if open.counts() {
-            let mut c = read(counts);
-            share::add(&open, &mut c);
-            write(counts, c);
+            if !counts.is_null() {
+                let mut c = read(counts);
+                share::add(&open, &mut c);
+                write(counts, c);
+            }
             if !link_counts.is_null() {
                 let mut l = read_link(link_counts);
                 share::add_link(&open, &mut l, flags);
@@ -305,7 +317,7 @@ pub unsafe extern "C" fn IoUpdateLinkShareAccessEx(
 /// remove `file`'s recorded share access from `counts` and optional `link_counts`.
 ///
 /// # Safety
-/// `file` and `counts` are live; `link_counts` is null or live.
+/// `file` is live; `counts` and `link_counts` are null or live.
 pub unsafe extern "C" fn IoRemoveLinkShareAccessEx(
     file: *mut FILE_OBJECT,
     counts: *mut SHARE_ACCESS,
@@ -316,9 +328,11 @@ pub unsafe extern "C" fn IoRemoveLinkShareAccessEx(
     unsafe {
         let open = open_of(file);
         if open.counts() {
-            let mut c = read(counts);
-            share::remove(&open, &mut c);
-            write(counts, c);
+            if !counts.is_null() {
+                let mut c = read(counts);
+                share::remove(&open, &mut c);
+                write(counts, c);
+            }
             if !link_counts.is_null() {
                 let mut l = read_link(link_counts);
                 share::remove_link(&open, &mut l, flags);

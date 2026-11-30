@@ -232,6 +232,10 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
     };
     let page = PAGE_SIZE as u64;
     let mut left = budget.unwrap_or(u64::MAX);
+    // Windows `CcFlushCachePriv` sets `MM_FLUSH_ACQUIRE_FILE` only for
+    // synchronous flushes (`budget.is_none()`). A lazy-writer flush already
+    // acquired the file via `AcquireForLazyWrite`.
+    let acquire = budget.is_none().then_some(CC_FLUSH);
     loop {
         // Pinned runs.
         let mut from = start;
@@ -253,8 +257,7 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
             if run.max_lsn != 0 {
                 scm.flush_log_to_lsn(run.max_lsn);
             }
-            let written =
-                flush::flush_section(scm.sop, Some((run.offset, run.length)), Some(CC_FLUSH));
+            let written = flush::flush_section(scm.sop, Some((run.offset, run.length)), acquire);
             trace(format_args!(
                 "write pinned {:p} {:#x}+{:#x}: {:#x}",
                 core::ptr::from_ref(scm),
@@ -308,7 +311,7 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
             let written = flush::flush_section(
                 scm.sop,
                 Some((run.page * page, (run.pages * page) as u32)),
-                Some(CC_FLUSH),
+                acquire,
             );
             trace(format_args!(
                 "write {:p} {:#x}+{:#x}: {:#x}",

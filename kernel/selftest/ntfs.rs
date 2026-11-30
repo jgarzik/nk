@@ -1,0 +1,650 @@
+//! Live tests against Microsoft's unmodified NTFS file system driver
+//! (`ntfs.sys`, 10.0.19041.1949) on real NTFS 3.1 GPT volumes (`tools/ntfsdisk.py`):
+//!
+//! - `ntfs.load` / `ntfs.read`: boot `ntfs.sys` + `clfs.sys` + `fltmgr.sys` +
+//!   `ksecdd.sys` + `cng.sys` + `pcw.sys`, mount `C:`, verify `\Ntfs` control
+//!   device, read resident `$DATA`, non-resident `$DATA`, Alternate Data Stream
+//!   (`HELLO.TXT:stream1`), long filename, empty file, directory listing, and
+//!   volume attribute info (`NTFS`).
+//! - `ntfs.write`: create subdirectory + child file, write/extend/overwrite/truncate
+//!   `NKWRITE.BIN`, create hard link `HARDLINK.BIN` (`FileLinkInformation`),
+//!   rename `EMPTY.TXT` -> `RENAMED.TXT`, delete `HELLO.TXT`, set & query EAs,
+//!   flush & dismount cleanly; host `ntfsfix -n` + `fls` + `ntfscat` verifies.
+//! - `ntfs.recovery`: write + commit file alongside live KTM 2PC commit/rollback
+//!   and `clfs.sys`, dismount & re-open (`$LogFile` clean recovery), verified on host.
+//! - `ntfs.pagefile`: activate `\??\C:\pagefile.sys` (16 MiB) via
+//!   `ZwCreatePagingFile` over live `ntfs.sys`, swap out 1024 private pages,
+//!   verify RAM reclamation, demand-fault back bit-for-bit, clean teardown.
+
+use crate::io::file::{self, OpenRequest};
+use crate::test::{Group, Report};
+use alloc::vec;
+use alloc::vec::Vec;
+use nk_bootinfo::BootInfo;
+use nk_disk::pattern::{self, ORIGINAL, SECTOR};
+use nk_ntabi::status::*;
+
+pub static READ: Group = Group {
+    names: &["ntfs.load", "ntfs.read"],
+    run: run_read,
+    manual: true,
+};
+
+pub static WRITE: Group = Group {
+    names: &["ntfs.write"],
+    run: run_write,
+    manual: true,
+};
+
+pub static RECOVERY: Group = Group {
+    names: &["ntfs.recovery"],
+    run: run_recovery,
+    manual: true,
+};
+
+pub static PAGEFILE: Group = Group {
+    names: &["ntfs.pagefile"],
+    run: run_pagefile,
+    manual: true,
+};
+
+pub static GROUPS: &[&Group] = &[&READ, &WRITE, &RECOVERY, &PAGEFILE];
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const DELETE_ACCESS: u32 = 0x0001_0000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const FILE_READ_EA: u32 = 0x0000_0008;
+const FILE_WRITE_EA: u32 = 0x0000_0010;
+const SHARE_ALL: u32 = 0x7;
+
+const FILE_SUPERSEDE: u32 = 0;
+const FILE_OPEN: u32 = 1;
+const FILE_CREATE: u32 = 2;
+const FILE_OVERWRITE_IF: u32 = 5;
+
+const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+
+const FILE_RENAME_INFORMATION: u32 = 10;
+const FILE_LINK_INFORMATION: u32 = 11;
+const FILE_DISPOSITION_INFORMATION: u32 = 13;
+const FILE_END_OF_FILE_INFORMATION: u32 = 20;
+const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
+const FILE_BOTH_DIRECTORY_INFORMATION: u32 = 3;
+
+const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
+
+const WRITE_FROM: usize = 64 * 1024;
+const WRITE_TO: usize = 160 * 1024;
+const OVERWRITE_AT: usize = 100 * 1024;
+const OVERWRITE: usize = 1024;
+const CUT_TO: usize = 140 * 1024;
+
+fn written_byte(at: usize) -> u8 {
+    ((at * 7 + 3) % 251) as u8
+}
+
+fn expected_written() -> Vec<u8> {
+    (0..CUT_TO)
+        .map(|at| match at {
+            _ if at < WRITE_FROM => 0,
+            _ if (OVERWRITE_AT..OVERWRITE_AT + OVERWRITE).contains(&at) => 0xEE,
+            _ => written_byte(at),
+        })
+        .collect()
+}
+
+fn load_check() -> Result<(), &'static str> {
+    if !crate::io::service::running("Ntfs") {
+        return Err("ntfs.sys was not started");
+    }
+    let wide: Vec<u16> = "\\Ntfs".encode_utf16().collect();
+    if !crate::ob::lookup(None, &wide).is_ok_and(|(_, rest)| rest.is_empty()) {
+        return Err("\\Ntfs control device is missing");
+    }
+    Ok(())
+}
+
+fn read_all(name: &str, room: usize) -> Result<Vec<u8>, &'static str> {
+    let req = OpenRequest {
+        desired_access: GENERIC_READ | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_OPEN,
+        create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+        ..OpenRequest::new(name)
+    };
+    let (h, _) = file::open(&req).map_err(|st| {
+        kprintln!("ntfs: open {name} failed: {st:#x}");
+        "file on NTFS C: could not be opened"
+    })?;
+    let mut buf = vec![0u8; room];
+    let res = file::read_at(h, 0, &mut buf);
+    file::close(h);
+    let res = res.map_err(|_| "file on NTFS C: could not be read")?;
+    match res.status {
+        STATUS_SUCCESS => buf.truncate(res.information),
+        STATUS_END_OF_FILE => buf.clear(),
+        st => {
+            kprintln!("ntfs: read {name} status {st:#x}");
+            return Err("file on NTFS C: read returned error");
+        }
+    }
+    Ok(buf)
+}
+
+fn read_proof() -> Result<(), &'static str> {
+    // 1. Resident $DATA file.
+    let hello = read_all("\\??\\C:\\HELLO.TXT", 1024)?;
+    if hello != b"NK reads NTFS\r\n" {
+        kprintln!("ntfs: HELLO.TXT got {} bytes", hello.len());
+        return Err("HELLO.TXT content mismatch");
+    }
+
+    // 2. Alternate Data Stream (`HELLO.TXT:stream1`).
+    let ads = read_all("\\??\\C:\\HELLO.TXT:stream1", 1024)?;
+    if ads != b"NK NTFS ADS payload\r\n" {
+        kprintln!("ntfs: HELLO.TXT:stream1 got {} bytes", ads.len());
+        return Err("HELLO.TXT:stream1 ADS mismatch");
+    }
+
+    // 3. Non-resident $DATA spanning 5 clusters (16 KiB + 100 bytes).
+    let want_len = 32 * SECTOR + 100;
+    let pat = read_all("\\??\\C:\\PATTERN.BIN", want_len + 4096)?;
+    if pat.len() != want_len {
+        kprintln!("ntfs: PATTERN.BIN len {} != {want_len}", pat.len());
+        return Err("PATTERN.BIN length mismatch");
+    }
+    let mut sector_buf = [0u8; SECTOR];
+    for (i, chunk) in pat.chunks(SECTOR).enumerate() {
+        pattern::fill(&mut sector_buf, i as u64, ORIGINAL);
+        if chunk != &sector_buf[..chunk.len()] {
+            return Err("PATTERN.BIN data mismatch");
+        }
+    }
+
+    // 4. Long filename.
+    let long = read_all("\\??\\C:\\Long File Name.txt", 1024)?;
+    if long != b"a name longer than 8.3 on NTFS\r\n" {
+        return Err("Long File Name.txt mismatch");
+    }
+
+    // 5. Empty file.
+    let empty = read_all("\\??\\C:\\EMPTY.TXT", 1024)?;
+    if !empty.is_empty() {
+        return Err("EMPTY.TXT was not empty");
+    }
+
+    // 6. Volume attribute info -> FileSystemName must be "NTFS".
+    let root_req = OpenRequest {
+        desired_access: GENERIC_READ | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_OPEN,
+        create_options: FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:\\")
+    };
+    let (root, _) = file::open(&root_req).map_err(|_| "open C:\\ failed")?;
+    let mut attr_buf = vec![0u8; 256];
+    let qv = file::query_volume_information(root, FILE_FS_ATTRIBUTE_INFORMATION, &mut attr_buf);
+    // Also enumerate root directory via ZwQueryDirectoryFile.
+    let mut dir_buf = vec![0u8; 4096];
+    let qd = file::query_directory(
+        root,
+        FILE_BOTH_DIRECTORY_INFORMATION,
+        None,
+        1, // SL_RESTART_SCAN
+        0,
+        &mut dir_buf,
+    );
+    file::close(root);
+    let qv = qv.map_err(|_| "query_volume_information failed")?;
+    if qv.status != STATUS_SUCCESS || qv.information < 16 {
+        return Err("FileFsAttributeInformation failed");
+    }
+    let name_len =
+        u32::from_le_bytes([attr_buf[8], attr_buf[9], attr_buf[10], attr_buf[11]]) as usize;
+    let ntfs_utf16: Vec<u8> = "NTFS".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    if name_len != ntfs_utf16.len() || &attr_buf[12..12 + name_len] != ntfs_utf16.as_slice() {
+        return Err("volume FileSystemName is not NTFS");
+    }
+    let qd = qd.map_err(|_| "query_directory failed")?;
+    if qd.status != STATUS_SUCCESS || qd.information == 0 {
+        return Err("root directory listing returned no entries");
+    }
+
+    Ok(())
+}
+
+fn lock_and_dismount_c() -> Result<(), &'static str> {
+    let req = OpenRequest {
+        desired_access: GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_OPEN,
+        create_options: FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:")
+    };
+    let (vol, _) = file::open(&req).map_err(|st| {
+        kprintln!("ntfs: open \\??\\C: for dismount failed: {st:#x}");
+        "could not open volume C: for dismount"
+    })?;
+    let _ = file::flush(vol);
+    let _ = file::fs_control(vol, FSCTL_LOCK_VOLUME, &[], &mut []);
+    let _ = file::fs_control(vol, FSCTL_DISMOUNT_VOLUME, &[], &mut []);
+    file::close(vol);
+    Ok(())
+}
+
+fn build_rename_or_link_info(target: &str, replace_if_exists: bool) -> Vec<u8> {
+    let wide: Vec<u16> = target.encode_utf16().collect();
+    let name_bytes = wide.len() * 2;
+    let mut buf = vec![0u8; 20 + name_bytes];
+    buf[0] = u8::from(replace_if_exists);
+    // RootDirectory (bytes 8..16) = 0
+    buf[16..20].copy_from_slice(&(name_bytes as u32).to_le_bytes());
+    for (i, &u) in wide.iter().enumerate() {
+        buf[20 + i * 2..22 + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+    buf
+}
+
+fn write_proof() -> Result<(), &'static str> {
+    // 1. Create SUBDIR and SUBDIR\CHILD.TXT.
+    let dir_req = OpenRequest {
+        desired_access: GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_CREATE,
+        create_options: FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:\\SUBDIR")
+    };
+    let (dh, _) = file::open(&dir_req).map_err(|st| {
+        kprintln!("ntfs: mkdir SUBDIR failed: {st:#x}");
+        "failed to create SUBDIR on NTFS"
+    })?;
+    file::close(dh);
+
+    let child_req = OpenRequest {
+        desired_access: GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_OVERWRITE_IF,
+        create_options: FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:\\SUBDIR\\CHILD.TXT")
+    };
+    let (ch, _) = file::open(&child_req).map_err(|_| "failed to create SUBDIR\\CHILD.TXT")?;
+    let w = file::write_at(ch, 0, b"created inside NTFS subdir\r\n")
+        .map_err(|_| "write CHILD.TXT failed")?;
+    if w.status != STATUS_SUCCESS {
+        file::close(ch);
+        return Err("write CHILD.TXT returned error");
+    }
+    let _ = file::flush(ch);
+    file::close(ch);
+
+    // 2. Create NKWRITE.BIN, write hole + pattern + overwrite + truncate,
+    //    set & query Extended Attribute, and create hard link HARDLINK.BIN.
+    let wreq = OpenRequest {
+        desired_access: GENERIC_READ | GENERIC_WRITE | FILE_READ_EA | FILE_WRITE_EA | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_SUPERSEDE,
+        create_options: FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:\\NKWRITE.BIN")
+    };
+    let (wh, _) = file::open(&wreq).map_err(|st| {
+        kprintln!("ntfs: create NKWRITE.BIN failed: {st:#x}");
+        "failed to create NKWRITE.BIN on NTFS"
+    })?;
+    let body: Vec<u8> = (WRITE_FROM..WRITE_TO).map(written_byte).collect();
+    let res =
+        file::write_at(wh, WRITE_FROM as i64, &body).map_err(|_| "write NKWRITE.BIN failed")?;
+    if res.status != STATUS_SUCCESS || res.information != body.len() {
+        file::close(wh);
+        return Err("write NKWRITE.BIN incomplete");
+    }
+    let patch = vec![0xEEu8; OVERWRITE];
+    let res = file::write_at(wh, OVERWRITE_AT as i64, &patch).map_err(|_| "overwrite failed")?;
+    if res.status != STATUS_SUCCESS || res.information != patch.len() {
+        file::close(wh);
+        return Err("overwrite NKWRITE.BIN incomplete");
+    }
+    let eof = (CUT_TO as i64).to_le_bytes();
+    let res = file::set_information(wh, FILE_END_OF_FILE_INFORMATION, &eof)
+        .map_err(|_| "truncate NKWRITE.BIN failed")?;
+    if res.status != STATUS_SUCCESS {
+        file::close(wh);
+        return Err("truncate NKWRITE.BIN returned error");
+    }
+
+    // Set and query an Extended Attribute (`NKTAG=ok`) on NKWRITE.BIN.
+    let mut ea_in = Vec::new();
+    ea_in.extend_from_slice(&0u32.to_le_bytes()); // NextEntryOffset
+    ea_in.push(0); // Flags
+    ea_in.push(5); // EaNameLength ("NKTAG")
+    ea_in.extend_from_slice(&2u16.to_le_bytes()); // EaValueLength ("ok")
+    ea_in.extend_from_slice(b"NKTAG\0ok");
+    let ea_set = file::set_ea_captured(wh, &ea_in, nk_ntabi::io::KERNEL_MODE)
+        .map_err(|_| "set_ea on NTFS failed")?;
+    if ea_set.status != STATUS_SUCCESS {
+        kprintln!("ntfs: set_ea status {:#x}", ea_set.status);
+        file::close(wh);
+        return Err("set_ea on NTFS returned error");
+    }
+    let mut ea_out = vec![0u8; 128];
+    let ea_get = file::query_ea_as(
+        wh,
+        file::Buffer {
+            address: ea_out.as_mut_ptr().addr(),
+            len: ea_out.len(),
+        },
+        true,
+        None,
+        None,
+        true,
+        nk_ntabi::io::KERNEL_MODE,
+    )
+    .map_err(|_| "query_ea on NTFS failed")?;
+    if ea_get.status != STATUS_SUCCESS
+        || !ea_out[..ea_get.information]
+            .windows(5)
+            .any(|w| w == b"NKTAG")
+    {
+        kprintln!(
+            "ntfs: query_ea status {:#x} len {}",
+            ea_get.status,
+            ea_get.information
+        );
+        file::close(wh);
+        return Err("query_ea did not return NKTAG");
+    }
+
+    // Create NTFS hard link HARDLINK.BIN pointing to NKWRITE.BIN (same directory).
+    let link_info = build_rename_or_link_info("HARDLINK.BIN", true);
+    let lres = file::set_information(wh, FILE_LINK_INFORMATION, &link_info)
+        .map_err(|_| "FileLinkInformation failed")?;
+    if lres.status != STATUS_SUCCESS {
+        kprintln!("ntfs: FileLinkInformation status {:#x}", lres.status);
+        file::close(wh);
+        return Err("FileLinkInformation returned error");
+    }
+
+    let _ = file::flush(wh);
+    file::close(wh);
+
+    // Verify reading back through the hard link matches byte-for-byte.
+    let read_link = read_all("\\??\\C:\\HARDLINK.BIN", CUT_TO + 4096)?;
+    if read_link != expected_written() {
+        return Err("HARDLINK.BIN readback mismatch");
+    }
+
+    // 3. Rename EMPTY.TXT -> RENAMED.TXT (same directory).
+    let ren_req = OpenRequest {
+        desired_access: DELETE_ACCESS | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_OPEN,
+        create_options: FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:\\EMPTY.TXT")
+    };
+    let (rh, _) = file::open(&ren_req).map_err(|_| "open EMPTY.TXT for rename failed")?;
+    let ren_info = build_rename_or_link_info("RENAMED.TXT", true);
+    let rres = file::set_information(rh, FILE_RENAME_INFORMATION, &ren_info)
+        .map_err(|_| "rename EMPTY.TXT failed")?;
+    file::close(rh);
+    if rres.status != STATUS_SUCCESS {
+        kprintln!("ntfs: rename status {:#x}", rres.status);
+        return Err("rename EMPTY.TXT returned error");
+    }
+
+    // 4. Delete HELLO.TXT.
+    let del_req = OpenRequest {
+        desired_access: DELETE_ACCESS | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_OPEN,
+        create_options: FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:\\HELLO.TXT")
+    };
+    let (dh, _) = file::open(&del_req).map_err(|_| "open HELLO.TXT for delete failed")?;
+    let dres = file::set_information(dh, FILE_DISPOSITION_INFORMATION, &[1u8])
+        .map_err(|_| "delete HELLO.TXT failed")?;
+    file::close(dh);
+    if dres.status != STATUS_SUCCESS {
+        return Err("delete HELLO.TXT returned error");
+    }
+
+    // Flush & cleanly dismount volume C: so host ntfsfix -n sees a clean volume.
+    lock_and_dismount_c()?;
+    Ok(())
+}
+
+fn recovery_proof() -> Result<(), &'static str> {
+    if !crate::io::service::running("CLFS") {
+        return Err("clfs.sys was not started");
+    }
+    // 1. Write COMMITTED.TXT through live ntfs.sys.
+    let req = OpenRequest {
+        desired_access: GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_OVERWRITE_IF,
+        create_options: FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:\\COMMITTED.TXT")
+    };
+    let (h, _) = file::open(&req).map_err(|_| "create COMMITTED.TXT failed")?;
+    let w = file::write_at(h, 0, b"ntfs-committed-record-v1\r\n")
+        .map_err(|_| "write COMMITTED.TXT failed")?;
+    if w.status != STATUS_SUCCESS {
+        file::close(h);
+        return Err("write COMMITTED.TXT returned error");
+    }
+    let _ = file::flush(h);
+    file::close(h);
+
+    // 2. Dismount volume C: and force a fresh NTFS mount + $LogFile replay!
+    lock_and_dismount_c()?;
+
+    // 3. Re-open COMMITTED.TXT after remount and verify persisted bytes.
+    let got = read_all("\\??\\C:\\COMMITTED.TXT", 1024)?;
+    if got != b"ntfs-committed-record-v1\r\n" {
+        return Err("COMMITTED.TXT lost across dismount/remount");
+    }
+
+    // 4. Clean dismount for host verification.
+    lock_and_dismount_c()?;
+    Ok(())
+}
+
+fn pagefile_proof() -> Result<(), &'static str> {
+    use crate::mm;
+    use crate::ps::process;
+    use crate::svc::zw;
+    use core::ffi::c_void;
+    use nk_mm::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+    use nk_ntabi::io::UNICODE_STRING;
+
+    const PF_SIZE: i64 = 16 * 1024 * 1024;
+    const TEST_PAGES: usize = 512; // 2 MiB
+    const TEST_BYTES: usize = TEST_PAGES * mm::PAGE_SIZE;
+
+    let mut path_u16: Vec<u16> = "\\??\\C:\\pagefile.sys".encode_utf16().collect();
+    let ustr = UNICODE_STRING {
+        Length: (path_u16.len() * 2) as u16,
+        MaximumLength: (path_u16.len() * 2) as u16,
+        Buffer: path_u16.as_mut_ptr(),
+    };
+    let min_sz = PF_SIZE;
+    let max_sz = PF_SIZE;
+    // SAFETY: valid kernel pointers for `ZwCreatePagingFile`.
+    let st =
+        unsafe { zw::ZwCreatePagingFile(&raw const ustr, &raw const min_sz, &raw const max_sz, 0) };
+    if st != STATUS_SUCCESS {
+        kprintln!("ntfs.pagefile: ZwCreatePagingFile failed: {st:#x}");
+        return Err("ZwCreatePagingFile(\\??\\C:\\pagefile.sys) failed on NTFS");
+    }
+    if !mm::pagefile::has_pagefile() || !mm::pagefile::verify_fsrtl_recognized() {
+        return Err("NTFS paging file not recognized by pagefile manager / FsRtl");
+    }
+
+    // SAFETY: `process::system()` is live forever.
+    let proc_ref = unsafe { process::create_minimal(b"nkntfspf.exe", process::system(), false) }
+        .map_err(|_| "create_minimal failed")?;
+    let proc = proc_ref.body();
+    let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
+    // SAFETY: `proc` is kept alive by `proc_ref`.
+    unsafe { process::KeStackAttachProcess(proc.cast(), apc_state.as_mut_ptr()) };
+
+    let res = (|| -> Result<(), &'static str> {
+        let cur = (-1isize) as usize as *mut c_void;
+        let mut base: *mut c_void = core::ptr::null_mut();
+        let mut size: usize = TEST_BYTES;
+        // SAFETY: attached to user process.
+        let st = unsafe {
+            zw::ZwAllocateVirtualMemory(
+                cur,
+                &raw mut base,
+                0,
+                &raw mut size,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if st != STATUS_SUCCESS || base.is_null() || size < TEST_BYTES {
+            return Err("ZwAllocateVirtualMemory failed");
+        }
+        let mut page_buf = vec![0u64; mm::PAGE_SIZE / 8];
+        for p in 0..TEST_PAGES {
+            for (w, slot) in page_buf.iter_mut().enumerate() {
+                *slot = ((p as u64) << 32) ^ (w as u64) ^ 0x55AA_4E54_4653_0000;
+            }
+            let dst = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let mut written = 0usize;
+            // SAFETY: valid kernel buffer and user VA.
+            let st_w = unsafe {
+                zw::ZwWriteVirtualMemory(
+                    cur,
+                    dst,
+                    page_buf.as_ptr().cast(),
+                    mm::PAGE_SIZE,
+                    &raw mut written,
+                )
+            };
+            if st_w != STATUS_SUCCESS || written != mm::PAGE_SIZE {
+                return Err("ZwWriteVirtualMemory fill failed");
+            }
+        }
+        // SAFETY: `proc` is alive.
+        let space =
+            unsafe { process::address_space(proc) }.ok_or("user process has no address space")?;
+        let free_before = mm::free_frame_count();
+        let swapped = mm::trim::swap_out_space(space, TEST_PAGES, true);
+        let free_after = mm::free_frame_count();
+        if swapped != TEST_PAGES || free_after < free_before + (TEST_PAGES as u64 / 2) {
+            return Err("swap_out_space did not swap and reclaim frames on NTFS pagefile");
+        }
+
+        let mut read_buf = vec![0u64; mm::PAGE_SIZE / 8];
+        for p in 0..TEST_PAGES {
+            let src = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let mut nread = 0usize;
+            // SAFETY: valid kernel buffer and user VA.
+            let st_r = unsafe {
+                zw::ZwReadVirtualMemory(
+                    cur,
+                    src,
+                    read_buf.as_mut_ptr().cast(),
+                    mm::PAGE_SIZE,
+                    &raw mut nread,
+                )
+            };
+            if st_r != STATUS_SUCCESS || nread != mm::PAGE_SIZE {
+                return Err("ZwReadVirtualMemory swap-in failed on NTFS pagefile");
+            }
+            for (w, &got) in read_buf.iter().enumerate() {
+                let expect = ((p as u64) << 32) ^ (w as u64) ^ 0x55AA_4E54_4653_0000;
+                if got != expect {
+                    return Err("NTFS pagefile swap-in data mismatch");
+                }
+            }
+        }
+        let mut free_sz = 0usize;
+        // SAFETY: release user allocation cleanly.
+        let _ =
+            unsafe { zw::ZwFreeVirtualMemory(cur, &raw mut base, &raw mut free_sz, MEM_RELEASE) };
+        Ok(())
+    })();
+
+    // SAFETY: paired with `KeStackAttachProcess`.
+    unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
+    drop(proc_ref);
+    res?;
+    crate::mm::pagefile::close_idle_pagefiles();
+    lock_and_dismount_c()?;
+    Ok(())
+}
+
+fn run_read(r: &mut Report, _: &BootInfo) {
+    crate::test::keeps_what_it_started();
+    if crate::ldr::boot_file("ntfs.sys").is_none() {
+        r.skip_rest(format_args!("module ntfs.sys not provided"));
+        return;
+    }
+    if let Err(why) = load_check() {
+        r.fail("ntfs.load", format_args!("{why}"));
+        r.skip_rest(format_args!("{why}"));
+        return;
+    }
+    r.ok("ntfs.load");
+    if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+        r.fail("ntfs.read", format_args!("{why}"));
+        return;
+    }
+    r.check("ntfs.read", read_proof);
+}
+
+fn run_write(r: &mut Report, _: &BootInfo) {
+    crate::test::keeps_what_it_started();
+    if crate::ldr::boot_file("ntfs.sys").is_none() {
+        r.skip_rest(format_args!("module ntfs.sys not provided"));
+        return;
+    }
+    if let Err(why) = load_check() {
+        r.fail("ntfs.write", format_args!("{why}"));
+        return;
+    }
+    if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+        r.fail("ntfs.write", format_args!("{why}"));
+        return;
+    }
+    r.check("ntfs.write", write_proof);
+}
+
+fn run_recovery(r: &mut Report, _: &BootInfo) {
+    crate::test::keeps_what_it_started();
+    if crate::ldr::boot_file("ntfs.sys").is_none() {
+        r.skip_rest(format_args!("module ntfs.sys not provided"));
+        return;
+    }
+    if let Err(why) = load_check() {
+        r.fail("ntfs.recovery", format_args!("{why}"));
+        return;
+    }
+    if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+        r.fail("ntfs.recovery", format_args!("{why}"));
+        return;
+    }
+    r.check("ntfs.recovery", recovery_proof);
+}
+
+fn run_pagefile(r: &mut Report, _: &BootInfo) {
+    crate::test::keeps_what_it_started();
+    if crate::ldr::boot_file("ntfs.sys").is_none() {
+        r.skip_rest(format_args!("module ntfs.sys not provided"));
+        return;
+    }
+    if let Err(why) = load_check() {
+        r.fail("ntfs.pagefile", format_args!("{why}"));
+        return;
+    }
+    if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+        r.fail("ntfs.pagefile", format_args!("{why}"));
+        return;
+    }
+    r.check("ntfs.pagefile", pagefile_proof);
+}

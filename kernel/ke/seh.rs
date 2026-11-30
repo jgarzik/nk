@@ -204,8 +204,9 @@ struct FrameHandler {
     unwind: bool,
 }
 
-/// One frame of a walk: what its language handler is told, and the
-/// context of the frame beneath.
+/// One frame of a walk: what its language handler is told. The unwound
+/// caller context is written into an out-parameter to avoid keeping multiple
+/// 1.2 KiB `Context` copies live on the kernel stack during `dispatch`/`unwind`.
 struct Frame {
     control_pc: u64,
     image_base: u64,
@@ -214,21 +215,24 @@ struct Frame {
     function_entry: u64,
     establisher: u64,
     handler: Option<FrameHandler>,
-    /// The frame beneath, as it will be when this one has returned.
-    caller: Context,
     /// That frame was stopped by an interrupt at its program counter,
     /// not left by a call.
     caller_interrupted: bool,
 }
 
-/// Undo the frame `context` is in. `interrupted`: its program counter
-/// is where an interrupt stopped it, not a return address.
-fn frame_of(context: &Context, interrupted: bool) -> Result<Frame, WalkError> {
+/// Undo the frame `context` is in, writing the unwound caller context into
+/// `caller`. `interrupted`: its program counter is where an interrupt stopped
+/// it, not a return address.
+fn frame_of(
+    context: &Context,
+    caller: &mut Context,
+    interrupted: bool,
+) -> Result<Frame, WalkError> {
     let stacks = unwind::stacks();
     let mut read = |address| unwind::read_slot(&stacks, address);
     let pc = cpu::pc(context);
     let regs = cpu::regs(context);
-    let mut caller = *context;
+    *caller = *context;
     let Some(module) = ldr::module_containing(pc) else {
         // Code in no image cannot be waiting for a call to return. An
         // interrupt can find the processor there: a call through a
@@ -238,14 +242,13 @@ fn frame_of(context: &Context, interrupted: bool) -> Result<Frame, WalkError> {
             return Err(WalkError::NoImage { pc });
         }
         let beneath = frames::leaf(&regs, &mut read).map_err(|_| WalkError::NoImage { pc })?;
-        cpu::set_regs(&mut caller, &beneath, true);
+        cpu::set_regs(caller, &beneath, true);
         return Ok(Frame {
             control_pc: pc,
             image_base: 0,
             function_entry: 0,
             establisher: cpu::sp(context),
             handler: None,
-            caller,
             caller_interrupted: false,
         });
     };
@@ -273,18 +276,17 @@ fn frame_of(context: &Context, interrupted: bool) -> Result<Frame, WalkError> {
             return Err(WalkError::NoEntry { module, offset });
         }
         let beneath = frames::leaf(&regs, &mut read).map_err(failed)?;
-        cpu::set_regs(&mut caller, &beneath, true);
+        cpu::set_regs(caller, &beneath, true);
         return Ok(Frame {
             control_pc: pc,
             image_base: module.base,
             function_entry: 0,
             establisher: cpu::sp(context),
             handler: None,
-            caller,
             caller_interrupted: false,
         });
     };
-    cpu::set_regs(&mut caller, &step.regs, !step.interrupted);
+    cpu::set_regs(caller, &step.regs, !step.interrupted);
     let handler = step.handler.map(|h| FrameHandler {
         // SAFETY: the address the image's unwind data gives for the
         // function's language handler, which is one by the format.
@@ -299,7 +301,6 @@ fn frame_of(context: &Context, interrupted: bool) -> Result<Frame, WalkError> {
         function_entry: module.base + u64::from(step.entry),
         establisher: step.establisher,
         handler,
-        caller,
         caller_interrupted: step.interrupted,
     })
 }
@@ -355,6 +356,7 @@ fn dispatcher_for(
 pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, interrupted: bool) {
     // SAFETY: per the contract.
     let mut current = unsafe { *context };
+    let mut caller = current;
     let mut interrupted = interrupted;
     // SAFETY: per the contract.
     let mut flags = unsafe { (*record).ExceptionFlags } & EXCEPTION_NONCONTINUABLE;
@@ -378,7 +380,7 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                 )
             };
         }
-        let mut frame = match frame_of(&current, interrupted) {
+        let mut frame = match frame_of(&current, &mut caller, interrupted) {
             Ok(frame) => frame,
             Err(error) => unsearchable(record, context, error),
         };
@@ -401,11 +403,10 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                 break;
             };
             let mut nonvolatile = cpu::nonvolatile(&current);
-            let caller = &raw mut frame.caller;
             let mut dispatcher = dispatcher_for(
                 &frame,
                 &handler,
-                caller,
+                &raw mut caller,
                 0,
                 scope_index,
                 interrupted,
@@ -444,7 +445,7 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                     current = unsafe { *dispatcher.ContextRecord };
                     interrupted = !cpu::unwound_to_call(&dispatcher);
                     scope_index = dispatcher.ScopeIndex;
-                    frame = match frame_of(&current, interrupted) {
+                    frame = match frame_of(&current, &mut caller, interrupted) {
                         Ok(frame) => frame,
                         Err(error) => unsearchable(record, context, error),
                     };
@@ -453,7 +454,7 @@ pub unsafe fn dispatch(record: *mut EXCEPTION_RECORD, context: *mut Context, int
                 Next::Raise(status) => unsafe { raise_here(status, record) },
             }
         }
-        current = frame.caller;
+        current = caller;
         interrupted = frame.caller_interrupted;
     }
 }
@@ -476,6 +477,7 @@ pub unsafe fn unwind(
     value: u64,
 ) -> ! {
     let mut current = cpu::context_of(&frames::capture());
+    let mut caller = current;
     let mut original = current;
     let mut own = new_record(STATUS_UNWIND, 0, cpu::pc(&current), &[]);
     let record = if record.is_null() {
@@ -492,7 +494,7 @@ pub unsafe fn unwind(
                 "0xC0000029 STATUS_INVALID_UNWIND_TARGET: no frame at {target_frame:#x} to unwind to"
             ));
         }
-        let mut frame = match frame_of(&current, interrupted) {
+        let mut frame = match frame_of(&current, &mut caller, interrupted) {
             Ok(frame) => frame,
             Err(error) => kd::bugcheck(format_args!("an unwind cannot go on: {error}")),
         };
@@ -540,7 +542,7 @@ pub unsafe fn unwind(
                     interrupted = !cpu::unwound_to_call(&dispatcher);
                     scope_index = dispatcher.ScopeIndex;
                     collided = EXCEPTION_COLLIDED_UNWIND;
-                    frame = match frame_of(&current, interrupted) {
+                    frame = match frame_of(&current, &mut caller, interrupted) {
                         Ok(frame) => frame,
                         Err(error) => kd::bugcheck(format_args!("an unwind cannot go on: {error}")),
                     };
@@ -554,7 +556,7 @@ pub unsafe fn unwind(
         if frame.establisher == target_frame {
             break;
         }
-        current = frame.caller;
+        current = caller;
         interrupted = frame.caller_interrupted;
     }
     cpu::set_resume(&mut current, target_pc, value);

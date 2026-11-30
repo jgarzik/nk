@@ -16,8 +16,8 @@ use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOTIFY_CLEANUP,
-    STATUS_NOTIFY_ENUM_DIR, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PENDING, STATUS_SUCCESS,
+    NTSTATUS, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOTIFY_ENUM_DIR,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PENDING, STATUS_SUCCESS,
 };
 
 pub static GROUP: Group = Group {
@@ -149,16 +149,17 @@ impl Watcher {
         }
     }
 
-    /// Wait to be told: the status the block was given, or none if
-    /// five seconds pass.
-    fn told(&self) -> Option<NTSTATUS> {
+    /// Wait to be told: `true` if the work item ran and signalled the
+    /// event within five seconds AND `self.status` remained untouched
+    /// (matching Windows `PostAsyncKernel`, which never writes
+    /// `IoStatusBlock` asynchronously).
+    fn told(&self) -> bool {
         let five_seconds = -50_000_000i64;
-        // SAFETY: the watcher's event; the block is written before the
-        // work item that sets the event is queued.
+        // SAFETY: the watcher's event and sentinel status block.
         unsafe {
             let waited =
                 wait::KeWaitForSingleObject(self.event.cast(), 0, 0, 0, &raw const five_seconds);
-            (waited == 0).then(|| (*self.status).Status)
+            waited == 0 && (*self.status).Status == 0x7777 && (*self.status).Information == 0x7777
         }
     }
 }
@@ -197,7 +198,7 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
     if !set(sub, 1) || notify::watches() != before + 1 {
         return Err("a change below a key met a watch that does not take in its subtree");
     }
-    if !set(key, 2) || watcher.told() != Some(STATUS_NOTIFY_ENUM_DIR) {
+    if !set(key, 2) || !watcher.told() {
         return Err("a watcher was not told of a change to its key");
     }
     if !set(key, 3) || notify::watches() != before || RUNS.load(Ordering::Relaxed) != 1 {
@@ -205,10 +206,7 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
     }
 
     // With its subtree, a change below meets it.
-    if watcher.watch(key, LAST_SET, true) != STATUS_PENDING
-        || !set(sub, 4)
-        || watcher.told() != Some(STATUS_NOTIFY_ENUM_DIR)
-    {
+    if watcher.watch(key, LAST_SET, true) != STATUS_PENDING || !set(sub, 4) || !watcher.told() {
         return Err("a watcher of a subtree was not told of a change below its key");
     }
 
@@ -220,26 +218,27 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
         return Err("a watcher of names was told of a value");
     }
     let made = key_under(key, "Made")?;
-    if watcher.told() != Some(STATUS_NOTIFY_ENUM_DIR) {
+    if !watcher.told() {
         return Err("a watcher of names was not told of a new subkey");
     }
     // Deleting it is a change of name too.
     if watcher.watch(key, NAME, false) != STATUS_PENDING
         || cm::ZwDeleteKey(made) != STATUS_SUCCESS
-        || watcher.told() != Some(STATUS_NOTIFY_ENUM_DIR)
+        || !watcher.told()
     {
         return Err("a watcher of names was not told of a deleted subkey");
     }
     handle::close(made as u64);
 
-    // Closing the handle a watch was made through ends it.
+    // Closing the handle a watch was made through ends it (and must not
+    // touch the caller's `IO_STATUS_BLOCK`, matching Windows `PostAsyncKernel`).
     let other = key_under(core::ptr::null_mut(), WATCHED)?;
     if watcher.watch(other, LAST_SET, false) != STATUS_PENDING {
         return Err("a watch was not made through a second handle");
     }
     handle::close(other as u64);
-    if watcher.told() != Some(STATUS_NOTIFY_CLEANUP) || notify::watches() != before {
-        return Err("closing a handle did not end its watch with STATUS_NOTIFY_CLEANUP");
+    if !watcher.told() || notify::watches() != before {
+        return Err("closing a handle did not end its watch cleanly");
     }
     if RUNS.load(Ordering::Relaxed) != 5 {
         return Err("the watcher's work item did not run once for each telling");
@@ -254,7 +253,7 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
         return Err("could not arm watch for cm::delete_value");
     }
     cm::delete_value(SUB_REL, "Tmp");
-    if watcher.told() != Some(STATUS_NOTIFY_ENUM_DIR) {
+    if !watcher.told() {
         let _ = cm::delete_tree(SUB_REL);
         return Err("cm::delete_value did not trigger registry watch");
     }
@@ -262,7 +261,7 @@ fn watching(key: *mut c_void, sub: *mut c_void) -> Result<(), &'static str> {
         let _ = cm::delete_tree(SUB_REL);
         return Err("could not arm watch for cm::delete_tree");
     }
-    if cm::delete_tree(SUB_REL).is_err() || watcher.told() != Some(STATUS_NOTIFY_ENUM_DIR) {
+    if cm::delete_tree(SUB_REL).is_err() || !watcher.told() {
         return Err("cm::delete_tree did not trigger registry watch");
     }
 
@@ -416,7 +415,7 @@ fn rtl_keys() -> Result<(), &'static str> {
                 0x0100_0004,
                 7,
             ) != STATUS_SUCCESS
-                || watcher.told() != Some(STATUS_NOTIFY_ENUM_DIR)
+                || !watcher.told()
                 || value(HELPER, "Count") != dword(7)
             {
                 return Err("a value written was not stored, or the key's watcher not told");
@@ -433,7 +432,7 @@ fn rtl_keys() -> Result<(), &'static str> {
             }
             if watcher.watch(watched, LAST_SET, false) != STATUS_PENDING
                 || delete(RTL_REGISTRY_SERVICES, path.as_ptr(), "Count") != STATUS_SUCCESS
-                || watcher.told() != Some(STATUS_NOTIFY_ENUM_DIR)
+                || !watcher.told()
                 || value(HELPER, "Count").is_some()
                 || delete(RTL_REGISTRY_SERVICES, path.as_ptr(), "Count")
                     != STATUS_OBJECT_NAME_NOT_FOUND

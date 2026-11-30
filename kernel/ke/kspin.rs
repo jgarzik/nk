@@ -341,11 +341,18 @@ pub unsafe extern "C" fn KeReleaseInStackQueuedSpinLockForDpc(handle: *mut KLOCK
 /// raise to `DISPATCH_LEVEL` and acquire the system queued spin lock numbered
 /// `number` (`KSPIN_LOCK_QUEUE_NUMBER`), returning the previous IRQL.
 pub extern "C" fn KeAcquireQueuedSpinLock(number: u32) -> KIRQL {
+    const LOCK_QUEUE_IO_VPB_LOCK: usize = 9;
     let idx = number as usize;
     if idx == LOCK_QUEUE_IO_CANCEL_LOCK {
         let mut old = 0u8;
         // SAFETY: `&raw mut old` is valid for one `KIRQL`.
         unsafe { crate::io::irp::IoAcquireCancelSpinLock(&raw mut old) };
+        return old;
+    }
+    if idx == LOCK_QUEUE_IO_VPB_LOCK {
+        let mut old = 0u8;
+        // SAFETY: `&raw mut old` is valid for one `KIRQL`.
+        unsafe { crate::io::mount::IoAcquireVpbSpinLock(&raw mut old) };
         return old;
     }
     if idx >= LOCK_QUEUE_MAX {
@@ -366,9 +373,15 @@ pub extern "C" fn KeAcquireQueuedSpinLock(number: u32) -> KIRQL {
 /// [`KeReleaseQueuedSpinLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereleasequeuedspinlock):
 /// release system queued spin lock `number` and lower IRQL to `old_irql`.
 pub extern "C" fn KeReleaseQueuedSpinLock(number: u32, old_irql: KIRQL) {
+    const LOCK_QUEUE_IO_VPB_LOCK: usize = 9;
     let idx = number as usize;
     if idx == LOCK_QUEUE_IO_CANCEL_LOCK {
         crate::io::irp::IoReleaseCancelSpinLock(old_irql);
+        return;
+    }
+    if idx == LOCK_QUEUE_IO_VPB_LOCK {
+        // SAFETY: caller acquired `LockQueueIoVpbLock` via `KeAcquireQueuedSpinLock` or `IoAcquireVpbSpinLock`.
+        unsafe { crate::io::mount::IoReleaseVpbSpinLock(old_irql) };
         return;
     }
     if idx >= LOCK_QUEUE_MAX {

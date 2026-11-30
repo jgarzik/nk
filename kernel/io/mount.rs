@@ -48,10 +48,10 @@ pub unsafe fn mounted(device: *mut DEVICE_OBJECT, itself: bool) -> Result<*mut V
     // SAFETY: per the contract; the block is the device's for its life,
     // and its fields change under the lock.
     unsafe {
-        let vpb = (*device).Vpb.cast::<VPB>();
         loop {
             {
                 let _lock = VPB_LOCK.lock();
+                let vpb = (*device).Vpb.cast::<VPB>();
                 let flags = (*vpb).Flags;
                 if flags & VPB_MOUNTED != 0 {
                     if flags & VPB_LOCKED != 0 {
