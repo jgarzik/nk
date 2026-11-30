@@ -161,8 +161,11 @@ pub const IRP_MJ_READ: u8 = 0x03;
 pub const IRP_MJ_WRITE: u8 = 0x04;
 pub const IRP_MJ_QUERY_INFORMATION: u8 = 0x05;
 pub const IRP_MJ_SET_INFORMATION: u8 = 0x06;
+pub const IRP_MJ_QUERY_EA: u8 = 0x07;
+pub const IRP_MJ_SET_EA: u8 = 0x08;
 pub const IRP_MJ_FLUSH_BUFFERS: u8 = 0x09;
 pub const IRP_MJ_QUERY_VOLUME_INFORMATION: u8 = 0x0A;
+pub const IRP_MJ_SET_VOLUME_INFORMATION: u8 = 0x0B;
 pub const IRP_MJ_DIRECTORY_CONTROL: u8 = 0x0C;
 pub const IRP_MJ_FILE_SYSTEM_CONTROL: u8 = 0x0D;
 pub const IRP_MJ_DEVICE_CONTROL: u8 = 0x0E;
@@ -171,8 +174,12 @@ pub const IRP_MJ_SHUTDOWN: u8 = 0x10;
 pub const IRP_MJ_LOCK_CONTROL: u8 = 0x11;
 pub const IRP_MJ_CLEANUP: u8 = 0x12;
 pub const IRP_MJ_CREATE_MAILSLOT: u8 = 0x13;
+pub const IRP_MJ_QUERY_SECURITY: u8 = 0x14;
+pub const IRP_MJ_SET_SECURITY: u8 = 0x15;
 pub const IRP_MJ_POWER: u8 = 0x16;
 pub const IRP_MJ_SYSTEM_CONTROL: u8 = 0x17;
+pub const IRP_MJ_QUERY_QUOTA: u8 = 0x19;
+pub const IRP_MJ_SET_QUOTA: u8 = 0x1A;
 pub const IRP_MJ_PNP: u8 = 0x1B;
 /// Minor function for `IRP_MJ_DIRECTORY_CONTROL` directory queries.
 pub const IRP_MN_QUERY_DIRECTORY: u8 = 0x01;
@@ -222,9 +229,12 @@ pub const VPB_DIRECT_WRITES_ALLOWED: u16 = 0x0020;
 /// of `IRP_MJ_FILE_SYSTEM_CONTROL`.
 pub const IRP_MN_USER_FS_REQUEST: u8 = 0x00;
 pub const IRP_MN_MOUNT_VOLUME: u8 = 0x01;
+pub const IRP_MN_VERIFY_VOLUME: u8 = 0x02;
 /// `SL_ALLOW_RAW_MOUNT`: a mount request's location flag, the open
 /// that caused it allowing RAW.
 pub const SL_ALLOW_RAW_MOUNT: u8 = 0x01;
+/// `SL_OVERRIDE_VERIFY_VOLUME`: bypass `DO_VERIFY_VOLUME` checks on this IRP.
+pub const SL_OVERRIDE_VERIFY_VOLUME: u8 = 0x10;
 /// `IRP_MOUNT_COMPLETION | IRP_SYNCHRONOUS_PAGING_IO`: the flags of
 /// the mount request the I/O manager sends.
 pub const IRP_MOUNT_COMPLETION: u32 = 0x0000_0002;
@@ -734,6 +744,43 @@ const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<SHARE_ACCESS>() == 0x1C);
     assert!(offset_of!(SHARE_ACCESS, SharedDelete) == 0x18);
+};
+
+/// `LINK_SHARE_ACCESS`: per-link delete-sharing counts used by
+/// `IoCheckLinkShareAccess` / `IoSetLinkShareAccess` /
+/// `IoUpdateLinkShareAccessEx` / `IoRemoveLinkShareAccessEx`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LINK_SHARE_ACCESS {
+    pub OpenCount: u32,
+    pub Deleters: u32,
+    pub SharedDelete: u32,
+}
+
+/// `IO_DRIVER_CREATE_CONTEXT` (`wdm.h`): optional context passed to
+/// `IoCreateFileEx` / `IoCreateFileSpecifyDeviceObjectHint`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IO_DRIVER_CREATE_CONTEXT {
+    pub Size: i16,
+    pub _pad: [u8; 6],
+    pub ExtraCreateParameter: PVOID,
+    pub DeviceObjectHint: PVOID,
+    pub TxnParameters: PVOID,
+    pub SiloContext: PVOID,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<LINK_SHARE_ACCESS>() == 0x0C);
+    assert!(offset_of!(LINK_SHARE_ACCESS, OpenCount) == 0);
+    assert!(offset_of!(LINK_SHARE_ACCESS, Deleters) == 4);
+    assert!(offset_of!(LINK_SHARE_ACCESS, SharedDelete) == 8);
+    assert!(size_of::<IO_DRIVER_CREATE_CONTEXT>() == 0x28);
+    assert!(offset_of!(IO_DRIVER_CREATE_CONTEXT, ExtraCreateParameter) == 0x08);
+    assert!(offset_of!(IO_DRIVER_CREATE_CONTEXT, DeviceObjectHint) == 0x10);
+    assert!(offset_of!(IO_DRIVER_CREATE_CONTEXT, TxnParameters) == 0x18);
+    assert!(offset_of!(IO_DRIVER_CREATE_CONTEXT, SiloContext) == 0x20);
 };
 
 #[repr(C)]

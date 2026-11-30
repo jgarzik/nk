@@ -7,4 +7,5 @@
 pub mod budget;
 pub mod ea;
 pub mod mount;
+pub mod quota;
 pub mod share;

@@ -156,6 +156,8 @@ pub const STATUS_SECTION_TOO_BIG: NTSTATUS = err(0xC000_0040);
 pub const STATUS_SECTION_NOT_EXTENDED: NTSTATUS = err(0xC000_0087);
 pub const STATUS_MAPPED_FILE_SIZE_ZERO: NTSTATUS = err(0xC000_011E);
 pub const STATUS_MAPPED_ALIGNMENT: NTSTATUS = err(0xC000_0220);
+pub const STATUS_WRONG_VOLUME: NTSTATUS = err(0xC000_0012);
+pub const STATUS_QUOTA_LIST_INCONSISTENT: NTSTATUS = err(0xC000_0266);
 
 /// `NT_SUCCESS`: success and informational codes are non-negative.
 pub const fn nt_success(status: NTSTATUS) -> bool {

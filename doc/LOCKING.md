@@ -76,6 +76,7 @@ already held has a lower rank; two locks of one rank never nest.
 | 21 | `ob::object::MAKING` | making a type of object: the names and indices of the types drivers have made (read without it) | DISPATCH |
 | 22 | `ps::silo::PROPERTIES` | key/value properties attached to threads and jobs (`Ps{Get,Set}{Thread,Job}Property`) | DISPATCH |
 | 23 | `fsrtl::context::FILEOBJECT_CONTEXTS` | per-file-object filter contexts (`FsRtl{Insert,Lookup,Remove}PerFileObjectContext`) | DISPATCH |
+| 23 | `io::file::DEVICE_OBJECT_HINTS` | per-file-object device-object hints (`IoCreateFileEx`, `IoCreateFileSpecifyDeviceObjectHint`, `IoCopyDeviceObjectHint`); cleaned up on file-object deletion; never held across I/O | DISPATCH |
 | 23 | `fsrtl::oplock::OPLOCK_LOCK` | all active `OplockObject` state machines, pending oplock IRPs, break waiter queues, and per-`FILE_OBJECT` oplock keys; never held across `IofCompleteRequest`, `KeSetEvent`, `KeWaitForSingleObject`, or driver callbacks | DISPATCH |
 | 23 | `fsrtl::notify::ACTIVE_NOTIFY_IRPS` | armed pending directory-change notify IRP addresses coordinating `cancel_notify_irp` at `DISPATCH_LEVEL` with `FsRtlNotify*` at `PASSIVE_LEVEL`/`APC_LEVEL`; never held across `IofCompleteRequest` | DISPATCH |
 | 23 | `fsrtl::lock::FILE_LOCK_SPIN` | granted byte-range locks, blocking lock waiter queues, and armed cancel-routine IRPs (`FsRtlPrivateLock`, `FsRtlFastUnlock*`, `cancel_lock_irp`); never held across `IofCompleteRequest` or driver callbacks | DISPATCH |

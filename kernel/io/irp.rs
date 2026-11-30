@@ -1244,6 +1244,29 @@ pub unsafe extern "C" fn IoMakeAssociatedIrp(master: *mut IRP, stack_size: i8) -
     irp
 }
 
+/// `IoMakeAssociatedIrpEx`: allocate an associated IRP like
+/// [`IoMakeAssociatedIrp`], adding one extra stack location when `device`
+/// requests it (`DO_DEVICE_INITIALIZING`-style extended flag `0x0800_0000`).
+///
+/// # Safety
+/// `master` is a live IRP; `device` is null or a live `DEVICE_OBJECT`.
+pub unsafe extern "C" fn IoMakeAssociatedIrpEx(
+    master: *mut IRP,
+    device: *mut DEVICE_OBJECT,
+    stack_size: i8,
+) -> *mut IRP {
+    if stack_size <= 0 {
+        return core::ptr::null_mut();
+    }
+    let mut needed = stack_size;
+    // SAFETY: `device` is null or live per caller contract.
+    if !device.is_null() && unsafe { (&raw const (*device).Flags).read() & 0x0800_0000 != 0 } {
+        needed = needed.saturating_add(1);
+    }
+    // SAFETY: per the contract.
+    unsafe { IoMakeAssociatedIrp(master, needed) }
+}
+
 /// Free an IRP (`IoFreeIrp`).
 ///
 /// # Safety

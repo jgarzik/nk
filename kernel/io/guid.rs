@@ -67,9 +67,12 @@ unsafe fn control(
     }
 }
 
-/// The `\??\Volume...` link the mount point manager has for the device
-/// named `name`.
-fn guid_path_of(name: &[u16]) -> Result<Vec<u16>, NTSTATUS> {
+/// Query `MountPointManager` for all symbolic links of device `name`, returning
+/// the first link matching `predicate`.
+fn mount_point_of(
+    name: &[u16],
+    mut predicate: impl FnMut(&[u16]) -> Option<Vec<u16>>,
+) -> Result<Vec<u16>, NTSTATUS> {
     let mut manager: Vec<u16> = "\\Device\\MountPointManager".encode_utf16().collect();
     let manager = UNICODE_STRING {
         Length: (manager.len() * 2) as u16,
@@ -118,7 +121,6 @@ fn guid_path_of(name: &[u16]) -> Result<Vec<u16>, NTSTATUS> {
                 .unwrap_or_default(),
         ) as usize
     };
-    let prefix: Vec<u16> = "\\??\\Volume".encode_utf16().collect();
     for point in 0..word(4) {
         let base = 8 + point * MOUNT_POINT;
         let (offset, length) = (word(base), word(base + 4) & 0xFFFF);
@@ -131,23 +133,59 @@ fn guid_path_of(name: &[u16]) -> Result<Vec<u16>, NTSTATUS> {
             .iter()
             .map(|&b| u16::from_le_bytes(b))
             .collect();
-        let upper = |c: u16| {
-            if (u16::from(b'a')..=u16::from(b'z')).contains(&c) {
-                c - 32
-            } else {
-                c
-            }
-        };
-        if link.len() >= prefix.len()
-            && link
-                .iter()
-                .zip(&prefix)
-                .all(|(&a, &b)| upper(a) == upper(b))
-        {
-            return Ok(link);
+        if let Some(found) = predicate(&link) {
+            return Ok(found);
         }
     }
     Err(STATUS_NOT_FOUND)
+}
+
+fn upper_ascii(c: u16) -> u16 {
+    if (u16::from(b'a')..=u16::from(b'z')).contains(&c) {
+        c - 32
+    } else {
+        c
+    }
+}
+
+fn starts_with_ci(link: &[u16], prefix: &[u16]) -> bool {
+    link.len() >= prefix.len()
+        && link
+            .iter()
+            .zip(prefix)
+            .all(|(&a, &b)| upper_ascii(a) == upper_ascii(b))
+}
+
+/// The `\??\Volume...` link the mount point manager has for the device
+/// named `name`.
+fn guid_path_of(name: &[u16]) -> Result<Vec<u16>, NTSTATUS> {
+    let prefix: Vec<u16> = "\\??\\Volume".encode_utf16().collect();
+    mount_point_of(name, |link| {
+        starts_with_ci(link, &prefix).then(|| link.to_vec())
+    })
+}
+
+/// Extract a DOS drive letter (`X:`) from mount manager points for `name`.
+fn dos_name_of(name: &[u16]) -> Result<Vec<u16>, NTSTATUS> {
+    let dos_prefix: Vec<u16> = "\\DosDevices\\".encode_utf16().collect();
+    let qq_prefix: Vec<u16> = "\\??\\".encode_utf16().collect();
+    mount_point_of(name, |link| {
+        let tail = if starts_with_ci(link, &dos_prefix) {
+            &link[dos_prefix.len()..]
+        } else if starts_with_ci(link, &qq_prefix) {
+            &link[qq_prefix.len()..]
+        } else {
+            return None;
+        };
+        if tail.len() == 2
+            && upper_ascii(tail[0]) >= u16::from(b'A')
+            && upper_ascii(tail[0]) <= u16::from(b'Z')
+            && tail[1] == u16::from(b':')
+        {
+            return Some(tail.to_vec());
+        }
+        None
+    })
 }
 
 /// [`IoVolumeDeviceToGuidPath`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iovolumedevicetoguidpath):
@@ -225,5 +263,72 @@ pub unsafe extern "C" fn IoVolumeDeviceToGuid(
         let status = rtl::counted::RtlGUIDFromString(&raw const braced, guid.cast());
         let _ = pool::free(path.Buffer.cast());
         status
+    }
+}
+
+/// [`IoVolumeDeviceToDosName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iovolumedevicetodosname):
+/// resolve a volume device object to its MS-DOS drive letter (e.g. `"C:"`) or
+/// volume GUID path in pool memory freed by the caller.
+///
+/// # Safety
+/// `volume` is a live `DEVICE_OBJECT`; `dos_name` is writable. At `PASSIVE_LEVEL`.
+pub unsafe extern "C" fn IoVolumeDeviceToDosName(
+    volume: *mut c_void,
+    dos_name: *mut UNICODE_STRING,
+) -> NTSTATUS {
+    if volume.is_null() || dos_name.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let volume = volume.cast::<DEVICE_OBJECT>();
+    // SAFETY: per the contract.
+    unsafe {
+        if !matches!((*volume).DeviceType, 0x02 | 0x07 | 0x1F | 0x24) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let mut output = [0u8; 0x200];
+        let (status, _) = control(
+            volume,
+            IOCTL_MOUNTDEV_QUERY_DEVICE_NAME,
+            &mut [],
+            &mut output,
+        );
+        if !nt_success(status) {
+            return status;
+        }
+        let length = usize::from(u16::from_le_bytes([output[0], output[1]]).min(0x1FE));
+        let name: Vec<u16> = output[2..2 + length]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| u16::from_le_bytes(b))
+            .collect();
+        let chosen = match dos_name_of(&name) {
+            Ok(dos) => dos,
+            Err(_) => match guid_path_of(&name) {
+                Ok(mut guid) => {
+                    // Convert `\??\Volume{...}` to `\\?\Volume{...}` per Windows.
+                    if guid.len() >= 4 && guid[0] == u16::from(b'\\') && guid[1] == u16::from(b'?')
+                    {
+                        guid[1] = u16::from(b'\\');
+                        guid[2] = u16::from(b'?');
+                    }
+                    guid
+                }
+                Err(st) => return st,
+            },
+        };
+        let bytes = (chosen.len() + 1) * 2;
+        let buffer = pool::alloc(bytes, TAG).cast::<u16>();
+        if buffer.is_null() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        core::ptr::copy_nonoverlapping(chosen.as_ptr(), buffer, chosen.len());
+        buffer.add(chosen.len()).write(0);
+        dos_name.write(UNICODE_STRING {
+            Length: (chosen.len() * 2) as u16,
+            MaximumLength: bytes as u16,
+            Buffer: buffer,
+        });
+        STATUS_SUCCESS
     }
 }

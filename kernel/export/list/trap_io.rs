@@ -9,15 +9,10 @@ use super::super::{Export, NT, State};
 trap_list!(
     IoAssignResources,
     IoDuplicateDependency,
-    IoRaiseHardError,
-    IoRaiseInformationalHardError,
     IoReadPartitionTableEx,
     IoRequestDeviceEject,
     IoRequestDeviceEjectEx,
     IoRequestDeviceRemovalForReset,
-    IoSetFsTrackOffsetState,
     IoTestDependency,
-    IoVerifyVolume,
-    IoVolumeDeviceToDosName,
     IoWMIExecuteMethod,
 );

@@ -87,6 +87,87 @@ pub fn remove(open: &Open, counts: &mut Counts) {
         .wrapping_sub(u32::from(open.shared_delete));
 }
 
+/// Per-link delete-sharing counts (`LINK_SHARE_ACCESS`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkCounts {
+    pub open: u32,
+    pub deleters: u32,
+    pub shared_delete: u32,
+}
+
+/// Flags for `IoCheckLinkShareAccess` / `IoSetLinkShareAccess` /
+/// `IoUpdateLinkShareAccessEx` / `IoRemoveLinkShareAccessEx`.
+pub const IO_SHARE_ACCESS_UPDATE: u32 = 0x0000_0001;
+pub const IO_SHARE_ACCESS_DONT_UPDATE_FILE_OBJECT: u32 = 0x0000_0002;
+pub const IO_SHARE_ACCESS_DONT_CHECK_READ: u32 = 0x0000_0004;
+pub const IO_SHARE_ACCESS_DONT_CHECK_WRITE: u32 = 0x0000_0008;
+pub const IO_SHARE_ACCESS_DONT_CHECK_DELETE: u32 = 0x0000_0010;
+pub const IO_SHARE_ACCESS_FORCE_CHECK: u32 = 0x0000_0020;
+pub const IO_SHARE_ACCESS_NON_PRIMARY_STREAM: u32 = 0x0000_0080;
+pub const IO_SHARE_ACCESS_NO_WRITE_PERMISSION: u32 = 0x8000_0000;
+
+/// Check whether `open` is allowed against stream `counts` and optional
+/// per-link `link_counts` under `flags`.
+pub fn allowed_link(
+    open: &Open,
+    counts: &Counts,
+    link_counts: Option<&LinkCounts>,
+    flags: u32,
+) -> bool {
+    let check_read = (flags & IO_SHARE_ACCESS_DONT_CHECK_READ) == 0;
+    let check_write = (flags & IO_SHARE_ACCESS_DONT_CHECK_WRITE) == 0;
+    let check_delete = (flags & IO_SHARE_ACCESS_DONT_CHECK_DELETE) == 0;
+    let non_primary = (flags & IO_SHARE_ACCESS_NON_PRIMARY_STREAM) != 0;
+
+    if check_read
+        && ((open.read && counts.shared_read < counts.open)
+            || (counts.readers != 0 && !open.shared_read))
+    {
+        return false;
+    }
+    if check_write
+        && ((open.write && counts.shared_write < counts.open)
+            || (counts.writers != 0 && !open.shared_write))
+    {
+        return false;
+    }
+    if check_delete {
+        if let Some(lc) = link_counts {
+            let delete_req = open.delete && !non_primary;
+            if (delete_req && lc.shared_delete < lc.open)
+                || (lc.deleters != 0 && !open.shared_delete)
+            {
+                return false;
+            }
+        } else if (open.delete && counts.shared_delete < counts.open)
+            || (counts.deleters != 0 && !open.shared_delete)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Add `open` to `link_counts` under `flags`.
+pub fn add_link(open: &Open, link_counts: &mut LinkCounts, flags: u32) {
+    link_counts.open += 1;
+    if (flags & IO_SHARE_ACCESS_NON_PRIMARY_STREAM) == 0 {
+        link_counts.deleters += u32::from(open.delete);
+    }
+    link_counts.shared_delete += u32::from(open.shared_delete);
+}
+
+/// Remove `open` from `link_counts` under `flags`.
+pub fn remove_link(open: &Open, link_counts: &mut LinkCounts, flags: u32) {
+    link_counts.open = link_counts.open.wrapping_sub(1);
+    if (flags & IO_SHARE_ACCESS_NON_PRIMARY_STREAM) == 0 {
+        link_counts.deleters = link_counts.deleters.wrapping_sub(u32::from(open.delete));
+    }
+    link_counts.shared_delete = link_counts
+        .shared_delete
+        .wrapping_sub(u32::from(open.shared_delete));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +219,32 @@ mod tests {
         let mut counts = counted(&[a, b]);
         remove(&a, &mut counts);
         assert_eq!(counts, counted(&[b]));
+    }
+
+    #[test]
+    fn link_share_access_delete_and_non_primary_stream() {
+        let primary_open = Open::new(READ, 1); // no shared_delete
+        let mut sc = Counts::default();
+        let mut lc = LinkCounts::default();
+        add(&primary_open, &mut sc);
+        add_link(&primary_open, &mut lc, 0);
+
+        // Delete on same link fails because primary_open didn't share delete.
+        let del = Open::new(DELETE, 7);
+        assert!(!allowed_link(&del, &sc, Some(&lc), 0));
+        // Non-primary stream open with DELETE does not count as a link deleter.
+        assert!(allowed_link(
+            &del,
+            &sc,
+            Some(&lc),
+            IO_SHARE_ACCESS_NON_PRIMARY_STREAM
+        ));
+        add_link(&del, &mut lc, IO_SHARE_ACCESS_NON_PRIMARY_STREAM);
+        assert_eq!(lc.open, 2);
+        assert_eq!(lc.deleters, 0);
+        assert_eq!(lc.shared_delete, 1);
+        remove_link(&del, &mut lc, IO_SHARE_ACCESS_NON_PRIMARY_STREAM);
+        assert_eq!(lc.open, 1);
+        assert_eq!(lc.shared_delete, 0);
     }
 }

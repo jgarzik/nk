@@ -580,6 +580,69 @@ register_services! {
         watch_tree: u8,
         directory_notify_information_class: u32,
     );
+    unsafe Implemented, NtSetVolumeInformationFile => crate::io::zwfile::NtSetVolumeInformationFile, ZwSetVolumeInformationFile(
+        file_handle: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        fs_information: *const u8,
+        length: u32,
+        fs_information_class: u32,
+    );
+    unsafe Implemented, NtQueryEaFile => crate::io::zwfile::NtQueryEaFile, ZwQueryEaFile(
+        file_handle: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        buffer: *mut u8,
+        length: u32,
+        return_single_entry: u8,
+        ea_list: *const u8,
+        ea_list_length: u32,
+        ea_index: *const u32,
+        restart_scan: u8,
+    );
+    unsafe Implemented, NtSetEaFile => crate::io::zwfile::NtSetEaFile, ZwSetEaFile(
+        file_handle: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        buffer: *const u8,
+        length: u32,
+    );
+    unsafe Implemented, NtQueryQuotaInformationFile => crate::io::zwfile::NtQueryQuotaInformationFile, ZwQueryQuotaInformationFile(
+        file_handle: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        buffer: *mut u8,
+        length: u32,
+        return_single_entry: u8,
+        sid_list: *const u8,
+        sid_list_length: u32,
+        start_sid: *const u8,
+        restart_scan: u8,
+    );
+    unsafe Implemented, NtSetQuotaInformationFile => crate::io::zwfile::NtSetQuotaInformationFile, ZwSetQuotaInformationFile(
+        file_handle: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        buffer: *const u8,
+        length: u32,
+    );
+    unsafe Implemented, NtReadFileScatter => crate::io::zwfile::NtReadFileScatter, ZwReadFileScatter(
+        file_handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        segment_array: *const u64,
+        length: u32,
+        byte_offset: *const i64,
+        key: *const u32,
+    );
+    unsafe Implemented, NtWriteFileGather => crate::io::zwfile::NtWriteFileGather, ZwWriteFileGather(
+        file_handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *const c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        segment_array: *const u64,
+        length: u32,
+        byte_offset: *const i64,
+        key: *const u32,
+    );
     unsafe Implemented, NtFlushBuffersFile => crate::io::zwfile::NtFlushBuffersFile, ZwFlushBuffersFile(
         file_handle: *mut c_void,
         io_status_block: *mut IO_STATUS_BLOCK,

@@ -447,6 +447,114 @@ pub unsafe extern "C" fn IoRecordIoAttribution(
     STATUS_INVALID_HANDLE
 }
 
+/// `IoComputeRedirectionTrustLevel`: compute the redirection trust level
+/// (`1` = standard user, `2` = kernel/admin/system) for a reparse/symlink
+/// traversal.
+///
+/// # Safety
+/// `subject_context` is null or a valid `SECURITY_SUBJECT_CONTEXT`;
+/// `trust_level` is writable.
+pub unsafe extern "C" fn IoComputeRedirectionTrustLevel(
+    _irp: *mut IRP,
+    access_mode: i8,
+    subject_context: *const nk_ntabi::se::SECURITY_SUBJECT_CONTEXT,
+    trust_level: *mut u32,
+) -> NTSTATUS {
+    if trust_level.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if access_mode == KERNEL_MODE {
+        // SAFETY: per caller contract.
+        unsafe { trust_level.write_unaligned(2) };
+        return STATUS_SUCCESS;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let mut captured = core::mem::zeroed::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>();
+        let ctx = if subject_context.is_null() {
+            crate::se::token::SeCaptureSubjectContext(&raw mut captured);
+            &raw const captured
+        } else {
+            subject_context
+        };
+        let token = if !(*ctx).ClientToken.is_null() {
+            (*ctx).ClientToken
+        } else {
+            (*ctx).PrimaryToken
+        };
+        let is_admin = !token.is_null() && crate::se::token::SeTokenIsAdmin(token) != 0;
+        trust_level.write_unaligned(if is_admin { 2 } else { 1 });
+        if subject_context.is_null() {
+            crate::se::token::SeReleaseSubjectContext(&raw mut captured);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `IoCheckRedirectionTrustLevel`: verify whether the caller's token trusts
+/// following a redirection of `trust_level`.
+///
+/// # Safety
+/// `subject_context` is null or a valid `SECURITY_SUBJECT_CONTEXT`.
+pub unsafe extern "C" fn IoCheckRedirectionTrustLevel(
+    trust_level: u32,
+    access_mode: i8,
+    _subject_context: *const nk_ntabi::se::SECURITY_SUBJECT_CONTEXT,
+    flags: u32,
+) -> NTSTATUS {
+    if access_mode == KERNEL_MODE || (flags & !2) == 0 || trust_level >= 1 {
+        return STATUS_SUCCESS;
+    }
+    STATUS_ACCESS_DENIED
+}
+
+/// [`IoRaiseHardError`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioraiseharderror):
+/// headless kernel has no interactive hard-error pop-up daemon, so record a
+/// warning and complete `irp` (matching Windows when thread hard-error mode is
+/// disabled or no popup can be queued).
+///
+/// # Safety
+/// `irp`, if non-null, is a live IRP owned by the caller.
+pub unsafe extern "C" fn IoRaiseHardError(
+    irp: *mut IRP,
+    _vpb: *mut VPB,
+    real_device: *mut DEVICE_OBJECT,
+) {
+    if irp.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let st = (&raw const (*irp).IoStatus.Status).read();
+        kprintln!(
+            "io: IoRaiseHardError irp={irp:p} dev={real_device:p} status={:#x}",
+            st as u32
+        );
+        if (&raw const (*irp).Flags).read() & IRP_SYNCHRONOUS_PAGING_IO != 0 {
+            (&raw mut (*irp).IoStatus.Information).write(0);
+        }
+        irp::IofCompleteRequest(irp, 1);
+    }
+}
+
+/// [`IoRaiseInformationalHardError`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioraiseinformationalharderror):
+/// log an informational hard error and return `0` (FALSE: no interactive popup
+/// was queued).
+///
+/// # Safety
+/// `string` is null or a valid `UNICODE_STRING`.
+pub unsafe extern "C" fn IoRaiseInformationalHardError(
+    error_status: NTSTATUS,
+    _string: *const UNICODE_STRING,
+    _thread: *mut c_void,
+) -> u8 {
+    kprintln!(
+        "io: IoRaiseInformationalHardError status={:#x}",
+        error_status as u32
+    );
+    0
+}
+
 // ---- tests --------------------------------------------------------------
 
 /// What drivers ask about a request, of IRPs the test makes: the
