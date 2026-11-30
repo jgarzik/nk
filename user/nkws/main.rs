@@ -34,6 +34,8 @@ const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
 const SOL_SOCKET: i32 = 0xFFFF;
 const SO_REUSEADDR: i32 = 0x0004;
+const SO_BROADCAST: i32 = 0x0020;
+const SO_RCVTIMEO: i32 = 0x1006;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
 const STATUS_SUCCESS: NtStatus = 0;
@@ -148,6 +150,8 @@ unsafe extern "system" {
     ) -> Handle;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn CloseHandle(handle: Handle) -> i32;
+    fn LoadLibraryA(file_name: *const u8) -> Handle;
+    fn GetProcAddress(module: Handle, proc_name: *const u8) -> *const c_void;
     fn Sleep(milliseconds: u32);
     fn ExitProcess(exit_code: u32) -> !;
 }
@@ -1183,6 +1187,783 @@ fn test_external_tcp6_udp6() -> bool {
     tcp_ok && udp_ok
 }
 
+// =========================================================================
+// Phase 11 Stage 4: nsiproxy (\Device\Nsi) + iphlpapi (Unicast IP table +
+// AddIPAddress) + DHCPv4 DORA + dnsapi (live DNS A/AAAA) + outbound
+// IPv4 TCP (from leased IP) & IPv6 UDP echo
+// =========================================================================
+
+const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_AAAA: u16 = 28;
+const DNS_QUERY_BYPASS_CACHE: u32 = 0x0000_0008;
+const DNS_FREE_RECORD_LIST: i32 = 1;
+
+#[repr(C)]
+struct Ip4Array {
+    addr_count: u32,
+    addr_array: [u32; 1],
+}
+
+#[repr(C)]
+struct DnsRecordW {
+    next: *mut DnsRecordW,
+    name: *mut u16,
+    w_type: u16,
+    data_length: u16,
+    flags: u32,
+    ttl: u32,
+    reserved: u32,
+    data: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibUnicastIpAddressRow {
+    address: [u8; 28], // SOCKADDR_INET
+    _pad0: u32,
+    interface_luid: u64,
+    interface_index: u32,
+    prefix_origin: u32,
+    suffix_origin: u32,
+    valid_lifetime: u32,
+    preferred_lifetime: u32,
+    on_link_prefix_length: u8,
+    skip_as_source: u8,
+    _pad1: u16,
+    dad_state: u32,
+    scope_id: u32,
+    creation_timestamp: i64,
+}
+const _: () = assert!(size_of::<MibUnicastIpAddressRow>() == 0x50);
+
+#[repr(C)]
+struct MibUnicastIpAddressTable {
+    num_entries: u32,
+    _pad: u32,
+    table: [MibUnicastIpAddressRow; 1],
+}
+
+type GetUnicastIpAddressTableFn =
+    unsafe extern "system" fn(u16, *mut *mut MibUnicastIpAddressTable) -> u32;
+type FreeMibTableFn = unsafe extern "system" fn(*mut c_void);
+type InitializeUnicastIpAddressEntryFn = unsafe extern "system" fn(*mut MibUnicastIpAddressRow);
+type CreateUnicastIpAddressEntryFn =
+    unsafe extern "system" fn(*const MibUnicastIpAddressRow) -> u32;
+type DnsQueryWFn = unsafe extern "system" fn(
+    *const u16,
+    u16,
+    u32,
+    *mut c_void,
+    *mut *mut DnsRecordW,
+    *mut c_void,
+) -> i32;
+type DnsRecordListFreeFn = unsafe extern "system" fn(*mut DnsRecordW, i32);
+
+fn event_exists(path: &str) -> bool {
+    let mut wide = [0u16; 96];
+    let mut len = 0usize;
+    for unit in path.encode_utf16() {
+        if len >= wide.len() {
+            return false;
+        }
+        wide[len] = unit;
+        len += 1;
+    }
+    let us = UnicodeString {
+        length: (len * 2) as u16,
+        maximum_length: (len * 2) as u16,
+        buffer: wide.as_mut_ptr(),
+    };
+    let oa = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: &raw const us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: core::ptr::null_mut(),
+        security_qos: core::ptr::null_mut(),
+    };
+    let mut handle: Handle = core::ptr::null_mut();
+    // SAFETY: `handle` and `oa` are valid stack structs.
+    let st = unsafe { NtOpenEvent(&raw mut handle, EVENT_ALL_ACCESS, &raw const oa) };
+    if st == STATUS_SUCCESS {
+        // SAFETY: `handle` was opened by `NtOpenEvent`.
+        unsafe {
+            let _ = NtClose(handle);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+struct NsiSnapshot {
+    if_index: u32,
+    if_luid: u64,
+    has_ipv4: bool,
+    has_ipv6: bool,
+    has_target: bool,
+}
+
+fn query_unicast_table(
+    get_table: GetUnicastIpAddressTableFn,
+    free_table: FreeMibTableFn,
+    target_ip: [u8; 4],
+) -> Option<NsiSnapshot> {
+    let mut tbl: *mut MibUnicastIpAddressTable = core::ptr::null_mut();
+    // SAFETY: `tbl` is a valid out pointer for `GetUnicastIpAddressTable`.
+    let rc = unsafe { get_table(0, &raw mut tbl) };
+    if rc != 0 || tbl.is_null() {
+        log_line(format_args!(
+            "NKWS stage4 GetUnicastIpAddressTable err={rc}"
+        ));
+        return None;
+    }
+    // SAFETY: `tbl` was allocated by `GetUnicastIpAddressTable`.
+    let n = unsafe { (*tbl).num_entries as usize };
+    // SAFETY: `table` has `n` contiguous `MibUnicastIpAddressRow` entries.
+    let rows = unsafe { core::slice::from_raw_parts((*tbl).table.as_ptr(), n) };
+    let mut if_index = 0u32;
+    let mut if_luid = 0u64;
+    let mut has_ipv4 = false;
+    let mut has_ipv6 = false;
+    let mut has_target = false;
+    for r in rows {
+        let fam = u16::from_ne_bytes([r.address[0], r.address[1]]);
+        if fam == AF_INET as u16 {
+            let ip = [r.address[4], r.address[5], r.address[6], r.address[7]];
+            if ip == [10, 0, 2, 15] {
+                has_ipv4 = true;
+                if_index = r.interface_index;
+                if_luid = r.interface_luid;
+            }
+            if ip == target_ip {
+                has_target = true;
+            }
+        } else if fam == AF_INET6 as u16 && r.address[8] == 0xfe && r.address[9] == 0x80 {
+            has_ipv6 = true;
+        }
+    }
+    // SAFETY: `tbl` was allocated by `GetUnicastIpAddressTable`.
+    unsafe { free_table(tbl.cast()) };
+    log_line(format_args!(
+        "NKWS stage4 NSI unicast entries={n} if={if_index} luid={if_luid:#x} v4={has_ipv4} v6={has_ipv6} target={has_target}"
+    ));
+    Some(NsiSnapshot {
+        if_index,
+        if_luid,
+        has_ipv4,
+        has_ipv6,
+        has_target,
+    })
+}
+
+struct DhcpLease {
+    yiaddr: [u8; 4],
+    mask: [u8; 4],
+    server: [u8; 4],
+    dns: [u8; 4],
+}
+
+fn build_dhcp_packet(
+    out: &mut [u8; 300],
+    xid: u32,
+    mac: [u8; 6],
+    msg_type: u8,
+    req_ip: Option<[u8; 4]>,
+    server_id: Option<[u8; 4]>,
+) -> usize {
+    out.fill(0);
+    out[0] = 1; // BOOTREQUEST
+    out[1] = 1; // Ethernet
+    out[2] = 6; // hlen
+    out[4..8].copy_from_slice(&xid.to_be_bytes());
+    out[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // BROADCAST flag
+    out[28..34].copy_from_slice(&mac);
+    out[236..240].copy_from_slice(&[99, 130, 83, 99]); // magic cookie
+    let mut i = 240;
+    out[i..i + 3].copy_from_slice(&[53, 1, msg_type]);
+    i += 3;
+    if let Some(ip) = req_ip {
+        out[i] = 50;
+        out[i + 1] = 4;
+        out[i + 2..i + 6].copy_from_slice(&ip);
+        i += 6;
+    }
+    if let Some(sid) = server_id {
+        out[i] = 54;
+        out[i + 1] = 4;
+        out[i + 2..i + 6].copy_from_slice(&sid);
+        i += 6;
+    }
+    // Parameter Request List: mask(1), router(3), dns(6), domain(15)
+    out[i..i + 6].copy_from_slice(&[55, 4, 1, 3, 6, 15]);
+    i += 6;
+    out[i] = 255;
+    300
+}
+
+fn parse_dhcp_reply(buf: &[u8], expected_xid: u32, expected_type: u8) -> Option<DhcpLease> {
+    if buf.len() < 244 || buf[0] != 2 || buf[236..240] != [99, 130, 83, 99] {
+        return None;
+    }
+    let xid = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if xid != expected_xid {
+        return None;
+    }
+    let yiaddr = [buf[16], buf[17], buf[18], buf[19]];
+    let mut mtype = 0u8;
+    let mut mask = [0u8; 4];
+    let mut server = [0u8; 4];
+    let mut dns = [0u8; 4];
+    let mut i = 240;
+    while i < buf.len() {
+        let code = buf[i];
+        i += 1;
+        if code == 0 {
+            continue;
+        }
+        if code == 255 {
+            break;
+        }
+        if i >= buf.len() {
+            break;
+        }
+        let olen = buf[i] as usize;
+        i += 1;
+        if i + olen > buf.len() {
+            break;
+        }
+        let val = &buf[i..i + olen];
+        match code {
+            53 if olen >= 1 => mtype = val[0],
+            1 if olen >= 4 => mask.copy_from_slice(&val[..4]),
+            54 if olen >= 4 => server.copy_from_slice(&val[..4]),
+            6 if olen >= 4 => dns.copy_from_slice(&val[..4]),
+            _ => {}
+        }
+        i += olen;
+    }
+    if mtype != expected_type {
+        return None;
+    }
+    Some(DhcpLease {
+        yiaddr,
+        mask,
+        server,
+        dns,
+    })
+}
+
+fn test_dhcpv4_dora(mac: [u8; 6]) -> Option<DhcpLease> {
+    // SAFETY: WinSock2 UDP socket for DHCPv4 DORA.
+    let s = unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) };
+    if s == INVALID_SOCKET {
+        log_line(format_args!("NKWS stage4 dhcp socket err={}", wsa_err()));
+        return None;
+    }
+    let one: i32 = 1;
+    let rcv_ms: u32 = 3000;
+    // SAFETY: `one` and `rcv_ms` are 4-byte option values.
+    unsafe {
+        let _ = setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (&raw const one).cast(), 4);
+        let _ = setsockopt(s, SOL_SOCKET, SO_BROADCAST, (&raw const one).cast(), 4);
+        let _ = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (&raw const rcv_ms).cast(), 4);
+    }
+    let local = SockAddrIn::new([10, 0, 2, 15], 68);
+    // SAFETY: `local` is a valid 16-byte `SockAddrIn`.
+    if unsafe { bind(s, &raw const local, size_of::<SockAddrIn>() as i32) } == SOCKET_ERROR {
+        log_line(format_args!("NKWS stage4 dhcp bind68 err={}", wsa_err()));
+        // SAFETY: close valid socket.
+        unsafe {
+            let _ = closesocket(s);
+        }
+        return None;
+    }
+    let bcast = SockAddrIn::new([10, 0, 2, 255], 67);
+    let xid: u32 = 0x4E4B_D0AA;
+    let mut pkt = [0u8; 300];
+    let plen = build_dhcp_packet(&mut pkt, xid, mac, 1, None, None);
+    let mut rx = [0u8; 576];
+    let mut offer = None;
+    for _ in 0..3 {
+        // SAFETY: `pkt` and `bcast` are valid for `sendto`.
+        let sent = unsafe {
+            sendto(
+                s,
+                pkt.as_ptr(),
+                plen as i32,
+                0,
+                &raw const bcast,
+                size_of::<SockAddrIn>() as i32,
+            )
+        };
+        if sent <= 0 {
+            log_line(format_args!(
+                "NKWS stage4 dhcp discover sendto err={}",
+                wsa_err()
+            ));
+            continue;
+        }
+        let mut from = SockAddrIn::new([0; 4], 0);
+        let mut flen = size_of::<SockAddrIn>() as i32;
+        // SAFETY: `rx` and `from` are writable.
+        let n = unsafe {
+            recvfrom(
+                s,
+                rx.as_mut_ptr(),
+                rx.len() as i32,
+                0,
+                &raw mut from,
+                &raw mut flen,
+            )
+        };
+        if n > 0
+            && let Some(o) = parse_dhcp_reply(&rx[..n as usize], xid, 2)
+        {
+            offer = Some(o);
+            break;
+        }
+    }
+    let Some(offer) = offer else {
+        log_line(format_args!("NKWS stage4 dhcp no OFFER"));
+        // SAFETY: close valid socket.
+        unsafe {
+            let _ = closesocket(s);
+        }
+        return None;
+    };
+    log_line(format_args!(
+        "NKWS stage4 dhcp OFFER yiaddr={}.{}.{}.{} dns={}.{}.{}.{}",
+        offer.yiaddr[0],
+        offer.yiaddr[1],
+        offer.yiaddr[2],
+        offer.yiaddr[3],
+        offer.dns[0],
+        offer.dns[1],
+        offer.dns[2],
+        offer.dns[3]
+    ));
+
+    let plen = build_dhcp_packet(
+        &mut pkt,
+        xid,
+        mac,
+        3,
+        Some(offer.yiaddr),
+        Some(offer.server),
+    );
+    let mut ack = None;
+    for _ in 0..3 {
+        // SAFETY: `pkt` and `bcast` are valid for `sendto`.
+        let sent = unsafe {
+            sendto(
+                s,
+                pkt.as_ptr(),
+                plen as i32,
+                0,
+                &raw const bcast,
+                size_of::<SockAddrIn>() as i32,
+            )
+        };
+        if sent <= 0 {
+            continue;
+        }
+        let mut from = SockAddrIn::new([0; 4], 0);
+        let mut flen = size_of::<SockAddrIn>() as i32;
+        // SAFETY: `rx` and `from` are writable.
+        let n = unsafe {
+            recvfrom(
+                s,
+                rx.as_mut_ptr(),
+                rx.len() as i32,
+                0,
+                &raw mut from,
+                &raw mut flen,
+            )
+        };
+        if n > 0
+            && let Some(a) = parse_dhcp_reply(&rx[..n as usize], xid, 5)
+        {
+            ack = Some(a);
+            break;
+        }
+    }
+    // SAFETY: close valid socket.
+    unsafe {
+        let _ = closesocket(s);
+    }
+    if let Some(ref a) = ack {
+        log_line(format_args!(
+            "NKWS stage4 dhcp ACK yiaddr={}.{}.{}.{} mask={}.{}.{}.{} dns={}.{}.{}.{}",
+            a.yiaddr[0],
+            a.yiaddr[1],
+            a.yiaddr[2],
+            a.yiaddr[3],
+            a.mask[0],
+            a.mask[1],
+            a.mask[2],
+            a.mask[3],
+            a.dns[0],
+            a.dns[1],
+            a.dns[2],
+            a.dns[3]
+        ));
+    } else {
+        log_line(format_args!("NKWS stage4 dhcp no ACK"));
+    }
+    ack
+}
+
+fn test_dns_via_dnsapi(dns_server: [u8; 4]) -> (Option<[u8; 4]>, Option<[u8; 16]>) {
+    // SAFETY: NUL-terminated ASCII DLL name.
+    let hmod = unsafe { LoadLibraryA(c"dnsapi.dll".as_ptr().cast()) };
+    if hmod.is_null() {
+        log_line(format_args!("NKWS stage4 LoadLibrary(dnsapi.dll) failed"));
+        return (None, None);
+    }
+    // SAFETY: NUL-terminated export names on loaded `dnsapi.dll`.
+    let q_ptr = unsafe { GetProcAddress(hmod, c"DnsQuery_W".as_ptr().cast()) };
+    // SAFETY: NUL-terminated export name on loaded `dnsapi.dll`.
+    let f_ptr = unsafe { GetProcAddress(hmod, c"DnsRecordListFree".as_ptr().cast()) };
+    if q_ptr.is_null() || f_ptr.is_null() {
+        log_line(format_args!("NKWS stage4 dnsapi GetProcAddress failed"));
+        return (None, None);
+    }
+    // SAFETY: `DnsQuery_W` and `DnsRecordListFree` match the standard Windows x64 ABI.
+    let dns_query: DnsQueryWFn = unsafe { core::mem::transmute(q_ptr) };
+    // SAFETY: `DnsRecordListFree` matches the standard Windows x64 ABI.
+    let dns_free: DnsRecordListFreeFn = unsafe { core::mem::transmute(f_ptr) };
+
+    let name_w: [u16; 8] = [
+        u16::from(b'n'),
+        u16::from(b'k'),
+        u16::from(b'.'),
+        u16::from(b't'),
+        u16::from(b'e'),
+        u16::from(b's'),
+        u16::from(b't'),
+        0,
+    ];
+    let mut servers = Ip4Array {
+        addr_count: 1,
+        addr_array: [u32::from_ne_bytes(dns_server)],
+    };
+
+    let mut ipv4 = None;
+    let mut rec: *mut DnsRecordW = core::ptr::null_mut();
+    // SAFETY: `name_w`, `servers`, and `rec` are valid stack objects.
+    let rc_a = unsafe {
+        dns_query(
+            name_w.as_ptr(),
+            DNS_TYPE_A,
+            DNS_QUERY_BYPASS_CACHE,
+            (&raw mut servers).cast(),
+            &raw mut rec,
+            core::ptr::null_mut(),
+        )
+    };
+    if rc_a == 0 && !rec.is_null() {
+        let mut cur = rec;
+        while !cur.is_null() {
+            // SAFETY: `cur` is returned by `DnsQuery_W`.
+            let r = unsafe { &*cur };
+            if r.w_type == DNS_TYPE_A && r.data_length == 4 {
+                ipv4 = Some([r.data[0], r.data[1], r.data[2], r.data[3]]);
+                break;
+            }
+            cur = r.next;
+        }
+        // SAFETY: `rec` was allocated by `DnsQuery_W`.
+        unsafe { dns_free(rec, DNS_FREE_RECORD_LIST) };
+    }
+    log_line(format_args!(
+        "NKWS stage4 DnsQuery_W(A) rc={rc_a} ip={ipv4:?}"
+    ));
+
+    let mut ipv6 = None;
+    let mut rec6: *mut DnsRecordW = core::ptr::null_mut();
+    // SAFETY: `name_w`, `servers`, and `rec6` are valid stack objects.
+    let rc_aaaa = unsafe {
+        dns_query(
+            name_w.as_ptr(),
+            DNS_TYPE_AAAA,
+            DNS_QUERY_BYPASS_CACHE,
+            (&raw mut servers).cast(),
+            &raw mut rec6,
+            core::ptr::null_mut(),
+        )
+    };
+    if rc_aaaa == 0 && !rec6.is_null() {
+        let mut cur = rec6;
+        while !cur.is_null() {
+            // SAFETY: `cur` is returned by `DnsQuery_W`.
+            let r = unsafe { &*cur };
+            if r.w_type == DNS_TYPE_AAAA && r.data_length == 16 {
+                ipv6 = Some(r.data);
+                break;
+            }
+            cur = r.next;
+        }
+        // SAFETY: `rec6` was allocated by `DnsQuery_W`.
+        unsafe { dns_free(rec6, DNS_FREE_RECORD_LIST) };
+    }
+    log_line(format_args!(
+        "NKWS stage4 DnsQuery_W(AAAA) rc={rc_aaaa} has_v6={}",
+        ipv6.is_some()
+    ));
+    (ipv4, ipv6)
+}
+
+fn test_stage4_outbound_echo(
+    leased_ip: [u8; 4],
+    dst_v4: [u8; 4],
+    dst_v6: [u8; 16],
+    v6_scope: u32,
+) -> (bool, bool) {
+    // 1. Outbound TCPv4 from leased IP (10.0.2.20) to DNS-resolved 10.0.2.2:7790.
+    // SAFETY: WinSock2 IPv4 TCP client socket.
+    let s4 = unsafe { socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) };
+    let tcp4_ok = if s4 != INVALID_SOCKET {
+        let local = SockAddrIn::new(leased_ip, 0);
+        // SAFETY: `local` is a valid `SockAddrIn`.
+        let brc = unsafe { bind(s4, &raw const local, size_of::<SockAddrIn>() as i32) };
+        let dst = SockAddrIn::new(dst_v4, 7790);
+        let crc = if brc != SOCKET_ERROR {
+            // SAFETY: `dst` is a valid `SockAddrIn`.
+            unsafe { connect(s4, &raw const dst, size_of::<SockAddrIn>() as i32) }
+        } else {
+            SOCKET_ERROR
+        };
+        let ok = if crc != SOCKET_ERROR {
+            let msg = b"NK-STAGE4-TCP4-ECHO";
+            // SAFETY: `msg` is readable.
+            let sent = unsafe { send(s4, msg.as_ptr(), msg.len() as i32, 0) };
+            let mut buf = [0u8; 64];
+            // SAFETY: `buf` is writable.
+            let recvd = unsafe { recv(s4, buf.as_mut_ptr(), buf.len() as i32, 0) };
+            log_line(format_args!("NKWS stage4 tcp4 sent={sent} recvd={recvd}"));
+            sent == msg.len() as i32 && recvd == msg.len() as i32 && &buf[..recvd as usize] == msg
+        } else {
+            log_line(format_args!(
+                "NKWS stage4 tcp4 bind={brc} connect err={}",
+                wsa_err()
+            ));
+            false
+        };
+        // SAFETY: close valid socket.
+        unsafe {
+            let _ = closesocket(s4);
+        }
+        ok
+    } else {
+        false
+    };
+
+    // 2. Outbound UDPv6 to DNS-resolved [fe80::5054:ff:fe12:3457]:7791.
+    // SAFETY: WinSock2 IPv6 UDP socket.
+    let s6 = unsafe { socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP) };
+    let udp6_ok = if s6 != INVALID_SOCKET {
+        let rcv_ms: u32 = 3000;
+        // SAFETY: `rcv_ms` is 4 bytes.
+        unsafe {
+            let _ = setsockopt(s6, SOL_SOCKET, SO_RCVTIMEO, (&raw const rcv_ms).cast(), 4);
+        }
+        let dst = SockAddrIn6::new(dst_v6, 7791, v6_scope);
+        let msg = b"NK-STAGE4-UDP6-ECHO";
+        let mut ok = false;
+        for _ in 0..3 {
+            // SAFETY: `msg` and `dst` are valid.
+            let sent = unsafe {
+                sendto6(
+                    s6,
+                    msg.as_ptr(),
+                    msg.len() as i32,
+                    0,
+                    &raw const dst,
+                    size_of::<SockAddrIn6>() as i32,
+                )
+            };
+            let mut from = SockAddrIn6::new(UNSPEC6, 0, 0);
+            let mut flen = size_of::<SockAddrIn6>() as i32;
+            let mut buf = [0u8; 64];
+            // SAFETY: `buf` and `from` are writable.
+            let recvd = unsafe {
+                recvfrom6(
+                    s6,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    0,
+                    &raw mut from,
+                    &raw mut flen,
+                )
+            };
+            if sent == msg.len() as i32
+                && recvd == msg.len() as i32
+                && &buf[..recvd as usize] == msg
+            {
+                log_line(format_args!("NKWS stage4 udp6 sent={sent} recvd={recvd}"));
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            log_line(format_args!("NKWS stage4 udp6 failed err={}", wsa_err()));
+        }
+        // SAFETY: close valid socket.
+        unsafe {
+            let _ = closesocket(s6);
+        }
+        ok
+    } else {
+        false
+    };
+
+    (tcp4_ok, udp6_ok)
+}
+
+fn run_stage4() -> bool {
+    // Wait for tcpip.sys ARP DAD on 10.0.2.15 to reach preferred state.
+    let mut dad_ready = false;
+    for _ in 0..30 {
+        // SAFETY: probe bind on 10.0.2.15:0.
+        let ps = unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) };
+        if ps != INVALID_SOCKET {
+            let probe = SockAddrIn::new([10, 0, 2, 15], 0);
+            // SAFETY: `probe` is a valid `SockAddrIn`.
+            let rc = unsafe { bind(ps, &raw const probe, size_of::<SockAddrIn>() as i32) };
+            // SAFETY: close probe socket.
+            unsafe {
+                let _ = closesocket(ps);
+            }
+            if rc == 0 {
+                dad_ready = true;
+                break;
+            }
+        }
+        // SAFETY: wait 200ms for ARP DAD completion.
+        unsafe { Sleep(200) };
+    }
+    log_line(format_args!("NKWS stage4 dad_ready={dad_ready}"));
+
+    // 1. Verify nsiproxy.sys (\Device\Nsi) + nsi.dll + iphlpapi.dll via GetUnicastIpAddressTable.
+    // SAFETY: NUL-terminated DLL name.
+    let hip = unsafe { LoadLibraryA(c"iphlpapi.dll".as_ptr().cast()) };
+    if hip.is_null() {
+        log_line(format_args!("NKWS stage4 LoadLibrary(iphlpapi.dll) failed"));
+        return false;
+    }
+    // SAFETY: NUL-terminated export names on loaded `iphlpapi.dll`.
+    let gt_ptr = unsafe { GetProcAddress(hip, c"GetUnicastIpAddressTable".as_ptr().cast()) };
+    // SAFETY: NUL-terminated export name on loaded `iphlpapi.dll`.
+    let fm_ptr = unsafe { GetProcAddress(hip, c"FreeMibTable".as_ptr().cast()) };
+    // SAFETY: NUL-terminated export name on loaded `iphlpapi.dll`.
+    let init_ptr =
+        unsafe { GetProcAddress(hip, c"InitializeUnicastIpAddressEntry".as_ptr().cast()) };
+    // SAFETY: NUL-terminated export name on loaded `iphlpapi.dll`.
+    let create_ptr = unsafe { GetProcAddress(hip, c"CreateUnicastIpAddressEntry".as_ptr().cast()) };
+    if gt_ptr.is_null() || fm_ptr.is_null() || init_ptr.is_null() || create_ptr.is_null() {
+        log_line(format_args!("NKWS stage4 iphlpapi NSI exports missing"));
+        return false;
+    }
+    // SAFETY: standard Windows x64 ABI for iphlpapi NSI helpers.
+    let get_table: GetUnicastIpAddressTableFn = unsafe { core::mem::transmute(gt_ptr) };
+    // SAFETY: standard Windows x64 ABI for `FreeMibTable`.
+    let free_table: FreeMibTableFn = unsafe { core::mem::transmute(fm_ptr) };
+    // SAFETY: standard Windows x64 ABI for `InitializeUnicastIpAddressEntry`.
+    let init_entry: InitializeUnicastIpAddressEntryFn = unsafe { core::mem::transmute(init_ptr) };
+    // SAFETY: standard Windows x64 ABI for `CreateUnicastIpAddressEntry`.
+    let create_entry: CreateUnicastIpAddressEntryFn = unsafe { core::mem::transmute(create_ptr) };
+
+    let Some(snap) = query_unicast_table(get_table, free_table, [10, 0, 2, 15]) else {
+        return false;
+    };
+    let nsi_ok = snap.has_ipv4 && snap.has_ipv6 && snap.if_index != 0 && snap.if_luid != 0;
+    let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+
+    // 2. Live DHCPv4 DORA handshake + CreateUnicastIpAddressEntry lease activation.
+    let Some(lease) = test_dhcpv4_dora(mac) else {
+        return false;
+    };
+    let dhcp_ok = lease.yiaddr == [10, 0, 2, 20] && lease.dns == [10, 0, 2, 2];
+
+    let mut row = MibUnicastIpAddressRow {
+        address: [0; 28],
+        _pad0: 0,
+        interface_luid: 0,
+        interface_index: 0,
+        prefix_origin: 0,
+        suffix_origin: 0,
+        valid_lifetime: 0,
+        preferred_lifetime: 0,
+        on_link_prefix_length: 0,
+        skip_as_source: 0,
+        _pad1: 0,
+        dad_state: 0,
+        scope_id: 0,
+        creation_timestamp: 0,
+    };
+    // SAFETY: `row` is a valid writable `MIB_UNICASTIPADDRESS_ROW`.
+    unsafe { init_entry(&raw mut row) };
+    row.interface_luid = snap.if_luid;
+    row.interface_index = snap.if_index;
+    row.address[0..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+    row.address[4..8].copy_from_slice(&lease.yiaddr);
+    row.on_link_prefix_length = 24;
+    // SAFETY: `row` is initialized and populated with the leased IPv4 address.
+    let add_rc = unsafe { create_entry(&raw const row) };
+    // Wait briefly for tcpip.sys DAD on the newly leased 10.0.2.20 so bind(10.0.2.20) succeeds.
+    let mut lease_bindable = false;
+    if add_rc == 0 {
+        for _ in 0..30 {
+            // SAFETY: probe bind on leased IP.
+            let ps = unsafe { socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) };
+            if ps != INVALID_SOCKET {
+                let probe = SockAddrIn::new(lease.yiaddr, 0);
+                // SAFETY: `probe` is a valid `SockAddrIn`.
+                let rc = unsafe { bind(ps, &raw const probe, size_of::<SockAddrIn>() as i32) };
+                // SAFETY: close probe socket.
+                unsafe {
+                    let _ = closesocket(ps);
+                }
+                if rc == 0 {
+                    lease_bindable = true;
+                    break;
+                }
+            }
+            // SAFETY: wait 200ms for DAD on leased IP.
+            unsafe { Sleep(200) };
+        }
+    }
+    let lease_active = add_rc == 0
+        && lease_bindable
+        && query_unicast_table(get_table, free_table, lease.yiaddr)
+            .map(|s| s.has_target)
+            .unwrap_or(false);
+    log_line(format_args!(
+        "NKWS stage4 CreateUnicastIpAddressEntry rc={add_rc} bindable={lease_bindable} lease_active={lease_active}"
+    ));
+
+    // 3. Live DNS A + AAAA resolution via unmodified dnsapi.dll!DnsQuery_W.
+    let (dns_v4, dns_v6) = test_dns_via_dnsapi(lease.dns);
+    let expected_v6 = [
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0, 0xff, 0xfe, 0x12, 0x34, 0x57,
+    ];
+    let dnsapi_ok = dns_v4 == Some([10, 0, 2, 2]) && dns_v6 == Some(expected_v6);
+
+    // 4. Outbound IPv4 TCP (from leased 10.0.2.20) + IPv6 UDP echo to DNS-resolved targets.
+    let (tcp4_ok, udp6_ok) = if let (Some(v4), Some(v6)) = (dns_v4, dns_v6) {
+        test_stage4_outbound_echo(lease.yiaddr, v4, v6, snap.if_index)
+    } else {
+        (false, false)
+    };
+
+    let all_ok = nsi_ok && dhcp_ok && lease_active && dnsapi_ok && tcp4_ok && udp6_ok;
+    log_line(format_args!(
+        "NKWS stage4 summary nsi={nsi_ok} dhcp={dhcp_ok} lease_active={lease_active} dnsapi={dnsapi_ok} tcp4={tcp4_ok} udp6={udp6_ok} all_ok={all_ok}"
+    ));
+    all_ok
+}
+
 /// Entry point invoked by `ntdll!RtlUserThreadStart`.
 #[unsafe(no_mangle)]
 pub extern "C" fn mainCRTStartup() -> ! {
@@ -1210,20 +1991,25 @@ pub extern "C" fn mainCRTStartup() -> ! {
         wsa.version, wsa.high_version
     ));
 
-    let lo_tcp_ok = test_loopback_tcp();
-    let lo_udp_ok = test_loopback_udp();
-    let ext_ok = test_external_tcp_udp();
-    let lo_tcp6_ok = test_loopback_tcp6();
-    let lo_udp6_ok = test_loopback_udp6();
-    let ext6_ok = test_external_tcp6_udp6();
+    let all_ok = if event_exists("\\BaseNamedObjects\\NkStage4Mode") {
+        run_stage4()
+    } else {
+        let lo_tcp_ok = test_loopback_tcp();
+        let lo_udp_ok = test_loopback_udp();
+        let ext_ok = test_external_tcp_udp();
+        let lo_tcp6_ok = test_loopback_tcp6();
+        let lo_udp6_ok = test_loopback_udp6();
+        let ext6_ok = test_external_tcp6_udp6();
+        let ok = lo_tcp_ok && lo_udp_ok && ext_ok && lo_tcp6_ok && lo_udp6_ok && ext6_ok;
+        log_line(format_args!(
+            "NKWS summary lo_tcp={lo_tcp_ok} lo_udp={lo_udp_ok} ext={ext_ok} lo_tcp6={lo_tcp6_ok} lo_udp6={lo_udp6_ok} ext6={ext6_ok} all_ok={ok}"
+        ));
+        ok
+    };
 
     // SAFETY: paired with `WSAStartup`.
     let _ = unsafe { WSACleanup() };
 
-    let all_ok = lo_tcp_ok && lo_udp_ok && ext_ok && lo_tcp6_ok && lo_udp6_ok && ext6_ok;
-    log_line(format_args!(
-        "NKWS summary lo_tcp={lo_tcp_ok} lo_udp={lo_udp_ok} ext={ext_ok} lo_tcp6={lo_tcp6_ok} lo_udp6={lo_udp6_ok} ext6={ext6_ok} all_ok={all_ok}"
-    ));
     if all_ok {
         signal_event("\\BaseNamedObjects\\NkWinsockOk");
     }

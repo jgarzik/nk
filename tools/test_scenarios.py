@@ -101,7 +101,7 @@ class Scenarios(unittest.TestCase):
                     self.assertEqual(sc["nic"], "e1000")
                     self.assertEqual(sc["arch"], "x86_64")
                 if "net_peer" in sc:
-                    self.assertIn(sc["net_peer"], ("ndis-echo", "tcpip-peer", "winsock-peer"))
+                    self.assertIn(sc["net_peer"], ("ndis-echo", "tcpip-peer", "winsock-peer", "stage4-peer"))
                     self.assertEqual(sc.get("nic"), "e1000")
 
     def test_each_architecture_has_its_main_scenario(self):

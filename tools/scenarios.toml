@@ -1645,6 +1645,36 @@ disk = "ahci"
 disk_image = "fat32-winsock-gpt"
 disk_expect = "sys-clean"
 
+# Phase 11 Stage 4 networking proof: nsiproxy.sys (\Device\Nsi) + iphlpapi.dll +
+# dnsapi.dll + ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll over
+# afd.sys + tcpip.sys + e1g6032e.sys proving live DHCPv4 DORA lease acquisition,
+# AddIPAddress lease activation, live DNS A + AAAA resolution (DnsQuery_W and
+# getaddrinfo), and outbound IPv4 TCP + IPv6 UDP echo against host `stage4-peer`.
+
+[x86_64-net-stage4]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "user/nkws/",
+    "fixtures/registry-net.txt",
+    "fixtures/registry-tcpip.txt",
+    "fixtures/registry-win32.txt",
+    "fixtures/registry-winsock.txt",
+    "fixtures/registry-net-stage4.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+    "tools/boot_test.py",
+]
+cmdline = "test=user.net.stage4"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "net", "tcpip", "win32", "winsock", "net-stage4"]
+nic = "e1000"
+net_peer = "stage4-peer"
+disk = "ahci"
+disk_image = "fat32-winsock-gpt"
+disk_expect = "sys-clean"
+
 # Phase 10 display stack proof: UEFI GOP framebuffer handoff + unmodified
 # Windows 10 22H2 watchdog.sys + dxgkrnl.sys + BasicDisplay.sys + BasicRender.sys
 # on QEMU -vga std.

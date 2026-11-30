@@ -1019,6 +1019,235 @@ def run_tcpip_peer(directory, stop_event, ready_event, errors, with_udp=False, r
         s.close()
 
 
+NET_DHCP_LEASE_IP = bytes([10, 0, 2, 20])
+NET_DHCP_MASK = bytes([255, 255, 255, 0])
+NET_STAGE4_TCP_PORT = 7790
+NET_STAGE4_UDP6_PORT = 7791
+DHCP_MAGIC_COOKIE = b"\x63\x82\x53\x63"
+
+
+def _parse_dhcp_options(opts):
+    parsed = {}
+    i = 0
+    while i < len(opts):
+        code = opts[i]
+        i += 1
+        if code == 0:
+            continue
+        if code == 255:
+            break
+        if i >= len(opts):
+            break
+        olen = opts[i]
+        i += 1
+        if i + olen > len(opts):
+            break
+        parsed[code] = opts[i:i + olen]
+        i += olen
+    return parsed
+
+
+def _build_dhcp_reply(xid, flags, chaddr, msg_type, yiaddr, server_ip):
+    hdr = struct.pack(
+        "!BBBBIHH4s4s4s4s16s64s128s",
+        2, 1, 6, 0,  # BOOTREPLY, Ethernet, hlen=6, hops=0
+        xid, 0, flags,
+        bytes(4), yiaddr, server_ip, bytes(4),
+        chaddr + bytes(16 - len(chaddr)),
+        bytes(64), bytes(128),
+    )
+    opts = bytearray(DHCP_MAGIC_COOKIE)
+    opts += bytes([53, 1, msg_type])  # DHCP Message Type (2=OFFER, 5=ACK)
+    opts += bytes([54, 4]) + server_ip  # Server Identifier
+    opts += bytes([51, 4]) + struct.pack("!I", 3600)  # Lease Time
+    opts += bytes([1, 4]) + NET_DHCP_MASK  # Subnet Mask
+    opts += bytes([3, 4]) + server_ip  # Router
+    opts += bytes([6, 4]) + server_ip  # DNS Server
+    dom = b"nk.test"
+    opts += bytes([15, len(dom)]) + dom  # Domain Name
+    opts += b"\xff"
+    while len(hdr) + len(opts) < 300:
+        opts += b"\x00"
+    return hdr + bytes(opts)
+
+
+def _parse_dns_name(pkt, off):
+    labels = []
+    cur = off
+    while cur < len(pkt):
+        n = pkt[cur]
+        cur += 1
+        if n == 0:
+            return ".".join(labels), cur
+        if n & 0xC0 or cur + n > len(pkt):
+            return None, off
+        labels.append(pkt[cur:cur + n].decode("ascii", errors="replace"))
+        cur += n
+    return None, off
+
+
+def _build_dns_reply(req):
+    if len(req) < 12:
+        return None
+    txid, flags, qdcount, _, _, _ = struct.unpack("!HHHHHH", req[:12])
+    if qdcount < 1:
+        return None
+    qname, qend = _parse_dns_name(req, 12)
+    if qname is None or qend + 4 > len(req):
+        return None
+    qtype, qclass = struct.unpack("!HH", req[qend:qend + 4])
+    question = req[12:qend + 4]
+    rd = flags & 0x0100
+    low = qname.lower().rstrip(".")
+    if qclass == 1 and low == "nk.test" and qtype == 1:  # A
+        rflags = 0x8180 | rd  # QR=1, AA=0, RA=1, NOERROR
+        ans = struct.pack("!HHHIH", 0xC00C, 1, 1, 300, 4) + NET_PEER_IP
+        return (qname, qtype, struct.pack("!HHHHHH", txid, rflags, 1, 1, 0, 0) + question + ans)
+    if qclass == 1 and low == "nk.test" and qtype == 28:  # AAAA
+        rflags = 0x8180 | rd
+        ans = struct.pack("!HHHIH", 0xC00C, 28, 1, 300, 16) + NET_PEER_IPV6
+        return (qname, qtype, struct.pack("!HHHHHH", txid, rflags, 1, 1, 0, 0) + question + ans)
+    rflags = 0x8183 | rd  # NXDOMAIN
+    return (qname, qtype, struct.pack("!HHHHHH", txid, rflags, 1, 0, 0, 0) + question)
+
+
+def run_stage4_peer(directory, stop_event, errors):
+    """Host Phase 11 Stage 4 peer (`10.0.2.2` / `fe80::5054:ff:fe12:3457`):
+    serves ARP, NDP, RFC 2131 DHCPv4 DORA (leasing `10.0.2.20/24` with DNS
+    `10.0.2.2`), RFC 1035 DNS (`nk.test` -> `A 10.0.2.2` and `AAAA
+    fe80::5054:ff:fe12:3457`), IPv4 TCP echo on port 7790, and IPv6 UDP echo
+    on port 7791."""
+    try:
+        s = _connect_unix(directory, "net.sock", timeout=30.0)
+    except (OSError, TimeoutError) as e:
+        if not stop_event.is_set():
+            errors.append(f"stage4-peer failed to connect: {e}")
+        return
+    log_lines = []
+    ip_id = 500
+    tcp_state = {}  # (sip, sport) -> [sseq, cnext]
+    try:
+        s.settimeout(0.2)
+        overall_deadline = time.monotonic() + TIMEOUT
+        while not stop_event.is_set() and time.monotonic() < overall_deadline:
+            step_dl = min(time.monotonic() + 0.25, overall_deadline)
+            frame = recv_eth_frame(s, stop_event, step_dl)
+            if frame is None:
+                continue
+
+            # ARP responder for 10.0.2.2
+            if len(frame) >= 42 and frame[12:14] == b"\x08\x06":
+                htype, ptype, hlen, plen, op = struct.unpack("!HHBBH", frame[14:22])
+                sha, spa, _tha, tpa = frame[22:28], frame[28:32], frame[32:38], frame[38:42]
+                if htype == 1 and ptype == 0x0800 and hlen == 6 and plen == 4 and op == 1 and tpa == NET_PEER_IP:
+                    send_eth_frame(s, build_arp_frame(2, NET_PEER_MAC, NET_PEER_IP, sha, spa))
+                    log_lines.append(f"tx arp-reply to {sha.hex()} spa={'.'.join(str(b) for b in spa)}")
+                continue
+
+            # IPv6: NDP NS->NA + UDPv6 DNS(53) & echo(7791)
+            v6 = parse_ipv6_frame(frame)
+            if v6 is not None:
+                _dmac, smac, nh, sip, dip, pay = v6
+                if nh == 58 and len(pay) >= 24 and pay[0] == 135:
+                    target = pay[8:24]
+                    if target == NET_PEER_IPV6 and sip != bytes(16):
+                        na = build_icmpv6_na_frame(smac, NET_PEER_MAC, NET_PEER_IPV6, sip, NET_PEER_IPV6, solicited=True)
+                        send_eth_frame(s, na)
+                        log_lines.append(f"tx ndp-na to {sip.hex()}")
+                elif nh == 17 and dip == NET_PEER_IPV6 and len(pay) >= 8:
+                    sport, dport, ulen, _ = struct.unpack("!HHHH", pay[:8])
+                    upay = pay[8:ulen]
+                    if dport == 53:
+                        res = _build_dns_reply(upay)
+                        if res is not None:
+                            qname, qtype, reply = res
+                            udp = build_udp6_datagram(NET_PEER_IPV6, sip, 53, sport, reply)
+                            send_eth_frame(s, build_ipv6_frame(smac, NET_PEER_MAC, 17, NET_PEER_IPV6, sip, udp))
+                            log_lines.append(f"dns6 q={qname} type={qtype}")
+                    elif dport == NET_STAGE4_UDP6_PORT:
+                        udp = build_udp6_datagram(NET_PEER_IPV6, sip, NET_STAGE4_UDP6_PORT, sport, upay)
+                        send_eth_frame(s, build_ipv6_frame(smac, NET_PEER_MAC, 17, NET_PEER_IPV6, sip, udp))
+                        log_lines.append(f"stage4 udp6 echo ok len={len(upay)}")
+                continue
+
+            # IPv4: DHCPv4(67), DNS(53), TCP echo(7790)
+            v4 = parse_ipv4_frame(frame)
+            if v4 is None:
+                continue
+            _dmac, smac, proto, sip, dip, pay = v4
+            if proto == 17 and len(pay) >= 8:
+                sport, dport, ulen, _ = struct.unpack("!HHHH", pay[:8])
+                upay = pay[8:ulen]
+                if dport == 67 and len(upay) >= 240 and upay[236:240] == DHCP_MAGIC_COOKIE:
+                    op = upay[0]
+                    xid = struct.unpack("!I", upay[4:8])[0]
+                    flags = struct.unpack("!H", upay[10:12])[0]
+                    chaddr = upay[28:34]
+                    opts = _parse_dhcp_options(upay[240:])
+                    mtype = opts.get(53, b"\x00")[0]
+                    if op == 1 and mtype in (1, 3):
+                        rtype = 2 if mtype == 1 else 5
+                        reply = _build_dhcp_reply(xid, flags, chaddr, rtype, NET_DHCP_LEASE_IP, NET_PEER_IP)
+                        dst_ip = b"\xff\xff\xff\xff" if (flags & 0x8000 or sip == bytes(4)) else sip
+                        dst_mac = b"\xff\xff\xff\xff\xff\xff" if dst_ip == b"\xff\xff\xff\xff" else smac
+                        ip_id += 1
+                        udp = build_udp_datagram(NET_PEER_IP, dst_ip, 67, sport, reply)
+                        send_eth_frame(s, build_ipv4_frame(dst_mac, NET_PEER_MAC, 17, NET_PEER_IP, dst_ip, udp, ident=ip_id))
+                        if mtype == 1:
+                            log_lines.append(f"dhcp discover->offer xid={xid:#x} lease=10.0.2.20")
+                        else:
+                            log_lines.append(f"dhcp ack ok xid={xid:#x} lease=10.0.2.20")
+                elif dport == 53 and dip == NET_PEER_IP:
+                    res = _build_dns_reply(upay)
+                    if res is not None:
+                        qname, qtype, reply = res
+                        ip_id += 1
+                        udp = build_udp_datagram(NET_PEER_IP, sip, 53, sport, reply)
+                        send_eth_frame(s, build_ipv4_frame(smac, NET_PEER_MAC, 17, NET_PEER_IP, sip, udp, ident=ip_id))
+                        if qname.lower().rstrip(".") == "nk.test" and qtype == 1:
+                            log_lines.append("dns A ok")
+                        elif qname.lower().rstrip(".") == "nk.test" and qtype == 28:
+                            log_lines.append("dns AAAA ok")
+                        else:
+                            log_lines.append(f"dns q={qname} type={qtype}")
+            elif proto == 6 and dip == NET_PEER_IP and len(pay) >= 20:
+                sport, dport, tseq, tack, doff_res, tflags = struct.unpack("!HHIIBB", pay[:14])
+                hdr_len = (doff_res >> 4) * 4
+                if dport != NET_STAGE4_TCP_PORT or hdr_len < 20 or len(pay) < hdr_len:
+                    continue
+                tpay = pay[hdr_len:]
+                key = (sip, sport)
+                if tflags & 0x02:  # SYN
+                    sseq = 0x30001000
+                    cnext = (tseq + 1) & 0xFFFFFFFF
+                    tcp_state[key] = [sseq + 1, cnext]
+                    ip_id += 1
+                    seg = build_tcp_segment(NET_PEER_IP, sip, NET_STAGE4_TCP_PORT, sport, sseq, cnext, 0x12)
+                    send_eth_frame(s, build_ipv4_frame(smac, NET_PEER_MAC, 6, NET_PEER_IP, sip, seg, ident=ip_id))
+                elif key in tcp_state:
+                    sseq, cnext = tcp_state[key]
+                    if tpay:
+                        cnext = (tseq + len(tpay)) & 0xFFFFFFFF
+                        ip_id += 1
+                        seg = build_tcp_segment(NET_PEER_IP, sip, NET_STAGE4_TCP_PORT, sport, sseq, cnext, 0x18, tpay)
+                        send_eth_frame(s, build_ipv4_frame(smac, NET_PEER_MAC, 6, NET_PEER_IP, sip, seg, ident=ip_id))
+                        sseq = (sseq + len(tpay)) & 0xFFFFFFFF
+                        tcp_state[key] = [sseq, cnext]
+                        log_lines.append(f"stage4 tcp4 echo ok src={'.'.join(str(b) for b in sip)} len={len(tpay)}")
+                    if tflags & 0x01:  # FIN
+                        cnext = (cnext + 1) & 0xFFFFFFFF
+                        ip_id += 1
+                        seg = build_tcp_segment(NET_PEER_IP, sip, NET_STAGE4_TCP_PORT, sport, sseq, cnext, 0x11)
+                        send_eth_frame(s, build_ipv4_frame(smac, NET_PEER_MAC, 6, NET_PEER_IP, sip, seg, ident=ip_id))
+                        tcp_state.pop(key, None)
+    except Exception as e:
+        if not stop_event.is_set():
+            errors.append(f"stage4-peer error: {e}")
+    finally:
+        (directory / "net-peer.log").write_text("\n".join(log_lines) + ("\n" if log_lines else ""))
+        s.close()
+
+
 class QmpSession:
     """Persistent QMP connection supporting command replies and async events
     (such as `DEVICE_DELETED`) for host-driven USB hotplug scenarios.
@@ -1219,6 +1448,11 @@ def boot(arch, smp, directory, interactive, disk=None, usb=None, usb_kbd=False,
                         net_ready6_event,
                     ),
                     daemon=True,
+                )
+                net_thread.start()
+            elif net_peer == "stage4-peer":
+                net_thread = threading.Thread(
+                    target=run_stage4_peer, args=(directory, stop_event, host_errors), daemon=True,
                 )
                 net_thread.start()
             if hotplug:
@@ -1439,6 +1673,12 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 problems.append("winsock-peer did not record 'udp echo ok' in net-peer.log")
             if net_peer == "winsock-peer" and "ipv6 echo ok" not in peer_log:
                 problems.append("winsock-peer did not record 'ipv6 echo ok' in net-peer.log")
+        if expect == "ok" and counts[0] > 0 and net_peer == "stage4-peer":
+            peer_log_path = directory / "net-peer.log"
+            peer_log = peer_log_path.read_text(errors="replace") if peer_log_path.exists() else ""
+            for marker in ("dhcp ack ok", "dns A ok", "dns AAAA ok", "stage4 tcp4 echo ok", "stage4 udp6 echo ok"):
+                if marker not in peer_log:
+                    problems.append(f"stage4-peer did not record {marker!r} in net-peer.log")
         if expect == "ok" and counts[0] > 0 and console_nonce is not None:
             save_dir = ROOT / "target" / "screenshots" / name
             problems += screendump.verify_console_frames(

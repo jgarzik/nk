@@ -190,6 +190,7 @@ WINSOCK_SYSTEM32_FIXTURES = (
     ("wshtcpip.dll", "wshtcpip"),
     ("wship6.dll", "wship6"),
     ("nsi.dll", "nsi"),
+    ("winnsi.dll", "winnsi"),
     ("dnsapi.dll", "dnsapi"),
     ("iphlpapi.dll", "iphlpapi"),
 )

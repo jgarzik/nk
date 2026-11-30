@@ -1396,6 +1396,26 @@ kind = "user"
 boot = false
 note = "iphlpapi.dll 10.0.19041.1865 (22H2), IP Helper API"
 
+[[fixture]]
+name = "winnsi"
+arch = "x86_64"
+file = "winnsi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/winnsi.dll/7EAEF63Eb000/winnsi.dll"
+sha256 = "4824fce965b9dec8d78842cdc3ebcdf8d2d2ed15de05d5007fb18c1b2de79e11"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "winnsi.dll 10.0.19041.546 (22H2), Network Store Information RPC/user client"
+
+[[fixture]]
+name = "nsiproxy"
+arch = "x86_64"
+file = "nsiproxy.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/nsiproxy.sys/F6E3177912000/nsiproxy.sys"
+sha256 = "4e6e391847b90c796bc7b208614f66f48bd0a6ce253295dc24dfa47e9d214151"
+status = "microsoft-inbox"
+note = "nsiproxy.sys 10.0.19041.610 (22H2), NSI Proxy Driver (\\Device\\Nsi)"
+
 # Phase 10: WDDM display stack (watchdog, dxgkrnl, BasicDisplay, BasicRender).
 
 [[fixture]]

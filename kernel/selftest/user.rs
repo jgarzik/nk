@@ -64,6 +64,12 @@ pub static NET_WINSOCK: Group = Group {
     manual: true,
 };
 
+pub static NET_STAGE4: Group = Group {
+    names: &["user.net.stage4"],
+    run: run_net_stage4,
+    manual: true,
+};
+
 pub static WIN32_GUI: Group = Group {
     names: &["user.win32.gui"],
     run: run_win32_gui,
@@ -86,6 +92,7 @@ pub static GROUPS: &[&Group] = &[
     &SMSS,
     &WIN32_CMD,
     &NET_WINSOCK,
+    &NET_STAGE4,
     &WIN32_GUI,
     &WIN32_CONSOLE,
 ];
@@ -137,6 +144,11 @@ fn run_win32_cmd(r: &mut Report, _info: &BootInfo) {
 #[cfg(not(target_arch = "x86_64"))]
 fn run_net_winsock(r: &mut Report, _info: &BootInfo) {
     r.skip("user.net.winsock", format_args!("x86-64 only"));
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn run_net_stage4(r: &mut Report, _info: &BootInfo) {
+    r.skip("user.net.stage4", format_args!("x86-64 only"));
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -2885,10 +2897,26 @@ fn run_win32_console(r: &mut Report, info: &BootInfo) {
 
 #[cfg(target_arch = "x86_64")]
 fn run_net_winsock(r: &mut Report, info: &BootInfo) {
+    run_net_winsock_inner(r, info, false);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_net_stage4(r: &mut Report, info: &BootInfo) {
+    run_net_winsock_inner(r, info, true);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
     use crate::io::service;
     use crate::ke::wait;
     use crate::ob;
     use nk_ntabi::status::STATUS_SUCCESS;
+
+    let test_name = if stage4 {
+        "user.net.stage4"
+    } else {
+        "user.net.winsock"
+    };
 
     crate::pnp::settle();
     crate::test::keeps_what_it_started();
@@ -2898,11 +2926,12 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
     let tcpip_ok = service::running("Tcpip");
     let afd_ok = service::running("AFD");
     let e1g60_ok = service::running("E1G60");
-    if !(fltmgr_ok && ndis_ok && tcpip_ok && afd_ok && e1g60_ok) {
+    let nsiproxy_ok = !stage4 || service::running("nsiproxy");
+    if !(fltmgr_ok && ndis_ok && tcpip_ok && afd_ok && e1g60_ok && nsiproxy_ok) {
         r.fail(
-            "user.net.winsock",
+            test_name,
             format_args!(
-                "Stage 2 network stack not ready (fltmgr={fltmgr_ok} ndis={ndis_ok} tcpip={tcpip_ok} afd={afd_ok} e1g60={e1g60_ok})"
+                "network stack not ready (fltmgr={fltmgr_ok} ndis={ndis_ok} tcpip={tcpip_ok} afd={afd_ok} e1g60={e1g60_ok} nsiproxy={nsiproxy_ok})"
             ),
         );
         return;
@@ -2910,21 +2939,21 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
 
     if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
         r.fail(
-            "user.net.winsock",
+            test_name,
             format_args!("ensure_system_root failed: {st:#010x}"),
         );
         return;
     }
     if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\ws2_32.dll").is_err() {
         r.skip(
-            "user.net.winsock",
+            test_name,
             format_args!("ws2_32.dll not staged on system volume"),
         );
         return;
     }
     if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\locale.nls").is_err() {
         r.skip(
-            "user.net.winsock",
+            test_name,
             format_args!("locale.nls not staged (run tools/extract_winvm_data.py)"),
         );
         return;
@@ -2937,7 +2966,7 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
         Ok(pair) => pair,
         Err(st) => {
             r.fail(
-                "user.net.winsock",
+                test_name,
                 format_args!("create_event(NkWinsockDone) failed: {st:#010x}"),
             );
             return;
@@ -2949,16 +2978,37 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
             // SAFETY: release `done_ev`.
             unsafe { ob::object::dereference(done_ev) };
             r.fail(
-                "user.net.winsock",
+                test_name,
                 format_args!("create_event(NkWinsockOk) failed: {st:#010x}"),
             );
             return;
         }
     };
+    let mode_ev = if stage4 {
+        let mode_path: alloc::vec::Vec<u16> =
+            "\\BaseNamedObjects\\NkStage4Mode".encode_utf16().collect();
+        match ob::create_event(None, &mode_path, true, true, 0, 0) {
+            Ok((ev, _)) => Some(ev),
+            Err(st) => {
+                // SAFETY: release both events.
+                unsafe {
+                    ob::object::dereference(ok_ev);
+                    ob::object::dereference(done_ev);
+                }
+                r.fail(
+                    test_name,
+                    format_args!("create_event(NkStage4Mode) failed: {st:#010x}"),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     // Boot `smss.exe` -> `csrss.exe` -> `wininit.exe` (`nkws.exe`), which
-    // exercises unmodified Microsoft `ws2_32.dll` + `mswsock.dll` + `wshtcpip.dll`
-    // over `afd.sys` + `tcpip.sys` + `e1g6032e.sys`.
+    // exercises unmodified Microsoft WinSock2 / IP Helper / DNS Client APIs
+    // over `afd.sys` + `tcpip.sys` + `e1g6032e.sys` (+ `nsiproxy.sys` in Stage 4).
     let (smss_proc, _smss_th) = match crate::ps::user::start_first(
         info,
         "\\SystemRoot\\System32\\smss.exe",
@@ -2966,13 +3016,16 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
     ) {
         Ok(pair) => pair,
         Err(st) => {
-            // SAFETY: release both events.
+            // SAFETY: release created events.
             unsafe {
+                if let Some(ev) = mode_ev {
+                    ob::object::dereference(ev);
+                }
                 ob::object::dereference(ok_ev);
                 ob::object::dereference(done_ev);
             }
             r.fail(
-                "user.net.winsock",
+                test_name,
                 format_args!("start_first(smss.exe) failed: {st:#010x}"),
             );
             return;
@@ -3000,8 +3053,11 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
             .load(core::sync::atomic::Ordering::Acquire)
             > 0
     };
-    // SAFETY: release our references to both events.
+    // SAFETY: release our references to created events.
     unsafe {
+        if let Some(ev) = mode_ev {
+            ob::object::dereference(ev);
+        }
         ob::object::dereference(ok_ev);
         ob::object::dereference(done_ev);
     }
@@ -3012,18 +3068,27 @@ fn run_net_winsock(r: &mut Report, info: &BootInfo) {
 
     if wait_st != STATUS_SUCCESS as u32 || !all_ok {
         r.fail(
-            "user.net.winsock",
+            test_name,
             format_args!("winsock proofs failed (wait={wait_st:#x}, all_ok={all_ok})"),
         );
         return;
     }
     kprintln!("");
-    r.ok_with(
-        "user.net.winsock",
-        format_args!(
-            "unmodified ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll over afd.sys + tcpip.sys + e1g6032e.sys (dual-stack IPv4/IPv6 loopback + external TCP/UDP echo)"
-        ),
-    );
+    if stage4 {
+        r.ok_with(
+            test_name,
+            format_args!(
+                "unmodified nsiproxy.sys + iphlpapi.dll + dnsapi.dll + ws2_32.dll + mswsock.dll + wship6.dll (DHCPv4 DORA lease + live DNS A/AAAA + resolved IPv4/IPv6 echo)"
+            ),
+        );
+    } else {
+        r.ok_with(
+            test_name,
+            format_args!(
+                "unmodified ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll over afd.sys + tcpip.sys + e1g6032e.sys (dual-stack IPv4/IPv6 loopback + external TCP/UDP echo)"
+            ),
+        );
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
