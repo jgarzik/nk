@@ -67,6 +67,42 @@ pub extern "C" fn MmSizeOfMdl(base: *mut c_void, length: usize) -> usize {
     mdl_size(base as usize, length)
 }
 
+/// [`MmMdlPagesAreZero`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmdlpagesarezero):
+/// inspect the physical pages described by `mdl` via the direct map and return
+/// `1` if every byte across the MDL's byte range is zero, `0` otherwise.
+///
+/// # Safety
+/// `mdl` is a live MDL whose PFN array has been populated (locked or built for
+/// non-paged pool / allocated pages).
+pub unsafe extern "C" fn MmMdlPagesAreZero(mdl: *const MDL) -> u8 {
+    if mdl.is_null() {
+        return 1;
+    }
+    // SAFETY: per the contract; `mdl` is live with valid PFN entries.
+    unsafe {
+        let mut remaining = (*mdl).ByteCount as usize;
+        if remaining == 0 {
+            return 1;
+        }
+        let mut off = (*mdl).ByteOffset as usize;
+        let pfn_arr = mdl.add(1).cast::<u64>();
+        let mut idx = 0usize;
+        while remaining > 0 {
+            let chunk = remaining.min(PAGE_SIZE - off);
+            let pfn = pfn_arr.add(idx).read();
+            let ptr = mm::phys_to_virt(pfn * PAGE_SIZE as u64).add(off);
+            let slice = core::slice::from_raw_parts(ptr, chunk);
+            if slice.iter().any(|&b| b != 0) {
+                return 0;
+            }
+            remaining -= chunk;
+            off = 0;
+            idx += 1;
+        }
+        1
+    }
+}
+
 /// [`MmCreateMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmcreatemdl):
 /// initialize a caller-supplied MDL buffer or allocate one from pool if `mdl` is null.
 ///

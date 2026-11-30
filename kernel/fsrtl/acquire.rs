@@ -27,10 +27,12 @@ use nk_ntabi::io::{DEVICE_OBJECT, FAST_IO_DISPATCH, FILE_OBJECT, VPB};
 use nk_ntabi::status::*;
 
 /// Offsets in `FAST_IO_DISPATCH`.
-const FAST_IO_ACQUIRE_FOR_CC_FLUSH: usize = 0xD0;
-const FAST_IO_RELEASE_FOR_CC_FLUSH: usize = 0xD8;
 const FAST_IO_ACQUIRE_FILE_FOR_NT_CREATE_SECTION: usize = 0x58;
 const FAST_IO_RELEASE_FILE_FOR_NT_CREATE_SECTION: usize = 0x60;
+const FAST_IO_ACQUIRE_FOR_MOD_WRITE: usize = 0x78;
+const FAST_IO_RELEASE_FOR_MOD_WRITE: usize = 0xC8;
+const FAST_IO_ACQUIRE_FOR_CC_FLUSH: usize = 0xD0;
+const FAST_IO_RELEASE_FOR_CC_FLUSH: usize = 0xD8;
 
 /// The file system's own device for `file` (`IoGetBaseFileSystemDeviceObject`).
 ///
@@ -127,7 +129,11 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
             if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
                 status = STATUS_SUCCESS;
                 done = true;
-            } else if nt_error(status) {
+            } else if matches!(
+                status,
+                STATUS_FILE_LOCKED_WITH_ONLY_READERS | STATUS_FILE_LOCKED_WITH_WRITERS
+            ) || nt_error(status)
+            {
                 done = true;
             }
         }
@@ -291,6 +297,23 @@ pub fn acquire_file_exclusive(file: *mut FILE_OBJECT) {
     unsafe { run(file, &OP, [u64::from(SYNC_TYPE_OTHER), 0, 0, 0, 0]) };
 }
 
+/// `FsRtlAcquireFileForNtCreateSection`: synchronize section creation on `file`
+/// with `SyncTypeCreateSection` and `page_protection`. Success leaves the thread
+/// in a critical region until [`release_file`].
+pub fn acquire_for_nt_create_section(file: *mut FILE_OBJECT, page_protection: u32) -> NTSTATUS {
+    const OP: Operation = Operation {
+        code: FS_FILTER_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
+        pre: PRE_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
+        fast_io: FAST_IO_ACQUIRE_FILE_FOR_NT_CREATE_SECTION,
+        fast_io_status: false,
+        default: take_exclusive,
+        acquire: true,
+    };
+    let param0 = u64::from(SYNC_TYPE_CREATE_SECTION) | (u64::from(page_protection) << 32);
+    // SAFETY: caller holds a live reference to `file` at PASSIVE_LEVEL.
+    unsafe { run(file, &OP, [param0, 0, 0, 0, 0]) }
+}
+
 /// `FsRtlReleaseFile`.
 pub fn release_file(file: *mut FILE_OBJECT) {
     const OP: Operation = Operation {
@@ -303,4 +326,197 @@ pub fn release_file(file: *mut FILE_OBJECT) {
     };
     // SAFETY: as above, after the acquisition.
     unsafe { run(file, &OP, [0; 5]) };
+}
+
+/// `FsRtlAcquireFileForModWriteEx`: acquire `file` for the mapped-page writer
+/// up to `ending_offset`. Returns the resource to pass to
+/// [`release_for_mod_write`] on success (inside a critical region).
+pub fn acquire_for_mod_write(
+    file: *mut FILE_OBJECT,
+    ending_offset: i64,
+) -> Result<*mut nk_ntabi::ex::ERESOURCE, NTSTATUS> {
+    use crate::ex::resource::ExAcquireResourceSharedLite;
+    // SAFETY: `file` is a live open file object at <= APC_LEVEL.
+    unsafe {
+        KeEnterCriticalRegion();
+        let base = base_device(file);
+        let driver = (*base).DriverObject;
+        let ext = (*driver).DriverExtension;
+        let callbacks = if ext.is_null() {
+            core::ptr::null()
+        } else {
+            (*ext).FsFilterCallbacks.cast::<u8>().cast_const()
+        };
+        let fast_io = (*driver)
+            .FastIoDispatch
+            .cast::<FAST_IO_DISPATCH>()
+            .cast::<u8>();
+        let mut end_off = ending_offset;
+        let mut resource: *mut nk_ntabi::ex::ERESOURCE = core::ptr::null_mut();
+        let mut data = FS_FILTER_CALLBACK_DATA {
+            SizeOfFsFilterCallbackData: size_of::<FS_FILTER_CALLBACK_DATA>() as u32,
+            Operation: FS_FILTER_ACQUIRE_FOR_MODIFIED_PAGE_WRITER,
+            Reserved: 0,
+            DeviceObject: base.cast(),
+            FileObject: file.cast(),
+            Parameters: [
+                (&raw mut end_off).addr() as u64,
+                (&raw mut resource).addr() as u64,
+                0,
+                0,
+                0,
+            ],
+        };
+        let mut context: *mut c_void = core::ptr::null_mut();
+        let pre = routine(callbacks, PRE_ACQUIRE_FOR_MODIFIED_PAGE_WRITER);
+        let post = routine(callbacks, PRE_ACQUIRE_FOR_MODIFIED_PAGE_WRITER + 8);
+        let mut status = STATUS_SUCCESS;
+        let mut done = false;
+        if let Some(pre_fn) = pre {
+            status = seh::call(
+                pre_fn,
+                [(&raw mut data).addr(), (&raw mut context).addr(), 0, 0],
+                &Guard::Nothing,
+            ) as i32;
+            if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
+                status = STATUS_SUCCESS;
+                done = true;
+            } else if matches!(
+                status,
+                STATUS_FILE_LOCKED_WITH_ONLY_READERS | STATUS_FILE_LOCKED_WITH_WRITERS
+            ) || nt_error(status)
+            {
+                done = true;
+            }
+        }
+        let pre_succeeded = pre.is_some() && !nt_error(status);
+        if !done {
+            status = STATUS_INVALID_DEVICE_REQUEST;
+            if let Some(fast) = routine(fast_io, FAST_IO_ACQUIRE_FOR_MOD_WRITE) {
+                status = seh::call(
+                    fast,
+                    [
+                        file.addr(),
+                        (&raw mut end_off).addr(),
+                        (&raw mut resource).addr(),
+                        base.addr(),
+                    ],
+                    &Guard::Nothing,
+                ) as i32;
+            }
+            if status == STATUS_INVALID_DEVICE_REQUEST {
+                if let Some(h) = (*file).FsContext.cast::<FSRTL_COMMON_FCB_HEADER>().as_ref() {
+                    let res = if !h.PagingIoResource.is_null() {
+                        h.PagingIoResource
+                    } else {
+                        h.Resource
+                    };
+                    if !res.is_null() {
+                        ExAcquireResourceSharedLite(res, 1);
+                        resource = res;
+                    }
+                }
+                status = STATUS_SUCCESS;
+            }
+        }
+        if pre_succeeded && let Some(post_fn) = post {
+            seh::call(
+                post_fn,
+                [
+                    (&raw mut data).addr(),
+                    status as u32 as usize,
+                    context.addr(),
+                    0,
+                ],
+                &Guard::Nothing,
+            );
+        }
+        if nt_error(status) {
+            KeLeaveCriticalRegion();
+            Err(status)
+        } else {
+            Ok(resource)
+        }
+    }
+}
+
+/// `FsRtlReleaseFileForModWrite`: release the resource acquired by
+/// [`acquire_for_mod_write`] and leave the critical region.
+pub fn release_for_mod_write(file: *mut FILE_OBJECT, resource: *mut nk_ntabi::ex::ERESOURCE) {
+    use crate::ex::resource::ExReleaseResourceLite;
+    // SAFETY: `file` is live and matches the preceding `acquire_for_mod_write`.
+    unsafe {
+        let base = base_device(file);
+        let driver = (*base).DriverObject;
+        let ext = (*driver).DriverExtension;
+        let callbacks = if ext.is_null() {
+            core::ptr::null()
+        } else {
+            (*ext).FsFilterCallbacks.cast::<u8>().cast_const()
+        };
+        let fast_io = (*driver)
+            .FastIoDispatch
+            .cast::<FAST_IO_DISPATCH>()
+            .cast::<u8>();
+        let mut data = FS_FILTER_CALLBACK_DATA {
+            SizeOfFsFilterCallbackData: size_of::<FS_FILTER_CALLBACK_DATA>() as u32,
+            Operation: FS_FILTER_RELEASE_FOR_MODIFIED_PAGE_WRITER,
+            Reserved: 0,
+            DeviceObject: base.cast(),
+            FileObject: file.cast(),
+            Parameters: [resource.addr() as u64, 0, 0, 0, 0],
+        };
+        let mut context: *mut c_void = core::ptr::null_mut();
+        let pre = routine(callbacks, PRE_RELEASE_FOR_MODIFIED_PAGE_WRITER);
+        let post = routine(callbacks, PRE_RELEASE_FOR_MODIFIED_PAGE_WRITER + 8);
+        let mut status = STATUS_SUCCESS;
+        let mut done = false;
+        if let Some(pre_fn) = pre {
+            status = seh::call(
+                pre_fn,
+                [(&raw mut data).addr(), (&raw mut context).addr(), 0, 0],
+                &Guard::Nothing,
+            ) as i32;
+            if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
+                status = STATUS_SUCCESS;
+                done = true;
+            } else if matches!(
+                status,
+                STATUS_FILE_LOCKED_WITH_ONLY_READERS | STATUS_FILE_LOCKED_WITH_WRITERS
+            ) || nt_error(status)
+            {
+                done = true;
+            }
+        }
+        let pre_succeeded = pre.is_some() && !nt_error(status);
+        if !done {
+            status = STATUS_INVALID_DEVICE_REQUEST;
+            if let Some(fast) = routine(fast_io, FAST_IO_RELEASE_FOR_MOD_WRITE) {
+                status = seh::call(
+                    fast,
+                    [file.addr(), resource.addr(), base.addr(), 0],
+                    &Guard::Nothing,
+                ) as i32;
+            }
+            if status == STATUS_INVALID_DEVICE_REQUEST {
+                if !resource.is_null() {
+                    ExReleaseResourceLite(resource);
+                }
+                status = STATUS_SUCCESS;
+            }
+        }
+        if pre_succeeded && let Some(post_fn) = post {
+            seh::call(
+                post_fn,
+                [
+                    (&raw mut data).addr(),
+                    status as u32 as usize,
+                    context.addr(),
+                    0,
+                ],
+                &Guard::Nothing,
+            );
+        }
+        KeLeaveCriticalRegion();
+    }
 }

@@ -1655,6 +1655,151 @@ pub unsafe extern "C" fn NtWriteVirtualMemory(
     status
 }
 
+/// [`MmCopyVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
+/// copy `buffer_size` bytes from `from_address` in `from_process` to
+/// `to_address` in `to_process`, writing bytes copied into `return_size`.
+///
+/// # Safety
+/// `from_process` and `to_process` are live `EPROCESS` pointers; `return_size`
+/// is a valid writable kernel pointer (or null).
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub unsafe extern "C" fn MmCopyVirtualMemory(
+    from_process: *mut c_void,
+    from_address: *const c_void,
+    to_process: *mut c_void,
+    to_address: *mut c_void,
+    buffer_size: usize,
+    previous_mode: i8,
+    return_size: *mut usize,
+) -> NTSTATUS {
+    if !return_size.is_null() {
+        // SAFETY: per the contract.
+        unsafe { return_size.write(0) };
+    }
+    if from_process.is_null() || to_process.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if buffer_size == 0 {
+        return STATUS_SUCCESS;
+    }
+    let cur_proc = process::PsGetCurrentProcess().cast::<u8>();
+    let src_proc = from_process.cast::<u8>();
+    let dst_proc = to_process.cast::<u8>();
+    let src_va = from_address.addr() as u64;
+    let dst_va = to_address.addr() as u64;
+
+    if previous_mode != 0
+        && (src_va
+            .checked_add(buffer_size as u64)
+            .is_none_or(|e| e > USER_PROBE_VA)
+            || dst_va
+                .checked_add(buffer_size as u64)
+                .is_none_or(|e| e > USER_PROBE_VA))
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+
+    // SAFETY: callers pass live referenced `EPROCESS` pointers.
+    let src_space = unsafe { process::address_space(src_proc) };
+    // SAFETY: as above.
+    let dst_space = unsafe { process::address_space(dst_proc) };
+
+    let mut copied = 0usize;
+    let mut status = STATUS_SUCCESS;
+    let mut rem = buffer_size;
+    let mut cur_src = src_va;
+    let mut cur_dst = dst_va;
+    let src_is_current = src_proc == cur_proc;
+    let dst_is_current = dst_proc == cur_proc;
+
+    while rem > 0 {
+        let src_off = (cur_src & PAGE_MASK) as usize;
+        let dst_off = (cur_dst & PAGE_MASK) as usize;
+        let chunk = rem.min(PAGE_SIZE - src_off).min(PAGE_SIZE - dst_off);
+
+        let src_pin = if cur_src < USER_PROBE_VA {
+            let Some(sp) = src_space else {
+                status = STATUS_PARTIAL_COPY;
+                break;
+            };
+            match fault_and_pin(sp, cur_src, false, src_is_current) {
+                Ok(pa) => Some(pa),
+                Err(_) => {
+                    status = STATUS_PARTIAL_COPY;
+                    break;
+                }
+            }
+        } else {
+            if previous_mode != 0 {
+                status = STATUS_ACCESS_VIOLATION;
+                break;
+            }
+            None
+        };
+
+        let dst_pin = if cur_dst < USER_PROBE_VA {
+            let Some(sp) = dst_space else {
+                if let Some(pa) = src_pin {
+                    super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+                }
+                status = STATUS_PARTIAL_COPY;
+                break;
+            };
+            match fault_and_pin(sp, cur_dst, true, dst_is_current) {
+                Ok(pa) => Some(pa),
+                Err(_) => {
+                    if let Some(pa) = src_pin {
+                        super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+                    }
+                    status = STATUS_PARTIAL_COPY;
+                    break;
+                }
+            }
+        } else {
+            if previous_mode != 0 {
+                if let Some(pa) = src_pin {
+                    super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+                }
+                status = STATUS_ACCESS_VIOLATION;
+                break;
+            }
+            None
+        };
+
+        let src_ptr = match src_pin {
+            Some(pa) => phys_to_virt(pa).cast_const(),
+            None => core::ptr::with_exposed_provenance::<u8>(cur_src as usize),
+        };
+        let dst_ptr = match dst_pin {
+            Some(pa) => phys_to_virt(pa),
+            None => core::ptr::with_exposed_provenance_mut::<u8>(cur_dst as usize),
+        };
+
+        // SAFETY: user endpoints are pinned in PFN database until unpin below;
+        // kernel endpoints are trusted per `previous_mode == 0`. Use `copy` in
+        // case `from_process == to_process` and ranges overlap.
+        unsafe { core::ptr::copy(src_ptr, dst_ptr, chunk) };
+
+        if let Some(pa) = dst_pin {
+            super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+        }
+        if let Some(pa) = src_pin {
+            super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+        }
+
+        copied += chunk;
+        cur_src += chunk as u64;
+        cur_dst += chunk as u64;
+        rem -= chunk;
+    }
+
+    if !return_size.is_null() {
+        // SAFETY: per the contract.
+        unsafe { return_size.write(copied) };
+    }
+    status
+}
+
 /// Resolve any demand-zero/CoW/prototype fault on `va` inside `space`, pin its
 /// physical frame in the PFN database while holding `space.lock()`, and return
 /// the byte-exact physical address `pa + (va & 0xFFF)`. Caller MUST balance with

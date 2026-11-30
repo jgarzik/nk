@@ -1280,6 +1280,22 @@ unsafe fn send(
     build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
 ) -> Result<Pending, IoError> {
     let (file, granted) = file_for(handle, mode, needs)?;
+    // SAFETY: `file` is referenced by `file_for` and consumed by `send_referenced`.
+    unsafe { send_referenced(file, granted, major, parameters, mode, build) }
+}
+
+/// Core IRP builder/dispatcher consuming one caller-held reference on `file`.
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT` with one caller-owned reference consumed here.
+unsafe fn send_referenced(
+    file: *mut FILE_OBJECT,
+    granted: u32,
+    major: u8,
+    parameters: impl FnOnce(*mut FILE_OBJECT) -> [u64; 4],
+    mode: i8,
+    build: impl FnOnce(*mut FILE_OBJECT, *mut IRP, u32) -> Result<(), IoError>,
+) -> Result<Pending, IoError> {
     // SAFETY: `file` is an open file, referenced.
     let built = unsafe { request(file, major, parameters(file)) }.and_then(|irp| {
         build(file, irp, granted).map(|()| irp).inspect_err(|_| {
@@ -1295,11 +1311,99 @@ unsafe fn send(
             Ok(pending)
         }
         Err(error) => {
-            // SAFETY: the reference `file_of` took.
+            // SAFETY: drop the reference consumed by `send_referenced`.
             unsafe { object::dereference(file.cast()) };
             Err(error)
         }
     }
+}
+
+/// Query information `class` directly on a referenced `FILE_OBJECT` without
+/// opening or closing a handle.
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+pub unsafe fn query_information_object(
+    file: *mut FILE_OBJECT,
+    class: u32,
+    output: &mut [u8],
+) -> Result<IoResult, IoError> {
+    let out = Buffer::of(output);
+    // SAFETY: take a reference consumed by `send_referenced`; `output` lives until wait.
+    unsafe {
+        object::reference(file.cast());
+        send_referenced(
+            file,
+            0,
+            IRP_MJ_QUERY_INFORMATION,
+            |_| [u64::from(out.len as u32), u64::from(class), 0, 0],
+            KERNEL_MODE,
+            |_, irp, _| {
+                system_buffer_as(irp, Buffer::NONE, out.len, KERNEL_MODE).map(|()| {
+                    if out.len != 0 {
+                        (*irp).Flags |= IRP_INPUT_OPERATION;
+                        (*irp).UserBuffer = out.ptr().cast();
+                        irp::set_requestor_room(irp, out.len);
+                    }
+                })
+            },
+        )
+    }?
+    .wait()
+}
+
+/// Read up to `buffer.len()` bytes at byte `offset` directly from a live
+/// `FILE_OBJECT` (kernel mode, synchronous).
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+pub unsafe fn read_object_at(
+    file: *mut FILE_OBJECT,
+    offset: i64,
+    buffer: &mut [u8],
+) -> Result<IoResult, IoError> {
+    let buf = Buffer::of(buffer);
+    let len = buf.len;
+    // SAFETY: take a reference consumed by `send_referenced`; `buffer` lives until wait.
+    unsafe {
+        object::reference(file.cast());
+        send_referenced(
+            file,
+            0,
+            IRP_MJ_READ,
+            |_| rw_parameters(len as u32, offset),
+            KERNEL_MODE,
+            |_, irp, _| {
+                let flags = (*(*irp::next_location(irp)).DeviceObject).Flags;
+                if flags & DO_BUFFERED_IO != 0 {
+                    if len != 0 {
+                        let system = irp::alloc_system_buffer(irp, len);
+                        if system.is_null() {
+                            return Err(IoError::NoMemory);
+                        }
+                        (*irp).SystemBuffer = system.cast();
+                        (*irp).Flags =
+                            IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
+                        (*irp).UserBuffer = buf.ptr().cast();
+                        irp::set_requestor_room(irp, len);
+                    }
+                } else if flags & DO_DIRECT_IO != 0 {
+                    if len != 0 {
+                        let described = mdl::IoAllocateMdl(buf.ptr().cast(), len as u32, 0, 0, irp);
+                        if described.is_null() {
+                            return Err(IoError::NoMemory);
+                        }
+                        mdl::probe_and_lock(described, KERNEL_MODE, IO_WRITE_ACCESS)
+                            .map_err(IoError::Refused)?;
+                    }
+                } else {
+                    (*irp).UserBuffer = buf.ptr().cast();
+                }
+                Ok(())
+            },
+        )
+    }?
+    .wait()
 }
 
 /// What a request the I/O manager refused before any driver saw it

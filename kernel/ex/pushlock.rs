@@ -99,6 +99,12 @@ impl<T> PushLock<T> {
         unsafe { acquire(self.lock.get(), Access::Shared) };
         ReadGuard { lock: self }
     }
+
+    /// Exclusive mutable access when the caller owns `&mut Self` (no lock needed;
+    /// safe at any IRQL, e.g., inside `Drop`).
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
 }
 
 impl<T> Deref for ReadGuard<'_, T> {

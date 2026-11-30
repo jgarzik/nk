@@ -489,13 +489,18 @@ fn write(
 }
 
 /// `MmCanFileBeTruncated`: whether the file may be cut to `new_size`
-/// (`None`: to no size the caller names), by Windows' rule: true with no
-/// data section; false while it is being made or deleted, while a page is
-/// locked (unless only the cache manager writes it); true with no user
-/// reference; else only for a size at or beyond the section's end. NK
-/// makes no image sections, so none is there to flush first.
+/// (`None`: to no size the caller names), by Windows' rule: false if an
+/// active image section is mapped; true with no data section; false while it
+/// is being made or deleted, while a page is locked (unless only the cache
+/// manager writes it); true with no user reference; else only for a size at
+/// or beyond the section's end.
 pub fn can_file_be_truncated(sop: *mut SECTION_OBJECT_POINTERS, new_size: Option<u64>) -> bool {
     let g = pfn::lock();
+    if let Some(ica) = section::image_control_area(&g, sop)
+        && (ica.mapped_views.get() != 0 || ica.section_refs.get() != 0)
+    {
+        return false;
+    }
     section::control_area(&g, sop)
         .is_none_or(|ca| rule::can_truncate(&ca.counts(), new_size, false, false))
 }
@@ -517,8 +522,10 @@ pub unsafe extern "C" fn MmCanFileBeTruncated(
 
 /// [`MmFlushImageSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmflushimagesection):
 /// for `MmFlushForDelete` (0), false while the data section has user
-/// references, is being made, or has pages locked; then the image
-/// section would be deleted, but NK makes none. True otherwise.
+/// references, is being made, or has pages locked, or while the image
+/// section has active views or section references; for `MmFlushForWrite` (1),
+/// false while the image section has active views or section references.
+/// An idle image control area is scheduled for reaping and returns true.
 ///
 /// # Safety
 /// `sop` is a file's section object pointers.
@@ -528,16 +535,87 @@ pub unsafe extern "C" fn MmFlushImageSection(
     flush_type: u32,
 ) -> u8 {
     const MM_FLUSH_FOR_DELETE: u32 = 0;
-    let g = pfn::lock();
-    if flush_type == MM_FLUSH_FOR_DELETE
-        && let Some(ca) = section::control_area(&g, sop)
-        && (ca.user_refs.get() != 0
-            || ca.flags.get() & rule::flag::BEING_CREATED != 0
-            || ca.locked_pages.get() > 1)
-    {
-        return 0;
+    let mut reap_needed = false;
+    let allowed = {
+        let g = pfn::lock();
+        if flush_type == MM_FLUSH_FOR_DELETE
+            && let Some(ca) = section::control_area(&g, sop)
+            && (ca.user_refs.get() != 0
+                || ca.flags.get() & rule::flag::BEING_CREATED != 0
+                || ca.locked_pages.get() > 1)
+        {
+            return 0;
+        }
+        if let Some(ica) = section::image_control_area(&g, sop) {
+            if ica.mapped_views.get() != 0 || ica.section_refs.get() != 0 {
+                false
+            } else {
+                section::check_image(&g, ica);
+                reap_needed = true;
+                true
+            }
+        } else {
+            true
+        }
+    };
+    if reap_needed {
+        section::reap();
     }
-    1
+    u8::from(allowed)
+}
+
+/// [`MmForceSectionClosed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmforcesectionclosed):
+/// attempt to close and discard idle data and image sections attached to `sop`
+/// (purging unmapped standby data pages if no sections or views remain).
+/// Returns `1` (`TRUE`) if neither `DataSectionObject` nor `ImageSectionObject`
+/// remains open, `0` (`FALSE`) if either section still has active references
+/// or mapped views.
+///
+/// # Safety
+/// `sop` is a file's section object pointers.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn MmForceSectionClosed(
+    sop: *mut SECTION_OBJECT_POINTERS,
+    _delay_close: u8,
+) -> u8 {
+    if sop.is_null() {
+        return 1;
+    }
+    // First attempt to purge clean standby pages from the data section if no
+    // sections or views hold it open.
+    let can_try_data_purge = {
+        let g = pfn::lock();
+        section::control_area(&g, sop).is_some_and(|ca| {
+            ca.section_refs.get() == 0
+                && ca.mapped_views.get() == 0
+                && ca.user_refs.get() == 0
+                && ca.flushes.get() == 0
+                && ca.locked_pages.get() <= 1
+        })
+    };
+    if can_try_data_purge {
+        let _ = purge_section(sop, None, false);
+    }
+    let closed = {
+        let g = pfn::lock();
+        let data_gone = match section::control_area(&g, sop) {
+            None => true,
+            Some(ca) => {
+                section::check(&g, ca);
+                ca.flags.get() & rule::flag::BEING_DELETED != 0
+            }
+        };
+        let image_gone = match section::image_control_area(&g, sop) {
+            None => true,
+            Some(ica) => {
+                section::check_image(&g, ica);
+                ica.flags.get() & rule::flag::BEING_DELETED != 0
+            }
+        };
+        data_gone && image_gone
+    };
+    section::reap();
+    u8::from(closed)
 }
 
 /// [`MmDoesFileHaveUserWritableReferences`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmdoesfilehaveuserwritablereferences):

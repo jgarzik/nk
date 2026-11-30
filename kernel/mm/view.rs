@@ -118,6 +118,23 @@ pub(super) struct ImageBacking {
 }
 
 impl ImageBacking {
+    /// Materialize prototype page `idx` into `proto_frames` on demand (used by
+    /// `MmPrefetchPages` on image sections).
+    pub(super) fn prefetch_page(&self, idx: usize) {
+        if idx >= self.pages.len() {
+            return;
+        }
+        let mut protos = self.proto_frames.lock();
+        if let Some(slot) = protos.get_mut(idx)
+            && *slot == 0
+            && let Some(pa) = alloc_frames(1)
+        {
+            // SAFETY: fresh 4 KiB frame in the direct map.
+            let page_buf = unsafe { &mut *phys_to_virt(pa).cast::<[u8; PAGE_SIZE]>() };
+            self.fill_page(idx, page_buf);
+            *slot = pa;
+        }
+    }
     /// Fill `dst` (4096 bytes) with the un-relocated contents of image page `idx`.
     fn fill_page(&self, idx: usize, dst: &mut [u8; PAGE_SIZE]) {
         dst.fill(0);
@@ -176,7 +193,7 @@ fn read_unrelocated_raw(
 
 impl Drop for ImageBacking {
     fn drop(&mut self) {
-        let mut frames = self.proto_frames.lock();
+        let frames = self.proto_frames.get_mut();
         for pa in frames.iter_mut() {
             if *pa != 0 {
                 free_frames(*pa, 1);
@@ -421,10 +438,11 @@ pub fn create_pagefile_section_from_bytes(
         protect,
         alloc_attrs: SEC_COMMIT,
     });
-    // SAFETY: `ca` is null (pagefile section).
+    // SAFETY: `ca` and `ica` are null (pagefile section).
     unsafe {
         section::create_user_section(
             size,
+            core::ptr::null_mut(),
             core::ptr::null_mut(),
             UserSection::Pagefile(backing),
             None,
@@ -457,10 +475,11 @@ fn create_pagefile_section_named(
         protect,
         alloc_attrs,
     });
-    // SAFETY: `ca` is null (pagefile section).
+    // SAFETY: `ca` and `ica` are null (pagefile section).
     unsafe {
         section::create_user_section(
             size,
+            core::ptr::null_mut(),
             core::ptr::null_mut(),
             UserSection::Pagefile(backing),
             leaf_name,
@@ -477,10 +496,11 @@ pub fn create_image_section_from_bytes(
 ) -> Result<object::ObRef, NTSTATUS> {
     let backing = parse_image_backing(name, bytes.to_vec(), SEC_IMAGE)?;
     let size = backing.image_size;
-    // SAFETY: `ca` is null (image section owns its own `ImageBacking`).
+    // SAFETY: `ca` and `ica` are null (in-memory image section owns its `ImageBacking`).
     unsafe {
         section::create_user_section(
             size,
+            core::ptr::null_mut(),
             core::ptr::null_mut(),
             UserSection::Image(backing),
             None,
@@ -535,10 +555,14 @@ fn io_err_status(e: file::IoError) -> NTSTATUS {
 }
 
 /// Read the entire contents of an open file handle (`FileHandle`) via `io::file`.
-fn read_entire_file(file_handle: u64) -> Result<Vec<u8>, NTSTATUS> {
-    // FileStandardInformation (class 5): 24 bytes; EndOfFile is i64 at offset 8.
+/// Read an entire file directly from a live `FILE_OBJECT` into a `Vec<u8>`.
+///
+/// # Safety
+/// `file_obj` is a live `FILE_OBJECT`.
+unsafe fn read_entire_file_object(file_obj: *mut FILE_OBJECT) -> Result<Vec<u8>, NTSTATUS> {
     let mut std_info = [0u8; 24];
-    file::query_information(file_handle, 5, &mut std_info).map_err(io_err_status)?;
+    // SAFETY: per the contract.
+    unsafe { file::query_information_object(file_obj, 5, &mut std_info) }.map_err(io_err_status)?;
     let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
     if eof <= 0 || eof > 64 * 1024 * 1024 {
         return Err(STATUS_INVALID_IMAGE_FORMAT);
@@ -551,7 +575,8 @@ fn read_entire_file(file_handle: u64) -> Result<Vec<u8>, NTSTATUS> {
     let mut off = 0usize;
     while off < total {
         let chunk = (total - off).min(64 * 1024);
-        let res = file::read_at(file_handle, off as i64, &mut buf[off..off + chunk])
+        // SAFETY: per the contract.
+        let res = unsafe { file::read_object_at(file_obj, off as i64, &mut buf[off..off + chunk]) }
             .map_err(io_err_status)?;
         if res.information == 0 {
             break;
@@ -562,12 +587,132 @@ fn read_entire_file(file_handle: u64) -> Result<Vec<u8>, NTSTATUS> {
     Ok(buf)
 }
 
-/// Read a file's `EndOfFile` size via `FileStandardInformation`.
-fn query_file_size(file_handle: u64) -> Result<u64, NTSTATUS> {
+/// Read a file's `EndOfFile` size directly from a live `FILE_OBJECT`.
+///
+/// # Safety
+/// `file_obj` is a live `FILE_OBJECT`.
+unsafe fn query_file_size_object(file_obj: *mut FILE_OBJECT) -> Result<u64, NTSTATUS> {
     let mut std_info = [0u8; 24];
-    file::query_information(file_handle, 5, &mut std_info).map_err(io_err_status)?;
+    // SAFETY: per the contract.
+    unsafe { file::query_information_object(file_obj, 5, &mut std_info) }.map_err(io_err_status)?;
     let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
     Ok(eof.max(0) as u64)
+}
+
+/// Create a file-backed `SECTION_TYPE` object (data or `SEC_IMAGE`) directly
+/// from a live `FILE_OBJECT`, acquiring the file via
+/// `FsRtlAcquireFileForNtCreateSection` around section attachment.
+///
+/// # Safety
+/// `file_obj` is a live `FILE_OBJECT`.
+unsafe fn create_file_section_from_object(
+    file_obj: *mut FILE_OBJECT,
+    max_size_opt: Option<u64>,
+    section_page_protection: u32,
+    allocation_attributes: u32,
+    is_image: bool,
+    leaf_name: Option<&[u16]>,
+) -> Result<object::ObRef, NTSTATUS> {
+    // SAFETY: per the contract.
+    let fname = unsafe { read_file_name(file_obj) };
+    if is_image {
+        // Reuse an already-attached `ImageSectionObject` if present.
+        // SAFETY: per the contract.
+        if let Some((ica, backing)) = unsafe { section::reuse_image_section(file_obj) } {
+            let size = backing.image_size;
+            // SAFETY: `ica.section_refs` was incremented by `reuse_image_section`.
+            return unsafe {
+                section::create_user_section(
+                    size,
+                    core::ptr::null_mut(),
+                    ica,
+                    UserSection::Image(backing),
+                    leaf_name,
+                )
+            };
+        }
+        // SAFETY: per the contract.
+        let bytes = unsafe { read_entire_file_object(file_obj) }?;
+        let parsed = parse_image_backing(&fname, bytes, allocation_attributes)?;
+        // SAFETY: per the contract; acquire for section sync around attachment.
+        let has_dev = unsafe { !(*file_obj).DeviceObject.is_null() };
+        if has_dev {
+            let acq = crate::fsrtl::acquire::acquire_for_nt_create_section(
+                file_obj,
+                section_page_protection,
+            );
+            if nt_error(acq) {
+                return Err(acq);
+            }
+        }
+        // SAFETY: per the contract.
+        let attached = unsafe { section::attach_image_section(file_obj, parsed) };
+        if has_dev {
+            crate::fsrtl::acquire::release_file(file_obj);
+        }
+        let (ica, backing) = attached?;
+        let size = backing.image_size;
+        // SAFETY: `ica.section_refs` was incremented by `attach_image_section`.
+        unsafe {
+            section::create_user_section(
+                size,
+                core::ptr::null_mut(),
+                ica,
+                UserSection::Image(backing),
+                leaf_name,
+            )
+        }
+    } else {
+        if win32_to_mm(section_page_protection).is_none() {
+            return Err(STATUS_INVALID_PAGE_PROTECTION);
+        }
+        // SAFETY: per the contract.
+        let file_size = unsafe { query_file_size_object(file_obj) }?;
+        let req_size = max_size_opt.unwrap_or(0);
+        let eff_size = if req_size > 0 { req_size } else { file_size };
+        if eff_size == 0 {
+            return Err(STATUS_MAPPED_FILE_SIZE_ZERO);
+        }
+        // SAFETY: per the contract.
+        let has_dev = unsafe { !(*file_obj).DeviceObject.is_null() };
+        if has_dev {
+            let acq = crate::fsrtl::acquire::acquire_for_nt_create_section(
+                file_obj,
+                section_page_protection,
+            );
+            if nt_error(acq) {
+                return Err(acq);
+            }
+        }
+        let cm_res = section::create_cache_manager_section(file_obj, eff_size);
+        if has_dev {
+            crate::fsrtl::acquire::release_file(file_obj);
+        }
+        let cm_sec = cm_res?;
+        let ca = cm_sec.ca();
+        {
+            let _g = pfn::lock();
+            // SAFETY: `cm_sec` keeps `ca` alive.
+            let ca_ref = unsafe { &*ca };
+            ca_ref.section_refs.set(ca_ref.section_refs.get() + 1);
+        }
+        let backing = DataFileBacking {
+            _section_ref: cm_sec,
+            file_name: fname,
+            protect: section_page_protection,
+            alloc_attrs: allocation_attributes | SEC_FILE,
+        };
+        // SAFETY: `ca.section_refs` was incremented above for this object.
+        unsafe {
+            section::create_user_section(
+                eff_size.next_multiple_of(PAGE_SIZE as u64),
+                ca,
+                core::ptr::null_mut(),
+                UserSection::DataFile(backing),
+                leaf_name,
+            )
+        }
+    }
 }
 
 /// Adjust `ControlArea` view counts and subsection view counts when a user
@@ -873,6 +1018,11 @@ pub unsafe fn map_view_in_space(
     if !ca.is_null() {
         adjust_data_view_counts(ca, section_offset, view_size, share_write, true);
     }
+    // SAFETY: `section_body` is kept alive by the VAD's reference.
+    let ica = unsafe { section::section_ica(section_body) };
+    if !ica.is_null() {
+        section::adjust_image_view_counts(ica, true);
+    }
 
     Ok((base, view_size, status))
 }
@@ -1105,6 +1255,11 @@ pub fn unmap_vad_finish(vad: Vad) {
     let ca = unsafe { section::section_ca(section_body) };
     if !ca.is_null() {
         adjust_data_view_counts(ca, offset, vad.len(), share_write, false);
+    }
+    // SAFETY: as above.
+    let ica = unsafe { section::section_ica(section_body) };
+    if !ica.is_null() {
+        section::adjust_image_view_counts(ica, false);
     }
 
     // Drop the VAD's reference on the section object.
@@ -1845,74 +2000,19 @@ pub unsafe extern "C" fn NtCreateSection(
             Err(st) => return st,
         };
         let file_obj = file_ob.body().cast::<FILE_OBJECT>();
-        // SAFETY: `file_ob` keeps `file_obj` alive.
-        let fname = unsafe { read_file_name(file_obj) };
-        if is_image {
-            let bytes = match read_entire_file(fh) {
-                Ok(b) => b,
-                Err(st) => return st,
-            };
-            let backing = match parse_image_backing(&fname, bytes, allocation_attributes) {
-                Ok(b) => b,
-                Err(st) => return st,
-            };
-            let size = backing.image_size;
-            // SAFETY: image section has no data `ControlArea`.
-            match unsafe {
-                section::create_user_section(
-                    size,
-                    core::ptr::null_mut(),
-                    UserSection::Image(backing),
-                    leaf_name,
-                )
-            } {
-                Ok(r) => r,
-                Err(st) => return st,
-            }
-        } else {
-            if win32_to_mm(section_page_protection).is_none() {
-                return STATUS_INVALID_PAGE_PROTECTION;
-            }
-            let file_size = match query_file_size(fh) {
-                Ok(sz) => sz,
-                Err(st) => return st,
-            };
-            let req_size = max_size_opt.unwrap_or(0);
-            let eff_size = if req_size > 0 { req_size } else { file_size };
-            if eff_size == 0 {
-                return STATUS_MAPPED_FILE_SIZE_ZERO;
-            }
-            let cm_sec = match section::create_cache_manager_section(file_obj, eff_size) {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
-            let ca = cm_sec.ca();
-            // Bump `ca.section_refs` for our user `Section` object (in addition
-            // to `cm_sec`, which lives inside `DataFileBacking`).
-            {
-                let _g = pfn::lock();
-                // SAFETY: `cm_sec` keeps `ca` alive.
-                let ca_ref = unsafe { &*ca };
-                ca_ref.section_refs.set(ca_ref.section_refs.get() + 1);
-            }
-            let backing = DataFileBacking {
-                _section_ref: cm_sec,
-                file_name: fname,
-                protect: section_page_protection,
-                alloc_attrs: allocation_attributes | SEC_FILE,
-            };
-            // SAFETY: `ca.section_refs` was incremented above for this object.
-            match unsafe {
-                section::create_user_section(
-                    eff_size.next_multiple_of(PAGE_SIZE as u64),
-                    ca,
-                    UserSection::DataFile(backing),
-                    leaf_name,
-                )
-            } {
-                Ok(r) => r,
-                Err(st) => return st,
-            }
+        // SAFETY: `file_ob` keeps `file_obj` alive across section creation.
+        match unsafe {
+            create_file_section_from_object(
+                file_obj,
+                max_size_opt,
+                section_page_protection,
+                allocation_attributes,
+                is_image,
+                leaf_name,
+            )
+        } {
+            Ok(r) => r,
+            Err(st) => return st,
         }
     };
 
@@ -2482,10 +2582,11 @@ pub unsafe extern "C" fn NtExtendSection(
 pub fn init_physical_memory_section() {
     let leaf: alloc::vec::Vec<u16> = "PhysicalMemory".encode_utf16().collect();
     let full: alloc::vec::Vec<u16> = "\\Device\\PhysicalMemory".encode_utf16().collect();
-    // SAFETY: `ca` is null (physical-memory section).
+    // SAFETY: `ca` and `ica` are null (physical-memory section).
     let Ok(sec_ref) = (unsafe {
         section::create_user_section(
             0x0000_FFFF_FFFF_F000,
+            core::ptr::null_mut(),
             core::ptr::null_mut(),
             UserSection::PhysicalMemory,
             Some(&leaf),
@@ -2601,7 +2702,36 @@ pub unsafe extern "C" fn MmCreateSection(
         return STATUS_INVALID_PARAMETER;
     }
     if !file_object.is_null() && file_handle.is_null() {
-        return STATUS_NOT_SUPPORTED;
+        let max_size_opt = if maximum_size.is_null() {
+            None
+        } else {
+            // SAFETY: kernel-mode call per contract.
+            let v = unsafe { maximum_size.read() };
+            if v < 0 {
+                return STATUS_INVALID_PARAMETER_4;
+            }
+            Some(v as u64)
+        };
+        let is_image = (allocation_attributes & SEC_IMAGE) != 0
+            || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
+        // SAFETY: `file_object` is a live kernel `FILE_OBJECT` per contract.
+        let sec_ref = match unsafe {
+            create_file_section_from_object(
+                file_object,
+                max_size_opt,
+                section_page_protection,
+                allocation_attributes,
+                is_image,
+                None,
+            )
+        } {
+            Ok(r) => r,
+            Err(st) => return st,
+        };
+        let raw = sec_ref.into_raw();
+        // SAFETY: per the contract.
+        unsafe { section_object.write(raw.cast()) };
+        return STATUS_SUCCESS;
     }
     let _mode = crate::ke::thread::PreviousModeGuard::kernel();
     let mut handle_out: *mut c_void = core::ptr::null_mut();

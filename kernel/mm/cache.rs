@@ -418,23 +418,78 @@ pub fn hard_fault_bytes(va: usize, len: usize) -> usize {
 
 /// `MmSetAddressRangeModified`: the valid pages of the `len` bytes at
 /// `va`, in a mapped view, are modified: their PFN entries say so, and
-/// the next flush writes them.
-pub fn set_range_modified(va: usize, len: usize) {
-    let (start, end) = (
-        va & !(PAGE_SIZE - 1),
-        (va + len).next_multiple_of(PAGE_SIZE),
-    );
+/// the next flush writes them. Returns `true` if at least one valid page
+/// was marked modified.
+pub fn set_range_modified(va: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(raw_end) = va.checked_add(len) else {
+        return false;
+    };
+    let (start, end) = (va & !(PAGE_SIZE - 1), raw_end.next_multiple_of(PAGE_SIZE));
     let a = arch::pt_arch();
+    let mut marked = false;
     let mut g = pfn::lock();
     for page in (start..end).step_by(PAGE_SIZE) {
+        if !is_cache_va(page as u64) {
+            continue;
+        }
         let e = entry(page as u64).load(Ordering::Acquire);
         if a.present(e) {
             pfn::frames(&mut g)
                 .db
                 .get_mut(a.addr(e) / PAGE_SIZE as u64)
                 .flags |= nk_mm::pfn::flag::MODIFIED;
+            marked = true;
         }
     }
+    marked
+}
+
+/// [`MmSetAddressRangeModified`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmsetaddressrangemodified):
+/// mark currently valid pages in `[address, address + length)` as modified in
+/// the PFN database so the next flush writes them back to disk.
+#[allow(non_snake_case)]
+pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, length: usize) -> u8 {
+    if address.is_null() || length == 0 {
+        return 0;
+    }
+    let va = address.addr();
+    if is_cache_va(va as u64) {
+        return u8::from(set_range_modified(va, length));
+    }
+    // Also support user-space mapped views in the current process.
+    let proc = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
+    if proc.is_null() {
+        return 0;
+    }
+    // SAFETY: current process is live.
+    let Some(space) = (unsafe { crate::ps::process::address_space(proc) }) else {
+        return 0;
+    };
+    let Some(raw_end) = (va as u64).checked_add(length as u64) else {
+        return 0;
+    };
+    let start = (va as u64) & !(PAGE_SIZE as u64 - 1);
+    let end = raw_end.next_multiple_of(PAGE_SIZE as u64);
+    let a = arch::pt_arch();
+    let _guard = space.read();
+    let mut marked = false;
+    let mut g = pfn::lock();
+    let mut page = start;
+    while page < end {
+        let e = space.read_pte(page);
+        if a.present(e) {
+            pfn::frames(&mut g)
+                .db
+                .get_mut(a.addr(e) / PAGE_SIZE as u64)
+                .flags |= nk_mm::pfn::flag::MODIFIED;
+            marked = true;
+        }
+        page += PAGE_SIZE as u64;
+    }
+    u8::from(marked)
 }
 
 /// A read-ahead's result (`MmPrefetchForCacheManager`).
@@ -529,17 +584,22 @@ pub unsafe extern "C" fn MmPrefetchPages(count: u32, lists: *const *const u8) ->
         unsafe {
             let list = lists.add(i).read();
             let header = list.cast::<ReadList>().read_unaligned();
+            let elements = list.add(size_of::<ReadList>()).cast::<u64>();
             if header.is_image != 0 {
-                crate::kd::bugcheck(format_args!(
-                    "MmPrefetchPages: NK does not implement prefetching an image section"
-                ));
+                let Some(img) = section::clone_image_backing(header.file) else {
+                    return STATUS_INVALID_PARAMETER_2;
+                };
+                for e in 0..header.entries as usize {
+                    let offset = elements.add(e).read_unaligned();
+                    img.prefetch_page((offset / PAGE_SIZE as u64) as usize);
+                }
+                continue;
             }
             let s = match section::existing_section(header.file) {
                 Some(Ok(s)) => s,
                 Some(Err(status)) => return status,
                 None => return STATUS_INVALID_PARAMETER_2,
             };
-            let elements = list.add(size_of::<ReadList>()).cast::<u64>();
             for e in 0..header.entries as usize {
                 let offset = elements.add(e).read_unaligned();
                 if let Ok(p) = prefetch_for_cc(&s, offset, PAGE_SIZE as u32, 0) {

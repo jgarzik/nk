@@ -1448,6 +1448,14 @@ fn filter_callbacks_match_the_kernel() {
     );
     assert_eq!(PRE_ACQUIRE_FOR_CC_FLUSH, field("PreAcquireForCcFlush"));
     assert_eq!(PRE_RELEASE_FOR_CC_FLUSH, field("PreReleaseForCcFlush"));
+    assert_eq!(
+        PRE_ACQUIRE_FOR_MODIFIED_PAGE_WRITER,
+        field("PreAcquireForModifiedPageWriter")
+    );
+    assert_eq!(
+        PRE_RELEASE_FOR_MODIFIED_PAGE_WRITER,
+        field("PreReleaseForModifiedPageWriter")
+    );
     let data = types
         .layout("_FS_FILTER_CALLBACK_DATA")
         .expect("_FS_FILTER_CALLBACK_DATA");

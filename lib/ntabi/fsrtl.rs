@@ -209,20 +209,30 @@ pub const PRE_ACQUIRE_FOR_SECTION_SYNCHRONIZATION: usize = 0x08;
 pub const PRE_RELEASE_FOR_SECTION_SYNCHRONIZATION: usize = 0x18;
 pub const PRE_ACQUIRE_FOR_CC_FLUSH: usize = 0x28;
 pub const PRE_RELEASE_FOR_CC_FLUSH: usize = 0x38;
+pub const PRE_ACQUIRE_FOR_MODIFIED_PAGE_WRITER: usize = 0x48;
+pub const PRE_RELEASE_FOR_MODIFIED_PAGE_WRITER: usize = 0x58;
 
 /// `FS_FILTER_CALLBACK_DATA.Operation`.
 pub const FS_FILTER_ACQUIRE_FOR_SECTION_SYNCHRONIZATION: u8 = 0xFF;
 pub const FS_FILTER_RELEASE_FOR_SECTION_SYNCHRONIZATION: u8 = 0xFE;
+pub const FS_FILTER_ACQUIRE_FOR_MODIFIED_PAGE_WRITER: u8 = 0xFD;
+pub const FS_FILTER_RELEASE_FOR_MODIFIED_PAGE_WRITER: u8 = 0xFC;
 pub const FS_FILTER_ACQUIRE_FOR_CC_FLUSH: u8 = 0xFB;
 pub const FS_FILTER_RELEASE_FOR_CC_FLUSH: u8 = 0xFA;
 
 /// `FS_FILTER_SECTION_SYNC_TYPE`: what a section is being synchronised
-/// for; `SyncTypeOther` is a plain exclusive acquisition.
+/// for; `SyncTypeOther` is a plain exclusive acquisition,
+/// `SyncTypeCreateSection` is creating a section object.
 pub const SYNC_TYPE_OTHER: u32 = 0;
+pub const SYNC_TYPE_CREATE_SECTION: u32 = 1;
 
 /// What a pre-operation routine returns when it did the operation
-/// itself (`STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY`).
+/// itself (`STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY`), or for
+/// `SyncTypeCreateSection` (`STATUS_FILE_LOCKED_WITH_ONLY_READERS` /
+/// `STATUS_FILE_LOCKED_WITH_WRITERS`).
 pub const STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY: i32 = 0x126;
+pub const STATUS_FILE_LOCKED_WITH_ONLY_READERS: i32 = 0x12A;
+pub const STATUS_FILE_LOCKED_WITH_WRITERS: i32 = 0x12B;
 
 /// [`FS_FILTER_CALLBACK_DATA`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_fs_filter_callback_data):
 /// what each routine is given. `Parameters` is the union
