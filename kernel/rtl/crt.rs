@@ -19,6 +19,12 @@ pub unsafe extern "C" fn _stricmp(a: *const u8, b: *const u8) -> i32 {
     unsafe { crt::stricmp(characters(a), characters(b)) }
 }
 
+/// C++ pure virtual function call handler (`_purecall`): bugchecks the kernel,
+/// matching Windows `ntoskrnl.exe`.
+pub extern "C" fn _purecall() -> i32 {
+    crate::kd::bugcheck(format_args!("_purecall: pure virtual function called"));
+}
+
 /// `_wcsicmp`: [`_stricmp`] for wide strings.
 ///
 /// # Safety

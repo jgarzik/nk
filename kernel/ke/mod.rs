@@ -14,6 +14,7 @@ pub mod mutex;
 pub mod object;
 pub mod pcr;
 pub mod percpu;
+pub mod queue;
 pub mod seh;
 pub mod smp;
 pub mod spinlock;

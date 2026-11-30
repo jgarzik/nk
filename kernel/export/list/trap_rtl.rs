@@ -12,5 +12,4 @@ trap_list!(
     RtlCreateSystemVolumeInformationFolder,
     RtlMapSecurityErrorToNtStatus,
     RtlUpperString,
-    _purecall,
 );

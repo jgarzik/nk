@@ -13,5 +13,4 @@ trap_list!(
     SeSetAuditParameter,
     SeSetSessionIdTokenWithLinked,
     SeSrpAccessCheck,
-    SeTokenImpersonationLevel,
 );

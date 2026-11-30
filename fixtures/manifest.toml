@@ -390,6 +390,15 @@ status = "microsoft-inbox"
 note = "fs_rec.sys 10.0.19041.1, the inbox file system recognizer: recognizes volumes and demand-loads the matching file system driver via IRP_MN_LOAD_FILE_SYSTEM + ZwLoadDriver"
 
 [[fixture]]
+name = "clfs"
+arch = "x86_64"
+file = "clfs.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/clfs.sys/7440E8906b000/clfs.sys"
+sha256 = "f05382f562b9d1257f54c16a476254fde7d59c0b3fa6a1fa90980a0fe35595b1"
+status = "microsoft-inbox"
+note = "clfs.sys 10.0.19041.2006, the Common Log File System (CLFS) boot driver used by KTM and transactional filesystems"
+
+[[fixture]]
 name = "ksecdd"
 arch = "x86_64"
 file = "ksecdd.x64.sys"

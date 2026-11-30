@@ -93,8 +93,20 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::RtlCheckPortableOperatingSystem),
     export!(Implemented, rtl::avl::RtlInitializeGenericTableAvl),
     export!(Implemented, rtl::avl::RtlInsertElementGenericTableAvl),
+    export!(Implemented, rtl::avl::RtlInsertElementGenericTableFullAvl),
     export!(Implemented, rtl::avl::RtlLookupElementGenericTableAvl),
     export!(Implemented, rtl::avl::RtlDeleteElementGenericTableAvl),
+    export!(Implemented, rtl::avl::RtlNumberGenericTableElementsAvl),
+    export!(Implemented, rtl::avl::RtlIsGenericTableEmptyAvl),
+    export!(
+        Implemented,
+        rtl::avl::RtlEnumerateGenericTableWithoutSplayingAvl
+    ),
+    export!(
+        Implemented,
+        rtl::avl::RtlLookupFirstMatchingElementGenericTableAvl
+    ),
+    export!(Implemented, rtl::crt::_purecall),
     export!(Implemented, rtl::feature::RtlNotifyFeatureUsage),
     export!(Implemented, rtl::feature::RtlQueryFeatureConfiguration),
     export!(

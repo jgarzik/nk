@@ -1031,6 +1031,96 @@ pub unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD(
     STATUS_SUCCESS
 }
 
+/// [`RtlSelfRelativeToAbsoluteSD2`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlselfrelativetoabsolutesd2):
+/// convert a self-relative security descriptor in place into an absolute
+/// security descriptor within the same buffer. If `*buffer_size` is too small,
+/// writes the required size to `*buffer_size` and returns
+/// `STATUS_BUFFER_TOO_SMALL`.
+///
+/// # Safety
+/// `sd` points to a readable/writable buffer of `*buffer_size` bytes;
+/// `buffer_size` is writable.
+pub unsafe extern "C" fn RtlSelfRelativeToAbsoluteSD2(
+    sd: *mut c_void,
+    buffer_size: *mut u32,
+) -> NTSTATUS {
+    const STATUS_INVALID_PARAMETER_2: NTSTATUS = 0xC000_00F0_u32 as NTSTATUS;
+    if sd.is_null() {
+        return STATUS_INVALID_PARAMETER_1;
+    }
+    if buffer_size.is_null() {
+        return STATUS_INVALID_PARAMETER_2;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        if !known_revision(sd.cast()) {
+            return STATUS_UNKNOWN_REVISION;
+        }
+        let (control, _) = parts_of(sd.cast());
+        if control & nk_se::SE_SELF_RELATIVE == 0 {
+            return STATUS_BAD_DESCRIPTOR_FORMAT;
+        }
+        let Some(copies) = Copies::of(sd.cast()) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        let parts = copies.parts();
+        let align8 = |n: usize| (n + 7) & !7;
+        let mut cursor = nk_se::ABSOLUTE_SIZE;
+        let owner_off = parts.owner.map(|s| {
+            let at = cursor;
+            cursor = align8(at + s.len());
+            at
+        });
+        let group_off = parts.group.map(|s| {
+            let at = cursor;
+            cursor = align8(at + s.len());
+            at
+        });
+        let sacl_off = parts.sacl.map(|s| {
+            let at = cursor;
+            cursor = align8(at + s.len());
+            at
+        });
+        let dacl_off = parts.dacl.map(|s| {
+            let at = cursor;
+            cursor = align8(at + s.len());
+            at
+        });
+        let needed = cursor as u32;
+        let avail = buffer_size.read_unaligned();
+        if avail < needed {
+            buffer_size.write_unaligned(needed);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        let base = sd.cast::<u8>();
+        base.write_bytes(0, cursor);
+        let write_part = |off: Option<usize>, data: Option<&[u8]>| -> *mut c_void {
+            if let (Some(at), Some(bytes)) = (off, data) {
+                base.add(at)
+                    .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                base.add(at).cast()
+            } else {
+                core::ptr::null_mut()
+            }
+        };
+        let owner_ptr = write_part(owner_off, parts.owner);
+        let group_ptr = write_part(group_off, parts.group);
+        let sacl_ptr = write_part(sacl_off, parts.sacl);
+        let dacl_ptr = write_part(dacl_off, parts.dacl);
+        sd.cast::<SECURITY_DESCRIPTOR>()
+            .write_unaligned(SECURITY_DESCRIPTOR {
+                Revision: nk_se::SECURITY_DESCRIPTOR_REVISION,
+                Sbz1: 0,
+                Control: control & !nk_se::SE_SELF_RELATIVE,
+                Owner: owner_ptr,
+                Group: group_ptr,
+                Sacl: sacl_ptr,
+                Dacl: dacl_ptr,
+            });
+    }
+    STATUS_SUCCESS
+}
+
 /// [`RtlAbsoluteToSelfRelativeSD`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlabsolutetoselfrelativesd):
 /// write the one-block form of an absolute descriptor. Too little room
 /// is reported with the room needed.

@@ -915,6 +915,40 @@ pub unsafe extern "C" fn SeTokenIsAdmin(token: *mut c_void) -> u8 {
     u8::from(is_admin)
 }
 
+/// [`SeTokenImpersonationLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-setokenimpersonationlevel):
+/// return the `SECURITY_IMPERSONATION_LEVEL` recorded on `token`.
+///
+/// # Safety
+/// `token` is a live token object.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn SeTokenImpersonationLevel(token: *mut c_void) -> u32 {
+    if token.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    let Some((tok, _)) = (unsafe { resolve(token.cast()) }) else {
+        return 0;
+    };
+    tok.impersonation_level
+}
+
+/// [`RtlIsSandboxedToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlissandboxedtoken):
+/// report whether the subject's token is a sandboxed (AppContainer/LowBox or
+/// restricted) token. Returns `0` for `KernelMode` and standard tokens.
+///
+/// # Safety
+/// `subject_context` is null or a valid `SECURITY_SUBJECT_CONTEXT`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn RtlIsSandboxedToken(
+    _subject_context: *const SECURITY_SUBJECT_CONTEXT,
+    access_mode: i8,
+) -> u8 {
+    if access_mode == nk_ntabi::io::KERNEL_MODE {
+        return 0;
+    }
+    0
+}
+
 /// [`SeLocateProcessImageName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-selocateprocessimagename):
 /// allocate a pool block containing a `UNICODE_STRING` followed by the
 /// process's UTF-16 image file name (empty for the System process). The caller

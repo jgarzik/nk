@@ -179,6 +179,161 @@ pub unsafe extern "system" fn RtlInsertElementGenericTableAvl(
     }
 }
 
+/// [`RtlInsertElementGenericTableFullAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinsertelementgenerictablefullavl):
+/// insert `buffer` using the `node_or_parent` and `search_result` obtained
+/// from a prior [`RtlLookupElementGenericTableFullAvl`] call.
+///
+/// # Safety
+/// `table` was initialised; `buffer` holds `size` bytes; `node_or_parent` and
+/// `search_result` came from a matching `RtlLookupElementGenericTableFullAvl`
+/// without intervening tree modifications.
+pub unsafe extern "system" fn RtlInsertElementGenericTableFullAvl(
+    table: *mut RTL_AVL_TABLE,
+    buffer: *mut c_void,
+    size: u32,
+    new_element: *mut u8,
+    node_or_parent: *mut c_void,
+    search_result: u32,
+) -> *mut c_void {
+    let mut tree = Table(table);
+    // SAFETY: per the contract.
+    unsafe {
+        let say = |new: bool| {
+            if !new_element.is_null() {
+                new_element.write(u8::from(new));
+            }
+        };
+        if search_result == TABLE_FOUND_NODE {
+            say(false);
+            return (node_or_parent as usize + HEADER) as *mut c_void;
+        }
+        let allocate = (*table)
+            .AllocateRoutine
+            .expect("an AVL table's allocate routine");
+        let node = allocate(table, size + HEADER as u32);
+        if node.is_null() {
+            say(false);
+            return null_mut();
+        }
+        let element = node.cast::<u8>().add(HEADER);
+        core::ptr::copy_nonoverlapping(buffer.cast::<u8>(), element, size as usize);
+        let head = tree.head();
+        let (parent, left) = if search_result == TABLE_EMPTY_TREE || node_or_parent.is_null() {
+            (head, false)
+        } else {
+            (
+                node_or_parent as usize,
+                search_result == TABLE_INSERT_AS_LEFT,
+            )
+        };
+        avl::insert(&mut tree, head, parent, left, node as usize);
+        let depth = avl::depth(&tree, head, node as usize);
+        (*table).NumberGenericTableElements += 1;
+        (*table).DepthOfTree = (*table).DepthOfTree.max(depth);
+        (*table).WhichOrderedElement = 0;
+        (*table).OrderedPointer = null_mut();
+        say(true);
+        element.cast()
+    }
+}
+
+/// [`RtlNumberGenericTableElementsAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlnumbergenerictableelementsavl):
+/// return the number of elements currently stored in `table`.
+///
+/// # Safety
+/// `table` was initialised.
+pub unsafe extern "system" fn RtlNumberGenericTableElementsAvl(table: *mut RTL_AVL_TABLE) -> u32 {
+    if table.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    unsafe { (*table).NumberGenericTableElements }
+}
+
+/// [`RtlIsGenericTableEmptyAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlisgenerictableemptyavl):
+/// return `1` if `table` contains no elements, else `0`.
+///
+/// # Safety
+/// `table` was initialised.
+pub unsafe extern "system" fn RtlIsGenericTableEmptyAvl(table: *mut RTL_AVL_TABLE) -> u8 {
+    // SAFETY: per caller contract.
+    u8::from(table.is_null() || unsafe { (*table).NumberGenericTableElements == 0 })
+}
+
+/// [`RtlEnumerateGenericTableWithoutSplayingAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictablewithoutsplayingavl):
+/// stateless in-order enumeration controlled by caller-supplied `*restart_key`.
+///
+/// # Safety
+/// `table` was initialised; `restart_key` is writable.
+pub unsafe extern "system" fn RtlEnumerateGenericTableWithoutSplayingAvl(
+    table: *mut RTL_AVL_TABLE,
+    restart_key: *mut *mut c_void,
+) -> *mut c_void {
+    if table.is_null() || restart_key.is_null() {
+        return null_mut();
+    }
+    let tree = Table(table);
+    let head = tree.head();
+    // SAFETY: per caller contract.
+    unsafe {
+        if (*table).NumberGenericTableElements == 0 {
+            restart_key.write_unaligned(null_mut());
+            return null_mut();
+        }
+        let prev = restart_key.read_unaligned() as usize;
+        let next = if prev == 0 {
+            avl::first(&tree, head)
+        } else {
+            avl::next(&tree, head, prev)
+        };
+        if next == 0 {
+            null_mut()
+        } else {
+            restart_key.write_unaligned(next as *mut c_void);
+            (next + HEADER) as *mut c_void
+        }
+    }
+}
+
+/// [`RtlLookupFirstMatchingElementGenericTableAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtllookupfirstmatchingelementgenerictableavl):
+/// locate the first in-order element comparing equal to `buffer` and return it,
+/// recording the node handle in `restart_key`.
+///
+/// # Safety
+/// `table` was initialised; `restart_key` is writable.
+pub unsafe extern "system" fn RtlLookupFirstMatchingElementGenericTableAvl(
+    table: *mut RTL_AVL_TABLE,
+    buffer: *mut c_void,
+    restart_key: *mut *mut c_void,
+) -> *mut c_void {
+    if table.is_null() || restart_key.is_null() {
+        return null_mut();
+    }
+    let tree = Table(table);
+    let head = tree.head();
+    // SAFETY: per caller contract.
+    unsafe {
+        let mut candidate = 0usize;
+        let mut at = tree.right(head);
+        while at != 0 {
+            match tree.order(buffer, at) {
+                Ordering::Equal => {
+                    candidate = at;
+                    at = tree.left(at);
+                }
+                Ordering::Less => at = tree.left(at),
+                Ordering::Greater => at = tree.right(at),
+            }
+        }
+        restart_key.write_unaligned(candidate as *mut c_void);
+        if candidate == 0 {
+            null_mut()
+        } else {
+            (candidate + HEADER) as *mut c_void
+        }
+    }
+}
+
 /// [`RtlLookupElementGenericTableAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtllookupelementgenerictableavl):
 /// the element equal to `buffer`, or null.
 ///
