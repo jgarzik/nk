@@ -860,11 +860,15 @@ register_services! {
         base_address: *mut c_void,
         flags: u32,
     );
-    unsafe Partial, NtFlushVirtualMemory => crate::mm::view::NtFlushVirtualMemory, ZwFlushVirtualMemory(
+    unsafe Implemented, NtFlushVirtualMemory => crate::mm::view::NtFlushVirtualMemory, ZwFlushVirtualMemory(
         process_handle: *mut c_void,
         base_address: *mut *mut c_void,
         region_size: *mut usize,
         io_status: *mut IO_STATUS_BLOCK,
+    );
+    safe Implemented, NtAreMappedFilesTheSame => crate::mm::view::NtAreMappedFilesTheSame, ZwAreMappedFilesTheSame(
+        file1_mapped_as_an_image: *mut c_void,
+        file2_mapped_as_file: *mut c_void,
     );
     unsafe Implemented, NtExtendSection => crate::mm::view::NtExtendSection, ZwExtendSection(
         section_handle: *mut c_void,
@@ -1880,17 +1884,31 @@ register_services! {
         first: u8,
         second: u8,
     );
-    unsafe Partial, NtLockVirtualMemory => crate::mm::vm::NtLockVirtualMemory, ZwLockVirtualMemory(
+    unsafe Implemented, NtLockVirtualMemory => crate::mm::vm::NtLockVirtualMemory, ZwLockVirtualMemory(
         process_handle: *mut c_void,
         base_address: *mut *mut c_void,
         region_size: *mut usize,
         map_type: u32,
     );
-    unsafe Partial, NtUnlockVirtualMemory => crate::mm::vm::NtUnlockVirtualMemory, ZwUnlockVirtualMemory(
+    unsafe Implemented, NtUnlockVirtualMemory => crate::mm::vm::NtUnlockVirtualMemory, ZwUnlockVirtualMemory(
         process_handle: *mut c_void,
         base_address: *mut *mut c_void,
         region_size: *mut usize,
         map_type: u32,
+    );
+    unsafe Implemented, NtGetWriteWatch => crate::mm::vm::NtGetWriteWatch, ZwGetWriteWatch(
+        process_handle: *mut c_void,
+        flags: u32,
+        base_address: *mut c_void,
+        region_size: usize,
+        user_address_array: *mut *mut c_void,
+        entries_in_user_address_array: *mut usize,
+        granularity: *mut u32,
+    );
+    safe Implemented, NtResetWriteWatch => crate::mm::vm::NtResetWriteWatch, ZwResetWriteWatch(
+        process_handle: *mut c_void,
+        base_address: *mut c_void,
+        region_size: usize,
     );
     unsafe Partial, NtOpenPartition => crate::mm::vm::NtOpenPartition, ZwOpenPartition(
         partition_handle: *mut *mut c_void,

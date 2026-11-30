@@ -1000,6 +1000,7 @@ pub unsafe fn map_view_in_space(
             share_write,
         },
         committed_pages: view_size / PAGE_SIZE as u64,
+        write_watch: false,
     };
     if inner.vads.insert(vad).is_err() {
         let mut undo = base;
@@ -2383,15 +2384,110 @@ pub extern "C" fn NtUnmapViewOfSectionEx(
         if !matches!(found.kind, VadKind::Mapped { .. }) {
             return STATUS_NOT_MAPPED_VIEW;
         }
+        if inner.is_secured(found.start, found.end) {
+            return STATUS_CONFLICTING_ADDRESSES;
+        }
         // Clear all PTEs and flush TLBs BEFORE removing the VAD and dropping
         // `space.lock()`, preventing any concurrent map/allocate from reusing
         // this VA range while old PTEs are still being torn down.
         unmap_vad_ptes(space, found, true);
+        inner.clear_locks_in(found.start, found.end);
         inner.vads.remove(found.start);
         found
     };
     unmap_vad_finish(vad);
     STATUS_SUCCESS
+}
+
+/// [`NtAreMappedFilesTheSame`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
+/// compare whether two mapped user addresses in the current process refer to
+/// the same backing file (`STATUS_SUCCESS`), different files
+/// (`STATUS_NOT_SAME_DEVICE`), or are not both file-backed mapped views
+/// (`STATUS_INVALID_ADDRESS`).
+pub extern "C" fn NtAreMappedFilesTheSame(
+    file1_mapped_as_an_image: *mut c_void,
+    file2_mapped_as_file: *mut c_void,
+) -> NTSTATUS {
+    let va1 = (file1_mapped_as_an_image.addr() as u64) & !PAGE_MASK;
+    let va2 = (file2_mapped_as_file.addr() as u64) & !PAGE_MASK;
+    if !(MIN_USER_VA..USER_PROBE_VA).contains(&va1) || !(MIN_USER_VA..USER_PROBE_VA).contains(&va2)
+    {
+        return STATUS_INVALID_ADDRESS;
+    }
+    let proc = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
+    if proc.is_null() {
+        return STATUS_INVALID_ADDRESS;
+    }
+    // SAFETY: current process is live.
+    let Some(space) = (unsafe { crate::ps::process::address_space(proc) }) else {
+        return STATUS_INVALID_ADDRESS;
+    };
+    let inner = space.read();
+    let (Some(v1), Some(v2)) = (
+        inner.vads.find_containing(va1),
+        inner.vads.find_containing(va2),
+    ) else {
+        return STATUS_INVALID_ADDRESS;
+    };
+    let (VadKind::Mapped { section: s1, .. }, VadKind::Mapped { section: s2, .. }) =
+        (v1.kind, v2.kind)
+    else {
+        return STATUS_INVALID_ADDRESS;
+    };
+    let b1 = core::ptr::with_exposed_provenance::<u8>(s1);
+    let b2 = core::ptr::with_exposed_provenance::<u8>(s2);
+
+    // Extract `(Option<sop_addr>, Option<&[u16]>)` for each file-backed section.
+    let file_identity = |body: *const u8| -> Option<(usize, Option<&[u16]>)> {
+        // SAFETY: VAD keeps `body` alive while `space.read()` is held.
+        let usec = unsafe { section::user_section(body) }?;
+        match usec {
+            UserSection::DataFile(d) => {
+                // SAFETY: `body` is live.
+                let ca = unsafe { section::section_ca(body) };
+                let sop = if !ca.is_null() {
+                    // SAFETY: `ca` is live while `body` holds a ref.
+                    unsafe { (*ca).sop.addr() }
+                } else {
+                    0
+                };
+                Some((
+                    sop,
+                    (!d.file_name.is_empty()).then_some(d.file_name.as_slice()),
+                ))
+            }
+            UserSection::Image(img) => {
+                // SAFETY: `body` is live.
+                let ica = unsafe { section::section_ica(body) };
+                let sop = if !ica.is_null() {
+                    // SAFETY: `ica` is live while `body` holds a ref.
+                    unsafe { (*ica).sop.addr() }
+                } else {
+                    0
+                };
+                Some((
+                    sop,
+                    (!img.file_name.is_empty()).then_some(img.file_name.as_slice()),
+                ))
+            }
+            UserSection::Pagefile(_) | UserSection::PhysicalMemory => None,
+        }
+    };
+
+    let (Some((sop1, name1)), Some((sop2, name2))) = (file_identity(b1), file_identity(b2)) else {
+        return STATUS_INVALID_ADDRESS;
+    };
+    if sop1 != 0 && sop2 != 0 {
+        if sop1 == sop2 {
+            STATUS_SUCCESS
+        } else {
+            STATUS_NOT_SAME_DEVICE
+        }
+    } else if s1 == s2 || (name1.is_some() && name1 == name2) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_NOT_SAME_DEVICE
+    }
 }
 
 /// [`NtFlushVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwflushvirtualmemory):

@@ -329,10 +329,14 @@ fn allocate_vm(
     let do_reserve = (alloc_type & MEM_RESERVE) != 0;
     let do_commit = (alloc_type & MEM_COMMIT) != 0;
     let do_reset = (alloc_type & MEM_RESET) != 0;
+    let do_write_watch = (alloc_type & MEM_WRITE_WATCH) != 0;
     if !do_reserve && !do_commit && !do_reset {
         return Err(STATUS_INVALID_PARAMETER_5);
     }
     if do_reset && (do_reserve || do_commit) {
+        return Err(STATUS_INVALID_PARAMETER_5);
+    }
+    if do_write_watch && !do_reserve {
         return Err(STATUS_INVALID_PARAMETER_5);
     }
     if req_size == 0 {
@@ -491,11 +495,17 @@ fn allocate_vm(
         protect,
         kind: VadKind::Private,
         committed_pages: if do_commit { pages } else { 0 },
+        write_watch: do_write_watch,
     };
     inner
         .vads
         .insert(vad)
         .map_err(|_| STATUS_CONFLICTING_ADDRESSES)?;
+    if do_write_watch {
+        inner
+            .write_watch
+            .insert(start, alloc::collections::BTreeSet::new());
+    }
     if do_commit {
         inner.charge_commit(pages);
     }
@@ -761,7 +771,12 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
             if start != vad.start {
                 return STATUS_FREE_VM_NOT_AT_BASE;
             }
+            if inner.is_secured(vad.start, vad.end) {
+                return STATUS_UNABLE_TO_FREE_VM;
+            }
             let decommitted = decommit_private_range(space, vad.start, vad.end);
+            inner.clear_locks_in(vad.start, vad.end);
+            inner.write_watch.remove(&vad.start);
             inner.vads.remove(vad.start);
             inner.uncharge_commit(decommitted);
             (vad.start, vad.len())
@@ -772,7 +787,12 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
             if end > vad.end {
                 return STATUS_UNABLE_TO_FREE_VM;
             }
+            if inner.is_secured(start, end) {
+                return STATUS_UNABLE_TO_FREE_VM;
+            }
             let decommitted = decommit_private_range(space, start, end);
+            inner.clear_locks_in(start, end);
+            let old_ww = inner.write_watch.remove(&vad.start);
             inner.vads.remove(vad.start);
             // Re-insert any surviving prefix and/or suffix of the private VAD
             // (Windows' `ntdll` heap manager trims alignment slack via partial `MEM_RELEASE`).
@@ -794,7 +814,12 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
                     protect: vad.protect,
                     kind: VadKind::Private,
                     committed_pages: count_committed(vad.start, start),
+                    write_watch: vad.write_watch,
                 });
+                if let Some(ref set) = old_ww {
+                    let kept = set.range(vad.start..start).copied().collect();
+                    inner.write_watch.insert(vad.start, kept);
+                }
             }
             if end < vad.end {
                 let _ = inner.vads.insert(Vad {
@@ -803,7 +828,12 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
                     protect: vad.protect,
                     kind: VadKind::Private,
                     committed_pages: count_committed(end, vad.end),
+                    write_watch: vad.write_watch,
                 });
+                if let Some(ref set) = old_ww {
+                    let kept = set.range(end..vad.end).copied().collect();
+                    inner.write_watch.insert(end, kept);
+                }
             }
             inner.uncharge_commit(decommitted);
             (start, end - start)
@@ -821,7 +851,17 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
             }
             e
         };
+        if inner.is_secured(start, end) {
+            return STATUS_UNABLE_TO_FREE_VM;
+        }
         let decommitted = decommit_private_range(space, start, end);
+        inner.clear_locks_in(start, end);
+        if let Some(set) = inner.write_watch.get_mut(&vad.start) {
+            let gone: alloc::vec::Vec<u64> = set.range(start..end).copied().collect();
+            for p in gone {
+                set.remove(&p);
+            }
+        }
         if let Some(vad_mut) = inner.vads.find_containing_mut(start) {
             vad_mut.committed_pages = vad_mut.committed_pages.saturating_sub(decommitted);
         }
@@ -947,6 +987,9 @@ pub unsafe extern "C" fn NtProtectVirtualMemory(
         return STATUS_CONFLICTING_ADDRESSES;
     };
     if end > vad.end {
+        return STATUS_CONFLICTING_ADDRESSES;
+    }
+    if inner.protect_blocked_by_secure(start, end, new_protect) {
         return STATUS_CONFLICTING_ADDRESSES;
     }
     // Verify every page in the range is committed before mutating any PTE.
@@ -1345,16 +1388,17 @@ pub unsafe extern "C" fn NtSetInformationVirtualMemory(
     }
 }
 
-/// Validate a committed user virtual range for `NtLockVirtualMemory` /
-/// `NtUnlockVirtualMemory` and write back page-aligned `[base, size)`.
+/// Lock (`lock == true`) or unlock (`lock == false`) a committed user virtual
+/// range in the process's working set, writing back page-aligned `[base, size)`.
 ///
 /// # Safety
 /// `base_address` and `region_size` must satisfy `PreviousMode`.
-unsafe fn validate_locked_range(
+unsafe fn lock_or_unlock_range(
     process_handle: *mut c_void,
     base_address: *mut *mut c_void,
     region_size: *mut usize,
     map_type: u32,
+    lock: bool,
 ) -> NTSTATUS {
     const MAP_PROCESS: u32 = 1;
     const MAP_SYSTEM: u32 = 2;
@@ -1397,15 +1441,33 @@ unsafe fn validate_locked_range(
         Ok(s) => s,
         Err(st) => return st,
     };
-    let inner = space.lock();
-    let mut va = start;
-    while va < end {
-        if inner.vads.find_containing(va).is_none() || space.read_pte(va) == 0 {
-            return STATUS_NOT_COMMITTED;
+    {
+        let mut inner = space.lock();
+        let mut va = start;
+        while va < end {
+            if inner.vads.find_containing(va).is_none() || space.read_pte(va) == 0 {
+                return STATUS_NOT_COMMITTED;
+            }
+            if !lock && !inner.is_page_locked(va) {
+                return STATUS_NOT_LOCKED;
+            }
+            va += PAGE_SIZE as u64;
         }
-        va += PAGE_SIZE as u64;
+        let mut va = start;
+        while va < end {
+            if lock {
+                let entry = inner.locked_pages.entry(va).or_insert(0);
+                *entry = entry.saturating_add(1);
+            } else if let Some(count) = inner.locked_pages.get_mut(&va) {
+                if *count <= 1 {
+                    inner.locked_pages.remove(&va);
+                } else {
+                    *count -= 1;
+                }
+            }
+            va += PAGE_SIZE as u64;
+        }
     }
-    drop(inner);
 
     // SAFETY: per the contract; fault-protected write-back of aligned range.
     if let Err(st) = unsafe {
@@ -1424,9 +1486,9 @@ unsafe fn validate_locked_range(
     STATUS_SUCCESS
 }
 
-/// `NtLockVirtualMemory`: lock committed virtual pages in the working set
-/// (NK keeps all committed pages resident; validates VAD coverage and
-/// commitment and returns `STATUS_NOT_COMMITTED` on uncommitted ranges).
+/// [`NtLockVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtuallock):
+/// lock committed virtual pages in the working set so the trimmer keeps them
+/// resident until [`NtUnlockVirtualMemory`].
 ///
 /// # Safety
 /// `base_address` and `region_size` must satisfy `PreviousMode`.
@@ -1437,11 +1499,11 @@ pub unsafe extern "C" fn NtLockVirtualMemory(
     map_type: u32,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe { validate_locked_range(process_handle, base_address, region_size, map_type) }
+    unsafe { lock_or_unlock_range(process_handle, base_address, region_size, map_type, true) }
 }
 
-/// `NtUnlockVirtualMemory`: unlock committed virtual pages previously locked by
-/// [`NtLockVirtualMemory`] (imported by `dxgmms1.sys` / `dxgmms2.sys`).
+/// [`NtUnlockVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualunlock):
+/// unlock committed virtual pages previously locked by [`NtLockVirtualMemory`].
 ///
 /// # Safety
 /// `base_address` and `region_size` must satisfy `PreviousMode`.
@@ -1452,7 +1514,188 @@ pub unsafe extern "C" fn NtUnlockVirtualMemory(
     map_type: u32,
 ) -> NTSTATUS {
     // SAFETY: per the contract.
-    unsafe { validate_locked_range(process_handle, base_address, region_size, map_type) }
+    unsafe { lock_or_unlock_range(process_handle, base_address, region_size, map_type, false) }
+}
+
+/// [`NtGetWriteWatch`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-getwritewatch):
+/// retrieve the addresses of pages written in a `MEM_WRITE_WATCH` private region
+/// since allocation or last reset, optionally resetting the watch state.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtGetWriteWatch(
+    process_handle: *mut c_void,
+    flags: u32,
+    base_address: *mut c_void,
+    region_size: usize,
+    user_address_array: *mut *mut c_void,
+    entries_in_user_address_array: *mut usize,
+    granularity: *mut u32,
+) -> NTSTATUS {
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    if (flags & !WRITE_WATCH_FLAG_RESET) != 0 {
+        return STATUS_INVALID_PARAMETER_2;
+    }
+    if user_address_array.is_null()
+        || entries_in_user_address_array.is_null()
+        || granularity.is_null()
+        || region_size == 0
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mode = capture::mode();
+    let target = match TargetProcess::resolve(process_handle, PROCESS_VM_OPERATION, mode) {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let capacity = match unsafe { capture::read(entries_in_user_address_array, mode) } {
+        Ok(c) => c,
+        Err(st) => return st,
+    };
+    let req_base = base_address.addr() as u64;
+    let start = page_down(req_base);
+    let Some(end) = req_base.checked_add(region_size as u64).and_then(page_up) else {
+        return STATUS_INVALID_PARAMETER_4;
+    };
+    if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let space = match target.space() {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    let reset = (flags & WRITE_WATCH_FLAG_RESET) != 0;
+    let arch_pt = arch::pt_arch();
+    let collected: alloc::vec::Vec<u64> = {
+        let mut inner = space.lock();
+        let Some(&vad) = inner.vads.find_containing(start) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if end > vad.end || !vad.write_watch {
+            return STATUS_INVALID_PARAMETER;
+        }
+        // Harvest hardware Dirty bits across `[start, end)` and clear them on reset.
+        let mut va = start;
+        let mut flushed = false;
+        while va < end {
+            let pte = space.read_pte(va);
+            if arch_pt.present(pte) && arch_pt.dirty(pte) {
+                inner.record_write_watch(vad.start, va);
+                if reset {
+                    let clear_bits = pte ^ arch_pt.clean(pte);
+                    if clear_bits != 0 {
+                        let _ = space.fetch_and_pte(va, !clear_bits);
+                        flushed = true;
+                    }
+                }
+            }
+            va += PAGE_SIZE as u64;
+        }
+        if flushed {
+            arch::flush_tlb_range(start, ((end - start) / PAGE_SIZE as u64) as usize);
+        }
+        let mut out = alloc::vec::Vec::new();
+        if let Some(set) = inner.write_watch.get_mut(&vad.start) {
+            for &p in set.range(start..end) {
+                if out.len() >= capacity {
+                    break;
+                }
+                out.push(p);
+            }
+            if reset {
+                for &p in &out {
+                    set.remove(&p);
+                }
+            }
+        }
+        out
+    };
+
+    for (i, &addr) in collected.iter().enumerate() {
+        let slot = user_address_array.wrapping_add(i);
+        // SAFETY: `capture::write` probes each element for user mode.
+        if let Err(st) = unsafe {
+            capture::write(
+                slot,
+                core::ptr::with_exposed_provenance_mut(addr as usize),
+                mode,
+            )
+        } {
+            return st;
+        }
+    }
+    // SAFETY: per the contract.
+    if let Err(st) = unsafe { capture::write(entries_in_user_address_array, collected.len(), mode) }
+    {
+        return st;
+    }
+    // SAFETY: per the contract.
+    if let Err(st) = unsafe { capture::write(granularity, PAGE_SIZE as u32, mode) } {
+        return st;
+    }
+    STATUS_SUCCESS
+}
+
+/// [`NtResetWriteWatch`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-resetwritewatch):
+/// reset the write-tracking state for pages in `[base_address, base_address + region_size)`.
+pub extern "C" fn NtResetWriteWatch(
+    process_handle: *mut c_void,
+    base_address: *mut c_void,
+    region_size: usize,
+) -> NTSTATUS {
+    if region_size == 0 {
+        return STATUS_INVALID_PARAMETER_3;
+    }
+    let mode = capture::mode();
+    let target = match TargetProcess::resolve(process_handle, PROCESS_VM_OPERATION, mode) {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    let req_base = base_address.addr() as u64;
+    let start = page_down(req_base);
+    let Some(end) = req_base.checked_add(region_size as u64).and_then(page_up) else {
+        return STATUS_INVALID_PARAMETER_3;
+    };
+    if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let space = match target.space() {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    let arch_pt = arch::pt_arch();
+    let mut inner = space.lock();
+    let Some(&vad) = inner.vads.find_containing(start) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if end > vad.end || !vad.write_watch {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut va = start;
+    let mut flushed = false;
+    while va < end {
+        let pte = space.read_pte(va);
+        if arch_pt.present(pte) && arch_pt.dirty(pte) {
+            let clear_bits = pte ^ arch_pt.clean(pte);
+            if clear_bits != 0 {
+                let _ = space.fetch_and_pte(va, !clear_bits);
+                flushed = true;
+            }
+        }
+        va += PAGE_SIZE as u64;
+    }
+    if flushed {
+        arch::flush_tlb_range(start, ((end - start) / PAGE_SIZE as u64) as usize);
+    }
+    if let Some(set) = inner.write_watch.get_mut(&vad.start) {
+        let gone: alloc::vec::Vec<u64> = set.range(start..end).copied().collect();
+        for p in gone {
+            set.remove(&p);
+        }
+    }
+    STATUS_SUCCESS
 }
 
 /// `NtOpenPartition`: open a memory partition object (imported by `dxgmms2.sys`).
@@ -2055,6 +2298,9 @@ fn resolve_in_space(
                 free_frames(pa, 1);
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
+            if access == Access::Write && vad.write_watch {
+                inner.record_write_watch(vad.start, page);
+            }
             arch::mapping_sync();
             UserFault::Resolved
         }
@@ -2137,26 +2383,86 @@ pub extern "C" fn NtCreatePagingFile(
     STATUS_NOT_SUPPORTED
 }
 
+/// Heap-owned handle returned by [`MmSecureVirtualMemory`] and freed by
+/// [`MmUnsecureVirtualMemory`].
+struct SecureHandle {
+    /// Referenced `EPROCESS` owning the secured address space (null for System sentinel).
+    process: *mut u8,
+    id: u64,
+}
+
 /// [`MmSecureVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmsecurevirtualmemory):
-/// validate `[address, address + size)` lies in the user range and return an
-/// opaque non-null handle to release via [`MmUnsecureVirtualMemory`].
+/// pin `[address, address + size)` in the current process's address space so it
+/// cannot be freed, unmapped, or protected below `probe_mode` until
+/// [`MmUnsecureVirtualMemory`].
 #[allow(non_snake_case)]
 pub extern "C" fn MmSecureVirtualMemory(
     address: *mut c_void,
     size: usize,
-    _probe_mode: u32,
+    probe_mode: u32,
 ) -> *mut c_void {
     if address.is_null() || size == 0 || !super::user::in_range(address.addr(), size) {
         return core::ptr::null_mut();
     }
-    // Return a non-null opaque sentinel token (no pool allocation needed).
-    address
+    let start = page_down(address.addr() as u64);
+    let Some(end) = (address.addr() as u64)
+        .checked_add(size as u64)
+        .and_then(page_up)
+    else {
+        return core::ptr::null_mut();
+    };
+    let proc = process::PsGetCurrentProcess().cast::<u8>();
+    if proc.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: current process is live.
+    let Some(space) = (unsafe { process::address_space(proc) }) else {
+        let h = alloc::boxed::Box::new(SecureHandle {
+            process: core::ptr::null_mut(),
+            id: 0,
+        });
+        return alloc::boxed::Box::into_raw(h).cast();
+    };
+    let id = {
+        let mut inner = space.lock();
+        // Verify range is currently covered by VADs.
+        let mut va = start;
+        while va < end {
+            let Some(&vad) = inner.vads.find_containing(va) else {
+                return core::ptr::null_mut();
+            };
+            va = vad.end.min(end);
+        }
+        inner.add_secure(start, end, probe_mode)
+    };
+    // SAFETY: keep `proc` alive until `MmUnsecureVirtualMemory`.
+    unsafe { crate::ob::object::reference(proc) };
+    let h = alloc::boxed::Box::new(SecureHandle { process: proc, id });
+    alloc::boxed::Box::into_raw(h).cast()
 }
 
 /// [`MmUnsecureVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmunsecurevirtualmemory):
 /// release a handle returned by [`MmSecureVirtualMemory`].
+///
+/// # Safety
+/// `secure_handle` must have been returned by [`MmSecureVirtualMemory`] and not
+/// already released.
 #[allow(non_snake_case)]
-pub extern "C" fn MmUnsecureVirtualMemory(_secure_handle: *mut c_void) {}
+pub unsafe extern "C" fn MmUnsecureVirtualMemory(secure_handle: *mut c_void) {
+    if secure_handle.is_null() {
+        return;
+    }
+    // SAFETY: per the contract; exclusive ownership of `SecureHandle`.
+    let h = unsafe { alloc::boxed::Box::from_raw(secure_handle.cast::<SecureHandle>()) };
+    if !h.process.is_null() {
+        // SAFETY: `h.process` holds an `ob::object` reference taken in `MmSecureVirtualMemory`.
+        if let Some(space) = unsafe { process::address_space(h.process) } {
+            space.lock().remove_secure(h.id);
+        }
+        // SAFETY: balanced against `object::reference` in `MmSecureVirtualMemory`.
+        unsafe { crate::ob::object::dereference(h.process) };
+    }
+}
 
 /// [`MmRotatePhysicalView`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmrotatephysicalview):
 /// rotate physical backing pages of a user virtual range (used by WDDM aperture

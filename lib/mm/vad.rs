@@ -63,6 +63,66 @@ pub struct Vad {
     pub kind: VadKind,
     /// Number of 4 KiB pages currently committed inside this VAD.
     pub committed_pages: u64,
+    /// Whether this private VAD was reserved with `MEM_WRITE_WATCH`.
+    pub write_watch: bool,
+}
+
+/// A range pinned in a user address space via `MmSecureVirtualMemory`.
+/// While active, the range cannot be freed/unmapped and cannot have its
+/// protection reduced below `probe_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecureRange {
+    pub id: u64,
+    /// Inclusive page-aligned start virtual address.
+    pub start: u64,
+    /// Exclusive page-aligned end virtual address.
+    pub end: u64,
+    /// `PAGE_READONLY` (0x02), `PAGE_READWRITE` (0x04), or `PAGE_NOACCESS` (0x01).
+    pub probe_mode: u32,
+}
+
+impl SecureRange {
+    /// True if `[start, end)` overlaps this secured range.
+    pub const fn overlaps(&self, start: u64, end: u64) -> bool {
+        self.start < end && start < self.end
+    }
+
+    /// True if changing the range's Win32 protection to `new_protect` satisfies
+    /// the minimum access guarantee of `self.probe_mode`.
+    pub const fn allows_protect(&self, new_protect: u32) -> bool {
+        use crate::protect::{
+            PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+            PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+        };
+        if (new_protect & PAGE_GUARD) != 0 {
+            return false;
+        }
+        let base = new_protect & 0xFF;
+        let mode = self.probe_mode & 0xFF;
+        match mode {
+            PAGE_NOACCESS => true,
+            PAGE_READONLY => matches!(
+                base,
+                PAGE_READONLY
+                    | PAGE_READWRITE
+                    | PAGE_WRITECOPY
+                    | PAGE_EXECUTE_READ
+                    | PAGE_EXECUTE_READWRITE
+                    | PAGE_EXECUTE_WRITECOPY
+            ),
+            PAGE_READWRITE => matches!(base, PAGE_READWRITE | PAGE_EXECUTE_READWRITE),
+            PAGE_EXECUTE => matches!(
+                base,
+                PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+            ),
+            PAGE_EXECUTE_READ => matches!(
+                base,
+                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+            ),
+            PAGE_EXECUTE_READWRITE => base == PAGE_EXECUTE_READWRITE,
+            _ => base != PAGE_NOACCESS,
+        }
+    }
 }
 
 impl Vad {
@@ -326,7 +386,40 @@ mod tests {
             protect: PAGE_READWRITE,
             kind: VadKind::Private,
             committed_pages: 0,
+            write_watch: false,
         }
+    }
+
+    #[test]
+    fn secure_range_overlap_and_protect_rules() {
+        use crate::protect::{
+            PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+            PAGE_READWRITE,
+        };
+        let ro = SecureRange {
+            id: 1,
+            start: 0x10_0000,
+            end: 0x10_4000,
+            probe_mode: PAGE_READONLY,
+        };
+        assert!(ro.overlaps(0x10_2000, 0x10_8000));
+        assert!(!ro.overlaps(0x10_4000, 0x10_8000));
+        assert!(ro.allows_protect(PAGE_READONLY));
+        assert!(ro.allows_protect(PAGE_READWRITE));
+        assert!(ro.allows_protect(PAGE_EXECUTE_READ));
+        assert!(!ro.allows_protect(PAGE_NOACCESS));
+        assert!(!ro.allows_protect(PAGE_READONLY | PAGE_GUARD));
+
+        let rw = SecureRange {
+            id: 2,
+            start: 0x20_0000,
+            end: 0x20_2000,
+            probe_mode: PAGE_READWRITE,
+        };
+        assert!(rw.allows_protect(PAGE_READWRITE));
+        assert!(rw.allows_protect(PAGE_EXECUTE_READWRITE));
+        assert!(!rw.allows_protect(PAGE_READONLY));
+        assert!(!rw.allows_protect(PAGE_NOACCESS));
     }
 
     #[test]

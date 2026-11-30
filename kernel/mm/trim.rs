@@ -163,9 +163,11 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
                     flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
                 } else {
                     let pa = arch_pt.addr(pte);
-                    // Only demote unpinned shared prototype frames (leave
-                    // MDL-pinned and private CoW frames resident).
-                    if !pfn::is_pinned(pa / PAGE_SIZE as u64) && view::is_shared_frame(*vad, va, pa)
+                    // Only demote unpinned, unlocked shared prototype frames (leave
+                    // MDL-pinned, NtLockVirtualMemory-locked, and private CoW frames resident).
+                    if !inner.is_page_locked(va)
+                        && !pfn::is_pinned(pa / PAGE_SIZE as u64)
+                        && view::is_shared_frame(*vad, va, pa)
                     {
                         let proto = UserSwPte::Prototype { proto_va: 0 }.encode();
                         if let Some(old) = space.exchange_existing_pte(va, proto) {

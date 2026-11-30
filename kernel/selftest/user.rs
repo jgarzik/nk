@@ -958,6 +958,167 @@ nk_user_stub_cb_end:
                     return Err("ZwRead/WriteVirtualMemory round-trip failed");
                 }
 
+                // 8b. MmCopyVirtualMemory round-trip across user pages.
+                let mut copied = 0usize;
+                let st_cpy = mm::vm::MmCopyVirtualMemory(
+                    proc.cast(),
+                    ebase.cast_const(),
+                    proc.cast(),
+                    cbase,
+                    size_of::<u64>(),
+                    0,
+                    &raw mut copied,
+                );
+                let mut verify_cpy = 0u64;
+                let mut vdone = 0usize;
+                let _ = zw::ZwReadVirtualMemory(
+                    cur,
+                    cbase,
+                    (&raw mut verify_cpy).cast(),
+                    size_of::<u64>(),
+                    &raw mut vdone,
+                );
+                if st_cpy != STATUS_SUCCESS || copied != 8 || verify_cpy != wbuf {
+                    return Err("MmCopyVirtualMemory round-trip failed");
+                }
+
+                // 8c. MmSecureVirtualMemory blocks free and incompatible protect until released.
+                let sec_h = mm::vm::MmSecureVirtualMemory(ebase, mm::PAGE_SIZE, PAGE_READWRITE);
+                if sec_h.is_null() {
+                    return Err("MmSecureVirtualMemory returned null");
+                }
+                let mut tmp_b = ebase;
+                let mut tmp_s = 0usize;
+                let free_blocked =
+                    zw::ZwFreeVirtualMemory(cur, &raw mut tmp_b, &raw mut tmp_s, MEM_RELEASE);
+                let mut prot_b = ebase;
+                let mut prot_s = mm::PAGE_SIZE;
+                let mut old_p = 0u32;
+                let prot_blocked = zw::ZwProtectVirtualMemory(
+                    cur,
+                    &raw mut prot_b,
+                    &raw mut prot_s,
+                    PAGE_READONLY,
+                    &raw mut old_p,
+                );
+                mm::vm::MmUnsecureVirtualMemory(sec_h);
+                if free_blocked != nk_ntabi::status::STATUS_UNABLE_TO_FREE_VM
+                    || prot_blocked != nk_ntabi::status::STATUS_CONFLICTING_ADDRESSES
+                {
+                    return Err("MmSecureVirtualMemory did not block free/downgrade");
+                }
+
+                // 8d. ZwLockVirtualMemory / ZwUnlockVirtualMemory tracking.
+                let mut lb = ebase;
+                let mut ls = mm::PAGE_SIZE;
+                if zw::ZwUnlockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1)
+                    != nk_ntabi::status::STATUS_NOT_LOCKED
+                {
+                    return Err(
+                        "ZwUnlockVirtualMemory on unlocked page did not return STATUS_NOT_LOCKED",
+                    );
+                }
+                lb = ebase;
+                ls = mm::PAGE_SIZE;
+                if zw::ZwLockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1) != STATUS_SUCCESS {
+                    return Err("ZwLockVirtualMemory failed");
+                }
+                lb = ebase;
+                ls = mm::PAGE_SIZE;
+                if zw::ZwUnlockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1) != STATUS_SUCCESS {
+                    return Err("ZwUnlockVirtualMemory failed");
+                }
+                lb = ebase;
+                ls = mm::PAGE_SIZE;
+                if zw::ZwUnlockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1)
+                    != nk_ntabi::status::STATUS_NOT_LOCKED
+                {
+                    return Err("second ZwUnlockVirtualMemory did not return STATUS_NOT_LOCKED");
+                }
+
+                // 8e. MEM_WRITE_WATCH + ZwGetWriteWatch + ZwResetWriteWatch.
+                let mut ww_base: *mut c_void = core::ptr::null_mut();
+                let mut ww_size: usize = 2 * mm::PAGE_SIZE;
+                let st_ww = zw::ZwAllocateVirtualMemory(
+                    cur,
+                    &raw mut ww_base,
+                    0,
+                    &raw mut ww_size,
+                    MEM_RESERVE | MEM_COMMIT | nk_mm::protect::MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                );
+                if st_ww != STATUS_SUCCESS || ww_base.is_null() {
+                    return Err("MEM_WRITE_WATCH allocation failed");
+                }
+                let mut ww_written = 0usize;
+                let ww_val = 0x1234_5678u32;
+                let _ = zw::ZwWriteVirtualMemory(
+                    cur,
+                    ww_base,
+                    (&raw const ww_val).cast(),
+                    4,
+                    &raw mut ww_written,
+                );
+                let mut addrs = [core::ptr::null_mut::<c_void>(); 4];
+                let mut count = addrs.len();
+                let mut gran = 0u32;
+                let st_gw1 = zw::ZwGetWriteWatch(
+                    cur,
+                    1, // WRITE_WATCH_FLAG_RESET
+                    ww_base,
+                    2 * mm::PAGE_SIZE,
+                    addrs.as_mut_ptr(),
+                    &raw mut count,
+                    &raw mut gran,
+                );
+                let mut count2 = addrs.len();
+                let st_gw2 = zw::ZwGetWriteWatch(
+                    cur,
+                    0,
+                    ww_base,
+                    2 * mm::PAGE_SIZE,
+                    addrs.as_mut_ptr(),
+                    &raw mut count2,
+                    &raw mut gran,
+                );
+                let mut ww_fsize = 0usize;
+                let _ =
+                    zw::ZwFreeVirtualMemory(cur, &raw mut ww_base, &raw mut ww_fsize, MEM_RELEASE);
+                if st_gw1 != STATUS_SUCCESS
+                    || count != 1
+                    || gran != mm::PAGE_SIZE as u32
+                    || st_gw2 != STATUS_SUCCESS
+                    || count2 != 0
+                {
+                    return Err("ZwGetWriteWatch / reset mismatch");
+                }
+
+                // 8f. MmMdlPagesAreZero.
+                let zbuf = mm::pool::alloc_zeroed(mm::PAGE_SIZE, u32::from_le_bytes(*b"TstZ"));
+                if zbuf.is_null() {
+                    return Err("pool alloc for MmMdlPagesAreZero failed");
+                }
+                let zmdl = crate::io::mdl::IoAllocateMdl(
+                    zbuf.cast(),
+                    mm::PAGE_SIZE as u32,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                );
+                if zmdl.is_null() {
+                    let _ = mm::pool::free(zbuf);
+                    return Err("IoAllocateMdl for MmMdlPagesAreZero failed");
+                }
+                crate::io::mdl::MmBuildMdlForNonPagedPool(zmdl);
+                let all_zero = crate::io::mdl::MmMdlPagesAreZero(zmdl);
+                zbuf.add(123).write(0x5A);
+                let not_zero = crate::io::mdl::MmMdlPagesAreZero(zmdl);
+                crate::io::mdl::IoFreeMdl(zmdl);
+                let _ = mm::pool::free(zbuf);
+                if all_zero != 1 || not_zero != 0 {
+                    return Err("MmMdlPagesAreZero returned wrong result");
+                }
+
                 // 9. Decommit page 1 and release both VADs cleanly.
                 let mut dbase = cbase;
                 let mut dsize = mm::PAGE_SIZE;
