@@ -97,6 +97,12 @@ url = "https://msdl.microsoft.com/download/symbols/fltmgr.sys/B57CD7EF6d000/fltm
 sha256 = "a6817db35019ea51db275227b5bd6ac683c04bf730ccc6cb7d98558e46beba0c"
 
 [[binary]]
+file = "fs_rec.sys"
+version = "10.0.19041.1"
+url = "https://msdl.microsoft.com/download/symbols/fs_rec.sys/B9E5C55Cd000/fs_rec.sys"
+sha256 = "178e1ff1dc6073c9ce7181e8b663bcd17e70480965047f8a9a47ecf6b4a931c4"
+
+[[binary]]
 file = "fwpkclnt.sys"
 version = "10.0.19041.2006"
 url = "https://msdl.microsoft.com/download/symbols/fwpkclnt.sys/CCE2A0B17f000/fwpkclnt.sys"

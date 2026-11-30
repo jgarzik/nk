@@ -60,8 +60,18 @@ pub static FSRTL: Group = Group {
     manual: true,
 };
 
+/// Live `fs_rec.sys` proof: `fs_rec.sys` starts at boot with `Fastfat`
+/// demand-start (`Start = 3`). First open of `C:\hello.txt` triggers
+/// `STATUS_FS_DRIVER_REQUIRED` -> `IRP_MN_LOAD_FILE_SYSTEM` -> `ZwLoadDriver`
+/// for `Fastfat`, mounting `C:` and reading `hello.txt`.
+pub static FSREC: Group = Group {
+    names: &["fat.fsrec"],
+    run: run_fsrec,
+    manual: true,
+};
+
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &WRITE, &LAZY, &EFS, &PAGEFILE, &FSRTL];
+pub static GROUPS: &[&Group] = &[&GROUP, &WRITE, &LAZY, &EFS, &PAGEFILE, &FSRTL, &FSREC];
 
 /// `GENERIC_READ | SYNCHRONIZE`.
 const READ: u32 = 0x8010_0000;
@@ -1108,5 +1118,122 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         return Err("KeExpandKernelStackAndCalloutEx(64 KiB) did not run on >32 KiB segment");
     }
 
+    Ok(())
+}
+
+fn run_fsrec(r: &mut Report, _info: &BootInfo) {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        r.skip("fat.fsrec", format_args!("x86-64 only"));
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::test::keeps_what_it_started();
+        if crate::ldr::boot_file("fs_rec.sys").is_none()
+            || crate::ldr::boot_file("fastfat.sys").is_none()
+        {
+            r.skip_rest(format_args!("fs_rec.sys or fastfat.sys not provided"));
+            return;
+        }
+        if !crate::io::service::running("Fs_Rec") {
+            r.fail(
+                "fat.fsrec",
+                format_args!("fs_rec.sys did not start at boot"),
+            );
+            return;
+        }
+        if crate::io::service::running("Fastfat") {
+            r.fail(
+                "fat.fsrec",
+                format_args!("fastfat.sys was already running before first volume open"),
+            );
+            return;
+        }
+        if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+            r.fail("fat.fsrec", format_args!("{why}"));
+            return;
+        }
+        r.check("fat.fsrec", fsrec_proof);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn fsrec_proof() -> Result<(), &'static str> {
+    use nk_ntabi::io::{
+        FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, IO_STATUS_BLOCK,
+        UNICODE_STRING,
+    };
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    const OBJ_KERNEL_HANDLE: u32 = 0x200;
+
+    // Opening C:\hello.txt must trigger fs_rec.sys recognition ->
+    // IRP_MN_LOAD_FILE_SYSTEM -> ZwLoadDriver(Fastfat) -> fastfat mount.
+    let mut handle = core::ptr::null_mut();
+    let mut iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    let path: alloc::vec::Vec<u16> = "\\??\\C:\\hello.txt".encode_utf16().collect();
+    let mut us = UNICODE_STRING {
+        Length: (path.len() * 2) as u16,
+        MaximumLength: (path.len() * 2) as u16,
+        Buffer: path.as_ptr().cast_mut(),
+    };
+    let oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+        Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw mut us,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    // SAFETY: valid kernel-mode open parameters.
+    let st = unsafe {
+        crate::svc::zw::ZwCreateFile(
+            &raw mut handle,
+            READ,
+            &raw const oa,
+            &raw mut iosb,
+            core::ptr::null(),
+            0,
+            SHARE_READ_WRITE,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            core::ptr::null(),
+            0,
+        )
+    };
+    if !nt_success(st) {
+        return Err("open of C:\\hello.txt via fs_rec.sys failed");
+    }
+    let mut buf = [0u8; 64];
+    let mut read_iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    // SAFETY: valid kernel buffer and handle.
+    let rst = unsafe {
+        crate::svc::zw::ZwReadFile(
+            handle,
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            &raw mut read_iosb,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    };
+    let _ = crate::svc::zw::ZwClose(handle);
+    if !nt_success(rst) || read_iosb.Information == 0 {
+        return Err("read of C:\\hello.txt after fs_rec demand-load failed");
+    }
+    if !crate::io::service::running("Fastfat") {
+        return Err("fastfat.sys is still not running after fs_rec mount");
+    }
+    if &buf[..read_iosb.Information] != b"NK reads FAT\r\n" {
+        return Err("unexpected contents of C:\\hello.txt");
+    }
     Ok(())
 }

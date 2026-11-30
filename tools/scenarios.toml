@@ -1309,6 +1309,20 @@ disk = "ahci"
 disk_image = "fat32-mbr"
 disk_expect = "fat-fsrtl"
 
+# File system recognizer (fs_rec.sys) with Fastfat configured as demand-start:
+# opening C:\hello.txt triggers STATUS_FS_DRIVER_REQUIRED ->
+# IRP_MN_LOAD_FILE_SYSTEM -> ZwLoadDriver(Fastfat) -> fastfat mount & read.
+
+[x86_64-fs-rec]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/io/fs.rs", "kernel/io/service.rs", "lib/io/mount.rs", "fixtures/registry-fsrec.txt", "kernel/selftest/fat.rs"]
+cmdline = "test=fat.fsrec"
+registry = ["storage", "volumes", "mount", "fsrec"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"
+
 # fastfat.sys started with pcw.sys, cng.sys and ksecdd.sys, as on
 # Windows: its reinitialisation routine runs EFS initialisation and
 # creates \EFSInitEvent, and C: mounts and reads cleanly.

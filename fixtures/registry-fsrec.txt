@@ -1,0 +1,21 @@
+# Registry content for Microsoft's inbox File System Recognizer (`fs_rec.sys`)
+# with `Fastfat` configured as demand-start (`Start = 3`).
+#
+# At boot only `Fs_Rec` loads. On the first open of a FAT32 volume (`C:`),
+# `IopMountVolume` sends `IRP_MN_MOUNT_VOLUME` to `fs_rec.sys`, which inspects
+# sector 0, answers `STATUS_FS_DRIVER_REQUIRED`, receives
+# `IRP_MN_LOAD_FILE_SYSTEM`, and calls `ZwLoadDriver` on `Services\Fastfat`.
+
+key ControlSet001\Services\Fs_Rec
+value ImagePath expand_sz System32\drivers\fs_rec.sys
+value Type dword 2
+value Start dword 0
+value ErrorControl dword 1
+value Group sz "Boot File System"
+
+key ControlSet001\Services\Fastfat
+value ImagePath expand_sz System32\drivers\fastfat.sys
+value Type dword 2
+value Start dword 3
+value ErrorControl dword 1
+value Group sz "Boot File System"

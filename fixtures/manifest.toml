@@ -381,6 +381,15 @@ status = "microsoft-inbox"
 note = "fastfat.sys 10.0.19041.1826, the FAT file system"
 
 [[fixture]]
+name = "fs_rec"
+arch = "x86_64"
+file = "fs_rec.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/fs_rec.sys/B9E5C55Cd000/fs_rec.sys"
+sha256 = "178e1ff1dc6073c9ce7181e8b663bcd17e70480965047f8a9a47ecf6b4a931c4"
+status = "microsoft-inbox"
+note = "fs_rec.sys 10.0.19041.1, the inbox file system recognizer: recognizes volumes and demand-loads the matching file system driver via IRP_MN_LOAD_FILE_SYSTEM + ZwLoadDriver"
+
+[[fixture]]
 name = "ksecdd"
 arch = "x86_64"
 file = "ksecdd.x64.sys"

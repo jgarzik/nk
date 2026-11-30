@@ -160,6 +160,9 @@ unsafe extern "C" fn file_system_control(
             };
             return complete(request, status, 0);
         }
+        if (*location).MinorFunction == IRP_MN_VERIFY_VOLUME {
+            return complete(request, STATUS_WRONG_VOLUME, 0);
+        }
         if (*location).MinorFunction != IRP_MN_USER_FS_REQUEST {
             return complete(request, STATUS_INVALID_DEVICE_REQUEST, 0);
         }

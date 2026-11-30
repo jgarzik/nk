@@ -230,6 +230,7 @@ pub const VPB_DIRECT_WRITES_ALLOWED: u16 = 0x0020;
 pub const IRP_MN_USER_FS_REQUEST: u8 = 0x00;
 pub const IRP_MN_MOUNT_VOLUME: u8 = 0x01;
 pub const IRP_MN_VERIFY_VOLUME: u8 = 0x02;
+pub const IRP_MN_LOAD_FILE_SYSTEM: u8 = 0x03;
 /// `SL_ALLOW_RAW_MOUNT`: a mount request's location flag, the open
 /// that caused it allowing RAW.
 pub const SL_ALLOW_RAW_MOUNT: u8 = 0x01;

@@ -383,7 +383,6 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
             };
             let last = at + 1 == len;
             let (answer, information) = ask(cdo, target, vpb, allow_raw);
-            device::dereference(cdo);
             status = answer;
             trace(format_args!(
                 "{real:p}: file system {cdo:p} answered {:#x}",
@@ -392,13 +391,39 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
             let changed = DATABASE.lock().changes != changes;
             match rules::next(answer as u32, information, changed, allow_raw, last) {
                 Next::Mounted => {
+                    device::dereference(cdo);
                     super::mount::mounted_by(real, target, raw_block, last);
                     break;
                 }
-                Next::Next => at += 1,
-                Next::Restart => at = 0,
-                Next::Raw => at = len - 1,
-                Next::Stop => break,
+                Next::LoadFileSystem => {
+                    let load_status = load_file_system(cdo);
+                    device::dereference(cdo);
+                    trace(format_args!(
+                        "{real:p}: recognizer {cdo:p} load_file_system -> {:#x}",
+                        load_status as u32
+                    ));
+                    if nt_success(load_status) || DATABASE.lock().changes != changes {
+                        at = 0;
+                    } else {
+                        at += 1;
+                    }
+                }
+                Next::Next => {
+                    device::dereference(cdo);
+                    at += 1;
+                }
+                Next::Restart => {
+                    device::dereference(cdo);
+                    at = 0;
+                }
+                Next::Raw => {
+                    device::dereference(cdo);
+                    at = len - 1;
+                }
+                Next::Stop => {
+                    device::dereference(cdo);
+                    break;
+                }
             }
         }
         object::dereference(target.cast());
@@ -460,6 +485,45 @@ unsafe fn ask(
         }
         object::dereference(top.cast());
         (status, information)
+    }
+}
+
+/// Send `IRP_MJ_FILE_SYSTEM_CONTROL` / `IRP_MN_LOAD_FILE_SYSTEM` to a
+/// recognizer control device (`fs_rec.sys`) after it answered
+/// `STATUS_FS_DRIVER_REQUIRED` to a mount request.
+///
+/// # Safety
+/// `cdo` is counted and live. Called at `PASSIVE_LEVEL`.
+unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
+    // SAFETY: per the contract; event and status block outlive the wait.
+    unsafe {
+        let top = device::top(cdo);
+        let mut event = core::mem::zeroed::<KEVENT>();
+        ke::wait::KeInitializeEvent(&raw mut event, 0, 0);
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let request = irp::alloc((*top).StackSize.max(1));
+        if request.is_null() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        (*request).Flags = IRP_MOUNT_COMPLETION | IRP_SYNCHRONOUS_PAGING_IO;
+        (*request).RequestorMode = KERNEL_MODE;
+        (*request).UserEvent = &raw mut event;
+        (*request).UserIosb = &raw mut iosb;
+        irp::bind_current_thread(request);
+        let location = irp::next_location(request);
+        (*location).MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
+        (*location).MinorFunction = IRP_MN_LOAD_FILE_SYSTEM;
+        object::reference(top.cast());
+        let mut status = irp::IofCallDriver(top, request);
+        if status == STATUS_PENDING {
+            ke::wait::wait(Some((&raw mut event).cast()), None);
+            status = iosb.Status;
+        }
+        object::dereference(top.cast());
+        status
     }
 }
 
