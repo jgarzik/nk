@@ -916,6 +916,73 @@ fn fsrtl_proof() -> Result<(), &'static str> {
         return Err("FILE_NOTIFY_INFORMATION action or filename length invalid");
     }
 
+    // 2b. Cancel a pending directory-change notify IRP via `ZwCancelIoFile`
+    // (completing & freeing the IRP), then trigger both `FsRtlNotifyFullReportChange`
+    // and `FsRtlNotifyCleanup` on the same watch to prove the cancelled IRP was
+    // atomically unlinked before completion (no use-after-free).
+    let h_dir2 = open_nt(
+        "\\??\\C:\\",
+        FILE_READ_DATA,
+        FILE_SHARE_RW,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE,
+    )
+    .map_err(|_| "failed to open C:\\ directory handle for cancel test")?;
+    let ev_dir2 = make_event()?;
+    let mut iosb_dir2 = IO_STATUS_BLOCK {
+        Status: STATUS_PENDING,
+        Information: 0,
+    };
+    let mut notify_buf2 = vec![0u8; 512];
+    // SAFETY: valid async directory handle, event, IOSB, and buffer.
+    let st_nd2 = unsafe {
+        zw::ZwNotifyChangeDirectoryFile(
+            h_dir2,
+            ev_dir2,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut iosb_dir2,
+            notify_buf2.as_mut_ptr(),
+            notify_buf2.len() as u32,
+            FILE_NOTIFY_CHANGE_FILE_NAME | 0x10,
+            0,
+        )
+    };
+    if st_nd2 != STATUS_PENDING {
+        let _ = zw::ZwClose(ev_dir2);
+        let _ = zw::ZwClose(h_dir2);
+        return Err("ZwNotifyChangeDirectoryFile (cancel test) did not pend");
+    }
+    let mut iosb_cancel = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    // SAFETY: valid directory handle and local IOSB.
+    let st_cancel = unsafe { zw::ZwCancelIoFile(h_dir2, &raw mut iosb_cancel) };
+    // SAFETY: wait for cancelled notify IRP completion.
+    let st_cw = unsafe { zw::ZwWaitForSingleObject(ev_dir2, 0, &raw const timeout) };
+    if st_cancel != STATUS_SUCCESS
+        || st_cw != STATUS_SUCCESS
+        || iosb_dir2.Status != nk_ntabi::status::STATUS_CANCELLED
+    {
+        let _ = zw::ZwClose(ev_dir2);
+        let _ = zw::ZwClose(h_dir2);
+        return Err("cancelled directory notify IRP did not complete with STATUS_CANCELLED");
+    }
+    // Trigger a directory change while the watch still exists after IRP cancel/free,
+    // then close `h_dir2` to run `FsRtlNotifyCleanup` (leaving disk contents identical).
+    let h_after = open_nt(
+        "\\??\\C:\\NOTIFYME.TXT",
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_SHARE_RW,
+        FILE_OVERWRITE_IF,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+    )
+    .map_err(|_| "failed to overwrite C:\\NOTIFYME.TXT after notify cancel")?;
+    let _ = zw::ZwClose(h_after);
+    let _ = zw::ZwClose(ev_dir2);
+    let _ = zw::ZwClose(h_dir2);
+
     // --- 3. Live fastfat.sys Blocking Byte-Range Lock wait + unlock wakeup ---
     let h_l1 = open_nt(
         "\\??\\C:\\OPLOCK.TXT",

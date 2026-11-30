@@ -21,10 +21,10 @@ use crate::ke::{Rank, SpinLock};
 use crate::mm::pool;
 use crate::ps::KeGetCurrentThread;
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nk_fsrtl::notify::{NotifyBuffer, match_watch_path};
 use nk_ntabi::io::{DEVICE_OBJECT, IRP, SL_PENDING_RETURNED, UNICODE_STRING};
 use nk_ntabi::ke::{FAST_MUTEX, LIST_ENTRY};
@@ -58,27 +58,63 @@ type FilterCallbackFn =
 
 /// Heap-allocated watch node linked directly into the file system's `NotifyList`.
 /// `list_entry` MUST remain at offset 0 so `LIST_ENTRY` pointers cast cleanly.
+///
+/// Pending notify IRPs for this watch are owned by [`ACTIVE_NOTIFY_IRPS`] keyed
+/// by `watch_id`, so `cancel_notify_irp` (at `DISPATCH_LEVEL`) and report /
+/// cleanup (at `PASSIVE_LEVEL`/`APC_LEVEL`) share one lock and atomically unlink
+/// cancelled IRPs before completion without touching `NotifyChange` memory.
 #[repr(C)]
 struct NotifyChange {
     list_entry: LIST_ENTRY,
+    watch_id: u64,
     fs_context: *mut c_void,
     full_dir_name: Vec<u16>,
     watch_tree: bool,
     ignore_buffer: bool,
     completion_filter: u32,
     buffer: NotifyBuffer,
-    pending_irps: Vec<*mut IRP>,
     subject_context: *mut c_void,
     traverse_callback: *mut c_void,
     filter_callback: *mut c_void,
     cleanup_seen: bool,
 }
 
-/// Set of currently armed pending notify IRP addresses (`irp as usize`),
-/// coordinating `cancel_notify_irp` (at `DISPATCH_LEVEL`) with normal report
-/// completion and cleanup (at `PASSIVE_LEVEL`/`APC_LEVEL`).
-static ACTIVE_NOTIFY_IRPS: SpinLock<BTreeSet<usize>> =
-    SpinLock::new(Rank::FsContexts, BTreeSet::new());
+static NEXT_WATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Shared pending-IRP ownership table protecting both per-watch pending queues
+/// and armed cancel-routine state under [`ACTIVE_NOTIFY_IRPS`].
+struct NotifyIrpTable {
+    /// Armed IRP address (`irp as usize`) -> owning `watch_id`.
+    armed: BTreeMap<usize, u64>,
+    /// Per-watch FIFO queue of pending armed IRP addresses (`watch_id` -> IRPs).
+    queues: BTreeMap<u64, Vec<usize>>,
+}
+
+impl NotifyIrpTable {
+    const fn new() -> Self {
+        Self {
+            armed: BTreeMap::new(),
+            queues: BTreeMap::new(),
+        }
+    }
+
+    fn unlink_from_queue(&mut self, watch_id: u64, irp_addr: usize) {
+        if let Some(q) = self.queues.get_mut(&watch_id) {
+            if let Some(pos) = q.iter().position(|&a| a == irp_addr) {
+                q.remove(pos);
+            }
+            if q.is_empty() {
+                self.queues.remove(&watch_id);
+            }
+        }
+    }
+}
+
+/// Shared spinlock owning all armed directory-change notify IRPs and per-watch
+/// pending queues, coordinating `cancel_notify_irp` (at `DISPATCH_LEVEL`) with
+/// report completion and cleanup (at `PASSIVE_LEVEL`/`APC_LEVEL`).
+static ACTIVE_NOTIFY_IRPS: SpinLock<NotifyIrpTable> =
+    SpinLock::new(Rank::FsContexts, NotifyIrpTable::new());
 
 struct NotifyCompletion {
     irp: *mut IRP,
@@ -144,14 +180,17 @@ unsafe fn read_unicode(ustr: *const UNICODE_STRING) -> Vec<u16> {
     }
 }
 
-/// Mark `irp_ptr` pending, register it in [`ACTIVE_NOTIFY_IRPS`], and arm
-/// [`cancel_notify_irp`]. Returns `false` if already cancelled.
+/// Mark `irp_ptr` pending, enqueue it under `watch_id` in [`ACTIVE_NOTIFY_IRPS`],
+/// and arm [`cancel_notify_irp`]. Returns `false` if already cancelled and
+/// claimed by this thread (caller must complete it with `STATUS_CANCELLED`).
 ///
 /// # Safety
 /// `irp_ptr` is a live IRP owned by the caller.
-unsafe fn arm_notify_irp(irp_ptr: *mut IRP) -> bool {
-    let mut active = ACTIVE_NOTIFY_IRPS.lock();
-    active.insert(irp_ptr as usize);
+unsafe fn arm_notify_irp(watch_id: u64, irp_ptr: *mut IRP) -> bool {
+    let irp_addr = irp_ptr.expose_provenance();
+    let mut table = ACTIVE_NOTIFY_IRPS.lock();
+    table.armed.insert(irp_addr, watch_id);
+    table.queues.entry(watch_id).or_default().push(irp_addr);
     // SAFETY: matches `IoCancelIrp` SeqCst cancel protocol.
     unsafe {
         let loc = (*irp_ptr).CurrentStackLocation;
@@ -166,46 +205,40 @@ unsafe fn arm_notify_irp(irp_ptr: *mut IRP) -> bool {
             let prev = AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
                 .swap(core::ptr::null_mut(), Ordering::SeqCst);
             if !prev.is_null() {
-                active.remove(&(irp_ptr as usize));
+                table.armed.remove(&irp_addr);
+                table.unlink_from_queue(watch_id, irp_addr);
                 return false;
             }
-            // `IoCancelIrp` already grabbed the routine and will complete it.
+            // `IoCancelIrp` already grabbed the routine and will unlink and
+            // complete `irp_ptr` once we drop `ACTIVE_NOTIFY_IRPS`.
             return true;
         }
     }
     true
 }
 
-/// Attempt to claim exclusive ownership of a pending notify IRP (returns `true`
-/// if we won against `cancel_notify_irp`).
-///
-/// # Safety
-/// `irp_ptr` was previously armed by [`arm_notify_irp`].
-unsafe fn claim_notify_irp(irp_ptr: *mut IRP) -> bool {
-    let mut active = ACTIVE_NOTIFY_IRPS.lock();
-    // SAFETY: matches `IoCancelIrp` SeqCst cancel protocol.
-    let prev = unsafe {
-        AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
-            .swap(core::ptr::null_mut(), Ordering::SeqCst)
-    };
-    if !prev.is_null() {
-        active.remove(&(irp_ptr as usize));
-        true
-    } else {
-        false
-    }
-}
-
 /// IRP cancel routine for pending directory change notification IRPs.
+/// Unlinks the IRP from both `armed` and its watch's pending queue under
+/// [`ACTIVE_NOTIFY_IRPS`] before completing it, so report/cleanup can never
+/// observe a cancelled or freed IRP pointer.
 ///
 /// # Safety
 /// Invoked by `IoCancelIrp` with `IoCancelSpinLock` held and `irp_ptr` live.
 unsafe extern "C" fn cancel_notify_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mut IRP) {
     // SAFETY: release `IoCancelSpinLock` before acquiring `ACTIVE_NOTIFY_IRPS`.
     unsafe { irp::IoReleaseCancelSpinLock((*irp_ptr).CancelIrql) };
-    let owned = ACTIVE_NOTIFY_IRPS.lock().remove(&(irp_ptr as usize));
+    let irp_addr = irp_ptr.addr();
+    let owned = {
+        let mut table = ACTIVE_NOTIFY_IRPS.lock();
+        if let Some(watch_id) = table.armed.remove(&irp_addr) {
+            table.unlink_from_queue(watch_id, irp_addr);
+            true
+        } else {
+            false
+        }
+    };
     if owned {
-        // SAFETY: we exclusively own `irp_ptr`.
+        // SAFETY: we exclusively own `irp_ptr` and removed it from the queue.
         unsafe {
             (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
             (*irp_ptr).IoStatus.Information = 0;
@@ -271,19 +304,52 @@ unsafe fn complete_all(items: Vec<NotifyCompletion>) {
     }
 }
 
-/// Pop the first still-claimable pending IRP from `node.pending_irps`.
+/// Atomically pop and claim the first still-live pending IRP for `watch_id`
+/// under [`ACTIVE_NOTIFY_IRPS`].
 ///
-/// # Safety
-/// Caller holds `REAL_NOTIFY_SYNC`.
-unsafe fn pop_claimable_irp(node: &mut NotifyChange) -> Option<*mut IRP> {
-    while !node.pending_irps.is_empty() {
-        let irp_ptr = node.pending_irps.remove(0);
-        // SAFETY: `irp_ptr` was armed when pushed.
-        if unsafe { claim_notify_irp(irp_ptr) } {
+/// Every IRP remaining in `queues[watch_id]` is guaranteed live while
+/// `ACTIVE_NOTIFY_IRPS` is held because `cancel_notify_irp` must acquire the
+/// same lock and remove the IRP before completing it.
+fn pop_claimable_irp(watch_id: u64) -> Option<*mut IRP> {
+    let mut table = ACTIVE_NOTIFY_IRPS.lock();
+    loop {
+        let irp_addr = {
+            let q = table.queues.get_mut(&watch_id)?;
+            if q.is_empty() {
+                table.queues.remove(&watch_id);
+                return None;
+            }
+            let addr = q.remove(0);
+            if q.is_empty() {
+                table.queues.remove(&watch_id);
+            }
+            addr
+        };
+        let irp_ptr = core::ptr::with_exposed_provenance_mut::<IRP>(irp_addr);
+        // SAFETY: `irp_ptr` was armed and has not been completed because
+        // `cancel_notify_irp` cannot run `IofCompleteRequest` until it acquires
+        // `ACTIVE_NOTIFY_IRPS` and removes `irp_addr` from `armed`.
+        let prev = unsafe {
+            AtomicPtr::from_ptr(&raw mut (*irp_ptr).CancelRoutine)
+                .swap(core::ptr::null_mut(), Ordering::SeqCst)
+        };
+        if !prev.is_null() {
+            table.armed.remove(&irp_addr);
             return Some(irp_ptr);
         }
+        // `IoCancelIrp` already grabbed `cancel_notify_irp`; leave `irp_addr`
+        // in `armed` so `cancel_notify_irp` completes it with `STATUS_CANCELLED`.
     }
-    None
+}
+
+/// Drain and claim every still-live pending IRP for `watch_id` (used during
+/// cleanup and volume dismount).
+fn drain_watch_irps(watch_id: u64) -> Vec<*mut IRP> {
+    let mut claimed = Vec::new();
+    while let Some(irp_ptr) = pop_claimable_irp(watch_id) {
+        claimed.push(irp_ptr);
+    }
+    claimed
 }
 
 /// Find an existing [`NotifyChange`] node in `list` matching `fs_context`.
@@ -491,8 +557,8 @@ pub unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
                             information: 0,
                         });
                     }
-                } else if arm_notify_irp(notify_irp) {
-                    node.pending_irps.push(notify_irp);
+                } else if arm_notify_irp(node.watch_id, notify_irp) {
+                    // Armed and queued under `ACTIVE_NOTIFY_IRPS`.
                 } else {
                     immediate = Some(NotifyCompletion {
                         irp: notify_irp,
@@ -518,25 +584,25 @@ pub unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
                     irp_len.min(DEFAULT_BUFFER_LIMIT)
                 }
             };
-            let mut node = Box::new(NotifyChange {
+            let watch_id = NEXT_WATCH_ID.fetch_add(1, Ordering::Relaxed);
+            let node = Box::new(NotifyChange {
                 list_entry: LIST_ENTRY {
                     Flink: core::ptr::null_mut(),
                     Blink: core::ptr::null_mut(),
                 },
+                watch_id,
                 fs_context,
                 full_dir_name: dir_name,
                 watch_tree: watch_tree != 0,
                 ignore_buffer: ignore_buffer != 0 || buf_limit == 0,
                 completion_filter,
                 buffer: NotifyBuffer::new(buf_limit),
-                pending_irps: Vec::new(),
                 subject_context,
                 traverse_callback,
                 filter_callback,
                 cleanup_seen: false,
             });
-            if arm_notify_irp(notify_irp) {
-                node.pending_irps.push(notify_irp);
+            if arm_notify_irp(watch_id, notify_irp) {
                 let raw = Box::into_raw(node);
                 insert_tail(notify_list, raw);
             } else {
@@ -599,7 +665,7 @@ pub unsafe extern "C" fn FsRtlNotifyFilterChangeDirectoryLite(
             while !cur.is_null() && cur != notify_list {
                 let next = (*cur).Flink;
                 let node_ptr = cur.cast::<NotifyChange>();
-                while let Some(irp_ptr) = pop_claimable_irp(&mut *node_ptr) {
+                for irp_ptr in drain_watch_irps((*node_ptr).watch_id) {
                     to_complete.push(NotifyCompletion {
                         irp: irp_ptr,
                         status: STATUS_NOTIFY_CLEANUP,
@@ -750,7 +816,7 @@ pub unsafe extern "C" fn FsRtlNotifyFilterReportChange(
                         allow = cb(node.fs_context, filter_context) != 0;
                     }
                     if allow {
-                        if let Some(irp_ptr) = pop_claimable_irp(node) {
+                        if let Some(irp_ptr) = pop_claimable_irp(node.watch_id) {
                             if node.ignore_buffer {
                                 completions.push(NotifyCompletion {
                                     irp: irp_ptr,
@@ -860,7 +926,7 @@ pub unsafe extern "C" fn FsRtlNotifyCleanup(
         if let Some(node_ptr) = find_node(notify_list, fs_context) {
             let node = &mut *node_ptr;
             node.cleanup_seen = true;
-            while let Some(irp_ptr) = pop_claimable_irp(node) {
+            for irp_ptr in drain_watch_irps(node.watch_id) {
                 to_complete.push(NotifyCompletion {
                     irp: irp_ptr,
                     status: STATUS_NOTIFY_CLEANUP,
