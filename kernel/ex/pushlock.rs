@@ -649,10 +649,12 @@ pub unsafe extern "C" fn ExReleaseAutoExpandPushLockShared(token: usize, _flags:
 }
 
 /// Waiter entry for `ExBlockOnAddressPushLock` / `ExUnblockOnAddressPushLockEx`.
-/// Linked intrusively under `ADDR_WAITERS` so no heap allocation or free ever
-/// happens while holding `Rank::PushLock` (rank 215 > `Rank::Pool` 40).
+/// Linked intrusively under `ADDR_WAITERS` keyed by the `EX_PUSH_LOCK` address
+/// (matching Windows `ExBlockPushLock` / `ExUnblockOnAddressPushLockEx(PushLock, Flags)`),
+/// so no heap allocation or free ever happens while holding `Rank::PushLock`
+/// (rank 215 > `Rank::Pool` 40).
 struct AddrWaitSlot {
-    addr: usize,
+    lock_addr: usize,
     event: UnsafeCell<KEVENT>,
     next: UnsafeCell<*const AddrWaitSlot>,
 }
@@ -701,14 +703,19 @@ unsafe fn addr_bytes_equal(
 }
 
 /// [`ExBlockOnAddressPushLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exblockonaddresspushlock):
-/// wait until `*address != *compare_address` or woken by
-/// [`ExUnblockOnAddressPushLockEx`] (`mup.sys`).
+/// wait on address-wait push lock `lock` until `*address != *compare_address`
+/// or woken by [`ExUnblockOnAddressPushLockEx`] (`mup.sys`).
+///
+/// Unlike a mutex/condition variable, Windows' address-wait push lock is NOT
+/// held by the caller: `*lock` starts at zero and tracks queued waiters (via
+/// `ExBlockPushLock` / `ExTimedWaitForUnblockPushLock` in `ntoskrnl.exe`).
 ///
 /// # Safety
-/// `address` and `compare_address` are readable for `address_size` bytes;
-/// `timeout` is null or points to a readable `i64`.
+/// `lock` is a live `EX_PUSH_LOCK`; `address` and `compare_address` are
+/// readable for `address_size` bytes; `timeout` is null or points to a
+/// readable `i64`.
 pub unsafe extern "C" fn ExBlockOnAddressPushLock(
-    _lock: *mut EX_PUSH_LOCK,
+    lock: *mut EX_PUSH_LOCK,
     address: *mut core::ffi::c_void,
     compare_address: *mut core::ffi::c_void,
     address_size: usize,
@@ -716,7 +723,11 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
 ) -> nk_ntabi::status::NTSTATUS {
     use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_SUCCESS, STATUS_TIMEOUT};
 
-    if address.is_null() || compare_address.is_null() || !matches!(address_size, 1 | 2 | 4 | 8) {
+    if lock.is_null()
+        || address.is_null()
+        || compare_address.is_null()
+        || !matches!(address_size, 1 | 2 | 4 | 8)
+    {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -728,7 +739,7 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
         wait::KeInitializeEvent(&raw mut ev, 0 /* NotificationEvent */, 0)
     };
     let slot = alloc::sync::Arc::new(AddrWaitSlot {
-        addr: address.addr(),
+        lock_addr: lock.addr(),
         event: UnsafeCell::new(ev),
         next: UnsafeCell::new(core::ptr::null()),
     });
@@ -742,6 +753,12 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
             // SAFETY: `list_ref` is not yet in any list; `ADDR_WAITERS` is held.
             unsafe { (*list_ref).next.get().write(list.head) };
             list.head = list_ref;
+            // Reflect active waiter count in `*lock` so inlined fast-path
+            // checks (`*PushLock != 0`) observe queued waiters.
+            // SAFETY: `lock` is a live `EX_PUSH_LOCK` per contract.
+            let w = unsafe { word(lock) };
+            let cur = w.load(Ordering::Relaxed);
+            w.store(cur.saturating_add(1), Ordering::Release);
             true
         } else {
             false
@@ -772,6 +789,10 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
                 }
                 // SAFETY: `cur` is unlinked under `ADDR_WAITERS`.
                 unsafe { (*cur).next.get().write(core::ptr::null()) };
+                // SAFETY: `lock` is live until `ExBlockOnAddressPushLock` returns.
+                let w = unsafe { word(lock) };
+                let prev_cnt = w.load(Ordering::Relaxed);
+                w.store(prev_cnt.saturating_sub(1), Ordering::Release);
                 found = true;
                 break;
             }
@@ -792,29 +813,38 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
 }
 
 /// [`ExUnblockOnAddressPushLockEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exunblockonaddresspushlockex):
-/// wake thread(s) blocked on `address` via [`ExBlockOnAddressPushLock`]
-/// (`mup.sys`). When bit 0 of `flags` is set, wakes one waiter; otherwise wakes
-/// all waiters on `address`.
-pub extern "C" fn ExUnblockOnAddressPushLockEx(
-    _lock: *mut EX_PUSH_LOCK,
-    address: *mut core::ffi::c_void,
-    flags: u32,
-) {
-    if address.is_null() {
+/// wake thread(s) blocked on `lock` via [`ExBlockOnAddressPushLock`] (`mup.sys`).
+///
+/// Exact Windows 10 ABI (`ntoskrnl!ExUnblockOnAddressPushLockEx`): two
+/// parameters `(PushLock, Flags)` where `Flags` is a reserved bitmask (`0..=3`,
+/// bit 0 unblocking one waiter vs. all).
+///
+/// # Safety
+/// `lock` is null or points to a live `EX_PUSH_LOCK`.
+pub unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_LOCK, flags: u32) {
+    if lock.is_null() {
         return;
     }
-    let key = address.addr();
+    // Fast path matching Windows `ntoskrnl!ExUnblockOnAddressPushLockEx`:
+    // full fence + check `*lock == 0`.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    // SAFETY: `lock` is live per contract.
+    if unsafe { word(lock) }.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let key = lock.addr();
     let single = (flags & 1) != 0;
     let mut taken_head: *const AddrWaitSlot = core::ptr::null();
     {
         let mut list = ADDR_WAITERS.lock();
         let mut prev: *const AddrWaitSlot = core::ptr::null();
         let mut cur = list.head;
+        let mut unlinked_count = 0u64;
         while !cur.is_null() {
             // SAFETY: every linked node holds an `Arc` ref under `ADDR_WAITERS`.
             let next = unsafe { (*cur).next.get().read() };
             // SAFETY: `cur` is live under `ADDR_WAITERS`.
-            let matches = unsafe { (*cur).addr == key };
+            let matches = unsafe { (*cur).lock_addr == key };
             if matches {
                 if prev.is_null() {
                     list.head = next;
@@ -825,6 +855,7 @@ pub extern "C" fn ExUnblockOnAddressPushLockEx(
                 // SAFETY: detach `cur` onto local `taken_head` chain.
                 unsafe { (*cur).next.get().write(taken_head) };
                 taken_head = cur;
+                unlinked_count += 1;
                 if single {
                     break;
                 }
@@ -832,6 +863,12 @@ pub extern "C" fn ExUnblockOnAddressPushLockEx(
                 prev = cur;
             }
             cur = next;
+        }
+        if unlinked_count > 0 {
+            // SAFETY: `lock` is live per contract.
+            let w = unsafe { word(lock) };
+            let prev_cnt = w.load(Ordering::Relaxed);
+            w.store(prev_cnt.saturating_sub(unlinked_count), Ordering::Release);
         }
     }
     let mut cur = taken_head;

@@ -28,51 +28,54 @@ pub static GROUPS: &[&Group] = &[&GROUP];
 pub fn address_wait_unit_test() -> Result<(), &'static str> {
     static CELL: AtomicU32 = AtomicU32::new(1);
     static WOKEN: AtomicU32 = AtomicU32::new(0);
+    static WAIT_LOCK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     CELL.store(1, Ordering::Release);
     WOKEN.store(0, Ordering::Release);
+    WAIT_LOCK.store(0, Ordering::Release);
 
     // Non-matching compare returns immediately without blocking.
     let mut cmp = 2u32;
-    let mut lock: nk_ntabi::ex::EX_PUSH_LOCK = 0;
-    // SAFETY: local pointers valid for 4 bytes.
+    let lock_ptr = (&raw const WAIT_LOCK).cast_mut().cast::<nk_ntabi::ex::EX_PUSH_LOCK>();
+    // SAFETY: static lock and local compare value valid for 4 bytes.
     let st = unsafe {
         ExBlockOnAddressPushLock(
-            &raw mut lock,
+            lock_ptr,
             (&raw const CELL).cast_mut().cast(),
             (&raw mut cmp).cast(),
             4,
             core::ptr::null(),
         )
     };
-    if st != STATUS_SUCCESS {
+    if st != STATUS_SUCCESS || WAIT_LOCK.load(Ordering::Acquire) != 0 {
         return Err("ExBlockOnAddressPushLock did not return immediately on mismatch");
     }
 
-    // Matching compare with short timeout times out cleanly.
+    // Matching compare with short timeout times out cleanly and clears waiter count.
     cmp = 1;
     let short_timeout = -50_000i64; // 5 ms
-    // SAFETY: local pointers valid for 4 bytes.
+    // SAFETY: static lock and local compare value valid for 4 bytes.
     let st_to = unsafe {
         ExBlockOnAddressPushLock(
-            &raw mut lock,
+            lock_ptr,
             (&raw const CELL).cast_mut().cast(),
             (&raw mut cmp).cast(),
             4,
             &raw const short_timeout,
         )
     };
-    if st_to != STATUS_TIMEOUT {
-        return Err("ExBlockOnAddressPushLock did not time out on matching value");
+    if st_to != STATUS_TIMEOUT || WAIT_LOCK.load(Ordering::Acquire) != 0 {
+        return Err("ExBlockOnAddressPushLock did not time out cleanly on matching value");
     }
 
-    // Helper thread wakes waiter via `ExUnblockOnAddressPushLockEx`.
+    // Helper thread blocks on the shared `WAIT_LOCK`; main thread wakes it via
+    // the exact Windows 2-argument `ExUnblockOnAddressPushLockEx(PushLock, 0)`.
     fn waiter(_: usize) {
         let mut c = 1u32;
-        let mut l: nk_ntabi::ex::EX_PUSH_LOCK = 0;
-        // SAFETY: `CELL` is static and `c` is local to this thread.
+        let lp = (&raw const WAIT_LOCK).cast_mut().cast::<nk_ntabi::ex::EX_PUSH_LOCK>();
+        // SAFETY: `WAIT_LOCK` and `CELL` are static; `c` is local to this thread.
         let st = unsafe {
             ExBlockOnAddressPushLock(
-                &raw mut l,
+                lp,
                 (&raw const CELL).cast_mut().cast(),
                 (&raw mut c).cast(),
                 4,
@@ -91,13 +94,14 @@ pub fn address_wait_unit_test() -> Result<(), &'static str> {
             break;
         }
         CELL.store(2, Ordering::Release);
-        ExUnblockOnAddressPushLockEx(&raw mut lock, (&raw const CELL).cast_mut().cast(), 0);
+        // SAFETY: `WAIT_LOCK` is a live static `EX_PUSH_LOCK`.
+        unsafe { ExUnblockOnAddressPushLockEx(lock_ptr, 0) };
         thread::yield_now();
         crate::ke::time::stall(2_000);
     }
     thread::settle(before_threads);
-    if WOKEN.load(Ordering::Acquire) != 1 {
-        return Err("ExUnblockOnAddressPushLockEx did not wake blocked waiter");
+    if WOKEN.load(Ordering::Acquire) != 1 || WAIT_LOCK.load(Ordering::Acquire) != 0 {
+        return Err("ExUnblockOnAddressPushLockEx did not wake blocked waiter cleanly");
     }
 
     // Check `RtlUnicodeStringToInt64` kernel export.
@@ -125,8 +129,6 @@ fn exists(name: &str) -> bool {
 }
 
 fn mup_live() -> Result<(), &'static str> {
-    address_wait_unit_test()?;
-
     if !crate::io::service::running("Mup") {
         return Err("Mup boot service is not running");
     }

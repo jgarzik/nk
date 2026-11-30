@@ -2,35 +2,35 @@
 //! `IoAllocateController`, `IoFreeController`; `i8042prt.sys`).
 //!
 //! Arbitrates exclusive access to a shared hardware controller across device
-//! objects using `CONTROLLER_OBJECT.DeviceWaitQueue` (`KDEVICE_QUEUE`) at
-//! `DISPATCH_LEVEL`.
+//! objects using `CONTROLLER_OBJECT.DeviceWaitQueue` (`KDEVICE_QUEUE`) and each
+//! waiting device object's embedded `DEVICE_OBJECT.Queue` (`WAIT_CONTEXT_BLOCK`)
+//! at `DISPATCH_LEVEL`, with zero heap allocation (matching `ntoskrnl.exe`).
 
 #![allow(non_snake_case)]
 
 use crate::ke::seh::{self, Guard};
 use crate::ke::{irql, kspin};
 use crate::mm::pool;
-use alloc::boxed::Box;
 use core::ffi::c_void;
-use core::mem::size_of;
+use core::mem::{offset_of, size_of};
 use nk_ntabi::dma::{DEALLOCATE_OBJECT, DRIVER_CONTROL};
 use nk_ntabi::io::{
     CONTROLLER_OBJECT, DEVICE_OBJECT, IO_TYPE_CONTROLLER, KDEVICE_QUEUE, KDEVICE_QUEUE_ENTRY,
+    WAIT_CONTEXT_BLOCK,
 };
-use nk_ntabi::ke::LIST_ENTRY;
 
 const TAG_CONTROLLER: u32 = u32::from_le_bytes(*b"IoCt");
 const DEVICE_QUEUE_OBJECT: i16 = 0x14;
 
-/// Queued waiter linked through `CONTROLLER_OBJECT.DeviceWaitQueue.DeviceListHead`.
-/// `entry` is at offset 0 so the `LIST_ENTRY` pointer casts directly back.
-#[repr(C)]
-struct ControllerWaiter {
-    entry: KDEVICE_QUEUE_ENTRY,
-    device: *mut DEVICE_OBJECT,
-    routine: usize,
-    context: *mut c_void,
-}
+// Verify exact Windows `DEVICE_OBJECT.Queue` (`WAIT_CONTEXT_BLOCK`) layout used
+// by `ntoskrnl!IoAllocateController` and `ntoskrnl!IoFreeController`.
+const _: () = {
+    assert!(size_of::<KDEVICE_QUEUE_ENTRY>() <= size_of::<[u64; 3]>());
+    assert!(offset_of!(WAIT_CONTEXT_BLOCK, WaitQueueEntry) == 0);
+    assert!(offset_of!(DEVICE_OBJECT, Queue) == 0x50);
+    assert!(offset_of!(DEVICE_OBJECT, Queue) + offset_of!(WAIT_CONTEXT_BLOCK, DeviceRoutine) == 0x68);
+    assert!(offset_of!(DEVICE_OBJECT, Queue) + offset_of!(WAIT_CONTEXT_BLOCK, DeviceContext) == 0x70);
+};
 
 /// [`IoCreateController`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatecontroller):
 /// allocate and initialize a [`CONTROLLER_OBJECT`] with an optional trailing
@@ -120,7 +120,7 @@ pub unsafe extern "C" fn IoAllocateController(
     execution_routine: Option<DRIVER_CONTROL>,
     context: *mut c_void,
 ) {
-    if controller.is_null() {
+    if controller.is_null() || device_object.is_null() {
         return;
     }
     let Some(routine) = execution_routine else {
@@ -128,9 +128,16 @@ pub unsafe extern "C" fn IoAllocateController(
     };
     let routine_addr = routine as usize;
 
-    // SAFETY: `controller` is live per contract; queue lock guards `Busy` and
-    // `DeviceListHead`.
+    // Store callback and context in `device_object->Queue` (`WAIT_CONTEXT_BLOCK`)
+    // before queueing, matching Windows `ntoskrnl!IoAllocateController` (zero
+    // heap allocation at `DISPATCH_LEVEL`).
+    // SAFETY: `controller` and `device_object` are live per contract; queue
+    // spinlock guards `Busy` and `DeviceListHead`.
     let acquired = unsafe {
+        (&raw mut (*device_object).Queue.DeviceRoutine)
+            .write(core::ptr::with_exposed_provenance_mut(routine_addr));
+        (&raw mut (*device_object).Queue.DeviceContext).write(context);
+
         let q = &raw mut (*controller).DeviceWaitQueue;
         let lock = &raw mut (*q).Lock;
         let old = kspin::KeAcquireSpinLockRaiseToDpc(lock);
@@ -140,21 +147,12 @@ pub unsafe extern "C" fn IoAllocateController(
             kspin::KeReleaseSpinLock(lock, old);
             true
         } else {
-            let waiter = Box::into_raw(Box::new(ControllerWaiter {
-                entry: KDEVICE_QUEUE_ENTRY {
-                    DeviceListEntry: LIST_ENTRY {
-                        Flink: core::ptr::null_mut(),
-                        Blink: core::ptr::null_mut(),
-                    },
-                    SortKey: 0,
-                    Inserted: 1,
-                },
-                device: device_object,
-                routine: routine_addr,
-                context,
-            }));
+            let entry =
+                (&raw mut (*device_object).Queue.WaitQueueEntry).cast::<KDEVICE_QUEUE_ENTRY>();
+            (*entry).SortKey = 0;
+            (*entry).Inserted = 1;
             let head = &raw mut (*q).DeviceListHead;
-            let link = &raw mut (*waiter).entry.DeviceListEntry;
+            let link = &raw mut (*entry).DeviceListEntry;
             let prev = (*head).Blink;
             (*link).Flink = head;
             (*link).Blink = prev;
@@ -195,25 +193,30 @@ pub unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJECT) {
             let first = (*head).Flink;
             let popped = if first == head {
                 (&raw mut (*q).Busy).cast::<u8>().write(0);
-                core::ptr::null_mut()
+                None
             } else {
                 let after = (*first).Flink;
                 (*head).Flink = after;
                 (*after).Blink = head;
-                let w = first.cast::<ControllerWaiter>();
-                (*w).entry.Inserted = 0;
-                w
+                let entry = first.cast::<KDEVICE_QUEUE_ENTRY>();
+                (*entry).Inserted = 0;
+                // Recover `DEVICE_OBJECT` via `CONTAINING_RECORD(entry, DEVICE_OBJECT, Queue)`.
+                let dev = first
+                    .cast::<u8>()
+                    .sub(offset_of!(DEVICE_OBJECT, Queue))
+                    .cast::<DEVICE_OBJECT>();
+                let routine = (&raw const (*dev).Queue.DeviceRoutine).read().addr();
+                let context = (&raw const (*dev).Queue.DeviceContext).read();
+                Some((dev, routine, context))
             };
             kspin::KeReleaseSpinLock(lock, old);
             popped
         };
-        if next.is_null() {
+        let Some((device, routine, context)) = next else {
             return;
-        }
-        // SAFETY: `next` was allocated by `Box::into_raw` in `IoAllocateController`.
-        let waiter = unsafe { Box::from_raw(next) };
-        // SAFETY: controller ownership transferred to `waiter`; no spinlock held.
-        let action = unsafe { run_control(waiter.device, waiter.routine, waiter.context) };
+        };
+        // SAFETY: controller ownership transferred to `device`; no spinlock held.
+        let action = unsafe { run_control(device, routine, context) };
         if action != DEALLOCATE_OBJECT {
             return;
         }

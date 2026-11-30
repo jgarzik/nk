@@ -56,9 +56,13 @@ pub fn controller_unit_test() -> Result<(), &'static str> {
     static ORDER: AtomicU32 = AtomicU32::new(0);
     static STEP1: AtomicU32 = AtomicU32::new(0);
     static STEP2: AtomicU32 = AtomicU32::new(0);
+    static SEEN_DEV2: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    static SEEN_CTX2: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     ORDER.store(0, Ordering::Release);
     STEP1.store(0, Ordering::Release);
     STEP2.store(0, Ordering::Release);
+    SEEN_DEV2.store(0, Ordering::Release);
+    SEEN_CTX2.store(0, Ordering::Release);
 
     /// # Safety
     /// Called as `DRIVER_CONTROL` by `IoAllocateController` / `IoFreeController`.
@@ -75,11 +79,13 @@ pub fn controller_unit_test() -> Result<(), &'static str> {
     /// # Safety
     /// Called as `DRIVER_CONTROL` by `IoFreeController`.
     unsafe extern "C" fn release_cb(
-        _dev: *mut c_void,
+        dev: *mut c_void,
         _irp: *mut c_void,
         _map: *mut c_void,
-        _ctx: *mut c_void,
+        ctx: *mut c_void,
     ) -> u32 {
+        SEEN_DEV2.store(dev.addr(), Ordering::Release);
+        SEEN_CTX2.store(ctx.addr(), Ordering::Release);
         STEP2.store(ORDER.fetch_add(1, Ordering::AcqRel) + 1, Ordering::Release);
         DEALLOCATE_OBJECT
     }
@@ -88,36 +94,33 @@ pub fn controller_unit_test() -> Result<(), &'static str> {
     if ctrl.is_null() {
         return Err("IoCreateController(32) returned null");
     }
-    // SAFETY: `ctrl` was returned by `IoCreateController(32)`.
+    // SAFETY: `ctrl` was returned by `IoCreateController(32)`; `dev1`/`dev2`
+    // are stack-allocated zeroed `DEVICE_OBJECT`s providing `Queue` storage.
     unsafe {
+        let mut dev1 = core::mem::zeroed::<nk_ntabi::io::DEVICE_OBJECT>();
+        let mut dev2 = core::mem::zeroed::<nk_ntabi::io::DEVICE_OBJECT>();
+        let ctx2 = core::ptr::without_provenance_mut::<c_void>(0x5A5A_1234);
         if (*ctrl).ControllerExtension.is_null() {
             IoDeleteController(ctrl);
             return Err("IoCreateController(32) left ControllerExtension null");
         }
         // First acquires immediately and returns KEEP_OBJECT.
-        IoAllocateController(
-            ctrl,
-            core::ptr::null_mut(),
-            Some(keep_cb),
-            core::ptr::null_mut(),
-        );
-        // Second queues behind the held controller.
-        IoAllocateController(
-            ctrl,
-            core::ptr::null_mut(),
-            Some(release_cb),
-            core::ptr::null_mut(),
-        );
+        IoAllocateController(ctrl, &raw mut dev1, Some(keep_cb), core::ptr::null_mut());
+        // Second queues via `dev2.Queue` behind the held controller.
+        IoAllocateController(ctrl, &raw mut dev2, Some(release_cb), ctx2);
         if STEP1.load(Ordering::Acquire) != 1 || STEP2.load(Ordering::Acquire) != 0 {
             IoFreeController(ctrl);
             IoDeleteController(ctrl);
             return Err("controller did not queue second waiter while busy");
         }
-        // Releasing first dispatches second, which returns DEALLOCATE_OBJECT.
+        // Releasing first dispatches second via `CONTAINING_RECORD(Queue)`.
         IoFreeController(ctrl);
-        if STEP2.load(Ordering::Acquire) != 2 {
+        if STEP2.load(Ordering::Acquire) != 2
+            || SEEN_DEV2.load(Ordering::Acquire) != (&raw const dev2).addr()
+            || SEEN_CTX2.load(Ordering::Acquire) != ctx2.addr()
+        {
             IoDeleteController(ctrl);
-            return Err("IoFreeController did not dispatch queued waiter");
+            return Err("IoFreeController did not dispatch queued waiter with device/context");
         }
         IoDeleteController(ctrl);
     }

@@ -607,23 +607,46 @@ struct EjectWork {
 /// # Safety
 /// `param` is a `Box<EjectWork>` allocated by `queue_eject_work`.
 unsafe extern "C" fn eject_worker(param: *mut c_void) {
+    use nk_ntabi::pnp::{IRP_MN_CANCEL_REMOVE_DEVICE, IRP_MN_EJECT, IRP_MN_QUERY_REMOVE_DEVICE};
+    use nk_ntabi::status::{STATUS_NOT_SUPPORTED, nt_success};
+
     // SAFETY: allocated with `Box::into_raw` in `queue_eject_work`.
     let work = unsafe { alloc::boxed::Box::from_raw(param.cast::<EjectWork>()) };
     let pdo = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(work.pdo);
-    if work.eject {
-        // Send `IRP_MN_EJECT` to the device stack, then tear down its PnP node.
+    let eject_status = if work.eject {
+        // Windows PnP eject order:
+        // 1. Query-remove the stack so drivers with open handles can veto.
+        // 2. If vetoed, send cancel-remove and abort without ejecting.
+        // 3. Otherwise remove the device stack (`IRP_MN_REMOVE_DEVICE`) first
+        //    so function/filter drivers detach and release hardware.
+        // 4. Finally send `IRP_MN_EJECT` to the PDO.
         // SAFETY: `pdo` is held alive by the reference taken before queueing.
-        let _ = unsafe { super::query::pnp(pdo, nk_ntabi::pnp::IRP_MN_EJECT, [0; 4]) };
-        super::engine::remove(work.pdo, false);
+        let (qr_st, _) = unsafe { super::query::pnp(pdo, IRP_MN_QUERY_REMOVE_DEVICE, [0; 4]) };
+        if !nt_success(qr_st) && qr_st != STATUS_NOT_SUPPORTED {
+            // SAFETY: `pdo` is still live.
+            let _ = unsafe { super::query::pnp(pdo, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4]) };
+            qr_st
+        } else {
+            super::engine::remove_now(work.pdo, false);
+            // SAFETY: `pdo` stays alive until our `ObfDereferenceObject` below.
+            let (ej_st, _) = unsafe { super::query::pnp(pdo, IRP_MN_EJECT, [0; 4]) };
+            if ej_st == STATUS_NOT_SUPPORTED {
+                STATUS_SUCCESS
+            } else {
+                ej_st
+            }
+        }
     } else {
-        super::engine::remove(work.pdo, true);
-    }
+        super::engine::remove_now(work.pdo, true);
+        STATUS_SUCCESS
+    };
     if work.callback != 0 {
-        // SAFETY: `PIO_DEVICE_EJECT_CALLBACK(Pdo, Context)` supplied by caller.
+        // SAFETY: `PIO_DEVICE_EJECT_CALLBACK(NTSTATUS Status, PVOID Context)`
+        // supplied by caller (verified against Windows 10 `ntoskrnl!IopProcessEjectWorker`).
         unsafe {
             crate::ke::seh::call(
                 work.callback,
-                [work.pdo, work.context, 0, 0],
+                [eject_status as u32 as usize, work.context, 0, 0],
                 &crate::ke::seh::Guard::Nothing,
             );
         }
