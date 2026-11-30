@@ -2691,6 +2691,62 @@ nk_harden_ss_end:
                     );
                 }
             }
+            // UserMode KTM handle with `TRANSACTION_QUERY_INFORMATION` (0x1)
+            // only must allow `NtQueryInformationTransaction` and reject
+            // `NtCommitTransaction` and `NtRollbackTransaction` with
+            // `STATUS_ACCESS_DENIED`.
+            {
+                let tx_h_out = ubuf.wrapping_add(752).cast::<*mut c_void>();
+                let tx_info = ubuf.wrapping_add(760);
+                let tx_ret = ubuf.wrapping_add(792).cast::<u32>();
+                let st_tx_create = as_user_mode(|| {
+                    // SAFETY: mapped writable user memory for output handle.
+                    unsafe {
+                        crate::tm::syscalls::NtCreateTransaction(
+                            tx_h_out,
+                            0x0001, // TRANSACTION_QUERY_INFORMATION only
+                            core::ptr::null(),
+                            core::ptr::null(),
+                            core::ptr::null_mut(),
+                            0,
+                            0,
+                            0,
+                            core::ptr::null(),
+                            core::ptr::null(),
+                        )
+                    }
+                });
+                if st_tx_create != STATUS_SUCCESS {
+                    return Err("UserMode NtCreateTransaction(QUERY_ONLY) failed");
+                }
+                // SAFETY: written by `NtCreateTransaction`.
+                let tx_h = unsafe { *tx_h_out };
+                let st_q = as_user_mode(|| {
+                    // SAFETY: mapped user buffers.
+                    unsafe {
+                        crate::tm::syscalls::NtQueryInformationTransaction(
+                            tx_h, 0, tx_info, 24, tx_ret,
+                        )
+                    }
+                });
+                let st_commit = as_user_mode(|| {
+                    // SAFETY: valid user-mode handle.
+                    unsafe { crate::tm::syscalls::NtCommitTransaction(tx_h, 0) }
+                });
+                let st_rb = as_user_mode(|| {
+                    // SAFETY: valid user-mode handle.
+                    unsafe { crate::tm::syscalls::NtRollbackTransaction(tx_h, 0) }
+                });
+                let _ = handle::close_for(tx_h as u64, nk_ob::handles::Mode::User);
+                if st_q != STATUS_SUCCESS {
+                    return Err(
+                        "UserMode NtQueryInformationTransaction on QUERY_ONLY handle failed",
+                    );
+                }
+                if st_commit != STATUS_ACCESS_DENIED || st_rb != STATUS_ACCESS_DENIED {
+                    return Err("UserMode KTM commit/rollback bypassed handle access rights");
+                }
+            }
 
             // 2. Open key with KEY_READ and a read-only file handle (FILE_READ_DATA).
             let key_out = ubuf.wrapping_add(800).cast::<*mut c_void>();

@@ -344,6 +344,70 @@ impl TransactionMachine {
         }
     }
 
+    /// Remove an enlistment whose object is being destroyed or whose creation
+    /// failed after enrollment, advancing or aborting the transaction so no
+    /// phase can stall waiting for a vanished participant.
+    pub fn remove_enlistment(&mut self, id: u64) -> Vec<NotifyAction> {
+        let Some(pos) = self.enlistments.iter().position(|e| e.id == id) else {
+            return Vec::new();
+        };
+        let removed = self.enlistments.remove(pos);
+        match self.phase {
+            Phase::Active | Phase::Committed | Phase::RolledBack => Vec::new(),
+            Phase::PrePreparing => {
+                if removed.phase == EnlistmentPhase::PrePreparing {
+                    // Participant disappeared mid-PrePrepare without voting ready: abort.
+                    self.enter_rollback(None)
+                } else if self
+                    .enlistments
+                    .iter()
+                    .all(|e| e.phase != EnlistmentPhase::PrePreparing)
+                {
+                    self.enter_prepare()
+                } else {
+                    Vec::new()
+                }
+            }
+            Phase::Preparing => {
+                if removed.phase == EnlistmentPhase::Preparing {
+                    // Voting participant disappeared mid-Prepare: abort peers.
+                    self.enter_rollback(None)
+                } else if self
+                    .enlistments
+                    .iter()
+                    .all(|e| e.phase != EnlistmentPhase::Preparing)
+                {
+                    self.enter_commit()
+                } else {
+                    Vec::new()
+                }
+            }
+            Phase::Committing => {
+                // Past point of no return: resolve removed participant's pending ack.
+                if self
+                    .enlistments
+                    .iter()
+                    .all(|e| e.phase != EnlistmentPhase::Committing)
+                {
+                    self.phase = Phase::Committed;
+                    self.outcome = Outcome::Committed;
+                }
+                Vec::new()
+            }
+            Phase::RollingBack => {
+                if self
+                    .enlistments
+                    .iter()
+                    .all(|e| e.phase != EnlistmentPhase::RollingBack)
+                {
+                    self.phase = Phase::RolledBack;
+                    self.outcome = Outcome::Aborted;
+                }
+                Vec::new()
+            }
+        }
+    }
+
     fn enter_pre_prepare(&mut self) -> Vec<NotifyAction> {
         let mut actions = Vec::new();
         for en in &mut self.enlistments {
@@ -568,5 +632,56 @@ mod tests {
         assert!(a.is_empty());
         assert_eq!(tx.phase(), Phase::Committed);
         assert_eq!(tx.outcome(), Outcome::Committed);
+    }
+
+    #[test]
+    fn removing_enlistment_during_prepare_aborts_and_notifies_peers() {
+        let mut tx = TransactionMachine::new();
+        let e1 = tx
+            .enlist(
+                TRANSACTION_NOTIFY_PREPARE
+                    | TRANSACTION_NOTIFY_COMMIT
+                    | TRANSACTION_NOTIFY_ROLLBACK,
+            )
+            .unwrap();
+        let e2 = tx
+            .enlist(
+                TRANSACTION_NOTIFY_PREPARE
+                    | TRANSACTION_NOTIFY_COMMIT
+                    | TRANSACTION_NOTIFY_ROLLBACK,
+            )
+            .unwrap();
+        let _ = tx.begin_commit().unwrap();
+        assert!(tx.prepare_complete(e1).unwrap().is_empty());
+        // e2 disappears mid-Prepare: transaction must roll back and notify e1.
+        let rb = tx.remove_enlistment(e2);
+        assert_eq!(tx.phase(), Phase::RollingBack);
+        assert_eq!(tx.outcome(), Outcome::Aborted);
+        assert_eq!(
+            rb,
+            alloc::vec![NotifyAction {
+                enlistment_id: e1,
+                mask: TRANSACTION_NOTIFY_ROLLBACK
+            }]
+        );
+        // If e1 also disappears while rolling back, transaction finishes cleanly.
+        assert!(tx.remove_enlistment(e1).is_empty());
+        assert_eq!(tx.phase(), Phase::RolledBack);
+        assert!(tx.is_finished());
+    }
+
+    #[test]
+    fn removing_enlistment_during_commit_completes_quorum() {
+        let mut tx = TransactionMachine::new();
+        let e1 = tx
+            .enlist(TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT)
+            .unwrap();
+        let _ = tx.begin_commit().unwrap();
+        let _ = tx.prepare_complete(e1).unwrap();
+        assert_eq!(tx.phase(), Phase::Committing);
+        assert!(tx.remove_enlistment(e1).is_empty());
+        assert_eq!(tx.phase(), Phase::Committed);
+        assert_eq!(tx.outcome(), Outcome::Committed);
+        assert!(tx.is_finished());
     }
 }

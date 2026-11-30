@@ -12,7 +12,7 @@ use crate::ob::{handle, object};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use nk_ntabi::etw::GUID;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
@@ -82,13 +82,13 @@ pub struct Transaction {
     pub tm: *mut TransactionManager,
     pub isolation_level: u32,
     pub isolation_flags: u32,
-    pub timeout: i64,
-    pub description: Vec<u16>,
     pub done_event: KEVENT,
     pub state: SpinLock<TxInner>,
 }
 
 pub struct TxInner {
+    pub timeout: i64,
+    pub description: Vec<u16>,
     pub machine: TransactionMachine,
     /// Non-owning pointers to live `Enlistment` objects; each enlistment
     /// holds an OB reference to `Transaction` and removes itself in `en_deleted`.
@@ -163,6 +163,88 @@ static CURRENT_TX: SpinLock<BTreeMap<usize, usize>> =
 
 /// Global freeze depth for `NtFreezeTransactions` / `NtThawTransactions`.
 static FREEZE_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Permanently allocated `NotificationEvent` woken when `FREEZE_COUNT` drops to 0.
+static FREEZE_EVENT: AtomicPtr<KEVENT> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Lazily allocate and initialize the global KTM freeze notification event.
+fn freeze_event() -> *mut KEVENT {
+    let cur = FREEZE_EVENT.load(Ordering::Acquire);
+    if !cur.is_null() {
+        return cur;
+    }
+    // SAFETY: `KEVENT` is POD and initialized via `KeInitializeEvent` before publishing.
+    let ev = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(unsafe {
+        core::mem::zeroed::<KEVENT>()
+    }));
+    // SAFETY: freshly allocated `KEVENT`, `NotificationEvent` (0), initially signaled (1).
+    unsafe { ke::wait::KeInitializeEvent(ev, 0, 1) };
+    match FREEZE_EVENT.compare_exchange(
+        core::ptr::null_mut(),
+        ev,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => ev,
+        Err(existing) => {
+            // SAFETY: we lost the init race; nobody saw `ev`.
+            drop(unsafe { alloc::boxed::Box::from_raw(ev) });
+            existing
+        }
+    }
+}
+
+/// Increment freeze depth and unsignal the freeze gate so concurrent commits wait.
+pub fn freeze_transactions() {
+    let ev = freeze_event();
+    FREEZE_COUNT.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: `ev` is a permanently live `NotificationEvent`.
+    unsafe { ke::wait::KeResetEvent(ev) };
+    if FREEZE_COUNT.load(Ordering::SeqCst) == 0 {
+        // SAFETY: thaw raced right before our reset; re-signal to prevent lost wakeup.
+        unsafe { ke::wait::KeSetEvent(ev, 0, 0) };
+    }
+}
+
+/// Decrement freeze depth, waking blocked commits when depth reaches zero.
+/// Returns `STATUS_NOT_LOCKED` if transactions are not currently frozen.
+pub fn thaw_transactions() -> NTSTATUS {
+    loop {
+        let cur = FREEZE_COUNT.load(Ordering::SeqCst);
+        if cur == 0 {
+            return STATUS_NOT_LOCKED;
+        }
+        if FREEZE_COUNT
+            .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            if cur == 1 {
+                let ev = freeze_event();
+                // SAFETY: `ev` is a permanently live `NotificationEvent`.
+                unsafe { ke::wait::KeSetEvent(ev, 0, 0) };
+            }
+            return STATUS_SUCCESS;
+        }
+    }
+}
+
+/// Block until all active `NtFreezeTransactions` holds have been thawed.
+pub fn wait_until_thawed(mode: i8) {
+    loop {
+        if FREEZE_COUNT.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let ev = freeze_event();
+        // SAFETY: `ev` is a permanently live `NotificationEvent`.
+        unsafe { ke::wait::KeResetEvent(ev) };
+        if FREEZE_COUNT.load(Ordering::SeqCst) == 0 {
+            // SAFETY: thaw raced right before reset; restore signaled state.
+            unsafe { ke::wait::KeSetEvent(ev, 0, 0) };
+            return;
+        }
+        // SAFETY: wait on the freeze gate until `thaw_transactions` sets `ev`.
+        let _ = unsafe { ke::wait::wait_as(Some(ev.cast()), None, mode, false) };
+    }
+}
 
 /// Map pure `TxError` to exact Windows `STATUS_TRANSACTION_*` code.
 pub fn tx_err_status(err: TxError) -> NTSTATUS {
@@ -186,6 +268,9 @@ pub unsafe extern "C" fn tm_deleted(body: *mut c_void) {
         let mut reg = TM_REGISTRY.lock();
         if reg.tms.get(&key).copied() == Some(body.addr()) {
             reg.tms.remove(&key);
+            if reg.tms.is_empty() {
+                reg.tms.clear();
+            }
         }
     }
     // SAFETY: exclusive ownership at final reference drop.
@@ -202,6 +287,9 @@ pub unsafe extern "C" fn rm_deleted(body: *mut c_void) {
         let mut reg = TM_REGISTRY.lock();
         if reg.rms.get(&key).copied() == Some(body.addr()) {
             reg.rms.remove(&key);
+            if reg.rms.is_empty() {
+                reg.rms.clear();
+            }
         }
     }
     if !tm.is_null() {
@@ -224,6 +312,9 @@ pub unsafe extern "C" fn tx_deleted(body: *mut c_void) {
         let mut reg = TM_REGISTRY.lock();
         if reg.txs.get(&key).copied() == Some(body.addr()) {
             reg.txs.remove(&key);
+            if reg.txs.is_empty() {
+                reg.txs.clear();
+            }
         }
     }
     if !tm.is_null() {
@@ -239,22 +330,32 @@ pub unsafe extern "C" fn tx_deleted(body: *mut c_void) {
 pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
     let en = body.cast::<Enlistment>();
     // SAFETY: `en` is a live `Enlistment` being torn down.
-    let (key, rm, tx) = unsafe { (guid_key(&(*en).guid), (*en).rm, (*en).tx) };
+    let (key, rm, tx, id) = unsafe { (guid_key(&(*en).guid), (*en).rm, (*en).tx, (*en).id) };
     {
         let mut reg = TM_REGISTRY.lock();
         if reg.ens.get(&key).copied() == Some(body.addr()) {
             reg.ens.remove(&key);
+            if reg.ens.is_empty() {
+                reg.ens.clear();
+            }
         }
     }
     if !tx.is_null() {
+        // Unlink this enlistment and notify the transaction state machine in
+        // one lock hold so an active commit/rollback quorum can never stall
+        // waiting for a destroyed enlistment.
         // SAFETY: `en` holds an OB reference to `tx` until dereferenced below.
-        unsafe {
-            (*tx)
-                .state
-                .lock()
-                .enlistments
-                .retain(|&(_, p)| p != body.addr());
-        }
+        let actions = unsafe {
+            let mut st = (*tx).state.lock();
+            st.enlistments.retain(|&(_, p)| p != body.addr());
+            if id != 0 {
+                st.machine.remove_enlistment(id)
+            } else {
+                Vec::new()
+            }
+        };
+        // SAFETY: `tx` is still live and referenced by `en` until below.
+        unsafe { dispatch_actions(tx, actions) };
         // SAFETY: release reference acquired when `en` was created.
         unsafe { object::dereference(tx.cast()) };
     }
@@ -424,37 +525,12 @@ pub unsafe extern "C" fn TmCreateEnlistment(
     let Some(body) = object::create(&object::EN_TYPE, size_of::<Enlistment>()) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: per caller contract; enroll in transaction state machine only
-    // after object allocation succeeded so OOM leaves no orphan entry.
-    let en_id = match unsafe { (*tx).state.lock().machine.enlist(notification_mask) } {
-        Ok(id) => id,
-        Err(e) => {
-            // SAFETY: uninitialized zeroed `EN_TYPE` body has null `rm`/`tx`
-            // pointers, so `en_deleted` safely drops the zeroed fields.
-            unsafe {
-                body.cast::<Enlistment>().write(Enlistment {
-                    guid: GUID {
-                        Data1: 0,
-                        Data2: 0,
-                        Data3: 0,
-                        Data4: [0; 8],
-                    },
-                    rm: core::ptr::null_mut(),
-                    tx: core::ptr::null_mut(),
-                    id: 0,
-                    notification_mask: 0,
-                    create_options: 0,
-                    enlistment_key: AtomicUsize::new(0),
-                    key_refs: AtomicU32::new(0),
-                    recovery_info: SpinLock::new(Rank::FsContexts, Vec::new()),
-                });
-                object::dereference(body);
-            }
-            return tx_err_status(e);
-        }
-    };
     let en = body.cast::<Enlistment>();
     let guid = new_guid();
+    // Initialize the `Enlistment` object BEFORE enrolling in `tx`'s state
+    // machine so enrollment and object publication happen atomically under a
+    // single `tx.state` lock acquisition (zero gap where a concurrent commit
+    // could observe a state-machine participant without a published object).
     // SAFETY: `body` is fresh zeroed pool storage; `rm` and `tx` are live.
     unsafe {
         object::reference(rm.cast());
@@ -463,14 +539,35 @@ pub unsafe extern "C" fn TmCreateEnlistment(
             guid,
             rm,
             tx,
-            id: en_id,
+            id: 0,
             notification_mask,
             create_options,
             enlistment_key: AtomicUsize::new(enlistment_key.expose_provenance()),
             key_refs: AtomicU32::new(1),
             recovery_info: SpinLock::new(Rank::FsContexts, Vec::new()),
         });
-        (*tx).state.lock().enlistments.push((en_id, body.addr()));
+    }
+    // SAFETY: `tx` and `en` are live; enroll and publish together under one lock.
+    let enroll_res = unsafe {
+        let mut st = (*tx).state.lock();
+        match st.machine.enlist(notification_mask) {
+            Ok(en_id) => {
+                (*en).id = en_id;
+                st.enlistments.push((en_id, body.addr()));
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    };
+    if let Err(e) = enroll_res {
+        // SAFETY: not enrolled in `tx`; clear `(*en).tx` before dropping so
+        // `en_deleted` only releases `rm`, and release `tx` explicitly.
+        unsafe {
+            (*en).tx = core::ptr::null_mut();
+            object::dereference(tx.cast());
+            object::dereference(body);
+        }
+        return tx_err_status(e);
     }
     TM_REGISTRY.lock().ens.insert(guid_key(&guid), body.addr());
     let attrs = if object_attributes.is_null() {

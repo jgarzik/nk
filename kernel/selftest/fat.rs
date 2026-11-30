@@ -1680,5 +1680,152 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
     if abort_st != STATUS_TRANSACTION_ALREADY_ABORTED || outcome2 != Outcome::Aborted as u32 {
         return Err("2PC vote-abort did not report Aborted outcome");
     }
+
+    // 4. Verify honest errors for unimplemented TM/RM setters & persistent recovery,
+    //    `NtSetInformationTransaction(TransactionPropertiesInformation)` persistence,
+    //    freeze/thaw enforcement, and enlistment teardown waking synchronous commit.
+    {
+        let mut ptm_h = core::ptr::null_mut();
+        let log_w: alloc::vec::Vec<u16> = "\\??\\C:\\ktm.blf".encode_utf16().collect();
+        let log_us = nk_ntabi::io::UNICODE_STRING {
+            Length: (log_w.len() * 2) as u16,
+            MaximumLength: (log_w.len() * 2) as u16,
+            Buffer: log_w.as_ptr().cast_mut(),
+        };
+        // SAFETY: valid kernel pointers; create non-volatile TM with log path.
+        let st_ptm = unsafe {
+            zw::ZwCreateTransactionManager(
+                &raw mut ptm_h,
+                ALL_ACCESS,
+                &raw const oa,
+                &raw const log_us,
+                0, // persistent (non-volatile)
+                0,
+            )
+        };
+        if !nt_success(st_ptm) {
+            return Err("ZwCreateTransactionManager (persistent) failed");
+        }
+        // SAFETY: persistent TM recovery without CLFS log replay must fail honestly.
+        let st_rec = unsafe { zw::ZwRecoverTransactionManager(ptm_h) };
+        let st_set_tm =
+            // SAFETY: valid handle.
+            unsafe { zw::ZwSetInformationTransactionManager(ptm_h, 0, core::ptr::null(), 0) };
+        let _ = zw::ZwClose(ptm_h);
+        if st_rec != nk_ntabi::status::STATUS_NOT_IMPLEMENTED {
+            return Err(
+                "persistent ZwRecoverTransactionManager did not return STATUS_NOT_IMPLEMENTED",
+            );
+        }
+        if st_set_tm != nk_ntabi::status::STATUS_NOT_IMPLEMENTED {
+            return Err("ZwSetInformationTransactionManager returned fake success");
+        }
+
+        // Set/Query TransactionPropertiesInformation and unsupported class rejection.
+        let mut tx3_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        if !nt_success(unsafe {
+            zw::ZwCreateTransaction(
+                &raw mut tx3_h,
+                ALL_ACCESS,
+                &raw const oa,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                0,
+                0,
+                0,
+                core::ptr::null(),
+                core::ptr::null(),
+            )
+        }) {
+            return Err("ZwCreateTransaction #3 failed");
+        }
+        let desc_u16: alloc::vec::Vec<u16> = "NkTx".encode_utf16().collect();
+        let mut props_in = vec![0u8; 24 + desc_u16.len() * 2];
+        props_in[8..16].copy_from_slice(&42_000i64.to_le_bytes());
+        props_in[20..24].copy_from_slice(&((desc_u16.len() * 2) as u32).to_le_bytes());
+        for (i, &ch) in desc_u16.iter().enumerate() {
+            props_in[24 + i * 2..24 + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        // SAFETY: valid handle and properties payload.
+        let st_set_ok = unsafe {
+            zw::ZwSetInformationTransaction(
+                tx3_h,
+                1, // TransactionPropertiesInformation
+                props_in.as_ptr(),
+                props_in.len() as u32,
+            )
+        };
+        let st_set_bad =
+            // SAFETY: valid handle, invalid info class 99.
+            unsafe { zw::ZwSetInformationTransaction(tx3_h, 99, props_in.as_ptr(), 24) };
+        let mut props_out = vec![0u8; 64];
+        let mut props_ret = 0u32;
+        // SAFETY: valid handle and buffer.
+        let st_q_props = unsafe {
+            zw::ZwQueryInformationTransaction(
+                tx3_h,
+                1,
+                props_out.as_mut_ptr(),
+                props_out.len() as u32,
+                &raw mut props_ret,
+            )
+        };
+        let got_to = i64::from_le_bytes(props_out[8..16].try_into().unwrap_or([0; 8]));
+        let got_dlen = u32::from_le_bytes(props_out[20..24].try_into().unwrap_or([0; 4])) as usize;
+        if !nt_success(st_set_ok)
+            || st_set_bad != nk_ntabi::status::STATUS_INVALID_INFO_CLASS
+            || !nt_success(st_q_props)
+            || got_to != 42_000
+            || got_dlen != desc_u16.len() * 2
+        {
+            let _ = zw::ZwClose(tx3_h);
+            return Err("ZwSetInformationTransaction properties or invalid-class check failed");
+        }
+
+        // Freeze/Thaw enforcement: freeze transactions, launch commit on a helper
+        // thread, verify it stays blocked while frozen, then thaw and observe completion.
+        static COMMIT_DONE: AtomicU32 = AtomicU32::new(0);
+        COMMIT_DONE.store(0, Ordering::Release);
+        fn commit_worker(tx_addr: usize) {
+            let h = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(tx_addr);
+            // SAFETY: valid kernel transaction handle.
+            let _ = unsafe { crate::svc::zw::ZwCommitTransaction(h, 1) };
+            COMMIT_DONE.store(1, Ordering::Release);
+        }
+        // SAFETY: freeze transactions.
+        if !nt_success(unsafe { zw::ZwFreezeTransactions(core::ptr::null(), core::ptr::null()) }) {
+            let _ = zw::ZwClose(tx3_h);
+            return Err("ZwFreezeTransactions failed");
+        }
+        let before_t = crate::ke::thread::count();
+        let _ = crate::ke::thread::create(
+            commit_worker,
+            tx3_h.expose_provenance(),
+            crate::ke::thread::NORMAL_PRIORITY,
+            crate::ke::thread::ANYWHERE,
+        )
+        .map_err(|_| {
+            let _ = zw::ZwThawTransactions();
+            let _ = zw::ZwClose(tx3_h);
+            "failed to spawn freeze commit worker"
+        })?;
+        // Wait 30 ms while frozen: commit worker MUST stay blocked.
+        // SAFETY: short relative sleep.
+        unsafe { crate::ke::wait::wait(None, Some(-300_000)) };
+        let done_while_frozen = COMMIT_DONE.load(Ordering::Acquire);
+        let thaw_st = zw::ZwThawTransactions();
+        crate::ke::thread::settle(before_t);
+        let done_after_thaw = COMMIT_DONE.load(Ordering::Acquire);
+        let thaw_extra = zw::ZwThawTransactions();
+        let _ = zw::ZwClose(tx3_h);
+        if done_while_frozen != 0
+            || !nt_success(thaw_st)
+            || done_after_thaw != 1
+            || thaw_extra != nk_ntabi::status::STATUS_NOT_LOCKED
+        {
+            return Err("NtFreezeTransactions / NtThawTransactions did not gate commit");
+        }
+    }
     Ok(())
 }
