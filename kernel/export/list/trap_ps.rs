@@ -7,8 +7,4 @@
 
 use super::super::{Export, NT, State};
 
-trap_list!(
-    PsGetProcessSecurityPort,
-    PsIsCurrentThreadInServerSilo,
-    PsUpdateComponentPower,
-);
+trap_list!(PsGetProcessSecurityPort,);

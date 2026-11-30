@@ -444,7 +444,7 @@ unsafe fn ask(
         (*request).RequestorMode = KERNEL_MODE;
         (*request).UserEvent = &raw mut event;
         (*request).UserIosb = &raw mut iosb;
-        (*request).Thread = ke::thread::current().cast();
+        irp::bind_current_thread(request);
         let location = irp::next_location(request);
         (*location).MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
         (*location).MinorFunction = IRP_MN_MOUNT_VOLUME;

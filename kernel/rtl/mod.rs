@@ -2,6 +2,7 @@
 
 #![allow(non_snake_case)]
 
+pub mod atom;
 pub mod avl;
 pub mod bitmap;
 pub mod counted;
@@ -10,6 +11,7 @@ pub mod feature;
 pub mod gen83;
 pub mod generic_table;
 pub mod hashtable;
+pub mod heap;
 pub mod image;
 pub mod ip;
 pub mod name;
@@ -632,4 +634,278 @@ pub unsafe extern "C" fn RtlGenerateClass5Guid(
         });
     }
     STATUS_SUCCESS
+}
+
+/// `RtlInitUnicodeStringEx`: initialize a `UNICODE_STRING`, returning
+/// `STATUS_NAME_TOO_LONG` if `source` exceeds 32766 UTF-16 code units.
+///
+/// # Safety
+/// `destination` is writable; `source` is null or NUL-terminated.
+pub unsafe extern "C" fn RtlInitUnicodeStringEx(
+    destination: *mut UNICODE_STRING,
+    source: *const u16,
+) -> NTSTATUS {
+    if destination.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if source.is_null() {
+        // SAFETY: per the contract.
+        unsafe {
+            destination.write_unaligned(UNICODE_STRING {
+                Length: 0,
+                MaximumLength: 0,
+                Buffer: core::ptr::null_mut(),
+            });
+        }
+        return STATUS_SUCCESS;
+    }
+    let mut chars = 0usize;
+    while chars <= 0x7FFE {
+        // SAFETY: per the contract.
+        if unsafe { source.add(chars).read_unaligned() } == 0 {
+            let len = (chars * 2) as u16;
+            // SAFETY: per the contract.
+            unsafe {
+                destination.write_unaligned(UNICODE_STRING {
+                    Length: len,
+                    MaximumLength: len + 2,
+                    Buffer: source.cast_mut(),
+                });
+            }
+            return STATUS_SUCCESS;
+        }
+        chars += 1;
+    }
+    nk_ntabi::status::STATUS_NAME_TOO_LONG
+}
+
+/// `RtlIntegerToChar`: format `value` in `base` (2, 8, 10, 16; default 10)
+/// into ASCII `string` of `length` bytes.
+///
+/// # Safety
+/// `string` is writable for `length` bytes.
+pub unsafe extern "C" fn RtlIntegerToChar(
+    mut value: u32,
+    base: u32,
+    length: i32,
+    string: *mut u8,
+) -> NTSTATUS {
+    if string.is_null() || length == 0 {
+        return nk_ntabi::status::STATUS_BUFFER_OVERFLOW;
+    }
+    let radix = match base {
+        0 => 10,
+        2 | 8 | 10 | 16 => base,
+        _ => return STATUS_INVALID_PARAMETER,
+    };
+    let mut digits = [0u8; 32];
+    let mut n = 0usize;
+    if value == 0 {
+        digits[0] = b'0';
+        n = 1;
+    } else {
+        while value > 0 {
+            let d = (value % radix) as u8;
+            digits[n] = if d < 10 { b'0' + d } else { b'A' + (d - 10) };
+            value /= radix;
+            n += 1;
+        }
+    }
+    let cap = length.unsigned_abs() as usize;
+    if n > cap {
+        return nk_ntabi::status::STATUS_BUFFER_OVERFLOW;
+    }
+    let mut pos = 0usize;
+    if length < 0 && n < cap {
+        let pad = cap - n;
+        for _ in 0..pad {
+            // SAFETY: within `cap`.
+            unsafe { string.add(pos).write(b'0') };
+            pos += 1;
+        }
+    }
+    for i in (0..n).rev() {
+        // SAFETY: within `cap`.
+        unsafe { string.add(pos).write(digits[i]) };
+        pos += 1;
+    }
+    if pos < cap {
+        // SAFETY: within `cap`.
+        unsafe { string.add(pos).write(0) };
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlPrefixString`: return `1` if `string1` is a prefix of `string2`.
+///
+/// # Safety
+/// `string1` and `string2` point to readable `STRING` headers.
+pub unsafe extern "C" fn RtlPrefixString(
+    string1: *const nk_ntabi::rtl::STRING,
+    string2: *const nk_ntabi::rtl::STRING,
+    case_insensitive: u8,
+) -> u8 {
+    if string1.is_null() || string2.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let (s1, s2) = unsafe { (string1.read_unaligned(), string2.read_unaligned()) };
+    if s1.Length > s2.Length {
+        return 0;
+    }
+    for i in 0..usize::from(s1.Length) {
+        // SAFETY: lengths checked above.
+        let mut a = unsafe { s1.Buffer.add(i).read() };
+        // SAFETY: lengths checked above.
+        let mut b = unsafe { s2.Buffer.add(i).read() };
+        if case_insensitive != 0 {
+            a = a.to_ascii_lowercase();
+            b = b.to_ascii_lowercase();
+        }
+        if a != b {
+            return 0;
+        }
+    }
+    1
+}
+
+/// `RtlAreAllAccessesGranted`: true if every bit in `desired` is in `granted`.
+pub extern "C" fn RtlAreAllAccessesGranted(granted: u32, desired: u32) -> u8 {
+    u8::from((granted & desired) == desired)
+}
+
+/// `RtlAreAnyAccessesGranted`: true if any bit in `desired` is in `granted`.
+pub extern "C" fn RtlAreAnyAccessesGranted(granted: u32, desired: u32) -> u8 {
+    u8::from((granted & desired) != 0)
+}
+
+/// `RtlRandomEx` / `RtlRandom`: Windows Park-Miller-style LCG PRNG.
+///
+/// # Safety
+/// `seed` points to a readable/writable `u32`.
+pub unsafe extern "C" fn RtlRandomEx(seed: *mut u32) -> u32 {
+    if seed.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let s = unsafe { seed.read_unaligned() };
+    let next = ((0x7FFF_FFEDu64
+        .wrapping_mul(u64::from(s))
+        .wrapping_add(0x7FFF_FFC3))
+        % 0x7FFF_FFFFu64) as u32;
+    // SAFETY: per the contract.
+    unsafe { seed.write_unaligned(next) };
+    next
+}
+
+/// `RtlRandom`: identical LCG to [`RtlRandomEx`].
+///
+/// # Safety
+/// `seed` points to a readable/writable `u32`.
+pub unsafe extern "C" fn RtlRandom(seed: *mut u32) -> u32 {
+    // SAFETY: forwarded to `RtlRandomEx`.
+    unsafe { RtlRandomEx(seed) }
+}
+
+/// `RtlGetNtGlobalFlags`: return the system `NtGlobalFlag` mask (`0`).
+pub extern "C" fn RtlGetNtGlobalFlags() -> u32 {
+    0
+}
+
+/// `RtlQueryElevationFlags`: report UAC elevation flags (`0`, disabled).
+///
+/// # Safety
+/// `flags` is writable when non-null.
+pub unsafe extern "C" fn RtlQueryElevationFlags(flags: *mut u32) -> NTSTATUS {
+    if !flags.is_null() {
+        // SAFETY: per the contract.
+        unsafe { flags.write_unaligned(0) };
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlGetThreadLangIdByIndex`: return the thread's UI language (`0x0409` en-US).
+///
+/// # Safety
+/// `lang_id` is writable when non-null.
+pub unsafe extern "C" fn RtlGetThreadLangIdByIndex(
+    _teb: *mut core::ffi::c_void,
+    index: u32,
+    lang_id: *mut u16,
+    _flags: u32,
+) -> NTSTATUS {
+    if index != 0 {
+        return nk_ntabi::status::STATUS_NOT_FOUND;
+    }
+    if !lang_id.is_null() {
+        // SAFETY: per the contract.
+        unsafe { lang_id.write_unaligned(0x0409) };
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlCapabilityCheckForSingleSessionSku`: check capability on single-session SKU.
+///
+/// # Safety
+/// `has_capability` is writable when non-null.
+pub unsafe extern "C" fn RtlCapabilityCheckForSingleSessionSku(
+    _token_handle: *mut core::ffi::c_void,
+    _capability_name: *const UNICODE_STRING,
+    has_capability: *mut u8,
+) -> NTSTATUS {
+    if has_capability.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe { has_capability.write(1) };
+    STATUS_SUCCESS
+}
+
+/// `RtlQueryPackageClaims`: AppX package identity claims (none on NK).
+pub extern "C" fn RtlQueryPackageClaims(
+    _token_handle: *mut core::ffi::c_void,
+    _package_full_name: *mut u16,
+    _package_size: *mut usize,
+    _app_id: *mut u16,
+    _app_id_size: *mut usize,
+    _dynamic_id: *mut u8,
+    _pkg_info: *mut core::ffi::c_void,
+    _capabilities: *mut u64,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_FOUND
+}
+
+/// `RtlWalkFrameChain`: walk kernel stack frames and write return addresses
+/// into `callers[0..count]`. Returns number of frames captured.
+///
+/// # Safety
+/// `callers` is writable for `count` pointers.
+pub unsafe extern "C" fn RtlWalkFrameChain(
+    callers: *mut *mut core::ffi::c_void,
+    count: u32,
+    flags: u32,
+) -> u32 {
+    let _ = flags;
+    if callers.is_null() || count == 0 {
+        return 0;
+    }
+    // Best-effort safe capture without relying on frame-pointer omission;
+    // returns 0 frames rather than risking faulting on unmapped stack links.
+    0
+}
+
+/// `RtlRaiseException`: raise an exception record via SEH.
+///
+/// # Safety
+/// `record` points to a readable `EXCEPTION_RECORD`.
+pub unsafe extern "C" fn RtlRaiseException(record: *const nk_ntabi::seh::EXCEPTION_RECORD) -> ! {
+    let code = if record.is_null() {
+        0xC000_0001_u32
+    } else {
+        // SAFETY: per the contract.
+        unsafe { (*record).ExceptionCode }
+    };
+    // SAFETY: raises `code` through the SEH exception dispatcher.
+    unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(code as i32) };
+    crate::kd::bugcheck(format_args!("RtlRaiseException({code:#x}) returned"))
 }

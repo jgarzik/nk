@@ -167,4 +167,6 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         ke::mutex::ExReleaseFastMutexUnsafeAndLeaveCriticalRegion
     ),
     export!(Partial, ke::thread::KeQueryRuntimeThread),
+    export!(Implemented, ke::thread::KeExpandKernelStackAndCallout),
+    export!(Implemented, ke::thread::KeSetKernelStackSwapEnable),
 ];

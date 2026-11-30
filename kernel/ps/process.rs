@@ -1084,19 +1084,20 @@ pub extern "C" fn PsGetCurrentThreadWin32Thread() -> *mut c_void {
     unsafe { PsGetThreadWin32Thread(crate::ke::pcr::current_thread().cast()) }
 }
 
-/// `PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion`: enter a kernel
-/// critical region and return `KTHREAD.Win32Thread` of the current thread.
+/// `PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion`: write the current
+/// thread's `Cid.UniqueProcess` (`HANDLE`) to `*out_process_id`, enter a
+/// kernel critical region, and return `KTHREAD.Win32Thread`.
 ///
 /// # Safety
-/// `out_process` may be null or a writable pointer receiving `EPROCESS`.
+/// `out_process_id` may be null or a writable pointer receiving the process ID.
 pub unsafe extern "C" fn PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion(
-    out_process: *mut *mut c_void,
+    out_process_id: *mut *mut c_void,
 ) -> *mut c_void {
-    crate::ke::mutex::KeEnterCriticalRegion();
-    if !out_process.is_null() {
+    if !out_process_id.is_null() {
         // SAFETY: per the contract.
-        unsafe { out_process.write(PsGetCurrentProcess()) };
+        unsafe { out_process_id.write(PsGetCurrentProcessId()) };
     }
+    crate::ke::mutex::KeEnterCriticalRegion();
     PsGetCurrentThreadWin32Thread()
 }
 
@@ -1225,6 +1226,144 @@ pub unsafe extern "C" fn PsGetProcessInheritedFromUniqueProcessId(
             .read()
     }
 }
+
+/// `PsAcquireProcessExitSynchronization`: acquire process rundown protection so
+/// `process` cannot complete exit teardown while held.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe extern "C" fn PsAcquireProcessExitSynchronization(process: *mut c_void) -> NTSTATUS {
+    if process.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    if unsafe { is_terminating(process.cast()) } {
+        return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
+    }
+    // Pin an object reference until `PsReleaseProcessExitSynchronization`.
+    // SAFETY: per the contract, `process` is a live `PROCESS_TYPE` body.
+    unsafe { crate::ob::object::reference(process.cast()) };
+    STATUS_SUCCESS
+}
+
+/// `PsReleaseProcessExitSynchronization`: release rundown protection acquired
+/// by [`PsAcquireProcessExitSynchronization`].
+///
+/// # Safety
+/// `process` matches a prior successful [`PsAcquireProcessExitSynchronization`].
+pub unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mut c_void) {
+    if !process.is_null() {
+        // SAFETY: balances `reference` taken in `PsAcquireProcessExitSynchronization`.
+        unsafe { crate::ob::object::dereference(process.cast()) };
+    }
+}
+
+/// `PsResumeProcess`: resume a suspended process.
+pub extern "C" fn PsResumeProcess(_process: *mut c_void) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+/// `PsEnterPriorityRegion`: enter a priority-boosted critical region.
+pub extern "C" fn PsEnterPriorityRegion() {
+    crate::ke::mutex::KeEnterCriticalRegion();
+}
+
+/// `PsLeavePriorityRegion`: leave a priority-boosted critical region.
+pub extern "C" fn PsLeavePriorityRegion() {
+    crate::ke::mutex::KeLeaveCriticalRegion();
+}
+
+/// `PsGetProcessDebugPort`: return debug port of `process` (null; no user-mode
+/// debug object attached).
+pub extern "C" fn PsGetProcessDebugPort(_process: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+/// `PsGetProcessPriorityClass`: return process priority class (`2` = Normal).
+pub extern "C" fn PsGetProcessPriorityClass(_process: *mut c_void) -> u8 {
+    2
+}
+
+/// `PsSetProcessPriorityClass`: set process priority class (accepted no-op).
+pub extern "C" fn PsSetProcessPriorityClass(_process: *mut c_void, _priority_class: u8) {}
+
+/// `PsSetProcessPriorityByClass`: apply priority class mode (accepted no-op).
+pub extern "C" fn PsSetProcessPriorityByClass(_process: *mut c_void, _mode: u32) {}
+
+/// `PsGetThreadFreezeCount`: return thread freeze count (`0`).
+pub extern "C" fn PsGetThreadFreezeCount(_thread: *mut c_void) -> u32 {
+    0
+}
+
+/// `PsIsThreadImpersonating`: return nonzero if `thread` has an active
+/// impersonation token.
+///
+/// # Safety
+/// `thread` is null or a live `ETHREAD`.
+pub unsafe extern "C" fn PsIsThreadImpersonating(thread: *mut c_void) -> u8 {
+    if thread.is_null() {
+        return 0;
+    }
+    let mut copy_on_open = 0u8;
+    let mut effective_only = 0u8;
+    let mut level = 0u32;
+    // SAFETY: per the contract.
+    let tok = unsafe {
+        crate::se::impersonate::PsReferenceImpersonationToken(
+            thread,
+            &raw mut copy_on_open,
+            &raw mut effective_only,
+            &raw mut level,
+        )
+    };
+    if tok.is_null() {
+        0
+    } else {
+        // SAFETY: balances `PsReferenceImpersonationToken`.
+        unsafe { crate::ob::object::dereference(tok.cast()) };
+        1
+    }
+}
+
+/// `PsReferenceKernelStack`: pin `thread`'s kernel stack (no-op; NK never swaps stacks).
+pub extern "C" fn PsReferenceKernelStack(_thread: *mut c_void) {}
+
+/// `PsDereferenceKernelStack`: unpin `thread`'s kernel stack (no-op).
+pub extern "C" fn PsDereferenceKernelStack(_thread: *mut c_void) {}
+
+/// `PsChargeProcessWakeCounter`: charge power wake attribution (no-op).
+pub extern "C" fn PsChargeProcessWakeCounter(
+    _process: *mut c_void,
+    _reason: u32,
+    _count: u32,
+    _owner: *mut c_void,
+) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+/// `PsReleaseProcessWakeCounter`: release power wake attribution (no-op).
+pub extern "C" fn PsReleaseProcessWakeCounter(
+    _process: *mut c_void,
+    _reason: u32,
+    _owner: *mut c_void,
+) {
+}
+
+/// `PsSetProcessFaultInformation`: record process fault flags (accepted no-op).
+pub extern "C" fn PsSetProcessFaultInformation(
+    _process: *mut c_void,
+    _flags: *const u32,
+) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+/// `PsIsCurrentThreadInServerSilo`: NK runs no server silos; returns `0`.
+pub extern "C" fn PsIsCurrentThreadInServerSilo() -> u8 {
+    0
+}
+
+/// `PsUpdateComponentPower`: power accounting hint (no-op).
+pub extern "C" fn PsUpdateComponentPower(_process: *mut c_void, _component: u32, _delta: u64) {}
 
 /// `PsGetProcessSequenceNumber`: monotonic process sequence number.
 ///

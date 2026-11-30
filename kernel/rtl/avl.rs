@@ -273,6 +273,40 @@ pub unsafe extern "system" fn RtlLookupElementGenericTableFullAvl(
     }
 }
 
+/// [`RtlEnumerateGenericTableAvl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictableavl):
+/// stateful in-order enumeration of `table` using `OrderedPointer`.
+///
+/// # Safety
+/// `table` was initialized with [`RtlInitializeGenericTableAvl`].
+pub unsafe extern "system" fn RtlEnumerateGenericTableAvl(
+    table: *mut RTL_AVL_TABLE,
+    restart: u8,
+) -> *mut c_void {
+    if table.is_null() {
+        return null_mut();
+    }
+    let tree = Table(table);
+    let head = tree.head();
+    // SAFETY: per the contract.
+    unsafe {
+        if (*table).NumberGenericTableElements == 0 {
+            (*table).OrderedPointer = null_mut();
+            return null_mut();
+        }
+        let next = if restart != 0 || (*table).OrderedPointer.is_null() {
+            avl::first(&tree, head)
+        } else {
+            avl::next(&tree, head, (*table).OrderedPointer as usize)
+        };
+        (*table).OrderedPointer = next as *mut c_void;
+        if next == 0 {
+            null_mut()
+        } else {
+            (next + HEADER) as *mut c_void
+        }
+    }
+}
+
 /// [`RtlEnumerateGenericTableLikeADirectory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictablelikeadirectory):
 /// in-order enumeration supporting deletion-tolerant resumption via
 /// `restart_key`, `delete_count`, `buffer`, and optional `match_function`.

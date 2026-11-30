@@ -299,9 +299,18 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             }
         }
         SYSTEM_CODEINTEGRITY_INFORMATION_CLASS => {
-            // `ci.dll` is absent; `ntoskrnl` (`0x1407022e4`) returns
-            // `STATUS_UNSUCCESSFUL` with zero reported length.
-            (STATUS_UNSUCCESSFUL, 0)
+            if length != 8 {
+                (STATUS_INFO_LENGTH_MISMATCH, 8)
+            } else {
+                // Report `SYSTEM_CODEINTEGRITY_INFORMATION { Length: 8, CodeIntegrityOptions: 0 }`:
+                // `win32kbase!Win32kBaseDriverEntry` requires `NT_SUCCESS` from class 103.
+                // SAFETY: per the contract; length is 8 bytes.
+                unsafe {
+                    buffer.cast::<u32>().write_unaligned(8);
+                    buffer.add(4).cast::<u32>().write_unaligned(0);
+                }
+                (STATUS_SUCCESS, 8)
+            }
         }
         // `SystemProcessorBrandString` (105): NUL-terminated ASCII processor
         // brand string queried by `acpi.sys` once `CentralProcessor\0` exists.
@@ -530,8 +539,8 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             unsafe { buffer.write_bytes(0, 24) };
         }),
         // `SystemBadPageInformation` / `SystemVhdBootInformation` / `SystemPhysicalMemoryInformation`
-        // (133, 138, 195): not present on NK; `smss.exe` handles `STATUS_NOT_SUPPORTED`.
-        133 | 138 | 195 => (STATUS_NOT_SUPPORTED, 0),
+        // / `SystemSessionPoolTagInformation` (66, 67, 133, 138, 195): not present on NK.
+        66 | 67 | 133 | 138 | 195 => (STATUS_NOT_SUPPORTED, 0),
         c if c >= MAX_SYSTEM_INFO_CLASS => return STATUS_INVALID_INFO_CLASS,
         other => kd::bugcheck(format_args!(
             "NtQuerySystemInformation: NK does not implement information class {other}"

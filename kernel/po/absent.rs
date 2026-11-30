@@ -120,3 +120,39 @@ pub extern "C" fn TtmNotifyDeviceDeparture(
 ) -> nk_ntabi::status::NTSTATUS {
     nk_ntabi::status::STATUS_SUCCESS
 }
+
+/// `TtmNotifyDeviceInput`: Terminal Timeout Manager user-input notification (no-op).
+#[allow(non_snake_case)]
+pub extern "C" fn TtmNotifyDeviceInput(_device_type: u32) {}
+
+/// `PoLatencySensitivityHint`: scheduler latency-sensitivity hint (no-op).
+#[allow(non_snake_case)]
+pub extern "C" fn PoLatencySensitivityHint(_hint: u32) {}
+
+/// `PoRequestShutdownEvent`: obtain a notification event signaled on system shutdown.
+///
+/// # Safety
+/// `event` is null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn PoRequestShutdownEvent(
+    event: *mut *mut c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    if !event.is_null() {
+        let Some(body) = crate::ob::object::create(
+            &crate::ob::object::EVENT_TYPE,
+            size_of::<nk_ntabi::ke::KEVENT>(),
+        ) else {
+            return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+        };
+        // SAFETY: freshly created `KEVENT`.
+        unsafe {
+            crate::ke::wait::KeInitializeEvent(body.cast(), 0 /* NotificationEvent */, 0);
+            event.write_unaligned(body.cast());
+        }
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `PoSetUserPresent`: notify power manager of interactive user presence (no-op).
+#[allow(non_snake_case)]
+pub extern "C" fn PoSetUserPresent(_session_id: u32) {}

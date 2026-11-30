@@ -277,6 +277,15 @@ fn apc_of(entry: *mut LIST_ENTRY) -> *mut KAPC {
         .cast()
 }
 
+/// Read `thread`'s current `ApcStateIndex` (`0` = original, `1` = attached).
+///
+/// # Safety
+/// `thread` is a live thread.
+pub unsafe fn current_environment(thread: *mut thread::Thread) -> u8 {
+    // SAFETY: per the contract.
+    unsafe { thread::object_field::<u8>(thread, APC_STATE_INDEX).read() }
+}
+
 /// Start a new thread's APC states off empty, and let APCs be queued
 /// to it. Once, as the thread is made.
 ///

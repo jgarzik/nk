@@ -170,10 +170,24 @@ pub extern "C" fn PsGetJobServerSilo(_job: *mut c_void) -> *mut c_void {
 static PROPERTIES: SpinLock<alloc::vec::Vec<(usize, usize, usize)>> =
     SpinLock::new(Rank::ObjectProperties, alloc::vec::Vec::new());
 
-/// Remove all properties attached to `object_addr` when the object is deleted.
+/// Remove all properties attached to `object_addr` when the object is deleted,
+/// releasing the OB reference held on each stored property value.
 pub fn clear_properties(object_addr: usize) {
-    let mut props = PROPERTIES.lock();
-    props.retain(|&(obj, _, _)| obj != object_addr);
+    loop {
+        let removed = {
+            let mut props = PROPERTIES.lock();
+            props
+                .iter()
+                .position(|&(obj, _, _)| obj == object_addr)
+                .map(|pos| props.swap_remove(pos).2)
+        };
+        let Some(val) = removed else { break };
+        if val != 0 {
+            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(val);
+            // SAFETY: `set_property` took an OB reference when storing `val`.
+            unsafe { object::dereference(ptr) };
+        }
+    }
 }
 
 fn get_property(object: *mut c_void, key: *const c_void) -> *mut c_void {
@@ -186,7 +200,12 @@ fn get_property(object: *mut c_void, key: *const c_void) -> *mut c_void {
         .iter()
         .find(|&&(o, key_id, _)| o == obj && key_id == k)
         .map_or(core::ptr::null_mut(), |&(_, _, val)| {
-            core::ptr::with_exposed_provenance_mut(val)
+            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(val);
+            // SAFETY: Windows `PsGet{Thread,Job}Property` takes an OB reference
+            // under the property lock before returning; the caller releases it
+            // via `ObDereferenceObject`.
+            unsafe { object::reference(ptr) };
+            ptr.cast()
         })
 }
 
@@ -195,21 +214,33 @@ fn set_property(object: *mut c_void, key: *const c_void, value: *mut c_void) -> 
         return STATUS_INVALID_PARAMETER;
     }
     let (obj, k, v) = (object.addr(), key.addr(), value.addr());
-    let mut props = PROPERTIES.lock();
     if v == 0 {
-        props.retain(|&(o, key_id, _)| !(o == obj && key_id == k));
+        let removed = {
+            let mut props = PROPERTIES.lock();
+            props
+                .iter()
+                .position(|&(o, key_id, _)| o == obj && key_id == k)
+                .map(|pos| props.swap_remove(pos).2)
+        };
+        if let Some(old) = removed
+            && old != 0
+        {
+            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(old);
+            // SAFETY: releasing the OB reference taken on insertion.
+            unsafe { object::dereference(ptr) };
+        }
         return STATUS_SUCCESS;
     }
-    if let Some(slot) = props
-        .iter_mut()
-        .find(|&&mut (o, key_id, _)| o == obj && key_id == k)
-    {
-        slot.2 = v;
-        return STATUS_SUCCESS;
+    let mut props = PROPERTIES.lock();
+    if props.iter().any(|&(o, key_id, _)| o == obj && key_id == k) {
+        return STATUS_OBJECT_NAME_COLLISION;
     }
     if props.try_reserve(1).is_err() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    // SAFETY: `PsSet{Thread,Job}Property` stores an OB-managed object and holds
+    // a reference until removed or the owning thread/job is deleted.
+    unsafe { object::reference(value.cast()) };
     props.push((obj, k, v));
     STATUS_SUCCESS
 }

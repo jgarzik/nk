@@ -130,6 +130,44 @@ fn unmap_session_page(pdpt: u64, va: u64) {
         .store(0, Ordering::Release);
 }
 
+/// Whether `va` lies inside the per-session mapped-view range.
+#[inline]
+pub fn is_session_va(va: u64) -> bool {
+    (SESSION_VIEW_BASE..SESSION_VIEW_END).contains(&va)
+}
+
+/// Resolve a kernel-mode page fault inside per-session space when the
+/// underlying section page has already been committed (e.g. via a user-mode
+/// `NtAllocateVirtualMemory(MEM_COMMIT)` on a shared `SEC_RESERVE` section).
+pub fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
+    if user_mode || !is_session_va(va) {
+        return None;
+    }
+    let sess = crate::ps::session::current_session();
+    if sess.is_null() {
+        return None;
+    }
+    let page_va = va & !(PAGE_SIZE as u64 - 1);
+    // SAFETY: `sess` is a permanent `Session` record.
+    let pdpt = unsafe { (*sess).pdpt };
+    // SAFETY: `sess` is a permanent `Session` record.
+    let mut views = unsafe { (*sess).views.lock() };
+    let entry = views
+        .mappings
+        .iter_mut()
+        .find(|v| page_va >= v.base && page_va < v.base + (v.pages * PAGE_SIZE) as u64)?;
+    let page_idx = ((page_va - entry.base) / PAGE_SIZE as u64) as usize;
+    let sec_page = entry.first_page + page_idx as u64;
+    // SAFETY: `entry.section` pins the section object.
+    let pa = unsafe { view::section_committed_frame(entry.section.body(), sec_page) }?;
+    if map_session_page(pdpt, page_va, pa, Prot::RW).is_err() {
+        return Some(Err(STATUS_INSUFFICIENT_RESOURCES));
+    }
+    entry.committed[page_idx] = true;
+    arch::flush_tlb_page(page_va);
+    Some(Ok(()))
+}
+
 /// [`MmMapViewInSessionSpaceEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmmapviewinsessionspaceex):
 /// map a section object into the calling process's session address space.
 ///

@@ -1159,6 +1159,29 @@ register_services! {
     unsafe Implemented, NtQueryDefaultUILanguage => crate::ps::info::NtQueryDefaultUILanguage, ZwQueryDefaultUILanguage(
         language_id: *mut u16,
     );
+    safe Implemented, NtSetDefaultLocale => crate::ps::info::NtSetDefaultLocale, ZwSetDefaultLocale(
+        user_profile: u8,
+        default_locale_id: u32,
+    );
+    safe Implemented, NtSetDefaultUILanguage => crate::ps::info::NtSetDefaultUILanguage, ZwSetDefaultUILanguage(
+        language_id: u16,
+    );
+    unsafe Implemented, NtAllocateReserveObject => crate::ps::info::NtAllocateReserveObject, ZwAllocateReserveObject(
+        memory_reserve_handle: *mut *mut c_void,
+        object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+        reserve_type: u32,
+    );
+    unsafe Implemented, NtSecureConnectPort => crate::alpc::NtSecureConnectPort, ZwSecureConnectPort(
+        port_handle: *mut *mut c_void,
+        port_name: *const UNICODE_STRING,
+        security_qos: *const nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE,
+        client_view: *mut nk_ntabi::alpc::PORT_VIEW,
+        required_server_sid: *mut c_void,
+        server_view: *mut nk_ntabi::alpc::REMOTE_PORT_VIEW,
+        max_message_length: *mut u32,
+        connection_information: *mut c_void,
+        connection_information_length: *mut u32,
+    );
     unsafe Implemented, NtQueryInstallUILanguage => crate::ps::info::NtQueryInstallUILanguage, ZwQueryInstallUILanguage(
         language_id: *mut u16,
     );

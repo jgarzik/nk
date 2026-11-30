@@ -102,6 +102,16 @@ def user_fixture(name, arch="x86_64"):
     return None
 
 
+def kernel_fixture(name, arch="x86_64"):
+    """Path to any driver/kernel fixture by `name` in the fixture cache."""
+    manifest = tomllib.loads((ROOT / "fixtures" / "manifest.toml").read_text())["fixture"]
+    for fx in manifest:
+        if fx.get("kind") is None and fx["name"] == name and fx["arch"] == arch:
+            path = FIXTURES / fx["file"]
+            return path if path.exists() else None
+    return None
+
+
 def hive():
     """(path, missing file name or None) of the registry hive fixture: the
     one fixture of kind "hive", the same for every architecture."""

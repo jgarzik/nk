@@ -61,6 +61,51 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         "LpcPortObjectType",
         ob::object::LpcPortObjectType
     ),
+    export_variable!(
+        Implemented,
+        "ExWindowStationObjectType",
+        ob::object::ExWindowStationObjectType
+    ),
+    export_variable!(
+        Implemented,
+        "ExDesktopObjectType",
+        ob::object::ExDesktopObjectType
+    ),
+    export_variable!(
+        Implemented,
+        "ExCompositionObjectType",
+        ob::object::ExCompositionObjectType
+    ),
+    export_variable!(
+        Implemented,
+        "ExRawInputManagerObjectType",
+        ob::object::ExRawInputManagerObjectType
+    ),
+    export_variable!(
+        Implemented,
+        "ExCoreMessagingObjectType",
+        ob::object::ExCoreMessagingObjectType
+    ),
+    export_variable!(
+        Implemented,
+        "ExActivationObjectType",
+        ob::object::ExActivationObjectType
+    ),
+    export_variable!(
+        Implemented,
+        "ExTimerObjectType",
+        ob::object::ExTimerObjectType
+    ),
+    export_variable!(
+        Implemented,
+        "IoDriverObjectType",
+        ob::object::IoDriverObjectType
+    ),
+    export_variable!(
+        Implemented,
+        "SeTokenObjectType",
+        ob::object::SeTokenObjectType
+    ),
     export!(Implemented, ob::object::ObReferenceObjectByPointer),
     export!(Partial, ob::event::ZwWaitForSingleObject),
     export!(Implemented, crate::svc::zw::ZwWaitForMultipleObjects),
@@ -78,5 +123,16 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ob::event::IoCreateNotificationEvent),
     export!(Partial, ob::object::ObCheckObjectAccess),
     export!(Implemented, ob::object::ObDeleteCapturedInsertInfo),
+    export!(Implemented, ob::object::ObReferenceObjectSafe),
     export!(Partial, ob::object::ObDuplicateObject),
+    export!(Partial, ob::object::ObAssignSecurity),
+    export!(Partial, ob::object::ObCheckCreateObjectAccess),
+    export!(Implemented, ob::object::ObQueryNameInfo),
+    export!(Implemented, ob::object::ObSetHandleAttributes),
+    export!(Implemented, ob::object::ObSetSecurityDescriptorInfo),
+    export!(Partial, ob::object::ObWaitForSingleObject),
+    export!(Implemented, ob::object::ObWaitForMultipleObjects),
+    export!(Implemented, crate::svc::zw::ZwOpenDirectoryObject),
+    export!(Partial, crate::svc::zw::ZwQueryObject),
+    export!(Implemented, crate::svc::zw::ZwResetEvent),
 ];

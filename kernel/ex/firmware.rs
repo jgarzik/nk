@@ -10,7 +10,9 @@ use nk_ex::firmware::{Changed, Provider, Providers};
 use nk_ntabi::status::*;
 use nk_ntabi::sysinfo::{
     SYSTEM_ENTROPY_INTERRUPT_TIMING_INFORMATION_CLASS, SYSTEM_ENTROPY_TIMING_INFORMATION,
-    SYSTEM_FIRMWARE_TABLE_HANDLER, SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS,
+    SYSTEM_FIRMWARE_TABLE_HANDLER, SYSTEM_GDI_DRIVER_INFORMATION,
+    SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS,
+    SYSTEM_THREAD_CID_PRIORITY_INFORMATION,
 };
 
 /// The firmware table providers drivers have registered.
@@ -83,10 +85,104 @@ pub unsafe extern "C" fn NtSetSystemInformation(
     }
     // `SystemCrashDumpStateInformation` (34): `smss.exe` reports paging-file
     // crash-dump readiness; NK does not write crash dumps.
-    // `SystemConsoleInformation` (132 / `0x84`): `kernelbase!ConsoleAllocate`
-    // asks to demand-load `condrv.sys`; console host is Phase 10.
-    if class == 34 || class == 132 {
+    if class == 34 {
         return STATUS_NOT_SUPPORTED;
+    }
+    // `SystemLoadGdiDriverInformation` (26 / `0x1A`) and
+    // `SystemLoadGdiDriverInSystemSpace` (54 / `0x36`): load a GDI / Win32k
+    // helper image (`hidparse.sys`, `cdd.dll`, etc.) and fill in its base,
+    // section handle, entry point, export directory, and image size.
+    if class == 26 || class == 54 {
+        if information.is_null() || length as usize != size_of::<SYSTEM_GDI_DRIVER_INFORMATION>() {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        // SAFETY: per the contract; `information` points to `SYSTEM_GDI_DRIVER_INFORMATION`.
+        let info = unsafe { &mut *information.cast::<SYSTEM_GDI_DRIVER_INFORMATION>() };
+        let mut section: *mut c_void = core::ptr::null_mut();
+        let mut base: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `info.DriverName` is a valid kernel `UNICODE_STRING`.
+        let st = unsafe {
+            crate::mm::MmLoadSystemImage(
+                &raw const info.DriverName,
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                &raw mut section,
+                &raw mut base,
+            )
+        };
+        if !base.is_null() && (nt_success(st) || st == STATUS_IMAGE_ALREADY_LOADED) {
+            info.ImageAddress = base;
+            info.SectionPointer = section;
+            if let Some(module) =
+                crate::ldr::module_containing(base as u64).filter(|m| m.base == base as u64)
+            {
+                // SAFETY: `module` is loaded in system space.
+                let image = unsafe { crate::ldr::view(&module) };
+                if let Ok(headers) = nk_pe::image_headers(image)
+                    && headers.entry_rva != 0
+                {
+                    info.EntryPoint = core::ptr::with_exposed_provenance_mut(
+                        (module.base + u64::from(headers.entry_rva)) as usize,
+                    );
+                }
+                if module.exports.rva != 0 && module.exports.size != 0 {
+                    info.ExportSectionPointer = core::ptr::with_exposed_provenance_mut(
+                        (module.base + u64::from(module.exports.rva)) as usize,
+                    );
+                }
+                info.ImageLength = module.size as u32;
+            }
+        }
+        return st;
+    }
+    // `SystemUnloadGdiDriverInformation` (27 / `0x1B`): unload an image loaded
+    // via class 26 / 54.
+    if class == 27 {
+        if information.is_null() || length as usize != size_of::<*mut c_void>() {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        // SAFETY: per the contract; `information` holds a `SectionPointer`.
+        let section = unsafe { information.cast::<*mut c_void>().read_unaligned() };
+        // SAFETY: `section` came from class 26 / 54 (or is null).
+        return unsafe { crate::mm::MmUnloadSystemImage(section) };
+    }
+    // `SystemThreadPriorityClientIdInformation` (82 / `0x52`): set a thread's
+    // base priority by `CLIENT_ID` (used by `win32kbase`/`win32kfull` for
+    // RIT/DWM threads).
+    if class == 82 {
+        if information.is_null()
+            || length as usize != size_of::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>()
+        {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        // SAFETY: per the contract.
+        let req = unsafe {
+            information
+                .cast::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>()
+                .read_unaligned()
+        };
+        let mut thread_ptr: *mut c_void = core::ptr::null_mut();
+        // SAFETY: local output pointer.
+        let st = unsafe {
+            crate::ps::cid::PsLookupThreadByThreadId(req.ClientId.UniqueThread, &raw mut thread_ptr)
+        };
+        if nt_success(st) && !thread_ptr.is_null() {
+            // SAFETY: `thread_ptr` is a referenced `ETHREAD`.
+            unsafe {
+                crate::ke::thread::KeSetPriorityThread(thread_ptr.cast(), req.Priority);
+                object::dereference(thread_ptr.cast());
+            }
+        }
+        return st;
+    }
+    // `SystemConsoleInformation` (132 / `0x84`): `kernelbase!ConsoleAllocate`
+    // requests that `condrv.sys` be demand-loaded if not already running.
+    if class == 132 {
+        return crate::io::driver::load_demand_service(
+            "ConDrv",
+            "\\SystemRoot\\System32\\drivers\\condrv.sys",
+        );
     }
     if class != SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS {
         crate::kd::bugcheck(format_args!(

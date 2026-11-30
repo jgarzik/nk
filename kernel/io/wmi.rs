@@ -12,7 +12,7 @@
 use super::{device, irp};
 use crate::ex::work::ExQueueWorkItem;
 use crate::ke::seh::Guard;
-use crate::ke::{Rank, SpinLock, pcr, wait};
+use crate::ke::{Rank, SpinLock, wait};
 use crate::mm::pool;
 use crate::ob::object::ObRef;
 use crate::{kd, ob};
@@ -216,7 +216,7 @@ unsafe fn send(
         (*request).CurrentLocation -= 1;
         (*request).CurrentStackLocation = (*request).CurrentStackLocation.sub(1);
         (*request).SystemBuffer = buffer.cast();
-        (*request).Thread = pcr::current_thread().cast();
+        irp::bind_current_thread(request);
         (*request).IoStatus.Status = STATUS_NOT_SUPPORTED;
         let location = irp::next_location(request);
         (*location).MajorFunction = IRP_MJ_SYSTEM_CONTROL;
@@ -414,6 +414,37 @@ pub unsafe extern "C" fn IoWMIOpenBlock(
 /// registered. Callable at `DISPATCH_LEVEL`.
 pub extern "C" fn IoWMIDeviceObjectToProviderId(device: *mut DEVICE_OBJECT) -> u32 {
     WMI.lock().provider_id(device.addr())
+}
+
+/// `IoWMIHandleToInstanceName`: WMI handle instance-name lookup (not implemented
+/// for absent WMI data blocks; returns `STATUS_WMI_INSTANCE_NOT_FOUND`).
+pub extern "C" fn IoWMIHandleToInstanceName(
+    _data_block_object: *mut c_void,
+    _device_handle: *mut c_void,
+    _instance_name: *mut nk_ntabi::io::UNICODE_STRING,
+) -> NTSTATUS {
+    STATUS_WMI_INSTANCE_NOT_FOUND
+}
+
+/// `IoWMIQuerySingleInstance`: query a single WMI instance (returns
+/// `STATUS_WMI_INSTANCE_NOT_FOUND`).
+pub extern "C" fn IoWMIQuerySingleInstance(
+    _data_block_object: *mut c_void,
+    _instance_name: *const nk_ntabi::io::UNICODE_STRING,
+    _in_out_buffer_size: *mut u32,
+    _out_buffer: *mut c_void,
+) -> NTSTATUS {
+    STATUS_WMI_INSTANCE_NOT_FOUND
+}
+
+/// `IoWMIQueryAllData`: query all instances of a WMI data block (returns
+/// `STATUS_WMI_INSTANCE_NOT_FOUND`).
+pub extern "C" fn IoWMIQueryAllData(
+    _data_block_object: *mut c_void,
+    _in_out_buffer_size: *mut u32,
+    _out_buffer: *mut c_void,
+) -> NTSTATUS {
+    STATUS_WMI_INSTANCE_NOT_FOUND
 }
 
 /// [`IoWMIWriteEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiwriteevent):

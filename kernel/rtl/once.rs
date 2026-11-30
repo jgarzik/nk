@@ -118,6 +118,108 @@ pub unsafe extern "C" fn RtlRunOnceExecuteOnce(
     }
 }
 
+const RTL_RUN_ONCE_CHECK_ONLY: u32 = 0x0000_0001;
+const RTL_RUN_ONCE_ASYNC: u32 = 0x0000_0002;
+const RTL_RUN_ONCE_INIT_FAILED: u32 = 0x0000_0004;
+
+/// [`RtlRunOnceBeginInitialize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrunoncebegininitialize):
+/// begin one-time initialization. Returns `STATUS_PENDING` if the caller must
+/// initialize and call [`RtlRunOnceComplete`], `STATUS_SUCCESS` if already
+/// initialized, or `STATUS_UNSUCCESSFUL` for `RTL_RUN_ONCE_CHECK_ONLY` when
+/// uninitialized.
+///
+/// # Safety
+/// `run_once` points to an initialized `RTL_RUN_ONCE`; `context` is null or writable.
+pub unsafe extern "C" fn RtlRunOnceBeginInitialize(
+    run_once: *mut usize,
+    flags: u32,
+    context: *mut *mut c_void,
+) -> NTSTATUS {
+    if run_once.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let word = unsafe { word(run_once) };
+    let check_only = (flags & RTL_RUN_ONCE_CHECK_ONLY) != 0;
+    let async_init = (flags & RTL_RUN_ONCE_ASYNC) != 0;
+    loop {
+        match once::begin(word.load(Ordering::Acquire)) {
+            Begin::Done(left) => {
+                if !context.is_null() {
+                    // SAFETY: per the contract.
+                    unsafe {
+                        context.write_unaligned(core::ptr::with_exposed_provenance_mut(left))
+                    };
+                }
+                return STATUS_SUCCESS;
+            }
+            Begin::Wait => {
+                if check_only {
+                    return STATUS_UNSUCCESSFUL;
+                }
+                if async_init {
+                    return STATUS_PENDING;
+                }
+                // SAFETY: called at passive/APC level during `RtlRunOnceBeginInitialize`.
+                unsafe { wait::wait(None, Some(-10_000)) };
+            }
+            Begin::Run => {
+                if check_only {
+                    return STATUS_UNSUCCESSFUL;
+                }
+                if async_init {
+                    return STATUS_PENDING;
+                }
+                if word
+                    .compare_exchange(
+                        once::NEW,
+                        once::RUNNING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return STATUS_PENDING;
+                }
+            }
+        }
+    }
+}
+
+/// [`RtlRunOnceComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrunoncecomplete):
+/// finish one-time initialization started by [`RtlRunOnceBeginInitialize`].
+///
+/// # Safety
+/// `run_once` points to an `RTL_RUN_ONCE` currently in the pending state.
+pub unsafe extern "C" fn RtlRunOnceComplete(
+    run_once: *mut usize,
+    flags: u32,
+    context: *mut c_void,
+) -> NTSTATUS {
+    if run_once.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let word = unsafe { word(run_once) };
+    if (flags & RTL_RUN_ONCE_INIT_FAILED) != 0 {
+        word.store(once::NEW, Ordering::Release);
+        return STATUS_SUCCESS;
+    }
+    let Some(done) = once::done(context.expose_provenance()) else {
+        return STATUS_INVALID_PARAMETER_2;
+    };
+    if (flags & RTL_RUN_ONCE_ASYNC) != 0 {
+        let cur = word.load(Ordering::Acquire);
+        if let Begin::Done(_) = once::begin(cur) {
+            return STATUS_UNSUCCESSFUL;
+        }
+        word.store(done, Ordering::Release);
+    } else {
+        word.store(done, Ordering::Release);
+    }
+    STATUS_SUCCESS
+}
+
 /// How often the test's routine has run.
 static RUNS: AtomicUsize = AtomicUsize::new(0);
 

@@ -1377,3 +1377,46 @@ url = "https://msdl.microsoft.com/download/symbols/basicrender.sys/C818E6A111000
 sha256 = "0b399c67ff63abab559b28cd0c4590300999796514466ae5d95df2619665269e"
 status = "microsoft-inbox"
 note = "BasicRender.sys 10.0.19041.1, Microsoft Basic Render Driver (WARP)"
+
+# Phase 10: Console driver (condrv.sys) and Win32k kernel subsystem (win32k*.sys).
+# condrv.sys is staged as a boot fixture (57 KiB) and also in System32\drivers;
+# win32k*.sys (7.2 MiB total) are staged onto System32\ by tools/fatdisk.py.
+
+[[fixture]]
+name = "condrv"
+arch = "x86_64"
+file = "condrv.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/condrv.sys/2E6C186F12000/condrv.sys"
+sha256 = "e4ae23eb73bb9f525822dfab09d3ded0e921255467fa1341267b6ae9bcaa01f7"
+status = "microsoft-inbox"
+note = "condrv.sys 10.0.19041.1, Windows Console Driver (\\Device\\ConDrv)"
+
+[[fixture]]
+name = "win32k"
+arch = "x86_64"
+file = "win32k.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/win32k.sys/0014322E9a000/win32k.sys"
+sha256 = "0f34019d08a2a777f7b560796c83bd069f0458a4e1343bd81f98ac15d729ac39"
+status = "microsoft-inbox"
+boot = false
+note = "win32k.sys 10.0.19041.2006, Multi-User Win32 Driver dispatcher"
+
+[[fixture]]
+name = "win32kbase"
+arch = "x86_64"
+file = "win32kbase.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/win32kbase.sys/86359DD62d3000/win32kbase.sys"
+sha256 = "2a8dd90a019242259e130440741419c2021f028d07d39e9764aa613b3b415484"
+status = "microsoft-inbox"
+boot = false
+note = "win32kbase.sys 10.0.19041.2006, Base Win32k Kernel Driver"
+
+[[fixture]]
+name = "win32kfull"
+arch = "x86_64"
+file = "win32kfull.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/win32kfull.sys/8639F8523b5000/win32kfull.sys"
+sha256 = "268726d0255571132849cba3d3fe30c56d640c9fa1669a16fd39afc174259b5d"
+status = "microsoft-inbox"
+boot = false
+note = "win32kfull.sys 10.0.19041.2006, Full/Desktop Win32k Kernel Driver"

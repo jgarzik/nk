@@ -2988,3 +2988,163 @@ pub extern "C" fn NtCompleteConnectPort(port_handle: *mut c_void) -> NTSTATUS {
         Err(st) => st,
     }
 }
+
+/// `NtSecureConnectPort` (9 args): legacy LPC connect with optional server SID
+/// check. Delegates to [`NtConnectPort`].
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtSecureConnectPort(
+    port_handle: *mut *mut c_void,
+    port_name: *const UNICODE_STRING,
+    security_qos: *const SECURITY_QUALITY_OF_SERVICE,
+    client_view: *mut PORT_VIEW,
+    _required_server_sid: *mut c_void,
+    server_view: *mut REMOTE_PORT_VIEW,
+    max_message_length: *mut u32,
+    connection_information: *mut c_void,
+    connection_information_length: *mut u32,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        NtConnectPort(
+            port_handle,
+            port_name,
+            security_qos,
+            client_view,
+            server_view,
+            max_message_length,
+            connection_information.cast(),
+            connection_information_length,
+        )
+    }
+}
+
+/// `AlpcInitializeMessageAttribute`: initialize an `ALPC_MESSAGE_ATTRIBUTES`
+/// header and report the required buffer size.
+///
+/// # Safety
+/// `buffer` is null or writable for `buffer_size` bytes; `required_size` is
+/// writable when non-null.
+pub unsafe extern "C" fn AlpcInitializeMessageAttribute(
+    attribute_flags: u32,
+    buffer: *mut ALPC_MESSAGE_ATTRIBUTES,
+    buffer_size: usize,
+    required_size: *mut usize,
+) -> NTSTATUS {
+    let needed = nk_ntabi::alpc::alpc_header_size(attribute_flags);
+    if !required_size.is_null() {
+        // SAFETY: per the contract.
+        unsafe { required_size.write_unaligned(needed) };
+    }
+    if needed > buffer_size {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if !buffer.is_null() {
+        // SAFETY: `buffer` is valid for at least `needed` bytes.
+        unsafe {
+            buffer.write_unaligned(ALPC_MESSAGE_ATTRIBUTES {
+                AllocatedAttributes: attribute_flags,
+                ValidAttributes: 0,
+            });
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `AlpcGetMessageAttribute`: return a pointer to the requested single
+/// attribute inside `buffer`, or null if not allocated or invalid.
+///
+/// # Safety
+/// `buffer` is null or points to a valid `ALPC_MESSAGE_ATTRIBUTES` header.
+pub unsafe extern "C" fn AlpcGetMessageAttribute(
+    buffer: *mut ALPC_MESSAGE_ATTRIBUTES,
+    attribute_flag: u32,
+) -> *mut c_void {
+    if buffer.is_null() || attribute_flag == 0 || !attribute_flag.is_power_of_two() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    let allocated = unsafe { (*buffer).AllocatedAttributes };
+    match nk_ntabi::alpc::alpc_attr_offset(allocated, attribute_flag) {
+        // SAFETY: attribute sits within the caller's `ALPC_MESSAGE_ATTRIBUTES` buffer.
+        Some(off) => unsafe { buffer.cast::<u8>().add(off).cast() },
+        None => core::ptr::null_mut(),
+    }
+}
+
+/// `LpcRequestPort`: send an asynchronous LPC datagram on a port object pointer.
+///
+/// # Safety
+/// `port_object` is a live `AlpcPort` object body; `request_message` is a valid
+/// kernel-mode `PORT_MESSAGE`.
+pub unsafe extern "C" fn LpcRequestPort(
+    port_object: *mut c_void,
+    request_message: *const PORT_MESSAGE,
+) -> NTSTATUS {
+    if port_object.is_null() || request_message.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let h = match open_port_handle(port_object.cast(), 0, nk_ntabi::io::KERNEL_MODE) {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    let prev = crate::ke::thread::set_previous_mode(nk_ntabi::io::KERNEL_MODE);
+    // SAFETY: `h` is a kernel handle opened above; `request_message` is kernel-mode.
+    let st = unsafe {
+        NtAlpcSendWaitReceivePort(
+            h as *mut c_void,
+            ALPC_MSGFLG_LPC_MODE,
+            request_message,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+        )
+    };
+    crate::ke::thread::set_previous_mode(prev);
+    let _ = handle::close_for(h, nk_ob::handles::Mode::Kernel);
+    st
+}
+
+/// `LpcSendWaitReceivePort`: kernel-mode LPC/ALPC send/receive directly on a
+/// port object pointer.
+///
+/// # Safety
+/// `port_object` is a live `AlpcPort` object body; message/length/timeout
+/// pointers are valid kernel-mode pointers when non-null.
+pub unsafe extern "C" fn LpcSendWaitReceivePort(
+    port_object: *mut c_void,
+    flags: u32,
+    send_message: *const PORT_MESSAGE,
+    receive_message: *mut PORT_MESSAGE,
+    buffer_length: *mut usize,
+    timeout: *const i64,
+) -> NTSTATUS {
+    if port_object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let h = match open_port_handle(port_object.cast(), 0, nk_ntabi::io::KERNEL_MODE) {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    let prev = crate::ke::thread::set_previous_mode(nk_ntabi::io::KERNEL_MODE);
+    // SAFETY: `h` is a kernel handle opened above; pointers are kernel-mode.
+    let st = unsafe {
+        NtAlpcSendWaitReceivePort(
+            h as *mut c_void,
+            flags | ALPC_MSGFLG_LPC_MODE,
+            send_message,
+            core::ptr::null_mut(),
+            receive_message,
+            buffer_length,
+            core::ptr::null_mut(),
+            timeout,
+        )
+    };
+    crate::ke::thread::set_previous_mode(prev);
+    let _ = handle::close_for(h, nk_ob::handles::Mode::Kernel);
+    st
+}

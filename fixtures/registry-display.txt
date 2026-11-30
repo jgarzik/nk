@@ -33,6 +33,13 @@ value Tag dword 2
 value Type dword 1
 key ControlSet001\Services\BasicRender\Parameters
 
+key ControlSet001\Services\ConDrv
+value DisplayName sz "Console Driver"
+value ErrorControl dword 1
+value ImagePath expand_sz \SystemRoot\System32\drivers\condrv.sys
+value Start dword 3
+value Type dword 1
+
 key ControlSet001\Control\GraphicsDrivers
 key ControlSet001\Control\GraphicsDrivers\Configuration
 key ControlSet001\Control\GraphicsDrivers\Connectivity

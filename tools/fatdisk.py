@@ -55,6 +55,8 @@ LAYOUTS = {
                         f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
     "fat32-winsock-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={LENGTH}, "
                           f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
+    "fat32-display-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={LENGTH}, "
+                          f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
     "fat32-autochk-dirty-gpt": (
         f"label: gpt\nlabel-id: {DISK_GUID}\n"
         f"start={START}, size={LENGTH}, type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"
@@ -179,8 +181,20 @@ WINSOCK_SYSTEM32_FIXTURES = (
     ("iphlpapi.dll", "iphlpapi"),
 )
 
+WIN32K_SYSTEM32_FIXTURES = (
+    ("win32k.sys", "win32k"),
+    ("win32kbase.sys", "win32kbase"),
+    ("win32kfull.sys", "win32kfull"),
+)
 
-def _stage_system32(volume, include_smss=False, include_win32=False, include_winsock=False):
+
+def _stage_system32(
+    volume,
+    include_smss=False,
+    include_win32=False,
+    include_winsock=False,
+    include_win32k=False,
+):
     """Stage Windows user-mode binaries (`ntdll.dll`, `autochk.exe`, optionally
     `smss.exe`, Win32 base + Winsock2 binaries + extracted NLS/MUI files, and
     `Config\\SYSTEM`) and NK's in-tree test binaries into `\\Windows\\System32`."""
@@ -213,6 +227,13 @@ def _stage_system32(volume, include_smss=False, include_win32=False, include_win
                 mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkwin.efi",
             )
         )
+    if include_win32k:
+        for dst_name, fx_name in WIN32K_SYSTEM32_FIXTURES:
+            items.append((dst_name, mkesp.kernel_fixture(fx_name)))
+        _mtools("mmd", "-i", volume, "::Windows/System32/drivers")
+        condrv = mkesp.kernel_fixture("condrv")
+        if condrv is not None and condrv.exists():
+            _mtools("mcopy", "-i", volume, str(condrv), "::Windows/System32/drivers/condrv.sys")
     for dst_name, src in items:
         if src is not None and src.exists():
             _mtools("mcopy", "-i", volume, str(src), f"::Windows/System32/{dst_name}")
@@ -319,6 +340,7 @@ def create(path, layout):
         "fat32-smss-gpt",
         "fat32-win32-gpt",
         "fat32-winsock-gpt",
+        "fat32-display-gpt",
         "fat32-autochk-dirty-gpt",
     ):
         _stage_system32(
@@ -326,6 +348,7 @@ def create(path, layout):
             include_smss=(layout == "fat32-smss-gpt"),
             include_win32=(layout == "fat32-win32-gpt"),
             include_winsock=(layout == "fat32-winsock-gpt"),
+            include_win32k=(layout == "fat32-display-gpt"),
         )
     if dual:
         vol2 = _volume(path, START2)

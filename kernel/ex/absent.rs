@@ -119,6 +119,40 @@ pub extern "C" fn EtwpDisableStackWalkApc() -> u8 {
 /// `EtwpReenableStackWalkApc`: ETW stack-walk APCs are disabled; no-op.
 pub extern "C" fn EtwpReenableStackWalkApc(_prev: u8) {}
 
+/// `EtwTelemetryCoverageReport`: telemetry coverage no-op.
+pub extern "C" fn EtwTelemetryCoverageReport(_report: *const c_void) -> NTSTATUS {
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `DbgkLkmdRegisterCallback`: live kernel minidump callback registration (no-op).
+pub extern "C" fn DbgkLkmdRegisterCallback(
+    _callback: *const c_void,
+    _context: *mut c_void,
+    _flags: u32,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `ExRaiseHardError`: raise a hard error dialog (non-interactive kernel returns
+/// `ResponseNotHandled = 0` and `STATUS_SUCCESS`).
+///
+/// # Safety
+/// `response` is null or writable.
+pub unsafe extern "C" fn ExRaiseHardError(
+    _error_status: NTSTATUS,
+    _number_of_parameters: u32,
+    _unicode_string_parameter_mask: u32,
+    _parameters: *const usize,
+    _valid_response_options: u32,
+    response: *mut u32,
+) -> NTSTATUS {
+    if !response.is_null() {
+        // SAFETY: per the contract.
+        unsafe { response.write_unaligned(0) };
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
 /// `HviGetHypervisorFeatures` (undocumented): the feature words of a
 /// hypervisor that offers Microsoft's interface, zeros under any other
 /// and under none.

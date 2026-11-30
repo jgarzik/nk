@@ -258,7 +258,7 @@ unsafe fn start(file: *mut FILE_OBJECT, irp: *mut IRP, mode: i8) -> Pending {
         irp::requestor_keeps(irp);
         (*irp).RequestorMode = mode;
         let cur_thread = ke::pcr::current_thread();
-        (*irp).Thread = cur_thread.cast();
+        super::irp::bind_current_thread(irp);
         (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
         (*irp).OriginalFileObject = file;
         (*irp::next_location(irp)).FileObject = file;
@@ -1010,7 +1010,7 @@ unsafe fn send_direct_close_irp(
         ke::wait::KeInitializeEvent(&raw mut done, 0, 0);
         (*req).Flags = IRP_CLOSE_OPERATION | IRP_SYNCHRONOUS_API;
         (*req).OriginalFileObject = file_object;
-        (*req).Thread = crate::ps::KeGetCurrentThread();
+        super::irp::bind_current_thread(req);
         let next = irp::next_location(req);
         (*next).MajorFunction = major;
         (*next).FileObject = file_object;
@@ -1823,7 +1823,7 @@ pub unsafe fn transfer_async(
         (*irp).UserIosb = iosb;
         (*irp).RequestorMode = mode;
         let cur_thread = ke::pcr::current_thread();
-        (*irp).Thread = cur_thread.cast();
+        super::irp::bind_current_thread(irp);
         (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
         (*irp).OriginalFileObject = file;
         (*irp::next_location(irp)).FileObject = file;
@@ -2013,7 +2013,7 @@ pub unsafe fn control_async(
         (*irp).UserIosb = iosb;
         (*irp).RequestorMode = mode;
         let cur_thread = ke::pcr::current_thread();
-        (*irp).Thread = cur_thread.cast();
+        super::irp::bind_current_thread(irp);
         (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
         (*irp).OriginalFileObject = file;
         (*irp::next_location(irp)).FileObject = file;

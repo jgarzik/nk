@@ -787,6 +787,39 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
     }
 }
 
+/// Bind `irp` to the current thread and its active APC environment
+/// (`KTHREAD.ApcStateIndex`), matching Windows' `IoBuild*Request` /
+/// `IopAllocateIrpExReturn`.
+///
+/// # Safety
+/// `irp` is a live IRP.
+pub unsafe fn bind_current_thread(irp: *mut IRP) {
+    let me = ke::thread::current();
+    // SAFETY: per the contract; `me` is the live running thread.
+    unsafe {
+        (*irp).Thread = me.cast();
+        (*irp).ApcEnvironment = ke::apc::current_environment(me) as i8;
+    }
+}
+
+/// [`IoQueueThreadIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioqueuethreadirp):
+/// associate `irp` with the current thread so it participates in thread-owned
+/// IRP tracking.
+///
+/// # Safety
+/// `irp` is a live IRP allocated by `IoAllocateIrp` / `IoBuild*Request`.
+pub unsafe extern "C" fn IoQueueThreadIrp(irp: *mut IRP) {
+    if irp.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        if (*irp).Thread.is_null() {
+            bind_current_thread(irp);
+        }
+    }
+}
+
 /// Stage 2 final completion (`IopCompleteRequest` body): copies buffered
 /// output back to `UserBuffer`, frees system buffer and MDLs, writes
 /// `UserIosb`, signals `UserEvent` (and `FileObject->Event` for async I/O),

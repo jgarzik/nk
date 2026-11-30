@@ -69,4 +69,8 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, mm::vm::MmSecureVirtualMemory),
     export!(Implemented, mm::vm::MmUnsecureVirtualMemory),
     export!(Partial, mm::vm::MmRotatePhysicalView),
+    export!(Implemented, mm::MmLoadSystemImage),
+    export!(Implemented, mm::MmUnloadSystemImage),
+    export!(Implemented, mm::MmPrefetchVirtualAddresses),
+    export!(Partial, crate::svc::zw::ZwSetInformationVirtualMemory),
 ];

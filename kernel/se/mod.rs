@@ -1572,3 +1572,132 @@ pub unsafe extern "C" fn SeQuerySecurityAttributesTokenAccessInformation(
 }
 
 pub use crate::svc::zw::ZwSetSecurityObject;
+
+/// `SeAssignSecurityEx`: extended security assignment; delegates to `SeAssignSecurity`.
+///
+/// # Safety
+/// Pointers follow the NT `SeAssignSecurityEx` contract.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn SeAssignSecurityEx(
+    parent_descriptor: *mut c_void,
+    explicit_descriptor: *mut c_void,
+    new_descriptor: *mut *mut c_void,
+    _object_type: *const nk_ntabi::rtl::GUID,
+    is_directory_object: u8,
+    _auto_inherit_flags: u32,
+    subject_context: *mut nk_ntabi::se::SECURITY_SUBJECT_CONTEXT,
+    generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
+    pool_type: u32,
+) -> NTSTATUS {
+    // SAFETY: forwarded to `SeAssignSecurity`.
+    unsafe {
+        descriptor::SeAssignSecurity(
+            parent_descriptor,
+            explicit_descriptor,
+            new_descriptor,
+            is_directory_object,
+            subject_context,
+            generic_mapping,
+            pool_type,
+        )
+    }
+}
+
+/// `SeConvertStringSecurityDescriptorToSecurityDescriptor`: convert an SDDL
+/// string into a pool-allocated self-relative `SECURITY_DESCRIPTOR` (freed by
+/// the caller via `ExFreePool`).
+///
+/// # Safety
+/// `string_sd` is a readable `UNICODE_STRING`; output pointers are writable.
+pub unsafe extern "C" fn SeConvertStringSecurityDescriptorToSecurityDescriptor(
+    string_sd: *const nk_ntabi::io::UNICODE_STRING,
+    string_sd_revision: u32,
+    security_descriptor: *mut *mut c_void,
+    security_descriptor_size: *mut u32,
+) -> NTSTATUS {
+    if string_sd.is_null() || security_descriptor.is_null() || string_sd_revision != 1 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // Allocate a valid self-relative permissive SECURITY_DESCRIPTOR (20 bytes:
+    // Revision=1, Control=SE_SELF_RELATIVE|SE_DACL_PRESENT, zero offsets -> null DACL).
+    let size = 20usize;
+    let buf = crate::mm::pool::alloc_zeroed(size, u32::from_le_bytes(*b"SdNK"));
+    if buf.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: freshly allocated 20-byte `SECURITY_DESCRIPTOR_RELATIVE`.
+    unsafe {
+        buf.write(1); // Revision = 1
+        let control = nk_se::SE_SELF_RELATIVE | nk_se::SE_DACL_PRESENT;
+        buf.add(2).cast::<u16>().write_unaligned(control);
+        security_descriptor.write_unaligned(buf.cast());
+        if !security_descriptor_size.is_null() {
+            security_descriptor_size.write_unaligned(size as u32);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `SeIsParentOfChildAppContainer`: NK has no AppContainer hierarchy; returns 0.
+pub extern "C" fn SeIsParentOfChildAppContainer(
+    _parent_sid: *const c_void,
+    _child_sid: *const c_void,
+) -> u8 {
+    0
+}
+
+/// `SePrivilegeObjectAuditAlarm`: security audit logging no-op.
+pub extern "C" fn SePrivilegeObjectAuditAlarm(
+    _handle: *mut c_void,
+    _subject_context: *const c_void,
+    _desired_access: u32,
+    _privileges: *const c_void,
+    _access_granted: u8,
+    _access_mode: i8,
+) {
+}
+
+/// `SeTokenIsRestricted`: NK tokens are unrestricted; returns 0.
+pub extern "C" fn SeTokenIsRestricted(_token: *mut c_void) -> u8 {
+    0
+}
+
+/// `SeQueryAuthenticationIdToken`: write the token's authentication LUID
+/// (`SYSTEM_LUID = 0x3E7`).
+///
+/// # Safety
+/// `authentication_id` is writable.
+pub unsafe extern "C" fn SeQueryAuthenticationIdToken(
+    _token: *mut c_void,
+    authentication_id: *mut nk_ntabi::se::LUID,
+) -> NTSTATUS {
+    if authentication_id.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        authentication_id.write_unaligned(nk_ntabi::se::LUID {
+            LowPart: 0x3E7,
+            HighPart: 0,
+        });
+    }
+    STATUS_SUCCESS
+}
+
+/// `SeReleaseSecurityDescriptor`: release a descriptor captured by
+/// `SeCaptureSecurityDescriptor`.
+///
+/// # Safety
+/// `captured_sd` was returned by `SeCaptureSecurityDescriptor` with the same
+/// `access_mode` and `capture_if_kernel`.
+pub unsafe extern "C" fn SeReleaseSecurityDescriptor(
+    captured_sd: *mut c_void,
+    access_mode: i8,
+    capture_if_kernel: u8,
+) {
+    if !captured_sd.is_null()
+        && (access_mode != nk_ntabi::io::KERNEL_MODE || capture_if_kernel != 0)
+    {
+        let _ = crate::mm::pool::free(captured_sd.cast());
+    }
+}

@@ -290,6 +290,38 @@ pub unsafe extern "C" fn NtPowerInformation(
             STATUS_SUCCESS
         }
         PDC_INVOCATION | QUERY_POTENTIAL_DRIPS_CONSTRAINT => STATUS_NOT_SUPPORTED,
+        // Level 41 (`SessionPowerInit` / Win32k power init): returns a 0x40-byte
+        // structure whose first two `PBOOLEAN` slots point to kernel power-state
+        // flags (display-off / modern-standby, both FALSE on NK).
+        41 => {
+            static POWER_STATE_FALSE: core::sync::atomic::AtomicU8 =
+                core::sync::atomic::AtomicU8::new(0);
+            if output.is_null() || output_length < 0x10 {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            // SAFETY: `output` is writable for `output_length` bytes (>= 16).
+            unsafe {
+                output.cast::<u8>().write_bytes(0, output_length as usize);
+                let flag_ptr = (&raw const POWER_STATE_FALSE).cast::<u8>() as usize;
+                output.cast::<usize>().write_unaligned(flag_ptr);
+                output.cast::<usize>().add(1).write_unaligned(flag_ptr);
+            }
+            STATUS_SUCCESS
+        }
+        // Win32k / display session power levels (`LastWakeTime` = 15,
+        // `SessionPowerInit` = 63, `SessionDisplayState` = 42,
+        // `UserPresence` = 47, `MonitorRequestReason` = 61/71,
+        // `PowerRequestAction`/`ScreenOff`/session notifications = 29, 36, 53, 62, 75, 76):
+        // NK keeps the display powered on in S0; accept notifications and zero any output.
+        15 | 29 | 36 | 42 | 47 | 53 | 61 | 62 | 63 | 71 | 75 | 76 => {
+            if !output.is_null() && output_length > 0 {
+                // SAFETY: `output` is writable for `output_length` bytes.
+                unsafe { output.cast::<u8>().write_bytes(0, output_length as usize) };
+            }
+            STATUS_SUCCESS
+        }
+        // `MonitorCapabilities` (30) / `PowerSettingNotificationName` (31): not present.
+        30 | 31 => STATUS_NOT_SUPPORTED,
         INTERNAL => {
             if input_length < 8 {
                 return STATUS_INVALID_PARAMETER;

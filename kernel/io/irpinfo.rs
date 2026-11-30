@@ -481,7 +481,7 @@ pub fn test() -> Result<u32, &'static str> {
                 return Err("a device to verify was noted on a thread for an IRP of no thread");
             }
             // The running thread's request, with a low priority hint.
-            (*request).Thread = me.cast();
+            irp::bind_current_thread(request);
             (*request).Flags = 2 << 17;
             let system = crate::ps::process::PsGetProcessId(crate::ps::process::system().cast());
             if IoGetIoPriorityHint(request) != IO_PRIORITY_LOW

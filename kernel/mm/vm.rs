@@ -394,6 +394,25 @@ fn allocate_vm(
         let mut flushed = false;
         let mut va = start;
         while va < end {
+            // Committing a range inside a mapped pagefile section (e.g. Win32k
+            // committing `SEC_RESERVE` GDI handle table pages via a temporary
+            // user view) allocates the shared backing frame in the section so
+            // any session-space or cross-process view sees the committed page.
+            if let VadKind::Mapped {
+                section,
+                offset,
+                is_image: false,
+                ..
+            } = vad.kind
+            {
+                let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
+                let sec_page = (offset + (va - vad.start)) / PAGE_SIZE as u64;
+                // SAFETY: `vad` holds a counted section reference while `space.lock()` is held.
+                match unsafe { super::view::section_ensure_frame(sec_ptr, sec_page) } {
+                    Ok(_) | Err(STATUS_NOT_SUPPORTED) => {}
+                    Err(st) => return Err(st),
+                }
+            }
             let raw = space.read_pte(va);
             if raw == 0 {
                 let dz = UserSwPte::DemandZero { mm_prot }.encode();

@@ -245,4 +245,19 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, ex::absent::ExShareAddressSpaceWithDevice),
     export!(Implemented, ex::absent::EtwpDisableStackWalkApc),
     export!(Implemented, ex::absent::EtwpReenableStackWalkApc),
+    export!(Implemented, ex::absent::EtwTelemetryCoverageReport),
+    export!(Implemented, ex::absent::DbgkLkmdRegisterCallback),
+    export!(Partial, ex::absent::ExRaiseHardError),
+    export!(
+        Implemented,
+        ex::resource::ExEnterPriorityRegionAndAcquireResourceShared
+    ),
+    export!(Implemented, crate::mm::pool::ExQueryPoolBlockSize),
+    export!(Implemented, crate::svc::zw::ZwAllocateReserveObject),
+    export!(Implemented, crate::svc::zw::ZwAssociateWaitCompletionPacket),
+    export!(Implemented, crate::svc::zw::ZwCancelWaitCompletionPacket),
+    export!(Implemented, crate::svc::zw::ZwCreateWaitCompletionPacket),
+    export!(Implemented, crate::svc::zw::ZwCreateTimer),
+    export!(Implemented, crate::svc::zw::ZwCancelTimer),
+    export!(Partial, crate::svc::zw::ZwSetTimer),
 ];

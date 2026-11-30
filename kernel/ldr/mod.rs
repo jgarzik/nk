@@ -419,6 +419,23 @@ fn read_library_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
     None
 }
 
+/// Read a kernel image's raw PE bytes for `MmLoadSystemImage`, checking boot
+/// modules first and then the mounted `\SystemRoot` file system.
+pub fn read_system_image_bytes(
+    full_path: &str,
+    leaf: &str,
+) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+    if let Some(found) = read_library_bytes(leaf) {
+        return Some(found);
+    }
+    if !full_path.is_empty()
+        && let Ok(bytes) = crate::ps::sysdll::read_file_bytes(full_path)
+    {
+        return Some(alloc::borrow::Cow::Owned(bytes));
+    }
+    None
+}
+
 /// Extension API-set contracts whose mapped host is required whenever imported
 /// (never silently degraded to the importer's fallback stub).
 fn is_mandatory_ext_set(contract: &str) -> bool {

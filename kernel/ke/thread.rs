@@ -980,6 +980,37 @@ pub unsafe fn is_terminating(thread: *mut Thread) -> bool {
     unsafe { (*thread).terminating.load(Ordering::Acquire) }
 }
 
+/// [`KeExpandKernelStackAndCallout`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keexpandkernelstackandcallout):
+/// invoke `callout(parameter)` with at least `size` bytes of kernel stack.
+/// NK's 64 KiB kernel stacks satisfy standard expansion requests directly.
+///
+/// # Safety
+/// `callout` is a valid `EXPAND_STACK_CALLOUT` function pointer.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeExpandKernelStackAndCallout(
+    callout: Option<unsafe extern "C" fn(*mut core::ffi::c_void)>,
+    parameter: *mut core::ffi::c_void,
+    size: usize,
+) -> nk_ntabi::status::NTSTATUS {
+    const MAX_EXPANSION: usize = 72 * 1024;
+    if size > MAX_EXPANSION {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER_3;
+    }
+    let Some(func) = callout else {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER_1;
+    };
+    // SAFETY: per the contract.
+    unsafe { func(parameter) };
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// [`KeSetKernelStackSwapEnable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kesetkernelstackswapenable):
+/// NK never pages out kernel stacks; always reports previous state `1` (`TRUE`).
+#[allow(non_snake_case)]
+pub extern "C" fn KeSetKernelStackSwapEnable(_enable: u8) -> u8 {
+    1
+}
+
 /// Record `thread`'s exit status (if still `STATUS_PENDING`).
 ///
 /// # Safety

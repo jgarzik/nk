@@ -396,3 +396,42 @@ impl BOOT_ENTROPY_LDR_RESULT {
         }
     }
 }
+
+/// `SYSTEM_GDI_DRIVER_INFORMATION`: input/output block for
+/// `SystemLoadGdiDriverInformation` (26) and
+/// `SystemLoadGdiDriverInSystemSpace` (54).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SYSTEM_GDI_DRIVER_INFORMATION {
+    pub DriverName: crate::io::UNICODE_STRING,
+    pub ImageAddress: *mut c_void,
+    pub SectionPointer: *mut c_void,
+    pub EntryPoint: *mut c_void,
+    pub ExportSectionPointer: *mut c_void,
+    pub ImageLength: u32,
+    pub _pad: u32,
+}
+
+/// `SYSTEM_THREAD_CID_PRIORITY_INFORMATION`: input block for
+/// `SystemThreadPriorityClientIdInformation` (82).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SYSTEM_THREAD_CID_PRIORITY_INFORMATION {
+    pub ClientId: crate::user::CLIENT_ID,
+    pub Priority: i32,
+    pub _pad: u32,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<SYSTEM_GDI_DRIVER_INFORMATION>() == 0x38);
+    assert!(offset_of!(SYSTEM_GDI_DRIVER_INFORMATION, DriverName) == 0x00);
+    assert!(offset_of!(SYSTEM_GDI_DRIVER_INFORMATION, ImageAddress) == 0x10);
+    assert!(offset_of!(SYSTEM_GDI_DRIVER_INFORMATION, SectionPointer) == 0x18);
+    assert!(offset_of!(SYSTEM_GDI_DRIVER_INFORMATION, EntryPoint) == 0x20);
+    assert!(offset_of!(SYSTEM_GDI_DRIVER_INFORMATION, ExportSectionPointer) == 0x28);
+    assert!(offset_of!(SYSTEM_GDI_DRIVER_INFORMATION, ImageLength) == 0x30);
+    assert!(size_of::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>() == 0x18);
+    assert!(offset_of!(SYSTEM_THREAD_CID_PRIORITY_INFORMATION, ClientId) == 0x00);
+    assert!(offset_of!(SYSTEM_THREAD_CID_PRIORITY_INFORMATION, Priority) == 0x10);
+};

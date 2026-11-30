@@ -20,5 +20,4 @@ trap_list!(
     IoVerifyVolume,
     IoVolumeDeviceToDosName,
     IoWMIExecuteMethod,
-    IoWMIQueryAllData,
 );

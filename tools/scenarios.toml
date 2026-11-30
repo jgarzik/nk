@@ -1606,4 +1606,7 @@ paths = [
     "fixtures/manifest.toml",
 ]
 cmdline = "test=display.gop"
-registry = ["storage", "display"]
+registry = ["storage", "volumes", "mount", "fat", "crypto", "display"]
+disk = "ahci"
+disk_image = "fat32-display-gpt"
+disk_expect = "sys-clean"

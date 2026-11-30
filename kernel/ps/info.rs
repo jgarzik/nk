@@ -1343,6 +1343,68 @@ pub unsafe extern "C" fn NtQueryDefaultUILanguage(language_id: *mut u16) -> NTST
     }
 }
 
+/// `NtSetDefaultLocale`: accept default locale setting (NK stays en-US).
+pub extern "C" fn NtSetDefaultLocale(_user_profile: u8, _default_locale_id: u32) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+/// `NtSetDefaultUILanguage`: accept default UI language setting (NK stays en-US).
+pub extern "C" fn NtSetDefaultUILanguage(_language_id: u16) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+/// `NtAllocateReserveObject`: allocate a `UserApcReserve` (0) or
+/// `IoCompletionReserve` (1) object and return a handle to it.
+///
+/// # Safety
+/// `memory_reserve_handle` and `object_attributes` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtAllocateReserveObject(
+    memory_reserve_handle: *mut *mut c_void,
+    object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+    reserve_type: u32,
+) -> NTSTATUS {
+    if reserve_type > 1 || memory_reserve_handle.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mode = capture::mode();
+    // SAFETY: per the contract.
+    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+        Ok(oa) => oa,
+        Err(st) => return st,
+    };
+    let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes);
+    let Some(body) = crate::ob::object::create(&crate::ob::object::RESERVE_OBJECT_TYPE, 16) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // SAFETY: newly created 16-byte reserve object body.
+    unsafe { body.cast::<u32>().write_unaligned(reserve_type) };
+    // SAFETY: `body` carries the creator's reference.
+    let held = unsafe { crate::ob::object::ObRef::adopt(body) };
+    let hmode = capture::handle_mode(mode);
+    let handle_attrs = nk_ob::handles::Attributes {
+        inherit: (attrs_bits & 0x2) != 0,
+        protect_from_close: false,
+    };
+    // SAFETY: `held` owns a live `RESERVE_OBJECT_TYPE` body.
+    let h = match unsafe {
+        crate::ob::handle::open_with(
+            held.body(),
+            0x001F_0003,
+            handle_attrs,
+            hmode == nk_ob::handles::Mode::Kernel,
+        )
+    } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    if let Err(st) = unsafe { capture::write(memory_reserve_handle, h as *mut c_void, mode) } {
+        let _ = crate::ob::handle::close_for(h, hmode);
+        return st;
+    }
+    STATUS_SUCCESS
+}
+
 /// `NtQueryInstallUILanguage`: return en-US (`0x0409`).
 ///
 /// # Safety

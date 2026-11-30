@@ -215,6 +215,106 @@ pub extern "C" fn MmGetPhysicalMemoryRanges() -> *mut PhysicalMemoryRange {
     buf
 }
 
+/// `MmLoadSystemImage`: load a kernel-mode PE image (`win32kbase.sys`,
+/// `win32kfull.sys`, `cdd.dll`, etc.) into system address space.
+///
+/// # Safety
+/// `image_file_name` points to a readable `UNICODE_STRING`; `section_object`
+/// and `image_base_address` are writable when non-null.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn MmLoadSystemImage(
+    image_file_name: *const nk_ntabi::io::UNICODE_STRING,
+    _name_prefix: *const nk_ntabi::io::UNICODE_STRING,
+    loaded_base_name: *const nk_ntabi::io::UNICODE_STRING,
+    _load_flags: u32,
+    section_object: *mut *mut core::ffi::c_void,
+    image_base_address: *mut *mut core::ffi::c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    use nk_ntabi::status::*;
+    if image_file_name.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let wide = unsafe { crate::rtl::copy_unicode(image_file_name) };
+    let path = alloc::string::String::from_utf16_lossy(&wide);
+    let leaf_owned = if !loaded_base_name.is_null() {
+        // SAFETY: per the contract.
+        let lw = unsafe { crate::rtl::copy_unicode(loaded_base_name) };
+        let s = alloc::string::String::from_utf16_lossy(&lw);
+        if s.is_empty() {
+            alloc::string::String::from(path.rsplit('\\').next().unwrap_or(&path))
+        } else {
+            s
+        }
+    } else {
+        alloc::string::String::from(path.rsplit('\\').next().unwrap_or(&path))
+    };
+    if leaf_owned.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if let Some(existing) = crate::ldr::module_named(&leaf_owned) {
+        if !image_base_address.is_null() {
+            // SAFETY: per the contract.
+            unsafe {
+                image_base_address.write_unaligned(core::ptr::with_exposed_provenance_mut(
+                    existing.base as usize,
+                ));
+            }
+        }
+        if !section_object.is_null() {
+            // SAFETY: per the contract.
+            unsafe { section_object.write_unaligned(core::ptr::null_mut()) };
+        }
+        return STATUS_IMAGE_ALREADY_LOADED;
+    }
+    let Some(bytes) = crate::ldr::read_system_image_bytes(&path, &leaf_owned) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+    let Ok(image) = crate::ldr::load(&leaf_owned, &bytes) else {
+        return STATUS_UNSUCCESSFUL;
+    };
+    let base = image.base as usize;
+    let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast();
+    if !image_base_address.is_null() {
+        // SAFETY: per the contract.
+        unsafe {
+            image_base_address.write_unaligned(core::ptr::with_exposed_provenance_mut(base));
+        }
+    }
+    if !section_object.is_null() {
+        // SAFETY: per the contract.
+        unsafe { section_object.write_unaligned(boxed) };
+    }
+    STATUS_SUCCESS
+}
+
+/// `MmUnloadSystemImage`: unload a system image previously loaded by [`MmLoadSystemImage`].
+///
+/// # Safety
+/// `section_object` is null or a handle returned by [`MmLoadSystemImage`].
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn MmUnloadSystemImage(
+    section_object: *mut core::ffi::c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    if !section_object.is_null() {
+        // SAFETY: allocated with `Box::into_raw` in `MmLoadSystemImage`.
+        let image =
+            unsafe { alloc::boxed::Box::from_raw(section_object.cast::<crate::ldr::Image>()) };
+        crate::ldr::unload(&image);
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `MmPrefetchVirtualAddresses`: prefetch hint (no-op on NK).
+#[allow(non_snake_case)]
+pub extern "C" fn MmPrefetchVirtualAddresses(
+    _number_of_lists: usize,
+    _read_lists: *const core::ffi::c_void,
+    _flags: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
 /// Frames: allocate, write, free, and get the same count back.
 pub fn frames_self_test() -> Result<(), &'static str> {
     let before = free_frame_count();

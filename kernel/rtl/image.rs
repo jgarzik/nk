@@ -200,6 +200,46 @@ pub unsafe extern "C" fn LdrResFindResource(
     STATUS_SUCCESS
 }
 
+/// `LdrResFindResourceDirectory`: locate the root (or sub) resource directory
+/// of a loaded image.
+///
+/// # Safety
+/// Output pointers are null or writable per NT ABI.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn LdrResFindResourceDirectory(
+    dll_handle: *mut c_void,
+    type_: usize,
+    name: usize,
+    resource_directory: *mut *mut c_void,
+    _culture_name: *mut u16,
+    _culture_name_length: *mut u32,
+    _flags: u32,
+) -> NTSTATUS {
+    let base = dll_handle.addr() as u64;
+    let Some(module) = ldr::module_containing(base).filter(|m| m.base == base) else {
+        return STATUS_RESOURCE_DATA_NOT_FOUND;
+    };
+    // SAFETY: `module` is live in `ldr`.
+    let image = unsafe { ldr::view(&module) };
+    let Ok(headers) = nk_pe::image_headers(image) else {
+        return STATUS_RESOURCE_DATA_NOT_FOUND;
+    };
+    let dir = headers.dir(resources::DIR_RESOURCE);
+    if dir.rva == 0 || dir.size == 0 {
+        return STATUS_RESOURCE_DATA_NOT_FOUND;
+    }
+    let _ = (type_, name);
+    if !resource_directory.is_null() {
+        // SAFETY: per the contract.
+        unsafe {
+            resource_directory.write_unaligned(core::ptr::with_exposed_provenance_mut(
+                (base + u64::from(dir.rva)) as usize,
+            ));
+        }
+    }
+    STATUS_SUCCESS
+}
+
 /// [`RtlImageNtHeader`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlimagentheader):
 /// locate the `IMAGE_NT_HEADERS` of a PE image mapped at `base`, or null.
 ///

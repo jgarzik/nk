@@ -164,6 +164,8 @@ pub struct Job {
     /// Signaled when the job is terminated (`NotificationEvent`). First field
     /// so `NtWaitForSingleObject` can wait on a job handle.
     ready: KEVENT,
+    /// `EJOB.JobLock` (`ERESOURCE`) exposed via `PsGetJobLock`.
+    job_lock: nk_ntabi::ex::ERESOURCE,
     inner: PushLock<JobInner>,
 }
 
@@ -208,7 +210,56 @@ pub unsafe extern "C" fn closing(
 pub unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: exclusive access during object deletion.
     unsafe {
-        core::ptr::drop_in_place(body.cast::<Job>());
+        crate::ps::silo::clear_properties(body.addr());
+        let job = body.cast::<Job>();
+        let _ = crate::ex::resource::ExDeleteResourceLite(&raw mut (*job).job_lock);
+        core::ptr::drop_in_place(job);
+    }
+}
+
+/// `PsGetJobLock`: return the `ERESOURCE*` lock of `job`.
+///
+/// # Safety
+/// `job` is a live `Job` (`EJOB`).
+pub unsafe extern "C" fn PsGetJobLock(job: *mut c_void) -> *mut nk_ntabi::ex::ERESOURCE {
+    if job.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe { &raw mut (*job.cast::<Job>()).job_lock }
+}
+
+/// `PsGetJobUIRestrictionsClass`: return the job's `UIRestrictionsClass` mask.
+///
+/// # Safety
+/// `job` is a live `Job` (`EJOB`).
+pub unsafe extern "C" fn PsGetJobUIRestrictionsClass(job: *mut c_void) -> u32 {
+    if job.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe { (*job.cast::<Job>()).inner.lock().ui_restrictions }
+}
+
+/// `PsGetProcessCommonJob`: return the common job shared by two processes, or null.
+///
+/// # Safety
+/// `process1` and `process2` are null or live `EPROCESS` pointers.
+pub unsafe extern "C" fn PsGetProcessCommonJob(
+    process1: *mut c_void,
+    process2: *mut c_void,
+) -> *mut c_void {
+    if process1.is_null() || process2.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    let j1 = unsafe { super::process::PsGetProcessJob(process1) };
+    // SAFETY: per the contract.
+    let j2 = unsafe { super::process::PsGetProcessJob(process2) };
+    if !j1.is_null() && j1 == j2 {
+        j1
+    } else {
+        core::ptr::null_mut()
     }
 }
 
@@ -392,6 +443,8 @@ pub unsafe extern "C" fn NtCreateJobObject(
     // SAFETY: freshly allocated `Job` storage.
     unsafe {
         wait::KeInitializeEvent(&raw mut (*job).ready, 0 /* NotificationEvent */, 0);
+        (&raw mut (*job).job_lock).write_bytes(0, 1);
+        let _ = crate::ex::resource::ExInitializeResourceLite(&raw mut (*job).job_lock);
         (&raw mut (*job).inner).write(PushLock::new(JobInner {
             members: Vec::new(),
             member_pids: Vec::new(),

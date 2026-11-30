@@ -2426,6 +2426,30 @@ pub(super) unsafe fn section_info(section_body: *const u8) -> Option<(u64, bool)
     }
 }
 
+/// Return the already-committed physical frame for 4 KiB page `page_index` of
+/// `section_body`, if any. Used by session-space demand faults when a
+/// `SEC_RESERVE` section's pages were committed via a user view
+/// (`NtAllocateVirtualMemory(MEM_COMMIT)`).
+///
+/// # Safety
+/// `section_body` must point to a live `SECTION_TYPE` object body.
+pub(super) unsafe fn section_committed_frame(
+    section_body: *const u8,
+    page_index: u64,
+) -> Option<u64> {
+    // SAFETY: per the contract.
+    let user_sec = unsafe { section::user_section(section_body) }?;
+    match user_sec {
+        UserSection::Pagefile(pf) => pf
+            .frames
+            .lock()
+            .get(&page_index)
+            .copied()
+            .filter(|&pa| pa != 0),
+        _ => None,
+    }
+}
+
 /// Ensure physical backing frame for 4 KiB page `page_index` of `section_body`,
 /// returning its physical address. Currently supports pagefile-backed sections
 /// (used by Win32k/CSRSS shared session views and desktop heaps).
