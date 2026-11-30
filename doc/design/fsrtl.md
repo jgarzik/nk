@@ -1,175 +1,67 @@
-# The file-system runtime library
+# File System Runtime Library (`fsrtl`)
 
 Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
-The routines the kernel exports for file systems (`FsRtl*`), in
-`kernel/fsrtl`; what can be written without touching a driver's memory
-is in `lib/fsrtl`. Stream contexts, which filters attach to a file
-system's control blocks, are described with the I/O manager
-([I/O](io.md)).
+## Purpose & Boundary
 
-## Filter callbacks
+`fsrtl` provides the shared kernel services that Windows filesystems (`fastfat.sys`, `ntfs.sys`, `npfs.sys`, `msfs.sys`) and Filter Manager (`fltmgr.sys`, `wimmount.sys`) depend on: Cc/Mm file-locking acquisition, fast I/O over the cache, opportunistic locks (oplocks), byte-range locks, directory change notification, mapping control blocks (`LARGE_MCB`), tunnel caches, Extra Create Parameters (ECPs), per-stream/per-file-object contexts, stack-overflow worker threads, and volume notifications.
 
-A file system registers its own filter callbacks
-(`FsRtlRegisterFileSystemFilterCallbacks`): a copy of its
-`FS_FILTER_CALLBACKS` hangs on its driver extension until the driver
-object goes, as on Windows. The kernel calls them around the operations
-it starts on the file system's behalf, before it falls back to the
-fast-I/O dispatch entries and then to its own defaults.
+- **Pure logic (`lib/fsrtl/`):** oplock state machine (`oplock.rs`), directory notify path/filter/buffer rules (`notify.rs`), `LARGE_MCB` canonical run map (`mcb.rs`), tunnel cache pruning (`tunnel.rs`), exception/device-gone status lists (`status.rs`).
+- **Kernel glue (`kernel/fsrtl/`):** `acquire.rs`, `fastio.rs`, `oplock.rs`, `lock.rs`, `notify.rs`, `mcb.rs`, `tunnel.rs`, `ecp.rs`, `context.rs`, `eof.rs`, `overflow.rs`, `volume.rs`, `device.rs`, `name.rs`.
 
-## Taking a file for the kernel's own I/O
+---
 
-When the memory manager flushes for the cache manager, it takes the file
-through `FsRtlAcquireFileForCcFlushEx` and gives it back through
-`FsRtlReleaseFileForCcFlush` (`kernel/fsrtl/acquire.rs`), as the pinned
-kernel does: inside a critical region kept until the release, first the
-file system's own filter callback for the operation (its
-`STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY` means it did the work), then
-`AcquireForCcFlush` of its fast-I/O table if the table reaches it, and
-when there is none, or it answers `STATUS_INVALID_DEVICE_REQUEST`, the
-default: the FCB header's main resource exclusive (shared again by a
-thread that holds it shared), then the paging resource shared; the
-release gives back the paging resource, then the main one. A failed
-acquisition leaves the critical region; a post-operation callback
-follows a pre-operation callback that succeeded. File-system filters
-(`fltmgr.sys` and minifilters such as `wimmount.sys`) attach above
-mounted volumes and participate through `FsRtlRegisterFltMgrCalls`.
+## Architecture & Flows
 
-The lazy writer's deletion of a cache map and section creation take the
-file the same way through `FsRtlAcquireFileExclusive` /
-`FsRtlAcquireFileForModWriteEx` / `FsRtlReleaseFileForModWrite` and
-`FsRtlReleaseFile`: the file system's `PreAcquireForSectionSynchronization`
-or `PreAcquireForModifiedPageWriter` callback, then the fast-I/O table
-entry, then the FCB header's resources. Filter Manager hooks register via
-`FsRtlRegisterFltMgrCalls` so `fltmgr.sys` and minifilters such as
-`wimmount.sys` intercept create, section, flush, and I/O operations.
+### Cc / Mm / Filter-Manager File Acquisition Protocol (`kernel/fsrtl/acquire.rs`)
 
-## Fast I/O through the cache
+Whenever `Cc` or `Mm` needs to flush, purge, create a section, or run the modified-page writer, it calls `FsRtlAcquireFile*` inside a critical region so filter callbacks and filesystem lock hierarchy stay intact:
 
-`FsRtlCopyRead`, `FsRtlCopyWrite`, `FsRtlMdlReadDev`,
-`FsRtlPrepareMdlWriteDev` and their completions (`kernel/fsrtl/fastio.rs`)
-are what a file system's fast-I/O table points at, as the pinned kernel
-does them: FALSE (the caller sends an IRP) when a top-level IRP is set;
-the FCB header's main resource inside a critical region, shared, or
-exclusive for a write that appends or passes the valid data length;
-FALSE unless the file is cached and fast I/O possible; reads clamped to
-the file size (at or past it, TRUE with `STATUS_END_OF_FILE`); writes
-refused when the cache manager throttles them, through a write-through
-file object, at 16 MiB or more, past the allocation size or more than
-8 KiB beyond the valid data length. A write zeroes the gap below it,
-raises the file size first under the paging resource and puts it back
-on failure, and on success raises the valid data length and the cache
-map's file size and marks the file object. The top-level IRP is
-`FSRTL_FAST_IO_TOP_LEVEL_IRP` around the cache manager's call, and a
-failure there is FALSE. NK's difference: a file whose fast I/O is
-questionable takes the IRP path at once, where Windows first asks the
-file system's eight-argument `FastIoCheckIfPossible`, more arguments than
-NK's guarded call into a driver passes.
+```mermaid
+flowchart LR
+    CALL["Cc / Mm<br/>(Flush · Section · ModWrite)"] --> FLT{"Filter Manager /<br/>FS Filter Callback?"}
+    FLT -->|"STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY"| DONE["Acquired (post-op on release)"]
+    FLT -->|"None / pass through"| FIO{"FAST_IO_DISPATCH<br/>Acquire routine?"}
+    FIO -->|"Handled"| DONE
+    FIO -->|"None / INVALID_DEVICE_REQUEST"| DEF["Default FCB Header:<br/>Main ERESOURCE -> Paging ERESOURCE"]
+    DEF --> DONE
+```
 
-## Mapping control blocks
+`FsRtlRegisterFltMgrCalls` plugs `fltmgr.sys` (and minifilters like `wimmount.sys`) into this path so filters intercept create, section sync, flush, and modified-write operations cleanly.
 
-A file system keeps, per file, which runs of its virtual blocks lie at
-which logical blocks of the volume in a `LARGE_MCB`
-(`kernel/fsrtl/mcb.rs`, rules in `nk_fsrtl::mcb`). The array of pairs
-and its mutex are pool blocks, as on Windows; numbers are cut to 32
-bits as Windows cuts them, and the map is always in Windows' one form
-(no empty runs, no two runs that continue each other, no hole at the
-end), so look-ups and enumerations report what Windows reports. A
-range added over runs that map it differently is refused. When memory
-runs out the routine raises `STATUS_INSUFFICIENT_RESOURCES` in its
-caller, entered through `nk_with_caller_context` so the exception
-starts in the file system's own frame. The array grows by doubling and
-never shrinks.
+### Cancel-Safe Pending IRP Ownership (Oplocks, Byte-Range Locks & Directory Notify)
 
-## Names and statuses
+All three async FsRtl subsystems share one strict concurrency pattern to prevent cancel-vs-cleanup UAF races:
+- **Directory Notify (`kernel/fsrtl/notify.rs`):** Per-watch pending IRP queues live inside `ACTIVE_NOTIFY_IRPS` (`armed` + `queues` keyed by monotonic `watch_id`), *never* inside the watch object. `cancel_notify_irp` atomically unlinks the IRP from both `armed` and `queues[watch_id]` under `ACTIVE_NOTIFY_IRPS` before `IofCompleteRequest`; report/cleanup swap `CancelRoutine` under the same lock.
+- **Byte-Range Locks (`kernel/fsrtl/lock.rs`):** Pending waiter queues live inside `FILE_LOCK_SPIN` (`waiting_by_id` keyed by monotonic `LockRecord::id` + `armed_irps` storing `complete_cb` and `context` by value). Even if `FsRtlUninitializeFileLock` frees `LockRecord` while `cancel_lock_irp` is racing in, the cancel routine never dereferences `LockRecord` or `FILE_LOCK` and unconditionally completes the IRP with `STATUS_CANCELLED`.
+- **Oplocks (`kernel/fsrtl/oplock.rs`):** Supports Level 1, Level 2, Batch, Filter, and Win7+ `R`/`RH`/`RWH` oplocks with parent/target ECP oplock keys (`lib/fsrtl/oplock.rs`). `OplockObject` retains OB references on active/breaking holder `EPROCESS`es (`holder_procs`) so `FsRtlOplockGetAnyBreakOwnerProcess` safely increments the refcount under `OPLOCK_LOCK`; `cancel_oplock_irp` unconditionally completes cancelled IRPs even if `FsRtlUninitializeOplock` concurrently removed the object.
 
-Taking a path apart (`FsRtlDissectName`), comparing names, finding
-wildcards and judging a FAT short name (`FsRtlIsFatDbcsLegal`, including
-path splitting and leading-backslash handling) follow the pinned kernel
-(`nk_rtl::fatname`); the OEM page has no double-byte characters, so
-Windows' double-byte branches never apply. `FsRtlAreNamesEqual` compares a
-unit at a time where Windows upper-cases copies, so it needs no memory
-and never raises. Which exception statuses a file system lets through
-and which failures mean the device is gone are Windows' lists
-(`nk_fsrtl::status`).
+---
 
-## Oplocks
+## Key Design Decisions & Invariants
 
-Full Windows opportunistic locking (`lib/fsrtl/oplock.rs`,
-`kernel/fsrtl/oplock.rs`): `FsRtlInitializeOplock`, `FsRtlUninitializeOplock`,
-`FsRtlOplockFsctrl`, `FsRtlOplockFsctrlEx`, `FsRtlCheckOplock`,
-`FsRtlCheckOplockEx`, `FsRtlCheckOplockEx2`, `FsRtlOplockBreakH`,
-`FsRtlOplockBreakToNone`, `FsRtlOplockBreakToNoneEx`,
-`FsRtlCurrentBatchOplock`, `FsRtlCurrentOplock`, `FsRtlCurrentOplockH`,
-`FsRtlOplockIsFastIoPossible`, `FsRtlOplockIsSharedRequest`, and
-`FsRtlOplockKeysEqual`. Supports Level 1, Level 2, Batch, Filter, and
-Windows 7+ `R`/`RH`/`RWH` oplocks with parent/target oplock keys,
-asynchronous break IRPs, cancel routines, and waiter queues.
+- **Fast I/O through cache (`kernel/fsrtl/fastio.rs`):** Implements `FsRtlCopyRead`/`Write` and `FsRtlMdlReadDev`/`PrepareMdlWriteDev` with Windows' exact guardrails (fallback to IRP on non-null top-level IRP, write-through, `>= 16 MiB`, or `> 8 KiB` past VDL; sets `FSRTL_FAST_IO_TOP_LEVEL_IRP` around `Cc` calls).
+- **Mapping Control Blocks (`kernel/fsrtl/mcb.rs`, `lib/fsrtl/mcb.rs`):** Maintains Windows' single canonical form (no empty runs, no adjacent coalescable runs, no trailing hole, 32-bit VBN/LBN truncation). Raises `STATUS_INSUFFICIENT_RESOURCES` directly in the caller's SEH frame via `nk_with_caller_context` on OOM.
+- **EOF serialization (`kernel/fsrtl/eof.rs`):** Coordinates extending writes against `ValidDataLength` (clamping unsigned `length` via `i64::try_from` to avoid signed wraparound).
+- **Tunnel caches (`kernel/fsrtl/tunnel.rs`):** Case-insensitive `(directory, name)` cache preserving creation times across delete/rename-then-recreate; defaults to 256 entries / 15 s (overridable by `Control\FileSystem\MaximumTunnel*` registry keys at boot).
+- **Contexts & ECPs (`context.rs`, `ecp.rs`):** Per-stream contexts live on `FSRTL_ADVANCED_FCB_HEADER` (torn down one-by-one outside the header lock in `FsRtlTeardownPerStreamContexts`, fast-failing `0x139` on corrupt links); per-file-object contexts live in `FILEOBJECT_CONTEXTS` and auto-clean on file deletion. Typed ECP lists attach to `IRP_MJ_CREATE` for oplock keys and minifilters.
+- **Stack-overflow workers (`kernel/fsrtl/overflow.rs`):** Dedicated normal and paging-file worker threads prevent deep filesystem/storage recursion from overflowing a thread's kernel stack.
+- **Volume events (`kernel/fsrtl/volume.rs`):** Dispatches all 9 `GUID_IO_VOLUME_*` target-device notifications (mount on a worker; dismount/lock/unlock/failures/chkdsk synchronously) on the volume's PDO; unknown event codes return `STATUS_INVALID_PARAMETER`.
 
-## Byte-range locks
+---
 
-Full byte-range file locking (`lib/fsrtl/lock.rs`, `kernel/fsrtl/lock.rs`):
-`FsRtlAllocateFileLock`, `FsRtlFreeFileLock`, `FsRtlInitializeFileLock`,
-`FsRtlUninitializeFileLock`, `FsRtlProcessFileLock`, `FsRtlPrivateLock`,
-`FsRtlFastLock`, `FsRtlFastUnlockSingle`, `FsRtlFastUnlockAll`,
-`FsRtlFastUnlockAllByKey`, `FsRtlCheckLockForReadAccess`,
-`FsRtlCheckLockForWriteAccess`, `FsRtlCheckLockForOplockRequest`,
-`FsRtlGetNextFileLock`, and `FsRtlAreThereCurrentFileLocks`. Tracks
-shared and exclusive byte ranges with conflict detection, blocking waiter
-IRPs with `IoSetCancelRoutine` cancellation, and unlock-triggered waiter
-grant callbacks.
+## Departures from Windows & Limits
 
-## Tunnel caches
+| Area | NK Behavior vs. Windows 10 |
+| --- | --- |
+| `FastIoCheckIfPossible` | Questionable fast I/O falls back directly to the IRP path instead of invoking the 8-argument `FastIoCheckIfPossible` callback. |
+| `FsRtlAreNamesEqual` | Compares character-by-character without heap-allocating upper-cased copies (never raises OOM). |
+| `FsRtlGetVirtualDiskNestingLevel` | Queries the disk normally; stops by name if a disk reports itself as a nested virtual disk. |
+| `FsRtlTeardownPerStreamContexts` | Skips headers whose flags indicate non-advanced / no filter context support (Windows reads unconditionally). |
 
-A volume's tunnel cache remembers, for a short while, the names and
-data (a creation time) of files just renamed or deleted, so a file made
-with one of those names gets them back; the rules are the pinned
-kernel's (`nk_fsrtl::tunnel`): keyed by directory and one name without
-regard to case, pruned by age and number on every addition and
-look-up. The limits are Windows' defaults, 256 entries and 15 seconds,
-unless `Control\FileSystem\MaximumTunnelEntries` or
-`MaximumTunnelEntryAgeInSeconds` says otherwise (read at boot); an age
-of 0 turns tunnelling off. The `TUNNEL` structure's mutex serialises
-the routines; NK's record of the entries hangs on its `Cache` field.
+---
 
-## Change notification
+## Pointers
 
-Full directory change notification (`lib/fsrtl/notify.rs`,
-`kernel/fsrtl/notify.rs`): per-volume notify synchronization objects,
-`FsRtlNotifyFullChangeDirectory`, `FsRtlNotifyFilterChangeDirectory`,
-`FsRtlNotifyFullReportChange`, `FsRtlNotifyFilterReportChange`,
-`FsRtlNotifyCleanup`, `FsRtlNotifyCleanupAll`, and cancel-safe pending
-`IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_NOTIFY_CHANGE_DIRECTORY` IRPs with
-`FILE_NOTIFY_INFORMATION` buffers and overflow handling.
-
-## Stack overflow threads and Extra Create Parameters (ECPs)
-
-`FsRtlPostStackOverflow` and `FsRtlPostPagingFileStackOverflow`
-(`kernel/fsrtl/overflow.rs`) dispatch overflow callbacks on dedicated
-normal and paging-file worker threads. `FsRtlAllocateExtraCreateParameterList`,
-`FsRtlAllocateExtraCreateParameter`, `FsRtlInsertExtraCreateParameter`,
-`FsRtlFindExtraCreateParameter`, `FsRtlRemoveExtraCreateParameter`,
-`FsRtlFreeExtraCreateParameterList`, and `FsRtlGetEcpListFromIrp`
-(`kernel/fsrtl/ecp.rs`) attach and look up typed Extra Create Parameters
-on `IRP_MJ_CREATE` requests.
-
-## Volume events
-
-`FsRtlNotifyVolumeEvent` and `FsRtlNotifyVolumeEventEx` (`kernel/fsrtl/volume.rs`)
-report mount (from a worker), dismount, lock, unlock, failed dismount/lock,
-chkdsk-needed, WORM-near-full, and wearing-out notifications as target-device
-changes on the volume's physical device object (found via the target-device
-relation of the stack's top), returning `STATUS_INVALID_PARAMETER` for unknown
-event codes.
-
-## Asking the volume
-
-Requests the runtime library sends a file system's devices go to the
-device named, not the top of its stack, as Windows'
-`FsRtlIssueDeviceIoControl` sends them (`kernel/fsrtl/device.rs`). A
-volume's correlation id is its answer to
-`IOCTL_MOUNTDEV_QUERY_STABLE_GUID`, or for one that does not answer the
-GUID of its name (`IoVolumeDeviceToGuid`), as Windows falls back. The volume start-up applications have not run (user mode reports
-them), as on Windows before they do. The disk counters file systems add
-to are kept, and read by nothing, as on Windows; a process's own
-counters are added to where it has them.
+- Pure logic: `lib/fsrtl/` (`oplock.rs`, `notify.rs`, `mcb.rs`, `tunnel.rs`, `status.rs`)
+- Kernel implementation: `kernel/fsrtl/` (`acquire.rs`, `fastio.rs`, `oplock.rs`, `lock.rs`, `notify.rs`, `mcb.rs`, `tunnel.rs`, `ecp.rs`, `context.rs`, `eof.rs`, `overflow.rs`, `volume.rs`, `device.rs`, `name.rs`)
