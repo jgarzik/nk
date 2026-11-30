@@ -169,6 +169,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nkcon"
+version = "0.5.0"
+
+[[package]]
+name = "nkgui"
+version = "0.5.0"
+
+[[package]]
 name = "nkkrnl"
 version = "0.5.0"
 dependencies = [

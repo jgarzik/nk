@@ -17,7 +17,9 @@ doc/TESTING.md states these numbers; the kernel's volume tests rely on
 them.
 """
 
+import hashlib
 import os
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -29,8 +31,10 @@ import mkesp
 
 MIB = 64
 DUAL_MIB = 128
+GUI_MIB = 256
 START = 2048            # the first partition's first sector
 LENGTH = 126976         # its sectors: 62 MiB, clear of a GPT's backup
+GUI_LENGTH = 520192     # 254 MiB for full Phase 10 GUI + DWM + Fonts + WinSxS closure
 START2 = START + LENGTH # second partition's first sector (for two-partition disks)
 LENGTH2 = 126976        # second partition's sectors: 62 MiB
 SIGNATURE = 0x4E4B0001  # the MBR's disk signature
@@ -55,6 +59,12 @@ LAYOUTS = {
                         f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
     "fat32-winsock-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={LENGTH}, "
                           f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
+    "fat32-display-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={LENGTH}, "
+                          f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
+    "fat32-gui-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={GUI_LENGTH}, "
+                      f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
+    "fat32-console-gpt": (f"label: gpt\nlabel-id: {DISK_GUID}\nstart={START}, size={GUI_LENGTH}, "
+                          f"type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"),
     "fat32-autochk-dirty-gpt": (
         f"label: gpt\nlabel-id: {DISK_GUID}\n"
         f"start={START}, size={LENGTH}, type={BASIC_DATA}, uuid={PARTITION_GUID}, name=\"NKSYS\"\n"
@@ -71,6 +81,8 @@ CHECKS = {
     "autochk-dirty",
     "smss-hive",
     "win32-cmd",
+    "win32-gui",
+    "win32-console",
 }
 
 
@@ -179,79 +191,229 @@ WINSOCK_SYSTEM32_FIXTURES = (
     ("iphlpapi.dll", "iphlpapi"),
 )
 
+WIN32K_SYSTEM32_FIXTURES = (
+    ("win32k.sys", "win32k"),
+    ("win32kbase.sys", "win32kbase"),
+    ("win32kfull.sys", "win32kfull"),
+)
 
-def _stage_system32(volume, include_smss=False, include_win32=False, include_winsock=False):
-    """Stage Windows user-mode binaries (`ntdll.dll`, `autochk.exe`, optionally
-    `smss.exe`, Win32 base + Winsock2 binaries + extracted NLS/MUI files, and
-    `Config\\SYSTEM`) and NK's in-tree test binaries into `\\Windows\\System32`."""
-    for d in ("::Windows", "::Windows/System32"):
-        _mtools("mmd", "-i", volume, d)
-    items = [
-        ("ntdll.dll", mkesp.user_fixture("ntdll")),
-        ("autochk.exe", mkesp.user_fixture("autochk")),
-        ("nkt.exe", mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkt.efi"),
+GUI_SYSTEM32_FIXTURES = (
+    ("actxprxy.dll", "actxprxy"),
+    ("apphelp.dll", "apphelp"),
+    ("avrt.dll", "avrt"),
+    ("cabinet.dll", "cabinet"),
+    ("cfgmgr32.dll", "cfgmgr32"),
+    ("clbcatq.dll", "clbcatq"),
+    ("coloradapterclient.dll", "coloradapterclient"),
+    ("comctl32.dll", "comctl32"),
+    ("conhost.exe", "conhost"),
+    ("coremessaging.dll", "coremessaging"),
+    ("coreuicomponents.dll", "coreuicomponents"),
+    ("crypt32.dll", "crypt32"),
+    ("cryptsp.dll", "cryptsp"),
+    ("d2d1.dll", "d2d1"),
+    ("d3d10warp.dll", "d3d10warp"),
+    ("d3d11.dll", "d3d11"),
+    ("d3dcompiler_47.dll", "d3dcompiler_47"),
+    ("dcomp.dll", "dcomp"),
+    ("dispbroker.desktop.dll", "dispbroker_desktop"),
+    ("dispbroker.dll", "dispbroker"),
+    ("dpapi.dll", "dpapi"),
+    ("dsreg.dll", "dsreg"),
+    ("dwm.exe", "dwm"),
+    ("dwmapi.dll", "dwmapi"),
+    ("dwmcore.dll", "dwmcore"),
+    ("dwmghost.dll", "dwmghost"),
+    ("dwminit.dll", "dwminit"),
+    ("dwmredir.dll", "dwmredir"),
+    ("dxcore.dll", "dxcore"),
+    ("dxgi.dll", "dxgi"),
+    ("firewallapi.dll", "firewallapi"),
+    ("fontdrvhost.exe", "fontdrvhost"),
+    ("fwbase.dll", "fwbase"),
+    ("gameinput.dll", "gameinput"),
+    ("gdi32.dll", "gdi32"),
+    ("gdi32full.dll", "gdi32full"),
+    ("gpapi.dll", "gpapi"),
+    ("hid.dll", "hid"),
+    ("imagehlp.dll", "imagehlp"),
+    ("imm32.dll", "imm32"),
+    ("ism.dll", "ism"),
+    ("kernel.appcore.dll", "kernel_appcore"),
+    ("mpr.dll", "mpr"),
+    ("msasn1.dll", "msasn1"),
+    ("mscms.dll", "mscms"),
+    ("msctf.dll", "msctf"),
+    ("msvcp110_win.dll", "msvcp110_win"),
+    ("ninput.dll", "ninput"),
+    ("ntmarta.dll", "ntmarta"),
+    ("oleaut32.dll", "oleaut32"),
+    ("onecoreuapcommonproxystub.dll", "onecoreuapcommonproxystub"),
+    ("powrprof.dll", "powrprof"),
+    ("profapi.dll", "profapi"),
+    ("profext.dll", "profext"),
+    ("propsys.dll", "propsys"),
+    ("rsaenh.dll", "rsaenh"),
+    ("shcore.dll", "shcore"),
+    ("shell32.dll", "shell32"),
+    ("sspicli.dll", "sspicli"),
+    ("textinputframework.dll", "textinputframework"),
+    ("textshaping.dll", "textshaping"),
+    ("twinapi.appcore.dll", "twinapi_appcore"),
+    ("udwm.dll", "udwm"),
+    ("uianimation.dll", "uianimation"),
+    ("umpdc.dll", "umpdc"),
+    ("user32.dll", "user32"),
+    ("userenv.dll", "userenv"),
+    ("usermgrcli.dll", "usermgrcli"),
+    ("uxtheme.dll", "uxtheme"),
+    ("win32u.dll", "win32u"),
+    ("windowmanagementapi.dll", "windowmanagementapi"),
+    ("windows.gaming.input.dll", "windows_gaming_input"),
+    ("windows.graphics.dll", "windows_graphics"),
+    ("windowscodecs.dll", "windowscodecs"),
+    ("winlogon.exe", "winlogon"),
+    ("winsrv.dll", "winsrv"),
+    ("winsrvext.dll", "winsrvext"),
+    ("wintrust.dll", "wintrust"),
+    ("wintypes.dll", "wintypes"),
+    ("wtsapi32.dll", "wtsapi32"),
+    ("xmllite.dll", "xmllite"),
+)
+
+COMCTL_V6_DIR = "amd64_microsoft.windows.common-controls_6595b64144ccf1df_6.0.19041.1110_none_60b5254171f9507e"
+
+
+def _collect_system32_plan(
+    include_smss=False,
+    include_win32=False,
+    include_winsock=False,
+    include_win32k=False,
+    include_gui=False,
+    include_console=False,
+):
+    """Return `(dirs, copies)` for staging `\\Windows\\...` onto a FAT32 volume."""
+    dirs = ["::Windows", "::Windows/System32"]
+    copies = [  # (src_path, dst_mtools_path)
+        (mkesp.user_fixture("ntdll"), "::Windows/System32/ntdll.dll"),
+        (mkesp.user_fixture("autochk"), "::Windows/System32/autochk.exe"),
+        (
+            mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkt.efi",
+            "::Windows/System32/nkt.exe",
+        ),
     ]
-    win32_like = include_win32 or include_winsock
+    gui_like = include_gui or include_console
+    win32_like = include_win32 or include_winsock or gui_like
     if include_smss or win32_like:
-        items.append(("smss.exe", mkesp.user_fixture("smss")))
+        copies.append((mkesp.user_fixture("smss"), "::Windows/System32/smss.exe"))
     if win32_like:
         for dst_name, fx_name in WIN32_SYSTEM32_FIXTURES:
-            items.append((dst_name, mkesp.user_fixture(fx_name)))
-    if include_winsock:
+            copies.append((mkesp.user_fixture(fx_name), f"::Windows/System32/{dst_name}"))
+    if include_winsock or gui_like:
         for dst_name, fx_name in WINSOCK_SYSTEM32_FIXTURES:
-            items.append((dst_name, mkesp.user_fixture(fx_name)))
-        items.append(
+            copies.append((mkesp.user_fixture(fx_name), f"::Windows/System32/{dst_name}"))
+    if gui_like:
+        for dst_name, fx_name in GUI_SYSTEM32_FIXTURES:
+            copies.append((mkesp.user_fixture(fx_name), f"::Windows/System32/{dst_name}"))
+        copies.append((mkesp.kernel_fixture("cdd"), "::Windows/System32/cdd.dll"))
+        copies.append((mkesp.user_fixture("kbdus"), "::Windows/System32/kbdus.dll"))
+        if include_console:
+            nkcon = mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkcon.efi"
+            copies.append((nkcon, "::Windows/System32/nkcon.exe"))
+            copies.append((nkcon, "::Windows/System32/wininit.exe"))
+        else:
+            nkgui = mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkgui.efi"
+            copies.append((nkgui, "::Windows/System32/nkgui.exe"))
+            copies.append((nkgui, "::Windows/System32/wininit.exe"))
+    elif include_winsock:
+        copies.append(
             (
-                "wininit.exe",
                 mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkws.efi",
+                "::Windows/System32/wininit.exe",
             )
         )
     elif include_win32:
-        items.append(
+        copies.append(
             (
-                "wininit.exe",
                 mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkwin.efi",
+                "::Windows/System32/wininit.exe",
             )
         )
-    for dst_name, src in items:
-        if src is not None and src.exists():
-            _mtools("mcopy", "-i", volume, str(src), f"::Windows/System32/{dst_name}")
+    if include_win32k or gui_like:
+        for dst_name, fx_name in WIN32K_SYSTEM32_FIXTURES:
+            copies.append((mkesp.kernel_fixture(fx_name), f"::Windows/System32/{dst_name}"))
+        dirs.append("::Windows/System32/drivers")
+        copies.append((mkesp.kernel_fixture("condrv"), "::Windows/System32/drivers/condrv.sys"))
+        if gui_like:
+            for drv_name, fx_name in (
+                ("dxgmms1.sys", "dxgmms1"),
+                ("dxgmms2.sys", "dxgmms2"),
+                ("hidparse.sys", "hidparse"),
+            ):
+                copies.append((mkesp.kernel_fixture(fx_name), f"::Windows/System32/drivers/{drv_name}"))
     if include_smss or win32_like:
-        _mtools("mmd", "-i", volume, "::Windows/System32/Config")
+        dirs.append("::Windows/System32/Config")
         hive_path, _ = mkesp.hive()
-        if hive_path is not None and hive_path.exists():
-            _mtools("mcopy", "-i", volume, str(hive_path), "::Windows/System32/Config/SYSTEM")
+        copies.append((hive_path, "::Windows/System32/Config/SYSTEM"))
     if win32_like:
-        for d in ("::Windows/WinSxS", "::Windows/WinSxS/Manifests"):
-            _mtools("mmd", "-i", volume, d)
+        dirs.extend(["::Windows/WinSxS", "::Windows/WinSxS/Manifests"])
         extracted = extract_winvm_data.ensure_extracted()
         if "en-US/cmd.exe.mui" in extracted:
-            _mtools("mmd", "-i", volume, "::Windows/System32/en-US")
-            _mtools(
-                "mcopy",
-                "-i",
-                volume,
-                str(extracted["en-US/cmd.exe.mui"]),
-                "::Windows/System32/en-US/cmd.exe.mui",
-            )
+            dirs.append("::Windows/System32/en-US")
+            copies.append((extracted["en-US/cmd.exe.mui"], "::Windows/System32/en-US/cmd.exe.mui"))
         if "locale.nls" in extracted:
-            _mtools(
-                "mcopy",
-                "-i",
-                volume,
-                str(extracted["locale.nls"]),
-                "::Windows/System32/locale.nls",
-            )
+            copies.append((extracted["locale.nls"], "::Windows/System32/locale.nls"))
         if "SortDefault.nls" in extracted:
-            _mtools("mmd", "-i", volume, "::Windows/Globalization")
-            _mtools("mmd", "-i", volume, "::Windows/Globalization/Sorting")
-            _mtools(
-                "mcopy",
-                "-i",
-                volume,
-                str(extracted["SortDefault.nls"]),
-                "::Windows/Globalization/Sorting/SortDefault.nls",
+            dirs.extend(["::Windows/Globalization", "::Windows/Globalization/Sorting"])
+            copies.append(
+                (
+                    extracted["SortDefault.nls"],
+                    "::Windows/Globalization/Sorting/SortDefault.nls",
+                )
             )
+        if gui_like:
+            dirs.extend(["::Windows/Fonts", f"::Windows/WinSxS/{COMCTL_V6_DIR}"])
+            copies.append(
+                (
+                    mkesp.user_fixture("comctl32_v6"),
+                    f"::Windows/WinSxS/{COMCTL_V6_DIR}/comctl32.dll",
+                )
+            )
+            for rel, p in sorted(extracted.items()):
+                if rel.startswith("Fonts/"):
+                    copies.append((p, f"::Windows/{rel}"))
+                elif rel.startswith("WinSxS/Manifests/"):
+                    copies.append((p, f"::Windows/{rel}"))
+                elif rel.startswith("en-US/") and rel != "en-US/cmd.exe.mui":
+                    if "::Windows/System32/en-US" not in dirs:
+                        dirs.append("::Windows/System32/en-US")
+                    copies.append((p, f"::Windows/System32/{rel}"))
+    # Filter to existing source files, deduplicating target paths.
+    seen = set()
+    final_copies = []
+    for src, dst in copies:
+        if src is not None and src.exists() and dst.lower() not in seen:
+            seen.add(dst.lower())
+            final_copies.append((src, dst))
+    return dirs, final_copies
+
+
+def _stage_system32(volume, dirs, copies):
+    for d in dirs:
+        _mtools("mmd", "-i", volume, d)
+    # Batch mcopy by target directory to minimize subprocess overhead.
+    by_dir = {}
+    for src, dst in copies:
+        parent, fname = dst.rsplit("/", 1)
+        by_dir.setdefault(parent, []).append((src, fname))
+    for parent, items in by_dir.items():
+        # Files whose source basename matches target basename can be copied in one batch.
+        same_name = [str(src) for src, fname in items if src.name == fname]
+        if same_name:
+            _mtools("mcopy", "-i", volume, *same_name, parent + "/")
+        for src, fname in items:
+            if src.name != fname:
+                _mtools("mcopy", "-i", volume, str(src), f"{parent}/{fname}")
 
 
 def corrupt_fat32_partition(path, start=START2):
@@ -302,37 +464,109 @@ def corrupt_fat32_partition(path, start=START2):
             f.write(fat)
 
 
+DISK_CACHE_DIR = mkesp.ROOT / "target" / "qemu" / ".disk-cache"
+
+
+def _fast_copy(src: Path, dst: Path):
+    """Copy `src` to `dst`, preferring CoW reflink when the host FS supports it."""
+    res = subprocess.run(
+        ["cp", "--reflink=auto", str(src), str(dst)],
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        shutil.copyfile(src, dst)
+
+
+def _plan_fingerprint(layout, dirs, copies):
+    h = hashlib.sha256()
+    h.update(f"v1|{layout}|{LAYOUTS[layout]}".encode())
+    for d in dirs:
+        h.update(f"D:{d}\n".encode())
+    for src, dst in copies:
+        st = src.stat()
+        h.update(f"F:{dst}|{src}|{st.st_size}|{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()[:16]
+
+
 def create(path, layout):
-    """Write the image for `layout` (a key of LAYOUTS)."""
+    """Write the image for `layout` (a key of LAYOUTS), caching identical
+    staged templates under `target/qemu/.disk-cache/`."""
     dual = layout == "fat32-autochk-dirty-gpt"
-    size_mib = DUAL_MIB if dual else MIB
-    with open(path, "wb") as f:
-        f.truncate(size_mib << 20)
-    subprocess.run(["sfdisk", "-q", str(path)], input=LAYOUTS[layout].encode(),
-                   capture_output=True, check=True)
-    volume = _volume(path, START)
-    _mtools("mformat", "-i", volume, "-F", "-c", "1", "-T", str(LENGTH), "-H", str(START),
-            "-v", LABEL, "-N", SERIAL, "::")
-    _populate_files(path, volume, FILES)
-    if layout in (
+    gui = layout == "fat32-gui-gpt"
+    console = layout == "fat32-console-gpt"
+    gui_size = gui or console
+    size_mib = GUI_MIB if gui_size else (DUAL_MIB if dual else MIB)
+    part_len = GUI_LENGTH if gui_size else LENGTH
+    spc = "8" if gui_size else "1"
+    has_sys = layout in (
         "fat32-sys-gpt",
         "fat32-smss-gpt",
         "fat32-win32-gpt",
         "fat32-winsock-gpt",
+        "fat32-display-gpt",
+        "fat32-gui-gpt",
+        "fat32-console-gpt",
         "fat32-autochk-dirty-gpt",
-    ):
-        _stage_system32(
-            volume,
+    )
+    dirs, copies = (
+        _collect_system32_plan(
             include_smss=(layout == "fat32-smss-gpt"),
             include_win32=(layout == "fat32-win32-gpt"),
             include_winsock=(layout == "fat32-winsock-gpt"),
+            include_win32k=(layout == "fat32-display-gpt"),
+            include_gui=gui,
+            include_console=console,
         )
-    if dual:
-        vol2 = _volume(path, START2)
-        _mtools("mformat", "-i", vol2, "-F", "-c", "1", "-T", str(LENGTH2), "-H", str(START2),
-                "-v", LABEL2, "-N", SERIAL2, "::")
-        _populate_files(path, vol2, {"DATA.TXT": b"second FAT32 volume\r\n"})
-        corrupt_fat32_partition(path, START2)
+        if has_sys
+        else ([], [])
+    )
+
+    cache_path = None
+    if has_sys:
+        DISK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        fp = _plan_fingerprint(layout, dirs, copies)
+        cache_path = DISK_CACHE_DIR / f"{layout}-{fp}.img"
+        if cache_path.exists():
+            _fast_copy(cache_path, Path(path))
+            return
+
+    build_target = (
+        Path(tempfile.mktemp(dir=DISK_CACHE_DIR, prefix=f".tmp-{layout}-"))
+        if cache_path is not None
+        else Path(path)
+    )
+    try:
+        with open(build_target, "wb") as f:
+            f.truncate(size_mib << 20)
+        subprocess.run(
+            ["sfdisk", "-q", str(build_target)],
+            input=LAYOUTS[layout].encode(),
+            capture_output=True,
+            check=True,
+        )
+        volume = _volume(build_target, START)
+        _mtools(
+            "mformat", "-i", volume, "-F", "-c", spc, "-T", str(part_len),
+            "-H", str(START), "-v", LABEL, "-N", SERIAL, "::",
+        )
+        _populate_files(build_target, volume, FILES)
+        if has_sys:
+            _stage_system32(volume, dirs, copies)
+        if dual:
+            vol2 = _volume(build_target, START2)
+            _mtools(
+                "mformat", "-i", vol2, "-F", "-c", "1", "-T", str(LENGTH2),
+                "-H", str(START2), "-v", LABEL2, "-N", SERIAL2, "::",
+            )
+            _populate_files(build_target, vol2, {"DATA.TXT": b"second FAT32 volume\r\n"})
+            corrupt_fat32_partition(build_target, START2)
+        if cache_path is not None:
+            os.replace(build_target, cache_path)
+            _fast_copy(cache_path, Path(path))
+    except BaseException:
+        if cache_path is not None and build_target.exists():
+            build_target.unlink(missing_ok=True)
+        raise
 
 
 def _fsck_partition(path, start, length, label):
@@ -439,16 +673,67 @@ def verify_hvle_log(log_bytes: bytes) -> bool:
     return desc_end + payload_total <= size
 
 
-def verify(path, expect):
+def verify(path, expect, console_nonce=None):
     """Compare the image with `expect` (a member of CHECKS). Returns the
     problems found; none means it passed."""
     assert expect in CHECKS
     problems = []
-    err = _fsck_partition(path, START, LENGTH, "part1")
+    part_len = GUI_LENGTH if (Path(path).stat().st_size >> 20) >= GUI_MIB else LENGTH
+    err = _fsck_partition(path, START, part_len, "part1")
     if err:
         problems.append(err)
         return problems
     if expect == "sys-clean":
+        return problems
+    if expect == "win32-gui":
+        volume = _volume(path)
+        extracted = extract_winvm_data.ensure_extracted()
+        if "Fonts/consola.ttf" not in extracted or "en-US/winlogon.exe.mui" not in extracted:
+            return problems
+        try:
+            data = _mtools("mtype", "-i", volume, "::nk/gui_log.txt")
+        except subprocess.CalledProcessError:
+            problems.append("FAT disk: nk/gui_log.txt was not written")
+            return problems
+        for needle in (
+            b"WIN32-GUI-SESSION=1",
+            b"WIN32-GUI-WNDPROC=OK",
+            b"WIN32-GUI-ACTCTX-V6=OK",
+            b"WIN32-GUI-ACTCTX-NEG=OK",
+            b"WIN32-GUI-OK",
+        ):
+            if needle not in data:
+                problems.append(f"FAT disk: nk/gui_log.txt missing {needle!r} (got {data!r})")
+        return problems
+    if expect == "win32-console":
+        volume = _volume(path)
+        extracted = extract_winvm_data.ensure_extracted()
+        if (
+            "Fonts/consola.ttf" not in extracted
+            or "en-US/winlogon.exe.mui" not in extracted
+            or "en-US/cmd.exe.mui" not in extracted
+        ):
+            return problems
+        try:
+            data = _mtools("mtype", "-i", volume, "::nk/con_log.txt")
+        except subprocess.CalledProcessError:
+            problems.append("FAT disk: nk/con_log.txt was not written")
+            return problems
+        for needle in (
+            b"WIN32-CON-SESSION=1",
+            b"WIN32-CON-EXIT=7",
+            b"WIN32-CON-OK",
+        ):
+            if needle not in data:
+                problems.append(f"FAT disk: nk/con_log.txt missing {needle!r} (got {data!r})")
+        try:
+            p10 = _mtools("mtype", "-i", volume, "::nk/p10.txt")
+        except subprocess.CalledProcessError:
+            problems.append("FAT disk: nk/p10.txt was not written by interactive cmd.exe")
+            return problems
+        want_disk = f"NKDISK_{console_nonce}".encode("ascii") if console_nonce else b"NKDISK_"
+        if want_disk not in p10:
+            problems.append(f"FAT disk: nk/p10.txt missing {want_disk!r} (got {p10!r})")
         return problems
     if expect == "smss-hive":
         volume = _volume(path)

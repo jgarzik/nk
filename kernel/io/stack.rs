@@ -93,7 +93,7 @@ pub unsafe fn send_synchronous_from(
         (*request).UserEvent = &raw mut waiting.done;
         irp::requestor_keeps(request);
         (*request).RequestorMode = KERNEL_MODE;
-        (*request).Thread = ke::pcr::current_thread().cast();
+        irp::bind_current_thread(request);
         if matches!(major, IRP_MJ_PNP | IRP_MJ_POWER) {
             (*request).IoStatus.Status = STATUS_NOT_SUPPORTED;
         }

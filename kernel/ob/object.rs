@@ -40,12 +40,16 @@ use nk_ob::header::{FIRST_TYPE_INDEX, type_index};
 /// Pool tag of object-manager allocations.
 const TAG: u32 = u32::from_le_bytes(*b"ObNK");
 
-/// A kind of object.
+/// A kind of object. Wrapped in `UnsafeCell` so static types live in writable
+/// `.data`: `win32kbase.sys` updates `TypeInfo.{GenericMapping,ValidAccessMask,
+/// Default*PoolCharge}` in place on `ExWindowStationObjectType`,
+/// `ExDesktopObjectType`, `ExCompositionObjectType`, etc. during initialization.
 #[repr(transparent)]
-pub struct ObjectType(OBJECT_TYPE);
+pub struct ObjectType(UnsafeCell<OBJECT_TYPE>);
 
-// SAFETY: a type is never written after it is built, and its pointers
-// name statics.
+// SAFETY: `ObjectType` statics live for `'static`; driver in-place updates to
+// `TypeInfo` happen once during single-threaded subsystem initialization before
+// concurrent object creation on that type.
 unsafe impl Sync for ObjectType {}
 
 /// A type's name, as UTF-16.
@@ -68,7 +72,7 @@ impl ObjectType {
             Flink: core::ptr::null_mut(),
             Blink: core::ptr::null_mut(),
         };
-        Self(OBJECT_TYPE {
+        Self(UnsafeCell::new(OBJECT_TYPE {
             TypeList: EMPTY,
             Name: UNICODE_STRING {
                 Length: (name.len() * 2) as u16,
@@ -112,13 +116,21 @@ impl ObjectType {
             TypeLock: 0,
             Key: 0,
             CallbackList: EMPTY,
-        })
+        }))
+    }
+
+    /// Read-only view of the underlying `OBJECT_TYPE`.
+    #[inline]
+    fn raw(&self) -> &OBJECT_TYPE {
+        // SAFETY: `ObjectType` is initialized before use; Win32k in-place
+        // updates to `TypeInfo` finish during `Win32kBaseDriverEntry`.
+        unsafe { &*self.0.get() }
     }
 
     /// The same type, whose `close` is called whenever a handle to one
     /// of its objects is closed.
     const fn closing(mut self, close: OB_CLOSE_METHOD) -> Self {
-        self.0.TypeInfo.CloseProcedure = Some(close);
+        self.0.get_mut().TypeInfo.CloseProcedure = Some(close);
         self
     }
 
@@ -126,33 +138,33 @@ impl ObjectType {
     /// of its objects is opened.
     #[allow(dead_code)]
     const fn opening(mut self, open: OB_OPEN_METHOD) -> Self {
-        self.0.TypeInfo.OpenProcedure = open as *mut c_void;
+        self.0.get_mut().TypeInfo.OpenProcedure = open as *mut c_void;
         self
     }
 
     /// The same type, whose `parse` parses names below objects of this type.
     const fn parsing(mut self, parse: OB_PARSE_METHOD) -> Self {
-        self.0.TypeInfo.ParseProcedure = parse as *mut c_void;
+        self.0.get_mut().TypeInfo.ParseProcedure = parse as *mut c_void;
         self
     }
 
     /// The same type, whose `security` queries/sets security descriptors.
     const fn security(mut self, security: OB_SECURITY_METHOD) -> Self {
-        self.0.TypeInfo.SecurityProcedure = security as *mut c_void;
+        self.0.get_mut().TypeInfo.SecurityProcedure = security as *mut c_void;
         self
     }
 
     /// The same type, whose `query_name` formats names of objects of this type.
     #[allow(dead_code)]
     const fn query_name(mut self, query_name: OB_QUERYNAME_METHOD) -> Self {
-        self.0.TypeInfo.QueryNameProcedure = query_name as *mut c_void;
+        self.0.get_mut().TypeInfo.QueryNameProcedure = query_name as *mut c_void;
         self
     }
 
     /// The same type, whose `okay_to_close` vetoes handle close.
     #[allow(dead_code)]
     const fn okay_to_close(mut self, okay: OB_OKAYTOCLOSE_METHOD) -> Self {
-        self.0.TypeInfo.OkayToCloseProcedure = okay as *mut c_void;
+        self.0.get_mut().TypeInfo.OkayToCloseProcedure = okay as *mut c_void;
         self
     }
 
@@ -160,19 +172,20 @@ impl ObjectType {
     /// says. A type without one has no meaning for them: a handle asked
     /// for generic rights alone is granted nothing.
     const fn rights(mut self, mapping: GENERIC_MAPPING) -> Self {
-        self.0.TypeInfo.ValidAccessMask = mapping.GenericAll;
-        self.0.TypeInfo.GenericMapping = mapping;
+        self.0.get_mut().TypeInfo.ValidAccessMask = mapping.GenericAll;
+        self.0.get_mut().TypeInfo.GenericMapping = mapping;
         self
     }
 
     /// Where the type keeps what the generic rights stand for.
     pub const fn generic_mapping(&'static self) -> *const GENERIC_MAPPING {
-        &raw const self.0.TypeInfo.GenericMapping
+        // SAFETY: `self` is a `'static` `ObjectType` whose `GenericMapping` is at a fixed offset.
+        unsafe { &raw const (*self.0.get()).TypeInfo.GenericMapping }
     }
 
     /// What the type does when a handle to one of its objects opens.
     pub fn open_procedure(&self) -> Option<OB_OPEN_METHOD> {
-        let p = self.0.TypeInfo.OpenProcedure;
+        let p = self.raw().TypeInfo.OpenProcedure;
         if p.is_null() {
             None
         } else {
@@ -183,12 +196,12 @@ impl ObjectType {
 
     /// What the type does when a handle to one of its objects closes.
     pub fn close_procedure(&self) -> Option<OB_CLOSE_METHOD> {
-        self.0.TypeInfo.CloseProcedure
+        self.raw().TypeInfo.CloseProcedure
     }
 
     /// What the type does to parse a name below an object of this type.
     pub fn parse_procedure(&self) -> Option<OB_PARSE_METHOD> {
-        let p = self.0.TypeInfo.ParseProcedure;
+        let p = self.raw().TypeInfo.ParseProcedure;
         if p.is_null() {
             None
         } else {
@@ -200,7 +213,7 @@ impl ObjectType {
     /// What the type does for security descriptor operations.
     #[allow(dead_code)]
     pub fn security_procedure(&self) -> Option<OB_SECURITY_METHOD> {
-        let p = self.0.TypeInfo.SecurityProcedure;
+        let p = self.raw().TypeInfo.SecurityProcedure;
         if p.is_null() {
             None
         } else {
@@ -212,7 +225,7 @@ impl ObjectType {
     /// What the type does when queried for an object's name.
     #[allow(dead_code)]
     pub fn query_name_procedure(&self) -> Option<OB_QUERYNAME_METHOD> {
-        let p = self.0.TypeInfo.QueryNameProcedure;
+        let p = self.raw().TypeInfo.QueryNameProcedure;
         if p.is_null() {
             None
         } else {
@@ -223,7 +236,7 @@ impl ObjectType {
 
     /// What the type does to decide whether a handle may be closed.
     pub fn okay_to_close_procedure(&self) -> Option<OB_OKAYTOCLOSE_METHOD> {
-        let p = self.0.TypeInfo.OkayToCloseProcedure;
+        let p = self.raw().TypeInfo.OkayToCloseProcedure;
         if p.is_null() {
             None
         } else {
@@ -235,7 +248,7 @@ impl ObjectType {
     /// `access` with its generic rights replaced by the rights they
     /// stand for in this type.
     pub fn map_generic(&self, access: u32) -> u32 {
-        let mapping = &self.0.TypeInfo.GenericMapping;
+        let mapping = &self.raw().TypeInfo.GenericMapping;
         nk_se::access::map_generic(
             access,
             &nk_se::access::GenericMapping {
@@ -253,7 +266,8 @@ impl ObjectType {
     pub fn resolve_access(&self, access: u32) -> u32 {
         let mapped = self.map_generic(access);
         if mapped & nk_se::access::MAXIMUM_ALLOWED != 0 {
-            (mapped & !nk_se::access::MAXIMUM_ALLOWED) | self.0.TypeInfo.GenericMapping.GenericAll
+            (mapped & !nk_se::access::MAXIMUM_ALLOWED)
+                | self.raw().TypeInfo.GenericMapping.GenericAll
         } else {
             mapped
         }
@@ -261,7 +275,7 @@ impl ObjectType {
 
     /// This type's `GenericAll` access mask.
     pub fn generic_all(&self) -> u32 {
-        self.0.TypeInfo.GenericMapping.GenericAll
+        self.raw().TypeInfo.GenericMapping.GenericAll
     }
 
     /// How many bytes of NK's own an object of this type carries at
@@ -293,7 +307,10 @@ impl ObjectType {
     pub fn name(&self) -> &'static [u16] {
         // SAFETY: `new` made the counted string from a static slice.
         unsafe {
-            core::slice::from_raw_parts(self.0.Name.Buffer, usize::from(self.0.Name.Length) / 2)
+            core::slice::from_raw_parts(
+                self.raw().Name.Buffer,
+                usize::from(self.raw().Name.Length) / 2,
+            )
         }
     }
 }
@@ -321,6 +338,15 @@ static ALPC_PORT_NAME: [u16; 9] = wide(b"ALPC Port");
 static SESSION_NAME: [u16; 7] = wide(b"Session");
 static SILO_CONTEXT_PAGED_NAME: [u16; 18] = wide(b"PsSiloContextPaged");
 static SILO_CONTEXT_NONPAGED_NAME: [u16; 21] = wide(b"PsSiloContextNonPaged");
+static WINDOW_STATION_NAME: [u16; 13] = wide(b"WindowStation");
+static DESKTOP_NAME: [u16; 7] = wide(b"Desktop");
+static COMPOSITION_NAME: [u16; 11] = wide(b"Composition");
+static RAW_INPUT_MANAGER_NAME: [u16; 15] = wide(b"RawInputManager");
+static CORE_MESSAGING_NAME: [u16; 13] = wide(b"CoreMessaging");
+static ACTIVATION_NAME: [u16; 16] = wide(b"ActivationObject");
+static RESERVE_OBJECT_NAME: [u16; 14] = wide(b"UserApcReserve");
+static PARTITION_NAME: [u16; 9] = wide(b"Partition");
+static WMI_GUID_NAME: [u16; 7] = wide(b"WmiGuid");
 
 /// Events (`KEVENT`): a temporary named event loses its name when its
 /// last handle closes. The generic rights are Windows'
@@ -654,8 +680,132 @@ pub static SESSION_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 22, &SE
         GenericAll: 0x001F_0003,
     });
 
+/// Win32k WindowStation objects (`ExWindowStationObjectType`).
+pub static WINDOW_STATION_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 23,
+    &WINDOW_STATION_NAME,
+    Some(crate::ps::win32::winsta::delete),
+)
+.opening(crate::ps::win32::winsta::open)
+.closing(crate::ps::win32::winsta::close)
+.okay_to_close(crate::ps::win32::winsta::okay_to_close)
+.parsing(crate::ps::win32::winsta_parse)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0303,
+    GenericWrite: 0x0002_001C,
+    GenericExecute: 0x0002_0060,
+    GenericAll: 0x000F_037F,
+});
+
+/// Win32k Desktop objects (`ExDesktopObjectType`).
+pub static DESKTOP_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 24,
+    &DESKTOP_NAME,
+    Some(crate::ps::win32::desktop::delete),
+)
+.opening(crate::ps::win32::desktop::open)
+.closing(crate::ps::win32::desktop::close)
+.okay_to_close(crate::ps::win32::desktop::okay_to_close)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0041,
+    GenericWrite: 0x0002_00BE,
+    GenericExecute: 0x0002_0100,
+    GenericAll: 0x000F_01FF,
+});
+
+/// Win32k Composition objects (`ExCompositionObjectType`).
+pub static COMPOSITION_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 25,
+    &COMPOSITION_NAME,
+    Some(crate::ps::win32::composition::delete),
+)
+.opening(crate::ps::win32::composition::open)
+.closing(crate::ps::win32::composition::close)
+.okay_to_close(crate::ps::win32::composition::okay_to_close)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0001,
+    GenericWrite: 0x0002_0002,
+    GenericExecute: 0x0002_0000,
+    GenericAll: 0x000F_0003,
+});
+
+/// Win32k RawInputManager objects (`ExRawInputManagerObjectType`).
+pub static RAW_INPUT_MANAGER_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 26,
+    &RAW_INPUT_MANAGER_NAME,
+    Some(crate::ps::win32::raw_input::delete),
+)
+.opening(crate::ps::win32::raw_input::open)
+.closing(crate::ps::win32::raw_input::close)
+.okay_to_close(crate::ps::win32::raw_input::okay_to_close)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0001,
+    GenericWrite: 0x0002_0002,
+    GenericExecute: 0x0002_0000,
+    GenericAll: 0x000F_0003,
+});
+
+/// Win32k CoreMessaging objects (`ExCoreMessagingObjectType`).
+pub static CORE_MESSAGING_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 27,
+    &CORE_MESSAGING_NAME,
+    Some(crate::ps::win32::core_messaging::delete),
+)
+.opening(crate::ps::win32::core_messaging::open)
+.closing(crate::ps::win32::core_messaging::close)
+.okay_to_close(crate::ps::win32::core_messaging::okay_to_close)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0001,
+    GenericWrite: 0x0002_0002,
+    GenericExecute: 0x0002_0000,
+    GenericAll: 0x000F_0003,
+});
+
+/// Win32k ActivationObject objects (`ExActivationObjectType`).
+pub static ACTIVATION_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 28,
+    &ACTIVATION_NAME,
+    Some(crate::ps::win32::activation::delete),
+)
+.opening(crate::ps::win32::activation::open)
+.closing(crate::ps::win32::activation::close)
+.okay_to_close(crate::ps::win32::activation::okay_to_close)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0001,
+    GenericWrite: 0x0002_0002,
+    GenericExecute: 0x0002_0000,
+    GenericAll: 0x000F_0003,
+});
+
+/// Reserve objects (`NtAllocateReserveObject`: UserApcReserve / IoCompletionReserve).
+pub static RESERVE_OBJECT_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 29, &RESERVE_OBJECT_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0000,
+        GenericWrite: 0x0002_0000,
+        GenericExecute: 0x0002_0000,
+        GenericAll: 0x001F_0003,
+    });
+
+/// Memory partition objects (`PsPartitionType`, imported by `dxgmms2.sys`).
+pub static PARTITION_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 30, &PARTITION_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0002_0000,
+        GenericAll: 0x001F_0003,
+    });
+
+/// WMI data block objects returned by `IoWMIOpenBlock`.
+pub static WMI_GUID_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 31, &WMI_GUID_NAME, None)
+    .rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0002_0010,
+        GenericAll: 0x001F_0FFF,
+    });
+
 /// Every type, by index from `FIRST_TYPE_INDEX`.
-static TYPES: [&ObjectType; 23] = [
+static TYPES: [&ObjectType; 32] = [
     &EVENT_TYPE,
     &THREAD_TYPE,
     &DEVICE_TYPE,
@@ -679,6 +829,15 @@ static TYPES: [&ObjectType; 23] = [
     &SEMAPHORE_TYPE,
     &ALPC_PORT_TYPE,
     &SESSION_TYPE,
+    &WINDOW_STATION_TYPE,
+    &DESKTOP_TYPE,
+    &COMPOSITION_TYPE,
+    &RAW_INPUT_MANAGER_TYPE,
+    &CORE_MESSAGING_TYPE,
+    &ACTIVATION_TYPE,
+    &RESERVE_OBJECT_TYPE,
+    &PARTITION_TYPE,
+    &WMI_GUID_TYPE,
 ];
 
 /// How many types drivers may make: Windows' table of types holds 256
@@ -773,7 +932,7 @@ pub unsafe extern "C" fn ObCreateObjectType(
     }
     let index = FIRST_TYPE_INDEX + (TYPES.len() + slot) as u8;
     let mut ty = ObjectType::new(index, chars, None);
-    ty.0.TypeInfo = info;
+    ty.0.get_mut().TypeInfo = info;
     let ty = alloc::boxed::Box::leak(alloc::boxed::Box::new(ty));
     MADE[slot].store(ty, Ordering::Release);
     drop(making);
@@ -830,6 +989,633 @@ pub static PsJobType: TypeVariable = TypeVariable(&raw const JOB_TYPE);
 /// `MmSectionObjectType`: what a driver passes to `ObReferenceObjectByHandle`
 /// to insist on a section object.
 pub static MmSectionObjectType: TypeVariable = TypeVariable(&raw const SECTION_TYPE);
+
+/// `ExSemaphoreObjectType`: semaphore dispatcher object type variable.
+pub static ExSemaphoreObjectType: TypeVariable = TypeVariable(&raw const SEMAPHORE_TYPE);
+
+/// `LpcPortObjectType`: ALPC/LPC port object type variable.
+pub static LpcPortObjectType: TypeVariable = TypeVariable(&raw const ALPC_PORT_TYPE);
+
+/// `ExWindowStationObjectType`: Win32k window station object type variable.
+pub static ExWindowStationObjectType: TypeVariable = TypeVariable(&raw const WINDOW_STATION_TYPE);
+
+/// `ExDesktopObjectType`: Win32k desktop object type variable.
+pub static ExDesktopObjectType: TypeVariable = TypeVariable(&raw const DESKTOP_TYPE);
+
+/// `ExCompositionObjectType`: Win32k composition object type variable.
+pub static ExCompositionObjectType: TypeVariable = TypeVariable(&raw const COMPOSITION_TYPE);
+
+/// `ExRawInputManagerObjectType`: Win32k raw input manager object type variable.
+pub static ExRawInputManagerObjectType: TypeVariable =
+    TypeVariable(&raw const RAW_INPUT_MANAGER_TYPE);
+
+/// `ExCoreMessagingObjectType`: Win32k core messaging object type variable.
+pub static ExCoreMessagingObjectType: TypeVariable = TypeVariable(&raw const CORE_MESSAGING_TYPE);
+
+/// `ExActivationObjectType`: Win32k activation object type variable.
+pub static ExActivationObjectType: TypeVariable = TypeVariable(&raw const ACTIVATION_TYPE);
+
+/// `ExTimerObjectType`: timer object type variable.
+pub static ExTimerObjectType: TypeVariable = TypeVariable(&raw const TIMER_TYPE);
+
+/// `PsPartitionType`: memory partition object type variable.
+pub static PsPartitionType: TypeVariable = TypeVariable(&raw const PARTITION_TYPE);
+
+/// `IoDriverObjectType`: driver object type variable.
+pub static IoDriverObjectType: TypeVariable = TypeVariable(&raw const DRIVER_TYPE);
+
+/// `SeTokenObjectType`: access token object type variable.
+pub static SeTokenObjectType: TypeVariable = TypeVariable(&raw const TOKEN_TYPE);
+
+/// `ObCheckObjectAccess`: evaluate `access_state`'s remaining desired access
+/// against `object`'s security descriptor using `SeAccessCheck`.
+///
+/// # Safety
+/// `object` is a live OB object body; `access_state` points to a valid
+/// `ACCESS_STATE`; `status_out` is writable.
+pub unsafe extern "C" fn ObCheckObjectAccess(
+    object: *mut c_void,
+    access_state: *mut c_void,
+    _type_mutex_locked: u8,
+    access_mode: i8,
+    status_out: *mut NTSTATUS,
+) -> u8 {
+    if object.is_null() || access_state.is_null() || status_out.is_null() {
+        if !status_out.is_null() {
+            // SAFETY: per the contract.
+            unsafe { status_out.write(STATUS_INVALID_PARAMETER) };
+        }
+        return 0;
+    }
+    let body = object.cast::<u8>();
+    let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+    // SAFETY: `body` is a live OB object; `as_ptr` points to caller-owned `ACCESS_STATE`.
+    let (ty, desired, prev_granted, subject_ctx) = unsafe {
+        (
+            type_of(body),
+            (&raw const (*as_ptr).RemainingDesiredAccess).read_unaligned(),
+            (&raw const (*as_ptr).PreviouslyGrantedAccess).read_unaligned(),
+            &raw mut (*as_ptr).SubjectSecurityContext,
+        )
+    };
+    if desired == 0 {
+        // SAFETY: per the contract.
+        unsafe { status_out.write(STATUS_SUCCESS) };
+        return 1;
+    }
+    if access_mode == nk_ntabi::io::KERNEL_MODE {
+        let granted = ty.resolve_access(desired);
+        // SAFETY: `as_ptr` is writable per the contract.
+        unsafe {
+            (&raw mut (*as_ptr).PreviouslyGrantedAccess).write_unaligned(prev_granted | granted);
+            (&raw mut (*as_ptr).RemainingDesiredAccess).write_unaligned(0);
+            status_out.write(STATUS_SUCCESS);
+        }
+        return 1;
+    }
+    let mapping = ty.generic_mapping();
+    let mut granted = 0u32;
+    let mut status = nk_ntabi::status::STATUS_ACCESS_DENIED;
+    let allowed = if core::ptr::eq(ty, &raw const DEVICE_TYPE) {
+        // SAFETY: `body` is a live `DEVICE_OBJECT`.
+        let copy = unsafe { crate::io::device::copy_security(body.cast()) };
+        if let Some(ref bytes) = copy {
+            // SAFETY: `bytes` is a valid self-relative SD; `subject_ctx` is a live subject context.
+            unsafe {
+                crate::se::access::SeAccessCheck(
+                    bytes.as_ptr().cast_mut().cast(),
+                    subject_ctx,
+                    0,
+                    desired,
+                    prev_granted,
+                    core::ptr::null_mut(),
+                    mapping,
+                    access_mode,
+                    &raw mut granted,
+                    &raw mut status,
+                )
+            }
+        } else {
+            granted = ty.resolve_access(desired);
+            status = STATUS_SUCCESS;
+            1
+        }
+    } else {
+        // SAFETY: `body` is a live OB object.
+        let sd = unsafe { super::security::reference(body) };
+        let res = if sd.is_null() {
+            granted = ty.resolve_access(desired);
+            status = STATUS_SUCCESS;
+            1
+        } else {
+            // SAFETY: `sd` is a referenced stored self-relative SD.
+            unsafe {
+                crate::se::access::SeAccessCheck(
+                    sd.cast(),
+                    subject_ctx,
+                    0,
+                    desired,
+                    prev_granted,
+                    core::ptr::null_mut(),
+                    mapping,
+                    access_mode,
+                    &raw mut granted,
+                    &raw mut status,
+                )
+            }
+        };
+        if !sd.is_null() {
+            // SAFETY: matches `super::security::reference(body)` above.
+            unsafe { super::security::ObDereferenceSecurityDescriptor(sd.cast(), 1) };
+        }
+        res
+    };
+    if allowed != 0 {
+        // SAFETY: `as_ptr` and `status_out` are writable per the contract.
+        unsafe {
+            let cur_prev = (&raw const (*as_ptr).PreviouslyGrantedAccess).read_unaligned();
+            (&raw mut (*as_ptr).PreviouslyGrantedAccess).write_unaligned(cur_prev | granted);
+            (&raw mut (*as_ptr).RemainingDesiredAccess).write_unaligned(0);
+            status_out.write(STATUS_SUCCESS);
+        }
+        1
+    } else {
+        // SAFETY: per the contract.
+        unsafe { status_out.write(status) };
+        0
+    }
+}
+
+/// `ObCheckCreateObjectAccess`: check whether `access_state`'s subject holds
+/// `create_access` on `directory_object` using `SeAccessCheck`.
+///
+/// # Safety
+/// `directory_object` is a live OB object; `access_state` points to a valid
+/// `ACCESS_STATE`; `access_status` is writable.
+pub unsafe extern "C" fn ObCheckCreateObjectAccess(
+    directory_object: *mut c_void,
+    create_access: u32,
+    access_state: *mut c_void,
+    _component_name: *const UNICODE_STRING,
+    _type_mutex_locked: u8,
+    access_mode: i8,
+    access_status: *mut NTSTATUS,
+) -> u8 {
+    if directory_object.is_null() || access_state.is_null() || access_status.is_null() {
+        if !access_status.is_null() {
+            // SAFETY: per the contract.
+            unsafe { access_status.write(STATUS_INVALID_PARAMETER) };
+        }
+        return 0;
+    }
+    if access_mode == nk_ntabi::io::KERNEL_MODE || create_access == 0 {
+        // SAFETY: per the contract.
+        unsafe { access_status.write(STATUS_SUCCESS) };
+        return 1;
+    }
+    let body = directory_object.cast::<u8>();
+    let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+    // SAFETY: `body` is a live OB object and `as_ptr` is valid per contract.
+    let (ty, subject_ctx) = unsafe { (type_of(body), &raw mut (*as_ptr).SubjectSecurityContext) };
+    // SAFETY: `body` is a live OB object.
+    let sd = unsafe { super::security::reference(body) };
+    let mut granted = 0u32;
+    let mut status = nk_ntabi::status::STATUS_ACCESS_DENIED;
+    let allowed = if sd.is_null() {
+        status = STATUS_SUCCESS;
+        1
+    } else {
+        // SAFETY: `sd` is a referenced stored self-relative SD.
+        unsafe {
+            crate::se::access::SeAccessCheck(
+                sd.cast(),
+                subject_ctx,
+                0,
+                create_access,
+                0,
+                core::ptr::null_mut(),
+                ty.generic_mapping(),
+                access_mode,
+                &raw mut granted,
+                &raw mut status,
+            )
+        }
+    };
+    if !sd.is_null() {
+        // SAFETY: matches `super::security::reference(body)` above.
+        unsafe { super::security::ObDereferenceSecurityDescriptor(sd.cast(), 1) };
+    }
+    // SAFETY: per the contract.
+    unsafe { access_status.write(if allowed != 0 { STATUS_SUCCESS } else { status }) };
+    u8::from(allowed != 0)
+}
+
+/// `ObAssignSecurity`: compute and assign an object's initial security
+/// descriptor from `parent_descriptor` and `access_state->SecurityDescriptor`
+/// via `SeAssignSecurity`, logging the resulting descriptor into `ob::security`.
+///
+/// # Safety
+/// Pointers are valid per the NT `ObAssignSecurity` contract.
+pub unsafe extern "C" fn ObAssignSecurity(
+    access_state: *mut c_void,
+    parent_descriptor: *mut c_void,
+    object: *mut c_void,
+    object_type: *const ObjectType,
+) -> NTSTATUS {
+    if access_state.is_null() || object.is_null() || object_type.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let body = object.cast::<u8>();
+    let as_ptr = access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+    // SAFETY: `object_type` is a `'static` kernel `ObjectType`; `as_ptr` is caller-owned `ACCESS_STATE`.
+    let (ty, explicit_sd, subject_ctx) = unsafe {
+        (
+            &*object_type,
+            (&raw const (*as_ptr).SecurityDescriptor).read_unaligned(),
+            &raw mut (*as_ptr).SubjectSecurityContext,
+        )
+    };
+    let is_dir = u8::from(core::ptr::eq(object_type, &raw const DIRECTORY_TYPE));
+    let mut new_sd = core::ptr::null_mut();
+    // SAFETY: `parent_descriptor` and `explicit_sd` are null or valid security
+    // descriptors; `subject_ctx` is a live subject security context.
+    let st = unsafe {
+        crate::se::descriptor::SeAssignSecurity(
+            parent_descriptor,
+            explicit_sd,
+            &raw mut new_sd,
+            is_dir,
+            subject_ctx,
+            ty.generic_mapping(),
+            1, // PagedPool
+        )
+    };
+    if st != STATUS_SUCCESS {
+        return st;
+    }
+    // SAFETY: `new_sd` is a pool block allocated by `SeAssignSecurity`.
+    let copied = unsafe { crate::se::Copies::of(new_sd.cast()) };
+    // SAFETY: free the temporary descriptor returned by `SeAssignSecurity`.
+    unsafe { crate::se::descriptor::SeDeassignSecurity(&raw mut new_sd) };
+    let Some(copies) = copied else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let parts = copies.parts();
+    let mut rel = alloc::vec![0u8; parts.relative_length()];
+    if parts.write_relative(&mut rel).is_err() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if core::ptr::eq(object_type, &raw const DEVICE_TYPE) {
+        // SAFETY: `body` is a live `DEVICE_OBJECT`.
+        if !unsafe { crate::io::device::set_security(body.cast(), &rel) } {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    } else {
+        // SAFETY: `body` is a live OB object.
+        if !unsafe { super::security::set(body, &rel) } {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `ObQueryNameInfo`: return the `OBJECT_HEADER_NAME_INFO` pointer preceding
+/// `object`'s `OBJECT_HEADER`, or null if the object is unnamed.
+///
+/// # Safety
+/// `object` must be a live OB object body pointer.
+pub unsafe extern "C" fn ObQueryNameInfo(object: *mut c_void) -> *mut OBJECT_HEADER_NAME_INFO {
+    if object.is_null() {
+        return core::ptr::null_mut();
+    }
+    let body = object.cast::<u8>();
+    // SAFETY: per the contract, `body` is a live OB object body.
+    let info_mask = unsafe { (*header(body)).InfoMask };
+    if info_mask & OB_INFOMASK_NAME == 0 {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `OBJECT_HEADER_NAME_INFO` sits immediately before `OBJECT_HEADER`.
+    unsafe { header(body).cast::<OBJECT_HEADER_NAME_INFO>().sub(1) }
+}
+
+/// `ObSetHandleAttributes`: update inherit/protect flags on a handle.
+///
+/// # Safety
+/// `handle_flags` points to a readable 2-byte `OBJECT_HANDLE_FLAG_INFORMATION`.
+pub unsafe extern "C" fn ObSetHandleAttributes(
+    handle: *mut c_void,
+    handle_flags: *const u8,
+    previous_mode: i8,
+) -> NTSTATUS {
+    if handle.is_null() || handle_flags.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: caller's 2-byte `OBJECT_HANDLE_FLAG_INFORMATION`.
+    let (inherit, protect_from_close) =
+        unsafe { (handle_flags.read() != 0, handle_flags.add(1).read() != 0) };
+    let mode = if previous_mode == nk_ntabi::io::KERNEL_MODE {
+        nk_ob::handles::Mode::Kernel
+    } else {
+        nk_ob::handles::Mode::User
+    };
+    super::handle::set_attributes(
+        handle as u64,
+        nk_ob::handles::Attributes {
+            inherit,
+            protect_from_close,
+        },
+        mode,
+    )
+}
+
+/// `ObSetSecurityDescriptorInfo`: modify an object's security descriptor.
+///
+/// When `objects_security_descriptor` points at `OBJECT_HEADER.SecurityDescriptor`
+/// (the standard OB object case, including `win32kbase!ApplySecurityAttributesToWinsta`),
+/// the descriptor is read from and logged back into the deduplicated OB security
+/// descriptor store (`ob::security`), supplying Windows' default descriptor as
+/// the baseline if the object has none yet.
+///
+/// # Safety
+/// Pointers follow the NT `ObSetSecurityDescriptorInfo` contract.
+pub unsafe extern "C" fn ObSetSecurityDescriptorInfo(
+    object: *mut c_void,
+    security_information: *const u32,
+    security_descriptor: *mut c_void,
+    objects_security_descriptor: *mut *mut c_void,
+    pool_type: u32,
+    generic_mapping: *const GENERIC_MAPPING,
+) -> NTSTATUS {
+    if object.is_null()
+        || security_information.is_null()
+        || security_descriptor.is_null()
+        || objects_security_descriptor.is_null()
+        || generic_mapping.is_null()
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let body = object.cast::<u8>();
+    // SAFETY: `body` is a live OB object body.
+    let hdr_sd_field = unsafe { &raw mut (*header(body)).SecurityDescriptor };
+    if core::ptr::eq(objects_security_descriptor, hdr_sd_field) {
+        // SAFETY: `body` is a live OB object; obtain a referenced baseline SD.
+        let (old_ref, used_default) = unsafe {
+            let cur = super::security::reference(body);
+            if !cur.is_null() {
+                (cur, false)
+            } else {
+                let Some(def) = crate::se::default_device_sd() else {
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                };
+                (def, true)
+            }
+        };
+        let mut working: *mut c_void = old_ref.cast();
+        // SAFETY: `working` points to a valid self-relative SD; `SeSetSecurityDescriptorInfo`
+        // allocates a new pool block in `working` on success without freeing `old_ref`.
+        let st = unsafe {
+            crate::se::descriptor::SeSetSecurityDescriptorInfo(
+                object,
+                security_information,
+                security_descriptor,
+                &raw mut working,
+                pool_type,
+                generic_mapping,
+            )
+        };
+        if used_default {
+            let _ = pool::free(old_ref);
+        } else {
+            // SAFETY: matches `super::security::reference(body)` above.
+            unsafe { super::security::ObDereferenceSecurityDescriptor(old_ref.cast(), 1) };
+        }
+        if st != STATUS_SUCCESS {
+            if crate::kd::trace_miss() {
+                crate::kd::print(format_args!("ob-setsd-err: st={:#x}\n", st as u32));
+            }
+            return st;
+        }
+        // Copy the newly constructed self-relative SD into the OB descriptor store
+        // and free the temporary pool block returned by `SeSetSecurityDescriptorInfo`.
+        // SAFETY: `working` is a valid self-relative SD pool block from `SeSetSecurityDescriptorInfo`.
+        let copied = unsafe { crate::se::Copies::of(working.cast()) };
+        // SAFETY: `working` was allocated from pool by `SeSetSecurityDescriptorInfo`.
+        unsafe { pool::ExFreePoolWithTag(working, 0) };
+        let Some(copies) = copied else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        let parts = copies.parts();
+        let mut rel = alloc::vec![0u8; parts.relative_length()];
+        if parts.write_relative(&mut rel).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        // SAFETY: `body` is a live OB object.
+        if !unsafe { super::security::set(body, &rel) } {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        return STATUS_SUCCESS;
+    }
+    // Non-header descriptor slot (e.g. `DEVICE_OBJECT.SecurityDescriptor`):
+    // forward directly to `SeSetSecurityDescriptorInfo`.
+    // SAFETY: per the contract.
+    unsafe {
+        crate::se::descriptor::SeSetSecurityDescriptorInfo(
+            object,
+            security_information,
+            security_descriptor,
+            objects_security_descriptor,
+            pool_type,
+            generic_mapping,
+        )
+    }
+}
+
+/// `ObWaitForSingleObject`: wait on an object handle (kernel-mode wrapper around
+/// `NtWaitForSingleObject`).
+///
+/// # Safety
+/// `timeout` is null or points to a readable `LARGE_INTEGER`.
+pub unsafe extern "C" fn ObWaitForSingleObject(
+    handle: *mut c_void,
+    alertable: u8,
+    timeout: *const i64,
+) -> NTSTATUS {
+    // SAFETY: `NtWaitForSingleObject` validates `handle` and `timeout`.
+    unsafe { crate::svc::zw::ZwWaitForSingleObject(handle, alertable, timeout) }
+}
+
+/// `ObWaitForMultipleObjects`: wait on an array of object handles.
+///
+/// Windows 8+ exports this 6-argument Object Manager wait helper with an
+/// explicit `wait_mode` (`KernelMode = 0`, `UserMode = 1`) before `alertable`
+/// and `timeout`.
+///
+/// # Safety
+/// `handles` points to `count` handles; `timeout` is null or readable.
+pub unsafe extern "C" fn ObWaitForMultipleObjects(
+    count: u32,
+    handles: *const *mut c_void,
+    wait_type: u32,
+    wait_mode: i8,
+    alertable: u8,
+    timeout: *const i64,
+) -> NTSTATUS {
+    const MAX_WAIT: usize = 64;
+    let n = count as usize;
+    if n == 0 || n > MAX_WAIT || wait_type > 1 || handles.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut held: alloc::vec::Vec<ObRef> = alloc::vec::Vec::with_capacity(n);
+    let mut ptrs: alloc::vec::Vec<*mut c_void> = alloc::vec::Vec::with_capacity(n);
+    for i in 0..n {
+        // SAFETY: per the contract.
+        let h = unsafe { handles.add(i).read_unaligned() };
+        let (obj, _) =
+            match super::handle::reference_for(h as u64, None, 0, nk_ob::handles::Mode::Kernel) {
+                Ok(found) => found,
+                Err(st) => return st,
+            };
+        // SAFETY: `obj` is a live referenced object.
+        let ty = unsafe { type_of(obj.body()) };
+        // SAFETY: `obj` is live of type `ty`.
+        let Some(disp) = (unsafe { super::event::waitable_dispatcher(obj.body(), ty) }) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        if wait_type == 0 && ptrs.contains(&disp) {
+            return STATUS_INVALID_PARAMETER_2;
+        }
+        ptrs.push(disp);
+        held.push(obj);
+    }
+    // SAFETY: `KWAIT_BLOCK` is all-zero valid.
+    let mut blocks: [nk_ntabi::ke::KWAIT_BLOCK; MAX_WAIT] = unsafe { core::mem::zeroed() };
+    // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`;
+    // `timeout` is null or readable per the contract.
+    let st = unsafe {
+        crate::ke::wait::KeWaitForMultipleObjects(
+            count,
+            ptrs.as_ptr(),
+            wait_type,
+            0,
+            wait_mode,
+            alertable,
+            timeout,
+            blocks.as_mut_ptr(),
+        )
+    };
+    drop(held);
+    st
+}
+
+/// `ObDeleteCapturedInsertInfo`: free captured object-creation info (no-op).
+pub extern "C" fn ObDeleteCapturedInsertInfo(_object: *mut c_void) {}
+
+/// `ObReferenceObjectSafe`: increment `object`'s reference count only if it is
+/// currently greater than zero. Returns `1` if referenced, `0` if already dying.
+///
+/// # Safety
+/// `object` must point to an OB object body whose header storage is still readable.
+pub unsafe extern "C" fn ObReferenceObjectSafe(object: *mut c_void) -> u8 {
+    if object.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let count = unsafe { pointer_count(object.cast()) };
+    let ok = count
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+            (c > 0).then(|| c + 1)
+        })
+        .is_ok();
+    u8::from(ok)
+}
+
+/// `ObDuplicateObject`: duplicate `source_handle` from `source_process` into
+/// `target_process` (kernel-object-pointer form of `NtDuplicateObject`).
+///
+/// # Safety
+/// `source_process` and `target_process` are live `EPROCESS` pointers;
+/// `target_handle` is null or writable.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ObDuplicateObject(
+    source_process: *mut c_void,
+    source_handle: *mut c_void,
+    target_process: *mut c_void,
+    target_handle: *mut *mut c_void,
+    desired_access: u32,
+    handle_attributes: u32,
+    options: u32,
+    _previous_mode: i8,
+) -> NTSTATUS {
+    use nk_ob::handles::{Attributes, Mode};
+    if source_process.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let _mode = crate::ke::thread::PreviousModeGuard::kernel();
+    let attrs = Attributes {
+        inherit: false,
+        protect_from_close: false,
+    };
+    // SAFETY: `source_process` is a live `EPROCESS`.
+    let Ok(src_proc_h) =
+        (unsafe { super::handle::open_with(source_process.cast(), 0x0040, attrs, true) })
+    else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let dst_proc_h = if target_process.is_null() {
+        0u64
+    } else if target_process == source_process {
+        src_proc_h
+    } else {
+        // SAFETY: `target_process` is a live `EPROCESS`.
+        match unsafe { super::handle::open_with(target_process.cast(), 0x0040, attrs, true) } {
+            Ok(h) => h,
+            Err(st) => {
+                let _ = super::handle::close_for(src_proc_h, Mode::Kernel);
+                return st;
+            }
+        }
+    };
+    // SAFETY: kernel-mode call with valid handles and pointer.
+    let st = unsafe {
+        super::directory::NtDuplicateObject(
+            src_proc_h as *mut c_void,
+            source_handle,
+            dst_proc_h as *mut c_void,
+            target_handle,
+            desired_access,
+            handle_attributes,
+            options,
+        )
+    };
+    if dst_proc_h != 0 && dst_proc_h != src_proc_h {
+        let _ = super::handle::close_for(dst_proc_h, Mode::Kernel);
+    }
+    let _ = super::handle::close_for(src_proc_h, Mode::Kernel);
+    st
+}
+
+/// `NtCompareObjects`: return `STATUS_SUCCESS` if two handles refer to the
+/// same underlying kernel object, else `STATUS_NOT_SAME_OBJECT`.
+pub extern "C" fn NtCompareObjects(
+    first_handle: *mut c_void,
+    second_handle: *mut c_void,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    let hmode = crate::svc::capture::handle_mode(mode);
+    let (a, _) = match super::handle::reference_for(first_handle as u64, None, 0, hmode) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    let (b, _) = match super::handle::reference_for(second_handle as u64, None, 0, hmode) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    if a.body() == b.body() {
+        STATUS_SUCCESS
+    } else {
+        0xC000_01AC_u32 as i32 // STATUS_NOT_SAME_OBJECT
+    }
+}
 
 impl TypeVariable {
     /// The address drivers import.
@@ -957,7 +1743,7 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
         let header = block.add(front).cast::<OBJECT_HEADER>();
         (&raw mut (*header).PointerCount).write(1);
         (&raw mut (*header).TypeIndex).write(type_index(
-            ty.0.Index,
+            ty.raw().Index,
             COOKIE.load(Ordering::Relaxed),
             header as u64,
         ));
@@ -1031,6 +1817,55 @@ pub unsafe fn permanent(body: *mut u8) -> bool {
     }
 }
 
+/// Map from exclusive object body pointer to owning process ID (`OBJ_EXCLUSIVE`).
+/// Stored as `Option<BTreeMap<..>>` so the root node is released when empty.
+static EXCLUSIVE_OWNERS: crate::ke::SpinLock<Option<alloc::collections::BTreeMap<usize, u64>>> =
+    crate::ke::SpinLock::new(crate::ke::spinlock::Rank::ObjectTypes, None);
+
+/// Mark an object exclusive (`OBJ_EXCLUSIVE`) to `owner_pid`.
+///
+/// # Safety
+/// `body` is a live object from [`create`].
+pub unsafe fn set_exclusive(body: *mut u8, owner_pid: u64) {
+    // SAFETY: per the contract.
+    unsafe {
+        let flags = &raw mut (*header(body)).Flags;
+        flags.write(flags.read() | nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT);
+    }
+    EXCLUSIVE_OWNERS
+        .lock()
+        .get_or_insert_with(alloc::collections::BTreeMap::new)
+        .insert(body as usize, owner_pid);
+}
+
+/// Enforce `OBJ_EXCLUSIVE`: if `body` is exclusive and `mode` is user mode,
+/// require the calling process to match the creating process.
+///
+/// # Safety
+/// `body` is a live object from [`create`].
+pub unsafe fn check_exclusive(body: *mut u8, mode: i8) -> Result<(), NTSTATUS> {
+    if mode == nk_ntabi::io::KERNEL_MODE {
+        return Ok(());
+    }
+    // SAFETY: per the contract.
+    let is_excl = unsafe {
+        (&raw const (*header(body)).Flags).read() & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0
+    };
+    if !is_excl {
+        return Ok(());
+    }
+    let caller = crate::ps::process::PsGetCurrentProcessId().addr() as u64;
+    let owner = EXCLUSIVE_OWNERS
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&(body as usize)).copied());
+    if owner == Some(caller) {
+        Ok(())
+    } else {
+        Err(STATUS_ACCESS_DENIED)
+    }
+}
+
 /// Make an object permanent, or temporary.
 ///
 /// # Safety
@@ -1059,9 +1894,19 @@ pub unsafe fn type_of(body: *mut u8) -> &'static ObjectType {
     let index = type_index(stored, COOKIE.load(Ordering::Relaxed), header as u64);
     match type_at(index) {
         Some(ty) => ty,
-        None => crate::kd::bugcheck(format_args!(
-            "0x00000189 BAD_OBJECT_HEADER: an object's header names no type"
-        )),
+        None => {
+            // SAFETY: reading diagnostic fields from the bad header.
+            let (pc, hc) = unsafe {
+                (
+                    (&raw const (*header).PointerCount).read_unaligned(),
+                    (&raw const (*header).HandleCount).read_unaligned(),
+                )
+            };
+            crate::kd::bugcheck(format_args!(
+                "0x00000189 BAD_OBJECT_HEADER: an object's header names no type \
+                 (body={body:#p} stored={stored:#x} index={index} pc={pc} hc={hc})"
+            ))
+        }
     }
 }
 
@@ -1076,7 +1921,7 @@ pub unsafe extern "C" fn ObGetObjectType(object: *mut c_void) -> *const OBJECT_T
     }
     // SAFETY: per the contract.
     let ty = unsafe { type_of(object.cast()) };
-    &raw const ty.0
+    ty.0.get()
 }
 
 /// Take a reference. Returns the new count.
@@ -1128,8 +1973,17 @@ unsafe fn delete(body: *mut u8) {
                 create_info.cast::<PendingCreate>(),
             ));
         }
-        if let Some(delete) = type_of(body).0.TypeInfo.DeleteProcedure {
+        if let Some(delete) = type_of(body).raw().TypeInfo.DeleteProcedure {
             delete(body.cast());
+        }
+        if (&raw const (*header(body)).Flags).read() & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0 {
+            let mut guard = EXCLUSIVE_OWNERS.lock();
+            if let Some(map) = guard.as_mut() {
+                map.remove(&(body as usize));
+                if map.is_empty() {
+                    *guard = None;
+                }
+            }
         }
         super::security::object_freed(body);
     }
@@ -1276,6 +2130,12 @@ pub unsafe extern "C" fn ObInsertObject(
         let start = match super::resolve_namespace_root(root, false, probe_mode) {
             Ok(s) => s,
             Err(st) => {
+                if crate::kd::trace_miss() {
+                    crate::kd::print(format_args!(
+                        "ob-insert-err: resolve_root root={root:p} mode={probe_mode} st={:#x}\n",
+                        st as u32
+                    ));
+                }
                 // SAFETY: consume creator's reference on failure.
                 unsafe { dereference(body) };
                 return st;
@@ -1298,6 +2158,13 @@ pub unsafe extern "C" fn ObInsertObject(
         match inserted {
             Ok(pair) => pair,
             Err(st) => {
+                if crate::kd::trace_miss() {
+                    crate::kd::print(format_args!(
+                        "ob-insert-err: insert_named path=\"{}\" st={:#x}\n",
+                        alloc::string::String::from_utf16_lossy(&path),
+                        st as u32
+                    ));
+                }
                 // SAFETY: consume creator's reference on failure.
                 unsafe { dereference(body) };
                 return st;
@@ -1314,8 +2181,7 @@ pub unsafe extern "C" fn ObInsertObject(
         unsafe { new_object.write_unaligned(target.cast()) };
     }
     if !handle.is_null() {
-        let kernel_handle = !crate::svc::capture::is_user(probe_mode)
-            || (attributes & super::handle::OBJ_KERNEL_HANDLE) != 0;
+        let kernel_handle = super::handle::is_kernel_handle_open(probe_mode, attributes);
         // SAFETY: `target` is live.
         let opened = unsafe {
             super::handle::open_with(
@@ -1457,8 +2323,11 @@ pub unsafe fn dereference(body: *mut u8) -> i64 {
             }
         }
     } else if left < 0 {
+        // SAFETY: `body` is an OB object whose header we just read.
+        let ty_name = alloc::string::String::from_utf16_lossy(unsafe { type_of(body).name() });
         crate::kd::bugcheck(format_args!(
-            "0x00000018 REFERENCE_BY_POINTER: an object was dereferenced more often than referenced"
+            "0x00000018 REFERENCE_BY_POINTER: an object was dereferenced more often than referenced \
+             (type={ty_name} body={body:#p} left={left})"
         ));
     }
     left
@@ -1657,8 +2526,11 @@ pub unsafe extern "C" fn ObDereferenceObjectDeferDelete(object: *mut c_void) {
         // SAFETY: nothing refers to the object any more; defer its deletion.
         unsafe { defer(body) };
     } else if left < 0 {
+        // SAFETY: `body` is an OB object whose header we just read.
+        let ty_name = alloc::string::String::from_utf16_lossy(unsafe { type_of(body).name() });
         crate::kd::bugcheck(format_args!(
-            "0x00000018 REFERENCE_BY_POINTER: an object was dereferenced more often than referenced"
+            "0x00000018 REFERENCE_BY_POINTER: an object was dereferenced more often than referenced \
+             (type={ty_name} body={body:#p} left={left})"
         ));
     }
 }
@@ -1669,26 +2541,26 @@ pub unsafe extern "C" fn ObDereferenceObjectDeferDelete(object: *mut c_void) {
 /// header as Windows 10 writes it.
 pub fn type_test() -> Result<(), &'static str> {
     for (variable, name, index) in [
-        (&ExEventObjectType, "Event", EVENT_TYPE.0.Index),
-        (&PsThreadType, "Thread", THREAD_TYPE.0.Index),
-        (&IoDeviceObjectType, "Device", DEVICE_TYPE.0.Index),
-        (&PsJobType, "Job", JOB_TYPE.0.Index),
+        (&ExEventObjectType, "Event", EVENT_TYPE.raw().Index),
+        (&PsThreadType, "Thread", THREAD_TYPE.raw().Index),
+        (&IoDeviceObjectType, "Device", DEVICE_TYPE.raw().Index),
+        (&PsJobType, "Job", JOB_TYPE.raw().Index),
     ] {
         // SAFETY: the variable holds the address of a static type.
         let ty = unsafe { &*variable.value() };
         if !ty.name().iter().copied().eq(name.encode_utf16()) {
             return Err("a type does not have Windows' name for it");
         }
-        if usize::from(ty.0.TypeInfo.Length) != size_of::<OBJECT_TYPE_INITIALIZER>() {
+        if usize::from(ty.raw().TypeInfo.Length) != size_of::<OBJECT_TYPE_INITIALIZER>() {
             return Err("a type's initializer does not state its size");
         }
-        if ty.0.Index != index || index < FIRST_TYPE_INDEX {
+        if ty.raw().Index != index || index < FIRST_TYPE_INDEX {
             return Err("a type has the wrong index");
         }
     }
     // Every type is known by its index, and no two share one.
     for (at, ty) in TYPES.iter().enumerate() {
-        if usize::from(ty.0.Index) != usize::from(FIRST_TYPE_INDEX) + at {
+        if usize::from(ty.raw().Index) != usize::from(FIRST_TYPE_INDEX) + at {
             return Err("a type is not listed under its index");
         }
     }
@@ -1713,7 +2585,7 @@ pub fn type_test() -> Result<(), &'static str> {
     });
     for (body, stored) in bodies.iter().zip(stored) {
         let Some((byte, _)) = stored else { continue };
-        let expected = type_index(EVENT_TYPE.0.Index, cookie, header(*body) as u64);
+        let expected = type_index(EVENT_TYPE.raw().Index, cookie, header(*body) as u64);
         // SAFETY: a live object made above.
         if byte != expected || !core::ptr::eq(unsafe { type_of(*body) }, &raw const EVENT_TYPE) {
             verdict = verdict.and(Err("a header does not lead back to the object's type"));

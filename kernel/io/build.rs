@@ -38,7 +38,7 @@ unsafe fn new_request(device: *mut DEVICE_OBJECT) -> *mut IRP {
     unsafe {
         let request = irp::alloc((*device).StackSize);
         if !request.is_null() {
-            (*request).Thread = ke::pcr::current_thread().cast();
+            irp::bind_current_thread(request);
             (*request).Flags = IRP_PRIORITY_HINT_NORMAL;
         }
         request

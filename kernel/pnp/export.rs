@@ -319,6 +319,10 @@ pub unsafe extern "C" fn IoInvalidateDeviceState(device: *mut DEVICE_OBJECT) {
                  which is not a physical device object"
             ));
         }
+        if crate::kd::trace_miss() {
+            kprintln!("pnp-miss: IoInvalidateDeviceState({device:p})");
+            crate::kd::dump_stack_trace("pnp-miss");
+        }
         engine::requery_later(device);
     }
 }

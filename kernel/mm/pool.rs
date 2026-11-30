@@ -284,6 +284,26 @@ pub fn info(ptr: *const u8) -> Option<(usize, u32)> {
     arena.info(addr - *base).ok()
 }
 
+/// [`ExQueryPoolBlockSize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/):
+/// return the allocated byte size of `pool_block` and clear `*quota_charged`.
+///
+/// # Safety
+/// `pool_block` is a live pool allocation; `quota_charged` is null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn ExQueryPoolBlockSize(
+    pool_block: *const core::ffi::c_void,
+    quota_charged: *mut u8,
+) -> usize {
+    if !quota_charged.is_null() {
+        // SAFETY: per the contract.
+        unsafe { quota_charged.write(0) };
+    }
+    if pool_block.is_null() {
+        return 0;
+    }
+    info(pool_block.cast()).map_or(0, |(size, _)| size)
+}
+
 /// Allocate `size` zeroed bytes. Null if memory is exhausted.
 pub fn alloc_zeroed(size: usize, tag: u32) -> *mut u8 {
     let ptr = alloc(size, tag);

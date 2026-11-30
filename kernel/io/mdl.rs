@@ -67,6 +67,37 @@ pub extern "C" fn MmSizeOfMdl(base: *mut c_void, length: usize) -> usize {
     mdl_size(base as usize, length)
 }
 
+/// [`MmCreateMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmcreatemdl):
+/// initialize a caller-supplied MDL buffer or allocate one from pool if `mdl` is null.
+///
+/// # Safety
+/// `mdl` is null or writable for `MmSizeOfMdl(base, length)` bytes.
+pub unsafe extern "C" fn MmCreateMdl(mdl: *mut MDL, base: *mut c_void, length: usize) -> *mut MDL {
+    let Ok(len32) = u32::try_from(length) else {
+        return core::ptr::null_mut();
+    };
+    if mdl.is_null() {
+        // SAFETY: null IRP is valid.
+        return unsafe { IoAllocateMdl(base, len32, 0, 0, core::ptr::null_mut()) };
+    }
+    let size = mdl_size(base as usize, length);
+    if size > MAX_MDL_BYTES {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        (*mdl).Next = core::ptr::null_mut();
+        (*mdl).Size = size as i16;
+        (*mdl).MdlFlags = 0;
+        (*mdl).Process = core::ptr::null_mut();
+        (*mdl).MappedSystemVa = core::ptr::null_mut();
+        (*mdl).StartVa = (base as usize & !(PAGE_SIZE - 1)) as PVOID;
+        (*mdl).ByteOffset = (base as usize & (PAGE_SIZE - 1)) as u32;
+        (*mdl).ByteCount = len32;
+    }
+    mdl
+}
+
 /// `IoAllocateMdl`: allocate an MDL describing `length` bytes at
 /// `virtual_address`, and optionally attach it to an IRP.
 ///
@@ -401,12 +432,12 @@ pub unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
             return (*mdl).MappedSystemVa;
         }
         let count = pages(mdl);
-        let uncached = protect::uncached(cache_type).unwrap_or(false);
+        let cache = protect::cache_type(cache_type).unwrap_or(nk_mm::pt::Cache::Cached);
         let prot = Prot {
             write: true,
             exec: false,
             user: false,
-            device: uncached,
+            cache,
         };
         let mapped = map::alloc_va(count).and_then(|va| {
             for i in 0..count {
@@ -525,6 +556,21 @@ pub unsafe extern "C" fn MmBuildMdlForNonPagedPool(mdl: *mut MDL) {
 /// to do for: memory is always zeroed, there is one node, nothing waits.
 const MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS: u32 = 0x20;
 
+/// `MmAllocatePagesForMdl`: legacy wrapper around [`MmAllocatePagesForMdlEx`]
+/// with `MmCached` and `flags = 0` (imported by `dxgmms1.sys` / `dxgmms2.sys`).
+///
+/// # Safety
+/// As [`MmAllocatePagesForMdlEx`].
+pub unsafe extern "C" fn MmAllocatePagesForMdl(
+    low_address: i64,
+    high_address: i64,
+    skip_bytes: i64,
+    total_bytes: usize,
+) -> *mut MDL {
+    // SAFETY: per the contract.
+    unsafe { MmAllocatePagesForMdlEx(low_address, high_address, skip_bytes, total_bytes, 1, 0) }
+}
+
 /// [`MmAllocatePagesForMdlEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatepagesformdlex):
 /// allocate zeroed physical pages in a range of physical addresses,
 /// mapped nowhere, and an MDL describing them. With a `skip_bytes`, the
@@ -550,7 +596,7 @@ pub unsafe extern "C" fn MmAllocatePagesForMdlEx(
     let (skip, total) = (skip_bytes as u64, total_bytes.div_ceil(PAGE_SIZE));
     let run = if skip == 0 { 1 } else { (skip / page) as usize };
     let within = Within::bytes(low_address as u64, high_address as u64, 0, skip.max(page));
-    let (Some(within), Some(_)) = (within, protect::uncached(cache_type)) else {
+    let (Some(within), Some(_)) = (within, protect::cache_type(cache_type)) else {
         return core::ptr::null_mut();
     };
     if total == 0 || u32::try_from(total * PAGE_SIZE).is_err() {
@@ -644,7 +690,7 @@ pub unsafe extern "C" fn MmProtectMdlSystemAddress(mdl: *mut MDL, new_protect: u
             write: protection.write,
             exec: protection.exec,
             user: false,
-            device: protection.uncached,
+            cache: protection.cache,
         });
         let va = (*mdl).MappedSystemVa as u64 & !(PAGE_SIZE as u64 - 1);
         let frame = |i: usize| pfns(mdl).add(i).read() * PAGE_SIZE as u64;
@@ -750,7 +796,7 @@ pub unsafe extern "C" fn MmMapLockedPagesWithReservedMapping(
             "MmMapLockedPagesWithReservedMapping: {va:#x} (tag {pool_tag:#x}) is not reserved"
         ));
     };
-    let Some(uncached) = protect::uncached(cache_type) else {
+    let Some(cache) = protect::cache_type(cache_type) else {
         return core::ptr::null_mut();
     };
     // SAFETY: per the contract.
@@ -763,7 +809,7 @@ pub unsafe extern "C" fn MmMapLockedPagesWithReservedMapping(
             write: true,
             exec: false,
             user: false,
-            device: uncached,
+            cache,
         };
         let frame = |i: usize| pfns(mdl).add(i).read() * PAGE_SIZE as u64;
         if map::remap(va, count, frame, Some(prot)).is_err() {

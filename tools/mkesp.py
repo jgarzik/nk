@@ -21,6 +21,7 @@ NK's own code and can be redistributed; the kernel boots and reports the
 driver tests as skipped.
 """
 
+import json
 import sys
 
 import subprocess
@@ -91,12 +92,87 @@ def registry_file(name):
     return ROOT / "fixtures" / f"registry-{name}.txt"
 
 
+def _manifest_token(line: str, pos: int) -> tuple[str, int]:
+    """Parse one bare word or JSON-quoted string from a registry overlay line."""
+    while pos < len(line) and line[pos] == " ":
+        pos += 1
+    if pos >= len(line):
+        return "", pos
+    if line[pos] == '"':
+        val, end = json.JSONDecoder().raw_decode(line, pos)
+        return val, end
+    end = line.find(" ", pos)
+    if end == -1:
+        end = len(line)
+    return line[pos:end], end
+
+
+def merge_overlays(paths) -> bytes:
+    """Merge multiple registry overlay text files into one valid manifest.
+
+    `lib/cm/manifest.rs` strictly rejects duplicate `key` sections and duplicate
+    `value` names within a key so single files stay canonical. When a scenario
+    stacks multiple overlays (e.g. `kmdf` + `win32-gui` both populating WNF
+    descriptors under `ControlSet001\\Control\\Notifications`, or
+    `win32-console` overriding `Setup\\CmdLine`), sections with the same
+    case-insensitive key path are merged in order, with later overlays
+    overriding same-named values.
+    """
+    order: list[str] = []
+    # key_lower -> [header_line, value_order_list, value_map(name_lower -> line)]
+    sections: dict[str, list] = {}
+    preamble: list[str] = []
+    current: str | None = None
+
+    for path in paths:
+        current = None
+        for raw_line in Path(path).read_text(encoding="utf-8").splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            kw, pos = _manifest_token(raw_line, 0)
+            if kw == "key":
+                key_path, _ = _manifest_token(raw_line, pos)
+                norm = key_path.lower()
+                if norm not in sections:
+                    order.append(norm)
+                    sections[norm] = [raw_line, [], {}]
+                current = norm
+            elif kw == "value" and current is not None:
+                val_name, _ = _manifest_token(raw_line, pos)
+                vnorm = val_name.lower()
+                _, vorder, vmap = sections[current]
+                if vnorm not in vmap:
+                    vorder.append(vnorm)
+                vmap[vnorm] = raw_line
+            else:
+                preamble.append(raw_line)
+
+    out_lines: list[str] = list(preamble)
+    for norm in order:
+        hdr, vorder, vmap = sections[norm]
+        out_lines.append(hdr)
+        for vnorm in vorder:
+            out_lines.append(vmap[vnorm])
+    return ("\n".join(out_lines) + ("\n" if out_lines else "")).encode("utf-8")
+
+
 def user_fixture(name, arch="x86_64"):
     """Path to a `kind = "user"` fixture (e.g. `ntdll`, `autochk`) in the
     fixture cache, or None if not downloaded."""
     manifest = tomllib.loads((ROOT / "fixtures" / "manifest.toml").read_text())["fixture"]
     for fx in manifest:
         if fx.get("kind") == "user" and fx["name"] == name and fx["arch"] == arch:
+            path = FIXTURES / fx["file"]
+            return path if path.exists() else None
+    return None
+
+
+def kernel_fixture(name, arch="x86_64"):
+    """Path to any driver/kernel fixture by `name` in the fixture cache."""
+    manifest = tomllib.loads((ROOT / "fixtures" / "manifest.toml").read_text())["fixture"]
+    for fx in manifest:
+        if fx.get("kind") is None and fx["name"] == name and fx["arch"] == arch:
             path = FIXTURES / fx["file"]
             return path if path.exists() else None
     return None
@@ -151,8 +227,9 @@ def build(arch, image, drivers=True, cmdline="", registry=()):
         else:
             missing.append(absent)
         overlay = image.with_suffix(".overlay")
-        overlay.write_bytes(b"".join(
-            path.read_bytes() for path in [OVERLAY] + [registry_file(name) for name in registry]))
+        overlay.write_bytes(merge_overlays(
+            [OVERLAY] + [registry_file(name) for name in registry]
+        ))
         try:
             mtools("mcopy", "-i", image, overlay, "::/NK/OVERLAY")
         finally:

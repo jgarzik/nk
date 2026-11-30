@@ -153,6 +153,7 @@ user-mode binaries (`ntdll.dll` with `nkt.exe` or Microsoft's
 | `0xFFFF_F780_0000_0000` | `KUSER_SHARED_DATA`, one page, Windows' kernel address |
 | `0xFFFF_F800_0000_0000` | the kernel image: 4 KiB pages, each section's own protection |
 | `0xFFFF_F880_0000_0000` to `0xFFFF_F900_0000_0000` | dynamic mappings: driver images and the views of images, kernel stacks, MDL views |
+| `0xFFFF_F900_0000_0000` to `0xFFFF_F980_0000_0000` | per-session address space on x86-64 (PML4 slot 498, `mm::session`): session-mapped views and Win32k session heaps |
 
 Each non-System process owns its own low-half page-table hierarchy (`CR3`
 on x86-64, sharing high-half PML4 slots `256..512` from `SYSTEM_CR3`;
@@ -174,7 +175,8 @@ One document per part of the kernel, each with the decisions NK made there:
 - [Devices](design/devices.md): PCI configuration space, device memory, device interrupts, DMA.
 - [Threads and scheduling](design/threads.md): Threads, the System process and silos, waits, mutexes, DPCs, timers, work items.
 - [The executive's locks, lists and timers](design/executive.md): Push locks, sequenced and lookaside lists, resources, executive timers and the rest.
-- [System calls](design/syscalls.md): The system-service table, `Nt*`/`Zw*` split and `PreviousMode`.
+- [System calls](design/syscalls.md): The system-service table, Win32k shadow SSDT, `Nt*`/`Zw*` split and `PreviousMode`.
+- [Window system, sessions, and console](design/win32.md): Per-session VA space, shadow SSDT, Win32 callouts, `KeUserModeCallback`, UEFI GOP/`dxgkrnl` display, and interactive `condrv.sys` + `conhost.exe` console.
 - [Objects, references and handles](design/objects.md): The object manager and the namespace.
 - [The kernel image and its exports](design/image.md): The kernel as a PE image, unwind tables, exports, ABI structures.
 - [Exceptions](design/exceptions.md): Structured exception handling and unwinding.

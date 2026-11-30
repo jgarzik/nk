@@ -45,7 +45,10 @@ pub use cpu::{
     set_kernel_stack, set_user_gs_base,
 };
 pub use smp::{finish as smp_finish, prepare as smp_prepare};
-pub use user::{NtContinue, NtContinueEx, NtRaiseException, enter_user_mode};
+pub use user::{
+    KeUserModeCallback, NtCallbackReturn, NtContinue, NtContinueEx, NtRaiseException,
+    enter_user_mode,
+};
 /// The hardware's own name for the processor running this code: its
 /// local APIC id, asked of the processor itself.
 pub fn hardware_processor() -> u64 {
@@ -245,6 +248,77 @@ pub fn copy_kernel_half(dst_root: u64) {
         let dst = crate::mm::phys_to_virt(dst_root).cast::<u64>().add(256);
         core::ptr::copy_nonoverlapping(src, dst, 256);
     }
+}
+
+/// Whether this architecture maps per-session kernel address space into
+/// process page tables (`PML4[498]` on x86-64).
+pub const fn session_space_supported() -> bool {
+    true
+}
+
+/// PML4 slot dedicated to per-session kernel space (`0xFFFF_F900_0000_0000..0xFFFF_F980_0000_0000`).
+pub const SESSION_PML4_SLOT: usize = 498;
+
+/// Install `pdpt` (physical address of a session's PDPT frame) into PML4 slot
+/// [`SESSION_PML4_SLOT`] of the process address space rooted at `root`.
+/// Broadcasts an SMP IPI so every CPU currently running `root` reloads CR3 and
+/// drops any cached session paging-structure or TLB entries.
+pub fn set_session_pdpt(root: u64, pdpt: u64) {
+    use nk_mm::pt::Arch;
+    assert!(root != 0 && pdpt != 0, "set_session_pdpt with null table");
+    let entry = pt_arch().table(pdpt);
+    // SAFETY: `root` is a live process PML4 reachable through the direct map;
+    // slot 498 is reserved exclusively for per-session mappings.
+    unsafe {
+        let slot = crate::mm::phys_to_virt(root)
+            .cast::<u64>()
+            .add(SESSION_PML4_SLOT);
+        core::sync::atomic::AtomicU64::from_ptr(slot)
+            .store(entry, core::sync::atomic::Ordering::Release);
+    }
+    crate::ke::ipi::call_all(flush_if_cr3_local, root as usize);
+}
+
+fn flush_if_cr3_local(target_root: usize) {
+    if pt_root() == target_root as u64 {
+        flush_tlb_all_local();
+    }
+}
+
+/// Flush all non-global TLB entries on the current CPU by reloading `CR3`.
+fn flush_tlb_all_local() {
+    let root = pt_root();
+    // SAFETY: reloading the current valid CR3 only invalidates non-global TLB entries.
+    unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack)) };
+}
+
+/// Write back and invalidate all data cache lines covering `[base, base + length)`
+/// across all processors (`CLFLUSH` + `MFENCE`).
+pub fn invalidate_cache_range(base: usize, length: usize) {
+    const LINE: usize = 64;
+    let start = base & !(LINE - 1);
+    let end = base.saturating_add(length);
+    let mut addr = start;
+    while addr < end {
+        // SAFETY: caller guarantees `[base, base + length)` is mapped readable memory;
+        // `clflush` broadcasts coherently across all x86-64 CPUs.
+        unsafe {
+            core::arch::asm!("clflush [{}]", in(reg) addr, options(nostack, preserves_flags));
+        }
+        addr = addr.saturating_add(LINE);
+    }
+    // SAFETY: serialize prior `clflush` instructions.
+    unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)) };
+}
+
+/// Write back and invalidate all processor caches on every CPU (`WBINVD` IPI).
+pub fn invalidate_all_caches() {
+    crate::ke::ipi::call_all(wbinvd_local, 0);
+}
+
+fn wbinvd_local(_: usize) {
+    // SAFETY: ring-0 cache write-back and invalidation per `KeInvalidateAllCaches`.
+    unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
 }
 
 /// Physical address of the root of the table tree that translates `va`:

@@ -21,6 +21,18 @@ user mode).
   `register_services!`, verifying at compile time that its Rust parameter
   count matches `services.tsv`'s stack-argument count.
 
+## Win32k shadow service table (`0x1000..`)
+
+`win32k.sys` registers the 1,316-entry Win32k shadow SSDT (`0x1000..=0x1523`)
+and its filtered companion table at runtime via `KeAddSystemServiceTable` /
+`KeAddSystemServiceTableEx` (`kernel/svc/shadow.rs`). `kernel/svc/w32_services.tsv`
+pins every shadow service number, name, stack-argument count, and `win32u.dll`
+stub presence (`tools/svctable.py` validates it; `ledger/x86_64.json` reports
+its summary under `shadow_services`). On a thread's first shadow syscall
+(`nr >= 0x1000`), `svc::shadow::ShadowCall::invoke` converts the thread to a
+GUI thread (`ps::win32::ensure_gui_thread`, invoking Win32k's process and
+thread callouts) before dispatching into `win32k.sys`.
+
 ## `Nt*` vs `Zw*` and `PreviousMode`
 
 Each thread records its caller mode in `KTHREAD.PreviousMode` (offset

@@ -115,6 +115,13 @@ pub struct Thread {
     /// Set by `NtContinue`/`NtRaiseException` so `syscall_dispatch` returns
     /// via full `iretq` without overwriting `tf.Rax`.
     force_iret: bool,
+    /// Active `KeUserModeCallback` kernel frame chain head (lives on this
+    /// thread's kernel stack while inside a user-mode callback), or null.
+    callback_frame: *mut u8,
+    /// Lowered `TSS.RSP0` / `GS_KERNEL_RSP0` while inside a `KeUserModeCallback`
+    /// so interrupts and nested syscalls land below suspended kernel frames
+    /// (`0` when no callback is active -> use `active_stack().top`).
+    callback_rsp0: u64,
     /// Initial-suspend count (`CREATE_SUSPENDED` / `NtResumeThread`).
     suspend_count: AtomicU32,
     /// Per-thread synchronization event used by `NtWaitForAlertByThreadId` /
@@ -570,6 +577,23 @@ pub fn segments_in_use() -> usize {
     usize::from(unsafe { (*current()).segments_in_use })
 }
 
+/// Effective Ring-0 entry `RSP0` for `thread` on `stack`: preserves the
+/// lowered `callback_rsp0` whenever it lies within `stack`'s bounds, else
+/// falls back to `stack.top`.
+///
+/// # Safety
+/// `thread` is a live `Thread`.
+#[inline]
+unsafe fn effective_rsp0(thread: *const Thread, stack: Stack) -> u64 {
+    // SAFETY: per the contract.
+    let cb = unsafe { (*thread).callback_rsp0 };
+    if cb >= stack.base && cb <= stack.top {
+        cb
+    } else {
+        stack.top
+    }
+}
+
 /// Say that the running thread `me` now runs on `stack`: in its
 /// `KTHREAD`, as Windows reports a segment, and to this processor's
 /// overflow check.
@@ -578,12 +602,14 @@ pub fn segments_in_use() -> usize {
 /// `me` is the running thread, at `DISPATCH_LEVEL`.
 unsafe fn publish_stack(me: *mut Thread, stack: Stack) {
     // SAFETY: per the contract.
+    let eff_top = unsafe { effective_rsp0(me, stack) };
+    // SAFETY: per the contract.
     unsafe {
-        field::<u64>(me, layout::INITIAL_STACK).write(stack.top);
+        field::<u64>(me, layout::INITIAL_STACK).write(eff_top);
         field::<u64>(me, layout::STACK_BASE).write(stack.top);
         field::<u64>(me, layout::STACK_LIMIT).write(stack.base);
     }
-    arch::set_kernel_stack(stack.base, stack.top);
+    arch::set_kernel_stack(stack.base, eff_top);
 }
 
 fn set_current(thread: *mut Thread) {
@@ -630,6 +656,8 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         field::<*mut u8>(thread, layout::STATE_SAVE_AREA).write(xstate_area);
         (&raw mut (*thread).active_ef).write(0);
         (&raw mut (*thread).force_iret).write(false);
+        (&raw mut (*thread).callback_frame).write(core::ptr::null_mut());
+        (&raw mut (*thread).callback_rsp0).write(0);
         (&raw mut (*thread).suspend_count).write(AtomicU32::new(0));
         super::wait::KeInitializeEvent(
             &raw mut (*thread).tid_alert_event,
@@ -817,6 +845,62 @@ pub fn take_force_iret() -> bool {
     }
 }
 
+/// Read the active `KeUserModeCallback` frame pointer on the running thread.
+#[allow(dead_code)]
+pub fn callback_frame() -> *mut u8 {
+    let me = current();
+    // SAFETY: `me` is the running thread.
+    unsafe { (*me).callback_frame }
+}
+
+/// Set the active `KeUserModeCallback` frame pointer on the running thread.
+///
+/// # Safety
+/// `frame` must be null or point to a live callback frame on the running
+/// thread's kernel stack.
+#[allow(dead_code)]
+pub unsafe fn set_callback_frame(frame: *mut u8) {
+    let me = current();
+    // SAFETY: `me` is the running thread.
+    unsafe { (*me).callback_frame = frame };
+}
+
+/// Read the running thread's active `KeUserModeCallback` lowered `RSP0` (`0` = none).
+#[allow(dead_code)]
+pub fn callback_rsp0() -> u64 {
+    let me = current();
+    // SAFETY: `me` is the running thread.
+    unsafe { (*me).callback_rsp0 }
+}
+
+/// Update the running thread's lowered `RSP0` (`0` = restore normal `active_stack().top`)
+/// and immediately reprogram the current CPU's `TSS.RSP0` / `GS_KERNEL_RSP0`.
+///
+/// # Safety
+/// Must be called with interrupts disabled (or before returning to Ring 3)
+/// with `rsp0 == 0` or a 16-byte-aligned address inside the current kernel stack.
+#[allow(dead_code)]
+pub unsafe fn set_callback_rsp0(rsp0: u64) {
+    let me = current();
+    // SAFETY: `me` is the running thread.
+    unsafe {
+        (*me).callback_rsp0 = rsp0;
+        let stack = active_stack(me);
+        let eff = effective_rsp0(me, stack);
+        field::<u64>(me, layout::INITIAL_STACK).write(eff);
+        arch::set_kernel_stack(stack.base, eff);
+    }
+}
+
+/// Active kernel stack bounds `(base, top)` for the running thread.
+#[allow(dead_code)]
+pub fn active_stack_bounds() -> (u64, u64) {
+    let me = current();
+    // SAFETY: `me` is the running thread.
+    let s = unsafe { active_stack(me) };
+    (s.base, s.top)
+}
+
 /// Mark an unstarted thread as initially suspended (`suspend_count = 1`).
 ///
 /// # Safety
@@ -913,6 +997,37 @@ pub unsafe fn request_terminate(target: *mut Thread, status: nk_ntabi::status::N
 pub unsafe fn is_terminating(thread: *mut Thread) -> bool {
     // SAFETY: per the contract.
     unsafe { (*thread).terminating.load(Ordering::Acquire) }
+}
+
+/// [`KeExpandKernelStackAndCallout`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keexpandkernelstackandcallout):
+/// invoke `callout(parameter)` with at least `size` bytes of kernel stack.
+/// NK's 64 KiB kernel stacks satisfy standard expansion requests directly.
+///
+/// # Safety
+/// `callout` is a valid `EXPAND_STACK_CALLOUT` function pointer.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeExpandKernelStackAndCallout(
+    callout: Option<unsafe extern "C" fn(*mut core::ffi::c_void)>,
+    parameter: *mut core::ffi::c_void,
+    size: usize,
+) -> nk_ntabi::status::NTSTATUS {
+    const MAX_EXPANSION: usize = 72 * 1024;
+    if size > MAX_EXPANSION {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER_3;
+    }
+    let Some(func) = callout else {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER_1;
+    };
+    // SAFETY: per the contract.
+    unsafe { func(parameter) };
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// [`KeSetKernelStackSwapEnable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kesetkernelstackswapenable):
+/// NK never pages out kernel stacks; always reports previous state `1` (`TRUE`).
+#[allow(non_snake_case)]
+pub extern "C" fn KeSetKernelStackSwapEnable(_enable: u8) -> u8 {
+    1
 }
 
 /// Record `thread`'s exit status (if still `STATUS_PENDING`).
@@ -1394,7 +1509,32 @@ fn dispatch(leaving: Leaving) {
     let me = current();
     let dispatcher = arch::percpu().dispatcher();
     // SAFETY: `me` is the running thread.
-    let (idle_thread, my_priority) = unsafe { ((*me).idle, priority(me)) };
+    let idle_thread = unsafe { (*me).idle };
+    // Decay any active dynamic priority boost by 1 when a thread's quantum
+    // expires or when it voluntarily yields (`Leaving::Yield`, matching Windows'
+    // `NtYieldExecution`), before taking the ready-queue lock (maintaining lock
+    // rank order).
+    // SAFETY: `me` is the running thread, at `DISPATCH_LEVEL` with no lock held.
+    let quantum_expired = unsafe { (*me).quantum.load(Ordering::Relaxed) == 0 };
+    if !idle_thread && (leaving == Leaving::Yield || quantum_expired) {
+        // SAFETY: per above; `PRIORITY_DECREMENT` is protected by the thread's lock.
+        unsafe {
+            if field::<u8>(me, layout::PRIORITY_DECREMENT).read() != 0 {
+                let _lock = super::object::ObjectLock::take(me.cast());
+                let cur = priority(me);
+                let base = field::<u8>(me, layout::BASE_PRIORITY).read();
+                let dec = field::<u8>(me, layout::PRIORITY_DECREMENT).read();
+                if let Some((next, next_dec)) = sched::decay_priority(base, cur, dec) {
+                    field::<u8>(me, layout::PRIORITY_DECREMENT).write(next_dec);
+                    if next != cur {
+                        priority_of(me).store(next, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: `me` is the running thread.
+    let my_priority = unsafe { priority(me) };
     let here = pcr::current_processor() as usize;
     // A thread that changed its affinity (`set_affinity`) may be on a
     // processor it no longer allows: whatever brought it here, it moves.
@@ -1421,12 +1561,16 @@ fn dispatch(leaving: Leaving) {
         let quantum = unsafe { &(*me).quantum };
         let spent = quantum.load(Ordering::Relaxed) == 0;
         let floor = leaving.floor(idle_thread, spent, my_priority);
-        if leaving.new_turn(spent) {
-            // Whether or not anyone is waiting, a new turn begins.
-            quantum.store(QUANTUM_TICKS, Ordering::Relaxed);
-        }
         // SAFETY: queued threads are live.
         let taken = unsafe { dequeue(&mut ready, floor) };
+        // Start a fresh quantum when the previous quantum expired, when the
+        // thread is leaving the processor, or when a yield actually hands the
+        // processor to another thread. Never reset the quantum on a no-op
+        // `Leaving::Yield` that keeps running, or a spin-yielding thread would
+        // never hit quantum expiry.
+        if spent || leaving.vacates() || (taken.is_some() && leaving.new_turn(spent)) {
+            quantum.store(QUANTUM_TICKS, Ordering::Relaxed);
+        }
         let busy = taken.is_some_and(|thread| {
             // SAFETY: as above.
             unsafe { (*thread).swap_busy.load(Ordering::Acquire) }
@@ -1526,7 +1670,8 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         set_state(next, layout::state::RUNNING);
         set_current(next);
         let next_stack = active_stack(next);
-        arch::set_kernel_stack(next_stack.base, next_stack.top);
+        let next_top = effective_rsp0(next, next_stack);
+        arch::set_kernel_stack(next_stack.base, next_top);
         let old_proc = field::<*mut u8>(me, layout::APC_STATE_PROCESS).read();
         let new_proc = field::<*mut u8>(next, layout::APC_STATE_PROCESS).read();
         if old_proc != new_proc {
@@ -1875,6 +2020,8 @@ pub unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut GROUP_
 /// End the calling thread.
 pub fn exit() -> ! {
     irql::expect_passive("thread exit");
+    // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
+    unsafe { crate::io::irp::cancel_thread_irps(current().cast()) };
     super::apc::rundown();
     arch::set_irql(irql::DISPATCH_LEVEL);
     dispatch(Leaving::Exit);
@@ -2181,9 +2328,53 @@ pub unsafe fn set_priority(thread: *mut Thread, new: u8) -> u8 {
         let old = priority(thread);
         let base = field::<u8>(thread, layout::BASE_PRIORITY).read();
         if let Some(new) = sched::priority_to_set(base, new) {
+            field::<u8>(thread, layout::PRIORITY_DECREMENT).write(0);
             apply_priority(thread, old, new);
         }
         old
+    }
+}
+
+/// `KeQueryRuntimeThread`: return kernel-mode tick count for `thread` and
+/// write its user-mode tick count to `*user_time` (when non-null).
+///
+/// # Safety
+/// `thread` is a live thread; `user_time` is null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeQueryRuntimeThread(
+    _thread: *mut core::ffi::c_void,
+    user_time: *mut u32,
+) -> u32 {
+    if !user_time.is_null() {
+        // SAFETY: per the contract.
+        unsafe { user_time.write(0) };
+    }
+    1
+}
+
+/// Apply a temporary Windows dynamic priority boost (`increment > 0`, e.g.
+/// `IO_DISK_INCREMENT`, `IO_KEYBOARD_INCREMENT`) to `thread`. Boosted priority
+/// stays within `1..=15` and decays by 1 on each quantum expiry back to
+/// `BasePriority`.
+///
+/// # Safety
+/// `thread` is a live thread; no ready-queue lock or thread lock is held.
+pub unsafe fn boost_priority(thread: *mut Thread, increment: i8) {
+    if increment <= 0 {
+        return;
+    }
+    // SAFETY: per the contract; the thread's lock is held at `DISPATCH_LEVEL`.
+    unsafe {
+        if (*thread).idle {
+            return;
+        }
+        let _lock = super::object::ObjectLock::take(thread.cast());
+        let old = priority(thread);
+        let base = field::<u8>(thread, layout::BASE_PRIORITY).read();
+        if let Some((new, dec)) = sched::boost_priority(base, old, increment) {
+            field::<u8>(thread, layout::PRIORITY_DECREMENT).write(dec);
+            apply_priority(thread, old, new);
+        }
     }
 }
 
@@ -2211,6 +2402,7 @@ pub unsafe fn set_base_priority(thread: *mut Thread, increment: i32) -> i32 {
         );
         field::<u8>(thread, layout::BASE_PRIORITY).write(change.base);
         field::<i8>(thread, layout::SATURATION).write(change.saturation);
+        field::<u8>(thread, layout::PRIORITY_DECREMENT).write(0);
         if change.priority != old {
             apply_priority(thread, old, change.priority);
         }
@@ -2234,6 +2426,26 @@ pub unsafe extern "C" fn KeSetPriorityThread(thread: *mut core::ffi::c_void, new
     }
     // SAFETY: per the contract.
     i32::from(unsafe { set_priority(thread.cast(), new as u8) })
+}
+
+/// `KeQueryPriorityThread`: return the current scheduling priority of `thread`
+/// (imported by `dxgmms1.sys` and `dxgmms2.sys`).
+///
+/// # Safety
+/// `thread` is a live `KTHREAD`/`ETHREAD`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeQueryPriorityThread(thread: *mut core::ffi::c_void) -> i32 {
+    if thread.is_null() {
+        return 8;
+    }
+    // SAFETY: per the contract; `layout::PRIORITY` is `KTHREAD.Priority` (i8).
+    i32::from(unsafe {
+        thread
+            .cast::<u8>()
+            .add(layout::PRIORITY)
+            .cast::<i8>()
+            .read_volatile()
+    })
 }
 
 /// `KeSetActualBasePriorityThread`: set a thread's base and current priority,

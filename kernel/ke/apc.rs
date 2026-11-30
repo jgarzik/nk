@@ -277,6 +277,15 @@ fn apc_of(entry: *mut LIST_ENTRY) -> *mut KAPC {
         .cast()
 }
 
+/// Read `thread`'s current `ApcStateIndex` (`0` = original, `1` = attached).
+///
+/// # Safety
+/// `thread` is a live thread.
+pub unsafe fn current_environment(thread: *mut thread::Thread) -> u8 {
+    // SAFETY: per the contract.
+    unsafe { thread::object_field::<u8>(thread, APC_STATE_INDEX).read() }
+}
+
 /// Start a new thread's APC states off empty, and let APCs be queued
 /// to it. Once, as the thread is made.
 ///
@@ -385,8 +394,8 @@ unsafe fn byte(target: *mut thread::Thread, offset: usize) -> u8 {
 /// [`KeInsertQueueApc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/types-of-apcs):
 /// queue an initialised APC with its two system arguments, and have its
 /// thread run it as soon as the rules allow. `FALSE` if it is queued
-/// already or the thread takes no more APCs (it is ending). The
-/// priority increment is not applied: NK gives no priority boosts.
+/// already or the thread takes no more APCs (it is ending). Applies
+/// `increment` as a dynamic priority boost to the target thread.
 ///
 /// # Safety
 /// `apc` was initialised by `KeInitializeApc` for a live thread and
@@ -396,7 +405,7 @@ pub unsafe extern "C" fn KeInsertQueueApc(
     apc: *mut KAPC,
     argument1: *mut c_void,
     argument2: *mut c_void,
-    _increment: i32,
+    increment: i32,
 ) -> u8 {
     // SAFETY: per the contract.
     unsafe {
@@ -463,6 +472,10 @@ pub unsafe extern "C" fn KeInsertQueueApc(
                 }
             }
         };
+        let boost = increment.clamp(0, i32::from(i8::MAX)) as i8;
+        if boost > 0 {
+            thread::boost_priority(target, boost);
+        }
         match signal {
             Signal::Interrupt => arch::self_interrupt(arch::APC.0),
             Signal::InterruptOther => {
@@ -823,6 +836,53 @@ pub unsafe fn queue_user_apc_to_thread(
             apc_arg1,
         );
         KeInsertQueueApc(apc, apc_arg2, apc_arg3, 0)
+    };
+    if inserted == 0 {
+        // SAFETY: `apc` was never queued.
+        unsafe { crate::mm::pool::ExFreePool(apc.cast()) };
+        return STATUS_UNSUCCESSFUL;
+    }
+    STATUS_SUCCESS
+}
+
+/// Queue a normal kernel-mode APC directly to a live `ETHREAD` pointer (used by
+/// asynchronous kernel-mode I/O completion in `io::irp`, e.g. `win32kbase.sys`'s
+/// `rimInputApc` passed to `ZwReadFile` on `\Device\KeyboardClass0`).
+///
+/// # Safety
+/// `target` must be a live `ETHREAD` pointer; `apc_routine` must be a valid
+/// kernel-mode `PKNORMAL_ROUTINE`.
+pub unsafe fn queue_kernel_apc_to_thread(
+    target: *mut c_void,
+    apc_routine: *mut c_void,
+    apc_arg1: *mut c_void,
+    apc_arg2: *mut c_void,
+    apc_arg3: *mut c_void,
+    boost: i32,
+) -> NTSTATUS {
+    if target.is_null() || apc_routine.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let apc = crate::mm::pool::alloc_zeroed(size_of::<KAPC>(), u32::from_le_bytes(*b"ApcK"))
+        .cast::<KAPC>();
+    if apc.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `apc` is fresh pool storage; `target` is a live `ETHREAD`;
+    // `apc_routine` is a valid kernel-mode `PKNORMAL_ROUTINE`.
+    let inserted = unsafe {
+        let normal: PKNORMAL_ROUTINE = core::mem::transmute(apc_routine);
+        KeInitializeApc(
+            apc,
+            target,
+            u32::from(apc_environment::ORIGINAL),
+            Some(free_queued_user_apc),
+            Some(free_queued_user_apc_rundown),
+            Some(normal),
+            KERNEL_MODE,
+            apc_arg1,
+        );
+        KeInsertQueueApc(apc, apc_arg2, apc_arg3, boost)
     };
     if inserted == 0 {
         // SAFETY: `apc` was never queued.

@@ -75,11 +75,17 @@ anything: its registration, and the request that follows it.
 - [`IoWMIOpenBlock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiopenblock)
   for a block no registered device names answers
   `STATUS_WMI_GUID_NOT_FOUND`, as Windows answers an open for query of
-  such a block (`acpi.sys` asks for one). A block that is registered
-  cannot be queried: that open, and an open for events, stop the
-  system by name, and the export is `Partial`. `IoWMIQueryAllData` and
-  `IoWMIExecuteMethod` take the object an open gives, of which NK gives
-  none; they stay traps.
+  such a block (`acpi.sys` asks for one). For a data block registered by
+  a live provider (such as `kbdclass.sys`'s `MSKeyboard_ExtendedID`
+  queried by `win32kbase.sys`), `IoWMIOpenBlock` returns a referenced
+  `WMI_GUID_TYPE` object. Opening a block for events
+  (`WMIGUID_NOTIFICATION` / `TRACELOG_REGISTER_GUIDS`) still stops the
+  system by name (`Partial`). `IoWMIHandleToInstanceName` resolves a
+  device file handle's stack PDO to its PnP instance name
+  (`<InstanceId>_0`), and `IoWMIQuerySingleInstance` / `IoWMIQueryAllData`
+  dispatch `IRP_MN_QUERY_SINGLE_INSTANCE` / `IRP_MN_QUERY_ALL_DATA`
+  through `IRP_MJ_SYSTEM_CONTROL` to the registered provider device(s).
+  `IoWMIExecuteMethod` stays a trap.
 - `WMIREG_ACTION_UPDATE_GUIDS` sends the request again, marked as an
   update; `WMIREG_ACTION_BLOCK_IRPS` ends the sending. Deregistering
   drops what waits for the device, waits for a request that is with the

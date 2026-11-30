@@ -691,3 +691,18 @@ pub fn scope_pc(dispatcher: &DispatcherContext) -> u64 {
         dispatcher.ControlPc
     }
 }
+
+/// Formatter for general-purpose registers in a fatal exception bugcheck.
+pub struct Registers<'a>(pub &'a Context);
+
+impl core::fmt::Display for Registers<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let x = &self.0.X;
+        write!(
+            f,
+            "x0 ={:#018x} x1 ={:#018x} x2 ={:#018x} x3 ={:#018x}\n\
+             x29={:#018x} x30={:#018x}",
+            x[0], x[1], x[2], x[3], self.0.Fp, self.0.Lr,
+        )
+    }
+}

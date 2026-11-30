@@ -20,7 +20,6 @@ use nk_ob::handles::Attributes;
 const OBJ_INHERIT: u32 = 0x2;
 const OBJ_PERMANENT: u32 = 0x10;
 const OBJ_OPENIF: u32 = 0x80;
-const OBJ_KERNEL_HANDLE: u32 = 0x200;
 
 const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
 const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;
@@ -164,6 +163,8 @@ pub struct Job {
     /// Signaled when the job is terminated (`NotificationEvent`). First field
     /// so `NtWaitForSingleObject` can wait on a job handle.
     ready: KEVENT,
+    /// `EJOB.JobLock` (`ERESOURCE`) exposed via `PsGetJobLock`.
+    job_lock: nk_ntabi::ex::ERESOURCE,
     inner: PushLock<JobInner>,
 }
 
@@ -208,7 +209,56 @@ pub unsafe extern "C" fn closing(
 pub unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: exclusive access during object deletion.
     unsafe {
-        core::ptr::drop_in_place(body.cast::<Job>());
+        crate::ps::silo::clear_properties(body.addr());
+        let job = body.cast::<Job>();
+        let _ = crate::ex::resource::ExDeleteResourceLite(&raw mut (*job).job_lock);
+        core::ptr::drop_in_place(job);
+    }
+}
+
+/// `PsGetJobLock`: return the `ERESOURCE*` lock of `job`.
+///
+/// # Safety
+/// `job` is a live `Job` (`EJOB`).
+pub unsafe extern "C" fn PsGetJobLock(job: *mut c_void) -> *mut nk_ntabi::ex::ERESOURCE {
+    if job.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe { &raw mut (*job.cast::<Job>()).job_lock }
+}
+
+/// `PsGetJobUIRestrictionsClass`: return the job's `UIRestrictionsClass` mask.
+///
+/// # Safety
+/// `job` is a live `Job` (`EJOB`).
+pub unsafe extern "C" fn PsGetJobUIRestrictionsClass(job: *mut c_void) -> u32 {
+    if job.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe { (*job.cast::<Job>()).inner.lock().ui_restrictions }
+}
+
+/// `PsGetProcessCommonJob`: return the common job shared by two processes, or null.
+///
+/// # Safety
+/// `process1` and `process2` are null or live `EPROCESS` pointers.
+pub unsafe extern "C" fn PsGetProcessCommonJob(
+    process1: *mut c_void,
+    process2: *mut c_void,
+) -> *mut c_void {
+    if process1.is_null() || process2.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    let j1 = unsafe { super::process::PsGetProcessJob(process1) };
+    // SAFETY: per the contract.
+    let j2 = unsafe { super::process::PsGetProcessJob(process2) };
+    if !j1.is_null() && j1 == j2 {
+        j1
+    } else {
+        core::ptr::null_mut()
     }
 }
 
@@ -392,6 +442,8 @@ pub unsafe extern "C" fn NtCreateJobObject(
     // SAFETY: freshly allocated `Job` storage.
     unsafe {
         wait::KeInitializeEvent(&raw mut (*job).ready, 0 /* NotificationEvent */, 0);
+        (&raw mut (*job).job_lock).write_bytes(0, 1);
+        let _ = crate::ex::resource::ExInitializeResourceLite(&raw mut (*job).job_lock);
         (&raw mut (*job).inner).write(PushLock::new(JobInner {
             members: Vec::new(),
             member_pids: Vec::new(),
@@ -428,7 +480,7 @@ pub unsafe extern "C" fn NtCreateJobObject(
         (held, false)
     };
 
-    let kernel_handle = !capture::is_user(mode) || (attrs & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     let access = if desired_access == 0 {
         JOB_OBJECT_ALL_ACCESS
     } else {
@@ -497,7 +549,7 @@ pub unsafe extern "C" fn NtOpenJobObject(
         Ok(r) => r,
         Err(st) => return st,
     };
-    let kernel_handle = !capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `found` keeps the job alive.
     let h = match unsafe {
         handle::open_with(
@@ -820,4 +872,53 @@ pub extern "C" fn NtTerminateJobObject(job_handle: *mut c_void, exit_status: NTS
     let members = unsafe { snapshot_live_members(&(*job).inner.lock()) };
     terminate_member_list(job_ref.body(), &members, exit_status);
     STATUS_SUCCESS
+}
+
+/// `NtIsProcessInJob`: test whether `process_handle` belongs to `job_handle`
+/// (or any job when `job_handle` is null).
+pub extern "C" fn NtIsProcessInJob(
+    process_handle: *mut c_void,
+    job_handle: *mut c_void,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    let hmode = capture::handle_mode(mode);
+    let proc_ref = if process_handle as isize == -1 {
+        let cur = super::process::PsGetCurrentProcess();
+        // SAFETY: current process is live; take a reference.
+        unsafe { ObRef::new(cur.cast()) }
+    } else {
+        match handle::reference_for(
+            process_handle as u64,
+            Some(&raw const object::PROCESS_TYPE),
+            0,
+            hmode,
+        ) {
+            Ok((r, _)) => r,
+            Err(st) => return st,
+        }
+    };
+    const STATUS_PROCESS_NOT_IN_JOB_CODE: NTSTATUS = 0x0000_0123;
+    const STATUS_PROCESS_IN_JOB_CODE: NTSTATUS = 0x0000_0124;
+    // SAFETY: `proc_ref` is a live `EPROCESS`.
+    let assigned = unsafe { super::process::job_ptr(proc_ref.body()) };
+    if assigned.is_null() {
+        return STATUS_PROCESS_NOT_IN_JOB_CODE;
+    }
+    if job_handle.is_null() {
+        return STATUS_PROCESS_IN_JOB_CODE;
+    }
+    let (job_ref, _) = match handle::reference_for(
+        job_handle as u64,
+        Some(&raw const object::JOB_TYPE),
+        0,
+        hmode,
+    ) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    if assigned.cast::<u8>() == job_ref.body() {
+        STATUS_PROCESS_IN_JOB_CODE
+    } else {
+        STATUS_PROCESS_NOT_IN_JOB_CODE
+    }
 }

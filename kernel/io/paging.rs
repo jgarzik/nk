@@ -80,7 +80,7 @@ unsafe fn send(
             .add((*mdl).ByteOffset as usize)
             .cast::<c_void>();
         (*irp).OriginalFileObject = file;
-        (*irp).Thread = crate::ke::pcr::current_thread().cast();
+        irp::bind_current_thread(irp);
         let next = irp::next_location(irp);
         (*next).MajorFunction = major;
         (*next).Flags = sl_flags;

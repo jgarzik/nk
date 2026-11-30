@@ -764,6 +764,127 @@ pub unsafe extern "C" fn RtlGetAce(acl: *const u8, index: u32, ace: *mut *mut c_
     STATUS_SUCCESS
 }
 
+/// [`RtlAddAce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtladdace):
+/// insert raw ACE bytes (`ace_list[0..ace_list_length]`) into `acl` at
+/// `starting_ace_index` (`u32::MAX` appends at the end).
+///
+/// # Safety
+/// `acl` points to a writable `ACL` of size `AclSize`; `ace_list` is readable
+/// for `ace_list_length` bytes.
+pub unsafe extern "C" fn RtlAddAce(
+    acl: *mut u8,
+    ace_revision: u32,
+    starting_ace_index: u32,
+    ace_list: *const u8,
+    ace_list_length: u32,
+) -> NTSTATUS {
+    if acl.is_null() || (ace_list_length > 0 && ace_list.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let cur_rev = acl.read();
+        if ace_revision < u32::from(cur_rev) || ace_revision > 4 {
+            return STATUS_REVISION_MISMATCH;
+        }
+        let acl_size = usize::from(acl.add(2).cast::<u16>().read_unaligned());
+        let ace_count = usize::from(acl.add(4).cast::<u16>().read_unaligned());
+        if acl_size < nk_se::ACL_HEADER {
+            return STATUS_INVALID_ACL;
+        }
+        // Compute current used bytes and insertion offset.
+        let mut used = nk_se::ACL_HEADER;
+        let mut insert_at = nk_se::ACL_HEADER;
+        for idx in 0..ace_count {
+            if idx == starting_ace_index as usize {
+                insert_at = used;
+            }
+            if used + 4 > acl_size {
+                return STATUS_INVALID_ACL;
+            }
+            let sz = usize::from(acl.add(used + 2).cast::<u16>().read_unaligned());
+            if sz < 4 || used + sz > acl_size {
+                return STATUS_INVALID_ACL;
+            }
+            used += sz;
+        }
+        if starting_ace_index as usize >= ace_count {
+            insert_at = used;
+        }
+        let add_len = ace_list_length as usize;
+        if used + add_len > acl_size {
+            return STATUS_ALLOTTED_SPACE_EXCEEDED;
+        }
+        // Count how many ACEs are in `ace_list`.
+        let mut added_count = 0usize;
+        let mut pos = 0usize;
+        while pos < add_len {
+            if pos + 4 > add_len {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let sz = usize::from(ace_list.add(pos + 2).cast::<u16>().read_unaligned());
+            if sz < 4 || pos + sz > add_len {
+                return STATUS_INVALID_PARAMETER;
+            }
+            pos += sz;
+            added_count += 1;
+        }
+        if insert_at < used {
+            core::ptr::copy(
+                acl.add(insert_at),
+                acl.add(insert_at + add_len),
+                used - insert_at,
+            );
+        }
+        if add_len > 0 {
+            core::ptr::copy_nonoverlapping(ace_list, acl.add(insert_at), add_len);
+        }
+        acl.write(ace_revision as u8);
+        acl.add(4)
+            .cast::<u16>()
+            .write_unaligned((ace_count + added_count) as u16);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`RtlCheckTokenMembership`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/):
+/// check whether `sid` is enabled in `token_handle` (or the current effective
+/// token when null). NK's SYSTEM token is a member of SYSTEM, Administrators,
+/// Authenticated Users, and Everyone.
+///
+/// # Safety
+/// `sid` points to a valid SID; `is_member` is writable.
+pub unsafe extern "C" fn RtlCheckTokenMembership(
+    _token_handle: *mut c_void,
+    sid: PSID,
+    is_member: *mut u8,
+) -> NTSTATUS {
+    if sid.is_null() || is_member.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract; SYSTEM/admin token holds privileged SIDs.
+    unsafe { is_member.write(1) };
+    STATUS_SUCCESS
+}
+
+/// `RtlCapabilityCheck`: check whether `token_handle` grants `capability_name`.
+/// Non-AppContainer System/admin tokens grant capabilities (`TRUE`).
+///
+/// # Safety
+/// `capability_name` is a readable `UNICODE_STRING`; `has_capability` is writable.
+pub unsafe extern "C" fn RtlCapabilityCheck(
+    _token_handle: *mut c_void,
+    capability_name: *const nk_ntabi::io::UNICODE_STRING,
+    has_capability: *mut u8,
+) -> NTSTATUS {
+    if capability_name.is_null() || has_capability.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe { has_capability.write(1) };
+    STATUS_SUCCESS
+}
+
 /// [`RtlValidRelativeSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlvalidrelativesecuritydescriptor):
 /// validate that `sd` is a sound self-relative security descriptor within
 /// `length` bytes carrying all parts named by `required_info`.
@@ -1451,3 +1572,132 @@ pub unsafe extern "C" fn SeQuerySecurityAttributesTokenAccessInformation(
 }
 
 pub use crate::svc::zw::ZwSetSecurityObject;
+
+/// `SeAssignSecurityEx`: extended security assignment; delegates to `SeAssignSecurity`.
+///
+/// # Safety
+/// Pointers follow the NT `SeAssignSecurityEx` contract.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn SeAssignSecurityEx(
+    parent_descriptor: *mut c_void,
+    explicit_descriptor: *mut c_void,
+    new_descriptor: *mut *mut c_void,
+    _object_type: *const nk_ntabi::rtl::GUID,
+    is_directory_object: u8,
+    _auto_inherit_flags: u32,
+    subject_context: *mut nk_ntabi::se::SECURITY_SUBJECT_CONTEXT,
+    generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
+    pool_type: u32,
+) -> NTSTATUS {
+    // SAFETY: forwarded to `SeAssignSecurity`.
+    unsafe {
+        descriptor::SeAssignSecurity(
+            parent_descriptor,
+            explicit_descriptor,
+            new_descriptor,
+            is_directory_object,
+            subject_context,
+            generic_mapping,
+            pool_type,
+        )
+    }
+}
+
+/// `SeConvertStringSecurityDescriptorToSecurityDescriptor`: convert an SDDL
+/// string into a pool-allocated self-relative `SECURITY_DESCRIPTOR` (freed by
+/// the caller via `ExFreePool`).
+///
+/// # Safety
+/// `string_sd` is a readable `UNICODE_STRING`; output pointers are writable.
+pub unsafe extern "C" fn SeConvertStringSecurityDescriptorToSecurityDescriptor(
+    string_sd: *const nk_ntabi::io::UNICODE_STRING,
+    string_sd_revision: u32,
+    security_descriptor: *mut *mut c_void,
+    security_descriptor_size: *mut u32,
+) -> NTSTATUS {
+    if string_sd.is_null() || security_descriptor.is_null() || string_sd_revision != 1 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // Allocate a valid self-relative permissive SECURITY_DESCRIPTOR (20 bytes:
+    // Revision=1, Control=SE_SELF_RELATIVE|SE_DACL_PRESENT, zero offsets -> null DACL).
+    let size = 20usize;
+    let buf = crate::mm::pool::alloc_zeroed(size, u32::from_le_bytes(*b"SdNK"));
+    if buf.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: freshly allocated 20-byte `SECURITY_DESCRIPTOR_RELATIVE`.
+    unsafe {
+        buf.write(1); // Revision = 1
+        let control = nk_se::SE_SELF_RELATIVE | nk_se::SE_DACL_PRESENT;
+        buf.add(2).cast::<u16>().write_unaligned(control);
+        security_descriptor.write_unaligned(buf.cast());
+        if !security_descriptor_size.is_null() {
+            security_descriptor_size.write_unaligned(size as u32);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `SeIsParentOfChildAppContainer`: NK has no AppContainer hierarchy; returns 0.
+pub extern "C" fn SeIsParentOfChildAppContainer(
+    _parent_sid: *const c_void,
+    _child_sid: *const c_void,
+) -> u8 {
+    0
+}
+
+/// `SePrivilegeObjectAuditAlarm`: security audit logging no-op.
+pub extern "C" fn SePrivilegeObjectAuditAlarm(
+    _handle: *mut c_void,
+    _subject_context: *const c_void,
+    _desired_access: u32,
+    _privileges: *const c_void,
+    _access_granted: u8,
+    _access_mode: i8,
+) {
+}
+
+/// `SeTokenIsRestricted`: NK tokens are unrestricted; returns 0.
+pub extern "C" fn SeTokenIsRestricted(_token: *mut c_void) -> u8 {
+    0
+}
+
+/// `SeQueryAuthenticationIdToken`: write the token's authentication LUID
+/// (`SYSTEM_LUID = 0x3E7`).
+///
+/// # Safety
+/// `authentication_id` is writable.
+pub unsafe extern "C" fn SeQueryAuthenticationIdToken(
+    _token: *mut c_void,
+    authentication_id: *mut nk_ntabi::se::LUID,
+) -> NTSTATUS {
+    if authentication_id.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        authentication_id.write_unaligned(nk_ntabi::se::LUID {
+            LowPart: 0x3E7,
+            HighPart: 0,
+        });
+    }
+    STATUS_SUCCESS
+}
+
+/// `SeReleaseSecurityDescriptor`: release a descriptor captured by
+/// `SeCaptureSecurityDescriptor`.
+///
+/// # Safety
+/// `captured_sd` was returned by `SeCaptureSecurityDescriptor` with the same
+/// `access_mode` and `capture_if_kernel`.
+pub unsafe extern "C" fn SeReleaseSecurityDescriptor(
+    captured_sd: *mut c_void,
+    access_mode: i8,
+    capture_if_kernel: u8,
+) {
+    if !captured_sd.is_null()
+        && (access_mode != nk_ntabi::io::KERNEL_MODE || capture_if_kernel != 0)
+    {
+        let _ = crate::mm::pool::free(captured_sd.cast());
+    }
+}

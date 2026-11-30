@@ -186,10 +186,25 @@ fn build(hive: &mut Hive, file: Option<&[u8]>, overlay: &[Op]) -> Result<KeyId, 
     };
     hive.set_value(cur_ver, &wide("UBR"), REG_DWORD, &2006u32.to_le_bytes())
         .map_err(|_| NO_MEMORY)?;
+    hive.set_value(
+        cur_ver,
+        &wide("CurrentMajorVersionNumber"),
+        REG_DWORD,
+        &10u32.to_le_bytes(),
+    )
+    .map_err(|_| NO_MEMORY)?;
+    hive.set_value(
+        cur_ver,
+        &wide("CurrentMinorVersionNumber"),
+        REG_DWORD,
+        &0u32.to_le_bytes(),
+    )
+    .map_err(|_| NO_MEMORY)?;
     for (name, val) in [
         ("CurrentBuild", "19045"),
         ("CurrentBuildNumber", "19045"),
         ("CurrentVersion", "6.3"),
+        ("InstallationType", "WindowsPE"),
         ("ProductName", "Windows 10"),
         ("SystemRoot", "C:\\Windows"),
     ] {
@@ -217,8 +232,10 @@ fn build(hive: &mut Hive, file: Option<&[u8]>, overlay: &[Op]) -> Result<KeyId, 
         nk_cm::import(hive, system, &regf).map_err(refusal)?;
     }
     // Before anything is read, the control set's number included: the
-    // overlay stands for content of the hive.
-    nk_cm::manifest::apply(hive, system, overlay, now)
+    // overlay stands for content of the hive. Keys starting with
+    // `Machine\Software` or `User\` anchor at `\Registry` so overlays can also
+    // populate SOFTWARE / HKU\.DEFAULT keys alongside SYSTEM.
+    apply_overlay(hive, root, system, overlay, now)
         .map_err(|_| "no memory for the registry overlay")?;
     let current = match hive.value(select, &wide("Current")) {
         Ok((_, REG_DWORD, &[a, b, c, d])) => u32::from_le_bytes([a, b, c, d]),
@@ -235,6 +252,55 @@ fn build(hive: &mut Hive, file: Option<&[u8]>, overlay: &[Op]) -> Result<KeyId, 
     )
     .map_err(|_| NO_MEMORY)?;
     Ok(root)
+}
+
+/// Apply a parsed registry overlay, anchoring `Machine\Software...` and
+/// `User\...` keys at `\Registry` (`root`) and all other keys under
+/// `\Registry\Machine\System` (`system`).
+fn apply_overlay(
+    hive: &mut Hive,
+    root: KeyId,
+    system: KeyId,
+    ops: &[Op],
+    time: u64,
+) -> Result<(), Error> {
+    fn starts_with_ci(path: &[u16], prefix: &str) -> bool {
+        let mut it = prefix.encode_utf16();
+        for &u in path {
+            let Some(p) = it.next() else {
+                return true;
+            };
+            let ua = if u < 128 {
+                (u as u8).to_ascii_lowercase()
+            } else {
+                return false;
+            };
+            let pa = (p as u8).to_ascii_lowercase();
+            if ua != pa {
+                return false;
+            }
+        }
+        it.next().is_none()
+    }
+    let is_root_anchored = |path: &[u16]| {
+        starts_with_ci(path, "Machine\\Software")
+            || starts_with_ci(path, "User\\")
+            || starts_with_ci(path, "Machine\\Hardware")
+    };
+    let mut i = 0;
+    while i < ops.len() {
+        let mut end = i + 1;
+        while end < ops.len() && !matches!(ops[end], Op::Key { .. }) {
+            end += 1;
+        }
+        let anchor = match &ops[i] {
+            Op::Key { path, .. } if is_root_anchored(path) => root,
+            _ => system,
+        };
+        nk_cm::manifest::apply(hive, anchor, &ops[i..end], time)?;
+        i = end;
+    }
+    Ok(())
 }
 
 /// The operations the registry overlay `text` describes. The overlay
@@ -788,7 +854,7 @@ pub unsafe extern "C" fn NtOpenKey(
         create: false,
         class: &[],
         is_new: false,
-        asked: crate::kd::trace_registry().then_some(&mut asked),
+        asked: (crate::kd::trace_registry() || crate::kd::trace_miss()).then_some(&mut asked),
     };
     // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
     let found = unsafe {
@@ -802,7 +868,7 @@ pub unsafe extern "C" fn NtOpenKey(
             (&raw mut ctx).cast(),
         )
     };
-    let kernel_handle = !crate::svc::capture::is_user(mode);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     let attrs = nk_ob::handles::Attributes {
         inherit: oa.attributes & 0x2 != 0,
         protect_from_close: false,
@@ -829,6 +895,15 @@ pub unsafe extern "C" fn NtOpenKey(
             alloc::string::String::from_utf16_lossy(&asked),
             status as u32
         );
+    } else if crate::kd::trace_miss()
+        && (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND)
+    {
+        let p = if asked.is_empty() { &path } else { &asked };
+        crate::kd::print(format_args!(
+            "cm-miss: open \"{}\" ({:#x})\n",
+            alloc::string::String::from_utf16_lossy(p),
+            status as u32
+        ));
     }
     status
 }
@@ -978,7 +1053,7 @@ pub unsafe extern "C" fn NtCreateKey(
             (&raw mut ctx).cast(),
         )
     };
-    let kernel_handle = !crate::svc::capture::is_user(mode);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     let attrs = nk_ob::handles::Attributes {
         inherit: oa.attributes & 0x2 != 0,
         protect_from_close: false,
@@ -1363,7 +1438,15 @@ pub unsafe extern "C" fn NtSetInformationKey(
 ) -> NTSTATUS {
     const KEY_SET_VALUE: u32 = 0x0002;
     let mode = crate::svc::capture::mode();
-    let _held = match key_of(key_handle, KEY_SET_VALUE) {
+    // `KeySetHandleTagsInformation` (class 5) tags a caller's key handle and
+    // works on read-only (`KEY_READ`) handles on Windows (used by `sxs.dll` and
+    // `combase.dll`/`ole32.dll`).
+    let desired = if key_set_information_class == 5 {
+        0
+    } else {
+        KEY_SET_VALUE
+    };
+    let _held = match key_of(key_handle, desired) {
         Ok(h) => h,
         Err(st) => return st,
     };

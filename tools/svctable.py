@@ -21,9 +21,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TSV = ROOT / "kernel" / "svc" / "services.tsv"
 DEFAULT_NTDLL = ROOT / "target" / "fixtures" / "ntdll.dll"
+DEFAULT_W32_TSV = ROOT / "kernel" / "svc" / "w32_services.tsv"
+DEFAULT_WIN32U = ROOT / "target" / "fixtures" / "win32u.x64.dll"
 
 # Windows 10 19045.2006 x86-64 NT service table size (0..=0x1d6).
 EXPECTED_COUNT = 471
+# Windows 10 19045.2006 x86-64 Win32k shadow service table size (0x1000..=0x1523).
+EXPECTED_W32_COUNT = 1316
+W32_BASE = 0x1000
 MAX_STACK_ARGS = 13
 STUB_PREFIX = b"\x4c\x8b\xd1\xb8"  # mov r10, rcx; mov eax, imm32
 
@@ -170,6 +175,114 @@ def verify_against_ntdll(
     return True
 
 
+def validate_w32_rows(rows: list[tuple[int, str, int, bool]]) -> None:
+    """Validate structural invariants of the Win32k shadow service table."""
+    if len(rows) != EXPECTED_W32_COUNT:
+        raise ValueError(f"expected {EXPECTED_W32_COUNT} Win32k services, got {len(rows)}")
+    seen_names: set[str] = set()
+    for idx, (num, name, stack_args, _has_stub) in enumerate(rows):
+        expected_num = W32_BASE + idx
+        if num != expected_num:
+            raise ValueError(
+                f"expected Win32k service number {expected_num:#x}, got {num:#x} ({name})"
+            )
+        if not name.startswith("Nt") or not name.isascii():
+            raise ValueError(f"invalid Win32k service name {name!r} at {num:#x}")
+        if name in seen_names:
+            raise ValueError(f"duplicate Win32k service name {name!r} at {num:#x}")
+        seen_names.add(name)
+        if not (0 <= stack_args <= MAX_STACK_ARGS):
+            raise ValueError(f"invalid stack_args {stack_args} for {name} ({num:#x})")
+
+
+def parse_win32u_stubs(data: bytes) -> dict[int, str]:
+    """Return `{number: nt_name}` from a PE32+ `win32u.dll` image."""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ValueError("not a PE file (missing MZ)")
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe : pe + 4] != b"PE\0\0":
+        raise ValueError("not a PE file (missing PE signature)")
+    nsects = struct.unpack_from("<H", data, pe + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe + 20)[0]
+    opt = pe + 24
+    magic = struct.unpack_from("<H", data, opt)[0]
+    if magic != 0x20B:
+        raise ValueError(f"expected PE32+ (0x20b), got {magic:#x}")
+    exp_rva, exp_size = struct.unpack_from("<II", data, opt + 112)
+    if exp_rva == 0 or exp_size == 0:
+        raise ValueError("PE image has no export directory")
+
+    sects: list[tuple[int, int, int]] = []
+    sec_off = opt + opt_size
+    for i in range(nsects):
+        vsize, va, rsize, roff = struct.unpack_from("<IIII", data, sec_off + i * 40 + 8)
+        sects.append((va, max(vsize, rsize), roff))
+
+    def rva_to_off(rva: int) -> int | None:
+        for va, span, roff in sects:
+            if va <= rva < va + span:
+                off = roff + (rva - va)
+                return off if off < len(data) else None
+        return None
+
+    exp_off = rva_to_off(exp_rva)
+    if exp_off is None:
+        raise ValueError(f"export directory RVA {exp_rva:#x} unmapped")
+    num_funcs, num_names, funcs_rva, names_rva, ords_rva = struct.unpack_from(
+        "<IIIII", data, exp_off + 20
+    )
+    funcs_off = rva_to_off(funcs_rva)
+    names_off = rva_to_off(names_rva)
+    ords_off = rva_to_off(ords_rva)
+    if funcs_off is None or names_off is None or ords_off is None:
+        raise ValueError("export tables unmapped")
+
+    out: dict[int, str] = {}
+    for i in range(num_names):
+        name_rva = struct.unpack_from("<I", data, names_off + 4 * i)[0]
+        ord_idx = struct.unpack_from("<H", data, ords_off + 2 * i)[0]
+        if ord_idx >= num_funcs:
+            continue
+        fn_rva = struct.unpack_from("<I", data, funcs_off + 4 * ord_idx)[0]
+        if exp_rva <= fn_rva < exp_rva + exp_size:
+            continue
+        fn_off = rva_to_off(fn_rva)
+        if fn_off is None or fn_off + 8 > len(data):
+            continue
+        if data[fn_off : fn_off + 4] != STUB_PREFIX:
+            continue
+        num = struct.unpack_from("<I", data, fn_off + 4)[0]
+        name_off = rva_to_off(name_rva)
+        if name_off is None:
+            continue
+        end = data.index(b"\0", name_off)
+        out[num] = data[name_off:end].decode("ascii")
+    return out
+
+
+def verify_against_win32u(
+    rows: list[tuple[int, str, int, bool]], win32u_path: Path
+) -> bool:
+    """Compare Win32k shadow rows against `win32u_path`. Returns False if absent."""
+    if not win32u_path.is_file():
+        return False
+    stubs = parse_win32u_stubs(win32u_path.read_bytes())
+    expected_stubs = {num: name for num, name, _sargs, has_stub in rows if has_stub}
+    if expected_stubs != stubs:
+        missing = sorted(set(expected_stubs) - set(stubs))
+        extra = sorted(set(stubs) - set(expected_stubs))
+        diff = [
+            (n, expected_stubs[n], stubs[n])
+            for n in sorted(set(expected_stubs) & set(stubs))
+            if expected_stubs[n] != stubs[n]
+        ]
+        raise ValueError(
+            f"w32_services.tsv vs {win32u_path} mismatch: "
+            f"missing={missing[:5]}, extra={extra[:5]}, diff={diff[:5]}"
+        )
+    return True
+
+
 def main(argv: list[str]) -> int:
     tsv_path = Path(argv[1]) if len(argv) > 1 else DEFAULT_TSV
     ntdll_path = Path(argv[2]) if len(argv) > 2 else DEFAULT_NTDLL
@@ -180,6 +293,13 @@ def main(argv: list[str]) -> int:
             print(f"svctable: {len(rows)} services verified against {ntdll_path.name}")
         else:
             print(f"svctable: {len(rows)} services structurally valid (SKIP: {ntdll_path} absent)")
+        if DEFAULT_W32_TSV.is_file():
+            w32_rows = load_tsv(DEFAULT_W32_TSV)
+            validate_w32_rows(w32_rows)
+            if verify_against_win32u(w32_rows, DEFAULT_WIN32U):
+                print(f"svctable: {len(w32_rows)} Win32k services verified against {DEFAULT_WIN32U.name}")
+            else:
+                print(f"svctable: {len(w32_rows)} Win32k services structurally valid")
     except Exception as exc:
         print(f"svctable: ERROR: {exc}", file=sys.stderr)
         return 1

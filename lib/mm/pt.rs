@@ -10,6 +10,28 @@
 
 use crate::PAGE_SIZE;
 
+/// Memory caching attribute for a page-table mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cache {
+    /// Normal write-back cacheable memory (x86-64 PAT0, arm64 Normal WB).
+    Cached,
+    /// Write-combining memory (x86-64 PAT1 = WC, arm64 Normal Non-Cacheable).
+    /// Used for linear framebuffers and streaming MMIO writes.
+    WriteCombine,
+    /// Strongly uncached / device memory (x86-64 PAT3 = UC, arm64 Device nGnRnE).
+    Uncached,
+}
+
+/// Value NK programs into x86-64 `IA32_PAT` (MSR `0x277`) on every processor:
+/// - PAT0 (`PWT=0, PCD=0`): `0x06` (WB)
+/// - PAT1 (`PWT=1, PCD=0`): `0x01` (WC)
+/// - PAT2 (`PWT=0, PCD=1`): `0x07` (UC-)
+/// - PAT3 (`PWT=1, PCD=1`): `0x00` (UC)
+///
+/// Entries 4..7 mirror 0..3 so the `PAT` bit behaves identically at 4 KiB and
+/// huge-page levels.
+pub const IA32_PAT_VALUE: u64 = 0x0007_0106_0007_0106;
+
 /// What a mapping allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prot {
@@ -18,9 +40,8 @@ pub struct Prot {
     /// Accessible from user mode (ring 3 on x86-64, EL0 on arm64).
     /// User mappings are never global and on arm64 are always PXN.
     pub user: bool,
-    /// Device registers rather than RAM, or RAM to be reached past the
-    /// caches: uncached on x86-64, device memory attributes on arm64.
-    pub device: bool,
+    /// Memory caching attribute (`Cached`, `WriteCombine`, or `Uncached`).
+    pub cache: Cache,
 }
 
 impl Prot {
@@ -28,55 +49,61 @@ impl Prot {
         write: false,
         exec: false,
         user: false,
-        device: false,
+        cache: Cache::Cached,
     };
     pub const RW: Self = Self {
         write: true,
         exec: false,
         user: false,
-        device: false,
+        cache: Cache::Cached,
     };
     pub const RX: Self = Self {
         write: false,
         exec: true,
         user: false,
-        device: false,
+        cache: Cache::Cached,
     };
     pub const RWX: Self = Self {
         write: true,
         exec: true,
         user: false,
-        device: false,
+        cache: Cache::Cached,
     };
     pub const USER_RO: Self = Self {
         write: false,
         exec: false,
         user: true,
-        device: false,
+        cache: Cache::Cached,
     };
     pub const USER_RW: Self = Self {
         write: true,
         exec: false,
         user: true,
-        device: false,
+        cache: Cache::Cached,
     };
     pub const USER_RX: Self = Self {
         write: false,
         exec: true,
         user: true,
-        device: false,
+        cache: Cache::Cached,
     };
     pub const USER_RWX: Self = Self {
         write: true,
         exec: true,
         user: true,
-        device: false,
+        cache: Cache::Cached,
+    };
+    pub const WC: Self = Self {
+        write: true,
+        exec: false,
+        user: false,
+        cache: Cache::WriteCombine,
     };
     pub const DEVICE: Self = Self {
         write: true,
         exec: false,
         user: false,
-        device: true,
+        cache: Cache::Uncached,
     };
 }
 
@@ -151,9 +178,11 @@ impl Arch for X86_64 {
         const HUGE: u64 = 1 << 7;
         const GLOBAL: u64 = 1 << 8;
         const NX: u64 = 1 << 63;
-        // Write-through and cache-disable together select entry 3 of the
-        // page attribute table, which is "uncacheable" as the processor
-        // starts and as NK leaves it.
+        // PAT index selection (matches `IA32_PAT_VALUE`):
+        // - PAT0 (PWT=0, PCD=0): WB
+        // - PAT1 (PWT=1, PCD=0): WC (`WriteCombine`)
+        // - PAT3 (PWT=1, PCD=1): UC (`Uncached`)
+        const WRITE_COMBINE: u64 = 1 << 3;
         const UNCACHED: u64 = 1 << 3 | 1 << 4;
         let mut e = pa | PRESENT;
         if prot.user {
@@ -161,8 +190,10 @@ impl Arch for X86_64 {
         } else {
             e |= GLOBAL;
         }
-        if prot.device {
-            e |= UNCACHED;
+        match prot.cache {
+            Cache::Cached => {}
+            Cache::WriteCombine => e |= WRITE_COMBINE,
+            Cache::Uncached => e |= UNCACHED,
         }
         if prot.write {
             e |= WRITE;
@@ -214,6 +245,7 @@ impl Arch for X86_64 {
 /// `MAIR_EL1` holds, which the loader inherits from firmware.
 pub struct Aarch64 {
     pub mair_normal: u8,
+    pub mair_wc: u8,
     pub mair_device: u8,
 }
 
@@ -228,22 +260,27 @@ pub enum MairError {
 
 /// `MAIR` attribute encodings.
 const ATTR_NORMAL_WB: u8 = 0xFF;
+const ATTR_NORMAL_NC: u8 = 0x44;
 const ATTR_DEVICE_NGNRNE: u8 = 0x00;
 const ATTR_DEVICE_NGNRE: u8 = 0x04;
 
 impl Aarch64 {
     /// Find the attribute indices to use in a `MAIR_EL1` value that is
     /// someone else's to define: its eight bytes are attributes 0 to 7.
-    /// Normal memory is write-back cacheable; device memory is the
-    /// strictest kind the register offers (nGnRnE, else nGnRE).
+    /// Normal memory is write-back cacheable; write-combining uses normal
+    /// non-cacheable (`0x44`) when present, else falls back to device memory;
+    /// device memory is the strictest kind the register offers (nGnRnE, else
+    /// nGnRE).
     pub fn from_mair(mair: u64) -> Result<Self, MairError> {
         let find = |attr: u8| mair.to_le_bytes().iter().position(|&a| a == attr);
         let normal = find(ATTR_NORMAL_WB).ok_or(MairError::NoNormal)?;
         let device = find(ATTR_DEVICE_NGNRNE)
             .or_else(|| find(ATTR_DEVICE_NGNRE))
             .ok_or(MairError::NoDevice)?;
+        let wc = find(ATTR_NORMAL_NC).unwrap_or(device);
         Ok(Self {
             mair_normal: normal as u8,
+            mair_wc: wc as u8,
             mair_device: device as u8,
         })
     }
@@ -264,16 +301,16 @@ impl Arch for Aarch64 {
         const NG: u64 = 1 << 11;
         const PXN: u64 = 1 << 53;
         const UXN: u64 = 1 << 54;
-        let index = if prot.device {
-            self.mair_device
-        } else {
-            self.mair_normal
+        let (index, shareable) = match prot.cache {
+            Cache::Cached => (self.mair_normal, true),
+            Cache::WriteCombine => (self.mair_wc, self.mair_wc != self.mair_device),
+            Cache::Uncached => (self.mair_device, false),
         };
         let mut e = pa | VALID | AF | (u64::from(index) << 2);
         if level == 0 {
             e |= PAGE;
         }
-        if !prot.device {
+        if shareable {
             e |= SH_INNER;
         }
         if !prot.write {
@@ -555,6 +592,7 @@ mod tests {
         );
         let arm = Aarch64 {
             mair_normal: 0,
+            mair_wc: 2,
             mair_device: 1,
         };
         assert!(arm.dirty(arm.leaf(0x7000, 0, Prot::RW)));
@@ -593,6 +631,7 @@ mod tests {
 
     const ARM: Aarch64 = Aarch64 {
         mair_normal: 3,
+        mair_wc: 1,
         mair_device: 0,
     };
     const KVA: u64 = 0xFFFF_F800_0000_0000;
@@ -751,7 +790,16 @@ mod tests {
         let a = Aarch64::from_mair(0xFFBB_4400).unwrap();
         // Attribute index is bits 2-4 of a leaf entry.
         assert_eq!(a.leaf(0x1000, 0, Prot::RW) >> 2 & 7, 3);
+        assert_eq!(a.leaf(0x1000, 0, Prot::WC) >> 2 & 7, 1);
         assert_eq!(a.leaf(0x1000, 0, Prot::DEVICE) >> 2 & 7, 0);
+        // x86-64 WC selects PAT1 (PWT=1, PCD=0), UC selects PAT3 (PWT=1, PCD=1).
+        let x = X86_64;
+        assert_eq!(x.leaf(0x1000, 0, Prot::WC) & (3 << 3), 1 << 3);
+        assert_eq!(x.leaf(0x1000, 0, Prot::DEVICE) & (3 << 3), 3 << 3);
+        assert_eq!(x.leaf(0x1000, 0, Prot::RW) & (3 << 3), 0);
+        // Without 0x44 in MAIR_EL1, arm64 WC falls back to device index.
+        let no_nc = Aarch64::from_mair(0xFFBB_0000).unwrap();
+        assert_eq!(no_nc.mair_wc, no_nc.mair_device);
     }
 
     #[test]

@@ -27,7 +27,6 @@ use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 
 const OBJ_INHERIT: u32 = 0x2;
-const OBJ_KERNEL_HANDLE: u32 = 0x200;
 
 /// `STATUS_ASSOCIATION_ALREADY_EXISTS` / `STATUS_INVALID_PARAMETER` when WCP already bound.
 const STATUS_CANCELLED_WCP: NTSTATUS = 0xC000_0120u32 as NTSTATUS;
@@ -182,7 +181,7 @@ pub unsafe extern "C" fn NtCreateWaitCompletionPacket(
     }
     // SAFETY: `body` starts with 1 reference.
     let held = unsafe { ObRef::adopt(body) };
-    let kernel_handle = !capture::is_user(mode) || (attrs & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: `held` keeps `body` alive.
     let h = match unsafe {
         handle::open_with(
@@ -454,7 +453,7 @@ pub unsafe extern "C" fn NtCreateTimer2(
     }
     // SAFETY: `body` starts with 1 reference.
     let held = unsafe { ObRef::adopt(body) };
-    let kernel_handle = !capture::is_user(mode) || (oa_attrs & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     // SAFETY: `held` keeps `body` alive.
     let h = match unsafe {
         handle::open_with(
@@ -556,6 +555,44 @@ pub unsafe extern "C" fn NtCancelTimer2(
     STATUS_SUCCESS
 }
 
+/// `NtCreateIRTimer`: create an interrupt-relative notification timer
+/// (imported by `winlogon.exe`).
+///
+/// # Safety
+/// `timer_handle` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtCreateIRTimer(
+    timer_handle: *mut *mut c_void,
+    desired_access: u32,
+) -> NTSTATUS {
+    // SAFETY: delegates to `NtCreateTimer` with null `OBJECT_ATTRIBUTES` and
+    // `NotificationTimer` (0).
+    unsafe { NtCreateTimer(timer_handle, desired_access, core::ptr::null(), 0) }
+}
+
+/// `NtSetIRTimer`: arm or cancel an interrupt-relative timer (imported by
+/// `winlogon.exe`).
+///
+/// # Safety
+/// `due_time` is null (cancel) or points to a readable `i64` for `PreviousMode`.
+pub unsafe extern "C" fn NtSetIRTimer(timer_handle: *mut c_void, due_time: *const i64) -> NTSTATUS {
+    if due_time.is_null() {
+        // SAFETY: null `previous_state` is valid.
+        return unsafe { NtCancelTimer(timer_handle, core::ptr::null_mut()) };
+    }
+    // SAFETY: delegates to `NtSetTimer` with no APC, no period.
+    unsafe {
+        NtSetTimer(
+            timer_handle,
+            due_time,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            0,
+            0,
+            core::ptr::null_mut(),
+        )
+    }
+}
+
 /// `NtCreateTimer`: create or open a `TIMER_TYPE` object (`NotificationTimer=0`
 /// or `SynchronizationTimer=1`), optionally named in the object namespace.
 ///
@@ -649,7 +686,7 @@ pub unsafe extern "C" fn NtCreateTimer(
         }
     };
     drop(start);
-    let kernel_handle = !capture::is_user(mode) || (attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
     // SAFETY: `final_body` carries one caller reference.
     unsafe {
         let opened = handle::open_with(
@@ -717,7 +754,7 @@ pub unsafe extern "C" fn NtOpenTimer(
         Ok(found) => found,
         Err(st) => return st,
     };
-    let kernel_handle = !capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `held` keeps the timer alive while opening the handle.
     let h = match unsafe {
         handle::open_with(
@@ -1050,7 +1087,7 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
     // SAFETY: `body` starts with 1 reference.
     let held = unsafe { ObRef::adopt(body) };
     let attrs = oa.map_or(0, |a| a.attributes);
-    let kernel_handle = !capture::is_user(mode) || (attrs & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: `held` keeps `body` alive.
     let h = match unsafe {
         handle::open_with(
@@ -1377,7 +1414,10 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
         if wf.shutdown.load(Ordering::Acquire) {
             // SAFETY: chain-wake any other sleeping workers on shutdown.
             unsafe { crate::ke::wait::KeSetEvent(wf.wake.get(), 0, 0) };
-            return STATUS_SHUTDOWN_IN_PROGRESS;
+            // `ntdll!TppWorkerThread` exits cleanly on `STATUS_ABANDONED_WAIT_0`
+            // (0x80) and `STATUS_TIMEOUT` (0x102), whereas any unrecognized error
+            // status causes it to loop and call `NtWaitForWorkViaWorkerFactory` again.
+            return STATUS_ABANDONED_WAIT_0;
         }
         // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
         let popped = unsafe { completion::try_pop(wf.iocp.body(), &mut entries) };

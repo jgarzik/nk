@@ -63,6 +63,62 @@ pub unsafe extern "C" fn ExUuidCreate(uuid: *mut GUID) -> NTSTATUS {
     RPC_NT_UUID_LOCAL_ONLY as NTSTATUS
 }
 
+/// `NtAllocateUuids`: allocate a monotonic batch of UUID timestamps, range,
+/// clock sequence, and 6-byte node seed (imported by `rpcrt4.dll`).
+///
+/// # Safety
+/// Output pointers must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtAllocateUuids(
+    time_out: *mut i64,
+    range_out: *mut u32,
+    sequence_out: *mut u32,
+    seed_out: *mut u8,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    let now = uuid::timestamp(time::system_time());
+    let (timestamp, sequence, node) = {
+        let mut identity = IDENTITY.lock();
+        let identity = identity.get_or_insert_with(|| {
+            let (sequence, node) =
+                uuid::identity([time::system_time(), arch::counter(), time::interrupt_time()]);
+            Identity {
+                sequencer: Sequencer::new(sequence),
+                node,
+            }
+        });
+        let (timestamp, sequence) = identity.sequencer.next(now);
+        (timestamp, sequence, identity.node)
+    };
+    if !time_out.is_null() {
+        // SAFETY: per the contract; fault-protected for `UserMode`.
+        if let Err(st) = unsafe { crate::svc::capture::write(time_out, timestamp as i64, mode) } {
+            return st;
+        }
+    }
+    if !range_out.is_null() {
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe { crate::svc::capture::write(range_out, 1u32, mode) } {
+            return st;
+        }
+    }
+    if !sequence_out.is_null() {
+        let res = {
+            // SAFETY: per the contract.
+            unsafe { crate::svc::capture::write(sequence_out, u32::from(sequence), mode) }
+        };
+        if let Err(st) = res {
+            return st;
+        }
+    }
+    if !seed_out.is_null() {
+        // SAFETY: per the contract; `seed_out` is 6 bytes.
+        if let Err(st) = unsafe { crate::svc::capture::copy_to_caller(seed_out, &node, mode) } {
+            return st;
+        }
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
 // ---- tests --------------------------------------------------------------
 
 use super::stress;

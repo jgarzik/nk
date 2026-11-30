@@ -29,4 +29,6 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, pnp::notify::IoUnregisterPlugPlayNotification),
     export!(Implemented, pnp::notify::IoUnregisterPlugPlayNotificationEx),
     export!(Implemented, pnp::export::IoSetDevicePropertyData),
+    export!(Implemented, pnp::interface::IoGetDeviceInterfaces),
+    export!(Partial, pnp::root::IoReportRootDevice),
 ];

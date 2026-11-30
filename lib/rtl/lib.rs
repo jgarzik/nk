@@ -11,6 +11,9 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
+pub mod atom;
 pub mod avl;
 pub mod bitmap;
 pub mod codepage;
@@ -22,6 +25,7 @@ pub mod doserror;
 pub mod fatname;
 pub mod format;
 pub mod gen83;
+pub mod generic_table;
 pub mod hashtable;
 pub mod ip;
 pub mod legal;

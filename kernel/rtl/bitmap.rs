@@ -389,17 +389,28 @@ pub unsafe extern "C" fn RtlInitializeBitMapEx(
     }
 }
 
+/// Thin `nk_rtl::bitmap::Bits64` adapter over a driver-owned `RTL_BITMAP_EX` buffer.
+struct RawBits64(*mut u64);
+
+impl bitmap::Bits64 for RawBits64 {
+    fn word64(&self, index: usize) -> u64 {
+        // SAFETY: caller guarantees `self.0` covers the bitmap's 64-bit words.
+        unsafe { self.0.add(index).read_unaligned() }
+    }
+    fn set_word64(&mut self, index: usize, value: u64) {
+        // SAFETY: caller guarantees `self.0` is writable for the bitmap's 64-bit words.
+        unsafe { self.0.add(index).write_unaligned(value) }
+    }
+}
+
 /// [`RtlClearBitEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlclearbitex).
 ///
 /// # Safety
 /// `header` is an initialised 64-bit bitmap containing `bit_number`.
 pub unsafe extern "C" fn RtlClearBitEx(header: *mut RTL_BITMAP_EX, bit_number: u64) {
     // SAFETY: per the contract.
-    unsafe {
-        let buf = (&raw const (*header).Buffer).read_unaligned();
-        let word = buf.add((bit_number >> 6) as usize);
-        word.write_unaligned(word.read_unaligned() & !(1u64 << (bit_number & 63)));
-    }
+    let mut bits = RawBits64(unsafe { (&raw const (*header).Buffer).read_unaligned() });
+    bitmap::clear_ex(&mut bits, bit_number);
 }
 
 /// [`RtlSetBitEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlsetbitex).
@@ -408,11 +419,8 @@ pub unsafe extern "C" fn RtlClearBitEx(header: *mut RTL_BITMAP_EX, bit_number: u
 /// `header` is an initialised 64-bit bitmap containing `bit_number`.
 pub unsafe extern "C" fn RtlSetBitEx(header: *mut RTL_BITMAP_EX, bit_number: u64) {
     // SAFETY: per the contract.
-    unsafe {
-        let buf = (&raw const (*header).Buffer).read_unaligned();
-        let word = buf.add((bit_number >> 6) as usize);
-        word.write_unaligned(word.read_unaligned() | (1u64 << (bit_number & 63)));
-    }
+    let mut bits = RawBits64(unsafe { (&raw const (*header).Buffer).read_unaligned() });
+    bitmap::set_ex(&mut bits, bit_number);
 }
 
 /// [`RtlTestBitEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtltestbitex).
@@ -421,11 +429,8 @@ pub unsafe extern "C" fn RtlSetBitEx(header: *mut RTL_BITMAP_EX, bit_number: u64
 /// `header` is an initialised 64-bit bitmap containing `bit_number`.
 pub unsafe extern "C" fn RtlTestBitEx(header: *const RTL_BITMAP_EX, bit_number: u64) -> u8 {
     // SAFETY: per the contract.
-    unsafe {
-        let buf = (&raw const (*header).Buffer).read_unaligned();
-        let val = buf.add((bit_number >> 6) as usize).read_unaligned();
-        u8::from((val & (1u64 << (bit_number & 63))) != 0)
-    }
+    let bits = RawBits64(unsafe { (&raw const (*header).Buffer).read_unaligned() });
+    u8::from(bitmap::test_ex(&bits, bit_number))
 }
 
 /// [`RtlFindClearBitsAndSetEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfindclearbitsandsetex):
@@ -440,48 +445,130 @@ pub unsafe extern "C" fn RtlFindClearBitsAndSetEx(
     hint_index: u64,
 ) -> u64 {
     // SAFETY: per the contract.
-    unsafe {
-        let size = (&raw const (*header).SizeOfBitMap).read_unaligned();
-        if number_to_find == 0 {
-            return if hint_index < size { hint_index } else { 0 };
-        }
-        if number_to_find > size {
-            return u64::MAX;
-        }
-        let start_hint = if hint_index < size { hint_index } else { 0 };
-        let scan = |from: u64, to: u64| -> Option<u64> {
-            let mut run_start = from;
-            let mut run_len = 0u64;
-            let mut idx = from;
-            while idx < to {
-                if RtlTestBitEx(header, idx) == 0 {
-                    if run_len == 0 {
-                        run_start = idx;
-                    }
-                    run_len += 1;
-                    if run_len == number_to_find {
-                        return Some(run_start);
-                    }
-                } else {
-                    run_len = 0;
-                }
-                idx += 1;
-            }
-            None
-        };
-        let found = scan(start_hint, size).or_else(|| {
-            if start_hint > 0 {
-                scan(0, (start_hint + number_to_find - 1).min(size))
-            } else {
-                None
-            }
-        });
-        let Some(pos) = found else {
-            return u64::MAX;
-        };
-        for bit in pos..pos + number_to_find {
-            RtlSetBitEx(header, bit);
-        }
-        pos
+    let (size, buf) = unsafe {
+        (
+            (&raw const (*header).SizeOfBitMap).read_unaligned(),
+            (&raw const (*header).Buffer).read_unaligned(),
+        )
+    };
+    let mut bits = RawBits64(buf);
+    bitmap::find_clear_and_set_ex(&mut bits, size, number_to_find, hint_index).unwrap_or(u64::MAX)
+}
+
+/// `RtlClearAllBitsEx`: clear every bit in a 64-bit bitmap (imported by `dxgmms2.sys`).
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX`.
+pub unsafe extern "C" fn RtlClearAllBitsEx(header: *mut RTL_BITMAP_EX) {
+    // SAFETY: per the contract.
+    let (size, buf) = unsafe {
+        (
+            (&raw const (*header).SizeOfBitMap).read_unaligned(),
+            (&raw const (*header).Buffer).read_unaligned(),
+        )
+    };
+    if buf.is_null() || size == 0 {
+        return;
     }
+    let mut bits = RawBits64(buf);
+    bitmap::clear_all_ex(&mut bits, size);
+}
+
+/// `RtlCopyBitMapEx`: copy `source` bitmap into `destination` (imported by `dxgmms2.sys`).
+///
+/// # Safety
+/// Both headers are initialised `RTL_BITMAP_EX` structures.
+pub unsafe extern "C" fn RtlCopyBitMapEx(
+    source: *const RTL_BITMAP_EX,
+    destination: *mut RTL_BITMAP_EX,
+    target_bit: u64,
+) {
+    // SAFETY: per the contract.
+    let (src_sz, src_buf, dst_sz, dst_buf) = unsafe {
+        (
+            (&raw const (*source).SizeOfBitMap).read_unaligned(),
+            (&raw const (*source).Buffer).read_unaligned(),
+            (&raw const (*destination).SizeOfBitMap).read_unaligned(),
+            (&raw const (*destination).Buffer).read_unaligned(),
+        )
+    };
+    if src_buf.is_null() || dst_buf.is_null() {
+        return;
+    }
+    let src = RawBits64(src_buf);
+    let mut dst = RawBits64(dst_buf);
+    bitmap::copy_ex(&src, src_sz, &mut dst, dst_sz, target_bit);
+}
+
+/// `RtlIntersectBitMapsEx`: bitwise AND `source` into `destination` (imported by `dxgmms2.sys`).
+///
+/// # Safety
+/// Both headers are initialised `RTL_BITMAP_EX` structures.
+pub unsafe extern "C" fn RtlIntersectBitMapsEx(
+    destination: *mut RTL_BITMAP_EX,
+    source: *const RTL_BITMAP_EX,
+) {
+    // SAFETY: per the contract.
+    let (dst_sz, dst_buf, src_sz, src_buf) = unsafe {
+        (
+            (&raw const (*destination).SizeOfBitMap).read_unaligned(),
+            (&raw const (*destination).Buffer).read_unaligned(),
+            (&raw const (*source).SizeOfBitMap).read_unaligned(),
+            (&raw const (*source).Buffer).read_unaligned(),
+        )
+    };
+    if dst_buf.is_null() || src_buf.is_null() {
+        return;
+    }
+    let mut dst = RawBits64(dst_buf);
+    let src = RawBits64(src_buf);
+    bitmap::intersect_ex(&mut dst, dst_sz, &src, src_sz);
+}
+
+/// `RtlAreBitsClearEx`: return `1` if `[starting_index, starting_index + length)`
+/// are all clear, else `0` (imported by `dxgmms2.sys`).
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX`.
+pub unsafe extern "C" fn RtlAreBitsClearEx(
+    header: *const RTL_BITMAP_EX,
+    starting_index: u64,
+    length: u64,
+) -> u8 {
+    // SAFETY: per the contract.
+    let (size, buf) = unsafe {
+        (
+            (&raw const (*header).SizeOfBitMap).read_unaligned(),
+            (&raw const (*header).Buffer).read_unaligned(),
+        )
+    };
+    if buf.is_null() {
+        return 0;
+    }
+    let bits = RawBits64(buf);
+    u8::from(bitmap::are_clear_ex(&bits, size, starting_index, length))
+}
+
+/// `RtlFindSetBitsEx`: find `number_to_find` contiguous set bits starting near
+/// `hint_index`, or `u64::MAX` if none (imported by `dxgmms2.sys`).
+///
+/// # Safety
+/// `header` is an initialised `RTL_BITMAP_EX`.
+pub unsafe extern "C" fn RtlFindSetBitsEx(
+    header: *const RTL_BITMAP_EX,
+    number_to_find: u64,
+    hint_index: u64,
+) -> u64 {
+    // SAFETY: per the contract.
+    let (size, buf) = unsafe {
+        (
+            (&raw const (*header).SizeOfBitMap).read_unaligned(),
+            (&raw const (*header).Buffer).read_unaligned(),
+        )
+    };
+    if buf.is_null() {
+        return u64::MAX;
+    }
+    let bits = RawBits64(buf);
+    bitmap::find_set_ex(&bits, size, number_to_find, hint_index).unwrap_or(u64::MAX)
 }

@@ -9,8 +9,6 @@ use super::super::{Export, NT, State};
 trap_list!(
     SeAuditFipsCryptoSelftests,
     SeOpenObjectAuditAlarmForNonObObject,
-    SeQueryAuthenticationIdToken,
-    SeReleaseSecurityDescriptor,
     SeReportSecurityEventWithSubCategory,
     SeSetAuditParameter,
     SeSetSessionIdTokenWithLinked,

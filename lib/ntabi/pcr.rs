@@ -26,6 +26,9 @@ pub struct PcrLayout {
     pub self_ptr: usize,
     /// `KPCR.CurrentPrcb`: pointer to the embedded KPRCB.
     pub current_prcb: usize,
+    /// `KPCR.Used_Self` (x86-64 `gs:[0x30]`): current thread's user-mode `TEB`
+    /// linear address, read by inlined `NtCurrentTeb()` in `win32k*.sys`.
+    pub used_self: Option<usize>,
     /// Where the embedded `KPRCB` starts.
     pub prcb: usize,
     /// `KPRCB.CurrentThread`, as an offset from the KPCR.
@@ -42,6 +45,7 @@ pub const X86_64: PcrLayout = PcrLayout {
     size: 0xB080,
     self_ptr: 0x18,
     current_prcb: 0x20,
+    used_self: Some(0x30),
     prcb: 0x180,
     current_thread: 0x188,
     number: 0x1A4,
@@ -57,6 +61,7 @@ pub const AARCH64: PcrLayout = PcrLayout {
     size: 0x2000,
     self_ptr: 0x18,
     current_prcb: 0x20,
+    used_self: None,
     prcb: 0x980,
     current_thread: 0x988,
     number: 0x9A4,

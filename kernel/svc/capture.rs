@@ -24,8 +24,9 @@ use nk_ob::handles::Mode;
 
 /// `OBJ_KERNEL_HANDLE` (`wdm.h`): stripped when captured from user mode.
 const OBJ_KERNEL_HANDLE: u32 = 0x200;
-/// `OBJ_VALID_ATTRIBUTES` (`wdm.h`).
-const OBJ_VALID_ATTRIBUTES: u32 = 0x1FF2;
+/// `OBJ_VALID_ATTRIBUTES` (`wdm.h` + Windows 10 `OBJ_KERNEL_EXCLUSIVE = 0x10000`,
+/// verified in `ntoskrnl!ObpCaptureObjectCreateInformation` `~0xFFFEE00D`).
+const OBJ_VALID_ATTRIBUTES: u32 = 0x1_1FF2;
 
 /// Maximum captured byte buffer size for single-shot capture helpers (64 MiB).
 const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;

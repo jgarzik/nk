@@ -336,6 +336,168 @@ pub fn words(start: u32, count: u32) -> impl Iterator<Item = (usize, u32)> {
     })
 }
 
+/// 64-bit word buffer for `RTL_BITMAP_EX` (`ULONGLONG` words).
+pub trait Bits64 {
+    /// Read the `index`th 64-bit word.
+    fn word64(&self, index: usize) -> u64;
+    /// Write the `index`th 64-bit word.
+    fn set_word64(&mut self, index: usize, value: u64);
+}
+
+impl Bits64 for [u64] {
+    fn word64(&self, index: usize) -> u64 {
+        self[index]
+    }
+    fn set_word64(&mut self, index: usize, value: u64) {
+        self[index] = value;
+    }
+}
+
+/// `RtlTestBitEx`: test bit `bit_number`.
+pub fn test_ex<B: Bits64 + ?Sized>(bits: &B, bit_number: u64) -> bool {
+    (bits.word64((bit_number >> 6) as usize) & (1u64 << (bit_number & 63))) != 0
+}
+
+/// `RtlSetBitEx`: set bit `bit_number`.
+pub fn set_ex<B: Bits64 + ?Sized>(bits: &mut B, bit_number: u64) {
+    let idx = (bit_number >> 6) as usize;
+    let w = bits.word64(idx) | (1u64 << (bit_number & 63));
+    bits.set_word64(idx, w);
+}
+
+/// `RtlClearBitEx`: clear bit `bit_number`.
+pub fn clear_ex<B: Bits64 + ?Sized>(bits: &mut B, bit_number: u64) {
+    let idx = (bit_number >> 6) as usize;
+    let w = bits.word64(idx) & !(1u64 << (bit_number & 63));
+    bits.set_word64(idx, w);
+}
+
+/// `RtlClearAllBitsEx`: zero every 64-bit word covering `size` bits.
+pub fn clear_all_ex<B: Bits64 + ?Sized>(bits: &mut B, size: u64) {
+    let words = size.div_ceil(64) as usize;
+    for i in 0..words {
+        bits.set_word64(i, 0);
+    }
+}
+
+/// `RtlCopyBitMapEx`: copy `min(src_size, dst_size - target_bit)` bits from
+/// `src` to `dst` starting at `target_bit`.
+pub fn copy_ex<S: Bits64 + ?Sized, D: Bits64 + ?Sized>(
+    src: &S,
+    src_size: u64,
+    dst: &mut D,
+    dst_size: u64,
+    target_bit: u64,
+) {
+    let count = src_size.min(dst_size.saturating_sub(target_bit));
+    for i in 0..count {
+        if test_ex(src, i) {
+            set_ex(dst, target_bit + i);
+        } else {
+            clear_ex(dst, target_bit + i);
+        }
+    }
+}
+
+/// `RtlIntersectBitMapsEx`: bitwise AND `src` into `dst` across
+/// `min(dst_size, src_size)` bits without disturbing bits at or past
+/// `min(dst_size, src_size)` in the final partial 64-bit word.
+pub fn intersect_ex<D: Bits64 + ?Sized, S: Bits64 + ?Sized>(
+    dst: &mut D,
+    dst_size: u64,
+    src: &S,
+    src_size: u64,
+) {
+    let min_bits = dst_size.min(src_size);
+    let full_words = (min_bits / 64) as usize;
+    for i in 0..full_words {
+        dst.set_word64(i, dst.word64(i) & src.word64(i));
+    }
+    let rem = min_bits % 64;
+    if rem != 0 {
+        let mask = (1u64 << rem) - 1;
+        let d = dst.word64(full_words);
+        let s = src.word64(full_words);
+        // Only AND the low `rem` bits; preserve destination bits `>= rem` so
+        // padding garbage past `src_size` never corrupts `dst`.
+        dst.set_word64(full_words, (d & !mask) | (d & s & mask));
+    }
+}
+
+/// `RtlAreBitsClearEx`: true iff `length > 0`, `[start, start + length)` lies
+/// within `size`, and every bit in that range is clear.
+pub fn are_clear_ex<B: Bits64 + ?Sized>(bits: &B, size: u64, start: u64, length: u64) -> bool {
+    if length == 0 || start.saturating_add(length) > size {
+        return false;
+    }
+    (start..start + length).all(|bit| !test_ex(bits, bit))
+}
+
+/// Scan `bits` for `count` contiguous bits equal to `want`, starting at `hint`
+/// and wrapping around to bit 0 if needed.
+fn find_run_ex<B: Bits64 + ?Sized>(
+    bits: &B,
+    size: u64,
+    count: u64,
+    hint: u64,
+    want: bool,
+) -> Option<u64> {
+    if count == 0 {
+        return Some(if hint < size { hint } else { 0 });
+    }
+    if count > size {
+        return None;
+    }
+    let start_hint = if hint < size { hint } else { 0 };
+    let scan = |from: u64, to: u64| -> Option<u64> {
+        let mut run_start = from;
+        let mut run_len = 0u64;
+        let mut idx = from;
+        while idx < to {
+            if test_ex(bits, idx) == want {
+                if run_len == 0 {
+                    run_start = idx;
+                }
+                run_len += 1;
+                if run_len == count {
+                    return Some(run_start);
+                }
+            } else {
+                run_len = 0;
+            }
+            idx += 1;
+        }
+        None
+    };
+    scan(start_hint, size).or_else(|| {
+        if start_hint > 0 {
+            scan(0, start_hint.saturating_add(count - 1).min(size))
+        } else {
+            None
+        }
+    })
+}
+
+/// `RtlFindClearBitsAndSetEx`: find `count` contiguous clear bits near `hint`,
+/// set them, and return their starting index.
+pub fn find_clear_and_set_ex<B: Bits64 + ?Sized>(
+    bits: &mut B,
+    size: u64,
+    count: u64,
+    hint: u64,
+) -> Option<u64> {
+    let pos = find_run_ex(bits, size, count, hint, false)?;
+    for bit in pos..pos + count {
+        set_ex(bits, bit);
+    }
+    Some(pos)
+}
+
+/// `RtlFindSetBitsEx`: find `count` contiguous set bits near `hint`.
+pub fn find_set_ex<B: Bits64 + ?Sized>(bits: &B, size: u64, count: u64, hint: u64) -> Option<u64> {
+    find_run_ex(bits, size, count, hint, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,5 +918,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bitmap_ex_intersect_preserves_bits_past_shorter_source() {
+        // Destination has 128 bits all set; source has 70 bits where bit 64 is
+        // set, bits 65..70 are clear, and padding bits 70..127 hold garbage 0.
+        let mut dst = [u64::MAX, u64::MAX];
+        let src = [0x00FF_00FF_00FF_00FFu64, 0x0000_0000_0000_0001u64];
+        intersect_ex(&mut dst[..], 128, &src[..], 70);
+        assert_eq!(dst[0], 0x00FF_00FF_00FF_00FF);
+        // Bit 64 stayed 1, bits 65..70 cleared to 0, bits 70..127 preserved as 1!
+        let low_mask = (1u64 << 6) - 1;
+        assert_eq!(dst[1] & low_mask, 1);
+        assert_eq!(dst[1] & !low_mask, !low_mask);
+    }
+
+    #[test]
+    fn bitmap_ex_find_copy_and_clear_scans() {
+        let mut map = [0u64; 3];
+        assert!(are_clear_ex(&map[..], 150, 0, 150));
+        assert!(!are_clear_ex(&map[..], 150, 0, 0));
+        assert!(!are_clear_ex(&map[..], 150, 140, 11));
+        assert_eq!(find_clear_and_set_ex(&mut map[..], 150, 10, 60), Some(60));
+        assert!(!are_clear_ex(&map[..], 150, 55, 10));
+        assert_eq!(find_set_ex(&map[..], 150, 10, 0), Some(60));
+        assert_eq!(find_set_ex(&map[..], 150, 10, 65), Some(60)); // wraps around
+        assert_eq!(find_set_ex(&map[..], 150, 11, 0), None);
+        let mut dst = [0u64; 3];
+        copy_ex(&map[..], 150, &mut dst[..], 150, 5);
+        assert_eq!(find_set_ex(&dst[..], 150, 10, 0), Some(65));
+        clear_all_ex(&mut dst[..], 150);
+        assert!(are_clear_ex(&dst[..], 150, 0, 150));
     }
 }

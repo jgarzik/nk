@@ -192,6 +192,12 @@ impl Woken {
     /// Make claimed threads ready and fire associated wait completion packets.
     /// No object lock may be held.
     pub fn ready(self) {
+        self.ready_with_boost(0);
+    }
+
+    /// As [`ready`](Self::ready), applying a Windows dynamic priority `boost`
+    /// (`IO_*_INCREMENT`) to each claimed thread before making it ready.
+    pub fn ready_with_boost(self, boost: i8) {
         let mut next = self.threads;
         while !next.is_null() {
             let thread = next;
@@ -199,6 +205,9 @@ impl Woken {
             // until it is made ready; its link was written in `satisfy`.
             unsafe {
                 next = thread::take_wake_link(thread);
+                if boost > 0 {
+                    thread::boost_priority(thread, boost);
+                }
                 thread::make_ready(thread);
             }
         }

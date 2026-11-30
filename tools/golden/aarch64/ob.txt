@@ -8,10 +8,14 @@ ob.namespace.links ok
 ob.namespace.name-info ok
 ob.handle-access ok
 ob.event-handle ok
+ob.directory-handle ok
 ob.security ok
 ob.security-store ok
 ob.security-store-smp ok
 ob.current-thread ok
 ob.handle.open-close-race ok
+ob.signal-wait.full-sem ok
+ob.auth.access-and-assign ok
+ob.partition-type ok
+ob.wait-multiple-abi ok
 ob.reference-by-pointer ok
-ob.directory-handle ok

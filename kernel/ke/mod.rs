@@ -43,3 +43,44 @@ pub fn trap_self_test() -> Result<(), &'static str> {
     }
     Ok(())
 }
+
+/// `KeInvalidateRangeAllCaches`: flush and invalidate CPU caches covering
+/// `[base, base + length)` (imported by `cdd.dll`).
+///
+/// # Safety
+/// `base` is null or readable for `length` bytes.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeInvalidateRangeAllCaches(base: *const core::ffi::c_void, length: u32) {
+    if base.is_null() || length == 0 {
+        return;
+    }
+    crate::arch::invalidate_cache_range(base.addr(), length as usize);
+}
+
+/// `NtFlushProcessWriteBuffers`: execute a full memory barrier on every online
+/// processor (imported by `d3d11.dll`).
+#[allow(non_snake_case)]
+pub extern "C" fn NtFlushProcessWriteBuffers() -> nk_ntabi::status::NTSTATUS {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    if smp::online_count() > 1 {
+        let mask = smp::online() & !(1u64 << pcr::current_processor());
+        if mask != 0 {
+            ipi::call(
+                mask,
+                |_| {
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                },
+                0,
+            );
+        }
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `KeInvalidateAllCaches`: invalidate CPU caches across every online processor
+/// (imported by `dxgmms1.sys` and `dxgmms2.sys`). Returns `TRUE` (`1`).
+#[allow(non_snake_case)]
+pub extern "C" fn KeInvalidateAllCaches() -> u8 {
+    crate::arch::invalidate_all_caches();
+    1
+}

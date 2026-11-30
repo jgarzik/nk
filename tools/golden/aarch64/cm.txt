@@ -18,6 +18,6 @@ cm.hive.values ok
 cm.hive.names ok
 cm.hive.refused ok
 cm.overlay ok
+cm.volatile-keys ok
 cm.notify ok
 cm.rtl-keys ok
-cm.volatile-keys ok

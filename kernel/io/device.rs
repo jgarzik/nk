@@ -265,6 +265,15 @@ pub unsafe fn copy_security(device: *mut DEVICE_OBJECT) -> Option<alloc::vec::Ve
     }
 }
 
+/// Replace `device`'s security descriptor with a freshly captured copy of `rel`.
+///
+/// # Safety
+/// `device` is a live device object; `rel` is a valid self-relative security descriptor.
+pub unsafe fn set_security(device: *mut DEVICE_OBJECT, rel: &[u8]) -> bool {
+    // SAFETY: per the contract.
+    unsafe { replace_security(device, |_| crate::se::capture(rel.as_ptr())).is_some() }
+}
+
 /// `DEVICE_TYPE`'s `OB_SECURITY_METHOD` (`IopGetSetSecurityObject` subset):
 /// handles set, query, delete, and assign operations on a device's security
 /// descriptor.

@@ -405,6 +405,8 @@ pub const MAXIMUM_ATTACH_STACK_SIZE: i8 = 0x7D;
 
 /// How many routines a `FAST_IO_DISPATCH` holds.
 pub const FAST_IO_ROUTINES: usize = 27;
+/// Which of them is `FastIoDeviceControl` (offset `0x50` in `FAST_IO_DISPATCH`).
+pub const FAST_IO_DEVICE_CONTROL: usize = 9;
 /// Which of them is `FastIoDetachDevice`.
 pub const FAST_IO_DETACH_DEVICE: usize = 12;
 
@@ -416,6 +418,20 @@ pub struct FAST_IO_DISPATCH {
     pub SizeOfFastIoDispatch: u32,
     pub Routines: [PVOID; FAST_IO_ROUTINES],
 }
+
+/// `FastIoDeviceControl`: fast-path `IRP_MJ_DEVICE_CONTROL` handler (used by
+/// `condrv.sys` for `IOCTL_CONDRV_*` calls).
+pub type FAST_IO_DEVICE_CONTROL_ROUTINE = unsafe extern "C" fn(
+    file_object: *mut FILE_OBJECT,
+    wait: u8,
+    input_buffer: PVOID,
+    input_buffer_length: u32,
+    output_buffer: PVOID,
+    output_buffer_length: u32,
+    io_control_code: u32,
+    io_status: *mut IO_STATUS_BLOCK,
+    device_object: *mut DEVICE_OBJECT,
+) -> u8;
 
 /// `FastIoDetachDevice`: the device `target`, which `source` is
 /// attached to, is being deleted.

@@ -40,4 +40,13 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, po::setting::PoUnregisterCoalescingCallback),
     export!(Implemented, po::setting::PoUnregisterPowerSettingCallback),
     export!(Partial, po::ZwPowerInformation),
+    export!(Implemented, po::absent::PoDisableSleepStates),
+    export!(Implemented, po::absent::PoReenableSleepStates),
+    export!(Implemented, po::absent::PoNotifyVSyncChange),
+    export!(Implemented, po::absent::TtmNotifyDeviceArrival),
+    export!(Implemented, po::absent::TtmNotifyDeviceDeparture),
+    export!(Implemented, po::absent::TtmNotifyDeviceInput),
+    export!(Implemented, po::absent::PoLatencySensitivityHint),
+    export!(Implemented, po::absent::PoRequestShutdownEvent),
+    export!(Implemented, po::absent::PoSetUserPresent),
 ];

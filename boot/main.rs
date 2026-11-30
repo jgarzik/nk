@@ -79,7 +79,7 @@ fn page_prot(pe: &Pe<'_>, rva: u32) -> Option<Prot> {
         write: flags & nk_pe::SCN_MEM_WRITE != 0,
         exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
         user: false,
-        device: false,
+        cache: pt::Cache::Cached,
     })
 }
 
@@ -230,6 +230,13 @@ fn load(image: efi::Handle) -> Result<core::convert::Infallible, &'static str> {
         println!(
             "nkload: system partition #{} (type {}, lba {})",
             part.number, part.sig_type, part.start_lba
+        );
+    }
+    if let Some(fb) = efi::find_framebuffer() {
+        info.framebuffer = fb;
+        println!(
+            "nkload: gop {}x{} stride={} fmt={} phys={:#x} size={:#x}",
+            fb.width, fb.height, fb.stride, fb.format, fb.phys, fb.size
         );
     }
     load_modules(&root_dir, &mut info)?;

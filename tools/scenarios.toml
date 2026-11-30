@@ -1586,3 +1586,96 @@ net_peer = "winsock-peer"
 disk = "ahci"
 disk_image = "fat32-winsock-gpt"
 disk_expect = "sys-clean"
+
+# Phase 10 display stack proof: UEFI GOP framebuffer handoff + unmodified
+# Windows 10 22H2 watchdog.sys + dxgkrnl.sys + BasicDisplay.sys + BasicRender.sys
+# on QEMU -vga std.
+
+[x86_64-display]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "boot/",
+    "lib/bootinfo/",
+    "kernel/ex/bootgfx.rs",
+    "kernel/hal/x86bios.rs",
+    "kernel/mm/session.rs",
+    "kernel/pnp/",
+    "kernel/selftest/display.rs",
+    "fixtures/registry-display.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=display.gop"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "display"]
+disk = "ahci"
+disk_image = "fat32-display-gpt"
+disk_expect = "sys-clean"
+
+# Phase 10 Win32 GUI, DWM composition, and WinSxS ComCtl v6 proof:
+# unmodified Windows 10 22H2 smss.exe -> win32k*.sys -> Session 0 & Session 1
+# csrss.exe (basesrv + winsrv + sxssrv) -> stock winlogon.exe (Setup/WinPE mode)
+# -> dwm.exe + fontdrvhost.exe -> nkgui.exe (CreateWindowExW/SendMessageW
+# KeUserModeCallback round-trip + WinSxS ComCtl v6 positive & negative proofs).
+# Skips cleanly without local WinVM extracted fonts/MUI/manifests unless
+# NK_REQUIRE_WINVM=1 is set.
+
+[x86_64-win32-gui]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "user/nkgui/",
+    "fixtures/registry-display.txt",
+    "fixtures/registry-win32-gui.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+    "tools/extract_winvm_data.py",
+]
+cmdline = "test=user.win32.gui"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "display", "win32-gui"]
+disk = "ahci"
+disk_image = "fat32-gui-gpt"
+disk_expect = "win32-gui"
+memory = "1536M"
+
+# Phase 10 interactive console + video/keyboard visual proof:
+# unmodified smss.exe -> win32k*.sys -> csrss -> winlogon.exe -> nkcon.exe
+# -> unredirected cmd.exe (CREATE_NEW_CONSOLE) -> live condrv.sys + conhost.exe
+# on WinSta0\Default, with PS/2 disabled (`i8042=off`) so all host QMP
+# `send-key` keystrokes travel over QEMU xHCI USB HID (`usb-kbd`), verified by
+# QMP `screendump` pixel-diff + deterministic raster glyph matching on output
+# lines distinct from echoed commands + offline FAT32 witness `nk/p10.txt`.
+# Skips cleanly without local WinVM extracted fonts/MUI unless
+# NK_REQUIRE_WINVM=1 is set.
+
+[x86_64-win32-console]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "user/nkcon/",
+    "fixtures/registry-display.txt",
+    "fixtures/registry-kmdf.txt",
+    "fixtures/registry-usb.txt",
+    "fixtures/registry-win32-gui.txt",
+    "fixtures/registry-win32-console.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+    "tools/mkesp.py",
+    "tools/boot_test.py",
+    "tools/screendump.py",
+    "tools/extract_winvm_data.py",
+]
+cmdline = "test=user.win32.console"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "kmdf", "usb", "display", "win32-gui", "win32-console"]
+disk = "ahci"
+disk_image = "fat32-console-gpt"
+disk_expect = "win32-console"
+usb = "xhci"
+usb_kbd = true
+no_i8042 = true
+vga = "std"
+hotplug = true
+memory = "1536M"

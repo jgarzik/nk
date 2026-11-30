@@ -348,10 +348,28 @@ fn export_address(
                     Symbol::Ordinal(ordinal) => export::resolve_ordinal(KERNEL_NAME, ordinal),
                 };
             }
-            let next = MODULES
-                .lock()
-                .with_stem(stem)
-                .filter(|m| !m.unloading && (m.library || m.exports.size != 0))?;
+            let next = if export::is_api_set(stem) {
+                let contract = core::str::from_utf8(stem).ok()?;
+                let nk_apiset::Resolution::Host(host) = nk_apiset::resolve_default(contract, None)
+                else {
+                    return None;
+                };
+                if export::is_kernel(host.as_bytes()) {
+                    return match symbol {
+                        Symbol::Name(name) => export::resolve(KERNEL_NAME, name),
+                        Symbol::Ordinal(ordinal) => export::resolve_ordinal(KERNEL_NAME, ordinal),
+                    };
+                }
+                MODULES
+                    .lock()
+                    .named(host.as_bytes())
+                    .filter(|m| !m.unloading && (m.library || m.exports.size != 0))?
+            } else {
+                MODULES
+                    .lock()
+                    .with_stem(stem)
+                    .filter(|m| !m.unloading && (m.library || m.exports.size != 0))?
+            };
             hold(next.base, held).ok()?;
             export_address(&next, symbol, held, hops + 1)
         }
@@ -382,9 +400,81 @@ struct PendingInit {
     image: Image,
 }
 
+/// Read a kernel library image by filename: first from the boot loader's
+/// `\NK\drivers` handoff modules, then from `\SystemRoot\System32\drivers\`
+/// and `\SystemRoot\System32\` once the system volume is mounted.
+fn read_library_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+    if let Some(data) = boot_file(name) {
+        return Some(alloc::borrow::Cow::Borrowed(data));
+    }
+    for prefix in [
+        "\\SystemRoot\\System32\\drivers\\",
+        "\\SystemRoot\\System32\\",
+    ] {
+        let path = alloc::format!("{prefix}{name}");
+        if let Ok(bytes) = crate::ps::sysdll::read_file_bytes(&path) {
+            return Some(alloc::borrow::Cow::Owned(bytes));
+        }
+    }
+    None
+}
+
+/// Whether `full_path` refers to a standard System32 location (or a bare
+/// filename) for which boot-handoff fixtures in `\NK\drivers` may stand in.
+fn is_standard_system_image_path(full_path: &str) -> bool {
+    if !full_path.contains('\\') {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "\\SystemRoot\\System32\\",
+        "\\??\\C:\\Windows\\System32\\",
+        "\\Device\\HarddiskVolume1\\Windows\\System32\\",
+    ];
+    PREFIXES.iter().any(|p| {
+        full_path
+            .get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    })
+}
+
+/// Read a kernel image's raw PE bytes for `MmLoadSystemImage`: try the exact
+/// caller-supplied `full_path` first, and only fall back to boot-handoff
+/// fixtures and standard System32 directories when `full_path` targets a
+/// standard System32 location (or bare filename).
+pub fn read_system_image_bytes(full_path: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+    if full_path.is_empty() {
+        return None;
+    }
+    if full_path.contains('\\')
+        && let Ok(bytes) = crate::ps::sysdll::read_file_bytes(full_path)
+    {
+        return Some(alloc::borrow::Cow::Owned(bytes));
+    }
+    if is_standard_system_image_path(full_path) {
+        let leaf = full_path.rsplit('\\').next().unwrap_or(full_path);
+        if !leaf.is_empty()
+            && let Some(found) = read_library_bytes(leaf)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Extension API-set contracts whose mapped host is required whenever imported
+/// (never silently degraded to the importer's fallback stub).
+fn is_mandatory_ext_set(contract: &str) -> bool {
+    const MANDATORY: &[&str] = &["ext-ms-win-core-win32k-", "ext-ms-win-fs-clfs-"];
+    MANDATORY.iter().any(|p| {
+        contract
+            .get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    })
+}
+
 /// The library called `name`, with the image being loaded counted as
 /// one of its importers: the loaded (or currently initializing) one, or
-/// else the boot file of that name, mapped and bound now with its
+/// else the boot/system file of that name, mapped and bound now with its
 /// `DllInitialize` queued in `pending`.
 fn library(
     name: &[u8],
@@ -408,7 +498,7 @@ fn library(
         None => {
             let file = core::str::from_utf8(name)
                 .ok()
-                .and_then(|name| Some((name, boot_file(name)?)));
+                .and_then(|name| Some((name, read_library_bytes(name)?)));
             let Some((name, file)) = file else {
                 return Err(LoadError::NoLibrary {
                     module: lossy(name),
@@ -421,7 +511,7 @@ fn library(
             pending
                 .try_reserve_exact(1)
                 .map_err(|_| LoadError::NoMemory)?;
-            let image = load_image(name, file, true, depth + 1, pending)
+            let image = load_image(name, &file, true, depth + 1, pending)
                 .inspect_err(|error| refused(name, error))?;
             let Some(module) = MODULES.lock().named(name.as_bytes()) else {
                 unreachable!("an image just loaded is in the table of images");
@@ -748,8 +838,49 @@ fn load_image(
                 }
                 .map(Bind::Address);
             }
-            if export::is_extension_api_set(module) {
-                return Some(Bind::Own);
+            if export::is_api_set(module) {
+                let is_ext = export::is_extension_api_set(module);
+                let contract = core::str::from_utf8(module).unwrap_or("");
+                match nk_apiset::resolve_default(contract, Some(name)) {
+                    nk_apiset::Resolution::Host(host) => {
+                        if export::is_kernel(host.as_bytes()) {
+                            return match sym {
+                                Symbol::Name(n) => export::resolve(host.as_bytes(), n),
+                                Symbol::Ordinal(o) => export::resolve_ordinal(host.as_bytes(), o),
+                            }
+                            .map(Bind::Address);
+                        }
+                        match self::library(host.as_bytes(), depth, held, pending) {
+                            Ok(library) => {
+                                return export_address(&library, sym, held, 0).map(Bind::Address);
+                            }
+                            Err(LoadError::NoLibrary { .. })
+                                if is_ext && !is_mandatory_ext_set(contract) =>
+                            {
+                                return Some(Bind::Own);
+                            }
+                            Err(LoadError::NoLibrary { .. }) => {
+                                unusable.get_or_insert(LoadError::NoLibrary {
+                                    module: alloc::format!("{contract} -> {host}"),
+                                });
+                                return None;
+                            }
+                            Err(error) => {
+                                unusable.get_or_insert(error);
+                                return None;
+                            }
+                        }
+                    }
+                    nk_apiset::Resolution::EmptyHost | nk_apiset::Resolution::Unknown => {
+                        if is_ext {
+                            return Some(Bind::Own);
+                        }
+                        unusable.get_or_insert(LoadError::NoLibrary {
+                            module: lossy(module),
+                        });
+                        return None;
+                    }
+                }
             }
             match self::library(module, depth, held, pending) {
                 Ok(library) => export_address(&library, sym, held, 0).map(Bind::Address),
@@ -787,7 +918,7 @@ fn load_image(
                     write: flags & nk_pe::SCN_MEM_WRITE != 0,
                     exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
                     user: false,
-                    device: false,
+                    cache: nk_mm::pt::Cache::Cached,
                 };
                 map::map(base + u64::from(rva), phys + u64::from(rva), 1, prot)
                     .map_err(|_| LoadError::NoMemory)?;
@@ -803,6 +934,458 @@ fn load_image(
     }
     arch::sync_icache(mem.as_ptr(), mem.len());
     Ok(image)
+}
+
+/// One page in a session-space PE image template (`win32k*.sys`, `cdd.dll`).
+enum SessionPage {
+    /// Read-only or execute-only page whose physical frame is shared across
+    /// all sessions at the same virtual address.
+    Shared { pa: u64, prot: Prot },
+    /// Writable page (`.data`, `.bss`, writable `.idata`/`INIT`/`PAGE`) storing
+    /// its clean post-relocation, post-IAT initial contents so every session
+    /// gets its own private physical frame.
+    Private {
+        init: alloc::boxed::Box<[u8]>,
+        prot: Prot,
+    },
+    /// Unmapped gap page inside the PE image.
+    Empty,
+}
+
+/// Per-session mapping record for a [`SessionImage`].
+struct SessionMapping {
+    session_id: u32,
+    private_frames: Vec<u64>,
+}
+
+/// Template and per-session mapping state for one session-space driver image.
+struct SessionImage {
+    name: String,
+    base: u64,
+    size: usize,
+    entry: u64,
+    pages: usize,
+    template: Vec<SessionPage>,
+    mapped_sessions: Vec<SessionMapping>,
+}
+
+/// Session-space images loaded into `SESSION_IMAGE_BASE..SESSION_IMAGE_END`.
+static SESSION_IMAGES: crate::ex::pushlock::PushLock<Vec<SessionImage>> =
+    crate::ex::pushlock::PushLock::new(Vec::new());
+
+/// Whether `name` is already registered as a session-space driver image.
+pub fn is_session_image(name: &str) -> bool {
+    SESSION_IMAGES
+        .lock()
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(name))
+}
+
+/// Whether session-space driver `name` is currently mapped in `session_id`.
+pub fn is_session_image_mapped(name: &str, session_id: u32) -> bool {
+    SESSION_IMAGES.lock().iter().any(|s| {
+        s.name.eq_ignore_ascii_case(name)
+            && s.mapped_sessions.iter().any(|m| m.session_id == session_id)
+    })
+}
+
+/// Unmap session-space image `name` from `sess_id`/`pdpt` and free its
+/// per-session private writable frames (used when `DriverEntry` fails so a
+/// subsequent load/reinit gets clean `.data` from the template).
+pub fn unmap_session_image(name: &str, sess_id: u32, pdpt: u64) {
+    serialised(|| {
+        let mut list = SESSION_IMAGES.lock();
+        let Some(rec) = list.iter_mut().find(|s| s.name.eq_ignore_ascii_case(name)) else {
+            return;
+        };
+        let Some(pos) = rec
+            .mapped_sessions
+            .iter()
+            .position(|m| m.session_id == sess_id)
+        else {
+            return;
+        };
+        let mapping = rec.mapped_sessions.swap_remove(pos);
+        mm::session::unmap_session_image_range(pdpt, rec.base, rec.pages);
+        mm::session::flush_session_image_range(rec.base, rec.pages);
+        for pa in mapping.private_frames {
+            mm::free_frames(pa, 1);
+        }
+    });
+}
+
+/// Prune all session-space image mappings belonging to an exiting session.
+#[allow(dead_code)]
+pub fn on_session_exit(sess_id: u32, pdpt: u64) {
+    serialised(|| {
+        let mut list = SESSION_IMAGES.lock();
+        for rec in list.iter_mut() {
+            if let Some(pos) = rec
+                .mapped_sessions
+                .iter()
+                .position(|m| m.session_id == sess_id)
+            {
+                let mapping = rec.mapped_sessions.swap_remove(pos);
+                mm::session::unmap_session_image_range(pdpt, rec.base, rec.pages);
+                mm::session::flush_session_image_range(rec.base, rec.pages);
+                for pa in mapping.private_frames {
+                    mm::free_frames(pa, 1);
+                }
+            }
+        }
+    });
+}
+
+/// Load a session-space driver image (`win32k.sys`, `win32kbase.sys`,
+/// `win32kfull.sys`, `cdd.dll`) into the calling process's session address
+/// space (`0xFFFF_F940_0000_0000..`, PML4 slot 498).
+///
+/// Every session maps a given image at the exact same virtual address with
+/// shared read-only code/data frames and fresh per-session writable frames
+/// initialized from the clean post-relocation, post-IAT snapshot.
+///
+/// Returns `(image, already_mapped_in_this_session)`. When called outside any
+/// session (e.g. `System` process), falls back to global [`load`].
+pub fn load_session(name: &str, file: &[u8]) -> Result<(Image, bool), LoadError> {
+    let sess = crate::ps::session::current_session();
+    if sess.is_null() {
+        return load(name, file).map(|img| (img, false));
+    }
+    // SAFETY: `sess` is a permanent `Session` record.
+    let (sess_id, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
+    serialised(|| load_session_inner(name, file, sess_id, pdpt))
+        .inspect_err(|error| refused(name, error))
+}
+
+/// Map an already-templated session image into `sess_id`/`pdpt`, or build the
+/// initial template and map it into the first session. Caller holds `LOADER`.
+fn load_session_inner(
+    name: &str,
+    file: &[u8],
+    sess_id: u32,
+    pdpt: u64,
+) -> Result<(Image, bool), LoadError> {
+    // Fast path: image already templated by an earlier session.
+    {
+        let mut list = SESSION_IMAGES.lock();
+        if let Some(rec) = list.iter_mut().find(|s| s.name.eq_ignore_ascii_case(name)) {
+            let img = Image {
+                base: rec.base,
+                size: rec.size,
+                entry: rec.entry,
+                phys: 0,
+                pages: 0,
+                libraries: Vec::new(),
+                shared: true,
+            };
+            if rec.mapped_sessions.iter().any(|m| m.session_id == sess_id) {
+                return Ok((img, true));
+            }
+            let mut allocated_priv: Vec<u64> = Vec::new();
+            for (i, page) in rec.template.iter().enumerate() {
+                let va = rec.base + (i * PAGE_SIZE) as u64;
+                match page {
+                    SessionPage::Shared { pa, prot } => {
+                        if mm::session::map_session_image_page(pdpt, va, *pa, *prot).is_err() {
+                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
+                            for pa in allocated_priv {
+                                mm::free_frames(pa, 1);
+                            }
+                            return Err(LoadError::NoMemory);
+                        }
+                    }
+                    SessionPage::Private { init, prot } => {
+                        let Some(new_pa) = mm::alloc_frames(1) else {
+                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
+                            for pa in allocated_priv {
+                                mm::free_frames(pa, 1);
+                            }
+                            return Err(LoadError::NoMemory);
+                        };
+                        // SAFETY: `new_pa` is a freshly allocated 4 KiB frame.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                init.as_ptr(),
+                                mm::phys_to_virt(new_pa),
+                                PAGE_SIZE,
+                            );
+                        }
+                        if mm::session::map_session_image_page(pdpt, va, new_pa, *prot).is_err() {
+                            mm::free_frames(new_pa, 1);
+                            mm::session::unmap_session_image_range(pdpt, rec.base, i);
+                            for pa in allocated_priv {
+                                mm::free_frames(pa, 1);
+                            }
+                            return Err(LoadError::NoMemory);
+                        }
+                        allocated_priv.push(new_pa);
+                    }
+                    SessionPage::Empty => {}
+                }
+            }
+            mm::session::flush_session_image_range(rec.base, rec.pages);
+            rec.mapped_sessions.push(SessionMapping {
+                session_id: sess_id,
+                private_frames: allocated_priv,
+            });
+            return Ok((img, false));
+        }
+    }
+
+    // First session: load, relocate, bind imports, snapshot writable pages,
+    // and map into this session's PDPT at the fixed session-image VA.
+    if MODULES.lock().named(name.as_bytes()).is_some() {
+        return Err(LoadError::AlreadyLoaded);
+    }
+    let pe = Pe::parse(file).map_err(LoadError::Pe)?;
+    pe.check_machine(nk_pe::MACHINE_NATIVE)
+        .map_err(LoadError::Pe)?;
+    let h = pe.headers();
+    if h.subsystem != SUBSYSTEM_NATIVE {
+        return Err(LoadError::NotNative(h.subsystem));
+    }
+    let subpage_valid = h.section_alignment != 0
+        && h.section_alignment.is_power_of_two()
+        && h.section_alignment == h.file_alignment;
+    if h.section_alignment < PAGE_SIZE as u32 && !subpage_valid {
+        return Err(LoadError::Unaligned);
+    }
+    let size = h.size_of_image as usize;
+    let pages = size.div_ceil(PAGE_SIZE);
+    let phys = mm::alloc_frames(pages).ok_or(LoadError::NoMemory)?;
+    let Some(base) = mm::session::alloc_session_image_va(pages) else {
+        mm::free_frames(phys, pages);
+        return Err(LoadError::NoMemory);
+    };
+    let entry = base + u64::from(h.entry_rva);
+
+    // SAFETY: freshly allocated frames for the initial session template.
+    let mem = unsafe { core::slice::from_raw_parts_mut(mm::phys_to_virt(phys), pages * PAGE_SIZE) };
+    if let Err(e) = pe
+        .map_into(mem)
+        .and_then(|()| nk_pe::relocate(mem, &h, base))
+    {
+        mm::session::free_session_image_va(base, pages);
+        mm::free_frames(phys, pages);
+        return Err(LoadError::Pe(e));
+    }
+    let Some(view) = map_view(phys, pages, |rva| pe.page_flags(rva)) else {
+        mm::session::free_session_image_va(base, pages);
+        mm::free_frames(phys, pages);
+        return Err(LoadError::NoMemory);
+    };
+    let entered = Module::new(
+        name.as_bytes(),
+        base,
+        size as u64,
+        h.dir(nk_pe::DIR_EXCEPTION),
+        view,
+    )
+    .is_some_and(|mut module| {
+        module.exports = h.dir(nk_pe::DIR_EXPORT);
+        module.library = false;
+        MODULES.lock().insert(module).is_ok()
+    });
+    if !entered {
+        unmap_view(view, pages);
+        mm::session::free_session_image_va(base, pages);
+        mm::free_frames(phys, pages);
+        return Err(LoadError::TooMany);
+    }
+
+    let mut held: Vec<u64> = Vec::new();
+    let mut pending: Vec<PendingInit> = Vec::new();
+    let mut first_priv_frames: Vec<u64> = Vec::new();
+    let built: Result<Vec<SessionPage>, LoadError> = (|| {
+        let mut unusable = None;
+        let resolver = |module: &[u8], sym: Symbol<'_>| {
+            if export::is_kernel(module) {
+                return match sym {
+                    Symbol::Name(n) => export::resolve(module, n),
+                    Symbol::Ordinal(o) => export::resolve_ordinal(module, o),
+                }
+                .map(Bind::Address);
+            }
+            if export::is_api_set(module) {
+                let is_ext = export::is_extension_api_set(module);
+                let contract = core::str::from_utf8(module).unwrap_or("");
+                match nk_apiset::resolve_default(contract, Some(name)) {
+                    nk_apiset::Resolution::Host(host) => {
+                        if export::is_kernel(host.as_bytes()) {
+                            return match sym {
+                                Symbol::Name(n) => export::resolve(host.as_bytes(), n),
+                                Symbol::Ordinal(o) => export::resolve_ordinal(host.as_bytes(), o),
+                            }
+                            .map(Bind::Address);
+                        }
+                        match self::library(host.as_bytes(), 0, &mut held, &mut pending) {
+                            Ok(library) => {
+                                return export_address(&library, sym, &mut held, 0)
+                                    .map(Bind::Address);
+                            }
+                            Err(LoadError::NoLibrary { .. })
+                                if is_ext && !is_mandatory_ext_set(contract) =>
+                            {
+                                return Some(Bind::Own);
+                            }
+                            Err(LoadError::NoLibrary { .. }) => {
+                                unusable.get_or_insert(LoadError::NoLibrary {
+                                    module: alloc::format!("{contract} -> {host}"),
+                                });
+                                return None;
+                            }
+                            Err(error) => {
+                                unusable.get_or_insert(error);
+                                return None;
+                            }
+                        }
+                    }
+                    nk_apiset::Resolution::EmptyHost | nk_apiset::Resolution::Unknown => {
+                        if is_ext {
+                            return Some(Bind::Own);
+                        }
+                        unusable.get_or_insert(LoadError::NoLibrary {
+                            module: lossy(module),
+                        });
+                        return None;
+                    }
+                }
+            }
+            match self::library(module, 0, &mut held, &mut pending) {
+                Ok(library) => export_address(&library, sym, &mut held, 0).map(Bind::Address),
+                Err(error) => {
+                    unusable.get_or_insert(error);
+                    None
+                }
+            }
+        };
+        let bound = nk_pe::bind_imports(mem, &h, base, resolver);
+        bound.map_err(|e| match (e, unusable) {
+            (PeError::Unresolved { .. }, Some(unusable)) => unusable,
+            (
+                PeError::Unresolved {
+                    dll_rva,
+                    name_rva,
+                    ordinal,
+                },
+                None,
+            ) => LoadError::Unresolved {
+                module: nk_pe::cstr_at(mem, dll_rva).map(lossy).unwrap_or_default(),
+                symbol: match nk_pe::cstr_at(mem, name_rva) {
+                    Ok(n) if name_rva != 0 => lossy(n),
+                    _ => alloc::format!("#{ordinal}"),
+                },
+            },
+            (other, _) => LoadError::Pe(other),
+        })?;
+        if let Some(rva) = nk_pe::security_cookie_rva(mem, &h, base) {
+            mem[rva as usize..rva as usize + 8].copy_from_slice(&security_cookie().to_le_bytes());
+        }
+
+        let mut template = Vec::with_capacity(pages);
+        for i in 0..pages {
+            let rva = (i * PAGE_SIZE) as u32;
+            if let Some(flags) = pe.page_flags(rva) {
+                let prot = Prot {
+                    write: flags & nk_pe::SCN_MEM_WRITE != 0,
+                    exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
+                    user: false,
+                    cache: nk_mm::pt::Cache::Cached,
+                };
+                let pa = phys + u64::from(rva);
+                let map_pa = if prot.write {
+                    let mut init = alloc::vec![0u8; PAGE_SIZE].into_boxed_slice();
+                    init.copy_from_slice(&mem[i * PAGE_SIZE..(i + 1) * PAGE_SIZE]);
+                    let Some(priv_pa) = mm::alloc_frames(1) else {
+                        mm::session::unmap_session_image_range(pdpt, base, i);
+                        return Err(LoadError::NoMemory);
+                    };
+                    // SAFETY: `priv_pa` is a freshly allocated 4 KiB frame.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            init.as_ptr(),
+                            mm::phys_to_virt(priv_pa),
+                            PAGE_SIZE,
+                        );
+                    }
+                    first_priv_frames.push(priv_pa);
+                    template.push(SessionPage::Private { init, prot });
+                    priv_pa
+                } else {
+                    template.push(SessionPage::Shared { pa, prot });
+                    pa
+                };
+                if mm::session::map_session_image_page(pdpt, base + u64::from(rva), map_pa, prot)
+                    .is_err()
+                {
+                    mm::session::unmap_session_image_range(pdpt, base, i);
+                    return Err(LoadError::NoMemory);
+                }
+            } else {
+                template.push(SessionPage::Empty);
+            }
+        }
+        Ok(template)
+    })();
+
+    let template = match built {
+        Ok(t) => t,
+        Err(e) => {
+            rollback_pending(pending);
+            for pa in first_priv_frames {
+                mm::free_frames(pa, 1);
+            }
+            MODULES.lock().remove(base);
+            unmap_view(view, pages);
+            mm::session::free_session_image_va(base, pages);
+            mm::free_frames(phys, pages);
+            for &lib in &held {
+                drop_importer(lib);
+            }
+            return Err(e);
+        }
+    };
+    if let Err(err) = commit_pending(pending) {
+        mm::session::unmap_session_image_range(pdpt, base, pages);
+        for pa in first_priv_frames {
+            mm::free_frames(pa, 1);
+        }
+        MODULES.lock().remove(base);
+        unmap_view(view, pages);
+        mm::session::free_session_image_va(base, pages);
+        mm::free_frames(phys, pages);
+        for &lib in &held {
+            drop_importer(lib);
+        }
+        return Err(err);
+    }
+
+    mm::session::flush_session_image_range(base, pages);
+    arch::sync_icache(mem.as_ptr(), mem.len());
+    SESSION_IMAGES.lock().push(SessionImage {
+        name: String::from(name),
+        base,
+        size,
+        entry,
+        pages,
+        template,
+        mapped_sessions: alloc::vec![SessionMapping {
+            session_id: sess_id,
+            private_frames: first_priv_frames,
+        }],
+    });
+    Ok((
+        Image {
+            base,
+            size,
+            entry,
+            phys: 0,
+            pages: 0,
+            libraries: Vec::new(),
+            shared: true,
+        },
+        false,
+    ))
 }
 
 /// Give back an image's memory and addresses, and its place among the
@@ -982,6 +1565,16 @@ pub fn locate_fatal(address: u64) -> Located {
             .containing(address)
             .map(|module| (module, address - module.base)),
     )
+}
+
+/// Like [`locate_fatal`], returning `None` when `address` does not lie inside
+/// any loaded image. Only safe to call from the stopping processor.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub fn try_locate_fatal(address: u64) -> Option<Located> {
+    MODULES
+        .force_lock()
+        .containing(address)
+        .map(|module| Located(Some((module, address - module.base))))
 }
 
 /// An address as an image and an offset into it.

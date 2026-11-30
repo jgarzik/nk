@@ -24,6 +24,17 @@ pub fn console_init(info: &BootInfo) {
     TRACE_MOUNT.store(traced("mount"), Ordering::Relaxed);
     TRACE_CC.store(traced("cc"), Ordering::Relaxed);
     TRACE_SVC.store(traced("svc"), Ordering::Relaxed);
+    TRACE_MISS.store(traced("miss"), Ordering::Relaxed);
+}
+
+/// The command line asked (`trace=miss`) for a line in the log when an open
+/// or query misses (missing file, key, port, or unhandled info class).
+static TRACE_MISS: AtomicBool = AtomicBool::new(false);
+
+/// Whether missing files/keys/ports/info-classes are logged.
+#[allow(dead_code)]
+pub fn trace_miss() -> bool {
+    TRACE_MISS.load(Ordering::Relaxed)
 }
 
 /// The command line asked (`trace=svc`) for a line in the log for every
@@ -205,10 +216,91 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         crate::ke::bugcheck::record(data);
     }
     print_forced(format_args!("\nBUGCHECK: {why}\n"));
+    dump_fatal_stack();
     // SAFETY: this processor alone runs, at HIGH_LEVEL, and gets here
     // once.
     unsafe { crate::ke::bugcheck::run_callbacks() };
     crate::hal::power_off_or_halt()
+}
+
+/// Print up to 10 resolved return addresses (`image+0xRVA`) scanned from the
+/// current stack page with `prefix` (for `trace=miss` diagnostics).
+#[allow(dead_code)]
+pub fn dump_stack_trace(prefix: &str) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let rsp: usize;
+        // SAFETY: reading the current stack pointer has no side effects.
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
+        }
+        let start = (rsp + 7) & !7;
+        let end = start.saturating_add(1024);
+        let mut printed = 0usize;
+        let mut p = start;
+        while p + 8 <= end && printed < 12 {
+            // SAFETY: `p` is 8-byte aligned within the live 24 KiB kernel stack.
+            let word = unsafe { (p as *const u64).read_volatile() };
+            if word >= 0xFFFF_8000_0000_0000
+                && let Some(m) = crate::ldr::module_containing(word)
+            {
+                let name = core::str::from_utf8(m.name()).unwrap_or("?");
+                if name == "ntoskrnl.exe" {
+                    p += 8;
+                    continue;
+                }
+                let rva = word - m.base;
+                if printed == 0 {
+                    print(format_args!("{prefix}:"));
+                }
+                print(format_args!(" {name}+{rva:#x}"));
+                printed += 1;
+            }
+            p += 8;
+        }
+        if printed > 0 {
+            print(format_args!("\n"));
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = prefix;
+}
+
+/// Print up to 10 resolved return addresses (`image+0xRVA`) scanned from the
+/// stopping processor's current stack page. Never faults and avoids printing
+/// the word "BUGCHECK" so negative test judges match only the stop line.
+fn dump_fatal_stack() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let rsp: usize;
+        // SAFETY: reading the current stack pointer has no side effects.
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags))
+        };
+        let start = (rsp + 7) & !7;
+        // Stay strictly within the current 4 KiB page so we cannot trigger a
+        // secondary fault on an unmapped guard page.
+        let end = (start & !0xFFF).saturating_add(0x1000);
+        let mut printed = 0usize;
+        let mut p = start;
+        while p + 8 <= end && printed < 10 {
+            // SAFETY: `p` is 8-byte aligned within the live current stack page.
+            let word = unsafe { (p as *const u64).read_volatile() };
+            if word >= 0xFFFF_8000_0000_0000
+                && let Some(loc) = crate::ldr::try_locate_fatal(word)
+            {
+                if printed == 0 {
+                    print_forced(format_args!("STACK:"));
+                }
+                print_forced(format_args!(" {loc}"));
+                printed += 1;
+            }
+            p += 8;
+        }
+        if printed > 0 {
+            print_forced(format_args!("\n"));
+        }
+    }
 }
 
 /// Whether the system is being stopped.

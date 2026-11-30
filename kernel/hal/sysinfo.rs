@@ -15,6 +15,12 @@ use nk_ntabi::status::{
     NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_NOT_FOUND, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
 };
 
+/// `HalDisplayBiosInformation`: whether legacy INT 10h video BIOS is present.
+/// On UEFI GOP systems without legacy VBIOS, Windows returns
+/// `HalDisplayNoBios` (`2`).
+const DISPLAY_BIOS_INFORMATION: u32 = 9;
+const HAL_DISPLAY_NO_BIOS: u32 = 2;
+
 /// `HalQueryDebuggerInformation`: the devices the kernel debugger uses.
 const DEBUGGER_INFORMATION: u32 = 33;
 
@@ -126,6 +132,16 @@ pub unsafe extern "C" fn HalQuerySystemInformation(
     };
     give(0);
     match class {
+        DISPLAY_BIOS_INFORMATION => {
+            if size < 4 {
+                give(4);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: the caller's buffer, of at least four bytes.
+            unsafe { buffer.cast::<u32>().write_unaligned(HAL_DISPLAY_NO_BIOS) };
+            give(4);
+            STATUS_SUCCESS
+        }
         // Windows' HAL says the answer is four bytes long, and fails
         // when its list of debugging devices is empty. NK's always is:
         // it speaks no Windows debugger protocol.

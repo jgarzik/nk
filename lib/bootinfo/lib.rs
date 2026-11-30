@@ -14,7 +14,7 @@ pub mod entropy;
 pub mod sha512;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"NKBOOT\0\0");
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// Where the loader maps things. Fixed, so the kernel can be linked and
 /// debugged against known addresses.
@@ -255,6 +255,99 @@ pub fn parse_hd_device_path(path: &[u8]) -> Option<SystemPartition> {
     None
 }
 
+/// Linear UEFI GOP framebuffer handed off from `nkload` to the kernel.
+///
+/// Format codes match Windows' `SYSTEM_PIXEL_FORMAT` enum used by
+/// `SystemBootGraphicsInformation` (class 126):
+/// - `0`: unknown / headless (absent)
+/// - `2`: `R8G8B8X8` (`PixelRedGreenBlueReserved8BitPerColor`)
+/// - `4`: `B8G8R8X8` (`PixelBlueGreenRedReserved8BitPerColor`)
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Framebuffer {
+    /// Physical base address of the linear framebuffer, or 0 when absent.
+    pub phys: u64,
+    /// Total byte size of the framebuffer aperture reported by UEFI GOP.
+    pub size: u64,
+    /// Horizontal resolution in pixels.
+    pub width: u32,
+    /// Vertical resolution in pixels.
+    pub height: u32,
+    /// Pixels per scanline (`PixelsPerScanLine`, >= `width`).
+    pub stride: u32,
+    /// Windows `SYSTEM_PIXEL_FORMAT` (`2` = RGBX, `4` = BGRX).
+    pub format: u32,
+}
+
+impl Framebuffer {
+    pub const PIXEL_FORMAT_UNKNOWN: u32 = 0;
+    pub const PIXEL_FORMAT_RGBX: u32 = 2;
+    pub const PIXEL_FORMAT_BGRX: u32 = 4;
+
+    pub const NONE: Self = Self {
+        phys: 0,
+        size: 0,
+        width: 0,
+        height: 0,
+        stride: 0,
+        format: Self::PIXEL_FORMAT_UNKNOWN,
+    };
+
+    /// Validate a linear 32-bpp GOP mode descriptor, rejecting zero dimensions,
+    /// `stride < width`, unsupported/BLT-only pixel formats, integer overflow,
+    /// or apertures smaller than `stride * 4 * height`.
+    pub const fn validate(
+        phys: u64,
+        size: u64,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+    ) -> Option<Self> {
+        if phys == 0 || width == 0 || height == 0 || stride < width {
+            return None;
+        }
+        if format != Self::PIXEL_FORMAT_RGBX && format != Self::PIXEL_FORMAT_BGRX {
+            return None;
+        }
+        let Some(row_bytes) = (stride as u64).checked_mul(4) else {
+            return None;
+        };
+        let Some(needed) = row_bytes.checked_mul(height as u64) else {
+            return None;
+        };
+        if size < needed || phys.checked_add(size).is_none() {
+            return None;
+        }
+        Some(Self {
+            phys,
+            size,
+            width,
+            height,
+            stride,
+            format,
+        })
+    }
+
+    pub const fn is_present(&self) -> bool {
+        self.phys != 0 && self.width != 0 && self.height != 0
+    }
+
+    /// True if physical range `[addr, addr + len)` overlaps this framebuffer.
+    pub const fn overlaps(&self, addr: u64, len: u64) -> bool {
+        if !self.is_present() || len == 0 {
+            return false;
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return true;
+        };
+        let Some(fb_end) = self.phys.checked_add(self.size) else {
+            return true;
+        };
+        addr < fb_end && self.phys < end
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct BootInfo {
@@ -290,6 +383,8 @@ pub struct BootInfo {
     /// The Windows system partition (`\Windows\System32\ntdll.dll`), if
     /// present on any UEFI filesystem at boot.
     pub system_partition: SystemPartition,
+    /// Active UEFI GOP linear framebuffer, or [`Framebuffer::NONE`] if headless.
+    pub framebuffer: Framebuffer,
     /// The kernel command line: `key=value` words separated by spaces,
     /// NUL padded. Empty when the boot volume has no command-line file.
     pub cmdline: [u8; CMDLINE_LEN],
@@ -320,6 +415,7 @@ impl BootInfo {
             boot_time: 0,
             entropy: 0,
             system_partition: SystemPartition::NONE,
+            framebuffer: Framebuffer::NONE,
             cmdline: [0; CMDLINE_LEN],
             modules: [Module::EMPTY; MAX_MODULES],
         }
@@ -795,9 +891,13 @@ mod tests {
         // layout change should still be a deliberate VERSION bump.
         assert_eq!(size_of::<Module>(), 48);
         assert_eq!(size_of::<SystemPartition>(), 32);
+        assert_eq!(size_of::<Framebuffer>(), 32);
         assert_eq!(
             size_of::<BootInfo>(),
-            120 + size_of::<SystemPartition>() + CMDLINE_LEN + 48 * MAX_MODULES
+            120 + size_of::<SystemPartition>()
+                + size_of::<Framebuffer>()
+                + CMDLINE_LEN
+                + 48 * MAX_MODULES
         );
         assert!(BootInfo::new().is_valid());
     }
@@ -953,5 +1053,33 @@ mod tests {
         assert!(info.set_cmdline(&[b'a'; CMDLINE_LEN - 1]).is_ok());
         assert_eq!(info.cmdline().len(), CMDLINE_LEN - 1);
         assert!(info.set_cmdline("test=\u{e9}".as_bytes()).is_err());
+    }
+
+    #[test]
+    fn framebuffer_validation_and_overlap() {
+        let fb = Framebuffer::validate(
+            0x8000_0000,
+            1280 * 800 * 4,
+            1280,
+            800,
+            1280,
+            Framebuffer::PIXEL_FORMAT_BGRX,
+        )
+        .expect("valid BGRX 1280x800");
+        assert!(fb.is_present());
+        assert!(fb.overlaps(0x8000_0000, 0x1000));
+        assert!(fb.overlaps(0x7FFF_F000, 0x2000));
+        assert!(!fb.overlaps(0x7FFF_F000, 0x1000));
+        assert!(!fb.overlaps(0x8000_0000 + fb.size, 0x1000));
+        assert!(!Framebuffer::NONE.is_present());
+        assert!(!Framebuffer::NONE.overlaps(0, 0x1000));
+        // Reject zero phys/dims, stride < width, bad format, short aperture, overflow.
+        assert!(Framebuffer::validate(0, 4096, 1, 1, 1, 4).is_none());
+        assert!(Framebuffer::validate(0x1000, 4096, 0, 1, 1, 4).is_none());
+        assert!(Framebuffer::validate(0x1000, 4096, 10, 1, 8, 4).is_none());
+        assert!(Framebuffer::validate(0x1000, 4096, 1, 1, 1, 0).is_none());
+        assert!(Framebuffer::validate(0x1000, 4096, 1, 1, 1, 3).is_none());
+        assert!(Framebuffer::validate(0x1000, 1280 * 800 * 4 - 4, 1280, 800, 1280, 4).is_none());
+        assert!(Framebuffer::validate(u64::MAX - 0x100, 0x1000, 1, 1, 1, 2).is_none());
     }
 }

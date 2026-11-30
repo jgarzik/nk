@@ -7,4 +7,4 @@
 
 use super::super::{Export, NT, State};
 
-trap_list!(ObIsDosDeviceLocallyMapped, ObReferenceObjectSafe,);
+trap_list!(ObIsDosDeviceLocallyMapped,);

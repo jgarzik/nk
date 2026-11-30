@@ -1,0 +1,397 @@
+# Registry overlay for Phase 10 Win32 GUI + DWM + FontHost + WinSxS ComCtl v6 proof:
+# unmodified Windows 10 22H2 smss.exe -> win32k*.sys (Kmode) -> Session 0 & Session 1
+# csrss.exe (basesrv + winsrv + sxssrv) -> Session 1 stock winlogon.exe (Setup/WinPE mode)
+# -> dwm.exe + fontdrvhost.exe + Setup\CmdLine (nkgui.exe --session1).
+
+# Session 0 headless pseudo-display driver (built into win32k on Windows 10
+# 22H2; no on-disk tsddd.dll exists on the reference Windows 10 installation).
+key "ControlSet001\\Services\\TSDDD"
+
+key "ControlSet001\\Services\\TSDDD\\Device0"
+value InstalledDisplayDrivers multi_sz "TSDDD"
+value VgaCompatible dword 0
+
+key "ControlSet001\\Control\\Session Manager"
+value ObjectDirectories multi_sz "\\Windows" "\\RPC Control"
+value ProtectionMode dword 1
+value NumberOfInitialSessions dword 2
+
+key "ControlSet001\\Control\\Session Manager\\DOS Devices"
+value NUL sz \Device\Null
+
+key "ControlSet001\\Control\\Session Manager\\Environment"
+value ComSpec expand_sz %SystemRoot%\system32\cmd.exe
+value OS sz Windows_NT
+value Path expand_sz %SystemRoot%\system32;%SystemRoot%
+value SystemRoot sz C:\Windows
+value SystemDrive sz C:
+value TEMP sz C:\nk
+value TMP sz C:\nk
+value WINDIR sz C:\Windows
+
+key "ControlSet001\\Control\\Session Manager\\Memory Management"
+value SessionPoolSize dword 4
+value SessionViewSize dword 48
+
+key "ControlSet001\\Control\\Session Manager\\SubSystems"
+value Required multi_sz Windows
+value Optional multi_sz Posix
+value Kmode expand_sz \SystemRoot\System32\win32k.sys
+value Windows expand_sz "%SystemRoot%\\system32\\csrss.exe ObjectDirectory=\\Windows SharedSection=1024,20480,768 Windows=On SubSystemType=Windows ServerDll=basesrv,1 ServerDll=winsrv:UserServerDllInitialization,3 ServerDll=sxssrv,4 ProfileControl=Off MaxRequestThreads=16"
+
+key "ControlSet001\\Control\\Session Manager\\KnownDLLs"
+value DllDirectory expand_sz %SystemRoot%\system32
+
+key "ControlSet001\\Control\\Session Manager\\Executive"
+
+key "ControlSet001\\Control\\Session Manager\\SFC"
+
+key "ControlSet001\\Control\\Session Manager\\Configuration Manager"
+
+key "ControlSet001\\Control\\Session Manager\\FileSystem"
+
+key ControlSet001\Control\SafeBoot\Option
+
+key ControlSet001\Control\MiniNT
+
+key "ControlSet001\\Control\\ComputerName\\ComputerName"
+value ComputerName sz NK-WIN10
+
+key "ControlSet001\\Control\\ComputerName\\ActiveComputerName"
+value ComputerName sz NK-WIN10
+
+key "ControlSet001\\Services\\Tcpip\\Parameters"
+value Hostname sz NK-WIN10
+value "NV Hostname" sz NK-WIN10
+value Domain sz ""
+value "NV Domain" sz ""
+
+key ControlSet001\Control\PriorityControl
+value Win32PrioritySeparation dword 2
+
+key "ControlSet001\\Control\\Terminal Server"
+value TSEnabled dword 0
+value TSAppCompat dword 0
+value TSUserEnabled dword 0
+value fDenyTSConnections dword 1
+value fSingleSessionPerUser dword 1
+value AllowRemoteRPC dword 0
+value GlassSessionId dword 1
+value ProductVersion sz 5.1
+
+key "ControlSet001\\Control\\Terminal Server\\WinStations"
+
+key "ControlSet001\\Control\\Terminal Server\\WinStations\\Console"
+value Shadow dword 1
+
+key ControlSet001\Control\ConKbd
+
+key "ControlSet001\\Control\\Keyboard Layout"
+
+key "ControlSet001\\Control\\Keyboard Layout\\DosKeybCodes"
+value 00000409 sz us
+
+key "ControlSet001\\Control\\Keyboard Layouts"
+
+key "ControlSet001\\Control\\Keyboard Layouts\\00000409"
+value "Layout Display Name" expand_sz "@%SystemRoot%\\system32\\input.dll,-5000"
+value "Layout File" sz KBDUS.DLL
+value "Layout Text" sz US
+
+key "ControlSet001\\Control\\GraphicsDrivers\\BlockList"
+
+key "ControlSet001\\Control\\GraphicsDrivers\\BlockList\\Kernel"
+
+key "ControlSet001\\Control\\GraphicsDrivers\\BlockList\\Runtime"
+
+key "ControlSet001\\Control\\Lsa"
+value ProductType dword 4
+value LsaCfgFlagsDefault dword 0
+
+key "ControlSet001\\Control\\Lsa\\FipsAlgorithmPolicy"
+value Enabled dword 0
+
+key "ControlSet001\\Control\\FileSystem"
+value LongPathsEnabled dword 0
+value Win31FileSystem dword 0
+value Win95TruncatedExtensions dword 1
+
+key "ControlSet001\\Control\\MUI\\UILanguages"
+
+key "ControlSet001\\Control\\MUI\\UILanguages\\en-US"
+value LCID dword 1033
+value Type dword 273
+
+key "ControlSet001\\Control\\MUI\\Settings"
+value PreferredUILanguages multi_sz en-US
+
+key "ControlSet001\\Control\\MUI\\Settings\\LanguageConfiguration"
+
+# Well-known WNF states referenced by Phase 10 PEs (win32k*, csrss, winlogon,
+# rpcrt4, dwm*, fontdrvhost, conhost, user32, gdi32, d3d11, dxgi, comctl32).
+key ControlSet001\Control\Notifications
+value 0096003DA3BC0875 binary hex:0100000000000000
+value 0096003DA3BC1035 binary hex:0100000000000000
+value 0280032EA3BC0875 binary hex:0100000000000000
+value 0389022AA3BC1035 binary hex:0100000000000000
+value 04960139A3BC0875 binary hex:0100000000000000
+value 07851E3FA3BC0875 binary hex:0100000000000000
+value 0A811629A3BC0875 binary hex:0100000000000000
+value 0A811629A3BC1075 binary hex:0100000000000000
+value 0C931C3EA3BC0875 binary hex:0100000000000000
+value 0D83063EA3BC2475 binary hex:0100000000000000
+value 0D83063EA3BF2035 binary hex:0100000000000000
+value 0D83063EA3BFE835 binary hex:0100000000000000
+value 13810338A3BC0835 binary hex:0100000000000000
+value 13920028A3BD5C75 binary hex:0100000000000000
+value 13920028A3BD8475 binary hex:0100000000000000
+value 15960024A3BC0875 binary hex:0100000000000000
+value 17950F23A3BC0835 binary hex:0100000000000000
+value 41840B3EA3BC0875 binary hex:0100000000000000
+value 41840B3EA3BC9875 binary hex:0100000000000000
+value 41840B3EA3BCB875 binary hex:0100000000000000
+value 41840B3EA3BD0075 binary hex:0100000000000000
+value 41840B3EA3BDB875 binary hex:0100000000000000
+value 418A073AA3BC1C75 binary hex:0100000000000000
+value 418A073AA3BC2475 binary hex:0100000000000000
+value 418A073AA3BC2C75 binary hex:0100000000000000
+value 418A073AA3BC3475 binary hex:0100000000000000
+value 418A073AA3BC3C75 binary hex:0100000000000000
+value 418A073AA3BC4475 binary hex:0100000000000000
+value 418A073AA3BC4C75 binary hex:0100000000000000
+value 418A073AA3BC5475 binary hex:0100000000000000
+value 418A073AA3BC5C75 binary hex:0100000000000000
+value 418A073AA3BC6475 binary hex:0100000000000000
+value 418A073AA3BC6C75 binary hex:0100000000000000
+value 418A073AA3BC7475 binary hex:0100000000000000
+value 418A073AA3BC7C75 binary hex:0100000000000000
+value 418A073AA3BC8075 binary hex:0100000000000000
+value 418A073AA3BC88F5 binary hex:0100000000000000
+value 418A073AA3BC90F5 binary hex:0100000000000000
+value 418A073AA3BC9835 binary hex:0100000000000000
+value 418B1929A3BC2835 binary hex:0100000000000000
+value 418B1929A3BC3835 binary hex:0100000000000000
+value 418B1929A3BC4035 binary hex:0100000000000000
+value 418B1D24A3BC0835 binary hex:0100000000000000
+value 418B1D24A3BC1035 binary hex:0100000000000000
+value 418F1E3EA3BC0835 binary hex:0100000000000000
+value 418F1E3EA3BC1035 binary hex:0100000000000000
+value 41940B3AA3BC0875 binary hex:0100000000000000
+value 41940B3AA3BC1875 binary hex:0100000000000000
+value 41950223A3BC0835 binary hex:0100000000000000
+value 41950223A3BC1835 binary hex:0100000000000000
+value 41950223A3BC2035 binary hex:0100000000000000
+value 41C6013DA3BC0875 binary hex:0100000000000000
+value 41C6013DA3BC2075 binary hex:0100000000000000
+value 41C6013DA3BC4875 binary hex:0100000000000000
+value 41C6013DA3BC7835 binary hex:0100000000000000
+value 41C6013DA3BCA875 binary hex:0100000000000000
+value 41C6013DA3BCB875 binary hex:0100000000000000
+value 41C6013DA3BCF875 binary hex:0100000000000000
+value 41C60320A3BC0875 binary hex:0100000000000000
+value 41C61439A3BC1875 binary hex:0100000000000000
+value 41C61629A3BC0C75 binary hex:0100000000000000
+value 41C61629A3BC1035 binary hex:0100000000000000
+value 41C61629A3BC1835 binary hex:0100000000000000
+value 41C61629A3BC2035 binary hex:0100000000000000
+value 41C61629A3BC2835 binary hex:0100000000000000
+value 41C61629A3BC30B5 binary hex:0100000000000000
+value 41C61629A3BC3875 binary hex:0100000000000000
+value 41C61629A3BC4075 binary hex:0100000000000000
+value 41C61629A3BC4875 binary hex:0100000000000000
+value 41C61629A3BC5835 binary hex:0100000000000000
+value 41C61629A3BC60B5 binary hex:0100000000000000
+value 41C61629A3BC6835 binary hex:0100000000000000
+value 41C61629A3BC7875 binary hex:0100000000000000
+value 41C61629A3BC8075 binary hex:0100000000000000
+value 41C61629A3BC8875 binary hex:0100000000000000
+value 41C61629A3BC9035 binary hex:0100000000000000
+value 41C61629A3BCA075 binary hex:0100000000000000
+value 41C61629A3BCA8B5 binary hex:0100000000000000
+value 41C61629A3BCB835 binary hex:0100000000000000
+value 41C61629A3BCC035 binary hex:0100000000000000
+
+key "ControlSet001\\Control\\Nls\\CodePage"
+value ACP sz 1252
+value OEMCP sz 437
+value MACCP sz 10000
+value 1252 sz c_1252.nls
+value 437 sz c_437.nls
+
+key "ControlSet001\\Control\\Nls\\Language"
+value Default sz 0409
+value InstallLanguage sz 0409
+value 0409 sz l_intl.nls
+
+key "ControlSet001\\Control\\Nls\\Locale"
+value 00000409 sz 1
+
+key "ControlSet001\\Control\\Nls\\Sorting\\Versions"
+value "" sz 00060403
+
+key "ControlSet001\\Control\\Windows"
+value ErrorMode dword 2
+value CSDVersion dword 0
+value NoInteractiveServices dword 1
+
+key "ControlSet001\\Control\\International"
+
+key "ControlSet001\\Control\\WOW"
+
+key "ControlSet001\\Control\\CommonGlobUserSettings"
+
+# Stock winlogon.exe Setup/WinPE bootstrap: creates WinSta0\Default, starts
+# dwm.exe + fontdrvhost.exe, and runs CmdLine on WinSta0\Default.
+key Setup
+value SystemSetupInProgress dword 1
+value SetupType dword 2
+value CmdLine sz "C:\\Windows\\System32\\nkgui.exe --session1"
+
+# SOFTWARE keys (anchored at \Registry via kernel/cm/mod.rs apply_overlay).
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
+value AppInit_DLLs sz ""
+value LoadAppInit_DLLs dword 0
+value DwmInputUsesIoCompletionPort dword 1
+value EnableDwmInputProcessing dword 7
+value GDIProcessHandleQuota dword 10000
+value USERProcessHandleQuota dword 10000
+value USERPostMessageLimit dword 10000
+value USERNestedWindowLimit dword 50
+value ShutdownWarningDialogTimeout dword 4294967295
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList"
+value Default expand_sz "%SystemDrive%\\Users\\Default"
+value ProfilesDirectory expand_sz "%SystemDrive%\\Users"
+value ProgramData expand_sz "%SystemDrive%\\ProgramData"
+value Public expand_sz "%SystemDrive%\\Users\\Public"
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-18"
+value Flags dword 12
+value ProfileImagePath expand_sz "%systemroot%\\system32\\config\\systemprofile"
+value RefCount dword 1
+value Sid binary hex:010100000000000512000000
+value State dword 0
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
+value AutoRestartShell dword 0
+value Background sz "0 0 0"
+value CachedLogonsCount sz 0
+value DisableCAD dword 1
+value ReportBootOk sz 1
+value Shell sz "cmd.exe"
+value Userinit sz "C:\\Windows\\System32\\nkgui.exe --session1"
+value PowerdownAfterShutdown sz 0
+value WinStationsDisabled sz 0
+
+key "Machine\\Software\\Microsoft\\Windows\\DWM"
+value Composition dword 1
+value OneCoreNoBootDWM dword 0
+value AnimationAttributionEnabled dword 1
+
+key "Machine\\Software\\Microsoft\\Windows\\Cdd"
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontDPI"
+value LogPixels dword 96
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontMapper"
+value ARIAL dword 0
+value COURIER dword 34816
+value "COURIER NEW" dword 32768
+value FIXEDSYS dword 36864
+value "MS SANS SERIF" dword 4096
+value "MS SERIF" dword 20480
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontMapper\\FamilyDefaults"
+value "" sz Arial
+value Decorative sz Impact
+value Modern sz "Courier New"
+value Roman sz "Times New Roman"
+value Swiss sz Arial
+
+# Verified against Windows 10 22H2 SOFTWARE hive: stock .fon values live only
+# under SmallFont and LargeFont subkeys, not directly on GRE_Initialize.
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\GRE_Initialize"
+value DisableRemoteFontBootCache dword 0
+value ServicingStackModifiedFonts dword 2
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\GRE_Initialize\\LargeFont"
+value FIXEDFON.FON sz 8514fix.fon
+value FONTS.FON sz 8514sys.fon
+value OEMFONT.FON sz 8514oem.fon
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\GRE_Initialize\\SmallFont"
+value FIXEDFON.FON sz vgafix.fon
+value FONTS.FON sz vgasys.fon
+value OEMFONT.FON sz vgaoem.fon
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"
+value "Arial (TrueType)" sz arial.ttf
+value "Consolas (TrueType)" sz consola.ttf
+value "Consolas Bold (TrueType)" sz consolab.ttf
+value "Courier New (TrueType)" sz cour.ttf
+value "Lucida Console (TrueType)" sz lucon.ttf
+value "Marlett (TrueType)" sz marlett.ttf
+value "Microsoft Sans Serif (TrueType)" sz micross.ttf
+value "Segoe UI (TrueType)" sz segoeui.ttf
+value "Tahoma (TrueType)" sz tahoma.ttf
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes"
+value "MS Shell Dlg" sz "Microsoft Sans Serif"
+value "MS Shell Dlg 2" sz Tahoma
+value Helv sz "MS Sans Serif"
+value Helvetica sz Arial
+value Times sz "Times New Roman"
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Console\\Nls"
+value 00000409 sz ""
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Console\\RasterFonts"
+value woafont sz dosapp.fon
+
+key "Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Console\\TrueTypeFont"
+value 0 sz "Lucida Console"
+value 00 sz Consolas
+
+# WinSxS SideBySide Winner entries for SystemDefault (SystemCompatible +
+# IsolationAutomation + ProxyStub) and Common-Controls v5.82 & v6.0
+key "Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\amd64_microsoft.windows.systemcompatible_6595b64144ccf1df_none_c2a08f6c3cf7c9eb\\6.0"
+value "" sz 6.0.19041.1
+value 6.0.19041.1 binary hex:01
+
+key "Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\amd64_microsoft.windows.isolationautomation_6595b64144ccf1df_none_3330287935bfa22d\\1.0"
+value "" sz 1.0.19041.746
+value 1.0.19041.746 binary hex:01
+
+key "Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\amd64_microsoft.windows.i..utomation.proxystub_6595b64144ccf1df_none_9f9796e7f24cbbb9\\1.0"
+value "" sz 1.0.19041.1
+value 1.0.19041.1 binary hex:01
+
+key "Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\amd64_microsoft.windows.common-controls_6595b64144ccf1df_none_62fe57338acfab7a\\5.82"
+value "" sz 5.82.19041.1110
+value 5.82.19041.1110 binary hex:01
+
+key "Machine\\Software\\Microsoft\\Windows\\CurrentVersion\\SideBySide\\Winners\\amd64_microsoft.windows.common-controls_6595b64144ccf1df_none_62fe57338acfab7a\\6.0"
+value "" sz 6.0.19041.1110
+value 6.0.19041.1110 binary hex:01
+
+# Default user desktop settings
+key "User\\.DEFAULT\\Keyboard Layout"
+
+key "User\\.DEFAULT\\Keyboard Layout\\Preload"
+value 1 sz 00000409
+
+key "User\\.DEFAULT\\Control Panel\\Desktop"
+value Wallpaper sz ""
+value TileWallpaper sz 0
+
+key "User\\.DEFAULT\\Control Panel\\Desktop\\MuiCached"
+value MachinePreferredUILanguages multi_sz en-US
+
+key "User\\.DEFAULT\\Control Panel\\Colors"
+value Background sz "0 0 0"
+value Window sz "255 255 255"
+value WindowText sz "0 0 0"
+
+key "User\\.DEFAULT\\Control Panel\\Desktop\\WindowMetrics"
+value IconSpacing sz -1125
+value IconVerticalSpacing sz -1125

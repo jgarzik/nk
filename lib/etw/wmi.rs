@@ -173,6 +173,16 @@ impl Registry {
             .any(|p| !p.leaving && p.guids.contains(guid))
     }
 
+    /// Every active, unblocked provider `(device, provider_id)` whose
+    /// registration names the data block `guid`.
+    pub fn providers_for(&self, guid: &[u8; 16]) -> Vec<(usize, u32)> {
+        self.providers
+            .iter()
+            .filter(|p| !p.leaving && !p.blocked && p.guids.contains(guid))
+            .map(|p| (p.device, p.id))
+            .collect()
+    }
+
     /// The request to `device` has come back.
     pub fn work_done(&mut self, device: usize) {
         if let Some(provider) = self.find(device) {
@@ -522,5 +532,23 @@ mod tests {
         let mut broken = reply.clone();
         broken[4..8].copy_from_slice(&0x100u32.to_le_bytes());
         assert_eq!(registration_pdos(&broken, true), None);
+    }
+
+    #[test]
+    fn providers_for_lists_registered_devices_for_guid() {
+        let mut registry = Registry::new();
+        let id_a = match registry.register(A) {
+            Registered::New { id, .. } => id,
+            Registered::Exists => panic!("expected new registration"),
+        };
+        let id_b = match registry.register(B) {
+            Registered::New { id, .. } => id,
+            Registered::Exists => panic!("expected new registration"),
+        };
+        registry.set_guids(A, vec![[1; 16], [2; 16]]);
+        registry.set_guids(B, vec![[2; 16]]);
+        assert_eq!(registry.providers_for(&[1; 16]), vec![(A, id_a)]);
+        assert_eq!(registry.providers_for(&[2; 16]), vec![(A, id_a), (B, id_b)]);
+        assert!(registry.providers_for(&[3; 16]).is_empty());
     }
 }

@@ -154,11 +154,19 @@ pub fn cpu_init() {
 
 /// Indices into firmware's `MAIR_EL1`, which the loader looked up.
 static MAIR_NORMAL: AtomicU8 = AtomicU8::new(0);
+static MAIR_WC: AtomicU8 = AtomicU8::new(0);
 static MAIR_DEVICE: AtomicU8 = AtomicU8::new(0);
 
 pub fn mm_init(info: &BootInfo) {
     MAIR_NORMAL.store(info.mair_normal, Ordering::Relaxed);
     MAIR_DEVICE.store(info.mair_device, Ordering::Relaxed);
+    let mair: u64;
+    // SAFETY: reading `MAIR_EL1` has no side effects.
+    unsafe { core::arch::asm!("mrs {}, mair_el1", out(reg) mair, options(nomem, nostack)) };
+    let wc = nk_mm::pt::Aarch64::from_mair(mair)
+        .map(|a| a.mair_wc)
+        .unwrap_or(info.mair_device);
+    MAIR_WC.store(wc, Ordering::Relaxed);
 }
 
 /// The low 16 bits of `TCR_EL1` describe the lower half of the address
@@ -298,10 +306,52 @@ pub fn firmware_leave(saved: u64) {
     }
 }
 
+/// Whether this architecture maps per-session kernel address space into
+/// process page tables (`false` on arm64 while `TTBR1_EL1` is shared globally).
+pub const fn session_space_supported() -> bool {
+    false
+}
+
+/// Per-session PDPT hook (no-op on arm64 while `TTBR1_EL1` is shared globally).
+pub fn set_session_pdpt(_root: u64, _pdpt: u64) {}
+
+/// Clean and invalidate data cache lines covering `[base, base + length)` to PoC.
+pub fn invalidate_cache_range(base: usize, length: usize) {
+    const LINE: usize = 64;
+    let start = base & !(LINE - 1);
+    let end = base.saturating_add(length);
+    let mut addr = start;
+    while addr < end {
+        // SAFETY: caller guarantees `[base, base + length)` is mapped readable memory;
+        // `dc civac` cleans and invalidates to the Point of Coherency across inner-shareable CPUs.
+        unsafe {
+            core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack, preserves_flags));
+        }
+        addr = addr.saturating_add(LINE);
+    }
+    // SAFETY: complete cache maintenance across the inner-shareable domain.
+    unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+}
+
+/// Clean/invalidate caches across all processors on arm64.
+pub fn invalidate_all_caches() {
+    // SAFETY: broadcast instruction cache invalidation and inner-shareable memory barrier.
+    unsafe {
+        core::arch::asm!(
+            "dsb ish",
+            "ic ialluis",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
 /// Page-table entry encoding for this CPU.
 pub fn pt_arch() -> nk_mm::pt::Aarch64 {
     nk_mm::pt::Aarch64 {
         mair_normal: MAIR_NORMAL.load(Ordering::Relaxed),
+        mair_wc: MAIR_WC.load(Ordering::Relaxed),
         mair_device: MAIR_DEVICE.load(Ordering::Relaxed),
     }
 }
@@ -487,6 +537,34 @@ pub unsafe extern "C" fn NtRaiseException(
     _exc: *const nk_ntabi::seh::EXCEPTION_RECORD,
     _context: *const nk_ntabi::seh::x64::CONTEXT,
     _first_chance: u8,
+) -> nk_ntabi::status::NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_IMPLEMENTED
+}
+
+/// `KeUserModeCallback` stub on arm64.
+///
+/// # Safety
+/// Not supported on arm64.
+#[allow(non_snake_case, dead_code)]
+pub unsafe extern "C" fn KeUserModeCallback(
+    _api_number: u32,
+    _input_buffer: *const core::ffi::c_void,
+    _input_length: u32,
+    _output_buffer: *mut *mut core::ffi::c_void,
+    _output_length: *mut u32,
+) -> nk_ntabi::status::NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_IMPLEMENTED
+}
+
+/// `NtCallbackReturn` stub on arm64.
+///
+/// # Safety
+/// Not supported on arm64.
+#[allow(non_snake_case, dead_code)]
+pub unsafe extern "C" fn NtCallbackReturn(
+    _output_buffer: *mut core::ffi::c_void,
+    _output_length: u32,
+    _status: nk_ntabi::status::NTSTATUS,
 ) -> nk_ntabi::status::NTSTATUS {
     nk_ntabi::status::STATUS_NOT_IMPLEMENTED
 }

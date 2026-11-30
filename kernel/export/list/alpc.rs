@@ -20,4 +20,11 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, zw::ZwAlpcQueryInformationMessage),
     export!(Implemented, zw::ZwAlpcSendWaitReceivePort),
     export!(Implemented, zw::ZwAlpcSetInformation),
+    export!(Implemented, zw::ZwAlpcAcceptConnectPort),
+    export!(Implemented, zw::ZwAlpcCreatePort),
+    export!(Implemented, zw::ZwSecureConnectPort),
+    export!(Implemented, crate::alpc::AlpcInitializeMessageAttribute),
+    export!(Implemented, crate::alpc::AlpcGetMessageAttribute),
+    export!(Implemented, crate::alpc::LpcRequestPort),
+    export!(Implemented, crate::alpc::LpcSendWaitReceivePort),
 ];

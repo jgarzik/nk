@@ -271,5 +271,29 @@ unrelated.sys 10.0.8 ntoskrnl.exe: UnrelatedMissing
         self.assertTrue(any("NtfsOnlyMissing" in line for line in lines))
 
 
+class ShadowServices(unittest.TestCase):
+    def test_parse_shadow_services(self):
+        tsv = [
+            "# comment",
+            "0x1000\tNtUserGetThreadState\t0\tyes",
+            "0x1001\tNtUserPeekMessage\t2\tyes",
+            "0x1523\tNtGdiReserved\t13\tno",
+        ]
+        meta = ledger.parse_shadow_services(tsv)
+        self.assertEqual(meta["total"], 3)
+        self.assertEqual(meta["first"], "0x1000")
+        self.assertEqual(meta["last"], "0x1523")
+        self.assertEqual(meta["win32u_stubs"], 2)
+        self.assertEqual(meta["max_stack_args"], 13)
+        self.assertIn("KeAddSystemServiceTable", meta["dispatch"])
+
+    def test_repo_w32_services_tsv_has_1316_entries(self):
+        meta = ledger.shadow_services()
+        self.assertIsNotNone(meta)
+        self.assertEqual(meta["total"], 1316)
+        self.assertEqual(meta["first"], "0x1000")
+        self.assertEqual(meta["last"], "0x1523")
+
+
 if __name__ == "__main__":
     unittest.main()

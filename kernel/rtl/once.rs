@@ -14,7 +14,7 @@ use crate::ke::wait;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::status::*;
-use nk_rtl::once::{self, Begin};
+use nk_rtl::once::{self, Begin, BeginStep, CompleteResult};
 
 /// The word of a driver's `RTL_RUN_ONCE`.
 ///
@@ -74,7 +74,7 @@ pub unsafe extern "C" fn RtlRunOnceExecuteOnce(
                     }
                     return STATUS_SUCCESS;
                 }
-                Begin::Wait => {
+                Begin::Wait | Begin::Async => {
                     wait::wait(None, Some(-10_000));
                 }
                 Begin::Run => {
@@ -115,6 +115,77 @@ pub unsafe extern "C" fn RtlRunOnceExecuteOnce(
                 }
             }
         }
+    }
+}
+
+const RTL_RUN_ONCE_CHECK_ONLY: u32 = 0x0000_0001;
+const RTL_RUN_ONCE_ASYNC: u32 = 0x0000_0002;
+const RTL_RUN_ONCE_INIT_FAILED: u32 = 0x0000_0004;
+
+/// [`RtlRunOnceBeginInitialize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrunoncebegininitialize):
+/// begin one-time initialization. Returns `STATUS_PENDING` if the caller must
+/// initialize and call [`RtlRunOnceComplete`], `STATUS_SUCCESS` if already
+/// initialized, or `STATUS_UNSUCCESSFUL` for `RTL_RUN_ONCE_CHECK_ONLY` when
+/// uninitialized.
+///
+/// # Safety
+/// `run_once` points to an initialized `RTL_RUN_ONCE`; `context` is null or writable.
+pub unsafe extern "C" fn RtlRunOnceBeginInitialize(
+    run_once: *mut usize,
+    flags: u32,
+    context: *mut *mut c_void,
+) -> NTSTATUS {
+    if run_once.is_null() || (flags & !(RTL_RUN_ONCE_CHECK_ONLY | RTL_RUN_ONCE_ASYNC)) != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let word = unsafe { word(run_once) };
+    let check_only = (flags & RTL_RUN_ONCE_CHECK_ONLY) != 0;
+    let async_init = (flags & RTL_RUN_ONCE_ASYNC) != 0;
+    loop {
+        match once::step_begin(word, check_only, async_init) {
+            BeginStep::Done(left) => {
+                if !context.is_null() {
+                    // SAFETY: per the contract.
+                    unsafe {
+                        context.write_unaligned(core::ptr::with_exposed_provenance_mut(left))
+                    };
+                }
+                return STATUS_SUCCESS;
+            }
+            BeginStep::Pending => return STATUS_PENDING,
+            BeginStep::NotReady => return STATUS_UNSUCCESSFUL,
+            BeginStep::Invalid => return STATUS_INVALID_PARAMETER,
+            BeginStep::Wait => {
+                // SAFETY: called at passive/APC level during `RtlRunOnceBeginInitialize`.
+                unsafe { wait::wait(None, Some(-10_000)) };
+            }
+        }
+    }
+}
+
+/// [`RtlRunOnceComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlrunoncecomplete):
+/// finish one-time initialization started by [`RtlRunOnceBeginInitialize`].
+///
+/// # Safety
+/// `run_once` points to an `RTL_RUN_ONCE` currently in the pending state.
+pub unsafe extern "C" fn RtlRunOnceComplete(
+    run_once: *mut usize,
+    flags: u32,
+    context: *mut c_void,
+) -> NTSTATUS {
+    if run_once.is_null() || (flags & !(RTL_RUN_ONCE_ASYNC | RTL_RUN_ONCE_INIT_FAILED)) != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let word = unsafe { word(run_once) };
+    let async_init = (flags & RTL_RUN_ONCE_ASYNC) != 0;
+    let failed = (flags & RTL_RUN_ONCE_INIT_FAILED) != 0;
+    match once::complete(word, async_init, failed, context.expose_provenance()) {
+        CompleteResult::Ok => STATUS_SUCCESS,
+        CompleteResult::AlreadyDone => STATUS_UNSUCCESSFUL,
+        CompleteResult::BadContext => STATUS_INVALID_PARAMETER_2,
+        CompleteResult::Invalid => STATUS_INVALID_PARAMETER,
     }
 }
 

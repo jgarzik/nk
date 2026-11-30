@@ -2,13 +2,16 @@
 
 #![allow(non_snake_case)]
 
+pub mod atom;
 pub mod avl;
 pub mod bitmap;
 pub mod counted;
 pub mod crt;
 pub mod feature;
 pub mod gen83;
+pub mod generic_table;
 pub mod hashtable;
+pub mod heap;
 pub mod image;
 pub mod ip;
 pub mod name;
@@ -163,8 +166,26 @@ pub extern "C" fn RtlIsStateSeparationEnabled() -> u8 {
 }
 
 /// [`RtlGetActiveConsoleId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlgetactiveconsoleid):
-/// session id of the active console session. NK has only session 0.
+/// session id of the active local console session.
 pub extern "C" fn RtlGetActiveConsoleId() -> u32 {
+    crate::ps::session::active_console_id()
+}
+
+/// `RtlSetActiveConsoleId`: set the active local console session ID and mirror
+/// it to `KUSER_SHARED_DATA.ActiveConsoleId`.
+pub extern "C" fn RtlSetActiveConsoleId(session_id: u32) {
+    crate::ps::session::set_active_console_id(session_id);
+}
+
+/// `RtlSetConsoleSessionForegroundProcessId`: update the foreground process ID
+/// of the active console session in `KUSER_SHARED_DATA`.
+pub extern "C" fn RtlSetConsoleSessionForegroundProcessId(pid: i64) {
+    crate::ps::session::set_console_foreground_pid(pid as u64);
+}
+
+/// `RtlGetCurrentServiceSessionId`: session ID of the services session (0 in
+/// the host silo).
+pub extern "C" fn RtlGetCurrentServiceSessionId() -> u32 {
     0
 }
 
@@ -345,4 +366,576 @@ pub unsafe extern "C" fn RtlDeriveCapabilitySidsFromName(
         capability_sid.copy_from_nonoverlapping(capability.as_ptr(), capability.len());
     }
     STATUS_SUCCESS
+}
+
+/// Static NUL-terminated UTF-16 `C:\Windows` returned by [`RtlGetNtSystemRoot`].
+static NT_SYSTEM_ROOT: [u16; 11] = [
+    b'C' as u16,
+    b':' as u16,
+    b'\\' as u16,
+    b'W' as u16,
+    b'i' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'o' as u16,
+    b'w' as u16,
+    b's' as u16,
+    0,
+];
+
+/// `RtlGetNtSystemRoot`: NUL-terminated UTF-16 Windows directory (`C:\Windows`).
+pub extern "C" fn RtlGetNtSystemRoot() -> *const u16 {
+    NT_SYSTEM_ROOT.as_ptr()
+}
+
+/// [`RtlGetNtProductType`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlgetntproducttype):
+/// writes `NtProductWinNt` (`1`) and returns `TRUE`.
+///
+/// # Safety
+/// `product_type` is writable.
+pub unsafe extern "C" fn RtlGetNtProductType(product_type: *mut u32) -> u8 {
+    if product_type.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe { product_type.write_unaligned(1) };
+    1
+}
+
+/// `RtlGetSuiteMask`: suite bitmask (`VER_SUITE_SINGLEUSERTS = 0x100`).
+pub extern "C" fn RtlGetSuiteMask() -> u32 {
+    0x100
+}
+
+/// `RtlGetProductInfo`: report Windows 10 Pro (`PRODUCT_PROFESSIONAL = 48`).
+///
+/// # Safety
+/// `returned_product_type` is writable.
+pub unsafe extern "C" fn RtlGetProductInfo(
+    _os_major: u32,
+    _os_minor: u32,
+    _sp_major: u32,
+    _sp_minor: u32,
+    returned_product_type: *mut u32,
+) -> u8 {
+    if returned_product_type.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe { returned_product_type.write_unaligned(48) };
+    1
+}
+
+/// `RtlIsMultiSessionSku`: workstation SKU is single-session (`FALSE`).
+pub extern "C" fn RtlIsMultiSessionSku() -> u8 {
+    0
+}
+
+/// [`RtlCopyLuid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcopyluid):
+/// copy an 8-byte `LUID`.
+///
+/// # Safety
+/// `dst` is writable and `src` is readable for 8 bytes.
+pub unsafe extern "C" fn RtlCopyLuid(dst: *mut u64, src: *const u64) {
+    if !dst.is_null() && !src.is_null() {
+        // SAFETY: per the contract.
+        unsafe { dst.write_unaligned(src.read_unaligned()) };
+    }
+}
+
+/// [`RtlCompareMemoryUlong`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlcomparememoryulong):
+/// count leading bytes (in multiples of 4) of `source` whose `u32` words equal `pattern`.
+///
+/// # Safety
+/// `source` is readable for `length & !3` bytes.
+pub unsafe extern "C" fn RtlCompareMemoryUlong(
+    source: *const u32,
+    length: usize,
+    pattern: u32,
+) -> usize {
+    if source.is_null() {
+        return 0;
+    }
+    let words = length / 4;
+    for i in 0..words {
+        // SAFETY: per the contract.
+        if unsafe { source.add(i).read_unaligned() } != pattern {
+            return i * 4;
+        }
+    }
+    words * 4
+}
+
+/// [`RtlAppendStringToString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlappendstringtostring):
+/// append `source` `STRING` bytes to `destination`.
+///
+/// # Safety
+/// `destination` and `source` point to valid `STRING` headers and buffers.
+pub unsafe extern "C" fn RtlAppendStringToString(
+    destination: *mut nk_ntabi::rtl::STRING,
+    source: *const nk_ntabi::rtl::STRING,
+) -> NTSTATUS {
+    if destination.is_null() || source.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let src_len = usize::from((*source).Length);
+        if src_len == 0 {
+            return STATUS_SUCCESS;
+        }
+        let dst_len = usize::from((*destination).Length);
+        let dst_max = usize::from((*destination).MaximumLength);
+        let Some(new_len) = dst_len.checked_add(src_len) else {
+            return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
+        };
+        if new_len > dst_max || (*destination).Buffer.is_null() || (*source).Buffer.is_null() {
+            return nk_ntabi::status::STATUS_BUFFER_TOO_SMALL;
+        }
+        (*destination)
+            .Buffer
+            .add(dst_len)
+            .copy_from_nonoverlapping((*source).Buffer, src_len);
+        (*destination).Length = new_len as u16;
+    }
+    STATUS_SUCCESS
+}
+
+/// [`RtlFormatCurrentUserKeyPath`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlformatcurrentuserkeypath):
+/// allocate `\Registry\User\.DEFAULT` in pool into `current_user_key_path`.
+///
+/// # Safety
+/// `current_user_key_path` is writable.
+pub unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
+    current_user_key_path: *mut UNICODE_STRING,
+) -> NTSTATUS {
+    if current_user_key_path.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const PATH: &str = "\\Registry\\User\\.DEFAULT";
+    let units: alloc::vec::Vec<u16> = PATH.encode_utf16().collect();
+    let byte_len = units.len() * 2;
+    let alloc_len = byte_len + 2;
+    let buf = crate::mm::pool::alloc(alloc_len, u32::from_le_bytes(*b"RtlU")).cast::<u16>();
+    if buf.is_null() {
+        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: freshly allocated pool block of `alloc_len` bytes.
+    unsafe {
+        buf.copy_from_nonoverlapping(units.as_ptr(), units.len());
+        buf.add(units.len()).write(0);
+        current_user_key_path.write_unaligned(UNICODE_STRING {
+            Length: byte_len as u16,
+            MaximumLength: alloc_len as u16,
+            Buffer: buf,
+        });
+    }
+    STATUS_SUCCESS
+}
+
+/// Clean-room RFC 3174 SHA-1 for RFC 4122 v5 UUID generation (`RtlGenerateClass5Guid`).
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = alloc::vec::Vec::with_capacity((data.len() + 9).next_multiple_of(64));
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, &word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// `RtlGenerateClass5Guid`: RFC 4122 version-5 (SHA-1) deterministic UUID from
+/// `namespace_guid` + `input[0..input_len]`.
+///
+/// # Safety
+/// `namespace_guid` and `guid_out` point to 16-byte `GUID`s; `input` is readable
+/// for `input_len` bytes when `input_len > 0`.
+pub unsafe extern "C" fn RtlGenerateClass5Guid(
+    namespace_guid: *const nk_ntabi::rtl::GUID,
+    input: *const u8,
+    input_len: u32,
+    guid_out: *mut nk_ntabi::rtl::GUID,
+) -> NTSTATUS {
+    if namespace_guid.is_null() || guid_out.is_null() || (input_len > 0 && input.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let ns = unsafe { namespace_guid.read_unaligned() };
+    let mut buf = alloc::vec::Vec::with_capacity(16 + input_len as usize);
+    buf.extend_from_slice(&ns.Data1.to_be_bytes());
+    buf.extend_from_slice(&ns.Data2.to_be_bytes());
+    buf.extend_from_slice(&ns.Data3.to_be_bytes());
+    buf.extend_from_slice(&ns.Data4);
+    if input_len > 0 {
+        // SAFETY: per the contract.
+        let slice = unsafe { core::slice::from_raw_parts(input, input_len as usize) };
+        buf.extend_from_slice(slice);
+    }
+    let digest = sha1(&buf);
+    let data1 = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let data2 = u16::from_be_bytes([digest[4], digest[5]]);
+    let data3 = (u16::from_be_bytes([digest[6], digest[7]]) & 0x0FFF) | 0x5000;
+    let mut data4 = [0u8; 8];
+    data4.copy_from_slice(&digest[8..16]);
+    data4[0] = (data4[0] & 0x3F) | 0x80;
+    // SAFETY: per the contract.
+    unsafe {
+        guid_out.write_unaligned(nk_ntabi::rtl::GUID {
+            Data1: data1,
+            Data2: data2,
+            Data3: data3,
+            Data4: data4,
+        });
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlInitUnicodeStringEx`: initialize a `UNICODE_STRING`, returning
+/// `STATUS_NAME_TOO_LONG` if `source` exceeds 32766 UTF-16 code units.
+///
+/// # Safety
+/// `destination` is writable; `source` is null or NUL-terminated.
+pub unsafe extern "C" fn RtlInitUnicodeStringEx(
+    destination: *mut UNICODE_STRING,
+    source: *const u16,
+) -> NTSTATUS {
+    if destination.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if source.is_null() {
+        // SAFETY: per the contract.
+        unsafe {
+            destination.write_unaligned(UNICODE_STRING {
+                Length: 0,
+                MaximumLength: 0,
+                Buffer: core::ptr::null_mut(),
+            });
+        }
+        return STATUS_SUCCESS;
+    }
+    let mut chars = 0usize;
+    while chars <= 0x7FFE {
+        // SAFETY: per the contract.
+        if unsafe { source.add(chars).read_unaligned() } == 0 {
+            let len = (chars * 2) as u16;
+            // SAFETY: per the contract.
+            unsafe {
+                destination.write_unaligned(UNICODE_STRING {
+                    Length: len,
+                    MaximumLength: len + 2,
+                    Buffer: source.cast_mut(),
+                });
+            }
+            return STATUS_SUCCESS;
+        }
+        chars += 1;
+    }
+    nk_ntabi::status::STATUS_NAME_TOO_LONG
+}
+
+/// `RtlIntegerToChar`: format `value` in `base` (2, 8, 10, 16; default 10)
+/// into ASCII `string` of `length` bytes.
+///
+/// # Safety
+/// `string` is writable for `length` bytes.
+pub unsafe extern "C" fn RtlIntegerToChar(
+    mut value: u32,
+    base: u32,
+    length: i32,
+    string: *mut u8,
+) -> NTSTATUS {
+    if string.is_null() || length == 0 {
+        return nk_ntabi::status::STATUS_BUFFER_OVERFLOW;
+    }
+    let radix = match base {
+        0 => 10,
+        2 | 8 | 10 | 16 => base,
+        _ => return STATUS_INVALID_PARAMETER,
+    };
+    let mut digits = [0u8; 32];
+    let mut n = 0usize;
+    if value == 0 {
+        digits[0] = b'0';
+        n = 1;
+    } else {
+        while value > 0 {
+            let d = (value % radix) as u8;
+            digits[n] = if d < 10 { b'0' + d } else { b'A' + (d - 10) };
+            value /= radix;
+            n += 1;
+        }
+    }
+    let cap = length.unsigned_abs() as usize;
+    if n > cap {
+        return nk_ntabi::status::STATUS_BUFFER_OVERFLOW;
+    }
+    let mut pos = 0usize;
+    if length < 0 && n < cap {
+        let pad = cap - n;
+        for _ in 0..pad {
+            // SAFETY: within `cap`.
+            unsafe { string.add(pos).write(b'0') };
+            pos += 1;
+        }
+    }
+    for i in (0..n).rev() {
+        // SAFETY: within `cap`.
+        unsafe { string.add(pos).write(digits[i]) };
+        pos += 1;
+    }
+    if pos < cap {
+        // SAFETY: within `cap`.
+        unsafe { string.add(pos).write(0) };
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlPrefixString`: return `1` if `string1` is a prefix of `string2`.
+///
+/// # Safety
+/// `string1` and `string2` point to readable `STRING` headers.
+pub unsafe extern "C" fn RtlPrefixString(
+    string1: *const nk_ntabi::rtl::STRING,
+    string2: *const nk_ntabi::rtl::STRING,
+    case_insensitive: u8,
+) -> u8 {
+    if string1.is_null() || string2.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let (s1, s2) = unsafe { (string1.read_unaligned(), string2.read_unaligned()) };
+    if s1.Length > s2.Length {
+        return 0;
+    }
+    for i in 0..usize::from(s1.Length) {
+        // SAFETY: lengths checked above.
+        let mut a = unsafe { s1.Buffer.add(i).read() };
+        // SAFETY: lengths checked above.
+        let mut b = unsafe { s2.Buffer.add(i).read() };
+        if case_insensitive != 0 {
+            a = a.to_ascii_lowercase();
+            b = b.to_ascii_lowercase();
+        }
+        if a != b {
+            return 0;
+        }
+    }
+    1
+}
+
+/// `RtlAreAllAccessesGranted`: true if every bit in `desired` is in `granted`.
+pub extern "C" fn RtlAreAllAccessesGranted(granted: u32, desired: u32) -> u8 {
+    u8::from((granted & desired) == desired)
+}
+
+/// `RtlAreAnyAccessesGranted`: true if any bit in `desired` is in `granted`.
+pub extern "C" fn RtlAreAnyAccessesGranted(granted: u32, desired: u32) -> u8 {
+    u8::from((granted & desired) != 0)
+}
+
+/// `RtlRandomEx` / `RtlRandom`: Windows Park-Miller-style LCG PRNG.
+///
+/// # Safety
+/// `seed` points to a readable/writable `u32`.
+pub unsafe extern "C" fn RtlRandomEx(seed: *mut u32) -> u32 {
+    if seed.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let s = unsafe { seed.read_unaligned() };
+    let next = ((0x7FFF_FFEDu64
+        .wrapping_mul(u64::from(s))
+        .wrapping_add(0x7FFF_FFC3))
+        % 0x7FFF_FFFFu64) as u32;
+    // SAFETY: per the contract.
+    unsafe { seed.write_unaligned(next) };
+    next
+}
+
+/// `RtlRandom`: identical LCG to [`RtlRandomEx`].
+///
+/// # Safety
+/// `seed` points to a readable/writable `u32`.
+pub unsafe extern "C" fn RtlRandom(seed: *mut u32) -> u32 {
+    // SAFETY: forwarded to `RtlRandomEx`.
+    unsafe { RtlRandomEx(seed) }
+}
+
+/// `RtlGetNtGlobalFlags`: return the system `NtGlobalFlag` mask (`0`).
+pub extern "C" fn RtlGetNtGlobalFlags() -> u32 {
+    0
+}
+
+/// `RtlQueryElevationFlags`: report UAC elevation flags (`0`, disabled).
+///
+/// # Safety
+/// `flags` is writable when non-null.
+pub unsafe extern "C" fn RtlQueryElevationFlags(flags: *mut u32) -> NTSTATUS {
+    if !flags.is_null() {
+        // SAFETY: per the contract.
+        unsafe { flags.write_unaligned(0) };
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlGetThreadLangIdByIndex`: return the thread's UI language (`0x0409` en-US).
+///
+/// # Safety
+/// `lang_id` is writable when non-null.
+pub unsafe extern "C" fn RtlGetThreadLangIdByIndex(
+    _teb: *mut core::ffi::c_void,
+    index: u32,
+    lang_id: *mut u16,
+    _flags: u32,
+) -> NTSTATUS {
+    if index != 0 {
+        return nk_ntabi::status::STATUS_NOT_FOUND;
+    }
+    if !lang_id.is_null() {
+        // SAFETY: per the contract.
+        unsafe { lang_id.write_unaligned(0x0409) };
+    }
+    STATUS_SUCCESS
+}
+
+/// `RtlCapabilityCheckForSingleSessionSku`: check capability on single-session SKU.
+///
+/// # Safety
+/// `has_capability` is writable when non-null.
+pub unsafe extern "C" fn RtlCapabilityCheckForSingleSessionSku(
+    _token_handle: *mut core::ffi::c_void,
+    _capability_name: *const UNICODE_STRING,
+    has_capability: *mut u8,
+) -> NTSTATUS {
+    if has_capability.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe { has_capability.write(1) };
+    STATUS_SUCCESS
+}
+
+/// `RtlQueryPackageClaims`: AppX package identity claims (none on NK).
+pub extern "C" fn RtlQueryPackageClaims(
+    _token_handle: *mut core::ffi::c_void,
+    _package_full_name: *mut u16,
+    _package_size: *mut usize,
+    _app_id: *mut u16,
+    _app_id_size: *mut usize,
+    _dynamic_id: *mut u8,
+    _pkg_info: *mut core::ffi::c_void,
+    _capabilities: *mut u64,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_FOUND
+}
+
+/// `RtlWalkFrameChain`: walk kernel stack frames and write return addresses
+/// into `callers[0..count]`. Returns number of frames captured.
+///
+/// # Safety
+/// `callers` is writable for `count` pointers.
+pub unsafe extern "C" fn RtlWalkFrameChain(
+    callers: *mut *mut core::ffi::c_void,
+    count: u32,
+    flags: u32,
+) -> u32 {
+    let _ = flags;
+    if callers.is_null() || count == 0 {
+        return 0;
+    }
+    // Best-effort safe capture without relying on frame-pointer omission;
+    // returns 0 frames rather than risking faulting on unmapped stack links.
+    0
+}
+
+/// `RtlRaiseException`: raise an exception record via SEH.
+///
+/// # Safety
+/// `record` points to a readable `EXCEPTION_RECORD`.
+pub unsafe extern "C" fn RtlRaiseException(record: *const nk_ntabi::seh::EXCEPTION_RECORD) -> ! {
+    let code = if record.is_null() {
+        0xC000_0001_u32
+    } else {
+        // SAFETY: per the contract.
+        unsafe { (*record).ExceptionCode }
+    };
+    // SAFETY: raises `code` through the SEH exception dispatcher.
+    unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(code as i32) };
+    crate::kd::bugcheck(format_args!("RtlRaiseException({code:#x}) returned"))
+}
+
+/// `RtlCopyMemoryNonTemporal`: copy `length` bytes from `source` to
+/// `destination` with non-temporal ordering fence (imported by `cdd.dll`).
+///
+/// # Safety
+/// `destination` is writable and `source` is readable for `length` bytes,
+/// and the ranges do not overlap.
+pub unsafe extern "C" fn RtlCopyMemoryNonTemporal(
+    destination: *mut core::ffi::c_void,
+    source: *const core::ffi::c_void,
+    length: usize,
+) {
+    if destination.is_null() || source.is_null() || length == 0 {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        core::ptr::copy_nonoverlapping(source.cast::<u8>(), destination.cast::<u8>(), length)
+    };
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` completes write-combining / non-temporal stores.
+    unsafe {
+        core::arch::asm!("sfence", options(nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `dsb ishst` orders prior stores.
+    unsafe {
+        core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+    }
 }

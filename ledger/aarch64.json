@@ -3351,10 +3351,10 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
   "total": 471,
-  "implemented": 171,
-  "partial": 63,
+  "implemented": 193,
+  "partial": 74,
   "traps": 0,
-  "missing": 237,
+  "missing": 204,
   "registered": [
    {
     "number": 0,
@@ -3375,6 +3375,11 @@
     "number": 4,
     "name": "NtWaitForSingleObject",
     "state": "partial"
+   },
+   {
+    "number": 5,
+    "name": "NtCallbackReturn",
+    "state": "implemented"
    },
    {
     "number": 6,
@@ -3404,6 +3409,11 @@
    {
     "number": 11,
     "name": "NtReplyWaitReceivePort",
+    "state": "implemented"
+   },
+   {
+    "number": 12,
+    "name": "NtReplyPort",
     "state": "implemented"
    },
    {
@@ -3439,6 +3449,11 @@
    {
     "number": 19,
     "name": "NtEnumerateValueKey",
+    "state": "implemented"
+   },
+   {
+    "number": 20,
+    "name": "NtFindAtom",
     "state": "implemented"
    },
    {
@@ -3682,6 +3697,11 @@
     "state": "partial"
    },
    {
+    "number": 79,
+    "name": "NtIsProcessInJob",
+    "state": "implemented"
+   },
+   {
     "number": 80,
     "name": "NtProtectVirtualMemory",
     "state": "implemented"
@@ -3762,6 +3782,11 @@
     "state": "partial"
    },
    {
+    "number": 105,
+    "name": "NtAddAtomEx",
+    "state": "implemented"
+   },
+   {
     "number": 111,
     "name": "NtAlertThread",
     "state": "implemented"
@@ -3774,6 +3799,16 @@
    {
     "number": 113,
     "name": "NtAllocateLocallyUniqueId",
+    "state": "implemented"
+   },
+   {
+    "number": 114,
+    "name": "NtAllocateReserveObject",
+    "state": "implemented"
+   },
+   {
+    "number": 117,
+    "name": "NtAllocateUuids",
     "state": "implemented"
    },
    {
@@ -3927,6 +3962,16 @@
     "state": "implemented"
    },
    {
+    "number": 155,
+    "name": "NtCompareObjects",
+    "state": "implemented"
+   },
+   {
+    "number": 156,
+    "name": "NtCompareSigningLevels",
+    "state": "implemented"
+   },
+   {
     "number": 157,
     "name": "NtCompareTokens",
     "state": "implemented"
@@ -3950,6 +3995,16 @@
     "number": 166,
     "name": "NtCreateDirectoryObject",
     "state": "partial"
+   },
+   {
+    "number": 167,
+    "name": "NtCreateDirectoryObjectEx",
+    "state": "implemented"
+   },
+   {
+    "number": 171,
+    "name": "NtCreateIRTimer",
+    "state": "implemented"
    },
    {
     "number": 172,
@@ -3980,6 +4035,11 @@
     "number": 183,
     "name": "NtCreatePort",
     "state": "implemented"
+   },
+   {
+    "number": 190,
+    "name": "NtCreateSectionEx",
+    "state": "partial"
    },
    {
     "number": 191,
@@ -4017,6 +4077,11 @@
     "state": "implemented"
    },
    {
+    "number": 202,
+    "name": "NtCreateWaitablePort",
+    "state": "implemented"
+   },
+   {
     "number": 203,
     "name": "NtCreateWnfStateName",
     "state": "implemented"
@@ -4025,6 +4090,11 @@
     "number": 204,
     "name": "NtCreateWorkerFactory",
     "state": "partial"
+   },
+   {
+    "number": 207,
+    "name": "NtDeleteAtom",
+    "state": "implemented"
    },
    {
     "number": 210,
@@ -4062,6 +4132,11 @@
     "state": "implemented"
    },
    {
+    "number": 228,
+    "name": "NtFilterToken",
+    "state": "partial"
+   },
+   {
     "number": 230,
     "name": "NtFlushBuffersFileEx",
     "state": "partial"
@@ -4077,8 +4152,18 @@
     "state": "implemented"
    },
    {
+    "number": 234,
+    "name": "NtFlushProcessWriteBuffers",
+    "state": "implemented"
+   },
+   {
     "number": 235,
     "name": "NtFlushVirtualMemory",
+    "state": "partial"
+   },
+   {
+    "number": 240,
+    "name": "NtGetCachedSigningLevel",
     "state": "partial"
    },
    {
@@ -4152,6 +4237,11 @@
     "state": "implemented"
    },
    {
+    "number": 269,
+    "name": "NtLockVirtualMemory",
+    "state": "partial"
+   },
+   {
     "number": 270,
     "name": "NtMakePermanentObject",
     "state": "implemented"
@@ -4164,6 +4254,11 @@
    {
     "number": 273,
     "name": "NtManagePartition",
+    "state": "partial"
+   },
+   {
+    "number": 276,
+    "name": "NtMapViewOfSectionEx",
     "state": "partial"
    },
    {
@@ -4190,6 +4285,11 @@
     "number": 292,
     "name": "NtOpenMutant",
     "state": "implemented"
+   },
+   {
+    "number": 294,
+    "name": "NtOpenPartition",
+    "state": "partial"
    },
    {
     "number": 296,
@@ -4227,6 +4327,16 @@
     "state": "partial"
    },
    {
+    "number": 311,
+    "name": "NtPrivilegeCheck",
+    "state": "implemented"
+   },
+   {
+    "number": 317,
+    "name": "NtPulseEvent",
+    "state": "implemented"
+   },
+   {
     "number": 321,
     "name": "NtQueryDebugFilterState",
     "state": "implemented"
@@ -4244,6 +4354,11 @@
    {
     "number": 326,
     "name": "NtQueryFullAttributesFile",
+    "state": "implemented"
+   },
+   {
+    "number": 327,
+    "name": "NtQueryInformationAtom",
     "state": "implemented"
    },
    {
@@ -4277,6 +4392,11 @@
     "state": "implemented"
    },
    {
+    "number": 341,
+    "name": "NtQueryMutant",
+    "state": "implemented"
+   },
+   {
     "number": 346,
     "name": "NtQuerySecurityAttributesToken",
     "state": "partial"
@@ -4295,6 +4415,11 @@
     "number": 353,
     "name": "NtQuerySystemInformationEx",
     "state": "partial"
+   },
+   {
+    "number": 354,
+    "name": "NtQueryTimerResolution",
+    "state": "implemented"
    },
    {
     "number": 355,
@@ -4324,7 +4449,7 @@
    {
     "number": 365,
     "name": "NtRegisterThreadTerminatePort",
-    "state": "implemented"
+    "state": "partial"
    },
    {
     "number": 367,
@@ -4352,13 +4477,38 @@
     "state": "implemented"
    },
    {
+    "number": 389,
+    "name": "NtSecureConnectPort",
+    "state": "implemented"
+   },
+   {
     "number": 390,
     "name": "NtSerializeBoot",
     "state": "implemented"
    },
    {
+    "number": 393,
+    "name": "NtSetCachedSigningLevel",
+    "state": "partial"
+   },
+   {
     "number": 397,
     "name": "NtSetDefaultHardErrorPort",
+    "state": "partial"
+   },
+   {
+    "number": 398,
+    "name": "NtSetDefaultLocale",
+    "state": "implemented"
+   },
+   {
+    "number": 399,
+    "name": "NtSetDefaultUILanguage",
+    "state": "implemented"
+   },
+   {
+    "number": 404,
+    "name": "NtSetIRTimer",
     "state": "implemented"
    },
    {
@@ -4369,7 +4519,7 @@
    {
     "number": 408,
     "name": "NtSetInformationKey",
-    "state": "implemented"
+    "state": "partial"
    },
    {
     "number": 411,
@@ -4422,6 +4572,11 @@
     "state": "partial"
    },
    {
+    "number": 432,
+    "name": "NtSetTimerResolution",
+    "state": "implemented"
+   },
+   {
     "number": 435,
     "name": "NtSetWnfProcessNotificationEvent",
     "state": "partial"
@@ -4435,6 +4590,11 @@
     "number": 437,
     "name": "NtShutdownWorkerFactory",
     "state": "partial"
+   },
+   {
+    "number": 438,
+    "name": "NtSignalAndWaitForSingleObject",
+    "state": "implemented"
    },
    {
     "number": 442,
@@ -4490,6 +4650,11 @@
     "number": 458,
     "name": "NtUnlockFile",
     "state": "implemented"
+   },
+   {
+    "number": 459,
+    "name": "NtUnlockVirtualMemory",
+    "state": "partial"
    },
    {
     "number": 460,

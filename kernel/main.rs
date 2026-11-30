@@ -61,6 +61,7 @@ unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
         );
     }
     arch::mm_init(info);
+    ex::bootgfx::init(info);
     if let Err(why) = mm::init(info) {
         test::abort("mm.init", format_args!("{why}"));
     }
@@ -126,6 +127,7 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     if let Err(why) = ob::init() {
         test::abort("ob", format_args!("{why}"));
     }
+    mm::view::init_physical_memory_section();
     if let Err(why) = ex::callback::init() {
         test::abort("ex.callback", format_args!("{why}"));
     }

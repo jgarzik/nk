@@ -288,6 +288,55 @@ unsafe extern "C" fn nk_sprintf_s(args: *const u64) -> i32 {
     }
 }
 
+/// [`vsprintf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/vsprintf-s-vsprintf-s-l-vswprintf-s-vswprintf-s-l):
+/// `va_list` counterpart of `sprintf_s`.
+///
+/// # Safety
+/// `buffer` is writable for `size` bytes; `format_string` is NUL-terminated;
+/// `args` holds the format arguments.
+pub unsafe extern "C" fn vsprintf_s(
+    buffer: *mut u8,
+    size: usize,
+    format_string: *const u8,
+    args: *const u64,
+) -> i32 {
+    if buffer.is_null() || size == 0 {
+        return -1;
+    }
+    if format_string.is_null() {
+        // SAFETY: `buffer` has at least 1 writable byte.
+        unsafe { buffer.write(0) };
+        return -1;
+    }
+    // SAFETY: per the contract.
+    match unsafe { _vsnprintf(buffer, size, format_string, args) } {
+        written if written >= 0 && (written as usize) < size => written,
+        _ => {
+            // SAFETY: `buffer` has at least 1 writable byte.
+            unsafe { buffer.write(0) };
+            -1
+        }
+    }
+}
+
+/// [`vDbgPrintEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-vdbgprintex):
+/// `va_list` counterpart of `DbgPrintEx`.
+///
+/// # Safety
+/// `format_string` is NUL-terminated; `args` holds the format arguments.
+pub unsafe extern "C" fn vDbgPrintEx(
+    component: u32,
+    level: u32,
+    format_string: *const u8,
+    args: *const u64,
+) -> NTSTATUS {
+    if debug_filter_passes(component, level) && !format_string.is_null() {
+        // SAFETY: per the contract.
+        unsafe { debug_message(core::ptr::null(), format_string, args) };
+    }
+    STATUS_SUCCESS
+}
+
 /// The secure C runtime's rule for printing into a buffer of `size`
 /// characters at most `count` of them (`_snwprintf_s`, `_vsnprintf_s`):
 /// with `_TRUNCATE`, as much as fits and -1 if that was not all; with a

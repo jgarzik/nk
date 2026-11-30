@@ -9,6 +9,7 @@ const fn err(v: u32) -> NTSTATUS {
 }
 
 pub const STATUS_SUCCESS: NTSTATUS = 0;
+pub const STATUS_ABANDONED_WAIT_0: NTSTATUS = 0x80;
 pub const STATUS_ALERTED: NTSTATUS = 0x101;
 pub const STATUS_TIMEOUT: NTSTATUS = 0x102;
 /// A mirrored volume served the read from its other copy.
@@ -176,6 +177,10 @@ pub const STATUS_THREAD_IS_TERMINATING: NTSTATUS = err(0xC000_004B);
 pub const STATUS_SHUTDOWN_IN_PROGRESS: NTSTATUS = err(0xC000_02FE);
 /// A user-mode APC was delivered while waiting alertably.
 pub const STATUS_USER_APC: NTSTATUS = 0x0000_00C0;
+/// Process is already converted to a Win32 GUI process (informational success).
+pub const STATUS_ALREADY_WIN32: NTSTATUS = 0x4000_001B;
+/// `NtCallbackReturn` was called when no kernel-to-user callback is active.
+pub const STATUS_NO_CALLBACK_ACTIVE: NTSTATUS = err(0xC000_0258);
 
 #[cfg(test)]
 mod tests {

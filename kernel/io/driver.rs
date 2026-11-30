@@ -80,6 +80,180 @@ pub fn running(name: &str) -> Option<*mut DRIVER_OBJECT> {
         .map(|r| r.object)
 }
 
+/// Load a demand-started driver service (e.g. `condrv.sys` via
+/// `NtSetSystemInformation(132 /* SystemConsoleInformation */)`).
+pub fn load_demand_service(service_name: &str, path: &str) -> NTSTATUS {
+    if running(service_name).is_some() {
+        return STATUS_SUCCESS;
+    }
+    let leaf = path.rsplit('\\').next().unwrap_or(path);
+    if leaf.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let bytes = if let Some(boot_data) = ldr::boot_file(leaf) {
+        alloc::borrow::Cow::Borrowed(boot_data)
+    } else {
+        match crate::ps::sysdll::read_file_bytes(path) {
+            Ok(data) => alloc::borrow::Cow::Owned(data),
+            Err(st) => return st,
+        }
+    };
+    match load(service_name, leaf, &bytes, false) {
+        Ok(_) => STATUS_SUCCESS,
+        Err(DriverError::EntryFailed(st)) => st,
+        Err(DriverError::Name(st)) => st,
+        Err(DriverError::NoMemory) => STATUS_INSUFFICIENT_RESOURCES,
+        Err(DriverError::Load(e)) => {
+            kprintln!("io: load_demand_service({service_name}, {path}) failed: {e:?}");
+            STATUS_PROCEDURE_NOT_FOUND
+        }
+    }
+}
+
+/// Extended kernel service images loaded via `NtSetSystemInformation(38)`
+/// (`win32k.sys`), kept alive with an unnamed `DRIVER_OBJECT` so `win32kbase`
+/// can register `\Driver\Win32k` itself via `IoCreateDriver`.
+struct ExtendedService {
+    leaf: alloc::string::String,
+    image: Image,
+    object: *mut DRIVER_OBJECT,
+    _reg_path: Vec<u16>,
+}
+
+// SAFETY: pointers are live kernel `DRIVER_OBJECT` + `Image` owned by this table.
+unsafe impl Send for ExtendedService {}
+
+static EXTENDED_SERVICES: SpinLock<Vec<ExtendedService>> = SpinLock::new(Rank::Drivers, Vec::new());
+
+/// Load a kernel subsystem driver for `NtSetSystemInformation(38 /* SystemExtendServiceTableInformation */)`,
+/// or re-invoke its `DriverEntry` in the caller's session context if it is
+/// already loaded (as Windows does when `smss.exe` initializes Session 1+ with
+/// `\SystemRoot\System32\win32k.sys`).
+pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
+    let leaf = path.rsplit('\\').next().unwrap_or(path);
+    if leaf.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let stem = leaf.rsplit_once('.').map(|(head, _)| head).unwrap_or(leaf);
+    if stem.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // If already loaded (e.g. Session 1+ `smss.exe`), map the session-space
+    // image with fresh per-session writable pages into the caller's session
+    // PDPT before invoking its `DriverEntry` in the caller's session context.
+    let existing = {
+        let list = EXTENDED_SERVICES.lock();
+        list.iter()
+            .find(|e| e.leaf.eq_ignore_ascii_case(leaf))
+            .map(|e| (e.object, e.image.entry))
+    };
+    if let Some((obj, entry_addr)) = existing {
+        let already_mapped = match ldr::load_session(leaf, &[]) {
+            Ok((_, already)) => already,
+            Err(e) => {
+                kprintln!(
+                    "io: SystemExtendServiceTableInformation({path}) session map failed: {e:?}"
+                );
+                return e.status();
+            }
+        };
+        let mut reg_path = wide(
+            "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\",
+            stem,
+        );
+        let mut reg = counted(&mut reg_path);
+        // SAFETY: `entry_addr` is the loaded PE's `DriverEntry`; `obj` is live.
+        let entry: DRIVER_INITIALIZE = unsafe { core::mem::transmute(entry_addr) };
+        // SAFETY: per `DriverEntry` contract.
+        let status = unsafe { entry(obj, &raw mut reg) };
+        if !nt_success(status) && !already_mapped {
+            let sess = crate::ps::session::current_session();
+            if !sess.is_null() {
+                // SAFETY: `sess` is a live permanent `Session` record.
+                let (sid, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
+                ldr::unmap_session_image(leaf, sid, pdpt);
+            }
+        }
+        return status;
+    }
+
+    let Some(bytes) = ldr::read_system_image_bytes(path) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+
+    let (image, _) = match ldr::load_session(leaf, &bytes) {
+        Ok(img) => img,
+        Err(e) => {
+            kprintln!("io: SystemExtendServiceTableInformation({path}) load failed: {e:?}");
+            return STATUS_PROCEDURE_NOT_FOUND;
+        }
+    };
+
+    // Allocate an UNNAMED `DRIVER_OBJECT` (NOT inserted under `\Driver\<stem>`),
+    // matching Windows `MmLoadSystemImage` for class 38 so `win32kbase.sys` can
+    // create `\Driver\Win32k` itself via `IoCreateDriver`.
+    let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
+    let Some(body) = ob::object::create(&ob::object::DRIVER_TYPE, size) else {
+        if image.shared {
+            let sess = crate::ps::session::current_session();
+            if !sess.is_null() {
+                // SAFETY: `sess` is a live permanent `Session` record.
+                let (sid, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
+                ldr::unmap_session_image(leaf, sid, pdpt);
+            }
+        } else {
+            ldr::unload(&image);
+        }
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let object = body.cast::<DRIVER_OBJECT>();
+    let mut reg_path = wide(
+        "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\",
+        stem,
+    );
+    let mut reg = counted(&mut reg_path);
+    // SAFETY: `image.entry` is the PE entry point; `object` is freshly allocated.
+    let entry: DRIVER_INITIALIZE = unsafe { core::mem::transmute(image.entry) };
+    // SAFETY: fresh zeroed `DRIVER_OBJECT` + `DRIVER_EXTENSION`.
+    unsafe {
+        let extension = object.add(1).cast::<DRIVER_EXTENSION>();
+        (*extension).DriverObject = object;
+        (*object).Type = IO_TYPE_DRIVER;
+        (*object).Size = size_of::<DRIVER_OBJECT>() as i16;
+        (*object).DriverExtension = extension;
+        (*object).DriverStart = core::ptr::with_exposed_provenance_mut(image.base as usize);
+        (*object).DriverSize = image.size as u32;
+        (*object).DriverInit = Some(entry);
+        (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+    }
+
+    // SAFETY: calling `win32k!DriverEntry(object, &reg)`.
+    let status = unsafe { entry(object, &raw mut reg) };
+    if nt_success(status) {
+        EXTENDED_SERVICES.lock().push(ExtendedService {
+            leaf: alloc::string::String::from(leaf),
+            image,
+            object,
+            _reg_path: reg_path,
+        });
+    } else {
+        // SAFETY: creator's reference on failure.
+        unsafe { ob::object::dereference(body) };
+        if image.shared {
+            let sess = crate::ps::session::current_session();
+            if !sess.is_null() {
+                // SAFETY: `sess` is a live permanent `Session` record.
+                let (sid, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
+                ldr::unmap_session_image(leaf, sid, pdpt);
+            }
+        } else {
+            ldr::unload(&image);
+        }
+    }
+    status
+}
+
 /// Pin `driver` for an installed `IoSetCompletionRoutineEx` so [`unload`] waits
 /// for the completion trampoline to finish before unmapping its image.
 pub(super) fn pin_completion(driver: *mut DRIVER_OBJECT) -> bool {
@@ -304,6 +478,99 @@ pub fn builtin_in(
         active_completions: 0,
     });
     Ok(object)
+}
+
+/// Monotonic counter for anonymous `IoCreateDriver` names (`\Driver\00000001`).
+static ANON_DRIVER_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// [`IoCreateDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/):
+/// create a driver object (named `driver_name` or an anonymous `\Driver\<id>`)
+/// and invoke `initialization_function(driver_object, null)`.
+///
+/// # Safety
+/// `driver_name` is null or a readable `UNICODE_STRING`; `initialization_function`
+/// is a valid `DRIVER_INITIALIZE` function pointer.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoCreateDriver(
+    driver_name: *const UNICODE_STRING,
+    initialization_function: Option<DRIVER_INITIALIZE>,
+) -> NTSTATUS {
+    let Some(init_fn) = initialization_function else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let name_str = if !driver_name.is_null() {
+        // SAFETY: per the contract.
+        let units = unsafe { crate::rtl::copy_unicode(driver_name) };
+        alloc::string::String::from_utf16_lossy(&units)
+    } else {
+        let id = ANON_DRIVER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        alloc::format!("\\Driver\\{id:08X}")
+    };
+    let (prefix, leaf) = if let Some(rest) = name_str.strip_prefix("\\Driver\\") {
+        ("\\Driver\\", rest)
+    } else if let Some(pos) = name_str.rfind('\\') {
+        (&name_str[..=pos], &name_str[pos + 1..])
+    } else {
+        ("\\Driver\\", name_str.as_str())
+    };
+    let mut wide_name = wide(prefix, leaf);
+    let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
+    let path = &wide_name[..wide_name.len() - 1];
+    let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
+    else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let object = body.cast::<DRIVER_OBJECT>();
+    // SAFETY: newly created named `DRIVER_TYPE` object.
+    let named = unsafe { ob::insert(path, body) };
+    if !nt_success(named) {
+        // SAFETY: creator's sole reference.
+        unsafe { ob::object::dereference(body) };
+        return named;
+    }
+    // SAFETY: fresh zeroed `DRIVER_OBJECT` + `DRIVER_EXTENSION`.
+    unsafe {
+        let extension = object.add(1).cast::<DRIVER_EXTENSION>();
+        (*extension).DriverObject = object;
+        (*extension).ServiceKeyName = counted(&mut wide_name[prefix.len()..]);
+        (*object).Type = IO_TYPE_DRIVER;
+        (*object).Size = size_of::<DRIVER_OBJECT>() as i16;
+        (*object).DriverExtension = extension;
+        (*object).DriverInit = Some(init_fn);
+        (*object).DriverName = counted(&mut wide_name);
+        (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+    }
+    {
+        let mut drivers = DRIVERS.lock();
+        drivers.push(Record {
+            object,
+            image: None,
+            _driver_name: wide_name,
+            _registry_path: Vec::new(),
+            ready: false,
+            unloading: false,
+            active_completions: 0,
+        });
+    }
+    // SAFETY: invoking caller-provided `InitializationFunction(object, null)`.
+    let status = unsafe { init_fn(object, core::ptr::null_mut()) };
+    if nt_success(status) {
+        let mut drivers = DRIVERS.lock();
+        if let Some(rec) = drivers.iter_mut().find(|r| r.object == object) {
+            rec.ready = true;
+        }
+    } else {
+        let mut drivers = DRIVERS.lock();
+        if let Some(pos) = drivers.iter().position(|r| r.object == object) {
+            drivers.swap_remove(pos);
+        }
+        drop(drivers);
+        // SAFETY: `body` was inserted into the namespace above.
+        unsafe { ob::remove(body) };
+        // SAFETY: balances creator's reference.
+        unsafe { ob::object::dereference(body) };
+    }
+    status
 }
 
 /// Take a driver made by [`builtin`] away again. Its devices are gone:

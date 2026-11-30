@@ -380,6 +380,14 @@ pub unsafe fn create_process_with_params(
     }?;
     let proc_body = proc_ref.body();
 
+    // Assign the process to its session (`EPROCESS.Session`, per-session PDPT
+    // in PML4 slot 498, and primary token session ID).
+    // SAFETY: `proc_body` is a live `EPROCESS`.
+    let st = unsafe { super::session::set_process_session(proc_body, session_id) };
+    if !nt_success(st) {
+        return Err(st);
+    }
+
     // SAFETY: `proc_body` is a live non-System `EPROCESS`.
     let space = unsafe { super::process::address_space(proc_body) }.ok_or(STATUS_UNSUCCESSFUL)?;
     // SAFETY: `exe_sec` is a live `SEC_IMAGE` section.
@@ -942,6 +950,8 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     if proc_ptr.is_null() || proc_ptr == super::process::system() {
         return;
     }
+    // SAFETY: `me` is the exiting running thread.
+    unsafe { super::win32::on_thread_exit(me.cast()) };
     crate::alpc::notify_thread_terminated(me.addr());
     super::notify::dispatch_thread(pid, tid, false);
     // SAFETY: `proc_ptr` is kept alive by `me`'s process reference.
@@ -957,10 +967,26 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
         (*slot).fetch_sub(1, Ordering::AcqRel);
     }
     if prev == 1 {
-        // Last thread of the process exited: record exit status if still pending and signal process.
+        // Last thread of the process exited: run Win32 process teardown callout
+        // before signalling the process object.
+        // SAFETY: `proc_ptr` is live.
+        unsafe { super::win32::on_process_exit(proc_ptr) };
+        // Record exit status if still pending and signal process.
         // SAFETY: `proc_ptr` is live.
         unsafe { mark_process_terminated(proc_ptr, exit_status) };
     }
+}
+
+/// Create a Session-0 user process with `ntdll.dll`, `PEB`, and `ApiSetMap`
+/// mapped, without starting an initial thread.
+pub fn create_suspended_process(
+    info: &BootInfo,
+    image_path: &str,
+    cmd_line: &str,
+) -> Result<ObRef, NTSTATUS> {
+    sysdll::ensure_system_root(info)?;
+    // SAFETY: `system()` is always live.
+    unsafe { create_process(image_path, cmd_line, super::process::system(), false) }
 }
 
 /// Bootstrap the first user-mode process (`image_path`, `cmd_line`) after

@@ -75,6 +75,13 @@ const ACPI_20_TABLE: Guid = Guid(
     0x11D3,
     [0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81],
 );
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID`.
+const GRAPHICS_OUTPUT: Guid = Guid(
+    0x9042A9DE,
+    0x23DC,
+    0x4A38,
+    [0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A],
+);
 
 #[repr(C)]
 struct TableHeader {
@@ -602,6 +609,98 @@ impl File {
         }
         nk_bootinfo::directory_entry(bytes, name)
     }
+}
+
+/// `EFI_PIXEL_BITMASK`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PixelBitmask {
+    red: u32,
+    green: u32,
+    blue: u32,
+    reserved: u32,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_MODE_INFORMATION`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GopModeInfo {
+    version: u32,
+    horizontal_resolution: u32,
+    vertical_resolution: u32,
+    pixel_format: u32,
+    pixel_info: PixelBitmask,
+    pixels_per_scan_line: u32,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE`.
+#[repr(C)]
+struct GopMode {
+    max_mode: u32,
+    mode: u32,
+    info: *const GopModeInfo,
+    size_of_info: usize,
+    framebuffer_base: u64,
+    framebuffer_size: usize,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL`.
+#[repr(C)]
+struct GraphicsOutput {
+    query_mode: usize,
+    set_mode: usize,
+    blt: usize,
+    mode: *const GopMode,
+}
+
+/// Query the active UEFI Graphics Output Protocol linear framebuffer before
+/// `ExitBootServices`. Returns `None` on headless systems, BLT-only modes, or
+/// unsupported pixel formats.
+pub fn find_framebuffer() -> Option<nk_bootinfo::Framebuffer> {
+    let mut proto: *mut c_void = core::ptr::null_mut();
+    // SAFETY: `GRAPHICS_OUTPUT` is a valid protocol GUID; `proto` is writable.
+    let s =
+        unsafe { (bs().locate_protocol)(&GRAPHICS_OUTPUT, core::ptr::null_mut(), &raw mut proto) };
+    if s != SUCCESS || proto.is_null() {
+        return None;
+    }
+    // SAFETY: `proto` points to firmware's live `EFI_GRAPHICS_OUTPUT_PROTOCOL`.
+    let gop = unsafe { &*proto.cast::<GraphicsOutput>() };
+    if gop.mode.is_null() {
+        return None;
+    }
+    // SAFETY: `gop.mode` is non-null per check above.
+    let mode = unsafe { &*gop.mode };
+    if mode.info.is_null() {
+        return None;
+    }
+    // SAFETY: `mode.info` is non-null per check above.
+    let info = unsafe { *mode.info };
+    let format = match info.pixel_format {
+        0 => nk_bootinfo::Framebuffer::PIXEL_FORMAT_RGBX,
+        1 => nk_bootinfo::Framebuffer::PIXEL_FORMAT_BGRX,
+        2 => {
+            // `PixelBitMask`: accept 32-bpp BGRX or RGBX masks only.
+            let m = info.pixel_info;
+            if m.red == 0x00FF_0000 && m.green == 0x0000_FF00 && m.blue == 0x0000_00FF {
+                nk_bootinfo::Framebuffer::PIXEL_FORMAT_BGRX
+            } else if m.red == 0x0000_00FF && m.green == 0x0000_FF00 && m.blue == 0x00FF_0000 {
+                nk_bootinfo::Framebuffer::PIXEL_FORMAT_RGBX
+            } else {
+                return None;
+            }
+        }
+        // `PixelBltOnly` (3) or unknown: no linear framebuffer.
+        _ => return None,
+    };
+    nk_bootinfo::Framebuffer::validate(
+        mode.framebuffer_base,
+        mode.framebuffer_size as u64,
+        info.horizontal_resolution,
+        info.vertical_resolution,
+        info.pixels_per_scan_line,
+        format,
+    )
 }
 
 impl Drop for File {

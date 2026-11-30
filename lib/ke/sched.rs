@@ -94,6 +94,49 @@ pub const fn priority_to_set(base: u8, new: u8) -> Option<u8> {
     }
 }
 
+/// Dynamic priority boost applied when a thread is woken by I/O completion,
+/// event signaling, or APC queueing (`IofCompleteRequest`, `KeSetEvent`,
+/// `KeInsertQueueApc`).
+///
+/// Only dynamic-class threads (`1 <= base < 16`, `current < 16`) with a
+/// positive `increment` are boosted, clamped to `15` (the top of the dynamic
+/// band) and never lowering `current`. Returns `Some((new_priority,
+/// new_decrement))` when priority rises.
+pub const fn boost_priority(base: u8, current: u8, increment: i8) -> Option<(u8, u8)> {
+    if increment <= 0 || base == 0 || base >= 16 || current >= 16 {
+        return None;
+    }
+    let boosted = base.saturating_add(increment as u8);
+    let target = if boosted > 15 { 15 } else { boosted };
+    if target > current {
+        Some((target, target - base))
+    } else {
+        None
+    }
+}
+
+/// Decay a thread's dynamic priority boost by one level on quantum expiry.
+///
+/// Returns `Some((new_priority, new_decrement))` when priority or decrement
+/// changes, or `None` when no boost is active.
+pub const fn decay_priority(base: u8, current: u8, decrement: u8) -> Option<(u8, u8)> {
+    if decrement == 0 {
+        return None;
+    }
+    if base >= 16 || current <= base {
+        return Some((current, 0));
+    }
+    let next = current - 1;
+    let next_dec = if next <= base {
+        0
+    } else {
+        let dec = decrement.saturating_sub(1);
+        let diff = next - base;
+        if dec < diff { dec } else { diff }
+    };
+    Some((next, next_dec))
+}
+
 /// The affinity
 /// [`KeSetSystemGroupAffinityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetsystemgroupaffinitythread)
 /// gives the calling thread for a `GROUP_AFFINITY` of `mask`, `group`
@@ -449,5 +492,30 @@ mod tests {
                 assert_eq!(seen.count_ones() as usize, processors - 1);
             }
         }
+    }
+
+    #[test]
+    fn boost_and_decay_follow_windows_dynamic_band() {
+        // Dynamic thread at base 8 boosted by IO_DISK_INCREMENT (1) -> 9, dec 1.
+        assert_eq!(boost_priority(8, 8, 1), Some((9, 1)));
+        // Larger boost IO_KEYBOARD_INCREMENT (6) -> 14, dec 6.
+        assert_eq!(boost_priority(8, 8, 6), Some((14, 6)));
+        // Clamped to 15 (top of dynamic band).
+        assert_eq!(boost_priority(12, 12, 8), Some((15, 3)));
+        // Never lowers an already higher priority.
+        assert_eq!(boost_priority(8, 14, 2), None);
+        // Zero/negative increment, base 0, or real-time (>=16) never boost.
+        assert_eq!(boost_priority(8, 8, 0), None);
+        assert_eq!(boost_priority(8, 8, -1), None);
+        assert_eq!(boost_priority(0, 0, 2), None);
+        assert_eq!(boost_priority(16, 16, 2), None);
+        assert_eq!(boost_priority(8, 16, 2), None);
+
+        // Quantum-end decay steps down by 1 back to base.
+        assert_eq!(decay_priority(8, 10, 2), Some((9, 1)));
+        assert_eq!(decay_priority(8, 9, 1), Some((8, 0)));
+        assert_eq!(decay_priority(8, 8, 0), None);
+        // If current already <= base, clears stale decrement without lowering.
+        assert_eq!(decay_priority(10, 10, 2), Some((10, 0)));
     }
 }

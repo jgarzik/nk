@@ -1,3 +1,5 @@
 user.stub ok
 user.vm ok
 user.section ok
+user.session ok
+user.callback ok

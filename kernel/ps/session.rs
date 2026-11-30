@@ -1,18 +1,28 @@
-//! Process session tracking (`MM_SESSION_SPACE` layout subset).
+//! Process session tracking (`MM_SESSION_SPACE` layout subset) and active
+//! console session identity.
 //!
 //! Each session gets a permanent `Session` record whose `session_id` lives at
 //! offset 8 (matching Windows 10 `_MM_SESSION_SPACE.SessionId`). `EPROCESS.Session`
 //! points to the process's `Session` record (null for the System process).
+//!
+//! On x86-64, each session owns a dedicated PDPT frame installed into PML4 slot
+//! 498 (`0xFFFF_F900_0000_0000..0xFFFF_F980_0000_0000`) of every member
+//! process's address space, giving hardware-enforced per-session kernel mappings
+//! (`MmMapViewInSessionSpace{,Ex}`, `MmCommitSessionMappedView`,
+//! `MmUnmapViewInSessionSpace`).
 
+use crate::arch;
 use crate::ex::pushlock::PushLock;
+use crate::mm::session::SessionViews;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nk_ntabi::status::*;
 
-/// Minimal `_MM_SESSION_SPACE`-compatible header stored at `EPROCESS.Session`.
+/// Minimal `_MM_SESSION_SPACE`-compatible header stored at `EPROCESS.Session`,
+/// followed by NK's per-session PDPT and session view state.
 #[repr(C)]
 pub struct Session {
     pub reference_count: AtomicU32,
@@ -20,6 +30,11 @@ pub struct Session {
     /// Exact `_MM_SESSION_SPACE.SessionId` offset (8).
     pub session_id: u32,
     pub process_refs: AtomicU32,
+    /// Physical address of this session's PDPT frame (installed at x86-64
+    /// PML4 slot 498 for every process in this session).
+    pub pdpt: u64,
+    /// Per-session virtual address allocator and live session views.
+    pub views: PushLock<SessionViews>,
 }
 
 const _: () = {
@@ -29,6 +44,30 @@ const _: () = {
 /// Table of allocated sessions (entries live until machine shutdown, so raw
 /// pointers stored in `EPROCESS.Session` remain valid forever).
 static SESSIONS: PushLock<Vec<(u32, usize)>> = PushLock::new(Vec::new());
+
+/// Session ID of the active local interactive console session (Session 0
+/// initially; updated to Session 1 when interactive session boots or via
+/// `RtlSetActiveConsoleId`).
+static ACTIVE_CONSOLE_ID: AtomicU32 = AtomicU32::new(0);
+/// Foreground process ID of the active console session.
+static CONSOLE_FOREGROUND_PID: AtomicU64 = AtomicU64::new(0);
+
+/// Return the active local console session ID.
+pub fn active_console_id() -> u32 {
+    ACTIVE_CONSOLE_ID.load(Ordering::Acquire)
+}
+
+/// Set the active local console session ID and mirror it to `KUSER_SHARED_DATA`.
+pub fn set_active_console_id(session_id: u32) {
+    ACTIVE_CONSOLE_ID.store(session_id, Ordering::Release);
+    crate::ke::time::set_shared_active_console_id(session_id);
+}
+
+/// Set the active console session's foreground PID and mirror it to `KUSER_SHARED_DATA`.
+pub fn set_console_foreground_pid(pid: u64) {
+    CONSOLE_FOREGROUND_PID.store(pid, Ordering::Release);
+    crate::ke::time::set_shared_console_foreground_pid(pid);
+}
 
 /// Look up or allocate the permanent [`Session`] record for `session_id`.
 pub fn get_or_create(session_id: u32) -> *mut Session {
@@ -42,15 +81,57 @@ pub fn get_or_create(session_id: u32) -> *mut Session {
     if let Some(&(_, ptr)) = table.iter().find(|&&(id, _)| id == session_id) {
         return core::ptr::with_exposed_provenance_mut(ptr);
     }
+    use nk_mm::pt::TableMem;
+    let pdpt = crate::mm::map::Tables
+        .alloc_table()
+        .expect("out of memory for session PDPT");
     let boxed = Box::new(Session {
         reference_count: AtomicU32::new(1),
         flags: 0,
         session_id,
         process_refs: AtomicU32::new(0),
+        pdpt,
+        views: PushLock::new(SessionViews::new()),
     });
     let raw = Box::into_raw(boxed);
     table.push((session_id, raw.expose_provenance()));
     raw
+}
+
+/// Pool `(blocks, bytes)` held permanently by allocated session records and
+/// their view-table arrays (excluded from per-test leak checks).
+pub fn storage() -> (usize, usize) {
+    let table = SESSIONS.read();
+    let mut blocks = usize::from(table.capacity() != 0);
+    let mut bytes = table.capacity() * size_of::<(u32, usize)>();
+    for &(_, ptr) in table.iter() {
+        blocks += 1;
+        bytes += size_of::<Session>();
+        let sess: *const Session = core::ptr::with_exposed_provenance(ptr);
+        // SAFETY: `sess` is a permanent `Session` record.
+        let (vb, vbytes) = unsafe { (*sess).views.lock().storage() };
+        blocks += vb;
+        bytes += vbytes;
+    }
+    let (sb, sbytes) = crate::mm::session::system_views_storage();
+    (blocks + sb, bytes + sbytes)
+}
+
+/// Return the [`Session`] pointer of the current (or attached) process, or null
+/// if the process belongs to no session (e.g. the System process).
+pub fn current_session() -> *mut Session {
+    let proc_ptr = super::process::PsGetCurrentProcess();
+    if proc_ptr.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `PsGetCurrentProcess` returns a live `EPROCESS`.
+    unsafe {
+        proc_ptr
+            .cast::<u8>()
+            .add(nk_ntabi::process::SESSION)
+            .cast::<*mut Session>()
+            .read()
+    }
 }
 
 /// Read the session ID from an `EPROCESS.Session` pointer (`0` if null).
@@ -65,9 +146,24 @@ pub unsafe fn id_of(session: *mut c_void) -> u32 {
     unsafe { (*session.cast::<Session>()).session_id }
 }
 
-/// Assign `proc_body` (`EPROCESS`) to `session_id`: updates `EPROCESS.Session`,
-/// `PEB.SessionId` (if a user process with a mapped PEB), and the process's
-/// primary token session ID.
+/// Monotonic session-ID counter for `PROCESS_CREATE_FLAGS_CREATE_SESSION` and
+/// `SystemSessionCreate` (`0` for the first Session 0 leader, `1` for the first
+/// interactive user session, etc.).
+static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Allocate the next session ID (`0`, `1`, `2`, ...) and advance
+/// `KUSER_SHARED_DATA.ActiveConsoleId` when creating an interactive session.
+pub fn alloc_session_id() -> u32 {
+    let sid = NEXT_SESSION_ID.fetch_add(1, Ordering::AcqRel);
+    if sid > 0 {
+        set_active_console_id(sid);
+    }
+    sid
+}
+
+/// Assign `proc_body` (`EPROCESS`) to `session_id`: installs the session's
+/// PDPT in PML4 slot 498, updates `EPROCESS.Session`, `PEB.SessionId` (if a
+/// user process with a mapped PEB), and the process's primary token session ID.
 ///
 /// # Safety
 /// `proc_body` must be a live `EPROCESS`.
@@ -75,7 +171,16 @@ pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTAT
     let sess = get_or_create(session_id);
     // SAFETY: per the contract.
     unsafe {
-        super::process::set_session_ptr(proc_body, sess.cast());
+        if let Some(space) = super::process::address_space(proc_body) {
+            // Serialize PML4[498] installation and `EPROCESS.Session` publication
+            // under the process's address-space lock, then broadcast an SMP CR3
+            // reload to every CPU currently running `space.root()`.
+            let _guard = space.lock();
+            super::process::set_session_ptr(proc_body, sess.cast());
+            arch::set_session_pdpt(space.root(), (*sess).pdpt);
+        } else {
+            super::process::set_session_ptr(proc_body, sess.cast());
+        }
         (*sess).process_refs.fetch_add(1, Ordering::Relaxed);
 
         // Update primary token's session ID as well (Windows keeps them aligned).
@@ -125,7 +230,6 @@ pub unsafe extern "C" fn NtOpenSession(
     object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
     const OBJ_INHERIT: u32 = 0x2;
-    const OBJ_KERNEL_HANDLE: u32 = 0x200;
 
     let mode = crate::svc::capture::mode();
     // SAFETY: per the contract.
@@ -209,8 +313,7 @@ pub unsafe extern "C" fn NtOpenSession(
         Err(st) => return st,
     };
 
-    let kernel_handle =
-        !crate::svc::capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = crate::ob::handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `held` keeps the session object alive.
     let h = match unsafe {
         crate::ob::handle::open_with(

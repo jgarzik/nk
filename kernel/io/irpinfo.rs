@@ -178,13 +178,16 @@ pub unsafe extern "C" fn IoGetRequestorSessionId(irp: *mut IRP, session_id: *mut
     }
     // SAFETY: per the contract.
     let process = unsafe { irp::IoGetRequestorProcess(irp) };
-    // SAFETY: checked non-null; per the contract.
-    unsafe { session_id.write_unaligned(u32::MAX) };
     if process.is_null() {
-        STATUS_UNSUCCESSFUL
-    } else {
-        STATUS_SUCCESS
+        // SAFETY: checked non-null; per the contract.
+        unsafe { session_id.write_unaligned(u32::MAX) };
+        return STATUS_UNSUCCESSFUL;
     }
+    // SAFETY: `process` is a live `EPROCESS` from `IoGetRequestorProcess`.
+    let sid = unsafe { crate::ps::process::PsGetProcessSessionIdEx(process) };
+    // SAFETY: checked non-null; per the contract.
+    unsafe { session_id.write_unaligned(sid) };
+    STATUS_SUCCESS
 }
 
 /// [`IoIncrementKeepAliveCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioincrementkeepalivecount):
@@ -478,7 +481,7 @@ pub fn test() -> Result<u32, &'static str> {
                 return Err("a device to verify was noted on a thread for an IRP of no thread");
             }
             // The running thread's request, with a low priority hint.
-            (*request).Thread = me.cast();
+            irp::bind_current_thread(request);
             (*request).Flags = 2 << 17;
             let system = crate::ps::process::PsGetProcessId(crate::ps::process::system().cast());
             if IoGetIoPriorityHint(request) != IO_PRIORITY_LOW

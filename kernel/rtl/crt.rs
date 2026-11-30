@@ -595,3 +595,257 @@ pub extern "C" fn towlower(c: u16) -> u16 {
         c
     }
 }
+
+/// [`_wcslwr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strlwr-wcslwr-mbslwr-strlwr-l-wcslwr-l-mbslwr-l):
+/// convert a NUL-terminated UTF-16 string to lowercase in place.
+///
+/// # Safety
+/// `s` is null or points to a writable NUL-terminated UTF-16 string.
+pub unsafe extern "C" fn _wcslwr(s: *mut u16) -> *mut u16 {
+    if s.is_null() {
+        return s;
+    }
+    let mut p = s;
+    // SAFETY: per the contract.
+    unsafe {
+        loop {
+            let c = p.read_unaligned();
+            if c == 0 {
+                break;
+            }
+            p.write_unaligned(towlower(c));
+            p = p.add(1);
+        }
+    }
+    s
+}
+
+// IEEE-754 double-precision `sqrt` (`xmm0 -> xmm0` on x86-64, `d0 -> d0` on
+// arm64) exported by `ntoskrnl.exe`. Implemented in assembly so it honors the
+// Windows hardware-FP calling convention even though the kernel itself builds
+// without compiler-emitted SSE/FP instructions.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .text
+    .globl nk_sqrt
+nk_sqrt:
+    .seh_proc nk_sqrt
+    .seh_endprologue
+    sqrtsd xmm0, xmm0
+    ret
+    .seh_endproc
+
+    .globl nk_sqrtf
+nk_sqrtf:
+    .seh_proc nk_sqrtf
+    .seh_endprologue
+    sqrtss xmm0, xmm0
+    ret
+    .seh_endproc
+"#
+);
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    r#"
+    .text
+    .globl nk_sqrt
+nk_sqrt:
+    .seh_proc nk_sqrt
+    .seh_endprologue
+    fsqrt d0, d0
+    ret
+    .seh_endproc
+
+    .globl nk_sqrtf
+nk_sqrtf:
+    .seh_proc nk_sqrtf
+    .seh_endprologue
+    fsqrt s0, s0
+    ret
+    .seh_endproc
+"#
+);
+
+unsafe extern "C" {
+    pub fn nk_sqrt();
+    pub fn nk_sqrtf();
+}
+
+/// `iswdigit`: nonzero if `c` is an ASCII decimal digit `'0'..='9'`.
+pub extern "C" fn iswdigit(c: u16) -> i32 {
+    i32::from((u16::from(b'0')..=u16::from(b'9')).contains(&c))
+}
+
+/// `wcscspn`: length of initial prefix of `s` containing no character from `reject`.
+///
+/// # Safety
+/// `s` and `reject` are NUL-terminated UTF-16 strings.
+pub unsafe extern "C" fn wcscspn(s: *const u16, reject: *const u16) -> usize {
+    if s.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    loop {
+        // SAFETY: per the contract.
+        let ch = unsafe { s.add(len).read_unaligned() };
+        if ch == 0 {
+            return len;
+        }
+        if !reject.is_null() {
+            let mut j = 0usize;
+            loop {
+                // SAFETY: per the contract.
+                let r = unsafe { reject.add(j).read_unaligned() };
+                if r == 0 {
+                    break;
+                }
+                if r == ch {
+                    return len;
+                }
+                j += 1;
+            }
+        }
+        len += 1;
+    }
+}
+
+/// `wcsspn`: length of initial prefix of `s` consisting entirely of characters in `accept`.
+///
+/// # Safety
+/// `s` and `accept` are NUL-terminated UTF-16 strings.
+pub unsafe extern "C" fn wcsspn(s: *const u16, accept: *const u16) -> usize {
+    if s.is_null() || accept.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    loop {
+        // SAFETY: per the contract.
+        let ch = unsafe { s.add(len).read_unaligned() };
+        if ch == 0 {
+            return len;
+        }
+        let mut found = false;
+        let mut j = 0usize;
+        loop {
+            // SAFETY: per the contract.
+            let a = unsafe { accept.add(j).read_unaligned() };
+            if a == 0 {
+                break;
+            }
+            if a == ch {
+                found = true;
+                break;
+            }
+            j += 1;
+        }
+        if !found {
+            return len;
+        }
+        len += 1;
+    }
+}
+
+/// `wcstoul`: parse an unsigned 32-bit integer from a wide string.
+///
+/// # Safety
+/// `s` is NUL-terminated; `end` is null or writable.
+pub unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut base: i32) -> u32 {
+    if s.is_null() {
+        return 0;
+    }
+    let mut i = 0usize;
+    // Skip leading whitespace.
+    loop {
+        // SAFETY: per the contract.
+        let c = unsafe { s.add(i).read_unaligned() };
+        if matches!(c, 0x20 | 0x09..=0x0D) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let mut neg = false;
+    // SAFETY: per the contract.
+    let sign = unsafe { s.add(i).read_unaligned() };
+    if sign == u16::from(b'-') {
+        neg = true;
+        i += 1;
+    } else if sign == u16::from(b'+') {
+        i += 1;
+    }
+    if base == 0 {
+        // SAFETY: per the contract.
+        let c0 = unsafe { s.add(i).read_unaligned() };
+        if c0 == u16::from(b'0') {
+            // SAFETY: per the contract.
+            let c1 = unsafe { s.add(i + 1).read_unaligned() };
+            if c1 == u16::from(b'x') || c1 == u16::from(b'X') {
+                base = 16;
+                i += 2;
+            } else {
+                base = 8;
+            }
+        } else {
+            base = 10;
+        }
+    } else if base == 16 {
+        // SAFETY: per the contract.
+        let c0 = unsafe { s.add(i).read_unaligned() };
+        if c0 == u16::from(b'0') {
+            // SAFETY: per the contract.
+            let c1 = unsafe { s.add(i + 1).read_unaligned() };
+            if c1 == u16::from(b'x') || c1 == u16::from(b'X') {
+                i += 2;
+            }
+        }
+    }
+    if !(2..=36).contains(&base) {
+        if !end.is_null() {
+            // SAFETY: per the contract.
+            unsafe { end.write_unaligned(s.cast_mut()) };
+        }
+        return 0;
+    }
+    let radix = base as u32;
+    let start_digits = i;
+    let mut acc: u64 = 0;
+    let mut overflow = false;
+    loop {
+        // SAFETY: per the contract.
+        let c = unsafe { s.add(i).read_unaligned() };
+        let digit = match c as u8 {
+            b'0'..=b'9' if c < 128 => u32::from((c as u8) - b'0'),
+            b'a'..=b'z' if c < 128 => u32::from((c as u8) - b'a' + 10),
+            b'A'..=b'Z' if c < 128 => u32::from((c as u8) - b'A' + 10),
+            _ => break,
+        };
+        if digit >= radix {
+            break;
+        }
+        acc = acc * u64::from(radix) + u64::from(digit);
+        if acc > u64::from(u32::MAX) {
+            overflow = true;
+            acc = u64::from(u32::MAX);
+        }
+        i += 1;
+    }
+    if !end.is_null() {
+        let end_ptr = if i == start_digits {
+            s.cast_mut()
+        } else {
+            // SAFETY: `i` does not exceed the NUL terminator.
+            unsafe { s.add(i).cast_mut() }
+        };
+        // SAFETY: per the contract.
+        unsafe { end.write_unaligned(end_ptr) };
+    }
+    if overflow {
+        u32::MAX
+    } else if neg {
+        (acc as u32).wrapping_neg()
+    } else {
+        acc as u32
+    }
+}

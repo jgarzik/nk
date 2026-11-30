@@ -120,6 +120,9 @@ unsafe fn units(text: *const u16, len: usize) -> Option<Vec<u16>> {
 /// `data` is null or readable for `length` bytes, or, where `length`
 /// is zero and `kind` a string's, a string of that kind.
 unsafe fn default_data(kind: u32, data: *const u8, length: u32) -> Option<Vec<u8>> {
+    const REG_DWORD: u32 = 4;
+    const REG_DWORD_BIG_ENDIAN: u32 = 5;
+    const REG_QWORD: u32 = 11;
     if data.is_null() || kind == REG_NONE {
         return Some(Vec::new());
     }
@@ -128,6 +131,10 @@ unsafe fn default_data(kind: u32, data: *const u8, length: u32) -> Option<Vec<u8
         let length = match (length, kind) {
             (0, REG_SZ | REG_EXPAND_SZ) => 2 * (wide_len(data.cast()) + 1),
             (0, REG_MULTI_SZ) => 2 * wide_list_len(data.cast()),
+            (0, REG_DWORD | REG_DWORD_BIG_ENDIAN) => 4,
+            (n, REG_DWORD | REG_DWORD_BIG_ENDIAN) => (n as usize).min(4),
+            (0, REG_QWORD) => 8,
+            (n, REG_QWORD) => (n as usize).min(8),
             (length, _) => length as usize,
         };
         crate::se::copied(data, length)

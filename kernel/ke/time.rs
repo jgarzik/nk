@@ -48,6 +48,38 @@ pub fn shared_data_frame() -> u64 {
     SHARED_DATA_FRAME.load(Ordering::Acquire)
 }
 
+/// Update `KUSER_SHARED_DATA.ActiveConsoleId` (offset `0x2D8`, verified against
+/// Windows 10 19045.2006 `ntkrnlmp.pdb`).
+pub fn set_shared_active_console_id(session_id: u32) {
+    const ACTIVE_CONSOLE_ID_OFFSET: usize = 0x2D8;
+    let frame = SHARED_DATA_FRAME.load(Ordering::Acquire);
+    if frame != 0 {
+        // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
+        unsafe {
+            let p = crate::mm::phys_to_virt(frame)
+                .add(ACTIVE_CONSOLE_ID_OFFSET)
+                .cast::<u32>();
+            core::sync::atomic::AtomicU32::from_ptr(p).store(session_id, Ordering::Release);
+        }
+    }
+}
+
+/// Update `KUSER_SHARED_DATA.ConsoleSessionForegroundProcessId` (offset `0x338`,
+/// verified against Windows 10 19045.2006 `ntkrnlmp.pdb`).
+pub fn set_shared_console_foreground_pid(pid: u64) {
+    const FOREGROUND_PID_OFFSET: usize = 0x338;
+    let frame = SHARED_DATA_FRAME.load(Ordering::Acquire);
+    if frame != 0 {
+        // SAFETY: `frame` is the permanently mapped `KUSER_SHARED_DATA` page.
+        unsafe {
+            let p = crate::mm::phys_to_virt(frame)
+                .add(FOREGROUND_PID_OFFSET)
+                .cast::<u64>();
+            core::sync::atomic::AtomicU64::from_ptr(p).store(pid, Ordering::Release);
+        }
+    }
+}
+
 /// The counter's ticks per second.
 static FREQUENCY: AtomicU64 = AtomicU64::new(0);
 /// The counter's value when time began (kernel start).
@@ -297,6 +329,56 @@ pub unsafe extern "C" fn ExQueryTimerResolution(
 #[allow(non_snake_case)]
 pub extern "C" fn ExSetTimerResolution(_desired_time: u32, _set_resolution: u8) -> u32 {
     TIME_INCREMENT as u32
+}
+
+/// `NtQueryTimerResolution`: return maximum, minimum, and current timer
+/// resolution in 100 ns units (imported by `combase.dll`, `kernel32.dll`).
+///
+/// # Safety
+/// Output pointers must satisfy `PreviousMode`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn NtQueryTimerResolution(
+    maximum_time: *mut u32,
+    minimum_time: *mut u32,
+    current_time: *mut u32,
+) -> nk_ntabi::status::NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    let res = TIME_INCREMENT as u32;
+    for ptr in [maximum_time, minimum_time, current_time] {
+        if ptr.is_null() {
+            return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
+        }
+        // SAFETY: per the contract; `capture::write` probes user pointers.
+        if let Err(st) = unsafe { crate::svc::capture::write(ptr, res, mode) } {
+            return st;
+        }
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `NtSetTimerResolution`: request a timer resolution and report the active
+/// resolution in 100 ns units (imported by `kernel32.dll`).
+///
+/// # Safety
+/// `current_time` must satisfy `PreviousMode`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn NtSetTimerResolution(
+    _desired_time: u32,
+    _set_resolution: u8,
+    current_time: *mut u32,
+) -> nk_ntabi::status::NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if current_time.is_null() {
+        return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
+    }
+    let res = {
+        // SAFETY: per the contract; `capture::write` probes user pointers.
+        unsafe { crate::svc::capture::write(current_time, TIME_INCREMENT as u32, mode) }
+    };
+    if let Err(st) = res {
+        return st;
+    }
+    nk_ntabi::status::STATUS_SUCCESS
 }
 
 /// `ExGetCurrentProcessorCounts` (exported, undocumented): report idle ticks,

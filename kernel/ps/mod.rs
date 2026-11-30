@@ -15,6 +15,7 @@ pub mod session;
 pub mod silo;
 pub mod sysdll;
 pub mod user;
+pub mod win32;
 
 use crate::ke::seh::{self, Guard, Unhandled};
 use crate::ke::thread;
@@ -101,19 +102,70 @@ pub extern "C" fn NtTerminateThread(thread_handle: *mut c_void, exit_status: NTS
 pub unsafe extern "C" fn PsCreateSystemThread(
     thread_handle: *mut *mut c_void,
     desired_access: u32,
-    _object_attributes: *mut c_void,
-    _process_handle: *mut c_void,
-    _client_id: *mut c_void,
+    object_attributes: *mut c_void,
+    process_handle: *mut c_void,
+    client_id: *mut c_void,
     start_routine: Option<StartRoutine>,
     start_context: *mut c_void,
 ) -> NTSTATUS {
     let Some(routine) = start_routine else {
         return STATUS_INVALID_PARAMETER;
     };
+    let target_proc = if !process_handle.is_null() {
+        match handle::reference(
+            process_handle.addr() as u64,
+            Some(&raw const object::PROCESS_TYPE),
+        ) {
+            Ok(p) => Some(p),
+            Err(st) => return st,
+        }
+    } else {
+        None
+    };
+    let oa_attrs = if !object_attributes.is_null() {
+        // SAFETY: kernel-mode `OBJECT_ATTRIBUTES` pointer.
+        unsafe { (*object_attributes.cast::<nk_ntabi::ob::OBJECT_ATTRIBUTES>()).Attributes }
+    } else {
+        0
+    };
+    let kernel_handle = if target_proc.is_none() {
+        true
+    } else {
+        handle::is_kernel_handle_open(nk_ntabi::io::KERNEL_MODE, oa_attrs)
+    };
     // SAFETY: per the contract.
     unsafe {
         create_system_thread(routine, start_context, |thread| {
-            match handle::open(thread, desired_access) {
+            let proc_body = if let Some(ref p) = target_proc {
+                thread::assign_process(thread.cast(), p.body());
+                // System threads inside a user process (e.g. `win32k` RIT/MIT
+                // in `csrss.exe`) still carry `MISC_FLAG_SYSTEM_THREAD`.
+                let flags =
+                    thread::object_field::<u32>(thread.cast(), nk_ntabi::thread::MISC_FLAGS);
+                flags.write(flags.read() | nk_ntabi::thread::MISC_FLAG_SYSTEM_THREAD);
+                p.body()
+            } else {
+                process::system()
+            };
+            if !client_id.is_null() {
+                let cid = client_id.cast::<CLIENT_ID>();
+                cid.write_unaligned(CLIENT_ID {
+                    UniqueProcess: process::PsGetProcessId(proc_body.cast()),
+                    UniqueThread: process::PsGetThreadId(thread.cast()),
+                });
+            }
+            if thread_handle.is_null() {
+                return STATUS_SUCCESS;
+            }
+            match handle::open_with(
+                thread,
+                desired_access,
+                nk_ob::handles::Attributes {
+                    inherit: (oa_attrs & 0x2) != 0,
+                    protect_from_close: false,
+                },
+                kernel_handle,
+            ) {
                 Ok(handle) => {
                     thread_handle.write_unaligned(handle as *mut c_void);
                     STATUS_SUCCESS
@@ -219,7 +271,6 @@ pub unsafe extern "C" fn NtOpenProcess(
     client_id: *const CLIENT_ID,
 ) -> NTSTATUS {
     const OBJ_INHERIT: u32 = 0x2;
-    const OBJ_KERNEL_HANDLE: u32 = 0x200;
     let mode = capture::mode();
     // SAFETY: per the contract; `capture_object_attributes` probes user pointers.
     let Some(oa) = (match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
@@ -271,7 +322,7 @@ pub unsafe extern "C" fn NtOpenProcess(
             Ok(g) => g,
             Err(st) => return st,
         };
-    let kernel_handle = !capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `target` holds a reference for the duration of `open_with`.
     let h = match unsafe {
         handle::open_with(
@@ -307,7 +358,6 @@ pub unsafe extern "C" fn NtOpenThread(
     client_id: *const CLIENT_ID,
 ) -> NTSTATUS {
     const OBJ_INHERIT: u32 = 0x2;
-    const OBJ_KERNEL_HANDLE: u32 = 0x200;
     let mode = capture::mode();
     // SAFETY: per the contract; `capture_object_attributes` probes user pointers.
     let Some(oa) = (match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
@@ -347,7 +397,7 @@ pub unsafe extern "C" fn NtOpenThread(
             Ok(g) => g,
             Err(st) => return st,
         };
-    let kernel_handle = !capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `target` holds a reference for the duration of `open_with`.
     let h = match unsafe {
         handle::open_with(
@@ -526,6 +576,14 @@ pub unsafe extern "C" fn NtSetInformationThread(
                 unsafe { thread::set_hide_from_debugger(thread, true) };
                 STATUS_SUCCESS
             })
+        }
+        10 => {
+            // `ThreadZeroTlsCell` (class 10): zero a TLS slot index across
+            // threads during `TlsFree` / DLL unload.
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            STATUS_SUCCESS
         }
         nk_ntabi::user::THREAD_IDEAL_PROCESSOR_CLASS => {
             const THREAD_SET_INFORMATION: u32 = 0x0020;

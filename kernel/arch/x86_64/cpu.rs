@@ -29,6 +29,7 @@ pub const USER_TEB: u16 = 0x53;
 /// Interrupt-stack-table slot for faults that cannot trust the stack.
 pub const FAULT_IST: u8 = 1;
 const FAULT_STACK_SIZE: usize = 0x4000;
+const MSR_PAT: u32 = 0x0000_0277;
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
 const MSR_LSTAR: u32 = 0xC000_0082;
@@ -311,6 +312,42 @@ pub fn init(number: u32) {
             in("edx") 0u32,
             options(nomem, nostack),
         );
+        // Program `IA32_PAT` so PAT1 (`PWT=1, PCD=0`) is Write-Combining (WC)
+        // while preserving PAT0=WB, PAT2=UC-, PAT3=UC.
+        let pat_edx: u32;
+        core::arch::asm!(
+            "push rbx",
+            "mov eax, 1",
+            "cpuid",
+            "pop rbx",
+            out("edx") pat_edx,
+            out("eax") _,
+            out("ecx") _,
+            options(nomem),
+        );
+        if pat_edx & (1 << 16) != 0 {
+            let pat = nk_mm::pt::IA32_PAT_VALUE;
+            core::arch::asm!(
+                "wrmsr",
+                in("ecx") MSR_PAT,
+                in("eax") pat as u32,
+                in("edx") (pat >> 32) as u32,
+                options(nomem, nostack),
+            );
+            // Flush all TLB entries (including global entries) after modifying
+            // `IA32_PAT`, per Intel SDM Vol. 3A §11.12.4.
+            core::arch::asm!(
+                "mov {t}, cr4",
+                "and {t}, {clear_pge}",
+                "mov cr4, {t}",
+                "or {t}, {set_pge}",
+                "mov cr4, {t}",
+                t = out(reg) _,
+                clear_pge = const !(1u64 << 7),
+                set_pge = const (1u64 << 7),
+                options(nomem, nostack),
+            );
+        }
     }
 }
 
@@ -361,10 +398,12 @@ pub fn set_kernel_stack(base: u64, top: u64) {
 }
 
 /// Set the user-mode GS base (`IA32_KERNEL_GS_BASE`), swapped into `GS_BASE`
-/// by `swapgs` on return to Ring 3 (points to the user thread's `TEB`).
+/// by `swapgs` on return to Ring 3 (points to the user thread's `TEB`), and
+/// mirror it into `KPCR.Used_Self` (`gs:[0x30]`), which `win32k*.sys` reads
+/// via inlined `NtCurrentTeb()`.
 pub fn set_user_gs_base(base: u64) {
     // SAFETY: writing `IA32_KERNEL_GS_BASE` only affects the swapped-out GS
-    // base visible after `swapgs`.
+    // base visible after `swapgs`; `KPCR.Used_Self` is an aligned per-CPU u64.
     unsafe {
         core::arch::asm!(
             "wrmsr",
@@ -373,6 +412,9 @@ pub fn set_user_gs_base(base: u64) {
             in("edx") (base >> 32) as u32,
             options(nomem, nostack),
         );
+        if let Some(off) = PCR.used_self {
+            pcr().add(off).cast::<u64>().write(base);
+        }
     }
 }
 

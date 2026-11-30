@@ -1,0 +1,18 @@
+[package]
+name = "nkgui"
+description = "NK Phase 10 Win32 GUI + DWM + WinSxS ComCtl v6 probe (/subsystem:windows)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "nkgui"
+path = "main.rs"
+test = false
+bench = false
+
+[lints]
+workspace = true

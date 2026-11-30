@@ -90,4 +90,17 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, se::ObSetSecurityObjectByPointer),
     export!(Implemented, se::impersonate::PsImpersonateClient),
     export!(Partial, crate::svc::zw::ZwQuerySecurityAttributesToken),
+    export!(Implemented, se::RtlAddAce),
+    export!(Partial, se::RtlCheckTokenMembership),
+    export!(Partial, se::RtlCapabilityCheck),
+    export!(Implemented, se::SeAssignSecurityEx),
+    export!(
+        Partial,
+        se::SeConvertStringSecurityDescriptorToSecurityDescriptor
+    ),
+    export!(Implemented, se::SeIsParentOfChildAppContainer),
+    export!(Implemented, se::SePrivilegeObjectAuditAlarm),
+    export!(Implemented, se::SeTokenIsRestricted),
+    export!(Implemented, se::SeQueryAuthenticationIdToken),
+    export!(Implemented, se::SeReleaseSecurityDescriptor),
 ];

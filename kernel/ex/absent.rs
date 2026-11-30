@@ -84,6 +84,75 @@ pub extern "C" fn HviIsAnyHypervisorPresent() -> u8 {
     u8::from(crate::arch::platform::hypervisor_present())
 }
 
+/// `ExGetFirmwareType`: returns `FirmwareTypeUefi` (`2`).
+pub extern "C" fn ExGetFirmwareType() -> u32 {
+    2
+}
+
+/// `ExIsManufacturingModeEnabled`: manufacturing mode is off (`FALSE`).
+pub extern "C" fn ExIsManufacturingModeEnabled() -> u8 {
+    0
+}
+
+/// [`ExSystemExceptionFilter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsystemexceptionfilter):
+/// `EXCEPTION_EXECUTE_HANDLER` (`1`) when called on behalf of user mode,
+/// `EXCEPTION_CONTINUE_SEARCH` (`0`) for kernel mode.
+pub extern "C" fn ExSystemExceptionFilter() -> i32 {
+    i32::from(crate::ke::thread::ExGetPreviousMode() == nk_ntabi::io::USER_MODE)
+}
+
+/// `ExShareAddressSpaceWithDevice`: SVM/PASID device address-space sharing is
+/// unavailable on NK.
+pub extern "C" fn ExShareAddressSpaceWithDevice(
+    _process: *mut c_void,
+    _device: *mut c_void,
+    _flags: u32,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_SUPPORTED
+}
+
+/// `EtwpDisableStackWalkApc`: ETW stack-walk APCs are disabled; returns 0.
+pub extern "C" fn EtwpDisableStackWalkApc() -> u8 {
+    0
+}
+
+/// `EtwpReenableStackWalkApc`: ETW stack-walk APCs are disabled; no-op.
+pub extern "C" fn EtwpReenableStackWalkApc(_prev: u8) {}
+
+/// `EtwTelemetryCoverageReport`: telemetry coverage no-op.
+pub extern "C" fn EtwTelemetryCoverageReport(_report: *const c_void) -> NTSTATUS {
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `DbgkLkmdRegisterCallback`: live kernel minidump callback registration (no-op).
+pub extern "C" fn DbgkLkmdRegisterCallback(
+    _callback: *const c_void,
+    _context: *mut c_void,
+    _flags: u32,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `ExRaiseHardError`: raise a hard error dialog (non-interactive kernel returns
+/// `ResponseNotHandled = 0` and `STATUS_SUCCESS`).
+///
+/// # Safety
+/// `response` is null or writable.
+pub unsafe extern "C" fn ExRaiseHardError(
+    _error_status: NTSTATUS,
+    _number_of_parameters: u32,
+    _unicode_string_parameter_mask: u32,
+    _parameters: *const usize,
+    _valid_response_options: u32,
+    response: *mut u32,
+) -> NTSTATUS {
+    if !response.is_null() {
+        // SAFETY: per the contract.
+        unsafe { response.write_unaligned(0) };
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
 /// `HviGetHypervisorFeatures` (undocumented): the feature words of a
 /// hypervisor that offers Microsoft's interface, zeros under any other
 /// and under none.

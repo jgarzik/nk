@@ -47,10 +47,13 @@ provides. What the counts say:
   among the hardest work here; static import percentages do not measure
   private ABI layouts, dynamically looked-up routines, or runtime semantics.
 - **User mode:** the path to `cmd.exe` uses about half of `ntdll.dll`'s
-  system calls, `smss.exe` alone a sixth; the window system has a table
-  of its own, nearly three times the size. `kernel/svc/services.tsv` pins
-  all 471 Windows 10 19045.2006 x86-64 system services, and `ledger/x86_64.json`
-  (`services`) records every registered SSDT entry.
+  system calls, `smss.exe` alone a sixth; the window system has a shadow
+  table of its own (`0x1000..=0x1523`, 1,316 entries), registered
+  dynamically by `win32k.sys` via `KeAddSystemServiceTable`.
+  `kernel/svc/services.tsv` pins all 471 Windows 10 19045.2006 x86-64 NT
+  system services (`ledger/x86_64.json` -> `services`), and
+  `kernel/svc/w32_services.tsv` pins all 1,316 Win32k shadow services
+  (`ledger/x86_64.json` -> `shadow_services`).
 - **The Win32 base does not import the window system.** `cmd.exe`,
   `csrss.exe` and its server DLLs import no window or graphics library;
   `conhost.exe` does so only by delay-load. That is why phase 9 can prove
@@ -76,32 +79,33 @@ provides. What the counts say:
 ## Shape of the kernel
 
 The parts of an NT kernel still to build, and the phase that builds
-each. What NK already has (through Phase 9 Win32 base and Stage 3 userspace
-Winsock) is in `README.md` and `doc/design/`.
+each. What NK already has (through Phase 10 window system and
+interactive Win32 console) is in `README.md` and `doc/design/`.
 
 | NT part | To build | Linux analogue | Phase |
 | --- | --- | --- | --- |
-| Session space, callbacks | what `win32k` needs from the kernel | (none) | 10 |
 | Hal, PnP, Po, Mm (hardware hardening) | PCI BAR/bridge resource arbitration, multi-queue MSI-X affinity & processor groups, DMA bounce-buffering & IOMMU isolation, full device power transitions | PCI core, IRQ affinity, IOMMU/DMA-API | H1, 14 |
 | Se, Ci (production security) | ACL/security-descriptor enforcement on kernel opens, Code Integrity, Secure Boot integration | LSM, IMA, lockdown | 14 |
 
 ## Phases
 
-Phases 0–9 (foundation, storage/FAT32, USB/HID/KMDF, native user mode with
-unmodified `ntdll.dll` and `autochk.exe`, core networking with unmodified
-`fltmgr.sys`, `ndis.sys`, `netio.sys`, `fwpkclnt.sys`, `tcpip.sys`,
-`tdi.sys`, `afd.sys`, and `e1g6032e.sys`, Session Manager with unmodified
-`smss.exe`, writable REGF v1.5 hives + Windows 10 `HvLE` `.LOG1`/`.LOG2`
-transaction logs, ALPC, sessions, jobs, and `NtCreateUserProcess`, and
-Win32 base + Stage 3 userspace Winsock with unmodified `csrss.exe`,
-`csrsrv.dll`, `basesrv.dll`, `kernelbase.dll`, `kernel32.dll`, `cmd.exe`,
-`ws2_32.dll`, `mswsock.dll`, and `wshtcpip.dll`) are proven and listed in
+Phases 0–10 (foundation, storage/FAT32, USB/HID/KMDF, native user mode
+with unmodified `ntdll.dll` and `autochk.exe`, core networking with
+unmodified `fltmgr.sys`, `ndis.sys`, `netio.sys`, `fwpkclnt.sys`,
+`tcpip.sys`, `tdi.sys`, `afd.sys`, and `e1g6032e.sys`, Session Manager
+with unmodified `smss.exe`, writable REGF v1.5 hives + Windows 10
+`HvLE` `.LOG1`/`.LOG2` transaction logs, ALPC, sessions, jobs, and
+`NtCreateUserProcess`, Win32 base + Stage 3 userspace Winsock, and the
+Phase 10 window system and interactive console with unmodified
+`watchdog.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`, `BasicRender.sys`,
+`condrv.sys`, `win32k*.sys`, `winsrv.dll`, `sxssrv.dll`,
+`fontdrvhost.exe`, `winlogon.exe`, `conhost.exe`, and interactive
+`cmd.exe` over UEFI GOP display and USB HID) are proven and listed in
 `README.md`.
 
 | # | Phase | NK gains | Proof (unmodified binaries) |
 | --- | --- | --- | --- |
-| 10 | Window system and console | session space, user-mode callbacks, the second system-call table, display through `dxgkrnl.sys` and `BasicDisplay.sys`, `condrv.sys`, `conhost.exe`, `winsrv.dll`, and WinSxS GUI manifests (`sxssrv.dll`) | `win32k` loads; an interactive `cmd.exe` in its console window |
-| 11 | Rescue disk | `winlogon`, `winpeshl`, local services, and (Stage 4) DHCP/DNS/IPv6 + stock `wpeinit.exe` + Realtek NDIS on the OptiPlex; release images without boot self-tests | the Destination above (offline `cmd.exe` prompt first, then full stock `wpeinit.exe` with networking on QEMU and OptiPlex) |
+| 11 | Rescue disk | `winpeshl`, local services, and (Stage 4) DHCP/DNS/IPv6 + stock `wpeinit.exe` + Realtek NDIS on the OptiPlex; release images without boot self-tests | the Destination above (offline `cmd.exe` prompt first, then full stock `wpeinit.exe` with networking on QEMU and OptiPlex) |
 | 12 | NTFS & storage depth | `ntfs.sys`, `clfs.sys` (KTM, FsRtl oplocks, byte-range locking, security descriptors, cache/section coherency — already accelerated by shared Phase 7 symbols); paging to disk; RAM-disk `boot.wim` | unmodified `ntfs.sys` mounts, reads, writes, and crash-recovers a real NTFS volume |
 | 13 | Full Windows boot & PnP installation | normal NTFS system volume boot to interactive logon; Microsoft's own userspace PnP device installation and Driver Store (stage 3 below) | controlled Windows 10 installation reaches logon; previously unseen supported hardware installs through Windows PnP |
 | 14 | Production security & hardware expansion | ACL enforcement on kernel opens, Code Integrity, Secure Boot, IOMMU-backed DMA isolation; broad vendor driver compatibility | hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
@@ -155,13 +159,13 @@ Across all phases, closing the kernel-export gaps needed by
 their `shared_gaps` fan-out) is tracked as high-priority work in
 `ledger/x86_64.json` (`corpus.high_priority`).
 
-## Next step: Phase 10 (Window system and console) and H1 (Early bare-metal boot)
+## Next step: Phase 11 (Rescue disk) and H1 (Early bare-metal boot)
 
-The detailed plan for Phase 10 (`win32k`, session space, user-mode
-callbacks, `dxgkrnl.sys`/`BasicDisplay.sys`, `condrv.sys`, `conhost.exe`,
-`winsrv.dll`, and WinSxS GUI manifests) — alongside the Dell OptiPlex 3020
-hardware inventory for `H1` — will be written here when work begins. What
-NK lacks is listed in `doc/design/absent.md`.
+The detailed plan for Phase 11 (`winpeshl`, local services, Stage 4
+networking with DHCP/DNS/IPv6 and stock `wpeinit.exe`, and release
+boot images without self-tests) — alongside the Dell OptiPlex 3020
+hardware inventory for `H1` — will be written here when work begins.
+What NK lacks is listed in `doc/design/absent.md`.
 
 ## Risks
 
@@ -192,9 +196,12 @@ NK lacks is listed in `doc/design/absent.md`.
 - **Fixture identity.** The symbol server keys files by timestamp and
   size and may serve a re-signed variant; fixtures are pinned by the hash
   of what was served.
-- **No prompt until phase 10.** Phases 6 to 9 are judged by test programs
-  and redirected output, not by anything a person can type at. The window
-  system pulls in `dxgkrnl.sys` and `watchdog.sys` as well.
+- **Interactive console proven; DWM composition deferred.** Phase 10
+  proves an interactive `cmd.exe` + `conhost.exe` window rendered by
+  unmodified `win32k*.sys` + `fontdrvhost.exe` over `dxgkrnl.sys` /
+  `BasicDisplay.sys` with live USB HID input (`i8042=off`). Desktop
+  Window Manager composition (`dwm.exe` / DirectComposition) is not
+  required for a rescue disk console and remains deferred.
 - **Production security is a separate milestone (Phase 14).** Early
   phases focus on binary compatibility, not defending against malicious
   or buggy drivers: hypervisor/secure-kernel helpers, Code Integrity,

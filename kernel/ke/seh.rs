@@ -873,11 +873,16 @@ unsafe fn unhandled(
         Unhandled::KernelMode => (0x1E, "KMODE_EXCEPTION_NOT_HANDLED", extended),
     };
     let address = record.ExceptionAddress as u64;
+    // SAFETY: per the contract; `context` is valid.
+    let regs = cpu::Registers(unsafe { &*context });
+    let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+    let sid = crate::ps::process::PsGetCurrentProcessSessionId();
     kd::bugcheck(format_args!(
         "{number:#010X} {name}: {code:#010X} (parameter 1 {first:#018x}) at {address:#018x} \
          in {}: {why}\n\
          exception flags {:#x}; {} parameters: {:#x} {:#x}\n\
-         pc={pc:#018x} in {} sp={sp:#018x}",
+         pid={pid} sid={sid} pc={pc:#018x} in {} sp={sp:#018x}\n\
+         {regs}",
         ldr::locate_fatal(address),
         record.ExceptionFlags,
         record.NumberParameters,

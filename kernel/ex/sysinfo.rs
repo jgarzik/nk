@@ -299,9 +299,18 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             }
         }
         SYSTEM_CODEINTEGRITY_INFORMATION_CLASS => {
-            // `ci.dll` is absent; `ntoskrnl` (`0x1407022e4`) returns
-            // `STATUS_UNSUCCESSFUL` with zero reported length.
-            (STATUS_UNSUCCESSFUL, 0)
+            if length != 8 {
+                (STATUS_INFO_LENGTH_MISMATCH, 8)
+            } else {
+                // Report `SYSTEM_CODEINTEGRITY_INFORMATION { Length: 8, CodeIntegrityOptions: 0 }`:
+                // `win32kbase!Win32kBaseDriverEntry` requires `NT_SUCCESS` from class 103.
+                // SAFETY: per the contract; length is 8 bytes.
+                unsafe {
+                    buffer.cast::<u32>().write_unaligned(8);
+                    buffer.add(4).cast::<u32>().write_unaligned(0);
+                }
+                (STATUS_SUCCESS, 8)
+            }
         }
         // `SystemProcessorBrandString` (105): NUL-terminated ASCII processor
         // brand string queried by `acpi.sys` once `CentralProcessor\0` exists.
@@ -321,11 +330,28 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
         }
         SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS => {
             let size = SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE as u32;
-            if length == size {
+            if length != size {
+                (STATUS_INFO_LENGTH_MISMATCH, size)
+            } else if let Some(fb) = super::bootgfx::framebuffer() {
+                let info = SYSTEM_BOOT_GRAPHICS_INFORMATION {
+                    FrameBuffer: fb.phys as i64,
+                    Width: fb.width,
+                    Height: fb.height,
+                    PixelStride: fb.stride,
+                    Flags: 0,
+                    Format: fb.format,
+                    DisplayRotation: 0,
+                };
+                // SAFETY: `buffer` is writable for `SYSTEM_BOOT_GRAPHICS_INFORMATION_SIZE` bytes.
+                unsafe {
+                    buffer
+                        .cast::<SYSTEM_BOOT_GRAPHICS_INFORMATION>()
+                        .write_unaligned(info);
+                }
+                (STATUS_SUCCESS, size)
+            } else {
                 // No boot graphics framebuffer (`BgkQueryBootGraphicsInformation`).
                 (STATUS_UNSUCCESSFUL, size)
-            } else {
-                (STATUS_INFO_LENGTH_MISMATCH, size)
             }
         }
         SYSTEM_POOL_ZEROING_INFORMATION_CLASS => fixed(Fixed::Exactly(1), &|| {
@@ -492,6 +518,16 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
                 buffer.add(8).cast::<u64>().write_unaligned(free); // FreePageCount
             }
         }),
+        // `SystemEdidInformation` (156): UEFI GOP EDID block (128 bytes).
+        // QEMU `-vga std` does not supply a firmware EDID block; Windows returns
+        // `STATUS_NOT_FOUND` (`ExpQuerySystemInformation` -> `BgkQueryEdidInformation`).
+        156 => {
+            if length < 0x80 {
+                (STATUS_INFO_LENGTH_MISMATCH, 0x80)
+            } else {
+                (STATUS_NOT_FOUND, 0)
+            }
+        }
         // `SystemVhdBootInformation` (157): 8 bytes zero (`OsVhdBoot = FALSE`).
         157 => fixed(Fixed::AtLeast(8), &|| {
             // SAFETY: per the contract; length >= 8 bytes.
@@ -502,10 +538,173 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             // SAFETY: per the contract; length is 24 bytes.
             unsafe { buffer.write_bytes(0, 24) };
         }),
-        // `SystemBadPageInformation` / `SystemVhdBootInformation` / `SystemPhysicalMemoryInformation`
-        // (133, 138, 195): not present on NK; `smss.exe` handles `STATUS_NOT_SUPPORTED`.
-        133 | 138 | 195 => (STATUS_NOT_SUPPORTED, 0),
+        // `SystemCrashDumpStateInformation` (34): crash dump disabled.
+        34 => fixed(Fixed::AtLeast(1), &|| {
+            // SAFETY: per the contract; `length >= 1`.
+            unsafe { buffer.write_bytes(0, length as usize) };
+        }),
+        // `SystemObjectSecurityMode` (70): 4-byte `SeObjectSecurityMode` (0 = default).
+        70 => fixed(Fixed::Exactly(4), &|| {
+            // SAFETY: per the contract; length is 4 bytes.
+            unsafe { buffer.write_bytes(0, 4) };
+        }),
+        // `SystemProcessIdInformation` (88): look up a process's NT image path by PID.
+        88 => {
+            if length != 24 {
+                (STATUS_INFO_LENGTH_MISMATCH, 24)
+            } else {
+                // SAFETY: `buffer` is staged/probed for 24 bytes.
+                let (pid, max_len, dst_buf) = unsafe {
+                    let pid = buffer.cast::<usize>().read_unaligned();
+                    let us = buffer
+                        .add(8)
+                        .cast::<nk_ntabi::io::UNICODE_STRING>()
+                        .read_unaligned();
+                    (pid, us.MaximumLength, us.Buffer)
+                };
+                let mut proc_ptr: *mut c_void = core::ptr::null_mut();
+                // SAFETY: `proc_ptr` is a writable stack slot.
+                let st = unsafe {
+                    crate::ps::cid::PsLookupProcessByProcessId(
+                        core::ptr::with_exposed_provenance_mut(pid),
+                        &raw mut proc_ptr,
+                    )
+                };
+                if st < 0 {
+                    (st, 0)
+                } else {
+                    let units: Vec<u16> = if proc_ptr.cast::<u8>() == crate::ps::process::system() {
+                        Vec::new()
+                    } else if let Some(state) =
+                        // SAFETY: `proc_ptr` is referenced by `PsLookupProcessByProcessId`.
+                        unsafe { crate::ps::process::user_state(proc_ptr.cast()) }
+                    {
+                        state.image_path.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    // SAFETY: release reference taken by `PsLookupProcessByProcessId`.
+                    unsafe { crate::ob::object::dereference(proc_ptr.cast()) };
+                    let byte_len = units.len() * 2;
+                    if byte_len > u16::MAX as usize {
+                        (STATUS_NAME_TOO_LONG, 0)
+                    } else if usize::from(max_len) < byte_len {
+                        // Windows reports required length in `ImageName.MaximumLength`
+                        // (offset +10) and zeroes `ImageName.Length` (offset +8).
+                        // SAFETY: `buffer` is 24 bytes writable.
+                        unsafe {
+                            buffer.add(8).cast::<u16>().write_unaligned(0);
+                            buffer
+                                .add(10)
+                                .cast::<u16>()
+                                .write_unaligned(byte_len as u16);
+                        }
+                        (STATUS_INFO_LENGTH_MISMATCH, 24)
+                    } else if byte_len > 0 && dst_buf.is_null() {
+                        (STATUS_INVALID_PARAMETER, 0)
+                    } else {
+                        let copy_res = if byte_len > 0 {
+                            // SAFETY: `units` holds `byte_len` valid initialized bytes.
+                            let bytes = unsafe {
+                                core::slice::from_raw_parts(units.as_ptr().cast::<u8>(), byte_len)
+                            };
+                            // SAFETY: fault-protected copy to caller's `ImageName.Buffer`.
+                            unsafe {
+                                crate::svc::capture::copy_to_caller(dst_buf.cast(), bytes, mode)
+                            }
+                        } else {
+                            Ok(())
+                        };
+                        match copy_res {
+                            Ok(()) => {
+                                // SAFETY: `buffer` is 24 bytes writable.
+                                unsafe {
+                                    buffer.add(8).cast::<u16>().write_unaligned(byte_len as u16);
+                                }
+                                (STATUS_SUCCESS, 24)
+                            }
+                            Err(err) => (err, 0),
+                        }
+                    }
+                }
+            }
+        }
+        // `SystemBasicPerformanceInformation` (123): 24 bytes (`AvailablePages`,
+        // `CommittedPages`, `CommitLimit`).
+        123 => fixed(Fixed::Exactly(24), &|| {
+            let free = crate::mm::free_frame_count();
+            // SAFETY: per the contract; length is 24 bytes.
+            unsafe {
+                buffer.cast::<u64>().write_unaligned(free);
+                buffer.add(8).cast::<u64>().write_unaligned(0);
+                buffer
+                    .add(16)
+                    .cast::<u64>()
+                    .write_unaligned(free.max(0x10000));
+            }
+        }),
+        // `SystemSecureBootInformation` (145): 2 bytes (`Enabled = 0, Capable = 0`).
+        145 => fixed(Fixed::Exactly(2), &|| {
+            // SAFETY: per the contract; length is 2 bytes.
+            unsafe { buffer.write_bytes(0, 2) };
+        }),
+        // `SystemKernelDebuggerInformationEx` (149): 3 bytes (`Allowed = 0, Enabled = 0, Present = 0`).
+        149 => fixed(Fixed::Exactly(3), &|| {
+            // SAFETY: per the contract; length is 3 bytes.
+            unsafe { buffer.write_bytes(0, 3) };
+        }),
+        // `SystemLeapSecondInformation` (206): 8 bytes zero (`Enabled = 0, Flags = 0`).
+        206 => fixed(Fixed::Exactly(8), &|| {
+            // SAFETY: per the contract; length is 8 bytes.
+            unsafe { buffer.write_bytes(0, 8) };
+        }),
+        // `SystemFlags2Information` (207) & `SystemSecurityModelInformation` (208): 4 bytes zero.
+        207 | 208 => fixed(Fixed::Exactly(4), &|| {
+            // SAFETY: per the contract; length is 4 bytes.
+            unsafe { buffer.write_bytes(0, 4) };
+        }),
+        // `SystemMemoryUsageInformation` (182): 56 bytes (7 x `u64`:
+        // `TotalPhysicalBytes`, `AvailableBytes`, `ResidentAvailableBytes`,
+        // `CommittedBytes`, `SharedCommittedBytes`, `CommitLimitBytes`,
+        // `PeakCommitmentBytes`).
+        182 => fixed(Fixed::Exactly(56), &|| {
+            let (total_pages, _, _) = mm::physical_memory();
+            let free_pages = crate::mm::free_frame_count();
+            let total_bytes = total_pages.saturating_mul(mm::PAGE_SIZE as u64);
+            let avail_bytes = free_pages.saturating_mul(mm::PAGE_SIZE as u64);
+            let committed_bytes = total_bytes.saturating_sub(avail_bytes);
+            // SAFETY: per the contract; length is 56 bytes.
+            unsafe {
+                buffer.cast::<u64>().write_unaligned(total_bytes);
+                buffer.add(8).cast::<u64>().write_unaligned(avail_bytes);
+                buffer.add(16).cast::<u64>().write_unaligned(avail_bytes);
+                buffer
+                    .add(24)
+                    .cast::<u64>()
+                    .write_unaligned(committed_bytes);
+                buffer.add(32).cast::<u64>().write_unaligned(0);
+                buffer.add(40).cast::<u64>().write_unaligned(total_bytes);
+                buffer
+                    .add(48)
+                    .cast::<u64>()
+                    .write_unaligned(committed_bytes);
+            }
+        }),
+        // `SystemBigPoolInformation`, `SystemSessionPoolTagInformation`, `SystemCoverageInformation`,
+        // `SystemPlatformBinaryInformation`, `SystemMemoryTopologyInformation`,
+        // `SystemSecureBootPolicyInformation`, `SystemBootMetadataInformation`,
+        // `SystemVmGenerationCountInformation`, `SystemWriteConstraintInformation`: not present on NK.
+        66 | 67 | 95 | 133 | 138 | 143 | 150 | 161 | 195 => (STATUS_NOT_SUPPORTED, 0),
         c if c >= MAX_SYSTEM_INFO_CLASS => return STATUS_INVALID_INFO_CLASS,
+        other if crate::svc::capture::is_user(mode) => {
+            if kd::trace_miss() {
+                let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+                kd::print(format_args!(
+                    "ex: NtQuerySystemInformation(class={other}, len={length}) unimplemented for user pid={pid}\n"
+                ));
+            }
+            (STATUS_NOT_IMPLEMENTED, 0)
+        }
         other => kd::bugcheck(format_args!(
             "NtQuerySystemInformation: NK does not implement information class {other}"
         )),
@@ -737,4 +936,19 @@ pub extern "C" fn DbgkWerCaptureLiveKernelDump(
         return STATUS_INVALID_LEVEL;
     }
     STATUS_DEVICE_NOT_READY
+}
+
+/// `ExIsProcessorFeaturePresent`: returns `1` if `feature` is advertised in
+/// `KUSER_SHARED_DATA.ProcessorFeatures`, else `0` (imported by `cdd.dll`).
+pub extern "C" fn ExIsProcessorFeaturePresent(feature: u32) -> u8 {
+    if feature >= 64 {
+        return 0;
+    }
+    const KUSD_BASE: usize = 0xFFFF_F780_0000_0000;
+    const SHARED_PROCESSOR_FEATURES: usize = 0x274;
+    let ptr = core::ptr::with_exposed_provenance::<u8>(
+        KUSD_BASE + SHARED_PROCESSOR_FEATURES + feature as usize,
+    );
+    // SAFETY: `KUSER_SHARED_DATA` is mapped at `KUSD_BASE` on all targets.
+    unsafe { ptr.read_volatile() }
 }

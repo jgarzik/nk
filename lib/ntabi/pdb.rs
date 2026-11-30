@@ -290,6 +290,7 @@ fn processor_block_matches_the_kernel() {
     let l = pcr::X86_64;
     assert_eq!(l.self_ptr, offset(&kpcr, "_KPCR", "Self"));
     assert_eq!(l.current_prcb, offset(&kpcr, "_KPCR", "CurrentPrcb"));
+    assert_eq!(l.used_self, Some(offset(&kpcr, "_KPCR", "Used_Self")));
     assert_eq!(l.prcb, offset(&kpcr, "_KPCR", "Prcb"));
     assert_eq!(
         l.current_thread,

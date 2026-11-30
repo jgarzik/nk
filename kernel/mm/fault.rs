@@ -92,6 +92,12 @@ pub fn page_fault(
         crate::arch::disable_interrupts();
         return outcome;
     }
+    if super::session::is_session_va(va) {
+        crate::arch::enable_interrupts();
+        let outcome = super::session::fault(va, user_mode);
+        crate::arch::disable_interrupts();
+        return outcome;
+    }
     if va < super::user::USER_PROBE_ADDRESS {
         crate::arch::enable_interrupts();
         let outcome = match super::vm::handle_fault(va, access, user_mode) {

@@ -8,7 +8,9 @@ use crate::ex::pushlock::PushLock;
 use crate::io::file::{self, OpenRequest};
 use crate::mm::{self, PAGE_SIZE};
 use crate::ob::{self, object::ObRef};
+use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use nk_bootinfo::{BootInfo, SystemPartition};
@@ -318,7 +320,30 @@ pub fn ensure_loaded() -> Result<(), NTSTATUS> {
     nls_blob[unicode_case_off..unicode_case_off + lintl.len()].copy_from_slice(&lintl);
     let nls_section = mm::view::create_pagefile_section_from_bytes(&nls_blob, PAGE_READONLY)?;
 
-    let apiset_blob = nk_apiset::default_map();
+    let mut host_cache: BTreeMap<String, bool> = BTreeMap::new();
+    let apiset_blob = nk_apiset::build_filtered_map(|target| {
+        if target.len() >= 4 && target[target.len() - 4..].eq_ignore_ascii_case(".sys") {
+            return true;
+        }
+        let key = target.to_ascii_lowercase();
+        if let Some(&present) = host_cache.get(&key) {
+            return present;
+        }
+        let probe = format!("\\SystemRoot\\System32\\{target}");
+        let req = OpenRequest {
+            share_access: 0x3,
+            ..OpenRequest::new(&probe)
+        };
+        let present = match file::open(&req) {
+            Ok((h, _)) => {
+                file::close(h);
+                true
+            }
+            Err(_) => false,
+        };
+        host_cache.insert(key, present);
+        present
+    });
     let apiset_section = mm::view::create_pagefile_section_from_bytes(&apiset_blob, PAGE_READONLY)?;
 
     let mut guard = SYSDLL.lock();

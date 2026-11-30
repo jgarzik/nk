@@ -1214,3 +1214,9 @@ pub unsafe extern "C" fn HalTranslateBusAddress(
     }
     1
 }
+
+/// [`IoGetIommuInterface`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetiommuinterface):
+/// NK runs without a hardware IOMMU; honestly reports `STATUS_NOT_SUPPORTED`.
+pub extern "C" fn IoGetIommuInterface(_version: u32, _interface_out: *mut c_void) -> NTSTATUS {
+    STATUS_NOT_SUPPORTED
+}

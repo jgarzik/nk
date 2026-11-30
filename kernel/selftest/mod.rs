@@ -19,6 +19,7 @@ mod counted;
 mod crypto;
 mod csq;
 mod diskio;
+mod display;
 mod dma;
 mod dpc;
 mod driver_api;
@@ -248,6 +249,7 @@ pub static GROUPS: &[&[&Group]] = &[
     echo::GROUPS,
     serial::GROUPS,
     usb_kbd::GROUPS,
+    display::GROUPS,
     phase5::GROUPS,
     volumes::GROUPS,
     stordirect::GROUPS,
@@ -305,6 +307,8 @@ pub fn resources() -> Resources {
         let (whea_blocks, whea_bytes) = crate::whea::storage();
         // The HAL keeps the list of firmware tables it once made.
         let (hal_blocks, hal_bytes) = crate::hal::acpi::storage();
+        // Permanent session records and view-table arrays live for the boot.
+        let (session_blocks, session_bytes) = crate::ps::session::storage();
         // Executive worker threads come and go as work waits for them.
         let (worker_blocks, worker_bytes, worker_frames) = crate::ke::thread::uncounted_storage();
         let snapshot = Resources {
@@ -313,12 +317,14 @@ pub fn resources() -> Resources {
                 - registry_blocks
                 - whea_blocks
                 - hal_blocks
+                - session_blocks
                 - worker_blocks,
             pool_bytes: pool.bytes
                 - table_bytes
                 - registry_bytes
                 - whea_bytes
                 - hal_bytes
+                - session_bytes
                 - worker_bytes,
             irql: crate::ke::irql::current(),
             spare_frames: mm::free_frame_count()
