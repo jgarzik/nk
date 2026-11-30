@@ -41,12 +41,37 @@
 #![allow(non_snake_case)]
 
 use super::seh::{self, Guard};
-use super::{irql, thread};
+use super::{Rank, SpinLock, irql, thread};
 use crate::arch;
 use crate::mm::stack::{self, Stack};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::ffi::c_void;
 use nk_bootinfo::KERNEL_STACK_SIZE;
-use nk_ntabi::status::{NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_SUCCESS};
+use nk_ntabi::status::{
+    NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+};
+
+/// Pre-allocated pool of callout stack segments returned by
+/// `KeAllocateCalloutStack` / `KeAllocateCalloutStackEx` and freed by
+/// `KeFreeCalloutStack`.
+struct CalloutStackPool {
+    stacks: SpinLock<Vec<Stack>>,
+}
+
+impl CalloutStackPool {
+    fn take_fitting(&self, min_bytes: usize) -> Option<Stack> {
+        let mut g = self.stacks.lock();
+        let pos = g
+            .iter()
+            .position(|s| (s.top - s.base) as usize >= min_bytes)?;
+        Some(g.swap_remove(pos))
+    }
+
+    fn give_back(&self, seg: Stack) {
+        self.stacks.lock().push(seg);
+    }
+}
 
 /// What Windows answers when it cannot have a segment: `STATUS_NO_MEMORY`.
 const STATUS_NO_MEMORY: NTSTATUS = 0xC000_0017_u32 as NTSTATUS;
@@ -88,7 +113,7 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
     parameter: *mut c_void,
     size: usize,
     wait: u8,
-    _context: *mut c_void,
+    context: *mut c_void,
 ) -> NTSTATUS {
     if size > MAXIMUM_EXPANSION {
         return STATUS_INVALID_PARAMETER_3;
@@ -105,61 +130,155 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCalloutEx(
         if wait != 0 {
             return STATUS_INVALID_PARAMETER_4;
         }
-        if room < size {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        if room >= size {
+            // SAFETY: per the contract.
+            unsafe { routine(parameter) };
+            return STATUS_SUCCESS;
         }
-        // SAFETY: per the contract.
-        unsafe { routine(parameter) };
-        return STATUS_SUCCESS;
-    }
-    let forced = size == KERNEL_STACK_SIZE as usize || size == FILE_SYSTEM_SIZE;
-    if !forced && room >= size {
-        // SAFETY: per the contract.
-        unsafe { routine(parameter) };
-        return STATUS_SUCCESS;
-    }
-    if size > KERNEL_STACK_SIZE as usize - SWITCH_FRAMES {
+        // At DISPATCH_LEVEL, switch onto a caller-supplied pre-allocated callout stack if available.
+        let need = size.saturating_add(SWITCH_FRAMES);
+        if !context.is_null() {
+            // SAFETY: caller supplied a handle from `KeAllocateCalloutStack{,Ex}`.
+            let pool = unsafe { &*context.cast::<CalloutStackPool>() };
+            if let Some(segment) = pool.take_fitting(need) {
+                if let Err(segment) = thread::push_segment(segment) {
+                    pool.give_back(segment);
+                    return STATUS_NO_MEMORY;
+                }
+                let callout = Callout { routine, parameter };
+                // SAFETY: segment is mapped, owned by this thread while active.
+                unsafe {
+                    arch::call_on_stack(segment.top, on_segment, (&raw const callout).addr())
+                };
+                if let Some(returned) = thread::pop_segment_returning(false) {
+                    pool.give_back(returned);
+                }
+                return STATUS_SUCCESS;
+            }
+        }
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // Allocated first, installed after: the thread may block for the
-    // memory, and an APC may expand its stack meanwhile.
-    let Some(segment) = stack::alloc() else {
+    let forced = size == KERNEL_STACK_SIZE as usize || size == FILE_SYSTEM_SIZE;
+    if !forced && room >= size.saturating_add(0x2000) {
+        // SAFETY: per the contract.
+        unsafe { routine(parameter) };
+        return STATUS_SUCCESS;
+    }
+    let need = size.saturating_add(SWITCH_FRAMES);
+    // Use a pre-allocated callout segment if caller supplied `context`, else
+    // allocate a dynamically sized segment (supporting >32 KiB up to `MAXIMUM_EXPANSION`).
+    let (segment, from_pool) = if !context.is_null() {
+        // SAFETY: caller supplied a handle from `KeAllocateCalloutStack{,Ex}`.
+        let pool = unsafe { &*context.cast::<CalloutStackPool>() };
+        if let Some(seg) = pool.take_fitting(need) {
+            (Some(seg), true)
+        } else {
+            (stack::alloc_sized(need), false)
+        }
+    } else {
+        (stack::alloc_sized(need), false)
+    };
+    let Some(segment) = segment else {
         return STATUS_NO_MEMORY;
     };
     if let Err(segment) = thread::push_segment(segment) {
-        stack::free(segment);
+        if from_pool {
+            // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
+            unsafe { (*context.cast::<CalloutStackPool>()).give_back(segment) };
+        } else {
+            stack::free(segment);
+        }
         return STATUS_NO_MEMORY;
     }
     let callout = Callout { routine, parameter };
     // SAFETY: the segment is mapped, the thread's own and unused; the
     // callout outlives the call.
     unsafe { arch::call_on_stack(segment.top, on_segment, (&raw const callout).addr()) };
-    thread::pop_segment(false);
+    if let Some(returned) = thread::pop_segment_returning(false) {
+        if from_pool {
+            // SAFETY: `from_pool` implies `context` is a live `CalloutStackPool`.
+            unsafe { (*context.cast::<CalloutStackPool>()).give_back(returned) };
+        } else {
+            stack::free(returned);
+        }
+    }
     STATUS_SUCCESS
 }
 
+/// Large callout stack size (64 KiB + switch overhead, matching Windows `LargeStack`).
+const LARGE_CALLOUT_STACK_BYTES: usize = 0x10000 + SWITCH_FRAMES;
+
 /// `KeAllocateCalloutStack`: pre-allocate a kernel callout stack segment for
 /// later use with `KeExpandKernelStackAndCalloutEx` / [`KeFreeCalloutStack`].
-pub extern "C" fn KeAllocateCalloutStack(_large_stack: u8) -> *mut c_void {
-    let Some(segment) = stack::alloc() else {
+pub extern "C" fn KeAllocateCalloutStack(large_stack: u8) -> *mut c_void {
+    let bytes = if large_stack != 0 {
+        LARGE_CALLOUT_STACK_BYTES
+    } else {
+        KERNEL_STACK_SIZE as usize
+    };
+    let Some(segment) = stack::alloc_sized(bytes) else {
         return core::ptr::null_mut();
     };
-    alloc::boxed::Box::into_raw(alloc::boxed::Box::new(segment)).cast()
+    let pool = Box::new(CalloutStackPool {
+        stacks: SpinLock::new(Rank::FsContexts, alloc::vec![segment]),
+    });
+    Box::into_raw(pool).cast()
 }
 
-/// `KeFreeCalloutStack`: release a callout stack previously returned by
-/// [`KeAllocateCalloutStack`].
+/// `KeAllocateCalloutStackEx`: pre-allocate `stack_count` kernel callout stack
+/// segments (regular or large) and write the opaque pool handle to `*stack_context`
+/// (ABI verified against Win10 `ntoskrnl.exe` / `ntfs.sys`).
 ///
 /// # Safety
-/// `context` is null or was returned by `KeAllocateCalloutStack` and has not
-/// been freed since.
+/// `stack_context` must be a valid writable pointer.
+pub unsafe extern "C" fn KeAllocateCalloutStackEx(
+    stack_type: u32,
+    stack_count: u8,
+    reserved: usize,
+    stack_context: *mut *mut c_void,
+) -> NTSTATUS {
+    if stack_count == 0 || reserved != 0 || stack_context.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let bytes = if stack_type != 0 {
+        LARGE_CALLOUT_STACK_BYTES
+    } else {
+        KERNEL_STACK_SIZE as usize
+    };
+    let mut stacks = Vec::with_capacity(stack_count as usize);
+    for _ in 0..stack_count {
+        let Some(seg) = stack::alloc_sized(bytes) else {
+            for s in stacks {
+                stack::free(s);
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        stacks.push(seg);
+    }
+    let pool = Box::into_raw(Box::new(CalloutStackPool {
+        stacks: SpinLock::new(Rank::FsContexts, stacks),
+    }));
+    // SAFETY: per caller contract.
+    unsafe { stack_context.write_unaligned(pool.cast()) };
+    STATUS_SUCCESS
+}
+
+/// `KeFreeCalloutStack`: release a callout stack pool previously returned by
+/// [`KeAllocateCalloutStack`] or [`KeAllocateCalloutStackEx`].
+///
+/// # Safety
+/// `context` is null or was returned by `KeAllocateCalloutStack{,Ex}` and has
+/// not been freed since.
 pub unsafe extern "C" fn KeFreeCalloutStack(context: *mut c_void) {
     if context.is_null() {
         return;
     }
     // SAFETY: per the contract.
-    let segment = *unsafe { alloc::boxed::Box::from_raw(context.cast::<Stack>()) };
-    stack::free(segment);
+    let pool = unsafe { Box::from_raw(context.cast::<CalloutStackPool>()) };
+    let segs = core::mem::take(&mut *pool.stacks.lock());
+    for seg in segs {
+        stack::free(seg);
+    }
 }
 
 /// Run the callout at `callout` on the segment, guarded: an exception it

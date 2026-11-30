@@ -1,0 +1,24 @@
+# Registry content for Microsoft's Common Log File System (`clfs.sys`) boot
+# driver and Filter Manager (`fltmgr.sys`), loaded with storage/volumes/mount/fat
+# for CLFS + KTM integration scenarios (`registry = [..., "clfs"]`).
+
+key ControlSet001\Services\CLFS
+value ImagePath expand_sz System32\drivers\clfs.sys
+value Type dword 1
+value Start dword 0
+value ErrorControl dword 3
+value Group sz "Boot Bus Extender"
+
+key ControlSet001\Services\CLFS\Parameters
+value EventLogLevel dword 0
+
+key ControlSet001\Services\FltMgr
+value AttachWhenLoaded dword 1
+value Description sz @%SystemRoot%\system32\drivers\fltmgr.sys,-10000
+value DisplayName sz @%SystemRoot%\system32\drivers\fltmgr.sys,-10001
+value ErrorControl dword 3
+value Group sz "FSFilter Infrastructure"
+value ImagePath expand_sz system32\drivers\fltmgr.sys
+value Start dword 0
+value Tag dword 1
+value Type dword 2

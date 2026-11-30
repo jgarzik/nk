@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod frames;
 pub mod heap;
+pub mod pagefile;
 pub mod pfn;
 pub mod pooltab;
 pub mod probe;

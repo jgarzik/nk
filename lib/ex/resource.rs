@@ -367,6 +367,9 @@ impl Resource {
         to: usize,
     ) -> Result<(), NotOwned> {
         let count = find(&mut self.owner, table, from).ok_or(NotOwned)?.bits;
+        if from == to {
+            return Ok(());
+        }
         if let Some(existing) = find(&mut self.owner, table, to) {
             existing.bits += count;
             *find(&mut self.owner, table, from).ok_or(NotOwned)? = OwnerEntry::FREE;

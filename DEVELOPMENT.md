@@ -9,7 +9,7 @@ distribution-specific.
 
 ```sh
 sudo apt-get install make qemu-system-x86 qemu-system-arm \
-    ovmf qemu-efi-aarch64 mtools dosfstools python3
+    ovmf qemu-efi-aarch64 mtools dosfstools ntfs-3g sleuthkit fdisk python3
 ```
 
 | Package | Why |
@@ -18,6 +18,7 @@ sudo apt-get install make qemu-system-x86 qemu-system-arm \
 | `ovmf`, `qemu-efi-aarch64` | UEFI firmware for the two architectures |
 | `mtools` | builds the FAT boot image without root privileges |
 | `dosfstools` | `fsck.fat` verifies FAT32 disk images after boot tests |
+| `ntfs-3g`, `sleuthkit`, `fdisk` | builds GPT NTFS disk images unprivileged (`mkfs.ntfs`, `ntfscp`, `sfdisk`) and verifies them offline (`ntfsfix`, `fls`, `ntfscat`) |
 | `python3` | the scripts in `tools/` (3.11 or newer) |
 
 No C compiler or cross toolchain is needed: the loader and kernel are
@@ -50,10 +51,18 @@ make clean      # remove target/
 ```
 
 All build and test output goes under `target/`, including downloaded test
-drivers (`target/fixtures/`) and QEMU logs (`target/qemu/`).
+drivers (`target/fixtures/`), NK's `no_std` user-mode test binaries
+(`user/{nkt,nkwin,nkws,nkgui,nkcon}`, built automatically by `make build`),
+and QEMU logs (`target/qemu/`).
 
 x86-64 boot tests use KVM when `/dev/kvm` is usable and fall back to
-emulation otherwise; `NO_KVM=1` forces emulation.
+emulation otherwise; `NO_KVM=1` forces emulation. Set `NK_REQUIRE_FIXTURES=1`
+to fail instead of skipping if a symbol-server fixture cannot be fetched.
+Win32/GUI/console scenarios also read non-symbol-server Windows data files
+(`.mui`, `.nls`, fonts, `apisetschema.dll`, WinSxS manifests) extracted from
+the local reference VM into `~/.cache/nk/extracted/` via
+`python3 tools/extract_winvm_data.py`; set `NK_REQUIRE_WINVM=1` on milestone
+runs to require those files instead of skipping.
 
 ## When a boot test fails
 

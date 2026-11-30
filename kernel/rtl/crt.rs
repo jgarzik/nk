@@ -19,6 +19,12 @@ pub unsafe extern "C" fn _stricmp(a: *const u8, b: *const u8) -> i32 {
     unsafe { crt::stricmp(characters(a), characters(b)) }
 }
 
+/// C++ pure virtual function call handler (`_purecall`): bugchecks the kernel,
+/// matching Windows `ntoskrnl.exe`.
+pub extern "C" fn _purecall() -> i32 {
+    crate::kd::bugcheck(format_args!("_purecall: pure virtual function called"));
+}
+
 /// `_wcsicmp`: [`_stricmp`] for wide strings.
 ///
 /// # Safety
@@ -596,6 +602,16 @@ pub extern "C" fn towlower(c: u16) -> u16 {
     }
 }
 
+/// [`towupper`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/toupper-toupper-towupper-toupper-l-towupper-l):
+/// convert a lowercase wide character to uppercase in the C locale.
+pub extern "C" fn towupper(c: u16) -> u16 {
+    if (u16::from(b'a')..=u16::from(b'z')).contains(&c) {
+        c - 32
+    } else {
+        c
+    }
+}
+
 /// [`_wcslwr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strlwr-wcslwr-mbslwr-strlwr-l-wcslwr-l-mbslwr-l):
 /// convert a NUL-terminated UTF-16 string to lowercase in place.
 ///
@@ -614,6 +630,30 @@ pub unsafe extern "C" fn _wcslwr(s: *mut u16) -> *mut u16 {
                 break;
             }
             p.write_unaligned(towlower(c));
+            p = p.add(1);
+        }
+    }
+    s
+}
+
+/// [`_wcsupr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strupr-strupr-l-mbsupr-mbsupr-l-wcsupr-l-wcsupr):
+/// convert a NUL-terminated UTF-16 string to uppercase in place.
+///
+/// # Safety
+/// `s` is null or points to a writable NUL-terminated UTF-16 string.
+pub unsafe extern "C" fn _wcsupr(s: *mut u16) -> *mut u16 {
+    if s.is_null() {
+        return s;
+    }
+    let mut p = s;
+    // SAFETY: per the contract.
+    unsafe {
+        loop {
+            let c = p.read_unaligned();
+            if c == 0 {
+                break;
+            }
+            p.write_unaligned(towupper(c));
             p = p.add(1);
         }
     }
@@ -848,4 +888,9 @@ pub unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut base: i3
     } else {
         acc as u32
     }
+}
+
+/// `isprint`: non-zero if `c` is a printable ASCII character (`0x20..=0x7E`).
+pub extern "C" fn isprint(c: i32) -> i32 {
+    i32::from((0x20..=0x7E).contains(&c))
 }

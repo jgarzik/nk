@@ -76,6 +76,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import datadisk  # noqa: E402
 import fatdisk  # noqa: E402
+import ntfsdisk  # noqa: E402
 import judge  # noqa: E402
 import mkesp  # noqa: E402
 import screendump  # noqa: E402
@@ -1086,10 +1087,13 @@ def kill(proc):
 
 
 def make_disk(sc, data):
-    """Write the scenario's data disk: a FAT volume if it names one
+    """Write the scenario's data disk: a FAT or NTFS volume if it names one
     (`disk_image`), else the pattern disk."""
     if "disk_image" in sc:
-        fatdisk.create(data, sc["disk_image"])
+        if sc["disk_image"] in ntfsdisk.LAYOUTS:
+            ntfsdisk.create(data, sc["disk_image"])
+        else:
+            fatdisk.create(data, sc["disk_image"])
     else:
         datadisk.create(data, sc.get("disk_size", datadisk.DEFAULT_MIB))
 
@@ -1097,6 +1101,8 @@ def make_disk(sc, data):
 def check_disk(sc, data, console_nonce=None):
     """What is wrong with the data disk after the boot."""
     if "disk_image" in sc:
+        if sc["disk_image"] in ntfsdisk.LAYOUTS:
+            return ntfsdisk.verify(data, sc["disk_expect"])
         return fatdisk.verify(data, sc["disk_expect"], console_nonce=console_nonce)
     return datadisk.verify(data, sc["disk_expect"], sc.get("disk_size", datadisk.DEFAULT_MIB))
 

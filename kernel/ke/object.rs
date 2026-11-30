@@ -93,8 +93,16 @@ unsafe fn kind(object: *mut DISPATCHER_HEADER) -> u8 {
 pub unsafe fn available(object: *mut DISPATCHER_HEADER, thread: *mut thread::Thread) -> bool {
     // SAFETY: per the contract.
     unsafe {
+        let k = kind(object);
+        if k == nk_ntabi::ke::QUEUE_OBJECT {
+            let q = object.cast::<nk_ntabi::ke::KQUEUE>();
+            let rundown = ((*q).Header.TimerMiscFlags & super::queue::QUEUE_RUNDOWN) != 0;
+            return rundown
+                || (signal(object).load(Ordering::Relaxed) > 0
+                    && (*q).CurrentCount < (*q).MaximumCount);
+        }
         signal(object).load(Ordering::Relaxed) > 0
-            || (kind(object) == MUTANT_OBJECT && mutex::owner(object.cast()) == thread)
+            || (k == MUTANT_OBJECT && mutex::owner(object.cast()) == thread)
     }
 }
 
@@ -265,6 +273,70 @@ pub unsafe fn satisfy(object: *mut DISPATCHER_HEADER) -> Woken {
             if (&raw const (*block).WaitType).read() != WAIT_ALL {
                 take(object, waiter);
             }
+            if found == Claimed::Asleep {
+                thread::set_wake_link(waiter, woken.threads);
+                woken.threads = waiter;
+            }
+        }
+    }
+    woken
+}
+
+/// Wake at most one waiting thread on `object` (used by `KQUEUE` to wake a
+/// single worker when a concurrency slot and queued entry are available).
+///
+/// # Safety
+/// `object` is live and its lock is held.
+pub unsafe fn satisfy_one(object: *mut DISPATCHER_HEADER) -> Woken {
+    let mut woken = Woken::none();
+    // SAFETY: per the contract.
+    unsafe {
+        let head = &raw mut (*object).WaitListHead;
+        let mut entry = (*head).Flink;
+        while entry != head {
+            let block = entry.cast::<KWAIT_BLOCK>();
+            entry = (*entry).Flink;
+            if (&raw const (*block).WaitType).read() == WAIT_WCP {
+                continue;
+            }
+            let waiter = (&raw const (*block).Thread).read().cast::<thread::Thread>();
+            let key = u32::from((&raw const (*block).WaitKey).read());
+            let Some(found) = thread::wait_register(waiter).claim(key) else {
+                continue;
+            };
+            unlink(block);
+            if found == Claimed::Asleep {
+                thread::set_wake_link(waiter, woken.threads);
+                woken.threads = waiter;
+            }
+            break;
+        }
+    }
+    woken
+}
+
+/// Claim and wake every thread waiting on `object` with `status` (e.g.
+/// `STATUS_ABANDONED` when `KeRundownQueue` runs down a queue).
+///
+/// # Safety
+/// `object` is live and its lock is held.
+pub unsafe fn abandon_all(object: *mut DISPATCHER_HEADER, status: u32) -> Woken {
+    let mut woken = Woken::none();
+    // SAFETY: per the contract.
+    unsafe {
+        let head = &raw mut (*object).WaitListHead;
+        let mut entry = (*head).Flink;
+        while entry != head {
+            let block = entry.cast::<KWAIT_BLOCK>();
+            entry = (*entry).Flink;
+            if (&raw const (*block).WaitType).read() == WAIT_WCP {
+                continue;
+            }
+            let waiter = (&raw const (*block).Thread).read().cast::<thread::Thread>();
+            let Some(found) = thread::wait_register(waiter).claim(status) else {
+                continue;
+            };
+            unlink(block);
             if found == Claimed::Asleep {
                 thread::set_wake_link(waiter, woken.threads);
                 woken.threads = waiter;

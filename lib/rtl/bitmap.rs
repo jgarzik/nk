@@ -137,6 +137,118 @@ pub fn are_clear<B: Bits + ?Sized>(bits: &B, size: u32, start: u32, length: u32)
     next(bits, u64::from(start), end, true) == end
 }
 
+/// `RtlAreBitsSet`.
+pub fn are_set<B: Bits + ?Sized>(bits: &B, size: u32, start: u32, length: u32) -> bool {
+    if start >= size || length == 0 || size - start < length {
+        return false;
+    }
+    let end = u64::from(start) + u64::from(length);
+    next(bits, u64::from(start), end, false) == end
+}
+
+/// `RtlNumberOfSetBitsInRange`: count set bits in `start..start+length`.
+/// Returns `None` (`0xFFFFFFFF` at the NT ABI) when `length == 0` or the range
+/// exceeds `size`.
+pub fn count_set_in_range<B: Bits + ?Sized>(
+    bits: &B,
+    size: u32,
+    start: u32,
+    length: u32,
+) -> Option<u32> {
+    if start >= size || length == 0 || size - start < length {
+        return None;
+    }
+    let mut at = u64::from(start);
+    let end = at + u64::from(length);
+    let mut total = 0u32;
+    while at < end {
+        let low = (at % 8) as u32;
+        let width = (8 - low).min((end - at) as u32);
+        let mask = (((1u32 << width) - 1) << low) as u8;
+        total += (bits.byte((at / 8) as usize) & mask).count_ones();
+        at += u64::from(width);
+    }
+    Some(total)
+}
+
+/// `RtlNumberOfClearBitsInRange`: count clear bits in `start..start+length`.
+pub fn count_clear_in_range<B: Bits + ?Sized>(
+    bits: &B,
+    size: u32,
+    start: u32,
+    length: u32,
+) -> Option<u32> {
+    count_set_in_range(bits, size, start, length).map(|set| length - set)
+}
+
+/// `RtlExtractBitMap`: copy up to `min(src_size - target, count, dst_size)`
+/// bits from `source` starting at `target` into `destination` starting at bit 0.
+pub fn extract_bitmap<S: Bits + ?Sized, D: Bits + ?Sized>(
+    source: &S,
+    src_size: u32,
+    destination: &mut D,
+    dst_size: u32,
+    target: u32,
+    count: u32,
+) {
+    let n = src_size.saturating_sub(target).min(count).min(dst_size);
+    for i in 0..n {
+        let bit = test(source, target + i);
+        set_run(destination, i, 1, bit);
+    }
+}
+
+/// `RtlFindClearRuns`: find clear runs `(start, length)` in `bits[..size]`.
+/// Writes up to `out.len()` runs and returns the number of entries written.
+/// When `locate_longest` is true, keeps the longest runs across the entire
+/// bitmap; otherwise returns the first `out.len()` runs encountered.
+pub fn find_clear_runs<B: Bits + ?Sized>(
+    bits: &B,
+    size: u32,
+    out: &mut [(u32, u32)],
+    locate_longest: bool,
+) -> usize {
+    if out.is_empty() || size == 0 {
+        return 0;
+    }
+    let end = u64::from(size);
+    let mut at = 0u64;
+    let mut found = 0usize;
+
+    while at < end {
+        let start = next(bits, at, end, false);
+        if start >= end {
+            break;
+        }
+        let stop = next(bits, start, end, true);
+        let run = (start as u32, (stop - start) as u32);
+        at = stop;
+
+        if !locate_longest {
+            out[found] = run;
+            found += 1;
+            if found == out.len() {
+                break;
+            }
+        } else if found < out.len() {
+            out[found] = run;
+            found += 1;
+        } else {
+            // Replace the shortest currently stored run if this run is longer.
+            let mut min_idx = 0usize;
+            for i in 1..found {
+                if out[i].1 < out[min_idx].1 {
+                    min_idx = i;
+                }
+            }
+            if run.1 > out[min_idx].1 {
+                out[min_idx] = run;
+            }
+        }
+    }
+    found
+}
+
 /// The first run of `count` bits of `value` that lies in `from..end`.
 fn run_in<B: Bits + ?Sized>(bits: &B, from: u64, end: u64, count: u32, value: bool) -> Option<u32> {
     let count = u64::from(count);
@@ -950,5 +1062,32 @@ mod tests {
         assert_eq!(find_set_ex(&dst[..], 150, 10, 0), Some(65));
         clear_all_ex(&mut dst[..], 150);
         assert!(are_clear_ex(&dst[..], 150, 0, 150));
+    }
+
+    #[test]
+    fn range_counts_extract_and_runs() {
+        let mut map = [0u8; 16];
+        set_run(&mut map[..], 5, 10, true);
+        assert!(are_set(&map[..], 100, 5, 10));
+        assert!(!are_set(&map[..], 100, 4, 11));
+        assert!(!are_set(&map[..], 100, 5, 0));
+        assert_eq!(count_set_in_range(&map[..], 100, 0, 20), Some(10));
+        assert_eq!(count_clear_in_range(&map[..], 100, 0, 20), Some(10));
+        assert_eq!(count_set_in_range(&map[..], 100, 5, 0), None);
+        assert_eq!(count_set_in_range(&map[..], 100, 95, 10), None);
+
+        let mut dst = [0u8; 4];
+        extract_bitmap(&map[..], 100, &mut dst[..], 16, 3, 12);
+        assert!(!test(&dst[..], 0));
+        assert!(!test(&dst[..], 1));
+        assert!(are_set(&dst[..], 16, 2, 10));
+
+        // Clear runs: [0..5) len 5, [15..40) len 25, [45..100) len 55.
+        set_run(&mut map[..], 40, 5, true);
+        let mut runs = [(0u32, 0u32); 2];
+        assert_eq!(find_clear_runs(&map[..], 100, &mut runs, false), 2);
+        assert_eq!(runs, [(0, 5), (15, 25)]);
+        assert_eq!(find_clear_runs(&map[..], 100, &mut runs, true), 2);
+        assert!(runs.contains(&(15, 25)) && runs.contains(&(45, 55)));
     }
 }

@@ -124,3 +124,47 @@ pub unsafe fn synchronous_page_write(
     // SAFETY: per the contract.
     unsafe { send(IRP_MJ_WRITE, file, mdl, offset, event, iosb, sl_flags) }
 }
+
+/// [`IoPageRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iopageread):
+/// exported paging read entry point.
+///
+/// # Safety
+/// `file`, `mdl`, `offset`, `event`, and `iosb` must be valid for the duration
+/// of the paging read.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoPageRead(
+    file: *mut FILE_OBJECT,
+    mdl: *mut MDL,
+    offset: *const i64,
+    event: *mut KEVENT,
+    iosb: *mut IO_STATUS_BLOCK,
+) -> NTSTATUS {
+    // Windows masks bit 0 of `mdl` (internal high-priority flag).
+    let raw_mdl = mdl.map_addr(|a| a & !1);
+    // SAFETY: per the contract.
+    unsafe {
+        let off = offset.read_unaligned();
+        page_read(file, raw_mdl, off, event, iosb)
+    }
+}
+
+/// [`IoSynchronousPageWrite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosynchronouspagewrite):
+/// exported synchronous paging write entry point.
+///
+/// # Safety
+/// `file`, `mdl`, `offset`, `event`, and `iosb` must be valid for the duration
+/// of the paging write.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoSynchronousPageWrite(
+    file: *mut FILE_OBJECT,
+    mdl: *mut MDL,
+    offset: *const i64,
+    event: *mut KEVENT,
+    iosb: *mut IO_STATUS_BLOCK,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        let off = offset.read_unaligned();
+        synchronous_page_write(file, mdl, off, event, iosb, 0)
+    }
+}

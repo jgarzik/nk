@@ -129,7 +129,7 @@ fn finish_inflight(scm: &Scm, node: *mut InFlight, fatal: Option<NTSTATUS>) {
 /// Whether any [`InFlight`] write on `scm` overlaps `[start, end)`.
 /// If so, link a stack waiter and wait for it to finish, returning any
 /// fatal error status propagated from it; else return `None`.
-fn wait_overlapping_inflight(scm: &Scm, start: u64, end: u64) -> Option<NTSTATUS> {
+pub(super) fn wait_overlapping_inflight(scm: &Scm, start: u64, end: u64) -> Option<NTSTATUS> {
     let mut event = MaybeUninit::<KEVENT>::uninit();
     let mut waiter = FlushWaiter {
         next: core::ptr::null_mut(),
@@ -232,6 +232,10 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
     };
     let page = PAGE_SIZE as u64;
     let mut left = budget.unwrap_or(u64::MAX);
+    // Windows `CcFlushCachePriv` sets `MM_FLUSH_ACQUIRE_FILE` only for
+    // synchronous flushes (`budget.is_none()`). A lazy-writer flush already
+    // acquired the file via `AcquireForLazyWrite`.
+    let acquire = budget.is_none().then_some(CC_FLUSH);
     loop {
         // Pinned runs.
         let mut from = start;
@@ -248,8 +252,12 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
                 break;
             };
             from = run.offset + u64::from(run.length);
-            let written =
-                flush::flush_section(scm.sop, Some((run.offset, run.length)), Some(CC_FLUSH));
+            // Write-ahead logging: ensure log records up to `run.max_lsn` hit
+            // disk before flushing the corresponding modified metadata pages.
+            if run.max_lsn != 0 {
+                scm.flush_log_to_lsn(run.max_lsn);
+            }
+            let written = flush::flush_section(scm.sop, Some((run.offset, run.length)), acquire);
             trace(format_args!(
                 "write pinned {:p} {:#x}+{:#x}: {:#x}",
                 core::ptr::from_ref(scm),
@@ -303,7 +311,7 @@ pub fn flush_scm(scm: &Scm, range: Option<(u64, u32)>, budget: Option<u64>) -> I
             let written = flush::flush_section(
                 scm.sop,
                 Some((run.page * page, (run.pages * page) as u32)),
-                Some(CC_FLUSH),
+                acquire,
             );
             trace(format_args!(
                 "write {:p} {:#x}+{:#x}: {:#x}",
@@ -368,6 +376,34 @@ pub unsafe extern "C" fn CcFlushCache(
     let range = unsafe { offset.as_ref() }.map(|&o| (o as u64, length));
     let result = flush_sop(sop, range);
     // SAFETY: per the contract.
+    if let Some(iosb) = unsafe { iosb.as_mut() } {
+        *iosb = result;
+    }
+}
+
+/// [`CcFlushCacheToLsn`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccflushcachetolsn):
+/// flush dirty cached pages on `sop` up through `lsn` (enforcing WAL
+/// `FlushToLsn` ordering before writing metadata pages).
+///
+/// # Safety
+/// `sop` is a file's section object pointers; `lsn` and `iosb` are null or valid.
+pub unsafe extern "C" fn CcFlushCacheToLsn(
+    sop: *mut SECTION_OBJECT_POINTERS,
+    lsn: *const i64,
+    iosb: *mut IO_STATUS_BLOCK,
+) {
+    // SAFETY: per caller contract.
+    if let Some(&target_lsn) = unsafe { lsn.as_ref() }
+        && target_lsn != 0
+    {
+        // SAFETY: `sop` is a live `SECTION_OBJECT_POINTERS` at `PASSIVE_LEVEL`.
+        if let Some(scm) = unsafe { super::acquire_map(sop) } {
+            scm.flush_log_to_lsn(target_lsn);
+            dereference(scm);
+        }
+    }
+    let result = flush_sop(sop, None);
+    // SAFETY: per caller contract.
     if let Some(iosb) = unsafe { iosb.as_mut() } {
         *iosb = result;
     }

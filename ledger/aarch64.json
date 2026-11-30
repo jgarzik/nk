@@ -3351,10 +3351,10 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
   "total": 471,
-  "implemented": 193,
-  "partial": 74,
+  "implemented": 245,
+  "partial": 71,
   "traps": 0,
-  "missing": 204,
+  "missing": 155,
   "registered": [
    {
     "number": 0,
@@ -3482,6 +3482,11 @@
     "state": "partial"
    },
    {
+    "number": 27,
+    "name": "NtWriteFileGather",
+    "state": "implemented"
+   },
+   {
     "number": 28,
     "name": "NtSetInformationProcess",
     "state": "partial"
@@ -3559,6 +3564,11 @@
    {
     "number": 45,
     "name": "NtSetEventBoostPriority",
+    "state": "implemented"
+   },
+   {
+    "number": 46,
+    "name": "NtReadFileScatter",
     "state": "implemented"
    },
    {
@@ -3932,6 +3942,11 @@
     "state": "implemented"
    },
    {
+    "number": 142,
+    "name": "NtAreMappedFilesTheSame",
+    "state": "implemented"
+   },
+   {
     "number": 143,
     "name": "NtAssignProcessToJobObject",
     "state": "implemented"
@@ -3959,6 +3974,21 @@
    {
     "number": 149,
     "name": "NtCancelWaitCompletionPacket",
+    "state": "implemented"
+   },
+   {
+    "number": 150,
+    "name": "NtCommitComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 151,
+    "name": "NtCommitEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 153,
+    "name": "NtCommitTransaction",
     "state": "implemented"
    },
    {
@@ -4002,6 +4032,11 @@
     "state": "implemented"
    },
    {
+    "number": 169,
+    "name": "NtCreateEnlistment",
+    "state": "implemented"
+   },
+   {
     "number": 171,
     "name": "NtCreateIRTimer",
     "state": "implemented"
@@ -4037,6 +4072,11 @@
     "state": "implemented"
    },
    {
+    "number": 189,
+    "name": "NtCreateResourceManager",
+    "state": "implemented"
+   },
+   {
     "number": 190,
     "name": "NtCreateSectionEx",
     "state": "partial"
@@ -4064,6 +4104,16 @@
    {
     "number": 195,
     "name": "NtCreateTimer2",
+    "state": "implemented"
+   },
+   {
+    "number": 198,
+    "name": "NtCreateTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 199,
+    "name": "NtCreateTransactionManager",
     "state": "implemented"
    },
    {
@@ -4127,6 +4177,11 @@
     "state": "implemented"
    },
    {
+    "number": 225,
+    "name": "NtEnumerateTransactionObject",
+    "state": "implemented"
+   },
+   {
     "number": 226,
     "name": "NtExtendSection",
     "state": "implemented"
@@ -4159,7 +4214,12 @@
    {
     "number": 235,
     "name": "NtFlushVirtualMemory",
-    "state": "partial"
+    "state": "implemented"
+   },
+   {
+    "number": 239,
+    "name": "NtFreezeTransactions",
+    "state": "implemented"
    },
    {
     "number": 240,
@@ -4179,6 +4239,16 @@
    {
     "number": 249,
     "name": "NtGetNlsSectionPtr",
+    "state": "implemented"
+   },
+   {
+    "number": 250,
+    "name": "NtGetNotificationResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 251,
+    "name": "NtGetWriteWatch",
     "state": "implemented"
    },
    {
@@ -4239,7 +4309,7 @@
    {
     "number": 269,
     "name": "NtLockVirtualMemory",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 270,
@@ -4262,9 +4332,24 @@
     "state": "partial"
    },
    {
+    "number": 279,
+    "name": "NtNotifyChangeDirectoryFile",
+    "state": "implemented"
+   },
+   {
+    "number": 280,
+    "name": "NtNotifyChangeDirectoryFileEx",
+    "state": "implemented"
+   },
+   {
     "number": 281,
     "name": "NtNotifyChangeKey",
     "state": "partial"
+   },
+   {
+    "number": 284,
+    "name": "NtOpenEnlistment",
+    "state": "implemented"
    },
    {
     "number": 286,
@@ -4297,6 +4382,11 @@
     "state": "implemented"
    },
    {
+    "number": 298,
+    "name": "NtOpenResourceManager",
+    "state": "implemented"
+   },
+   {
     "number": 299,
     "name": "NtOpenSemaphore",
     "state": "implemented"
@@ -4322,9 +4412,39 @@
     "state": "implemented"
    },
    {
+    "number": 304,
+    "name": "NtOpenTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 305,
+    "name": "NtOpenTransactionManager",
+    "state": "implemented"
+   },
+   {
     "number": 306,
     "name": "NtPlugPlayControl",
     "state": "partial"
+   },
+   {
+    "number": 307,
+    "name": "NtPrePrepareComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 308,
+    "name": "NtPrePrepareEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 309,
+    "name": "NtPrepareComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 310,
+    "name": "NtPrepareEnlistment",
+    "state": "implemented"
    },
    {
     "number": 311,
@@ -4352,6 +4472,11 @@
     "state": "implemented"
    },
    {
+    "number": 325,
+    "name": "NtQueryEaFile",
+    "state": "implemented"
+   },
+   {
     "number": 326,
     "name": "NtQueryFullAttributesFile",
     "state": "implemented"
@@ -4362,8 +4487,28 @@
     "state": "implemented"
    },
    {
+    "number": 329,
+    "name": "NtQueryInformationEnlistment",
+    "state": "implemented"
+   },
+   {
     "number": 330,
     "name": "NtQueryInformationJobObject",
+    "state": "implemented"
+   },
+   {
+    "number": 332,
+    "name": "NtQueryInformationResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 333,
+    "name": "NtQueryInformationTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 334,
+    "name": "NtQueryInformationTransactionManager",
     "state": "implemented"
    },
    {
@@ -4394,6 +4539,11 @@
    {
     "number": 341,
     "name": "NtQueryMutant",
+    "state": "implemented"
+   },
+   {
+    "number": 345,
+    "name": "NtQueryQuotaInformationFile",
     "state": "implemented"
    },
    {
@@ -4447,6 +4597,26 @@
     "state": "partial"
    },
    {
+    "number": 360,
+    "name": "NtReadOnlyEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 361,
+    "name": "NtRecoverEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 362,
+    "name": "NtRecoverResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 363,
+    "name": "NtRecoverTransactionManager",
+    "state": "implemented"
+   },
+   {
     "number": 365,
     "name": "NtRegisterThreadTerminatePort",
     "state": "partial"
@@ -4462,8 +4632,38 @@
     "state": "implemented"
    },
    {
+    "number": 371,
+    "name": "NtRenameTransactionManager",
+    "state": "implemented"
+   },
+   {
     "number": 376,
     "name": "NtResetEvent",
+    "state": "implemented"
+   },
+   {
+    "number": 377,
+    "name": "NtResetWriteWatch",
+    "state": "implemented"
+   },
+   {
+    "number": 381,
+    "name": "NtRollbackComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 382,
+    "name": "NtRollbackEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 384,
+    "name": "NtRollbackTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 385,
+    "name": "NtRollforwardTransactionManager",
     "state": "implemented"
    },
    {
@@ -4507,8 +4707,18 @@
     "state": "implemented"
    },
    {
+    "number": 401,
+    "name": "NtSetEaFile",
+    "state": "implemented"
+   },
+   {
     "number": 404,
     "name": "NtSetIRTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 406,
+    "name": "NtSetInformationEnlistment",
     "state": "implemented"
    },
    {
@@ -4522,9 +4732,24 @@
     "state": "partial"
    },
    {
+    "number": 409,
+    "name": "NtSetInformationResourceManager",
+    "state": "implemented"
+   },
+   {
     "number": 411,
     "name": "NtSetInformationToken",
     "state": "partial"
+   },
+   {
+    "number": 412,
+    "name": "NtSetInformationTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 413,
+    "name": "NtSetInformationTransactionManager",
+    "state": "implemented"
    },
    {
     "number": 414,
@@ -4545,6 +4770,11 @@
     "number": 418,
     "name": "NtSetIoCompletionEx",
     "state": "partial"
+   },
+   {
+    "number": 422,
+    "name": "NtSetQuotaInformationFile",
+    "state": "implemented"
    },
    {
     "number": 423,
@@ -4577,6 +4807,11 @@
     "state": "implemented"
    },
    {
+    "number": 434,
+    "name": "NtSetVolumeInformationFile",
+    "state": "implemented"
+   },
+   {
     "number": 435,
     "name": "NtSetWnfProcessNotificationEvent",
     "state": "partial"
@@ -4594,6 +4829,11 @@
    {
     "number": 438,
     "name": "NtSignalAndWaitForSingleObject",
+    "state": "implemented"
+   },
+   {
+    "number": 439,
+    "name": "NtSinglePhaseReject",
     "state": "implemented"
    },
    {
@@ -4619,6 +4859,11 @@
    {
     "number": 448,
     "name": "NtTestAlert",
+    "state": "implemented"
+   },
+   {
+    "number": 450,
+    "name": "NtThawTransactions",
     "state": "implemented"
    },
    {
@@ -4654,7 +4899,7 @@
    {
     "number": 459,
     "name": "NtUnlockVirtualMemory",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 460,

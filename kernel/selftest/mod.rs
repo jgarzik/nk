@@ -49,6 +49,7 @@ mod nkfs;
 mod nkfs_cc;
 mod nkfs_mm;
 mod nkfs_mount;
+mod ntfs;
 mod null;
 mod nvme;
 mod ob;
@@ -60,6 +61,7 @@ mod phase5;
 mod pnp;
 mod po;
 mod pofx;
+mod ramdisk;
 mod range;
 mod rawfs;
 mod request;
@@ -230,6 +232,8 @@ pub static GROUPS: &[&[&Group]] = &[
     rawfs::GROUPS,
     nkfs_mount::GROUPS,
     fat::GROUPS,
+    ntfs::GROUPS,
+    ramdisk::GROUPS,
     nkfs_mm::GROUPS,
     nkfs_cc::GROUPS,
     service::GROUPS,

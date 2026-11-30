@@ -41,8 +41,48 @@ pub static EFS: Group = Group {
     manual: true,
 };
 
+/// Disk-backed paging file (`NtCreatePagingFile`) over live `fastfat.sys`,
+/// proving anonymous private page swap-out, RAM reclamation, demand swap-in,
+/// and `FsRtlIsPagingFile`.
+pub static PAGEFILE: Group = Group {
+    names: &["fat.pagefile"],
+    run: run_pagefile,
+    manual: true,
+};
+
+/// Live FsRtl integration proof over unmodified `fastfat.sys`: real oplock
+/// grant/break/ack, directory change notification (`NtNotifyChangeDirectoryFile`),
+/// blocking byte-range lock wait + unlock wakeup, stack-overflow worker threads,
+/// and `KeAllocateCalloutStackEx` + >32 KiB callout stack expansion.
+pub static FSRTL: Group = Group {
+    names: &["fat.fsrtl"],
+    run: run_fsrtl,
+    manual: true,
+};
+
+/// Live `fs_rec.sys` proof: `fs_rec.sys` starts at boot with `Fastfat`
+/// demand-start (`Start = 3`). First open of `C:\hello.txt` triggers
+/// `STATUS_FS_DRIVER_REQUIRED` -> `IRP_MN_LOAD_FILE_SYSTEM` -> `ZwLoadDriver`
+/// for `Fastfat`, mounting `C:` and reading `hello.txt`.
+pub static FSREC: Group = Group {
+    names: &["fat.fsrec"],
+    run: run_fsrec,
+    manual: true,
+};
+
+/// Live CLFS + KTM proof: boots unmodified Microsoft `clfs.sys`, `fltmgr.sys`,
+/// and `fastfat.sys`, verifies `clfs.sys` initialized, and exercises real KTM
+/// 2PC commit, vote-abort rollback, RM callbacks, and polling notifications.
+pub static CLFS_KTM: Group = Group {
+    names: &["fat.clfs_ktm"],
+    run: run_clfs_ktm,
+    manual: true,
+};
+
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &WRITE, &LAZY, &EFS];
+pub static GROUPS: &[&Group] = &[
+    &GROUP, &WRITE, &LAZY, &EFS, &PAGEFILE, &FSRTL, &FSREC, &CLFS_KTM,
+];
 
 /// `GENERIC_READ | SYNCHRONIZE`.
 const READ: u32 = 0x8010_0000;
@@ -362,4 +402,1628 @@ fn run_efs(r: &mut Report, _: &BootInfo) {
         return;
     }
     r.check("fat.efs", read);
+}
+
+fn run_pagefile(r: &mut Report, _: &BootInfo) {
+    crate::test::keeps_what_it_started();
+    if crate::ldr::boot_file("fastfat.sys").is_none() {
+        r.skip_rest(format_args!("module fastfat.sys not provided"));
+        return;
+    }
+    if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+        r.fail("fat.pagefile", format_args!("{why}"));
+        return;
+    }
+    r.check("fat.pagefile", pagefile_proof);
+}
+
+/// Real disk-backed paging file proof on `fastfat.sys`:
+/// 1. Activate `\??\C:\PAGEFILE.SYS` (8 MiB min, 16 MiB max) via `ZwCreatePagingFile`.
+/// 2. Allocate 4 MiB (1024 pages) of user private memory, fill with per-page
+///    64-bit patterns, swap all 1024 pages out to disk in 16-page clusters, and
+///    verify physical frames were reclaimed.
+/// 3. Demand-fault every page back from disk and verify every byte bit-for-bit.
+/// 4. Modify 64 pages, swap out a second time, apply `PAGE_READONLY` to swapped
+///    `UserSwPte::Pagefile` entries, fault back in and verify modified bytes.
+/// 5. Free memory and tear down cleanly so `fsck.fat` finds the volume clean.
+fn pagefile_proof() -> Result<(), &'static str> {
+    use crate::mm;
+    use crate::ps::process;
+    use crate::svc::zw;
+    use core::ffi::c_void;
+    use nk_mm::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE};
+    use nk_ntabi::io::UNICODE_STRING;
+
+    const PF_MIN: i64 = 8 * 1024 * 1024;
+    const PF_MAX: i64 = 16 * 1024 * 1024;
+    const TEST_PAGES: usize = 1024; // 4 MiB
+    const TEST_BYTES: usize = TEST_PAGES * mm::PAGE_SIZE;
+
+    let mut path_u16: alloc::vec::Vec<u16> = "\\??\\C:\\PAGEFILE.SYS".encode_utf16().collect();
+    let ustr = UNICODE_STRING {
+        Length: (path_u16.len() * 2) as u16,
+        MaximumLength: (path_u16.len() * 2) as u16,
+        Buffer: path_u16.as_mut_ptr(),
+    };
+    let min_sz = PF_MIN;
+    let max_sz = PF_MAX;
+    // SAFETY: valid kernel pointers for `ZwCreatePagingFile`.
+    let st =
+        unsafe { zw::ZwCreatePagingFile(&raw const ustr, &raw const min_sz, &raw const max_sz, 0) };
+    if st != STATUS_SUCCESS {
+        return Err("ZwCreatePagingFile(\\??\\C:\\PAGEFILE.SYS) failed");
+    }
+    if !mm::pagefile::has_pagefile() {
+        return Err("pagefile manager reports no active pagefile");
+    }
+    if !mm::pagefile::verify_fsrtl_recognized() {
+        return Err("FsRtlIsPagingFile / FsRtlIsSystemPagingFile returned 0 for active pagefile");
+    }
+
+    // SAFETY: `process::system()` is live forever.
+    let proc_ref = unsafe { process::create_minimal(b"nkpf.exe", process::system(), false) }
+        .map_err(|_| "create_minimal for pagefile proof failed")?;
+    let proc = proc_ref.body();
+    let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
+    // SAFETY: `proc` is kept alive by `proc_ref`.
+    unsafe { process::KeStackAttachProcess(proc.cast(), apc_state.as_mut_ptr()) };
+
+    let res = (|| -> Result<(), &'static str> {
+        let cur = (-1isize) as usize as *mut c_void;
+        let mut base: *mut c_void = core::ptr::null_mut();
+        let mut size: usize = TEST_BYTES;
+        // SAFETY: attached to user process; kernel pointers to out params.
+        let st = unsafe {
+            zw::ZwAllocateVirtualMemory(
+                cur,
+                &raw mut base,
+                0,
+                &raw mut size,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if st != STATUS_SUCCESS || base.is_null() || size < TEST_BYTES {
+            return Err("ZwAllocateVirtualMemory(4 MiB) failed");
+        }
+
+        // Fill all 1024 pages with deterministic per-page 64-bit patterns.
+        let mut page_buf = vec![0u64; mm::PAGE_SIZE / 8];
+        for p in 0..TEST_PAGES {
+            for (w, slot) in page_buf.iter_mut().enumerate() {
+                *slot = ((p as u64) << 32) ^ (w as u64) ^ 0xA55A_1337_0000_0000;
+            }
+            let dst = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let mut written = 0usize;
+            // SAFETY: valid kernel buffer and user VA inside our process.
+            let st_w = unsafe {
+                zw::ZwWriteVirtualMemory(
+                    cur,
+                    dst,
+                    page_buf.as_ptr().cast(),
+                    mm::PAGE_SIZE,
+                    &raw mut written,
+                )
+            };
+            if st_w != STATUS_SUCCESS || written != mm::PAGE_SIZE {
+                return Err("ZwWriteVirtualMemory fill failed");
+            }
+        }
+
+        // SAFETY: `proc` is alive.
+        let space =
+            unsafe { process::address_space(proc) }.ok_or("user process has no address space")?;
+        let free_before = mm::free_frame_count();
+        let swapped = mm::trim::swap_out_space(space, TEST_PAGES, true);
+        let free_after = mm::free_frame_count();
+        let pf_stats = mm::pagefile::stats();
+        let (out_cnt, _) = mm::pagefile::swap_counts();
+        if swapped != TEST_PAGES
+            || pf_stats.used_pages != TEST_PAGES as u64
+            || out_cnt < TEST_PAGES as u64
+        {
+            return Err("swap_out_space did not swap all 1024 pages to pagefile");
+        }
+        if free_after < free_before + (TEST_PAGES as u64 / 2) {
+            return Err("swap_out_space did not reclaim physical frames");
+        }
+
+        // Demand swap-in all 1024 pages and verify every word bit-for-bit.
+        let mut read_buf = vec![0u64; mm::PAGE_SIZE / 8];
+        for p in 0..TEST_PAGES {
+            let src = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let mut nread = 0usize;
+            // SAFETY: valid kernel buffer and user VA.
+            let st_r = unsafe {
+                zw::ZwReadVirtualMemory(
+                    cur,
+                    src,
+                    read_buf.as_mut_ptr().cast(),
+                    mm::PAGE_SIZE,
+                    &raw mut nread,
+                )
+            };
+            if st_r != STATUS_SUCCESS || nread != mm::PAGE_SIZE {
+                return Err("ZwReadVirtualMemory swap-in failed");
+            }
+            for (w, &got) in read_buf.iter().enumerate() {
+                let expect = ((p as u64) << 32) ^ (w as u64) ^ 0xA55A_1337_0000_0000;
+                if got != expect {
+                    return Err("swapped-in page data mismatch");
+                }
+            }
+        }
+        let (_, in_cnt) = mm::pagefile::swap_counts();
+        if in_cnt < TEST_PAGES as u64 || mm::pagefile::stats().used_pages != 0 {
+            return Err("swap-in did not release all pagefile slots");
+        }
+
+        // Round 2: modify 64 pages, swap out, protect swapped PTEs to PAGE_READONLY,
+        // and verify modified contents fault back cleanly.
+        for p in 0..64usize {
+            let marker = 0xCAFE_BABE_0000_0000u64 | (p as u64);
+            let dst = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let mut written = 0usize;
+            // SAFETY: valid pointers.
+            let _ = unsafe {
+                zw::ZwWriteVirtualMemory(cur, dst, (&raw const marker).cast(), 8, &raw mut written)
+            };
+        }
+        let swapped2 = mm::trim::swap_out_space(space, 64, true);
+        if swapped2 < 64 {
+            return Err("second swap_out_space swapped fewer than 64 pages");
+        }
+        let mut pb = base;
+        let mut ps = 64 * mm::PAGE_SIZE;
+        let mut old_p = 0u32;
+        // SAFETY: valid pointers.
+        let st_p = unsafe {
+            zw::ZwProtectVirtualMemory(cur, &raw mut pb, &raw mut ps, PAGE_READONLY, &raw mut old_p)
+        };
+        if st_p != STATUS_SUCCESS || old_p != PAGE_READWRITE {
+            return Err("ZwProtectVirtualMemory on swapped Pagefile PTEs failed");
+        }
+        for p in 0..64usize {
+            let mut got = 0u64;
+            let mut nread = 0usize;
+            let src = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            // SAFETY: valid pointers.
+            let st_r = unsafe {
+                zw::ZwReadVirtualMemory(cur, src, (&raw mut got).cast(), 8, &raw mut nread)
+            };
+            let expect = 0xCAFE_BABE_0000_0000u64 | (p as u64);
+            if st_r != STATUS_SUCCESS || nread != 8 || got != expect {
+                return Err("round-2 swapped-in marker mismatch");
+            }
+        }
+
+        let mut fsize = 0usize;
+        // SAFETY: release entire private VAD.
+        let st_f =
+            unsafe { zw::ZwFreeVirtualMemory(cur, &raw mut base, &raw mut fsize, MEM_RELEASE) };
+        if st_f != STATUS_SUCCESS {
+            return Err("ZwFreeVirtualMemory after swap proof failed");
+        }
+        Ok(())
+    })();
+
+    // SAFETY: balanced with `KeStackAttachProcess`.
+    unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
+    drop(proc_ref);
+    mm::pagefile::close_idle_pagefiles();
+    if res.is_ok() && mm::pagefile::stats().count != 0 {
+        return Err("pagefile did not close cleanly after all swap slots were freed");
+    }
+    res
+}
+
+fn run_fsrtl(r: &mut Report, _info: &BootInfo) {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        r.skip("fat.fsrtl", format_args!("x86-64 only"));
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::test::keeps_what_it_started();
+        if crate::ldr::boot_file("fastfat.sys").is_none() {
+            r.skip_rest(format_args!("module fastfat.sys not provided"));
+            return;
+        }
+        if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+            r.fail("fat.fsrtl", format_args!("{why}"));
+            return;
+        }
+        r.check("fat.fsrtl", fsrtl_proof);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn fsrtl_proof() -> Result<(), &'static str> {
+    use crate::ke::{expand, thread, wait};
+    use crate::svc::zw;
+    use core::ffi::c_void;
+    use core::mem::MaybeUninit;
+    use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+    use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
+    use nk_ntabi::ke::KEVENT;
+    use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+
+    const FILE_READ_DATA: u32 = 0x0001;
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_SHARE_RW: u32 = 0x0003;
+    const FILE_OPEN: u32 = 1;
+    const FILE_OVERWRITE_IF: u32 = 5;
+    const FILE_DIRECTORY_FILE: u32 = 0x0001;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0020;
+    const FILE_NON_DIRECTORY_FILE: u32 = 0x0040;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0040;
+    const OBJ_KERNEL_HANDLE: u32 = 0x0200;
+    const FSCTL_REQUEST_OPLOCK_LEVEL_1: u32 = 0x0009_0000;
+    const FSCTL_OPLOCK_BREAK_ACK_NO_2: u32 = 0x0009_0050;
+    const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0001;
+
+    let open_nt = |path: &str,
+                   access: u32,
+                   share: u32,
+                   disp: u32,
+                   opts: u32|
+     -> Result<*mut c_void, NTSTATUS> {
+        let mut wide: alloc::vec::Vec<u16> = path.encode_utf16().collect();
+        let mut us = UNICODE_STRING {
+            Length: (wide.len() * 2) as u16,
+            MaximumLength: (wide.len() * 2) as u16,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw mut us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let mut h: *mut c_void = core::ptr::null_mut();
+        // SAFETY: valid kernel-mode parameters.
+        let st = unsafe {
+            zw::ZwCreateFile(
+                &raw mut h,
+                access,
+                &raw const oa,
+                &raw mut iosb,
+                core::ptr::null(),
+                0x80, // FILE_ATTRIBUTE_NORMAL
+                share,
+                disp,
+                opts,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if nt_error(st) { Err(st) } else { Ok(h) }
+    };
+
+    let make_event = || -> Result<*mut c_void, &'static str> {
+        let oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: core::ptr::null_mut(),
+            Attributes: OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut eh: *mut c_void = core::ptr::null_mut();
+        // SAFETY: valid kernel-mode parameters.
+        let st = unsafe { zw::ZwCreateEvent(&raw mut eh, 0x001F_0003, &raw const oa, 0, 0) };
+        if st != STATUS_SUCCESS {
+            return Err("ZwCreateEvent failed");
+        }
+        Ok(eh)
+    };
+
+    // --- 1. Live fastfat.sys Oplock Level 1 grant -> break -> ack ---
+    let h_op1 = open_nt(
+        "\\??\\C:\\OPLOCK.TXT",
+        FILE_READ_DATA | FILE_WRITE_DATA,
+        FILE_SHARE_RW,
+        FILE_OVERWRITE_IF,
+        FILE_NON_DIRECTORY_FILE, // async!
+    )
+    .map_err(|_| "failed to create C:\\OPLOCK.TXT")?;
+    let ev_op1 = make_event()?;
+    let mut iosb_op1 = IO_STATUS_BLOCK {
+        Status: STATUS_PENDING,
+        Information: 0,
+    };
+    // SAFETY: valid async handle, event, and IOSB kept alive until completion.
+    let st_req = unsafe {
+        zw::ZwFsControlFile(
+            h_op1,
+            ev_op1,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut iosb_op1,
+            FSCTL_REQUEST_OPLOCK_LEVEL_1,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if st_req != STATUS_PENDING {
+        let _ = zw::ZwClose(ev_op1);
+        let _ = zw::ZwClose(h_op1);
+        return Err("FSCTL_REQUEST_OPLOCK_LEVEL_1 did not pend on fastfat.sys");
+    }
+
+    // Spawn helper thread that opens C:\OPLOCK.TXT (triggering Level 1 break!).
+    static OP_HELPER_ST: AtomicI32 = AtomicI32::new(-1);
+    static OP_HELPER_DONE: AtomicU32 = AtomicU32::new(0);
+    OP_HELPER_ST.store(-1, Ordering::Release);
+    OP_HELPER_DONE.store(0, Ordering::Release);
+
+    fn oplock_breaker(_arg: usize) {
+        let mut wide: alloc::vec::Vec<u16> = "\\??\\C:\\OPLOCK.TXT".encode_utf16().collect();
+        let mut us = UNICODE_STRING {
+            Length: (wide.len() * 2) as u16,
+            MaximumLength: (wide.len() * 2) as u16,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw mut us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let mut h2: *mut c_void = core::ptr::null_mut();
+        // SAFETY: kernel-mode ZwCreateFile.
+        let st = unsafe {
+            zw::ZwCreateFile(
+                &raw mut h2,
+                FILE_READ_DATA | SYNCHRONIZE,
+                &raw const oa,
+                &raw mut iosb,
+                core::ptr::null(),
+                0x80,
+                FILE_SHARE_RW,
+                FILE_OPEN,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if !nt_error(st) && !h2.is_null() {
+            let _ = zw::ZwClose(h2);
+        }
+        OP_HELPER_ST.store(st, Ordering::Release);
+        OP_HELPER_DONE.store(1, Ordering::Release);
+    }
+
+    let threads_before = thread::count();
+    let op_tref = thread::create_referenced(oplock_breaker, 0, 8, thread::ANYWHERE)
+        .map_err(|_| "failed to spawn oplock breaker thread")?;
+    let timeout = -50_000_000i64; // 5 seconds
+    // SAFETY: wait for oplock break completion event.
+    let st_w = unsafe { zw::ZwWaitForSingleObject(ev_op1, 0, &raw const timeout) };
+    if st_w != STATUS_SUCCESS || iosb_op1.Status != STATUS_SUCCESS {
+        return Err("oplock Level 1 break did not fire when second open arrived");
+    }
+    // Acknowledge break to None so breaker thread unblocks!
+    let ev_ack = make_event()?;
+    let mut iosb_ack = IO_STATUS_BLOCK {
+        Status: STATUS_PENDING,
+        Information: 0,
+    };
+    // SAFETY: valid async ack FSCTL.
+    let st_ack = unsafe {
+        zw::ZwFsControlFile(
+            h_op1,
+            ev_ack,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut iosb_ack,
+            FSCTL_OPLOCK_BREAK_ACK_NO_2,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if st_ack == STATUS_PENDING {
+        // SAFETY: wait for ack completion.
+        let _ = unsafe { zw::ZwWaitForSingleObject(ev_ack, 0, &raw const timeout) };
+    }
+    // Wait for breaker thread to finish cleanly.
+    // SAFETY: `op_tref` holds a live reference from `create_referenced`.
+    unsafe {
+        wait::wait(Some(op_tref.cast()), None);
+        crate::ob::object::dereference(op_tref.cast());
+    }
+    thread::settle(threads_before);
+    let _ = zw::ZwClose(ev_ack);
+    let _ = zw::ZwClose(ev_op1);
+    let _ = zw::ZwClose(h_op1);
+    if OP_HELPER_ST.load(Ordering::Acquire) != STATUS_SUCCESS {
+        return Err("oplock breaker open did not succeed after ack");
+    }
+
+    // --- 2. Live fastfat.sys Directory Change Notification ---
+    let h_dir = open_nt(
+        "\\??\\C:\\",
+        FILE_READ_DATA,
+        FILE_SHARE_RW,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE, // async!
+    )
+    .map_err(|_| "failed to open C:\\ directory handle")?;
+    let ev_dir = make_event()?;
+    let mut iosb_dir = IO_STATUS_BLOCK {
+        Status: STATUS_PENDING,
+        Information: 0,
+    };
+    let mut notify_buf = vec![0u8; 1024];
+    // SAFETY: valid async directory handle, event, IOSB, and buffer.
+    let st_nd = unsafe {
+        zw::ZwNotifyChangeDirectoryFile(
+            h_dir,
+            ev_dir,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut iosb_dir,
+            notify_buf.as_mut_ptr(),
+            notify_buf.len() as u32,
+            FILE_NOTIFY_CHANGE_FILE_NAME,
+            0,
+        )
+    };
+    if st_nd != STATUS_PENDING {
+        let _ = zw::ZwClose(ev_dir);
+        let _ = zw::ZwClose(h_dir);
+        return Err("ZwNotifyChangeDirectoryFile did not pend on fastfat.sys");
+    }
+    // Create a file inside C:\ to trigger `FsRtlNotifyFullReportChange`!
+    let h_new = open_nt(
+        "\\??\\C:\\NOTIFYME.TXT",
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_SHARE_RW,
+        FILE_OVERWRITE_IF,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+    )
+    .map_err(|_| "failed to create C:\\NOTIFYME.TXT")?;
+    let _ = zw::ZwClose(h_new);
+    // SAFETY: wait for directory notification event.
+    let st_dw = unsafe { zw::ZwWaitForSingleObject(ev_dir, 0, &raw const timeout) };
+    // Close directory watch & event (triggers `FsRtlNotifyCleanup`).
+    let _ = zw::ZwClose(ev_dir);
+    let _ = zw::ZwClose(h_dir);
+    if st_dw != STATUS_SUCCESS || iosb_dir.Status != STATUS_SUCCESS || iosb_dir.Information < 12 {
+        return Err("directory change notification did not complete on file creation");
+    }
+    let action = u32::from_le_bytes([notify_buf[4], notify_buf[5], notify_buf[6], notify_buf[7]]);
+    let name_len =
+        u32::from_le_bytes([notify_buf[8], notify_buf[9], notify_buf[10], notify_buf[11]]) as usize;
+    if action != 1 || name_len == 0 || 12 + name_len > iosb_dir.Information {
+        return Err("FILE_NOTIFY_INFORMATION action or filename length invalid");
+    }
+
+    // 2b. Cancel a pending directory-change notify IRP via `ZwCancelIoFile`
+    // (completing & freeing the IRP), then trigger both `FsRtlNotifyFullReportChange`
+    // and `FsRtlNotifyCleanup` on the same watch to prove the cancelled IRP was
+    // atomically unlinked before completion (no use-after-free).
+    let h_dir2 = open_nt(
+        "\\??\\C:\\",
+        FILE_READ_DATA,
+        FILE_SHARE_RW,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE,
+    )
+    .map_err(|_| "failed to open C:\\ directory handle for cancel test")?;
+    let ev_dir2 = make_event()?;
+    let mut iosb_dir2 = IO_STATUS_BLOCK {
+        Status: STATUS_PENDING,
+        Information: 0,
+    };
+    let mut notify_buf2 = vec![0u8; 512];
+    // SAFETY: valid async directory handle, event, IOSB, and buffer.
+    let st_nd2 = unsafe {
+        zw::ZwNotifyChangeDirectoryFile(
+            h_dir2,
+            ev_dir2,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut iosb_dir2,
+            notify_buf2.as_mut_ptr(),
+            notify_buf2.len() as u32,
+            FILE_NOTIFY_CHANGE_FILE_NAME | 0x10,
+            0,
+        )
+    };
+    if st_nd2 != STATUS_PENDING {
+        let _ = zw::ZwClose(ev_dir2);
+        let _ = zw::ZwClose(h_dir2);
+        return Err("ZwNotifyChangeDirectoryFile (cancel test) did not pend");
+    }
+    let mut iosb_cancel = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    // SAFETY: valid directory handle and local IOSB.
+    let st_cancel = unsafe { zw::ZwCancelIoFile(h_dir2, &raw mut iosb_cancel) };
+    // SAFETY: wait for cancelled notify IRP completion.
+    let st_cw = unsafe { zw::ZwWaitForSingleObject(ev_dir2, 0, &raw const timeout) };
+    if st_cancel != STATUS_SUCCESS
+        || st_cw != STATUS_SUCCESS
+        || iosb_dir2.Status != nk_ntabi::status::STATUS_CANCELLED
+    {
+        let _ = zw::ZwClose(ev_dir2);
+        let _ = zw::ZwClose(h_dir2);
+        return Err("cancelled directory notify IRP did not complete with STATUS_CANCELLED");
+    }
+    // Trigger a directory change while the watch still exists after IRP cancel/free,
+    // then close `h_dir2` to run `FsRtlNotifyCleanup` (leaving disk contents identical).
+    let h_after = open_nt(
+        "\\??\\C:\\NOTIFYME.TXT",
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_SHARE_RW,
+        FILE_OVERWRITE_IF,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+    )
+    .map_err(|_| "failed to overwrite C:\\NOTIFYME.TXT after notify cancel")?;
+    let _ = zw::ZwClose(h_after);
+    let _ = zw::ZwClose(ev_dir2);
+    let _ = zw::ZwClose(h_dir2);
+
+    // 2c. Scatter/gather I/O validation & single-IRP round-trip:
+    // - zero-length request with invalid handle must fail (not skip validation)
+    // - byte_offset + length overflow must fail before touching disk
+    // - 2-page non-contiguous gather-write + scatter-read round-trip on async handle
+    {
+        let mut sg_iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let dummy_seg: [u64; 1] = [0x1000];
+        // SAFETY: invalid handle with valid local IOSB and dummy segment array.
+        let st_bad_h = unsafe {
+            zw::ZwReadFileScatter(
+                core::ptr::without_provenance_mut(0xDEAD),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                &raw mut sg_iosb,
+                dummy_seg.as_ptr(),
+                0,
+                core::ptr::null(),
+                core::ptr::null(),
+            )
+        };
+        if st_bad_h != nk_ntabi::status::STATUS_INVALID_HANDLE {
+            return Err("ZwReadFileScatter(len=0) did not validate invalid handle");
+        }
+        let ovf_off: i64 = i64::MAX - 2048;
+        // SAFETY: overflowing byte offset with valid local IOSB and segment array.
+        let st_ovf = unsafe {
+            zw::ZwWriteFileGather(
+                core::ptr::without_provenance_mut(0xDEAD),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                &raw mut sg_iosb,
+                dummy_seg.as_ptr(),
+                4096,
+                &raw const ovf_off,
+                core::ptr::null(),
+            )
+        };
+        if st_ovf != STATUS_INVALID_PARAMETER {
+            return Err("ZwWriteFileGather did not reject byte_offset + length overflow");
+        }
+
+        // Live 2-page non-contiguous gather-write & scatter-read on C:\NOTIFYME.TXT
+        // using two separately allocated page-aligned buffers and an async handle.
+        let p0 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        let p1 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        let r0 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        let r1 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        if p0.is_null() || p1.is_null() || r0.is_null() || r1.is_null() {
+            for p in [p0, p1, r0, r1] {
+                if !p.is_null() {
+                    let _ = crate::mm::pool::free(p);
+                }
+            }
+            return Err("out of pool for scatter/gather test");
+        }
+        // SAFETY: page-aligned 4096-byte pool allocations (`size == 4096` is page-aligned).
+        unsafe {
+            core::slice::from_raw_parts_mut(p0, 4096).fill(0x3C);
+            core::slice::from_raw_parts_mut(p1, 4096).fill(0xC3);
+        }
+        let sg_res = (|| -> Result<(), &'static str> {
+            let h_sg = open_nt(
+                "\\??\\C:\\NOTIFYME.TXT",
+                FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                FILE_SHARE_RW,
+                FILE_OVERWRITE_IF,
+                FILE_NON_DIRECTORY_FILE | 0x0000_0008, // async + FILE_NO_INTERMEDIATE_BUFFERING
+            )
+            .map_err(|_| "failed to open C:\\NOTIFYME.TXT for scatter/gather")?;
+            let ev_sg = make_event()?;
+            let w_segs: [u64; 2] = [p0.expose_provenance() as u64, p1.expose_provenance() as u64];
+            let r_segs: [u64; 2] = [r0.expose_provenance() as u64, r1.expose_provenance() as u64];
+            let off0 = 0i64;
+            let mut w_iosb = IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            };
+            // SAFETY: valid async handle, event, IOSB, and 2 page-aligned segments.
+            let st_w = unsafe {
+                zw::ZwWriteFileGather(
+                    h_sg,
+                    ev_sg,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    &raw mut w_iosb,
+                    w_segs.as_ptr(),
+                    8192,
+                    &raw const off0,
+                    core::ptr::null(),
+                )
+            };
+            if st_w == STATUS_PENDING {
+                // SAFETY: wait for gather-write completion.
+                let _ = unsafe { zw::ZwWaitForSingleObject(ev_sg, 0, &raw const timeout) };
+            }
+            let mut r_iosb = IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            };
+            // SAFETY: valid async handle, event, IOSB, and 2 page-aligned segments.
+            let st_r = unsafe {
+                zw::ZwReadFileScatter(
+                    h_sg,
+                    ev_sg,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    &raw mut r_iosb,
+                    r_segs.as_ptr(),
+                    8192,
+                    &raw const off0,
+                    core::ptr::null(),
+                )
+            };
+            if st_r == STATUS_PENDING {
+                // SAFETY: wait for scatter-read completion.
+                let _ = unsafe { zw::ZwWaitForSingleObject(ev_sg, 0, &raw const timeout) };
+            }
+            let _ = zw::ZwClose(ev_sg);
+            let _ = zw::ZwClose(h_sg);
+            if (!nt_success(st_w) && st_w != STATUS_PENDING)
+                || !nt_success(w_iosb.Status)
+                || w_iosb.Information != 8192
+            {
+                return Err("ZwWriteFileGather 2-page single-IRP write failed");
+            }
+            if (!nt_success(st_r) && st_r != STATUS_PENDING)
+                || !nt_success(r_iosb.Status)
+                || r_iosb.Information != 8192
+            {
+                return Err("ZwReadFileScatter 2-page single-IRP read failed");
+            }
+            // SAFETY: `r0` and `r1` are live 4096-byte buffers.
+            let ok_data = unsafe {
+                core::slice::from_raw_parts(r0, 4096)
+                    .iter()
+                    .all(|&b| b == 0x3C)
+                    && core::slice::from_raw_parts(r1, 4096)
+                        .iter()
+                        .all(|&b| b == 0xC3)
+            };
+            if !ok_data {
+                return Err("scatter/gather round-trip payload mismatch");
+            }
+            // Truncate NOTIFYME.TXT back to 0 bytes so `fat-fsrtl` offline check matches.
+            let h_tr = open_nt(
+                "\\??\\C:\\NOTIFYME.TXT",
+                FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                FILE_SHARE_RW,
+                FILE_OVERWRITE_IF,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            )
+            .map_err(|_| "failed to reset C:\\NOTIFYME.TXT after scatter/gather")?;
+            let _ = zw::ZwClose(h_tr);
+            Ok(())
+        })();
+        for p in [p0, p1, r0, r1] {
+            let _ = crate::mm::pool::free(p);
+        }
+        sg_res?;
+    }
+
+    // --- 3. Live fastfat.sys Blocking Byte-Range Lock wait + unlock wakeup ---
+    let h_l1 = open_nt(
+        "\\??\\C:\\OPLOCK.TXT",
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_SHARE_RW,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+    )
+    .map_err(|_| "failed to open C:\\OPLOCK.TXT for lock test (h1)")?;
+    let mut iosb_l = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    let off0 = 0i64;
+    let len64 = 64i64;
+    // Acquire exclusive lock [0, 64) on h_l1 (FailImmediately = true).
+    // SAFETY: valid kernel pointers.
+    let st_l1 = unsafe {
+        zw::ZwLockFile(
+            h_l1,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut iosb_l,
+            &raw const off0,
+            &raw const len64,
+            1,
+            1, // FailImmediately = true
+            1, // Exclusive = true
+        )
+    };
+    if st_l1 != STATUS_SUCCESS {
+        let _ = zw::ZwClose(h_l1);
+        return Err("initial exclusive ZwLockFile failed on fastfat.sys");
+    }
+
+    static LOCK_WAITER_GOT: AtomicU32 = AtomicU32::new(0);
+    static LOCK_WAITER_ST: AtomicI32 = AtomicI32::new(-1);
+    LOCK_WAITER_GOT.store(0, Ordering::Release);
+    LOCK_WAITER_ST.store(-1, Ordering::Release);
+
+    fn lock_waiter(_arg: usize) {
+        let mut wide: alloc::vec::Vec<u16> = "\\??\\C:\\OPLOCK.TXT".encode_utf16().collect();
+        let mut us = UNICODE_STRING {
+            Length: (wide.len() * 2) as u16,
+            MaximumLength: (wide.len() * 2) as u16,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw mut us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let mut h2: *mut c_void = core::ptr::null_mut();
+        // SAFETY: valid kernel ZwCreateFile.
+        let st_o = unsafe {
+            zw::ZwCreateFile(
+                &raw mut h2,
+                FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                &raw const oa,
+                &raw mut iosb,
+                core::ptr::null(),
+                0x80,
+                FILE_SHARE_RW,
+                FILE_OPEN,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if nt_error(st_o) {
+            LOCK_WAITER_ST.store(st_o, Ordering::Release);
+            LOCK_WAITER_GOT.store(1, Ordering::Release);
+            return;
+        }
+        let off = 0i64;
+        let len = 64i64;
+        // Blocking exclusive lock (FailImmediately = 0) -> waits until h_l1 unlocks!
+        // SAFETY: valid kernel ZwLockFile.
+        let st_l = unsafe {
+            zw::ZwLockFile(
+                h2,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut iosb,
+                &raw const off,
+                &raw const len,
+                2,
+                0, // FailImmediately = false (blocking!)
+                1, // Exclusive = true
+            )
+        };
+        if st_l == STATUS_SUCCESS {
+            // SAFETY: unlock our range before closing.
+            unsafe {
+                let _ = zw::ZwUnlockFile(h2, &raw mut iosb, &raw const off, &raw const len, 2);
+            }
+        }
+        let _ = zw::ZwClose(h2);
+        LOCK_WAITER_ST.store(st_l, Ordering::Release);
+        LOCK_WAITER_GOT.store(1, Ordering::Release);
+    }
+
+    let lock_threads_before = thread::count();
+    let lock_tref = thread::create_referenced(lock_waiter, 0, 8, thread::ANYWHERE)
+        .map_err(|_| "failed to spawn blocking lock waiter thread")?;
+    // Give waiter thread a moment to enter the wait queue, then verify it is still blocked.
+    for _ in 0..8 {
+        thread::yield_now();
+    }
+    if LOCK_WAITER_GOT.load(Ordering::Acquire) != 0 {
+        // SAFETY: `lock_tref` is a live referenced thread.
+        unsafe {
+            wait::wait(Some(lock_tref.cast()), None);
+            crate::ob::object::dereference(lock_tref.cast());
+        }
+        thread::settle(lock_threads_before);
+        let _ = zw::ZwClose(h_l1);
+        return Err("blocking ZwLockFile returned before conflicting holder unlocked");
+    }
+    // Unlock [0, 64) on h_l1 -> promotes & wakes lock_waiter!
+    // SAFETY: valid kernel ZwUnlockFile.
+    let st_u =
+        unsafe { zw::ZwUnlockFile(h_l1, &raw mut iosb_l, &raw const off0, &raw const len64, 1) };
+    // SAFETY: `lock_tref` is a live referenced thread.
+    unsafe {
+        wait::wait(Some(lock_tref.cast()), None);
+        crate::ob::object::dereference(lock_tref.cast());
+    }
+    thread::settle(lock_threads_before);
+    let _ = zw::ZwClose(h_l1);
+    if st_u != STATUS_SUCCESS || LOCK_WAITER_ST.load(Ordering::Acquire) != STATUS_SUCCESS {
+        return Err("blocking ZwLockFile did not wake and succeed on unlock");
+    }
+
+    // --- 4. Dedicated stack-overflow worker threads + >32 KiB callout stack ---
+    static OVERFLOW_SEEN: AtomicU32 = AtomicU32::new(0);
+    OVERFLOW_SEEN.store(0, Ordering::Release);
+    /// Stack-overflow worker test callback.
+    ///
+    /// # Safety
+    /// `ev` is a live `KEVENT`.
+    unsafe extern "C" fn overflow_cb(ctx: *mut c_void, ev: *mut KEVENT) {
+        OVERFLOW_SEEN.fetch_add(ctx.addr() as u32, Ordering::AcqRel);
+        // SAFETY: caller's stack event stays live until signalled.
+        unsafe { wait::KeSetEvent(ev, 1, 0) };
+    }
+    let mut ev1 = MaybeUninit::<KEVENT>::zeroed();
+    let mut ev2 = MaybeUninit::<KEVENT>::zeroed();
+    // SAFETY: stack events waited on before returning.
+    unsafe {
+        wait::KeInitializeEvent(ev1.as_mut_ptr(), 0, 0);
+        wait::KeInitializeEvent(ev2.as_mut_ptr(), 0, 0);
+        crate::fsrtl::overflow::FsRtlPostStackOverflow(
+            core::ptr::without_provenance_mut(1),
+            ev1.as_mut_ptr(),
+            overflow_cb,
+        );
+        crate::fsrtl::overflow::FsRtlPostPagingFileStackOverflow(
+            core::ptr::without_provenance_mut(2),
+            ev2.as_mut_ptr(),
+            overflow_cb,
+        );
+        wait::KeWaitForSingleObject(ev1.as_mut_ptr().cast(), 0, 0, 0, core::ptr::null());
+        wait::KeWaitForSingleObject(ev2.as_mut_ptr().cast(), 0, 0, 0, core::ptr::null());
+    }
+    if OVERFLOW_SEEN.load(Ordering::Acquire) != 3 {
+        return Err("FsRtlPost{,PagingFile}StackOverflow did not run both callbacks");
+    }
+
+    // Verify KeAllocateCalloutStackEx + >32 KiB (64 KiB) callout stack expansion.
+    static CALLOUT_SPAN: AtomicUsize = AtomicUsize::new(0);
+    CALLOUT_SPAN.store(0, Ordering::Release);
+    /// Large-stack callout test callback.
+    ///
+    /// # Safety
+    /// Invoked on an expanded kernel stack segment.
+    unsafe extern "C" fn big_stack_cb(_param: *mut c_void) {
+        let (mut lo, mut hi) = (0usize, 0usize);
+        // SAFETY: valid locals.
+        unsafe { crate::io::irpinfo::IoGetStackLimits(&raw mut lo, &raw mut hi) };
+        CALLOUT_SPAN.store(hi.saturating_sub(lo), Ordering::Release);
+    }
+    let mut callout_ctx: *mut c_void = core::ptr::null_mut();
+    // SAFETY: valid out pointer.
+    let st_cs = unsafe { expand::KeAllocateCalloutStackEx(1, 1, 0, &raw mut callout_ctx) };
+    if st_cs != STATUS_SUCCESS || callout_ctx.is_null() {
+        return Err("KeAllocateCalloutStackEx(large, 1) failed");
+    }
+    // SAFETY: valid callout routine and pre-allocated large callout pool.
+    // Call twice (including at DISPATCH_LEVEL) to prove the single pre-allocated
+    // segment is returned to `CalloutStackPool` after each callout instead of
+    // being destroyed on first use.
+    let st_ex1 = unsafe {
+        expand::KeExpandKernelStackAndCalloutEx(
+            big_stack_cb,
+            core::ptr::null_mut(),
+            0x10000, // 64 KiB (> 32 KiB default kernel stack!)
+            1,
+            callout_ctx,
+        )
+    };
+    let span1 = CALLOUT_SPAN.swap(0, Ordering::AcqRel);
+    // SAFETY: raise to DISPATCH_LEVEL briefly and invoke twice on the same
+    // pre-allocated 1-segment pool (wait = 0).
+    let (st_ex2, st_ex3) = unsafe {
+        let old = crate::ke::irql::raise(crate::ke::irql::DISPATCH_LEVEL);
+        let s2 = expand::KeExpandKernelStackAndCalloutEx(
+            big_stack_cb,
+            core::ptr::null_mut(),
+            0x10000,
+            0,
+            callout_ctx,
+        );
+        let s3 = expand::KeExpandKernelStackAndCalloutEx(
+            big_stack_cb,
+            core::ptr::null_mut(),
+            0x10000,
+            0,
+            callout_ctx,
+        );
+        crate::ke::irql::lower(old);
+        (s2, s3)
+    };
+    // SAFETY: free callout stack pool.
+    unsafe { expand::KeFreeCalloutStack(callout_ctx) };
+    if st_ex1 != STATUS_SUCCESS
+        || st_ex2 != STATUS_SUCCESS
+        || st_ex3 != STATUS_SUCCESS
+        || span1 < 0x10000
+        || CALLOUT_SPAN.load(Ordering::Acquire) < 0x10000
+    {
+        return Err(
+            "KeExpandKernelStackAndCalloutEx(64 KiB) failed or did not recycle pool segment",
+        );
+    }
+
+    Ok(())
+}
+
+fn run_fsrec(r: &mut Report, _info: &BootInfo) {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        r.skip("fat.fsrec", format_args!("x86-64 only"));
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::test::keeps_what_it_started();
+        if crate::ldr::boot_file("fs_rec.sys").is_none()
+            || crate::ldr::boot_file("fastfat.sys").is_none()
+        {
+            r.skip_rest(format_args!("fs_rec.sys or fastfat.sys not provided"));
+            return;
+        }
+        if !crate::io::service::running("Fs_Rec") {
+            r.fail(
+                "fat.fsrec",
+                format_args!("fs_rec.sys did not start at boot"),
+            );
+            return;
+        }
+        if crate::io::service::running("Fastfat") {
+            r.fail(
+                "fat.fsrec",
+                format_args!("fastfat.sys was already running before first volume open"),
+            );
+            return;
+        }
+        if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+            r.fail("fat.fsrec", format_args!("{why}"));
+            return;
+        }
+        r.check("fat.fsrec", fsrec_proof);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn fsrec_proof() -> Result<(), &'static str> {
+    use nk_ntabi::io::{
+        FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, IO_STATUS_BLOCK,
+        UNICODE_STRING,
+    };
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    const OBJ_KERNEL_HANDLE: u32 = 0x200;
+
+    // Opening C:\hello.txt must trigger fs_rec.sys recognition ->
+    // IRP_MN_LOAD_FILE_SYSTEM -> ZwLoadDriver(Fastfat) -> fastfat mount.
+    let mut handle = core::ptr::null_mut();
+    let mut iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    let path: alloc::vec::Vec<u16> = "\\??\\C:\\hello.txt".encode_utf16().collect();
+    let mut us = UNICODE_STRING {
+        Length: (path.len() * 2) as u16,
+        MaximumLength: (path.len() * 2) as u16,
+        Buffer: path.as_ptr().cast_mut(),
+    };
+    let oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+        Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw mut us,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    // SAFETY: valid kernel-mode open parameters.
+    let st = unsafe {
+        crate::svc::zw::ZwCreateFile(
+            &raw mut handle,
+            READ,
+            &raw const oa,
+            &raw mut iosb,
+            core::ptr::null(),
+            0,
+            SHARE_READ_WRITE,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            core::ptr::null(),
+            0,
+        )
+    };
+    if !nt_success(st) {
+        return Err("open of C:\\hello.txt via fs_rec.sys failed");
+    }
+    let mut buf = [0u8; 64];
+    let mut read_iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    // SAFETY: valid kernel buffer and handle.
+    let rst = unsafe {
+        crate::svc::zw::ZwReadFile(
+            handle,
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            &raw mut read_iosb,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    };
+    let _ = crate::svc::zw::ZwClose(handle);
+    if !nt_success(rst) || read_iosb.Information == 0 {
+        return Err("read of C:\\hello.txt after fs_rec demand-load failed");
+    }
+    if !crate::io::service::running("Fastfat") {
+        return Err("fastfat.sys is still not running after fs_rec mount");
+    }
+    if &buf[..read_iosb.Information] != b"NK reads FAT\r\n" {
+        return Err("unexpected contents of C:\\hello.txt");
+    }
+    Ok(())
+}
+
+fn run_clfs_ktm(r: &mut Report, _info: &BootInfo) {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        r.skip("fat.clfs_ktm", format_args!("x86-64 only"));
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::test::keeps_what_it_started();
+        if crate::ldr::boot_file("clfs.sys").is_none()
+            || crate::ldr::boot_file("fltmgr.sys").is_none()
+        {
+            r.skip_rest(format_args!("clfs.sys or fltmgr.sys not provided"));
+            return;
+        }
+        if !crate::io::service::running("CLFS") {
+            r.fail(
+                "fat.clfs_ktm",
+                format_args!("clfs.sys did not start at boot"),
+            );
+            return;
+        }
+        if !crate::io::service::running("FltMgr") {
+            r.fail(
+                "fat.clfs_ktm",
+                format_args!("fltmgr.sys did not start at boot"),
+            );
+            return;
+        }
+        if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+            r.fail("fat.clfs_ktm", format_args!("{why}"));
+            return;
+        }
+        r.check("fat.clfs_ktm", clfs_ktm_proof);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn clfs_ktm_proof() -> Result<(), &'static str> {
+    use crate::ob::{handle, object};
+    use crate::svc::zw;
+    use crate::tm;
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use nk_ntabi::etw::GUID;
+    use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+    use nk_tm::state::{
+        Outcome, TRANSACTION_NOTIFY_COMMIT, TRANSACTION_NOTIFY_LAST_RECOVER,
+        TRANSACTION_NOTIFY_PREPARE, TRANSACTION_NOTIFY_PREPREPARE, TRANSACTION_NOTIFY_ROLLBACK,
+    };
+
+    const OBJ_KERNEL_HANDLE: u32 = 0x200;
+    const ALL_ACCESS: u32 = 0x001F_003F;
+    const FULL_MASK: u32 = TRANSACTION_NOTIFY_PREPREPARE
+        | TRANSACTION_NOTIFY_PREPARE
+        | TRANSACTION_NOTIFY_COMMIT
+        | TRANSACTION_NOTIFY_ROLLBACK;
+
+    static SEEN_MASK: AtomicU32 = AtomicU32::new(0);
+    static ABORT_ON_PREPARE: AtomicU32 = AtomicU32::new(0);
+    SEEN_MASK.store(0, Ordering::Release);
+    ABORT_ON_PREPARE.store(0, Ordering::Release);
+
+    /// # Safety
+    /// Invoked by KTM during 2PC commit/rollback/recovery.
+    unsafe extern "C" fn rm_callback(
+        en_obj: *mut c_void,
+        _rm_ctx: *mut c_void,
+        _tx_ctx: *mut c_void,
+        notif: u32,
+        vclock: *mut i64,
+        _arg_len: u32,
+        _arg: *mut c_void,
+    ) -> NTSTATUS {
+        SEEN_MASK.fetch_or(notif, Ordering::AcqRel);
+        // SAFETY: `en_obj` is a live `EN_TYPE` object for non-recovery callbacks.
+        unsafe {
+            match notif {
+                TRANSACTION_NOTIFY_PREPREPARE => tm::TmPrePrepareComplete(en_obj, vclock),
+                TRANSACTION_NOTIFY_PREPARE => {
+                    if ABORT_ON_PREPARE.load(Ordering::Acquire) != 0 {
+                        tm::TmRollbackEnlistment(en_obj, vclock)
+                    } else {
+                        tm::TmPrepareComplete(en_obj, vclock)
+                    }
+                }
+                TRANSACTION_NOTIFY_COMMIT => tm::TmCommitComplete(en_obj, vclock),
+                TRANSACTION_NOTIFY_ROLLBACK => tm::TmRollbackComplete(en_obj, vclock),
+                _ => STATUS_SUCCESS,
+            }
+        }
+    }
+
+    let oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: core::ptr::null_mut(),
+        Attributes: OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+
+    // 1. Create and recover Transaction Manager + Resource Manager with callback.
+    let mut tm_h = core::ptr::null_mut();
+    // SAFETY: valid kernel pointers.
+    let st = unsafe {
+        zw::ZwCreateTransactionManager(
+            &raw mut tm_h,
+            ALL_ACCESS,
+            &raw const oa,
+            core::ptr::null(),
+            1, // TRANSACTION_MANAGER_VOLATILE
+            0,
+        )
+    };
+    if !nt_success(st) {
+        return Err("ZwCreateTransactionManager failed");
+    }
+    // SAFETY: valid TM handle.
+    if !nt_success(unsafe { zw::ZwRecoverTransactionManager(tm_h) }) {
+        let _ = zw::ZwClose(tm_h);
+        return Err("ZwRecoverTransactionManager failed");
+    }
+    let mut rm_h = core::ptr::null_mut();
+    // SAFETY: valid kernel pointers.
+    let st = unsafe {
+        zw::ZwCreateResourceManager(
+            &raw mut rm_h,
+            ALL_ACCESS,
+            tm_h,
+            core::ptr::null(),
+            &raw const oa,
+            1,
+            core::ptr::null(),
+        )
+    };
+    if !nt_success(st) {
+        let _ = zw::ZwClose(tm_h);
+        return Err("ZwCreateResourceManager failed");
+    }
+    let mut rm_obj = core::ptr::null_mut();
+    // SAFETY: valid RM handle.
+    let st = unsafe {
+        handle::ObReferenceObjectByHandle(
+            rm_h,
+            0,
+            &raw const object::RM_TYPE,
+            0,
+            &raw mut rm_obj,
+            core::ptr::null_mut(),
+        )
+    };
+    if !nt_success(st) {
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("ObReferenceObjectByHandle(RM) failed");
+    }
+    // SAFETY: `rm_obj` is live.
+    let en_cb_st = unsafe {
+        tm::TmEnableCallbacks(
+            rm_obj,
+            Some(rm_callback),
+            core::ptr::without_provenance_mut(0xBEEF),
+        )
+    };
+    // SAFETY: `rm_obj` is live.
+    let rec_st = unsafe { tm::TmRecoverResourceManager(rm_obj) };
+    if !nt_success(en_cb_st)
+        || !nt_success(rec_st)
+        || (SEEN_MASK.load(Ordering::Acquire) & TRANSACTION_NOTIFY_LAST_RECOVER) == 0
+    {
+        // SAFETY: release ref.
+        unsafe { object::dereference(rm_obj.cast()) };
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("TmEnableCallbacks / TmRecoverResourceManager failed");
+    }
+
+    // 2. Full 2PC commit transaction.
+    SEEN_MASK.store(0, Ordering::Release);
+    let mut tx_h = core::ptr::null_mut();
+    // SAFETY: valid kernel pointers.
+    let st = unsafe {
+        zw::ZwCreateTransaction(
+            &raw mut tx_h,
+            ALL_ACCESS,
+            &raw const oa,
+            core::ptr::null(),
+            tm_h,
+            0,
+            0,
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    };
+    if !nt_success(st) {
+        // SAFETY: release ref.
+        unsafe { object::dereference(rm_obj.cast()) };
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("ZwCreateTransaction failed");
+    }
+    let mut tx_obj = core::ptr::null_mut();
+    // SAFETY: valid TX handle.
+    let _ = unsafe {
+        handle::ObReferenceObjectByHandle(
+            tx_h,
+            0,
+            &raw const object::TX_TYPE,
+            0,
+            &raw mut tx_obj,
+            core::ptr::null_mut(),
+        )
+    };
+    let mut tx_guid = GUID {
+        Data1: 0,
+        Data2: 0,
+        Data3: 0,
+        Data4: [0; 8],
+    };
+    // SAFETY: `tx_obj` is live.
+    unsafe { tm::TmGetTransactionId(tx_obj, &raw mut tx_guid) };
+    // SAFETY: `tx_obj` is live.
+    let active_before = unsafe { tm::TmIsTransactionActive(tx_obj) };
+    let mut en_h = core::ptr::null_mut();
+    // SAFETY: `rm_obj` and `tx_obj` are live.
+    let st = unsafe {
+        tm::TmCreateEnlistment(
+            &raw mut en_h,
+            0,
+            ALL_ACCESS,
+            &raw const oa,
+            rm_obj,
+            tx_obj,
+            0,
+            FULL_MASK,
+            core::ptr::without_provenance_mut(0xCAFE),
+        )
+    };
+    if !nt_success(st) || active_before != 1 {
+        // SAFETY: release refs.
+        unsafe {
+            object::dereference(tx_obj.cast());
+            object::dereference(rm_obj.cast());
+        }
+        let _ = zw::ZwClose(tx_h);
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("TmCreateEnlistment failed");
+    }
+    // SAFETY: commit synchronously and drive full PREPREPARE->PREPARE->COMMIT.
+    let commit_st = unsafe { zw::ZwCommitTransaction(tx_h, 1) };
+    let mut basic = [0u8; 24];
+    let mut ret_len = 0u32;
+    // SAFETY: query `TransactionBasicInformation`.
+    let qst = unsafe {
+        zw::ZwQueryInformationTransaction(
+            tx_h,
+            0,
+            basic.as_mut_ptr(),
+            basic.len() as u32,
+            &raw mut ret_len,
+        )
+    };
+    let outcome = u32::from_le_bytes([basic[20], basic[21], basic[22], basic[23]]);
+    let got_mask = SEEN_MASK.load(Ordering::Acquire);
+    // SAFETY: drop `tx_obj` ref and close tx/en handles.
+    unsafe { object::dereference(tx_obj.cast()) };
+    let _ = zw::ZwClose(en_h);
+    let _ = zw::ZwClose(tx_h);
+    let want_commit_mask =
+        TRANSACTION_NOTIFY_PREPREPARE | TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT;
+    if !nt_success(commit_st)
+        || !nt_success(qst)
+        || outcome != Outcome::Committed as u32
+        || (got_mask & want_commit_mask) != want_commit_mask
+    {
+        // SAFETY: release ref.
+        unsafe { object::dereference(rm_obj.cast()) };
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("2PC commit sequence or outcome mismatch");
+    }
+
+    // 3. Vote-abort during PREPARE -> TransactionOutcome == Aborted.
+    SEEN_MASK.store(0, Ordering::Release);
+    ABORT_ON_PREPARE.store(1, Ordering::Release);
+    let mut tx2_h = core::ptr::null_mut();
+    // SAFETY: valid kernel pointers.
+    let st = unsafe {
+        zw::ZwCreateTransaction(
+            &raw mut tx2_h,
+            ALL_ACCESS,
+            &raw const oa,
+            core::ptr::null(),
+            tm_h,
+            0,
+            0,
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    };
+    if !nt_success(st) {
+        // SAFETY: release ref.
+        unsafe { object::dereference(rm_obj.cast()) };
+        let _ = zw::ZwClose(rm_h);
+        let _ = zw::ZwClose(tm_h);
+        return Err("ZwCreateTransaction #2 failed");
+    }
+    let mut tx2_obj = core::ptr::null_mut();
+    // SAFETY: valid handle.
+    let _ = unsafe {
+        handle::ObReferenceObjectByHandle(
+            tx2_h,
+            0,
+            &raw const object::TX_TYPE,
+            0,
+            &raw mut tx2_obj,
+            core::ptr::null_mut(),
+        )
+    };
+    let mut en2_h = core::ptr::null_mut();
+    // SAFETY: live objects.
+    let _ = unsafe {
+        tm::TmCreateEnlistment(
+            &raw mut en2_h,
+            0,
+            ALL_ACCESS,
+            &raw const oa,
+            rm_obj,
+            tx2_obj,
+            0,
+            FULL_MASK,
+            core::ptr::without_provenance_mut(0xD00D),
+        )
+    };
+    // SAFETY: commit will trigger RM vote-abort in PREPARE.
+    let abort_st = unsafe { zw::ZwCommitTransaction(tx2_h, 1) };
+    let mut basic2 = [0u8; 24];
+    // SAFETY: query outcome.
+    let _ = unsafe {
+        zw::ZwQueryInformationTransaction(
+            tx2_h,
+            0,
+            basic2.as_mut_ptr(),
+            basic2.len() as u32,
+            &raw mut ret_len,
+        )
+    };
+    let outcome2 = u32::from_le_bytes([basic2[20], basic2[21], basic2[22], basic2[23]]);
+    // SAFETY: clean up all refs and handles.
+    unsafe {
+        object::dereference(tx2_obj.cast());
+        object::dereference(rm_obj.cast());
+    }
+    let _ = zw::ZwClose(en2_h);
+    let _ = zw::ZwClose(tx2_h);
+    let _ = zw::ZwClose(rm_h);
+    let _ = zw::ZwClose(tm_h);
+
+    if abort_st != STATUS_TRANSACTION_ALREADY_ABORTED || outcome2 != Outcome::Aborted as u32 {
+        return Err("2PC vote-abort did not report Aborted outcome");
+    }
+
+    // 4. Verify honest errors for unimplemented TM/RM setters & persistent recovery,
+    //    `NtSetInformationTransaction(TransactionPropertiesInformation)` persistence,
+    //    freeze/thaw enforcement, and enlistment teardown waking synchronous commit.
+    {
+        let mut ptm_h = core::ptr::null_mut();
+        let log_w: alloc::vec::Vec<u16> = "\\??\\C:\\ktm.blf".encode_utf16().collect();
+        let log_us = nk_ntabi::io::UNICODE_STRING {
+            Length: (log_w.len() * 2) as u16,
+            MaximumLength: (log_w.len() * 2) as u16,
+            Buffer: log_w.as_ptr().cast_mut(),
+        };
+        // SAFETY: valid kernel pointers; create non-volatile TM with log path.
+        let st_ptm = unsafe {
+            zw::ZwCreateTransactionManager(
+                &raw mut ptm_h,
+                ALL_ACCESS,
+                &raw const oa,
+                &raw const log_us,
+                0, // persistent (non-volatile)
+                0,
+            )
+        };
+        if !nt_success(st_ptm) {
+            return Err("ZwCreateTransactionManager (persistent) failed");
+        }
+        // SAFETY: persistent TM recovery without CLFS log replay must fail honestly.
+        let st_rec = unsafe { zw::ZwRecoverTransactionManager(ptm_h) };
+        let st_set_tm =
+            // SAFETY: valid handle.
+            unsafe { zw::ZwSetInformationTransactionManager(ptm_h, 0, core::ptr::null(), 0) };
+        let _ = zw::ZwClose(ptm_h);
+        if st_rec != nk_ntabi::status::STATUS_NOT_IMPLEMENTED {
+            return Err(
+                "persistent ZwRecoverTransactionManager did not return STATUS_NOT_IMPLEMENTED",
+            );
+        }
+        if st_set_tm != nk_ntabi::status::STATUS_NOT_IMPLEMENTED {
+            return Err("ZwSetInformationTransactionManager returned fake success");
+        }
+
+        // Set/Query TransactionPropertiesInformation and unsupported class rejection.
+        let mut tx3_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        if !nt_success(unsafe {
+            zw::ZwCreateTransaction(
+                &raw mut tx3_h,
+                ALL_ACCESS,
+                &raw const oa,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                0,
+                0,
+                0,
+                core::ptr::null(),
+                core::ptr::null(),
+            )
+        }) {
+            return Err("ZwCreateTransaction #3 failed");
+        }
+        let desc_u16: alloc::vec::Vec<u16> = "NkTx".encode_utf16().collect();
+        let mut props_in = vec![0u8; 24 + desc_u16.len() * 2];
+        props_in[8..16].copy_from_slice(&42_000i64.to_le_bytes());
+        props_in[20..24].copy_from_slice(&((desc_u16.len() * 2) as u32).to_le_bytes());
+        for (i, &ch) in desc_u16.iter().enumerate() {
+            props_in[24 + i * 2..24 + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        // SAFETY: valid handle and properties payload.
+        let st_set_ok = unsafe {
+            zw::ZwSetInformationTransaction(
+                tx3_h,
+                1, // TransactionPropertiesInformation
+                props_in.as_ptr(),
+                props_in.len() as u32,
+            )
+        };
+        let st_set_bad =
+            // SAFETY: valid handle, invalid info class 99.
+            unsafe { zw::ZwSetInformationTransaction(tx3_h, 99, props_in.as_ptr(), 24) };
+        let mut props_out = vec![0u8; 64];
+        let mut props_ret = 0u32;
+        // SAFETY: valid handle and buffer.
+        let st_q_props = unsafe {
+            zw::ZwQueryInformationTransaction(
+                tx3_h,
+                1,
+                props_out.as_mut_ptr(),
+                props_out.len() as u32,
+                &raw mut props_ret,
+            )
+        };
+        let got_to = i64::from_le_bytes(props_out[8..16].try_into().unwrap_or([0; 8]));
+        let got_dlen = u32::from_le_bytes(props_out[20..24].try_into().unwrap_or([0; 4])) as usize;
+        if !nt_success(st_set_ok)
+            || st_set_bad != nk_ntabi::status::STATUS_INVALID_INFO_CLASS
+            || !nt_success(st_q_props)
+            || got_to != 42_000
+            || got_dlen != desc_u16.len() * 2
+        {
+            let _ = zw::ZwClose(tx3_h);
+            return Err("ZwSetInformationTransaction properties or invalid-class check failed");
+        }
+
+        // Freeze/Thaw enforcement: freeze transactions, launch commit on a helper
+        // thread, verify it stays blocked while frozen, then thaw and observe completion.
+        static COMMIT_DONE: AtomicU32 = AtomicU32::new(0);
+        COMMIT_DONE.store(0, Ordering::Release);
+        fn commit_worker(tx_addr: usize) {
+            let h = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(tx_addr);
+            // SAFETY: valid kernel transaction handle.
+            let _ = unsafe { crate::svc::zw::ZwCommitTransaction(h, 1) };
+            COMMIT_DONE.store(1, Ordering::Release);
+        }
+        // SAFETY: freeze transactions.
+        if !nt_success(unsafe { zw::ZwFreezeTransactions(core::ptr::null(), core::ptr::null()) }) {
+            let _ = zw::ZwClose(tx3_h);
+            return Err("ZwFreezeTransactions failed");
+        }
+        let before_t = crate::ke::thread::count();
+        let _ = crate::ke::thread::create(
+            commit_worker,
+            tx3_h.expose_provenance(),
+            crate::ke::thread::NORMAL_PRIORITY,
+            crate::ke::thread::ANYWHERE,
+        )
+        .map_err(|_| {
+            let _ = zw::ZwThawTransactions();
+            let _ = zw::ZwClose(tx3_h);
+            "failed to spawn freeze commit worker"
+        })?;
+        // Wait 30 ms while frozen: commit worker MUST stay blocked.
+        // SAFETY: short relative sleep.
+        unsafe { crate::ke::wait::wait(None, Some(-300_000)) };
+        let done_while_frozen = COMMIT_DONE.load(Ordering::Acquire);
+        let thaw_st = zw::ZwThawTransactions();
+        crate::ke::thread::settle(before_t);
+        let done_after_thaw = COMMIT_DONE.load(Ordering::Acquire);
+        let thaw_extra = zw::ZwThawTransactions();
+        let _ = zw::ZwClose(tx3_h);
+        if done_while_frozen != 0
+            || !nt_success(thaw_st)
+            || done_after_thaw != 1
+            || thaw_extra != nk_ntabi::status::STATUS_NOT_LOCKED
+        {
+            return Err("NtFreezeTransactions / NtThawTransactions did not gate commit");
+        }
+    }
+    Ok(())
 }

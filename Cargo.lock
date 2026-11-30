@@ -155,6 +155,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nk-tm"
+version = "0.10.0"
+
+[[package]]
 name = "nk-unwind"
 version = "0.10.0"
 dependencies = [
@@ -205,6 +209,7 @@ dependencies = [
  "nk-rtl",
  "nk-se",
  "nk-selftest",
+ "nk-tm",
  "nk-unwind",
  "nk-whea",
 ]

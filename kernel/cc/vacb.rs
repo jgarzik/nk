@@ -319,6 +319,13 @@ pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<View>
 
 const STATUS_UNEXPECTED_MM_MAP: NTSTATUS = super::STATUS_UNEXPECTED_MM_MAP_ERROR;
 
+/// Increment the active user count of an already-pinned VACB `i` (used by `CcRemapBcb`).
+pub fn add_ref(i: usize) {
+    let mut g = VACBS.lock();
+    let v = g.as_mut().expect("started");
+    v.vacbs[i].active += 1;
+}
+
 /// `CcFreeVirtualAddress`: one user fewer of VACB `i`.
 pub fn free_va(i: usize) {
     let waiters = {
@@ -344,6 +351,58 @@ pub fn free_va(i: usize) {
 pub enum Busy {
     Fail,
     Wait,
+}
+
+/// Unmap up to `max_views` oldest inactive (`active == 0 && ready`) system-cache
+/// views under memory pressure so their pages move onto Standby/Modified.
+/// Uses the same two-phase unmap protocol as LRU eviction.
+pub fn trim_inactive(max_views: usize) -> usize {
+    let mut trimmed = 0usize;
+    while trimmed < max_views {
+        let picked = {
+            let mut g = VACBS.lock();
+            let Some(v) = g.as_mut() else {
+                break;
+            };
+            let victim = v
+                .vacbs
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.ready && e.active == 0 && !e.scm.is_null())
+                .min_by_key(|(_, e)| e.used)
+                .map(|(i, _)| i);
+            let Some(i) = victim else {
+                break;
+            };
+            let e = &mut v.vacbs[i];
+            e.active = 1;
+            e.ready = false;
+            (i, e.slot, e.section.take())
+        };
+        let (i, slot, section) = picked;
+        if let Some(section) = section {
+            cache::unmap_cache_view(&section, slot, false);
+        }
+        let waiters = {
+            let mut g = VACBS.lock();
+            let v = g.as_mut().expect("started");
+            let e = &mut v.vacbs[i];
+            if !e.scm.is_null() {
+                // SAFETY: `e.scm` stays alive while mapped by this VACB (`!ready`).
+                if let Some(index) = (unsafe { &mut *(*e.scm).index.get() }).as_mut() {
+                    index.set(e.view, None);
+                }
+            }
+            e.scm = core::ptr::null();
+            e.view = 0;
+            e.active = 0;
+            e.ready = true;
+            v.take_waiters()
+        };
+        wake_waiters(waiters);
+        trimmed += 1;
+    }
+    trimmed
 }
 
 /// `CcUnmapVacbArray`: take back every view of `scm` from view

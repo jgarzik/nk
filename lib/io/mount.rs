@@ -71,6 +71,9 @@ pub const STATUS_FS_DRIVER_REQUIRED: u32 = 0xC000_019C;
 pub enum Next {
     /// It mounted the volume.
     Mounted,
+    /// A file-system recognizer recognized the volume (`STATUS_FS_DRIVER_REQUIRED`):
+    /// send it `IRP_MN_LOAD_FILE_SYSTEM` and restart the walk.
+    LoadFileSystem,
     /// Ask the next one.
     Next,
     /// File systems registered or went meanwhile: from the head again.
@@ -89,6 +92,9 @@ pub fn next(status: u32, information: usize, changed: bool, allow_raw: bool, las
     if status as i32 >= 0 {
         return Next::Mounted;
     }
+    if status == STATUS_FS_DRIVER_REQUIRED {
+        return Next::LoadFileSystem;
+    }
     // Media and readiness answers end the walk when the file system
     // says so.
     let stops_if_told = matches!(
@@ -102,7 +108,7 @@ pub fn next(status: u32, information: usize, changed: bool, allow_raw: bool, las
         return Next::Restart;
     }
     match status {
-        STATUS_UNRECOGNIZED_VOLUME | STATUS_FS_DRIVER_REQUIRED => Next::Next,
+        STATUS_UNRECOGNIZED_VOLUME => Next::Next,
         _ if nk_fsrtl::status::is_total_device_failure(status) => {
             if allow_raw && !last {
                 Next::Raw
@@ -154,6 +160,10 @@ mod tests {
         assert_eq!(
             next(STATUS_UNRECOGNIZED_VOLUME, 0, true, false, false),
             Next::Restart
+        );
+        assert_eq!(
+            next(STATUS_FS_DRIVER_REQUIRED, 0, false, false, false),
+            Next::LoadFileSystem
         );
         // No media is a total failure, unless the file system says
         // stop, which it ends the walk with in any case.

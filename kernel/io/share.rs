@@ -5,8 +5,8 @@
 
 #![allow(non_snake_case)]
 
-use nk_io::share::{self, Counts, Open};
-use nk_ntabi::io::{FILE_OBJECT, SHARE_ACCESS};
+use nk_io::share::{self, Counts, LinkCounts, Open};
+use nk_ntabi::io::{FILE_OBJECT, LINK_SHARE_ACCESS, SHARE_ACCESS};
 use nk_ntabi::status::{NTSTATUS, STATUS_SHARING_VIOLATION, STATUS_SUCCESS};
 
 /// # Safety
@@ -162,6 +162,182 @@ pub unsafe extern "C" fn IoRemoveShareAccess(file: *mut FILE_OBJECT, counts: *mu
             let mut c = read(counts);
             share::remove(&open, &mut c);
             write(counts, c);
+        }
+    }
+}
+
+/// # Safety
+/// `link` points to a live `LINK_SHARE_ACCESS`.
+unsafe fn read_link(link: *const LINK_SHARE_ACCESS) -> LinkCounts {
+    // SAFETY: per the contract.
+    let l = unsafe { link.read() };
+    LinkCounts {
+        open: l.OpenCount,
+        deleters: l.Deleters,
+        shared_delete: l.SharedDelete,
+    }
+}
+
+/// # Safety
+/// `link` points to a live `LINK_SHARE_ACCESS`.
+unsafe fn write_link(link: *mut LINK_SHARE_ACCESS, l: LinkCounts) {
+    // SAFETY: per the contract.
+    unsafe {
+        link.write(LINK_SHARE_ACCESS {
+            OpenCount: l.open,
+            Deleters: l.deleters,
+            SharedDelete: l.shared_delete,
+        });
+    }
+}
+
+/// [`IoCheckLinkShareAccess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iochecklinkshareaccess):
+/// check share access against both stream `SHARE_ACCESS` and optional per-link
+/// `LINK_SHARE_ACCESS`, optionally updating both when `flags` includes
+/// `IO_SHARE_ACCESS_UPDATE` (`1`).
+///
+/// # Safety
+/// `file` and `counts` are live; `link_counts` is null or live.
+pub unsafe extern "C" fn IoCheckLinkShareAccess(
+    access: u32,
+    share_mode: u32,
+    file: *mut FILE_OBJECT,
+    counts: *mut SHARE_ACCESS,
+    link_counts: *mut LINK_SHARE_ACCESS,
+    flags: u32,
+) -> NTSTATUS {
+    let mut open = Open::new(access, share_mode);
+    if (flags & share::IO_SHARE_ACCESS_NO_WRITE_PERMISSION) != 0 {
+        open.shared_write = true;
+    }
+    let update_fo = (flags & share::IO_SHARE_ACCESS_DONT_UPDATE_FILE_OBJECT) == 0;
+    let force = (flags & share::IO_SHARE_ACCESS_FORCE_CHECK) != 0;
+    // SAFETY: per the contract.
+    unsafe {
+        if !file.is_null() && update_fo {
+            set_fields(file, &open);
+        }
+        if !open.counts() && !force {
+            return STATUS_SUCCESS;
+        }
+        let mut c = if counts.is_null() {
+            Counts::default()
+        } else {
+            read(counts)
+        };
+        let mut lc = if link_counts.is_null() {
+            None
+        } else {
+            Some(read_link(link_counts))
+        };
+        if !share::allowed_link(&open, &c, lc.as_ref(), flags) {
+            return STATUS_SHARING_VIOLATION;
+        }
+        if (flags & share::IO_SHARE_ACCESS_UPDATE) != 0 && open.counts() {
+            if !counts.is_null() {
+                share::add(&open, &mut c);
+                write(counts, c);
+            }
+            if let Some(ref mut l) = lc {
+                share::add_link(&open, l, flags);
+                write_link(link_counts, *l);
+            }
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// [`IoSetLinkShareAccess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iosetlinkshareaccess):
+/// initialize `counts` and optional `link_counts` for the first open.
+///
+/// # Safety
+/// `file` and `counts` are live; `link_counts` is null or live.
+pub unsafe extern "C" fn IoSetLinkShareAccess(
+    access: u32,
+    share_mode: u32,
+    file: *mut FILE_OBJECT,
+    counts: *mut SHARE_ACCESS,
+    link_counts: *mut LINK_SHARE_ACCESS,
+    flags: u32,
+) {
+    let mut open = Open::new(access, share_mode);
+    if (flags & share::IO_SHARE_ACCESS_NO_WRITE_PERMISSION) != 0 {
+        open.shared_write = true;
+    }
+    let mut c = Counts::default();
+    let mut l = LinkCounts::default();
+    if open.counts() {
+        share::add(&open, &mut c);
+        share::add_link(&open, &mut l, flags);
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        if !file.is_null() {
+            set_fields(file, &open);
+        }
+        if !counts.is_null() {
+            write(counts, c);
+        }
+        if !link_counts.is_null() {
+            write_link(link_counts, l);
+        }
+    }
+}
+
+/// [`IoUpdateLinkShareAccessEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioupdatelinkshareaccessex):
+/// add `file`'s recorded share access to `counts` and optional `link_counts`.
+///
+/// # Safety
+/// `file` is live; `counts` and `link_counts` are null or live.
+pub unsafe extern "C" fn IoUpdateLinkShareAccessEx(
+    file: *mut FILE_OBJECT,
+    counts: *mut SHARE_ACCESS,
+    link_counts: *mut LINK_SHARE_ACCESS,
+    flags: u32,
+) {
+    // SAFETY: per the contract.
+    unsafe {
+        let open = open_of(file);
+        if open.counts() {
+            if !counts.is_null() {
+                let mut c = read(counts);
+                share::add(&open, &mut c);
+                write(counts, c);
+            }
+            if !link_counts.is_null() {
+                let mut l = read_link(link_counts);
+                share::add_link(&open, &mut l, flags);
+                write_link(link_counts, l);
+            }
+        }
+    }
+}
+
+/// [`IoRemoveLinkShareAccessEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioremovelinkshareaccessex):
+/// remove `file`'s recorded share access from `counts` and optional `link_counts`.
+///
+/// # Safety
+/// `file` is live; `counts` and `link_counts` are null or live.
+pub unsafe extern "C" fn IoRemoveLinkShareAccessEx(
+    file: *mut FILE_OBJECT,
+    counts: *mut SHARE_ACCESS,
+    link_counts: *mut LINK_SHARE_ACCESS,
+    flags: u32,
+) {
+    // SAFETY: per the contract.
+    unsafe {
+        let open = open_of(file);
+        if open.counts() {
+            if !counts.is_null() {
+                let mut c = read(counts);
+                share::remove(&open, &mut c);
+                write(counts, c);
+            }
+            if !link_counts.is_null() {
+                let mut l = read_link(link_counts);
+                share::remove_link(&open, &mut l, flags);
+                write_link(link_counts, l);
+            }
         }
     }
 }

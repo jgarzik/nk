@@ -241,6 +241,30 @@ pub const TIMER_NOTIFICATION_OBJECT: u8 = 8;
 /// `TimerMiscFlags`: `Inserted`.
 pub const TIMER_INSERTED: u8 = 1 << 6;
 
+/// `DISPATCHER_HEADER.Type` of a `KQUEUE` (`QueueObject`).
+pub const QUEUE_OBJECT: u8 = 4;
+
+/// [`KQUEUE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keinitializequeue):
+/// kernel thread-pool queue dispatcher object (`sizeof == 0x40`).
+#[repr(C)]
+pub struct KQUEUE {
+    pub Header: DISPATCHER_HEADER,
+    pub EntryListHead: LIST_ENTRY,
+    pub CurrentCount: u32,
+    pub MaximumCount: u32,
+    pub ThreadListHead: LIST_ENTRY,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<KQUEUE>() == 64);
+    assert!(offset_of!(KQUEUE, Header) == 0);
+    assert!(offset_of!(KQUEUE, EntryListHead) == 24);
+    assert!(offset_of!(KQUEUE, CurrentCount) == 40);
+    assert!(offset_of!(KQUEUE, MaximumCount) == 44);
+    assert!(offset_of!(KQUEUE, ThreadListHead) == 48);
+};
+
 /// `KTIMER`.
 #[repr(C)]
 pub struct KTIMER {

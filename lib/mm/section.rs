@@ -30,6 +30,7 @@ pub mod flag {
     pub const BEING_CREATED: u32 = 1 << 1;
     pub const BEING_PURGED: u32 = 1 << 2;
     pub const NO_MODIFIED_WRITING: u32 = 1 << 3;
+    pub const IMAGE: u32 = 1 << 5;
     pub const FILE: u32 = 1 << 7;
     pub const WAS_PURGED: u32 = 1 << 15;
 }

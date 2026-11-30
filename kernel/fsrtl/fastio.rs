@@ -448,3 +448,109 @@ unsafe extern "C" fn nk_fsrtl_mdl_write_complete_dev(
     }
     1
 }
+
+/// [`FsRtlMdlReadEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlmdlreadex):
+/// fast-I/O MDL read returning `NTSTATUS` (trying fast I/O, returning
+/// `STATUS_UNSUCCESSFUL` if the caller must fall back to an IRP).
+///
+/// # Safety
+/// As [`FsRtlMdlRead`].
+pub unsafe extern "C" fn FsRtlMdlReadEx(
+    file: *mut FILE_OBJECT,
+    offset: *const i64,
+    length: u32,
+    lock_key: u32,
+    chain: *mut *mut MDL,
+    iosb: *mut IO_STATUS_BLOCK,
+) -> nk_ntabi::status::NTSTATUS {
+    if file.is_null() || offset.is_null() || chain.is_null() || iosb.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    let ok = unsafe {
+        FsRtlMdlReadDev(
+            file,
+            offset,
+            length,
+            lock_key,
+            chain,
+            iosb,
+            core::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        // SAFETY: `FsRtlMdlReadDev` populated `iosb`.
+        unsafe { (*iosb).Status }
+    } else {
+        nk_ntabi::status::STATUS_UNSUCCESSFUL
+    }
+}
+
+/// [`FsRtlPrepareMdlWriteEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlpreparemdlwriteex):
+/// fast-I/O prepare-MDL-write returning `NTSTATUS`.
+///
+/// # Safety
+/// As [`FsRtlPrepareMdlWriteDev`].
+pub unsafe extern "C" fn FsRtlPrepareMdlWriteEx(
+    file: *mut FILE_OBJECT,
+    offset: *const i64,
+    length: u32,
+    lock_key: u32,
+    chain: *mut *mut MDL,
+    iosb: *mut IO_STATUS_BLOCK,
+) -> nk_ntabi::status::NTSTATUS {
+    if file.is_null() || offset.is_null() || chain.is_null() || iosb.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    let ok = unsafe {
+        FsRtlPrepareMdlWriteDev(
+            file,
+            offset,
+            length,
+            lock_key,
+            chain,
+            iosb,
+            core::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        // SAFETY: `FsRtlPrepareMdlWriteDev` populated `iosb`.
+        unsafe { (*iosb).Status }
+    } else {
+        nk_ntabi::status::STATUS_UNSUCCESSFUL
+    }
+}
+
+static CC_FAST_MDL_READ_WAIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static CC_FAST_READ_NO_WAIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static CC_FAST_READ_NOT_POSSIBLE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static CC_FAST_READ_RESOURCE_MISS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static CC_FAST_READ_WAIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `FsRtlIncrementCcFastMdlReadWait`: increment fast MDL read wait counter.
+pub extern "C" fn FsRtlIncrementCcFastMdlReadWait() {
+    CC_FAST_MDL_READ_WAIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// `FsRtlIncrementCcFastReadNoWait`: increment fast read no-wait counter.
+pub extern "C" fn FsRtlIncrementCcFastReadNoWait() {
+    CC_FAST_READ_NO_WAIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// `FsRtlIncrementCcFastReadNotPossible`: increment fast read not-possible counter.
+pub extern "C" fn FsRtlIncrementCcFastReadNotPossible() {
+    CC_FAST_READ_NOT_POSSIBLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// `FsRtlIncrementCcFastReadResourceMiss`: increment fast read resource-miss counter.
+pub extern "C" fn FsRtlIncrementCcFastReadResourceMiss() {
+    CC_FAST_READ_RESOURCE_MISS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// `FsRtlIncrementCcFastReadWait`: increment fast read wait counter.
+pub extern "C" fn FsRtlIncrementCcFastReadWait() {
+    CC_FAST_READ_WAIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}

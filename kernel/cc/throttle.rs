@@ -139,7 +139,8 @@ pub fn post_deferred() {
 
 /// [`CcCanIWrite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccaniwrite):
 /// whether a write of `bytes` may go ahead now; with `wait`, it waits
-/// until it may, queued first when `retrying`.
+/// until dirty pages and available physical memory permit it, queued first
+/// when `retrying`.
 ///
 /// # Safety
 /// `file` is a live file object. With `wait`, at `PASSIVE_LEVEL`.
@@ -149,7 +150,16 @@ pub unsafe extern "C" fn CcCanIWrite(
     wait_for_it: u8,
     retrying: u8,
 ) -> u8 {
+    const MIN_AVAIL_FRAMES: u64 = 256;
     let want = pages(bytes);
+    let avail = crate::mm::pfn::free_plus_standby();
+    if avail < MIN_AVAIL_FRAMES {
+        if wait_for_it == 0 {
+            schedule_scan();
+            return 0;
+        }
+        crate::mm::trim::ensure_free_frames(MIN_AVAIL_FRAMES);
+    }
     {
         let d = DIRTY.lock();
         if d.deferred.head.is_null() && fits(d.pages, want) {

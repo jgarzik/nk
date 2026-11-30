@@ -27,7 +27,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf mtools
+          sudo apt-get install -y qemu-system-x86 ovmf mtools dosfstools ntfs-3g sleuthkit fdisk
 
       # Installs the toolchain, components and targets from rust-toolchain.toml
       - name: Install Rust toolchain

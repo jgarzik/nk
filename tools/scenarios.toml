@@ -791,14 +791,14 @@ tier = "gate"
 paths = ["kernel/export/", "kernel/selftest/neg.rs"]
 cmdline = "test=neg.trap"
 expect = "bugcheck"
-match = "BUGCHECK: ZwCreateResourceManager: NK does not implement this routine"
+match = "BUGCHECK: IoAssignResources: NK does not implement this routine"
 
 [aarch64-neg-trap]
 arch = "aarch64"
 tier = "gate"
 cmdline = "test=neg.trap"
 expect = "bugcheck"
-match = "BUGCHECK: ZwCreateResourceManager: NK does not implement this routine"
+match = "BUGCHECK: IoAssignResources: NK does not implement this routine"
 
 # FsRtlTeardownPerStreamContexts stops the system at a list of contexts
 # whose links do not lead back, as Windows' fast fail does.
@@ -1279,6 +1279,63 @@ disk = "ahci"
 disk_image = "fat32-mbr"
 disk_expect = "fat-lazy"
 
+# Real disk-backed paging file (NtCreatePagingFile) over fastfat.sys:
+# swaps 4 MiB of anonymous private user pages out to C:\PAGEFILE.SYS in
+# contiguous clusters, reclaims RAM, faults them back in bit-exact, and
+# verifies fsck.fat clean + non-zero swapped data on disk.
+
+[x86_64-mm-pagefile]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/mm/", "lib/mm/", "kernel/fsrtl/", "kernel/io/", "kernel/cc/", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
+cmdline = "test=fat.pagefile"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-pagefile"
+
+# Live FsRtl integration proof over unmodified fastfat.sys: Level 1 oplock
+# grant/break/ack, directory change notification (NtNotifyChangeDirectoryFile),
+# blocking byte-range lock wait + unlock wakeup, stack-overflow workers, and
+# KeAllocateCalloutStackEx + >32 KiB callout stack expansion.
+
+[x86_64-fat-fsrtl]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/fsrtl/", "lib/fsrtl/", "kernel/ke/expand.rs", "kernel/mm/stack.rs", "kernel/io/", "kernel/selftest/fat.rs"]
+cmdline = "test=fat.fsrtl"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-fsrtl"
+
+# File system recognizer (fs_rec.sys) with Fastfat configured as demand-start:
+# opening C:\hello.txt triggers STATUS_FS_DRIVER_REQUIRED ->
+# IRP_MN_LOAD_FILE_SYSTEM -> ZwLoadDriver(Fastfat) -> fastfat mount & read.
+
+[x86_64-fs-rec]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/io/fs.rs", "kernel/io/service.rs", "lib/io/mount.rs", "fixtures/registry-fsrec.txt", "kernel/selftest/fat.rs"]
+cmdline = "test=fat.fsrec"
+registry = ["storage", "volumes", "mount", "fsrec"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"
+
+# Live unmodified clfs.sys + fltmgr.sys + fastfat.sys + Kernel Transaction
+# Manager (KTM) 2PC commit & vote-abort proof.
+
+[x86_64-clfs-ktm]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/tm/", "lib/tm/", "kernel/ke/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs"]
+cmdline = "test=fat.clfs_ktm"
+registry = ["storage", "volumes", "mount", "fat", "clfs"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"
+
 # fastfat.sys started with pcw.sys, cng.sys and ksecdd.sys, as on
 # Windows: its reinitialisation routine runs EFS initialisation and
 # creates \EFSInitEvent, and C: mounts and reads cleanly.
@@ -1428,7 +1485,7 @@ cmdline = "test=user.svc_trap"
 expect = "bugcheck"
 match = "BUGCHECK: NtAddAtom: NK does not implement this service"
 
-# Phase 6 low-memory proof: 48 MiB RW + RO mapped data-file views backed by
+# Phase 6 low-memory proof: 72 MiB RW + RO mapped data-file views backed by
 # \Device\NkFsLarge inside a memory-constrained VM prove working-set trimming,
 # mapped-page writer flushing without explicit NtFlushVirtualMemory, and
 # standby reclaim with zero data corruption and zero leaks.
@@ -1679,3 +1736,103 @@ no_i8042 = true
 vga = "std"
 hotplug = true
 memory = "1536M"
+
+# Live unmodified Microsoft NTFS (ntfs.sys 10.0.19041.1949) scenarios.
+
+[x86_64-ntfs-read]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cc/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/mm/",
+    "kernel/rtl/",
+    "kernel/se/",
+    "kernel/tm/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.read"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-unchanged"
+
+[x86_64-ntfs-write]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cc/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/mm/",
+    "kernel/rtl/",
+    "kernel/se/",
+    "kernel/tm/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.write"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-written"
+
+[x86_64-ntfs-recovery]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cc/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/tm/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.recovery"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-recovery"
+
+[x86_64-ntfs-pagefile]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/mm/",
+    "kernel/cc/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.pagefile"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-pagefile"
+
+# Live unmodified ramdisk.sys + fltmgr.sys + wimmount.sys + fastfat.sys:
+# verifies RAM disk controller device creation/IOCTL dispatch and WIM mount
+# minifilter registration (\PFPort) + filtered volume I/O on C:.
+
+[x86_64-ramdisk-wim]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/rtl/crt.rs",
+    "kernel/io/",
+    "kernel/mm/",
+    "kernel/selftest/ramdisk.rs",
+    "fixtures/registry-ramdisk.txt",
+]
+cmdline = "test=ramdisk.load"
+registry = ["storage", "volumes", "mount", "fat", "clfs", "ramdisk"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"

@@ -386,7 +386,158 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
                  and the paging resource shared",
             )
         } else {
-            Ok(())
+            // Verify LSN write-ahead logging + cross-view Obcb repin/write-through.
+            use core::sync::atomic::AtomicI64;
+            static FLUSHED_LSN: AtomicI64 = AtomicI64::new(0);
+            static SEEN_DIRTY_PAGES: AtomicUsize = AtomicUsize::new(0);
+            FLUSHED_LSN.store(0, Ordering::Release);
+            SEEN_DIRTY_PAGES.store(0, Ordering::Release);
+            /// # Safety
+            /// Invoked by `CcUnpinRepinnedBcb` before flushing dirty pages.
+            unsafe extern "C" fn flush_to_lsn_cb(_log: *mut c_void, lsn: i64) {
+                FLUSHED_LSN.store(lsn, Ordering::Release);
+            }
+            /// # Safety
+            /// Invoked by `CcGetDirtyPages` for each dirty BCB.
+            unsafe extern "C" fn dirty_page_cb(
+                _fo: *mut FILE_OBJECT,
+                _off: *const i64,
+                _len: u32,
+                _old_lsn: *const i64,
+                _new_lsn: *const i64,
+                _ctx1: *mut c_void,
+                _ctx2: *mut c_void,
+            ) {
+                SEEN_DIRTY_PAGES.fetch_add(1, Ordering::AcqRel);
+            }
+            let log_handle = core::ptr::without_provenance_mut::<c_void>(0x1010);
+            // SAFETY: cached file object and valid callback.
+            unsafe {
+                cc::CcSetLogHandleForFileEx(file, log_handle, Some(flush_to_lsn_cb), 0, 0);
+            }
+            // Pin 8 KiB crossing the 1.5 MiB view boundary (0x17F000..0x181000) -> Obcb.
+            let (ok2, obcb, obuf) = pin(file, 0x17F000, 0x2000, PIN_WAIT);
+            if ok2 != 1 || obcb == 0 || obuf == 0 {
+                return Err("cross-view CcPinRead (Obcb) failed");
+            }
+            let obuf_ptr = core::ptr::with_exposed_provenance_mut::<u8>(obuf);
+            // SAFETY: `obuf_ptr` maps `[0x17F000, 0x181000)` contiguously.
+            unsafe {
+                if *obuf_ptr != nkfs::pattern(0x17F000)
+                    || *obuf_ptr.add(0x1000) != nkfs::pattern(0x180000)
+                {
+                    unpin(obcb);
+                    return Err("cross-view Obcb read mismatched underlying pattern");
+                }
+                *obuf_ptr.add(0x0FF0) = 0x5A;
+                *obuf_ptr.add(0x1010) = 0xA5;
+                let lsn: i64 = 0x4242;
+                cc::pin::CcSetDirtyPinnedData(obcb as *mut c_void, &raw const lsn);
+                cc::pin::CcRepinBcb(obcb as *mut c_void);
+            }
+            let mut logged_dirty = 0u32;
+            // SAFETY: valid out pointer.
+            let is_dirty =
+                unsafe { cc::CcIsThereDirtyLoggedPages(log_handle, &raw mut logged_dirty) };
+            // SAFETY: live `sop`.
+            let dirty_cnt = unsafe { cc::CcGetCachedDirtyPageCountForFile(sop) };
+            // SAFETY: valid callback.
+            let oldest = unsafe {
+                cc::CcGetDirtyPages(
+                    log_handle,
+                    Some(dirty_page_cb),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                )
+            };
+            unpin(obcb);
+            let mut ob_iosb = IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            };
+            // SAFETY: repinned Obcb; write-through must flush log to LSN 0x4242 and both views.
+            unsafe { cc::pin::CcUnpinRepinnedBcb(obcb as *mut c_void, 1, &raw mut ob_iosb) };
+            // Clear log handle so subsequent tests are unaffected.
+            // SAFETY: cached file object.
+            unsafe {
+                cc::CcSetLogHandleForFileEx(file, core::ptr::null_mut(), None, 0, 0);
+            }
+            nkfs::take_log();
+            if is_dirty == 0 || logged_dirty == 0 || dirty_cnt == 0 || dirty_cnt == u32::MAX {
+                Err(
+                    "CcIsThereDirtyLoggedPages / CcGetCachedDirtyPageCountForFile missed dirty Obcb",
+                )
+            } else if oldest != 0x4242 || SEEN_DIRTY_PAGES.load(Ordering::Acquire) < 2 {
+                Err("CcGetDirtyPages did not report both dirty child views and oldest LSN")
+            } else if ob_iosb.Status != STATUS_SUCCESS
+                || FLUSHED_LSN.load(Ordering::Acquire) != 0x4242
+            {
+                Err("CcUnpinRepinnedBcb on Obcb did not flush log to LSN or failed write-through")
+            } else if nkfs::data()[0x17FFF0] != 0x5A || nkfs::data()[0x180010] != 0xA5 {
+                Err("cross-view Obcb write-through did not reach both halves on disk")
+            } else if cc::CcIsCacheManagerCallbackNeeded(0xC000_A008_u32 as NTSTATUS) != 1
+                || cc::CcIsCacheManagerCallbackNeeded(STATUS_SUCCESS) != 0
+            {
+                Err("CcIsCacheManagerCallbackNeeded returned wrong verdict")
+            } else {
+                // Multi-view `Obcb` partial write-through error preservation:
+                // fail the first dirty child flush while letting the second
+                // child succeed; `CcUnpinRepinnedBcb` must still flush and
+                // unpin every child and return the failing status (not success).
+                let ef = volume
+                    .open_extra_file(0x8_0000)
+                    .map_err(|_| "failed to open ExtraFile for Obcb error test")?;
+                let ef_sizes = CC_FILE_SIZES {
+                    AllocationSize: 0x8_0000,
+                    FileSize: 0x8_0000,
+                    ValidDataLength: 0x8_0000,
+                };
+                // SAFETY: valid `ExtraFile` file object and sizes.
+                unsafe {
+                    entry::nk_entry_CcInitializeCacheMap(
+                        ef.file.cast(),
+                        (&raw const ef_sizes).cast(),
+                        1,
+                        (&raw const CALLBACKS).cast(),
+                        core::ptr::null_mut(),
+                    );
+                }
+                let (eok, ebcb, ebuf) = pin(ef.file, 0x3F_000, 0x2000, PIN_WAIT);
+                let partial_res = if eok != 1 || ebcb == 0 || ebuf == 0 {
+                    Err("cross-view Obcb pin on ExtraFile failed")
+                } else {
+                    // SAFETY: `ebuf` covers both views; dirty both, fail ONLY the 1st write.
+                    unsafe {
+                        let p = core::ptr::with_exposed_provenance_mut::<u8>(ebuf);
+                        *p.add(0x0010) = 0x11;
+                        *p.add(0x1010) = 0x22;
+                        cc::pin::CcSetDirtyPinnedData(ebcb as *mut c_void, core::ptr::null());
+                        cc::pin::CcRepinBcb(ebcb as *mut c_void);
+                        cc::pin::CcUnpinData(ebcb as *mut c_void);
+                    }
+                    ef.set_write_fail(1, nk_ntabi::status::STATUS_MEDIA_WRITE_PROTECTED, 0);
+                    let mut err_iosb = IO_STATUS_BLOCK {
+                        Status: STATUS_PENDING,
+                        Information: 0,
+                    };
+                    // SAFETY: repinned `Obcb`; child 0 fails, child 1 succeeds.
+                    unsafe {
+                        cc::pin::CcUnpinRepinnedBcb(ebcb as *mut c_void, 1, &raw mut err_iosb);
+                    }
+                    ef.set_write_fail(0, STATUS_SUCCESS, 0);
+                    if err_iosb.Status != nk_ntabi::status::STATUS_MEDIA_WRITE_PROTECTED {
+                        Err(
+                            "CcUnpinRepinnedBcb overwrote first child error with later child success",
+                        )
+                    } else if ef.data()[0x40010] != 0x22 {
+                        Err("CcUnpinRepinnedBcb did not flush second child after first child error")
+                    } else {
+                        Ok(())
+                    }
+                };
+                let td_res = teardown_extras(&[ef]);
+                partial_res.and(td_res)
+            }
         }
     })();
     verdicts.push(("cc.pin-write-through", through));

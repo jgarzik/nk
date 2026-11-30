@@ -1,0 +1,72 @@
+# Processes, Jobs & User-Mode Bootstrap (`ps`)
+
+Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
+
+## Purpose & Boundary
+
+`ps` owns process and thread objects (`EPROCESS`/`ETHREAD`), Ring 3 process creation (`NtCreateUserProcess`, `NtCreateProcessEx`), PEB/TEB construction, `ntdll.dll` and API-Set Schema v6 mapping, Ring 3 trap/APC/exception return, process attachment (`KeStackAttachProcess`), job objects, host silos, sessions, and process/thread/image notify callbacks.
+
+- **Pure logic (`lib/ps/`, `lib/apiset/`, `lib/nls/`):** silo slot allocation (`lib/ps/silo.rs`), Windows 10 22H2 API-Set Schema v6 binary builder & resolver (`lib/apiset/`), NLS case/codepage tables (`lib/nls/`), and PDB-checked `EPROCESS`/`ETHREAD`/`PEB`/`TEB` layouts (`lib/ntabi/`).
+- **Kernel glue (`kernel/ps/`, `kernel/arch/x86_64/user.rs`):** `process.rs`, `user.rs`, `sysdll.rs`, `job.rs`, `session.rs`, `silo.rs`, `notify.rs`, `cid.rs`, `win32.rs`.
+
+---
+
+## Architecture & Flows
+
+### User Process Creation & `ntdll` Bootstrap (`NtCreateUserProcess`)
+
+```mermaid
+sequenceDiagram
+    participant CALLER as Parent (Kernel / smss / kernel32)
+    participant PS as ps::user (NtCreateUserProcess)
+    participant MM as mm::space & mm::view
+    participant R3 as New Ring 3 Thread
+
+    CALLER->>PS: NtCreateUserProcess(image path, params, attrs)
+    PS->>MM: Create AddressSpace (new CR3 sharing high-half PML4 256..512)
+    PS->>MM: Map executable SEC_IMAGE + cached ntdll.dll + API-Set/NLS blobs
+    PS->>MM: Map KUSER_SHARED_DATA RO at 0x7FFE_0000
+    PS->>PS: Allocate PEB (MmCreatePeb), normalize RTL_USER_PROCESS_PARAMETERS
+    PS->>PS: Allocate user stack (reserve + commit + PAGE_GUARD) & TEB (MmCreateTeb)
+    PS->>PS: Fire PsSetCreateProcessNotifyRoutine* & CreateThread/LoadImage notifies
+    PS->>R3: Initial CONTEXT -> iretq to ntdll!LdrInitializeThunk(CONTEXT*, ntdll_base)
+    R3->>R3: ntdll resolves imports via PEB->ApiSetMap & enters image entry point
+```
+
+### Return to Ring 3 (User APC & Exception Dispatch)
+
+Every return to Ring 3 (from `SYSCALL`, interrupt, or fault in `kernel/arch/x86_64/user.rs`) checks pending work before executing `SYSRETQ`/`IRETQ`:
+- **Pending user APC (`UserApcPending`):** builds a saved `CONTEXT` on the user stack and redirects `RIP` to `ntdll!KiUserApcDispatcher`, which runs the APC routine and calls `NtContinue`.
+- **User fault/exception (e.g., `STATUS_ACCESS_VIOLATION`, `STATUS_GUARD_PAGE_VIOLATION`, `STATUS_STACK_OVERFLOW`, `int3`):** writes `EXCEPTION_RECORD` + `CONTEXT` onto the user stack and redirects `RIP` to `ntdll!KiUserExceptionDispatcher` so user-mode VEH and SEH handlers execute natively.
+- **Process/thread termination:** terminating a user thread marks `is_terminating`, cancels pending synchronous I/O, wakes `UserMode` waits cleanly (`STATUS_ALERTED`), runs down handles/VADs/address space on last reference, and notifies any bound Job IOCP.
+
+---
+
+## Key Design Decisions & Invariants
+
+- **System vs. user processes (`kernel/ps/process.rs`):** PID 4 (`PsInitialSystemProcess`) owns the kernel handle table, has no quota block, and keeps UEFI runtime regions identity-mapped in its low half. Every user process gets its own `AddressSpace` (`CR3`), private handle table (`EPROCESS.ObjectTable`), PID/TID from the shared multiple-of-4 client-ID table (`ps::cid::CID_TABLE`), and a `PEB`.
+- **Cached system DLL & data sections (`kernel/ps/sysdll.rs`):** `ntdll.dll`, the API-Set v6 schema blob, `locale.nls`, and `SortDefault.nls` are loaded once into read-only sections and mapped into every user process without re-reading disk.
+- **Process attachment (`KeStackAttachProcess` / `KeUnstackDetachProcess`):** Switches `CR3` and updates `KTHREAD.ApcState.Process` / `SavedApcState` (or writes Windows' `1` marker when attaching to the process the thread is already in). Attaching from a DPC (`INVALID_PROCESS_ATTACH_ATTEMPT`) or detaching without a matching attach (`INVALID_PROCESS_DETACH_ATTEMPT`) bugchecks immediately.
+- **Sessions (`kernel/ps/session.rs`):** `ps::session::SESSIONS` tracks permanent session records (Session 0 for services/`smss`/`csrss`, Session 1 for interactive desktop/`winlogon`/`conhost`/`cmd`) and owns per-session `PML4[498]` page tables on x86-64 ([win32.md](win32.md)).
+- **Jobs (`kernel/ps/job.rs`, `PsJobType`):** Tracks member processes, CPU/process accounting, basic/extended limits, `NtTerminateJobObject`, and IOCP notification ports (`JOB_OBJECT_MSG_*`) used by `smss.exe`, `csrss.exe`, and `cmd.exe`.
+- **Host silo (`kernel/ps/silo.rs`):** NK runs drivers in the host silo (`null` pointer), implementing the 288-slot permanent context table (`PsInsertPermanentSiloContext`), `ETHREAD.Silo` attachment (`-3` default), and `PsRegisterSiloMonitor` create/terminate callbacks serialized under `ps::silo::MONITORS` (with SEH unwind release).
+- **Notify routines (`kernel/ps/notify.rs`):** Fixed 64-entry tables matching Windows' rules (including `/INTEGRITYCHECK` enforcement on `PsSetCreateProcessNotifyRoutineEx2`).
+- **Passive teardown:** `PROCESS_TYPE` uses `deletes_at_passive()` so final address-space, handle-table, and VAD cleanup always runs at `PASSIVE_LEVEL` ([LOCKING.md](../LOCKING.md)).
+
+---
+
+## Departures from Windows & Limits
+
+| Area | NK Behavior vs. Windows 10 |
+| --- | --- |
+| 32-bit / WoW64 | Not supported (`IoIs32bitProcess` is always false; 64-bit Ring 3 only). |
+| Server silos / containers | Host silo only; non-null silo pointers stop the system by name. |
+| arm64 Ring 3 | User-mode process execution (`SYSCALL`/Ring 3 bootstrap) is x86-64 only until arm64 Windows binaries exist. |
+| Quota charging | System process has no quota; user-process pool quotas are tracked minimally without hard paged-pool enforcement. |
+
+---
+
+## Pointers
+
+- Pure logic: `lib/ps/`, `lib/apiset/`, `lib/nls/`, `lib/ntabi/{process,thread,user}.rs`
+- Kernel implementation: `kernel/ps/` (`process.rs`, `user.rs`, `sysdll.rs`, `job.rs`, `session.rs`, `silo.rs`, `notify.rs`, `cid.rs`, `win32.rs`) and `kernel/arch/x86_64/user.rs`

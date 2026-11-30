@@ -133,15 +133,18 @@ pub const STATUS_DRIVER_UNABLE_TO_LOAD: NTSTATUS = err(0xC000_026C);
 pub const STATUS_TOO_LATE: NTSTATUS = err(0xC000_0189);
 pub const STATUS_UNRECOGNIZED_VOLUME: NTSTATUS = err(0xC000_014F);
 pub const STATUS_PRIVILEGED_INSTRUCTION: NTSTATUS = err(0xC000_0096);
+pub const STATUS_TOO_MANY_PAGING_FILES: NTSTATUS = err(0xC000_0097);
 pub const STATUS_GUARD_PAGE_VIOLATION: NTSTATUS = err(0x8000_0001);
 pub const STATUS_PARTIAL_COPY: NTSTATUS = err(0x8000_000D);
 pub const STATUS_IMAGE_NOT_AT_BASE: NTSTATUS = 0x4000_0003;
 pub const STATUS_CONFLICTING_ADDRESSES: NTSTATUS = err(0xC000_0018);
 pub const STATUS_UNABLE_TO_FREE_VM: NTSTATUS = err(0xC000_001A);
+pub const STATUS_NOT_LOCKED: NTSTATUS = err(0xC000_002A);
 pub const STATUS_NOT_COMMITTED: NTSTATUS = err(0xC000_002D);
 pub const STATUS_SECTION_PROTECTION: NTSTATUS = err(0xC000_004E);
 pub const STATUS_FREE_VM_NOT_AT_BASE: NTSTATUS = err(0xC000_009F);
 pub const STATUS_MEMORY_NOT_ALLOCATED: NTSTATUS = err(0xC000_00A0);
+pub const STATUS_NOT_SAME_DEVICE: NTSTATUS = err(0xC000_00D4);
 pub const STATUS_INVALID_PARAMETER_1: NTSTATUS = err(0xC000_00EF);
 pub const STATUS_INVALID_PARAMETER_6: NTSTATUS = err(0xC000_00F4);
 pub const STATUS_STACK_OVERFLOW: NTSTATUS = err(0xC000_00FD);
@@ -153,6 +156,16 @@ pub const STATUS_SECTION_TOO_BIG: NTSTATUS = err(0xC000_0040);
 pub const STATUS_SECTION_NOT_EXTENDED: NTSTATUS = err(0xC000_0087);
 pub const STATUS_MAPPED_FILE_SIZE_ZERO: NTSTATUS = err(0xC000_011E);
 pub const STATUS_MAPPED_ALIGNMENT: NTSTATUS = err(0xC000_0220);
+pub const STATUS_WRONG_VOLUME: NTSTATUS = err(0xC000_0012);
+pub const STATUS_QUOTA_LIST_INCONSISTENT: NTSTATUS = err(0xC000_0266);
+pub const STATUS_TRANSACTION_INVALID_STATE: NTSTATUS = err(0xC019_0001);
+pub const STATUS_TRANSACTION_NOT_ACTIVE: NTSTATUS = err(0xC019_0003);
+pub const STATUS_TRANSACTION_ALREADY_ABORTED: NTSTATUS = err(0xC019_0006);
+pub const STATUS_TRANSACTION_ALREADY_COMMITTED: NTSTATUS = err(0xC019_0007);
+pub const STATUS_ENLISTMENT_NOT_SUPERIOR: NTSTATUS = err(0xC019_0033);
+pub const STATUS_TM_INITIALIZATION_FAILED: NTSTATUS = err(0xC019_0035);
+pub const STATUS_RM_NOT_ACTIVE: NTSTATUS = err(0xC019_003E);
+pub const STATUS_TRANSACTION_INVALID_TYPE: NTSTATUS = err(0xC019_0002);
 
 /// `NT_SUCCESS`: success and informational codes are non-negative.
 pub const fn nt_success(status: NTSTATUS) -> bool {
@@ -181,6 +194,22 @@ pub const STATUS_USER_APC: NTSTATUS = 0x0000_00C0;
 pub const STATUS_ALREADY_WIN32: NTSTATUS = 0x4000_001B;
 /// `NtCallbackReturn` was called when no kernel-to-user callback is active.
 pub const STATUS_NO_CALLBACK_ACTIVE: NTSTATUS = err(0xC000_0258);
+/// Requested opportunistic lock cannot be granted.
+pub const STATUS_OPLOCK_NOT_GRANTED: NTSTATUS = err(0xC000_00E2);
+/// Invalid opportunistic lock protocol operation or state transition.
+pub const STATUS_INVALID_OPLOCK_PROTOCOL: NTSTATUS = err(0xC000_00E3);
+/// An oplock break is in progress (informational success for `COMPLETE_IF_OPLOCKED`).
+pub const STATUS_OPLOCK_BREAK_IN_PROGRESS: NTSTATUS = 0x0000_0108;
+/// Oplock could not be broken because caller holds conflicting handle/flags.
+pub const STATUS_CANNOT_BREAK_OPLOCK: NTSTATUS = err(0xC000_0909);
+/// Oplock handle was closed while an oplock was held.
+pub const STATUS_OPLOCK_HANDLE_CLOSED: NTSTATUS = 0x0000_0216;
+/// The buffer passed to `RtlCompressBuffer` contained only zero bytes.
+pub const STATUS_BUFFER_ALL_ZEROS: NTSTATUS = 0x0000_0117;
+/// The compressed buffer is malformed or truncated.
+pub const STATUS_BAD_COMPRESSION_BUFFER: NTSTATUS = err(0xC000_0242);
+/// The requested compression format or engine is not supported.
+pub const STATUS_UNSUPPORTED_COMPRESSION: NTSTATUS = err(0xC000_025F);
 
 #[cfg(test)]
 mod tests {

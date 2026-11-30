@@ -12,15 +12,26 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
-/// Temporary per-request cap on unavoidable buffered I/O kernel bounce buffers
-/// (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, information queries). This is an NK
-/// implementation limitation, not an NT ABI limit; `DO_DIRECT_IO` and
-/// `METHOD_*_DIRECT` bypass this entirely using MDL-backed I/O.
-pub const MAX_SYSTEM_BUFFER: usize = 16 * 1024 * 1024;
+/// Dynamic per-request limit on unavoidable buffered I/O kernel bounce buffers
+/// (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, information queries), scaled to
+/// installed physical RAM via `nk_io::budget::system_buffer_limits`.
+#[allow(dead_code)]
+pub fn max_system_buffer() -> usize {
+    let total_bytes = crate::mm::physical_memory()
+        .0
+        .saturating_mul(crate::mm::PAGE_SIZE as u64);
+    nk_io::budget::system_buffer_limits(total_bytes).0
+}
 
-/// Aggregate cap across all concurrent in-flight buffered I/O system buffers so
-/// concurrent requests cannot exhaust the kernel pool.
-pub const MAX_AGGREGATE_SYSTEM_BUFFERS: usize = 32 * 1024 * 1024;
+/// Dynamic aggregate limit across all concurrent in-flight buffered I/O system
+/// buffers so concurrent requests cannot exhaust the kernel pool.
+#[allow(dead_code)]
+pub fn max_aggregate_system_buffers() -> usize {
+    let total_bytes = crate::mm::physical_memory()
+        .0
+        .saturating_mul(crate::mm::PAGE_SIZE as u64);
+    nk_io::budget::system_buffer_limits(total_bytes).1
+}
 
 static SYSTEM_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -30,15 +41,19 @@ pub fn system_buffer_bytes_in_flight() -> usize {
     SYSTEM_BUFFER_BYTES.load(Ordering::Acquire)
 }
 
-/// Reserve `len` bytes against [`MAX_AGGREGATE_SYSTEM_BUFFERS`] (subject to
-/// [`MAX_SYSTEM_BUFFER`]) and allocate a `TAG_IO_BUFFER` pool block attached
-/// to `irp`'s private charge record. Returns null if the cap or pool is
+/// Reserve `len` bytes against [`max_aggregate_system_buffers`] (subject to
+/// [`max_system_buffer`]) and allocate a `TAG_IO_BUFFER` pool block attached
+/// to `irp`'s private charge record. Returns null if the budget or pool is
 /// exhausted.
 ///
 /// # Safety
 /// `irp` came from [`alloc`] and has not been sent.
 pub unsafe fn alloc_system_buffer(irp: *mut IRP, len: usize) -> *mut u8 {
-    if len == 0 || len > MAX_SYSTEM_BUFFER {
+    let total_bytes = crate::mm::physical_memory()
+        .0
+        .saturating_mul(crate::mm::PAGE_SIZE as u64);
+    let (max_single, max_agg) = nk_io::budget::system_buffer_limits(total_bytes);
+    if len == 0 || len > max_single {
         return core::ptr::null_mut();
     }
     let mut cur = SYSTEM_BUFFER_BYTES.load(Ordering::Acquire);
@@ -46,7 +61,7 @@ pub unsafe fn alloc_system_buffer(irp: *mut IRP, len: usize) -> *mut u8 {
         let Some(next) = cur.checked_add(len) else {
             return core::ptr::null_mut();
         };
-        if next > MAX_AGGREGATE_SYSTEM_BUFFERS {
+        if next > max_agg {
             return core::ptr::null_mut();
         }
         match SYSTEM_BUFFER_BYTES.compare_exchange_weak(
@@ -1227,6 +1242,29 @@ pub unsafe extern "C" fn IoMakeAssociatedIrp(master: *mut IRP, stack_size: i8) -
         (*irp).RequestorMode = (*master).RequestorMode;
     }
     irp
+}
+
+/// `IoMakeAssociatedIrpEx`: allocate an associated IRP like
+/// [`IoMakeAssociatedIrp`], adding one extra stack location when `device`
+/// requests it (`DO_DEVICE_INITIALIZING`-style extended flag `0x0800_0000`).
+///
+/// # Safety
+/// `master` is a live IRP; `device` is null or a live `DEVICE_OBJECT`.
+pub unsafe extern "C" fn IoMakeAssociatedIrpEx(
+    master: *mut IRP,
+    device: *mut DEVICE_OBJECT,
+    stack_size: i8,
+) -> *mut IRP {
+    if stack_size <= 0 {
+        return core::ptr::null_mut();
+    }
+    let mut needed = stack_size;
+    // SAFETY: `device` is null or live per caller contract.
+    if !device.is_null() && unsafe { (&raw const (*device).Flags).read() & 0x0800_0000 != 0 } {
+        needed = needed.saturating_add(1);
+    }
+    // SAFETY: per the contract.
+    unsafe { IoMakeAssociatedIrp(master, needed) }
 }
 
 /// Free an IRP (`IoFreeIrp`).

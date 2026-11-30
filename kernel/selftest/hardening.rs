@@ -406,18 +406,20 @@ mod x64 {
             }
             return Err("irp::alloc failed");
         }
+        let max_single = irp::max_system_buffer();
+        let max_agg = irp::max_aggregate_system_buffers();
         // SAFETY: `i1`, `i2`, `i3` are fresh unsent IRPs from `irp::alloc`.
         let (b1, b2, b3) = unsafe {
             (
-                irp::alloc_system_buffer(i1, irp::MAX_SYSTEM_BUFFER),
-                irp::alloc_system_buffer(i2, irp::MAX_SYSTEM_BUFFER),
+                irp::alloc_system_buffer(i1, max_single),
+                irp::alloc_system_buffer(i2, max_single),
                 irp::alloc_system_buffer(i3, 4096),
             )
         };
         let ok_budget = !b1.is_null()
             && !b2.is_null()
             && b3.is_null()
-            && irp::system_buffer_bytes_in_flight() == irp::MAX_AGGREGATE_SYSTEM_BUFFERS;
+            && irp::system_buffer_bytes_in_flight() == max_agg;
         // SAFETY: releasing charges and freeing pool buffers and IRPs.
         unsafe {
             irp::release_system_buffer_charge(i1);
@@ -595,12 +597,12 @@ mod x64 {
                 );
             }
 
-            // Finding 7: transfer > MAX_SYSTEM_BUFFER (16 MiB) on buffered device hits cap cleanly (`STATUS_INSUFFICIENT_RESOURCES`, no abort).
+            // Finding 7: transfer > max_system_buffer() on buffered device hits dynamic budget cleanly (`STATUS_INSUFFICIENT_RESOURCES`, no abort).
             let mut k_iosb = IO_STATUS_BLOCK {
                 Status: 0,
                 Information: 0,
             };
-            // SAFETY: kernel-mode ZwReadFile exceeds MAX_SYSTEM_BUFFER before touching buffer.
+            // SAFETY: kernel-mode ZwReadFile exceeds max_system_buffer() before touching buffer.
             let st_cap = unsafe {
                 zw::ZwReadFile(
                     ro_h,
@@ -609,7 +611,7 @@ mod x64 {
                     core::ptr::null_mut(),
                     &raw mut k_iosb,
                     io_buf.cast(),
-                    (irp::MAX_SYSTEM_BUFFER + 4096) as u32,
+                    (irp::max_system_buffer() + 4096) as u32,
                     core::ptr::null(),
                     core::ptr::null(),
                 )
@@ -617,7 +619,7 @@ mod x64 {
             if st_cap != STATUS_INSUFFICIENT_RESOURCES {
                 let _ = as_user_mode(|| crate::ps::NtClose(ro_h));
                 return Err(
-                    "ZwReadFile(> MAX_SYSTEM_BUFFER) did not return STATUS_INSUFFICIENT_RESOURCES",
+                    "ZwReadFile(> max_system_buffer) did not return STATUS_INSUFFICIENT_RESOURCES",
                 );
             }
 
@@ -2596,6 +2598,169 @@ nk_harden_ss_end:
             });
             if st_unload != STATUS_PRIVILEGE_NOT_HELD {
                 return Err("NtUnloadKey2 succeeded without SeRestorePrivilege");
+            }
+            // Temporarily disable `SeCreatePagefilePrivilege` (15) and
+            // `SeLockMemoryPrivilege` (4) on the process token, verify UserMode
+            // `NtCreatePagingFile` and `NtLockVirtualMemory(MAP_SYSTEM)` fail
+            // with `STATUS_PRIVILEGE_NOT_HELD`, then restore both privileges.
+            {
+                #[repr(C)]
+                struct MmPrivs {
+                    count: u32,
+                    p0: LUID_AND_ATTRIBUTES,
+                    p1: LUID_AND_ATTRIBUTES,
+                }
+                let mk = |attrs: u32| MmPrivs {
+                    count: 2,
+                    p0: LUID_AND_ATTRIBUTES {
+                        Luid: LUID {
+                            LowPart: 15, // SeCreatePagefilePrivilege
+                            HighPart: 0,
+                        },
+                        Attributes: attrs,
+                    },
+                    p1: LUID_AND_ATTRIBUTES {
+                        Luid: LUID {
+                            LowPart: 4, // SeLockMemoryPrivilege
+                            HighPart: 0,
+                        },
+                        Attributes: attrs,
+                    },
+                };
+                let dis = mk(0);
+                let en = mk(SE_PRIVILEGE_ENABLED);
+                // SAFETY: valid kernel buffer passed in `KernelMode`.
+                let adj_dis = unsafe {
+                    crate::se::zwtoken::NtAdjustPrivilegesToken(
+                        (-4isize) as *mut c_void,
+                        0,
+                        (&raw const dis).cast(),
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                };
+                if adj_dis != STATUS_SUCCESS {
+                    return Err("NtAdjustPrivilegesToken(disable mm privs) failed");
+                }
+                let min_pf = ubuf.wrapping_add(720).cast::<i64>();
+                let max_pf = ubuf.wrapping_add(728).cast::<i64>();
+                let lk_base = ubuf.wrapping_add(736).cast::<*mut c_void>();
+                let lk_size = ubuf.wrapping_add(744).cast::<usize>();
+                // SAFETY: mapped writable user memory.
+                unsafe {
+                    min_pf.write(2 * 4096);
+                    max_pf.write(4 * 4096);
+                    lk_base.write(ubuf.cast());
+                    lk_size.write(4096);
+                }
+                let st_pf = as_user_mode(|| {
+                    // SAFETY: `oa_file->ObjectName`, `min_pf`, `max_pf` are mapped user memory.
+                    unsafe {
+                        crate::mm::vm::NtCreatePagingFile((*oa_file).ObjectName, min_pf, max_pf, 0)
+                    }
+                });
+                let st_sys_lock = as_user_mode(|| {
+                    // SAFETY: `lk_base` and `lk_size` are mapped user memory.
+                    unsafe {
+                        crate::mm::vm::NtLockVirtualMemory(
+                            (-1isize) as *mut c_void,
+                            lk_base,
+                            lk_size,
+                            2, // MAP_SYSTEM
+                        )
+                    }
+                });
+                // SAFETY: restore both privileges unconditionally.
+                let _ = unsafe {
+                    crate::se::zwtoken::NtAdjustPrivilegesToken(
+                        (-4isize) as *mut c_void,
+                        0,
+                        (&raw const en).cast(),
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                };
+                if st_pf != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err("NtCreatePagingFile succeeded without SeCreatePagefilePrivilege");
+                }
+                if st_sys_lock != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err(
+                        "NtLockVirtualMemory(MAP_SYSTEM) succeeded without SeLockMemoryPrivilege",
+                    );
+                }
+            }
+            // UserMode KTM handle with `TRANSACTION_QUERY_INFORMATION` (0x1)
+            // only must allow `NtQueryInformationTransaction` and reject
+            // `NtCommitTransaction` and `NtRollbackTransaction` with
+            // `STATUS_ACCESS_DENIED`.
+            {
+                let tx_h_out = ubuf.wrapping_add(752).cast::<*mut c_void>();
+                let tx_info = ubuf.wrapping_add(760);
+                let tx_ret = ubuf.wrapping_add(792).cast::<u32>();
+                let st_tx_create = as_user_mode(|| {
+                    // SAFETY: mapped writable user memory for output handle.
+                    unsafe {
+                        crate::tm::syscalls::NtCreateTransaction(
+                            tx_h_out,
+                            0x0001, // TRANSACTION_QUERY_INFORMATION only
+                            core::ptr::null(),
+                            core::ptr::null(),
+                            core::ptr::null_mut(),
+                            0,
+                            0,
+                            0,
+                            core::ptr::null(),
+                            core::ptr::null(),
+                        )
+                    }
+                });
+                if st_tx_create != STATUS_SUCCESS {
+                    return Err("UserMode NtCreateTransaction(QUERY_ONLY) failed");
+                }
+                // SAFETY: written by `NtCreateTransaction`.
+                let tx_h = unsafe { *tx_h_out };
+                let st_q = as_user_mode(|| {
+                    // SAFETY: mapped user buffers.
+                    unsafe {
+                        crate::tm::syscalls::NtQueryInformationTransaction(
+                            tx_h, 0, tx_info, 24, tx_ret,
+                        )
+                    }
+                });
+                let st_commit = as_user_mode(|| {
+                    // SAFETY: valid user-mode handle.
+                    unsafe { crate::tm::syscalls::NtCommitTransaction(tx_h, 0) }
+                });
+                let st_rb = as_user_mode(|| {
+                    // SAFETY: valid user-mode handle.
+                    unsafe { crate::tm::syscalls::NtRollbackTransaction(tx_h, 0) }
+                });
+                let _ = handle::close_for(tx_h as u64, nk_ob::handles::Mode::User);
+                if st_q != STATUS_SUCCESS {
+                    return Err(
+                        "UserMode NtQueryInformationTransaction on QUERY_ONLY handle failed",
+                    );
+                }
+                if st_commit != STATUS_ACCESS_DENIED || st_rb != STATUS_ACCESS_DENIED {
+                    return Err("UserMode KTM commit/rollback bypassed handle access rights");
+                }
+                // Unprivileged UserMode `NtFreezeTransactions` / `NtThawTransactions`
+                // must require `SeBackupPrivilege` (disabled by default in Token::system).
+                let st_freeze = as_user_mode(|| {
+                    // SAFETY: null optional timeouts.
+                    unsafe {
+                        crate::tm::syscalls::NtFreezeTransactions(
+                            core::ptr::null(),
+                            core::ptr::null(),
+                        )
+                    }
+                });
+                let st_thaw = as_user_mode(|| crate::tm::syscalls::NtThawTransactions());
+                if st_freeze != STATUS_PRIVILEGE_NOT_HELD || st_thaw != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err("UserMode NtFreeze/ThawTransactions bypassed SeBackupPrivilege");
+                }
             }
 
             // 2. Open key with KEY_READ and a read-only file handle (FILE_READ_DATA).

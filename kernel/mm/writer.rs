@@ -190,50 +190,51 @@ fn write_one_cluster(mdl: *mut MDL) -> bool {
         )
     };
 
-    let acq_status = crate::fsrtl::acquire::acquire_for_cc_flush(file);
-    let write_status = if nt_error(acq_status) {
-        acq_status
-    } else {
-        let mut event = MaybeUninit::<KEVENT>::zeroed();
-        let mut iosb = IO_STATUS_BLOCK {
-            Status: STATUS_PENDING,
-            Information: 0,
-        };
-        // SAFETY: `mdl` belongs exclusively to this writer thread and holds up to
-        // `WRITE_CLUSTER` PFNs; each frame in `frames` is pinned by `db.reference`.
-        let st = unsafe {
-            core::ptr::write_bytes(mdl.cast::<u8>(), 0, size_of::<MDL>() + WRITE_CLUSTER * 8);
-            (*mdl).Size = (size_of::<MDL>() + frames.len() * 8) as i16;
-            (*mdl).MdlFlags = MDL_PAGES_LOCKED;
-            (*mdl).StartVa = core::ptr::null_mut();
-            (*mdl).ByteCount = (frames.len() * PAGE_SIZE) as u32;
-            let pages = mdl.add(1).cast::<u64>();
-            for (k, &frame) in frames.iter().enumerate() {
-                pages.add(k).write(frame);
-            }
-            crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
-            let sent = crate::io::paging::synchronous_page_write(
-                file,
-                mdl,
-                offset as i64,
-                event.as_mut_ptr(),
-                &raw mut iosb,
-                0,
-            );
-            if sent == STATUS_PENDING {
-                crate::ke::wait::KeWaitForSingleObject(
-                    event.as_mut_ptr().cast(),
+    let end_offset = (offset + (frames.len() * PAGE_SIZE) as u64) as i64;
+    let write_status = match crate::fsrtl::acquire::acquire_for_mod_write(file, end_offset) {
+        Err(st) => st,
+        Ok(resource) => {
+            let mut event = MaybeUninit::<KEVENT>::zeroed();
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            };
+            // SAFETY: `mdl` belongs exclusively to this writer thread and holds up to
+            // `WRITE_CLUSTER` PFNs; each frame in `frames` is pinned by `db.reference`.
+            let st = unsafe {
+                core::ptr::write_bytes(mdl.cast::<u8>(), 0, size_of::<MDL>() + WRITE_CLUSTER * 8);
+                (*mdl).Size = (size_of::<MDL>() + frames.len() * 8) as i16;
+                (*mdl).MdlFlags = MDL_PAGES_LOCKED;
+                (*mdl).StartVa = core::ptr::null_mut();
+                (*mdl).ByteCount = (frames.len() * PAGE_SIZE) as u32;
+                let pages = mdl.add(1).cast::<u64>();
+                for (k, &frame) in frames.iter().enumerate() {
+                    pages.add(k).write(frame);
+                }
+                crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
+                let sent = crate::io::paging::synchronous_page_write(
+                    file,
+                    mdl,
+                    offset as i64,
+                    event.as_mut_ptr(),
+                    &raw mut iosb,
                     0,
-                    0,
-                    0,
-                    core::ptr::null(),
                 );
-            }
-            super::fault::unmap_system(mdl);
-            iosb.Status
-        };
-        crate::fsrtl::acquire::release_for_cc_flush(file);
-        st
+                if sent == STATUS_PENDING {
+                    crate::ke::wait::KeWaitForSingleObject(
+                        event.as_mut_ptr().cast(),
+                        0,
+                        0,
+                        0,
+                        core::ptr::null(),
+                    );
+                }
+                super::fault::unmap_system(mdl);
+                iosb.Status
+            };
+            crate::fsrtl::acquire::release_for_mod_write(file, resource);
+            st
+        }
     };
 
     if !nt_error(write_status) {

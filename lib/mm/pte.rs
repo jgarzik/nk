@@ -20,6 +20,8 @@
 pub const MM_READWRITE: u64 = 4;
 
 const VALID: u64 = 1;
+const PF_INDEX_SHIFT: u32 = 1;
+const PF_INDEX_MASK: u64 = 0xF << PF_INDEX_SHIFT;
 const PROTOTYPE: u64 = 1 << 10;
 const TRANSITION: u64 = 1 << 11;
 const PFN_MASK: u64 = 0x0000_FFFF_FFFF_F000;
@@ -38,8 +40,15 @@ pub enum UserSwPte {
     Zero,
     /// Demand-zero committed page with 5-bit `mm_prot` (`1..=31`).
     DemandZero { mm_prot: u8 },
-    /// Private frame held in a non-valid software PTE (e.g. `PAGE_NOACCESS` or
-    /// `PAGE_GUARD` applied to an already-resident page).
+    /// Swapped out to disk paging file `pf_index` (`0..16`) at 1-based
+    /// `page_offset` (`>= 1`, matching Windows x64 `_MMPTE_SOFTWARE`).
+    Pagefile {
+        pf_index: u8,
+        page_offset: u32,
+        mm_prot: u8,
+    },
+    /// Private frame held in a non-valid software PTE (e.g. `PAGE_NOACCESS`,
+    /// `PAGE_GUARD`, or in-flight swap-out transition).
     Transition { pfn: u64, mm_prot: u8 },
     /// Prototype pointer referencing a section's prototype PTE.
     Prototype { proto_va: u64 },
@@ -50,6 +59,17 @@ impl UserSwPte {
         match self {
             Self::Zero => 0,
             Self::DemandZero { mm_prot } => ((mm_prot as u64) & 0x1F) << PROT_SHIFT,
+            Self::Pagefile {
+                pf_index,
+                page_offset,
+                mm_prot,
+            } => {
+                debug_assert!(page_offset != 0);
+                debug_assert!(pf_index < 16);
+                ((page_offset as u64) << 32)
+                    | (((mm_prot as u64) & 0x1F) << PROT_SHIFT)
+                    | (((pf_index as u64) & 0xF) << PF_INDEX_SHIFT)
+            }
             Self::Transition { pfn, mm_prot } => {
                 ((pfn << 12) & PFN_MASK) | TRANSITION | (((mm_prot as u64) & 0x1F) << PROT_SHIFT)
             }
@@ -71,8 +91,16 @@ impl UserSwPte {
                 mm_prot: ((entry & PROT_MASK) >> PROT_SHIFT) as u8,
             }
         } else {
-            Self::DemandZero {
-                mm_prot: ((entry & PROT_MASK) >> PROT_SHIFT) as u8,
+            let page_offset = (entry >> 32) as u32;
+            let mm_prot = ((entry & PROT_MASK) >> PROT_SHIFT) as u8;
+            if page_offset != 0 {
+                Self::Pagefile {
+                    pf_index: ((entry & PF_INDEX_MASK) >> PF_INDEX_SHIFT) as u8,
+                    page_offset,
+                    mm_prot,
+                }
+            } else {
+                Self::DemandZero { mm_prot }
             }
         }
     }
@@ -250,6 +278,16 @@ mod tests {
             UserSwPte::Zero,
             UserSwPte::DemandZero { mm_prot: 4 },
             UserSwPte::DemandZero { mm_prot: 4 | 0x10 },
+            UserSwPte::Pagefile {
+                pf_index: 0,
+                page_offset: 1,
+                mm_prot: 4,
+            },
+            UserSwPte::Pagefile {
+                pf_index: 15,
+                page_offset: 0x1234_5678,
+                mm_prot: 6 | 0x10,
+            },
             UserSwPte::Transition {
                 pfn: 0x12_3456,
                 mm_prot: 8,

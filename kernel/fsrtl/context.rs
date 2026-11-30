@@ -308,6 +308,52 @@ pub unsafe extern "C" fn FsRtlRemovePerFileContext(
     }
 }
 
+/// [`FsRtlTeardownPerFileContexts`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlteardownperfilecontexts):
+/// atomically detach `*per_file_ptr`, invoke `FreeCallback` on every attached
+/// `FSRTL_PER_FILE_CONTEXT`, and free the `PerFileControl` block.
+///
+/// # Safety
+/// `per_file_ptr` points to a file system's `FileContextSupportPointer` slot.
+pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_void) {
+    if per_file_ptr.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract; exclusive teardown swap matching `ntoskrnl.exe`.
+    let raw =
+        unsafe { AtomicPtr::from_ptr(per_file_ptr).swap(core::ptr::null_mut(), Ordering::AcqRel) };
+    if raw.is_null() {
+        return;
+    }
+    let ctrl = raw.cast::<PerFileControl>();
+    let mut to_free = Vec::new();
+    // SAFETY: `ctrl` was detached exclusively from `per_file_ptr`.
+    unsafe {
+        mutex::KeEnterCriticalRegion();
+        pushlock::ExAcquirePushLockExclusiveEx(&raw mut (*ctrl).lock, 0);
+        let head = &raw mut (*ctrl).list;
+        let mut cur = (*head).Flink;
+        while !cur.is_null() && cur != head {
+            let next = (*cur).Flink;
+            let ctx = cur.cast::<FSRTL_PER_FILE_CONTEXT>();
+            (*cur).Flink = cur;
+            (*cur).Blink = cur;
+            to_free.push((ctx, (*ctx).FreeCallback));
+            cur = next;
+        }
+        (*head).Flink = head;
+        (*head).Blink = head;
+        pushlock::ExReleasePushLockEx(&raw mut (*ctrl).lock, 0);
+        mutex::KeLeaveCriticalRegion();
+        let _ = pool::free(ctrl.cast());
+    }
+    for (ctx, cb) in to_free {
+        if let Some(free_fn) = cb {
+            // SAFETY: driver-supplied `FreeCallback` invoked outside lock.
+            unsafe { free_fn(ctx.cast()) };
+        }
+    }
+}
+
 /// Side table of `(file_object_addr, context_addr)` for
 /// `FsRtl{Insert,Lookup,Remove}PerFileObjectContext`, avoiding mutation of
 /// `FILE_OBJECT.FileObjectExtension`.

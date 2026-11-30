@@ -77,6 +77,8 @@ CHECKS = {
     "fat-unchanged",
     "fat-written",
     "fat-lazy",
+    "fat-pagefile",
+    "fat-fsrtl",
     "sys-clean",
     "autochk-dirty",
     "smss-hive",
@@ -684,6 +686,26 @@ def verify(path, expect, console_nonce=None):
         problems.append(err)
         return problems
     if expect == "sys-clean":
+        return problems
+    if expect == "fat-fsrtl":
+        volume = _volume(path)
+        for fname in ("OPLOCK.TXT", "NOTIFYME.TXT"):
+            try:
+                _mtools("mdir", "-i", volume, f"::{fname}")
+            except subprocess.CalledProcessError:
+                problems.append(f"FAT disk: {fname} was not created by fat.fsrtl")
+        return problems
+    if expect == "fat-pagefile":
+        volume = _volume(path)
+        try:
+            pf = _mtools("mtype", "-i", volume, "::PAGEFILE.SYS")
+        except subprocess.CalledProcessError:
+            problems.append("FAT disk: PAGEFILE.SYS was not created")
+            return problems
+        if len(pf) != 8 * 1024 * 1024:
+            problems.append(f"FAT disk: PAGEFILE.SYS length {len(pf)} != 8 MiB")
+        elif not any(pf):
+            problems.append("FAT disk: PAGEFILE.SYS is all zeros (no pages swapped to disk)")
         return problems
     if expect == "win32-gui":
         volume = _volume(path)

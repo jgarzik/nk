@@ -301,6 +301,7 @@ impl ObjectType {
             || core::ptr::eq(self, &raw const DIRECTORY_TYPE)
             || core::ptr::eq(self, &raw const KEY_TYPE)
             || core::ptr::eq(self, &raw const PROCESS_TYPE)
+            || core::ptr::eq(self, &raw const EN_TYPE)
     }
 
     /// The type's name.
@@ -347,6 +348,10 @@ static ACTIVATION_NAME: [u16; 16] = wide(b"ActivationObject");
 static RESERVE_OBJECT_NAME: [u16; 14] = wide(b"UserApcReserve");
 static PARTITION_NAME: [u16; 9] = wide(b"Partition");
 static WMI_GUID_NAME: [u16; 7] = wide(b"WmiGuid");
+static TM_NAME: [u16; 4] = wide(b"TmTm");
+static RM_NAME: [u16; 4] = wide(b"TmRm");
+static EN_NAME: [u16; 4] = wide(b"TmEn");
+static TX_NAME: [u16; 4] = wide(b"TmTx");
 
 /// Events (`KEVENT`): a temporary named event loses its name when its
 /// last handle closes. The generic rights are Windows'
@@ -804,8 +809,49 @@ pub static WMI_GUID_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 31, &W
         GenericAll: 0x001F_0FFF,
     });
 
+/// Kernel Transaction Manager (KTM) object types (`TmTm`, `TmRm`, `TmEn`, `TmTx`).
+pub static TM_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 32, &TM_NAME, Some(crate::tm::tm_deleted)).rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0012_0001,
+            GenericWrite: 0x0012_001E,
+            GenericExecute: 0x0012_0000,
+            GenericAll: 0x001F_003F,
+        },
+    );
+
+pub static RM_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 33, &RM_NAME, Some(crate::tm::rm_deleted)).rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0012_0001,
+            GenericWrite: 0x0012_007E,
+            GenericExecute: 0x0012_0000,
+            GenericAll: 0x001F_007F,
+        },
+    );
+
+pub static EN_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 34, &EN_NAME, Some(crate::tm::en_deleted)).rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0012_0001,
+            GenericWrite: 0x0012_001E,
+            GenericExecute: 0x0012_0000,
+            GenericAll: 0x001F_001F,
+        },
+    );
+
+pub static TX_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 35, &TX_NAME, Some(crate::tm::tx_deleted)).rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0012_0001,
+            GenericWrite: 0x0012_003E,
+            GenericExecute: 0x0012_0000,
+            GenericAll: 0x001F_003F,
+        },
+    );
+
 /// Every type, by index from `FIRST_TYPE_INDEX`.
-static TYPES: [&ObjectType; 32] = [
+static TYPES: [&ObjectType; 36] = [
     &EVENT_TYPE,
     &THREAD_TYPE,
     &DEVICE_TYPE,
@@ -838,6 +884,10 @@ static TYPES: [&ObjectType; 32] = [
     &RESERVE_OBJECT_TYPE,
     &PARTITION_TYPE,
     &WMI_GUID_TYPE,
+    &TM_TYPE,
+    &RM_TYPE,
+    &EN_TYPE,
+    &TX_TYPE,
 ];
 
 /// How many types drivers may make: Windows' table of types holds 256
@@ -962,6 +1012,10 @@ unsafe impl Sync for TypeVariable {}
 /// what a driver passes to `ObReferenceObjectByHandle` to insist on an
 /// event.
 pub static ExEventObjectType: TypeVariable = TypeVariable(&raw const EVENT_TYPE);
+pub static TmTransactionManagerObjectType: TypeVariable = TypeVariable(&raw const TM_TYPE);
+pub static TmResourceManagerObjectType: TypeVariable = TypeVariable(&raw const RM_TYPE);
+pub static TmEnlistmentObjectType: TypeVariable = TypeVariable(&raw const EN_TYPE);
+pub static TmTransactionObjectType: TypeVariable = TypeVariable(&raw const TX_TYPE);
 
 /// [`PsThreadType`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle):
 /// what a driver passes to insist on a thread.

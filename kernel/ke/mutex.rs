@@ -462,6 +462,16 @@ pub unsafe extern "C" fn KeReleaseGuardedMutex(mutex: *mut FAST_MUTEX) {
     unsafe { ExReleaseFastMutex(mutex) }
 }
 
+/// [`KeTryToAcquireGuardedMutex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ketrytoacquireguardedmutex):
+/// non-blocking acquire of a guarded mutex (`FAST_MUTEX` on Windows 10 x64).
+///
+/// # Safety
+/// As `ExTryToAcquireFastMutex`.
+pub unsafe extern "C" fn KeTryToAcquireGuardedMutex(mutex: *mut FAST_MUTEX) -> u8 {
+    // SAFETY: per the contract.
+    unsafe { ExTryToAcquireFastMutex(mutex) }
+}
+
 // ---- tests --------------------------------------------------------------
 
 use crate::test::Slot;

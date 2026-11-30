@@ -4,12 +4,12 @@
  "export_states_from_boot_log": true,
  "summary": {
   "note": "distinct imports of the fixtures loaded at boot",
-  "total": 2122,
-  "implemented": 1181,
-  "partial": 138,
-  "traps": 51,
-  "missing": 21,
-  "library": 731
+  "total": 2384,
+  "implemented": 1416,
+  "partial": 107,
+  "traps": 27,
+  "missing": 64,
+  "library": 770
  },
  "looked_up_absent": {
   "note": "names MmGetSystemRoutineAddress was asked for during the boot test, by the fixtures and by the kernel's own test of the routine, that the kernel does not export; in no import table",
@@ -8245,7 +8245,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlGetVirtualDiskNestingLevel",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -8580,7 +8580,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "_purecall",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
@@ -8789,7 +8789,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoVolumeDeviceToDosName",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9437,7 +9437,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlGetVirtualDiskNestingLevel",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9731,12 +9731,12 @@
     {
      "module": "ntoskrnl.exe",
      "name": "CcMapData",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "CcPinRead",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9756,7 +9756,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "CcPurgeCacheSection",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9811,7 +9811,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "CcZeroData",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9826,7 +9826,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "CcPinMappedData",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9836,7 +9836,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "MmPrefetchPages",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9861,12 +9861,12 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlNotifyFullChangeDirectory",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlNotifyCleanup",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9876,17 +9876,17 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlCheckOplockEx",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlNotifyFullReportChange",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlFastUnlockAll",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9901,17 +9901,17 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlCheckOplock",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlOplockIsFastIoPossible",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlNotifyVolumeEvent",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -9986,7 +9986,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlIsFatDbcsLegal",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -10021,12 +10021,12 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlOplockBreakH",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlOplockFsctrl",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -10036,7 +10036,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlCurrentBatchOplock",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -10051,7 +10051,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "CcPreparePinWrite",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -10361,7 +10361,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoRaiseHardError",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -10376,7 +10376,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoRaiseInformationalHardError",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -10511,7 +10511,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlCurrentOplockH",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -10586,7 +10586,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "CcCanIWrite",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -10596,17 +10596,17 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlFastUnlockSingle",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlFastUnlockAllByKey",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlAreThereWaitingFileLocks",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -10631,12 +10631,12 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlPostPagingFileStackOverflow",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlPostStackOverflow",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -10741,7 +10741,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlUninitializeOplock",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -10791,12 +10791,12 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoVerifyVolume",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlGetSectorSizeInformation",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11021,7 +11021,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "RtlUpperString",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11126,7 +11126,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoSetFsTrackOffsetState",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11446,6 +11446,5296 @@
    ]
   },
   {
+   "name": "fs_rec",
+   "file": "fs_rec.x64.sys",
+   "sha256": "178e1ff1dc6073c9ce7181e8b663bcd17e70480965047f8a9a47ecf6b4a931c4",
+   "status": "microsoft-inbox",
+   "loaded_at_boot": true,
+   "imports": [
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwCreateFile",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeEnterCriticalRegion",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwLoadDriver",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoBuildDeviceIoControlRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoRegisterFileSystem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeSetEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoUnregisterFileSystem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAllocatePoolWithTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateDevice",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IofCallDriver",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExFreePoolWithTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmPageEntireDriver",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IofCompleteRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoBuildSynchronousFsdRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeWaitForSingleObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwClose",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeLeaveCriticalRegion",
+     "state": "implemented"
+    }
+   ]
+  },
+  {
+   "name": "clfs",
+   "file": "clfs.x64.sys",
+   "sha256": "f05382f562b9d1257f54c16a476254fde7d59c0b3fa6a1fa90980a0fe35595b1",
+   "status": "microsoft-inbox",
+   "loaded_at_boot": true,
+   "imports": [
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAllocatePoolWithTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExFreePoolWithTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "__C_specific_handler",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlQueryFeatureConfiguration",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmGetSystemRoutineAddress",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoWMIRegistrationControl",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlRegisterFeatureConfigurationChangeNotification",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlQueryFeatureConfigurationChangeStamp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateDevice",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlUnregisterFeatureConfigurationChangeNotification",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateSymbolicLink",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIsNtstatusExpected",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoUnregisterFileSystem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoDeleteSymbolicLink",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlQueryRegistryValuesEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeEnterCriticalRegion",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeLeaveCriticalRegion",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlNotifyFeatureUsage",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQueryWnfStateData",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExDeleteResourceLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExInitializeResourceLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireResourceExclusiveLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseResourceForThreadLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCompareMemory",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireResourceSharedLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlLengthSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlValidSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeQuerySecurityDescriptorInfo",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "DbgPrint",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlPrefixUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCopyUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "qsort",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeCaptureSubjectContext",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlLengthRequiredSid",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitializeSid",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSubAuthoritySid",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCreateAcl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAddAccessAllowedAce",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCreateSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSetDaclSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAssignSecurity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetFileObjectGenericMapping",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeReleaseSubjectContext",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeDeassignSecurity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlUpcaseUnicodeChar",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAllocatePoolWithQuotaTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitializeBitMap",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlClearAllBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExpInterlockedPushEntrySList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExQueryDepthSList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObfDereferenceObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwClose",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObReferenceObjectByHandle",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwCreateEvent",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeClearEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExpInterlockedPopEntrySList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExUuidCreate",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeWaitForSingleObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeSetEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwOpenThreadTokenEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwOpenProcessTokenEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQuerySecurityObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwDuplicateToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwSetInformationThread",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwAdjustPrivilegesToken",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlValidRelativeSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSelfRelativeToAbsoluteSD",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSetSaclSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSelfRelativeToAbsoluteSD2",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeTokenType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeTokenImpersonationLevel",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeQueryInformationToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSetOwnerSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSetGroupSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAbsoluteToSelfRelativeSD",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlNumberOfClearBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFindClearBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSetBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlClearBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlNumberOfSetBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeSetSecurityDescriptorInfo",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeFreePrivileges",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeUnlockSubjectContext",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAppendPrivileges",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAccessCheck",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeLockSubjectContext",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExInitializeNPagedLookasideList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExDeleteNPagedLookasideList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAppendUnicodeStringToString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExInitializePagedLookasideList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExDeletePagedLookasideList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlInitializeExtraCreateParameterList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlInitializeExtraCreateParameter",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlInsertExtraCreateParameter",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateFileEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetRelatedDeviceObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeBugCheckEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateFileSpecifyDeviceObjectHint",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObfReferenceObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmMapLockedPagesSpecifyCache",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAllocateIrpEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAllocateMdl",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoBuildPartialMdl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmProbeAndLockPages",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IofCallDriver",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoFreeIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoFreeMdl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmUnlockPages",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoBuildAsynchronousFsdRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetTopLevelIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetTopLevelIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoQueueWorkItem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "_purecall",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IofCompleteRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitializeGenericTableAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoIsOperationSynchronous",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlIsSandboxedToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlGetEcpListFromIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlFindExtraCreateParameter",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireFastMutexUnsafe",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInsertElementGenericTableAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseFastMutexUnsafe",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlLookupElementGenericTableFullAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInsertElementGenericTableFullAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlLookupElementGenericTableAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoIs32bitProcess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ProbeForRead",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ProbeForWrite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAllocateIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExInterlockedInsertTailList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoFreeWorkItem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAllocateWorkItem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExInterlockedRemoveHeadList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseResourceLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCompareUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCheckShareAccess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetShareAccess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExIsResourceAcquiredSharedLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExIsResourceAcquiredExclusiveLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoRemoveShareAccess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcPurgeCacheSection",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcUninitializeCacheMap",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcSetReadAheadGranularity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcSetAdditionalCacheAttributes",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcInitializeCacheMap",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCsqRemoveNextIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireFastMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlDeleteElementGenericTableAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseFastMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "InitializeSListHead",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateStreamFileObjectLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExGetPreviousMode",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeAcquireSpinLockRaiseToDpc",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeReleaseSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeDelayExecutionThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCsqInsertIrpEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlNumberGenericTableElementsAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcUnpinData",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcMapData",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExInterlockedInsertHeadList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcCopyRead",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCsqInitializeEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAppendUnicodeToString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcSetFileSizes",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInsertUnicodePrefix",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsRevertToSelf",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAnsiStringToUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeImpersonateClientEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "_vsnprintf",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExQueueWorkItem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitAnsiString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInsertQueue",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeRemoveQueue",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeQueue",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeApc",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInsertQueueApc",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeReadStateQueue",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeRundownQueue",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeCreateClientSecurityFromSubjectContext",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlRemoveUnicodePrefix",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitializeUnicodePrefix",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFindUnicodePrefix",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "_local_unwind",
+     "state": "implemented"
+    }
+   ]
+  },
+  {
+   "name": "ntfs",
+   "file": "ntfs.x64.sys",
+   "sha256": "988d805c1e03f2d868d9bb9defae7bfee2b23d3df4602ec54707fe84b9afe3a6",
+   "status": "microsoft-inbox",
+   "loaded_at_boot": true,
+   "imports": [
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseFastMutexUnsafe",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFindSetBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlClearBit",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSetBit",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAddLargeMcbEntry",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAddBaseMcbEntry",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlGetCompressionWorkSpaceSize",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCompressBuffer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeAreAllApcsDisabled",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetActivityIdIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAllocatePool",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlNumberOfClearBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFindClearBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAreBitsSet",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFindClearRuns",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAreBitsClear",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSetBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlClearBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlGetNextBaseMcbEntry",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFindLastBackwardRunClear",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmBadPointer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlNumberOfClearBitsInRange",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoFreeIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlClearAllBits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFindClearBitsAndSet",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeSetEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "EtwWrite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFreeUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAppendUnicodeToString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlHeatInit",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlHeatUninit",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcInitializeCacheMapEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcSetAdditionalCacheAttributesEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCopyUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAppendUnicodeStringToString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquirePushLockExclusiveEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateStreamFileObjectEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateStreamFileObjectLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoUpdateShareAccess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcSetParallelFlushFile",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcSetLogHandleForFileEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcUninitializeCacheMap",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwClose",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObfDereferenceObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObDereferenceObjectDeferDelete",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcMapData",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcPinMappedData",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcPinRead",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcPreparePinWrite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcMdlWriteComplete",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeBugCheckEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlChangeBackingFileObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmMapIoSpaceEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFillNonVolatileMemory",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmUnmapIoSpace",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcZeroData",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcPrepareMdlWrite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcCoherencyFlushAndPurgeCache",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcPurgeCacheSection",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeExpandKernelStackAndCalloutEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcSetFileSizesEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "NtQuerySystemInformation",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IofCompleteRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeEnterCriticalRegion",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeLeaveCriticalRegion",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAddToTunnelCacheEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmFlushImageSection",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlNotifyFilterChangeDirectoryLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlNotifyCleanup",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlDeleteKeyFromTunnelCache",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlFastUnlockAll",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetRequestorProcess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExQueueWorkItem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlHeatLogIo",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmForceSectionClosed",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlNotifyVolumeEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoRaiseInformationalHardError",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlRandomEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlFindInTunnelCacheEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlComputeCrc32",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcCopyReadEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeQueryPriorityThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetTopLevelIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetActivityIdThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoClearActivityIdThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlNotifyFeatureUsage",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQueryWnfStateData",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlQueryFeatureConfiguration",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoTransferActivityId",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "EtwActivityIdControl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateFileSpecifyDeviceObjectHint",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIsNameInUnUpcasedExpression",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlDoesNameContainWildCards",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeQueryUnbiasedInterruptTime",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeSetCoalescableTimer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlQueryModuleInformation",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitAnsiString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCaptureStackBackTrace",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "_snprintf_s",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFindMessage",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFormatMessage",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "_snwprintf_s",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCreateHashTable",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlRemoveEntryHashTable",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitEnumerationHashTable",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlEnumerateEntryHashTable",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlEndEnumerationHashTable",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlDeleteHashTable",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlLookupEntryHashTable",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlGetNextEntryHashTable",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInsertEntryHashTable",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoIs32bitProcess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlCancellableWaitForSingleObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCancelIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmAllocateMappingAddress",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmFreeMappingAddress",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoIsOperationSynchronous",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetIrpExtraCreateParameter",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlFindExtraCreateParameter",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAcknowledgeEcp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIsNonEmptyDirectoryReparsePointAllowed",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlDissectName",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmIsTransactionActive",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAreVolumeStartupApplicationsComplete",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcWaitForCurrentLazyWriterActivity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObGetObjectSecurity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObReleaseObjectSecurity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlGetOwnerSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIsEcpFromUserMode",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlOplockBreakH",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmDoesFileHaveUserWritableReferences",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlCheckOplock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCheckEaBufferValidity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlOplockFsctrl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlCurrentBatchOplock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlCurrentOplockH",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetInformation",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCancelFileOpen",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlIsStateSeparationEnabled",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlValidateReparsePointBuffer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCheckRedirectionTrustLevel",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlIsSandboxedToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCheckLinkShareAccess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoRemoveLinkShareAccessEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetLinkShareAccess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoUpdateLinkShareAccessEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoWithinStackLimits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlNtStatusToDosErrorNoTeb",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "_strnicmp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlLookupLastBaseMcbEntryAndIndex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeAcquireSpinLockRaiseToDpc",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeReleaseSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeReadStateEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsCreateSystemThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoBuildPartialMdl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmUnmapLockedPages",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAllocateMdl",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmProbeAndLockPages",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoFreeMdl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmMapLockedPagesWithReservedMapping",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmUnmapReservedMapping",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExSetResourceOwnerPointerEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsUpdateDiskCounters",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsGetThreadProcess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmBuildMdlForNonPagedPool",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlUpdateDiskCounters",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIsTotalDeviceFailure",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoMakeAssociatedIrpEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetIoPriorityHint",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmMdlPageContentsState",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlDecompressFragmentEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlDecompressBufferEx2",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeFlushIoBuffers",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmUnlockPages",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoIsSystemThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetDeviceToVerify",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetDeviceToVerify",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetMasterIrpStatus",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoBuildAsynchronousFsdRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseResourceForThreadLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsGetProcessId",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObfReferenceObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExConvertExclusiveToSharedLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObReferenceObjectByHandle",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoFileObjectType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IofCallDriver",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoIrpHasFsTrackOffsetExtensionType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoClearFsTrackOffsetState",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireSharedStarveExclusive",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlNotifyFilterReportChange",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlLookupElementGenericTableAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeCaptureSubjectContext",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlNotifyFilterChangeDirectory",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlNotifyFilterReportChangeLiteEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlUpperString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCompareString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlPrefixString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "NlsMbOemCodePageTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "NlsOemLeadByteInfo",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlLegalAnsiCharacterArray",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlOplockGetAnyBreakOwnerProcess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeReleaseSubjectContext",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ProbeForWrite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObQueryObjectAuditingByHandle",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeDeleteObjectAuditAlarmWithTransaction",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeDeleteObjectAuditAlarm",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlIsNonEmptyDirectoryReparsePointAllowed",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAuditingHardLinkEventsWithContext",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAuditHardLinkCreationWithTransaction",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAuditHardLinkCreation",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObOpenObjectByPointer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQueryDirectoryFile",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcFlushCacheToLsn",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmHighestUserAddress",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlNotifyVolumeEventEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlOplockIsSharedRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlCheckLockForOplockRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlOplockKeysEqual",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlOplockFsctrlEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAcquireVpbSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoReleaseVpbSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlDismountComplete",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAllocateIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoRetrievePriorityInfo",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetIoPriorityHint",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoBuildDeviceIoControlRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlMdlReadEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlPrepareMdlWriteEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ProbeForRead",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlLengthSid",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeTokenIsAdmin",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsIsThreadTerminating",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoBuildSynchronousFsdRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlEqualUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlNumberOfSetBitsInRange",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlExtractBitMap",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmPrefetchPages",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlDeleteTunnelCache",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlFastCheckLockForWrite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlFastCheckLockForRead",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAreThereCurrentOrInProgressFileLocks",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlCurrentOplock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlPrefixUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeQueryHighestNodeNumber",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeCaptureSubjectContextEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwOpenFile",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwDeviceIoControlFile",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlQueryMaximumVirtualDiskNestingLevel",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcMdlRead",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireFastMutexUnsafe",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcErrorCallbackRoutine",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoApplyPriorityInfoThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAcquireCancelSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoReleaseCancelSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeReleaseSemaphore",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIncrementCcFastReadWait",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIncrementCcFastReadNoWait",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIncrementCcFastReadResourceMiss",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIncrementCcFastReadNotPossible",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcCopyWriteWontFlush",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIncrementCcFastMdlReadWait",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlGetIoAtEof",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquirePushLockSharedEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlInitializeLargeMcb",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlUninitializeLargeMcb",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlPrivateLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlFastUnlockSingle",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetStackLimits",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAreThereWaitingFileLocks",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlProcessFileLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeSetPriorityThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcGetDirtyPages",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsEnterPriorityRegion",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsLeavePriorityRegion",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCheckPortableOperatingSystem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExInitializeResourceLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExDeleteResourceLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFindFirstRunClear",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlResetBaseMcb",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcIsThereDirtyLoggedPages",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExInitializeAutoExpandPushLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExCleanupAutoExpandPushLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireAutoExpandPushLockShared",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseAutoExpandPushLockShared",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlNumberOfRunsInBaseMcb",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeTryToAcquireGuardedMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlTruncateBaseMcb",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcRemapBcb",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcUnmapFileOffsetFromSystemCache",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateDevice",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObQueryNameString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcSetAdditionalCacheAttributes",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcSetLoggedDataThreshold",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCrc64",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlBalanceReads",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoRegisterPlugPlayNotification",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlGetSectorSizeInformation",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlDuplicateUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlMapGenericMask",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetShareAccess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlUpcaseUnicodeChar",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlUnicodeStringToCountedOemString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFreeOemString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIsFatDbcsLegal",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwPowerInformation",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlGetCurrentProcessLoaderList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwWaitForSingleObject",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIs32BitProcess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsReferencePrimaryToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlQueryPackageIdentity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsDereferencePrimaryToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlWalkFrameChain",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KdDebuggerEnabled",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "isprint",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcMdlWriteAbort",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlOplockBreakToNoneEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExSubscribeWnfStateChange",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExQueryWnfStateData",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmGetSystemRoutineAddress",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoWMIRegistrationControl",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlRegisterFeatureConfigurationChangeNotification",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlQueryFeatureConfigurationChangeStamp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlGetVersion",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeQueryActiveProcessorCountEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeGuardedMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmLockPagableDataSection",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmCurrentTransaction",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeAllocateCalloutStackEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateSymbolicLink",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExIsSoftBoot",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlMdlReadCompleteDev",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlMdlWriteCompleteDev",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlRegisterFileSystemFilterCallbacks",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "EtwRegister",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "InitializeSListHead",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeTimer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeDpc",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAllocateTimer",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeSemaphore",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoRegisterFileSystem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoRegisterDriverReinitialization",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsIsDiskCountersEnabled",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PoRegisterCoalescingCallback",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeDeassignSecurity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeFreeCalloutStack",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlUnregisterFeatureConfigurationChangeNotification",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeQueryTimeIncrement",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmIsThisAnNtAsSystem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIsMobileOS",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExInitializeNPagedLookasideList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExInitializePagedLookasideList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlLengthRequiredSid",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitializeSid",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSubAuthoritySid",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCreateAcl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAddAccessAllowedAce",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCreateSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSetDaclSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAssignSecurity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlLengthSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwOpenKey",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQueryValueKey",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwSetValueKey",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwNotifyChangeKey",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlGetPersistedStateLocation",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExUuidCreate",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoVolumeDeviceToDosName",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoVolumeDeviceToGuid",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlVolumeDeviceToCorrelationId",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoEnumerateDeviceObjectList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlValidSid",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCheckQuotaBufferValidity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlEqualSid",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeExports",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlLookupElementGenericTableFullAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInsertElementGenericTableFullAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeQueryInformationToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlCheckLockForReadAccess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcAsyncCopyRead",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcSetReadAheadGranularity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoComputeRedirectionTrustLevel",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcGetCachedDirtyPageCountForFile",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlTryToAcquireHeaderMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExSetResourceOwnerPointer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExGetPreviousMode",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAccessCheckEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAccessCheckWithHint",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SePrivilegeCheck",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeComputeAutoInheritByObjectType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAssignSecurityEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeCheckForCriticalAceRemoval",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAdjustObjectSecurity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeSetSecurityDescriptorInfoEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeQuerySecurityDescriptorInfo",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeLockSubjectContext",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeUnlockSubjectContext",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAdjustAccessStateForAccessConstraints",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAuditingAnyFileEventsWithContextEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAppendPrivileges",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeFreePrivileges",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeShouldCheckForAccessRightsFromParent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAuditingFileEventsWithContextEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeOpenObjectForDeleteAuditAlarmWithTransaction",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeOpenObjectForDeleteAuditAlarm",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeOpenObjectAuditAlarmWithTransaction",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeOpenObjectAuditAlarm",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeValidSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlNormalizeSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlReplaceSidInSd",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlGetDaclSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlOwnerAcesPresent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlGetSaclSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFindAceByType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExSystemTimeToLocalTime",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlTimeToTimeFields",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "EtwUnregister",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoUnregisterPlugPlayNotificationEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwSetInformationFile",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlInitializeTunnelCache",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlNotifyInitializeSync",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlGetNonVolatileToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFreeNonVolatileToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlNotifyUninitializeSync",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoDeleteDevice",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReinitializeResourceLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlTeardownPerFileContexts",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlEnumerateGenericTableWithoutSplayingAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlInitializeEofLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlInitializeOplock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlUninitializeOplock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlFreeFileLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlTeardownPerStreamContexts",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlTruncateLargeMcb",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlGetNextLargeMcbEntry",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAllocateFileLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlGetNtSystemRoot",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeAcquireQueuedSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeReleaseQueuedSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "_vsnwprintf",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetSilo",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeReleaseMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmRollbackEnlistment",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlNumberGenericTableElementsAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlIsGenericTableEmptyAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQuerySecurityObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlValidRelativeSecurityDescriptor",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlSelfRelativeToAbsoluteSD",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwSetSecurityObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwCreateTransactionManager",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeResetEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetAttachedDeviceReference",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlGetVirtualDiskNestingLevel",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwRecoverTransactionManager",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQueryInformationTransactionManager",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAuditTransactionStateChange",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwOpenResourceManager",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwCreateResourceManager",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmResourceManagerObjectType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmEnableCallbacks",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmRecoverResourceManager",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmTransactionObjectType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCopyDeviceObjectHint",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlLookupFirstMatchingElementGenericTableAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlEnumerateGenericTableLikeADirectory",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoPageRead",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetTransactionParameterBlock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmGetTransactionId",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmCreateEnlistment",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmEnlistmentObjectType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmDereferenceEnlistmentKey",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlStringFromGUID",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwOpenEnlistment",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwRecoverEnlistment",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmReferenceEnlistmentKey",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmCommitComplete",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmRollbackComplete",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmPrepareComplete",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmReadOnlyEnlistment",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmIsKTMCommitCoordinator",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "qsort",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "TmRequestOutcomeEnlistment",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExSetTimer",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoUnregisterPlugPlayNotification",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeCancelTimer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAllocateErrorLogEntry",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoFreeErrorLogEntry",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoWriteErrorLogEntry",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoVerifyVolume",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetHardErrorOrVerifyDevice",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCompareUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeAllocateCalloutStack",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcDeferWrite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmMdlPagesAreZero",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "__chkstk",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmCanFileBeTruncated",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcCopyWriteEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlDeleteElementGenericTableAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlEnumerateGenericTableAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInsertElementGenericTableAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitializeGenericTableAvl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlCheckLockForWriteAccess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcIsCacheManagerCallbackNeeded",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlCheckOplockEx2",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCompareMemory",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "DbgPrint",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmSetAddressRangeModified",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcSetDirtyPinnedData",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExIsResourceAcquiredExclusiveLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlOplockIsFastIoPossible",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlReleaseHeaderMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAcquireHeaderMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAreNamesEqual",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "DbgPrintEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExIsResourceAcquiredSharedLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "EtwWriteTransfer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetActivityIdThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIsNtstatusExpected",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAnsiStringToUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleasePushLockEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExTryAcquirePushLockExclusiveEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetCurrentProcess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsGetProcessImageFileName",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCopyString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlEqualString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlLookupLastBaseMcbEntry",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlRemoveBaseMcbEntry",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAddBaseMcbEntryEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExQueryDepthSList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExpInterlockedPushEntrySList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlUninitializeBaseMcb",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlInitializeBaseMcbEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExpInterlockedPopEntrySList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeClearEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeWaitForSingleObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFindNextForwardRunClear",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeReleaseGuardedMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExFreePoolWithTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExGetExclusiveWaiterCount",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExGetSharedWaiterCount",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlGenerate8dot3Name",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlUpcaseUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetFileObjectGenericMapping",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeAccessCheck",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcCanIWrite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlReleaseEofLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAcquireEofLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlCheckOplockEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireFastMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseFastMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetTopLevelIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcMdlReadComplete",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlFastUnlockAllByKey",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmMapLockedPagesSpecifyCache",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitializeBitMap",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAllocatePoolWithTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeAcquireGuardedMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireResourceExclusiveLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcUnpinData",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseResourceLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseAutoExpandPushLockExclusive",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireAutoExpandPushLockExclusive",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeDelayExecutionThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireResourceSharedLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlLookupBaseMcbEntry",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlNormalizeNtstatus",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExRaiseStatus",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "CcFlushCache",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetIoPriorityHintIntoThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "__C_specific_handler",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSynchronousPageWrite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwOpenEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwUpdateWnfStateData",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "EtwSetInformation",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExDeleteNPagedLookasideList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetDeviceObjectPointer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExDeletePagedLookasideList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "NtClose",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwCreateEvent",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsTerminateSystemThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwOpenProcessTokenEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAllocatePoolWithQuotaTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlConvertSidToUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQueryInformationToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsGetCurrentThreadTeb",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "wcsrchr",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetFsTrackOffsetState",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsRevertToSelf",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlGetEcpListFromIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsImpersonateClient",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsReferenceImpersonationToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsDereferenceImpersonationToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KdDebuggerNotPresent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQueryInformationProcess",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeQuerySecurityAttributesToken",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQuerySecurityAttributesToken",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "SeQuerySecurityAttributesTokenAccessInformation",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlIsExtentDangling",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSynchronousCallDriver",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeReleaseInStackQueuedSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeAcquireInStackQueuedSpinLock",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwOpenThreadTokenEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeIsExecutingDpc",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseSpinLockExclusive",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExDeleteTimer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseSpinLockSharedFromDpcLevel",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleasePushLockExclusiveEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseSpinLockShared",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireSpinLockShared",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireSpinLockSharedAtDpcLevel",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireSpinLockExclusive",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleasePushLockSharedEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "HviGetHardwareFeatures",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "HviIsHypervisorVendorMicrosoft",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "HviGetHypervisorFeatures",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFreeAnsiString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlQueryRegistryValuesEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "DbgkWerCaptureLiveKernelDump",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlUnicodeStringToAnsiString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "_local_unwind",
+     "state": "implemented"
+    },
+    {
+     "module": "HAL.dll",
+     "name": "KeQueryPerformanceCounter",
+     "state": "implemented"
+    },
+    {
+     "module": "msrpc.sys",
+     "name": "I_RpcExceptionFilter",
+     "state": "library"
+    },
+    {
+     "module": "msrpc.sys",
+     "name": "RpcBindingBind",
+     "state": "library"
+    },
+    {
+     "module": "msrpc.sys",
+     "name": "RpcBindingFree",
+     "state": "library"
+    },
+    {
+     "module": "msrpc.sys",
+     "name": "RpcBindingUnbind",
+     "state": "library"
+    },
+    {
+     "module": "msrpc.sys",
+     "name": "RpcBindingCreateW",
+     "state": "library"
+    },
+    {
+     "module": "msrpc.sys",
+     "name": "NdrClientCall3",
+     "state": "library"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsLsnInvalid",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsGetLogFileInformation",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsLsnNull",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsLsnEqual",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsLsnGreater",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsLsnLess",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsReserveAndAppendLog",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsFlushToLsn",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsAddLogContainer",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsMgmtHandleLogFileFull",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsMgmtTailAdvanceFailure",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsFreeReservedLog",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsAlignReservedLog",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsWriteRestartArea",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsLsnContainer",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsAllocReservedLog",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsSetEndOfLog",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsReadNextLogRecord",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsReadLogRecord",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsMgmtQueryPolicy",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsMgmtSetLogFileSizeAsClient",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsMgmtRemovePolicy",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsPrivQueryErrorState",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsFlushBuffers",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsCloseLogFileObject",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsMgmtDeregisterManagedClient",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsDeleteMarshallingArea",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsTerminateReadLog",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsReadRestartArea",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsCreateMarshallingArea",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsMgmtSetLogFileSize",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsMgmtRegisterManagedClient",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsPrivGetBaseLogFileFromFileObjectPointer",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsCreateLogFile",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsMgmtInstallPolicy",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-fs-clfs-l1-1-0.dll",
+     "name": "ClfsDeleteLogFile",
+     "state": "missing"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptExportKey",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptSetProperty",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptCreateHash",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptHashData",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptDestroyHash",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptFinishHash",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptGenRandom",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptOpenAlgorithmProvider",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptDecrypt",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptGetProperty",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptKeyDerivation",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptEncrypt",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptGenerateSymmetricKey",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptCloseAlgorithmProvider",
+     "state": "library"
+    },
+    {
+     "module": "ksecdd.sys",
+     "name": "BCryptDestroyKey",
+     "state": "library"
+    },
+    {
+     "module": "ext-ms-win-ntos-clipsp-l1-1-0.dll",
+     "name": "ClipSpInitialize",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-crypto-xbox-l1-1-0.dll",
+     "name": "XboxCryptoSupported",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-crypto-xbox-l1-1-0.dll",
+     "name": "XboxCryptoXtsAesDecrypt",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-crypto-xbox-l1-1-0.dll",
+     "name": "XboxCryptoCreateEfsKey",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-crypto-xbox-l1-1-0.dll",
+     "name": "XboxCryptoFree",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-crypto-xbox-l1-1-0.dll",
+     "name": "XboxCryptoGetKeySize",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-ntos-ksr-l1-1-1.dll",
+     "name": "KsrEnumeratePersistedMemory",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-ntos-ksr-l1-1-1.dll",
+     "name": "KsrClaimPersistedMemory",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-ntos-ksr-l1-1-1.dll",
+     "name": "KsrFreePersistedMemoryBlock",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-ntos-ksr-l1-1-1.dll",
+     "name": "KsrFreePersistedMemory",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-ntos-ksr-l1-1-1.dll",
+     "name": "KsrMdlToMemoryRuns",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-ntos-ksr-l1-1-1.dll",
+     "name": "KsrPersistMemory",
+     "state": "missing"
+    },
+    {
+     "module": "ext-ms-win-ntos-ksr-l1-1-1.dll",
+     "name": "KsrGetFirmwareInformation",
+     "state": "missing"
+    }
+   ]
+  },
+  {
+   "name": "ramdisk",
+   "file": "ramdisk.x64.sys",
+   "sha256": "9f977e8e317fdfc86de78d952db9cf51029a1e4b1962d7d327e4616320b8e0f8",
+   "status": "microsoft-inbox",
+   "loaded_at_boot": true,
+   "imports": [
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAcquireRemoveLockEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IofCompleteRequest",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeEnterCriticalRegion",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAcquireFastMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExReleaseFastMutex",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeLeaveCriticalRegion",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoSetDeviceInterfaceState",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoReleaseRemoveLockEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoInvalidateDeviceRelations",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeQueryHighestNodeNumber",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeQueryNodeActiveAffinity",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeSetSystemGroupAffinityThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmAllocatePagesForMdlEx",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeRevertToUserGroupAffinityThread",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmMapLockedPagesSpecifyCache",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmFreePagesFromMdl",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmUnmapLockedPages",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateFile",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQueryInformationFile",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwCreateSection",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwClose",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObReferenceObjectByHandle",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmSectionObjectType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAllocatePoolWithTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlStringFromGUID",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "_vsnwprintf",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCreateUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateDevice",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoCreateSymbolicLink",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExFreePoolWithTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoInitializeRemoveLockEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeSemaphore",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCompareMemory",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObfDereferenceObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IofCallDriver",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeWaitForSingleObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoRegisterDeviceInterface",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetDeviceProperty",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PoStartNextPowerIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PoCallDriver",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoDeleteDevice",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAttachDeviceToDeviceStack",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlFreeUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwOpenKey",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwQueryValueKey",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoReleaseRemoveLockAndWaitEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmUnmapViewOfSection",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsGetCurrentProcess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoDeleteSymbolicLink",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeSetEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObfReferenceObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoDetachDevice",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCopyUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoReportDetectedDevice",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoFreeWorkItem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlQueryRegistryValuesEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "_wcsnicmp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "_wcsupr",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "wcsstr",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCheckRegistryKey",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitUnicodeStringEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoAllocateWorkItem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoQueueWorkItem",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmMapViewOfSection",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmMapIoSpaceEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeReleaseSemaphore",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmUnmapIoSpace",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwFlushVirtualMemory",
+     "state": "implemented"
+    }
+   ]
+  },
+  {
+   "name": "wimmount",
+   "file": "wimmount.x64.sys",
+   "sha256": "74b32619be246d7dd6d520309692c32ee922852405dab432caf6012e72b495ff",
+   "status": "microsoft-inbox",
+   "loaded_at_boot": true,
+   "imports": [
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExFreePoolWithTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeBugCheckEx",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCompareMemory",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwOpenProcess",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ProbeForRead",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwClose",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExEventObjectType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwCreateEvent",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "MmGetSystemRoutineAddress",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ProbeForWrite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObOpenObjectByPointer",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsProcessType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeWaitForMultipleObjects",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlAppendUnicodeStringToString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "__C_specific_handler",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExInitializeResourceLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "DbgPrint",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeWaitForSingleObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeInitializeEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlCompareUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExAllocatePoolWithTag",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoGetTopLevelIrp",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlGetVersion",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObReferenceObjectByHandle",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "KeSetEvent",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "PsGetCurrentProcessId",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "IoFileObjectType",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlAllocateExtraCreateParameterFromLookasideList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExQueryDepthSList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlInitExtraCreateParameterLookasideList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "RtlInitUnicodeString",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExpInterlockedPushEntrySList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ObfDereferenceObject",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExDeleteResourceLite",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ExpInterlockedPopEntrySList",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlInsertExtraCreateParameter",
+     "state": "implemented"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "ZwDuplicateObject",
+     "state": "partial"
+    },
+    {
+     "module": "ntoskrnl.exe",
+     "name": "FsRtlDeleteExtraCreateParameterLookasideList",
+     "state": "implemented"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltUnregisterFilter",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltAcquireResourceShared",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltGetVolumeFromFileObject",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltSendMessage",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltCloseClientPort",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltGetRoutineAddress",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltGetVolumeName",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltEnumerateInstances",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltFreeSecurityDescriptor",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltCloseCommunicationPort",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltGetRequestorProcessId",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltGetDiskDeviceObject",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltAllocateExtraCreateParameterList",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltClose",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltSetStreamContext",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltDeleteStreamContext",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltReissueSynchronousIo",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltStartFiltering",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltGetStreamContext",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltReleaseFileNameInformation",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltQueryInformationFile",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltFsControlFile",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltGetEcpListFromCallbackData",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltGetFileNameInformation",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltIsDirectory",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltAcquireResourceExclusive",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltSetInformationFile",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltReleaseContext",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltObjectReference",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltCreateCommunicationPort",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltReleaseResource",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltBuildDefaultSecurityDescriptor",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltObjectDereference",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltCreateFile",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltSetEcpListIntoCallbackData",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltFindExtraCreateParameter",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltUntagFile",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltAllocateContext",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltRegisterFilter",
+     "state": "library"
+    },
+    {
+     "module": "FLTMGR.SYS",
+     "name": "FltSetCallbackDataDirty",
+     "state": "library"
+    }
+   ]
+  },
+  {
    "name": "ksecdd",
    "file": "ksecdd.x64.sys",
    "sha256": "99c567eb9316b0cfc2dbffecc4818b576f2286c0819dba7f5d2f3c0388e688fb",
@@ -11735,7 +17025,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "SeTokenImpersonationLevel",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -11760,7 +17050,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "MmCopyVirtualMemory",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -12948,7 +18238,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "MmCopyVirtualMemory",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -13546,7 +18836,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "_purecall",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -22265,7 +27555,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "TmReadOnlyEnlistment",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -22295,17 +27585,17 @@
     {
      "module": "ntoskrnl.exe",
      "name": "TmCommitComplete",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "TmRollbackComplete",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "TmCreateEnlistment",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -22495,17 +27785,17 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlFastUnlockSingle",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlFastUnlockAll",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlFastUnlockAllByKey",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -22730,7 +28020,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlUninitializeOplock",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -22740,47 +28030,47 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlCheckOplock",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlOplockIsFastIoPossible",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlCurrentBatchOplock",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlCheckOplockEx",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlCurrentOplock",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlCurrentOplockH",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlOplockBreakH",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlOplockBreakToNone",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlOplockBreakToNoneEx",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -22905,7 +28195,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateFileEx",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -23215,7 +28505,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlCreateSectionForDataScan",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -23360,7 +28650,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwCreateTransactionManager",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -23370,27 +28660,27 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwCreateResourceManager",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "TmEnableCallbacks",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "TmPrePrepareComplete",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "TmPrepareComplete",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "TmRollbackEnlistment",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -23425,7 +28715,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwSetVolumeInformationFile",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -23500,7 +28790,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlNotifyFilterChangeDirectory",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -23515,7 +28805,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlOplockFsctrlEx",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -31769,7 +37059,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateFileEx",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -33982,7 +39272,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoRaiseInformationalHardError",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -34896,7 +40186,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "MmSecureVirtualMemory",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -34911,7 +40201,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "_purecall",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -37234,7 +42524,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "_purecall",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -41056,7 +46346,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "MmSecureVirtualMemory",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -41576,7 +46866,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "_purecall",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -42335,7 +47625,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "MmSecureVirtualMemory",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -43855,7 +49145,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "_purecall",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -52539,7 +57829,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "_purecall",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -53148,7 +58438,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwUnlockVirtualMemory",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -53373,7 +58663,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "_purecall",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -53388,7 +58678,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "MmSecureVirtualMemory",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -54012,7 +59302,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "MmSecureVirtualMemory",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -54087,7 +59377,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwUnlockVirtualMemory",
-     "state": "partial"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -54527,7 +59817,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "_purecall",
-     "state": "traps"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
@@ -55145,10 +60435,10 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
   "total": 471,
-  "implemented": 193,
-  "partial": 74,
+  "implemented": 245,
+  "partial": 71,
   "traps": 0,
-  "missing": 204,
+  "missing": 155,
   "registered": [
    {
     "number": 0,
@@ -55276,6 +60566,11 @@
     "state": "partial"
    },
    {
+    "number": 27,
+    "name": "NtWriteFileGather",
+    "state": "implemented"
+   },
+   {
     "number": 28,
     "name": "NtSetInformationProcess",
     "state": "partial"
@@ -55353,6 +60648,11 @@
    {
     "number": 45,
     "name": "NtSetEventBoostPriority",
+    "state": "implemented"
+   },
+   {
+    "number": 46,
+    "name": "NtReadFileScatter",
     "state": "implemented"
    },
    {
@@ -55726,6 +61026,11 @@
     "state": "implemented"
    },
    {
+    "number": 142,
+    "name": "NtAreMappedFilesTheSame",
+    "state": "implemented"
+   },
+   {
     "number": 143,
     "name": "NtAssignProcessToJobObject",
     "state": "implemented"
@@ -55753,6 +61058,21 @@
    {
     "number": 149,
     "name": "NtCancelWaitCompletionPacket",
+    "state": "implemented"
+   },
+   {
+    "number": 150,
+    "name": "NtCommitComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 151,
+    "name": "NtCommitEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 153,
+    "name": "NtCommitTransaction",
     "state": "implemented"
    },
    {
@@ -55796,6 +61116,11 @@
     "state": "implemented"
    },
    {
+    "number": 169,
+    "name": "NtCreateEnlistment",
+    "state": "implemented"
+   },
+   {
     "number": 171,
     "name": "NtCreateIRTimer",
     "state": "implemented"
@@ -55831,6 +61156,11 @@
     "state": "implemented"
    },
    {
+    "number": 189,
+    "name": "NtCreateResourceManager",
+    "state": "implemented"
+   },
+   {
     "number": 190,
     "name": "NtCreateSectionEx",
     "state": "partial"
@@ -55858,6 +61188,16 @@
    {
     "number": 195,
     "name": "NtCreateTimer2",
+    "state": "implemented"
+   },
+   {
+    "number": 198,
+    "name": "NtCreateTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 199,
+    "name": "NtCreateTransactionManager",
     "state": "implemented"
    },
    {
@@ -55921,6 +61261,11 @@
     "state": "implemented"
    },
    {
+    "number": 225,
+    "name": "NtEnumerateTransactionObject",
+    "state": "implemented"
+   },
+   {
     "number": 226,
     "name": "NtExtendSection",
     "state": "implemented"
@@ -55953,7 +61298,12 @@
    {
     "number": 235,
     "name": "NtFlushVirtualMemory",
-    "state": "partial"
+    "state": "implemented"
+   },
+   {
+    "number": 239,
+    "name": "NtFreezeTransactions",
+    "state": "implemented"
    },
    {
     "number": 240,
@@ -55973,6 +61323,16 @@
    {
     "number": 249,
     "name": "NtGetNlsSectionPtr",
+    "state": "implemented"
+   },
+   {
+    "number": 250,
+    "name": "NtGetNotificationResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 251,
+    "name": "NtGetWriteWatch",
     "state": "implemented"
    },
    {
@@ -56033,7 +61393,7 @@
    {
     "number": 269,
     "name": "NtLockVirtualMemory",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 270,
@@ -56056,9 +61416,24 @@
     "state": "partial"
    },
    {
+    "number": 279,
+    "name": "NtNotifyChangeDirectoryFile",
+    "state": "implemented"
+   },
+   {
+    "number": 280,
+    "name": "NtNotifyChangeDirectoryFileEx",
+    "state": "implemented"
+   },
+   {
     "number": 281,
     "name": "NtNotifyChangeKey",
     "state": "partial"
+   },
+   {
+    "number": 284,
+    "name": "NtOpenEnlistment",
+    "state": "implemented"
    },
    {
     "number": 286,
@@ -56091,6 +61466,11 @@
     "state": "implemented"
    },
    {
+    "number": 298,
+    "name": "NtOpenResourceManager",
+    "state": "implemented"
+   },
+   {
     "number": 299,
     "name": "NtOpenSemaphore",
     "state": "implemented"
@@ -56116,9 +61496,39 @@
     "state": "implemented"
    },
    {
+    "number": 304,
+    "name": "NtOpenTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 305,
+    "name": "NtOpenTransactionManager",
+    "state": "implemented"
+   },
+   {
     "number": 306,
     "name": "NtPlugPlayControl",
     "state": "partial"
+   },
+   {
+    "number": 307,
+    "name": "NtPrePrepareComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 308,
+    "name": "NtPrePrepareEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 309,
+    "name": "NtPrepareComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 310,
+    "name": "NtPrepareEnlistment",
+    "state": "implemented"
    },
    {
     "number": 311,
@@ -56146,6 +61556,11 @@
     "state": "implemented"
    },
    {
+    "number": 325,
+    "name": "NtQueryEaFile",
+    "state": "implemented"
+   },
+   {
     "number": 326,
     "name": "NtQueryFullAttributesFile",
     "state": "implemented"
@@ -56156,8 +61571,28 @@
     "state": "implemented"
    },
    {
+    "number": 329,
+    "name": "NtQueryInformationEnlistment",
+    "state": "implemented"
+   },
+   {
     "number": 330,
     "name": "NtQueryInformationJobObject",
+    "state": "implemented"
+   },
+   {
+    "number": 332,
+    "name": "NtQueryInformationResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 333,
+    "name": "NtQueryInformationTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 334,
+    "name": "NtQueryInformationTransactionManager",
     "state": "implemented"
    },
    {
@@ -56188,6 +61623,11 @@
    {
     "number": 341,
     "name": "NtQueryMutant",
+    "state": "implemented"
+   },
+   {
+    "number": 345,
+    "name": "NtQueryQuotaInformationFile",
     "state": "implemented"
    },
    {
@@ -56241,6 +61681,26 @@
     "state": "partial"
    },
    {
+    "number": 360,
+    "name": "NtReadOnlyEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 361,
+    "name": "NtRecoverEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 362,
+    "name": "NtRecoverResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 363,
+    "name": "NtRecoverTransactionManager",
+    "state": "implemented"
+   },
+   {
     "number": 365,
     "name": "NtRegisterThreadTerminatePort",
     "state": "partial"
@@ -56256,8 +61716,38 @@
     "state": "implemented"
    },
    {
+    "number": 371,
+    "name": "NtRenameTransactionManager",
+    "state": "implemented"
+   },
+   {
     "number": 376,
     "name": "NtResetEvent",
+    "state": "implemented"
+   },
+   {
+    "number": 377,
+    "name": "NtResetWriteWatch",
+    "state": "implemented"
+   },
+   {
+    "number": 381,
+    "name": "NtRollbackComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 382,
+    "name": "NtRollbackEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 384,
+    "name": "NtRollbackTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 385,
+    "name": "NtRollforwardTransactionManager",
     "state": "implemented"
    },
    {
@@ -56301,8 +61791,18 @@
     "state": "implemented"
    },
    {
+    "number": 401,
+    "name": "NtSetEaFile",
+    "state": "implemented"
+   },
+   {
     "number": 404,
     "name": "NtSetIRTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 406,
+    "name": "NtSetInformationEnlistment",
     "state": "implemented"
    },
    {
@@ -56316,9 +61816,24 @@
     "state": "partial"
    },
    {
+    "number": 409,
+    "name": "NtSetInformationResourceManager",
+    "state": "implemented"
+   },
+   {
     "number": 411,
     "name": "NtSetInformationToken",
     "state": "partial"
+   },
+   {
+    "number": 412,
+    "name": "NtSetInformationTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 413,
+    "name": "NtSetInformationTransactionManager",
+    "state": "implemented"
    },
    {
     "number": 414,
@@ -56339,6 +61854,11 @@
     "number": 418,
     "name": "NtSetIoCompletionEx",
     "state": "partial"
+   },
+   {
+    "number": 422,
+    "name": "NtSetQuotaInformationFile",
+    "state": "implemented"
    },
    {
     "number": 423,
@@ -56371,6 +61891,11 @@
     "state": "implemented"
    },
    {
+    "number": 434,
+    "name": "NtSetVolumeInformationFile",
+    "state": "implemented"
+   },
+   {
     "number": 435,
     "name": "NtSetWnfProcessNotificationEvent",
     "state": "partial"
@@ -56388,6 +61913,11 @@
    {
     "number": 438,
     "name": "NtSignalAndWaitForSingleObject",
+    "state": "implemented"
+   },
+   {
+    "number": 439,
+    "name": "NtSinglePhaseReject",
     "state": "implemented"
    },
    {
@@ -56413,6 +61943,11 @@
    {
     "number": 448,
     "name": "NtTestAlert",
+    "state": "implemented"
+   },
+   {
+    "number": 450,
+    "name": "NtThawTransactions",
     "state": "implemented"
    },
    {
@@ -56448,7 +61983,7 @@
    {
     "number": 459,
     "name": "NtUnlockVirtualMemory",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 460,
@@ -56501,10 +62036,10 @@
   "binaries": 60,
   "kernel_names": {
    "total": 1740,
-   "implemented": 1316,
-   "partial": 153,
-   "traps": 51,
-   "missing": 220
+   "implemented": 1543,
+   "partial": 121,
+   "traps": 27,
+   "missing": 49
   },
   "high_priority": {
    "note": "high-priority Microsoft driver subsystems (storport.sys, tcpip.sys, ndis.sys, afd.sys, ntfs.sys): static kernel import gaps, shared cross-subsystem gaps, and transitive in-corpus closure (static import coverage is not functional completion; private ABI layouts, dynamic lookups, and runtime semantics are not captured)",
@@ -56517,10 +62052,10 @@
    ],
    "kernel_names": {
     "total": 1021,
-    "implemented": 767,
-    "partial": 74,
-    "traps": 21,
-    "missing": 159
+    "implemented": 970,
+    "partial": 46,
+    "traps": 5,
+    "missing": 0
    },
    "by_binary": [
     {
@@ -56665,8 +62200,8 @@
      "version": "10.0.19041.1766",
      "kernel": {
       "total": 251,
-      "implemented": 237,
-      "partial": 14,
+      "implemented": 238,
+      "partial": 13,
       "traps": 0,
       "missing": 0
      },
@@ -56685,7 +62220,6 @@
        "ExSubscribeWnfStateChange",
        "IoAllocateMdl",
        "IoCreateFile",
-       "IoCreateFileEx",
        "IoWMIRegistrationControl",
        "MmMapLockedPagesSpecifyCache",
        "MmProbeAndLockPages",
@@ -56702,10 +62236,10 @@
      "version": "10.0.19041.1949",
      "kernel": {
       "total": 625,
-      "implemented": 401,
-      "partial": 49,
-      "traps": 16,
-      "missing": 159
+      "implemented": 603,
+      "partial": 22,
+      "traps": 0,
+      "missing": 0
      },
      "by_ordinal": 0,
      "other_modules": {
@@ -56717,222 +62251,18 @@
       "msrpc.sys": 6
      },
      "not_implemented": {
-      "missing": [
-       "CcAsyncCopyRead",
-       "CcCopyWriteWontFlush",
-       "CcErrorCallbackRoutine",
-       "CcFlushCacheToLsn",
-       "CcGetCachedDirtyPageCountForFile",
-       "CcGetDirtyPages",
-       "CcInitializeCacheMapEx",
-       "CcIsCacheManagerCallbackNeeded",
-       "CcIsThereDirtyLoggedPages",
-       "CcRemapBcb",
-       "CcSetLogHandleForFileEx",
-       "CcSetLoggedDataThreshold",
-       "CcSetParallelFlushFile",
-       "CcUnmapFileOffsetFromSystemCache",
-       "ExAcquireAutoExpandPushLockExclusive",
-       "ExAcquireAutoExpandPushLockShared",
-       "ExCleanupAutoExpandPushLock",
-       "ExInitializeAutoExpandPushLock",
-       "ExReleaseAutoExpandPushLockExclusive",
-       "ExReleaseAutoExpandPushLockShared",
-       "ExSetResourceOwnerPointerEx",
-       "FsRtlAcquireEofLock",
-       "FsRtlAcquireHeaderMutex",
-       "FsRtlAddBaseMcbEntry",
-       "FsRtlAddBaseMcbEntryEx",
-       "FsRtlAddToTunnelCacheEx",
-       "FsRtlAreThereCurrentOrInProgressFileLocks",
-       "FsRtlChangeBackingFileObject",
-       "FsRtlCheckOplockEx2",
-       "FsRtlFindInTunnelCacheEx",
-       "FsRtlGetCurrentProcessLoaderList",
-       "FsRtlGetIoAtEof",
-       "FsRtlGetNextBaseMcbEntry",
-       "FsRtlHeatInit",
-       "FsRtlHeatLogIo",
-       "FsRtlHeatUninit",
-       "FsRtlIncrementCcFastMdlReadWait",
-       "FsRtlIncrementCcFastReadNoWait",
-       "FsRtlIncrementCcFastReadNotPossible",
-       "FsRtlIncrementCcFastReadResourceMiss",
-       "FsRtlIncrementCcFastReadWait",
-       "FsRtlInitializeBaseMcbEx",
-       "FsRtlInitializeEofLock",
-       "FsRtlIs32BitProcess",
-       "FsRtlIsExtentDangling",
-       "FsRtlIsNameInUnUpcasedExpression",
-       "FsRtlLookupBaseMcbEntry",
-       "FsRtlLookupLastBaseMcbEntry",
-       "FsRtlLookupLastBaseMcbEntryAndIndex",
-       "FsRtlMdlReadEx",
-       "FsRtlNotifyFilterChangeDirectoryLite",
-       "FsRtlNotifyFilterReportChange",
-       "FsRtlNotifyFilterReportChangeLiteEx",
-       "FsRtlNotifyVolumeEventEx",
-       "FsRtlNumberOfRunsInBaseMcb",
-       "FsRtlOplockGetAnyBreakOwnerProcess",
-       "FsRtlPrepareMdlWriteEx",
-       "FsRtlQueryMaximumVirtualDiskNestingLevel",
-       "FsRtlReleaseEofLock",
-       "FsRtlReleaseHeaderMutex",
-       "FsRtlRemoveBaseMcbEntry",
-       "FsRtlResetBaseMcb",
-       "FsRtlTeardownPerFileContexts",
-       "FsRtlTruncateBaseMcb",
-       "FsRtlTryToAcquireHeaderMutex",
-       "FsRtlUninitializeBaseMcb",
-       "FsRtlValidateReparsePointBuffer",
-       "HviGetHardwareFeatures",
-       "HviIsHypervisorVendorMicrosoft",
-       "IoCheckEaBufferValidity",
-       "IoCheckLinkShareAccess",
-       "IoCheckQuotaBufferValidity",
-       "IoCheckRedirectionTrustLevel",
-       "IoClearFsTrackOffsetState",
-       "IoComputeRedirectionTrustLevel",
-       "IoCopyDeviceObjectHint",
-       "IoCreateFileSpecifyDeviceObjectHint",
-       "IoCreateStreamFileObjectEx",
-       "IoCreateStreamFileObjectLite",
-       "IoGetIrpExtraCreateParameter",
-       "IoIrpHasFsTrackOffsetExtensionType",
-       "IoMakeAssociatedIrpEx",
-       "IoPageRead",
-       "IoRemoveLinkShareAccessEx",
-       "IoSetInformation",
-       "IoSetLinkShareAccess",
-       "IoSynchronousPageWrite",
-       "IoTransferActivityId",
-       "IoUpdateLinkShareAccessEx",
-       "KeAllocateCalloutStackEx",
-       "KeTryToAcquireGuardedMutex",
-       "MmForceSectionClosed",
-       "MmMdlPagesAreZero",
-       "MmSetAddressRangeModified",
-       "ObQueryObjectAuditingByHandle",
-       "RtlAreBitsSet",
-       "RtlCompressBuffer",
-       "RtlCopyString",
-       "RtlCrc64",
-       "RtlDecompressBufferEx2",
-       "RtlDecompressFragmentEx",
-       "RtlEnumerateGenericTableWithoutSplayingAvl",
-       "RtlExtractBitMap",
-       "RtlFillNonVolatileMemory",
-       "RtlFindAceByType",
-       "RtlFindClearRuns",
-       "RtlFormatMessage",
-       "RtlFreeNonVolatileToken",
-       "RtlGetCompressionWorkSpaceSize",
-       "RtlGetNonVolatileToken",
-       "RtlInsertElementGenericTableFullAvl",
-       "RtlIsGenericTableEmptyAvl",
-       "RtlIsNonEmptyDirectoryReparsePointAllowed",
-       "RtlIsSandboxedToken",
-       "RtlLookupFirstMatchingElementGenericTableAvl",
-       "RtlNormalizeSecurityDescriptor",
-       "RtlNumberGenericTableElementsAvl",
-       "RtlNumberOfClearBitsInRange",
-       "RtlNumberOfSetBitsInRange",
-       "RtlOwnerAcesPresent",
-       "RtlReplaceSidInSd",
-       "SeAccessCheckEx",
-       "SeAccessCheckWithHint",
-       "SeAdjustAccessStateForAccessConstraints",
-       "SeAdjustObjectSecurity",
-       "SeAuditHardLinkCreation",
-       "SeAuditHardLinkCreationWithTransaction",
-       "SeAuditTransactionStateChange",
-       "SeAuditingAnyFileEventsWithContextEx",
-       "SeAuditingFileEventsWithContextEx",
-       "SeAuditingHardLinkEventsWithContext",
-       "SeCheckForCriticalAceRemoval",
-       "SeComputeAutoInheritByObjectType",
-       "SeDeleteObjectAuditAlarm",
-       "SeDeleteObjectAuditAlarmWithTransaction",
-       "SeOpenObjectAuditAlarmWithTransaction",
-       "SeOpenObjectForDeleteAuditAlarm",
-       "SeOpenObjectForDeleteAuditAlarmWithTransaction",
-       "SeSetSecurityDescriptorInfoEx",
-       "SeShouldCheckForAccessRightsFromParent",
-       "SeValidSecurityDescriptor",
-       "TmCurrentTransaction",
-       "TmDereferenceEnlistmentKey",
-       "TmEnlistmentObjectType",
-       "TmGetTransactionId",
-       "TmIsKTMCommitCoordinator",
-       "TmIsTransactionActive",
-       "TmRecoverResourceManager",
-       "TmReferenceEnlistmentKey",
-       "TmRequestOutcomeEnlistment",
-       "TmResourceManagerObjectType",
-       "TmTransactionObjectType",
-       "ZwOpenEnlistment",
-       "ZwOpenResourceManager",
-       "ZwQueryInformationTransactionManager",
-       "ZwRecoverEnlistment",
-       "ZwRecoverTransactionManager",
-       "_snprintf_s",
-       "isprint"
-      ],
-      "traps": [
-       "FsRtlGetSectorSizeInformation",
-       "FsRtlOplockFsctrl",
-       "IoRaiseInformationalHardError",
-       "IoSetFsTrackOffsetState",
-       "IoVerifyVolume",
-       "IoVolumeDeviceToDosName",
-       "RtlUpperString",
-       "TmCommitComplete",
-       "TmCreateEnlistment",
-       "TmEnableCallbacks",
-       "TmPrepareComplete",
-       "TmReadOnlyEnlistment",
-       "TmRollbackComplete",
-       "TmRollbackEnlistment",
-       "ZwCreateResourceManager",
-       "ZwCreateTransactionManager"
-      ],
+      "missing": [],
+      "traps": [],
       "partial": [
-       "CcCanIWrite",
-       "CcMapData",
-       "CcPinMappedData",
-       "CcPinRead",
-       "CcPreparePinWrite",
-       "CcPurgeCacheSection",
-       "CcZeroData",
        "ExAllocateTimer",
        "ExQueryWnfStateData",
        "ExSetTimer",
        "ExSubscribeWnfStateChange",
-       "FsRtlAreThereWaitingFileLocks",
-       "FsRtlCheckOplock",
-       "FsRtlCheckOplockEx",
-       "FsRtlCurrentBatchOplock",
-       "FsRtlCurrentOplock",
-       "FsRtlCurrentOplockH",
-       "FsRtlFastUnlockAll",
-       "FsRtlFastUnlockAllByKey",
-       "FsRtlFastUnlockSingle",
-       "FsRtlGetVirtualDiskNestingLevel",
-       "FsRtlIsFatDbcsLegal",
-       "FsRtlNotifyCleanup",
-       "FsRtlNotifyFilterChangeDirectory",
-       "FsRtlNotifyVolumeEvent",
-       "FsRtlOplockBreakH",
-       "FsRtlOplockBreakToNoneEx",
-       "FsRtlOplockFsctrlEx",
-       "FsRtlOplockIsFastIoPossible",
-       "FsRtlUninitializeOplock",
        "IoAllocateMdl",
        "IoRegisterPlugPlayNotification",
        "IoRetrievePriorityInfo",
        "IoWMIRegistrationControl",
        "MmMapLockedPagesSpecifyCache",
-       "MmPrefetchPages",
        "MmProbeAndLockPages",
        "NtQuerySystemInformation",
        "RtlFindMessage",
@@ -57214,10 +62544,10 @@
     ],
     "kernel_names": {
      "total": 1197,
-     "implemented": 913,
-     "partial": 85,
-     "traps": 30,
-     "missing": 169
+     "implemented": 1132,
+     "partial": 55,
+     "traps": 10,
+     "missing": 0
     }
    }
   },
@@ -57244,8 +62574,8 @@
     "version": "10.0.19041.1766",
     "kernel": {
      "total": 251,
-     "implemented": 237,
-     "partial": 14,
+     "implemented": 238,
+     "partial": 13,
      "traps": 0,
      "missing": 0
     },
@@ -57290,10 +62620,10 @@
     "version": "10.0.19041.1865",
     "kernel": {
      "total": 240,
-     "implemented": 186,
+     "implemented": 188,
      "partial": 22,
-     "traps": 2,
-     "missing": 30
+     "traps": 1,
+     "missing": 29
     },
     "by_ordinal": 0,
     "other_modules": {
@@ -57319,10 +62649,10 @@
     "version": "10.0.19041.2006",
     "kernel": {
      "total": 186,
-     "implemented": 158,
-     "partial": 11,
-     "traps": 2,
-     "missing": 15
+     "implemented": 177,
+     "partial": 9,
+     "traps": 0,
+     "missing": 0
     },
     "by_ordinal": 0,
     "other_modules": {}
@@ -57373,9 +62703,9 @@
     "version": "10.0.19041.1865",
     "kernel": {
      "total": 486,
-     "implemented": 439,
-     "partial": 46,
-     "traps": 1,
+     "implemented": 441,
+     "partial": 45,
+     "traps": 0,
      "missing": 0
     },
     "by_ordinal": 1,
@@ -57390,9 +62720,9 @@
     "version": "10.0.19041.1826",
     "kernel": {
      "total": 326,
-     "implemented": 280,
-     "partial": 36,
-     "traps": 10,
+     "implemented": 313,
+     "partial": 13,
+     "traps": 0,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -57408,9 +62738,9 @@
     "version": "10.0.19041.1806",
     "kernel": {
      "total": 325,
-     "implemented": 283,
-     "partial": 32,
-     "traps": 10,
+     "implemented": 311,
+     "partial": 14,
+     "traps": 0,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -57486,10 +62816,10 @@
     "version": "10.0.19041.1",
     "kernel": {
      "total": 91,
-     "implemented": 82,
+     "implemented": 83,
      "partial": 3,
      "traps": 0,
-     "missing": 6
+     "missing": 5
     },
     "by_ordinal": 0,
     "other_modules": {
@@ -57563,9 +62893,9 @@
     "version": "10.0.19041.1586",
     "kernel": {
      "total": 120,
-     "implemented": 109,
+     "implemented": 111,
      "partial": 5,
-     "traps": 6,
+     "traps": 4,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -57578,8 +62908,8 @@
     "version": "10.0.19041.1",
     "kernel": {
      "total": 91,
-     "implemented": 81,
-     "partial": 8,
+     "implemented": 82,
+     "partial": 7,
      "traps": 2,
      "missing": 0
     },
@@ -57632,10 +62962,10 @@
     "version": "10.0.19041.844",
     "kernel": {
      "total": 147,
-     "implemented": 131,
+     "implemented": 132,
      "partial": 7,
      "traps": 0,
-     "missing": 9
+     "missing": 8
     },
     "by_ordinal": 0,
     "other_modules": {}
@@ -57691,10 +63021,10 @@
     "version": "10.0.19041.1949",
     "kernel": {
      "total": 625,
-     "implemented": 401,
-     "partial": 49,
-     "traps": 16,
-     "missing": 159
+     "implemented": 603,
+     "partial": 22,
+     "traps": 0,
+     "missing": 0
     },
     "by_ordinal": 0,
     "other_modules": {
@@ -57724,9 +63054,9 @@
     "version": "10.0.19041.1889",
     "kernel": {
      "total": 137,
-     "implemented": 128,
-     "partial": 7,
-     "traps": 2,
+     "implemented": 130,
+     "partial": 6,
+     "traps": 1,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -57769,10 +63099,10 @@
     "version": "10.0.19041.1",
     "kernel": {
      "total": 71,
-     "implemented": 64,
+     "implemented": 66,
      "partial": 5,
      "traps": 0,
-     "missing": 2
+     "missing": 0
     },
     "by_ordinal": 0,
     "other_modules": {}
@@ -57970,9 +63300,9 @@
     "version": "10.0.19041.1806",
     "kernel": {
      "total": 109,
-     "implemented": 99,
+     "implemented": 100,
      "partial": 8,
-     "traps": 2,
+     "traps": 1,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -57998,9 +63328,9 @@
     "version": "10.0.19041.868",
     "kernel": {
      "total": 89,
-     "implemented": 82,
+     "implemented": 83,
      "partial": 6,
-     "traps": 1,
+     "traps": 0,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -58013,9 +63343,9 @@
     "version": "1.31.19041.1566",
     "kernel": {
      "total": 217,
-     "implemented": 196,
+     "implemented": 197,
      "partial": 19,
-     "traps": 2,
+     "traps": 1,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -58076,9 +63406,9 @@
     "version": "10.0.19041.1949",
     "kernel": {
      "total": 451,
-     "implemented": 410,
-     "partial": 40,
-     "traps": 1,
+     "implemented": 412,
+     "partial": 39,
+     "traps": 0,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -58096,9 +63426,9 @@
     "version": "10.0.19041.2006",
     "kernel": {
      "total": 439,
-     "implemented": 398,
-     "partial": 40,
-     "traps": 1,
+     "implemented": 400,
+     "partial": 39,
+     "traps": 0,
      "missing": 0
     },
     "by_ordinal": 0,
@@ -58144,13 +63474,21 @@
    "names": 3064,
    "by_ordinal_only": 23,
    "forwarded": 0,
-   "exported_by_nk": 1558,
+   "exported_by_nk": 1763,
    "nk_names_it_lacks": [
     "ExAllocateTimerInternal2",
     "KeRemoveQueueApc",
     "KfLowerIrql",
     "PsCaptureUserProcessParameters",
-    "ZwCreateUserProcess"
+    "ZwCreateUserProcess",
+    "ZwFreezeTransactions",
+    "ZwReadFileScatter",
+    "ZwRenameTransactionManager",
+    "ZwRollforwardTransactionManager",
+    "ZwSetInformationTransactionManager",
+    "ZwSinglePhaseReject",
+    "ZwThawTransactions",
+    "ZwWriteFileGather"
    ]
   }
  }

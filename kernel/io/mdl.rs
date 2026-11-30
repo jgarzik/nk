@@ -33,7 +33,8 @@ use nk_mm::pt::Prot;
 use nk_ntabi::io::*;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_ACCESS_VIOLATION, STATUS_INSUFFICIENT_RESOURCES,
-    STATUS_INVALID_PAGE_PROTECTION, STATUS_NOT_MAPPED_VIEW, STATUS_SUCCESS,
+    STATUS_INVALID_PAGE_PROTECTION, STATUS_INVALID_PARAMETER, STATUS_NOT_MAPPED_VIEW,
+    STATUS_SUCCESS,
 };
 
 const TAG_MDL: u32 = u32::from_le_bytes(*b"Mdl ");
@@ -65,6 +66,42 @@ unsafe fn pages(mdl: *mut MDL) -> usize {
 /// number of bytes required for an MDL describing `length` bytes starting at `base`.
 pub extern "C" fn MmSizeOfMdl(base: *mut c_void, length: usize) -> usize {
     mdl_size(base as usize, length)
+}
+
+/// [`MmMdlPagesAreZero`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmdlpagesarezero):
+/// inspect the physical pages described by `mdl` via the direct map and return
+/// `1` if every byte across the MDL's byte range is zero, `0` otherwise.
+///
+/// # Safety
+/// `mdl` is a live MDL whose PFN array has been populated (locked or built for
+/// non-paged pool / allocated pages).
+pub unsafe extern "C" fn MmMdlPagesAreZero(mdl: *const MDL) -> u8 {
+    if mdl.is_null() {
+        return 1;
+    }
+    // SAFETY: per the contract; `mdl` is live with valid PFN entries.
+    unsafe {
+        let mut remaining = (*mdl).ByteCount as usize;
+        if remaining == 0 {
+            return 1;
+        }
+        let mut off = (*mdl).ByteOffset as usize;
+        let pfn_arr = mdl.add(1).cast::<u64>();
+        let mut idx = 0usize;
+        while remaining > 0 {
+            let chunk = remaining.min(PAGE_SIZE - off);
+            let pfn = pfn_arr.add(idx).read();
+            let ptr = mm::phys_to_virt(pfn * PAGE_SIZE as u64).add(off);
+            let slice = core::slice::from_raw_parts(ptr, chunk);
+            if slice.iter().any(|&b| b != 0) {
+                return 0;
+            }
+            remaining -= chunk;
+            off = 0;
+            idx += 1;
+        }
+        1
+    }
 }
 
 /// [`MmCreateMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmcreatemdl):
@@ -247,6 +284,94 @@ pub unsafe fn probe_and_lock(
             }
             if mm::cache::is_cache_va(va) {
                 // A page of a file: in memory, and kept there until unlocked.
+                match mm::cache::lock_page(va) {
+                    Ok(frame) => {
+                        pfns(mdl).add(i).write(frame);
+                        continue;
+                    }
+                    Err(status) => {
+                        unlock_locked_pages(mdl, i, true);
+                        return Err(status);
+                    }
+                }
+            }
+            let found = if access_mode == KERNEL_MODE || user::frame_of(va).is_some() {
+                map::lookup(va)
+            } else {
+                None
+            };
+            let Some((pa, _)) = found.filter(|(_, writable)| allowed(*writable)) else {
+                unlock_locked_pages(mdl, i, true);
+                return Err(STATUS_ACCESS_VIOLATION);
+            };
+            pfns(mdl).add(i).write(pa / PAGE_SIZE as u64);
+        }
+        (*mdl).MdlFlags |= MDL_PAGES_LOCKED;
+    }
+    Ok(())
+}
+
+/// Probe and lock a non-contiguous scatter/gather list of page-aligned segment
+/// virtual addresses into one single `MDL` (for `NtReadFileScatter` /
+/// `NtWriteFileGather`). Every segment must belong to the same address-space
+/// category (all user-mode or all kernel-mode).
+///
+/// # Safety
+/// `mdl` must be a live, unlocked MDL allocated for `segs.len()` pages.
+pub unsafe fn probe_and_lock_scatter(
+    mdl: *mut MDL,
+    segs: &[usize],
+    access_mode: i8,
+    operation: u32,
+) -> Result<(), NTSTATUS> {
+    let allowed = |writable: bool| writable || operation == IO_READ_ACCESS;
+    // SAFETY: per the contract.
+    unsafe {
+        if (*mdl).MdlFlags & MDL_PAGES_LOCKED != 0 {
+            kd::bugcheck(format_args!(
+                "probe_and_lock_scatter: MDL {mdl:p} is already locked"
+            ));
+        }
+        if pages(mdl) != segs.len() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let in_user_process =
+            crate::arch::current_address_space() != crate::arch::kernel_address_space();
+        let any_user = segs
+            .iter()
+            .any(|&va| (va as u64) < user::USER_PROBE_ADDRESS);
+        let all_user = segs
+            .iter()
+            .all(|&va| (va as u64) < user::USER_PROBE_ADDRESS);
+        if access_mode != KERNEL_MODE && !all_user {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        if in_user_process && any_user && !all_user {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let is_user_range = in_user_process && all_user && !segs.is_empty();
+        if is_user_range {
+            (*mdl).Process = crate::ps::process::PsGetCurrentProcess();
+        }
+        for (i, &seg_va) in segs.iter().enumerate() {
+            let va = seg_va as u64;
+            if is_user_range {
+                if va >= user::USER_PROBE_ADDRESS {
+                    unlock_locked_pages(mdl, i, true);
+                    return Err(STATUS_ACCESS_VIOLATION);
+                }
+                match mm::vm::probe_and_lock_user_page(va, operation != IO_READ_ACCESS) {
+                    Ok(pa) => {
+                        pfns(mdl).add(i).write(pa / PAGE_SIZE as u64);
+                        continue;
+                    }
+                    Err(status) => {
+                        unlock_locked_pages(mdl, i, true);
+                        return Err(status);
+                    }
+                }
+            }
+            if mm::cache::is_cache_va(va) {
                 match mm::cache::lock_page(va) {
                     Ok(frame) => {
                         pfns(mdl).add(i).write(frame);

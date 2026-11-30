@@ -814,3 +814,65 @@ pub unsafe extern "C" fn IoSetFsZeroingOffsetRequired(irp: *mut IRP) -> NTSTATUS
     }
     STATUS_SUCCESS
 }
+
+/// `IoSetFsTrackOffsetState`: attach or update the filesystem offset-tracking
+/// extension (`IRP_EXTENSION_FS_TRACK_OFFSET`) on `irp`, recording `context`
+/// and `callback` in `IOP_IRP_EXTENSION.Parameters[0..2]`.
+///
+/// # Safety
+/// `irp` is a live IRP owned by the caller.
+pub unsafe extern "C" fn IoSetFsTrackOffsetState(
+    irp: *mut IRP,
+    context: *mut c_void,
+    callback: *mut c_void,
+) -> NTSTATUS {
+    if irp.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let Some(Place::Block(ext)) = allocate(irp, IRP_EXTENSION_FS_TRACK_OFFSET) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        (&raw mut (*ext).Parameters[0]).write(context.addr() as u64);
+        (&raw mut (*ext).Parameters[1]).write(callback.addr() as u64);
+    }
+    STATUS_SUCCESS
+}
+
+/// `IoClearFsTrackOffsetState`: remove the filesystem offset-tracking
+/// extension from `irp`, or return `STATUS_NOT_FOUND` if absent.
+///
+/// # Safety
+/// `irp` is a live IRP owned by the caller.
+pub unsafe extern "C" fn IoClearFsTrackOffsetState(irp: *mut IRP) -> NTSTATUS {
+    if irp.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        if !has(irp, IRP_EXTENSION_FS_TRACK_OFFSET) {
+            return STATUS_NOT_FOUND;
+        }
+        release(irp, Some(IRP_EXTENSION_FS_TRACK_OFFSET), false);
+    }
+    STATUS_SUCCESS
+}
+
+/// `IoIrpHasFsTrackOffsetExtensionType`: return `1` if `irp` carries an
+/// `IRP_EXTENSION_FS_TRACK_OFFSET` extension, else `0`.
+///
+/// # Safety
+/// `irp` is null or a live IRP.
+pub unsafe extern "C" fn IoIrpHasFsTrackOffsetExtensionType(irp: *const IRP) -> u8 {
+    if irp.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract; `has` only reads `irp`.
+    u8::from(unsafe { has(irp.cast_mut(), IRP_EXTENSION_FS_TRACK_OFFSET) })
+}
+
+/// [`IoTransferActivityId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iotransferactivityid):
+/// log an ETW activity-ID transfer event between two activity IDs. When I/O
+/// activity tracing is disabled (as on NK), this is a no-op.
+pub extern "C" fn IoTransferActivityId(_dest: *const GUID, _src: *const GUID) {}

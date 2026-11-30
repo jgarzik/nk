@@ -1,0 +1,342 @@
+//! File-system EOF locks (`FsRtl*EofLock`, `FsRtlGetIoAtEof`) and FCB header
+//! mutex helpers (`FsRtl*HeaderMutex`), matching Windows 10 `ntoskrnl.exe` ABI
+//! used by `ntfs.sys`.
+//!
+//! Layout of `EOF_LOCK` (`0x28` bytes, verified against `ntoskrnl.exe`
+//! `FsRtlInitializeEofLock` / `FsRtlGetIoAtEof` / `FsRtlAcquireHeaderMutex`):
+//! - `+0x00`: `owner_thread: *mut c_void` (current `KTHREAD*` holding EOF lock, or null)
+//! - `+0x08`: `wait_list: LIST_ENTRY` (circular doubly-linked list of stack-owned waiters)
+//! - `+0x18`: `header: *mut FSRTL_ADVANCED_FCB_HEADER` (`FastMutex` at `+0x30`)
+//! - `+0x20`: `flags: u32`, `+0x24`: `pad: u16`, `+0x26`: `recursion_count: u16`
+
+#![allow(non_snake_case)]
+
+use crate::ke::mutex::{ExAcquireFastMutex, ExReleaseFastMutex, ExTryToAcquireFastMutex};
+use crate::ke::wait;
+use crate::ps::KeGetCurrentThread;
+use core::ffi::c_void;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicI32, Ordering};
+use nk_ntabi::fsrtl::FSRTL_ADVANCED_FCB_HEADER;
+use nk_ntabi::ke::{FAST_MUTEX, KEVENT, LIST_ENTRY};
+use nk_ntabi::status::{NTSTATUS, STATUS_SUCCESS};
+
+/// Windows 10 `FSRTL_EOF_LOCK` (`0x28` bytes).
+#[repr(C)]
+pub struct FsRtlEofLock {
+    pub owner_thread: *mut c_void,
+    pub wait_list: LIST_ENTRY,
+    pub header: *mut FSRTL_ADVANCED_FCB_HEADER,
+    pub flags: u32,
+    pub reserved: u16,
+    pub recursion_count: u16,
+}
+
+const _: () = assert!(size_of::<FsRtlEofLock>() == 0x28);
+
+/// Stack-allocated wait node linked into `FsRtlEofLock::wait_list`.
+#[repr(C)]
+struct EofWaiter {
+    entry: LIST_ENTRY,
+    event: KEVENT,
+}
+
+/// Atomically increment optional driver counter if non-null.
+///
+/// # Safety
+/// `counter` is null or a valid 4-byte-aligned `i32` pointer.
+#[inline]
+unsafe fn inc_optional(counter: *mut i32) {
+    if !counter.is_null() {
+        // SAFETY: caller-supplied 4-byte aligned counter (e.g. NTFS SCB stats).
+        unsafe { AtomicI32::from_ptr(counter).fetch_add(1, Ordering::Relaxed) };
+    }
+}
+
+/// Return the owning FCB header's `FastMutex` pointer (or null).
+///
+/// # Safety
+/// `eof` is a valid initialized `FsRtlEofLock`.
+#[inline]
+unsafe fn header_mutex(eof: *const FsRtlEofLock) -> *mut FAST_MUTEX {
+    // SAFETY: `eof` was initialized by `FsRtlInitializeEofLock` with a live FCB header.
+    unsafe {
+        let hdr = (*eof).header;
+        if hdr.is_null() {
+            core::ptr::null_mut()
+        } else {
+            (*hdr).FastMutex
+        }
+    }
+}
+
+/// `FsRtlInitializeEofLock`: initialize an embedded `FSRTL_EOF_LOCK` and bind
+/// it to `header`.
+///
+/// # Safety
+/// `eof` is writable (`0x28` bytes); `header` is the owning advanced FCB header.
+pub unsafe extern "C" fn FsRtlInitializeEofLock(
+    eof: *mut FsRtlEofLock,
+    header: *mut FSRTL_ADVANCED_FCB_HEADER,
+) {
+    if eof.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        (*eof).owner_thread = core::ptr::null_mut();
+        let head = &raw mut (*eof).wait_list;
+        (*head).Flink = head;
+        (*head).Blink = head;
+        (*eof).header = header;
+        (*eof).flags = 0;
+        (*eof).reserved = 0;
+        (*eof).recursion_count = 0;
+    }
+}
+
+/// `FsRtlAcquireHeaderMutex`: acquire `eof->header->FastMutex` and optionally
+/// increment `*counter`.
+///
+/// # Safety
+/// `eof` is an initialized `FsRtlEofLock` with a valid `FastMutex`.
+pub unsafe extern "C" fn FsRtlAcquireHeaderMutex(eof: *mut FsRtlEofLock, counter: *mut i32) {
+    if eof.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    let fm = unsafe { header_mutex(eof) };
+    if !fm.is_null() {
+        // SAFETY: valid `FAST_MUTEX`.
+        unsafe { ExAcquireFastMutex(fm) };
+        // SAFETY: optional counter.
+        unsafe { inc_optional(counter) };
+    }
+}
+
+/// `FsRtlTryToAcquireHeaderMutex`: try to acquire `eof->header->FastMutex`
+/// without blocking; returns `1` if acquired, `0` otherwise.
+///
+/// # Safety
+/// `eof` is an initialized `FsRtlEofLock` with a valid `FastMutex`.
+pub unsafe extern "C" fn FsRtlTryToAcquireHeaderMutex(
+    eof: *mut FsRtlEofLock,
+    counter: *mut i32,
+) -> u8 {
+    if eof.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    let fm = unsafe { header_mutex(eof) };
+    if fm.is_null() {
+        return 0;
+    }
+    // SAFETY: valid `FAST_MUTEX`.
+    let got = unsafe { ExTryToAcquireFastMutex(fm) };
+    if got != 0 {
+        // SAFETY: optional counter.
+        unsafe { inc_optional(counter) };
+    }
+    got
+}
+
+/// `FsRtlReleaseHeaderMutex`: release `eof->header->FastMutex` and optionally
+/// increment `*counter`.
+///
+/// # Safety
+/// Current thread holds `eof->header->FastMutex`.
+pub unsafe extern "C" fn FsRtlReleaseHeaderMutex(eof: *mut FsRtlEofLock, counter: *mut i32) {
+    if eof.is_null() {
+        return;
+    }
+    // SAFETY: optional counter.
+    unsafe { inc_optional(counter) };
+    // SAFETY: per caller contract.
+    let fm = unsafe { header_mutex(eof) };
+    if !fm.is_null() {
+        // SAFETY: current thread holds `fm`.
+        unsafe { ExReleaseFastMutex(fm) };
+    }
+}
+
+/// Internal helper: acquire EOF ownership while caller ALREADY holds `fm`.
+/// Temporarily drops and re-acquires `fm` if another thread holds `eof`.
+///
+/// # Safety
+/// `eof` is initialized, `fm` is held by the current thread, IRQL <= `APC_LEVEL`.
+unsafe fn acquire_eof_under_mutex(eof: *mut FsRtlEofLock, fm: *mut FAST_MUTEX) {
+    let me = KeGetCurrentThread();
+    loop {
+        // SAFETY: holding `fm`.
+        let owner = unsafe { (*eof).owner_thread };
+        if owner.is_null() {
+            // SAFETY: holding `fm`.
+            unsafe {
+                (*eof).owner_thread = me;
+                (*eof).recursion_count = 1;
+            }
+            return;
+        }
+        if owner == me {
+            // SAFETY: holding `fm`.
+            unsafe {
+                (*eof).recursion_count = (*eof).recursion_count.saturating_add(1);
+            }
+            return;
+        }
+        // Enqueue a stack waiter on `eof->wait_list`, drop `fm`, wait, and retry.
+        let mut waiter = MaybeUninit::<EofWaiter>::zeroed();
+        let wptr = waiter.as_mut_ptr();
+        // SAFETY: stack-owned `EofWaiter` stays alive until signalled and unlinked.
+        unsafe {
+            wait::KeInitializeEvent(&raw mut (*wptr).event, 0, 0);
+            let head = &raw mut (*eof).wait_list;
+            let blink = (*head).Blink;
+            (*wptr).entry.Flink = head;
+            (*wptr).entry.Blink = blink;
+            (*blink).Flink = &raw mut (*wptr).entry;
+            (*head).Blink = &raw mut (*wptr).entry;
+            ExReleaseFastMutex(fm);
+            wait::KeWaitForSingleObject(
+                (&raw mut (*wptr).event).cast(),
+                0,
+                0,
+                0,
+                core::ptr::null(),
+            );
+            ExAcquireFastMutex(fm);
+        }
+    }
+}
+
+/// `FsRtlAcquireEofLock`: acquire exclusive EOF ownership on `eof`.
+///
+/// # Safety
+/// `eof` is an initialized `FsRtlEofLock`; IRQL <= `APC_LEVEL`.
+pub unsafe extern "C" fn FsRtlAcquireEofLock(eof: *mut FsRtlEofLock, counter: *mut i32) {
+    if eof.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    let fm = unsafe { header_mutex(eof) };
+    if fm.is_null() {
+        return;
+    }
+    // SAFETY: valid `FAST_MUTEX`.
+    unsafe {
+        ExAcquireFastMutex(fm);
+        acquire_eof_under_mutex(eof, fm);
+        inc_optional(counter);
+        ExReleaseFastMutex(fm);
+    }
+}
+
+/// `FsRtlReleaseEofLock`: release one recursion level of EOF ownership on `eof`,
+/// waking the next waiter (if any) when recursion reaches zero.
+///
+/// # Safety
+/// Current thread holds `eof`.
+pub unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, counter: *mut i32) {
+    if eof.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    let fm = unsafe { header_mutex(eof) };
+    if fm.is_null() {
+        return;
+    }
+    let mut wake_event: *mut KEVENT = core::ptr::null_mut();
+    // SAFETY: valid `FAST_MUTEX`.
+    unsafe {
+        ExAcquireFastMutex(fm);
+        inc_optional(counter);
+        if (*eof).recursion_count > 1 {
+            (*eof).recursion_count -= 1;
+        } else {
+            (*eof).recursion_count = 0;
+            (*eof).owner_thread = core::ptr::null_mut();
+            let head = &raw mut (*eof).wait_list;
+            let first = (*head).Flink;
+            if !first.is_null() && first != head {
+                let next = (*first).Flink;
+                (*head).Flink = next;
+                (*next).Blink = head;
+                (*first).Flink = first;
+                (*first).Blink = first;
+                let wptr = first.cast::<EofWaiter>();
+                wake_event = &raw mut (*wptr).event;
+            }
+        }
+        ExReleaseFastMutex(fm);
+    }
+    if !wake_event.is_null() {
+        // SAFETY: unlinked waiter is still waiting on its stack `KEVENT`.
+        unsafe { wait::KeSetEvent(wake_event, 1, 0) };
+    }
+}
+
+/// `FsRtlGetIoAtEof`: check whether I/O at `[starting_offset, starting_offset + length)`
+/// requires EOF serialization; acquires `eof` if needed and sets `*acquired = 1`
+/// (or `0` if EOF lock was not acquired).
+///
+/// # Safety
+/// `eof` is initialized (and caller holds `eof->header->FastMutex`, matching
+/// `ntoskrnl.exe` `FsRtlGetIoAtEof`); `acquired` is writable.
+pub unsafe extern "C" fn FsRtlGetIoAtEof(
+    eof: *mut FsRtlEofLock,
+    counter: *mut i32,
+    starting_offset: i64,
+    length: u64,
+    wait_flag: u8,
+    acquired: *mut u8,
+) -> NTSTATUS {
+    if eof.is_null() || acquired.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let me = KeGetCurrentThread();
+    // SAFETY: caller holds `eof->header->FastMutex` per `FsRtlGetIoAtEof` contract.
+    unsafe {
+        let owner = (*eof).owner_thread;
+        if owner == me {
+            (*eof).recursion_count = (*eof).recursion_count.saturating_add(1);
+            acquired.write(1);
+            return STATUS_SUCCESS;
+        }
+        let end_off = if starting_offset < 0 {
+            starting_offset
+        } else {
+            starting_offset.saturating_add(i64::try_from(length).unwrap_or(i64::MAX))
+        };
+        let hdr = (*eof).header;
+        let vdl = if hdr.is_null() {
+            0
+        } else {
+            (*hdr).Common.ValidDataLength
+        };
+        if owner.is_null() {
+            // Fast path: uncontended EOF lock — take it immediately.
+            (*eof).owner_thread = me;
+            (*eof).recursion_count = 1;
+            acquired.write(1);
+            return STATUS_SUCCESS;
+        }
+        // Contended: if I/O stays strictly within existing ValidDataLength, no EOF lock needed.
+        if starting_offset >= 0 && end_off <= vdl {
+            acquired.write(0);
+            return STATUS_SUCCESS;
+        }
+        if wait_flag == 0 {
+            acquired.write(0);
+            return STATUS_SUCCESS;
+        }
+        let fm = header_mutex(eof);
+        if !fm.is_null() {
+            acquire_eof_under_mutex(eof, fm);
+            inc_optional(counter);
+            acquired.write(1);
+        } else {
+            acquired.write(0);
+        }
+    }
+    STATUS_SUCCESS
+}

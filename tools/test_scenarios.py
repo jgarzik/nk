@@ -8,6 +8,7 @@ from pathlib import Path
 import boot_test
 import datadisk
 import fatdisk
+import ntfsdisk
 import mkesp
 
 TOOLS = Path(__file__).resolve().parent
@@ -74,9 +75,12 @@ class Scenarios(unittest.TestCase):
                     self.assertTrue(mkesp.registry_file(name).exists(), name)
                 if "disk_image" in sc:
                     self.assertIn(sc.get("disk"), ("ahci", "nvme"))
-                    self.assertNotIn("disk_size", sc, "a FAT disk has its own size")
-                    self.assertIn(sc["disk_image"], fatdisk.LAYOUTS)
-                    self.assertIn(sc["disk_expect"], fatdisk.CHECKS)
+                    self.assertNotIn("disk_size", sc, "a formatted disk has its own size")
+                    if sc["disk_image"] in ntfsdisk.LAYOUTS:
+                        self.assertIn(sc["disk_expect"], ntfsdisk.CHECKS)
+                    else:
+                        self.assertIn(sc["disk_image"], fatdisk.LAYOUTS)
+                        self.assertIn(sc["disk_expect"], fatdisk.CHECKS)
                 elif "disk" in sc:
                     self.assertIn(sc["disk"], ("ahci", "nvme"))
                     self.assertIn(sc["disk_expect"], datadisk.CHECKS)

@@ -20,9 +20,11 @@ use crate::mm::pool;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use nk_fsrtl::mcb::{self, Pair};
-use nk_ntabi::fsrtl::LARGE_MCB;
+use nk_ntabi::fsrtl::{BASE_MCB, LARGE_MCB};
 use nk_ntabi::ke::FAST_MUTEX;
-use nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+use nk_ntabi::status::{
+    NTSTATUS, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+};
 
 /// The pool tag of the pair array.
 const TAG_PAIRS: u32 = u32::from_le_bytes(*b"FSim");
@@ -33,42 +35,44 @@ const FIRST_PAIRS: u32 = 15;
 /// `BASE_MCB.Flags`: raise when memory runs out, as a large MCB does.
 const RAISE_ON_FAILURE: u16 = 1;
 
-/// The control block's pairs.
+/// Read a `BASE_MCB`'s pairs without taking any lock.
 ///
 /// # Safety
-/// `mcb` is an initialised large MCB whose mutex the caller holds.
-unsafe fn read(mcb: *const LARGE_MCB) -> Vec<Pair> {
+/// `base` is an initialized `BASE_MCB` synchronized by its caller.
+unsafe fn read_base(base: *const BASE_MCB) -> Vec<Pair> {
     // SAFETY: per the contract; the array holds `PairCount` pairs.
     unsafe {
-        let base = &raw const (*mcb).BaseMcb;
+        let count = (*base).PairCount as usize;
         let pairs = (*base).Mapping.cast::<Pair>();
-        (0..(*base).PairCount as usize)
-            .map(|i| pairs.add(i).read())
-            .collect()
+        if count == 0 || pairs.is_null() {
+            return Vec::new();
+        }
+        (0..count).map(|i| pairs.add(i).read()).collect()
     }
 }
 
-/// Make `pairs` the control block's, growing its array if they do not
-/// fit. False if there was no memory for that, the control block
-/// unchanged.
+/// Replace `base`'s pairs, growing its pool array if needed. Returns `false` on OOM.
 ///
 /// # Safety
-/// As [`read`].
-unsafe fn write(mcb: *mut LARGE_MCB, pairs: &[Pair]) -> bool {
-    // SAFETY: per the contract; the array is the pool block this module
-    // allocated for it, `MaximumPairCount` pairs long.
+/// `base` is an initialized `BASE_MCB` synchronized by its caller.
+unsafe fn write_base(base: *mut BASE_MCB, pairs: &[Pair]) -> bool {
+    // SAFETY: per the contract; the array is a pool block `MaximumPairCount` pairs long.
     unsafe {
-        let base = &raw mut (*mcb).BaseMcb;
         let mut room = (*base).MaximumPairCount;
-        if pairs.len() > room as usize {
+        if pairs.len() > room as usize || (*base).Mapping.is_null() {
+            if room == 0 {
+                room = FIRST_PAIRS;
+            }
             while (room as usize) < pairs.len() {
-                room *= 2;
+                room = room.saturating_mul(2);
             }
             let array = pool::alloc(room as usize * size_of::<Pair>(), TAG_PAIRS);
             if array.is_null() {
                 return false;
             }
-            let _ = pool::free((*base).Mapping.cast());
+            if !(*base).Mapping.is_null() {
+                let _ = pool::free((*base).Mapping.cast());
+            }
             (*base).Mapping = array.cast();
             (*base).MaximumPairCount = room;
         }
@@ -79,6 +83,26 @@ unsafe fn write(mcb: *mut LARGE_MCB, pairs: &[Pair]) -> bool {
         (*base).PairCount = pairs.len() as u32;
     }
     true
+}
+
+/// The control block's pairs.
+///
+/// # Safety
+/// `mcb` is an initialised large MCB whose mutex the caller holds.
+unsafe fn read(mcb: *const LARGE_MCB) -> Vec<Pair> {
+    // SAFETY: per the contract.
+    unsafe { read_base(&raw const (*mcb).BaseMcb) }
+}
+
+/// Make `pairs` the control block's, growing its array if they do not
+/// fit. False if there was no memory for that, the control block
+/// unchanged.
+///
+/// # Safety
+/// As [`read`].
+unsafe fn write(mcb: *mut LARGE_MCB, pairs: &[Pair]) -> bool {
+    // SAFETY: per the contract.
+    unsafe { write_base(&raw mut (*mcb).BaseMcb, pairs) }
 }
 
 /// Run `f` on the control block's pairs with its mutex held.
@@ -376,4 +400,284 @@ pub unsafe extern "C" fn FsRtlGetNextLargeMcbEntry(
 pub unsafe extern "C" fn FsRtlNumberOfRunsInLargeMcb(mcb: *mut LARGE_MCB) -> u32 {
     // SAFETY: per the contract.
     unsafe { locked(mcb, |pairs| pairs.len() as u32) }
+}
+
+// ---- BASE_MCB (caller-synchronized mapping control blocks) --------------
+
+/// [`FsRtlInitializeBaseMcbEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinitializebasemcbex):
+/// initialize an unsynchronized `BASE_MCB` with initial pair storage; returns `1` on success.
+///
+/// # Safety
+/// `mcb` is a writable `BASE_MCB`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlInitializeBaseMcbEx(
+    mcb: *mut BASE_MCB,
+    pool_type: u32,
+    flags: u16,
+) -> u8 {
+    if mcb.is_null() {
+        return 0;
+    }
+    let array = pool::alloc(FIRST_PAIRS as usize * size_of::<Pair>(), TAG_PAIRS);
+    if array.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract; `array` is a fresh pool block.
+    unsafe {
+        (*mcb).MaximumPairCount = FIRST_PAIRS;
+        (*mcb).PairCount = 0;
+        (*mcb).PoolType = pool_type as u16;
+        (*mcb).Flags = flags;
+        (*mcb).Mapping = array.cast();
+    }
+    1
+}
+
+/// [`FsRtlInitializeBaseMcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinitializebasemcb).
+///
+/// # Safety
+/// `mcb` is a writable `BASE_MCB`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlInitializeBaseMcb(mcb: *mut BASE_MCB, pool_type: u32) {
+    // SAFETY: per caller contract.
+    let _ = unsafe { FsRtlInitializeBaseMcbEx(mcb, pool_type, 0) };
+}
+
+/// [`FsRtlUninitializeBaseMcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtluninitializebasemcb).
+///
+/// # Safety
+/// `mcb` is an initialized `BASE_MCB` with no concurrent users.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlUninitializeBaseMcb(mcb: *mut BASE_MCB) {
+    if mcb.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        if !(*mcb).Mapping.is_null() {
+            let _ = pool::free((*mcb).Mapping.cast());
+            (*mcb).Mapping = core::ptr::null_mut();
+        }
+        (*mcb).PairCount = 0;
+        (*mcb).MaximumPairCount = 0;
+    }
+}
+
+/// [`FsRtlResetBaseMcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlresetbasemcb).
+///
+/// # Safety
+/// `mcb` is an initialized `BASE_MCB`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlResetBaseMcb(mcb: *mut BASE_MCB) {
+    if !mcb.is_null() {
+        // SAFETY: per caller contract.
+        unsafe { (*mcb).PairCount = 0 };
+    }
+}
+
+/// [`FsRtlAddBaseMcbEntryEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtladdbasemcbentryex):
+/// map `count` VBNs starting at `vbn` to `lbn`, returning an `NTSTATUS`.
+///
+/// # Safety
+/// `mcb` is an initialized `BASE_MCB`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlAddBaseMcbEntryEx(
+    mcb: *mut BASE_MCB,
+    vbn: i64,
+    lbn: i64,
+    count: i64,
+) -> NTSTATUS {
+    if mcb.is_null() || vbn < 0 || lbn < 0 || count <= 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let pairs = read_base(mcb);
+        let Some(new) = mcb::add(&pairs, vbn as u32, lbn as u32, count as u32) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if write_base(mcb, &new) {
+            STATUS_SUCCESS
+        } else {
+            STATUS_INSUFFICIENT_RESOURCES
+        }
+    }
+}
+
+/// [`FsRtlAddBaseMcbEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtladdbasemcbentry).
+///
+/// # Safety
+/// `mcb` is an initialized `BASE_MCB`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlAddBaseMcbEntry(
+    mcb: *mut BASE_MCB,
+    vbn: i64,
+    lbn: i64,
+    count: i64,
+) -> u8 {
+    // SAFETY: per caller contract.
+    u8::from(unsafe { FsRtlAddBaseMcbEntryEx(mcb, vbn, lbn, count) } >= 0)
+}
+
+/// [`FsRtlRemoveBaseMcbEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlremovebasemcbentry).
+///
+/// # Safety
+/// `mcb` is an initialized `BASE_MCB`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlRemoveBaseMcbEntry(mcb: *mut BASE_MCB, vbn: i64, count: i64) -> u8 {
+    if mcb.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let pairs = read_base(mcb);
+        let new = mcb::remove(&pairs, vbn as u32, count as u32);
+        u8::from(write_base(mcb, &new))
+    }
+}
+
+/// [`FsRtlTruncateBaseMcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtltruncatebasemcb).
+///
+/// # Safety
+/// `mcb` is an initialized `BASE_MCB`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlTruncateBaseMcb(mcb: *mut BASE_MCB, vbn: i64) {
+    if mcb.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let pairs = read_base(mcb);
+        let new = mcb::truncate(&pairs, vbn as u32);
+        let _ = write_base(mcb, &new);
+    }
+}
+
+/// [`FsRtlLookupBaseMcbEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtllookupbasemcbentry).
+///
+/// # Safety
+/// `mcb` is an initialized `BASE_MCB`; output pointers are null or writable.
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub unsafe extern "C" fn FsRtlLookupBaseMcbEntry(
+    mcb: *mut BASE_MCB,
+    vbn: i64,
+    lbn: *mut i64,
+    count_from_lbn: *mut i64,
+    starting_lbn: *mut i64,
+    count_from_starting_lbn: *mut i64,
+    index: *mut u32,
+) -> u8 {
+    if mcb.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let pairs = read_base(mcb);
+        let Some(found) = mcb::lookup(&pairs, vbn as u32) else {
+            return 0;
+        };
+        put(lbn, found.lbn);
+        put(count_from_lbn, Some(found.count_from_lbn));
+        put(starting_lbn, found.starting_lbn);
+        put(count_from_starting_lbn, Some(found.count_from_starting_lbn));
+        if !index.is_null() {
+            index.write_unaligned(found.index);
+        }
+        1
+    }
+}
+
+/// [`FsRtlLookupLastBaseMcbEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtllookuplastbasemcbentry).
+///
+/// # Safety
+/// `mcb` is an initialized `BASE_MCB`; output pointers are null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlLookupLastBaseMcbEntry(
+    mcb: *mut BASE_MCB,
+    vbn: *mut i64,
+    lbn: *mut i64,
+) -> u8 {
+    if mcb.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let pairs = read_base(mcb);
+        let Some((last, at, _)) = mcb::last(&pairs) else {
+            return 0;
+        };
+        put(vbn, Some(last));
+        put(lbn, at);
+        1
+    }
+}
+
+/// [`FsRtlLookupLastBaseMcbEntryAndIndex`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtllookuplastbasemcbentryandindex).
+///
+/// # Safety
+/// `mcb` is an initialized `BASE_MCB`; output pointers are writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlLookupLastBaseMcbEntryAndIndex(
+    mcb: *mut BASE_MCB,
+    vbn: *mut i64,
+    lbn: *mut i64,
+    index: *mut u32,
+) -> u8 {
+    if mcb.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let pairs = read_base(mcb);
+        let Some((last, at, run)) = mcb::last(&pairs) else {
+            return 0;
+        };
+        put(vbn, Some(last));
+        put(lbn, at);
+        if !index.is_null() {
+            index.write_unaligned(run);
+        }
+        1
+    }
+}
+
+/// [`FsRtlGetNextBaseMcbEntry`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlgetnextbasemcbentry).
+///
+/// # Safety
+/// `mcb` is an initialized `BASE_MCB`; output pointers are null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlGetNextBaseMcbEntry(
+    mcb: *mut BASE_MCB,
+    index: u32,
+    vbn: *mut i64,
+    lbn: *mut i64,
+    count: *mut i64,
+) -> u8 {
+    if mcb.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let pairs = read_base(mcb);
+        let Some((start, at, length)) = mcb::run(&pairs, index) else {
+            return 0;
+        };
+        put(vbn, Some(start));
+        put(lbn, at);
+        put(count, Some(length));
+        1
+    }
+}
+
+/// [`FsRtlNumberOfRunsInBaseMcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlnumberofrunsinbasemcb).
+///
+/// # Safety
+/// `mcb` is an initialized `BASE_MCB`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlNumberOfRunsInBaseMcb(mcb: *mut BASE_MCB) -> u32 {
+    if mcb.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    unsafe { (*mcb).PairCount }
 }

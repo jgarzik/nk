@@ -192,3 +192,80 @@ pub unsafe extern "C" fn FsRtlBalanceReads(device: *mut DEVICE_OBJECT) -> NTSTAT
     // SAFETY: per the contract.
     unsafe { io_control(device, FT_BALANCED_READ_MODE, 0, &[], 0).0 }
 }
+
+/// `IOCTL_STORAGE_QUERY_PROPERTY`.
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+/// `SSINFO_FLAGS_ALIGNED_DEVICE | SSINFO_FLAGS_PARTITION_ALIGNED_ON_DEVICE`.
+const SSINFO_FLAGS_ALIGNED: u32 = 0x0000_0003;
+
+/// Windows `FILE_FS_SECTOR_SIZE_INFORMATION` (28 bytes).
+#[repr(C)]
+pub struct FileFsSectorSizeInformation {
+    pub logical_bytes_per_sector: u32,
+    pub physical_bytes_per_sector_for_atomicity: u32,
+    pub physical_bytes_per_sector_for_performance: u32,
+    pub fs_effective_physical_bytes_per_sector_for_atomicity: u32,
+    pub flags: u32,
+    pub byte_offset_for_sector_alignment: u32,
+    pub byte_offset_for_partition_alignment: u32,
+}
+
+/// [`FsRtlGetSectorSizeInformation`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlgetsectorsizeinformation):
+/// query logical/physical sector geometry for `device` via
+/// `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageAccessAlignmentProperty`), falling
+/// back to `device->SectorSize` (or 512) if the storage stack does not report
+/// alignment descriptors.
+///
+/// # Safety
+/// `device` is a live device object; `sector_size_info` is writable (28 bytes).
+pub unsafe extern "C" fn FsRtlGetSectorSizeInformation(
+    device: *mut DEVICE_OBJECT,
+    sector_size_info: *mut FileFsSectorSizeInformation,
+) -> NTSTATUS {
+    if device.is_null() || sector_size_info.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // `STORAGE_PROPERTY_QUERY` { PropertyId = StorageAccessAlignmentProperty (6),
+    // QueryType = PropertyStandardQuery (0), AdditionalParameters = 0 }.
+    let mut query = [0u8; 12];
+    query[0..4].copy_from_slice(&6u32.to_le_bytes());
+    // SAFETY: per caller contract.
+    let (st, ans) = unsafe { io_control(device, IOCTL_STORAGE_QUERY_PROPERTY, 0, &query, 28) };
+    let info = if nt_success(st) && ans.len() >= 28 {
+        // `STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR` layout (28 bytes):
+        // +0: Version, +4: Size, +8: BytesPerCacheLine, +12: BytesOffsetForCacheAlignment,
+        // +16: BytesPerLogicalSector, +20: BytesPerPhysicalSector, +24: BytesOffsetForSectorAlignment
+        let logical = u32::from_le_bytes([ans[16], ans[17], ans[18], ans[19]]).max(512);
+        let physical = u32::from_le_bytes([ans[20], ans[21], ans[22], ans[23]]).max(logical);
+        let align_off = u32::from_le_bytes([ans[24], ans[25], ans[26], ans[27]]);
+        FileFsSectorSizeInformation {
+            logical_bytes_per_sector: logical,
+            physical_bytes_per_sector_for_atomicity: physical,
+            physical_bytes_per_sector_for_performance: physical,
+            fs_effective_physical_bytes_per_sector_for_atomicity: physical,
+            flags: if align_off == 0 {
+                SSINFO_FLAGS_ALIGNED
+            } else {
+                0
+            },
+            byte_offset_for_sector_alignment: align_off,
+            byte_offset_for_partition_alignment: 0,
+        }
+    } else {
+        // SAFETY: `device` is a live `DEVICE_OBJECT`.
+        let dev_sector = u32::from(unsafe { (*device).SectorSize });
+        let sector = if dev_sector >= 512 { dev_sector } else { 512 };
+        FileFsSectorSizeInformation {
+            logical_bytes_per_sector: sector,
+            physical_bytes_per_sector_for_atomicity: sector,
+            physical_bytes_per_sector_for_performance: sector,
+            fs_effective_physical_bytes_per_sector_for_atomicity: sector,
+            flags: SSINFO_FLAGS_ALIGNED,
+            byte_offset_for_sector_alignment: 0,
+            byte_offset_for_partition_alignment: 0,
+        }
+    };
+    // SAFETY: per caller contract.
+    unsafe { sector_size_info.write_unaligned(info) };
+    STATUS_SUCCESS
+}

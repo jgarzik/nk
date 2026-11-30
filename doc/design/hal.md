@@ -1,0 +1,68 @@
+# HAL & Platform Mediation (`hal`)
+
+Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
+
+## Purpose & Boundary
+
+In Windows 10 19045, `hal.dll` is a forwarder shell into `ntoskrnl.exe`; NK serves both names from one image (`nkkrnl.exe`). `hal` mediates platform firmware, ACPI tables and fixed hardware registers, AML I/O port sandboxing, HAL dispatch tables (`HalDispatchTable`, `HalPrivateDispatchTable`, and the HAL ACPI table), interrupt-target queries, and UEFI runtime services (`GetVariable`/`SetVariable`, `ResetSystem`).
+
+- **Pure logic (`lib/acpi/`, `lib/hal/`):** ACPI table lookup (`lookup.rs`), FADT PM register-block decoding (`pm_registers.rs`), x86 ACPI device interrupt rules (`nk_hal::x86`).
+- **Kernel glue (`kernel/hal/`, `kernel/ex/firmware.rs`):** `dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`, `firmware.rs`.
+
+---
+
+## Architecture & Flows
+
+### `acpi.sys` & `pci.sys` HAL Handshake
+
+```mermaid
+sequenceDiagram
+    participant HAL as NK HAL (kernel/hal)
+    participant ACPI as acpi.sys (ACPI_HAL\PNP0C08\0)
+    participant PCI as pci.sys
+
+    HAL->>HAL: Boot: report ROOT\ACPI_HAL\0000 -> enumerate ACPI_HAL\PNP0C08\0
+    ACPI->>HAL: HalInitPowerManagement(acpi_table) via HalPrivateDispatchTable
+    HAL-->>ACPI: Returns HAL ACPI table (HalAcpiGetTable, HalAcpiGetAllTables, PM blocks, PCI config)
+    ACPI->>HAL: HalAcpiMachineStateInit(sleep_states) -> returns APIC (x64) / GICv3 (arm64) for _PIC
+    ACPI->>HAL: HalQuerySystemInformation -> AML blocked I/O port list + PCI 0xCF8/0xCFC proxy handler
+    ACPI->>HAL: HalAddInterruptRemapping (FADT SCI placement) & HalGetInterruptTargetInformation
+    PCI->>HAL: HalPciInterfaceRead/WriteConfig, HalGetMessageRoutingInfo, IOMMU query (STATUS_NOT_FOUND)
+```
+
+---
+
+## Key Design Decisions & Invariants
+
+- **Dispatch tables (`kernel/hal/dispatch.rs`):** `HalDispatchTable` and `HalPrivateDispatchTable` match the pinned kernel's versions, sizes, and PDB-checked slot orders. Every unimplemented slot holds a named trap (`Hal[Private]DispatchTable[<slot>]`). Slots are read atomically on each use because bus drivers can hook/replace entries at runtime.
+- **ACPI table & PM register mediation (`kernel/hal/{acpi,pm}.rs`):**
+  - `HalAcpiGetTable` / `HalGetCachedAcpiTable` locate firmware tables by signature (`RSDT`/`XSDT` alias the active root; `DSDT` resolves through the FADT). `HalAcpiGetAllTables` caches the non-root table list once.
+  - `kernel/hal/pm.rs` exposes the FACS and FADT fixed PM register blocks in Windows' slot order (32-bit ports pre-rev 5, extended GAS addresses from rev 5+, none on hardware-reduced platforms).
+  - `HalQuerySystemInformation` supplies `acpi.sys` with the x86-64 AML-protected port list (PIC, PIT, RTC, DMA controllers) plus a HAL proxy routine intercepting AML accesses to PCI `0xCF8`/`0xCFC` so AML goes safely through NK's locked PCI config path (arm64 returns an empty port list).
+- **Interrupt & processor identity queries (`kernel/hal/{target,query}.rs`):**
+  - `HalGetInterruptTargetInformation`, `HalGetProcessorIdByNtNumber`, `HalConvertDeviceIdtToIrql`, and `HalGetMessageRoutingInfo` expose physical-destination APIC IDs (x86-64) or 32-bit `MPIDR` affinities (arm64) and direct unremapped MSI routing.
+  - Secondary interrupt controllers (e.g., GPIO behind another IRQ) are absent: `HalIsInterruptTypeSecondary` returns false and secondary-interrupt queries return Windows' absent failure status.
+  - `HalGetMemoryCachingRequirements` reports an empty firmware caching table.
+- **UEFI runtime & firmware variables (`kernel/hal/firmware.rs`, `kernel/ex/firmware.rs`):**
+  - All UEFI runtime calls (`ResetSystem`, `GetTime`, `GetVariable`, `SetVariable`) run through `hal::firmware_call`, temporarily switching to the System address space where UEFI runtime regions are identity-mapped ([BOOT.md](../BOOT.md)).
+  - `ExGetFirmwareEnvironmentVariable` / `NtQuerySystemEnvironmentValueEx` validate alignment, privileges (`SeSystemEnvironmentPrivilege`), and forward to UEFI runtime variables. `ZwSetSystemInformation(75)` records ACPI firmware-table providers (`acpi.sys`).
+- **Boot-visible HAL/KD variables (`kernel/kd/variables.rs`):** `Mm64BitPhysicalAddress = true`, `InitSafeBootMode = 0`, `KdDebuggerEnabled = false`, `KdDebuggerNotPresent = true`, and `KdComPortInUse` publishes NK's serial console port so `acpi.sys` and `serial.sys` never claim COM1.
+
+---
+
+## Departures from Windows & Limits
+
+| Area | NK Behavior vs. Windows 10 |
+| --- | --- |
+| ACPI table copies | `HalAcpiGetTable` / `HalAcpiGetAllTables` hand back pointers to the firmware tables directly rather than pool copies. |
+| Sleep state registration | `HalAcpiMachineStateInit` returns the `_PIC` model without registering sleep handlers (NK stays in S0 and powers off via UEFI `ResetSystem`). |
+| PCI-config-space PM blocks | Not supported (I/O port and MMIO FADT register blocks only). |
+| `ACPI_HAL\PNP0C08\0` interfaces | Hands out none of the 3 bus/CMOS/DMA-coherency interfaces Windows' HAL exposes; arm64 ACPI PDO has no hardcoded interrupt rule yet. |
+| arm64 `MPIDR` > 32 bits | Bugchecks if an arm64 processor affinity exceeds 32 bits (no arm64 Windows kernel to verify encoding). |
+
+---
+
+## Pointers
+
+- Pure logic: `lib/acpi/`, `lib/hal/`, `lib/ntabi/hal.rs`
+- Kernel implementation: `kernel/hal/` (`dispatch.rs`, `acpi.rs`, `pm.rs`, `bus.rs`, `sysinfo.rs`, `target.rs`, `query.rs`, `platform.rs`), `kernel/ex/firmware.rs`

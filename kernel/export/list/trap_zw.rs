@@ -1,10 +1,7 @@
-//! Routines Microsoft's volume drivers (`partmgr.sys`, `volmgr.sys`,
-//! `mountmgr.sys`) import that NK does not implement: each stops the
-//! system, naming itself, if called. A name leaves this list in the
-//! commit that implements the routine.
+//! Previously trapped `Zw*` KTM exports are now implemented in `kernel/tm/`.
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
-use super::super::{Export, NT, State};
+use super::super::Export;
 
-trap_list!(ZwCreateResourceManager, ZwCreateTransactionManager,);
+pub(in crate::export) static EXPORTS: &[Export] = &[];

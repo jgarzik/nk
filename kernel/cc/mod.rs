@@ -83,6 +83,20 @@ pub struct Pcm {
     pub read_ahead_mask: Cell<u32>,
 }
 
+/// `PFLUSH_TO_LSN` callback registered via [`CcSetLogHandleForFileEx`].
+pub type FlushToLsnCallback = unsafe extern "C" fn(log_handle: *mut core::ffi::c_void, lsn: i64);
+
+/// `PDIRTY_PAGE_ROUTINE` callback passed to [`CcGetDirtyPages`].
+pub type DirtyPageRoutine = unsafe extern "C" fn(
+    file_object: *mut FILE_OBJECT,
+    file_offset: *const i64,
+    length: u32,
+    oldest_lsn: *const i64,
+    newest_lsn: *const i64,
+    context1: *mut core::ffi::c_void,
+    context2: *mut core::ffi::c_void,
+);
+
 /// A shared cache map: one per cached file.
 pub struct Scm {
     // Under MASTER.
@@ -109,6 +123,13 @@ pub struct Scm {
     /// Per-map shutdown drain retry/terminal state, independent of dirty
     /// bits; under [`MASTER`].
     pub(super) drain: Cell<nk_cc::drain::MapDrainState>,
+    /// Optional volume log handle + WAL flush-to-LSN callback (`CcSetLogHandleForFileEx`),
+    /// guarded by [`MASTER`].
+    pub log_handle: Cell<*mut core::ffi::c_void>,
+    pub flush_to_lsn: Cell<Option<FlushToLsnCallback>>,
+    pub query_log_flags: Cell<u32>,
+    /// Parallel flush opt-in (`CcSetParallelFlushFile`).
+    pub parallel_flush: AtomicBool,
     // Set while the map is being created, then fixed until it is
     // deleted.
     pub sop: *mut SECTION_OBJECT_POINTERS,
@@ -284,6 +305,240 @@ pub unsafe fn or_raise<T>(context: *mut Context, r: Result<T, NTSTATUS>) -> T {
 /// would not expect does.
 pub const STATUS_INVALID_USER_BUFFER: NTSTATUS = 0xC000_00E8_u32 as NTSTATUS;
 pub const STATUS_UNEXPECTED_IO_ERROR: NTSTATUS = 0xC000_00E9_u32 as NTSTATUS;
+
+/// `STATUS_CACHE_MANAGER_CALLBACK_NEEDED` (`0xC000A008`).
+const STATUS_CACHE_MANAGER_CALLBACK_NEEDED: NTSTATUS = 0xC000_A008u32 as NTSTATUS;
+
+impl Scm {
+    /// Invoke the stream's registered WAL `FlushToLsn` callback (if any) before
+    /// flushing dirty logged pages up to `lsn` to disk.
+    pub fn flush_log_to_lsn(&self, lsn: i64) {
+        if lsn == 0 {
+            return;
+        }
+        let (lh, cb) = {
+            let _m = MASTER.lock();
+            (self.log_handle.get(), self.flush_to_lsn.get())
+        };
+        if let Some(f) = cb {
+            // SAFETY: file system registered `FlushToLsn` via `CcSetLogHandleForFileEx`;
+            // invoked outside all Cc spinlocks at `PASSIVE_LEVEL`.
+            unsafe { f(lh, lsn) };
+        }
+    }
+}
+
+/// [`CcSetLogHandleForFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccsetloghandleforfileex):
+/// associate a volume log handle and WAL `FlushToLsn` callback with a cached stream.
+///
+/// # Safety
+/// `file` is a cached `FILE_OBJECT`.
+pub unsafe extern "C" fn CcSetLogHandleForFileEx(
+    file: *mut FILE_OBJECT,
+    log_handle: *mut core::ffi::c_void,
+    flush_to_lsn: Option<FlushToLsnCallback>,
+    query_log_flags: u32,
+    _flags: u32,
+) {
+    if file.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    let Some(scm) = (unsafe { scm_of(file).as_ref() }) else {
+        return;
+    };
+    let _m = MASTER.lock();
+    scm.log_handle.set(log_handle);
+    scm.flush_to_lsn.set(flush_to_lsn);
+    scm.query_log_flags.set(query_log_flags);
+}
+
+/// [`CcGetDirtyPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccgetdirtypages):
+/// enumerate every dirty BCB belonging to streams bound to `log_handle`,
+/// invoking `callback` for each and returning the minimum oldest LSN (or 0).
+///
+/// # Safety
+/// `callback` is callable with the 7 `PDIRTY_PAGE_ROUTINE` arguments.
+pub unsafe extern "C" fn CcGetDirtyPages(
+    log_handle: *mut core::ffi::c_void,
+    callback: Option<DirtyPageRoutine>,
+    context1: *mut core::ffi::c_void,
+    context2: *mut core::ffi::c_void,
+) -> i64 {
+    // Snapshot referenced `Scm`s matching `log_handle` under `MASTER` without
+    // allocating from the pool (rank 40) while holding `MASTER` (rank 41).
+    let mut matching: alloc::vec::Vec<*const Scm> = alloc::vec::Vec::new();
+    loop {
+        let needed = {
+            let m = MASTER.lock();
+            let mut count = 0usize;
+            let mut cur = m.head;
+            while !cur.is_null() {
+                // SAFETY: all maps on `MASTER`'s list are live under `MASTER`.
+                let scm = unsafe { &*cur };
+                if (scm.flags() & flag::BEING_DELETED) == 0 && scm.log_handle.get() == log_handle {
+                    count += 1;
+                }
+                cur = scm.next.get();
+            }
+            if count <= matching.capacity() {
+                let mut cur = m.head;
+                while !cur.is_null() {
+                    // SAFETY: all maps on `MASTER`'s list are live under `MASTER`.
+                    let scm = unsafe { &*cur };
+                    if (scm.flags() & flag::BEING_DELETED) == 0
+                        && scm.log_handle.get() == log_handle
+                    {
+                        scm.refs.set(scm.refs.get() + 1);
+                        matching.push(cur.cast_const());
+                    }
+                    cur = scm.next.get();
+                }
+                0
+            } else {
+                count
+            }
+        };
+        if needed == 0 {
+            break;
+        }
+        matching.reserve(needed - matching.len());
+    }
+
+    let mut oldest_overall: i64 = 0;
+    for scm_ptr in matching {
+        // SAFETY: we hold an extra `refs` count on `scm_ptr`.
+        let scm = unsafe { &*scm_ptr };
+        let fo = scm.file_object.get();
+        let dirty_entries: alloc::vec::Vec<(i64, u32, i64, i64)> = scm.with_bcbs(|bcbs, _| {
+            let mut items = alloc::vec::Vec::new();
+            for &bptr in bcbs.iter() {
+                // SAFETY: BCBs on list are live under `bcb_lock`.
+                let b = unsafe { &*bptr };
+                if b.is_dirty() {
+                    let old = b.oldest_lsn.get();
+                    let new = b.newest_lsn.get();
+                    items.push((b.file_offset as i64, b.byte_length, old, new));
+                }
+            }
+            items
+        });
+        for (off, len, old_lsn, new_lsn) in dirty_entries {
+            if old_lsn != 0 && (oldest_overall == 0 || old_lsn < oldest_overall) {
+                oldest_overall = old_lsn;
+            }
+            if let Some(cb) = callback {
+                // SAFETY: caller-supplied `PDIRTY_PAGE_ROUTINE` invoked outside locks.
+                unsafe {
+                    cb(
+                        fo,
+                        &raw const off,
+                        len,
+                        &raw const old_lsn,
+                        &raw const new_lsn,
+                        context1,
+                        context2,
+                    )
+                };
+            }
+        }
+        dereference(scm);
+    }
+    oldest_overall
+}
+
+/// [`CcIsThereDirtyLoggedPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccistheredirtyloggedpages):
+/// report whether any cached stream bound to `log_handle` has dirty pages,
+/// optionally writing the total count to `*number_of_dirty_pages`.
+///
+/// # Safety
+/// `number_of_dirty_pages` is null or writable.
+pub unsafe extern "C" fn CcIsThereDirtyLoggedPages(
+    log_handle: *mut core::ffi::c_void,
+    number_of_dirty_pages: *mut u32,
+) -> u8 {
+    let total: u64 = {
+        let m = MASTER.lock();
+        let _d = DIRTY.lock();
+        let mut sum = 0u64;
+        let mut cur = m.head;
+        while !cur.is_null() {
+            // SAFETY: live under `MASTER`.
+            let scm = unsafe { &*cur };
+            if (scm.flags() & flag::BEING_DELETED) == 0 && scm.log_handle.get() == log_handle {
+                sum = sum.saturating_add(scm.dirty_pages.get());
+            }
+            cur = scm.next.get();
+        }
+        sum
+    };
+    if !number_of_dirty_pages.is_null() {
+        // SAFETY: per caller contract.
+        unsafe { number_of_dirty_pages.write_unaligned(total.min(u64::from(u32::MAX)) as u32) };
+    }
+    u8::from(total > 0)
+}
+
+/// `CcSetLoggedDataThreshold`: set dirty-page threshold for `log_handle` and
+/// schedule a lazy-writer scan if logged dirty pages already exceed it.
+pub extern "C" fn CcSetLoggedDataThreshold(
+    log_handle: *mut core::ffi::c_void,
+    dirty_page_threshold: u32,
+) {
+    let mut dirty_now = 0u32;
+    // SAFETY: local writable out pointer.
+    let _ = unsafe { CcIsThereDirtyLoggedPages(log_handle, &raw mut dirty_now) };
+    if dirty_page_threshold != 0 && dirty_now >= dirty_page_threshold {
+        lazy::schedule_scan();
+    }
+}
+
+/// `CcGetCachedDirtyPageCountForFile`: return dirty page count for `sop`, or
+/// `u32::MAX` (`-1`) if not cached (matches Win10 `ntoskrnl.exe`).
+///
+/// # Safety
+/// `sop` is null or a valid `SECTION_OBJECT_POINTERS`.
+pub unsafe extern "C" fn CcGetCachedDirtyPageCountForFile(
+    sop: *const SECTION_OBJECT_POINTERS,
+) -> u32 {
+    if sop.is_null() {
+        return u32::MAX;
+    }
+    let _m = MASTER.lock();
+    // SAFETY: per caller contract.
+    let scm_ptr = unsafe { (*sop).SharedCacheMap }.cast::<Scm>();
+    if scm_ptr.is_null() {
+        return u32::MAX;
+    }
+    let _d = DIRTY.lock();
+    // SAFETY: `SharedCacheMap` is live under `MASTER`.
+    unsafe { (*scm_ptr).dirty_pages.get().min(u64::from(u32::MAX)) as u32 }
+}
+
+/// `CcSetParallelFlushFile`: opt a cached stream in or out of parallel flushing.
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+pub unsafe extern "C" fn CcSetParallelFlushFile(file: *mut FILE_OBJECT, enable: u8) {
+    if file.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    if let Some(scm) = unsafe { scm_of(file).as_ref() } {
+        scm.parallel_flush.store(enable != 0, Ordering::Release);
+    }
+}
+
+/// `CcIsCacheManagerCallbackNeeded`: true iff `status == STATUS_CACHE_MANAGER_CALLBACK_NEEDED`
+/// (`0xC000A008`), matching Win10 `ntoskrnl.exe`.
+pub extern "C" fn CcIsCacheManagerCallbackNeeded(status: NTSTATUS) -> u8 {
+    u8::from(status == STATUS_CACHE_MANAGER_CALLBACK_NEEDED)
+}
+
+/// `CcErrorCallbackRoutine`: cache manager error callback entry (`STATUS_SUCCESS`).
+pub extern "C" fn CcErrorCallbackRoutine(_error_context: *mut core::ffi::c_void) -> NTSTATUS {
+    STATUS_SUCCESS
+}
 
 /// An I/O status as the cache manager raises it: itself if a file
 /// system expects it, else `STATUS_UNEXPECTED_IO_ERROR`.

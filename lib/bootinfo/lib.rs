@@ -44,7 +44,7 @@ pub const CMDLINE_LEN: usize = 256;
 /// that the stack has overflowed from the stack pointer alone, before it
 /// stores anything (arm64, which takes exceptions on the current stack).
 pub const KERNEL_STACK_SIZE: u64 = 1 << KERNEL_STACK_SHIFT;
-pub const KERNEL_STACK_SHIFT: u32 = 15;
+pub const KERNEL_STACK_SHIFT: u32 = 16;
 
 /// The highest stack top inside `len` bytes at `start`: a multiple of
 /// twice the stack size with a whole stack below it. `None` if the range

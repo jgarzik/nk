@@ -33,8 +33,9 @@ use nk_ntabi::io::{FILE_OBJECT, SECTION_OBJECT_POINTERS};
 use nk_ntabi::status::*;
 
 /// Windows' pool tags: control area, segment (NK's subsection
-/// directory), subsection.
+/// directory), subsection, image control area.
 const TAG_CONTROL_AREA: u32 = u32::from_le_bytes(*b"MmCa");
+const TAG_IMAGE_CA: u32 = u32::from_le_bytes(*b"MmCi");
 const TAG_DIRECTORY: u32 = u32::from_le_bytes(*b"MmSm");
 const TAG_SUBSECTION: u32 = u32::from_le_bytes(*b"MmSc");
 
@@ -79,10 +80,30 @@ pub struct ControlArea {
     next: AtomicPtr<ControlArea>,
 }
 
+/// A file's image control area (`SECTION_OBJECT_POINTERS->ImageSectionObject`),
+/// linking a `SEC_IMAGE` PE backing into the file's section pointers so
+/// `MmFlushImageSection`, `MmCanFileBeTruncated`, `MmForceSectionClosed`, and
+/// `MmPrefetchPages` observe live executable image mappings.
+#[repr(C)]
+pub struct ImageControlArea {
+    pub sop: *mut SECTION_OBJECT_POINTERS,
+    /// Referenced while the image control area lives (dereferenced in [`reap`]).
+    pub file: *mut FILE_OBJECT,
+    /// Live `SECTION_TYPE` objects referencing this image control area.
+    pub section_refs: Cell<u64>,
+    /// Active mapped user views of this image section.
+    pub mapped_views: Cell<u64>,
+    /// Shared `ImageBacking` pointer from `Arc::into_raw` (owned by this block).
+    backing: *const super::view::ImageBacking,
+    pub flags: Cell<u32>,
+    next: AtomicPtr<ImageControlArea>,
+}
+
 /// The body of a section object (`_SECTION`'s place).
 #[repr(C)]
 pub struct Section {
     ca: *mut ControlArea,
+    ica: *mut ImageControlArea,
     size: AtomicU64,
     ext: Option<alloc::boxed::Box<super::view::UserSection>>,
 }
@@ -255,6 +276,7 @@ pub fn create_cache_manager_section(
     unsafe {
         let s = section.cast::<Section>();
         (&raw mut (*s).ca).write(ca);
+        (&raw mut (*s).ica).write(core::ptr::null_mut());
         (*s).size.store(size, Ordering::Relaxed);
         (&raw mut (*s).ext).write(None);
     }
@@ -292,6 +314,7 @@ pub fn existing_section(file: *mut FILE_OBJECT) -> Option<Result<SectionRef, NTS
     unsafe {
         let s = section.cast::<Section>();
         (&raw mut (*s).ca).write(ca);
+        (&raw mut (*s).ica).write(core::ptr::null_mut());
         (*s).size.store(size, Ordering::Relaxed);
         (&raw mut (*s).ext).write(None);
     }
@@ -299,14 +322,15 @@ pub fn existing_section(file: *mut FILE_OBJECT) -> Option<Result<SectionRef, NTS
 }
 
 /// Create a `SECTION_TYPE` object carrying a user-mode [`super::view::UserSection`]
-/// (and optional `ControlArea` pointer when backed by a data file).
+/// (and optional `ControlArea` / `ImageControlArea` pointers).
 ///
 /// # Safety
-/// If `ca` is non-null, the caller has already incremented `ca.section_refs`
-/// for this section object.
+/// If `ca` or `ica` is non-null, the caller has already incremented its
+/// `section_refs` for this section object.
 pub(super) unsafe fn create_user_section(
     size: u64,
     ca: *mut ControlArea,
+    ica: *mut ImageControlArea,
     ext: super::view::UserSection,
     leaf_name: Option<&[u16]>,
 ) -> Result<ObRef, NTSTATUS> {
@@ -321,6 +345,7 @@ pub(super) unsafe fn create_user_section(
     unsafe {
         let s = body.cast::<Section>();
         (&raw mut (*s).ca).write(ca);
+        (&raw mut (*s).ica).write(ica);
         (*s).size.store(size, Ordering::Relaxed);
         (&raw mut (*s).ext).write(Some(alloc::boxed::Box::new(ext)));
         Ok(ObRef::adopt(body))
@@ -343,6 +368,206 @@ pub(super) unsafe fn user_section<'a>(body: *const u8) -> Option<&'a super::view
 pub(super) unsafe fn section_ca(body: *const u8) -> *mut ControlArea {
     // SAFETY: per the contract.
     unsafe { (*body.cast::<Section>()).ca }
+}
+
+/// Raw `ImageControlArea` of a live `Section` object (null unless file-backed `SEC_IMAGE`).
+///
+/// # Safety
+/// `body` points to a live `SECTION_TYPE` object.
+pub(super) unsafe fn section_ica(body: *const u8) -> *mut ImageControlArea {
+    // SAFETY: per the contract.
+    unsafe { (*body.cast::<Section>()).ica }
+}
+
+/// Return the existing live `ImageControlArea` for `file` (incrementing its
+/// `section_refs` and cloning its `Arc<ImageBacking>`), or `None` if the file
+/// has no attached `ImageSectionObject`.
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+pub(super) unsafe fn reuse_image_section(
+    file: *mut FILE_OBJECT,
+) -> Option<(
+    *mut ImageControlArea,
+    alloc::sync::Arc<super::view::ImageBacking>,
+)> {
+    // SAFETY: per the contract.
+    let sop = unsafe { (*file).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
+    if sop.is_null() {
+        return None;
+    }
+    let _g = pfn::lock();
+    // SAFETY: guarded by `pfn::PFN`.
+    let existing = unsafe { (*sop).ImageSectionObject }.cast::<ImageControlArea>();
+    if existing.is_null() {
+        return None;
+    }
+    // SAFETY: live under `pfn::PFN`.
+    let ica = unsafe { &*existing };
+    if ica.flags.get() & flag::BEING_DELETED != 0 {
+        return None;
+    }
+    ica.section_refs.set(ica.section_refs.get() + 1);
+    // SAFETY: `ica.backing` holds a live `Arc` count while `ica` is live.
+    let arc = unsafe {
+        alloc::sync::Arc::increment_strong_count(ica.backing);
+        alloc::sync::Arc::from_raw(ica.backing)
+    };
+    Some((existing, arc))
+}
+
+/// Attach `backing` to `file`'s `SectionObjectPointer->ImageSectionObject` (or
+/// reuse an `ImageControlArea` installed concurrently), returning the live
+/// `(ica, backing)` with `ica.section_refs` incremented by 1 for the new section.
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+pub(super) unsafe fn attach_image_section(
+    file: *mut FILE_OBJECT,
+    backing: alloc::sync::Arc<super::view::ImageBacking>,
+) -> Result<
+    (
+        *mut ImageControlArea,
+        alloc::sync::Arc<super::view::ImageBacking>,
+    ),
+    NTSTATUS,
+> {
+    // SAFETY: per the contract.
+    let sop = unsafe { (*file).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
+    if sop.is_null() {
+        return Ok((core::ptr::null_mut(), backing));
+    }
+    let fresh =
+        pool::alloc_zeroed(size_of::<ImageControlArea>(), TAG_IMAGE_CA).cast::<ImageControlArea>();
+    if fresh.is_null() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let mut unused_block: *mut u8 = core::ptr::null_mut();
+    let result = {
+        let _g = pfn::lock();
+        // SAFETY: guarded by `pfn::PFN`.
+        let existing = unsafe { (*sop).ImageSectionObject }.cast::<ImageControlArea>();
+        if existing.is_null() {
+            let raw_backing = alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&backing));
+            // SAFETY: `fresh` is exclusively ours until published in `sop`.
+            unsafe {
+                (&raw mut (*fresh).sop).write(sop);
+                (&raw mut (*fresh).file).write(file);
+                object::reference(file.cast());
+                let ica = &*fresh;
+                ica.section_refs.set(1);
+                ica.mapped_views.set(0);
+                (&raw mut (*fresh).backing).write(raw_backing);
+                ica.flags.set(flag::IMAGE);
+                (*sop).ImageSectionObject = fresh.cast();
+            }
+            (fresh, backing)
+        } else {
+            unused_block = fresh.cast();
+            // SAFETY: live under `pfn::PFN`.
+            let ica = unsafe { &*existing };
+            ica.section_refs.set(ica.section_refs.get() + 1);
+            // SAFETY: `ica.backing` holds an `Arc` count while `ica` is live.
+            let arc = unsafe {
+                alloc::sync::Arc::increment_strong_count(ica.backing);
+                alloc::sync::Arc::from_raw(ica.backing)
+            };
+            (existing, arc)
+        }
+    };
+    if !unused_block.is_null() {
+        free(unused_block);
+    }
+    Ok(result)
+}
+
+/// Clone the `Arc<ImageBacking>` attached to `file`'s `ImageSectionObject`
+/// without altering `section_refs` (for `MmPrefetchPages` on image sections).
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+pub(super) unsafe fn clone_image_backing(
+    file: *mut FILE_OBJECT,
+) -> Option<alloc::sync::Arc<super::view::ImageBacking>> {
+    // SAFETY: per the contract.
+    let sop = unsafe { (*file).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
+    if sop.is_null() {
+        return None;
+    }
+    let _g = pfn::lock();
+    // SAFETY: guarded by `pfn::PFN`.
+    let ica = unsafe {
+        (*sop)
+            .ImageSectionObject
+            .cast::<ImageControlArea>()
+            .as_ref()
+    }?;
+    if ica.flags.get() & flag::BEING_DELETED != 0 {
+        return None;
+    }
+    // SAFETY: `ica.backing` holds an `Arc` count while `ica` is live.
+    Some(unsafe {
+        alloc::sync::Arc::increment_strong_count(ica.backing);
+        alloc::sync::Arc::from_raw(ica.backing)
+    })
+}
+
+/// Increment or decrement `mapped_views` on an `ImageControlArea`.
+pub(super) fn adjust_image_view_counts(ica: *mut ImageControlArea, mapping: bool) {
+    if ica.is_null() {
+        return;
+    }
+    {
+        let g = pfn::lock();
+        // SAFETY: the VAD's section reference keeps `ica` alive until unmap finishes.
+        let ica_ref = unsafe { &*ica };
+        if mapping {
+            ica_ref.mapped_views.set(ica_ref.mapped_views.get() + 1);
+        } else {
+            ica_ref
+                .mapped_views
+                .set(ica_ref.mapped_views.get().saturating_sub(1));
+            check_image(&g, ica_ref);
+        }
+    }
+    if !mapping {
+        reap();
+    }
+}
+
+/// The image control area `sop` names, under the PFN lock.
+pub fn image_control_area(
+    _: &Guard,
+    sop: *mut SECTION_OBJECT_POINTERS,
+) -> Option<&'static ImageControlArea> {
+    if sop.is_null() {
+        return None;
+    }
+    // SAFETY: guarded by `pfn::PFN`.
+    unsafe {
+        (*sop)
+            .ImageSectionObject
+            .cast::<ImageControlArea>()
+            .as_ref()
+    }
+}
+
+/// Check if an `ImageControlArea` is idle (`section_refs == 0 && mapped_views == 0`)
+/// and schedule it for reaping.
+pub fn check_image(_: &Guard, ica: &ImageControlArea) {
+    let idle = ica.section_refs.get() == 0 && ica.mapped_views.get() == 0;
+    if !idle || ica.flags.get() & flag::BEING_DELETED != 0 {
+        return;
+    }
+    ica.flags.set(ica.flags.get() | flag::BEING_DELETED);
+    let me = core::ptr::from_ref(ica).cast_mut();
+    // SAFETY: `ica.sop` lives as long as the referenced `ica.file`.
+    unsafe {
+        if (*ica.sop).ImageSectionObject == me.cast() {
+            (*ica.sop).ImageSectionObject = core::ptr::null_mut();
+        }
+    }
+    push(&REAP_IMAGE_CONTROL_AREAS, me, |c| &c.next);
 }
 
 /// Current byte size of a live `Section` object.
@@ -426,20 +651,28 @@ pub fn control_area(_: &Guard, sop: *mut SECTION_OBJECT_POINTERS) -> Option<&'st
 /// `body` is a section object nothing refers to any more.
 pub unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: per the contract; exclusive access during object deletion.
-    let ca = unsafe {
+    let (ca, ica) = unsafe {
         let s = body.cast::<Section>();
         core::ptr::drop_in_place(&raw mut (*s).ext);
-        (*s).ca
+        ((*s).ca, (*s).ica)
     };
-    if ca.is_null() {
-        return; // creation failed or pagefile/image section with no data ControlArea
+    if ca.is_null() && ica.is_null() {
+        return; // creation failed or anonymous/in-memory section
     }
     {
         let g = pfn::lock();
-        // SAFETY: the section's count kept the control area alive.
-        let ca = unsafe { &*ca };
-        ca.section_refs.set(ca.section_refs.get() - 1);
-        check(&g, ca);
+        if !ca.is_null() {
+            // SAFETY: the section's count kept the control area alive.
+            let ca = unsafe { &*ca };
+            ca.section_refs.set(ca.section_refs.get() - 1);
+            check(&g, ca);
+        }
+        if !ica.is_null() {
+            // SAFETY: the section's count kept the image control area alive.
+            let ica = unsafe { &*ica };
+            ica.section_refs.set(ica.section_refs.get() - 1);
+            check_image(&g, ica);
+        }
     }
     reap();
 }
@@ -556,6 +789,8 @@ pub fn check(_: &Guard, ca: &ControlArea) {
 
 static REAP_SUBSECTIONS: AtomicPtr<Subsection> = AtomicPtr::new(core::ptr::null_mut());
 static REAP_CONTROL_AREAS: AtomicPtr<ControlArea> = AtomicPtr::new(core::ptr::null_mut());
+static REAP_IMAGE_CONTROL_AREAS: AtomicPtr<ImageControlArea> =
+    AtomicPtr::new(core::ptr::null_mut());
 
 fn push<T>(list: &AtomicPtr<T>, item: *mut T, link: impl Fn(&T) -> &AtomicPtr<T>) {
     // SAFETY: the item is unreachable from anything else now; its link
@@ -595,6 +830,24 @@ pub fn reap() {
             object::dereference((*ca).file.cast());
             free(ca.cast());
             ca = next;
+        }
+    }
+    let mut ica = REAP_IMAGE_CONTROL_AREAS.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    while !ica.is_null() {
+        // SAFETY: an idle image control area nothing names anymore.
+        unsafe {
+            let next = (*ica).next.load(Ordering::Relaxed);
+            trace(format_args!(
+                "delete image control area {ica:p} of {:p}",
+                (*ica).file
+            ));
+            let backing = (*ica).backing;
+            if !backing.is_null() {
+                drop(alloc::sync::Arc::from_raw(backing));
+            }
+            object::dereference((*ica).file.cast());
+            free(ica.cast());
+            ica = next;
         }
     }
 }

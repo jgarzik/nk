@@ -12,9 +12,10 @@ where the host can unit-test it.
   storage, file-system, framework and window-system drivers are
   Microsoft's binaries; so is all of user mode. Destination: Microsoft's
   WinPE at a `cmd.exe` prompt (`doc/ROADMAP.md`).
-- x86-64 first: arm64 is paused until x86-64 reaches `cmd.exe`. The code
-  stays portable and every merged batch compiles for arm64; arm64 boots
-  return when x86-64 is there.
+- x86-64 first: arm64 boot gates are deferred until x86-64 completes the
+  Phase 11 WinPE rescue-disk milestone. The code stays portable, every
+  merged batch compiles for arm64 (`make clippy-arm`), and `make gate-full`
+  boots both architectures.
 - Scope follows the import tables of real binaries (`ledger/`), not the
   size of the Windows export list.
 - NK code is written fresh: read hk, ReactOS and Wine; copy none of them.
@@ -60,7 +61,8 @@ where the host can unit-test it.
 - Releases: version in the workspace `Cargo.toml`, tag `vX.Y.Z`, images
   from `make dist` (no Windows binaries in them).
 
-- Locks: `doc/LOCKING.md` states the ranks and rules; a new or changed
-  lock updates it in the same commit.
+- Locks: `doc/LOCKING.md` states the rank bands and cross-subsystem rules
+  (`kernel/ke/spinlock.rs` is the authoritative rank list); update
+  `doc/LOCKING.md` whenever rank bands or cross-subsystem ordering rules change.
 
 Design: `doc/DESIGN.md`, per part `doc/design/`. Phases: `doc/ROADMAP.md`. Tests: `doc/TESTING.md`.

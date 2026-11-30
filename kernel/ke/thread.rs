@@ -132,6 +132,12 @@ pub struct Thread {
     terminating: AtomicBool,
     /// Recorded thread exit status (`STATUS_PENDING` until termination).
     exit_status: AtomicU32,
+    /// Active `KQUEUE` currently counting this thread toward `CurrentCount`,
+    /// or null when not associated with a queue (`ke::queue`).
+    queue: AtomicPtr<nk_ntabi::ke::KQUEUE>,
+    /// Link in `(*queue).ThreadListHead`, guarded by `queue`'s `ObjectLock` so
+    /// `KeRundownQueue` can detach every active thread cleanly.
+    queue_link: nk_ntabi::ke::LIST_ENTRY,
     /// Set by `NtSetInformationThread(ThreadHideFromDebugger)`.
     hide_from_debugger: AtomicBool,
     /// UTF-16 thread description set by `NtSetInformationThread(ThreadNameInformation)`.
@@ -494,7 +500,10 @@ pub fn push_segment(fresh: Stack) -> Result<(), Stack> {
 /// segment is freed. An unwind out of a segment still runs on it: the
 /// segment is kept, walkable, until no frame can be left on it
 /// (`reap_stranded`).
-pub fn pop_segment(unwinding: bool) {
+/// Pop the top expanded-stack segment and return it when `!unwinding` so
+/// callers that lent a pre-allocated segment (e.g. `CalloutStackPool`) can
+/// recycle it instead of freeing it.
+pub fn pop_segment_returning(unwinding: bool) -> Option<mm::stack::Stack> {
     let me = current();
     let sp = stack_pointer();
     // SAFETY: the running thread, which alone changes its segments; at
@@ -516,7 +525,11 @@ pub fn pop_segment(unwinding: bool) {
         (segment, dead)
     };
     dead.free();
-    if !unwinding {
+    (!unwinding).then_some(segment)
+}
+
+pub fn pop_segment(unwinding: bool) {
+    if let Some(segment) = pop_segment_returning(unwinding) {
         mm::stack::free(segment);
     }
 }
@@ -659,6 +672,11 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         (&raw mut (*thread).callback_frame).write(core::ptr::null_mut());
         (&raw mut (*thread).callback_rsp0).write(0);
         (&raw mut (*thread).suspend_count).write(AtomicU32::new(0));
+        (&raw mut (*thread).queue).write(AtomicPtr::new(core::ptr::null_mut()));
+        (&raw mut (*thread).queue_link).write(nk_ntabi::ke::LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        });
         super::wait::KeInitializeEvent(
             &raw mut (*thread).tid_alert_event,
             1, /* SynchronizationEvent */
@@ -2017,9 +2035,43 @@ pub unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut GROUP_
     }
 }
 
+/// Active `KQUEUE` currently counting the calling thread toward `CurrentCount`.
+pub fn active_queue() -> *mut nk_ntabi::ke::KQUEUE {
+    // SAFETY: `current()` is always live for the calling thread.
+    unsafe { (*current()).queue.load(Ordering::Acquire) }
+}
+
+/// Record the calling thread's active `KQUEUE` association.
+pub fn set_active_queue(queue: *mut nk_ntabi::ke::KQUEUE) {
+    // SAFETY: `current()` is always live for the calling thread.
+    unsafe { (*current()).queue.store(queue, Ordering::Release) };
+}
+
+/// Pointer to the calling thread's `queue_link` entry (owned by `ke::queue`
+/// under the associated queue's `ObjectLock`).
+pub fn queue_link_ptr() -> *mut nk_ntabi::ke::LIST_ENTRY {
+    // SAFETY: `current()` is always live for the calling thread.
+    unsafe { &raw mut (*current()).queue_link }
+}
+
+/// Recover the owning `Thread` from a `queue_link` pointer and clear its active
+/// `KQUEUE` association (used by `KeRundownQueue` under the queue's `ObjectLock`).
+///
+/// # Safety
+/// `link` must point to the `queue_link` field of a live `Thread`.
+pub unsafe fn clear_queue_from_link(link: *mut nk_ntabi::ke::LIST_ENTRY) {
+    let off = core::mem::offset_of!(Thread, queue_link);
+    // SAFETY: per caller contract.
+    unsafe {
+        let th = link.cast::<u8>().sub(off).cast::<Thread>();
+        (*th).queue.store(core::ptr::null_mut(), Ordering::Release);
+    }
+}
+
 /// End the calling thread.
 pub fn exit() -> ! {
     irql::expect_passive("thread exit");
+    super::queue::thread_exit();
     // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
     unsafe { crate::io::irp::cancel_thread_irps(current().cast()) };
     super::apc::rundown();

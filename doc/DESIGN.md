@@ -1,194 +1,152 @@
-# NK design
+# NK Design
 
-What NK is, its principles, and how the code works. NT itself is not
-explained here: see Microsoft's
-[driver documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/_kernel/)
-and the [PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).
+What NK is, the principles that govern it, its high-level architecture, memory map, boot flow, and index of subsystem designs. NT itself is not restated here — link directly to Microsoft's [kernel driver documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/_kernel/) and the [PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format).
 
-Related: `doc/BOOT.md` (loader hand-off), `doc/LOCKING.md` (IRQL, locks,
-SMP rules), `doc/ABI.md` (compiler and layout facts), `doc/TESTING.md`,
-`doc/ROADMAP.md` (order of work).
+Related guides: [BOOT.md](BOOT.md) (UEFI handoff), [LOCKING.md](LOCKING.md) (IRQL, lock bands, SMP protocols), [ABI.md](ABI.md) (calling conventions, SEH, PDB layout verification), [TESTING.md](TESTING.md) (gates, harness, Windows oracle), [ROADMAP.md](ROADMAP.md) (remaining milestones), [UNSAFE.md](UNSAFE.md).
+
+---
 
 ## Scope
 
-NK replaces two files of Windows 10, `ntoskrnl.exe` and `hal.dll`, plus a
-loader (`nkload`) standing in for Microsoft's boot manager and `winload`.
+NK replaces two binaries of Windows 10 — `ntoskrnl.exe` and `hal.dll` — plus a UEFI loader (`nkload`) standing in for Microsoft's boot manager and `winload`.
 
-- Every other kernel-mode component is Microsoft's binary, loaded as a
-  driver: ACPI, PCI, storage, file systems, KMDF, network, window system.
-- All of user mode is Microsoft's. NK serves it the system calls of one
-  exact build.
-- NK ships none of it. Tests fetch x86-64 files from Microsoft's symbol
-  server; nothing comes from the deployment kit (WinPE), whose licence
-  does not cover testing.
+- Every other kernel-mode component is Microsoft's unmodified binary, loaded as a driver: ACPI, PCI, storage, filesystems, KMDF, networking, crypto, graphics, and `win32k*.sys`.
+- All of user mode is Microsoft's unmodified Windows 10 (build 10.0.19045.2006).
+- NK commits and ships **zero** Windows binaries. Test fixtures are fetched from Microsoft's symbol server or built from WDK samples in [nk-fixtures](https://github.com/jgarzik/nk-fixtures), pinned by SHA-256.
 
-Why: if an unmodified driver cannot tell NK from Windows, Microsoft's
-inbox drivers are just more drivers, and three Microsoft frameworks act as
-force multipliers at the kernel boundary: **Storport** (SATA, NVMe, SAS,
-RAID, and VirtIO storage miniports), **KMDF** (USB host/hub stacks and
-modern peripheral drivers), and **NDIS** (Ethernet, wireless, filter, and
-virtual NIC miniports). Each carries the framework ABI itself and asks
-comparatively little of `ntoskrnl.exe`: `doc/ROADMAP.md` ("Measurements")
-has what the corpus imports.
+**Why this boundary:** three Microsoft driver frameworks act as force multipliers at the kernel ABI — **Storport** (SATA, NVMe, SAS, RAID, VirtIO), **KMDF** (USB/HID and modern peripherals), and **NDIS** (Ethernet, Wi-Fi, virtual NICs) — alongside modular filesystems (`fastfat.sys`, `ntfs.sys`) and Win32k. Reimplementing peripheral drivers or protocol stacks in Rust would multiply ABI surfaces and burn years.
 
-**No native peripheral driver reimplementation.** NK implements the NT
-kernel and HAL primitives, not hardware-specific drivers or higher-level
-stacks that Microsoft already ships as unmodified binaries. NK does not
-accept native Rust reimplementations of TCP/IP, NDIS, Storport, AHCI,
-NVMe, USB host controllers, ACPI interpreters, NTFS, production GPU
-drivers, or Linux driver compatibility layers; narrowly scoped boot
-infrastructure (UEFI loader, early serial diagnostics) and test fixtures
-(such as `nkfs`) are the only exceptions. When a Windows driver fails on
-NK, the fix is closing the missing kernel contract.
+**No native peripheral driver reimplementation:** NK implements NT kernel and HAL primitives, never native Rust replacements for TCP/IP, NDIS, Storport, AHCI, NVMe, USB host controllers, ACPI interpreters, NTFS, production GPU drivers, or Linux driver shims (only UEFI bootstrap code, early serial diagnostics, and test fixtures like `nkfs` are exempt). When an unmodified Windows driver fails on NK, the fix is closing the missing kernel contract.
 
-Destination: Microsoft's Windows PE at a `cmd.exe` prompt on QEMU x86-64,
-QEMU arm64 and a Dell OptiPlex.
+**Destination:** Microsoft's Windows PE rescue disk booted flat to `X:\windows\system32>` on QEMU x86-64, a physical Dell OptiPlex 3020 SFF, and QEMU arm64 once arm64 Windows files are available.
+
+---
 
 ## Principles
 
-1. **An unmodified Windows driver binary cannot tell NK from Windows.**
-   Exports, calling conventions, structure layouts, IRQL and lifetime
-   rules are binding. This outranks everything below.
-2. **Windows-shaped wherever a binary can look; NK's own elsewhere.**
-   Third-party drivers see the documented structures; Microsoft's inbox
-   drivers also read private ones (thread, process, processor, object
-   header) in line. Any object a binary can reach has Windows' size and
-   offsets for the pinned build; NK's private state sits beside it, never
-   in a larger struct in its place. Algorithms, internal tables and the
-   loader hand-off are NK's to design.
-3. **No fake success.** A missing import rejects the driver and names the
-   symbol. A routine that cannot do its job fails per its contract or
-   stops the machine. A feature NK lacks (hypervisor, secure kernel, code
-   integrity) answers "not present" as Windows does without it.
-4. **Windows is the oracle.** A behaviour is verified when the same test
-   gives the same result on reference Windows and on NK. Until then the
-   ledger says "implemented", not "verified".
-5. **Scope follows evidence.** An export exists because a binary in the
-   pinned corpus imports it. The ledger carries the denominators.
-6. **One exact build.** Drivers of the whole Windows 10 2004-22H2 family
-   must run. User mode, system-call numbers and private layouts come from
-   one revision: 10.0.19045.2006, Microsoft's Windows 10 Enterprise
-   evaluation ISO, which the reference VM also runs.
-7. **Hardware is found through ACPI on both architectures,** because
-   Microsoft's `acpi.sys` and `pci.sys` do the enumerating.
-8. **Sources.** Microsoft's documentation, headers and samples; the
-   pinned build's public symbols; the fixture binaries, read for what
-   they expect; a reference Windows VM. ReactOS and Wine may be read for
-   understanding; no code is copied or translated from them. Nothing from
-   leaked Windows source or the Windows Research Kernel, ever.
-9. **Written fresh.** No external crates, and no code from the sibling
-   Linux-compatible kernel [hk](https://github.com/jgarzik/hk), which is
-   a reference for hardware bring-up and the model for the gate, the boot
-   harness and differential testing.
-10. **x86-64 first, arm64 kept portable.** arm64 boots are paused until
-    x86-64 reaches `cmd.exe`; meanwhile every merged batch still
-    compiles for arm64 and nothing generic assumes x86-64. Every commit
-    passes the fast gate, every merged tip the batch gate, and the full
-    gate (both architectures booted) runs nightly and at milestones
-    ([TESTING.md](TESTING.md)). Where a Microsoft arm64 binary cannot be
-    obtained its test prints SKIP; the NK code beneath it is still built
-    and run.
+1. **Binary transparency first:** an unmodified Windows 10 (2004–22H2) kernel driver cannot tell NK from Windows. Exports, calling conventions, structure layouts, IRQLs, and lifetime rules outrank internal elegance.
+2. **Windows-shaped at the boundary, Rust-native inside:** any structure a binary can read (documented or private) matches Windows 10 19045.2006 field offsets (`lib/ntabi`). NK's private metadata sits beside it, never embedded in an oversized replacement struct. Internal algorithms and tables are NK's to design.
+3. **No fake success:** missing imports reject the driver load and name the symbol; unimplemented routines fail per contract or bugcheck by name; absent subsystems (hypervisor, secure kernel, Code Integrity) report "not present" exactly as Windows does.
+4. **Windows is the oracle:** behaviour is proven when identical tests produce identical transcripts on reference Windows 10 19045.2006 and on NK.
+5. **Scope follows evidence:** exports exist because a binary in the pinned corpus (`ledger/`) imports them.
+6. **One pinned build:** user mode, syscall numbers (471 NT + 1,316 Win32k shadow), and private layouts target **10.0.19045.2006**.
+7. **ACPI hardware discovery on both architectures:** `acpi.sys` and `pci.sys` enumerate hardware rather than hardcoded board files.
+8. **Clean-room provenance:** built from Microsoft docs, WDK headers/samples, public PDB symbols, and observed binary behavior. ReactOS and Wine may be studied for understanding, never copied or translated; leaked Windows source and WRK are strictly forbidden.
+9. **Zero external crates:** written fresh in stable `no_std` Rust.
+10. **x86-64 first, arm64 kept portable:** CPU-specific code lives exclusively in `kernel/arch/{x86_64,aarch64}/`. arm64 compiles cleanly on every merged batch (`make clippy-arm`) and boots in `make gate-full`.
+11. **Driver memory is foreign:** drivers are trusted to run at Ring 0, but NK never holds a Rust `&T`/`&mut T` into memory a driver can concurrently mutate ([UNSAFE.md](UNSAFE.md)).
 
-Drivers are trusted but memory-unsafe: NK never holds a Rust reference
-into memory a driver can write.
+---
 
-## Source map
+## System Architecture
 
-| Path | Contents |
-| --- | --- |
-| `boot/` | `nkload`, the UEFI loader |
-| `kernel/main.rs` | entry and boot order |
-| `kernel/arch/{x86_64,aarch64}/` | everything CPU-specific: traps, thread switch, interrupt controller, clock, processor start. The only place `cfg(target_arch)` appears |
-| `kernel/<part>/` | one directory per NT part: `ke`, `ex`, `mm`, `ob`, `io`, `cc`, `fsrtl`, `pnp`, `po`, `ps`, `se`, `cm`, `rtl`, `etw`, `whea`, `svc` (SSDT, `Zw*` thunks, argument capture), plus `hal`, `ldr` (image loading, boot files), `kd` (console, bugcheck) |
-| `kernel/export/` | the export table, and the traps |
-| `kernel/rt.rs` | Rust's allocator on the kernel pool |
-| `kernel/test.rs`, `kernel/selftest/` | the boot-test runner and the test groups |
-| `user/nkt/` | `no_std` Rust `/subsystem:native` user-mode test binary run on both NK and reference Windows 10 |
-| `lib/` | pure, host-tested crates, each named for the kernel part whose rules it holds (`ke`, `ex`, `mm`, `ob`, `io`, `cc`, `fsrtl`, `po`, `ps`, `se`, `cm`, `rtl`, `etw`, `hal`, `whea`, `pnp`), and: `pe` and `pdb` (image and symbol-file readers), `unwind` (function tables, unwinding, exception decisions), `ntabi` (structure layouts), `acpi` (firmware tables), `bootinfo` (the loader's hand-off block), `oracle` (the script and transcript format), `disk` (the data disk's pattern, a disk's answers to its control codes and the transfers it takes), `selftest` (the test runner's bookkeeping). A crate's top comment says what it holds |
-| `tools/` | the gate; boot harness and judge; ESP image builder; fixture and corpus fetchers; ledger; oracle VM and its debugger stub; mutants; coverage of `lib/` and of the kernel's unwind tables; `peinfo` and `pdbinfo` |
-| `fixtures/`, `ledger/`, `oracle/` | fixture manifests; generated compatibility ledger; oracle scripts and Windows transcripts |
+```mermaid
+flowchart TB
+    subgraph USER["Ring 3 — Unmodified Windows 10 User Mode"]
+        U_PROC["smss.exe · csrss.exe · winlogon.exe · conhost.exe · cmd.exe · autochk.exe"]
+        U_DLL["ntdll.dll · kernelbase/kernel32 · user32/gdi32/win32u · ws2_32/mswsock"]
+    end
 
-Anything that can be written without touching hardware goes in a
-`no_std` `lib/` crate with host unit tests. The kernel binary is the glue
-and the `unsafe`.
+    subgraph KERN_DRV["Ring 0 — Unmodified Microsoft Drivers"]
+        D_SYS["win32k*.sys · dxgkrnl.sys · condrv.sys"]
+        D_FS["ntfs.sys · fastfat.sys · fs_rec.sys · fltmgr.sys · clfs.sys · wimmount.sys · ramdisk.sys"]
+        D_NET["ndis.sys · netio.sys · tcpip.sys · afd.sys · tdi.sys · fwpkclnt.sys · e1g6032e.sys"]
+        D_HW["acpi.sys · pci.sys · storport/storahci/stornvme · wdf01000/usbxhci/hid/kbd · cng/ksecdd"]
+    end
 
-## Boot order
+    subgraph NK["nkkrnl.exe (ntoskrnl.exe + hal.dll)"]
+        SVC["kernel/svc — SSDT (471) & Shadow SSDT (1,316), PreviousMode, capture"]
+        EXP["kernel/export — PE export table, API sets, named traps"]
+        SUB["kernel/* — ke · ex · mm · ob · io · cc · fsrtl · pnp · po · ps · se · cm · alpc · tm · rtl · hal · ldr · kd"]
+        LIB["lib/* — pure no_std state machines, parsers & lib/ntabi layouts (host-tested)"]
+        ARCH["kernel/arch/{x86_64,aarch64} — traps, paging, APIC/GIC, context switch, SEH, SMP"]
+    end
 
-Firmware starts `nkload`, which loads the kernel and drivers and jumps to
-`nk_entry` (`doc/BOOT.md`). Then, in `kernel/main.rs`:
+    U_PROC --> U_DLL
+    U_DLL -->|"SYSCALL / SYSRETQ"| SVC
+    D_SYS & D_FS & D_NET & D_HW -->|"PE imports · IRPs · Fast I/O · Callbacks"| EXP
+    SVC --> SUB
+    EXP --> SUB
+    SUB --> LIB
+    SUB --> ARCH
+```
 
-1. `arch::cpu_init`: the boot processor's PCR (static: needed before
-   memory is), which locks and the IRQL depend on. Console. Firmware
-   runtime table.
-2. `BootInfo` checked; `arch::mm_init`, `mm::init`: frames, pool, mappings;
-   `arch::low_half_init`: on arm64, NK's own low half replaces firmware's.
-   `ldr::init`: the boot files and the table of images, the kernel's own
-   first.
-3. Move from the loader's stack to a guarded kernel stack.
-4. `hal::platform` (MADT), interrupt controller; the object types and the
-   System process with its tokens, because threads are objects of that
-   process; the idle thread (the context being run); interrupts on: from
-   here only the IRQL holds them back.
-5. Time, IPIs, DPCs, the other processors, work queues, the object
-   namespace, the registry.
-6. A thread at priority 8 and `PASSIVE_LEVEL`, what a driver expects of
-   its caller, prints the export table, makes the root of the device
-   tree and the HAL's device (Plug and Play), starts the services the
-   hive starts at boot, bringing up the devices each one serves before
-   the next starts, and runs the test groups, which load drivers and send
-   them IRPs; the machine powers off. The boot context becomes processor
-   0's idle loop.
+**Source layout:**
+- `boot/` — `nkload`, the UEFI loader ([BOOT.md](BOOT.md)).
+- `kernel/main.rs` — boot sequence and handoff to the System thread.
+- `kernel/arch/{x86_64,aarch64}/` — all CPU-specific code (the only place `#[cfg(target_arch)]` belongs).
+- `kernel/<part>/` — one directory per NT subsystem (`ke`, `ex`, `mm`, `ob`, `io`, `cc`, `fsrtl`, `pnp`, `po`, `ps`, `se`, `cm`, `alpc`, `tm`, `rtl`, `etw`, `whea`, `svc`, `hal`, `ldr`, `kd`) plus `kernel/export/`, `kernel/rt.rs`, and `kernel/selftest/`.
+- `lib/` — pure `no_std` crates mirroring `kernel/<part>/` plus `ntabi`, `pe`, `pdb`, `unwind`, `apiset`, `nls`, `acpi`, `bootinfo`, `oracle`, `disk`, and `selftest`. Anything that does not touch hardware lives here and runs under host `cargo test`.
+- `user/` — `no_std` Rust user-mode test harnesses (`nkt`, `nkwin`, `nkws`, `nkgui`, `nkcon`) run identically on NK and reference Windows 10.
+- `tools/`, `fixtures/`, `ledger/`, `oracle/` — gates, QEMU harness, disk verifiers, fixture/corpus fetchers, compatibility ledger, and Windows VM oracle.
 
-Any step that fails prints a `FAIL` line and stops. Native Ring 3
-user-mode binaries (`ntdll.dll` with `nkt.exe` or Microsoft's
-`autochk.exe`) run inside the user-mode test scenarios on x86-64.
+---
 
-## Address space
+## Boot Flow (UEFI to User Mode)
+
+```mermaid
+flowchart LR
+    UEFI["UEFI Firmware"] --> NKLOAD["nkload (boot/)<br/>Load kernel, drivers, hive,<br/>GOP, entropy, ExitBootServices"]
+    NKLOAD --> EARLY["nk_entry (kernel/main.rs)<br/>PCR, console, frames, pool,<br/>guarded stack, MADT/APIC"]
+    EARLY --> CORE["Core Subsystems<br/>Object types, System process,<br/>interrupts on, APs, namespace, registry"]
+    CORE --> SYS["System Thread (PASSIVE, prio 8)<br/>PnP root + HAL PDO,<br/>boot-start drivers in group order"]
+    SYS --> VOL["Storage & Volume Mount<br/>acpi -> pci -> storport -> disk<br/>-> partmgr -> volmgr -> C: / SystemRoot"]
+    VOL --> USER["Ring 3 Bootstrap (scenarios)<br/>smss.exe -> csrss.exe + win32k*.sys<br/>-> winlogon -> conhost -> cmd.exe"]
+```
+
+Early initialization (`kernel/main.rs`) runs on processor 0 with interrupts masked until the PCR, allocator, guarded stack, object types, System process, and idle thread exist; once interrupts are enabled, secondary processors start, the namespace and registry come up, and a priority-8 `PASSIVE_LEVEL` System thread drives PnP enumeration, boot-start services, and either kernel/driver tests or Ring 3 bootstrap (`smss.exe` / `autochk.exe` / `nkt.exe`). The original boot context becomes CPU 0's idle loop.
+
+---
+
+## Virtual Address Space
 
 | Range | Contents |
 | --- | --- |
-| low half (`0x1_0000`..`0x7FFF_FFFF_0000`) | per-process user address space (`mm::space::AddressSpace`), backed by a VAD tree (`nk_mm::vad::VadTree`), demand-zero / copy-on-write / `PAGE_GUARD` / section views, and a read-only user mapping of `KUSER_SHARED_DATA` at `0x7FFE_0000`. Nothing at address zero |
-| `0xFFFF_8000_0000_0000` + phys | direct map of physical memory: 2 MiB blocks, not executable; ranges without RAM as device memory |
-| `0xFFFF_F600_0000_0000`..`0xFFFF_F680_0000_0000` | relocated UEFI runtime service mappings (`SetVirtualAddressMap`, `doc/BOOT.md`), keeping firmware completely out of the user low half |
-| `0xFFFF_F780_0000_0000` | `KUSER_SHARED_DATA`, one page, Windows' kernel address |
-| `0xFFFF_F800_0000_0000` | the kernel image: 4 KiB pages, each section's own protection |
-| `0xFFFF_F880_0000_0000` to `0xFFFF_F900_0000_0000` | dynamic mappings: driver images and the views of images, kernel stacks, MDL views |
-| `0xFFFF_F900_0000_0000` to `0xFFFF_F980_0000_0000` | per-session address space on x86-64 (PML4 slot 498, `mm::session`): session-mapped views and Win32k session heaps |
+| `0x0000_0000_0001_0000` .. `0x0000_7FFF_FFFF_0000` | Per-process user half (`mm::space::AddressSpace`): VAD tree (private, COW, `PAGE_GUARD`, mapped/image views) and read-only `KUSER_SHARED_DATA` at `0x7FFE_0000`. In the System process only, UEFI runtime regions remain identity-mapped for firmware calls (`NK` never calls `SetVirtualAddressMap`). Page zero is always unmapped. |
+| `0xFFFF_8000_0000_0000` + phys | Direct physical map: 2 MiB non-executable blocks (device memory outside RAM). |
+| `0xFFFF_F780_0000_0000` | `KUSER_SHARED_DATA` (one page, Windows' fixed kernel VA). |
+| `0xFFFF_F800_0000_0000` | `nkkrnl.exe` image: 4 KiB pages with per-section protections. |
+| `0xFFFF_F880_0000_0000` .. `0xFFFF_F900_0000_0000` | Dynamic kernel mappings (`mm::map`): driver images, read-only image views, guarded kernel stacks, MDL system mappings, system-cache views. |
+| `0xFFFF_F900_0000_0000` .. `0xFFFF_F980_0000_0000` | Per-session space on x86-64 (PML4 slot 498, `mm::session`): session-mapped views, Win32k session heaps, and session driver images (`win32k*.sys`, `cdd.dll` at `0xFFFF_F940_0000_0000..`). |
 
-Each non-System process owns its own low-half page-table hierarchy (`CR3`
-on x86-64, sharing high-half PML4 slots `256..512` from `SYSTEM_CR3`;
-`TTBR0_EL1` on arm64), its own handle table (`EPROCESS.ObjectTable`), and
-its own VAD tree (`mm::vm`, `mm::view`). The working-set trimmer
-(`mm::trim`) and mapped-page writer (`mm::writer`) age and demote mapped
-data-file PTEs and flush dirty `Location::Modified` frames in contiguous
-clusters back to backing files so views larger than physical RAM run
-without leaking or corrupting data. `mm::user` provides fault-protected
-user/kernel copies (`copy`, `probe_pages`) and scratch mappings for the
-System process's kernel-only I/O tests.
+Every non-System process owns its own low-half page-table root (`CR3` sharing high-half PML4 slots `256..512` from `SYSTEM_CR3` on x86-64; `TTBR0_EL1` on arm64), handle table, and VAD tree.
 
-## How each part works
+---
 
-One document per part of the kernel, each with the decisions NK made there:
+## Subsystem Design Index
 
-- [Memory](design/memory.md): Physical frames, the kernel pool and the dynamic region.
-- [Processors, interrupts and time](design/processors.md): Per-processor state, interrupt dispatch, clocks.
-- [Devices](design/devices.md): PCI configuration space, device memory, device interrupts, DMA.
-- [Threads and scheduling](design/threads.md): Threads, the System process and silos, waits, mutexes, DPCs, timers, work items.
-- [The executive's locks, lists and timers](design/executive.md): Push locks, sequenced and lookaside lists, resources, executive timers and the rest.
-- [System calls](design/syscalls.md): The system-service table, Win32k shadow SSDT, `Nt*`/`Zw*` split and `PreviousMode`.
-- [Window system, sessions, and console](design/win32.md): Per-session VA space, shadow SSDT, Win32 callouts, `KeUserModeCallback`, UEFI GOP/`dxgkrnl` display, and interactive `condrv.sys` + `conhost.exe` console.
-- [Objects, references and handles](design/objects.md): The object manager and the namespace.
-- [The kernel image and its exports](design/image.md): The kernel as a PE image, unwind tables, exports, ABI structures.
-- [Exceptions](design/exceptions.md): Structured exception handling and unwinding.
-- [Loading and starting drivers](design/drivers.md): The loader and driver start-up.
-- [I/O](design/io.md): The I/O manager.
-- [The file-system runtime library](design/fsrtl.md): What the kernel does for file systems.
-- [The cache manager](design/cc.md): Cache maps, views, pins, copies, flushes and the lazy writer.
-- [Power](design/power.md): The power manager and the power framework.
-- [Plug and Play](design/pnp.md): The Plug and Play manager.
-- [The registry](design/registry.md): Hives, keys, watches and query tables.
-- [Strings and the runtime library](design/rtl.md): Strings, file names, tables, bitmaps, descriptors, range lists.
-- [Security](design/security.md): Security descriptors, tokens and access state.
-- [Tracing](design/tracing.md): Event tracing.
-- [The system as a whole](design/system.md): System information, firmware variables, hardware errors, stopping, debug output.
-- [What is absent](design/absent.md): What NK does not have, and what happens when it is asked.
+Each document under `doc/design/` follows a uniform structure: **Purpose & Boundary**, **Architecture & Flows**, **Key Design Decisions & Invariants**, **Departures from Windows & Limits**, and **Pointers**.
+
+### Execution, Memory & Core Executive
+- [Memory (`mm`)](design/memory.md) — Frames, PFN database, kernel pool, VADs, page faults, working-set trimming, mapped-page writer, disk paging files, and `SEC_IMAGE`.
+- [Processors, Interrupts & Time (`ke`, `arch`)](design/processors.md) — Per-CPU PCR, AP bring-up, IPIs, clocks, entropy folding, and extended FPU/XSTATE context.
+- [Threads, Scheduling & Queues (`ke`)](design/threads.md) — Preemptive SMP scheduler, waits, mutexes, `KQUEUE`, APCs, DPCs, timers, stack expansion, and work items.
+- [Processes, Jobs & User-Mode Bootstrap (`ps`)](design/processes.md) — `NtCreateUserProcess`, PEB/TEB, `ntdll` bootstrap, API-Set Schema v6, Ring 3 trap/APC/exception return, jobs, and silos.
+- [System Calls (`svc`)](design/syscalls.md) — `SYSCALL`/`SYSRETQ` flow, 471-entry SSDT, 1,316-entry Win32k shadow SSDT, `Nt*`/`Zw*` `PreviousMode` thunking, and user pointer capture.
+- [Exceptions & Unwinding (`ke::seh`, `unwind`)](design/exceptions.md) — PE `.pdata` unwinding, `ke::seh::call` guard taxonomy, and Ring 3 VEH/SEH dispatch.
+- [Executive Primitives (`ex`)](design/executive.md) — Push locks, `ERESOURCE`, `EX_TIMER`, lookaside & sequenced lists, rundown protection, and callbacks.
+- [Runtime Library (`rtl`)](design/rtl.md) — Strings, stack-only wildcard matching, balanced trees, bitmaps, range lists, and LZNT1/XPRESS compression.
+
+### I/O, Storage, Filesystems & Transactions
+- [I/O Manager (`io`)](design/io.md) — Device stacks, VPB mounting, IRP lifecycle (sync/async/APC/IOCP/cancel), fast I/O, direct MDLs, scatter/gather, and RAW filesystem.
+- [Cache Manager (`cc`)](design/cc.md) — FS/Cc/Mm 3-way flow, shared cache maps, 256 KiB VACBs, multi-view `Obcb` pins, LSN log flushing, read-ahead, and lazy writer.
+- [File System Runtime Library (`fsrtl`)](design/fsrtl.md) — Cc/Mm lock acquisition protocol, oplocks, byte-range locks, directory change notify, MCBs, tunnel caches, ECPs, and overflow threads.
+- [Kernel Transaction Manager (`tm`)](design/tm.md) — TM/RM/Transaction/Enlistment hierarchy, 2PC state machine, freeze/thaw gating, and in-memory vs persistent-log boundary.
+
+### Hardware, Platform, PnP & Power
+- [HAL & Platform Mediation (`hal`)](design/hal.md) — `HalDispatchTable`/`HalPrivateDispatchTable`, ACPI table/PM-register/AML mediation, UEFI runtime calls, and firmware variables.
+- [Devices, PCI, Interrupts & DMA (`io`, `hal`)](design/devices.md) — PCI config space, MMIO & write-combining, 3-layer interrupt routing, and `DMA_OPERATIONS`.
+- [Plug and Play (`pnp`)](design/pnp.md) — `DevNode` state machine, `ENGINE` serialization, resource assignment, surprise removal, and serialized notifications.
+- [Power Management (`po`)](design/power.md) — S0/D0 policy, `PoRequestPowerIrp`, PoFx transitions, and graceful shutdown sequencing.
+
+### Namespace, Security, Registry, IPC, Images & Win32
+- [Objects, References & Handles (`ob`)](design/objects.md) — Header/cookie layout, `ObRef`, parse procedures, namespace tree, handle tables, and `deletes_at_passive`.
+- [Security (`se`)](design/security.md) — Deduplicated security descriptor store, SDDL, tokens & impersonation, `SeAccessCheck`, and privileges.
+- [Registry (`cm`)](design/registry.md) — Hive + overlay layering, REGF v1.5 + `HvLE` atomic commit, key watches, and `RtlQueryRegistryValues`.
+- [ALPC (`alpc`)](design/alpc.md) — Connection/communication ports, message & section-view passing, synchronous reply vs IOCP delivery, and CSR/SMSS/MSRPC integration.
+- [Kernel Image & Exports (`ldr`, `export`)](design/image.md) — PE kernel on UEFI targets, `.pdata` image views, export/API-set/ordinal resolution.
+- [Loading & Starting Drivers (`ldr`, `io::service`)](design/drivers.md) — Driver and export-library load/start/unload lifecycle, stack cookies, and boot service ordering.
+- [Window System, Sessions & Console (`win32k`, `condrv`)](design/win32.md) — Session PML4[498] space, shadow SSDT, `KeUserModeCallback`, GOP/`dxgkrnl` display, and interactive `condrv` + `conhost` + USB HID pipeline.
+- [Tracing & WMI (`etw`, `io::wmi`)](design/tracing.md) — Lockless ETW provider handles and kernel-internal WMI query dispatch.
+- [System Info, WHEA & Diagnostics (`ex::sysinfo`, `whea`, `kd`)](design/system.md) — `NtQuery/SetSystemInformation` policy, WHEA error sources, bugchecks, and debug output.
+- [What Is Absent](design/absent.md) — Stubbed/absent NT services, exact contract answers, and named traps policy.

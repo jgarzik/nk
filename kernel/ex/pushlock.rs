@@ -99,6 +99,12 @@ impl<T> PushLock<T> {
         unsafe { acquire(self.lock.get(), Access::Shared) };
         ReadGuard { lock: self }
     }
+
+    /// Exclusive mutable access when the caller owns `&mut Self` (no lock needed;
+    /// safe at any IRQL, e.g., inside `Drop`).
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
 }
 
 impl<T> Deref for ReadGuard<'_, T> {
@@ -543,6 +549,79 @@ pub unsafe extern "C" fn ExAcquireCacheAwarePushLockSharedEx(
 pub unsafe extern "C" fn ExReleaseCacheAwarePushLockSharedEx(slot: *mut EX_PUSH_LOCK, _flags: u32) {
     // SAFETY: per the contract.
     unsafe { release(slot, pushlock::release_shared) };
+}
+
+/// `ExInitializeAutoExpandPushLock`: initialise a 16-byte
+/// `EX_AUTO_EXPAND_PUSH_LOCK` in unexpanded push-lock mode.
+///
+/// # Safety
+/// `lock` points to 16 writable bytes.
+pub unsafe extern "C" fn ExInitializeAutoExpandPushLock(lock: *mut core::ffi::c_void, flags: u32) {
+    if lock.is_null() {
+        return;
+    }
+    let words = lock.cast::<u64>();
+    // SAFETY: per the contract, `lock` is a 16-byte `EX_AUTO_EXPAND_PUSH_LOCK`.
+    unsafe {
+        words.write(0);
+        words.add(1).write(if flags & 1 == 0 { 4 } else { 0 });
+    }
+}
+
+/// `ExCleanupAutoExpandPushLock`: release any expanded storage of `lock`.
+/// Unexpanded auto-expand push locks hold no auxiliary allocations.
+///
+/// # Safety
+/// `lock` points to an initialised `EX_AUTO_EXPAND_PUSH_LOCK`.
+pub unsafe extern "C" fn ExCleanupAutoExpandPushLock(_lock: *mut core::ffi::c_void, _flags: u32) {}
+
+/// `ExAcquireAutoExpandPushLockExclusive`: acquire `lock` exclusively.
+///
+/// # Safety
+/// `lock` points to an initialised `EX_AUTO_EXPAND_PUSH_LOCK`.
+pub unsafe extern "C" fn ExAcquireAutoExpandPushLockExclusive(
+    lock: *mut core::ffi::c_void,
+    _flags: u32,
+) {
+    // SAFETY: the first field of `EX_AUTO_EXPAND_PUSH_LOCK` is an `EX_PUSH_LOCK`.
+    unsafe { acquire(lock.cast::<EX_PUSH_LOCK>(), Access::Exclusive) };
+}
+
+/// `ExReleaseAutoExpandPushLockExclusive`: release `lock` from exclusive ownership.
+///
+/// # Safety
+/// `lock` is held exclusively by the caller.
+pub unsafe extern "C" fn ExReleaseAutoExpandPushLockExclusive(
+    lock: *mut core::ffi::c_void,
+    _flags: u32,
+) {
+    // SAFETY: the first field of `EX_AUTO_EXPAND_PUSH_LOCK` is an `EX_PUSH_LOCK`.
+    unsafe { release(lock.cast::<EX_PUSH_LOCK>(), pushlock::release_exclusive) };
+}
+
+/// `ExAcquireAutoExpandPushLockShared`: acquire `lock` shared and return an
+/// opaque token (low bit set) for [`ExReleaseAutoExpandPushLockShared`].
+///
+/// # Safety
+/// `lock` points to an initialised `EX_AUTO_EXPAND_PUSH_LOCK`.
+pub unsafe extern "C" fn ExAcquireAutoExpandPushLockShared(
+    lock: *mut core::ffi::c_void,
+    _flags: u32,
+) -> usize {
+    // SAFETY: the first field of `EX_AUTO_EXPAND_PUSH_LOCK` is an `EX_PUSH_LOCK`.
+    unsafe { acquire(lock.cast::<EX_PUSH_LOCK>(), Access::Shared) };
+    (lock as usize) | 1
+}
+
+/// `ExReleaseAutoExpandPushLockShared`: release the shared lock identified by
+/// `token` (returned by [`ExAcquireAutoExpandPushLockShared`]).
+///
+/// # Safety
+/// `token` was returned by `ExAcquireAutoExpandPushLockShared` and is held shared.
+pub unsafe extern "C" fn ExReleaseAutoExpandPushLockShared(token: usize, _flags: u32) {
+    let lock = (token & !3) as *mut EX_PUSH_LOCK;
+    // SAFETY: stripping the two low tag bits recovers the `EX_PUSH_LOCK` pointer.
+    unsafe { release(lock, pushlock::release_shared) };
 }
 
 // ---- tests --------------------------------------------------------------

@@ -109,6 +109,113 @@ fn small_routines() -> Result<(), &'static str> {
     if crate::export::resolve(b"ntoskrnl.exe", b"KeBugCheck") != Some(stop as usize as u64) {
         return Err("KeBugCheck is not exported");
     }
+
+    // `KQUEUE` concurrency limit (`MaximumCount = 1`) and `KeRundownQueue`
+    // waking blocked `KeRemoveQueue` waiters with `STATUS_ABANDONED`.
+    {
+        use crate::ke::{queue, thread};
+        use core::sync::atomic::AtomicUsize;
+        use nk_ntabi::ke::{KQUEUE, LIST_ENTRY};
+        use nk_ntabi::status::STATUS_ABANDONED_WAIT_0;
+
+        struct QueueCtx {
+            q: KQUEUE,
+            w1_got: KEVENT,
+            w1_release: KEVENT,
+            w2_got: AtomicU32,
+            w3_ready: KEVENT,
+            w3_result: AtomicUsize,
+        }
+        // SAFETY: zero-init POD fields before explicit `KeInitialize*`.
+        let mut ctx = alloc::boxed::Box::new(unsafe { core::mem::zeroed::<QueueCtx>() });
+        // SAFETY: freshly allocated `KQUEUE` and `KEVENT`s.
+        unsafe {
+            queue::KeInitializeQueue(&raw mut ctx.q, 1); // concurrency limit = 1
+            wait::KeInitializeEvent(&raw mut ctx.w1_got, 0, 0);
+            wait::KeInitializeEvent(&raw mut ctx.w1_release, 0, 0);
+            wait::KeInitializeEvent(&raw mut ctx.w3_ready, 0, 0);
+        }
+        let mut e1 = LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        };
+        let mut e2 = LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        };
+        // SAFETY: initialized queue and unlinked entries.
+        unsafe {
+            queue::KeInsertQueue(&raw mut ctx.q, &raw mut e1);
+            queue::KeInsertQueue(&raw mut ctx.q, &raw mut e2);
+        }
+
+        fn worker1(arg: usize) {
+            let c = core::ptr::with_exposed_provenance_mut::<QueueCtx>(arg);
+            // SAFETY: `c` lives until `thread::settle` in parent.
+            unsafe {
+                let _ = queue::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
+                wait::KeSetEvent(&raw mut (*c).w1_got, 0, 0);
+                let _ = wait::wait(Some((&raw mut (*c).w1_release).cast()), None);
+            }
+        }
+        fn worker2(arg: usize) {
+            let c = core::ptr::with_exposed_provenance_mut::<QueueCtx>(arg);
+            // SAFETY: `c` lives until `thread::settle` in parent.
+            unsafe {
+                let got = queue::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
+                if got.addr() != STATUS_ABANDONED_WAIT_0 as usize {
+                    (*c).w2_got.store(1, Ordering::Release);
+                }
+            }
+        }
+        fn worker3(arg: usize) {
+            let c = core::ptr::with_exposed_provenance_mut::<QueueCtx>(arg);
+            // SAFETY: `c` lives until `thread::settle` in parent.
+            unsafe {
+                wait::KeSetEvent(&raw mut (*c).w3_ready, 0, 0);
+                let res = queue::KeRemoveQueue(&raw mut (*c).q, 0, core::ptr::null());
+                (*c).w3_result.store(res.addr(), Ordering::Release);
+            }
+        }
+
+        let ctx_ptr = (&raw mut *ctx).expose_provenance();
+        let before = thread::count();
+        let _ = thread::create(worker1, ctx_ptr, thread::NORMAL_PRIORITY, thread::ANYWHERE)
+            .map_err(|_| "failed to spawn kqueue worker1")?;
+        // SAFETY: wait until worker1 has dequeued e1 (`CurrentCount == 1`).
+        unsafe { wait::wait(Some((&raw mut ctx.w1_got).cast()), None) };
+
+        // Spawn worker2 while worker1 holds the single concurrency slot: worker2
+        // MUST NOT dequeue e2 until worker1 exits!
+        let _ = thread::create(worker2, ctx_ptr, thread::NORMAL_PRIORITY, thread::ANYWHERE)
+            .map_err(|_| "failed to spawn kqueue worker2")?;
+        // SAFETY: 25 ms sleep to verify worker2 stays blocked by MaximumCount=1.
+        unsafe { wait::wait(None, Some(-250_000)) };
+        let w2_premature = ctx.w2_got.load(Ordering::Acquire);
+
+        // Release worker1 -> its exit decrements CurrentCount and wakes worker2.
+        // SAFETY: `w1_release` is live.
+        unsafe { wait::KeSetEvent(&raw mut ctx.w1_release, 0, 0) };
+        thread::settle(before);
+        if w2_premature != 0 || ctx.w2_got.load(Ordering::Acquire) != 1 {
+            return Err("KQUEUE did not enforce MaximumCount=1 concurrency limit");
+        }
+
+        // Now block worker3 on empty queue and call `KeRundownQueue`: worker3
+        // must wake with `STATUS_ABANDONED` rather than hanging indefinitely.
+        let _ = thread::create(worker3, ctx_ptr, thread::NORMAL_PRIORITY, thread::ANYWHERE)
+            .map_err(|_| "failed to spawn kqueue worker3")?;
+        // SAFETY: wait for worker3 to start, give it time to block in KeRemoveQueue.
+        unsafe {
+            wait::wait(Some((&raw mut ctx.w3_ready).cast()), None);
+            wait::wait(None, Some(-150_000));
+            let _ = queue::KeRundownQueue(&raw mut ctx.q);
+        }
+        thread::settle(before);
+        if ctx.w3_result.load(Ordering::Acquire) != STATUS_ABANDONED_WAIT_0 as usize {
+            return Err("KeRundownQueue did not wake blocked KeRemoveQueue with STATUS_ABANDONED");
+        }
+    }
     Ok(())
 }
 

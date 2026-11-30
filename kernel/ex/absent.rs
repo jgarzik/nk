@@ -163,3 +163,19 @@ pub unsafe extern "C" fn HviGetHypervisorFeatures(features: *mut [u32; 4]) {
     // SAFETY: per the contract.
     unsafe { features.write_unaligned(crate::arch::platform::hypervisor_features()) };
 }
+
+/// `HviGetHardwareFeatures` (undocumented): CPUID leaf `0x40000006`
+/// hypervisor hardware features, zeros when no Microsoft hypervisor is active.
+///
+/// # Safety
+/// `features` points to room for four `u32`.
+pub unsafe extern "C" fn HviGetHardwareFeatures(features: *mut [u32; 4]) {
+    // SAFETY: per the contract.
+    unsafe { features.write_unaligned([0; 4]) };
+}
+
+/// `HviIsHypervisorVendorMicrosoft` (undocumented): `1` when running under a
+/// Microsoft Hyper-V hypervisor, `0` otherwise.
+pub extern "C" fn HviIsHypervisorVendorMicrosoft() -> u8 {
+    0
+}

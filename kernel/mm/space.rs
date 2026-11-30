@@ -15,10 +15,12 @@
 use super::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
 use crate::arch;
 use crate::ex::pushlock::{PushLock, ReadGuard, WriteGuard};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_mm::pt::{self, Arch, MapError, Prot, TableMem};
 use nk_mm::pte::UserSwPte;
-use nk_mm::vad::{VadKind, VadTree};
+use nk_mm::vad::{SecureRange, VadKind, VadTree};
 
 /// Page-table memory backed by individual frames that belong to one process
 /// and will be freed when its [`AddressSpace`] is destroyed (unlike
@@ -52,11 +54,35 @@ const USER_ROOT_SLOTS: usize = 256;
 #[cfg(target_arch = "aarch64")]
 const USER_ROOT_SLOTS: usize = 512;
 
+/// Per-page working-set lock state (`NtLockVirtualMemory` / `NtUnlockVirtualMemory`).
+///
+/// Process locks (`MAP_PROCESS`, `VirtualLock`) are idempotent per page (matching
+/// Windows' `VirtualLock` contract: repeated locks require only one unlock), while
+/// system locks (`MAP_SYSTEM`) track an explicit count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageLockState {
+    pub process: bool,
+    pub system_count: u32,
+}
+
+impl PageLockState {
+    pub fn is_locked(self) -> bool {
+        self.process || self.system_count > 0
+    }
+}
+
 /// Mutable virtual-memory state protected by [`AddressSpace::lock`].
 pub struct AddressSpaceInner {
     pub vads: VadTree,
     pub committed_pages: u64,
     pub peak_commit: u64,
+    /// Ranges secured via `MmSecureVirtualMemory`.
+    pub secured: Vec<SecureRange>,
+    next_secure_id: u64,
+    /// Working-set locked pages (`NtLockVirtualMemory` page VA -> lock state).
+    pub locked_pages: BTreeMap<u64, PageLockState>,
+    /// Per-VAD written-page sets for `MEM_WRITE_WATCH` private regions (VAD base -> page VAs).
+    pub write_watch: BTreeMap<u64, BTreeSet<u64>>,
 }
 
 impl AddressSpaceInner {
@@ -69,6 +95,71 @@ impl AddressSpaceInner {
 
     pub fn uncharge_commit(&mut self, pages: u64) {
         self.committed_pages = self.committed_pages.saturating_sub(pages);
+    }
+
+    /// True if any secured range overlaps `[start, end)`.
+    pub fn is_secured(&self, start: u64, end: u64) -> bool {
+        self.secured.iter().any(|r| r.overlaps(start, end))
+    }
+
+    /// True if changing `[start, end)` to `new_protect` violates any overlapping
+    /// `MmSecureVirtualMemory` range.
+    pub fn protect_blocked_by_secure(&self, start: u64, end: u64, new_protect: u32) -> bool {
+        self.secured
+            .iter()
+            .any(|r| r.overlaps(start, end) && !r.allows_protect(new_protect))
+    }
+
+    /// Register a new secured range and return its unique id.
+    pub fn add_secure(&mut self, start: u64, end: u64, probe_mode: u32) -> u64 {
+        self.next_secure_id = self.next_secure_id.wrapping_add(1).max(1);
+        let id = self.next_secure_id;
+        self.secured.push(SecureRange {
+            id,
+            start,
+            end,
+            probe_mode,
+        });
+        id
+    }
+
+    /// Remove a secured range by id.
+    pub fn remove_secure(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.secured.iter().position(|r| r.id == id) {
+            self.secured.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True if `page` is locked in the working set via `NtLockVirtualMemory`.
+    pub fn is_page_locked(&self, page: u64) -> bool {
+        self.locked_pages
+            .get(&page)
+            .is_some_and(|state| state.is_locked())
+    }
+
+    /// Drop any working-set lock records inside `[start, end)`.
+    pub fn clear_locks_in(&mut self, start: u64, end: u64) {
+        if self.locked_pages.is_empty() {
+            return;
+        }
+        let keys: Vec<u64> = self
+            .locked_pages
+            .range(start..end)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in keys {
+            self.locked_pages.remove(&k);
+        }
+    }
+
+    /// Record a write to `page` inside a `MEM_WRITE_WATCH` VAD rooted at `vad_start`.
+    pub fn record_write_watch(&mut self, vad_start: u64, page: u64) {
+        if let Some(set) = self.write_watch.get_mut(&vad_start) {
+            set.insert(page);
+        }
     }
 }
 
@@ -186,6 +277,10 @@ impl AddressSpace {
                 vads: VadTree::new(),
                 committed_pages: 0,
                 peak_commit: 0,
+                secured: Vec::new(),
+                next_secure_id: 0,
+                locked_pages: BTreeMap::new(),
+                write_watch: BTreeMap::new(),
             }),
         };
         let kusd_frame = crate::ke::time::shared_data_frame();
@@ -318,9 +413,20 @@ impl AddressSpace {
                         if old != 0 {
                             if arch_pt.present(old) {
                                 free_frames(arch_pt.addr(old), 1);
-                            } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old)
-                            {
-                                free_frames(pfn * PAGE_SIZE as u64, 1);
+                            } else {
+                                match UserSwPte::decode(old) {
+                                    UserSwPte::Transition { pfn, .. } => {
+                                        free_frames(pfn * PAGE_SIZE as u64, 1);
+                                    }
+                                    UserSwPte::Pagefile {
+                                        pf_index,
+                                        page_offset,
+                                        ..
+                                    } => {
+                                        super::pagefile::free_slot(pf_index, page_offset);
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         va += PAGE_SIZE as u64;

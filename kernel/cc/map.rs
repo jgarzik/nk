@@ -61,6 +61,10 @@ fn new_scm(
             inflight: Cell::new(core::ptr::null_mut()),
             flush_waiters: Cell::new(core::ptr::null_mut()),
             drain: Cell::new(nk_cc::drain::MapDrainState::new()),
+            log_handle: Cell::new(core::ptr::null_mut()),
+            flush_to_lsn: Cell::new(None),
+            query_log_flags: Cell::new(0),
+            parallel_flush: core::sync::atomic::AtomicBool::new(false),
             sop,
             file_object: Cell::new(core::ptr::null_mut()),
             callbacks,
@@ -183,6 +187,30 @@ fn unlink(m: &mut super::Master, scm: &Scm) {
     }
     scm.next.set(core::ptr::null_mut());
     scm.prev.set(core::ptr::null_mut());
+}
+
+/// [`CcInitializeCacheMapEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccinitializecachemapex):
+/// initialize caching for `file`, returning `1` on success or `0` on failure
+/// instead of raising an exception.
+///
+/// # Safety
+/// As `CcInitializeCacheMap`.
+pub unsafe extern "C" fn CcInitializeCacheMapEx(
+    file: *mut FILE_OBJECT,
+    sizes: *const CC_FILE_SIZES,
+    pin_access: u8,
+    callbacks: *const CACHE_MANAGER_CALLBACKS,
+    context: *mut c_void,
+    _flags: u32,
+) -> u8 {
+    if file.is_null() || sizes.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    let sz = unsafe { sizes.read_unaligned() };
+    // SAFETY: per caller contract.
+    let r = unsafe { initialize(file, &sz, pin_access != 0, callbacks, context) };
+    u8::from(r.is_ok())
 }
 
 /// What `CcInitializeCacheMap` is entered as (`nk_with_caller_context`):

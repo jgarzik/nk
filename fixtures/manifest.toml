@@ -381,6 +381,51 @@ status = "microsoft-inbox"
 note = "fastfat.sys 10.0.19041.1826, the FAT file system"
 
 [[fixture]]
+name = "fs_rec"
+arch = "x86_64"
+file = "fs_rec.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/fs_rec.sys/B9E5C55Cd000/fs_rec.sys"
+sha256 = "178e1ff1dc6073c9ce7181e8b663bcd17e70480965047f8a9a47ecf6b4a931c4"
+status = "microsoft-inbox"
+note = "fs_rec.sys 10.0.19041.1, the inbox file system recognizer: recognizes volumes and demand-loads the matching file system driver via IRP_MN_LOAD_FILE_SYSTEM + ZwLoadDriver"
+
+[[fixture]]
+name = "clfs"
+arch = "x86_64"
+file = "clfs.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/clfs.sys/7440E8906b000/clfs.sys"
+sha256 = "f05382f562b9d1257f54c16a476254fde7d59c0b3fa6a1fa90980a0fe35595b1"
+status = "microsoft-inbox"
+note = "clfs.sys 10.0.19041.2006, the Common Log File System (CLFS) boot driver used by KTM and transactional filesystems"
+
+[[fixture]]
+name = "ntfs"
+arch = "x86_64"
+file = "ntfs.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/ntfs.sys/0635DCD22d7000/ntfs.sys"
+sha256 = "988d805c1e03f2d868d9bb9defae7bfee2b23d3df4602ec54707fe84b9afe3a6"
+status = "microsoft-inbox"
+note = "ntfs.sys 10.0.19041.1949, Microsoft's NTFS file system driver"
+
+[[fixture]]
+name = "ramdisk"
+arch = "x86_64"
+file = "ramdisk.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/ramdisk.sys/17C23E96f000/ramdisk.sys"
+sha256 = "9f977e8e317fdfc86de78d952db9cf51029a1e4b1962d7d327e4616320b8e0f8"
+status = "microsoft-inbox"
+note = "ramdisk.sys 10.0.19041.1, Microsoft's inbox RAM disk bus/controller driver"
+
+[[fixture]]
+name = "wimmount"
+arch = "x86_64"
+file = "wimmount.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/wimmount.sys/B12B9F0Fe000/wimmount.sys"
+sha256 = "74b32619be246d7dd6d520309692c32ee922852405dab432caf6012e72b495ff"
+status = "microsoft-inbox"
+note = "wimmount.sys 10.0.19041.1202, Microsoft's inbox WIM image mount minifilter driver"
+
+[[fixture]]
 name = "ksecdd"
 arch = "x86_64"
 file = "ksecdd.x64.sys"

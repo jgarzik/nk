@@ -229,3 +229,51 @@ pub unsafe extern "C" fn FsRtlDeleteKeyFromTunnelCache(cache: *mut TUNNEL, direc
     // SAFETY: per the contract.
     unsafe { locked(cache, |t| t.delete_key(directory, limits)) };
 }
+
+/// `FsRtlAddToTunnelCacheEx` (Win10 extended tunnel cache insert with `flags`).
+///
+/// # Safety
+/// As [`FsRtlAddToTunnelCache`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn FsRtlAddToTunnelCacheEx(
+    cache: *mut TUNNEL,
+    directory: u64,
+    short: *const UNICODE_STRING,
+    long: *const UNICODE_STRING,
+    key_by_short: u8,
+    data_length: u32,
+    data: *const u8,
+    _flags: u32,
+) {
+    // SAFETY: per caller contract.
+    unsafe {
+        FsRtlAddToTunnelCache(
+            cache,
+            directory,
+            short,
+            long,
+            key_by_short,
+            data_length,
+            data,
+        );
+    }
+}
+
+/// `FsRtlFindInTunnelCacheEx` (Win10 extended tunnel cache lookup with `flags`).
+///
+/// # Safety
+/// As [`FsRtlFindInTunnelCache`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn FsRtlFindInTunnelCacheEx(
+    cache: *mut TUNNEL,
+    directory: u64,
+    name: *const UNICODE_STRING,
+    short: *mut UNICODE_STRING,
+    long: *mut UNICODE_STRING,
+    data_length: *mut u32,
+    data: *mut u8,
+    _flags: u32,
+) -> u8 {
+    // SAFETY: per caller contract.
+    unsafe { FsRtlFindInTunnelCache(cache, directory, name, short, long, data_length, data) }
+}

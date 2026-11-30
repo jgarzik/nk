@@ -17,8 +17,19 @@
 
 use super::raw;
 use crate::ke::{Rank, SpinLock};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
+
+/// Monotonic count of successful non-RAW volume mounts completed via
+/// [`mounted_by`], used by tests to confirm a fresh remount occurred after a
+/// volume dismount.
+static MOUNT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of successful non-RAW filesystem mounts since boot.
+pub fn mount_count() -> u64 {
+    MOUNT_COUNT.load(Ordering::Acquire)
+}
 
 /// The lock Windows keeps for every block (`IopVpbSpinLock`): each
 /// block's `Flags`, `DeviceObject` and `ReferenceCount` change under it.
@@ -48,10 +59,10 @@ pub unsafe fn mounted(device: *mut DEVICE_OBJECT, itself: bool) -> Result<*mut V
     // SAFETY: per the contract; the block is the device's for its life,
     // and its fields change under the lock.
     unsafe {
-        let vpb = (*device).Vpb.cast::<VPB>();
         loop {
             {
                 let _lock = VPB_LOCK.lock();
+                let vpb = (*device).Vpb.cast::<VPB>();
                 let flags = (*vpb).Flags;
                 if flags & VPB_MOUNTED != 0 {
                     if flags & VPB_LOCKED != 0 {
@@ -113,6 +124,9 @@ pub unsafe fn mounted_by(
         (*vpb).ReferenceCount += 1;
         volume
     };
+    if !last {
+        MOUNT_COUNT.fetch_add(1, Ordering::Release);
+    }
     super::fs::trace(format_args!("{real:p} mounted, volume device {volume:p}"));
 }
 
@@ -215,4 +229,104 @@ fn dismount(volume: *mut DEVICE_OBJECT) {
         // SAFETY: RAW's, out of its block, so nothing new reaches it.
         unsafe { raw::discard(volume) };
     }
+}
+
+/// [`IoVerifyVolume`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ioverifyvolume):
+/// verify a volume marked `DO_VERIFY_VOLUME` by sending
+/// `IRP_MJ_FILE_SYSTEM_CONTROL` / `IRP_MN_VERIFY_VOLUME` to the currently
+/// mounted filesystem volume device, remounting if the filesystem reports
+/// `STATUS_WRONG_VOLUME`.
+///
+/// # Safety
+/// `device` is a live storage device object with a `VPB`. Called at `PASSIVE_LEVEL`.
+pub unsafe extern "C" fn IoVerifyVolume(
+    device: *mut DEVICE_OBJECT,
+    allow_raw_mount: u8,
+) -> NTSTATUS {
+    use super::{device as iodev, irp};
+    use crate::ke;
+    use crate::ob::object;
+
+    if device.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    ke::mutex::KeEnterCriticalRegion();
+    // SAFETY: per caller contract; `DeviceLock` lives in `device`.
+    let (status, needs_remount) = unsafe {
+        ke::wait::wait(Some((&raw mut (*device).DeviceLock).cast()), None);
+        let result = (|| -> (NTSTATUS, bool) {
+            if ((*device).Flags & DO_VERIFY_VOLUME) == 0 {
+                return (STATUS_SUCCESS, false);
+            }
+            let vpb = (*device).Vpb.cast::<VPB>();
+            if vpb.is_null() {
+                (*device).Flags &= !DO_VERIFY_VOLUME;
+                return (STATUS_SUCCESS, false);
+            }
+            let fs_dev = {
+                let _lock = VPB_LOCK.lock();
+                if ((*vpb).Flags & VPB_MOUNTED) == 0 || (*vpb).DeviceObject.is_null() {
+                    core::ptr::null_mut()
+                } else {
+                    (*vpb).DeviceObject
+                }
+            };
+            if fs_dev.is_null() {
+                return (STATUS_SUCCESS, true);
+            }
+            let target = iodev::top(fs_dev);
+            object::reference(target.cast());
+            let mut event = core::mem::zeroed::<KEVENT>();
+            ke::wait::KeInitializeEvent(&raw mut event, 0, 0);
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            let request = irp::alloc((*target).StackSize);
+            if request.is_null() {
+                object::dereference(target.cast());
+                return (STATUS_INSUFFICIENT_RESOURCES, false);
+            }
+            (*request).Flags = IRP_MOUNT_COMPLETION | IRP_SYNCHRONOUS_PAGING_IO;
+            (*request).RequestorMode = KERNEL_MODE;
+            (*request).UserEvent = &raw mut event;
+            (*request).UserIosb = &raw mut iosb;
+            irp::bind_current_thread(request);
+            let next = irp::next_location(request);
+            (*next).MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
+            (*next).MinorFunction = IRP_MN_VERIFY_VOLUME;
+            (*next).Flags = if allow_raw_mount != 0 {
+                SL_ALLOW_RAW_MOUNT
+            } else {
+                0
+            };
+            // `Parameters.VerifyVolume.{Vpb, DeviceObject}`.
+            (*next).Parameters[0] = vpb.addr() as u64;
+            (*next).Parameters[1] = device.addr() as u64;
+            let mut st = irp::IofCallDriver(target, request);
+            if st == STATUS_PENDING {
+                ke::wait::wait(Some((&raw mut event).cast()), None);
+                st = iosb.Status;
+            }
+            object::dereference(target.cast());
+            if nt_success(st) {
+                (*device).Flags &= !DO_VERIFY_VOLUME;
+                (st, false)
+            } else if st == STATUS_WRONG_VOLUME {
+                let _lock = VPB_LOCK.lock();
+                (*vpb).Flags &= !VPB_MOUNTED;
+                (st, true)
+            } else {
+                (st, false)
+            }
+        })();
+        ke::wait::KeSetEvent(&raw mut (*device).DeviceLock, 0, 0);
+        result
+    };
+    ke::mutex::KeLeaveCriticalRegion();
+    if needs_remount {
+        // SAFETY: `device` is live and `DeviceLock` has been released.
+        return unsafe { super::fs::mount_volume(device, allow_raw_mount != 0) };
+    }
+    status
 }
