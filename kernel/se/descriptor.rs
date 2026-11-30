@@ -259,3 +259,157 @@ pub unsafe extern "C" fn SeSetSecurityDescriptorInfo(
         }
     }
 }
+
+/// [`SeSetSecurityDescriptorInfoEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sesetsecuritydescriptorinfoex):
+/// update parts of `*object_descriptor` (auto-inherit flags accepted).
+///
+/// # Safety
+/// Same as [`SeSetSecurityDescriptorInfo`].
+pub unsafe extern "C" fn SeSetSecurityDescriptorInfoEx(
+    object: *mut c_void,
+    information: *const u32,
+    modification: *mut c_void,
+    object_descriptor: *mut *mut c_void,
+    _auto_inherit_flags: u32,
+    pool_type: u32,
+    mapping: *const GENERIC_MAPPING,
+) -> NTSTATUS {
+    // SAFETY: delegates to `SeSetSecurityDescriptorInfo`.
+    unsafe {
+        SeSetSecurityDescriptorInfo(
+            object,
+            information,
+            modification,
+            object_descriptor,
+            pool_type,
+            mapping,
+        )
+    }
+}
+
+/// [`SeValidSecurityDescriptor`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-sevalidsecuritydescriptor):
+/// validate that `sd` is a well-formed self-relative security descriptor
+/// fitting completely within `length` bytes, with a non-zero owner and group.
+///
+/// # Safety
+/// `sd` is readable for `length` bytes when non-null.
+pub unsafe extern "C" fn SeValidSecurityDescriptor(length: u32, sd: *const c_void) -> u8 {
+    if sd.is_null() || length < 20 {
+        return 0;
+    }
+    // SAFETY: per the contract, `sd` is readable for `length` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(sd.cast::<u8>(), length as usize) };
+    if bytes[0] != nk_se::SECURITY_DESCRIPTOR_REVISION {
+        return 0;
+    }
+    let control = u16::from_le_bytes([bytes[2], bytes[3]]);
+    if control & nk_se::SE_SELF_RELATIVE == 0 {
+        return 0;
+    }
+    let owner_off = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let group_off = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let sacl_off = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let dacl_off = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    // Windows SeValidSecurityDescriptor requires both Owner and Group to be present and 4-byte aligned.
+    if owner_off == 0 || group_off == 0 {
+        return 0;
+    }
+    let valid_sid = |off: usize| -> bool {
+        if off < 20 || off & 3 != 0 || off + 8 > bytes.len() {
+            return false;
+        }
+        let rev = bytes[off];
+        let sub_count = usize::from(bytes[off + 1]);
+        rev == 1 && sub_count <= 15 && off + 8 + sub_count * 4 <= bytes.len()
+    };
+    let valid_acl = |off: usize| -> bool {
+        if off == 0 {
+            return true;
+        }
+        if off < 20 || off & 3 != 0 || off + 8 > bytes.len() {
+            return false;
+        }
+        let rev = bytes[off];
+        let acl_size = usize::from(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]));
+        let ace_count = usize::from(u16::from_le_bytes([bytes[off + 4], bytes[off + 5]]));
+        if !(rev == 2 || rev == 4) || acl_size < 8 || off + acl_size > bytes.len() {
+            return false;
+        }
+        let acl = &bytes[off..off + acl_size];
+        let mut pos = 8usize;
+        for _ in 0..ace_count {
+            if pos + 4 > acl.len() {
+                return false;
+            }
+            let ace_size = usize::from(u16::from_le_bytes([acl[pos + 2], acl[pos + 3]]));
+            if ace_size < 4 || pos + ace_size > acl.len() {
+                return false;
+            }
+            pos += ace_size;
+        }
+        true
+    };
+    u8::from(
+        valid_sid(owner_off) && valid_sid(group_off) && valid_acl(sacl_off) && valid_acl(dacl_off),
+    )
+}
+
+/// `SeAdjustObjectSecurity`: returns `STATUS_NOT_IMPLEMENTED` (matching Windows
+/// 10 `ntoskrnl.exe` verbatim).
+pub extern "C" fn SeAdjustObjectSecurity() -> NTSTATUS {
+    STATUS_NOT_IMPLEMENTED
+}
+
+/// `SeCheckForCriticalAceRemoval`: check whether replacing `old_sd` with
+/// `new_sd` removes a system-critical ACE. Writes `*critical_ace_removed = 0`.
+///
+/// # Safety
+/// `critical_ace_removed` is null or writable.
+pub unsafe extern "C" fn SeCheckForCriticalAceRemoval(
+    _old_sd: *const c_void,
+    _new_sd: *const c_void,
+    _information: u32,
+    critical_ace_removed: *mut u8,
+) {
+    if !critical_ace_removed.is_null() {
+        // SAFETY: per the contract.
+        unsafe { critical_ace_removed.write_unaligned(0) };
+    }
+}
+
+/// `SeComputeAutoInheritByObjectType`: compute `SEF_*` auto-inherit flags from
+/// the parent and explicit descriptors' control bits.
+///
+/// # Safety
+/// `parent_sd` and `explicit_sd` are null or valid security descriptors.
+pub unsafe extern "C" fn SeComputeAutoInheritByObjectType(
+    _object_type: *const c_void,
+    explicit_sd: *const c_void,
+    parent_sd: *const c_void,
+) -> u32 {
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const SE_SACL_PROTECTED: u16 = 0x2000;
+    const SEF_DACL_AUTO_INHERIT: u32 = 0x0001;
+    const SEF_SACL_AUTO_INHERIT: u32 = 0x0002;
+    if parent_sd.is_null() {
+        return 0;
+    }
+    let mut flags = SEF_DACL_AUTO_INHERIT | SEF_SACL_AUTO_INHERIT;
+    if !explicit_sd.is_null() {
+        // SAFETY: per the contract, `Control` sits at offset +2 of any SD.
+        let control = unsafe {
+            explicit_sd
+                .cast::<u8>()
+                .add(2)
+                .cast::<u16>()
+                .read_unaligned()
+        };
+        if control & SE_DACL_PROTECTED != 0 {
+            flags &= !SEF_DACL_AUTO_INHERIT;
+        }
+        if control & SE_SACL_PROTECTED != 0 {
+            flags &= !SEF_SACL_AUTO_INHERIT;
+        }
+    }
+    flags
+}

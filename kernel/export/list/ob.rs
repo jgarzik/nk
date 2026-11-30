@@ -136,4 +136,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, crate::svc::zw::ZwOpenDirectoryObject),
     export!(Partial, crate::svc::zw::ZwQueryObject),
     export!(Implemented, crate::svc::zw::ZwResetEvent),
+    export!(Implemented, ob::handle::ObQueryObjectAuditingByHandle),
 ];

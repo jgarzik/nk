@@ -572,3 +572,105 @@ pub unsafe extern "C" fn RtlFindSetBitsEx(
     let bits = RawBits64(buf);
     bitmap::find_set_ex(&bits, size, number_to_find, hint_index).unwrap_or(u64::MAX)
 }
+
+/// One run reported by [`RtlFindClearRuns`].
+#[repr(C)]
+pub struct RTL_BITMAP_RUN {
+    pub StartingIndex: u32,
+    pub NumberOfBits: u32,
+}
+
+/// [`RtlAreBitsSet`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlarebitsset).
+///
+/// # Safety
+/// `header` is an initialised bitmap.
+pub unsafe extern "C" fn RtlAreBitsSet(
+    header: *const RTL_BITMAP,
+    starting_index: u32,
+    length: u32,
+) -> u8 {
+    // SAFETY: per the contract.
+    let (bits, size) = unsafe { of(header) };
+    u8::from(bitmap::are_set(&bits, size, starting_index, length))
+}
+
+/// [`RtlExtractBitMap`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlextractbitmap).
+///
+/// # Safety
+/// Both `source` and `destination` are initialised bitmaps.
+pub unsafe extern "C" fn RtlExtractBitMap(
+    source: *const RTL_BITMAP,
+    destination: *const RTL_BITMAP,
+    target_index: u32,
+    number_of_bits: u32,
+) {
+    // SAFETY: per the contract.
+    let ((src, src_size), (mut dst, dst_size)) = unsafe { (of(source), of(destination)) };
+    bitmap::extract_bitmap(
+        &src,
+        src_size,
+        &mut dst,
+        dst_size,
+        target_index,
+        number_of_bits,
+    );
+}
+
+/// [`RtlFindClearRuns`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfindclearruns).
+///
+/// # Safety
+/// `header` is an initialised bitmap; `run_array` is writable for
+/// `size_of_run_array` entries.
+pub unsafe extern "C" fn RtlFindClearRuns(
+    header: *const RTL_BITMAP,
+    run_array: *mut RTL_BITMAP_RUN,
+    size_of_run_array: u32,
+    locate_longest_runs: u8,
+) -> u32 {
+    if run_array.is_null() || size_of_run_array == 0 {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let (bits, size) = unsafe { of(header) };
+    let cap = (size_of_run_array as usize).min(4096);
+    let mut tmp = alloc::vec![(0u32, 0u32); cap];
+    let found = bitmap::find_clear_runs(&bits, size, &mut tmp, locate_longest_runs != 0);
+    for (i, &(start, len)) in tmp.iter().take(found).enumerate() {
+        // SAFETY: `i < found <= size_of_run_array`.
+        unsafe {
+            run_array.add(i).write_unaligned(RTL_BITMAP_RUN {
+                StartingIndex: start,
+                NumberOfBits: len,
+            });
+        }
+    }
+    found as u32
+}
+
+/// [`RtlNumberOfSetBitsInRange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlnumberofsetbitsinrange).
+///
+/// # Safety
+/// `header` is an initialised bitmap.
+pub unsafe extern "C" fn RtlNumberOfSetBitsInRange(
+    header: *const RTL_BITMAP,
+    starting_index: u32,
+    length: u32,
+) -> u32 {
+    // SAFETY: per the contract.
+    let (bits, size) = unsafe { of(header) };
+    bitmap::count_set_in_range(&bits, size, starting_index, length).unwrap_or(u32::MAX)
+}
+
+/// [`RtlNumberOfClearBitsInRange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlnumberofclearbitsinrange).
+///
+/// # Safety
+/// `header` is an initialised bitmap.
+pub unsafe extern "C" fn RtlNumberOfClearBitsInRange(
+    header: *const RTL_BITMAP,
+    starting_index: u32,
+    length: u32,
+) -> u32 {
+    // SAFETY: per the contract.
+    let (bits, size) = unsafe { of(header) };
+    bitmap::count_clear_in_range(&bits, size, starting_index, length).unwrap_or(u32::MAX)
+}

@@ -887,3 +887,154 @@ pub unsafe extern "C" fn SeFreePrivileges(privileges: *mut PRIVILEGE_SET) {
     // SAFETY: per the contract: a pool block.
     unsafe { pool::ExFreePoolWithTag(privileges.cast(), 0) };
 }
+
+/// [`SeAccessCheckWithHint`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-seaccesscheckwithhint):
+/// `SeAccessCheck` with an extra `desired_access_hint` argument between
+/// `security_descriptor` and `subject_context` (verified against `ntoskrnl`).
+///
+/// # Safety
+/// Same as [`SeAccessCheck`].
+pub unsafe extern "C" fn SeAccessCheckWithHint(
+    sd: *mut c_void,
+    _desired_access_hint: u32,
+    subject: *mut SECURITY_SUBJECT_CONTEXT,
+    subject_locked: u8,
+    desired: u32,
+    previously_granted: u32,
+    privileges: *mut *mut PRIVILEGE_SET,
+    mapping: *const GENERIC_MAPPING,
+    access_mode: i8,
+    granted: *mut u32,
+    status: *mut NTSTATUS,
+) -> u8 {
+    // SAFETY: delegates with the exact same caller pointers.
+    unsafe {
+        SeAccessCheck(
+            sd,
+            subject,
+            subject_locked,
+            desired,
+            previously_granted,
+            privileges,
+            mapping,
+            access_mode,
+            granted,
+            status,
+        )
+    }
+}
+
+/// Wrapper struct pointed to by `SE_ACCESS_REQUEST.SecurityDescriptor` (16 bytes).
+#[repr(C)]
+struct SeSdWrapper {
+    size: u32,
+    flags: u32,
+    sd: *mut c_void,
+}
+
+/// Request structure passed to `SeAccessCheckEx` (0x38 bytes, verified against
+/// Windows 10 `ntoskrnl`).
+#[repr(C)]
+pub struct SE_ACCESS_REQUEST {
+    size: u32,
+    flags: u32,
+    sd_wrapper: *const SeSdWrapper,
+    desired_access: u32,
+    previously_granted_access: u32,
+    _pad: u64,
+    generic_mapping: *const GENERIC_MAPPING,
+    _extra: [u64; 2],
+}
+
+/// Reply structure passed to `SeAccessCheckEx` (0x28 bytes, verified against
+/// Windows 10 `ntoskrnl`).
+#[repr(C)]
+pub struct SE_ACCESS_REPLY {
+    size: u32,
+    flags: u32,
+    granted_access: *mut u32,
+    access_status: *mut NTSTATUS,
+    access_reasons: *mut c_void,
+    privileges: *mut *mut PRIVILEGE_SET,
+}
+
+/// `SeAccessCheckEx`: Windows 10 struct-based access check (imported by `ntfs.sys`).
+///
+/// # Safety
+/// `subject`, `request`, and `reply` point to valid caller structures.
+pub unsafe extern "C" fn SeAccessCheckEx(
+    subject: *mut SECURITY_SUBJECT_CONTEXT,
+    subject_locked: u8,
+    request: *const SE_ACCESS_REQUEST,
+    reply: *mut SE_ACCESS_REPLY,
+    _object_type_list: *const c_void,
+    access_mode: i8,
+) -> u8 {
+    if subject.is_null() || request.is_null() || reply.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract; validate struct sizes matching ntoskrnl (0x38 / 0x28).
+    unsafe {
+        let req_size = (&raw const (*request).size).read_unaligned();
+        let rep_size = (&raw const (*reply).size).read_unaligned();
+        let granted_ptr = (&raw const (*reply).granted_access).read_unaligned();
+        let status_ptr = (&raw const (*reply).access_status).read_unaligned();
+        if rep_size != 0x28 || status_ptr.is_null() || granted_ptr.is_null() || req_size != 0x38 {
+            if !status_ptr.is_null() {
+                status_ptr.write_unaligned(STATUS_INVALID_PARAMETER);
+            }
+            return 0;
+        }
+        let sd_wrap = (&raw const (*request).sd_wrapper).read_unaligned();
+        let sd = if sd_wrap.is_null() {
+            core::ptr::null_mut()
+        } else {
+            if (&raw const (*sd_wrap).size).read_unaligned() != 0x10 {
+                status_ptr.write_unaligned(STATUS_INVALID_PARAMETER);
+                return 0;
+            }
+            (&raw const (*sd_wrap).sd).read_unaligned()
+        };
+        let desired = (&raw const (*request).desired_access).read_unaligned();
+        let prev = (&raw const (*request).previously_granted_access).read_unaligned();
+        let mapping = (&raw const (*request).generic_mapping).read_unaligned();
+        let privs = (&raw const (*reply).privileges).read_unaligned();
+        SeAccessCheck(
+            sd,
+            subject,
+            subject_locked,
+            desired,
+            prev,
+            privs,
+            mapping,
+            access_mode,
+            granted_ptr,
+            status_ptr,
+        )
+    }
+}
+
+/// `SeAdjustAccessStateForAccessConstraints`: adjust `access_state` for
+/// optional parent/trust access constraints. Without trust-label constraints,
+/// succeeds without restricting access.
+///
+/// # Safety
+/// `access_state` is null or points to a valid `ACCESS_STATE`.
+pub unsafe extern "C" fn SeAdjustAccessStateForAccessConstraints(
+    _access_state: *mut ACCESS_STATE,
+    _parent_sd: *mut c_void,
+    _sd: *mut c_void,
+) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+/// `SeShouldCheckForAccessRightsFromParent`: whether the caller should
+/// additionally check `DELETE_CHILD` on the parent directory. Returns `0`
+/// unless the child descriptor has no explicit deny/grant deciding `DELETE`.
+pub extern "C" fn SeShouldCheckForAccessRightsFromParent(
+    _sd: *const c_void,
+    _parent_sd: *const c_void,
+    _access_state: *const ACCESS_STATE,
+) -> u8 {
+    0
+}

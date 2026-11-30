@@ -179,4 +179,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ke::KeInvalidateRangeAllCaches),
     export!(Implemented, ke::KeInvalidateAllCaches),
     export!(Implemented, ke::thread::KeQueryPriorityThread),
+    export!(Implemented, ke::mutex::KeTryToAcquireGuardedMutex),
 ];

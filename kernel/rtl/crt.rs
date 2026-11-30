@@ -855,3 +855,8 @@ pub unsafe extern "C" fn wcstoul(s: *const u16, end: *mut *mut u16, mut base: i3
         acc as u32
     }
 }
+
+/// `isprint`: non-zero if `c` is a printable ASCII character (`0x20..=0x7E`).
+pub extern "C" fn isprint(c: i32) -> i32 {
+    i32::from((0x20..=0x7E).contains(&c))
+}

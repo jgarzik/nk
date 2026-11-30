@@ -1160,6 +1160,240 @@ pub unsafe extern "C" fn RtlAbsoluteToSelfRelativeSD(
     STATUS_SUCCESS
 }
 
+/// `RtlFindAceByType`: scan `acl` starting at `*index` (or 0 if `index` is
+/// null) for an ACE whose `AceType == ace_type`. Returns a pointer to the
+/// matching ACE and updates `*index`, or null when none matches.
+///
+/// # Safety
+/// `acl` is a valid ACL; `index` is null or readable/writable.
+pub unsafe extern "C" fn RtlFindAceByType(
+    acl: *const u8,
+    ace_type: u8,
+    index: *mut u32,
+) -> *mut c_void {
+    if acl.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract, `acl` starts with an 8-byte `ACL` header.
+    unsafe {
+        let acl_size = usize::from(acl.add(2).cast::<u16>().read_unaligned());
+        let ace_count = usize::from(acl.add(4).cast::<u16>().read_unaligned());
+        let start = if index.is_null() {
+            0usize
+        } else {
+            index.read_unaligned() as usize
+        };
+        let mut off = 8usize;
+        for i in 0..ace_count {
+            if off + 4 > acl_size {
+                break;
+            }
+            let cur_type = acl.add(off).read();
+            let cur_size = usize::from(acl.add(off + 2).cast::<u16>().read_unaligned());
+            if cur_size < 4 || off + cur_size > acl_size {
+                break;
+            }
+            if i >= start && cur_type == ace_type {
+                if !index.is_null() {
+                    index.write_unaligned(i as u32);
+                }
+                return acl.add(off).cast_mut().cast();
+            }
+            off += cur_size;
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// `RtlOwnerAcesPresent`: return `1` if `sd`'s DACL contains an ACE whose SID
+/// is `OWNER_RIGHTS` (`S-1-3-4`), else `0`.
+///
+/// # Safety
+/// `sd` is null or points to a valid security descriptor.
+pub unsafe extern "C" fn RtlOwnerAcesPresent(sd: *const c_void) -> u8 {
+    // S-1-3-4 (Creator Authority 3, SubAuthority 4 = Owner Rights).
+    const OWNER_RIGHTS_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
+    if sd.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let Some(copies) = (unsafe { Copies::of(sd.cast()) }) else {
+        return 0;
+    };
+    let Some(dacl) = copies.parts().dacl else {
+        return 0;
+    };
+    if dacl.len() < 8 {
+        return 0;
+    }
+    let ace_count = usize::from(u16::from_le_bytes([dacl[4], dacl[5]]));
+    let mut off = 8usize;
+    for _ in 0..ace_count {
+        if off + 4 > dacl.len() {
+            break;
+        }
+        let ace_type = dacl[off];
+        let ace_size = usize::from(u16::from_le_bytes([dacl[off + 2], dacl[off + 3]]));
+        if ace_size < 4 || off + ace_size > dacl.len() {
+            break;
+        }
+        // Standard ACE types (0..=3) store the SID at offset +8.
+        if ace_type <= 3 && ace_size >= 8 + OWNER_RIGHTS_SID.len() {
+            let sid = &dacl[off + 8..off + 8 + OWNER_RIGHTS_SID.len()];
+            if sid == OWNER_RIGHTS_SID {
+                return 1;
+            }
+        }
+        off += ace_size;
+    }
+    0
+}
+
+/// `RtlNormalizeSecurityDescriptor`: check or normalize a self-relative
+/// security descriptor into canonical contiguous order (SACL, DACL, Owner,
+/// Group). Returns `1` iff the descriptor needed normalization (matching
+/// Windows 10 `ntoskrnl`).
+///
+/// # Safety
+/// `sd` points to a valid self-relative SD pointer of `sd_length` bytes;
+/// `new_sd` and `new_sd_length` are null or writable.
+pub unsafe extern "C" fn RtlNormalizeSecurityDescriptor(
+    sd: *mut *mut c_void,
+    sd_length: u32,
+    new_sd: *mut *mut c_void,
+    new_sd_length: *mut u32,
+    check_only: u8,
+) -> u8 {
+    if sd.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let cur = sd.read_unaligned();
+        if descriptor::SeValidSecurityDescriptor(sd_length, cur) == 0 {
+            return 0;
+        }
+        let Some(copies) = Copies::of(cur.cast()) else {
+            return 0;
+        };
+        let parts = copies.parts();
+        let canonical_len = parts.relative_length();
+        let mut canonical = Vec::new();
+        if canonical.try_reserve_exact(canonical_len).is_err() {
+            return 0;
+        }
+        canonical.resize(canonical_len, 0);
+        if parts.write_relative(&mut canonical).is_err() {
+            return 0;
+        }
+        let cur_bytes = core::slice::from_raw_parts(cur.cast::<u8>(), sd_length as usize);
+        if cur_bytes == canonical.as_slice() {
+            return 0;
+        }
+        if check_only != 0 {
+            return 1;
+        }
+        let dst = if !new_sd.is_null() && !new_sd.read_unaligned().is_null() {
+            new_sd.read_unaligned().cast::<u8>()
+        } else {
+            let block = pool::alloc(canonical_len, TAG);
+            if block.is_null() {
+                return 0;
+            }
+            block
+        };
+        dst.copy_from_nonoverlapping(canonical.as_ptr(), canonical_len);
+        if !new_sd.is_null() {
+            new_sd.write_unaligned(dst.cast());
+        } else {
+            pool::ExFreePoolWithTag(cur, 0);
+            sd.write_unaligned(dst.cast());
+        }
+        if !new_sd_length.is_null() {
+            new_sd_length.write_unaligned(canonical_len as u32);
+        }
+        1
+    }
+}
+
+/// `RtlReplaceSidInSd`: replace occurrences of `old_sid` with `new_sid` inside
+/// a self-relative security descriptor `sd` (when the SIDs have equal length,
+/// replaces in place) and report the replacement count in `*num_changes`.
+///
+/// # Safety
+/// `sd`, `old_sid`, and `new_sid` are valid; `num_changes` is writable.
+pub unsafe extern "C" fn RtlReplaceSidInSd(
+    sd: *mut c_void,
+    old_sid: PSID,
+    new_sid: PSID,
+    num_changes: *mut u32,
+) -> NTSTATUS {
+    if !num_changes.is_null() {
+        // SAFETY: per the contract.
+        unsafe { num_changes.write_unaligned(0) };
+    }
+    if sd.is_null() || old_sid.is_null() || new_sid.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let old_len = RtlLengthSid(old_sid) as usize;
+        let new_len = RtlLengthSid(new_sid) as usize;
+        if old_len == 0 || old_len != new_len {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let old_slice = core::slice::from_raw_parts(old_sid.cast::<u8>(), old_len);
+        let new_slice = core::slice::from_raw_parts(new_sid.cast::<u8>(), new_len);
+        let (control, [owner, group, sacl, dacl]) = parts_of(sd.cast());
+        let mut changes = 0u32;
+        if !owner.is_null() && core::slice::from_raw_parts(owner, old_len) == old_slice {
+            owner
+                .cast_mut()
+                .copy_from_nonoverlapping(new_slice.as_ptr(), new_len);
+            changes += 1;
+        }
+        if !group.is_null() && core::slice::from_raw_parts(group, old_len) == old_slice {
+            group
+                .cast_mut()
+                .copy_from_nonoverlapping(new_slice.as_ptr(), new_len);
+            changes += 1;
+        }
+        for acl in [sacl, dacl] {
+            if acl.is_null() {
+                continue;
+            }
+            let acl_size = usize::from(acl.add(2).cast::<u16>().read_unaligned());
+            let ace_count = usize::from(acl.add(4).cast::<u16>().read_unaligned());
+            let mut off = 8usize;
+            for _ in 0..ace_count {
+                if off + 4 > acl_size {
+                    break;
+                }
+                let ace_type = acl.add(off).read();
+                let ace_size = usize::from(acl.add(off + 2).cast::<u16>().read_unaligned());
+                if ace_size < 4 || off + ace_size > acl_size {
+                    break;
+                }
+                if ace_type <= 3 && ace_size >= 8 + old_len {
+                    let sid_ptr = acl.add(off + 8);
+                    if core::slice::from_raw_parts(sid_ptr, old_len) == old_slice {
+                        sid_ptr
+                            .cast_mut()
+                            .copy_from_nonoverlapping(new_slice.as_ptr(), new_len);
+                        changes += 1;
+                    }
+                }
+                off += ace_size;
+            }
+        }
+        let _ = control;
+        if !num_changes.is_null() {
+            num_changes.write_unaligned(changes);
+        }
+    }
+    STATUS_SUCCESS
+}
+
 impl Copies {
     /// A self-relative descriptor of `parts` in a fresh pool block.
     fn block(parts: &Parts<'_>) -> Option<*mut u8> {

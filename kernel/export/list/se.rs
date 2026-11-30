@@ -107,4 +107,49 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, se::SeTokenIsRestricted),
     export!(Implemented, se::SeQueryAuthenticationIdToken),
     export!(Implemented, se::SeReleaseSecurityDescriptor),
+    export!(Implemented, se::RtlFindAceByType),
+    export!(Implemented, se::RtlNormalizeSecurityDescriptor),
+    export!(Implemented, se::RtlOwnerAcesPresent),
+    export!(Implemented, se::RtlReplaceSidInSd),
+    export!(Implemented, se::access::SeAccessCheckEx),
+    export!(Implemented, se::access::SeAccessCheckWithHint),
+    export!(
+        Implemented,
+        se::access::SeAdjustAccessStateForAccessConstraints
+    ),
+    export!(
+        Implemented,
+        se::access::SeShouldCheckForAccessRightsFromParent
+    ),
+    export!(Implemented, se::descriptor::SeValidSecurityDescriptor),
+    export!(Implemented, se::descriptor::SeSetSecurityDescriptorInfoEx),
+    export!(Implemented, se::descriptor::SeAdjustObjectSecurity),
+    export!(Implemented, se::descriptor::SeCheckForCriticalAceRemoval),
+    export!(
+        Implemented,
+        se::descriptor::SeComputeAutoInheritByObjectType
+    ),
+    export!(Implemented, se::audit::SeAuditHardLinkCreation),
+    export!(
+        Implemented,
+        se::audit::SeAuditHardLinkCreationWithTransaction
+    ),
+    export!(Implemented, se::audit::SeAuditTransactionStateChange),
+    export!(Implemented, se::audit::SeAuditingAnyFileEventsWithContextEx),
+    export!(Implemented, se::audit::SeAuditingFileEventsWithContextEx),
+    export!(Implemented, se::audit::SeAuditingHardLinkEventsWithContext),
+    export!(Implemented, se::audit::SeDeleteObjectAuditAlarm),
+    export!(
+        Implemented,
+        se::audit::SeDeleteObjectAuditAlarmWithTransaction
+    ),
+    export!(
+        Implemented,
+        se::audit::SeOpenObjectAuditAlarmWithTransaction
+    ),
+    export!(Implemented, se::audit::SeOpenObjectForDeleteAuditAlarm),
+    export!(
+        Implemented,
+        se::audit::SeOpenObjectForDeleteAuditAlarmWithTransaction
+    ),
 ];

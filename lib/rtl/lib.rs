@@ -20,6 +20,7 @@ pub mod codepage;
 pub mod compress;
 pub mod convert;
 pub mod counted;
+pub mod crc;
 pub mod crt;
 pub mod dbgfilter;
 pub mod doserror;

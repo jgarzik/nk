@@ -261,4 +261,19 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, crate::svc::zw::ZwCancelTimer),
     export!(Partial, crate::svc::zw::ZwSetTimer),
     export!(Implemented, ex::sysinfo::ExIsProcessorFeaturePresent),
+    export!(Implemented, ex::pushlock::ExInitializeAutoExpandPushLock),
+    export!(Implemented, ex::pushlock::ExCleanupAutoExpandPushLock),
+    export!(
+        Implemented,
+        ex::pushlock::ExAcquireAutoExpandPushLockExclusive
+    ),
+    export!(
+        Implemented,
+        ex::pushlock::ExReleaseAutoExpandPushLockExclusive
+    ),
+    export!(Implemented, ex::pushlock::ExAcquireAutoExpandPushLockShared),
+    export!(Implemented, ex::pushlock::ExReleaseAutoExpandPushLockShared),
+    export!(Implemented, ex::resource::ExSetResourceOwnerPointerEx),
+    export!(Implemented, ex::absent::HviGetHardwareFeatures),
+    export!(Implemented, ex::absent::HviIsHypervisorVendorMicrosoft),
 ];

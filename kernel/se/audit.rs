@@ -50,3 +50,181 @@ pub unsafe extern "C" fn SeOpenObjectAuditAlarm(
         (&raw mut (*access_state).GenerateAudit).write(0);
     }
 }
+
+/// `SeOpenObjectAuditAlarmWithTransaction`: transactional variant of
+/// [`SeOpenObjectAuditAlarm`].
+///
+/// # Safety
+/// Same as [`SeOpenObjectAuditAlarm`].
+pub unsafe extern "C" fn SeOpenObjectAuditAlarmWithTransaction(
+    object_type_name: *const UNICODE_STRING,
+    object: *mut c_void,
+    absolute_object_name: *const UNICODE_STRING,
+    security_descriptor: *mut c_void,
+    access_state: *mut ACCESS_STATE,
+    object_created: u8,
+    access_granted: u8,
+    access_mode: i8,
+    _transaction_id: *const c_void,
+    generate_on_close: *mut u8,
+) {
+    // SAFETY: delegates to `SeOpenObjectAuditAlarm`.
+    unsafe {
+        SeOpenObjectAuditAlarm(
+            object_type_name,
+            object,
+            absolute_object_name,
+            security_descriptor,
+            access_state,
+            object_created,
+            access_granted,
+            access_mode,
+            generate_on_close,
+        );
+    }
+}
+
+/// `SeOpenObjectForDeleteAuditAlarm`: delete-intent variant of
+/// [`SeOpenObjectAuditAlarm`].
+///
+/// # Safety
+/// Same as [`SeOpenObjectAuditAlarm`].
+pub unsafe extern "C" fn SeOpenObjectForDeleteAuditAlarm(
+    object_type_name: *const UNICODE_STRING,
+    object: *mut c_void,
+    absolute_object_name: *const UNICODE_STRING,
+    security_descriptor: *mut c_void,
+    access_state: *mut ACCESS_STATE,
+    object_created: u8,
+    access_granted: u8,
+    access_mode: i8,
+    generate_on_close: *mut u8,
+) {
+    // SAFETY: delegates to `SeOpenObjectAuditAlarm`.
+    unsafe {
+        SeOpenObjectAuditAlarm(
+            object_type_name,
+            object,
+            absolute_object_name,
+            security_descriptor,
+            access_state,
+            object_created,
+            access_granted,
+            access_mode,
+            generate_on_close,
+        );
+    }
+}
+
+/// `SeOpenObjectForDeleteAuditAlarmWithTransaction`: transactional delete-intent
+/// variant of [`SeOpenObjectAuditAlarm`].
+///
+/// # Safety
+/// Same as [`SeOpenObjectAuditAlarm`].
+pub unsafe extern "C" fn SeOpenObjectForDeleteAuditAlarmWithTransaction(
+    object_type_name: *const UNICODE_STRING,
+    object: *mut c_void,
+    absolute_object_name: *const UNICODE_STRING,
+    security_descriptor: *mut c_void,
+    access_state: *mut ACCESS_STATE,
+    object_created: u8,
+    access_granted: u8,
+    access_mode: i8,
+    _transaction_id: *const c_void,
+    generate_on_close: *mut u8,
+) {
+    // SAFETY: delegates to `SeOpenObjectAuditAlarm`.
+    unsafe {
+        SeOpenObjectAuditAlarm(
+            object_type_name,
+            object,
+            absolute_object_name,
+            security_descriptor,
+            access_state,
+            object_created,
+            access_granted,
+            access_mode,
+            generate_on_close,
+        );
+    }
+}
+
+/// `SeDeleteObjectAuditAlarm`: no-op while auditing is off.
+pub extern "C" fn SeDeleteObjectAuditAlarm(_object: *mut c_void, _handle: *mut c_void) {}
+
+/// `SeDeleteObjectAuditAlarmWithTransaction`: no-op while auditing is off.
+pub extern "C" fn SeDeleteObjectAuditAlarmWithTransaction(
+    _object: *mut c_void,
+    _handle: *mut c_void,
+    _transaction_id: *const c_void,
+) {
+}
+
+/// `SeAuditHardLinkCreation`: no-op while auditing is off.
+pub extern "C" fn SeAuditHardLinkCreation(
+    _file_name: *const UNICODE_STRING,
+    _link_name: *const UNICODE_STRING,
+    _b_success: u8,
+) {
+}
+
+/// `SeAuditHardLinkCreationWithTransaction`: no-op while auditing is off.
+pub extern "C" fn SeAuditHardLinkCreationWithTransaction(
+    _file_name: *const UNICODE_STRING,
+    _link_name: *const UNICODE_STRING,
+    _b_success: u8,
+    _transaction_id: *const c_void,
+) {
+}
+
+/// `SeAuditTransactionStateChange`: no-op while auditing is off.
+pub extern "C" fn SeAuditTransactionStateChange(
+    _transaction_id: *const c_void,
+    _resource_manager_id: *const c_void,
+    _new_transaction_state: u32,
+) {
+}
+
+/// `SeAuditingAnyFileEventsWithContextEx`: auditing is off (`0`), and clears
+/// `*audit_staging_events` when provided.
+///
+/// # Safety
+/// `audit_staging_events` is null or writable.
+pub unsafe extern "C" fn SeAuditingAnyFileEventsWithContextEx(
+    _security_descriptor: *mut c_void,
+    _subject_context: *mut c_void,
+    audit_staging_events: *mut u8,
+) -> u8 {
+    if !audit_staging_events.is_null() {
+        // SAFETY: per the contract.
+        unsafe { audit_staging_events.write_unaligned(0) };
+    }
+    0
+}
+
+/// `SeAuditingFileEventsWithContextEx`: auditing is off (`0`), and clears
+/// `*audit_staging_events` when provided.
+///
+/// # Safety
+/// `audit_staging_events` is null or writable.
+pub unsafe extern "C" fn SeAuditingFileEventsWithContextEx(
+    _access_granted: u8,
+    _security_descriptor: *mut c_void,
+    _subject_context: *mut c_void,
+    audit_staging_events: *mut u8,
+) -> u8 {
+    if !audit_staging_events.is_null() {
+        // SAFETY: per the contract.
+        unsafe { audit_staging_events.write_unaligned(0) };
+    }
+    0
+}
+
+/// `SeAuditingHardLinkEventsWithContext`: auditing is off (`0`).
+pub extern "C" fn SeAuditingHardLinkEventsWithContext(
+    _access_granted: u8,
+    _security_descriptor: *mut c_void,
+    _subject_context: *mut c_void,
+) -> u8 {
+    0
+}

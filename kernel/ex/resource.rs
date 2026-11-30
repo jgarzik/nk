@@ -540,6 +540,20 @@ pub unsafe extern "C" fn ExSetResourceOwnerPointer(resource: *mut ERESOURCE, own
     }
 }
 
+/// [`ExSetResourceOwnerPointerEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exsetresourceownerpointerex):
+/// transfer the calling thread's ownership of `resource` to `owner`.
+///
+/// # Safety
+/// `resource` points to an initialised `ERESOURCE`.
+pub unsafe extern "C" fn ExSetResourceOwnerPointerEx(
+    resource: *mut ERESOURCE,
+    owner: usize,
+    _flags: u32,
+) {
+    // SAFETY: per the contract.
+    unsafe { ExSetResourceOwnerPointer(resource, owner) };
+}
+
 /// [`ExReleaseResourceLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaseresourcelite).
 ///
 /// # Safety

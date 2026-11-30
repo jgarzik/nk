@@ -386,4 +386,23 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::compress::RtlDecompressBufferEx2),
     export!(Implemented, rtl::compress::RtlDecompressFragment),
     export!(Implemented, rtl::compress::RtlDecompressFragmentEx),
+    export!(Implemented, rtl::bitmap::RtlAreBitsSet),
+    export!(Implemented, rtl::bitmap::RtlExtractBitMap),
+    export!(Implemented, rtl::bitmap::RtlFindClearRuns),
+    export!(Implemented, rtl::bitmap::RtlNumberOfClearBitsInRange),
+    export!(Implemented, rtl::bitmap::RtlNumberOfSetBitsInRange),
+    export!(Implemented, rtl::RtlCrc64),
+    export!(Implemented, rtl::RtlCopyString),
+    export!(Implemented, rtl::RtlUpperString),
+    export!(Implemented, rtl::RtlFormatMessage),
+    export!(Implemented, rtl::RtlIsNonEmptyDirectoryReparsePointAllowed),
+    export!(Implemented, rtl::RtlGetNonVolatileToken),
+    export!(Implemented, rtl::RtlFreeNonVolatileToken),
+    export!(Implemented, rtl::RtlFillNonVolatileMemory),
+    export!(Implemented, rtl::crt::isprint),
+    export_entry!(
+        Implemented,
+        "_snprintf_s",
+        rtl::print::nk_variadic__snprintf_s
+    ),
 ];

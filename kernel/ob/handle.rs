@@ -1334,3 +1334,27 @@ pub unsafe extern "C" fn ObFindHandleForObject(
     }
     0
 }
+
+/// [`ObQueryObjectAuditingByHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obqueryobjectauditingbyhandle):
+/// report whether closing `handle` should generate an audit alarm. Auditing is
+/// off in NK, so any valid handle reports `0` (`FALSE`).
+///
+/// # Safety
+/// `generate_on_close` is writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn ObQueryObjectAuditingByHandle(
+    handle: *mut c_void,
+    generate_on_close: *mut u8,
+) -> NTSTATUS {
+    if generate_on_close.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    match reference(handle as u64, None) {
+        Ok(_obj) => {
+            // SAFETY: per the contract.
+            unsafe { generate_on_close.write_unaligned(0) };
+            STATUS_SUCCESS
+        }
+        Err(st) => st,
+    }
+}

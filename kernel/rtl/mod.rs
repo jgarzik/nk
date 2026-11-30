@@ -940,3 +940,264 @@ pub unsafe extern "C" fn RtlCopyMemoryNonTemporal(
         core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
     }
 }
+
+/// [`RtlCrc64`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcrc64):
+/// compute Windows' 64-bit CRC over `buffer[..size]` starting from `initial_crc`.
+///
+/// # Safety
+/// `buffer` is readable for `size` bytes when `size > 0`.
+pub unsafe extern "C" fn RtlCrc64(buffer: *const u8, size: usize, initial_crc: u64) -> u64 {
+    if size == 0 || buffer.is_null() {
+        return initial_crc;
+    }
+    // SAFETY: per the contract.
+    let slice = unsafe { core::slice::from_raw_parts(buffer, size) };
+    nk_rtl::crc::crc64(slice, initial_crc)
+}
+
+/// [`RtlCopyString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlcopystring):
+/// copy a counted narrow `STRING` (`ANSI_STRING`) into `destination`.
+///
+/// # Safety
+/// `destination` is writable; `source` is null or a valid `STRING`.
+pub unsafe extern "C" fn RtlCopyString(
+    destination: *mut nk_ntabi::rtl::STRING,
+    source: *const nk_ntabi::rtl::STRING,
+) {
+    if destination.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        if source.is_null() {
+            (&raw mut (*destination).Length).write_unaligned(0);
+            return;
+        }
+        let src_len = usize::from((&raw const (*source).Length).read_unaligned());
+        let dst_max = usize::from((&raw const (*destination).MaximumLength).read_unaligned());
+        let src_buf = (&raw const (*source).Buffer).read_unaligned();
+        let dst_buf = (&raw const (*destination).Buffer).read_unaligned();
+        let copy = src_len.min(dst_max);
+        if copy > 0 && !src_buf.is_null() && !dst_buf.is_null() {
+            core::ptr::copy(src_buf, dst_buf, copy);
+        }
+        (&raw mut (*destination).Length).write_unaligned(copy as u16);
+    }
+}
+
+/// [`RtlUpperString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlupperstring):
+/// copy a counted narrow `STRING` into `destination`, converting ASCII
+/// lowercase letters to uppercase.
+///
+/// # Safety
+/// `destination` is writable; `source` is a valid `STRING`.
+pub unsafe extern "C" fn RtlUpperString(
+    destination: *mut nk_ntabi::rtl::STRING,
+    source: *const nk_ntabi::rtl::STRING,
+) {
+    if destination.is_null() || source.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let src_len = usize::from((&raw const (*source).Length).read_unaligned());
+        let dst_max = usize::from((&raw const (*destination).MaximumLength).read_unaligned());
+        let src_buf = (&raw const (*source).Buffer).read_unaligned();
+        let dst_buf = (&raw const (*destination).Buffer).read_unaligned();
+        let copy = src_len.min(dst_max);
+        if copy > 0 && !src_buf.is_null() && !dst_buf.is_null() {
+            for i in 0..copy {
+                let b = src_buf.add(i).read();
+                dst_buf.add(i).write(b.to_ascii_uppercase());
+            }
+        }
+        (&raw mut (*destination).Length).write_unaligned(copy as u16);
+    }
+}
+
+/// `RtlFormatMessage`: format a UTF-16 message template into `buffer`,
+/// expanding `%n` to `\r\n`, `%%` to `%`, and `%1`..`%9` when inserts are not
+/// ignored.
+///
+/// # Safety
+/// `message_format` is a NUL-terminated UTF-16 string; `buffer` is writable
+/// for `length` bytes; `return_length` is null or writable.
+pub unsafe extern "C" fn RtlFormatMessage(
+    message_format: *const u16,
+    _maximum_width: u32,
+    ignore_inserts: u8,
+    ansi: u8,
+    arguments_are_an_array: u8,
+    arguments: *const usize,
+    buffer: *mut u8,
+    length: u32,
+    return_length: *mut u32,
+) -> NTSTATUS {
+    use nk_ntabi::status::STATUS_BUFFER_OVERFLOW;
+    if message_format.is_null() || buffer.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut src_units = alloc::vec::Vec::new();
+    // SAFETY: per the contract, `message_format` is NUL-terminated UTF-16.
+    unsafe {
+        let mut p = message_format;
+        while p.read_unaligned() != 0 {
+            src_units.push(p.read_unaligned());
+            p = p.add(1);
+        }
+    }
+    let mut out_units = alloc::vec::Vec::with_capacity(src_units.len() + 1);
+    let mut i = 0usize;
+    while i < src_units.len() {
+        let ch = src_units[i];
+        if ch == u16::from(b'%') && i + 1 < src_units.len() {
+            let next = src_units[i + 1];
+            match next {
+                x if x == u16::from(b'%') => {
+                    out_units.push(u16::from(b'%'));
+                    i += 2;
+                    continue;
+                }
+                x if x == u16::from(b'n') => {
+                    out_units.push(u16::from(b'\r'));
+                    out_units.push(u16::from(b'\n'));
+                    i += 2;
+                    continue;
+                }
+                x if x == u16::from(b'0') => {
+                    break;
+                }
+                x if ignore_inserts == 0
+                    && !arguments.is_null()
+                    && x >= u16::from(b'1')
+                    && x <= u16::from(b'9') =>
+                {
+                    let idx = usize::from(x - u16::from(b'1'));
+                    let _ = arguments_are_an_array;
+                    // SAFETY: caller-provided argument array or va_list slot.
+                    let ptr = unsafe { arguments.add(idx).read_unaligned() };
+                    if ptr != 0 {
+                        if ansi != 0 {
+                            let mut s = ptr as *const u8;
+                            // SAFETY: caller supplied NUL-terminated ANSI insert.
+                            unsafe {
+                                while s.read() != 0 {
+                                    out_units.push(u16::from(s.read()));
+                                    s = s.add(1);
+                                }
+                            }
+                        } else {
+                            let mut s = ptr as *const u16;
+                            // SAFETY: caller supplied NUL-terminated UTF-16 insert.
+                            unsafe {
+                                while s.read_unaligned() != 0 {
+                                    out_units.push(s.read_unaligned());
+                                    s = s.add(1);
+                                }
+                            }
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out_units.push(ch);
+        i += 1;
+    }
+    out_units.push(0);
+
+    let need_bytes = if ansi != 0 {
+        out_units.len()
+    } else {
+        out_units.len() * 2
+    };
+    if !return_length.is_null() {
+        // SAFETY: per the contract.
+        unsafe { return_length.write_unaligned(need_bytes as u32) };
+    }
+    if (length as usize) < need_bytes {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if ansi != 0 {
+        for (idx, &u) in out_units.iter().enumerate() {
+            // SAFETY: `idx < need_bytes <= length`.
+            unsafe { buffer.add(idx).write(u as u8) };
+        }
+    } else {
+        let out_w = buffer.cast::<u16>();
+        for (idx, &u) in out_units.iter().enumerate() {
+            // SAFETY: `idx * 2 + 2 <= need_bytes <= length`.
+            unsafe { out_w.add(idx).write_unaligned(u) };
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// [`RtlIsNonEmptyDirectoryReparsePointAllowed`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlisnonemptydirectoryreparsepointallowed):
+/// whether a non-empty directory may carry `reparse_tag` (bit 28 set or
+/// `IO_REPARSE_TAG_WOF` / `0x80000018`, verified against Windows 10 `ntoskrnl`).
+pub extern "C" fn RtlIsNonEmptyDirectoryReparsePointAllowed(reparse_tag: u32) -> u8 {
+    u8::from((reparse_tag & (1u32 << 28)) != 0 || reparse_tag == 0x8000_0018)
+}
+
+/// [`RtlGetNonVolatileToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlgetnonvolatiletoken):
+/// issue a non-volatile memory flush token (bit 0 = valid, matching `ntoskrnl`).
+///
+/// # Safety
+/// `nv_token` is writable.
+pub unsafe extern "C" fn RtlGetNonVolatileToken(
+    _nv_buffer: *mut core::ffi::c_void,
+    _size: usize,
+    nv_token: *mut *mut core::ffi::c_void,
+) -> NTSTATUS {
+    if nv_token.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract; opaque non-volatile token with validity bit 0 set.
+    unsafe { nv_token.write_unaligned(core::ptr::without_provenance_mut(1)) };
+    STATUS_SUCCESS
+}
+
+/// [`RtlFreeNonVolatileToken`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlfreenonvolatiletoken):
+/// validate and release a token obtained from [`RtlGetNonVolatileToken`].
+pub extern "C" fn RtlFreeNonVolatileToken(nv_token: *mut core::ffi::c_void) -> NTSTATUS {
+    if (nv_token as usize) & 1 == 0 {
+        STATUS_INVALID_PARAMETER
+    } else {
+        STATUS_SUCCESS
+    }
+}
+
+/// [`RtlFillNonVolatileMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlfillnonvolatilememory):
+/// fill `nv_destination[..size]` with `value` and issue a store fence.
+///
+/// # Safety
+/// `nv_destination` is writable for `size` bytes.
+pub unsafe extern "C" fn RtlFillNonVolatileMemory(
+    nv_token: *mut core::ffi::c_void,
+    nv_destination: *mut core::ffi::c_void,
+    size: usize,
+    value: u8,
+    _flags: u32,
+) -> NTSTATUS {
+    if (nv_token as usize) & 1 == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if size > 0 && !nv_destination.is_null() {
+        // SAFETY: per the contract.
+        unsafe { core::ptr::write_bytes(nv_destination.cast::<u8>(), value, size) };
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `sfence` orders prior stores to persistent memory.
+        unsafe {
+            core::arch::asm!("sfence", options(nostack, preserves_flags));
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `dsb ishst` orders prior stores.
+        unsafe {
+            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+        }
+    }
+    STATUS_SUCCESS
+}
