@@ -276,4 +276,8 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ex::resource::ExSetResourceOwnerPointerEx),
     export!(Implemented, ex::absent::HviGetHardwareFeatures),
     export!(Implemented, ex::absent::HviIsHypervisorVendorMicrosoft),
+    export!(
+        Implemented,
+        ex::pushlock::ExTryConvertPushLockSharedToExclusiveEx
+    ),
 ];

@@ -406,4 +406,6 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         "_snprintf_s",
         rtl::print::nk_variadic__snprintf_s
     ),
+    export!(Implemented, rtl::RtlMapSecurityErrorToNtStatus),
+    export!(Implemented, rtl::RtlCreateSystemVolumeInformationFolder),
 ];

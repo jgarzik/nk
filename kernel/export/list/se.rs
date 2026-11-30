@@ -13,6 +13,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, se::RtlAbsoluteToSelfRelativeSD),
     export!(Implemented, se::RtlAddAccessAllowedAce),
     export!(Implemented, se::RtlAddAccessAllowedAceEx),
+    export!(Implemented, se::RtlAddProcessTrustLabelAce),
     export!(Implemented, se::sid::RtlConvertSidToUnicodeString),
     export!(Implemented, se::sid::RtlCopySid),
     export!(Implemented, se::sid::RtlCreateAcl),

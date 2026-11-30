@@ -85,6 +85,28 @@ pub struct Process {
     /// `win32kfull!NtUserNotifyProcessCreate` may pre-populate with a skeleton
     /// `W32PROCESS` before `CALLOUT_PROCESS(initialize = 1)` runs in-process.
     win32_callout_state: core::sync::atomic::AtomicU8,
+    /// Per-process security port pointer (`EPROCESS.SecurityPort`, queried by
+    /// `PsGetProcessSecurityPort` from `ksecdd.sys`).
+    security_port: core::sync::atomic::AtomicUsize,
+}
+
+/// `PsGetProcessSecurityPort`: return `process`'s security port pointer
+/// (`null` if unset; `ksecdd.sys`).
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn PsGetProcessSecurityPort(process: *mut c_void) -> *mut c_void {
+    if process.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract; `EPROCESS` is at offset 0 of `Process`.
+    let addr = unsafe {
+        (*process.cast::<Process>())
+            .security_port
+            .load(Ordering::Acquire)
+    };
+    core::ptr::without_provenance_mut(addr)
 }
 
 /// Access the per-process Win32 callout initialization state (`0`/`1`/`2`).

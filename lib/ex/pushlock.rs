@@ -110,6 +110,18 @@ pub const fn acquire_shared(word: u64) -> (u64, Acquire) {
     }
 }
 
+/// Convert the caller's sole shared hold to an exclusive hold without
+/// releasing the lock (`ExTryConvertPushLockSharedToExclusiveEx`).
+/// Succeeds iff `LOCKED` is set and the shared count is exactly 1;
+/// preserves any `WAITING` / `WAKING` bits so waiters are woken on release.
+pub const fn try_convert_shared_to_exclusive(word: u64) -> Option<u64> {
+    if (word & LOCKED) != 0 && shared(word) == 1 {
+        Some(word - ONE_SHARE)
+    } else {
+        None
+    }
+}
+
 /// What a releaser does after its transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Release {
@@ -605,5 +617,23 @@ mod tests {
         let mut world = World::new(&scripts);
         world.forgets_waiting = true;
         explore(world, World::steps, World::finished);
+    }
+
+    #[test]
+    fn convert_shared_to_exclusive_rules() {
+        assert_eq!(try_convert_shared_to_exclusive(0), None);
+        assert_eq!(try_convert_shared_to_exclusive(LOCKED), None);
+        assert_eq!(
+            try_convert_shared_to_exclusive(LOCKED | ONE_SHARE),
+            Some(LOCKED)
+        );
+        assert_eq!(
+            try_convert_shared_to_exclusive(LOCKED | ONE_SHARE | WAITING),
+            Some(LOCKED | WAITING)
+        );
+        assert_eq!(
+            try_convert_shared_to_exclusive(LOCKED | (2 * ONE_SHARE)),
+            None
+        );
     }
 }

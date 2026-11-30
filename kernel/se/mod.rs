@@ -738,6 +738,44 @@ pub unsafe extern "C" fn RtlAddAccessAllowedAceEx(
     }
 }
 
+/// [`RtlAddProcessTrustLabelAce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtladdprocesstrustlabelace):
+/// append a `SYSTEM_PROCESS_TRUST_LABEL_ACE` entry to `acl` (`partmgr.sys`,
+/// `volmgr.sys`).
+///
+/// # Safety
+/// `acl` points to an initialized `ACL`; `sid` points to a valid `SID`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn RtlAddProcessTrustLabelAce(
+    acl: *mut u8,
+    revision: u32,
+    flags: u32,
+    sid: PSID,
+    mask: u32,
+) -> NTSTATUS {
+    if acl.is_null() || sid.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract; operates on copies of driver memory.
+    unsafe {
+        let room = acl_length(acl).max(nk_se::ACL_HEADER);
+        let (Some(mut list), Some(who)) = (copied(acl, room), copied(sid, sid_length(sid))) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        match nk_se::add_process_trust_label_ace(&mut list, revision, flags as u8, &who, mask) {
+            Ok(()) => {
+                for (i, &byte) in list.iter().enumerate() {
+                    acl.add(i).write(byte);
+                }
+                STATUS_SUCCESS
+            }
+            Err(AclError::InvalidSid) => STATUS_INVALID_SID,
+            Err(AclError::RevisionMismatch) => STATUS_REVISION_MISMATCH,
+            Err(AclError::InvalidAcl) => STATUS_INVALID_ACL,
+            Err(AclError::NoRoom) => STATUS_ALLOTTED_SPACE_EXCEEDED,
+        }
+    }
+}
+
 /// [`RtlGetAce`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlgetace):
 /// return a pointer to the `index`-th ACE inside `acl`.
 ///

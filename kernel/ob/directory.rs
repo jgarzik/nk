@@ -947,6 +947,28 @@ fn create(name: &str, root: u64, flags: u32) -> (NTSTATUS, u64) {
     (status, handle as u64)
 }
 
+/// [`ObIsDosDeviceLocallyMapped`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obisdosdevicelocallymapped):
+/// report whether drive index `index` (`1..=26`, `'A'..='Z'`) is mapped in the
+/// caller's local (per-LUID) DOS device map rather than `\GLOBAL??`.
+///
+/// NK currently uses a single global `\??` -> `\GLOBAL??` DOS device map, so
+/// valid drive indices honestly report `FALSE` (`0`).
+///
+/// # Safety
+/// `is_locally_mapped` is null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn ObIsDosDeviceLocallyMapped(
+    index: u32,
+    is_locally_mapped: *mut u8,
+) -> NTSTATUS {
+    if is_locally_mapped.is_null() || index == 0 || index > 26 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: checked non-null; per the contract.
+    unsafe { is_locally_mapped.write_unaligned(0) };
+    STATUS_SUCCESS
+}
+
 /// Whether `path` leads to something.
 fn there(path: &str) -> Result<(), NTSTATUS> {
     let path: alloc::vec::Vec<u16> = path.encode_utf16().collect();
@@ -966,6 +988,20 @@ pub fn directory_test() -> Result<u32, &'static str> {
     let close = |handle: u64| handle::close(handle);
 
     // A temporary directory: its name goes with its last handle.
+    let mut local = 1u8;
+    // SAFETY: local stack boolean.
+    let dos_bad = unsafe { ObIsDosDeviceLocallyMapped(0, &raw mut local) };
+    // SAFETY: local stack boolean.
+    let dos_bad2 = unsafe { ObIsDosDeviceLocallyMapped(27, &raw mut local) };
+    // SAFETY: local stack boolean.
+    let dos_ok = unsafe { ObIsDosDeviceLocallyMapped(3, &raw mut local) };
+    if dos_bad != STATUS_INVALID_PARAMETER
+        || dos_bad2 != STATUS_INVALID_PARAMETER
+        || dos_ok != STATUS_SUCCESS
+        || local != 0
+    {
+        return Err("ObIsDosDeviceLocallyMapped did not validate index or report global mapping");
+    }
     let (status, temporary) = create("\\Device\\NkTemporary", 0, KERNEL);
     if status != STATUS_SUCCESS || there("\\Device\\NkTemporary").is_err() {
         return Err("a directory was not made by name");

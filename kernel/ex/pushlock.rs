@@ -405,6 +405,30 @@ pub unsafe extern "C" fn ExTryAcquirePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _
     u8::from(enter(unsafe { word(lock) }, pushlock::acquire_shared))
 }
 
+/// `ExTryConvertPushLockSharedToExclusiveEx`: upgrade the caller's sole shared
+/// hold to an exclusive hold without releasing the lock (`ksecdd.sys`).
+/// Returns nonzero (`1`) if converted, `0` otherwise.
+///
+/// # Safety
+/// `lock` points to a live push lock held shared by the caller.
+pub unsafe extern "C" fn ExTryConvertPushLockSharedToExclusiveEx(
+    lock: *mut EX_PUSH_LOCK,
+    _flags: u32,
+) -> u8 {
+    // SAFETY: per the contract.
+    let w = unsafe { word(lock) };
+    let mut cur = w.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = pushlock::try_convert_shared_to_exclusive(cur) else {
+            return 0;
+        };
+        match w.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return 1,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// `ExReleasePushLockExclusiveEx`.
 ///
 /// # Safety
@@ -776,10 +800,24 @@ pub fn words_test() -> Result<(), &'static str> {
         if lock_word() != shared_by(1) {
             return Err("one shared release did not take the count to one");
         }
-        // SAFETY: the static lock, held.
+        // Sole shared holder upgrades to exclusive in place.
+        // SAFETY: the static lock, held shared by this thread alone.
+        if unsafe { ExTryConvertPushLockSharedToExclusiveEx(LOCK.ptr(), 0) } == 0
+            || lock_word() != LOCKED
+        {
+            return Err("sole shared hold did not convert to exclusive");
+        }
+        // Already exclusive: a second conversion must fail.
+        // SAFETY: the static lock, held exclusively.
+        if unsafe { ExTryConvertPushLockSharedToExclusiveEx(LOCK.ptr(), 0) } != 0
+            || lock_word() != LOCKED
+        {
+            return Err("exclusive hold converted again or changed the word");
+        }
+        // SAFETY: the static lock, held exclusively.
         unsafe { ExReleasePushLockEx(LOCK.ptr(), 0) };
         if lock_word() != 0 {
-            return Err("the release that is not told the kind did not free a shared hold");
+            return Err("the release that is not told the kind did not free a converted hold");
         }
         Ok(())
     })();

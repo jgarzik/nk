@@ -135,6 +135,32 @@ fn well_known() -> Result<(), &'static str> {
         if token::SeSetSessionIdTokenWithLinked(core::ptr::null_mut(), 1) == 0 {
             return Err("SeSetSessionIdTokenWithLinked accepted null token");
         }
+        let mut trust_acl = empty_acl(ACL_ROOM);
+        if RtlAddProcessTrustLabelAce(
+            trust_acl.as_mut_ptr(),
+            u32::from(nk_se::ACL_REVISION),
+            0,
+            sys_sid,
+            0x0002_0000,
+        ) != 0
+            || trust_acl[8] != nk_se::SYSTEM_PROCESS_TRUST_LABEL_ACE
+        {
+            return Err("RtlAddProcessTrustLabelAce did not append trust label ACE");
+        }
+        if crate::rtl::RtlMapSecurityErrorToNtStatus(0x8009_030Cu32 as i32) != 0xC000_006Du32 as i32
+        {
+            return Err("RtlMapSecurityErrorToNtStatus did not map SEC_E_LOGON_DENIED");
+        }
+        if crate::rtl::RtlCreateSystemVolumeInformationFolder(core::ptr::null())
+            != nk_ntabi::status::STATUS_INVALID_PARAMETER
+        {
+            return Err("RtlCreateSystemVolumeInformationFolder accepted null path");
+        }
+        if !crate::ps::process::PsGetProcessSecurityPort(crate::ps::process::system().cast())
+            .is_null()
+        {
+            return Err("PsGetProcessSecurityPort was non-null for System process");
+        }
     }
     Ok(())
 }

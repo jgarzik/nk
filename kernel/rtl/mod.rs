@@ -1201,3 +1201,128 @@ pub unsafe extern "C" fn RtlFillNonVolatileMemory(
     }
     STATUS_SUCCESS
 }
+
+/// [`RtlMapSecurityErrorToNtStatus`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlmapsecurityerrortontstatus):
+/// translate a `SECURITY_STATUS` (`SEC_E_*` / `SEC_I_*`) code to its
+/// `NTSTATUS` equivalent (`ksecdd.sys`).
+pub extern "C" fn RtlMapSecurityErrorToNtStatus(security_error: i32) -> NTSTATUS {
+    nk_rtl::doserror::map_security_error(security_error)
+}
+
+/// [`RtlCreateSystemVolumeInformationFolder`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlcreatesystemvolumeinformationfolder):
+/// create `<VolumeRootPath>\System Volume Information` with a `SYSTEM`-only
+/// `FILE_ALL_ACCESS` DACL and hidden/system attributes (`mountmgr.sys`).
+///
+/// # Safety
+/// `volume_root_path` is null or points to a readable `UNICODE_STRING`.
+pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
+    volume_root_path: *const UNICODE_STRING,
+) -> NTSTATUS {
+    use nk_ntabi::io::{FILE_SYNCHRONOUS_IO_NONALERT, IO_STATUS_BLOCK};
+    use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+    use nk_ntabi::se::SECURITY_DESCRIPTOR;
+
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_OPEN_IF: u32 = 3;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    const OBJ_KERNEL_HANDLE: u32 = 0x200;
+
+    if volume_root_path.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: checked non-null; per the contract.
+    let root = unsafe { copy_unicode(volume_root_path) };
+    if root.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    let mut path = root;
+    if path.last() != Some(&u16::from(b'\\')) {
+        path.push(u16::from(b'\\'));
+    }
+    path.extend("System Volume Information".encode_utf16());
+    let byte_len = path.len().saturating_mul(2);
+    if byte_len > u16::MAX as usize {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut name = UNICODE_STRING {
+        Length: byte_len as u16,
+        MaximumLength: byte_len as u16,
+        Buffer: path.as_mut_ptr(),
+    };
+
+    // Build a SECURITY_DESCRIPTOR granting FILE_ALL_ACCESS (0x001F_01FF) to
+    // NT AUTHORITY\SYSTEM with OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE (0x03).
+    // SAFETY: local SD and ACL buffers live for the duration of `ZwCreateFile`.
+    let mut sd = unsafe { core::mem::zeroed::<SECURITY_DESCRIPTOR>() };
+    let mut dacl = [0u8; 64];
+    // SAFETY: local buffers and immutable `SeExports` SYSTEM SID.
+    let sd_status = unsafe {
+        let mut st = crate::se::RtlCreateSecurityDescriptor(&raw mut sd, 1);
+        if st == STATUS_SUCCESS {
+            st = crate::se::sid::RtlCreateAcl(
+                dacl.as_mut_ptr().cast(),
+                dacl.len() as u32,
+                u32::from(nk_se::ACL_REVISION),
+            );
+        }
+        if st == STATUS_SUCCESS {
+            let sys_sid = (*crate::se::SeExports.table()).SeLocalSystemSid;
+            st = crate::se::RtlAddAccessAllowedAceEx(
+                dacl.as_mut_ptr(),
+                u32::from(nk_se::ACL_REVISION),
+                0x03,
+                0x001F_01FF,
+                sys_sid,
+            );
+        }
+        if st == STATUS_SUCCESS {
+            st = crate::se::RtlSetDaclSecurityDescriptor(
+                &raw mut sd,
+                1,
+                dacl.as_mut_ptr().cast(),
+                0,
+            );
+        }
+        st
+    };
+    if sd_status != STATUS_SUCCESS {
+        return sd_status;
+    }
+
+    let mut oa = OBJECT_ATTRIBUTES {
+        Length: core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw mut name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: (&raw mut sd).cast(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut iosb = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    let mut handle: *mut core::ffi::c_void = core::ptr::null_mut();
+    // SAFETY: all pointers refer to local stack structures valid for the call.
+    let status = unsafe {
+        crate::io::zwfile::ZwCreateFile(
+            &raw mut handle,
+            0x0010_0001, // SYNCHRONIZE | FILE_LIST_DIRECTORY
+            &raw mut oa,
+            &raw mut iosb,
+            core::ptr::null_mut(),
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+            0x0000_0007, // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            FILE_OPEN_IF,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == STATUS_SUCCESS && !handle.is_null() {
+        crate::ob::handle::close(handle.addr() as u64);
+    }
+    status
+}
