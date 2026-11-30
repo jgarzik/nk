@@ -319,6 +319,13 @@ pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<View>
 
 const STATUS_UNEXPECTED_MM_MAP: NTSTATUS = super::STATUS_UNEXPECTED_MM_MAP_ERROR;
 
+/// Increment the active user count of an already-pinned VACB `i` (used by `CcRemapBcb`).
+pub fn add_ref(i: usize) {
+    let mut g = VACBS.lock();
+    let v = g.as_mut().expect("started");
+    v.vacbs[i].active += 1;
+}
+
 /// `CcFreeVirtualAddress`: one user fewer of VACB `i`.
 pub fn free_va(i: usize) {
     let waiters = {

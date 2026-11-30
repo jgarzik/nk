@@ -143,6 +143,7 @@ nk_with_caller_context:
     nk_caller_context nk_entry_CcPinRead, nk_cc_pin_read
     nk_caller_context nk_entry_CcPinMappedData, nk_cc_pin_mapped_data
     nk_caller_context nk_entry_CcPreparePinWrite, nk_cc_prepare_pin_write
+    nk_caller_context nk_entry_CcCopyRead, nk_cc_copy_read_ex
     nk_caller_context nk_entry_CcCopyReadEx, nk_cc_copy_read_ex
     nk_caller_context nk_entry_CcCopyWrite, nk_cc_copy_write_ex
     nk_caller_context nk_entry_CcCopyWriteEx, nk_cc_copy_write_ex
@@ -370,6 +371,14 @@ unsafe extern "C" {
         flags: u32,
         bcb: *mut *mut c_void,
         buffer: *mut *mut c_void,
+    ) -> u8;
+    pub fn nk_entry_CcCopyRead(
+        file: *mut c_void,
+        offset: *const i64,
+        length: u32,
+        wait: u8,
+        buffer: *mut c_void,
+        iosb: *mut c_void,
     ) -> u8;
     pub fn nk_entry_CcCopyReadEx(
         file: *mut c_void,

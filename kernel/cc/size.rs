@@ -158,41 +158,74 @@ pub fn purge(
         }
     }
     let offset = range.map_or(0, |(o, _)| o);
+    let end = match range {
+        Some((o, len)) if len != 0 => o.saturating_add(u64::from(len)),
+        _ => u64::MAX,
+    };
     let purged = (|| {
         if range.is_none_or(|(_, len)| len == 0)
             && !flush::can_file_be_truncated(sop, range.map(|(o, _)| o))
         {
             return false;
         }
-        if !vacb::unmap_views(scm, (offset / VIEW_BYTES) as usize, Busy::Fail) {
-            return false;
-        }
-        if !flush::purge_section(sop, range, false) {
-            return false;
-        }
-        // The dirty data in the range is gone.
-        let page = PAGE_SIZE as u64;
-        let first = offset / page;
-        let gone = match range {
-            Some((o, len)) if len != 0 => scm.with_bcbs(|_, mbcb| {
-                let mut gone = 0;
-                while let Some(run) =
-                    mbcb.take_run(first, (o + u64::from(len)).div_ceil(page), u64::MAX)
-                {
-                    gone += run.pages;
+        // Wait for any overlapping in-flight lazy/explicit writes and retry
+        // view unmap / section purge on transient I/O contention.
+        for _ in 0..4 {
+            while super::flush::wait_overlapping_inflight(scm, offset, end).is_some() {}
+            if !vacb::unmap_views(scm, (offset / VIEW_BYTES) as usize, Busy::Fail) {
+                crate::ke::thread::yield_now();
+                continue;
+            }
+            if flush::purge_section(sop, range, false) {
+                // The dirty data in the range is gone.
+                let page = PAGE_SIZE as u64;
+                let first = offset / page;
+                let gone = match range {
+                    Some((o, len)) if len != 0 => scm.with_bcbs(|_, mbcb| {
+                        let mut gone = 0;
+                        while let Some(run) =
+                            mbcb.take_run(first, (o + u64::from(len)).div_ceil(page), u64::MAX)
+                        {
+                            gone += run.pages;
+                        }
+                        gone
+                    }),
+                    _ => scm.with_bcbs(|_, mbcb| mbcb.truncate(first)),
+                };
+                charge(scm, -(gone as i64));
+                if range.is_none_or(|(_, len)| len == 0) {
+                    super::pin::discard_from(scm, offset);
                 }
-                gone
-            }),
-            _ => scm.with_bcbs(|_, mbcb| mbcb.truncate(first)),
-        };
-        charge(scm, -(gone as i64));
-        if range.is_none_or(|(_, len)| len == 0) {
-            super::pin::discard_from(scm, offset);
+                return true;
+            }
+            crate::ke::thread::yield_now();
         }
-        true
+        false
     })();
     dereference(scm);
     purged
+}
+
+/// `CcUnmapFileOffsetFromSystemCache`: best-effort unmap of idle system-cache
+/// views covering `[offset, offset + length)` on `file`.
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`; `offset` is readable.
+pub unsafe extern "C" fn CcUnmapFileOffsetFromSystemCache(
+    file: *mut FILE_OBJECT,
+    offset: *const i64,
+    _length: u32,
+) {
+    if file.is_null() || offset.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    let Some(scm) = (unsafe { scm_of(file).as_ref() }) else {
+        return;
+    };
+    // SAFETY: per caller contract.
+    let off = unsafe { offset.read_unaligned() as u64 };
+    let _ = vacb::unmap_views(scm, (off / VIEW_BYTES) as usize, Busy::Fail);
 }
 
 /// [`CcPurgeCacheSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccpurgecachesection):

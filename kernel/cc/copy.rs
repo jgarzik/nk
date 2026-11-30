@@ -80,6 +80,78 @@ unsafe extern "C" fn nk_cc_copy_read_ex(
     }
 }
 
+/// `PCC_ASYNC_COPY_READ_COMPLETION_CALLBACK`.
+pub type AsyncCopyReadCompletion =
+    unsafe extern "C" fn(context: *mut core::ffi::c_void, iosb: *const IO_STATUS_BLOCK);
+
+/// [`CcAsyncCopyRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccasynccopyread):
+/// cached read with optional completion callback; completes synchronously and
+/// invokes `completion_routine` (if provided).
+///
+/// # Safety
+/// Pointer parameters must be valid per WDK contract.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn CcAsyncCopyRead(
+    file: *mut FILE_OBJECT,
+    offset: *const i64,
+    length: u32,
+    buffer: *mut u8,
+    completion_routine: Option<AsyncCopyReadCompletion>,
+    context: *mut core::ffi::c_void,
+    iosb: *mut IO_STATUS_BLOCK,
+) -> NTSTATUS {
+    if file.is_null() || offset.is_null() || iosb.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    let off = unsafe { offset.read_unaligned() as u64 };
+    // SAFETY: per caller contract.
+    let status = match unsafe { copy_read(file, off, length, true, buffer) } {
+        Ok(true) => STATUS_SUCCESS,
+        Ok(false) => STATUS_UNSUCCESSFUL,
+        Err(st) => st,
+    };
+    let info = if !nt_error(status) {
+        length as usize
+    } else {
+        0
+    };
+    let out = IO_STATUS_BLOCK {
+        Status: status,
+        Information: info,
+    };
+    // SAFETY: `iosb` is writable per contract.
+    unsafe { iosb.write_unaligned(out) };
+    if let Some(cb) = completion_routine {
+        // SAFETY: driver-supplied completion callback.
+        unsafe { cb(context, iosb) };
+    }
+    status
+}
+
+/// [`CcCopyWriteWontFlush`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccopywritewontflush):
+/// true (`1`) if a cached write of `length` bytes on `file` will not require
+/// an immediate synchronous flush (matches Win10 `ntoskrnl.exe` threshold check).
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+pub unsafe extern "C" fn CcCopyWriteWontFlush(
+    file: *mut FILE_OBJECT,
+    _offset: *const i64,
+    length: u32,
+) -> u8 {
+    if file.is_null() || length >= 0x0100_0000 {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    let flags = unsafe { (*file).Flags };
+    if (flags & FO_WRITE_THROUGH) != 0 {
+        return 0;
+    }
+    // SAFETY: non-blocking dirty-page threshold check.
+    unsafe { super::throttle::CcCanIWrite(file, length, 0, 0) }
+}
+
 /// `CcCopyReadEx`'s work.
 ///
 /// # Safety
