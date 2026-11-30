@@ -2059,7 +2059,7 @@ fn fault_and_pin(
     for _ in 0..8 {
         match resolve_in_space(space, va, access, is_current) {
             UserFault::Resolved => {
-                let _guard = space.lock();
+                let mut inner = space.lock();
                 let raw = space.read_pte(page);
                 if !arch_pt.present(raw) || (write && !arch_pt.writable(raw)) {
                     // Concurrent trim or protect raced between resolve and lock; retry.
@@ -2067,6 +2067,12 @@ fn fault_and_pin(
                 }
                 let page_pa = arch_pt.addr(raw);
                 super::pfn::pin_frame(page_pa / PAGE_SIZE as u64, write)?;
+                if write
+                    && let Some(&vad) = inner.vads.find_containing(page)
+                    && vad.write_watch
+                {
+                    inner.record_write_watch(vad.start, page);
+                }
                 return Ok(page_pa + (va & PAGE_MASK));
             }
             UserFault::InPageError(st) => return Err(st),
@@ -2425,12 +2431,21 @@ pub extern "C" fn MmSecureVirtualMemory(
     };
     let id = {
         let mut inner = space.lock();
-        // Verify range is currently covered by VADs.
+        let probe_check = nk_mm::vad::SecureRange {
+            id: 0,
+            start,
+            end,
+            probe_mode,
+        };
+        // Verify range is currently covered by VADs with compatible protection.
         let mut va = start;
         while va < end {
             let Some(&vad) = inner.vads.find_containing(va) else {
                 return core::ptr::null_mut();
             };
+            if !probe_check.allows_protect(vad.protect) {
+                return core::ptr::null_mut();
+            }
             va = vad.end.min(end);
         }
         inner.add_secure(start, end, probe_mode)

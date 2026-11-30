@@ -1081,6 +1081,37 @@ nk_user_stub_cb_end:
                     &raw mut count2,
                     &raw mut gran,
                 );
+                // Write again to already-present clean page 0 via ZwWriteVirtualMemory
+                // (direct-map path) and verify NtGetWriteWatch + NtResetWriteWatch track it.
+                let ww_val2 = 0xDEAD_BEEFu32;
+                let _ = zw::ZwWriteVirtualMemory(
+                    cur,
+                    ww_base,
+                    (&raw const ww_val2).cast(),
+                    4,
+                    &raw mut ww_written,
+                );
+                let mut count3 = addrs.len();
+                let st_gw3 = zw::ZwGetWriteWatch(
+                    cur,
+                    0,
+                    ww_base,
+                    2 * mm::PAGE_SIZE,
+                    addrs.as_mut_ptr(),
+                    &raw mut count3,
+                    &raw mut gran,
+                );
+                let st_rw = zw::ZwResetWriteWatch(cur, ww_base, 2 * mm::PAGE_SIZE);
+                let mut count4 = addrs.len();
+                let st_gw4 = zw::ZwGetWriteWatch(
+                    cur,
+                    0,
+                    ww_base,
+                    2 * mm::PAGE_SIZE,
+                    addrs.as_mut_ptr(),
+                    &raw mut count4,
+                    &raw mut gran,
+                );
                 let mut ww_fsize = 0usize;
                 let _ =
                     zw::ZwFreeVirtualMemory(cur, &raw mut ww_base, &raw mut ww_fsize, MEM_RELEASE);
@@ -1089,6 +1120,11 @@ nk_user_stub_cb_end:
                     || gran != mm::PAGE_SIZE as u32
                     || st_gw2 != STATUS_SUCCESS
                     || count2 != 0
+                    || st_gw3 != STATUS_SUCCESS
+                    || count3 != 1
+                    || st_rw != STATUS_SUCCESS
+                    || st_gw4 != STATUS_SUCCESS
+                    || count4 != 0
                 {
                     return Err("ZwGetWriteWatch / reset mismatch");
                 }

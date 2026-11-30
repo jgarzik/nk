@@ -481,11 +481,12 @@ pub extern "C" fn MmSetAddressRangeModified(address: *mut core::ffi::c_void, len
     while page < end {
         let e = space.read_pte(page);
         if a.present(e) {
-            pfn::frames(&mut g)
-                .db
-                .get_mut(a.addr(e) / PAGE_SIZE as u64)
-                .flags |= nk_mm::pfn::flag::MODIFIED;
-            marked = true;
+            let pfn = a.addr(e) / PAGE_SIZE as u64;
+            let db = &mut pfn::frames(&mut g).db;
+            if pfn < db.len() {
+                db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
+                marked = true;
+            }
         }
         page += PAGE_SIZE as u64;
     }
