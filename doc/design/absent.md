@@ -14,11 +14,9 @@ control requests other than mounting stop the system by name.
 No kernel stack segment larger than a thread's stack, and none at
 `DISPATCH_LEVEL` (see [Threads](threads.md), stack expansion). Unavoidable
 buffered-I/O kernel bounce buffers (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, and
-information queries) are temporarily capped at 16 MiB per request and 32 MiB
-aggregate in flight (`kernel/io/irp.rs`, `MAX_SYSTEM_BUFFER` /
-`MAX_AGGREGATE_SYSTEM_BUFFERS`); this is an NK implementation limitation rather
-than an NT ABI limit — `DO_DIRECT_IO` and `METHOD_*_DIRECT` transfers bypass
-it using MDL-backed I/O. No sleep states, device power-down ([Power](power.md)), DWM desktop
+information queries) scale dynamically with installed physical RAM
+(`lib/io/budget.rs`, `kernel/io/irp.rs`), while `DO_DIRECT_IO` and
+`METHOD_*_DIRECT` transfers bypass bounce buffers entirely using MDL-backed I/O. No sleep states, device power-down ([Power](power.md)), DWM desktop
 composition (`dwm.exe`; the Phase 10 window system and interactive
 console — `win32k*.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`,
 `winsrv.dll`, `condrv.sys`, `conhost.exe`, `fontdrvhost.exe`,

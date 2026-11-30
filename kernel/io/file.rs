@@ -2455,8 +2455,8 @@ unsafe fn system_buffer(irp: *mut IRP, input: Buffer, room: usize) -> Result<(),
     unsafe { system_buffer_as(irp, input, room, KERNEL_MODE) }
 }
 
-/// Mode-aware [`system_buffer`] enforcing [`irp::MAX_SYSTEM_BUFFER`] and
-/// [`irp::MAX_AGGREGATE_SYSTEM_BUFFERS`].
+/// Mode-aware [`system_buffer`] enforcing [`irp::max_system_buffer`] and
+/// [`irp::max_aggregate_system_buffers`].
 ///
 /// # Safety
 /// `irp` is fresh; for `KERNEL_MODE`, `input` is valid kernel memory.

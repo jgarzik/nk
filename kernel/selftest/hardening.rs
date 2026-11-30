@@ -406,18 +406,20 @@ mod x64 {
             }
             return Err("irp::alloc failed");
         }
+        let max_single = irp::max_system_buffer();
+        let max_agg = irp::max_aggregate_system_buffers();
         // SAFETY: `i1`, `i2`, `i3` are fresh unsent IRPs from `irp::alloc`.
         let (b1, b2, b3) = unsafe {
             (
-                irp::alloc_system_buffer(i1, irp::MAX_SYSTEM_BUFFER),
-                irp::alloc_system_buffer(i2, irp::MAX_SYSTEM_BUFFER),
+                irp::alloc_system_buffer(i1, max_single),
+                irp::alloc_system_buffer(i2, max_single),
                 irp::alloc_system_buffer(i3, 4096),
             )
         };
         let ok_budget = !b1.is_null()
             && !b2.is_null()
             && b3.is_null()
-            && irp::system_buffer_bytes_in_flight() == irp::MAX_AGGREGATE_SYSTEM_BUFFERS;
+            && irp::system_buffer_bytes_in_flight() == max_agg;
         // SAFETY: releasing charges and freeing pool buffers and IRPs.
         unsafe {
             irp::release_system_buffer_charge(i1);
@@ -595,12 +597,12 @@ mod x64 {
                 );
             }
 
-            // Finding 7: transfer > MAX_SYSTEM_BUFFER (16 MiB) on buffered device hits cap cleanly (`STATUS_INSUFFICIENT_RESOURCES`, no abort).
+            // Finding 7: transfer > max_system_buffer() on buffered device hits dynamic budget cleanly (`STATUS_INSUFFICIENT_RESOURCES`, no abort).
             let mut k_iosb = IO_STATUS_BLOCK {
                 Status: 0,
                 Information: 0,
             };
-            // SAFETY: kernel-mode ZwReadFile exceeds MAX_SYSTEM_BUFFER before touching buffer.
+            // SAFETY: kernel-mode ZwReadFile exceeds max_system_buffer() before touching buffer.
             let st_cap = unsafe {
                 zw::ZwReadFile(
                     ro_h,
@@ -609,7 +611,7 @@ mod x64 {
                     core::ptr::null_mut(),
                     &raw mut k_iosb,
                     io_buf.cast(),
-                    (irp::MAX_SYSTEM_BUFFER + 4096) as u32,
+                    (irp::max_system_buffer() + 4096) as u32,
                     core::ptr::null(),
                     core::ptr::null(),
                 )
@@ -617,7 +619,7 @@ mod x64 {
             if st_cap != STATUS_INSUFFICIENT_RESOURCES {
                 let _ = as_user_mode(|| crate::ps::NtClose(ro_h));
                 return Err(
-                    "ZwReadFile(> MAX_SYSTEM_BUFFER) did not return STATUS_INSUFFICIENT_RESOURCES",
+                    "ZwReadFile(> max_system_buffer) did not return STATUS_INSUFFICIENT_RESOURCES",
                 );
             }
 
