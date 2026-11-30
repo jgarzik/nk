@@ -244,4 +244,6 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, io::wmi::IoWMIHandleToInstanceName),
     export!(Partial, io::wmi::IoWMIQuerySingleInstance),
     export!(Partial, io::wmi::IoWMIQueryAllData),
+    export!(Implemented, io::wmi::IoWMIExecuteMethod),
+    export!(Implemented, io::partition::IoReadPartitionTableEx),
 ];

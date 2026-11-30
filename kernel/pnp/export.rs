@@ -7,6 +7,7 @@ use super::{engine, registry};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ffi::c_void;
 use nk_ntabi::io::{DEVICE_OBJECT, UNICODE_STRING};
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::pnp::{
@@ -589,4 +590,134 @@ static CONFIGURATION: Configuration =
 /// port drivers count their devices in. All counts start at zero.
 pub extern "C" fn IoGetConfigurationInformation() -> *mut CONFIGURATION_INFORMATION {
     CONFIGURATION.0.get()
+}
+
+/// Work payload for asynchronous PnP device eject / reset-removal requests.
+struct EjectWork {
+    item: nk_ntabi::ex::WORK_QUEUE_ITEM,
+    pdo: usize,
+    eject: bool,
+    callback: usize,
+    context: usize,
+}
+
+/// Worker routine executing [`IoRequestDeviceEject`], [`IoRequestDeviceEjectEx`],
+/// and [`IoRequestDeviceRemovalForReset`] at `PASSIVE_LEVEL`.
+///
+/// # Safety
+/// `param` is a `Box<EjectWork>` allocated by `queue_eject_work`.
+unsafe extern "C" fn eject_worker(param: *mut c_void) {
+    // SAFETY: allocated with `Box::into_raw` in `queue_eject_work`.
+    let work = unsafe { alloc::boxed::Box::from_raw(param.cast::<EjectWork>()) };
+    let pdo = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(work.pdo);
+    if work.eject {
+        // Send `IRP_MN_EJECT` to the device stack, then tear down its PnP node.
+        // SAFETY: `pdo` is held alive by the reference taken before queueing.
+        let _ = unsafe { super::query::pnp(pdo, nk_ntabi::pnp::IRP_MN_EJECT, [0; 4]) };
+        super::engine::remove(work.pdo, false);
+    } else {
+        super::engine::remove(work.pdo, true);
+    }
+    if work.callback != 0 {
+        // SAFETY: `PIO_DEVICE_EJECT_CALLBACK(Pdo, Context)` supplied by caller.
+        unsafe {
+            crate::ke::seh::call(
+                work.callback,
+                [work.pdo, work.context, 0, 0],
+                &crate::ke::seh::Guard::Nothing,
+            );
+        }
+    }
+    // SAFETY: balances the reference taken in `queue_eject_work`.
+    unsafe { crate::ob::object::ObfDereferenceObject(pdo.cast()) };
+}
+
+/// Queue an asynchronous eject (`eject = true`) or reset-removal
+/// (`eject = false`) on `pdo`.
+///
+/// # Safety
+/// `pdo` is a live `DEVICE_OBJECT`.
+unsafe fn queue_eject_work(
+    pdo: *mut DEVICE_OBJECT,
+    eject: bool,
+    callback: *mut c_void,
+    context: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { crate::ob::object::ObfReferenceObject(pdo.cast()) };
+    let work = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(EjectWork {
+        item: nk_ntabi::ex::WORK_QUEUE_ITEM {
+            List: nk_ntabi::ke::LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            },
+            WorkerRoutine: Some(eject_worker),
+            Parameter: core::ptr::null_mut(),
+        },
+        pdo: pdo.expose_provenance(),
+        eject,
+        callback: callback.addr(),
+        context: context.addr(),
+    }));
+    // SAFETY: `work` is freshly allocated and exclusively owned until queued.
+    unsafe {
+        (*work).item.Parameter = work.cast();
+        crate::ex::work::ExQueueWorkItem(&raw mut (*work).item, nk_ntabi::ex::DELAYED_WORK_QUEUE);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`IoRequestDeviceEject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iorequestdeviceeject):
+/// asynchronously eject `pdo` (`acpi.sys`, `wdf01000.sys`).
+///
+/// # Safety
+/// `pdo` is null or a live physical `DEVICE_OBJECT`.
+pub unsafe extern "C" fn IoRequestDeviceEject(pdo: *mut DEVICE_OBJECT) {
+    if pdo.is_null() {
+        return;
+    }
+    // SAFETY: checked non-null; per the contract.
+    let _ = unsafe { queue_eject_work(pdo, true, core::ptr::null_mut(), core::ptr::null_mut()) };
+}
+
+/// [`IoRequestDeviceEjectEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iorequestdeviceejectex):
+/// asynchronously eject `pdo` with an optional completion callback (`pci.sys`).
+///
+/// # Safety
+/// `pdo` is null or a live physical `DEVICE_OBJECT`; `callback` is null or a
+/// valid `PIO_DEVICE_EJECT_CALLBACK`.
+pub unsafe extern "C" fn IoRequestDeviceEjectEx(
+    pdo: *mut DEVICE_OBJECT,
+    callback: *mut c_void,
+    context: *mut c_void,
+    _driver_object: *mut c_void,
+) -> NTSTATUS {
+    if pdo.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: checked non-null; per the contract.
+    unsafe { queue_eject_work(pdo, true, callback, context) }
+}
+
+/// `IoRequestDeviceRemovalForReset`: asynchronously trigger surprise-removal
+/// teardown for device reset (`acpi.sys`, `usbhub3.sys`).
+///
+/// # Safety
+/// `device_object` is null or a live `DEVICE_OBJECT`.
+pub unsafe extern "C" fn IoRequestDeviceRemovalForReset(
+    device_object: *mut DEVICE_OBJECT,
+    _flags: u32,
+) -> NTSTATUS {
+    if device_object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: checked non-null; per the contract.
+    unsafe {
+        queue_eject_work(
+            device_object,
+            false,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    }
 }

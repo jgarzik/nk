@@ -50,4 +50,9 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, po::absent::PoLatencySensitivityHint),
     export!(Implemented, po::absent::PoRequestShutdownEvent),
     export!(Implemented, po::absent::PoSetUserPresent),
+    export!(Implemented, po::thermal::PoCreateThermalRequest),
+    export!(Implemented, po::thermal::PoDeleteThermalRequest),
+    export!(Implemented, po::thermal::PoGetThermalRequestSupport),
+    export!(Implemented, po::thermal::PoSetThermalActiveCooling),
+    export!(Implemented, po::thermal::PoSetThermalPassiveCooling),
 ];

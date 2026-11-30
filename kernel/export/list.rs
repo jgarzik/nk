@@ -26,8 +26,6 @@ mod rtl;
 mod se;
 mod tm;
 mod trap_io;
-mod trap_ke;
-mod trap_po;
 mod whea;
 
 /// Every list.
@@ -54,7 +52,5 @@ pub(super) static ALL: &[&[Export]] = &[
     se::EXPORTS,
     tm::EXPORTS,
     trap_io::EXPORTS,
-    trap_ke::EXPORTS,
-    trap_po::EXPORTS,
     whea::EXPORTS,
 ];

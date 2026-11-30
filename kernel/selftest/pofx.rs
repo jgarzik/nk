@@ -677,6 +677,53 @@ fn no_extension() -> Result<u32, &'static str> {
         if WRONG.load(Ordering::Acquire) != 0 || !logged().is_empty() {
             return Err("a callback was made for what is only recorded");
         }
+        // Thermal request lifecycle on a device without a cooling interface.
+        let mut treq = core::ptr::null_mut();
+        if crate::po::thermal::PoCreateThermalRequest(
+            &raw mut treq,
+            device.pair.pdo,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            0,
+        ) != STATUS_SUCCESS
+            || treq.is_null()
+        {
+            return Err("PoCreateThermalRequest failed on a live device");
+        }
+        let supported = crate::po::thermal::PoGetThermalRequestSupport(treq, 0)
+            | crate::po::thermal::PoGetThermalRequestSupport(treq, 1);
+        let active_st = crate::po::thermal::PoSetThermalActiveCooling(treq, 1);
+        let passive_st = crate::po::thermal::PoSetThermalPassiveCooling(treq, 50);
+        crate::po::thermal::PoDeleteThermalRequest(treq);
+        if supported != 0 || active_st != STATUS_NOT_SUPPORTED || passive_st != STATUS_NOT_SUPPORTED
+        {
+            return Err("thermal request reported unsupported cooling interface inaccurately");
+        }
+        // Validate null-argument checks on IoRequestDeviceEjectEx/RemovalForReset
+        // and IoReadPartitionTableEx/IoWMIExecuteMethod.
+        if crate::pnp::export::IoRequestDeviceEjectEx(
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        ) != STATUS_INVALID_PARAMETER
+            || crate::pnp::export::IoRequestDeviceRemovalForReset(core::ptr::null_mut(), 0)
+                != STATUS_INVALID_PARAMETER
+            || crate::io::partition::IoReadPartitionTableEx(
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ) != STATUS_INVALID_PARAMETER
+            || crate::io::wmi::IoWMIExecuteMethod(
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                0,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ) != STATUS_INVALID_PARAMETER
+        {
+            return Err("Io* eject/partition/WMI method null checks failed");
+        }
     }
-    Ok(9)
+    Ok(10)
 }

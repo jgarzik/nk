@@ -868,3 +868,142 @@ pub extern "C" fn WmiGetClock(clock_type: u32, _context: *mut c_void) -> u64 {
         _ => crate::ke::time::system_time(),
     }
 }
+
+/// [`IoWMIExecuteMethod`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmiexecutemethod):
+/// invoke WMI method `method_id` on `instance_name` via `IRP_MN_EXECUTE_METHOD`
+/// (`0x09`) against registered providers for `data_block_object`'s GUID
+/// (`acpi.sys`).
+///
+/// # Safety
+/// Pointer arguments must satisfy the WDM `IoWMIExecuteMethod` contract.
+pub unsafe extern "C" fn IoWMIExecuteMethod(
+    data_block_object: *mut c_void,
+    instance_name: *const nk_ntabi::io::UNICODE_STRING,
+    method_id: u32,
+    in_buffer_size: u32,
+    out_buffer_size: *mut u32,
+    in_out_buffer: *mut u8,
+) -> NTSTATUS {
+    const IRP_MN_EXECUTE_METHOD: u8 = 0x09;
+    const WNODE_FLAG_METHOD_ITEM: u32 = 0x0000_0008;
+
+    if instance_name.is_null() || out_buffer_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if in_buffer_size > 0 && in_out_buffer.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let Some(guid) = (unsafe { block_guid(data_block_object) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // SAFETY: `instance_name` and `out_buffer_size` are readable per contract.
+    let (name_us, caller_out_size) = unsafe {
+        (
+            instance_name.read_unaligned(),
+            out_buffer_size.read_unaligned() as usize,
+        )
+    };
+    if name_us.Length == 0 || name_us.Buffer.is_null() || (name_us.Length & 1) != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    let name_bytes = usize::from(name_us.Length);
+    // `WNODE_METHOD_ITEM`: 0x44-byte header + 2-byte length + UTF-16 name, aligned to 8.
+    let offset_instance_name: usize = 0x44;
+    let data_block_offset = (offset_instance_name + 2 + name_bytes).next_multiple_of(8);
+    let in_len = in_buffer_size as usize;
+    let payload_room = in_len.max(caller_out_size).max(64);
+    let buf_size = data_block_offset + payload_room;
+
+    let providers = referenced_providers(&guid);
+    if providers.is_empty() {
+        return STATUS_WMI_INSTANCE_NOT_FOUND;
+    }
+    for (prov_ref, prov_id) in providers {
+        let buf = pool::alloc_zeroed(buf_size, TAG);
+        if buf.is_null() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        // SAFETY: `buf` is zeroed for `buf_size >= data_block_offset + in_len`.
+        unsafe {
+            let hdr = buf.cast::<WNODE_HEADER>();
+            (*hdr).BufferSize = buf_size as u32;
+            (*hdr).ProviderId = prov_id;
+            (*hdr).Guid = guid.as_ptr().cast::<GUID>().read_unaligned();
+            (*hdr).Flags = WNODE_FLAG_METHOD_ITEM;
+            buf.add(0x30)
+                .cast::<u32>()
+                .write_unaligned(offset_instance_name as u32);
+            buf.add(0x34).cast::<u32>().write_unaligned(0); // InstanceIndex
+            buf.add(0x38).cast::<u32>().write_unaligned(method_id);
+            buf.add(0x3C)
+                .cast::<u32>()
+                .write_unaligned(data_block_offset as u32);
+            buf.add(0x40).cast::<u32>().write_unaligned(in_buffer_size);
+            buf.add(offset_instance_name)
+                .cast::<u16>()
+                .write_unaligned(name_us.Length);
+            core::ptr::copy_nonoverlapping(
+                name_us.Buffer.cast::<u8>(),
+                buf.add(offset_instance_name + 2),
+                name_bytes,
+            );
+            if in_len > 0 {
+                core::ptr::copy_nonoverlapping(
+                    in_out_buffer.cast_const(),
+                    buf.add(data_block_offset),
+                    in_len,
+                );
+            }
+        }
+        let dev = prov_ref.body().cast::<DEVICE_OBJECT>();
+        // SAFETY: `dev` is held by `prov_ref`; `buf` is `buf_size` bytes of pool.
+        let answered = unsafe { send_query(dev, IRP_MN_EXECUTE_METHOD, &guid, buf, buf_size) };
+        let Some((status, written)) = answered else {
+            let _ = pool::free(buf);
+            return STATUS_UNSUCCESSFUL;
+        };
+        if status == STATUS_WMI_INSTANCE_NOT_FOUND || status == STATUS_WMI_GUID_NOT_FOUND {
+            let _ = pool::free(buf);
+            continue;
+        }
+        if status == STATUS_BUFFER_TOO_SMALL || written == NEEDED_ONLY {
+            // SAFETY: `buf` holds at least 4 bytes.
+            let needed = unsafe { buf.cast::<u32>().read_unaligned() };
+            let _ = pool::free(buf);
+            let out_need = (needed as usize).saturating_sub(data_block_offset);
+            // SAFETY: per the contract.
+            unsafe { out_buffer_size.write_unaligned(out_need as u32) };
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if nt_success(status) {
+            // SAFETY: `buf` holds the returned `WNODE_METHOD_ITEM`.
+            let (out_off, out_len) = unsafe {
+                (
+                    buf.add(0x3C).cast::<u32>().read_unaligned() as usize,
+                    buf.add(0x40).cast::<u32>().read_unaligned() as usize,
+                )
+            };
+            if out_len > caller_out_size || (out_len > 0 && in_out_buffer.is_null()) {
+                let _ = pool::free(buf);
+                // SAFETY: per the contract.
+                unsafe { out_buffer_size.write_unaligned(out_len as u32) };
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            if out_len > 0 && out_off.saturating_add(out_len) <= buf_size {
+                // SAFETY: `in_out_buffer` has `caller_out_size >= out_len` bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(buf.add(out_off), in_out_buffer, out_len);
+                }
+            }
+            // SAFETY: per the contract.
+            unsafe { out_buffer_size.write_unaligned(out_len as u32) };
+            let _ = pool::free(buf);
+            return STATUS_SUCCESS;
+        }
+        let _ = pool::free(buf);
+        return status;
+    }
+    STATUS_WMI_INSTANCE_NOT_FOUND
+}

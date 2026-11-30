@@ -21,6 +21,7 @@ pub mod irpinfo;
 pub mod mdl;
 pub mod mount;
 pub mod paging;
+pub mod partition;
 pub mod priority;
 pub mod raw;
 pub mod remlock;

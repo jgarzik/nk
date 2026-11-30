@@ -15,6 +15,7 @@ pub mod action;
 pub mod fx;
 pub mod request;
 pub mod setting;
+pub mod thermal;
 
 use crate::ke::spinlock::{Rank, SpinLock};
 use crate::mm::pool;

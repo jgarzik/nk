@@ -86,6 +86,33 @@ impl Dependencies {
         self.add(dependent, Provider::Device(provider), flags)
     }
 
+    /// Copy every dependency edge of `source` onto `target`
+    /// (`IoDuplicateDependency`). `false` if there is no memory.
+    pub fn duplicate(&mut self, source: usize, target: usize) -> bool {
+        let to_add: Vec<(Provider, u32)> = self
+            .edges
+            .iter()
+            .filter(|edge| edge.dependent == source)
+            .map(|edge| (edge.provider.clone(), edge.flags))
+            .collect();
+        for (provider, flags) in to_add {
+            if !self.add(target, provider, flags) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `dependent` has a recorded dependency on `provider`
+    /// (`IoTestDependency`). When `flags != 0`, requires `(edge.flags & flags) != 0`.
+    pub fn test(&self, dependent: usize, provider: usize, flags: u32) -> bool {
+        self.edges.iter().any(|edge| {
+            edge.dependent == dependent
+                && edge.provider == Provider::Device(provider)
+                && (flags == 0 || (edge.flags & flags) != 0)
+        })
+    }
+
     fn add(&mut self, dependent: usize, provider: Provider, flags: u32) -> bool {
         // The same dependency stated again adds its flags.
         if let Some(known) = self
@@ -157,6 +184,13 @@ mod tests {
         // The name is firmware's: letter case does not count.
         assert!(all.resolve("\\_sb.pci0.gpi0", 20));
         assert_eq!(all.providers(10), [Some(20)]);
+        assert!(all.test(10, 20, 0));
+        assert!(all.test(10, 20, 1));
+        assert!(!all.test(10, 20, 2));
+        assert!(!all.test(10, 30, 0));
+        assert!(all.duplicate(10, 40));
+        assert!(all.test(40, 20, 1));
+        assert_eq!(all.providers(40), [Some(20)]);
         // A reservation made after the binding names the device at once.
         assert!(all.reserve(11, "\\_SB.PCI0.GPI0", 2));
         assert_eq!(all.providers(11), [Some(20)]);
