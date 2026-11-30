@@ -22,16 +22,24 @@ pub struct Stack {
     pub top: u64,
 }
 
-/// Allocate and map a stack. `None` if memory or address space ran out;
-/// nothing is left allocated in that case.
+/// Allocate and map a stack of default size (`KERNEL_STACK_SIZE`). `None` if
+/// memory or address space ran out; nothing is left allocated in that case.
 pub fn alloc() -> Option<Stack> {
-    // Reserve the stack and the unmapped stretch below it as one range.
-    let low = map::alloc_va_aligned(2 * STACK_PAGES, 2 * KERNEL_STACK_SIZE)?;
+    alloc_sized(KERNEL_STACK_SIZE as usize)
+}
+
+/// Allocate and map a kernel stack of at least `bytes` (rounded up to page
+/// multiples, at least `KERNEL_STACK_SIZE`) with a `KERNEL_STACK_SIZE` unmapped
+/// overflow guard directly beneath `base`.
+pub fn alloc_sized(bytes: usize) -> Option<Stack> {
+    let stack_pages = bytes.div_ceil(PAGE_SIZE).max(STACK_PAGES);
+    let total_pages = STACK_PAGES + stack_pages;
+    let low = map::alloc_va_aligned(total_pages, 2 * KERNEL_STACK_SIZE)?;
     let stack = Stack {
         base: low + KERNEL_STACK_SIZE,
-        top: low + 2 * KERNEL_STACK_SIZE,
+        top: low + KERNEL_STACK_SIZE + (stack_pages * PAGE_SIZE) as u64,
     };
-    for page in 0..STACK_PAGES {
+    for page in 0..stack_pages {
         let va = stack.base + (page * PAGE_SIZE) as u64;
         let mapped = alloc_frames(1).is_some_and(|frame| {
             let ok = map::map(va, frame, 1, Prot::RW).is_ok();
@@ -48,10 +56,10 @@ pub fn alloc() -> Option<Stack> {
     Some(stack)
 }
 
-/// Unmap the first `pages` pages of `stack`, free their frames and give
-/// back the address space.
-fn release(stack: Stack, pages: usize) {
-    for page in 0..pages {
+/// Unmap the first `mapped_pages` pages of `stack`, free their frames and give
+/// back the address space (including the `KERNEL_STACK_SIZE` guard below `base`).
+fn release(stack: Stack, mapped_pages: usize) {
+    for page in 0..mapped_pages {
         let va = stack.base + (page * PAGE_SIZE) as u64;
         if let Some(frame) = map::translate(va) {
             // SAFETY: the stack's thread is gone, or never ran on it.
@@ -59,13 +67,15 @@ fn release(stack: Stack, pages: usize) {
             free_frames(frame, 1);
         }
     }
+    let stack_pages = ((stack.top - stack.base) as usize) / PAGE_SIZE;
     // SAFETY: as above; the whole range the stack was given.
-    unsafe { map::free_va(stack.base - KERNEL_STACK_SIZE, 2 * STACK_PAGES) };
+    unsafe { map::free_va(stack.base - KERNEL_STACK_SIZE, STACK_PAGES + stack_pages) };
 }
 
-/// Free a stack from `alloc`. Nothing may be running on it.
+/// Free a stack from [`alloc`] or [`alloc_sized`]. Nothing may be running on it.
 pub fn free(stack: Stack) {
-    release(stack, STACK_PAGES);
+    let stack_pages = ((stack.top - stack.base) as usize) / PAGE_SIZE;
+    release(stack, stack_pages);
 }
 
 /// Whether `address` is in the unmapped stretch below the stack whose

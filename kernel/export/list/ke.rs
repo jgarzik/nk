@@ -22,6 +22,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ke::dpc::KeSignalCallDpcDone),
     export!(Implemented, ke::dpc::KeSignalCallDpcSynchronize),
     export!(Implemented, ke::expand::KeAllocateCalloutStack),
+    export!(Implemented, ke::expand::KeAllocateCalloutStackEx),
     export!(Implemented, ke::expand::KeFreeCalloutStack),
     export!(Implemented, ke::thread::KeSetActualBasePriorityThread),
     export!(Implemented, ke::thread::KeSetIdealProcessorThread),

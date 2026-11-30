@@ -6,8 +6,4 @@
 
 use super::super::{Export, NT, State};
 
-trap_list!(
-    FsRtlGetSectorSizeInformation,
-    FsRtlPostPagingFileStackOverflow,
-    FsRtlPostStackOverflow,
-);
+trap_list!(FsRtlGetSectorSizeInformation,);

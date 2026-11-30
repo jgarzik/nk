@@ -11,9 +11,7 @@ takes any volume no other file system claims, whatever is opened on it
 a volume, and its answers to information queries and to file-system
 control requests other than mounting stop the system by name.
 
-No kernel stack segment larger than a thread's stack, and none at
-`DISPATCH_LEVEL` (see [Threads](threads.md), stack expansion). Unavoidable
-buffered-I/O kernel bounce buffers (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, and
+Unavoidable buffered-I/O kernel bounce buffers (`DO_BUFFERED_IO`, `METHOD_BUFFERED`, and
 information queries) scale dynamically with installed physical RAM
 (`lib/io/budget.rs`, `kernel/io/irp.rs`), while `DO_DIRECT_IO` and
 `METHOD_*_DIRECT` transfers bypass bounce buffers entirely using MDL-backed I/O. No sleep states, device power-down ([Power](power.md)), DWM desktop

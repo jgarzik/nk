@@ -144,6 +144,9 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     if let Err(why) = mm::trim::init() {
         test::abort("mm.trim", format_args!("{why}"));
     }
+    if let Err(why) = fsrtl::overflow::init() {
+        test::abort("fsrtl.overflow", format_args!("{why}"));
+    }
     ex::timezone::init();
     ex::entropy::init(info);
     if let Err(why) = hal::description::publish() {
