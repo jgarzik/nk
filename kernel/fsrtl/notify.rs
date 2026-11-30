@@ -553,8 +553,17 @@ pub unsafe extern "C" fn FsRtlNotifyFilterChangeDirectory(
     unsafe { release_sync(notify_sync) };
 
     if let Some(c) = immediate {
-        // SAFETY: `c.irp` is owned by us.
-        unsafe { complete_all(alloc::vec![c]) };
+        // File systems (e.g. `fastfat.sys`) always return `STATUS_PENDING` after
+        // calling `FsRtlNotifyFullChangeDirectory`, so mark `SL_PENDING_RETURNED`
+        // before completing even on immediate completions.
+        // SAFETY: `c.irp` is exclusively owned by us.
+        unsafe {
+            let loc = (*c.irp).CurrentStackLocation;
+            if !loc.is_null() {
+                (*loc).Control |= SL_PENDING_RETURNED;
+            }
+            complete_all(alloc::vec![c]);
+        }
     }
 }
 

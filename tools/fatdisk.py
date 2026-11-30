@@ -78,6 +78,7 @@ CHECKS = {
     "fat-written",
     "fat-lazy",
     "fat-pagefile",
+    "fat-fsrtl",
     "sys-clean",
     "autochk-dirty",
     "smss-hive",
@@ -685,6 +686,14 @@ def verify(path, expect, console_nonce=None):
         problems.append(err)
         return problems
     if expect == "sys-clean":
+        return problems
+    if expect == "fat-fsrtl":
+        volume = _volume(path)
+        for fname in ("OPLOCK.TXT", "NOTIFYME.TXT"):
+            try:
+                _mtools("mdir", "-i", volume, f"::{fname}")
+            except subprocess.CalledProcessError:
+                problems.append(f"FAT disk: {fname} was not created by fat.fsrtl")
         return problems
     if expect == "fat-pagefile":
         volume = _volume(path)

@@ -1294,6 +1294,21 @@ disk = "ahci"
 disk_image = "fat32-mbr"
 disk_expect = "fat-pagefile"
 
+# Live FsRtl integration proof over unmodified fastfat.sys: Level 1 oplock
+# grant/break/ack, directory change notification (NtNotifyChangeDirectoryFile),
+# blocking byte-range lock wait + unlock wakeup, stack-overflow workers, and
+# KeAllocateCalloutStackEx + >32 KiB callout stack expansion.
+
+[x86_64-fat-fsrtl]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/fsrtl/", "lib/fsrtl/", "kernel/ke/expand.rs", "kernel/mm/stack.rs", "kernel/io/", "kernel/selftest/fat.rs"]
+cmdline = "test=fat.fsrtl"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-fsrtl"
+
 # fastfat.sys started with pcw.sys, cng.sys and ksecdd.sys, as on
 # Windows: its reinitialisation routine runs EFS initialisation and
 # creates \EFSInitEvent, and C: mounts and reads cleanly.

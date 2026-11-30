@@ -50,8 +50,18 @@ pub static PAGEFILE: Group = Group {
     manual: true,
 };
 
+/// Live FsRtl integration proof over unmodified `fastfat.sys`: real oplock
+/// grant/break/ack, directory change notification (`NtNotifyChangeDirectoryFile`),
+/// blocking byte-range lock wait + unlock wakeup, stack-overflow worker threads,
+/// and `KeAllocateCalloutStackEx` + >32 KiB callout stack expansion.
+pub static FSRTL: Group = Group {
+    names: &["fat.fsrtl"],
+    run: run_fsrtl,
+    manual: true,
+};
+
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &WRITE, &LAZY, &EFS, &PAGEFILE];
+pub static GROUPS: &[&Group] = &[&GROUP, &WRITE, &LAZY, &EFS, &PAGEFILE, &FSRTL];
 
 /// `GENERIC_READ | SYNCHRONIZE`.
 const READ: u32 = 0x8010_0000;
@@ -584,4 +594,519 @@ fn pagefile_proof() -> Result<(), &'static str> {
         return Err("pagefile did not close cleanly after all swap slots were freed");
     }
     res
+}
+
+fn run_fsrtl(r: &mut Report, _info: &BootInfo) {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        r.skip("fat.fsrtl", format_args!("x86-64 only"));
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::test::keeps_what_it_started();
+        if crate::ldr::boot_file("fastfat.sys").is_none() {
+            r.skip_rest(format_args!("module fastfat.sys not provided"));
+            return;
+        }
+        if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+            r.fail("fat.fsrtl", format_args!("{why}"));
+            return;
+        }
+        r.check("fat.fsrtl", fsrtl_proof);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn fsrtl_proof() -> Result<(), &'static str> {
+    use crate::ke::{expand, thread, wait};
+    use crate::svc::zw;
+    use core::ffi::c_void;
+    use core::mem::MaybeUninit;
+    use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+    use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
+    use nk_ntabi::ke::KEVENT;
+    use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+
+    const FILE_READ_DATA: u32 = 0x0001;
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_SHARE_RW: u32 = 0x0003;
+    const FILE_OPEN: u32 = 1;
+    const FILE_OVERWRITE_IF: u32 = 5;
+    const FILE_DIRECTORY_FILE: u32 = 0x0001;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0020;
+    const FILE_NON_DIRECTORY_FILE: u32 = 0x0040;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0040;
+    const OBJ_KERNEL_HANDLE: u32 = 0x0200;
+    const FSCTL_REQUEST_OPLOCK_LEVEL_1: u32 = 0x0009_0000;
+    const FSCTL_OPLOCK_BREAK_ACK_NO_2: u32 = 0x0009_0050;
+    const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0001;
+
+    let open_nt = |path: &str,
+                   access: u32,
+                   share: u32,
+                   disp: u32,
+                   opts: u32|
+     -> Result<*mut c_void, NTSTATUS> {
+        let mut wide: alloc::vec::Vec<u16> = path.encode_utf16().collect();
+        let mut us = UNICODE_STRING {
+            Length: (wide.len() * 2) as u16,
+            MaximumLength: (wide.len() * 2) as u16,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw mut us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let mut h: *mut c_void = core::ptr::null_mut();
+        // SAFETY: valid kernel-mode parameters.
+        let st = unsafe {
+            zw::ZwCreateFile(
+                &raw mut h,
+                access,
+                &raw const oa,
+                &raw mut iosb,
+                core::ptr::null(),
+                0x80, // FILE_ATTRIBUTE_NORMAL
+                share,
+                disp,
+                opts,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if nt_error(st) { Err(st) } else { Ok(h) }
+    };
+
+    let make_event = || -> Result<*mut c_void, &'static str> {
+        let oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: core::ptr::null_mut(),
+            Attributes: OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut eh: *mut c_void = core::ptr::null_mut();
+        // SAFETY: valid kernel-mode parameters.
+        let st = unsafe { zw::ZwCreateEvent(&raw mut eh, 0x001F_0003, &raw const oa, 0, 0) };
+        if st != STATUS_SUCCESS {
+            return Err("ZwCreateEvent failed");
+        }
+        Ok(eh)
+    };
+
+    // --- 1. Live fastfat.sys Oplock Level 1 grant -> break -> ack ---
+    let h_op1 = open_nt(
+        "\\??\\C:\\OPLOCK.TXT",
+        FILE_READ_DATA | FILE_WRITE_DATA,
+        FILE_SHARE_RW,
+        FILE_OVERWRITE_IF,
+        FILE_NON_DIRECTORY_FILE, // async!
+    )
+    .map_err(|_| "failed to create C:\\OPLOCK.TXT")?;
+    let ev_op1 = make_event()?;
+    let mut iosb_op1 = IO_STATUS_BLOCK {
+        Status: STATUS_PENDING,
+        Information: 0,
+    };
+    // SAFETY: valid async handle, event, and IOSB kept alive until completion.
+    let st_req = unsafe {
+        zw::ZwFsControlFile(
+            h_op1,
+            ev_op1,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut iosb_op1,
+            FSCTL_REQUEST_OPLOCK_LEVEL_1,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if st_req != STATUS_PENDING {
+        let _ = zw::ZwClose(ev_op1);
+        let _ = zw::ZwClose(h_op1);
+        return Err("FSCTL_REQUEST_OPLOCK_LEVEL_1 did not pend on fastfat.sys");
+    }
+
+    // Spawn helper thread that opens C:\OPLOCK.TXT (triggering Level 1 break!).
+    static OP_HELPER_ST: AtomicI32 = AtomicI32::new(-1);
+    static OP_HELPER_DONE: AtomicU32 = AtomicU32::new(0);
+    OP_HELPER_ST.store(-1, Ordering::Release);
+    OP_HELPER_DONE.store(0, Ordering::Release);
+
+    fn oplock_breaker(_arg: usize) {
+        let mut wide: alloc::vec::Vec<u16> = "\\??\\C:\\OPLOCK.TXT".encode_utf16().collect();
+        let mut us = UNICODE_STRING {
+            Length: (wide.len() * 2) as u16,
+            MaximumLength: (wide.len() * 2) as u16,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw mut us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let mut h2: *mut c_void = core::ptr::null_mut();
+        // SAFETY: kernel-mode ZwCreateFile.
+        let st = unsafe {
+            zw::ZwCreateFile(
+                &raw mut h2,
+                FILE_READ_DATA | SYNCHRONIZE,
+                &raw const oa,
+                &raw mut iosb,
+                core::ptr::null(),
+                0x80,
+                FILE_SHARE_RW,
+                FILE_OPEN,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if !nt_error(st) && !h2.is_null() {
+            let _ = zw::ZwClose(h2);
+        }
+        OP_HELPER_ST.store(st, Ordering::Release);
+        OP_HELPER_DONE.store(1, Ordering::Release);
+    }
+
+    let threads_before = thread::count();
+    let op_tref = thread::create_referenced(oplock_breaker, 0, 8, thread::ANYWHERE)
+        .map_err(|_| "failed to spawn oplock breaker thread")?;
+    let timeout = -50_000_000i64; // 5 seconds
+    // SAFETY: wait for oplock break completion event.
+    let st_w = unsafe { zw::ZwWaitForSingleObject(ev_op1, 0, &raw const timeout) };
+    if st_w != STATUS_SUCCESS || iosb_op1.Status != STATUS_SUCCESS {
+        return Err("oplock Level 1 break did not fire when second open arrived");
+    }
+    // Acknowledge break to None so breaker thread unblocks!
+    let ev_ack = make_event()?;
+    let mut iosb_ack = IO_STATUS_BLOCK {
+        Status: STATUS_PENDING,
+        Information: 0,
+    };
+    // SAFETY: valid async ack FSCTL.
+    let st_ack = unsafe {
+        zw::ZwFsControlFile(
+            h_op1,
+            ev_ack,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut iosb_ack,
+            FSCTL_OPLOCK_BREAK_ACK_NO_2,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if st_ack == STATUS_PENDING {
+        // SAFETY: wait for ack completion.
+        let _ = unsafe { zw::ZwWaitForSingleObject(ev_ack, 0, &raw const timeout) };
+    }
+    // Wait for breaker thread to finish cleanly.
+    // SAFETY: `op_tref` holds a live reference from `create_referenced`.
+    unsafe {
+        wait::wait(Some(op_tref.cast()), None);
+        crate::ob::object::dereference(op_tref.cast());
+    }
+    thread::settle(threads_before);
+    let _ = zw::ZwClose(ev_ack);
+    let _ = zw::ZwClose(ev_op1);
+    let _ = zw::ZwClose(h_op1);
+    if OP_HELPER_ST.load(Ordering::Acquire) != STATUS_SUCCESS {
+        return Err("oplock breaker open did not succeed after ack");
+    }
+
+    // --- 2. Live fastfat.sys Directory Change Notification ---
+    let h_dir = open_nt(
+        "\\??\\C:\\",
+        FILE_READ_DATA,
+        FILE_SHARE_RW,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE, // async!
+    )
+    .map_err(|_| "failed to open C:\\ directory handle")?;
+    let ev_dir = make_event()?;
+    let mut iosb_dir = IO_STATUS_BLOCK {
+        Status: STATUS_PENDING,
+        Information: 0,
+    };
+    let mut notify_buf = vec![0u8; 1024];
+    // SAFETY: valid async directory handle, event, IOSB, and buffer.
+    let st_nd = unsafe {
+        zw::ZwNotifyChangeDirectoryFile(
+            h_dir,
+            ev_dir,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut iosb_dir,
+            notify_buf.as_mut_ptr(),
+            notify_buf.len() as u32,
+            FILE_NOTIFY_CHANGE_FILE_NAME,
+            0,
+        )
+    };
+    if st_nd != STATUS_PENDING {
+        let _ = zw::ZwClose(ev_dir);
+        let _ = zw::ZwClose(h_dir);
+        return Err("ZwNotifyChangeDirectoryFile did not pend on fastfat.sys");
+    }
+    // Create a file inside C:\ to trigger `FsRtlNotifyFullReportChange`!
+    let h_new = open_nt(
+        "\\??\\C:\\NOTIFYME.TXT",
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_SHARE_RW,
+        FILE_OVERWRITE_IF,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+    )
+    .map_err(|_| "failed to create C:\\NOTIFYME.TXT")?;
+    let _ = zw::ZwClose(h_new);
+    // SAFETY: wait for directory notification event.
+    let st_dw = unsafe { zw::ZwWaitForSingleObject(ev_dir, 0, &raw const timeout) };
+    // Close directory watch & event (triggers `FsRtlNotifyCleanup`).
+    let _ = zw::ZwClose(ev_dir);
+    let _ = zw::ZwClose(h_dir);
+    if st_dw != STATUS_SUCCESS || iosb_dir.Status != STATUS_SUCCESS || iosb_dir.Information < 12 {
+        return Err("directory change notification did not complete on file creation");
+    }
+    let action = u32::from_le_bytes([notify_buf[4], notify_buf[5], notify_buf[6], notify_buf[7]]);
+    let name_len =
+        u32::from_le_bytes([notify_buf[8], notify_buf[9], notify_buf[10], notify_buf[11]]) as usize;
+    if action != 1 || name_len == 0 || 12 + name_len > iosb_dir.Information {
+        return Err("FILE_NOTIFY_INFORMATION action or filename length invalid");
+    }
+
+    // --- 3. Live fastfat.sys Blocking Byte-Range Lock wait + unlock wakeup ---
+    let h_l1 = open_nt(
+        "\\??\\C:\\OPLOCK.TXT",
+        FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+        FILE_SHARE_RW,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+    )
+    .map_err(|_| "failed to open C:\\OPLOCK.TXT for lock test (h1)")?;
+    let mut iosb_l = IO_STATUS_BLOCK {
+        Status: 0,
+        Information: 0,
+    };
+    let off0 = 0i64;
+    let len64 = 64i64;
+    // Acquire exclusive lock [0, 64) on h_l1 (FailImmediately = true).
+    // SAFETY: valid kernel pointers.
+    let st_l1 = unsafe {
+        zw::ZwLockFile(
+            h_l1,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut iosb_l,
+            &raw const off0,
+            &raw const len64,
+            1,
+            1, // FailImmediately = true
+            1, // Exclusive = true
+        )
+    };
+    if st_l1 != STATUS_SUCCESS {
+        let _ = zw::ZwClose(h_l1);
+        return Err("initial exclusive ZwLockFile failed on fastfat.sys");
+    }
+
+    static LOCK_WAITER_GOT: AtomicU32 = AtomicU32::new(0);
+    static LOCK_WAITER_ST: AtomicI32 = AtomicI32::new(-1);
+    LOCK_WAITER_GOT.store(0, Ordering::Release);
+    LOCK_WAITER_ST.store(-1, Ordering::Release);
+
+    fn lock_waiter(_arg: usize) {
+        let mut wide: alloc::vec::Vec<u16> = "\\??\\C:\\OPLOCK.TXT".encode_utf16().collect();
+        let mut us = UNICODE_STRING {
+            Length: (wide.len() * 2) as u16,
+            MaximumLength: (wide.len() * 2) as u16,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw mut us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let mut h2: *mut c_void = core::ptr::null_mut();
+        // SAFETY: valid kernel ZwCreateFile.
+        let st_o = unsafe {
+            zw::ZwCreateFile(
+                &raw mut h2,
+                FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                &raw const oa,
+                &raw mut iosb,
+                core::ptr::null(),
+                0x80,
+                FILE_SHARE_RW,
+                FILE_OPEN,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if nt_error(st_o) {
+            LOCK_WAITER_ST.store(st_o, Ordering::Release);
+            LOCK_WAITER_GOT.store(1, Ordering::Release);
+            return;
+        }
+        let off = 0i64;
+        let len = 64i64;
+        // Blocking exclusive lock (FailImmediately = 0) -> waits until h_l1 unlocks!
+        // SAFETY: valid kernel ZwLockFile.
+        let st_l = unsafe {
+            zw::ZwLockFile(
+                h2,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &raw mut iosb,
+                &raw const off,
+                &raw const len,
+                2,
+                0, // FailImmediately = false (blocking!)
+                1, // Exclusive = true
+            )
+        };
+        if st_l == STATUS_SUCCESS {
+            // SAFETY: unlock our range before closing.
+            unsafe {
+                let _ = zw::ZwUnlockFile(h2, &raw mut iosb, &raw const off, &raw const len, 2);
+            }
+        }
+        let _ = zw::ZwClose(h2);
+        LOCK_WAITER_ST.store(st_l, Ordering::Release);
+        LOCK_WAITER_GOT.store(1, Ordering::Release);
+    }
+
+    let lock_threads_before = thread::count();
+    let lock_tref = thread::create_referenced(lock_waiter, 0, 8, thread::ANYWHERE)
+        .map_err(|_| "failed to spawn blocking lock waiter thread")?;
+    // Give waiter thread a moment to enter the wait queue, then verify it is still blocked.
+    for _ in 0..8 {
+        thread::yield_now();
+    }
+    if LOCK_WAITER_GOT.load(Ordering::Acquire) != 0 {
+        // SAFETY: `lock_tref` is a live referenced thread.
+        unsafe {
+            wait::wait(Some(lock_tref.cast()), None);
+            crate::ob::object::dereference(lock_tref.cast());
+        }
+        thread::settle(lock_threads_before);
+        let _ = zw::ZwClose(h_l1);
+        return Err("blocking ZwLockFile returned before conflicting holder unlocked");
+    }
+    // Unlock [0, 64) on h_l1 -> promotes & wakes lock_waiter!
+    // SAFETY: valid kernel ZwUnlockFile.
+    let st_u =
+        unsafe { zw::ZwUnlockFile(h_l1, &raw mut iosb_l, &raw const off0, &raw const len64, 1) };
+    // SAFETY: `lock_tref` is a live referenced thread.
+    unsafe {
+        wait::wait(Some(lock_tref.cast()), None);
+        crate::ob::object::dereference(lock_tref.cast());
+    }
+    thread::settle(lock_threads_before);
+    let _ = zw::ZwClose(h_l1);
+    if st_u != STATUS_SUCCESS || LOCK_WAITER_ST.load(Ordering::Acquire) != STATUS_SUCCESS {
+        return Err("blocking ZwLockFile did not wake and succeed on unlock");
+    }
+
+    // --- 4. Dedicated stack-overflow worker threads + >32 KiB callout stack ---
+    static OVERFLOW_SEEN: AtomicU32 = AtomicU32::new(0);
+    OVERFLOW_SEEN.store(0, Ordering::Release);
+    /// Stack-overflow worker test callback.
+    ///
+    /// # Safety
+    /// `ev` is a live `KEVENT`.
+    unsafe extern "C" fn overflow_cb(ctx: *mut c_void, ev: *mut KEVENT) {
+        OVERFLOW_SEEN.fetch_add(ctx.addr() as u32, Ordering::AcqRel);
+        // SAFETY: caller's stack event stays live until signalled.
+        unsafe { wait::KeSetEvent(ev, 1, 0) };
+    }
+    let mut ev1 = MaybeUninit::<KEVENT>::zeroed();
+    let mut ev2 = MaybeUninit::<KEVENT>::zeroed();
+    // SAFETY: stack events waited on before returning.
+    unsafe {
+        wait::KeInitializeEvent(ev1.as_mut_ptr(), 0, 0);
+        wait::KeInitializeEvent(ev2.as_mut_ptr(), 0, 0);
+        crate::fsrtl::overflow::FsRtlPostStackOverflow(
+            core::ptr::without_provenance_mut(1),
+            ev1.as_mut_ptr(),
+            overflow_cb,
+        );
+        crate::fsrtl::overflow::FsRtlPostPagingFileStackOverflow(
+            core::ptr::without_provenance_mut(2),
+            ev2.as_mut_ptr(),
+            overflow_cb,
+        );
+        wait::KeWaitForSingleObject(ev1.as_mut_ptr().cast(), 0, 0, 0, core::ptr::null());
+        wait::KeWaitForSingleObject(ev2.as_mut_ptr().cast(), 0, 0, 0, core::ptr::null());
+    }
+    if OVERFLOW_SEEN.load(Ordering::Acquire) != 3 {
+        return Err("FsRtlPost{,PagingFile}StackOverflow did not run both callbacks");
+    }
+
+    // Verify KeAllocateCalloutStackEx + >32 KiB (64 KiB) callout stack expansion.
+    static CALLOUT_SPAN: AtomicUsize = AtomicUsize::new(0);
+    CALLOUT_SPAN.store(0, Ordering::Release);
+    /// Large-stack callout test callback.
+    ///
+    /// # Safety
+    /// Invoked on an expanded kernel stack segment.
+    unsafe extern "C" fn big_stack_cb(_param: *mut c_void) {
+        let (mut lo, mut hi) = (0usize, 0usize);
+        // SAFETY: valid locals.
+        unsafe { crate::io::irpinfo::IoGetStackLimits(&raw mut lo, &raw mut hi) };
+        CALLOUT_SPAN.store(hi.saturating_sub(lo), Ordering::Release);
+    }
+    let mut callout_ctx: *mut c_void = core::ptr::null_mut();
+    // SAFETY: valid out pointer.
+    let st_cs = unsafe { expand::KeAllocateCalloutStackEx(1, 1, 0, &raw mut callout_ctx) };
+    if st_cs != STATUS_SUCCESS || callout_ctx.is_null() {
+        return Err("KeAllocateCalloutStackEx(large, 1) failed");
+    }
+    // SAFETY: valid callout routine and pre-allocated large callout pool.
+    let st_ex = unsafe {
+        expand::KeExpandKernelStackAndCalloutEx(
+            big_stack_cb,
+            core::ptr::null_mut(),
+            0x10000, // 64 KiB (> 32 KiB default kernel stack!)
+            1,
+            callout_ctx,
+        )
+    };
+    // SAFETY: free callout stack pool.
+    unsafe { expand::KeFreeCalloutStack(callout_ctx) };
+    if st_ex != STATUS_SUCCESS || CALLOUT_SPAN.load(Ordering::Acquire) < 0x10000 {
+        return Err("KeExpandKernelStackAndCalloutEx(64 KiB) did not run on >32 KiB segment");
+    }
+
+    Ok(())
 }
