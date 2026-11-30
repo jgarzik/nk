@@ -180,6 +180,43 @@ pub fn default_map() -> Vec<u8> {
     build(contracts::CONTRACTS)
 }
 
+/// Build the Windows 10 22H2 API-set v6 map, clearing host targets on
+/// `ext-ms-*` extension contracts whose host DLL is not present according to
+/// `has_host`.
+///
+/// Windows encodes absent optional `ext-ms-*` extensions with an empty host
+/// target (`""`) in `apisetschema.dll` so `ApiSetQueryApiSetPresence` /
+/// `Is*Present()` stubs return `FALSE` cleanly (as on WinPE / Server Core).
+pub fn build_filtered_map(mut has_host: impl FnMut(&str) -> bool) -> Vec<u8> {
+    let mut host_storage: Vec<Vec<Host<'static>>> = Vec::with_capacity(contracts::CONTRACTS.len());
+    for entry in contracts::CONTRACTS {
+        let is_ext = entry.name.len() >= 7 && entry.name[..7].eq_ignore_ascii_case("ext-ms-");
+        let mut hosts = Vec::with_capacity(entry.hosts.len());
+        for host in entry.hosts {
+            let target = if is_ext && !host.target.is_empty() && !has_host(host.target) {
+                ""
+            } else {
+                host.target
+            };
+            hosts.push(Host {
+                alias: host.alias,
+                target,
+            });
+        }
+        host_storage.push(hosts);
+    }
+    let entries: Vec<Entry<'_>> = contracts::CONTRACTS
+        .iter()
+        .zip(host_storage.iter())
+        .map(|(entry, hosts)| Entry {
+            name: entry.name,
+            sealed: entry.sealed,
+            hosts: hosts.as_slice(),
+        })
+        .collect();
+    build(&entries)
+}
+
 /// Result of resolving an `api-ms-*` or `ext-ms-*` contract against the
 /// compiled Windows 10 22H2 v6 API-set schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,6 +505,30 @@ mod tests {
             ns.resolve("ext-ms-win32-subsystem-query-l1-1-0.dll", None)
                 .as_deref(),
             Some("")
+        );
+    }
+
+    #[test]
+    fn filtered_map_clears_missing_ext_ms_hosts_only() {
+        let blob = build_filtered_map(|target| target.eq_ignore_ascii_case("dwminit.dll"));
+        let ns = Namespace::parse(&blob).expect("filtered v6 namespace");
+        // Present ext-ms host stays resolved.
+        assert_eq!(
+            ns.resolve("ext-ms-win-composition-init-l1-1-0.dll", None)
+                .as_deref(),
+            Some("dwminit.dll")
+        );
+        // Absent ext-ms host becomes empty string (ApiSetQueryApiSetPresence -> FALSE).
+        assert_eq!(
+            ns.resolve("ext-ms-win-session-winsta-l1-1-0.dll", None)
+                .as_deref(),
+            Some("")
+        );
+        // Core api-ms-* contracts are never stripped by ext-ms filtering.
+        assert_eq!(
+            ns.resolve("api-ms-win-core-crt-l1-1-0.dll", None)
+                .as_deref(),
+            Some("ntdll.dll")
         );
     }
 

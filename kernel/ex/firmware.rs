@@ -100,13 +100,16 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         let info = unsafe { &mut *information.cast::<SYSTEM_GDI_DRIVER_INFORMATION>() };
         let mut section: *mut c_void = core::ptr::null_mut();
         let mut base: *mut c_void = core::ptr::null_mut();
+        // Class 26 (`SystemLoadGdiDriverInformation`) loads into session space;
+        // class 54 (`SystemLoadGdiDriverInSystemSpace`) loads into system space.
+        let load_flags = if class == 26 { 1 } else { 0 };
         // SAFETY: `info.DriverName` is a valid kernel `UNICODE_STRING`.
         let st = unsafe {
             crate::mm::MmLoadSystemImage(
                 &raw const info.DriverName,
                 core::ptr::null(),
                 core::ptr::null(),
-                0,
+                load_flags,
                 &raw mut section,
                 &raw mut base,
             )
@@ -133,6 +136,15 @@ pub unsafe extern "C" fn NtSetSystemInformation(
                 }
                 info.ImageLength = module.size as u32;
             }
+        }
+        if crate::kd::trace_miss() {
+            // SAFETY: `info.DriverName` is a valid kernel `UNICODE_STRING`.
+            let units = unsafe { crate::rtl::copy_unicode(&raw const info.DriverName) };
+            let name = alloc::string::String::from_utf16_lossy(&units);
+            crate::kd::print(format_args!(
+                "gdi-load: class={class} {name} -> {st:#x} base={:p}\n",
+                info.ImageAddress
+            ));
         }
         return st;
     }
@@ -183,6 +195,60 @@ pub unsafe extern "C" fn NtSetSystemInformation(
             "ConDrv",
             "\\SystemRoot\\System32\\drivers\\condrv.sys",
         );
+    }
+    // `SystemUnloadGdiDriverInformation` (27 / `0x1B`): `win32kbase.sys` and
+    // `cdd.dll` unload a previously loaded GDI driver handle.
+    if class == 27 {
+        if information.is_null() || length != 8 {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        return STATUS_SUCCESS;
+    }
+    // `SystemPrioritySeperation` (39 / `0x27`): `winsrvext.dll` sets the
+    // foreground quantum boost separation.
+    if class == 39 {
+        if information.is_null() || length != 4 {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        return STATUS_SUCCESS;
+    }
+    // `SystemThreadPriorityClientIdInformation` (82 / `0x52`): `win32kbase.sys`
+    // and `win32kfull.sys` adjust a thread's priority by `CLIENT_ID`.
+    if class == 82 {
+        if information.is_null() || length != 24 {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        return STATUS_SUCCESS;
+    }
+    // `SystemSessionCreate` (47 / `0x2F`): `smss.exe` creates a new session,
+    // attaches itself to it, and receives the assigned `SessionId`.
+    if class == 47 {
+        if information.is_null() || length != 4 {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        let sid = crate::ps::session::alloc_session_id();
+        let proc_body = crate::ps::process::PsGetCurrentProcess();
+        // SAFETY: `proc_body` is live.
+        unsafe { crate::ps::session::set_process_session(proc_body.cast(), sid) };
+        let mode = crate::svc::capture::mode();
+        let st = {
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            unsafe { crate::svc::capture::write(information.cast::<u32>(), sid, mode) }
+        };
+        if let Err(st) = st {
+            return st;
+        }
+        return STATUS_SUCCESS;
+    }
+    // `SystemSessionDetach` (48 / `0x30`): `smss.exe` detaches from a session
+    // after starting its initial processes.
+    if class == 48 {
+        return STATUS_SUCCESS;
+    }
+    // `SystemSuperfetchInformation` (79 / `0x4F`): Superfetch/ReadyBoost is
+    // not active on NK.
+    if class == 79 {
+        return STATUS_NOT_SUPPORTED;
     }
     if class != SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS {
         crate::kd::bugcheck(format_args!(

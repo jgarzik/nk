@@ -21,9 +21,9 @@
 use super::MAX_SYSCALL_ARGS;
 use crate::ex::pushlock::PushLock;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, Ordering};
-use nk_ntabi::status::{STATUS_INVALID_SYSTEM_SERVICE, nt_success};
+use nk_ntabi::status::nt_success;
 
 /// Maximum supported entries in a shadow service table.
 const MAX_SHADOW_SERVICES: u32 = 4096;
@@ -37,25 +37,69 @@ struct ShadowEntry {
     stack_args: u8,
 }
 
-/// Immutable decoded shadow table snapshot (safe for lock-free dispatch reads).
+/// Immutable decoded shadow table snapshot (reference-counted so an active
+/// syscall keeps its table snapshot alive from argument capture through return).
 struct ShadowTable {
     entries: Box<[ShadowEntry]>,
 }
 
-/// Lock-free snapshots for table 1 (primary Win32k) and table 2 (filtered Win32k).
-static PRIMARY_TABLE: AtomicPtr<ShadowTable> = AtomicPtr::new(core::ptr::null_mut());
-static FILTER_TABLE: AtomicPtr<ShadowTable> = AtomicPtr::new(core::ptr::null_mut());
+/// Registered shadow tables: table 1 (primary Win32k) and table 2 (filtered Win32k).
+/// Shared readers clone the `Arc<ShadowTable>` without blocking one another;
+/// writers (`KeAddSystemServiceTable` / `KeRemoveSystemServiceTable`) take the
+/// exclusive lock and drain outstanding `Arc` holders on removal.
+static PRIMARY_TABLE: PushLock<Option<Arc<ShadowTable>>> = PushLock::new(None);
+static FILTER_TABLE: PushLock<Option<Arc<ShadowTable>>> = PushLock::new(None);
 
-/// Serializes `KeAddSystemServiceTable` / `KeRemoveSystemServiceTable` mutations
-/// and retains removed table pointers (never reclaimed while a syscall could be
-/// reading a snapshot, unless explicitly freed by a test after quiescence).
-static TABLE_LOCK: PushLock<()> = PushLock::new(());
-
-fn slot_for(index: u32) -> Option<&'static AtomicPtr<ShadowTable>> {
+fn slot_for(index: u32) -> Option<&'static PushLock<Option<Arc<ShadowTable>>>> {
     match index {
         1 => Some(&PRIMARY_TABLE),
         2 => Some(&FILTER_TABLE),
         _ => None,
+    }
+}
+
+/// A resolved shadow service invocation pinning its [`ShadowTable`] snapshot
+/// from argument capture through handler return.
+pub struct ShadowCall {
+    _table: Arc<ShadowTable>,
+    entry: ShadowEntry,
+}
+
+impl ShadowCall {
+    /// Number of 8-byte stack arguments beyond the 4 register arguments.
+    #[inline]
+    pub fn stack_args(&self) -> u8 {
+        self.entry.stack_args
+    }
+
+    /// Dispatch the resolved Win32k shadow service with captured `args`.
+    ///
+    /// Automatically converts the calling thread to a GUI thread via
+    /// [`crate::ps::win32::ensure_gui_thread`] on its first shadow syscall,
+    /// while holding `self._table` alive until the handler returns.
+    ///
+    /// # Safety
+    /// Must be called from Ring 3 syscall dispatch with `PreviousMode == UserMode`
+    /// and `args` populated for at least `4 + self.stack_args()` slots.
+    pub unsafe fn invoke(self, nr: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> usize {
+        let entry = self.entry;
+        // Wrap both GUI-thread conversion and Win32k dispatch in
+        // `seh::system_service` so an unhandled kernel exception stops at the
+        // syscall boundary with `SYSTEM_SERVICE_EXCEPTION` instead of walking past
+        // `nk_syscall_entry` into the user `KTRAP_FRAME`.
+        let ret = crate::ke::seh::system_service(|| {
+            let conv = crate::ps::win32::ensure_gui_thread();
+            if !nt_success(conv) {
+                return conv as u32 as usize;
+            }
+            // SAFETY: `entry.handler` is a registered C-ABI Win32k service function
+            // expecting `4 + entry.stack_args` pointer-sized arguments; `self._table`
+            // remains pinned until this call returns.
+            unsafe { call_win32_service(entry.handler, entry.stack_args, args) }
+        });
+        let _ = nr;
+        drop(self._table);
+        ret
     }
 }
 
@@ -80,8 +124,8 @@ pub unsafe extern "C" fn KeAddSystemServiceTable(
     if base.is_null() || number.is_null() || limit == 0 || limit > MAX_SHADOW_SERVICES {
         return 0;
     }
-    let _guard = TABLE_LOCK.lock();
-    if !slot.load(Ordering::Acquire).is_null() {
+    let mut guard = slot.lock();
+    if guard.is_some() {
         return 0;
     }
 
@@ -118,75 +162,51 @@ pub unsafe extern "C" fn KeAddSystemServiceTable(
         });
     }
 
-    let boxed = Box::new(ShadowTable {
+    *guard = Some(Arc::new(ShadowTable {
         entries: entries.into_boxed_slice(),
-    });
-    slot.store(Box::into_raw(boxed), Ordering::Release);
+    }));
     1
 }
 
 /// `KeRemoveSystemServiceTable`: unregister shadow service table `index` (`1` or `2`).
+/// Unpublishes the snapshot under the table lock and drains any in-flight
+/// shadow dispatches before releasing the table so neither the table nor its
+/// owning image can be reclaimed while a handler is still executing.
 /// Returns `1` (`TRUE`) if a table was removed, `0` (`FALSE`) otherwise.
 pub extern "C" fn KeRemoveSystemServiceTable(index: u32) -> u8 {
     let Some(slot) = slot_for(index) else {
         return 0;
     };
-    let _guard = TABLE_LOCK.lock();
-    let old = slot.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if old.is_null() {
+    let old = {
+        let mut guard = slot.lock();
+        guard.take()
+    };
+    let Some(old) = old else {
         return 0;
+    };
+    // Drain any in-flight `ShadowCall` holders before returning to the caller
+    // (which may immediately unload the owning image).
+    while Arc::strong_count(&old) > 1 {
+        crate::ke::thread::yield_now();
     }
-    // SAFETY: `old` was created via `Box::into_raw` in `KeAddSystemServiceTable`.
-    // Removal happens only on driver unload or test teardown when no shadow
-    // syscall is executing against this table.
-    unsafe { drop(Box::from_raw(old)) };
+    drop(old);
     1
 }
 
-/// Number of 8-byte stack arguments required for Win32k shadow syscall `nr`
-/// (`0x1000..`), or `None` if no table is registered or `nr` is out of range.
-pub fn shadow_stack_args(nr: u32) -> Option<u8> {
-    let table_ptr = PRIMARY_TABLE.load(Ordering::Acquire);
-    if table_ptr.is_null() {
+/// Resolve Win32k shadow syscall `nr` (`0x1000..`) once, returning a
+/// [`ShadowCall`] that pins the snapshot from argument capture through return.
+pub fn lookup_shadow(nr: u32) -> Option<ShadowCall> {
+    let guard = PRIMARY_TABLE.read();
+    let table = guard.as_ref()?;
+    let idx = (nr & 0x0FFF) as usize;
+    let &entry = table.entries.get(idx)?;
+    if entry.handler == 0 {
         return None;
     }
-    let idx = (nr & 0x0FFF) as usize;
-    // SAFETY: `table_ptr` points to a live immutable `ShadowTable`.
-    let table = unsafe { &*table_ptr };
-    table.entries.get(idx).map(|e| e.stack_args)
-}
-
-/// Dispatch Win32k shadow syscall `nr` (`(nr >> 12) & 1 == 1`) with captured
-/// arguments `args[0..4 + stack_args]`.
-///
-/// Automatically converts the calling thread to a GUI thread via
-/// [`crate::ps::win32::ensure_gui_thread`] on its first shadow syscall.
-///
-/// # Safety
-/// Must be called from Ring 3 syscall dispatch with `PreviousMode == UserMode`
-/// and `args` populated for at least `4 + stack_args` slots.
-pub unsafe fn dispatch_shadow(nr: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> usize {
-    let table_ptr = PRIMARY_TABLE.load(Ordering::Acquire);
-    if table_ptr.is_null() {
-        return STATUS_INVALID_SYSTEM_SERVICE as u32 as usize;
-    }
-    let idx = (nr & 0x0FFF) as usize;
-    // SAFETY: `table_ptr` points to a live immutable `ShadowTable`.
-    let Some(&entry) = (unsafe { &*table_ptr }).entries.get(idx) else {
-        return STATUS_INVALID_SYSTEM_SERVICE as u32 as usize;
-    };
-    if entry.handler == 0 {
-        return STATUS_INVALID_SYSTEM_SERVICE as u32 as usize;
-    }
-
-    let conv = crate::ps::win32::ensure_gui_thread();
-    if !nt_success(conv) {
-        return conv as u32 as usize;
-    }
-
-    // SAFETY: `entry.handler` is a registered C-ABI Win32k service function
-    // expecting `4 + entry.stack_args` pointer-sized arguments.
-    unsafe { call_win32_service(entry.handler, entry.stack_args, args) }
+    Some(ShadowCall {
+        _table: Arc::clone(table),
+        entry,
+    })
 }
 
 /// Invoke a Win32k C-ABI service function pointer with `4 + stack_args` arguments,

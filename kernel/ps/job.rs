@@ -20,7 +20,6 @@ use nk_ob::handles::Attributes;
 const OBJ_INHERIT: u32 = 0x2;
 const OBJ_PERMANENT: u32 = 0x10;
 const OBJ_OPENIF: u32 = 0x80;
-const OBJ_KERNEL_HANDLE: u32 = 0x200;
 
 const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
 const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;
@@ -481,7 +480,7 @@ pub unsafe extern "C" fn NtCreateJobObject(
         (held, false)
     };
 
-    let kernel_handle = !capture::is_user(mode) || (attrs & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     let access = if desired_access == 0 {
         JOB_OBJECT_ALL_ACCESS
     } else {
@@ -550,7 +549,7 @@ pub unsafe extern "C" fn NtOpenJobObject(
         Ok(r) => r,
         Err(st) => return st,
     };
-    let kernel_handle = !capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `found` keeps the job alive.
     let h = match unsafe {
         handle::open_with(
@@ -873,4 +872,53 @@ pub extern "C" fn NtTerminateJobObject(job_handle: *mut c_void, exit_status: NTS
     let members = unsafe { snapshot_live_members(&(*job).inner.lock()) };
     terminate_member_list(job_ref.body(), &members, exit_status);
     STATUS_SUCCESS
+}
+
+/// `NtIsProcessInJob`: test whether `process_handle` belongs to `job_handle`
+/// (or any job when `job_handle` is null).
+pub extern "C" fn NtIsProcessInJob(
+    process_handle: *mut c_void,
+    job_handle: *mut c_void,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    let hmode = capture::handle_mode(mode);
+    let proc_ref = if process_handle as isize == -1 {
+        let cur = super::process::PsGetCurrentProcess();
+        // SAFETY: current process is live; take a reference.
+        unsafe { ObRef::new(cur.cast()) }
+    } else {
+        match handle::reference_for(
+            process_handle as u64,
+            Some(&raw const object::PROCESS_TYPE),
+            0,
+            hmode,
+        ) {
+            Ok((r, _)) => r,
+            Err(st) => return st,
+        }
+    };
+    const STATUS_PROCESS_NOT_IN_JOB_CODE: NTSTATUS = 0x0000_0123;
+    const STATUS_PROCESS_IN_JOB_CODE: NTSTATUS = 0x0000_0124;
+    // SAFETY: `proc_ref` is a live `EPROCESS`.
+    let assigned = unsafe { super::process::job_ptr(proc_ref.body()) };
+    if assigned.is_null() {
+        return STATUS_PROCESS_NOT_IN_JOB_CODE;
+    }
+    if job_handle.is_null() {
+        return STATUS_PROCESS_IN_JOB_CODE;
+    }
+    let (job_ref, _) = match handle::reference_for(
+        job_handle as u64,
+        Some(&raw const object::JOB_TYPE),
+        0,
+        hmode,
+    ) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    if assigned.cast::<u8>() == job_ref.body() {
+        STATUS_PROCESS_IN_JOB_CODE
+    } else {
+        STATUS_PROCESS_NOT_IN_JOB_CODE
+    }
 }

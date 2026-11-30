@@ -80,6 +80,20 @@ pub struct Process {
     /// Per-process user-mode metadata (`None` for the System process and
     /// minimal kernel-test processes).
     user: Option<alloc::boxed::Box<super::user::UserProcessState>>,
+    /// Process Win32 callout state (`0` = uninitialized, `1` = in progress,
+    /// `2` = initialized). Distinct from `EPROCESS.Win32Process`, which
+    /// `win32kfull!NtUserNotifyProcessCreate` may pre-populate with a skeleton
+    /// `W32PROCESS` before `CALLOUT_PROCESS(initialize = 1)` runs in-process.
+    win32_callout_state: core::sync::atomic::AtomicU8,
+}
+
+/// Access the per-process Win32 callout initialization state (`0`/`1`/`2`).
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn win32_callout_state<'a>(process: *const u8) -> &'a core::sync::atomic::AtomicU8 {
+    // SAFETY: per the contract; `EPROCESS` is at offset 0 of `Process`.
+    unsafe { &(*process.cast::<Process>()).win32_callout_state }
 }
 
 /// Physical address of `process`'s root page table (`KPROCESS.DirectoryTableBase`).
@@ -787,6 +801,23 @@ pub unsafe fn set_session_ptr(process: *mut u8, session: *mut c_void) {
 /// Atomically bind `EPROCESS.Job` from `0` to `job`. Returns `true` iff the
 /// process had no prior job and `job` was installed (caller transfers one
 /// reference on success).
+/// Read the raw `EPROCESS.Job` pointer without taking ownership.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn job_ptr(process: *mut u8) -> *mut c_void {
+    // SAFETY: per the contract.
+    let raw = unsafe {
+        process
+            .add(layout::JOB)
+            .cast::<core::sync::atomic::AtomicUsize>()
+            .as_ref()
+            .expect("EPROCESS.Job non-null")
+            .load(Ordering::Acquire)
+    };
+    core::ptr::with_exposed_provenance_mut(raw)
+}
+
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
@@ -1101,15 +1132,14 @@ pub unsafe extern "C" fn PsGetCurrentThreadWin32ThreadAndEnterCriticalRegion(
     PsGetCurrentThreadWin32Thread()
 }
 
-/// `PsGetWin32KFilterSet`: Win32k syscall filter set for `process` (0 = unfiltered).
-///
-/// # Safety
-/// `process` is null or a live `EPROCESS`.
-pub unsafe extern "C" fn PsGetWin32KFilterSet(process: *mut c_void) -> u32 {
+/// `PsGetWin32KFilterSet`: Win32k syscall filter set for the current process
+/// (0 = unfiltered). Takes no parameters (`gs:0x188 -> ApcState.Process + 0x968`).
+pub extern "C" fn PsGetWin32KFilterSet() -> u32 {
+    let process = PsGetCurrentProcess();
     if process.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
+    // SAFETY: `PsGetCurrentProcess` returns the live current `EPROCESS`.
     unsafe {
         process
             .cast::<u8>()
@@ -1124,6 +1154,12 @@ pub extern "C" fn PsIsWin32KFilterEnabled() -> u8 {
 }
 
 pub extern "C" fn PsIsWin32KFilterEnabledForProcess(_process: *mut c_void) -> u8 {
+    0
+}
+
+/// `PsIsProcessCommitRelinquished`: whether `process` has relinquished its
+/// commit charge (imported by `dxgmms2.sys`). Always `0` (`FALSE`).
+pub extern "C" fn PsIsProcessCommitRelinquished(_process: *mut c_void) -> u8 {
     0
 }
 
@@ -1263,15 +1299,19 @@ pub extern "C" fn PsResumeProcess(_process: *mut c_void) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
-/// `PsEnterPriorityRegion`: enter a priority-boosted critical region.
-pub extern "C" fn PsEnterPriorityRegion() {
-    crate::ke::mutex::KeEnterCriticalRegion();
-}
+/// `PsEnterPriorityRegion`: suppress priority degradation while holding a
+/// shared kernel lock (`ExEnterPriorityRegionAndAcquireResourceShared`).
+///
+/// On Windows, priority regions are distinct from APC critical regions and do
+/// NOT modify `KTHREAD.KernelApcDisable`: `win32kbase.sys` pairs
+/// `ExEnterPriorityRegionAndAcquireResourceShared` with
+/// `ExReleaseResourceAndLeaveCriticalRegion` followed by
+/// `PsLeavePriorityRegion`.
+pub extern "C" fn PsEnterPriorityRegion() {}
 
-/// `PsLeavePriorityRegion`: leave a priority-boosted critical region.
-pub extern "C" fn PsLeavePriorityRegion() {
-    crate::ke::mutex::KeLeaveCriticalRegion();
-}
+/// `PsLeavePriorityRegion`: leave a priority region entered by
+/// `PsEnterPriorityRegion` or `ExEnterPriorityRegionAndAcquireResourceShared`.
+pub extern "C" fn PsLeavePriorityRegion() {}
 
 /// `PsGetProcessDebugPort`: return debug port of `process` (null; no user-mode
 /// debug object attached).

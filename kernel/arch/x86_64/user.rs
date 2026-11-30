@@ -1128,9 +1128,10 @@ extern "C" fn syscall_dispatch(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) 
         };
         u64::from(status as u32)
     } else if table_id == 1 {
-        match svc::shadow::shadow_stack_args(nr) {
+        match svc::shadow::lookup_shadow(nr) {
             None => u64::from(STATUS_INVALID_SYSTEM_SERVICE as u32),
-            Some(stack_args) => {
+            Some(call) => {
+                let stack_args = call.stack_args();
                 let mut args = [0usize; MAX_SYSCALL_ARGS];
                 args[0] = tf.Rcx as usize;
                 args[1] = tf.Rdx as usize;
@@ -1159,10 +1160,12 @@ extern "C" fn syscall_dispatch(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) 
                     }
                 }
                 if !copy_ok {
+                    drop(call);
                     u64::from(STATUS_ACCESS_VIOLATION as u32)
                 } else {
-                    // SAFETY: `PreviousMode` is `UserMode` and arguments are copied.
-                    let ret = unsafe { svc::shadow::dispatch_shadow(nr, &args) };
+                    // SAFETY: `PreviousMode` is `UserMode`, arguments are copied,
+                    // and `call` pins the single `ShadowTable` snapshot through return.
+                    let ret = unsafe { call.invoke(nr, &args) };
                     if crate::kd::trace_svc() {
                         kprintln!(
                             "w32svc: #{nr:#x}({:#x}, {:#x}, {:#x}, {:#x}) -> {ret:#x}",

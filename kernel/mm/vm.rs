@@ -1340,7 +1340,182 @@ pub unsafe extern "C" fn NtSetInformationVirtualMemory(
     }
     match vm_information_class {
         VM_PREFETCH_INFORMATION | VM_CFG_CALL_TARGET_INFORMATION => STATUS_SUCCESS,
+        4 => STATUS_NOT_SUPPORTED,
         _ => STATUS_INVALID_INFO_CLASS,
+    }
+}
+
+/// Validate a committed user virtual range for `NtLockVirtualMemory` /
+/// `NtUnlockVirtualMemory` and write back page-aligned `[base, size)`.
+///
+/// # Safety
+/// `base_address` and `region_size` must satisfy `PreviousMode`.
+unsafe fn validate_locked_range(
+    process_handle: *mut c_void,
+    base_address: *mut *mut c_void,
+    region_size: *mut usize,
+    map_type: u32,
+) -> NTSTATUS {
+    const MAP_PROCESS: u32 = 1;
+    const MAP_SYSTEM: u32 = 2;
+
+    if map_type == 0 || (map_type & !(MAP_PROCESS | MAP_SYSTEM)) != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if base_address.is_null() || region_size.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mode = capture::mode();
+    let target = match TargetProcess::resolve(process_handle, PROCESS_VM_OPERATION, mode) {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract; `capture::read` probes user pointers.
+    let raw_base = match unsafe { capture::read(base_address, mode) } {
+        Ok(p) => p.addr() as u64,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let raw_size = match unsafe { capture::read(region_size, mode) } {
+        Ok(s) => s as u64,
+        Err(st) => return st,
+    };
+    if raw_size == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let start = raw_base & !PAGE_MASK;
+    let Some(raw_end) = raw_base.checked_add(raw_size) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Some(end) = raw_end.checked_next_multiple_of(PAGE_SIZE as u64) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if start < MIN_USER_VA || end > USER_PROBE_VA || start >= end {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let space = match target.space() {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    let inner = space.lock();
+    let mut va = start;
+    while va < end {
+        if inner.vads.find_containing(va).is_none() || space.read_pte(va) == 0 {
+            return STATUS_NOT_COMMITTED;
+        }
+        va += PAGE_SIZE as u64;
+    }
+    drop(inner);
+
+    // SAFETY: per the contract; fault-protected write-back of aligned range.
+    if let Err(st) = unsafe {
+        capture::write(
+            base_address,
+            core::ptr::with_exposed_provenance_mut(start as usize),
+            mode,
+        )
+    } {
+        return st;
+    }
+    // SAFETY: per the contract.
+    if let Err(st) = unsafe { capture::write(region_size, (end - start) as usize, mode) } {
+        return st;
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtLockVirtualMemory`: lock committed virtual pages in the working set
+/// (NK keeps all committed pages resident; validates VAD coverage and
+/// commitment and returns `STATUS_NOT_COMMITTED` on uncommitted ranges).
+///
+/// # Safety
+/// `base_address` and `region_size` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtLockVirtualMemory(
+    process_handle: *mut c_void,
+    base_address: *mut *mut c_void,
+    region_size: *mut usize,
+    map_type: u32,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { validate_locked_range(process_handle, base_address, region_size, map_type) }
+}
+
+/// `NtUnlockVirtualMemory`: unlock committed virtual pages previously locked by
+/// [`NtLockVirtualMemory`] (imported by `dxgmms1.sys` / `dxgmms2.sys`).
+///
+/// # Safety
+/// `base_address` and `region_size` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtUnlockVirtualMemory(
+    process_handle: *mut c_void,
+    base_address: *mut *mut c_void,
+    region_size: *mut usize,
+    map_type: u32,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { validate_locked_range(process_handle, base_address, region_size, map_type) }
+}
+
+/// `NtOpenPartition`: open a memory partition object (imported by `dxgmms2.sys`).
+/// Creates a handle to a minimal `PARTITION_TYPE` object representing the
+/// system memory partition.
+///
+/// # Safety
+/// `partition_handle` and `object_attributes` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtOpenPartition(
+    partition_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    if partition_handle.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let kernel_h = if !object_attributes.is_null() {
+        // SAFETY: per the contract.
+        match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+            Ok(Some(oa)) => oa.attributes & 0x200 != 0,
+            Ok(None) => false,
+            Err(st) => return st,
+        }
+    } else {
+        false
+    };
+    let Some(body) = crate::ob::object::create(&crate::ob::object::PARTITION_TYPE, 16) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // SAFETY: `body` is a live referenced `PARTITION_TYPE` object.
+    let opened = unsafe {
+        crate::ob::handle::open_with(
+            body,
+            desired_access,
+            nk_ob::handles::Attributes {
+                inherit: false,
+                protect_from_close: false,
+            },
+            crate::ob::handle::is_kernel_handle_open(
+                mode,
+                if kernel_h {
+                    crate::ob::handle::OBJ_KERNEL_HANDLE
+                } else {
+                    0
+                },
+            ),
+        )
+    };
+    // SAFETY: release creation reference (handle retains one on success).
+    unsafe { crate::ob::object::dereference(body) };
+    match opened {
+        Ok(h) => {
+            // SAFETY: per the contract.
+            match unsafe { capture::write(partition_handle, h as *mut c_void, mode) } {
+                Ok(()) => STATUS_SUCCESS,
+                Err(st) => {
+                    let _ = crate::ob::handle::close_for(h, capture::handle_mode(mode));
+                    st
+                }
+            }
+        }
+        Err(st) => st,
     }
 }
 

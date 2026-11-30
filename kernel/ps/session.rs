@@ -146,6 +146,21 @@ pub unsafe fn id_of(session: *mut c_void) -> u32 {
     unsafe { (*session.cast::<Session>()).session_id }
 }
 
+/// Monotonic session-ID counter for `PROCESS_CREATE_FLAGS_CREATE_SESSION` and
+/// `SystemSessionCreate` (`0` for the first Session 0 leader, `1` for the first
+/// interactive user session, etc.).
+static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Allocate the next session ID (`0`, `1`, `2`, ...) and advance
+/// `KUSER_SHARED_DATA.ActiveConsoleId` when creating an interactive session.
+pub fn alloc_session_id() -> u32 {
+    let sid = NEXT_SESSION_ID.fetch_add(1, Ordering::AcqRel);
+    if sid > 0 {
+        set_active_console_id(sid);
+    }
+    sid
+}
+
 /// Assign `proc_body` (`EPROCESS`) to `session_id`: installs the session's
 /// PDPT in PML4 slot 498, updates `EPROCESS.Session`, `PEB.SessionId` (if a
 /// user process with a mapped PEB), and the process's primary token session ID.
@@ -157,9 +172,15 @@ pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTAT
     // SAFETY: per the contract.
     unsafe {
         if let Some(space) = super::process::address_space(proc_body) {
+            // Serialize PML4[498] installation and `EPROCESS.Session` publication
+            // under the process's address-space lock, then broadcast an SMP CR3
+            // reload to every CPU currently running `space.root()`.
+            let _guard = space.lock();
+            super::process::set_session_ptr(proc_body, sess.cast());
             arch::set_session_pdpt(space.root(), (*sess).pdpt);
+        } else {
+            super::process::set_session_ptr(proc_body, sess.cast());
         }
-        super::process::set_session_ptr(proc_body, sess.cast());
         (*sess).process_refs.fetch_add(1, Ordering::Relaxed);
 
         // Update primary token's session ID as well (Windows keeps them aligned).
@@ -209,7 +230,6 @@ pub unsafe extern "C" fn NtOpenSession(
     object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
     const OBJ_INHERIT: u32 = 0x2;
-    const OBJ_KERNEL_HANDLE: u32 = 0x200;
 
     let mode = crate::svc::capture::mode();
     // SAFETY: per the contract.
@@ -293,8 +313,7 @@ pub unsafe extern "C" fn NtOpenSession(
         Err(st) => return st,
     };
 
-    let kernel_handle =
-        !crate::svc::capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = crate::ob::handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `held` keeps the session object alive.
     let h = match unsafe {
         crate::ob::handle::open_with(

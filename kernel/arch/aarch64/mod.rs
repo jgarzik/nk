@@ -306,8 +306,46 @@ pub fn firmware_leave(saved: u64) {
     }
 }
 
+/// Whether this architecture maps per-session kernel address space into
+/// process page tables (`false` on arm64 while `TTBR1_EL1` is shared globally).
+pub const fn session_space_supported() -> bool {
+    false
+}
+
 /// Per-session PDPT hook (no-op on arm64 while `TTBR1_EL1` is shared globally).
 pub fn set_session_pdpt(_root: u64, _pdpt: u64) {}
+
+/// Clean and invalidate data cache lines covering `[base, base + length)` to PoC.
+pub fn invalidate_cache_range(base: usize, length: usize) {
+    const LINE: usize = 64;
+    let start = base & !(LINE - 1);
+    let end = base.saturating_add(length);
+    let mut addr = start;
+    while addr < end {
+        // SAFETY: caller guarantees `[base, base + length)` is mapped readable memory;
+        // `dc civac` cleans and invalidates to the Point of Coherency across inner-shareable CPUs.
+        unsafe {
+            core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack, preserves_flags));
+        }
+        addr = addr.saturating_add(LINE);
+    }
+    // SAFETY: complete cache maintenance across the inner-shareable domain.
+    unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+}
+
+/// Clean/invalidate caches across all processors on arm64.
+pub fn invalidate_all_caches() {
+    // SAFETY: broadcast instruction cache invalidation and inner-shareable memory barrier.
+    unsafe {
+        core::arch::asm!(
+            "dsb ish",
+            "ic ialluis",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags)
+        );
+    }
+}
 
 /// Page-table entry encoding for this CPU.
 pub fn pt_arch() -> nk_mm::pt::Aarch64 {

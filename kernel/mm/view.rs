@@ -191,6 +191,8 @@ pub(super) enum UserSection {
     Pagefile(Arc<PagefileBacking>),
     DataFile(DataFileBacking),
     Image(Arc<ImageBacking>),
+    /// Direct physical-address section (`\Device\PhysicalMemory`).
+    PhysicalMemory,
 }
 
 impl UserSection {
@@ -199,6 +201,7 @@ impl UserSection {
             Self::Pagefile(p) => p.alloc_attrs,
             Self::DataFile(d) => d.alloc_attrs,
             Self::Image(i) => i.alloc_attrs,
+            Self::PhysicalMemory => SEC_COMMIT,
         }
     }
 
@@ -207,6 +210,7 @@ impl UserSection {
             Self::Pagefile(p) => p.protect,
             Self::DataFile(d) => d.protect,
             Self::Image(_) => PAGE_EXECUTE_WRITECOPY,
+            Self::PhysicalMemory => PAGE_READWRITE,
         }
     }
 
@@ -216,7 +220,7 @@ impl UserSection {
 
     fn filename(&self) -> Option<&[u16]> {
         match self {
-            Self::Pagefile(_) => None,
+            Self::Pagefile(_) | Self::PhysicalMemory => None,
             Self::DataFile(d) if !d.file_name.is_empty() => Some(&d.file_name),
             Self::Image(i) if !i.file_name.is_empty() => Some(&i.file_name),
             _ => None,
@@ -681,19 +685,35 @@ pub unsafe fn map_view_in_space(
     let sec_size = unsafe { section::section_size(section_body) };
     let is_image = user_sec.is_image();
 
-    if !is_image {
+    let (section_offset, req_view_size) = if !is_image {
         if win32_to_mm(win32_protect).is_none() {
             return Err(STATUS_INVALID_PAGE_PROTECTION);
         }
         if !view_protect_compatible(user_sec.section_protect(), win32_protect) {
             return Err(STATUS_SECTION_PROTECTION);
         }
-        if !section_offset.is_multiple_of(ALLOC_GRANULARITY) {
+        if req_base != 0 && !req_base.is_multiple_of(ALLOC_GRANULARITY) {
             return Err(STATUS_MAPPED_ALIGNMENT);
         }
-    } else if section_offset != 0 {
-        return Err(STATUS_INVALID_PARAMETER_6);
-    }
+        // Windows rounds non-image `SectionOffset` down to 64 KiB allocation
+        // granularity and grows a non-zero `ViewSize` by the rounding delta
+        // (`win32k` maps shared-section views at sub-64 KiB offsets).
+        let aligned = section_offset & !(ALLOC_GRANULARITY - 1);
+        let delta = section_offset - aligned;
+        let adj_size = if req_view_size == 0 {
+            0
+        } else {
+            req_view_size
+                .checked_add(delta)
+                .ok_or(STATUS_INVALID_VIEW_SIZE)?
+        };
+        (aligned, adj_size)
+    } else {
+        if section_offset != 0 {
+            return Err(STATUS_INVALID_PARAMETER_6);
+        }
+        (0, req_view_size)
+    };
 
     if section_offset >= sec_size {
         return Err(STATUS_INVALID_VIEW_SIZE);
@@ -996,6 +1016,25 @@ pub fn unmap_vad_ptes(space: &AddressSpace, vad: Vad, flush_tlb: bool) {
             }
             flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
         }
+        Some(UserSection::PhysicalMemory) => {
+            let mut flush_lo = u64::MAX;
+            let mut flush_hi = 0u64;
+            let mut va = vad.start;
+            while va < vad.end {
+                let old = space.clear_pte(va);
+                if old != 0 && arch_pt.present(old) {
+                    flush_lo = flush_lo.min(va);
+                    flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                }
+                va += PAGE_SIZE as u64;
+            }
+            if do_flush && flush_hi > flush_lo {
+                arch::flush_tlb_range(
+                    flush_lo,
+                    ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
+                );
+            }
+        }
         Some(UserSection::DataFile(_)) => {
             let mut batch = [(0u64, 0u64, false); 64];
             let mut batch_len = 0usize;
@@ -1228,6 +1267,7 @@ pub fn is_shared_frame(vad: Vad, page: u64, pa: u64) -> bool {
             let idx = ((page - vad.start) / PAGE_SIZE as u64) as usize;
             img.proto_frames.read().get(idx).copied() == Some(pa)
         }
+        Some(UserSection::PhysicalMemory) => true,
         Some(UserSection::DataFile(_)) => {
             // SAFETY: `vad` keeps `section_body` alive.
             let ca = unsafe { section::section_ca(section_body) };
@@ -1432,6 +1472,30 @@ pub fn fault_mapped_page(
                 if install_pa != shared_pa {
                     free_frames(install_pa, 1);
                 }
+                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+            }
+            arch::mapping_sync();
+            UserFault::Resolved
+        }
+        UserSection::PhysicalMemory => {
+            let Some(mm_prot) = win32_to_mm(vad.protect) else {
+                return UserFault::AccessViolation;
+            };
+            if !access_ok(mm_prot, access) {
+                return UserFault::AccessViolation;
+            }
+            let Some((hw_prot, _)) = mm_to_user_hw(mm_prot) else {
+                return UserFault::AccessViolation;
+            };
+            let pa = (offset + (page - vad.start)) & !(PAGE_SIZE as u64 - 1);
+            let inner = space.lock();
+            if !vad_still_prototype(space, &inner, vad, page) {
+                return UserFault::Resolved;
+            }
+            if space
+                .write_pte(page, valid_user_pte(pa, hw_prot, false))
+                .is_err()
+            {
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
             arch::mapping_sync();
@@ -1699,6 +1763,8 @@ pub unsafe extern "C" fn NtCreateSection(
         Err(st) => return st,
     };
 
+    const SEC_PARTITION_OWNER_HANDLE: u32 = 0x0004_0000;
+    const SEC_64K_PAGES: u32 = 0x0008_0000;
     let valid_alloc = SEC_BASED
         | SEC_NO_CHANGE
         | SEC_COMMIT
@@ -1709,12 +1775,15 @@ pub unsafe extern "C" fn NtCreateSection(
         | SEC_PROTECTED_IMAGE
         | SEC_WRITECOMBINE
         | SEC_LARGE_PAGES
+        | SEC_PARTITION_OWNER_HANDLE
+        | SEC_64K_PAGES
         | MEM_LARGE_PAGES;
     if (allocation_attributes & !valid_alloc) != 0 {
         return STATUS_INVALID_PARAMETER_6;
     }
     let is_image = (allocation_attributes & SEC_IMAGE) != 0
         || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
+    let is_partition_owner = (allocation_attributes & SEC_PARTITION_OWNER_HANDLE) != 0;
 
     let (root, name, attrs) = match oa {
         Some(oa) => (oa.root, oa.name.unwrap_or_default(), oa.attributes),
@@ -1732,7 +1801,7 @@ pub unsafe extern "C" fn NtCreateSection(
     };
 
     let leaf_name = (!name.is_empty()).then(|| ob::leaf(&name));
-    let sec_ref: object::ObRef = if file_handle.is_null() {
+    let sec_ref: object::ObRef = if file_handle.is_null() || is_partition_owner {
         if is_image {
             return STATUS_INVALID_FILE_FOR_SECTION;
         }
@@ -1882,7 +1951,7 @@ pub unsafe extern "C" fn NtCreateSection(
     } else {
         desired_access
     };
-    let kernel_handle = !capture::is_user(mode);
+    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: `final_ob` keeps the section alive while opening the handle.
     let opened = unsafe {
         handle::open_with(
@@ -1947,7 +2016,7 @@ pub unsafe extern "C" fn NtOpenSection(
         Ok(res) => res,
         Err(st) => return st,
     };
-    let kernel_handle = !capture::is_user(mode);
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `found` keeps the section alive while opening the handle.
     let h = match unsafe {
         handle::open_with(
@@ -2175,8 +2244,9 @@ pub unsafe extern "C" fn NtMapViewOfSection(
         return st;
     }
     if !section_offset.is_null() {
-        // SAFETY: as above.
-        let _ = unsafe { capture::write(section_offset, req_offset as i64, mode) };
+        let aligned_off = req_offset & !(ALLOC_GRANULARITY - 1);
+        // SAFETY: as above; write back the 64 KiB-aligned offset mapped.
+        let _ = unsafe { capture::write(section_offset, aligned_off as i64, mode) };
     }
     status
 }
@@ -2398,13 +2468,37 @@ pub unsafe extern "C" fn NtExtendSection(
             // SAFETY: `sec_ob` keeps `body` alive.
             unsafe { section::grow_section_size(body, grown) }
         }
-        UserSection::Image(_) => return STATUS_SECTION_NOT_EXTENDED,
+        UserSection::Image(_) | UserSection::PhysicalMemory => return STATUS_SECTION_NOT_EXTENDED,
     };
     // SAFETY: per the contract; `capture::write` probes user pointers.
     if let Err(st) = unsafe { capture::write(new_section_size, final_size as i64, mode) } {
         return st;
     }
     STATUS_SUCCESS
+}
+
+/// Create the permanent `\Device\PhysicalMemory` section object (opened by
+/// `dxgmms2.sys` and other kernel drivers via `ZwOpenSection`).
+pub fn init_physical_memory_section() {
+    let leaf: alloc::vec::Vec<u16> = "PhysicalMemory".encode_utf16().collect();
+    let full: alloc::vec::Vec<u16> = "\\Device\\PhysicalMemory".encode_utf16().collect();
+    // SAFETY: `ca` is null (physical-memory section).
+    let Ok(sec_ref) = (unsafe {
+        section::create_user_section(
+            0x0000_FFFF_FFFF_F000,
+            core::ptr::null_mut(),
+            UserSection::PhysicalMemory,
+            Some(&leaf),
+        )
+    }) else {
+        return;
+    };
+    let body = sec_ref.body();
+    // SAFETY: `sec_ref` was created with leaf name `PhysicalMemory`; we keep a
+    // permanent reference alive for the lifetime of the kernel.
+    if unsafe { crate::ob::insert(&full, body) } == STATUS_SUCCESS {
+        core::mem::forget(sec_ref);
+    }
 }
 
 /// Return `(max_size, initially_committed)` for a live `Section` object body.
@@ -2423,6 +2517,7 @@ pub(super) unsafe fn section_info(section_body: *const u8) -> Option<(u64, bool)
             Some((df._section_ref.size(), (df.alloc_attrs & SEC_RESERVE) == 0))
         }
         UserSection::Image(im) => Some((im.image_size, true)),
+        UserSection::PhysicalMemory => Some((0x0000_FFFF_FFFF_F000, true)),
     }
 }
 
@@ -2480,6 +2575,7 @@ pub(super) unsafe fn section_ensure_frame(
             frames.insert(page_index, pa);
             Ok(pa)
         }
+        UserSection::PhysicalMemory => Ok(page_index.saturating_mul(PAGE_SIZE as u64)),
         _ => Err(STATUS_NOT_SUPPORTED),
     }
 }
@@ -2655,4 +2751,67 @@ pub unsafe extern "C" fn MmUnmapViewOfSection(
     let st = NtUnmapViewOfSection(proc_h as *mut c_void, base_address);
     let _ = handle::close_for(proc_h, nk_ob::handles::Mode::Kernel);
     st
+}
+
+/// `NtCreateSectionEx`: extended section creation (delegates to [`NtCreateSection`]).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtCreateSectionEx(
+    section_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    maximum_size: *const i64,
+    section_page_protection: u32,
+    allocation_attributes: u32,
+    file_handle: *mut c_void,
+    _extended_parameters: *mut c_void,
+    _extended_parameter_count: u32,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        NtCreateSection(
+            section_handle,
+            desired_access,
+            object_attributes,
+            maximum_size,
+            section_page_protection,
+            allocation_attributes,
+            file_handle,
+        )
+    }
+}
+
+/// `NtMapViewOfSectionEx`: extended view mapping (delegates to [`NtMapViewOfSection`]).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtMapViewOfSectionEx(
+    section_handle: *mut c_void,
+    process_handle: *mut c_void,
+    base_address: *mut *mut c_void,
+    section_offset: *mut i64,
+    view_size: *mut usize,
+    allocation_type: u32,
+    page_protection: u32,
+    _extended_parameters: *mut c_void,
+    _extended_parameter_count: u32,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        NtMapViewOfSection(
+            section_handle,
+            process_handle,
+            base_address,
+            0,
+            0,
+            section_offset,
+            view_size,
+            VIEW_SHARE,
+            allocation_type,
+            page_protection,
+        )
+    }
 }

@@ -139,8 +139,9 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         return STATUS_INVALID_PARAMETER;
     }
 
-    // If already loaded (e.g. Session 1+ `smss.exe`), re-invoke its `DriverEntry`
-    // in the caller's session context.
+    // If already loaded (e.g. Session 1+ `smss.exe`), map the session-space
+    // image with fresh per-session writable pages into the caller's session
+    // PDPT before invoking its `DriverEntry` in the caller's session context.
     let existing = {
         let list = EXTENDED_SERVICES.lock();
         list.iter()
@@ -148,6 +149,15 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
             .map(|e| (e.object, e.image.entry))
     };
     if let Some((obj, entry_addr)) = existing {
+        let already_mapped = match ldr::load_session(leaf, &[]) {
+            Ok((_, already)) => already,
+            Err(e) => {
+                kprintln!(
+                    "io: SystemExtendServiceTableInformation({path}) session map failed: {e:?}"
+                );
+                return e.status();
+            }
+        };
         let mut reg_path = wide(
             "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\",
             stem,
@@ -156,19 +166,23 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         // SAFETY: `entry_addr` is the loaded PE's `DriverEntry`; `obj` is live.
         let entry: DRIVER_INITIALIZE = unsafe { core::mem::transmute(entry_addr) };
         // SAFETY: per `DriverEntry` contract.
-        return unsafe { entry(obj, &raw mut reg) };
+        let status = unsafe { entry(obj, &raw mut reg) };
+        if !nt_success(status) && !already_mapped {
+            let sess = crate::ps::session::current_session();
+            if !sess.is_null() {
+                // SAFETY: `sess` is a live permanent `Session` record.
+                let (sid, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
+                ldr::unmap_session_image(leaf, sid, pdpt);
+            }
+        }
+        return status;
     }
 
-    let bytes = if let Some(boot_data) = ldr::boot_file(leaf) {
-        alloc::borrow::Cow::Borrowed(boot_data)
-    } else {
-        match crate::ps::sysdll::read_file_bytes(path) {
-            Ok(data) => alloc::borrow::Cow::Owned(data),
-            Err(st) => return st,
-        }
+    let Some(bytes) = ldr::read_system_image_bytes(path) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
     };
 
-    let image = match ldr::load(leaf, &bytes) {
+    let (image, _) = match ldr::load_session(leaf, &bytes) {
         Ok(img) => img,
         Err(e) => {
             kprintln!("io: SystemExtendServiceTableInformation({path}) load failed: {e:?}");
@@ -181,7 +195,16 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     // create `\Driver\Win32k` itself via `IoCreateDriver`.
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let Some(body) = ob::object::create(&ob::object::DRIVER_TYPE, size) else {
-        ldr::unload(&image);
+        if image.shared {
+            let sess = crate::ps::session::current_session();
+            if !sess.is_null() {
+                // SAFETY: `sess` is a live permanent `Session` record.
+                let (sid, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
+                ldr::unmap_session_image(leaf, sid, pdpt);
+            }
+        } else {
+            ldr::unload(&image);
+        }
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let object = body.cast::<DRIVER_OBJECT>();
@@ -217,7 +240,16 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     } else {
         // SAFETY: creator's reference on failure.
         unsafe { ob::object::dereference(body) };
-        ldr::unload(&image);
+        if image.shared {
+            let sess = crate::ps::session::current_session();
+            if !sess.is_null() {
+                // SAFETY: `sess` is a live permanent `Session` record.
+                let (sid, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
+                ldr::unmap_session_image(leaf, sid, pdpt);
+            }
+        } else {
+            ldr::unload(&image);
+        }
     }
     status
 }

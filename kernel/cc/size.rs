@@ -270,6 +270,82 @@ unsafe extern "C" fn nk_cc_zero_data(
     }
 }
 
+/// Zero `[start, end)` directly on disk via synchronous paging writes when
+/// `file` has no cache map (`CcZeroDataOnDisk`).
+///
+/// # Safety
+/// `file` is a live file object of a file system.
+unsafe fn zero_data_on_disk(
+    file: *mut FILE_OBJECT,
+    start: u64,
+    end: u64,
+) -> Result<bool, NTSTATUS> {
+    if end <= start {
+        return Ok(true);
+    }
+    const CHUNK: usize = 64 * 1024;
+    let buf = crate::mm::pool::alloc_zeroed(CHUNK, u32::from_le_bytes(*b"CcZd"));
+    if buf.is_null() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let mut at = start & !511u64;
+    let limit = end.next_multiple_of(512);
+    let mut result = Ok(true);
+    while at < limit {
+        let len = ((limit - at) as usize).min(CHUNK);
+        // SAFETY: `buf` is a non-paged pool buffer of `CHUNK >= len` bytes.
+        let mdl = unsafe {
+            crate::io::mdl::IoAllocateMdl(buf.cast(), len as u32, 0, 0, core::ptr::null_mut())
+        };
+        if mdl.is_null() {
+            result = Err(STATUS_INSUFFICIENT_RESOURCES);
+            break;
+        }
+        // SAFETY: `buf` is non-paged pool; `mdl` was just allocated for it.
+        unsafe { crate::io::mdl::MmBuildMdlForNonPagedPool(mdl) };
+        let mut event = core::mem::MaybeUninit::<nk_ntabi::ke::KEVENT>::zeroed();
+        // SAFETY: initializing local `KEVENT` as NotificationEvent (0), nonsignaled.
+        unsafe { crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0) };
+        let mut iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        // SAFETY: `file`, `mdl`, `event`, and `iosb` are live for the request.
+        let mut st = unsafe {
+            crate::io::paging::synchronous_page_write(
+                file,
+                mdl,
+                at as i64,
+                event.as_mut_ptr(),
+                &raw mut iosb,
+                0,
+            )
+        };
+        if st == STATUS_PENDING {
+            // SAFETY: `event` is initialized and signaled by completion.
+            unsafe {
+                crate::ke::wait::KeWaitForSingleObject(
+                    event.as_mut_ptr().cast(),
+                    0,
+                    0,
+                    0,
+                    core::ptr::null(),
+                );
+            }
+            st = iosb.Status;
+        }
+        // SAFETY: `mdl` is no longer in flight.
+        unsafe { crate::io::mdl::IoFreeMdl(mdl) };
+        if !nt_success(st) {
+            result = Err(st);
+            break;
+        }
+        at += len as u64;
+    }
+    let _ = crate::mm::pool::free(buf);
+    result
+}
+
 /// `CcZeroData`'s work: zero `[start, end)` through the cache, marking it
 /// dirty. Pages zeroed whole are not read.
 ///
@@ -283,9 +359,11 @@ pub unsafe fn zero_data(
 ) -> Result<bool, NTSTATUS> {
     // SAFETY: per the contract.
     if unsafe { pcm_of(file) }.is_none() {
-        cache_manager_bugcheck(format_args!(
-            "CcZeroData on {file:p}, which is not cached: zeroing on disk is not implemented"
-        ));
+        if !wait {
+            return Ok(false);
+        }
+        // SAFETY: per the contract; zeroing uncached ranges directly via paging write.
+        return unsafe { zero_data_on_disk(file, start, end) };
     }
     // SAFETY: per the contract.
     let scm = unsafe { cached(file, "CcZeroData") };

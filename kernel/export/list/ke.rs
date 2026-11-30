@@ -169,4 +169,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, ke::thread::KeQueryRuntimeThread),
     export!(Implemented, ke::thread::KeExpandKernelStackAndCallout),
     export!(Implemented, ke::thread::KeSetKernelStackSwapEnable),
+    export!(Implemented, ke::KeInvalidateRangeAllCaches),
+    export!(Implemented, ke::KeInvalidateAllCaches),
+    export!(Implemented, ke::thread::KeQueryPriorityThread),
 ];

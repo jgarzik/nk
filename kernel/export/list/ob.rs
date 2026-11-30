@@ -106,6 +106,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         "SeTokenObjectType",
         ob::object::SeTokenObjectType
     ),
+    export_variable!(Implemented, "PsPartitionType", ob::object::PsPartitionType),
     export!(Implemented, ob::object::ObReferenceObjectByPointer),
     export!(Partial, ob::event::ZwWaitForSingleObject),
     export!(Implemented, crate::svc::zw::ZwWaitForMultipleObjects),

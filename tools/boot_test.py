@@ -141,6 +141,9 @@ def kernel_cmdline(sc):
     """The scenario's command line, plus the CPU count the kernel should
     find, so that a processor that fails to show up fails a test."""
     words = sc.get("cmdline", "").split()
+    extra = os.environ.get("NK_EXTRA_CMDLINE", "").split()
+    if extra:
+        words.extend(extra)
     if not any(w.startswith("cpus=") for w in words):
         words.append(f"cpus={smp_of(sc)}")
     return " ".join(words)

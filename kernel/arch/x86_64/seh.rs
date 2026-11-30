@@ -700,3 +700,34 @@ pub unsafe fn block_frame(_: &DispatcherContext, frame: u64) -> u64 {
 pub fn scope_pc(dispatcher: &DispatcherContext) -> u64 {
     dispatcher.ControlPc
 }
+
+/// Formatter for general-purpose registers in a fatal exception bugcheck.
+pub struct Registers<'a>(pub &'a Context);
+
+impl core::fmt::Display for Registers<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let c = self.0;
+        write!(
+            f,
+            "rax={:#018x} rbx={:#018x} rcx={:#018x} rdx={:#018x}\n\
+             rsi={:#018x} rdi={:#018x} rbp={:#018x} r8 ={:#018x}\n\
+             r9 ={:#018x} r10={:#018x} r11={:#018x} r12={:#018x}\n\
+             r13={:#018x} r14={:#018x} r15={:#018x}",
+            c.Rax,
+            c.Rbx,
+            c.Rcx,
+            c.Rdx,
+            c.Rsi,
+            c.Rdi,
+            c.Rbp,
+            c.R8,
+            c.R9,
+            c.R10,
+            c.R11,
+            c.R12,
+            c.R13,
+            c.R14,
+            c.R15,
+        )
+    }
+}

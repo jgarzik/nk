@@ -1420,3 +1420,971 @@ sha256 = "268726d0255571132849cba3d3fe30c56d640c9fa1669a16fd39afc174259b5d"
 status = "microsoft-inbox"
 boot = false
 note = "win32kfull.sys 10.0.19041.2006, Full/Desktop Win32k Kernel Driver"
+
+# Phase 10: Win32 GUI, DWM composition, font host, WinSxS ComCtl v6, and Console user-mode closure.
+# All PEs are pinned from Microsoft's public symbol server (boot = false, staged onto FAT32 System32/WinSxS).
+
+[[fixture]]
+name = "actxprxy"
+arch = "x86_64"
+file = "actxprxy.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/actxprxy.dll/48F40738a1000/actxprxy.dll"
+sha256 = "87536c4b1305d5f12a78ea414c0948ec52f1b6c69576f5fb323d6dd70fde30a3"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "actxprxy.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "apphelp"
+arch = "x86_64"
+file = "apphelp.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/apphelp.dll/723081CD90000/apphelp.dll"
+sha256 = "2236a6c3ddde48543d50826fff355ad7bbacf9bd1424a24c10647326f0b8d7ee"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "apphelp.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "avrt"
+arch = "x86_64"
+file = "avrt.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/avrt.dll/0ED90C54a000/avrt.dll"
+sha256 = "cd886749bda38058ebdeb4847ddbf6df8a46e0bc8119fcdb0711d30ed3cb5070"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "avrt.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "cabinet"
+arch = "x86_64"
+file = "cabinet.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/cabinet.dll/284245FE29000/cabinet.dll"
+sha256 = "42105b665688d37d3b30ea9b68f482c624426687cc2d37596997810265ec5e0d"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "cabinet.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "cdd"
+arch = "x86_64"
+file = "cdd.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/cdd.dll/932AEF8C49000/cdd.dll"
+sha256 = "33c652f7d0b60b084d44c8c1524a49b2ccf111cdd0d107e700a62f921ad29a0d"
+status = "microsoft-inbox"
+boot = false
+note = "cdd.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "cfgmgr32"
+arch = "x86_64"
+file = "cfgmgr32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/cfgmgr32.dll/04ED58554e000/cfgmgr32.dll"
+sha256 = "ee608c13069e3dc5453cf2f36ba6e2fb454123c0374ed47cadd43907724f18fb"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "cfgmgr32.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "clbcatq"
+arch = "x86_64"
+file = "clbcatq.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/clbcatq.dll/DB9F728Aa9000/clbcatq.dll"
+sha256 = "ec3d61cb2c5d1511051882f3c0e2b8b6f74b011cfb972112179090f2c3f3f5fc"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "clbcatq.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "coloradapterclient"
+arch = "x86_64"
+file = "coloradapterclient.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/coloradapterclient.dll/ACDB6AA711000/coloradapterclient.dll"
+sha256 = "c158a07e0251f82fb2326105e54ae5c7380698c5c3fcfd8f46c334aefffc0365"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "coloradapterclient.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "comctl32"
+arch = "x86_64"
+file = "comctl32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/comctl32.dll/3E15B9F6b0000/comctl32.dll"
+sha256 = "c7828aa221c8deba81e1e1e128e4760e38d70213b5338856ca218a340f0c3300"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "comctl32.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "comctl32_v6"
+arch = "x86_64"
+file = "comctl32_v6.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/comctl32.dll/DB2B08EF29a000/comctl32.dll"
+sha256 = "8972aa51e8eff7a0dd87dbc6d70efdf2f2f997a3b1f83ae6ccea95b5650ba36e"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "comctl32_v6.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "conhost"
+arch = "x86_64"
+file = "conhost.x64.exe"
+url = "https://msdl.microsoft.com/download/symbols/conhost.exe/56B24BE3da000/conhost.exe"
+sha256 = "3c1c6d813d2b031d988204155fc198fe4f32ff56c05dabbcfcd5486131f4fb9d"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "conhost.exe (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "coremessaging"
+arch = "x86_64"
+file = "coremessaging.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/coremessaging.dll/D3DFBBE6f2000/coremessaging.dll"
+sha256 = "c01c15c82a8568ba99bf193fbc4893d990102b0cbaafe04f4f02b9fe44ae6c76"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "coremessaging.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "coreuicomponents"
+arch = "x86_64"
+file = "coreuicomponents.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/coreuicomponents.dll/CE358DE335e000/coreuicomponents.dll"
+sha256 = "27f6f85cce6be7a0127deca777e11f3adb4813b5182c287efdbdd74c0952a339"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "coreuicomponents.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "crypt32"
+arch = "x86_64"
+file = "crypt32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/crypt32.dll/CE95420B156000/crypt32.dll"
+sha256 = "187ade052d40b95760dcf855b3d0fe57fdd6029143b9f6197b189c090a63fea4"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "crypt32.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "cryptsp"
+arch = "x86_64"
+file = "cryptsp.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/cryptsp.dll/04D97AE618000/cryptsp.dll"
+sha256 = "82027b8c6ce412f9c9731af5e904291dae944c3845ebfef2af86c8543c8ad5a7"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "cryptsp.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "d2d1"
+arch = "x86_64"
+file = "d2d1.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/d2d1.dll/DF04746A5c0000/d2d1.dll"
+sha256 = "b5d4e4e226b911415b6ef6b8b8e7638ec108e6c3079301c0340152eed21b50fb"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "d2d1.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "d3d10warp"
+arch = "x86_64"
+file = "d3d10warp.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/d3d10warp.dll/50C1F3896f6000/d3d10warp.dll"
+sha256 = "26175d1ab10b5c31aface0b323583e16a944259d0099c66d37576ec53f2496cb"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "d3d10warp.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "d3d11"
+arch = "x86_64"
+file = "d3d11.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/d3d11.dll/8FF19571263000/d3d11.dll"
+sha256 = "920d4075a6b06d8f277dc75072af69d522d01b913747ce46bf674ef7c32af0d8"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "d3d11.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "d3dcompiler_47"
+arch = "x86_64"
+file = "d3dcompiler_47.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/d3dcompiler_47.dll/4C63D5EA45d000/d3dcompiler_47.dll"
+sha256 = "954ff81e19489b12645170aac2332a3f9829b66c626c164a47f983b05ba52f6c"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "d3dcompiler_47.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dcomp"
+arch = "x86_64"
+file = "dcomp.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dcomp.dll/789038351e4000/dcomp.dll"
+sha256 = "8a49e1ef5a1e92013c09b6d9ade9cbfbcf03b65f0a4d7159bb9fedd3982ce0b9"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dcomp.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dispbroker_desktop"
+arch = "x86_64"
+file = "dispbroker_desktop.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dispbroker.desktop.dll/99A4674F61000/dispbroker.desktop.dll"
+sha256 = "21779d6c7b4480873992c13908cfe58568d15073460a88ae452ea1bee54037ef"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dispbroker.desktop.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dispbroker"
+arch = "x86_64"
+file = "dispbroker.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dispbroker.dll/15683B255e000/dispbroker.dll"
+sha256 = "c57d72e9ec261b2c925e6ba936e790ee533b4a31e8f783cee07c6bf0c602f474"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dispbroker.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dpapi"
+arch = "x86_64"
+file = "dpapi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dpapi.dll/821D1564a000/dpapi.dll"
+sha256 = "1c00f2882e1d7f7a630e5f931613bb34a740290455763492f1ab416a39922b5d"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dpapi.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dsreg"
+arch = "x86_64"
+file = "dsreg.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dsreg.dll/B58D394713d000/dsreg.dll"
+sha256 = "ada46421ee63237245156395fc5d9f1aad61d04b7f706c6043f93a01d0b909e2"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dsreg.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dwm"
+arch = "x86_64"
+file = "dwm.x64.exe"
+url = "https://msdl.microsoft.com/download/symbols/dwm.exe/6BE515951f000/dwm.exe"
+sha256 = "0ac827c9e35cdaa492ddd435079415805dcc276352112b040bcd34ef122cf565"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dwm.exe (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dwmapi"
+arch = "x86_64"
+file = "dwmapi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dwmapi.dll/7ECC0A112f000/dwmapi.dll"
+sha256 = "e60a375b9222ad55921f6a54d225b2e13fedba9ad88fb19c513c960f5e4d3f6f"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dwmapi.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dwmcore"
+arch = "x86_64"
+file = "dwmcore.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dwmcore.dll/900808F9372000/dwmcore.dll"
+sha256 = "2efd2daecb7e8ba9853919344866f1ed18bf7c72124b82bd26f5eb9e90c36907"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dwmcore.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dwmghost"
+arch = "x86_64"
+file = "dwmghost.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dwmghost.dll/DB0DA12815000/dwmghost.dll"
+sha256 = "0145d48eb767544f75f148829a2044114db0adc054b555d7ce139501a2d3f0a2"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dwmghost.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dwminit"
+arch = "x86_64"
+file = "dwminit.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dwminit.dll/03F758F714000/dwminit.dll"
+sha256 = "0a4d029d295c64a3b3b82e004f5737ac508497768352e5a82674460470bde047"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dwminit.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dwmredir"
+arch = "x86_64"
+file = "dwmredir.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dwmredir.dll/D67808352f000/dwmredir.dll"
+sha256 = "ebc7afb87ad52455d2158a97c80195ec273cf3ce34a7c21cb9acd7a400441e0d"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dwmredir.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dxcore"
+arch = "x86_64"
+file = "dxcore.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dxcore.dll/B2F5FD5A3b000/dxcore.dll"
+sha256 = "30e975b799b741a9aab6a2060ecdce68329cd01f086656f21932e34e80cef2f8"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dxcore.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dxgi"
+arch = "x86_64"
+file = "dxgi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dxgi.dll/ABB9B7D6f3000/dxgi.dll"
+sha256 = "3fdffc32dc5b5bc501ff84a136f2582efdb42108f801fa36176a94ef53776d27"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dxgi.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "firewallapi"
+arch = "x86_64"
+file = "firewallapi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/firewallapi.dll/5A1116F8a1000/firewallapi.dll"
+sha256 = "11a28a5d647a3754ad6587083f5b15a8b808afdf6ce7deb1b57e44f5dc23339a"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "firewallapi.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "fontdrvhost"
+arch = "x86_64"
+file = "fontdrvhost.x64.exe"
+url = "https://msdl.microsoft.com/download/symbols/fontdrvhost.exe/453DBFE3cf000/fontdrvhost.exe"
+sha256 = "79240b513ab97c33e7b28b7e4de29279ac200703b3443b4dd7adafe35c78ef2a"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "fontdrvhost.exe (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "fwbase"
+arch = "x86_64"
+file = "fwbase.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/fwbase.dll/9F9DE9923a000/fwbase.dll"
+sha256 = "223a56f5931c97582c2ece8a3bca42708ec602195288e5719ac39924cc9f2b22"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "fwbase.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "gameinput"
+arch = "x86_64"
+file = "gameinput.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/gameinput.dll/53F6B24015000/gameinput.dll"
+sha256 = "a4944e1712e2ea031dff135b5db0cdafadd4fcc1717ca2c31c4f2c61dae8bc51"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "gameinput.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "gdi32"
+arch = "x86_64"
+file = "gdi32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/gdi32.dll/AF7F8E802a000/gdi32.dll"
+sha256 = "d8e4e66600a8d6ec0dfd1e213bd644178b3143e64c5ef0dca898f8197e467d1d"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "gdi32.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "gdi32full"
+arch = "x86_64"
+file = "gdi32full.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/gdi32full.dll/CE77F69810b000/gdi32full.dll"
+sha256 = "321a364ea6ed078fe669149ac9a1d5a0dc83c5f628ab23bcc050a0463d1b00ea"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "gdi32full.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "gpapi"
+arch = "x86_64"
+file = "gpapi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/gpapi.dll/A5FD415823000/gpapi.dll"
+sha256 = "b541904455a4ffcf2e9ff7c9e1bd71e2ef008964f4a37b515b6f91fbffe3cbd1"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "gpapi.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "hid"
+arch = "x86_64"
+file = "hid.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/hid.dll/96CCB672d000/hid.dll"
+sha256 = "7c7d2708b0b0ab4ad2c488a1fbcee2e8213a0f9c4709a663b2944786920a0102"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "hid.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "imagehlp"
+arch = "x86_64"
+file = "imagehlp.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/imagehlp.dll/3D887AB81d000/imagehlp.dll"
+sha256 = "76b513670eedf83c3ebfd3813ed6ae3a59416c1a3d789c49f34f5908a06b2dbf"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "imagehlp.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "imm32"
+arch = "x86_64"
+file = "imm32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/imm32.dll/3A0E994430000/imm32.dll"
+sha256 = "00053aa7be3825828ad7c8c1c9f9ad29df07f5538107479886d8427df86bb4f0"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "imm32.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "ism"
+arch = "x86_64"
+file = "ism.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/ism.dll/EB4EEB9722c000/ism.dll"
+sha256 = "834001ef9116a240e46f4a5b380b28d9a075ff27027599f1355e7fe90a233b7c"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "ism.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "kernel_appcore"
+arch = "x86_64"
+file = "kernel_appcore.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/kernel.appcore.dll/F0713FCD12000/kernel.appcore.dll"
+sha256 = "7d6c60195dfb05eec27377ae25d9ad259d7fdf85fa71d2aa855fd4129c2aadc2"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "kernel.appcore.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "mpr"
+arch = "x86_64"
+file = "mpr.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/mpr.dll/0D3028191d000/mpr.dll"
+sha256 = "02b57c49d529175955af1bb8e8cdc4e125a9a92940f207ffd18681925a76cccf"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "mpr.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "msasn1"
+arch = "x86_64"
+file = "msasn1.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/msasn1.dll/9DCCEB6F12000/msasn1.dll"
+sha256 = "589f8393dee90934afd9e70739caac7cd8e85f6a9501635f0b9026e272b349fd"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "msasn1.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "mscms"
+arch = "x86_64"
+file = "mscms.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/mscms.dll/61C7F732ae000/mscms.dll"
+sha256 = "908b352431cb871f8366c92e064e9193bbc86224cad53ddc047c3ea4f89dc667"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "mscms.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "msctf"
+arch = "x86_64"
+file = "msctf.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/msctf.dll/370913FC115000/msctf.dll"
+sha256 = "2d6e73ac794fc5f373a510fe6b4f448119114758e058160f065b2c6076df4402"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "msctf.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "msvcp110_win"
+arch = "x86_64"
+file = "msvcp110_win.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/msvcp110_win.dll/F390EAD18a000/msvcp110_win.dll"
+sha256 = "625cf50cd7fcd0e16d0e28514e92919b6ebfb9cb07cd1803110fdb0f5368aca4"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "msvcp110_win.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "ninput"
+arch = "x86_64"
+file = "ninput.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/ninput.dll/055464D26a000/ninput.dll"
+sha256 = "46cf16c952f0f4f5376d918b475572797afef55481dc233defe2fc3e05475723"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "ninput.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "ntmarta"
+arch = "x86_64"
+file = "ntmarta.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/ntmarta.dll/3D60AD0433000/ntmarta.dll"
+sha256 = "b2eb064f3d70f08152e1845fbeef64be204fa44fa56d2e58a645e15db5505011"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "ntmarta.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "oleaut32"
+arch = "x86_64"
+file = "oleaut32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/oleaut32.dll/61567B6Bcd000/oleaut32.dll"
+sha256 = "bbe70836e44ba71555906d37011ec2aa3f86bd1314f5431406bba8f305dfb570"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "oleaut32.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "onecoreuapcommonproxystub"
+arch = "x86_64"
+file = "onecoreuapcommonproxystub.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/onecoreuapcommonproxystub.dll/92CD6F797c9000/onecoreuapcommonproxystub.dll"
+sha256 = "f90ae8fd48da761dc2232b8e0189813c3efd0109d0e36ec417887f86425c4812"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "onecoreuapcommonproxystub.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "powrprof"
+arch = "x86_64"
+file = "powrprof.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/powrprof.dll/AB2F15B14b000/powrprof.dll"
+sha256 = "3f9674b385c0cfc4c93961620c6237499c1701ce76094dab6f6e4e502e7881fc"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "powrprof.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "profapi"
+arch = "x86_64"
+file = "profapi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/profapi.dll/793B05341f000/profapi.dll"
+sha256 = "313cb7c9a69d5d84308a1c4b78c8ff257854071cac7918bc31d1b893feb95ec2"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "profapi.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "profext"
+arch = "x86_64"
+file = "profext.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/profext.dll/AD86698D29000/profext.dll"
+sha256 = "75b6cdf8d58ce540e7dc526d40bba9282a68bf8818bd012811ec7fa3faf32a91"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "profext.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "propsys"
+arch = "x86_64"
+file = "propsys.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/propsys.dll/3A69740Df6000/propsys.dll"
+sha256 = "917fb42ff068ae328048007fa3431a2d7acf37241ed23b5538080a143320bf4d"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "propsys.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "rsaenh"
+arch = "x86_64"
+file = "rsaenh.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/rsaenh.dll/A9B3EF3B34000/rsaenh.dll"
+sha256 = "c9fd8377d6c328b2f01c687dac95e9005c8bb0a4aa230b12daa7c3cd3367f19a"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "rsaenh.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "shcore"
+arch = "x86_64"
+file = "shcore.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/shcore.dll/29534F79ad000/shcore.dll"
+sha256 = "030562a09391408d1a877951451a29a7bffe3e88bf9da9af83e2abc6a32b3eb2"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "shcore.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "shell32"
+arch = "x86_64"
+file = "shell32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/shell32.dll/189746FC743000/shell32.dll"
+sha256 = "a7f76a54633d9008e9d3cbeee0e1fd64cc1d6006521f408115a9142de9b8f75b"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "shell32.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "sspicli"
+arch = "x86_64"
+file = "sspicli.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/sspicli.dll/D5F9860632000/sspicli.dll"
+sha256 = "8950c1eb84c1b11d58759ad091e6a1b4fcdb50209aea28ea48cd3e640d4c4fd3"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "sspicli.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "textinputframework"
+arch = "x86_64"
+file = "textinputframework.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/textinputframework.dll/BC44B30Ef9000/textinputframework.dll"
+sha256 = "dceb9db835f0b70c6d09bd9dfa9278d6ebe80bd8b9a955089873195dbde3b4d5"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "textinputframework.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "textshaping"
+arch = "x86_64"
+file = "textshaping.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/textshaping.dll/63A36C45ac000/textshaping.dll"
+sha256 = "b51bbe4c3d01ed3ecb8947c7cce071022149496d713e65e5a30cacaa82b7681e"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "textshaping.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "twinapi_appcore"
+arch = "x86_64"
+file = "twinapi_appcore.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/twinapi.appcore.dll/F800AC33200000/twinapi.appcore.dll"
+sha256 = "90a7aaf30bbd7299ad757034b8de55808d7a380b168b59c2d7def8e02a6e9a47"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "twinapi.appcore.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "udwm"
+arch = "x86_64"
+file = "udwm.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/udwm.dll/2AE9B73Cfe000/udwm.dll"
+sha256 = "8fd32a456a47c4e2e21fe1550fe780485b11c63a399aba022843c7fb1778511a"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "udwm.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "uianimation"
+arch = "x86_64"
+file = "uianimation.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/uianimation.dll/22BF148A47000/uianimation.dll"
+sha256 = "4d12b87fcffd1e621cb1d2e55a2f0f0a8577fbebd9ca9bc7f8fb95786fc0d310"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "uianimation.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "umpdc"
+arch = "x86_64"
+file = "umpdc.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/umpdc.dll/590B847612000/umpdc.dll"
+sha256 = "ab37401f78b29cc26db5b27b3dc0cec3c37ce99ad4e9df6ebb54f4a239f30232"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "umpdc.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "user32"
+arch = "x86_64"
+file = "user32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/user32.dll/E1C9E1A11a0000/user32.dll"
+sha256 = "0178536e572f7443ce276c92ec19a2265cebf223be3b535423e537f8f8a14080"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "user32.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "userenv"
+arch = "x86_64"
+file = "userenv.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/userenv.dll/FA7866372e000/userenv.dll"
+sha256 = "de6f6cd7d703dca17c147b358fb0ded9b763c5642c56dca0280204a8d3e2cdc3"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "userenv.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "usermgrcli"
+arch = "x86_64"
+file = "usermgrcli.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/usermgrcli.dll/F3DB7A8616000/usermgrcli.dll"
+sha256 = "5f5249141d1b81a2dcf53ea57fc891ad2fb03414d8dfd0a63e53980501166f19"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "usermgrcli.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "uxinit"
+arch = "x86_64"
+file = "uxinit.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/uxinit.dll/A39F5D2922000/uxinit.dll"
+sha256 = "3339bdce4206734171b0d6ddb9cdf80853e37a7a92d17bc1163d002f7132f282"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "uxinit.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "uxtheme"
+arch = "x86_64"
+file = "uxtheme.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/uxtheme.dll/A2992ABC9e000/uxtheme.dll"
+sha256 = "e15f7a954151689a8d38b352b4f061989c8281502d7feed0700961eb7fbc8397"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "uxtheme.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "win32u"
+arch = "x86_64"
+file = "win32u.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/win32u.dll/0DCD021322000/win32u.dll"
+sha256 = "9687b03d65d44c6ec1bae230dd3bc834a7bf255d6b30f94c9f4e71f6efa95d37"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "win32u.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "windowmanagementapi"
+arch = "x86_64"
+file = "windowmanagementapi.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/windowmanagementapi.dll/903E2645a1000/windowmanagementapi.dll"
+sha256 = "f2f1f07aa73c71ec25221c97f752614999e9db02589ec779f8848dd7331d0c50"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "windowmanagementapi.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "windows_gaming_input"
+arch = "x86_64"
+file = "windows_gaming_input.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/windows.gaming.input.dll/ECDB80A8d3000/windows.gaming.input.dll"
+sha256 = "ddb0dfd1f52734ced63720d6b46258ec0b9c9ea97e6772b23ae37a4ffac942cf"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "windows.gaming.input.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "windows_graphics"
+arch = "x86_64"
+file = "windows_graphics.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/windows.graphics.dll/7D564B6A8d000/windows.graphics.dll"
+sha256 = "81252237cefbc6058842c1db98067d5bd1d7819b18367be889f6f6dd326c64cd"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "windows.graphics.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "windowscodecs"
+arch = "x86_64"
+file = "windowscodecs.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/windowscodecs.dll/1FCF100D1b4000/windowscodecs.dll"
+sha256 = "921b17739e0e3eeafb0ec08e17d95f102730687f345b240f5331969e71f8e54a"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "windowscodecs.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "winlogon"
+arch = "x86_64"
+file = "winlogon.x64.exe"
+url = "https://msdl.microsoft.com/download/symbols/winlogon.exe/4523DD6Ce3000/winlogon.exe"
+sha256 = "d90d8d9a6b60071347891b312df0ae13e5cf40bc554ec75bca2f2444c589f1e5"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "winlogon.exe (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "winsrv"
+arch = "x86_64"
+file = "winsrv.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/winsrv.dll/DC187F0515000/winsrv.dll"
+sha256 = "7f2a683f28877562409d810946ddca2f069715cdfb249602251dfa50065fff7a"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "winsrv.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "winsrvext"
+arch = "x86_64"
+file = "winsrvext.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/winsrvext.dll/54F5748023000/winsrvext.dll"
+sha256 = "3c184f9eb1081890a30578595d34bdf039177304f688b501f5eab1e5e3ab5787"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "winsrvext.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "winsta"
+arch = "x86_64"
+file = "winsta.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/winsta.dll/C09C98C75a000/winsta.dll"
+sha256 = "8d642d993b9dcb4b5b8227e21fec8d2a84a7c0bd012633678b65b57b7abb9a0b"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "winsta.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "wintrust"
+arch = "x86_64"
+file = "wintrust.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/wintrust.dll/A095B06869000/wintrust.dll"
+sha256 = "72cab70d27703962ba2e90030ba070f6d733c05d5210f41bcdbd7938a1fdbf55"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "wintrust.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "wintypes"
+arch = "x86_64"
+file = "wintypes.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/wintypes.dll/E450EE5C154000/wintypes.dll"
+sha256 = "72f3e2b82e17b2e95f3763f1b272a24d3a7b0cec7d0334da5a8e43e400ce1860"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "wintypes.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "wtsapi32"
+arch = "x86_64"
+file = "wtsapi32.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/wtsapi32.dll/5E1A2A6114000/wtsapi32.dll"
+sha256 = "1033414b92fe745fb7fd75cab631fe253a55e390e11bab0093aad0d55a1734be"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "wtsapi32.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "xmllite"
+arch = "x86_64"
+file = "xmllite.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/xmllite.dll/1BFB31AD36000/xmllite.dll"
+sha256 = "1c504b90689a1d12ab8b571edc6189b085502d1794fcdc890897df4729399a5f"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "xmllite.dll (Windows 10 22H2), Phase 10 GUI/DWM/Console closure"
+
+[[fixture]]
+name = "dxgmms1"
+arch = "x86_64"
+file = "dxgmms1.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/dxgmms1.sys/69609F3873000/dxgmms1.sys"
+sha256 = "7227b521280884ea37d4fcc526f5d307109dfdf384fd24373571661fbba57795"
+status = "microsoft-inbox"
+boot = false
+note = "dxgmms1.sys (Windows 10 22H2), DirectX Graphics Video Memory Manager v1"
+
+[[fixture]]
+name = "dxgmms2"
+arch = "x86_64"
+file = "dxgmms2.x64.sys"
+url = "https://msdl.microsoft.com/download/symbols/dxgmms2.sys/A2130FD9e1000/dxgmms2.sys"
+sha256 = "2fb544534e9141d5560b8b476533959d5c8569665f15fd9745eb135540fa04c0"
+status = "microsoft-inbox"
+boot = false
+note = "dxgmms2.sys (Windows 10 22H2), DirectX Graphics Video Memory Manager v2"
+
+[[fixture]]
+name = "kbdus"
+arch = "x86_64"
+file = "kbdus.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/kbdus.dll/0DB9A58E9000/kbdus.dll"
+sha256 = "d9648dbc4f51063ee979d1d6c45f3680f4ea65ff6a6d7c51fcfa41213a7713f4"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "kbdus.dll (Windows 10 22H2), US English Keyboard Layout"

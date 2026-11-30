@@ -21,6 +21,10 @@ pub struct OBJECT_HEADER {
     pub SecurityDescriptor: *mut c_void,
 }
 
+/// `OBJECT_HEADER.Flags`: the object is exclusive (`OBJ_EXCLUSIVE`): only
+/// handles opened by its creating process (or kernel mode) are permitted.
+pub const OB_FLAG_EXCLUSIVE_OBJECT: u8 = 0x08;
+
 /// `OBJECT_HEADER.Flags`: the object is permanent (`OBJ_PERMANENT`): it
 /// keeps its name when its last handle closes. `ObMakeTemporaryObject`
 /// clears the bit.

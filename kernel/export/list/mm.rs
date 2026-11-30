@@ -73,4 +73,10 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, mm::MmUnloadSystemImage),
     export!(Implemented, mm::MmPrefetchVirtualAddresses),
     export!(Partial, crate::svc::zw::ZwSetInformationVirtualMemory),
+    export!(Implemented, mm::MmGetPhysicalMemoryRangesEx),
+    export!(Implemented, mm::MmIsIoSpaceActive),
+    export!(Partial, crate::svc::zw::ZwUnlockVirtualMemory),
+    export!(Partial, crate::svc::zw::ZwAllocateVirtualMemoryEx),
+    export!(Partial, crate::svc::zw::ZwOpenPartition),
+    export!(Partial, crate::svc::zw::ZwManagePartition),
 ];

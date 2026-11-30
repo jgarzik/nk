@@ -281,6 +281,27 @@ fn status(error: HandleError) -> NTSTATUS {
     }
 }
 
+/// Whether a handle opened with `attributes` under `previous_mode` belongs in
+/// the kernel/System handle table (with the `KERNEL_HANDLE` bit set).
+///
+/// Matches Windows `ObpCreateHandle`:
+/// - `UserMode` (`OBJ_KERNEL_HANDLE` already stripped): always a process handle.
+/// - `KernelMode` with `OBJ_KERNEL_HANDLE`: always a kernel handle.
+/// - `KernelMode` without `OBJ_KERNEL_HANDLE`: kernel handle when executing in
+///   the `System` process; process handle when executing in a user process
+///   (e.g. `win32k*.sys` calling `ZwCreateEvent` inside `csrss.exe` without
+///   `OBJ_KERNEL_HANDLE` and then passing the handle to `ObReferenceObjectByHandle(..., UserMode)`).
+pub fn is_kernel_handle_open(mode: i8, attributes: u32) -> bool {
+    if mode != nk_ntabi::io::KERNEL_MODE {
+        return false;
+    }
+    if (attributes & OBJ_KERNEL_HANDLE) != 0 {
+        return true;
+    }
+    let proc = current_process();
+    proc.is_null() || proc == crate::ps::process::system()
+}
+
 /// Open a kernel handle to an object, granted `access` (generic rights
 /// are turned into what they mean for the object's type). The handle
 /// takes its own reference.
@@ -337,8 +358,11 @@ pub unsafe fn open_in(
             nk_ntabi::io::USER_MODE
         };
         // SAFETY: per the contract; `body` is referenced by the caller and the
-        // type's open procedure runs before the handle is inserted.
-        let count = unsafe { object::handle_count(body).load(Ordering::Acquire) } as u32;
+        // type's open procedure runs before the handle is inserted. Windows'
+        // `ObpIncrementHandleCountEx` passes the post-increment handle count
+        // (1 for the first handle), which `win32kfull!DesktopOpenProcedure` checks.
+        let count = (unsafe { object::handle_count(body).load(Ordering::Acquire) } as u32)
+            .saturating_add(1);
         // SAFETY: per `OB_OPEN_METHOD` contract.
         let status =
             unsafe { open_proc(0, mode, owner.cast(), body.cast(), &raw mut granted, count) };
@@ -389,8 +413,9 @@ unsafe fn open_in_at(
     let ty = unsafe { object::type_of(body) };
     let mut granted = ty.resolve_access(access);
     if let Some(open_proc) = ty.open_procedure() {
-        // SAFETY: per the contract.
-        let count = unsafe { object::handle_count(body).load(Ordering::Acquire) } as u32;
+        // SAFETY: per the contract; post-increment handle count per Windows.
+        let count = (unsafe { object::handle_count(body).load(Ordering::Acquire) } as u32)
+            .saturating_add(1);
         // SAFETY: per `OB_OPEN_METHOD` contract.
         let st = unsafe {
             open_proc(
@@ -491,7 +516,9 @@ pub unsafe fn reference_in(
     }
     let index = handle_index(handle, mode == Mode::Kernel).ok_or(STATUS_INVALID_HANDLE)?;
     // SAFETY: per the contract.
-    let handle_table = unsafe { table_for(process, handle) }.ok_or(STATUS_INVALID_HANDLE)?;
+    let Some(handle_table) = (unsafe { table_for(process, handle) }) else {
+        return Err(STATUS_INVALID_HANDLE);
+    };
     let table = handle_table.0.read();
     let Entry(body) = table.reference(index, desired, mode).map_err(status)?;
     // SAFETY: the table holds a reference, and its lock is held, so the
@@ -758,10 +785,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
             handle.write_unaligned(core::ptr::null_mut());
             return STATUS_OBJECT_TYPE_MISMATCH;
         }
-        let is_user = access_mode == nk_ntabi::io::USER_MODE;
-        let kernel = !is_user
-            && (handle_attributes & OBJ_KERNEL_HANDLE != 0
-                || current_process() == crate::ps::process::system());
+        let kernel = is_kernel_handle_open(access_mode, handle_attributes);
         match open_with(object.cast(), desired_access, attributes, kernel) {
             Ok(opened) => {
                 handle.write_unaligned(opened as *mut c_void);

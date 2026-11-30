@@ -9,6 +9,7 @@ const fn err(v: u32) -> NTSTATUS {
 }
 
 pub const STATUS_SUCCESS: NTSTATUS = 0;
+pub const STATUS_ABANDONED_WAIT_0: NTSTATUS = 0x80;
 pub const STATUS_ALERTED: NTSTATUS = 0x101;
 pub const STATUS_TIMEOUT: NTSTATUS = 0x102;
 /// A mirrored volume served the read from its other copy.

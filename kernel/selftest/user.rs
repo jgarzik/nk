@@ -64,6 +64,12 @@ pub static NET_WINSOCK: Group = Group {
     manual: true,
 };
 
+pub static WIN32_GUI: Group = Group {
+    names: &["user.win32.gui"],
+    run: run_win32_gui,
+    manual: true,
+};
+
 pub static GROUPS: &[&Group] = &[
     &GROUP,
     &NKT,
@@ -74,6 +80,7 @@ pub static GROUPS: &[&Group] = &[
     &SMSS,
     &WIN32_CMD,
     &NET_WINSOCK,
+    &WIN32_GUI,
 ];
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -123,6 +130,11 @@ fn run_win32_cmd(r: &mut Report, _info: &BootInfo) {
 #[cfg(not(target_arch = "x86_64"))]
 fn run_net_winsock(r: &mut Report, _info: &BootInfo) {
     r.skip("user.net.winsock", format_args!("x86-64 only"));
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn run_win32_gui(r: &mut Report, _info: &BootInfo) {
+    r.skip("user.win32.gui", format_args!("x86-64 only"));
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2276,6 +2288,152 @@ fn run_win32_cmd(r: &mut Report, info: &BootInfo) {
         "user.win32.cmd",
         format_args!(
             "unmodified Windows 10 smss.exe -> csrss.exe (basesrv) -> detached cmd.exe (ver, echo/dir/type, CreateProcessW cmd /c ver, exit 7)"
+        ),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_win32_gui(r: &mut Report, info: &BootInfo) {
+    use crate::ke::wait;
+    use crate::ldr;
+    use crate::ob;
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    crate::test::keeps_what_it_started();
+
+    if !info.framebuffer.is_present() {
+        r.fail(
+            "user.win32.gui",
+            format_args!("UEFI GOP framebuffer absent"),
+        );
+        return;
+    }
+    for drv in [
+        "watchdog.sys",
+        "dxgkrnl.sys",
+        "basicdisplay.sys",
+        "basicrender.sys",
+    ] {
+        if ldr::module_named(drv).is_none() {
+            r.fail(
+                "user.win32.gui",
+                format_args!("WDDM display driver {drv} not loaded"),
+            );
+            return;
+        }
+    }
+    if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
+        r.fail(
+            "user.win32.gui",
+            format_args!("ensure_system_root failed: {st:#010x}"),
+        );
+        return;
+    }
+    if crate::ps::sysdll::read_file_bytes("\\SystemRoot\\Fonts\\consola.ttf").is_err()
+        || crate::ps::sysdll::read_file_bytes("\\SystemRoot\\System32\\en-US\\winlogon.exe.mui")
+            .is_err()
+    {
+        r.skip(
+            "user.win32.gui",
+            format_args!("WinVM GUI fonts/MUI not staged (run tools/extract_winvm_data.py)"),
+        );
+        return;
+    }
+
+    let done_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkGuiDone".encode_utf16().collect();
+    let ok_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\NkGuiOk".encode_utf16().collect();
+    let (done_ev, _) = match ob::create_event(None, &done_path, true, false, 0, 0) {
+        Ok(pair) => pair,
+        Err(st) => {
+            r.fail(
+                "user.win32.gui",
+                format_args!("create_event(NkGuiDone) failed: {st:#010x}"),
+            );
+            return;
+        }
+    };
+    let (ok_ev, _) = match ob::create_event(None, &ok_path, true, false, 0, 0) {
+        Ok(pair) => pair,
+        Err(st) => {
+            // SAFETY: release `done_ev`.
+            unsafe { ob::object::dereference(done_ev) };
+            r.fail(
+                "user.win32.gui",
+                format_args!("create_event(NkGuiOk) failed: {st:#010x}"),
+            );
+            return;
+        }
+    };
+
+    let (smss_proc, _smss_th) = match crate::ps::user::start_first(
+        info,
+        "\\SystemRoot\\System32\\smss.exe",
+        "\\SystemRoot\\System32\\smss.exe",
+    ) {
+        Ok(pair) => pair,
+        Err(st) => {
+            // SAFETY: release both events.
+            unsafe {
+                ob::object::dereference(ok_ev);
+                ob::object::dereference(done_ev);
+            }
+            r.fail(
+                "user.win32.gui",
+                format_args!("start_first(smss.exe) failed: {st:#010x}"),
+            );
+            return;
+        }
+    };
+
+    let objs = [
+        done_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>(),
+        smss_proc.body().cast::<nk_ntabi::ke::DISPATCHER_HEADER>(),
+    ];
+    let mut blocks = core::mem::MaybeUninit::<[nk_ntabi::ke::KWAIT_BLOCK; 2]>::zeroed();
+    // SAFETY: `done_ev` and `smss_proc` are live dispatcher objects.
+    let wait_st = unsafe {
+        wait::wait_objects(
+            &objs,
+            false,
+            Some(-900_000_000),
+            blocks.as_mut_ptr().cast(),
+            None,
+        )
+    };
+    // SAFETY: `ok_ev` is a live `KEVENT`.
+    let all_ok = unsafe {
+        crate::ke::object::signal(ok_ev.cast::<nk_ntabi::ke::DISPATCHER_HEADER>())
+            .load(core::sync::atomic::Ordering::Acquire)
+            > 0
+    };
+    // SAFETY: release our references to both events.
+    unsafe {
+        ob::object::dereference(ok_ev);
+        ob::object::dereference(done_ev);
+    }
+
+    crate::cc::lazy::shutdown_flush();
+    // SAFETY: `smss_proc` is live.
+    unsafe { crate::ps::user::mark_process_terminated(smss_proc.body(), STATUS_SUCCESS) };
+
+    let w32k = ldr::module_named("win32k.sys").is_some()
+        && ldr::module_named("win32kbase.sys").is_some()
+        && ldr::module_named("win32kfull.sys").is_some();
+
+    if wait_st != STATUS_SUCCESS as u32 || !all_ok || !w32k {
+        r.fail(
+            "user.win32.gui",
+            format_args!(
+                "win32 gui proof failed (wait={wait_st:#x}, all_ok={all_ok}, w32k={w32k})"
+            ),
+        );
+        return;
+    }
+    kprintln!("");
+    r.ok_with(
+        "user.win32.gui",
+        format_args!(
+            "unmodified smss.exe -> win32k*.sys -> csrss (basesrv+winsrv+sxssrv) -> winlogon.exe -> dwm.exe + fontdrvhost.exe -> nkgui (WndProc callback + WinSxS ComCtl v6)"
         ),
     );
 }

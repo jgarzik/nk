@@ -14,7 +14,7 @@ use crate::ke::wait;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::status::*;
-use nk_rtl::once::{self, Begin};
+use nk_rtl::once::{self, Begin, BeginStep, CompleteResult};
 
 /// The word of a driver's `RTL_RUN_ONCE`.
 ///
@@ -74,7 +74,7 @@ pub unsafe extern "C" fn RtlRunOnceExecuteOnce(
                     }
                     return STATUS_SUCCESS;
                 }
-                Begin::Wait => {
+                Begin::Wait | Begin::Async => {
                     wait::wait(None, Some(-10_000));
                 }
                 Begin::Run => {
@@ -135,7 +135,7 @@ pub unsafe extern "C" fn RtlRunOnceBeginInitialize(
     flags: u32,
     context: *mut *mut c_void,
 ) -> NTSTATUS {
-    if run_once.is_null() {
+    if run_once.is_null() || (flags & !(RTL_RUN_ONCE_CHECK_ONLY | RTL_RUN_ONCE_ASYNC)) != 0 {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
@@ -143,8 +143,8 @@ pub unsafe extern "C" fn RtlRunOnceBeginInitialize(
     let check_only = (flags & RTL_RUN_ONCE_CHECK_ONLY) != 0;
     let async_init = (flags & RTL_RUN_ONCE_ASYNC) != 0;
     loop {
-        match once::begin(word.load(Ordering::Acquire)) {
-            Begin::Done(left) => {
+        match once::step_begin(word, check_only, async_init) {
+            BeginStep::Done(left) => {
                 if !context.is_null() {
                     // SAFETY: per the contract.
                     unsafe {
@@ -153,34 +153,12 @@ pub unsafe extern "C" fn RtlRunOnceBeginInitialize(
                 }
                 return STATUS_SUCCESS;
             }
-            Begin::Wait => {
-                if check_only {
-                    return STATUS_UNSUCCESSFUL;
-                }
-                if async_init {
-                    return STATUS_PENDING;
-                }
+            BeginStep::Pending => return STATUS_PENDING,
+            BeginStep::NotReady => return STATUS_UNSUCCESSFUL,
+            BeginStep::Invalid => return STATUS_INVALID_PARAMETER,
+            BeginStep::Wait => {
                 // SAFETY: called at passive/APC level during `RtlRunOnceBeginInitialize`.
                 unsafe { wait::wait(None, Some(-10_000)) };
-            }
-            Begin::Run => {
-                if check_only {
-                    return STATUS_UNSUCCESSFUL;
-                }
-                if async_init {
-                    return STATUS_PENDING;
-                }
-                if word
-                    .compare_exchange(
-                        once::NEW,
-                        once::RUNNING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    return STATUS_PENDING;
-                }
             }
         }
     }
@@ -196,28 +174,19 @@ pub unsafe extern "C" fn RtlRunOnceComplete(
     flags: u32,
     context: *mut c_void,
 ) -> NTSTATUS {
-    if run_once.is_null() {
+    if run_once.is_null() || (flags & !(RTL_RUN_ONCE_ASYNC | RTL_RUN_ONCE_INIT_FAILED)) != 0 {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
     let word = unsafe { word(run_once) };
-    if (flags & RTL_RUN_ONCE_INIT_FAILED) != 0 {
-        word.store(once::NEW, Ordering::Release);
-        return STATUS_SUCCESS;
+    let async_init = (flags & RTL_RUN_ONCE_ASYNC) != 0;
+    let failed = (flags & RTL_RUN_ONCE_INIT_FAILED) != 0;
+    match once::complete(word, async_init, failed, context.expose_provenance()) {
+        CompleteResult::Ok => STATUS_SUCCESS,
+        CompleteResult::AlreadyDone => STATUS_UNSUCCESSFUL,
+        CompleteResult::BadContext => STATUS_INVALID_PARAMETER_2,
+        CompleteResult::Invalid => STATUS_INVALID_PARAMETER,
     }
-    let Some(done) = once::done(context.expose_provenance()) else {
-        return STATUS_INVALID_PARAMETER_2;
-    };
-    if (flags & RTL_RUN_ONCE_ASYNC) != 0 {
-        let cur = word.load(Ordering::Acquire);
-        if let Begin::Done(_) = once::begin(cur) {
-            return STATUS_UNSUCCESSFUL;
-        }
-        word.store(done, Ordering::Release);
-    } else {
-        word.store(done, Ordering::Release);
-    }
-    STATUS_SUCCESS
 }
 
 /// How often the test's routine has run.

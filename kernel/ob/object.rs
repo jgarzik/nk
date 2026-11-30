@@ -996,52 +996,214 @@ pub static ExActivationObjectType: TypeVariable = TypeVariable(&raw const ACTIVA
 /// `ExTimerObjectType`: timer object type variable.
 pub static ExTimerObjectType: TypeVariable = TypeVariable(&raw const TIMER_TYPE);
 
+static PARTITION_NAME: [u16; 9] = [
+    b'P' as u16,
+    b'a' as u16,
+    b'r' as u16,
+    b't' as u16,
+    b'i' as u16,
+    b't' as u16,
+    b'i' as u16,
+    b'o' as u16,
+    b'n' as u16,
+];
+
+/// Memory partition objects (`PsPartitionType`, imported by `dxgmms2.sys`).
+pub static PARTITION_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 29, &PARTITION_NAME, None);
+
+/// `PsPartitionType`: memory partition object type variable.
+pub static PsPartitionType: TypeVariable = TypeVariable(&raw const PARTITION_TYPE);
+
 /// `IoDriverObjectType`: driver object type variable.
 pub static IoDriverObjectType: TypeVariable = TypeVariable(&raw const DRIVER_TYPE);
 
 /// `SeTokenObjectType`: access token object type variable.
 pub static SeTokenObjectType: TypeVariable = TypeVariable(&raw const TOKEN_TYPE);
 
-/// `ObCheckObjectAccess`: check requested access against an object's security
-/// descriptor. NK currently grants access for System/admin callers.
+/// `ObCheckObjectAccess`: evaluate `access_state`'s remaining desired access
+/// against `object`'s security descriptor using `SeAccessCheck`.
 ///
 /// # Safety
-/// `status_out` is writable when non-null.
+/// `object` is a live OB object body; `access_state` points to a valid
+/// `ACCESS_STATE`; `status_out` is writable.
 pub unsafe extern "C" fn ObCheckObjectAccess(
-    _object: *mut c_void,
-    _access_state: *mut c_void,
+    object: *mut c_void,
+    access_state: *mut c_void,
     _type_mutex_locked: u8,
-    _access_mode: i8,
+    access_mode: i8,
     status_out: *mut NTSTATUS,
 ) -> u8 {
-    if !status_out.is_null() {
+    if object.is_null() || access_state.is_null() || status_out.is_null() {
+        if !status_out.is_null() {
+            // SAFETY: per the contract.
+            unsafe { status_out.write(STATUS_INVALID_PARAMETER) };
+        }
+        return 0;
+    }
+    let body = object.cast::<u8>();
+    // SAFETY: `body` is a live OB object; `access_state` is a valid `ACCESS_STATE`.
+    let (ty, as_ref) = unsafe {
+        (
+            type_of(body),
+            &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>(),
+        )
+    };
+    let desired = as_ref.RemainingDesiredAccess;
+    if desired == 0 {
         // SAFETY: per the contract.
         unsafe { status_out.write(STATUS_SUCCESS) };
+        return 1;
     }
-    1
+    if access_mode == nk_ntabi::io::KERNEL_MODE {
+        let granted = ty.resolve_access(desired);
+        as_ref.PreviouslyGrantedAccess |= granted;
+        as_ref.RemainingDesiredAccess = 0;
+        // SAFETY: per the contract.
+        unsafe { status_out.write(STATUS_SUCCESS) };
+        return 1;
+    }
+    let mapping = ty.generic_mapping();
+    let mut granted = 0u32;
+    let mut status = nk_ntabi::status::STATUS_ACCESS_DENIED;
+    let allowed = if core::ptr::eq(ty, &raw const DEVICE_TYPE) {
+        // SAFETY: `body` is a live `DEVICE_OBJECT`.
+        let copy = unsafe { crate::io::device::copy_security(body.cast()) };
+        if let Some(ref bytes) = copy {
+            // SAFETY: `bytes` is a valid self-relative SD; `as_ref` holds a live subject context.
+            unsafe {
+                crate::se::access::SeAccessCheck(
+                    bytes.as_ptr().cast_mut().cast(),
+                    &raw mut as_ref.SubjectSecurityContext,
+                    0,
+                    desired,
+                    as_ref.PreviouslyGrantedAccess,
+                    core::ptr::null_mut(),
+                    mapping,
+                    access_mode,
+                    &raw mut granted,
+                    &raw mut status,
+                )
+            }
+        } else {
+            granted = ty.resolve_access(desired);
+            status = STATUS_SUCCESS;
+            1
+        }
+    } else {
+        // SAFETY: `body` is a live OB object.
+        let sd = unsafe { super::security::reference(body) };
+        let res = if sd.is_null() {
+            granted = ty.resolve_access(desired);
+            status = STATUS_SUCCESS;
+            1
+        } else {
+            // SAFETY: `sd` is a referenced stored self-relative SD.
+            unsafe {
+                crate::se::access::SeAccessCheck(
+                    sd.cast(),
+                    &raw mut as_ref.SubjectSecurityContext,
+                    0,
+                    desired,
+                    as_ref.PreviouslyGrantedAccess,
+                    core::ptr::null_mut(),
+                    mapping,
+                    access_mode,
+                    &raw mut granted,
+                    &raw mut status,
+                )
+            }
+        };
+        if !sd.is_null() {
+            // SAFETY: matches `super::security::reference(body)` above.
+            unsafe { super::security::ObDereferenceSecurityDescriptor(sd.cast(), 1) };
+        }
+        res
+    };
+    if allowed != 0 {
+        as_ref.PreviouslyGrantedAccess |= granted;
+        as_ref.RemainingDesiredAccess = 0;
+        // SAFETY: per the contract.
+        unsafe { status_out.write(STATUS_SUCCESS) };
+        1
+    } else {
+        // SAFETY: per the contract.
+        unsafe { status_out.write(status) };
+        0
+    }
 }
 
-/// `ObCheckCreateObjectAccess`: check directory create access.
+/// `ObCheckCreateObjectAccess`: check whether `access_state`'s subject holds
+/// `create_access` on `directory_object` using `SeAccessCheck`.
 ///
 /// # Safety
-/// `access_status` is writable when non-null.
+/// `directory_object` is a live OB object; `access_state` points to a valid
+/// `ACCESS_STATE`; `access_status` is writable.
 pub unsafe extern "C" fn ObCheckCreateObjectAccess(
-    _directory_object: *mut c_void,
-    _create_access: u32,
-    _access_state: *mut c_void,
+    directory_object: *mut c_void,
+    create_access: u32,
+    access_state: *mut c_void,
     _component_name: *const UNICODE_STRING,
     _type_mutex_locked: u8,
-    _access_mode: i8,
+    access_mode: i8,
     access_status: *mut NTSTATUS,
 ) -> u8 {
-    if !access_status.is_null() {
+    if directory_object.is_null() || access_state.is_null() || access_status.is_null() {
+        if !access_status.is_null() {
+            // SAFETY: per the contract.
+            unsafe { access_status.write(STATUS_INVALID_PARAMETER) };
+        }
+        return 0;
+    }
+    if access_mode == nk_ntabi::io::KERNEL_MODE || create_access == 0 {
         // SAFETY: per the contract.
         unsafe { access_status.write(STATUS_SUCCESS) };
+        return 1;
     }
-    1
+    let body = directory_object.cast::<u8>();
+    // SAFETY: `body` is a live OB object and `access_state` is valid per contract.
+    let (ty, as_ref) = unsafe {
+        (
+            type_of(body),
+            &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>(),
+        )
+    };
+    // SAFETY: `body` is a live OB object.
+    let sd = unsafe { super::security::reference(body) };
+    let mut granted = 0u32;
+    let mut status = nk_ntabi::status::STATUS_ACCESS_DENIED;
+    let allowed = if sd.is_null() {
+        status = STATUS_SUCCESS;
+        1
+    } else {
+        // SAFETY: `sd` is a referenced stored self-relative SD.
+        unsafe {
+            crate::se::access::SeAccessCheck(
+                sd.cast(),
+                &raw mut as_ref.SubjectSecurityContext,
+                0,
+                create_access,
+                0,
+                core::ptr::null_mut(),
+                ty.generic_mapping(),
+                access_mode,
+                &raw mut granted,
+                &raw mut status,
+            )
+        }
+    };
+    if !sd.is_null() {
+        // SAFETY: matches `super::security::reference(body)` above.
+        unsafe { super::security::ObDereferenceSecurityDescriptor(sd.cast(), 1) };
+    }
+    // SAFETY: per the contract.
+    unsafe { access_status.write(if allowed != 0 { STATUS_SUCCESS } else { status }) };
+    u8::from(allowed != 0)
 }
 
-/// `ObAssignSecurity`: assign a security descriptor to a newly created object.
+/// `ObAssignSecurity`: compute and assign an object's initial security
+/// descriptor from `parent_descriptor` and `access_state->SecurityDescriptor`
+/// via `SeAssignSecurity`, logging the resulting descriptor into `ob::security`.
 ///
 /// # Safety
 /// Pointers are valid per the NT `ObAssignSecurity` contract.
@@ -1051,7 +1213,58 @@ pub unsafe extern "C" fn ObAssignSecurity(
     object: *mut c_void,
     object_type: *const ObjectType,
 ) -> NTSTATUS {
-    let _ = (access_state, parent_descriptor, object, object_type);
+    if access_state.is_null() || object.is_null() || object_type.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let body = object.cast::<u8>();
+    // SAFETY: per the contract.
+    let (ty, as_ref) = unsafe {
+        (
+            &*object_type,
+            &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>(),
+        )
+    };
+    let is_dir = u8::from(core::ptr::eq(object_type, &raw const DIRECTORY_TYPE));
+    let mut new_sd = core::ptr::null_mut();
+    // SAFETY: `parent_descriptor` and `as_ref.SecurityDescriptor` are null or
+    // valid security descriptors; `as_ref.SubjectSecurityContext` is captured.
+    let st = unsafe {
+        crate::se::descriptor::SeAssignSecurity(
+            parent_descriptor,
+            as_ref.SecurityDescriptor,
+            &raw mut new_sd,
+            is_dir,
+            &raw mut as_ref.SubjectSecurityContext,
+            ty.generic_mapping(),
+            1, // PagedPool
+        )
+    };
+    if st != STATUS_SUCCESS {
+        return st;
+    }
+    // SAFETY: `new_sd` is a pool block allocated by `SeAssignSecurity`.
+    let copied = unsafe { crate::se::Copies::of(new_sd.cast()) };
+    // SAFETY: free the temporary descriptor returned by `SeAssignSecurity`.
+    unsafe { crate::se::descriptor::SeDeassignSecurity(&raw mut new_sd) };
+    let Some(copies) = copied else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let parts = copies.parts();
+    let mut rel = alloc::vec![0u8; parts.relative_length()];
+    if parts.write_relative(&mut rel).is_err() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if core::ptr::eq(object_type, &raw const DEVICE_TYPE) {
+        // SAFETY: `body` is a live `DEVICE_OBJECT`.
+        if !unsafe { crate::io::device::set_security(body.cast(), &rel) } {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    } else {
+        // SAFETY: `body` is a live OB object.
+        if !unsafe { super::security::set(body, &rel) } {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
     STATUS_SUCCESS
 }
 
@@ -1106,6 +1319,12 @@ pub unsafe extern "C" fn ObSetHandleAttributes(
 
 /// `ObSetSecurityDescriptorInfo`: modify an object's security descriptor.
 ///
+/// When `objects_security_descriptor` points at `OBJECT_HEADER.SecurityDescriptor`
+/// (the standard OB object case, including `win32kbase!ApplySecurityAttributesToWinsta`),
+/// the descriptor is read from and logged back into the deduplicated OB security
+/// descriptor store (`ob::security`), supplying Windows' default descriptor as
+/// the baseline if the object has none yet.
+///
 /// # Safety
 /// Pointers follow the NT `ObSetSecurityDescriptorInfo` contract.
 pub unsafe extern "C" fn ObSetSecurityDescriptorInfo(
@@ -1116,7 +1335,78 @@ pub unsafe extern "C" fn ObSetSecurityDescriptorInfo(
     pool_type: u32,
     generic_mapping: *const GENERIC_MAPPING,
 ) -> NTSTATUS {
-    // SAFETY: forward to `SeSetSecurityDescriptorInfo`.
+    if object.is_null()
+        || security_information.is_null()
+        || security_descriptor.is_null()
+        || objects_security_descriptor.is_null()
+        || generic_mapping.is_null()
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let body = object.cast::<u8>();
+    // SAFETY: `body` is a live OB object body.
+    let hdr_sd_field = unsafe { &raw mut (*header(body)).SecurityDescriptor };
+    if core::ptr::eq(objects_security_descriptor, hdr_sd_field) {
+        // SAFETY: `body` is a live OB object; obtain a referenced baseline SD.
+        let (old_ref, used_default) = unsafe {
+            let cur = super::security::reference(body);
+            if !cur.is_null() {
+                (cur, false)
+            } else {
+                let Some(def) = crate::se::default_device_sd() else {
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                };
+                (def, true)
+            }
+        };
+        let mut working: *mut c_void = old_ref.cast();
+        // SAFETY: `working` points to a valid self-relative SD; `SeSetSecurityDescriptorInfo`
+        // allocates a new pool block in `working` on success without freeing `old_ref`.
+        let st = unsafe {
+            crate::se::descriptor::SeSetSecurityDescriptorInfo(
+                object,
+                security_information,
+                security_descriptor,
+                &raw mut working,
+                pool_type,
+                generic_mapping,
+            )
+        };
+        if used_default {
+            let _ = pool::free(old_ref);
+        } else {
+            // SAFETY: matches `super::security::reference(body)` above.
+            unsafe { super::security::ObDereferenceSecurityDescriptor(old_ref.cast(), 1) };
+        }
+        if st != STATUS_SUCCESS {
+            if crate::kd::trace_miss() {
+                crate::kd::print(format_args!("ob-setsd-err: st={:#x}\n", st as u32));
+            }
+            return st;
+        }
+        // Copy the newly constructed self-relative SD into the OB descriptor store
+        // and free the temporary pool block returned by `SeSetSecurityDescriptorInfo`.
+        // SAFETY: `working` is a valid self-relative SD pool block from `SeSetSecurityDescriptorInfo`.
+        let copied = unsafe { crate::se::Copies::of(working.cast()) };
+        // SAFETY: `working` was allocated from pool by `SeSetSecurityDescriptorInfo`.
+        unsafe { pool::ExFreePoolWithTag(working, 0) };
+        let Some(copies) = copied else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        let parts = copies.parts();
+        let mut rel = alloc::vec![0u8; parts.relative_length()];
+        if parts.write_relative(&mut rel).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        // SAFETY: `body` is a live OB object.
+        if !unsafe { super::security::set(body, &rel) } {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        return STATUS_SUCCESS;
+    }
+    // Non-header descriptor slot (e.g. `DEVICE_OBJECT.SecurityDescriptor`):
+    // forward directly to `SeSetSecurityDescriptorInfo`.
+    // SAFETY: per the contract.
     unsafe {
         crate::se::descriptor::SeSetSecurityDescriptorInfo(
             object,
@@ -1287,6 +1577,29 @@ pub unsafe extern "C" fn ObDuplicateObject(
     }
     let _ = super::handle::close_for(src_proc_h, Mode::Kernel);
     st
+}
+
+/// `NtCompareObjects`: return `STATUS_SUCCESS` if two handles refer to the
+/// same underlying kernel object, else `STATUS_NOT_SAME_OBJECT`.
+pub extern "C" fn NtCompareObjects(
+    first_handle: *mut c_void,
+    second_handle: *mut c_void,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    let hmode = crate::svc::capture::handle_mode(mode);
+    let (a, _) = match super::handle::reference_for(first_handle as u64, None, 0, hmode) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    let (b, _) = match super::handle::reference_for(second_handle as u64, None, 0, hmode) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    if a.body() == b.body() {
+        STATUS_SUCCESS
+    } else {
+        0xC000_01AC_u32 as i32 // STATUS_NOT_SAME_OBJECT
+    }
 }
 
 impl TypeVariable {
@@ -1489,6 +1802,55 @@ pub unsafe fn permanent(body: *mut u8) -> bool {
     }
 }
 
+/// Map from exclusive object body pointer to owning process ID (`OBJ_EXCLUSIVE`).
+/// Stored as `Option<BTreeMap<..>>` so the root node is released when empty.
+static EXCLUSIVE_OWNERS: crate::ke::SpinLock<Option<alloc::collections::BTreeMap<usize, u64>>> =
+    crate::ke::SpinLock::new(crate::ke::spinlock::Rank::ObjectTypes, None);
+
+/// Mark an object exclusive (`OBJ_EXCLUSIVE`) to `owner_pid`.
+///
+/// # Safety
+/// `body` is a live object from [`create`].
+pub unsafe fn set_exclusive(body: *mut u8, owner_pid: u64) {
+    // SAFETY: per the contract.
+    unsafe {
+        let flags = &raw mut (*header(body)).Flags;
+        flags.write(flags.read() | nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT);
+    }
+    EXCLUSIVE_OWNERS
+        .lock()
+        .get_or_insert_with(alloc::collections::BTreeMap::new)
+        .insert(body as usize, owner_pid);
+}
+
+/// Enforce `OBJ_EXCLUSIVE`: if `body` is exclusive and `mode` is user mode,
+/// require the calling process to match the creating process.
+///
+/// # Safety
+/// `body` is a live object from [`create`].
+pub unsafe fn check_exclusive(body: *mut u8, mode: i8) -> Result<(), NTSTATUS> {
+    if mode == nk_ntabi::io::KERNEL_MODE {
+        return Ok(());
+    }
+    // SAFETY: per the contract.
+    let is_excl = unsafe {
+        (&raw const (*header(body)).Flags).read() & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0
+    };
+    if !is_excl {
+        return Ok(());
+    }
+    let caller = crate::ps::process::PsGetCurrentProcessId().addr() as u64;
+    let owner = EXCLUSIVE_OWNERS
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&(body as usize)).copied());
+    if owner == Some(caller) {
+        Ok(())
+    } else {
+        Err(STATUS_ACCESS_DENIED)
+    }
+}
+
 /// Make an object permanent, or temporary.
 ///
 /// # Safety
@@ -1598,6 +1960,15 @@ unsafe fn delete(body: *mut u8) {
         }
         if let Some(delete) = type_of(body).raw().TypeInfo.DeleteProcedure {
             delete(body.cast());
+        }
+        if (&raw const (*header(body)).Flags).read() & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0 {
+            let mut guard = EXCLUSIVE_OWNERS.lock();
+            if let Some(map) = guard.as_mut() {
+                map.remove(&(body as usize));
+                if map.is_empty() {
+                    *guard = None;
+                }
+            }
         }
         super::security::object_freed(body);
     }
@@ -1744,6 +2115,12 @@ pub unsafe extern "C" fn ObInsertObject(
         let start = match super::resolve_namespace_root(root, false, probe_mode) {
             Ok(s) => s,
             Err(st) => {
+                if crate::kd::trace_miss() {
+                    crate::kd::print(format_args!(
+                        "ob-insert-err: resolve_root root={root:p} mode={probe_mode} st={:#x}\n",
+                        st as u32
+                    ));
+                }
                 // SAFETY: consume creator's reference on failure.
                 unsafe { dereference(body) };
                 return st;
@@ -1766,6 +2143,13 @@ pub unsafe extern "C" fn ObInsertObject(
         match inserted {
             Ok(pair) => pair,
             Err(st) => {
+                if crate::kd::trace_miss() {
+                    crate::kd::print(format_args!(
+                        "ob-insert-err: insert_named path=\"{}\" st={:#x}\n",
+                        alloc::string::String::from_utf16_lossy(&path),
+                        st as u32
+                    ));
+                }
                 // SAFETY: consume creator's reference on failure.
                 unsafe { dereference(body) };
                 return st;
@@ -1782,8 +2166,7 @@ pub unsafe extern "C" fn ObInsertObject(
         unsafe { new_object.write_unaligned(target.cast()) };
     }
     if !handle.is_null() {
-        let kernel_handle = !crate::svc::capture::is_user(probe_mode)
-            || (attributes & super::handle::OBJ_KERNEL_HANDLE) != 0;
+        let kernel_handle = super::handle::is_kernel_handle_open(probe_mode, attributes);
         // SAFETY: `target` is live.
         let opened = unsafe {
             super::handle::open_with(

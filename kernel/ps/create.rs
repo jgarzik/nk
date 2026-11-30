@@ -19,9 +19,12 @@ use nk_ntabi::user::{CLIENT_ID, RTL_USER_PROCESS_PARAMETERS};
 use nk_ob::handles::Attributes;
 
 const OBJ_INHERIT: u32 = 0x2;
-const OBJ_KERNEL_HANDLE: u32 = 0x200;
 
 const PROCESS_CREATE_FLAGS_INHERIT_HANDLES: u32 = 0x0000_0004;
+/// Windows `PROCESS_CREATE_FLAGS_CREATE_SESSION` (`ntdll!RtlCreateUserProcessEx`
+/// maps `RTL_USER_PROCESS_PARAMETERS.Flags & 0x40000` (`RTL_USER_PROC_SESSION_LEADER`)
+/// to `ProcessFlags |= 0x80` when `smss.exe` spawns a session leader).
+const PROCESS_CREATE_FLAGS_CREATE_SESSION: u32 = 0x0000_0080;
 const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 0x0000_0001;
 const RTL_USER_PROC_PARAMS_NORMALIZED: u32 = 0x0000_0001;
 
@@ -537,6 +540,13 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         },
     };
 
+    if crate::kd::trace_miss() {
+        let caller_pid = process::PsGetCurrentProcessId().addr();
+        crate::kd::print(format_args!(
+            "ps-spawn: caller={caller_pid} image=\"{image_path}\"\n"
+        ));
+    }
+
     // Resolve parent process (default: current process).
     let parent_ref: Option<ObRef> = if let Some(ph) = parent_handle {
         match handle::reference_for(
@@ -601,15 +611,19 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         }
     }
 
-    // Determine initial session ID (explicit token's session, else parent's session).
-    let initial_session_id = if let Some(ref tr) = token_ref {
+    // Determine initial session ID:
+    // - `PROCESS_CREATE_FLAGS_CREATE_SESSION` (`smss.exe` spawning a session
+    //   leader) allocates a fresh session ID (`0`, `1`, ...).
+    // - Otherwise, explicit token's session, else parent's session.
+    let initial_session_id = if (process_flags & PROCESS_CREATE_FLAGS_CREATE_SESSION) != 0 {
+        session::alloc_session_id()
+    } else if let Some(ref tr) = token_ref {
         // SAFETY: `tr` is a live `TOKEN_TYPE` object.
         unsafe { crate::se::token::get_session_id(tr.body()) }
     } else {
         // SAFETY: `parent_ptr` is a live `EPROCESS`.
         unsafe { process::PsGetProcessSessionId(parent_ptr.cast()) }
     };
-
     let inherit_handles = (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES) != 0;
     // SAFETY: `parent_ptr` is live.
     let (proc_ref, params_va) = match unsafe {
@@ -809,8 +823,8 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         }
 
         // Open handles to the new process and thread in the caller's handle table.
-        let p_kh = !capture::is_user(mode) || (proc_oa_attrs & OBJ_KERNEL_HANDLE) != 0;
-        let t_kh = !capture::is_user(mode) || (thr_oa_attrs & OBJ_KERNEL_HANDLE) != 0;
+        let p_kh = handle::is_kernel_handle_open(mode, proc_oa_attrs);
+        let t_kh = handle::is_kernel_handle_open(mode, thr_oa_attrs);
         let p_acc = if process_desired_access == 0 {
             PROCESS_ALL_ACCESS
         } else {

@@ -838,7 +838,14 @@ pub unsafe extern "C" fn SeQueryInformationToken(
                 return STATUS_SUCCESS;
             }
             Ok(Information::Block(block)) => block.len(),
-            Err(QueryError::InvalidInfoClass) => return STATUS_INVALID_INFO_CLASS,
+            Err(QueryError::InvalidInfoClass) => {
+                if crate::kd::trace_miss() {
+                    kprintln!(
+                        "se-miss: SeQueryInformationToken(class={class}) -> InvalidInfoClass"
+                    );
+                }
+                return STATUS_INVALID_INFO_CLASS;
+            }
         };
         let block = pool::alloc(length, TAG_INFORMATION);
         if block.is_null() {

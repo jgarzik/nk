@@ -361,4 +361,10 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::crt::wcscspn),
     export!(Implemented, rtl::crt::wcsspn),
     export!(Implemented, rtl::crt::wcstoul),
+    export!(Implemented, rtl::RtlCopyMemoryNonTemporal),
+    export!(Implemented, rtl::bitmap::RtlClearAllBitsEx),
+    export!(Implemented, rtl::bitmap::RtlCopyBitMapEx),
+    export!(Implemented, rtl::bitmap::RtlIntersectBitMapsEx),
+    export!(Implemented, rtl::bitmap::RtlAreBitsClearEx),
+    export!(Implemented, rtl::bitmap::RtlFindSetBitsEx),
 ];

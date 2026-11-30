@@ -41,6 +41,7 @@ value Start dword 3
 value Type dword 1
 
 key ControlSet001\Control\GraphicsDrivers
+value TdrLevel dword 0
 key ControlSet001\Control\GraphicsDrivers\Configuration
 key ControlSet001\Control\GraphicsDrivers\Connectivity
 key ControlSet001\Control\GraphicsDrivers\ScaleFactors
@@ -85,7 +86,7 @@ value "" sz basicrender.inf
 value Provider sz Microsoft
 value SignerScore dword 218103811
 value StatusFlags dword 18
-value Version binary hex:ffff09000000000068e9364d25e3ce11bfc108002be1031800808ca3c594c60100000d00040008000000000000000000
+value Version binary hex:ffff0900000000007de9364d25e3ce11bfc108002be1031800808ca3c594c601d607614a00000a000000000000000000
 key DriverDatabase\DriverPackages\basicrender.inf_amd64_ed345fdc37d65139\Descriptors\ROOT\BasicRender
 value Configuration sz BasicRender
 value Description sz %BasicRender%

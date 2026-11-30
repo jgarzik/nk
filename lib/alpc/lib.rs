@@ -669,6 +669,73 @@ impl Engine {
         expects_reply: bool,
         waiter_token: usize,
     ) -> Result<(MessageId, Wake), AlpcError> {
+        self.send_message_inner(
+            sender_port,
+            msg_type,
+            data_info_offset,
+            client_pid,
+            client_tid,
+            message_context,
+            payload,
+            view,
+            handle,
+            expects_reply,
+            waiter_token,
+            false,
+        )
+    }
+
+    /// Kernel-mode `send_message`: also permits sending directly to a
+    /// [`PortRole::Connection`] port (as `win32kfull` does via
+    /// `LpcSendWaitReceivePort(CsrApiPort, ...)` to request system threads
+    /// from `csrss.exe`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_message_kernel(
+        &mut self,
+        sender_port: PortId,
+        msg_type: u16,
+        data_info_offset: u16,
+        client_pid: usize,
+        client_tid: usize,
+        message_context: usize,
+        payload: Vec<u8>,
+        view: Option<ViewTransfer>,
+        handle: Option<HandleTransfer>,
+        expects_reply: bool,
+        waiter_token: usize,
+    ) -> Result<(MessageId, Wake), AlpcError> {
+        self.send_message_inner(
+            sender_port,
+            msg_type,
+            data_info_offset,
+            client_pid,
+            client_tid,
+            message_context,
+            payload,
+            view,
+            handle,
+            expects_reply,
+            waiter_token,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_message_inner(
+        &mut self,
+        sender_port: PortId,
+        msg_type: u16,
+        data_info_offset: u16,
+        client_pid: usize,
+        client_tid: usize,
+        message_context: usize,
+        payload: Vec<u8>,
+        view: Option<ViewTransfer>,
+        handle: Option<HandleTransfer>,
+        expects_reply: bool,
+        waiter_token: usize,
+        allow_connection_send: bool,
+    ) -> Result<(MessageId, Wake), AlpcError> {
         let (dest_port, port_context, max_len, sender_imp) = {
             let p = self.port(sender_port).ok_or(AlpcError::InvalidPort)?;
             if p.disconnected {
@@ -687,6 +754,9 @@ impl Engine {
                 }
                 PortRole::ServerComm { peer, .. } => {
                     (peer, 0, p.max_message_len, p.impersonation_level)
+                }
+                PortRole::Connection if allow_connection_send => {
+                    (sender_port, 0, p.max_message_len, p.impersonation_level)
                 }
                 PortRole::Connection => return Err(AlpcError::InvalidPort),
             }
@@ -1348,5 +1418,48 @@ mod tests {
         assert!(!eng.can_use_section(conn_b, client_a));
         assert!(!eng.can_use_section(conn_b, conn_a));
         assert!(!eng.can_use_section(client_a, conn_b));
+    }
+
+    #[test]
+    fn kernel_send_reaches_connection_port_while_user_send_rejects_it() {
+        let mut eng = Engine::new();
+        let conn = eng.create_connection_port(0, 1024).unwrap();
+        // User-mode send directly to a Connection port is rejected.
+        assert_eq!(
+            eng.send_message(
+                conn,
+                LPC_REQUEST,
+                0,
+                1,
+                2,
+                0,
+                b"user".to_vec(),
+                None,
+                None,
+                true,
+                10,
+            ),
+            Err(AlpcError::InvalidPort)
+        );
+        // Kernel-mode send directly to a Connection port delivers to its inbox.
+        let (msg_id, wake) = eng
+            .send_message_kernel(
+                conn,
+                LPC_REQUEST,
+                0,
+                1,
+                2,
+                0,
+                b"kmode".to_vec(),
+                None,
+                None,
+                true,
+                11,
+            )
+            .unwrap();
+        assert_eq!(wake.port, Some(conn));
+        let received = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(received.id, msg_id);
+        assert_eq!(received.payload, b"kmode");
     }
 }

@@ -127,6 +127,7 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     if let Err(why) = ob::init() {
         test::abort("ob", format_args!("{why}"));
     }
+    mm::view::init_physical_memory_section();
     if let Err(why) = ex::callback::init() {
         test::abort("ex.callback", format_args!("{why}"));
     }

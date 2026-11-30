@@ -491,6 +491,8 @@ pub unsafe fn check_access(
     force_access_check: bool,
 ) -> Result<u32, NTSTATUS> {
     // SAFETY: per the contract.
+    unsafe { object::check_exclusive(body, mode) }?;
+    // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     let mapping = ty.generic_mapping();
     if mode == nk_ntabi::io::KERNEL_MODE && !force_access_check {
@@ -539,6 +541,40 @@ pub unsafe fn open_by_name(
     mode: i8,
     parse_context: *mut core::ffi::c_void,
 ) -> Result<(ObRef, u32), NTSTATUS> {
+    // SAFETY: per the contract; null `access_state` creates a local `ACCESS_STATE`
+    // when invoking a `ParseProcedure`.
+    unsafe {
+        open_by_name_with_state(
+            root,
+            path,
+            attributes,
+            expected_type,
+            desired_access,
+            mode,
+            core::ptr::null_mut(),
+            parse_context,
+        )
+    }
+}
+
+/// Like [`open_by_name`], forwarding a caller-provided `ACCESS_STATE` (or
+/// creating a temporary one via `SeCreateAccessState` when null) into any
+/// `ParseProcedure` invoked during namespace traversal.
+///
+/// # Safety
+/// `access_state` is null or points to a valid `ACCESS_STATE`; `parse_context`
+/// is null or matches the target type's `ParseProcedure`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn open_by_name_with_state(
+    root: *mut core::ffi::c_void,
+    path: &[u16],
+    attributes: u32,
+    expected_type: Option<&'static object::ObjectType>,
+    desired_access: u32,
+    mode: i8,
+    access_state: *mut core::ffi::c_void,
+    parse_context: *mut core::ffi::c_void,
+) -> Result<(ObRef, u32), NTSTATUS> {
     let open_link = attributes & OBJ_OPENLINK != 0;
     let force_access_check = attributes & OBJ_FORCE_ACCESS_CHECK != 0;
     let handle_mode = crate::svc::capture::handle_mode(mode);
@@ -583,14 +619,41 @@ pub unsafe fn open_by_name(
         let expected_ptr = expected_type.map_or(core::ptr::null_mut(), |t| {
             core::ptr::from_ref(t).cast_mut().cast()
         });
+        // Supply a live `ACCESS_STATE` to `ParseProcedure`: Windows parsers
+        // (such as `win32kfull!ParseDesktop`) read and update
+        // `AccessState->RemainingDesiredAccess`.
+        // SAFETY: zeroed local storage initialized by `SeCreateAccessState` when used.
+        let (mut local_state, mut local_aux): (
+            nk_ntabi::se::ACCESS_STATE,
+            nk_ntabi::se::AUX_ACCESS_DATA,
+        ) = unsafe { core::mem::zeroed() };
+        let created_local = access_state.is_null();
+        let state_ptr = if created_local {
+            let mapping = expected_type.unwrap_or(found_ty).generic_mapping();
+            // SAFETY: local stack `ACCESS_STATE` and `AUX_ACCESS_DATA` with valid mapping.
+            let cst = unsafe {
+                crate::se::token::SeCreateAccessState(
+                    &raw mut local_state,
+                    &raw mut local_aux,
+                    desired_access,
+                    mapping,
+                )
+            };
+            if !nt_success(cst) {
+                return Err(cst);
+            }
+            (&raw mut local_state).cast::<core::ffi::c_void>()
+        } else {
+            access_state
+        };
         let mut out_obj = core::ptr::null_mut();
         // SAFETY: `found` is live, counted strings point to live local buffers,
-        // and `parse_context` is valid per caller contract.
+        // `state_ptr` is a valid `ACCESS_STATE`, and `parse_context` is valid per contract.
         let st = unsafe {
             parse(
                 found.body().cast(),
                 expected_ptr,
-                core::ptr::null_mut(),
+                state_ptr,
                 mode,
                 attributes,
                 &raw mut complete_us,
@@ -600,6 +663,15 @@ pub unsafe fn open_by_name(
                 &raw mut out_obj,
             )
         };
+        // SAFETY: `state_ptr` is a live `ACCESS_STATE`.
+        let parsed_desired = unsafe {
+            let as_ref = &*state_ptr.cast::<nk_ntabi::se::ACCESS_STATE>();
+            as_ref.RemainingDesiredAccess | as_ref.PreviouslyGrantedAccess
+        };
+        if created_local {
+            // SAFETY: initialized by `SeCreateAccessState` above.
+            unsafe { crate::se::token::SeDeleteAccessState(&raw mut local_state) };
+        }
         if !nt_success(st) {
             return Err(st);
         }
@@ -608,9 +680,14 @@ pub unsafe fn open_by_name(
         }
         // SAFETY: `ParseProcedure` returns a referenced object in `out_obj`.
         let parsed = unsafe { ObRef::adopt(out_obj.cast()) };
-        let granted = if desired_access != 0 || force_access_check {
+        let eff_desired = if parsed_desired != 0 {
+            parsed_desired
+        } else {
+            desired_access
+        };
+        let granted = if eff_desired != 0 || force_access_check {
             // SAFETY: `parsed` is live.
-            unsafe { check_access(parsed.body(), desired_access, mode, force_access_check) }?
+            unsafe { check_access(parsed.body(), eff_desired, mode, force_access_check) }?
         } else {
             0
         };
@@ -1016,7 +1093,7 @@ pub unsafe extern "C" fn ObOpenObjectByName(
     object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
     object_type: *const object::ObjectType,
     access_mode: i8,
-    _access_state: *mut core::ffi::c_void,
+    access_state: *mut core::ffi::c_void,
     desired_access: u32,
     parse_context: *mut core::ffi::c_void,
     handle_out: *mut *mut core::ffi::c_void,
@@ -1039,44 +1116,47 @@ pub unsafe extern "C" fn ObOpenObjectByName(
     // SAFETY: driver-passed `OBJECT_TYPE` pointers are static or leaked.
     let expected = (!object_type.is_null()).then(|| unsafe { &*object_type });
     // SAFETY: per the contract.
-    let (found, granted) = match unsafe {
-        open_by_name(
+    let result = match unsafe {
+        open_by_name_with_state(
             oa.root,
             &name,
             oa.attributes,
             expected,
             desired_access,
             access_mode,
+            access_state,
             parse_context,
         )
     } {
-        Ok(res) => res,
-        Err(st) => return st,
+        Ok((found, granted)) => {
+            let kernel_handle = handle::is_kernel_handle_open(access_mode, oa.attributes);
+            // SAFETY: `found` holds a reference while opening the handle.
+            match unsafe {
+                handle::open_with(
+                    found.body(),
+                    granted,
+                    nk_ob::handles::Attributes {
+                        inherit: (oa.attributes & 0x2/* OBJ_INHERIT */) != 0,
+                        protect_from_close: false,
+                    },
+                    kernel_handle,
+                )
+            } {
+                Ok(h) => Ok(h),
+                Err(st) => Err(st),
+            }
+        }
+        Err(st) => Err(st),
     };
-    let kernel_handle = !crate::svc::capture::is_user(access_mode)
-        || (oa.attributes & 0x200/* OBJ_KERNEL_HANDLE */) != 0;
-    // SAFETY: `found` holds a reference while opening the handle.
-    let h = match unsafe {
-        handle::open_with(
-            found.body(),
-            granted,
-            nk_ob::handles::Attributes {
-                inherit: (oa.attributes & 0x2/* OBJ_INHERIT */) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
+    let h = match result {
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let written =
-        unsafe { crate::svc::capture::write(handle_out, h as *mut core::ffi::c_void, access_mode) };
-    if let Err(st) = written {
-        let _ = handle::close_for(h, crate::svc::capture::handle_mode(access_mode));
-        return st;
-    }
+    // `ObOpenObjectByName` is a kernel DDI whose `Handle` out-parameter is
+    // always a kernel-mode pointer, even when `AccessMode == UserMode` (which
+    // governs probing `ObjectAttributes` and access checks).
+    // SAFETY: per the contract, `handle_out` is a writable kernel pointer.
+    unsafe { handle_out.write_unaligned(h as *mut core::ffi::c_void) };
     STATUS_SUCCESS
 }
 
@@ -1132,11 +1212,11 @@ pub unsafe fn query_name(body: *mut u8) -> Option<Vec<u16>> {
             let comp = crate::rtl::copy_unicode(&raw const (*info).Name);
             (dir, comp)
         };
-        if dir.is_null() || comp.is_empty() {
+        if comp.is_empty() {
             break;
         }
         parts.push(comp);
-        if dir == ns.root.0 {
+        if dir.is_null() || dir == ns.root.0 {
             break;
         }
         cur = dir;

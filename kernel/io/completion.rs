@@ -20,7 +20,6 @@ use nk_ob::handles::Attributes;
 const OBJ_INHERIT: u32 = 0x2;
 const OBJ_PERMANENT: u32 = 0x10;
 const OBJ_OPENIF: u32 = 0x80;
-const OBJ_KERNEL_HANDLE: u32 = 0x200;
 
 pub const IO_COMPLETION_QUERY_STATE: u32 = 0x0001;
 pub const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
@@ -386,7 +385,7 @@ pub unsafe extern "C" fn NtCreateIoCompletion(
         (held, false)
     };
 
-    let kernel_handle = !capture::is_user(mode) || (attrs & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: `target_ref` keeps the object alive while opening the handle.
     let h = match unsafe {
         handle::open_with(
@@ -450,7 +449,7 @@ pub unsafe extern "C" fn NtOpenIoCompletion(
         Ok(res) => res,
         Err(st) => return st,
     };
-    let kernel_handle = !capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `found` keeps the object alive while opening the handle.
     let h = match unsafe {
         handle::open_with(

@@ -26,6 +26,9 @@ pub type Win32CalloutFn =
 pub const CALLOUT_PROCESS: u32 = 0;
 /// Callout 1 (`PsW32CalloutThread`): thread GUI conversion / exit.
 pub const CALLOUT_THREAD: u32 = 1;
+/// Callout 2 (`PsW32CalloutGlobalAtomTable`): query the current window
+/// station's `RTL_ATOM_TABLE` handle (`params: *mut *mut c_void`).
+pub const CALLOUT_GLOBAL_ATOM_TABLE: u32 = 2;
 
 /// Parameter block for [`CALLOUT_PROCESS`].
 #[repr(C)]
@@ -92,16 +95,31 @@ pub fn ensure_gui_thread() -> NTSTATUS {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: `proc_ptr` is the live current `EPROCESS`.
-    if unsafe { super::process::PsGetProcessWin32Process(proc_ptr) }.is_null() {
-        let mut pparams = Win32ProcessCalloutParams {
-            process: proc_ptr,
-            initialize: 1,
-            _pad: 0,
-        };
-        // SAFETY: `pparams` matches `CALLOUT_PROCESS`.
-        let st = unsafe { invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()) };
-        if !nt_success(st) {
-            return st;
+    let state = unsafe { super::process::win32_callout_state(proc_ptr.cast()) };
+    loop {
+        match state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                let mut pparams = Win32ProcessCalloutParams {
+                    process: proc_ptr,
+                    initialize: 1,
+                    _pad: 0,
+                };
+                // SAFETY: `pparams` matches `CALLOUT_PROCESS`.
+                let st = unsafe { invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()) };
+                if !nt_success(st) && st != STATUS_ALREADY_WIN32 {
+                    state.store(0, Ordering::Release);
+                    if crate::kd::trace_miss() {
+                        kprintln!("win32: CALLOUT_PROCESS failed st={st:#x}");
+                    }
+                    return st;
+                }
+                state.store(2, Ordering::Release);
+                break;
+            }
+            Err(2) => break,
+            Err(_) => {
+                crate::ke::thread::yield_now();
+            }
         }
     }
     let thread_ptr = crate::ke::pcr::current_thread().cast::<c_void>();
@@ -111,7 +129,42 @@ pub fn ensure_gui_thread() -> NTSTATUS {
         _pad: 0,
     };
     // SAFETY: `tparams` matches `CALLOUT_THREAD`.
-    unsafe { invoke_callout(CALLOUT_THREAD, (&raw mut tparams).cast()) }
+    let st = unsafe { invoke_callout(CALLOUT_THREAD, (&raw mut tparams).cast()) };
+    if !nt_success(st) && crate::kd::trace_miss() {
+        kprintln!("win32: CALLOUT_THREAD failed st={st:#x}");
+    }
+    st
+}
+
+/// Query the current window station's global atom table via win32k callout 2.
+/// Returns null if no Win32k callout is registered, if the callout lives in
+/// session space and `win32k.sys` is not mapped in the caller's session, or if
+/// the caller has no window station atom table.
+pub fn query_global_atom_table() -> *mut c_void {
+    let raw = WIN32_CALLOUT.load(Ordering::Acquire);
+    if raw.is_null() {
+        return core::ptr::null_mut();
+    }
+    if crate::mm::session::is_session_address(raw.addr() as u64) {
+        let sess = super::session::current_session();
+        if sess.is_null() {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: `sess` is a live permanent `Session` record.
+        let sid = unsafe { (*sess).session_id };
+        if !crate::ldr::is_session_image_mapped("win32k.sys", sid) {
+            return core::ptr::null_mut();
+        }
+    }
+    let mut table: *mut c_void = core::ptr::null_mut();
+    // SAFETY: `CALLOUT_GLOBAL_ATOM_TABLE` takes `*mut *mut c_void` (verified
+    // from `win32kbase!W32CalloutDispatch` case 2).
+    let st = unsafe { invoke_callout(CALLOUT_GLOBAL_ATOM_TABLE, (&raw mut table).cast()) };
+    if nt_success(st) {
+        table
+    } else {
+        core::ptr::null_mut()
+    }
 }
 
 /// Invoke Win32k thread-exit cleanup if `thread` was converted to a GUI thread.

@@ -909,3 +909,33 @@ pub unsafe extern "C" fn RtlRaiseException(record: *const nk_ntabi::seh::EXCEPTI
     unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(code as i32) };
     crate::kd::bugcheck(format_args!("RtlRaiseException({code:#x}) returned"))
 }
+
+/// `RtlCopyMemoryNonTemporal`: copy `length` bytes from `source` to
+/// `destination` with non-temporal ordering fence (imported by `cdd.dll`).
+///
+/// # Safety
+/// `destination` is writable and `source` is readable for `length` bytes,
+/// and the ranges do not overlap.
+pub unsafe extern "C" fn RtlCopyMemoryNonTemporal(
+    destination: *mut core::ffi::c_void,
+    source: *const core::ffi::c_void,
+    length: usize,
+) {
+    if destination.is_null() || source.is_null() || length == 0 {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        core::ptr::copy_nonoverlapping(source.cast::<u8>(), destination.cast::<u8>(), length)
+    };
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` completes write-combining / non-temporal stores.
+    unsafe {
+        core::arch::asm!("sfence", options(nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `dsb ishst` orders prior stores.
+    unsafe {
+        core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+    }
+}

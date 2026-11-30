@@ -1737,6 +1737,166 @@ register_services! {
         client_thread_handle: *mut c_void,
         security_qos: *const SECURITY_QUALITY_OF_SERVICE,
     );
+    safe Implemented, NtFlushProcessWriteBuffers => crate::ke::NtFlushProcessWriteBuffers, ZwFlushProcessWriteBuffers();
+    unsafe Implemented, NtQueryTimerResolution => crate::ke::time::NtQueryTimerResolution, ZwQueryTimerResolution(
+        maximum_time: *mut u32,
+        minimum_time: *mut u32,
+        current_time: *mut u32,
+    );
+    unsafe Implemented, NtSetTimerResolution => crate::ke::time::NtSetTimerResolution, ZwSetTimerResolution(
+        desired_time: u32,
+        set_resolution: u8,
+        current_time: *mut u32,
+    );
+    unsafe Implemented, NtAllocateUuids => crate::ex::uuid::NtAllocateUuids, ZwAllocateUuids(
+        time_out: *mut i64,
+        range_out: *mut u32,
+        sequence_out: *mut u32,
+        seed_out: *mut u8,
+    );
+    unsafe Implemented, NtCreateIRTimer => crate::ex::tp::NtCreateIRTimer, ZwCreateIRTimer(
+        timer_handle: *mut *mut c_void,
+        desired_access: u32,
+    );
+    unsafe Implemented, NtSetIRTimer => crate::ex::tp::NtSetIRTimer, ZwSetIRTimer(
+        timer_handle: *mut c_void,
+        due_time: *const i64,
+    );
+    safe Implemented, NtIsProcessInJob => crate::ps::job::NtIsProcessInJob, ZwIsProcessInJob(
+        process_handle: *mut c_void,
+        job_handle: *mut c_void,
+    );
+    unsafe Implemented, NtCreateDirectoryObjectEx => crate::ob::directory::NtCreateDirectoryObjectEx, ZwCreateDirectoryObjectEx(
+        directory_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        shadow_directory_handle: *mut c_void,
+        flags: u32,
+    );
+    unsafe Implemented, NtPulseEvent => crate::ob::event::NtPulseEvent, ZwPulseEvent(
+        event_handle: *mut c_void,
+        previous_state: *mut i32,
+    );
+    unsafe Implemented, NtSignalAndWaitForSingleObject => crate::ob::event::NtSignalAndWaitForSingleObject, ZwSignalAndWaitForSingleObject(
+        signal_handle: *mut c_void,
+        wait_handle: *mut c_void,
+        alertable: u8,
+        timeout: *const i64,
+    );
+    unsafe Implemented, NtQueryMutant => crate::ob::event::NtQueryMutant, ZwQueryMutant(
+        mutant_handle: *mut c_void,
+        info_class: u32,
+        info: *mut c_void,
+        info_len: u32,
+        return_len: *mut u32,
+    );
+    safe Implemented, NtCompareObjects => crate::ob::object::NtCompareObjects, ZwCompareObjects(
+        first_handle: *mut c_void,
+        second_handle: *mut c_void,
+    );
+    unsafe Implemented, NtCreateWaitablePort => crate::alpc::NtCreateWaitablePort, ZwCreateWaitablePort(
+        port_handle: *mut *mut c_void,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        max_connection_info_length: u32,
+        max_message_length: u32,
+        max_pool_usage: u32,
+    );
+    unsafe Implemented, NtReplyPort => crate::alpc::NtReplyPort, ZwReplyPort(
+        port_handle: *mut c_void,
+        reply_message: *const PORT_MESSAGE,
+    );
+    unsafe Implemented, NtAddAtomEx => crate::rtl::atom::NtAddAtomEx, ZwAddAtomEx(
+        atom_name: *const u16,
+        length: u32,
+        atom: *mut u16,
+        flags: u32,
+    );
+    unsafe Implemented, NtFindAtom => crate::rtl::atom::NtFindAtom, ZwFindAtom(
+        atom_name: *const u16,
+        length: u32,
+        atom: *mut u16,
+    );
+    safe Implemented, NtDeleteAtom => crate::rtl::atom::NtDeleteAtom, ZwDeleteAtom(
+        atom: u16,
+    );
+    unsafe Implemented, NtQueryInformationAtom => crate::rtl::atom::NtQueryInformationAtom, ZwQueryInformationAtom(
+        atom: u16,
+        info_class: u32,
+        info: *mut c_void,
+        info_len: u32,
+        return_len: *mut u32,
+    );
+    unsafe Partial, NtCreateSectionEx => crate::mm::view::NtCreateSectionEx, ZwCreateSectionEx(
+        section_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        maximum_size: *const i64,
+        section_page_protection: u32,
+        allocation_attributes: u32,
+        file_handle: *mut c_void,
+        extended_parameters: *mut c_void,
+        extended_parameter_count: u32,
+    );
+    unsafe Partial, NtMapViewOfSectionEx => crate::mm::view::NtMapViewOfSectionEx, ZwMapViewOfSectionEx(
+        section_handle: *mut c_void,
+        process_handle: *mut c_void,
+        base_address: *mut *mut c_void,
+        section_offset: *mut i64,
+        view_size: *mut usize,
+        allocation_type: u32,
+        page_protection: u32,
+        extended_parameters: *mut c_void,
+        extended_parameter_count: u32,
+    );
+    unsafe Implemented, NtPrivilegeCheck => crate::se::zwtoken::NtPrivilegeCheck, ZwPrivilegeCheck(
+        client_token: *mut c_void,
+        required_privileges: *mut PRIVILEGE_SET,
+        result: *mut u8,
+    );
+    unsafe Partial, NtFilterToken => crate::se::zwtoken::NtFilterToken, ZwFilterToken(
+        existing_token_handle: *mut c_void,
+        flags: u32,
+        sids_to_disable: *mut c_void,
+        privileges_to_delete: *mut c_void,
+        restricted_sids: *mut c_void,
+        new_token_handle: *mut *mut c_void,
+    );
+    unsafe Partial, NtGetCachedSigningLevel => crate::se::zwtoken::NtGetCachedSigningLevel, ZwGetCachedSigningLevel(
+        file: *mut c_void,
+        flags: *mut u32,
+        signing_level: *mut u8,
+        thumbprint: *mut u8,
+        thumbprint_size: *mut u32,
+        thumbprint_algorithm: *mut u32,
+    );
+    safe Partial, NtSetCachedSigningLevel => crate::se::zwtoken::NtSetCachedSigningLevel, ZwSetCachedSigningLevel(
+        flags: u32,
+        input_signing_level: u8,
+        source_files: *mut *mut c_void,
+        source_file_count: u32,
+        target_file: *mut c_void,
+    );
+    safe Implemented, NtCompareSigningLevels => crate::se::zwtoken::NtCompareSigningLevels, ZwCompareSigningLevels(
+        first: u8,
+        second: u8,
+    );
+    unsafe Partial, NtLockVirtualMemory => crate::mm::vm::NtLockVirtualMemory, ZwLockVirtualMemory(
+        process_handle: *mut c_void,
+        base_address: *mut *mut c_void,
+        region_size: *mut usize,
+        map_type: u32,
+    );
+    unsafe Partial, NtUnlockVirtualMemory => crate::mm::vm::NtUnlockVirtualMemory, ZwUnlockVirtualMemory(
+        process_handle: *mut c_void,
+        base_address: *mut *mut c_void,
+        region_size: *mut usize,
+        map_type: u32,
+    );
+    unsafe Partial, NtOpenPartition => crate::mm::vm::NtOpenPartition, ZwOpenPartition(
+        partition_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+    );
 }
 
 /// Print the SSDT service table for the ledger: `NK-SVC-TOTAL <count>` and
@@ -1780,7 +1940,30 @@ pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS
         ))
     };
     // SAFETY: per caller contract.
-    unsafe { (slot.trampoline)(args) }
+    let status = unsafe { (slot.trampoline)(args) };
+    if kd::trace_miss()
+        && status < 0
+        && !matches!(
+            status,
+            nk_ntabi::status::STATUS_BUFFER_TOO_SMALL
+                | nk_ntabi::status::STATUS_BUFFER_OVERFLOW
+                | nk_ntabi::status::STATUS_INFO_LENGTH_MISMATCH
+                | nk_ntabi::status::STATUS_NO_MORE_ENTRIES
+                | nk_ntabi::status::STATUS_END_OF_FILE
+                | nk_ntabi::status::STATUS_MORE_ENTRIES
+        )
+        && status != (0xC000_0353u32 as i32)
+    {
+        let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+        kprintln!(
+            "svc-miss: pid={pid} {}({:#x},{:#x},{:#x}) -> {status:#x}",
+            entry.name,
+            args[0],
+            args[1],
+            args[2]
+        );
+    }
+    status
 }
 
 /// Exercise `ExGetPreviousMode`, `PreviousModeGuard`, `Zw*` thunk mode

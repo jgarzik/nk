@@ -20,7 +20,6 @@ use nk_ntabi::user::*;
 use nk_ob::handles::Attributes;
 
 const OBJ_INHERIT: u32 = 0x2;
-const OBJ_KERNEL_HANDLE: u32 = 0x200;
 const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 0x1;
 
 /// `STATUS_PORT_NOT_SET` (returned by `ProcessDebugObjectHandle` when no debugger is attached).
@@ -577,6 +576,18 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             }
             STATUS_SUCCESS
         }
+        25 => {
+            // `ProcessForegroundInformation` (class 25 / 0x19): 1-byte `BOOLEAN`
+            // (`PROCESS_FOREGROUND_BACKGROUND`) set by `csrss.exe`.
+            if length < 1 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            if let Err(st) = unsafe { capture::read(information.cast::<u8>(), mode) } {
+                return st;
+            }
+            STATUS_SUCCESS
+        }
         35 => {
             // `ProcessTlsInformation` (class 35 / 0x23): `PROCESS_TLS_INFORMATION`
             // (in/out) used by `ntdll!LdrpHandleTlsData` to grow or update per-thread
@@ -597,6 +608,17 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             if let Some(s) = state {
                 s.console_host_process
                     .store(val, core::sync::atomic::Ordering::Release);
+            }
+            STATUS_SUCCESS
+        }
+        54 => {
+            // `ProcessHandleCheckingMode` (class 54 / 0x36): 4-byte `ULONG`.
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            if let Err(st) = unsafe { capture::read(information.cast::<u32>(), mode) } {
+                return st;
             }
             STATUS_SUCCESS
         }
@@ -1219,7 +1241,7 @@ pub unsafe extern "C" fn NtCreateThreadEx(
     }
 
     let attrs = oa.map_or(0, |a| a.attributes);
-    let kernel_handle = !capture::is_user(mode) || (attrs & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: `th_ref` keeps the thread alive while opening the handle.
     let h = match unsafe {
         handle::open_with(

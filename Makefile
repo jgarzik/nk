@@ -38,7 +38,7 @@ help:
 X86 := x86_64-unknown-uefi
 ARM := aarch64-unknown-uefi
 KERNEL_CRATES := -p nkload -p nkkrnl
-USER_CRATES := -p nkt -p nkwin -p nkws
+USER_CRATES := -p nkt -p nkwin -p nkws -p nkgui
 
 # Every function of the loader and kernel gets an unwind-table entry
 # (`.pdata`), so the kernel's own frames can be walked. The variables

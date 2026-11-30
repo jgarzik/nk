@@ -577,6 +577,23 @@ pub fn segments_in_use() -> usize {
     usize::from(unsafe { (*current()).segments_in_use })
 }
 
+/// Effective Ring-0 entry `RSP0` for `thread` on `stack`: preserves the
+/// lowered `callback_rsp0` whenever it lies within `stack`'s bounds, else
+/// falls back to `stack.top`.
+///
+/// # Safety
+/// `thread` is a live `Thread`.
+#[inline]
+unsafe fn effective_rsp0(thread: *const Thread, stack: Stack) -> u64 {
+    // SAFETY: per the contract.
+    let cb = unsafe { (*thread).callback_rsp0 };
+    if cb >= stack.base && cb <= stack.top {
+        cb
+    } else {
+        stack.top
+    }
+}
+
 /// Say that the running thread `me` now runs on `stack`: in its
 /// `KTHREAD`, as Windows reports a segment, and to this processor's
 /// overflow check.
@@ -585,12 +602,14 @@ pub fn segments_in_use() -> usize {
 /// `me` is the running thread, at `DISPATCH_LEVEL`.
 unsafe fn publish_stack(me: *mut Thread, stack: Stack) {
     // SAFETY: per the contract.
+    let eff_top = unsafe { effective_rsp0(me, stack) };
+    // SAFETY: per the contract.
     unsafe {
-        field::<u64>(me, layout::INITIAL_STACK).write(stack.top);
+        field::<u64>(me, layout::INITIAL_STACK).write(eff_top);
         field::<u64>(me, layout::STACK_BASE).write(stack.top);
         field::<u64>(me, layout::STACK_LIMIT).write(stack.base);
     }
-    arch::set_kernel_stack(stack.base, stack.top);
+    arch::set_kernel_stack(stack.base, eff_top);
 }
 
 fn set_current(thread: *mut Thread) {
@@ -867,7 +886,7 @@ pub unsafe fn set_callback_rsp0(rsp0: u64) {
     unsafe {
         (*me).callback_rsp0 = rsp0;
         let stack = active_stack(me);
-        let eff = if rsp0 != 0 { rsp0 } else { stack.top };
+        let eff = effective_rsp0(me, stack);
         field::<u64>(me, layout::INITIAL_STACK).write(eff);
         arch::set_kernel_stack(stack.base, eff);
     }
@@ -1644,11 +1663,7 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         set_state(next, layout::state::RUNNING);
         set_current(next);
         let next_stack = active_stack(next);
-        let next_top = if (*next).callback_rsp0 != 0 {
-            (*next).callback_rsp0
-        } else {
-            next_stack.top
-        };
+        let next_top = effective_rsp0(next, next_stack);
         arch::set_kernel_stack(next_stack.base, next_top);
         let old_proc = field::<*mut u8>(me, layout::APC_STATE_PROCESS).read();
         let new_proc = field::<*mut u8>(next, layout::APC_STATE_PROCESS).read();
@@ -1998,6 +2013,8 @@ pub unsafe extern "C" fn KeRevertToUserGroupAffinityThread(previous: *mut GROUP_
 /// End the calling thread.
 pub fn exit() -> ! {
     irql::expect_passive("thread exit");
+    // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
+    unsafe { crate::io::irp::cancel_thread_irps(current().cast()) };
     super::apc::rundown();
     arch::set_irql(irql::DISPATCH_LEVEL);
     dispatch(Leaving::Exit);
@@ -2402,6 +2419,26 @@ pub unsafe extern "C" fn KeSetPriorityThread(thread: *mut core::ffi::c_void, new
     }
     // SAFETY: per the contract.
     i32::from(unsafe { set_priority(thread.cast(), new as u8) })
+}
+
+/// `KeQueryPriorityThread`: return the current scheduling priority of `thread`
+/// (imported by `dxgmms1.sys` and `dxgmms2.sys`).
+///
+/// # Safety
+/// `thread` is a live `KTHREAD`/`ETHREAD`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeQueryPriorityThread(thread: *mut core::ffi::c_void) -> i32 {
+    if thread.is_null() {
+        return 8;
+    }
+    // SAFETY: per the contract; `layout::PRIORITY` is `KTHREAD.Priority` (i8).
+    i32::from(unsafe {
+        thread
+            .cast::<u8>()
+            .add(layout::PRIORITY)
+            .cast::<i8>()
+            .read_volatile()
+    })
 }
 
 /// `KeSetActualBasePriorityThread`: set a thread's base and current priority,

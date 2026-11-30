@@ -145,7 +145,13 @@ pub unsafe extern "C" fn NtCreateFile(
             }
             result.status
         }
-        Err(status) => status,
+        Err(status) => {
+            if crate::kd::trace_miss() {
+                let s = alloc::string::String::from_utf16_lossy(&name);
+                kprintln!("file-miss: NtCreateFile({s:?}) -> {status:#x}");
+            }
+            status
+        }
     }
 }
 

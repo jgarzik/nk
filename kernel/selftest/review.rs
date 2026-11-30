@@ -38,6 +38,11 @@ pub static GROUP: Group = Group {
         "fsrtl.ecp.quota-flag",
         "io.cancel-file-open",
         "se.access-from-state.empty-sid",
+        "ob.signal-wait.full-sem",
+        "ob.auth.access-and-assign",
+        "se.filter-token",
+        "mm.session.arch-capability",
+        "rtl.atom.win32-callout",
     ],
     run,
     manual: false,
@@ -811,6 +816,11 @@ fn run(r: &mut Report, _: &BootInfo) {
         "se.access-from-state.empty-sid",
         access_from_state_empty_sid,
     );
+    r.check("ob.signal-wait.full-sem", signal_wait_full_sem);
+    r.check("ob.auth.access-and-assign", ob_auth_access_and_assign);
+    r.check("se.filter-token", se_filter_token);
+    r.check("mm.session.arch-capability", mm_session_arch_capability);
+    r.check("rtl.atom.win32-callout", rtl_atom_win32_callout);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -1563,6 +1573,421 @@ fn access_from_state_empty_sid() -> Result<(), &'static str> {
         );
         if ok2 != 0 || status != STATUS_ACCESS_DENIED {
             return Err("RestrictedSidHash was ignored by SeAccessCheckFromState");
+        }
+    }
+    Ok(())
+}
+
+/// `NtSignalAndWaitForSingleObject` on an already-full semaphore must return
+/// `STATUS_SEMAPHORE_LIMIT_EXCEEDED` instead of bugchecking via
+/// `KeReleaseSemaphore`.
+fn signal_wait_full_sem() -> Result<(), &'static str> {
+    use crate::ob::event::{NtCreateEvent, NtCreateSemaphore, NtSignalAndWaitForSingleObject};
+    use crate::svc::zw::ZwClose;
+    use nk_ntabi::status::{STATUS_SEMAPHORE_LIMIT_EXCEEDED, STATUS_SUCCESS};
+
+    let mut sem: *mut c_void = core::ptr::null_mut();
+    let mut ev: *mut c_void = core::ptr::null_mut();
+    let timeout: i64 = 0;
+    // SAFETY: stack-owned output handles and timeout.
+    unsafe {
+        if NtCreateSemaphore(&raw mut sem, 0x001F_0003, core::ptr::null(), 1, 1) != STATUS_SUCCESS {
+            return Err("NtCreateSemaphore failed");
+        }
+        if NtCreateEvent(&raw mut ev, 0x001F_0003, core::ptr::null(), 0, 1) != STATUS_SUCCESS {
+            let _ = ZwClose(sem);
+            return Err("NtCreateEvent failed");
+        }
+        let st = NtSignalAndWaitForSingleObject(sem, ev, 0, &raw const timeout);
+        let _ = ZwClose(ev);
+        let _ = ZwClose(sem);
+        if st != STATUS_SEMAPHORE_LIMIT_EXCEEDED {
+            return Err(
+                "NtSignalAndWaitForSingleObject on full semaphore did not return STATUS_SEMAPHORE_LIMIT_EXCEEDED",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `ObAssignSecurity`, `ObCheckObjectAccess`, and `ObCheckCreateObjectAccess`
+/// must enforce real security descriptors (including parent inheritance)
+/// instead of unconditionally succeeding.
+fn ob_auth_access_and_assign() -> Result<(), &'static str> {
+    use crate::ob::object::{
+        EVENT_TYPE, ObAssignSecurity, ObCheckCreateObjectAccess, ObCheckObjectAccess,
+    };
+    use crate::se::sid::RtlCreateAcl;
+    use crate::se::{
+        RtlAddAccessAllowedAce, RtlCreateSecurityDescriptor, RtlSetDaclSecurityDescriptor,
+        RtlSetOwnerSecurityDescriptor,
+    };
+    use nk_ntabi::io::USER_MODE;
+    use nk_ntabi::ob::GENERIC_MAPPING;
+    use nk_ntabi::se::{ACCESS_STATE, AUX_ACCESS_DATA, SECURITY_DESCRIPTOR};
+    use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
+    use nk_se::token::{ANONYMOUS_LOGON, LOCAL_SYSTEM, SidAndAttributes, Token, TokenType};
+
+    const READ_RIGHT: u32 = 0x0001;
+    let mapping = GENERIC_MAPPING {
+        GenericRead: READ_RIGHT,
+        GenericWrite: 0x0002,
+        GenericExecute: 0x0004,
+        GenericAll: 0x0007,
+    };
+
+    // Build a SYSTEM-only security descriptor.
+    // SAFETY: `SECURITY_DESCRIPTOR` is all-zeros valid before init.
+    let mut sd = unsafe { core::mem::zeroed::<SECURITY_DESCRIPTOR>() };
+    let mut acl = [0u8; 128];
+    let mut sys_sid = LOCAL_SYSTEM;
+    let Some(obj) = crate::ob::object::create(&EVENT_TYPE, size_of::<KEVENT>()) else {
+        return Err("failed to allocate test object");
+    };
+    let Some(child) = crate::ob::object::create(&EVENT_TYPE, size_of::<KEVENT>()) else {
+        // SAFETY: creator's sole reference.
+        unsafe { ObfDereferenceObject(obj.cast()) };
+        return Err("failed to allocate child object");
+    };
+
+    let anon_tok = Token {
+        user: SidAndAttributes {
+            sid: ANONYMOUS_LOGON.to_vec(),
+            attributes: 0,
+        },
+        groups: alloc::vec::Vec::new(),
+        privileges: alloc::vec::Vec::new(),
+        owner: ANONYMOUS_LOGON.to_vec(),
+        primary_group: ANONYMOUS_LOGON.to_vec(),
+        default_dacl: None,
+        token_type: TokenType::Primary,
+        impersonation_level: 0,
+        token_id: 0,
+        authentication_id: 0x3E6,
+        modified_id: 0,
+        expiration_time: i64::MAX,
+        session_id: 0,
+        dynamic_charged: 0,
+        dynamic_available: 0,
+    };
+    let Some(anon_body) = crate::se::token::create(anon_tok) else {
+        // SAFETY: creator references.
+        unsafe {
+            ObfDereferenceObject(child.cast());
+            ObfDereferenceObject(obj.cast());
+        }
+        return Err("failed to create anonymous token");
+    };
+
+    let res: Result<(), &'static str> = (|| {
+        // SAFETY: stack SDs and live test objects.
+        unsafe {
+            let sd_ptr = (&raw mut sd).cast::<c_void>();
+            if RtlCreateSecurityDescriptor(&raw mut sd, 1) != STATUS_SUCCESS
+                || RtlCreateAcl(acl.as_mut_ptr().cast(), acl.len() as u32, 2) != STATUS_SUCCESS
+                || RtlAddAccessAllowedAce(
+                    acl.as_mut_ptr(),
+                    2,
+                    READ_RIGHT,
+                    sys_sid.as_mut_ptr().cast(),
+                ) != STATUS_SUCCESS
+                || RtlSetOwnerSecurityDescriptor(&raw mut sd, sys_sid.as_mut_ptr().cast(), 0)
+                    != STATUS_SUCCESS
+                || RtlSetDaclSecurityDescriptor(&raw mut sd, 1, acl.as_mut_ptr().cast(), 0)
+                    != STATUS_SUCCESS
+            {
+                return Err("failed to build SYSTEM-only SD");
+            }
+
+            // 1. `ObAssignSecurity` with explicit SD stores a descriptor on `obj`.
+            let mut state = core::mem::zeroed::<ACCESS_STATE>();
+            let mut aux = core::mem::zeroed::<AUX_ACCESS_DATA>();
+            if crate::se::token::SeCreateAccessState(
+                &raw mut state,
+                &raw mut aux,
+                READ_RIGHT,
+                &raw const mapping,
+            ) != STATUS_SUCCESS
+            {
+                return Err("SeCreateAccessState failed");
+            }
+            let assign_st = ObAssignSecurity(
+                (&raw mut state).cast(),
+                core::ptr::null_mut(),
+                obj.cast(),
+                (&raw const EVENT_TYPE).cast(),
+            );
+            // Assigning with explicit SD via `SecurityDescriptor` on `state`.
+            state.SecurityDescriptor = sd_ptr;
+            let assign_st2 = ObAssignSecurity(
+                (&raw mut state).cast(),
+                core::ptr::null_mut(),
+                obj.cast(),
+                (&raw const EVENT_TYPE).cast(),
+            );
+            // Inheriting from parent SD when `state.SecurityDescriptor` is null.
+            state.SecurityDescriptor = core::ptr::null_mut();
+            let inherit_st = ObAssignSecurity(
+                (&raw mut state).cast(),
+                sd_ptr,
+                child.cast(),
+                (&raw const EVENT_TYPE).cast(),
+            );
+            if assign_st != STATUS_SUCCESS
+                || assign_st2 != STATUS_SUCCESS
+                || inherit_st != STATUS_SUCCESS
+            {
+                crate::se::token::SeDeleteAccessState(&raw mut state);
+                return Err("ObAssignSecurity failed");
+            }
+            let obj_sd = crate::ob::security::reference(obj);
+            let child_sd = crate::ob::security::reference(child);
+            let has_both = !obj_sd.is_null() && !child_sd.is_null();
+            if !obj_sd.is_null() {
+                crate::ob::security::release(obj_sd);
+            }
+            if !child_sd.is_null() {
+                crate::ob::security::release(child_sd);
+            }
+            if !has_both {
+                crate::se::token::SeDeleteAccessState(&raw mut state);
+                return Err("ObAssignSecurity did not store/inherit descriptor");
+            }
+
+            // 2. SYSTEM subject is allowed on `obj` and `child`.
+            let mut status = 0i32;
+            let sys_ok = ObCheckObjectAccess(
+                obj.cast(),
+                (&raw mut state).cast(),
+                0,
+                USER_MODE,
+                &raw mut status,
+            );
+            let sys_create = ObCheckCreateObjectAccess(
+                child.cast(),
+                READ_RIGHT,
+                (&raw mut state).cast(),
+                core::ptr::null_mut(),
+                0,
+                USER_MODE,
+                &raw mut status,
+            );
+            if sys_ok == 0 || sys_create == 0 {
+                crate::se::token::SeDeleteAccessState(&raw mut state);
+                return Err("SYSTEM subject was denied by ObCheck*ObjectAccess");
+            }
+
+            // 3. Swap subject's primary token to ANONYMOUS_LOGON: both checks must deny!
+            let orig_tok = state.SubjectSecurityContext.PrimaryToken;
+            state.SubjectSecurityContext.PrimaryToken = anon_body.cast();
+            state.RemainingDesiredAccess = READ_RIGHT;
+            state.PreviouslyGrantedAccess = 0;
+            status = 0;
+            let anon_ok = ObCheckObjectAccess(
+                obj.cast(),
+                (&raw mut state).cast(),
+                0,
+                USER_MODE,
+                &raw mut status,
+            );
+            let anon_st = status;
+            status = 0;
+            let anon_create = ObCheckCreateObjectAccess(
+                child.cast(),
+                READ_RIGHT,
+                (&raw mut state).cast(),
+                core::ptr::null_mut(),
+                0,
+                USER_MODE,
+                &raw mut status,
+            );
+            let anon_create_st = status;
+            state.SubjectSecurityContext.PrimaryToken = orig_tok;
+            crate::se::token::SeDeleteAccessState(&raw mut state);
+
+            if anon_ok != 0 || anon_st != STATUS_ACCESS_DENIED {
+                return Err("ObCheckObjectAccess allowed ANONYMOUS on SYSTEM-only object");
+            }
+            if anon_create != 0 || anon_create_st != STATUS_ACCESS_DENIED {
+                return Err("ObCheckCreateObjectAccess allowed ANONYMOUS on inherited SD");
+            }
+            Ok(())
+        }
+    })();
+
+    // SAFETY: release all creator references.
+    unsafe {
+        ObfDereferenceObject(anon_body.cast());
+        ObfDereferenceObject(child.cast());
+        ObfDereferenceObject(obj.cast());
+    }
+    res
+}
+
+/// `NtFilterToken` must actually filter privileges (`DISABLE_MAX_PRIVILEGE`)
+/// and fail closed on unsupported flags (`WRITE_RESTRICTED`), and
+/// `NtSetCachedSigningLevel` must not fake success.
+fn se_filter_token() -> Result<(), &'static str> {
+    use crate::se::zwtoken::{NtFilterToken, NtSetCachedSigningLevel};
+    use crate::svc::zw::ZwClose;
+    use nk_ntabi::status::{STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, STATUS_SUCCESS};
+
+    const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
+    const WRITE_RESTRICTED: u32 = 0x8;
+    let cur_token = (-4isize) as *mut c_void;
+    let mut filtered: *mut c_void = core::ptr::null_mut();
+    // SAFETY: kernel-mode call with valid local handle output.
+    unsafe {
+        let st_unsup = NtFilterToken(
+            cur_token,
+            WRITE_RESTRICTED,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut filtered,
+        );
+        if st_unsup != STATUS_NOT_IMPLEMENTED {
+            if !filtered.is_null() {
+                let _ = ZwClose(filtered);
+            }
+            return Err("NtFilterToken silently accepted WRITE_RESTRICTED");
+        }
+        let st = NtFilterToken(
+            cur_token,
+            DISABLE_MAX_PRIVILEGE,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &raw mut filtered,
+        );
+        if st != STATUS_SUCCESS || filtered.is_null() {
+            return Err("NtFilterToken(DISABLE_MAX_PRIVILEGE) failed");
+        }
+        let mut obj: *mut c_void = core::ptr::null_mut();
+        let ref_st = ObReferenceObjectByHandle(
+            filtered,
+            0,
+            (&raw const crate::ob::object::TOKEN_TYPE).cast(),
+            KERNEL_MODE,
+            &raw mut obj,
+            core::ptr::null_mut(),
+        );
+        let _ = ZwClose(filtered);
+        if ref_st != STATUS_SUCCESS || obj.is_null() {
+            return Err("failed to reference filtered token");
+        }
+        let tok = crate::se::token::of(obj.cast());
+        let priv_ok = tok.privileges.len() <= 1 && tok.privileges.iter().all(|p| p.luid == 23);
+        ObfDereferenceObject(obj);
+        if !priv_ok {
+            return Err("NtFilterToken(DISABLE_MAX_PRIVILEGE) did not strip privileges");
+        }
+        if NtSetCachedSigningLevel(0, 8, core::ptr::null_mut(), 0, core::ptr::null_mut())
+            != STATUS_NOT_SUPPORTED
+        {
+            return Err("NtSetCachedSigningLevel faked success");
+        }
+    }
+    Ok(())
+}
+
+/// Session-space mapping must fail closed with `STATUS_NOT_SUPPORTED` on
+/// architectures without session page-table support (arm64).
+fn mm_session_arch_capability() -> Result<(), &'static str> {
+    use nk_ntabi::status::STATUS_NOT_SUPPORTED;
+    if !crate::arch::session_space_supported() {
+        let mut base: *mut c_void = core::ptr::null_mut();
+        let mut size: usize = 0x1000;
+        // SAFETY: probing arch-capability rejection before any dereference.
+        let st = unsafe {
+            crate::mm::session::MmMapViewInSessionSpace(
+                core::ptr::null_mut(),
+                &raw mut base,
+                &raw mut size,
+            )
+        };
+        if st != STATUS_NOT_SUPPORTED || !base.is_null() {
+            return Err("MmMapViewInSessionSpace did not reject unsupported architecture");
+        }
+    }
+    Ok(())
+}
+
+static TEST_ATOM_TABLE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Test Win32 callout returning `TEST_ATOM_TABLE` for callout 2.
+///
+/// # Safety
+/// Matches [`crate::ps::win32::Win32CalloutFn`].
+unsafe extern "C" fn test_atom_callout(
+    _ctx: *mut c_void,
+    callout_type: u32,
+    params: *mut c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    if callout_type == crate::ps::win32::CALLOUT_GLOBAL_ATOM_TABLE && !params.is_null() {
+        // SAFETY: callout 2 passes `*mut *mut c_void`.
+        unsafe {
+            params
+                .cast::<*mut c_void>()
+                .write_unaligned(TEST_ATOM_TABLE.load(Ordering::Acquire));
+        }
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `NtAddAtomEx` / `NtFindAtom` must route through Win32k callout 2
+/// (`CALLOUT_GLOBAL_ATOM_TABLE`) when registered, isolating atoms from the
+/// fallback global table.
+fn rtl_atom_win32_callout() -> Result<(), &'static str> {
+    use crate::rtl::atom::{
+        NtAddAtomEx, NtDeleteAtom, NtFindAtom, RtlCreateAtomTable, RtlDestroyAtomTable,
+        RtlLookupAtomInAtomTable,
+    };
+    use nk_ntabi::status::{STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS};
+
+    let mut table: *mut c_void = core::ptr::null_mut();
+    let name: [u16; 10] = [
+        u16::from(b'N'),
+        u16::from(b'k'),
+        u16::from(b'W'),
+        u16::from(b'3'),
+        u16::from(b'2'),
+        u16::from(b'A'),
+        u16::from(b't'),
+        u16::from(b'o'),
+        u16::from(b'm'),
+        0,
+    ];
+    let byte_len = 9 * 2;
+    // SAFETY: local table handle and NUL-terminated UTF-16 atom name.
+    unsafe {
+        if RtlCreateAtomTable(37, &raw mut table) != STATUS_SUCCESS || table.is_null() {
+            return Err("RtlCreateAtomTable failed");
+        }
+        TEST_ATOM_TABLE.store(table, Ordering::Release);
+        crate::ps::win32::PsEstablishWin32Callouts(test_atom_callout as *const c_void);
+
+        let mut atom: u16 = 0;
+        let add_st = NtAddAtomEx(name.as_ptr(), byte_len, &raw mut atom, 0);
+        let mut found_in_table: u16 = 0;
+        let tbl_st = RtlLookupAtomInAtomTable(table, name.as_ptr(), &raw mut found_in_table);
+
+        // Clear callout: the fallback table must NOT contain the atom.
+        crate::ps::win32::clear_for_test();
+        TEST_ATOM_TABLE.store(core::ptr::null_mut(), Ordering::Release);
+        let mut fallback_atom: u16 = 0;
+        let fb_st = NtFindAtom(name.as_ptr(), byte_len, &raw mut fallback_atom);
+
+        // Clean up atom inside `table` and destroy `table`.
+        let _ = crate::rtl::atom::RtlDeleteAtomFromAtomTable(table, atom);
+        let _ = NtDeleteAtom(0);
+        let _ = RtlDestroyAtomTable(table);
+
+        if add_st != STATUS_SUCCESS || tbl_st != STATUS_SUCCESS || found_in_table != atom {
+            return Err("NtAddAtomEx did not route to Win32k callout 2 atom table");
+        }
+        if fb_st != STATUS_OBJECT_NAME_NOT_FOUND {
+            return Err("atom leaked into fallback global atom table");
         }
     }
     Ok(())

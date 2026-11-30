@@ -114,6 +114,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ps::process::PsGetWin32KFilterSet),
     export!(Implemented, ps::process::PsIsWin32KFilterEnabled),
     export!(Implemented, ps::process::PsIsWin32KFilterEnabledForProcess),
+    export!(Implemented, ps::process::PsIsProcessCommitRelinquished),
     export!(Implemented, ps::process::PsIsWin32KFilterAuditEnabled),
     export!(
         Implemented,

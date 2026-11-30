@@ -331,6 +331,56 @@ pub extern "C" fn ExSetTimerResolution(_desired_time: u32, _set_resolution: u8) 
     TIME_INCREMENT as u32
 }
 
+/// `NtQueryTimerResolution`: return maximum, minimum, and current timer
+/// resolution in 100 ns units (imported by `combase.dll`, `kernel32.dll`).
+///
+/// # Safety
+/// Output pointers must satisfy `PreviousMode`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn NtQueryTimerResolution(
+    maximum_time: *mut u32,
+    minimum_time: *mut u32,
+    current_time: *mut u32,
+) -> nk_ntabi::status::NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    let res = TIME_INCREMENT as u32;
+    for ptr in [maximum_time, minimum_time, current_time] {
+        if ptr.is_null() {
+            return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
+        }
+        // SAFETY: per the contract; `capture::write` probes user pointers.
+        if let Err(st) = unsafe { crate::svc::capture::write(ptr, res, mode) } {
+            return st;
+        }
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// `NtSetTimerResolution`: request a timer resolution and report the active
+/// resolution in 100 ns units (imported by `kernel32.dll`).
+///
+/// # Safety
+/// `current_time` must satisfy `PreviousMode`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn NtSetTimerResolution(
+    _desired_time: u32,
+    _set_resolution: u8,
+    current_time: *mut u32,
+) -> nk_ntabi::status::NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if current_time.is_null() {
+        return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
+    }
+    let res = {
+        // SAFETY: per the contract; `capture::write` probes user pointers.
+        unsafe { crate::svc::capture::write(current_time, TIME_INCREMENT as u32, mode) }
+    };
+    if let Err(st) = res {
+        return st;
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
 /// `ExGetCurrentProcessorCounts` (exported, undocumented): report idle ticks,
 /// kernel+user ticks, and processor index for the current CPU.
 ///

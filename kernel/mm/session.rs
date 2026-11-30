@@ -27,6 +27,57 @@ use nk_ntabi::status::*;
 pub const SESSION_VIEW_BASE: u64 = 0xFFFF_F900_0000_0000;
 /// End of per-session mapped views (256 GiB).
 pub const SESSION_VIEW_END: u64 = 0xFFFF_F940_0000_0000;
+/// Base of per-session loaded driver images (`win32k*.sys`, `cdd.dll`),
+/// occupying the upper 256 GiB of PML4 slot 498 so every session maps each
+/// session driver at the exact same virtual address with private writable
+/// `.data`/`.bss` frames.
+pub const SESSION_IMAGE_BASE: u64 = 0xFFFF_F940_0000_0000;
+/// End of per-session loaded driver images (top of PML4 slot 498).
+pub const SESSION_IMAGE_END: u64 = 0xFFFF_F980_0000_0000;
+
+/// Global VA allocator for per-session driver images (every session maps the
+/// same driver at the same VA inside its own `Session::pdpt`).
+static SESSION_IMAGE_VA: PushLock<Space> =
+    PushLock::new(Space::new(SESSION_IMAGE_BASE, SESSION_IMAGE_END));
+
+/// Reserve `pages` contiguous 4 KiB pages of session-image VA space.
+pub fn alloc_session_image_va(pages: usize) -> Option<u64> {
+    if !arch::session_space_supported() {
+        return None;
+    }
+    SESSION_IMAGE_VA.lock().take(pages, PAGE_SIZE as u64)
+}
+
+/// Release a previously reserved session-image VA range.
+pub fn free_session_image_va(base: u64, pages: usize) {
+    SESSION_IMAGE_VA.lock().give_back(base, pages);
+}
+
+/// Map one 4 KiB session-image page (`va -> pa`, non-global) into `pdpt`.
+pub fn map_session_image_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
+    if !arch::session_space_supported() {
+        return Err(MapError::NoMemory);
+    }
+    map_session_page(pdpt, va, pa, prot)
+}
+
+/// Unmap `pages` 4 KiB session-image pages starting at `base` from `pdpt`.
+pub fn unmap_session_image_range(pdpt: u64, base: u64, pages: usize) {
+    for i in 0..pages {
+        let va = base + (i * PAGE_SIZE) as u64;
+        unmap_session_page(pdpt, va);
+    }
+    if pages > 0 {
+        arch::flush_tlb_range(base, pages);
+    }
+}
+
+/// Flush TLB entries across CPUs for a newly mapped session-image range.
+pub fn flush_session_image_range(base: u64, pages: usize) {
+    if pages > 0 {
+        arch::flush_tlb_range(base, pages);
+    }
+}
 
 /// One active view mapped in a session's address space.
 struct SessionView {
@@ -136,11 +187,18 @@ pub fn is_session_va(va: u64) -> bool {
     (SESSION_VIEW_BASE..SESSION_VIEW_END).contains(&va)
 }
 
+/// Whether `va` lies anywhere inside per-session kernel address space
+/// (mapped views or per-session driver images).
+#[inline]
+pub fn is_session_address(va: u64) -> bool {
+    (SESSION_VIEW_BASE..SESSION_IMAGE_END).contains(&va)
+}
+
 /// Resolve a kernel-mode page fault inside per-session space when the
 /// underlying section page has already been committed (e.g. via a user-mode
 /// `NtAllocateVirtualMemory(MEM_COMMIT)` on a shared `SEC_RESERVE` section).
 pub fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
-    if user_mode || !is_session_va(va) {
+    if !arch::session_space_supported() || user_mode || !is_session_va(va) {
         return None;
     }
     let sess = crate::ps::session::current_session();
@@ -181,6 +239,9 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
     section_offset: *mut i64,
     _flags: u64,
 ) -> NTSTATUS {
+    if !arch::session_space_supported() {
+        return STATUS_NOT_SUPPORTED;
+    }
     if section.is_null() || mapped_base.is_null() || view_size.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -297,6 +358,9 @@ pub unsafe extern "C" fn MmMapViewInSessionSpace(
 /// [`MmUnmapViewInSessionSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmunmapviewinsessionspace):
 /// unmap a view previously mapped in the current process's session space.
 pub extern "C" fn MmUnmapViewInSessionSpace(mapped_base: *mut c_void) -> NTSTATUS {
+    if !arch::session_space_supported() {
+        return STATUS_NOT_SUPPORTED;
+    }
     let sess = crate::ps::session::current_session();
     if sess.is_null() {
         return STATUS_NOT_MAPPED_VIEW;
@@ -311,12 +375,16 @@ pub extern "C" fn MmUnmapViewInSessionSpace(mapped_base: *mut c_void) -> NTSTATU
             return STATUS_NOT_MAPPED_VIEW;
         };
         let entry = views.mappings.swap_remove(pos);
+        let mut any_committed = false;
         for i in 0..entry.pages {
             if entry.committed[i] {
                 let va = entry.base + (i * PAGE_SIZE) as u64;
                 unmap_session_page(pdpt, va);
-                arch::flush_tlb_page(va);
+                any_committed = true;
             }
+        }
+        if any_committed {
+            arch::flush_tlb_range(entry.base, entry.pages);
         }
         views.va.give_back(entry.base, entry.pages);
         entry
@@ -325,10 +393,13 @@ pub extern "C" fn MmUnmapViewInSessionSpace(mapped_base: *mut c_void) -> NTSTATU
     STATUS_SUCCESS
 }
 
-/// [`MmCommitSessionMappedView`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmcommitsessionmappedview):
+/// [`MmCommitSessionMappedView`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-wdm-mmcommitsessionmappedview):
 /// commit backing frames for `[address, address + view_size)` inside a session
 /// view (commonly used for `SEC_RESERVE` desktop heaps).
 pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usize) -> NTSTATUS {
+    if !arch::session_space_supported() {
+        return STATUS_NOT_SUPPORTED;
+    }
     if address.is_null() || view_size == 0 {
         return STATUS_INVALID_PARAMETER;
     }

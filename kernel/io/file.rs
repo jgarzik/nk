@@ -1092,7 +1092,14 @@ pub unsafe extern "C" fn IoGetDeviceObjectPointer(
     };
     let handle = match open(&request) {
         Ok((handle, _)) => handle,
-        Err(status) => return status,
+        Err(status) => {
+            if crate::kd::trace_miss() {
+                crate::kd::print(format_args!(
+                    "dev-miss: IoGetDeviceObjectPointer(\"{name}\") -> {status:#x}\n"
+                ));
+            }
+            return status;
+        }
     };
     let Ok(file) = file_of(handle) else {
         crate::kd::bugcheck(format_args!(

@@ -556,6 +556,21 @@ pub unsafe extern "C" fn MmBuildMdlForNonPagedPool(mdl: *mut MDL) {
 /// to do for: memory is always zeroed, there is one node, nothing waits.
 const MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS: u32 = 0x20;
 
+/// `MmAllocatePagesForMdl`: legacy wrapper around [`MmAllocatePagesForMdlEx`]
+/// with `MmCached` and `flags = 0` (imported by `dxgmms1.sys` / `dxgmms2.sys`).
+///
+/// # Safety
+/// As [`MmAllocatePagesForMdlEx`].
+pub unsafe extern "C" fn MmAllocatePagesForMdl(
+    low_address: i64,
+    high_address: i64,
+    skip_bytes: i64,
+    total_bytes: usize,
+) -> *mut MDL {
+    // SAFETY: per the contract.
+    unsafe { MmAllocatePagesForMdlEx(low_address, high_address, skip_bytes, total_bytes, 1, 0) }
+}
+
 /// [`MmAllocatePagesForMdlEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatepagesformdlex):
 /// allocate zeroed physical pages in a range of physical addresses,
 /// mapped nowhere, and an MDL describing them. With a `skip_bytes`, the

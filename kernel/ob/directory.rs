@@ -47,6 +47,22 @@ pub(super) unsafe fn is(body: *mut u8, ty: &'static object::ObjectType) -> bool 
 /// the ledger's "partial" stands for: `OBJ_EXCLUSIVE` is refused with
 /// `STATUS_NOT_IMPLEMENTED`. A security descriptor in the attributes
 /// is not looked at: nothing checks access to an object.
+/// `NtCreateDirectoryObjectEx`: create a directory object (optional shadow
+/// directory ignored on NK; delegates to [`NtCreateDirectoryObject`]).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtCreateDirectoryObjectEx(
+    directory_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    _shadow_directory_handle: *mut c_void,
+    _flags: u32,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { NtCreateDirectoryObject(directory_handle, desired_access, object_attributes) }
+}
+
 ///
 /// # Safety
 /// `directory_handle` is writable; `object_attributes` is null or
@@ -296,8 +312,7 @@ pub unsafe extern "C" fn NtOpenDirectoryObject(
         Ok(res) => res,
         Err(st) => return st,
     };
-    let kernel_handle =
-        !crate::svc::capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `found` keeps the directory alive while opening the handle.
     let h = match unsafe {
         handle::open_with(
@@ -361,8 +376,7 @@ pub unsafe extern "C" fn NtOpenSymbolicLinkObject(
         Ok(res) => res,
         Err(st) => return st,
     };
-    let kernel_handle =
-        !crate::svc::capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `found` keeps the symbolic link alive while opening the handle.
     let h = match unsafe {
         handle::open_with(
@@ -637,8 +651,7 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
         Err(st) => return st,
     };
     drop(start);
-    let kernel_handle =
-        !crate::svc::capture::is_user(mode) || (oa.attributes & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `body` carries the caller reference from `create_link`.
     unsafe {
         let opened = handle::open_with(

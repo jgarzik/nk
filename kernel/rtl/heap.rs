@@ -80,15 +80,32 @@ struct KernelHeap {
     backing: PushLock<HeapBacking>,
 }
 
-/// Registry mapping region-backed heap handles (which equal `heap_base`,
-/// matching Windows' `_HEAP` header placement) to their out-of-band
-/// [`KernelHeap`] metadata.
-static REGION_HEAPS: PushLock<Vec<(usize, usize)>> = PushLock::new(Vec::new());
+/// Registry mapping `(session_key, heap_base)` for region-backed heap handles
+/// (which equal `heap_base`, matching Windows' `_HEAP` header placement) to
+/// their out-of-band [`KernelHeap`] metadata. Heaps inside session space are
+/// keyed by the current session ID so distinct sessions sharing identical
+/// session virtual bases never collide.
+static REGION_HEAPS: PushLock<Vec<(Option<u32>, usize, usize)>> = PushLock::new(Vec::new());
+
+fn heap_session_key(addr: usize) -> Option<u32> {
+    if crate::mm::session::is_session_address(addr as u64) {
+        let sess = crate::ps::session::current_session();
+        if !sess.is_null() {
+            // SAFETY: `sess` is a permanent `Session` record.
+            return Some(unsafe { crate::ps::session::id_of(sess.cast()) });
+        }
+    }
+    None
+}
 
 fn lookup_heap(heap_handle: *mut c_void) -> *const KernelHeap {
     let addr = heap_handle.addr();
+    let key = heap_session_key(addr);
     let table = REGION_HEAPS.read();
-    if let Some(&(_, meta)) = table.iter().find(|&&(base, _)| base == addr) {
+    if let Some(&(_, _, meta)) = table
+        .iter()
+        .find(|&&(sid, base, _)| sid == key && base == addr)
+    {
         return core::ptr::with_exposed_provenance(meta);
     }
     heap_handle.cast::<KernelHeap>()
@@ -165,8 +182,9 @@ pub unsafe extern "C" fn RtlCreateHeap(
     });
     let raw = Box::into_raw(heap);
     if !heap_base.is_null() {
+        let key = heap_session_key(heap_base.addr());
         let mut table = REGION_HEAPS.lock();
-        table.push((heap_base.addr(), raw.expose_provenance()));
+        table.push((key, heap_base.addr(), raw.expose_provenance()));
         return heap_base;
     }
     raw.cast::<c_void>()
@@ -353,12 +371,13 @@ pub unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut c_void
         return core::ptr::null_mut();
     }
     let meta = {
+        let key = heap_session_key(heap_handle.addr());
         let mut table = REGION_HEAPS.lock();
         if let Some(pos) = table
             .iter()
-            .position(|&(base, _)| base == heap_handle.addr())
+            .position(|&(sid, base, _)| sid == key && base == heap_handle.addr())
         {
-            let (_, m) = table.swap_remove(pos);
+            let (_, _, m) = table.swap_remove(pos);
             core::ptr::with_exposed_provenance_mut::<KernelHeap>(m)
         } else {
             heap_handle.cast::<KernelHeap>()

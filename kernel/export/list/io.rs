@@ -56,6 +56,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, io::irp::PoCallDriver),
     export!(Implemented, io::irp::PoStartNextPowerIrp),
     export!(Partial, io::mdl::MmMapLockedPagesSpecifyCache),
+    export!(Partial, io::mdl::MmAllocatePagesForMdl),
     export!(Partial, io::mdl::MmAllocatePagesForMdlEx),
     export!(Implemented, io::mdl::MmBuildMdlForNonPagedPool),
     export!(Implemented, io::mdl::MmFreePagesFromMdl),

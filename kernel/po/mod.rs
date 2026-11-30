@@ -308,20 +308,23 @@ pub unsafe extern "C" fn NtPowerInformation(
             }
             STATUS_SUCCESS
         }
-        // Win32k / display session power levels (`LastWakeTime` = 15,
-        // `SessionPowerInit` = 63, `SessionDisplayState` = 42,
+        // Win32k / display / winlogon session power levels (`LastWakeTime` = 15,
+        // `SessionLockState` = 28, `SessionDisplayState` = 42,
         // `UserPresence` = 47, `MonitorRequestReason` = 61/71,
-        // `PowerRequestAction`/`ScreenOff`/session notifications = 29, 36, 53, 62, 75, 76):
+        // `SessionPowerInit` = 63, `SystemHiberbootState` = 64,
+        // `PlatformRole`/`WakeTimerList` = 65, `SystemPowerStateNotifyHandler` = 79,
+        // `PowerRequestAction`/`ScreenOff`/session notifications = 29, 36, 53, 62, 75, 76, 81):
         // NK keeps the display powered on in S0; accept notifications and zero any output.
-        15 | 29 | 36 | 42 | 47 | 53 | 61 | 62 | 63 | 71 | 75 | 76 => {
+        15 | 28 | 29 | 36 | 42 | 47 | 53 | 61 | 62 | 63 | 64 | 65 | 71 | 75 | 76 | 79 | 81 => {
             if !output.is_null() && output_length > 0 {
                 // SAFETY: `output` is writable for `output_length` bytes.
                 unsafe { output.cast::<u8>().write_bytes(0, output_length as usize) };
             }
             STATUS_SUCCESS
         }
-        // `MonitorCapabilities` (30) / `PowerSettingNotificationName` (31): not present.
-        30 | 31 => STATUS_NOT_SUPPORTED,
+        // `SystemReserveHiberFile` (8) / `MonitorCapabilities` (30) /
+        // `PowerSettingNotificationName` (31) / `PowerMonitorInvocation` (94, 95): not present.
+        8 | 30 | 31 | 94 | 95 => STATUS_NOT_SUPPORTED,
         INTERNAL => {
             if input_length < 8 {
                 return STATUS_INVALID_PARAMETER;
@@ -352,6 +355,16 @@ pub unsafe extern "C" fn NtPowerInformation(
                             request::drips_clear_device_flags(device, flags)
                         }
                     }
+                }
+                // Win32k / Winlogon session & display internal power notifications
+                // (reapply brightness 0x2, session power state 0x10..=0x1e):
+                // NK stays in S0 with display on; accept and zero any output buffer.
+                0x02 | 0x10..=0x1E => {
+                    if !output.is_null() && output_length > 0 {
+                        // SAFETY: `output` is writable for `output_length` bytes.
+                        unsafe { output.cast::<u8>().write_bytes(0, output_length as usize) };
+                    }
+                    STATUS_SUCCESS
                 }
                 INTERNAL_SLEEP_STUDY_ROUTINES
                 | 0x1F // PowerInternalBootStatGet

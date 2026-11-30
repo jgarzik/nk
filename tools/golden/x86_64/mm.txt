@@ -16,6 +16,7 @@ mm.mdl.nonpaged ok
 mm.mdl.pages ok
 mm.answers ok
 mm.probe-and-lock.read-only ok
+mm.session.arch-capability ok
 mm.section ok
 mm.section-view ok
 mm.section-read ok

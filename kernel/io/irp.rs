@@ -136,6 +136,11 @@ struct AsyncIrpEntry {
 }
 
 static ACTIVE_ASYNC_IRPS: SpinLock<Vec<AsyncIrpEntry>> = SpinLock::new(Rank::AsyncIrps, Vec::new());
+/// IRPs enrolled via `IoQueueThreadIrp`, stored as `(irp_addr, thread_addr)`.
+static THREAD_QUEUED_IRPS: SpinLock<Vec<(usize, usize)>> =
+    SpinLock::new(Rank::AsyncIrps, Vec::new());
+static THREAD_QUEUED_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 /// `Private.flags`: `room` has been set.
 const ROOM_KNOWN: usize = 1;
@@ -803,8 +808,9 @@ pub unsafe fn bind_current_thread(irp: *mut IRP) {
 }
 
 /// [`IoQueueThreadIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioqueuethreadirp):
-/// associate `irp` with the current thread so it participates in thread-owned
-/// IRP tracking.
+/// associate `irp` with its owning thread (binding to the current thread if
+/// unbound) and enroll it in per-thread IRP tracking so completion/free unlinks
+/// it and thread exit cancels any still-pending IRPs.
 ///
 /// # Safety
 /// `irp` is a live IRP allocated by `IoAllocateIrp` / `IoBuild*Request`.
@@ -817,6 +823,61 @@ pub unsafe extern "C" fn IoQueueThreadIrp(irp: *mut IRP) {
         if (*irp).Thread.is_null() {
             bind_current_thread(irp);
         }
+        let irp_addr = irp.expose_provenance();
+        let thread_addr = (*irp).Thread.expose_provenance();
+        let mut queued = THREAD_QUEUED_IRPS.lock();
+        if !queued.iter().any(|&(i, _)| i == irp_addr) {
+            queued.push((irp_addr, thread_addr));
+            THREAD_QUEUED_COUNT.store(queued.len(), Ordering::Release);
+        }
+    }
+}
+
+/// Remove `irp` from per-thread IRP tracking on completion or free.
+fn untrack_thread_irp(irp: *mut IRP) {
+    if THREAD_QUEUED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let addr = irp.addr();
+    let mut queued = THREAD_QUEUED_IRPS.lock();
+    if let Some(pos) = queued.iter().position(|&(i, _)| i == addr) {
+        queued.swap_remove(pos);
+        if queued.is_empty() {
+            queued.shrink_to_fit();
+        }
+        THREAD_QUEUED_COUNT.store(queued.len(), Ordering::Release);
+    }
+}
+
+/// Cancel all still-pending IRPs queued to `thread` via `IoQueueThreadIrp`.
+///
+/// # Safety
+/// `thread` is the exiting `ETHREAD`, called at `PASSIVE_LEVEL`.
+pub unsafe fn cancel_thread_irps(thread: *mut u8) {
+    if thread.is_null() || THREAD_QUEUED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let tid = thread.addr();
+    let mut targets = Vec::new();
+    {
+        let mut queued = THREAD_QUEUED_IRPS.lock();
+        let mut i = 0;
+        while i < queued.len() {
+            if queued[i].1 == tid {
+                let (irp_addr, _) = queued.swap_remove(i);
+                targets.push(core::ptr::with_exposed_provenance_mut::<IRP>(irp_addr));
+            } else {
+                i += 1;
+            }
+        }
+        if queued.is_empty() {
+            queued.shrink_to_fit();
+        }
+        THREAD_QUEUED_COUNT.store(queued.len(), Ordering::Release);
+    }
+    for irp in targets {
+        // SAFETY: `irp` was queued on this exiting thread and has not completed/freed.
+        unsafe { IoCancelIrp(irp) };
     }
 }
 
@@ -877,6 +938,7 @@ unsafe fn complete_request(irp: *mut IRP) {
         if async_tracked {
             untrack_async(irp);
         }
+        untrack_thread_irp(irp);
         let irp_thread = (*irp).Thread;
         // User-mode copy-out (buffered output and UserIosb) is only safe when
         // executing in the requesting process's address space. If the issuing
@@ -1141,6 +1203,7 @@ pub unsafe fn free(irp: *mut IRP) {
     // the check in `IofCompleteRequest`. The IRP's extension block, if
     // it has one, goes with it.
     unsafe {
+        untrack_thread_irp(irp);
         release_all_completion_ex(irp);
         super::irpext::freed(irp);
         (*irp).Type = 0;

@@ -260,4 +260,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, crate::svc::zw::ZwCreateTimer),
     export!(Implemented, crate::svc::zw::ZwCancelTimer),
     export!(Partial, crate::svc::zw::ZwSetTimer),
+    export!(Implemented, ex::sysinfo::ExIsProcessorFeaturePresent),
 ];

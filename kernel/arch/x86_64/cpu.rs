@@ -398,10 +398,12 @@ pub fn set_kernel_stack(base: u64, top: u64) {
 }
 
 /// Set the user-mode GS base (`IA32_KERNEL_GS_BASE`), swapped into `GS_BASE`
-/// by `swapgs` on return to Ring 3 (points to the user thread's `TEB`).
+/// by `swapgs` on return to Ring 3 (points to the user thread's `TEB`), and
+/// mirror it into `KPCR.Used_Self` (`gs:[0x30]`), which `win32k*.sys` reads
+/// via inlined `NtCurrentTeb()`.
 pub fn set_user_gs_base(base: u64) {
     // SAFETY: writing `IA32_KERNEL_GS_BASE` only affects the swapped-out GS
-    // base visible after `swapgs`.
+    // base visible after `swapgs`; `KPCR.Used_Self` is an aligned per-CPU u64.
     unsafe {
         core::arch::asm!(
             "wrmsr",
@@ -410,6 +412,9 @@ pub fn set_user_gs_base(base: u64) {
             in("edx") (base >> 32) as u32,
             options(nomem, nostack),
         );
+        if let Some(off) = PCR.used_self {
+            pcr().add(off).cast::<u64>().write(base);
+        }
     }
 }
 

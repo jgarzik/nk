@@ -12,6 +12,4 @@ trap_list!(
     FsRtlOplockFsctrl,
     FsRtlPostPagingFileStackOverflow,
     FsRtlPostStackOverflow,
-    FsRtlPrivateLock,
-    FsRtlProcessFileLock,
 );

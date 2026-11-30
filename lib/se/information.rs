@@ -46,10 +46,26 @@ pub const TOKEN_TYPE: u32 = 8;
 pub const TOKEN_IMPERSONATION_LEVEL: u32 = 9;
 pub const TOKEN_STATISTICS: u32 = 10;
 pub const TOKEN_SESSION_ID: u32 = 12;
+pub const TOKEN_SANDBOX_INERT: u32 = 14;
+pub const TOKEN_ORIGIN: u32 = 16;
+pub const TOKEN_ELEVATION_TYPE: u32 = 18;
+pub const TOKEN_ELEVATION: u32 = 20;
+pub const TOKEN_HAS_RESTRICTIONS: u32 = 21;
 pub const TOKEN_ACCESS_INFORMATION_CLASS: u32 = 22;
+pub const TOKEN_VIRTUALIZATION_ENABLED: u32 = 24;
 pub const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+pub const TOKEN_UI_ACCESS: u32 = 26;
+pub const TOKEN_MANDATORY_POLICY: u32 = 27;
 pub const TOKEN_IS_APP_CONTAINER: u32 = 29;
-pub const TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER: u32 = 42;
+pub const TOKEN_APP_CONTAINER_SID: u32 = 31;
+pub const TOKEN_APP_CONTAINER_NUMBER: u32 = 32;
+pub const TOKEN_IS_RESTRICTED: u32 = 40;
+pub const TOKEN_PROCESS_TRUST_LEVEL: u32 = 41;
+pub const TOKEN_PRIVATE_NAME_SPACE: u32 = 42;
+pub const TOKEN_BNO_ISOLATION: u32 = 44;
+pub const TOKEN_CHILD_PROCESS_FLAGS: u32 = 45;
+pub const TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER: u32 = 46;
+pub const TOKEN_IS_SANDBOXED: u32 = 47;
 
 /// An answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,11 +134,27 @@ pub fn token_information(token: &Token, class: u32, base: u64) -> Result<Informa
             block
         }
         TOKEN_SESSION_ID => return Ok(Information::Value(token.session_id)),
+        TOKEN_ORIGIN => 0u64.to_le_bytes().to_vec(),
+        TOKEN_ELEVATION_TYPE => return Ok(Information::Value(2)), // TokenElevationTypeFull
+        TOKEN_ELEVATION => return Ok(Information::Value(1)),      // TokenIsElevated = TRUE
         TOKEN_ACCESS_INFORMATION_CLASS => access_information(token, base),
         TOKEN_INTEGRITY_LEVEL => return Ok(Information::Value(token.integrity_level())),
-        TOKEN_IS_APP_CONTAINER | TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER => {
+        TOKEN_UI_ACCESS => return Ok(Information::Value(1)),
+        TOKEN_MANDATORY_POLICY => return Ok(Information::Value(1)), // NO_WRITE_UP
+        TOKEN_SANDBOX_INERT
+        | TOKEN_HAS_RESTRICTIONS
+        | TOKEN_VIRTUALIZATION_ENABLED
+        | TOKEN_IS_APP_CONTAINER
+        | TOKEN_APP_CONTAINER_NUMBER
+        | TOKEN_IS_RESTRICTED
+        | TOKEN_PRIVATE_NAME_SPACE
+        | TOKEN_CHILD_PROCESS_FLAGS
+        | TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER
+        | TOKEN_IS_SANDBOXED => {
             return Ok(Information::Value(0));
         }
+        TOKEN_APP_CONTAINER_SID | TOKEN_PROCESS_TRUST_LEVEL => pointed(base, None),
+        TOKEN_BNO_ISOLATION => alloc::vec![0u8; 16],
         _ => return Err(QueryError::InvalidInfoClass),
     };
     Ok(Information::Block(block))
@@ -135,10 +167,26 @@ pub fn class_known(class: u32) -> bool {
         TOKEN_USER..=TOKEN_DEFAULT_DACL
             | TOKEN_TYPE..=TOKEN_STATISTICS
             | TOKEN_SESSION_ID
+            | TOKEN_SANDBOX_INERT
+            | TOKEN_ORIGIN
+            | TOKEN_ELEVATION_TYPE
+            | TOKEN_ELEVATION
+            | TOKEN_HAS_RESTRICTIONS
             | TOKEN_ACCESS_INFORMATION_CLASS
+            | TOKEN_VIRTUALIZATION_ENABLED
             | TOKEN_INTEGRITY_LEVEL
+            | TOKEN_UI_ACCESS
+            | TOKEN_MANDATORY_POLICY
             | TOKEN_IS_APP_CONTAINER
+            | TOKEN_APP_CONTAINER_SID
+            | TOKEN_APP_CONTAINER_NUMBER
+            | TOKEN_IS_RESTRICTED
+            | TOKEN_PROCESS_TRUST_LEVEL
+            | TOKEN_PRIVATE_NAME_SPACE
+            | TOKEN_BNO_ISOLATION
+            | TOKEN_CHILD_PROCESS_FLAGS
             | TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER
+            | TOKEN_IS_SANDBOXED
     )
 }
 
@@ -418,7 +466,7 @@ mod tests {
         let token = Token::system();
         // TokenSource, TokenRestrictedSids, TokenUserClaimAttributes and
         // numbers that are no class.
-        for class in [0, 7, 11, 13, 24, 26, 28, 30, 33, 34, 1000] {
+        for class in [0, 7, 11, 13, 28, 30, 33, 34, 1000] {
             assert_eq!(
                 token_information(&token, class, BASE),
                 Err(QueryError::InvalidInfoClass),
@@ -475,7 +523,7 @@ mod tests {
         for class in [1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 22, 25, 29] {
             assert!(class_known(class), "{class}");
         }
-        for class in [0, 7, 11, 13, 24, 26, 30, 0x7F] {
+        for class in [0, 7, 11, 13, 30, 0x7F] {
             assert!(!class_known(class), "{class}");
         }
     }

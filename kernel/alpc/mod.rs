@@ -37,7 +37,6 @@ use nk_ob::handles::Attributes;
 const OBJ_INHERIT: u32 = 0x2;
 const OBJ_PERMANENT: u32 = 0x10;
 const OBJ_OPENIF: u32 = 0x80;
-const OBJ_KERNEL_HANDLE: u32 = 0x200;
 
 const PAGE_READWRITE: u32 = 0x04;
 const SECTION_MAP_WRITE: u32 = 0x0002;
@@ -426,7 +425,7 @@ fn ref_port(port_handle: *mut c_void, mode: i8) -> Result<(ObRef, PortId), NTSTA
 }
 
 fn open_port_handle(body: *mut u8, attrs: u32, mode: i8) -> Result<u64, NTSTATUS> {
-    let kernel_handle = !capture::is_user(mode) || (attrs & OBJ_KERNEL_HANDLE) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: caller keeps `body` alive across handle creation.
     unsafe {
         handle::open_with(
@@ -1494,19 +1493,36 @@ pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
 
             let (msg_id, ready_wake) = {
                 let mut st = STATE.lock();
-                let (mid, wake) = match st.engine.send_message(
-                    port_id,
-                    hdr.Type,
-                    hdr.DataInfoOffset,
-                    pid,
-                    tid,
-                    msg_ctx,
-                    payload,
-                    view_tx,
-                    handle_tx,
-                    expects_reply,
-                    tok,
-                ) {
+                let send_res = if mode == nk_ntabi::io::KERNEL_MODE {
+                    st.engine.send_message_kernel(
+                        port_id,
+                        hdr.Type,
+                        hdr.DataInfoOffset,
+                        pid,
+                        tid,
+                        msg_ctx,
+                        payload,
+                        view_tx,
+                        handle_tx,
+                        expects_reply,
+                        tok,
+                    )
+                } else {
+                    st.engine.send_message(
+                        port_id,
+                        hdr.Type,
+                        hdr.DataInfoOffset,
+                        pid,
+                        tid,
+                        msg_ctx,
+                        payload,
+                        view_tx,
+                        handle_tx,
+                        expects_reply,
+                        tok,
+                    )
+                };
+                let (mid, wake) = match send_res {
                     Ok(r) => r,
                     Err(e) => {
                         drop(st);
@@ -3147,4 +3163,52 @@ pub unsafe extern "C" fn LpcSendWaitReceivePort(
     crate::ke::thread::set_previous_mode(prev);
     let _ = handle::close_for(h, nk_ob::handles::Mode::Kernel);
     st
+}
+
+/// `NtCreateWaitablePort`: create a waitable LPC/ALPC connection port
+/// (imported by `dwmredir.dll`; delegates to [`NtCreatePort`]).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtCreateWaitablePort(
+    port_handle: *mut *mut c_void,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    max_connection_info_length: u32,
+    max_message_length: u32,
+    max_pool_usage: u32,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        NtCreatePort(
+            port_handle,
+            object_attributes,
+            max_connection_info_length,
+            max_message_length,
+            max_pool_usage,
+        )
+    }
+}
+
+/// `NtReplyPort`: send an LPC reply on `port_handle` (imported by
+/// `dwmredir.dll`).
+///
+/// # Safety
+/// `reply_message` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtReplyPort(
+    port_handle: *mut c_void,
+    reply_message: *const PORT_MESSAGE,
+) -> NTSTATUS {
+    // SAFETY: per the contract; `NtAlpcSendWaitReceivePort` with send-only.
+    unsafe {
+        NtAlpcSendWaitReceivePort(
+            port_handle,
+            ALPC_MSGFLG_LPC_MODE,
+            reply_message,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+        )
+    }
 }

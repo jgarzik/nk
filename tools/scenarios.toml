@@ -1610,3 +1610,31 @@ registry = ["storage", "volumes", "mount", "fat", "crypto", "display"]
 disk = "ahci"
 disk_image = "fat32-display-gpt"
 disk_expect = "sys-clean"
+
+# Phase 10 Win32 GUI, DWM composition, and WinSxS ComCtl v6 proof:
+# unmodified Windows 10 22H2 smss.exe -> win32k*.sys -> Session 0 & Session 1
+# csrss.exe (basesrv + winsrv + sxssrv) -> stock winlogon.exe (Setup/WinPE mode)
+# -> dwm.exe + fontdrvhost.exe -> nkgui.exe (CreateWindowExW/SendMessageW
+# KeUserModeCallback round-trip + WinSxS ComCtl v6 positive & negative proofs).
+# Skips cleanly without local WinVM extracted fonts/MUI/manifests unless
+# NK_REQUIRE_WINVM=1 is set.
+
+[x86_64-win32-gui]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "user/nkgui/",
+    "fixtures/registry-display.txt",
+    "fixtures/registry-win32-gui.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+    "tools/extract_winvm_data.py",
+]
+cmdline = "test=user.win32.gui"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "display", "win32-gui"]
+disk = "ahci"
+disk_image = "fat32-gui-gpt"
+disk_expect = "win32-gui"
+memory = "1536M"

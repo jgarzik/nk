@@ -12,6 +12,7 @@
 //! `doc/design/pnp.md` says what is NK's own decision here.
 
 pub mod depend;
+pub mod devapi;
 pub mod engine;
 pub mod export;
 pub mod interface;
@@ -31,5 +32,6 @@ pub const TAG: u32 = u32::from_le_bytes(*b"Pnp ");
 /// any driver is started.
 pub fn init() -> Result<(), &'static str> {
     engine::init()?;
-    root::init()
+    root::init()?;
+    devapi::init()
 }
