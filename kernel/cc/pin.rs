@@ -1020,7 +1020,8 @@ pub unsafe extern "C" fn CcRepinBcb(bcb: *mut c_void) {
 }
 
 /// Flush one BCB synchronously during `CcUnpinRepinnedBcb(..., write_through=1)`.
-fn flush_repinned_one(b: &Bcb, iosb: *mut IO_STATUS_BLOCK) {
+/// Returns `Some(result)` when the BCB was dirty and flushed, or `None` if clean.
+fn flush_repinned_one(b: &Bcb) -> Option<IO_STATUS_BLOCK> {
     // SAFETY: a BCB names its live map.
     let scm = unsafe { &*b.scm };
     let resource = uses_resource(scm);
@@ -1028,7 +1029,7 @@ fn flush_repinned_one(b: &Bcb, iosb: *mut IO_STATUS_BLOCK) {
         // SAFETY: the BCB's resource.
         unsafe { resource::ExAcquireResourceExclusiveLite(b.resource(), 1) };
     }
-    if b.is_dirty() {
+    let outcome = b.is_dirty().then(|| {
         let lsn = b.newest_lsn.get();
         if lsn != 0 {
             scm.flush_log_to_lsn(lsn);
@@ -1040,8 +1041,6 @@ fn flush_repinned_one(b: &Bcb, iosb: *mut IO_STATUS_BLOCK) {
             Some((b.file_offset, b.byte_length)),
             Some(crate::fsrtl::acquire::CC_FLUSH),
         );
-        // SAFETY: per the contract.
-        unsafe { (&raw mut (*iosb).Status).write(result.Status) };
         if nt_error(result.Status)
             && !nk_mm::section::is_write_error_fatal(true, false, result.Status)
         {
@@ -1054,16 +1053,20 @@ fn flush_repinned_one(b: &Bcb, iosb: *mut IO_STATUS_BLOCK) {
                 },
             );
         }
-    }
+        result
+    });
     if resource {
         // SAFETY: release resource acquired above.
         unsafe { resource::ExReleaseResourceLite(b.resource()) };
     }
+    outcome
 }
 
 /// [`CcUnpinRepinnedBcb`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccunpinrepinnedbcb):
 /// give back a repin; with `write_through`, write the range first if it
-/// is dirty, synchronously.
+/// is dirty, synchronously. For a multi-view `Obcb`, every dirty child is
+/// flushed and every pin released, preserving the first failing status if
+/// any child flush fails.
 ///
 /// # Safety
 /// `bcb` is a repinned BCB (`Bcb` or `Obcb`); `iosb` writable.
@@ -1077,8 +1080,11 @@ pub unsafe extern "C" fn CcUnpinRepinnedBcb(
     match kind(bcb.addr()) {
         Handle::Bcb => {
             let b = bcb_of(bcb.addr(), "CcUnpinRepinnedBcb");
-            if write_through != 0 {
-                flush_repinned_one(b, iosb);
+            if write_through != 0
+                && let Some(res) = flush_repinned_one(b)
+            {
+                // SAFETY: per the contract.
+                unsafe { (&raw mut (*iosb).Status).write(res.Status) };
             }
             unpin(b, false);
             if write_through != 0 {
@@ -1088,9 +1094,19 @@ pub unsafe extern "C" fn CcUnpinRepinnedBcb(
         Handle::Obcb => {
             let ob = obcb_of(bcb.addr());
             if write_through != 0 {
+                let mut first_error: Option<NTSTATUS> = None;
                 for &child in &ob.bcbs {
                     // SAFETY: child BCBs live while `ob` is pinned.
-                    flush_repinned_one(unsafe { &*child }, iosb);
+                    if let Some(res) = flush_repinned_one(unsafe { &*child })
+                        && nt_error(res.Status)
+                        && first_error.is_none()
+                    {
+                        first_error = Some(res.Status);
+                    }
+                }
+                if let Some(err) = first_error {
+                    // SAFETY: per the contract.
+                    unsafe { (&raw mut (*iosb).Status).write(err) };
                 }
             }
             unpin_obcb(bcb.addr(), false);

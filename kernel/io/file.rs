@@ -2057,6 +2057,205 @@ pub unsafe fn transfer_async(
     }
 }
 
+/// Execute `NtReadFileScatter` / `NtWriteFileGather` as a single IRP backed by
+/// one scatter/gather MDL and routed through the standard asynchronous
+/// completion pipeline (honoring `event`, `apc_routine`/`apc_context`, IOCP,
+/// and handle validation even when `total_len == 0`).
+///
+/// # Safety
+/// `iosb` and all `segs` must satisfy `mode` until the request completes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn transfer_scatter_gather_async(
+    handle: u64,
+    major: u8,
+    event_handle: Option<u64>,
+    apc_routine: usize,
+    apc_context: usize,
+    iosb: *mut IO_STATUS_BLOCK,
+    segs: &[usize],
+    total_len: usize,
+    offset: Option<i64>,
+    mode: i8,
+) -> Result<NTSTATUS, NTSTATUS> {
+    let handle_mode = if mode == KERNEL_MODE {
+        Mode::Kernel
+    } else {
+        Mode::User
+    };
+    let needs = if major == IRP_MJ_READ {
+        Needs::All(FILE_READ_DATA)
+    } else {
+        Needs::Write
+    };
+    let (file, _) = file_for(handle, mode, needs).map_err(|e| match e {
+        IoError::Handle(st) | IoError::Refused(st) => st,
+        IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+        _ => STATUS_UNSUCCESSFUL,
+    })?;
+    // Validate the entire transfer byte range up front with checked arithmetic.
+    // SAFETY: `file` is live and referenced.
+    let off = offset.unwrap_or_else(|| unsafe { (*file).CurrentByteOffset });
+    let Ok(len_i64) = i64::try_from(total_len) else {
+        // SAFETY: `file_for` took a reference on `file`.
+        unsafe { object::dereference(file.cast()) };
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    if off < 0 || off.checked_add(len_i64).is_none() {
+        // SAFETY: `file_for` took a reference on `file`.
+        unsafe { object::dereference(file.cast()) };
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let event_raw = event_handle.unwrap_or(0) as usize;
+    let event_ref = match event_handle {
+        Some(eh) => match handle::reference_for(
+            eh & !1,
+            Some(&raw const object::EVENT_TYPE),
+            0x2,
+            handle_mode,
+        ) {
+            Ok((ev, _)) => Some(ev),
+            Err(st) => {
+                // SAFETY: `file_for` took a reference on `file`.
+                unsafe { object::dereference(file.cast()) };
+                return Err(st);
+            }
+        },
+        None => None,
+    };
+    // SAFETY: `file` is live and referenced.
+    let Ok(irp) = (unsafe { request(file, major, rw_parameters(total_len as u32, off)) }) else {
+        // SAFETY: `file_for` took a reference on `file`.
+        unsafe { object::dereference(file.cast()) };
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    let build_res: Result<(), IoError> = (|| {
+        // SAFETY: `irp` is fresh and `file` is referenced.
+        unsafe {
+            if total_len != 0 {
+                let first_va = segs.first().copied().unwrap_or(0);
+                let described = mdl::IoAllocateMdl(
+                    core::ptr::with_exposed_provenance_mut(first_va),
+                    total_len as u32,
+                    0,
+                    0,
+                    irp,
+                );
+                if described.is_null() {
+                    return Err(IoError::NoMemory);
+                }
+                let operation = if major == IRP_MJ_READ {
+                    IO_WRITE_ACCESS
+                } else {
+                    IO_READ_ACCESS
+                };
+                mdl::probe_and_lock_scatter(described, segs, mode, operation)
+                    .map_err(IoError::Refused)?;
+                (*irp).UserBuffer = core::ptr::with_exposed_provenance_mut(first_va);
+                let dev_flags = (*(*irp::next_location(irp)).DeviceObject).Flags;
+                if dev_flags & DO_BUFFERED_IO != 0 {
+                    // Map the locked scatter/gather MDL into one contiguous system VA
+                    // for buffered-I/O devices without `IRP_DEALLOCATE_BUFFER`, so
+                    // `IopCompleteRequest` unmaps and unlocks `MdlAddress` cleanly.
+                    let mapped = mdl::MmMapLockedPagesSpecifyCache(
+                        described,
+                        KERNEL_MODE,
+                        1, // MmCached
+                        core::ptr::null_mut(),
+                        0,
+                        16, // NormalPagePriority
+                    );
+                    if mapped.is_null() {
+                        return Err(IoError::NoMemory);
+                    }
+                    (*irp).SystemBuffer = mapped;
+                }
+            }
+            Ok(())
+        }
+    })();
+    if let Err(err) = build_res {
+        // SAFETY: `irp` was not sent; `file` was referenced by `file_for`.
+        unsafe {
+            discard(irp);
+            object::dereference(file.cast());
+        }
+        return Err(match err {
+            IoError::Refused(st) | IoError::Handle(st) => st,
+            IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+            _ => STATUS_UNSUCCESSFUL,
+        });
+    }
+    // SAFETY: `file` and optional `event_ref` ownership transfers to `irp`'s
+    // completion APC; take a temporary ref if synchronous so we can wait safely.
+    unsafe {
+        let sync = ((*file).Flags & FO_SYNCHRONOUS_IO) != 0;
+        let wait_event = match event_ref {
+            Some(ev) => {
+                let ptr = ev.into_raw();
+                ke::wait::KeResetEvent(ptr.cast());
+                (*irp).UserEvent = ptr.cast();
+                if sync {
+                    object::reference(ptr);
+                }
+                ptr
+            }
+            None => {
+                ke::wait::KeResetEvent(&raw mut (*file).Event);
+                (*irp).UserEvent = &raw mut (*file).Event;
+                core::ptr::null_mut()
+            }
+        };
+        if sync && wait_event.is_null() {
+            object::reference(file.cast());
+        }
+        (*irp).UserIosb = iosb;
+        (*irp).RequestorMode = mode;
+        let cur_thread = ke::pcr::current_thread();
+        super::irp::bind_current_thread(irp);
+        (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
+        (*irp).OriginalFileObject = file;
+        (*irp::next_location(irp)).FileObject = file;
+        irp::set_async_completion(
+            irp,
+            file,
+            wait_event,
+            true,
+            mode != KERNEL_MODE,
+            apc_routine,
+            apc_context,
+            event_raw,
+        );
+        let device_object = (*irp::next_location(irp)).DeviceObject;
+        let guard = Guard::Undo {
+            undo: leave_critical_region,
+            context: core::ptr::null_mut(),
+        };
+        let status = ke::mutex::in_critical_region(|| irp::call_driver(device_object, irp, &guard));
+        if sync {
+            if status == STATUS_PENDING {
+                let ev_ptr = if !wait_event.is_null() {
+                    wait_event.cast()
+                } else {
+                    (&raw mut (*file).Event).cast()
+                };
+                let _ = ke::wait::wait_as(Some(ev_ptr), None, mode, false);
+            }
+            if !wait_event.is_null() {
+                object::dereference(wait_event);
+            } else {
+                object::dereference(file.cast());
+            }
+            if status == STATUS_PENDING {
+                return match crate::svc::capture::read(iosb, mode) {
+                    Ok(completed) => Ok(completed.Status),
+                    Err(st) => Err(st),
+                };
+            }
+        }
+        Ok(status)
+    }
+}
+
 /// Start an asynchronous device or file-system control request on a file
 /// opened without `FO_SYNCHRONOUS_IO` (used by `mswsock.dll` / `ws2_32.dll`
 /// against `\Device\Afd` and general overlapped Win32 `DeviceIoControl`).

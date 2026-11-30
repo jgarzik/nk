@@ -12,10 +12,80 @@
 #![allow(non_snake_case)]
 
 use super::object::{self, ObjectLock};
-use super::{time, wait};
+use super::{thread, time, wait};
 use core::sync::atomic::Ordering;
 use nk_ntabi::ke::{KQUEUE, LIST_ENTRY, QUEUE_OBJECT};
-use nk_ntabi::status::{STATUS_TIMEOUT, STATUS_USER_APC};
+use nk_ntabi::status::{STATUS_ABANDONED_WAIT_0, STATUS_TIMEOUT, STATUS_USER_APC};
+
+/// Flag stored in `KQUEUE.Header.TimerMiscFlags` once [`KeRundownQueue`] has
+/// run down the queue; waiting and subsequent [`KeRemoveQueue`] callers receive
+/// `STATUS_ABANDONED`.
+pub(super) const QUEUE_RUNDOWN: u8 = 0x80;
+
+/// Check whether `queue` has been run down by [`KeRundownQueue`].
+///
+/// # Safety
+/// `queue` points to a live initialized `KQUEUE`.
+#[inline]
+unsafe fn is_rundown(queue: *const KQUEUE) -> bool {
+    // SAFETY: per caller contract.
+    unsafe { ((*queue).Header.TimerMiscFlags & QUEUE_RUNDOWN) != 0 }
+}
+
+/// Unlink `entry` from a circular list if it is currently linked.
+///
+/// # Safety
+/// Caller holds the owning queue's `ObjectLock`.
+#[inline]
+unsafe fn unlink_if_linked(entry: *mut LIST_ENTRY) {
+    // SAFETY: per caller contract.
+    unsafe {
+        let flink = (*entry).Flink;
+        let blink = (*entry).Blink;
+        if !flink.is_null() && !blink.is_null() {
+            (*blink).Flink = flink;
+            (*flink).Blink = blink;
+            (*entry).Flink = core::ptr::null_mut();
+            (*entry).Blink = core::ptr::null_mut();
+        }
+    }
+}
+
+/// Decrement `queue.CurrentCount` when a thread leaves `queue` (switching to a
+/// different queue or exiting), unlink its `ThreadListHead` node, and wake one
+/// waiting worker if entries remain and concurrency allows.
+///
+/// # Safety
+/// `queue` is a live `KQUEUE` previously associated with the calling thread.
+unsafe fn release_active_slot(queue: *mut KQUEUE) {
+    // SAFETY: per caller contract.
+    let woken = unsafe {
+        let header = &raw mut (*queue).Header;
+        let _lock = ObjectLock::take(header);
+        unlink_if_linked(thread::queue_link_ptr());
+        (*queue).CurrentCount = (*queue).CurrentCount.saturating_sub(1);
+        if !is_rundown(queue)
+            && (*queue).CurrentCount < (*queue).MaximumCount
+            && !is_empty(&raw mut (*queue).EntryListHead)
+        {
+            object::satisfy_one(header)
+        } else {
+            object::Woken::none()
+        }
+    };
+    woken.ready();
+}
+
+/// Called from `ke::thread::exit`: release this thread's active `KQUEUE`
+/// concurrency slot (if any) so another blocked worker can run.
+pub(super) fn thread_exit() {
+    let q = thread::active_queue();
+    if !q.is_null() {
+        thread::set_active_queue(core::ptr::null_mut());
+        // SAFETY: `q` was recorded by `KeRemoveQueue` for this thread.
+        unsafe { release_active_slot(q) };
+    }
+}
 
 /// # Safety
 /// `head` points to a writable `LIST_ENTRY`.
@@ -121,7 +191,11 @@ unsafe fn insert(queue: *mut KQUEUE, entry: *mut LIST_ENTRY, at_head: bool) -> i
             push_tail(&raw mut (*queue).EntryListHead, entry);
         }
         let prev = object::signal(header).fetch_add(1, Ordering::Relaxed);
-        let woken = object::satisfy(header);
+        let woken = if !is_rundown(queue) && (*queue).CurrentCount < (*queue).MaximumCount {
+            object::satisfy_one(header)
+        } else {
+            object::Woken::none()
+        };
         (prev, woken)
     };
     woken.ready();
@@ -177,19 +251,54 @@ pub unsafe extern "C" fn KeRemoveQueue(
         Some(_) => None, // absolute system time passed straight through
     };
 
+    // If this thread was previously active on a different queue, release its
+    // concurrency slot there first.
+    let prev_q = thread::active_queue();
+    if !prev_q.is_null() && prev_q != queue {
+        thread::set_active_queue(core::ptr::null_mut());
+        // SAFETY: `prev_q` was recorded for this thread.
+        unsafe { release_active_slot(prev_q) };
+    }
+    let mut counted = prev_q == queue;
+
     loop {
+        enum Step {
+            Entry(*mut LIST_ENTRY),
+            Abandoned,
+            Wait,
+        }
         // SAFETY: `queue` is live per caller contract.
-        let popped = unsafe {
+        let (step, woken) = unsafe {
             let header = &raw mut (*queue).Header;
             let _lock = ObjectLock::take(header);
-            (!is_empty(&raw mut (*queue).EntryListHead)).then(|| {
+            if counted {
+                unlink_if_linked(thread::queue_link_ptr());
+                (*queue).CurrentCount = (*queue).CurrentCount.saturating_sub(1);
+                counted = false;
+                thread::set_active_queue(core::ptr::null_mut());
+            }
+            if is_rundown(queue) {
+                (Step::Abandoned, object::Woken::none())
+            } else if !is_empty(&raw mut (*queue).EntryListHead)
+                && (*queue).CurrentCount < (*queue).MaximumCount
+            {
                 let e = pop_head(&raw mut (*queue).EntryListHead);
                 object::signal(header).fetch_sub(1, Ordering::Relaxed);
-                e
-            })
+                (*queue).CurrentCount = (*queue).CurrentCount.saturating_add(1);
+                push_tail(&raw mut (*queue).ThreadListHead, thread::queue_link_ptr());
+                thread::set_active_queue(queue);
+                (Step::Entry(e), object::Woken::none())
+            } else {
+                (Step::Wait, object::Woken::none())
+            }
         };
-        if let Some(entry) = popped {
-            return entry;
+        woken.ready();
+        match step {
+            Step::Entry(entry) => return entry,
+            Step::Abandoned => {
+                return core::ptr::without_provenance_mut(STATUS_ABANDONED_WAIT_0 as usize);
+            }
+            Step::Wait => {}
         }
         let step_timeout = match (raw_timeout, abs_deadline_interrupt) {
             (None, _) => None,
@@ -218,6 +327,9 @@ pub unsafe extern "C" fn KeRemoveQueue(
         if st == STATUS_USER_APC as u32 {
             return core::ptr::without_provenance_mut(STATUS_USER_APC as usize);
         }
+        if st == STATUS_ABANDONED_WAIT_0 as u32 {
+            return core::ptr::without_provenance_mut(STATUS_ABANDONED_WAIT_0 as usize);
+        }
     }
 }
 
@@ -232,28 +344,41 @@ pub unsafe extern "C" fn KeReadStateQueue(queue: *const KQUEUE) -> i32 {
 }
 
 /// [`KeRundownQueue`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kerundownqueue):
-/// detach all queued entries from `queue`, returning a pointer to the first
-/// entry (with `EntryListHead` unlinked so remaining entries form a circular
-/// list) or null if empty.
+/// mark `queue` as run down, wake every thread currently blocked in
+/// [`KeRemoveQueue`] with `STATUS_ABANDONED`, and detach all queued entries
+/// (returning the first entry of the circular list, or null if empty).
 ///
 /// # Safety
 /// `queue` is an initialized `KQUEUE`.
 pub unsafe extern "C" fn KeRundownQueue(queue: *mut KQUEUE) -> *mut LIST_ENTRY {
     // SAFETY: per caller contract.
-    unsafe {
+    let (first, woken) = unsafe {
         let header = &raw mut (*queue).Header;
         let _lock = ObjectLock::take(header);
-        let head = &raw mut (*queue).EntryListHead;
-        if is_empty(head) {
-            object::signal(header).store(0, Ordering::Relaxed);
-            return core::ptr::null_mut();
+        (*queue).Header.TimerMiscFlags |= QUEUE_RUNDOWN;
+        // Disassociate every active thread still linked on `ThreadListHead` so
+        // `thread_exit()` never touches `queue` after rundown.
+        let threads = &raw mut (*queue).ThreadListHead;
+        while !is_empty(threads) {
+            let link = pop_head(threads);
+            thread::clear_queue_from_link(link);
         }
-        let first = (*head).Flink;
-        let last = (*head).Blink;
-        (*first).Blink = last;
-        (*last).Flink = first;
-        init_list(head);
+        (*queue).CurrentCount = 0;
+        let woken = object::abandon_all(header, STATUS_ABANDONED_WAIT_0 as u32);
+        let head = &raw mut (*queue).EntryListHead;
+        let first = if is_empty(head) {
+            core::ptr::null_mut()
+        } else {
+            let f = (*head).Flink;
+            let l = (*head).Blink;
+            (*f).Blink = l;
+            (*l).Flink = f;
+            init_list(head);
+            f
+        };
         object::signal(header).store(0, Ordering::Relaxed);
-        first
-    }
+        (first, woken)
+    };
+    woken.ready();
+    first
 }

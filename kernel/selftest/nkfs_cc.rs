@@ -480,7 +480,63 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
             {
                 Err("CcIsCacheManagerCallbackNeeded returned wrong verdict")
             } else {
-                Ok(())
+                // Multi-view `Obcb` partial write-through error preservation:
+                // fail the first dirty child flush while letting the second
+                // child succeed; `CcUnpinRepinnedBcb` must still flush and
+                // unpin every child and return the failing status (not success).
+                let ef = volume
+                    .open_extra_file(0x8_0000)
+                    .map_err(|_| "failed to open ExtraFile for Obcb error test")?;
+                let ef_sizes = CC_FILE_SIZES {
+                    AllocationSize: 0x8_0000,
+                    FileSize: 0x8_0000,
+                    ValidDataLength: 0x8_0000,
+                };
+                // SAFETY: valid `ExtraFile` file object and sizes.
+                unsafe {
+                    entry::nk_entry_CcInitializeCacheMap(
+                        ef.file.cast(),
+                        (&raw const ef_sizes).cast(),
+                        1,
+                        (&raw const CALLBACKS).cast(),
+                        core::ptr::null_mut(),
+                    );
+                }
+                let (eok, ebcb, ebuf) = pin(ef.file, 0x3F_000, 0x2000, PIN_WAIT);
+                let partial_res = if eok != 1 || ebcb == 0 || ebuf == 0 {
+                    Err("cross-view Obcb pin on ExtraFile failed")
+                } else {
+                    // SAFETY: `ebuf` covers both views; dirty both, fail ONLY the 1st write.
+                    unsafe {
+                        let p = core::ptr::with_exposed_provenance_mut::<u8>(ebuf);
+                        *p.add(0x0010) = 0x11;
+                        *p.add(0x1010) = 0x22;
+                        cc::pin::CcSetDirtyPinnedData(ebcb as *mut c_void, core::ptr::null());
+                        cc::pin::CcRepinBcb(ebcb as *mut c_void);
+                        cc::pin::CcUnpinData(ebcb as *mut c_void);
+                    }
+                    ef.set_write_fail(1, nk_ntabi::status::STATUS_MEDIA_WRITE_PROTECTED, 0);
+                    let mut err_iosb = IO_STATUS_BLOCK {
+                        Status: STATUS_PENDING,
+                        Information: 0,
+                    };
+                    // SAFETY: repinned `Obcb`; child 0 fails, child 1 succeeds.
+                    unsafe {
+                        cc::pin::CcUnpinRepinnedBcb(ebcb as *mut c_void, 1, &raw mut err_iosb);
+                    }
+                    ef.set_write_fail(0, STATUS_SUCCESS, 0);
+                    if err_iosb.Status != nk_ntabi::status::STATUS_MEDIA_WRITE_PROTECTED {
+                        Err(
+                            "CcUnpinRepinnedBcb overwrote first child error with later child success",
+                        )
+                    } else if ef.data()[0x40010] != 0x22 {
+                        Err("CcUnpinRepinnedBcb did not flush second child after first child error")
+                    } else {
+                        Ok(())
+                    }
+                };
+                let td_res = teardown_extras(&[ef]);
+                partial_res.and(td_res)
             }
         }
     })();

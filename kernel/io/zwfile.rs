@@ -2459,7 +2459,9 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
 }
 
 /// Shared scatter-read / gather-write implementation for `NtReadFileScatter`
-/// and `NtWriteFileGather`.
+/// and `NtWriteFileGather`. Validates offsets across the full transfer range
+/// before dispatch and routes the request through a single scatter/gather MDL
+/// IRP with full event, APC, and IOCP completion semantics.
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
@@ -2468,6 +2470,8 @@ unsafe fn scatter_gather_io(
     major: u8,
     file_handle: *mut c_void,
     event: *mut c_void,
+    apc_routine: *const c_void,
+    apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
     segment_array: *const u64,
     length: u32,
@@ -2486,21 +2490,22 @@ unsafe fn scatter_gather_io(
     if segment_array.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    let total_len = length as usize;
     let base_off = if byte_offset.is_null() {
         None
     } else {
         // SAFETY: per caller contract.
         match unsafe { crate::svc::capture::read(byte_offset, mode) } {
             Ok(v) if v < 0 => return STATUS_INVALID_PARAMETER,
-            Ok(v) => Some(v),
+            Ok(v) => {
+                if v.checked_add(i64::from(length)).is_none() {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                Some(v)
+            }
             Err(st) => return st,
         }
     };
-    let ev_ref = match prepare_io_event(event, mode) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
-    let total_len = length as usize;
     let n_segs = total_len.div_ceil(PAGE);
     if n_segs > 4096 {
         return STATUS_INVALID_PARAMETER;
@@ -2518,46 +2523,25 @@ unsafe fn scatter_gather_io(
         segs.push(seg);
     }
     let h = file_handle as u64;
-    let mut done = 0usize;
-    let mut final_status = STATUS_SUCCESS;
-    for (idx, seg_va) in segs.into_iter().enumerate() {
-        let chunk = (total_len - done).min(PAGE);
-        let seg_off = base_off.map(|b| b + (idx * PAGE) as i64);
-        let buf = file::Buffer {
-            address: seg_va,
-            len: chunk,
-        };
-        // SAFETY: `transfer_as` validates handle access and probes `buf` per `mode`.
-        match unsafe { file::transfer_as(h, major, buf, seg_off, mode) } {
-            Ok(r) => {
-                done += r.information;
-                final_status = r.status;
-                if !nt_success(r.status) || r.information < chunk {
-                    break;
-                }
-            }
-            Err(e) => {
-                if done == 0 {
-                    return io_error_to_status(e);
-                }
-                final_status = io_error_to_status(e);
-                break;
-            }
-        }
+    let ev_opt = (!event.is_null()).then_some(event as u64);
+    // SAFETY: handle access, full-range offset overflow, and segment probes
+    // are validated before dispatch; single IRP handles event/APC/IOCP.
+    match unsafe {
+        file::transfer_scatter_gather_async(
+            h,
+            major,
+            ev_opt,
+            apc_routine.expose_provenance(),
+            apc_context.expose_provenance(),
+            io_status_block,
+            &segs,
+            total_len,
+            base_off,
+            mode,
+        )
+    } {
+        Ok(st) | Err(st) => st,
     }
-    let iosb = IO_STATUS_BLOCK {
-        Status: final_status,
-        Information: done,
-    };
-    // SAFETY: per caller contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
-        return st;
-    }
-    if let Some(ev) = ev_ref {
-        // SAFETY: `ev` holds a live reference to `KEVENT`.
-        unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
-    }
-    final_status
 }
 
 /// `NtReadFileScatter`: scatter-read pages from `file_handle` into `segment_array`.
@@ -2568,8 +2552,8 @@ unsafe fn scatter_gather_io(
 pub unsafe extern "C" fn NtReadFileScatter(
     file_handle: *mut c_void,
     event: *mut c_void,
-    _apc_routine: *const c_void,
-    _apc_context: *mut c_void,
+    apc_routine: *const c_void,
+    apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
     segment_array: *const u64,
     length: u32,
@@ -2582,6 +2566,8 @@ pub unsafe extern "C" fn NtReadFileScatter(
             IRP_MJ_READ,
             file_handle,
             event,
+            apc_routine,
+            apc_context,
             io_status_block,
             segment_array,
             length,
@@ -2598,8 +2584,8 @@ pub unsafe extern "C" fn NtReadFileScatter(
 pub unsafe extern "C" fn NtWriteFileGather(
     file_handle: *mut c_void,
     event: *mut c_void,
-    _apc_routine: *const c_void,
-    _apc_context: *mut c_void,
+    apc_routine: *const c_void,
+    apc_context: *mut c_void,
     io_status_block: *mut IO_STATUS_BLOCK,
     segment_array: *const u64,
     length: u32,
@@ -2612,6 +2598,8 @@ pub unsafe extern "C" fn NtWriteFileGather(
             IRP_MJ_WRITE,
             file_handle,
             event,
+            apc_routine,
+            apc_context,
             io_status_block,
             segment_array,
             length,

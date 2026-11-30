@@ -983,6 +983,172 @@ fn fsrtl_proof() -> Result<(), &'static str> {
     let _ = zw::ZwClose(ev_dir2);
     let _ = zw::ZwClose(h_dir2);
 
+    // 2c. Scatter/gather I/O validation & single-IRP round-trip:
+    // - zero-length request with invalid handle must fail (not skip validation)
+    // - byte_offset + length overflow must fail before touching disk
+    // - 2-page non-contiguous gather-write + scatter-read round-trip on async handle
+    {
+        let mut sg_iosb = IO_STATUS_BLOCK {
+            Status: 0,
+            Information: 0,
+        };
+        let dummy_seg: [u64; 1] = [0x1000];
+        // SAFETY: invalid handle with valid local IOSB and dummy segment array.
+        let st_bad_h = unsafe {
+            zw::ZwReadFileScatter(
+                core::ptr::without_provenance_mut(0xDEAD),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                &raw mut sg_iosb,
+                dummy_seg.as_ptr(),
+                0,
+                core::ptr::null(),
+                core::ptr::null(),
+            )
+        };
+        if st_bad_h != nk_ntabi::status::STATUS_INVALID_HANDLE {
+            return Err("ZwReadFileScatter(len=0) did not validate invalid handle");
+        }
+        let ovf_off: i64 = i64::MAX - 2048;
+        // SAFETY: overflowing byte offset with valid local IOSB and segment array.
+        let st_ovf = unsafe {
+            zw::ZwWriteFileGather(
+                core::ptr::without_provenance_mut(0xDEAD),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                &raw mut sg_iosb,
+                dummy_seg.as_ptr(),
+                4096,
+                &raw const ovf_off,
+                core::ptr::null(),
+            )
+        };
+        if st_ovf != STATUS_INVALID_PARAMETER {
+            return Err("ZwWriteFileGather did not reject byte_offset + length overflow");
+        }
+
+        // Live 2-page non-contiguous gather-write & scatter-read on C:\NOTIFYME.TXT
+        // using two separately allocated page-aligned buffers and an async handle.
+        let p0 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        let p1 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        let r0 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        let r1 = crate::mm::pool::alloc_zeroed(4096, u32::from_le_bytes(*b"NkSg"));
+        if p0.is_null() || p1.is_null() || r0.is_null() || r1.is_null() {
+            for p in [p0, p1, r0, r1] {
+                if !p.is_null() {
+                    let _ = crate::mm::pool::free(p);
+                }
+            }
+            return Err("out of pool for scatter/gather test");
+        }
+        // SAFETY: page-aligned 4096-byte pool allocations (`size == 4096` is page-aligned).
+        unsafe {
+            core::slice::from_raw_parts_mut(p0, 4096).fill(0x3C);
+            core::slice::from_raw_parts_mut(p1, 4096).fill(0xC3);
+        }
+        let sg_res = (|| -> Result<(), &'static str> {
+            let h_sg = open_nt(
+                "\\??\\C:\\NOTIFYME.TXT",
+                FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                FILE_SHARE_RW,
+                FILE_OVERWRITE_IF,
+                FILE_NON_DIRECTORY_FILE | 0x0000_0008, // async + FILE_NO_INTERMEDIATE_BUFFERING
+            )
+            .map_err(|_| "failed to open C:\\NOTIFYME.TXT for scatter/gather")?;
+            let ev_sg = make_event()?;
+            let w_segs: [u64; 2] = [p0.expose_provenance() as u64, p1.expose_provenance() as u64];
+            let r_segs: [u64; 2] = [r0.expose_provenance() as u64, r1.expose_provenance() as u64];
+            let off0 = 0i64;
+            let mut w_iosb = IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            };
+            // SAFETY: valid async handle, event, IOSB, and 2 page-aligned segments.
+            let st_w = unsafe {
+                zw::ZwWriteFileGather(
+                    h_sg,
+                    ev_sg,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    &raw mut w_iosb,
+                    w_segs.as_ptr(),
+                    8192,
+                    &raw const off0,
+                    core::ptr::null(),
+                )
+            };
+            if st_w == STATUS_PENDING {
+                // SAFETY: wait for gather-write completion.
+                let _ = unsafe { zw::ZwWaitForSingleObject(ev_sg, 0, &raw const timeout) };
+            }
+            let mut r_iosb = IO_STATUS_BLOCK {
+                Status: STATUS_PENDING,
+                Information: 0,
+            };
+            // SAFETY: valid async handle, event, IOSB, and 2 page-aligned segments.
+            let st_r = unsafe {
+                zw::ZwReadFileScatter(
+                    h_sg,
+                    ev_sg,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    &raw mut r_iosb,
+                    r_segs.as_ptr(),
+                    8192,
+                    &raw const off0,
+                    core::ptr::null(),
+                )
+            };
+            if st_r == STATUS_PENDING {
+                // SAFETY: wait for scatter-read completion.
+                let _ = unsafe { zw::ZwWaitForSingleObject(ev_sg, 0, &raw const timeout) };
+            }
+            let _ = zw::ZwClose(ev_sg);
+            let _ = zw::ZwClose(h_sg);
+            if (!nt_success(st_w) && st_w != STATUS_PENDING)
+                || !nt_success(w_iosb.Status)
+                || w_iosb.Information != 8192
+            {
+                return Err("ZwWriteFileGather 2-page single-IRP write failed");
+            }
+            if (!nt_success(st_r) && st_r != STATUS_PENDING)
+                || !nt_success(r_iosb.Status)
+                || r_iosb.Information != 8192
+            {
+                return Err("ZwReadFileScatter 2-page single-IRP read failed");
+            }
+            // SAFETY: `r0` and `r1` are live 4096-byte buffers.
+            let ok_data = unsafe {
+                core::slice::from_raw_parts(r0, 4096)
+                    .iter()
+                    .all(|&b| b == 0x3C)
+                    && core::slice::from_raw_parts(r1, 4096)
+                        .iter()
+                        .all(|&b| b == 0xC3)
+            };
+            if !ok_data {
+                return Err("scatter/gather round-trip payload mismatch");
+            }
+            // Truncate NOTIFYME.TXT back to 0 bytes so `fat-fsrtl` offline check matches.
+            let h_tr = open_nt(
+                "\\??\\C:\\NOTIFYME.TXT",
+                FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                FILE_SHARE_RW,
+                FILE_OVERWRITE_IF,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            )
+            .map_err(|_| "failed to reset C:\\NOTIFYME.TXT after scatter/gather")?;
+            let _ = zw::ZwClose(h_tr);
+            Ok(())
+        })();
+        for p in [p0, p1, r0, r1] {
+            let _ = crate::mm::pool::free(p);
+        }
+        sg_res?;
+    }
+
     // --- 3. Live fastfat.sys Blocking Byte-Range Lock wait + unlock wakeup ---
     let h_l1 = open_nt(
         "\\??\\C:\\OPLOCK.TXT",
