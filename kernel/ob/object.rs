@@ -301,6 +301,7 @@ impl ObjectType {
             || core::ptr::eq(self, &raw const DIRECTORY_TYPE)
             || core::ptr::eq(self, &raw const KEY_TYPE)
             || core::ptr::eq(self, &raw const PROCESS_TYPE)
+            || core::ptr::eq(self, &raw const EN_TYPE)
     }
 
     /// The type's name.

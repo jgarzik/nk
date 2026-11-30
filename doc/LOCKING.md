@@ -381,11 +381,12 @@ on contention (bugchecking `IRQL_NOT_LESS_OR_EQUAL` if entered above
   and their swap-slot bitmaps (`nk_mm::pagefile::PagefilePool`); leaf passive
   push lock, never held across file I/O or `AddressSpace::lock`.
 
-Because `DIRECTORY_TYPE`, `FILE_TYPE`, `KEY_TYPE`, and `PROCESS_TYPE`
-delete procedures take passive locks or call file-system drivers at
-`PASSIVE_LEVEL`, `ob::object::ObjectType::deletes_at_passive` defers
-their final deletion to a passive worker thread whenever the last
-reference drops above `PASSIVE_LEVEL`.
+Because `DIRECTORY_TYPE`, `EN_TYPE`, `FILE_TYPE`, `KEY_TYPE`, and
+`PROCESS_TYPE` delete procedures take passive locks or call file-system /
+resource-manager callbacks at `PASSIVE_LEVEL`,
+`ob::object::ObjectType::deletes_at_passive` defers their final deletion
+to a passive worker thread whenever the last reference drops above
+`PASSIVE_LEVEL`.
 
 ### The loader's mutex
 

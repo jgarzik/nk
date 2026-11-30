@@ -592,18 +592,28 @@ pub unsafe extern "C" fn NtCreateResourceManager(
 pub unsafe extern "C" fn NtOpenResourceManager(
     rm_handle: *mut *mut c_void,
     desired_access: u32,
-    _tm_handle: *mut c_void,
+    tm_handle: *mut c_void,
     rm_guid: *const GUID,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
     let mode = capture::mode();
+    let tm_body = match ref_handle(tm_handle, &object::TM_TYPE, 0, mode) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
     if rm_guid.is_null() {
+        // SAFETY: release TM handle reference.
+        unsafe { object::dereference(tm_body) };
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     // SAFETY: per caller contract.
     let guid = match unsafe { capture::read(rm_guid, mode) } {
         Ok(g) => g,
-        Err(st) => return st,
+        Err(st) => {
+            // SAFETY: release TM handle reference.
+            unsafe { object::dereference(tm_body) };
+            return st;
+        }
     };
     let oa_attrs = if object_attributes.is_null() {
         0
@@ -612,17 +622,28 @@ pub unsafe extern "C" fn NtOpenResourceManager(
         match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
             Ok(Some(oa)) => oa.attributes,
             Ok(None) => 0,
-            Err(st) => return st,
+            Err(st) => {
+                // SAFETY: release TM handle reference.
+                unsafe { object::dereference(tm_body) };
+                return st;
+            }
         }
     };
     let found = {
         let reg = TM_REGISTRY.lock();
         reg.rms.get(&guid_key(&guid)).copied().and_then(|addr| {
             let p = core::ptr::with_exposed_provenance_mut::<u8>(addr);
+            // SAFETY: `TM_REGISTRY` keeps `p` alive until unlinked; `rm.tm` is immutable.
+            let rm_tm = unsafe { (*p.cast::<ResourceManager>()).tm };
+            if rm_tm != tm_body.cast::<TransactionManager>() {
+                return None;
+            }
             // SAFETY: `TM_REGISTRY` keeps `p` from being freed before unlinking.
             unsafe { object::try_reference(p) }.then_some(p)
         })
     };
+    // SAFETY: release TM handle reference.
+    unsafe { object::dereference(tm_body) };
     let Some(body) = found else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
@@ -805,16 +826,17 @@ pub unsafe extern "C" fn NtGetNotificationResourceManager(
         Err(st) => return st,
     };
     let rm = body.cast::<ResourceManager>();
+    let abs_deadline_interrupt: Option<u64> = match to {
+        None => None,
+        Some(0) => Some(0),
+        Some(v) if v < 0 => Some(ke::time::interrupt_time().saturating_add(v.unsigned_abs())),
+        Some(_) => None,
+    };
     let item = loop {
         let popped = {
             // SAFETY: `rm` is live.
             let mut st = unsafe { (*rm).state.lock() };
-            let next = st.notifications.pop_front();
-            if st.notifications.is_empty() {
-                // Reset notification event only after draining; keep it outside? No,
-                // KeResetEvent only takes ObjectLock (not ranked), safe after drop.
-            }
-            next
+            st.notifications.pop_front()
         };
         if let Some(n) = popped {
             break Ok(n);
@@ -828,12 +850,32 @@ pub unsafe extern "C" fn NtGetNotificationResourceManager(
         } {
             break Ok(n);
         }
+        let step_to = match (to, abs_deadline_interrupt) {
+            (None, _) => None,
+            (Some(0), _) => break Err(STATUS_TIMEOUT),
+            (Some(v), None) => Some(v),
+            (Some(_), Some(due)) => {
+                let now = ke::time::interrupt_time();
+                if now >= due {
+                    break Err(STATUS_TIMEOUT);
+                }
+                Some(-((due - now) as i64))
+            }
+        };
         // SAFETY: wait on notification event.
         let wst = unsafe {
-            ke::wait::wait_as(Some((&raw mut (*rm).notify_event).cast()), to, mode, false)
+            ke::wait::wait_as(
+                Some((&raw mut (*rm).notify_event).cast()),
+                step_to,
+                mode,
+                false,
+            )
         };
         if wst == ke::wait::STATUS_TIMEOUT {
             break Err(STATUS_TIMEOUT);
+        }
+        if wst != 0 {
+            break Err(wst as NTSTATUS);
         }
     };
     let n = match item {
@@ -1106,7 +1148,12 @@ pub unsafe extern "C" fn NtCommitTransaction(tx_handle: *mut c_void, wait: u8) -
         Ok(b) => b,
         Err(st) => return st,
     };
-    wait_until_thawed(mode);
+    let freeze_st = wait_until_thawed(mode);
+    if freeze_st != STATUS_SUCCESS {
+        // SAFETY: release handle ref.
+        unsafe { object::dereference(body) };
+        return freeze_st;
+    }
     let tx = body.cast::<Transaction>();
     // SAFETY: `tx` is live and referenced.
     let res = unsafe { (*tx).state.lock().machine.begin_commit() };
@@ -1115,14 +1162,20 @@ pub unsafe extern "C" fn NtCommitTransaction(tx_handle: *mut c_void, wait: u8) -
             // SAFETY: `tx` is live and referenced.
             unsafe { dispatch_actions(tx, actions) };
             if wait != 0 {
-                // SAFETY: wait until 2PC completes (Committed or RolledBack).
-                unsafe { ke::wait::wait(Some((&raw mut (*tx).done_event).cast()), None) };
-                // SAFETY: `tx` is live.
-                let outcome = unsafe { (*tx).state.lock().machine.outcome() };
-                if outcome == nk_tm::state::Outcome::Aborted {
-                    STATUS_TRANSACTION_ALREADY_ABORTED
+                // SAFETY: wait until 2PC completes (interruptible for `UserMode`).
+                let wst = unsafe {
+                    ke::wait::wait_as(Some((&raw mut (*tx).done_event).cast()), None, mode, false)
+                };
+                if wst != 0 {
+                    wst as NTSTATUS
                 } else {
-                    STATUS_SUCCESS
+                    // SAFETY: `tx` is live.
+                    let outcome = unsafe { (*tx).state.lock().machine.outcome() };
+                    if outcome == nk_tm::state::Outcome::Aborted {
+                        STATUS_TRANSACTION_ALREADY_ABORTED
+                    } else {
+                        STATUS_SUCCESS
+                    }
                 }
             } else {
                 STATUS_SUCCESS
@@ -1153,10 +1206,18 @@ pub unsafe extern "C" fn NtRollbackTransaction(tx_handle: *mut c_void, wait: u8)
             // SAFETY: `tx` is live.
             unsafe { dispatch_actions(tx, actions) };
             if wait != 0 {
-                // SAFETY: wait until rollback finishes.
-                unsafe { ke::wait::wait(Some((&raw mut (*tx).done_event).cast()), None) };
+                // SAFETY: wait until rollback finishes (interruptible for `UserMode`).
+                let wst = unsafe {
+                    ke::wait::wait_as(Some((&raw mut (*tx).done_event).cast()), None, mode, false)
+                };
+                if wst != 0 {
+                    wst as NTSTATUS
+                } else {
+                    STATUS_SUCCESS
+                }
+            } else {
+                STATUS_SUCCESS
             }
-            STATUS_SUCCESS
         }
         Err(e) => tx_err_status(e),
     };
@@ -1316,23 +1377,128 @@ pub unsafe extern "C" fn NtSetInformationTransaction(
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtEnumerateTransactionObject(
-    _root_object_handle: *mut c_void,
+    root_object_handle: *mut c_void,
     query_type: u32,
     object_cursor: *mut u8,
     cursor_length: u32,
     return_length: *mut u32,
 ) -> NTSTATUS {
     // `KTMOBJECT_CURSOR`: LastQuery GUID(16) + ObjectIdCount(4) + ObjectIds[N].
+    const SE_BACKUP_PRIVILEGE: nk_ntabi::se::LUID = nk_ntabi::se::LUID {
+        LowPart: 17,
+        HighPart: 0,
+    };
     let mode = capture::mode();
-    let guids: Vec<[u8; 16]> = {
-        let reg = TM_REGISTRY.lock();
-        match query_type {
-            0 => reg.txs.keys().copied().collect(),
-            1 => reg.tms.keys().copied().collect(),
-            2 => reg.rms.keys().copied().collect(),
-            3 => reg.ens.keys().copied().collect(),
-            _ => return STATUS_INVALID_PARAMETER,
+    let guids: Vec<[u8; 16]> = match query_type {
+        0 => {
+            // Enumerate transactions (optionally scoped to a TM handle).
+            let tm_filter = if !root_object_handle.is_null() {
+                match ref_handle(
+                    root_object_handle,
+                    &object::TM_TYPE,
+                    TRANSACTIONMANAGER_QUERY_INFORMATION,
+                    mode,
+                ) {
+                    Ok(b) => Some(b),
+                    Err(st) => return st,
+                }
+            } else {
+                if mode != nk_ntabi::io::KERNEL_MODE
+                    && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, mode) == 0
+                {
+                    return STATUS_PRIVILEGE_NOT_HELD;
+                }
+                None
+            };
+            let list = {
+                let reg = TM_REGISTRY.lock();
+                reg.txs
+                    .iter()
+                    .filter(|&(_, &addr)| match tm_filter {
+                        Some(tm_body) => {
+                            let p = core::ptr::with_exposed_provenance::<Transaction>(addr);
+                            // SAFETY: `TM_REGISTRY` keeps `p` alive; `tm` is immutable.
+                            unsafe { (*p).tm == tm_body.cast::<TransactionManager>() }
+                        }
+                        None => true,
+                    })
+                    .map(|(k, _)| *k)
+                    .collect()
+            };
+            if let Some(tm_body) = tm_filter {
+                // SAFETY: release handle reference.
+                unsafe { object::dereference(tm_body) };
+            }
+            list
         }
+        1 => {
+            // Enumerate transaction managers (global; requires null root handle
+            // and SeBackupPrivilege for UserMode callers).
+            if !root_object_handle.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if mode != nk_ntabi::io::KERNEL_MODE
+                && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, mode) == 0
+            {
+                return STATUS_PRIVILEGE_NOT_HELD;
+            }
+            TM_REGISTRY.lock().tms.keys().copied().collect()
+        }
+        2 => {
+            // Enumerate resource managers scoped to a TM handle.
+            let tm_body = match ref_handle(
+                root_object_handle,
+                &object::TM_TYPE,
+                TRANSACTIONMANAGER_QUERY_INFORMATION,
+                mode,
+            ) {
+                Ok(b) => b,
+                Err(st) => return st,
+            };
+            let list = {
+                let reg = TM_REGISTRY.lock();
+                reg.rms
+                    .iter()
+                    .filter(|&(_, &addr)| {
+                        let p = core::ptr::with_exposed_provenance::<ResourceManager>(addr);
+                        // SAFETY: `TM_REGISTRY` keeps `p` alive; `tm` is immutable.
+                        unsafe { (*p).tm == tm_body.cast::<TransactionManager>() }
+                    })
+                    .map(|(k, _)| *k)
+                    .collect()
+            };
+            // SAFETY: release handle reference.
+            unsafe { object::dereference(tm_body) };
+            list
+        }
+        3 => {
+            // Enumerate enlistments scoped to an RM handle.
+            let rm_body = match ref_handle(
+                root_object_handle,
+                &object::RM_TYPE,
+                RESOURCEMANAGER_QUERY_INFORMATION,
+                mode,
+            ) {
+                Ok(b) => b,
+                Err(st) => return st,
+            };
+            let list = {
+                let reg = TM_REGISTRY.lock();
+                reg.ens
+                    .iter()
+                    .filter(|&(_, &addr)| {
+                        let p = core::ptr::with_exposed_provenance::<Enlistment>(addr);
+                        // SAFETY: `TM_REGISTRY` keeps `p` alive; `rm` is immutable.
+                        unsafe { (*p).rm == rm_body.cast::<ResourceManager>() }
+                    })
+                    .map(|(k, _)| *k)
+                    .collect()
+            };
+            // SAFETY: release handle reference.
+            unsafe { object::dereference(rm_body) };
+            list
+        }
+        _ => return STATUS_INVALID_PARAMETER,
     };
     let needed = 20 + guids.len() * 16;
     if !return_length.is_null() {
@@ -1371,12 +1537,32 @@ pub unsafe extern "C" fn NtFreezeTransactions(
     _freeze_timeout: *const i64,
     _thaw_timeout: *const i64,
 ) -> NTSTATUS {
+    const SE_BACKUP_PRIVILEGE: nk_ntabi::se::LUID = nk_ntabi::se::LUID {
+        LowPart: 17,
+        HighPart: 0,
+    };
+    let mode = capture::mode();
+    if mode != nk_ntabi::io::KERNEL_MODE
+        && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, mode) == 0
+    {
+        return STATUS_PRIVILEGE_NOT_HELD;
+    }
     freeze_transactions();
     STATUS_SUCCESS
 }
 
 /// `NtThawTransactions` (slot 450).
 pub extern "C" fn NtThawTransactions() -> NTSTATUS {
+    const SE_BACKUP_PRIVILEGE: nk_ntabi::se::LUID = nk_ntabi::se::LUID {
+        LowPart: 17,
+        HighPart: 0,
+    };
+    let mode = capture::mode();
+    if mode != nk_ntabi::io::KERNEL_MODE
+        && crate::se::access::SeSinglePrivilegeCheck(SE_BACKUP_PRIVILEGE, mode) == 0
+    {
+        return STATUS_PRIVILEGE_NOT_HELD;
+    }
     thaw_transactions()
 }
 
@@ -1477,18 +1663,28 @@ pub unsafe extern "C" fn NtCreateEnlistment(
 pub unsafe extern "C" fn NtOpenEnlistment(
     en_handle: *mut *mut c_void,
     desired_access: u32,
-    _rm_handle: *mut c_void,
+    rm_handle: *mut c_void,
     en_guid: *const GUID,
     object_attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
     let mode = capture::mode();
+    let rm_body = match ref_handle(rm_handle, &object::RM_TYPE, 0, mode) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
     if en_guid.is_null() {
+        // SAFETY: release RM handle reference.
+        unsafe { object::dereference(rm_body) };
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     // SAFETY: per caller contract.
     let guid = match unsafe { capture::read(en_guid, mode) } {
         Ok(g) => g,
-        Err(st) => return st,
+        Err(st) => {
+            // SAFETY: release RM handle reference.
+            unsafe { object::dereference(rm_body) };
+            return st;
+        }
     };
     let oa_attrs = if object_attributes.is_null() {
         0
@@ -1497,17 +1693,28 @@ pub unsafe extern "C" fn NtOpenEnlistment(
         match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
             Ok(Some(oa)) => oa.attributes,
             Ok(None) => 0,
-            Err(st) => return st,
+            Err(st) => {
+                // SAFETY: release RM handle reference.
+                unsafe { object::dereference(rm_body) };
+                return st;
+            }
         }
     };
     let found = {
         let reg = TM_REGISTRY.lock();
         reg.ens.get(&guid_key(&guid)).copied().and_then(|addr| {
             let p = core::ptr::with_exposed_provenance_mut::<u8>(addr);
+            // SAFETY: `TM_REGISTRY` keeps `p` alive until unlinked; `en.rm` is immutable.
+            let en_rm = unsafe { (*p.cast::<Enlistment>()).rm };
+            if en_rm != rm_body.cast::<ResourceManager>() {
+                return None;
+            }
             // SAFETY: `TM_REGISTRY` keeps `p` from being freed before unlinking.
             unsafe { object::try_reference(p) }.then_some(p)
         })
     };
+    // SAFETY: release RM handle reference.
+    unsafe { object::dereference(rm_body) };
     let Some(body) = found else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
@@ -1797,23 +2004,28 @@ pub unsafe extern "C" fn NtReadOnlyEnlistment(
     }
 }
 
-/// `NtSinglePhaseReject` (slot 439).
+/// `NtSinglePhaseReject` (slot 439): single-phase commit optimization is not
+/// implemented; validate handle and rights and report `STATUS_NOT_IMPLEMENTED`.
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtSinglePhaseReject(
     en_handle: *mut c_void,
-    tm_virtual_clock: *const i64,
+    _tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe {
-        enlistment_handle_op(
-            en_handle,
-            tm_virtual_clock,
-            ENLISTMENT_SUBORDINATE_RIGHTS,
-            super::TmPrepareComplete,
-        )
-    }
+    let mode = capture::mode();
+    let body = match ref_handle(
+        en_handle,
+        &object::EN_TYPE,
+        ENLISTMENT_SUBORDINATE_RIGHTS,
+        mode,
+    ) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
+    // SAFETY: release ref.
+    unsafe { object::dereference(body) };
+    STATUS_NOT_IMPLEMENTED
 }
 
 /// `NtRecoverEnlistment` (slot 361).
@@ -1836,59 +2048,74 @@ pub unsafe extern "C" fn NtRecoverEnlistment(
     st
 }
 
-/// `NtPrePrepareEnlistment` (slot 308): superior-TM pre-prepare request.
+/// `NtPrePrepareEnlistment` (slot 308): superior-TM pre-prepare initiation is
+/// not implemented; validate handle and superior rights honestly.
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtPrePrepareEnlistment(
     en_handle: *mut c_void,
-    tm_virtual_clock: *const i64,
+    _tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe {
-        enlistment_handle_op(
-            en_handle,
-            tm_virtual_clock,
-            ENLISTMENT_SUPERIOR_RIGHTS,
-            super::TmPrePrepareComplete,
-        )
-    }
+    let mode = capture::mode();
+    let body = match ref_handle(
+        en_handle,
+        &object::EN_TYPE,
+        ENLISTMENT_SUPERIOR_RIGHTS,
+        mode,
+    ) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
+    // SAFETY: release ref.
+    unsafe { object::dereference(body) };
+    STATUS_NOT_IMPLEMENTED
 }
 
-/// `NtPrepareEnlistment` (slot 310): superior-TM prepare request.
+/// `NtPrepareEnlistment` (slot 310): superior-TM prepare initiation is not
+/// implemented; validate handle and superior rights honestly.
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtPrepareEnlistment(
     en_handle: *mut c_void,
-    tm_virtual_clock: *const i64,
+    _tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe {
-        enlistment_handle_op(
-            en_handle,
-            tm_virtual_clock,
-            ENLISTMENT_SUPERIOR_RIGHTS,
-            super::TmPrepareComplete,
-        )
-    }
+    let mode = capture::mode();
+    let body = match ref_handle(
+        en_handle,
+        &object::EN_TYPE,
+        ENLISTMENT_SUPERIOR_RIGHTS,
+        mode,
+    ) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
+    // SAFETY: release ref.
+    unsafe { object::dereference(body) };
+    STATUS_NOT_IMPLEMENTED
 }
 
-/// `NtCommitEnlistment` (slot 151): superior-TM commit request.
+/// `NtCommitEnlistment` (slot 151): superior-TM commit initiation is not
+/// implemented; validate handle and superior rights honestly.
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCommitEnlistment(
     en_handle: *mut c_void,
-    tm_virtual_clock: *const i64,
+    _tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
-    // SAFETY: per caller contract.
-    unsafe {
-        enlistment_handle_op(
-            en_handle,
-            tm_virtual_clock,
-            ENLISTMENT_SUPERIOR_RIGHTS,
-            super::TmCommitComplete,
-        )
-    }
+    let mode = capture::mode();
+    let body = match ref_handle(
+        en_handle,
+        &object::EN_TYPE,
+        ENLISTMENT_SUPERIOR_RIGHTS,
+        mode,
+    ) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
+    // SAFETY: release ref.
+    unsafe { object::dereference(body) };
+    STATUS_NOT_IMPLEMENTED
 }

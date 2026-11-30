@@ -227,11 +227,12 @@ pub fn thaw_transactions() -> NTSTATUS {
     }
 }
 
-/// Block until all active `NtFreezeTransactions` holds have been thawed.
-pub fn wait_until_thawed(mode: i8) {
+/// Block until all active `NtFreezeTransactions` holds have been thawed,
+/// returning early if a `UserMode` wait is interrupted (e.g. thread termination).
+pub fn wait_until_thawed(mode: i8) -> NTSTATUS {
     loop {
         if FREEZE_COUNT.load(Ordering::SeqCst) == 0 {
-            return;
+            return STATUS_SUCCESS;
         }
         let ev = freeze_event();
         // SAFETY: `ev` is a permanently live `NotificationEvent`.
@@ -239,10 +240,13 @@ pub fn wait_until_thawed(mode: i8) {
         if FREEZE_COUNT.load(Ordering::SeqCst) == 0 {
             // SAFETY: thaw raced right before reset; restore signaled state.
             unsafe { ke::wait::KeSetEvent(ev, 0, 0) };
-            return;
+            return STATUS_SUCCESS;
         }
         // SAFETY: wait on the freeze gate until `thaw_transactions` sets `ev`.
-        let _ = unsafe { ke::wait::wait_as(Some(ev.cast()), None, mode, false) };
+        let wst = unsafe { ke::wait::wait_as(Some(ev.cast()), None, mode, false) };
+        if wst != 0 {
+            return wst as NTSTATUS;
+        }
     }
 }
 

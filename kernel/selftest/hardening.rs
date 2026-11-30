@@ -2746,6 +2746,21 @@ nk_harden_ss_end:
                 if st_commit != STATUS_ACCESS_DENIED || st_rb != STATUS_ACCESS_DENIED {
                     return Err("UserMode KTM commit/rollback bypassed handle access rights");
                 }
+                // Unprivileged UserMode `NtFreezeTransactions` / `NtThawTransactions`
+                // must require `SeBackupPrivilege` (disabled by default in Token::system).
+                let st_freeze = as_user_mode(|| {
+                    // SAFETY: null optional timeouts.
+                    unsafe {
+                        crate::tm::syscalls::NtFreezeTransactions(
+                            core::ptr::null(),
+                            core::ptr::null(),
+                        )
+                    }
+                });
+                let st_thaw = as_user_mode(|| crate::tm::syscalls::NtThawTransactions());
+                if st_freeze != STATUS_PRIVILEGE_NOT_HELD || st_thaw != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err("UserMode NtFreeze/ThawTransactions bypassed SeBackupPrivilege");
+                }
             }
 
             // 2. Open key with KEY_READ and a read-only file handle (FILE_READ_DATA).
