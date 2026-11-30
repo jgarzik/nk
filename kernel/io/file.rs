@@ -2779,9 +2779,14 @@ pub fn query_ea_as(
     refused(pending.and_then(Pending::wait))
 }
 
-/// Set extended attributes (`IRP_MJ_SET_EA`).
-pub fn set_ea_as(handle: u64, input: Buffer, mode: i8) -> Result<IoResult, IoError> {
-    // SAFETY: input is probed and copied into system buffer before send.
+/// Set extended attributes (`IRP_MJ_SET_EA`) using an already-captured and
+/// validated EA buffer (avoiding user-mode TOCTOU).
+pub fn set_ea_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, IoError> {
+    let input = Buffer {
+        address: data.as_ptr().addr(),
+        len: data.len(),
+    };
+    // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
     let pending = unsafe {
         send(
             handle,
@@ -2789,12 +2794,7 @@ pub fn set_ea_as(handle: u64, input: Buffer, mode: i8) -> Result<IoResult, IoErr
             |_| [u64::from(input.len as u32), 0, 0, 0],
             mode,
             Needs::All(0),
-            |_, irp, _| {
-                if mode != KERNEL_MODE {
-                    probe_read(input)?;
-                }
-                system_buffer(irp, input, input.len)
-            },
+            |_, irp, _| system_buffer(irp, input, input.len),
         )
     };
     refused(pending.and_then(Pending::wait))
@@ -2854,9 +2854,14 @@ pub fn query_quota_as(
     refused(pending.and_then(Pending::wait))
 }
 
-/// Set quota information (`IRP_MJ_SET_QUOTA`).
-pub fn set_quota_as(handle: u64, input: Buffer, mode: i8) -> Result<IoResult, IoError> {
-    // SAFETY: input is probed and copied into system buffer before send.
+/// Set quota information (`IRP_MJ_SET_QUOTA`) using an already-captured and
+/// validated quota buffer (avoiding user-mode TOCTOU).
+pub fn set_quota_captured(handle: u64, data: &[u8], mode: i8) -> Result<IoResult, IoError> {
+    let input = Buffer {
+        address: data.as_ptr().addr(),
+        len: data.len(),
+    };
+    // SAFETY: `data` is a live kernel slice owned by the caller across `wait`.
     let pending = unsafe {
         send(
             handle,
@@ -2864,12 +2869,7 @@ pub fn set_quota_as(handle: u64, input: Buffer, mode: i8) -> Result<IoResult, Io
             |_| [u64::from(input.len as u32), 0, 0, 0],
             mode,
             Needs::All(0),
-            |_, irp, _| {
-                if mode != KERNEL_MODE {
-                    probe_read(input)?;
-                }
-                system_buffer(irp, input, input.len)
-            },
+            |_, irp, _| system_buffer(irp, input, input.len),
         )
     };
     refused(pending.and_then(Pending::wait))

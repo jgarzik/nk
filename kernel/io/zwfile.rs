@@ -2286,11 +2286,7 @@ pub unsafe extern "C" fn NtSetEaFile(
         let _ = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) };
         return STATUS_EA_LIST_INCONSISTENT;
     }
-    let input = file::Buffer {
-        address: buffer.addr(),
-        len: length as usize,
-    };
-    match file::set_ea_as(file_handle as u64, input, mode) {
+    match file::set_ea_captured(file_handle as u64, &captured, mode) {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,
@@ -2439,11 +2435,7 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
         let _ = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) };
         return status;
     }
-    let input = file::Buffer {
-        address: buffer.addr(),
-        len: length as usize,
-    };
-    match file::set_quota_as(file_handle as u64, input, mode) {
+    match file::set_quota_captured(file_handle as u64, &captured, mode) {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
                 Status: r.status,

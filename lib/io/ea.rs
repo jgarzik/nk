@@ -51,7 +51,8 @@ pub fn validate_full_ea_list(buf: &[u8]) -> Result<(), usize> {
         if next == 0 {
             return Ok(());
         }
-        if next % 4 != 0 || next < entry_len || next >= rem {
+        let aligned = (entry_len + 3) & !3;
+        if next != aligned || next > i32::MAX as usize || next > rem {
             return Err(offset);
         }
         offset = offset.checked_add(next).ok_or(offset)?;

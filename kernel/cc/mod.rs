@@ -365,22 +365,45 @@ pub unsafe extern "C" fn CcGetDirtyPages(
     context1: *mut core::ffi::c_void,
     context2: *mut core::ffi::c_void,
 ) -> i64 {
-    // Snapshot referenced `Scm`s matching `log_handle` under `MASTER`.
-    let matching: alloc::vec::Vec<*const Scm> = {
-        let m = MASTER.lock();
-        let mut out = alloc::vec::Vec::new();
-        let mut cur = m.head;
-        while !cur.is_null() {
-            // SAFETY: all maps on `MASTER`'s list are live under `MASTER`.
-            let scm = unsafe { &*cur };
-            if (scm.flags() & flag::BEING_DELETED) == 0 && scm.log_handle.get() == log_handle {
-                scm.refs.set(scm.refs.get() + 1);
-                out.push(cur.cast_const());
+    // Snapshot referenced `Scm`s matching `log_handle` under `MASTER` without
+    // allocating from the pool (rank 40) while holding `MASTER` (rank 41).
+    let mut matching: alloc::vec::Vec<*const Scm> = alloc::vec::Vec::new();
+    loop {
+        let needed = {
+            let m = MASTER.lock();
+            let mut count = 0usize;
+            let mut cur = m.head;
+            while !cur.is_null() {
+                // SAFETY: all maps on `MASTER`'s list are live under `MASTER`.
+                let scm = unsafe { &*cur };
+                if (scm.flags() & flag::BEING_DELETED) == 0 && scm.log_handle.get() == log_handle {
+                    count += 1;
+                }
+                cur = scm.next.get();
             }
-            cur = scm.next.get();
+            if count <= matching.capacity() {
+                let mut cur = m.head;
+                while !cur.is_null() {
+                    // SAFETY: all maps on `MASTER`'s list are live under `MASTER`.
+                    let scm = unsafe { &*cur };
+                    if (scm.flags() & flag::BEING_DELETED) == 0
+                        && scm.log_handle.get() == log_handle
+                    {
+                        scm.refs.set(scm.refs.get() + 1);
+                        matching.push(cur.cast_const());
+                    }
+                    cur = scm.next.get();
+                }
+                0
+            } else {
+                count
+            }
+        };
+        if needed == 0 {
+            break;
         }
-        out
-    };
+        matching.reserve(needed - matching.len());
+    }
 
     let mut oldest_overall: i64 = 0;
     for scm_ptr in matching {

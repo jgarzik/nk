@@ -266,13 +266,23 @@ fn obcb_of<'a>(address: usize) -> &'a Obcb {
 /// Unpin (or decrement repin count on) an `Obcb`.
 fn unpin_obcb(address: usize, release_resources: bool) {
     let obcb_ptr = address as *mut Obcb;
-    // SAFETY: `address` is a live `Obcb`.
-    let prev = unsafe { (*obcb_ptr).ref_count.fetch_sub(1, Ordering::AcqRel) };
-    if prev > 1 {
-        return;
-    }
-    // SAFETY: last reference to `obcb_ptr`; unmap contiguous VA, unpin children, free.
+    // SAFETY: `address` is a live `Obcb`. Release child resources on every
+    // `CcUnpinData` call (not on `CcUnpinRepinnedBcb`, which passes
+    // `release_resources = false`) so repinned `Obcb`s do not deadlock when
+    // `CcUnpinRepinnedBcb(..., write_through=1)` acquires exclusive resources.
     unsafe {
+        if release_resources {
+            for &b in &(*obcb_ptr).bcbs {
+                let bref = &*b;
+                if bref.uses_resource.load(Ordering::Acquire) {
+                    resource::ExReleaseResourceLite(bref.resource());
+                }
+            }
+        }
+        let prev = (*obcb_ptr).ref_count.fetch_sub(1, Ordering::AcqRel);
+        if prev > 1 {
+            return;
+        }
         if (*obcb_ptr).va_pages > 0 {
             map::unmap((*obcb_ptr).va_base as u64, (*obcb_ptr).va_pages);
             map::free_va((*obcb_ptr).va_base as u64, (*obcb_ptr).va_pages);
@@ -280,11 +290,7 @@ fn unpin_obcb(address: usize, release_resources: bool) {
         let bcbs = core::mem::take(&mut (*obcb_ptr).bcbs);
         free_in_pool(obcb_ptr);
         for b in bcbs {
-            let bref = &*b;
-            unpin(
-                bref,
-                release_resources && bref.uses_resource.load(Ordering::Acquire),
-            );
+            unpin(&*b, false);
         }
     }
 }
@@ -897,6 +903,15 @@ pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
         }
         Handle::Obcb => {
             let ob = obcb_of(bcb.addr());
+            for &child in &ob.bcbs {
+                // SAFETY: acquire shared resource hold per child to balance subsequent `CcUnpinData`.
+                unsafe {
+                    let bref = &*child;
+                    if bref.uses_resource.load(Ordering::Acquire) {
+                        resource::ExAcquireResourceSharedLite(bref.resource(), 1);
+                    }
+                }
+            }
             ob.ref_count.fetch_add(1, Ordering::AcqRel);
             bcb
         }
