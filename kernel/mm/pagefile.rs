@@ -89,6 +89,23 @@ pub fn stats() -> PagefileStats {
     PAGEFILES.read().pool.stats()
 }
 
+/// Verify `FsRtlIsPagingFile` and `FsRtlIsSystemPagingFile` both recognize the
+/// first active paging file's `FILE_OBJECT` (used by `fat.pagefile` selftest).
+#[allow(dead_code)]
+pub fn verify_fsrtl_recognized() -> bool {
+    let Some(file_ptr) = ref_pagefile_object(0) else {
+        return false;
+    };
+    // SAFETY: `file_ptr` is a referenced `FILE_OBJECT`.
+    let (a, b) = unsafe {
+        let r1 = crate::fsrtl::FsRtlIsPagingFile(file_ptr.cast());
+        let r2 = crate::fsrtl::FsRtlIsSystemPagingFile(file_ptr.cast());
+        object::dereference(file_ptr.cast());
+        (r1, r2)
+    };
+    a != 0 && b != 0
+}
+
 /// True if `file_obj` is one of the active OS paging files (for
 /// `FsRtlIsPagingFile` and `FsRtlIsSystemPagingFile`).
 pub fn is_paging_file(file_obj: *mut FILE_OBJECT) -> bool {
@@ -197,7 +214,6 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
 
 /// Allocate a contiguous run of `1..=max_count` swap slots:
 /// `(pf_index, first_page_offset, count)`.
-#[allow(dead_code)]
 pub fn alloc_cluster(max_count: usize) -> Option<(u8, u32, usize)> {
     if !has_pagefile() {
         return None;
@@ -225,7 +241,6 @@ fn ref_pagefile_object(pf_index: u8) -> Option<*mut FILE_OBJECT> {
 /// Write a contiguous cluster of physical frames (`pfns`, length `1..=SWAP_WRITE_CLUSTER`)
 /// to paging file `pf_index` starting at 4 KiB page `start_page` via synchronous
 /// `IRP_PAGING_IO | IRP_NOCACHE`.
-#[allow(dead_code)]
 pub fn write_cluster(pf_index: u8, start_page: u32, pfns: &[u64]) -> NTSTATUS {
     if pfns.is_empty() || pfns.len() > SWAP_WRITE_CLUSTER || start_page == 0 {
         return STATUS_INVALID_PARAMETER;

@@ -41,8 +41,17 @@ pub static EFS: Group = Group {
     manual: true,
 };
 
+/// Disk-backed paging file (`NtCreatePagingFile`) over live `fastfat.sys`,
+/// proving anonymous private page swap-out, RAM reclamation, demand swap-in,
+/// and `FsRtlIsPagingFile`.
+pub static PAGEFILE: Group = Group {
+    names: &["fat.pagefile"],
+    run: run_pagefile,
+    manual: true,
+};
+
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP, &WRITE, &LAZY, &EFS];
+pub static GROUPS: &[&Group] = &[&GROUP, &WRITE, &LAZY, &EFS, &PAGEFILE];
 
 /// `GENERIC_READ | SYNCHRONIZE`.
 const READ: u32 = 0x8010_0000;
@@ -362,4 +371,217 @@ fn run_efs(r: &mut Report, _: &BootInfo) {
         return;
     }
     r.check("fat.efs", read);
+}
+
+fn run_pagefile(r: &mut Report, _: &BootInfo) {
+    crate::test::keeps_what_it_started();
+    if crate::ldr::boot_file("fastfat.sys").is_none() {
+        r.skip_rest(format_args!("module fastfat.sys not provided"));
+        return;
+    }
+    if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+        r.fail("fat.pagefile", format_args!("{why}"));
+        return;
+    }
+    r.check("fat.pagefile", pagefile_proof);
+}
+
+/// Real disk-backed paging file proof on `fastfat.sys`:
+/// 1. Activate `\??\C:\PAGEFILE.SYS` (8 MiB min, 16 MiB max) via `ZwCreatePagingFile`.
+/// 2. Allocate 4 MiB (1024 pages) of user private memory, fill with per-page
+///    64-bit patterns, swap all 1024 pages out to disk in 16-page clusters, and
+///    verify physical frames were reclaimed.
+/// 3. Demand-fault every page back from disk and verify every byte bit-for-bit.
+/// 4. Modify 64 pages, swap out a second time, apply `PAGE_READONLY` to swapped
+///    `UserSwPte::Pagefile` entries, fault back in and verify modified bytes.
+/// 5. Free memory and tear down cleanly so `fsck.fat` finds the volume clean.
+fn pagefile_proof() -> Result<(), &'static str> {
+    use crate::mm;
+    use crate::ps::process;
+    use crate::svc::zw;
+    use core::ffi::c_void;
+    use nk_mm::protect::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE};
+    use nk_ntabi::io::UNICODE_STRING;
+
+    const PF_MIN: i64 = 8 * 1024 * 1024;
+    const PF_MAX: i64 = 16 * 1024 * 1024;
+    const TEST_PAGES: usize = 1024; // 4 MiB
+    const TEST_BYTES: usize = TEST_PAGES * mm::PAGE_SIZE;
+
+    let mut path_u16: alloc::vec::Vec<u16> = "\\??\\C:\\PAGEFILE.SYS".encode_utf16().collect();
+    let ustr = UNICODE_STRING {
+        Length: (path_u16.len() * 2) as u16,
+        MaximumLength: (path_u16.len() * 2) as u16,
+        Buffer: path_u16.as_mut_ptr(),
+    };
+    let min_sz = PF_MIN;
+    let max_sz = PF_MAX;
+    // SAFETY: valid kernel pointers for `ZwCreatePagingFile`.
+    let st =
+        unsafe { zw::ZwCreatePagingFile(&raw const ustr, &raw const min_sz, &raw const max_sz, 0) };
+    if st != STATUS_SUCCESS {
+        return Err("ZwCreatePagingFile(\\??\\C:\\PAGEFILE.SYS) failed");
+    }
+    if !mm::pagefile::has_pagefile() {
+        return Err("pagefile manager reports no active pagefile");
+    }
+    if !mm::pagefile::verify_fsrtl_recognized() {
+        return Err("FsRtlIsPagingFile / FsRtlIsSystemPagingFile returned 0 for active pagefile");
+    }
+
+    // SAFETY: `process::system()` is live forever.
+    let proc_ref = unsafe { process::create_minimal(b"nkpf.exe", process::system(), false) }
+        .map_err(|_| "create_minimal for pagefile proof failed")?;
+    let proc = proc_ref.body();
+    let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
+    // SAFETY: `proc` is kept alive by `proc_ref`.
+    unsafe { process::KeStackAttachProcess(proc.cast(), apc_state.as_mut_ptr()) };
+
+    let res = (|| -> Result<(), &'static str> {
+        let cur = (-1isize) as usize as *mut c_void;
+        let mut base: *mut c_void = core::ptr::null_mut();
+        let mut size: usize = TEST_BYTES;
+        // SAFETY: attached to user process; kernel pointers to out params.
+        let st = unsafe {
+            zw::ZwAllocateVirtualMemory(
+                cur,
+                &raw mut base,
+                0,
+                &raw mut size,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if st != STATUS_SUCCESS || base.is_null() || size < TEST_BYTES {
+            return Err("ZwAllocateVirtualMemory(4 MiB) failed");
+        }
+
+        // Fill all 1024 pages with deterministic per-page 64-bit patterns.
+        let mut page_buf = vec![0u64; mm::PAGE_SIZE / 8];
+        for p in 0..TEST_PAGES {
+            for (w, slot) in page_buf.iter_mut().enumerate() {
+                *slot = ((p as u64) << 32) ^ (w as u64) ^ 0xA55A_1337_0000_0000;
+            }
+            let dst = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let mut written = 0usize;
+            // SAFETY: valid kernel buffer and user VA inside our process.
+            let st_w = unsafe {
+                zw::ZwWriteVirtualMemory(
+                    cur,
+                    dst,
+                    page_buf.as_ptr().cast(),
+                    mm::PAGE_SIZE,
+                    &raw mut written,
+                )
+            };
+            if st_w != STATUS_SUCCESS || written != mm::PAGE_SIZE {
+                return Err("ZwWriteVirtualMemory fill failed");
+            }
+        }
+
+        // SAFETY: `proc` is alive.
+        let space =
+            unsafe { process::address_space(proc) }.ok_or("user process has no address space")?;
+        let free_before = mm::free_frame_count();
+        let swapped = mm::trim::swap_out_space(space, TEST_PAGES, true);
+        let free_after = mm::free_frame_count();
+        let pf_stats = mm::pagefile::stats();
+        let (out_cnt, _) = mm::pagefile::swap_counts();
+        if swapped != TEST_PAGES
+            || pf_stats.used_pages != TEST_PAGES as u64
+            || out_cnt < TEST_PAGES as u64
+        {
+            return Err("swap_out_space did not swap all 1024 pages to pagefile");
+        }
+        if free_after < free_before + (TEST_PAGES as u64 / 2) {
+            return Err("swap_out_space did not reclaim physical frames");
+        }
+
+        // Demand swap-in all 1024 pages and verify every word bit-for-bit.
+        let mut read_buf = vec![0u64; mm::PAGE_SIZE / 8];
+        for p in 0..TEST_PAGES {
+            let src = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let mut nread = 0usize;
+            // SAFETY: valid kernel buffer and user VA.
+            let st_r = unsafe {
+                zw::ZwReadVirtualMemory(
+                    cur,
+                    src,
+                    read_buf.as_mut_ptr().cast(),
+                    mm::PAGE_SIZE,
+                    &raw mut nread,
+                )
+            };
+            if st_r != STATUS_SUCCESS || nread != mm::PAGE_SIZE {
+                return Err("ZwReadVirtualMemory swap-in failed");
+            }
+            for (w, &got) in read_buf.iter().enumerate() {
+                let expect = ((p as u64) << 32) ^ (w as u64) ^ 0xA55A_1337_0000_0000;
+                if got != expect {
+                    return Err("swapped-in page data mismatch");
+                }
+            }
+        }
+        let (_, in_cnt) = mm::pagefile::swap_counts();
+        if in_cnt < TEST_PAGES as u64 || mm::pagefile::stats().used_pages != 0 {
+            return Err("swap-in did not release all pagefile slots");
+        }
+
+        // Round 2: modify 64 pages, swap out, protect swapped PTEs to PAGE_READONLY,
+        // and verify modified contents fault back cleanly.
+        for p in 0..64usize {
+            let marker = 0xCAFE_BABE_0000_0000u64 | (p as u64);
+            let dst = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            let mut written = 0usize;
+            // SAFETY: valid pointers.
+            let _ = unsafe {
+                zw::ZwWriteVirtualMemory(cur, dst, (&raw const marker).cast(), 8, &raw mut written)
+            };
+        }
+        let swapped2 = mm::trim::swap_out_space(space, 64, true);
+        if swapped2 < 64 {
+            return Err("second swap_out_space swapped fewer than 64 pages");
+        }
+        let mut pb = base;
+        let mut ps = 64 * mm::PAGE_SIZE;
+        let mut old_p = 0u32;
+        // SAFETY: valid pointers.
+        let st_p = unsafe {
+            zw::ZwProtectVirtualMemory(cur, &raw mut pb, &raw mut ps, PAGE_READONLY, &raw mut old_p)
+        };
+        if st_p != STATUS_SUCCESS || old_p != PAGE_READWRITE {
+            return Err("ZwProtectVirtualMemory on swapped Pagefile PTEs failed");
+        }
+        for p in 0..64usize {
+            let mut got = 0u64;
+            let mut nread = 0usize;
+            let src = base.wrapping_byte_add(p * mm::PAGE_SIZE);
+            // SAFETY: valid pointers.
+            let st_r = unsafe {
+                zw::ZwReadVirtualMemory(cur, src, (&raw mut got).cast(), 8, &raw mut nread)
+            };
+            let expect = 0xCAFE_BABE_0000_0000u64 | (p as u64);
+            if st_r != STATUS_SUCCESS || nread != 8 || got != expect {
+                return Err("round-2 swapped-in marker mismatch");
+            }
+        }
+
+        let mut fsize = 0usize;
+        // SAFETY: release entire private VAD.
+        let st_f =
+            unsafe { zw::ZwFreeVirtualMemory(cur, &raw mut base, &raw mut fsize, MEM_RELEASE) };
+        if st_f != STATUS_SUCCESS {
+            return Err("ZwFreeVirtualMemory after swap proof failed");
+        }
+        Ok(())
+    })();
+
+    // SAFETY: balanced with `KeStackAttachProcess`.
+    unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
+    drop(proc_ref);
+    mm::pagefile::close_idle_pagefiles();
+    if res.is_ok() && mm::pagefile::stats().count != 0 {
+        return Err("pagefile did not close cleanly after all swap slots were freed");
+    }
+    res
 }

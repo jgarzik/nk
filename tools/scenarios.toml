@@ -1279,6 +1279,21 @@ disk = "ahci"
 disk_image = "fat32-mbr"
 disk_expect = "fat-lazy"
 
+# Real disk-backed paging file (NtCreatePagingFile) over fastfat.sys:
+# swaps 4 MiB of anonymous private user pages out to C:\PAGEFILE.SYS in
+# contiguous clusters, reclaims RAM, faults them back in bit-exact, and
+# verifies fsck.fat clean + non-zero swapped data on disk.
+
+[x86_64-mm-pagefile]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/mm/", "lib/mm/", "kernel/fsrtl/", "kernel/io/", "kernel/cc/", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
+cmdline = "test=fat.pagefile"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-pagefile"
+
 # fastfat.sys started with pcw.sys, cng.sys and ksecdd.sys, as on
 # Windows: its reinitialisation routine runs EFS initialisation and
 # creates \EFSInitEvent, and C: mounts and reads cleanly.

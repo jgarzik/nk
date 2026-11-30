@@ -20,8 +20,7 @@ information queries) scale dynamically with installed physical RAM
 composition (`dwm.exe`; the Phase 10 window system and interactive
 console — `win32k*.sys`, `dxgkrnl.sys`, `BasicDisplay.sys`,
 `winsrv.dll`, `condrv.sys`, `conhost.exe`, `fontdrvhost.exe`,
-`winlogon.exe`, WinSxS ComCtl v6 — all run), or paging file
-(`NtCreatePagingFile` returns `STATUS_NOT_SUPPORTED`); the clock ticks at
+`winlogon.exe`, WinSxS ComCtl v6 — all run); the clock ticks at
 a fixed rate; NK enforces no security descriptor on its own opens. Microsoft publishes no arm64
 binaries NK may use, so its own drivers and user-mode binaries run on
 x86-64 alone. NK has run on no physical machine. NK applies no errata:

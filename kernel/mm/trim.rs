@@ -4,20 +4,21 @@
 //! clean unmapped frames to `Location::Standby` and dirty frames to
 //! `Location::Modified` (waking the mapped-page writer).
 
-use super::PAGE_SIZE;
-use super::pfn;
 use super::space::AddressSpace;
 use super::view::{self, UserSection};
 use super::writer;
+use super::{PAGE_SIZE, free_frames, pagefile, pfn};
 use crate::arch;
 use crate::ps::{cid, process};
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use nk_mm::protect::user_hw_to_mm;
 use nk_mm::pt::Arch;
 use nk_mm::pte::UserSwPte;
 use nk_mm::vad::VadKind;
 use nk_ntabi::ke::KEVENT;
+use nk_ntabi::status::nt_error;
 
 /// Low-water threshold (`free + standby` frames) that triggers active trimming.
 pub const LOW_WATER_FRAMES: u64 = 512; // 2 MiB
@@ -214,12 +215,182 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
     (trimmed, dirtied_any)
 }
 
-/// Sweep all live user processes, trimming up to `target_pages` mapped data-file pages.
+/// Candidate anonymous private page transitioned to `UserSwPte::Transition` and
+/// PFN-pinned while its contents are written to a disk paging file.
+#[derive(Clone, Copy)]
+struct SwapCandidate {
+    va: u64,
+    pfn: u64,
+    mm_prot: u8,
+    trans_raw: u64,
+    slot: Option<(u8, u32)>,
+}
+
+/// Swap out up to `target_pages` resident anonymous private pages in `space` to
+/// an active disk paging file in contiguous clusters (`MiModifiedPageWriter`).
+///
+/// Three-phase race-free protocol:
+/// 1. Under `space.lock()`: PFN-pin each frame, atomically replace its present
+///    PTE with `UserSwPte::Transition`, and shoot down TLBs.
+/// 2. Without `space.lock()`: allocate contiguous pagefile clusters and write
+///    each cluster synchronously via `pagefile::write_cluster`.
+/// 3. Under `space.lock()`: for each page whose PTE is STILL the exact same
+///    `Transition` entry, install `UserSwPte::Pagefile`, unpin, and free the
+///    frame; otherwise release the unused swap slot and unpin (preserving any
+///    concurrent fault/write or deferred free).
+pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> usize {
+    if target_pages == 0 || !pagefile::has_pagefile() {
+        return 0;
+    }
+    let arch_pt = arch::pt_arch();
+    let mut swapped_total = 0usize;
+    let mut cursor_va = 0u64;
+
+    while swapped_total < target_pages {
+        let want = (target_pages - swapped_total).min(pagefile::SWAP_WRITE_CLUSTER);
+        let mut cands = [SwapCandidate {
+            va: 0,
+            pfn: 0,
+            mm_prot: 0,
+            trans_raw: 0,
+            slot: None,
+        }; pagefile::SWAP_WRITE_CLUSTER];
+        let mut ncands = 0usize;
+
+        // Phase 1: gather candidates under `space.lock()`.
+        {
+            let inner = space.lock();
+            let mut flush_lo = u64::MAX;
+            let mut flush_hi = 0u64;
+
+            for vad in inner.vads.iter() {
+                if ncands >= want {
+                    break;
+                }
+                if !matches!(vad.kind, VadKind::Private) || vad.end <= cursor_va {
+                    continue;
+                }
+                let mut va = vad.start.max(cursor_va);
+                while va < vad.end && ncands < want {
+                    let pte = space.read_pte(va);
+                    if pte != 0 && arch_pt.present(pte) && !inner.is_page_locked(va) {
+                        if !force_hot && try_age_pte(space, va, pte) {
+                            flush_lo = flush_lo.min(va);
+                            flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                        } else {
+                            let pa = arch_pt.addr(pte);
+                            let pfn = pa / PAGE_SIZE as u64;
+                            if !pfn::is_pinned(pfn) && pfn::pin_frame(pfn, false).is_ok() {
+                                let mm_prot = user_hw_to_mm(
+                                    arch_pt.writable(pte),
+                                    arch_pt.executable(pte),
+                                    (pte & arch_pt.cow_bit()) != 0,
+                                );
+                                let trans_raw = UserSwPte::Transition { pfn, mm_prot }.encode();
+                                if space.exchange_existing_pte(va, trans_raw).is_some() {
+                                    flush_lo = flush_lo.min(va);
+                                    flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                                    cands[ncands] = SwapCandidate {
+                                        va,
+                                        pfn,
+                                        mm_prot,
+                                        trans_raw,
+                                        slot: None,
+                                    };
+                                    ncands += 1;
+                                } else {
+                                    pfn::unpin_frame(pfn);
+                                }
+                            }
+                        }
+                    }
+                    va += PAGE_SIZE as u64;
+                    cursor_va = va;
+                }
+            }
+            if flush_hi > flush_lo {
+                arch::flush_tlb_range(
+                    flush_lo,
+                    ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
+                );
+            }
+        }
+
+        if ncands == 0 {
+            break;
+        }
+
+        // Phase 2: write candidate clusters to disk without holding `space.lock()`.
+        let mut written_any = false;
+        let mut off = 0usize;
+        while off < ncands {
+            let Some((pf_idx, first_page, run_len)) = pagefile::alloc_cluster(ncands - off) else {
+                break;
+            };
+            let mut pfns = [0u64; pagefile::SWAP_WRITE_CLUSTER];
+            for k in 0..run_len {
+                pfns[k] = cands[off + k].pfn;
+            }
+            let st = pagefile::write_cluster(pf_idx, first_page, &pfns[..run_len]);
+            if !nt_error(st) {
+                for k in 0..run_len {
+                    cands[off + k].slot = Some((pf_idx, first_page + k as u32));
+                }
+                written_any = true;
+            } else {
+                for k in 0..run_len {
+                    pagefile::free_slot(pf_idx, first_page + k as u32);
+                }
+            }
+            off += run_len;
+        }
+
+        // Phase 3: install `UserSwPte::Pagefile` PTEs and reclaim frames.
+        let mut round_swapped = 0usize;
+        {
+            let _inner = space.lock();
+            for c in &cands[..ncands] {
+                if let Some((pf_idx, pg_off)) = c.slot
+                    && space.read_pte(c.va) == c.trans_raw
+                {
+                    let pf_pte = UserSwPte::Pagefile {
+                        pf_index: pf_idx,
+                        page_offset: pg_off,
+                        mm_prot: c.mm_prot,
+                    }
+                    .encode();
+                    if space.write_pte(c.va, pf_pte).is_ok() {
+                        pfn::unpin_frame(c.pfn);
+                        free_frames(c.pfn * PAGE_SIZE as u64, 1);
+                        round_swapped += 1;
+                        continue;
+                    }
+                }
+                if let Some((pf_idx, pg_off)) = c.slot {
+                    pagefile::free_slot(pf_idx, pg_off);
+                }
+                pfn::unpin_frame(c.pfn);
+            }
+        }
+        swapped_total += round_swapped;
+        if !written_any && round_swapped == 0 {
+            break;
+        }
+    }
+
+    if swapped_total > 0 {
+        TRIMMED_PAGES.fetch_add(swapped_total as u64, Ordering::Relaxed);
+    }
+    swapped_total
+}
+
+/// Sweep all live user processes (mapped data-file views, anonymous private
+/// pages when a paging file is active) and inactive system-cache views.
 pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
     let procs = cid::snapshot_user_processes();
     let mut total_trimmed = 0usize;
     let mut any_dirty = false;
-    for proc_ref in procs {
+    for proc_ref in &procs {
         if total_trimmed >= target_pages {
             break;
         }
@@ -230,6 +401,24 @@ pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
         let (t, d) = trim_space(space, target_pages - total_trimmed, force_hot);
         total_trimmed += t;
         any_dirty |= d;
+    }
+    // Under memory pressure, also trim inactive system-cache views first, then
+    // swap cold private anonymous pages out to any active disk paging file.
+    if total_trimmed < target_pages && (force_hot || pfn::free_plus_standby() < LOW_WATER_FRAMES) {
+        let views_trimmed = crate::cc::vacb::trim_inactive(4);
+        total_trimmed += views_trimmed * 64;
+    }
+    if total_trimmed < target_pages && pagefile::has_pagefile() {
+        for proc_ref in &procs {
+            if total_trimmed >= target_pages {
+                break;
+            }
+            // SAFETY: `proc_ref` keeps `EPROCESS` alive.
+            let Some(space) = (unsafe { process::address_space(proc_ref.body()) }) else {
+                continue;
+            };
+            total_trimmed += swap_out_space(space, target_pages - total_trimmed, force_hot);
+        }
     }
     if any_dirty || pfn::modified_count() >= 64 {
         writer::kick();
