@@ -77,6 +77,7 @@ already held has a lower rank; two locks of one rank never nest.
 | 22 | `ps::silo::PROPERTIES` | key/value properties attached to threads and jobs (`Ps{Get,Set}{Thread,Job}Property`) | DISPATCH |
 | 23 | `fsrtl::context::FILEOBJECT_CONTEXTS` | per-file-object filter contexts (`FsRtl{Insert,Lookup,Remove}PerFileObjectContext`) | DISPATCH |
 | 23 | `fsrtl::oplock::OPLOCK_LOCK` | all active `OplockObject` state machines, pending oplock IRPs, break waiter queues, and per-`FILE_OBJECT` oplock keys; never held across `IofCompleteRequest`, `KeSetEvent`, `KeWaitForSingleObject`, or driver callbacks | DISPATCH |
+| 23 | `fsrtl::notify::ACTIVE_NOTIFY_IRPS` | armed pending directory-change notify IRP addresses coordinating `cancel_notify_irp` at `DISPATCH_LEVEL` with `FsRtlNotify*` at `PASSIVE_LEVEL`/`APC_LEVEL`; never held across `IofCompleteRequest` | DISPATCH |
 | 24 | `io::mount::VPB_LOCK` | every volume parameter block's `Flags`, `DeviceObject` and `ReferenceCount`; never held across a device's creation or deletion; file systems take it too, through `IoAcquireVpbSpinLock` | DISPATCH |
 | 25 | `io::device::DATABASE` | every device's reference count, `ExtensionFlags` (delete pending among them), place in a stack (`AttachedDevice`, the extension's `AttachedTo`, and `StackSize` as it is set by attaching) and security descriptor pointer; each driver's list of devices and of driver-object extensions | DISPATCH |
 | 26 | `ex::em::DATABASE` | the entry types and callbacks errata providers have registered | DISPATCH |

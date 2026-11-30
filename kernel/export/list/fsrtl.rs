@@ -88,8 +88,18 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     ),
     export!(Implemented, fsrtl::notify::FsRtlNotifyInitializeSync),
     export!(Implemented, fsrtl::notify::FsRtlNotifyUninitializeSync),
-    export!(Partial, fsrtl::notify::FsRtlNotifyFullReportChange),
-    export!(Partial, fsrtl::notify::FsRtlNotifyCleanup),
+    export!(Implemented, fsrtl::notify::FsRtlNotifyFullChangeDirectory),
+    export!(
+        Implemented,
+        fsrtl::notify::FsRtlNotifyFilterChangeDirectoryLite
+    ),
+    export!(Implemented, fsrtl::notify::FsRtlNotifyFullReportChange),
+    export!(Implemented, fsrtl::notify::FsRtlNotifyFilterReportChange),
+    export!(
+        Implemented,
+        fsrtl::notify::FsRtlNotifyFilterReportChangeLiteEx
+    ),
+    export!(Implemented, fsrtl::notify::FsRtlNotifyCleanup),
     export!(Implemented, fsrtl::tunnel::FsRtlInitializeTunnelCache),
     export!(Implemented, fsrtl::tunnel::FsRtlDeleteTunnelCache),
     export!(Implemented, fsrtl::tunnel::FsRtlAddToTunnelCache),
@@ -156,7 +166,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, fsrtl::oplock::FsRtlOplockBreakToNoneEx),
     export!(Implemented, fsrtl::oplock::FsRtlOplockFsctrlEx),
     export!(Implemented, fsrtl::oplock::FsRtlOplockKeysEqual),
-    export!(Partial, fsrtl::notify::FsRtlNotifyFilterChangeDirectory),
+    export!(Implemented, fsrtl::notify::FsRtlNotifyFilterChangeDirectory),
     export!(Implemented, fsrtl::FsRtlCancellableWaitForSingleObject),
     export!(Implemented, fsrtl::FsRtlCancellableWaitForMultipleObjects),
     export!(Implemented, fsrtl::FsRtlIsPagingFile),

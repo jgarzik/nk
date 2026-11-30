@@ -557,6 +557,29 @@ register_services! {
         query_flags: u32,
         file_name: *const UNICODE_STRING,
     );
+    unsafe Implemented, NtNotifyChangeDirectoryFile => crate::io::zwfile::NtNotifyChangeDirectoryFile, ZwNotifyChangeDirectoryFile(
+        file_handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *mut c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        buffer: *mut u8,
+        length: u32,
+        completion_filter: u32,
+        watch_tree: u8,
+    );
+    unsafe Implemented, NtNotifyChangeDirectoryFileEx => crate::io::zwfile::NtNotifyChangeDirectoryFileEx, ZwNotifyChangeDirectoryFileEx(
+        file_handle: *mut c_void,
+        event: *mut c_void,
+        apc_routine: *mut c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        buffer: *mut u8,
+        length: u32,
+        completion_filter: u32,
+        watch_tree: u8,
+        directory_notify_information_class: u32,
+    );
     unsafe Implemented, NtFlushBuffersFile => crate::io::zwfile::NtFlushBuffersFile, ZwFlushBuffersFile(
         file_handle: *mut c_void,
         io_status_block: *mut IO_STATUS_BLOCK,

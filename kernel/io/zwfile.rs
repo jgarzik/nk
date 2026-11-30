@@ -1380,6 +1380,151 @@ unsafe fn nt_query_directory_common(
     }
 }
 
+/// [`NtNotifyChangeDirectoryFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntnotifychangedirectoryfile).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtNotifyChangeDirectoryFile(
+    file_handle: *mut c_void,
+    event: *mut c_void,
+    apc_routine: *mut c_void,
+    apc_context: *mut c_void,
+    io_status_block: *mut IO_STATUS_BLOCK,
+    buffer: *mut u8,
+    length: u32,
+    completion_filter: u32,
+    watch_tree: u8,
+) -> NTSTATUS {
+    // SAFETY: per caller contract.
+    unsafe {
+        nt_notify_directory_common(
+            file_handle,
+            event,
+            apc_routine,
+            apc_context,
+            io_status_block,
+            buffer,
+            length,
+            completion_filter,
+            watch_tree,
+            1, // DirectoryNotifyInformation
+        )
+    }
+}
+
+/// [`NtNotifyChangeDirectoryFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntnotifychangedirectoryfileex).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtNotifyChangeDirectoryFileEx(
+    file_handle: *mut c_void,
+    event: *mut c_void,
+    apc_routine: *mut c_void,
+    apc_context: *mut c_void,
+    io_status_block: *mut IO_STATUS_BLOCK,
+    buffer: *mut u8,
+    length: u32,
+    completion_filter: u32,
+    watch_tree: u8,
+    directory_notify_information_class: u32,
+) -> NTSTATUS {
+    // SAFETY: per caller contract.
+    unsafe {
+        nt_notify_directory_common(
+            file_handle,
+            event,
+            apc_routine,
+            apc_context,
+            io_status_block,
+            buffer,
+            length,
+            completion_filter,
+            watch_tree,
+            directory_notify_information_class,
+        )
+    }
+}
+
+/// Shared implementation of `NtNotifyChangeDirectoryFile` / `NtNotifyChangeDirectoryFileEx`.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn nt_notify_directory_common(
+    file_handle: *mut c_void,
+    event: *mut c_void,
+    apc_routine: *mut c_void,
+    apc_context: *mut c_void,
+    io_status_block: *mut IO_STATUS_BLOCK,
+    buffer: *mut u8,
+    length: u32,
+    completion_filter: u32,
+    watch_tree: u8,
+    info_class: u32,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if let Err(st) = crate::svc::capture::probe_write(
+        io_status_block.addr(),
+        size_of::<IO_STATUS_BLOCK>(),
+        1,
+        mode,
+    ) {
+        return st;
+    }
+    let out = file::Buffer {
+        address: buffer.addr(),
+        len: length as usize,
+    };
+    let h = file_handle as u64;
+    if is_async_file(h, mode) {
+        let ev_opt = (!event.is_null()).then_some(event as u64);
+        // SAFETY: per caller contract; async path probes user pointers.
+        return match unsafe {
+            file::notify_directory_async(
+                h,
+                ev_opt,
+                apc_routine.addr(),
+                apc_context.addr(),
+                io_status_block,
+                out,
+                completion_filter,
+                watch_tree != 0,
+                info_class,
+                mode,
+            )
+        } {
+            Ok(st) | Err(st) => st,
+        };
+    }
+    let ev_ref = match prepare_io_event(event, mode) {
+        Ok(e) => e,
+        Err(st) => return st,
+    };
+    // SAFETY: per caller contract.
+    match unsafe {
+        file::notify_directory_as(h, completion_filter, watch_tree != 0, info_class, out, mode)
+    } {
+        Ok(r) => {
+            let iosb = IO_STATUS_BLOCK {
+                Status: r.status,
+                Information: r.information,
+            };
+            // SAFETY: per caller contract.
+            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+                return st;
+            }
+            if let Some(ev) = ev_ref {
+                // SAFETY: `ev` holds a live reference to `KEVENT`.
+                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+            }
+            r.status
+        }
+        Err(e) => io_error_to_status(e),
+    }
+}
+
 /// [`NtFlushBuffersFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwflushbuffersfile).
 ///
 /// # Safety

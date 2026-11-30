@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod mcb;
+pub mod notify;
 pub mod oplock;
 pub mod status;
 pub mod tunnel;

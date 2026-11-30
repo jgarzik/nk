@@ -2202,6 +2202,213 @@ pub unsafe fn control_async(
     }
 }
 
+/// Send `IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_NOTIFY_CHANGE_DIRECTORY` synchronously.
+///
+/// # Safety
+/// If `mode == KERNEL_MODE`, `out_buf` must be a valid writable kernel buffer of
+/// `out_buf.len` bytes; if `mode == USER_MODE`, `out_buf` is probed.
+pub unsafe fn notify_directory_as(
+    handle: u64,
+    completion_filter: u32,
+    watch_tree: bool,
+    info_class: u32,
+    out_buf: Buffer,
+    mode: i8,
+) -> Result<IoResult, IoError> {
+    const IRP_MN_NOTIFY_CHANGE_DIRECTORY: u8 = 0x02;
+    const IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX: u8 = 0x03;
+    const SL_WATCH_TREE: u8 = 0x01;
+    let len = out_buf.len;
+    let minor = if info_class > 1 {
+        IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX
+    } else {
+        IRP_MN_NOTIFY_CHANGE_DIRECTORY
+    };
+    // SAFETY: `out_buf` stays live until synchronous `.wait()` returns.
+    unsafe {
+        send(
+            handle,
+            IRP_MJ_DIRECTORY_CONTROL,
+            |_| {
+                [
+                    u64::from(len as u32),
+                    u64::from(completion_filter),
+                    u64::from(info_class),
+                    0,
+                ]
+            },
+            mode,
+            Needs::All(FILE_READ_DATA),
+            |_, irp, _| {
+                if mode != KERNEL_MODE {
+                    probe_write(out_buf)?;
+                }
+                let next = irp::next_location(irp);
+                (*next).MinorFunction = minor;
+                if watch_tree {
+                    (*next).Flags |= SL_WATCH_TREE;
+                }
+                // Always provide a buffered `SystemBuffer` so cross-process
+                // `FsRtlNotifyFilterReportChange` writes safely in any context.
+                if len != 0 {
+                    system_buffer_as(irp, Buffer::NONE, len, mode)?;
+                    (*irp).Flags |= IRP_INPUT_OPERATION;
+                    (*irp).UserBuffer = out_buf.ptr().cast();
+                    irp::set_requestor_room(irp, len);
+                }
+                Ok(())
+            },
+        )?
+        .wait()
+    }
+}
+
+/// Send `IRP_MJ_DIRECTORY_CONTROL` / `IRP_MN_NOTIFY_CHANGE_DIRECTORY` asynchronously.
+///
+/// # Safety
+/// `iosb` and `out_buf` must remain valid until completion (probed when `mode != KERNEL_MODE`).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn notify_directory_async(
+    handle: u64,
+    event_handle: Option<u64>,
+    apc_routine: usize,
+    apc_context: usize,
+    iosb: *mut IO_STATUS_BLOCK,
+    out_buf: Buffer,
+    completion_filter: u32,
+    watch_tree: bool,
+    info_class: u32,
+    mode: i8,
+) -> Result<NTSTATUS, NTSTATUS> {
+    const IRP_MN_NOTIFY_CHANGE_DIRECTORY: u8 = 0x02;
+    const IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX: u8 = 0x03;
+    const SL_WATCH_TREE: u8 = 0x01;
+    let handle_mode = if mode == KERNEL_MODE {
+        Mode::Kernel
+    } else {
+        Mode::User
+    };
+    let (file, _) = file_for(handle, mode, Needs::All(FILE_READ_DATA)).map_err(|e| match e {
+        IoError::Handle(st) | IoError::Refused(st) => st,
+        IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+        _ => STATUS_UNSUCCESSFUL,
+    })?;
+    let event_raw = event_handle.unwrap_or(0) as usize;
+    let event_ref = match event_handle {
+        Some(eh) => {
+            match handle::reference_for(
+                eh & !1,
+                Some(&raw const object::EVENT_TYPE),
+                0x2,
+                handle_mode,
+            ) {
+                Ok((ev, _)) => Some(ev),
+                Err(st) => {
+                    // SAFETY: `file_for` took a reference on `file`.
+                    unsafe { object::dereference(file.cast()) };
+                    return Err(st);
+                }
+            }
+        }
+        None => None,
+    };
+    let len = out_buf.len;
+    let params = [
+        u64::from(len as u32),
+        u64::from(completion_filter),
+        u64::from(info_class),
+        0,
+    ];
+    // SAFETY: `file` is live and referenced.
+    let Ok(irp) = (unsafe { request(file, IRP_MJ_DIRECTORY_CONTROL, params) }) else {
+        // SAFETY: `file_for` took a reference on `file`.
+        unsafe { object::dereference(file.cast()) };
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    let minor = if info_class > 1 {
+        IRP_MN_NOTIFY_CHANGE_DIRECTORY_EX
+    } else {
+        IRP_MN_NOTIFY_CHANGE_DIRECTORY
+    };
+    let build_res: Result<(), IoError> = (|| {
+        // SAFETY: `irp` is fresh and `file` is referenced.
+        unsafe {
+            if mode != KERNEL_MODE {
+                probe_write(out_buf)?;
+            }
+            let next = irp::next_location(irp);
+            (*next).MinorFunction = minor;
+            if watch_tree {
+                (*next).Flags |= SL_WATCH_TREE;
+            }
+            if len != 0 {
+                let system = irp::alloc_system_buffer(irp, len);
+                if system.is_null() {
+                    return Err(IoError::NoMemory);
+                }
+                (*irp).SystemBuffer = system.cast();
+                (*irp).Flags = IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
+                (*irp).UserBuffer = out_buf.ptr().cast();
+                irp::set_requestor_room(irp, len);
+            }
+            Ok(())
+        }
+    })();
+    if let Err(err) = build_res {
+        // SAFETY: `irp` was not sent; `file` was referenced by `file_for`.
+        unsafe {
+            discard(irp);
+            object::dereference(file.cast());
+        }
+        return Err(match err {
+            IoError::Refused(st) | IoError::Handle(st) => st,
+            IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+            _ => STATUS_UNSUCCESSFUL,
+        });
+    }
+    // SAFETY: `file` and optional `event_ref` ownership transfers to `irp`.
+    unsafe {
+        let held_event = match event_ref {
+            Some(ev) => {
+                let ptr = ev.into_raw();
+                ke::wait::KeResetEvent(ptr.cast());
+                (*irp).UserEvent = ptr.cast();
+                ptr
+            }
+            None => {
+                ke::wait::KeResetEvent(&raw mut (*file).Event);
+                (*irp).UserEvent = &raw mut (*file).Event;
+                core::ptr::null_mut()
+            }
+        };
+        (*irp).UserIosb = iosb;
+        (*irp).RequestorMode = mode;
+        let cur_thread = ke::pcr::current_thread();
+        super::irp::bind_current_thread(irp);
+        (*irp).ApcEnvironment = cur_thread.add(nk_ntabi::thread::APC_STATE_INDEX).read() as i8;
+        (*irp).OriginalFileObject = file;
+        (*irp::next_location(irp)).FileObject = file;
+        irp::set_async_completion(
+            irp,
+            file,
+            held_event,
+            true,
+            mode != KERNEL_MODE,
+            apc_routine,
+            apc_context,
+            event_raw,
+        );
+        let device_object = (*irp::next_location(irp)).DeviceObject;
+        let guard = Guard::Undo {
+            undo: leave_critical_region,
+            context: core::ptr::null_mut(),
+        };
+        Ok(ke::mutex::in_critical_region(|| {
+            irp::call_driver(device_object, irp, &guard)
+        }))
+    }
+}
+
 /// Send `IRP_MJ_LOCK_CONTROL` (`IRP_MN_LOCK` or `IRP_MN_UNLOCK_SINGLE`) on
 /// behalf of `mode`.
 pub fn lock_control_as(
