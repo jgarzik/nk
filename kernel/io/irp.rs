@@ -296,12 +296,13 @@ unsafe fn private(irp: *mut IRP) -> Option<*mut Private> {
     match pool::info(irp.cast()) {
         Some((block, TAG_IRP)) if block >= size_of::<IRP>() + size_of::<Private>() => {
             let expected = block - size_of::<Private>();
-            if size != expected {
-                // OB-9: driver mutated `IRP.Size`; report via verifier but still
-                // recover NK's `Private` tail from the trusted pool block size
-                // so held references are never leaked.
+            if size > expected {
+                // OB-9: driver inflated `IRP.Size` past the allocated IRP body;
+                // report via verifier while still recovering NK's `Private` tail
+                // from the trusted pool block size. (`size < expected` is valid
+                // after a driver calls `IoInitializeIrp` with a smaller packet size.)
                 kd::verify(format_args!(
-                    "IRP {irp:p} Size mismatch ({size} != {expected}); recovering private tail"
+                    "IRP {irp:p} Size exceeds allocation ({size} > {expected}); recovering private tail"
                 ));
             }
             // SAFETY: the pool block is `block` bytes long, so `Private` sits
@@ -1617,21 +1618,24 @@ pub unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16, stack_
         ));
     }
     // SAFETY: per the contract. An IRP NK allocated has NK's block
-    // behind it, which is cleared with the request it described.
+    // behind it (even when re-initialized with a smaller `packet_size`),
+    // which is cleared with the request it described.
     unsafe {
-        let own = matches!(
-            pool::info(irp.cast()),
-            Some((block, TAG_IRP)) if block == usize::from(packet_size) + size_of::<Private>()
-        );
-        if own {
+        let own_expected = match pool::info(irp.cast()) {
+            Some((block, TAG_IRP))
+                if block >= size_of::<IRP>() + size_of::<Private>()
+                    && usize::from(packet_size) <= block - size_of::<Private>() =>
+            {
+                Some(block - size_of::<Private>())
+            }
+            _ => None,
+        };
+        if own_expected.is_some() {
             untrack_irp(irp);
         }
         init(irp, packet_size, stack_size);
-        if own {
-            let priv_block = irp
-                .cast::<u8>()
-                .add(usize::from(packet_size))
-                .cast::<Private>();
+        if let Some(expected) = own_expected {
+            let priv_block = irp.cast::<u8>().add(expected).cast::<Private>();
             priv_block.write_bytes(0, 1);
             (*priv_block).irp_self = irp;
             let fl = &raw mut (*priv_block).file_link;

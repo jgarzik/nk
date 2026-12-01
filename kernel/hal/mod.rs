@@ -72,9 +72,11 @@ pub fn power_off_or_halt() -> ! {
     crate::kd::halt()
 }
 
-/// Attempt ACPI S5 soft-off by writing `(SLP_TYPx << 10) | SLP_EN` to the
-/// FADT `PM1a_CNT` (and `PM1b_CNT`) control register(s).
+/// Attempt ACPI S5 soft-off by setting `SLP_TYPx | SLP_EN` via read-modify-write
+/// on the FADT `PM1a_CNT` (and `PM1b_CNT`) control register(s), preserving
+/// `SCI_EN` and other non-sleep control bits.
 fn acpi_pm1_power_off() {
+    const SLP_TYP_MASK: u16 = 0x7 << 10;
     const SLP_EN: u16 = 1 << 13;
     let Some(fadt) = platform::acpi_table(b"FACP", None, None) else {
         return;
@@ -89,19 +91,22 @@ fn acpi_pm1_power_off() {
     // regs[3] = PM1a_CNT, regs[4] = PM1b_CNT.
     for (reg, typ) in [(regs[3], typa), (regs[4], typb)] {
         if let Some(r) = reg {
-            let val = (u16::from(typ) << 10) | SLP_EN;
+            let sleep_bits = ((u16::from(typ) & 0x7) << 10) | SLP_EN;
             match r.space {
                 nk_acpi::RegisterSpace::Port(port) => {
                     // SAFETY: firmware-described ACPI PM1 control port.
-                    unsafe { arch::io_out16(port, val) };
+                    unsafe {
+                        let cur = arch::io_in16(port);
+                        arch::io_out16(port, (cur & !SLP_TYP_MASK) | sleep_bits);
+                    }
                 }
                 nk_acpi::RegisterSpace::Memory(pa) => {
                     // SAFETY: firmware-described ACPI PM1 control MMIO in direct map.
                     unsafe {
-                        crate::mm::phys_to_virt(pa)
-                            .cast::<u16>()
-                            .write_volatile(val)
-                    };
+                        let ptr = crate::mm::phys_to_virt(pa).cast::<u16>();
+                        let cur = ptr.read_volatile();
+                        ptr.write_volatile((cur & !SLP_TYP_MASK) | sleep_bits);
+                    }
                 }
             }
         }

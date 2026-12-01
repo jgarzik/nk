@@ -274,9 +274,6 @@ pub enum LoadError {
     Unaligned,
     /// `SizeOfImage` is zero or exceeds [`MAX_IMAGE_SIZE`].
     ImageTooLarge,
-    /// A non-discardable section or mapped page requests both write and
-    /// execute permissions (W^X violation).
-    WriteExecute,
     NoMemory,
     /// Its name is too long to keep, or too many images are loaded.
     TooMany,
@@ -316,11 +313,9 @@ impl LoadError {
     /// nowhere. The rest follow the status codes' own meanings.
     pub fn status(&self) -> NTSTATUS {
         match self {
-            Self::Pe(_)
-            | Self::NotNative(_)
-            | Self::Unaligned
-            | Self::ImageTooLarge
-            | Self::WriteExecute => STATUS_INVALID_IMAGE_FORMAT,
+            Self::Pe(_) | Self::NotNative(_) | Self::Unaligned | Self::ImageTooLarge => {
+                STATUS_INVALID_IMAGE_FORMAT
+            }
             Self::NoMemory | Self::TooMany | Self::TooDeep { .. } => STATUS_INSUFFICIENT_RESOURCES,
             Self::Unresolved { symbol, .. } if symbol.starts_with('#') => {
                 STATUS_DRIVER_ORDINAL_NOT_FOUND
@@ -823,11 +818,10 @@ pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
     .inspect_err(|error| refused(name, error))
 }
 
-/// Validate PE headers, section alignment, image size cap, and W^X policy
-/// (LDR-4). Mirrors Windows: non-discardable `WRITE|EXECUTE` sections or pages
-/// are strictly rejected, while discardable `INIT` sections (such as in
-/// `e1g6032e.x64.sys`) are permitted during `DriverEntry` and torn down
-/// immediately afterward by [`discard_init`].
+/// Validate PE headers, section alignment, and image size cap (LDR-4).
+/// Mirrors Windows 10 (without HVCI): valid sub-page-aligned (`/ALIGN:128`)
+/// and writable+executable driver images load normally, while discardable
+/// `INIT` pages are unmapped/reprotected post-`DriverEntry` by [`discard_init`].
 fn validate_headers(pe: &Pe<'_>) -> Result<nk_pe::Headers, LoadError> {
     let h = pe.headers();
     if h.subsystem != SUBSYSTEM_NATIVE {
@@ -848,19 +842,6 @@ fn validate_headers(pe: &Pe<'_>) -> Result<nk_pe::Headers, LoadError> {
     let size = h.size_of_image as usize;
     if size == 0 || size > MAX_IMAGE_SIZE {
         return Err(LoadError::ImageTooLarge);
-    }
-    const WX: u32 = nk_pe::SCN_MEM_WRITE | nk_pe::SCN_MEM_EXECUTE;
-    for s in pe.sections() {
-        if s.characteristics & WX == WX && !nk_pe::is_discardable_init(&s) {
-            return Err(LoadError::WriteExecute);
-        }
-    }
-    for rva in (0..h.size_of_image).step_by(PAGE_SIZE) {
-        if let Some(flags) = pe.page_flags_without_discardable_init(rva)
-            && flags & WX == WX
-        {
-            return Err(LoadError::WriteExecute);
-        }
     }
     Ok(h)
 }

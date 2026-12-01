@@ -528,6 +528,19 @@ pub fn stack_pointer() -> usize {
     rsp
 }
 
+/// Read a 16-bit value from an I/O port (used by ACPI PM1a/PM1b read-modify-write).
+///
+/// # Safety
+/// `port` is a valid firmware-described ACPI PM1 control port.
+pub unsafe fn io_in16(port: u16) -> u16 {
+    let value: u16;
+    // SAFETY: per caller contract.
+    unsafe {
+        core::arch::asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack));
+    }
+    value
+}
+
 /// Write a 16-bit value to an I/O port (used by ACPI PM1a/PM1b S5 fallback).
 ///
 /// # Safety

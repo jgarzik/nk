@@ -22,9 +22,21 @@ const PM_WINDOW: u32 = (PM_TIMER_HZ / (1000 / WINDOW_MS)) as u32;
 
 const HPET_PAGE: usize = 4096;
 const HPET_CAPABILITIES: usize = 0x00;
+/// Bit 13 of `GCAP_ID`: 1 if the HPET main counter is 64-bit, 0 if 32-bit.
+const HPET_CAP_COUNT_SIZE_64: u64 = 1 << 13;
 const HPET_CONFIGURATION: usize = 0x10;
 const HPET_COUNTER: usize = 0xF0;
 const HPET_ENABLE: u64 = 1;
+
+/// Compute elapsed HPET main-counter ticks handling both 64-bit and 32-bit
+/// (`COUNT_SIZE_CAP == 0`) counter wraparound.
+fn hpet_delta(now: u64, start: u64, is_64bit: bool) -> u64 {
+    if is_64bit {
+        now.wrapping_sub(start)
+    } else {
+        u64::from((now as u32).wrapping_sub(start as u32))
+    }
+}
 
 fn inl(port: u16) -> u32 {
     let value: u32;
@@ -85,7 +97,9 @@ fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
         unsafe { base.add(off).cast::<u64>().write_volatile(val) }
     };
 
-    let period_fs = read64(HPET_CAPABILITIES) >> 32;
+    let cap = read64(HPET_CAPABILITIES);
+    let is_64bit = (cap & HPET_CAP_COUNT_SIZE_64) != 0;
+    let period_fs = cap >> 32;
     if period_fs == 0 || period_fs > 100_000_000 {
         mm::io::unmap_physical(base, HPET_PAGE);
         return Err("HPET reports implausible counter period");
@@ -97,17 +111,21 @@ fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
     // 20 ms = 20_000_000_000_000 fs.
     let target_ticks =
         (u128::from(WINDOW_MS) * 1_000_000_000_000u128 / u128::from(period_fs)).max(1) as u64;
+    let read_counter = || -> u64 {
+        let v = read64(HPET_COUNTER);
+        if is_64bit { v } else { u64::from(v as u32) }
+    };
     let mut tsc_samples = [0u64; SAMPLES];
     let mut apic_samples = [0u64; SAMPLES];
     for i in 0..SAMPLES {
-        let first = read64(HPET_COUNTER);
-        let mut start = read64(HPET_COUNTER);
+        let first = read_counter();
+        let mut start = read_counter();
         while start == first {
-            start = read64(HPET_COUNTER);
+            start = read_counter();
         }
         apic::timer_count_down();
         let begin = super::counter();
-        while read64(HPET_COUNTER).wrapping_sub(start) < target_ticks {
+        while hpet_delta(read_counter(), start, is_64bit) < target_ticks {
             core::hint::spin_loop();
         }
         let end = super::counter();

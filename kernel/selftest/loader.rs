@@ -218,6 +218,11 @@ fn minimal_native_pe(section_alignment: u32, size_of_image: u32, text_flags: u32
     buf[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
     buf[opt + 68..opt + 70].copy_from_slice(&1u16.to_le_bytes()); // IMAGE_SUBSYSTEM_NATIVE
     buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+    // Empty valid base-relocation block at RVA 0x1000 (size 8) so `nk_pe::relocate`
+    // can relocate the image to its allocated kernel VA.
+    let dir_reloc = opt + 112 + nk_pe::DIR_BASERELOC * 8;
+    buf[dir_reloc..dir_reloc + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[dir_reloc + 4..dir_reloc + 8].copy_from_slice(&8u32.to_le_bytes());
     let sec = opt + 240;
     buf[sec..sec + 5].copy_from_slice(b".text");
     buf[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes()); // VirtualSize
@@ -225,21 +230,84 @@ fn minimal_native_pe(section_alignment: u32, size_of_image: u32, text_flags: u32
     buf[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
     buf[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes()); // PointerToRawData
     buf[sec + 36..sec + 40].copy_from_slice(&text_flags.to_le_bytes());
+    // Base relocation block header: PageRVA=0, BlockSize=8 (zero entries).
+    buf[0x404..0x408].copy_from_slice(&8u32.to_le_bytes());
     buf
 }
 
-/// LDR-4: Loader must reject non-discardable W|X sections, oversized images
-/// (>256 MiB), and non-power-of-two section alignments cleanly with zero leaks.
+/// Build a minimal valid native PE32+ image with `/ALIGN:128` sub-page
+/// alignment where separate RX `.text` and RW `.data` sections share the same
+/// 4 KiB page (like WDK drivers such as `e1g6032e.sys`).
+fn minimal_subpage_pe() -> Vec<u8> {
+    let mut buf = alloc::vec![0u8; 0x500];
+    buf[..2].copy_from_slice(b"MZ");
+    buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let coff = 0x84;
+    buf[coff..coff + 2].copy_from_slice(&nk_pe::MACHINE_NATIVE.to_le_bytes());
+    buf[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes()); // 2 sections
+    buf[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+    let opt = coff + 20;
+    buf[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+    buf[opt + 16..opt + 20].copy_from_slice(&0x300u32.to_le_bytes()); // EntryPoint in .text
+    buf[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+    buf[opt + 32..opt + 36].copy_from_slice(&0x80u32.to_le_bytes()); // SectionAlignment = 128
+    buf[opt + 36..opt + 40].copy_from_slice(&0x80u32.to_le_bytes()); // FileAlignment = 128
+    buf[opt + 56..opt + 60].copy_from_slice(&0x500u32.to_le_bytes()); // SizeOfImage
+    buf[opt + 60..opt + 64].copy_from_slice(&0x300u32.to_le_bytes()); // SizeOfHeaders
+    buf[opt + 68..opt + 70].copy_from_slice(&1u16.to_le_bytes()); // IMAGE_SUBSYSTEM_NATIVE
+    buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+    let dir_reloc = opt + 112 + nk_pe::DIR_BASERELOC * 8;
+    buf[dir_reloc..dir_reloc + 4].copy_from_slice(&0x380u32.to_le_bytes());
+    buf[dir_reloc + 4..dir_reloc + 8].copy_from_slice(&8u32.to_le_bytes());
+    let sec0 = opt + 240;
+    buf[sec0..sec0 + 5].copy_from_slice(b".text");
+    buf[sec0 + 8..sec0 + 12].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[sec0 + 12..sec0 + 16].copy_from_slice(&0x300u32.to_le_bytes());
+    buf[sec0 + 16..sec0 + 20].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[sec0 + 20..sec0 + 24].copy_from_slice(&0x300u32.to_le_bytes());
+    buf[sec0 + 36..sec0 + 40].copy_from_slice(&(SCN_MEM_READ | SCN_MEM_EXECUTE).to_le_bytes());
+    let sec1 = sec0 + 40;
+    buf[sec1..sec1 + 5].copy_from_slice(b".data");
+    buf[sec1 + 8..sec1 + 12].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[sec1 + 12..sec1 + 16].copy_from_slice(&0x380u32.to_le_bytes());
+    buf[sec1 + 16..sec1 + 20].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[sec1 + 20..sec1 + 24].copy_from_slice(&0x380u32.to_le_bytes());
+    buf[sec1 + 36..sec1 + 40].copy_from_slice(&(SCN_MEM_READ | SCN_MEM_WRITE).to_le_bytes());
+    // Empty valid base-relocation block at RVA 0x380 (file offset 0x380).
+    buf[0x384..0x388].copy_from_slice(&8u32.to_le_bytes());
+    buf
+}
+
+/// LDR-4: Loader must reject oversized images (>256 MiB) and non-power-of-two
+/// section alignments cleanly with zero leaks, while continuing to load valid
+/// Windows 10 `/ALIGN:128` sub-page-aligned (RX+RW shared page) and W|X images.
 fn reject_hardened_pe() -> Result<(), &'static str> {
     let before = resources();
+    let subpage = minimal_subpage_pe();
+    let r_sub = ldr::load("nk-align128-test.sys", &subpage);
+    let ok_sub = match r_sub {
+        Ok(img) => {
+            ldr::unload(&img);
+            true
+        }
+        Err(_) => false,
+    };
+    drop(subpage);
+
     let wx = minimal_native_pe(
         0x1000,
         0x2000,
         SCN_MEM_READ | SCN_MEM_WRITE | SCN_MEM_EXECUTE,
     );
     let r_wx = ldr::load("nk-wx-test.sys", &wx);
-    let ok_wx = matches!(r_wx, Err(LoadError::WriteExecute));
-    drop(r_wx);
+    let ok_wx = match r_wx {
+        Ok(img) => {
+            ldr::unload(&img);
+            true
+        }
+        Err(_) => false,
+    };
     drop(wx);
 
     let big = minimal_native_pe(
@@ -258,8 +326,11 @@ fn reject_hardened_pe() -> Result<(), &'static str> {
     drop(r_unaligned);
     drop(unaligned);
 
+    if !ok_sub {
+        return Err("/ALIGN:128 sub-page-aligned PE image failed to load");
+    }
     if !ok_wx {
-        return Err("non-discardable W|X section was not rejected with WriteExecute");
+        return Err("W|X PE image failed to load (should mirror Win10 without HVCI)");
     }
     if !ok_big {
         return Err("oversized PE image was not rejected with ImageTooLarge");
@@ -268,7 +339,7 @@ fn reject_hardened_pe() -> Result<(), &'static str> {
         return Err("non-power-of-two SectionAlignment was not rejected with Unaligned");
     }
     if resources() != before {
-        return Err("hardened PE rejection leaked resources");
+        return Err("hardened PE check leaked resources");
     }
     Ok(())
 }

@@ -117,7 +117,7 @@ impl Held {
 }
 
 /// Most ranked passive push locks one thread may hold at once.
-pub const MAX_PASSIVE_HELD: usize = 8;
+pub const MAX_PASSIVE_HELD: usize = 14;
 
 /// A broken passive-lock ordering rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,8 +145,9 @@ pub enum PassiveViolation {
 /// outside strict LIFO order remain legal.
 #[derive(Debug)]
 pub struct PassiveHeld {
-    locks: [(usize, u8); MAX_PASSIVE_HELD],
-    depth: usize,
+    locks: [usize; MAX_PASSIVE_HELD],
+    ranks: [u8; MAX_PASSIVE_HELD],
+    depth: u8,
 }
 
 impl Default for PassiveHeld {
@@ -158,22 +159,26 @@ impl Default for PassiveHeld {
 impl PassiveHeld {
     pub const fn new() -> Self {
         Self {
-            locks: [(0, 0); MAX_PASSIVE_HELD],
+            locks: [0; MAX_PASSIVE_HELD],
+            ranks: [0; MAX_PASSIVE_HELD],
             depth: 0,
         }
     }
 
     pub fn depth(&self) -> usize {
-        self.depth
+        usize::from(self.depth)
     }
 
     /// Record acquisition of passive lock `id` at `rank` (non-zero).
     pub fn acquire(&mut self, id: usize, rank: u8) -> Result<(), PassiveViolation> {
-        let held = &self.locks[..self.depth];
-        if held.iter().any(|&(other, _)| other == id) {
+        let depth = usize::from(self.depth);
+        let held = &self.locks[..depth];
+        if held.contains(&id) {
             return Err(PassiveViolation::Recursive);
         }
-        if let Some(&(top_id, top_rank)) = held.last() {
+        if depth > 0 {
+            let top_id = self.locks[depth - 1];
+            let top_rank = self.ranks[depth - 1];
             if rank < top_rank {
                 return Err(PassiveViolation::Order {
                     held: top_rank,
@@ -188,27 +193,29 @@ impl PassiveHeld {
                 });
             }
         }
-        if self.depth == MAX_PASSIVE_HELD {
+        if depth == MAX_PASSIVE_HELD {
             return Err(PassiveViolation::TooDeep);
         }
-        self.locks[self.depth] = (id, rank);
+        self.locks[depth] = id;
+        self.ranks[depth] = rank;
         self.depth += 1;
         Ok(())
     }
 
     /// Remove passive lock `id` on release.
     pub fn release(&mut self, id: usize) {
-        if let Some(i) = self.locks[..self.depth]
-            .iter()
-            .rposition(|&(other, _)| other == id)
-        {
-            self.depth -= 1;
+        let depth = usize::from(self.depth);
+        if let Some(i) = self.locks[..depth].iter().rposition(|&other| other == id) {
+            let new_depth = depth - 1;
             let mut j = i;
-            while j < self.depth {
+            while j < new_depth {
                 self.locks[j] = self.locks[j + 1];
+                self.ranks[j] = self.ranks[j + 1];
                 j += 1;
             }
-            self.locks[self.depth] = (0, 0);
+            self.locks[new_depth] = 0;
+            self.ranks[new_depth] = 0;
+            self.depth = new_depth as u8;
         }
     }
 }

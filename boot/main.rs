@@ -16,8 +16,8 @@ mod entropy;
 
 use nk_bootinfo::{
     BlockRam, BootInfo, FirmwareUse, HHDM_BASE, HIVE_MODULE, KERNEL_BASE, KERNEL_STACK_SIZE,
-    MAX_MODULES, MODULE_NAME_LEN, Module, OVERLAY_MODULE, Serial, block_ram_kind, has_ram, ram_top,
-    regions, stack_top_in, windows_time,
+    MAX_MODULES, MODULE_NAME_LEN, Module, OVERLAY_MODULE, Serial, block_ram_kind, has_firmware_mem,
+    has_ram, ram_top, regions, stack_top_in, windows_time,
 };
 use nk_mm::pt::{self, Prot, TableMem};
 use nk_pe::Pe;
@@ -171,6 +171,11 @@ fn build_tables(
                 for page in (block..block + BLOCK_2M).step_by(4096) {
                     let prot = if has_ram(map, desc_size, page, 4096) {
                         Prot::RW
+                    } else if has_firmware_mem(map, desc_size, page, 4096) {
+                        // Normal Non-Cacheable on arm64: avoids speculative WB
+                        // cache fills while permitting unaligned firmware/ACPI
+                        // table reads without alignment faults.
+                        Prot::WC
                     } else {
                         Prot::DEVICE
                     };

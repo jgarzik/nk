@@ -424,6 +424,14 @@ pub fn stack_pointer() -> usize {
 ///
 /// # Safety
 /// No-op on aarch64.
+pub unsafe fn io_in16(_port: u16) -> u16 {
+    0
+}
+
+/// Port I/O is absent on aarch64 (ACPI PM1 uses MMIO or PSCI/UEFI).
+///
+/// # Safety
+/// No-op on aarch64.
 pub unsafe fn io_out16(_port: u16, _value: u16) {}
 
 /// Query real CPU identification `(Identifier, VendorIdentifier, ~MHz)` from

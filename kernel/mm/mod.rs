@@ -150,7 +150,10 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
     {
         slot.store(value, Ordering::Relaxed);
     }
-    let ram_top = memory_map().filter(|r| r.is_ram()).map(|r| r.end()).max();
+    let ram_top = memory_map()
+        .filter(|r| r.is_ram() || r.is_firmware_mem())
+        .map(|r| r.end())
+        .max();
     RAM_TOP.store(ram_top.unwrap_or(0), Ordering::Relaxed);
     let usable = || {
         memory_map()

@@ -1152,16 +1152,21 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCallout(
 }
 
 /// Access the current thread's held passive-lock rank stack, or return `None`
-/// before threading is initialized.
+/// before threading is initialized. Disables interrupts briefly around the
+/// stack mutation so a special kernel APC or interrupt cannot re-enter while
+/// `&mut PassiveHeld` is live.
 pub fn with_passive_ranks<R>(f: impl FnOnce(&mut nk_ke::PassiveHeld) -> R) -> Option<R> {
     let me = current();
     if me.is_null() {
         return None;
     }
-    // SAFETY: `me` is the running `Thread` on this processor and only the
-    // running thread mutates its own `held_passive_ranks` stack; passive locks
-    // are never taken from ISRs or DPCs (IRQL <= APC_LEVEL).
-    Some(f(unsafe { &mut *(*me).held_passive_ranks.get() }))
+    let saved = arch::interrupts_off();
+    // SAFETY: `me` is the running `Thread` on this processor, interrupts are
+    // disabled so neither an APC nor an ISR can re-enter on this CPU, and only
+    // the running thread accesses its own `held_passive_ranks`.
+    let out = f(unsafe { &mut *(*me).held_passive_ranks.get() });
+    arch::interrupts_restore(saved);
+    Some(out)
 }
 
 /// Current scheduling priority of the running thread (`0` during early boot).
