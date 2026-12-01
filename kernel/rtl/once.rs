@@ -189,9 +189,11 @@ pub unsafe extern "C" fn RtlRunOnceComplete(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// How often the test's routine has run.
 static RUNS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "selftest")]
 /// An `RTL_RUN_ONCE_INIT_FN` for the test: fails if its parameter is
 /// zero, and otherwise leaves the parameter as the context.
 ///
@@ -213,6 +215,7 @@ unsafe extern "C" fn initialise(
     1
 }
 
+#[cfg(feature = "selftest")]
 /// The routine runs until it succeeds and never again, and every caller
 /// gets the context it left. Returns the times it ran.
 pub fn self_test() -> Result<u32, &'static str> {

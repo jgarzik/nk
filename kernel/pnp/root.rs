@@ -410,6 +410,7 @@ pub fn report_detected_device(
     Ok(pdo)
 }
 
+#[cfg(feature = "selftest")]
 /// Take a reported device, and everything below it, out of the tree
 /// again and delete its physical device object. The reporting driver
 /// has detached and deleted its own device. NK's own: what a test's

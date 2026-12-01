@@ -394,6 +394,7 @@ impl AddressSpace {
 
     /// Unmap the 4 KiB page at low-half virtual address `va`, returning its
     /// physical frame if mapped, and flush the TLB across processors.
+    #[cfg(feature = "selftest")]
     pub fn unmap_page(&self, va: u64) -> Option<u64> {
         assert!(
             va >> 63 == 0,
@@ -407,6 +408,7 @@ impl AddressSpace {
     }
 
     /// Translate `va` in this address space.
+    #[cfg(feature = "selftest")]
     pub fn translate(&self, va: u64) -> Option<u64> {
         let _guard = self.lock.read();
         let arch_pt = arch::pt_arch();

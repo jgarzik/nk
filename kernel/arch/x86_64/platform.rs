@@ -45,6 +45,7 @@ pub struct Firmware {
     pub pm_timer: Option<nk_acpi::PmTimer>,
     /// Physical address of the high precision event timer's registers,
     /// where the machine has one.
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub hpet: Option<u64>,
 }
 

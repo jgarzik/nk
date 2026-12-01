@@ -51,6 +51,7 @@ unsafe extern "C" {
     pub fn nk_chkstk();
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: a probe of three pages returns with the
 /// registers it uses unchanged.
 pub fn chkstk_test() -> Result<(), &'static str> {

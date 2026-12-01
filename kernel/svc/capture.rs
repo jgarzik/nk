@@ -334,6 +334,7 @@ pub unsafe fn capture_object_attributes(
     }))
 }
 
+#[cfg(feature = "selftest")]
 /// Exercise `capture` with a mapped user page, invalid/kernel pointers,
 /// misalignment, `UNICODE_STRING`, and `OBJECT_ATTRIBUTES`.
 pub fn self_test() -> Result<(), &'static str> {

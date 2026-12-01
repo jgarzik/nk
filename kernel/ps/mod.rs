@@ -662,6 +662,7 @@ pub unsafe extern "C" fn NtSetInformationThread(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// What `ZwSetInformationThread` does to a thread's priorities and
 /// what it refuses, the thread being another one that waits. Returns
 /// the calls made.

@@ -886,6 +886,7 @@ pub extern "C" fn MmIsAddressValid(virtual_address: *const c_void) -> u8 {
     u8::from(canonical && crate::mm::map::physical(address).is_some())
 }
 
+#[cfg(feature = "selftest")]
 /// The answers of a system with no driver verifier, started by
 /// firmware; and which addresses are valid.
 pub fn answers_test() -> Result<(), &'static str> {

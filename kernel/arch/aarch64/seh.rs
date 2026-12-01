@@ -534,6 +534,7 @@ pub fn fixup(pc: u64) -> Option<u64> {
         .then_some(&raw const nk_fault_copy_fixup as u64)
 }
 
+#[cfg(feature = "selftest")]
 /// Make `context`'s first argument register hold `value`, and move its
 /// stack pointer down by `drop` bytes.
 pub fn repair(c: &mut Context, value: u64, drop: u64) {

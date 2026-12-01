@@ -98,6 +98,7 @@ pub fn get_or_create(session_id: u32) -> *mut Session {
     raw
 }
 
+#[cfg(feature = "selftest")]
 /// Pool `(blocks, bytes)` held permanently by allocated session records and
 /// their view-table arrays (excluded from per-test leak checks).
 pub fn storage() -> (usize, usize) {

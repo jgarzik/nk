@@ -749,515 +749,549 @@ pub fn flush() {
 
 // ---- tests --------------------------------------------------------------
 
-/// One slow DPC per processor, for the test of `flush`.
-struct Slow([UnsafeCell<MaybeUninit<KDPC>>; MAX_CPUS]);
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-// SAFETY: each processor touches its own DPC only, through the DPC
-// routines.
-unsafe impl Sync for Slow {}
+    /// One slow DPC per processor, for the test of `flush`.
+    struct Slow([UnsafeCell<MaybeUninit<KDPC>>; MAX_CPUS]);
 
-static SLOW: Slow = Slow([const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_CPUS]);
-static SLOW_DONE: AtomicU32 = AtomicU32::new(0);
+    // SAFETY: each processor touches its own DPC only, through the DPC
+    // routines.
+    unsafe impl Sync for Slow {}
 
-/// # Safety
-/// Called as a DPC routine; it dereferences none of its arguments.
-unsafe extern "C" fn dawdle(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
-    // Slow everywhere but on the processor of the thread that will
-    // flush: its own DPC must not be what keeps it.
-    if super::pcr::current_processor() != SLOW_ORIGIN.load(Ordering::Acquire) {
-        time::stall(5_000);
-    }
-    SLOW_DONE.fetch_add(1, Ordering::AcqRel);
-}
+    static SLOW: Slow = Slow([const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_CPUS]);
+    static SLOW_DONE: AtomicU32 = AtomicU32::new(0);
 
-/// The processor the test's thread queued the slow DPCs from.
-static SLOW_ORIGIN: AtomicU32 = AtomicU32::new(0);
-
-fn plant_slow(_: usize) {
-    let dpc = SLOW.0[super::pcr::current_processor() as usize]
-        .get()
-        .cast::<KDPC>();
-    // SAFETY: static storage, this processor's own; the DPC is not
-    // queued, the last test's having run before its flush returned.
-    unsafe {
-        KeInitializeDpc(dpc, Some(dawdle), core::ptr::null_mut());
-        KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
-    }
-}
-
-/// A flush returns only when the DPCs queued before it, on every
-/// processor, have run to their end. Returns how many it waited for.
-pub fn flush_test() -> Result<u32, &'static str> {
-    SLOW_DONE.store(0, Ordering::Release);
-    // Raised while the DPCs are queued: the thread stays on its
-    // processor, whose DPC runs, at once, only when the level comes
-    // down again. The others are then still dawdling.
-    let old = irql::raise(irql::DISPATCH_LEVEL);
-    SLOW_ORIGIN.store(super::pcr::current_processor(), Ordering::Release);
-    super::ipi::call_all(plant_slow, 0);
-    irql::lower(old);
-    flush();
-    let done = SLOW_DONE.load(Ordering::Acquire);
-    if done as usize != super::smp::online_count() {
-        return Err("a flush returned before a DPC queued ahead of it had finished");
-    }
-    Ok(done)
-}
-
-/// A DPC of the kernel's own, for the tests.
-struct TestDpc(UnsafeCell<core::mem::MaybeUninit<KDPC>>);
-
-// SAFETY: accessed only through the DPC routines, by pointer, as a
-// driver's would be.
-unsafe impl Sync for TestDpc {}
-
-impl TestDpc {
-    const fn new() -> Self {
-        Self(UnsafeCell::new(core::mem::MaybeUninit::uninit()))
-    }
-    fn ptr(&self) -> *mut KDPC {
-        self.0.get().cast()
-    }
-}
-
-static DPCS: [TestDpc; 3] = [const { TestDpc::new() }; 3];
-static RUNS: AtomicU32 = AtomicU32::new(0);
-/// What the routines saw, four bits a run: the context they were given.
-static TRACE: AtomicU32 = AtomicU32::new(0);
-/// IRQL, processor, and whether the arguments arrived, of the last run.
-static SEEN_IRQL: AtomicU32 = AtomicU32::new(0);
-static SEEN_CPU: AtomicU32 = AtomicU32::new(0);
-static SEEN_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
-
-/// The test DPCs' routine: note what it sees.
-///
-/// # Safety
-/// Called as a DPC routine; it dereferences none of its arguments.
-unsafe extern "C" fn record(_: *mut KDPC, context: *mut c_void, a1: *mut c_void, a2: *mut c_void) {
-    SEEN_IRQL.store(u32::from(irql::current()), Ordering::Relaxed);
-    SEEN_CPU.store(super::pcr::current_processor(), Ordering::Relaxed);
-    SEEN_ARGUMENTS.store(
-        u32::from(a1.addr() == 0x1111 && a2.addr() == 0x2222),
-        Ordering::Relaxed,
-    );
-    let _ = TRACE.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-        Some(t << 4 | context.addr() as u32)
-    });
-    RUNS.fetch_add(1, Ordering::Release);
-}
-
-/// Wait up to a second for `wanted` runs; returns the count seen.
-fn runs(wanted: u32) -> u32 {
-    for _ in 0..1000 {
-        if RUNS.load(Ordering::Acquire) >= wanted {
-            break;
-        }
-        time::stall(1000);
-    }
-    RUNS.load(Ordering::Acquire)
-}
-
-fn insert(n: usize) -> bool {
-    // SAFETY: the test DPCs are static and initialised by `prepare`.
-    unsafe { KeInsertQueueDpc(DPCS[n].ptr(), 0x1111 as *mut c_void, 0x2222 as *mut c_void) != 0 }
-}
-
-fn prepare() {
-    for (n, dpc) in DPCS.iter().enumerate() {
-        // SAFETY: static storage for a `KDPC`, not queued.
-        unsafe { KeInitializeDpc(dpc.ptr(), Some(record), (n + 1) as *mut c_void) };
-    }
-    RUNS.store(0, Ordering::Relaxed);
-    TRACE.store(0, Ordering::Relaxed);
-}
-
-/// Queued below DISPATCH_LEVEL, a DPC runs at once: once, at
-/// DISPATCH_LEVEL, on the same processor, with what it was queued with.
-pub fn run_test() -> Result<(), &'static str> {
-    prepare();
-    if !insert(0) {
-        return Err("a fresh DPC was refused");
-    }
-    if RUNS.load(Ordering::Acquire) != 1 {
-        return Err("a DPC queued at PASSIVE_LEVEL had not run when the insert returned");
-    }
-    if SEEN_IRQL.load(Ordering::Relaxed) != u32::from(irql::DISPATCH_LEVEL) {
-        return Err("the routine did not run at DISPATCH_LEVEL");
-    }
-    if SEEN_ARGUMENTS.load(Ordering::Relaxed) != 1 || TRACE.load(Ordering::Relaxed) != 1 {
-        return Err("the routine did not get its context and arguments");
-    }
-    if SEEN_CPU.load(Ordering::Relaxed) != super::pcr::current_processor() {
-        return Err("the routine ran on another processor");
-    }
-    if irql::current() != irql::PASSIVE_LEVEL {
-        return Err("the IRQL did not come back down");
-    }
-    Ok(())
-}
-
-/// At DISPATCH_LEVEL DPCs wait, a queued one is refused a second time,
-/// and when the IRQL drops they run in the order queued. Returns the
-/// number run.
-pub fn order_test() -> Result<u32, &'static str> {
-    prepare();
-    let old = irql::raise(irql::DISPATCH_LEVEL);
-    let accepted = insert(1) && insert(0) && insert(2);
-    let again = insert(0);
-    time::stall(2000);
-    let early = RUNS.load(Ordering::Acquire);
-    irql::lower(old);
-    if !accepted {
-        return Err("a fresh DPC was refused");
-    }
-    if again {
-        return Err("a DPC already queued was accepted again");
-    }
-    if early != 0 {
-        return Err("a DPC ran while the IRQL was at DISPATCH_LEVEL");
-    }
-    if runs(3) != 3 {
-        return Err("three queued DPCs did not each run once");
-    }
-    // Contexts are 1, 2, 3; queued as 2, 1, 3.
-    if TRACE.load(Ordering::Relaxed) != 0x213 {
-        return Err("DPCs did not run in the order they were queued");
-    }
-    Ok(3)
-}
-
-/// A waiting DPC can be removed, once, from any place in the queue, and
-/// then does not run; the others still do. Returns the number removed.
-pub fn remove_test() -> Result<u32, &'static str> {
-    let mut removed = 0;
-    for victim in 0..3 {
-        prepare();
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        let accepted = insert(0) && insert(1) && insert(2);
-        // SAFETY: the test DPCs are static and initialised.
-        let (first, second) = unsafe {
-            (
-                KeRemoveQueueDpc(DPCS[victim].ptr()),
-                KeRemoveQueueDpc(DPCS[victim].ptr()),
-            )
-        };
-        irql::lower(old);
-        if !accepted || first != 1 {
-            return Err("a queued DPC could not be removed");
-        }
-        if second != 0 {
-            return Err("a DPC was removed twice");
-        }
-        time::stall(2000);
-        if runs(2) != 2 {
-            return Err("after a removal the other DPCs did not each run once");
-        }
-        let expected = [0x23, 0x13, 0x12][victim];
-        if TRACE.load(Ordering::Relaxed) != expected {
-            return Err("the removed DPC ran, or the others ran out of order");
-        }
-        // Removed, it can be queued again.
-        if !insert(victim) || runs(3) != 3 {
-            return Err("a removed DPC could not be queued again");
-        }
-        removed += 1;
-    }
-    Ok(removed)
-}
-
-/// A DPC queued from another processor's interrupt handler runs on that
-/// processor. Returns the processor used.
-pub fn other_cpu_test() -> Result<u32, &'static str> {
-    fn queue(_: usize) {
-        insert(0);
-    }
-    let target = super::smp::online_count() as u32 - 1;
-    prepare();
-    super::ipi::call_on(target as usize, queue, 0);
-    if runs(1) != 1 {
-        return Err("a DPC queued at the interprocessor IRQL did not run once");
-    }
-    if SEEN_CPU.load(Ordering::Relaxed) != target {
-        return Err("the DPC did not run on the processor that queued it");
-    }
-    if SEEN_IRQL.load(Ordering::Relaxed) != u32::from(irql::DISPATCH_LEVEL) {
-        return Err("the routine did not run at DISPATCH_LEVEL");
-    }
-    Ok(target)
-}
-
-/// Give test DPC `n` the processor at `index` as its target.
-fn aim(n: usize, index: u32) -> NTSTATUS {
-    let number = PROCESSOR_NUMBER {
-        Group: 0,
-        Number: index as u8,
-        Reserved: 0,
-    };
-    // SAFETY: the test DPCs are static and initialised; the number is a
-    // local.
-    unsafe { KeSetTargetProcessorDpcEx(DPCS[n].ptr(), &raw const number) }
-}
-
-fn number_of(n: usize) -> u16 {
-    // SAFETY: the test DPCs are static and initialised.
-    unsafe { (&raw const (*DPCS[n].ptr()).Number).read() }
-}
-
-/// Set while the DPC that holds a processor is to go on holding it.
-static HOLD: AtomicU32 = AtomicU32::new(0);
-/// Set once that DPC runs.
-static HELD: AtomicU32 = AtomicU32::new(0);
-
-/// Keep this processor in its DPC queue run until told to let go.
-///
-/// # Safety
-/// Called as a DPC routine; it dereferences none of its arguments.
-unsafe extern "C" fn hold(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
-    HELD.store(1, Ordering::Release);
-    while HOLD.load(Ordering::Acquire) != 0 {
-        core::hint::spin_loop();
-    }
-}
-
-/// A DPC with a target processor runs there, whoever queues it, for
-/// every processor; a target that is no processor is refused; a queued
-/// DPC keeps its target; a DPC without one notes where it was queued;
-/// a DPC waiting on another processor's queue can be removed from here.
-/// Returns the processors targeted.
-pub fn target_test() -> Result<u32, &'static str> {
-    let processors = super::smp::online_count() as u32;
-    for target in 0..processors {
-        prepare();
-        if aim(0, target) != STATUS_SUCCESS || number_of(0) != 0x500 + target as u16 {
-            return Err("KeSetTargetProcessorDpcEx did not record a processor as the target");
-        }
-        if !insert(0) {
-            return Err("a fresh DPC with a target was refused");
-        }
-        // Whatever was queued anywhere has run once this returns.
-        flush();
-        if RUNS.load(Ordering::Acquire) != 1 {
-            return Err("a DPC with a target did not run once");
-        }
-        if SEEN_CPU.load(Ordering::Relaxed) != target {
-            return Err("a DPC did not run on its target processor");
-        }
-        if SEEN_IRQL.load(Ordering::Relaxed) != u32::from(irql::DISPATCH_LEVEL)
-            || SEEN_ARGUMENTS.load(Ordering::Relaxed) != 1
-        {
-            return Err("a DPC with a target did not run at DISPATCH_LEVEL with its arguments");
-        }
-        // SAFETY: the test DPCs are static and initialised.
-        let history = unsafe { (&raw const (*DPCS[0].ptr()).ProcessorHistory).read() };
-        if number_of(0) != 0x500 + target as u16 || history != 1 << target {
-            return Err("a DPC that ran on its target does not say so");
-        }
-    }
-
-    prepare();
-    let group_1 = PROCESSOR_NUMBER {
-        Group: 1,
-        Number: 0,
-        Reserved: 0,
-    };
-    // SAFETY: the test DPCs are static and initialised; the number is a
-    // local.
-    let refused = unsafe { KeSetTargetProcessorDpcEx(DPCS[0].ptr(), &raw const group_1) };
-    if aim(0, processors) != STATUS_INVALID_PARAMETER
-        || refused != STATUS_INVALID_PARAMETER
-        || number_of(0) != 0
-    {
-        return Err("a processor there is not was taken as a DPC's target");
-    }
-
-    // Queued, on this processor: its target stays, and so does where an
-    // untargeted one was queued.
-    let old = irql::raise(irql::DISPATCH_LEVEL);
-    let here = super::pcr::current_processor();
-    let other = (here + 1) % processors;
-    let aimed = aim(0, here);
-    let queued = insert(0) && insert(1);
-    let again = aim(0, other);
-    let numbers = (number_of(0), number_of(1));
-    irql::lower(old);
-    flush();
-    if aimed != STATUS_SUCCESS || !queued || again != STATUS_SUCCESS {
-        return Err("a DPC was not queued for its own processor, or its target was refused");
-    }
-    if numbers != (0x500 + here as u16, here as u16) {
-        return Err("a queued DPC's number is not its target or the processor that queued it");
-    }
-    if RUNS.load(Ordering::Acquire) != 2 || TRACE.load(Ordering::Relaxed) != 0x12 {
-        return Err("DPCs queued for this processor did not run in order");
-    }
-
-    if processors > 1 {
-        // The other processor is kept in a DPC; one more waits behind
-        // it on its queue, and is taken off from here.
-        prepare();
-        HELD.store(0, Ordering::Release);
-        HOLD.store(1, Ordering::Release);
-        let old = irql::raise(irql::DISPATCH_LEVEL);
-        let other = (super::pcr::current_processor() + 1) % processors;
-        // SAFETY: static storage for a `KDPC`, not queued.
-        unsafe { KeInitializeDpc(DPCS[2].ptr(), Some(hold), core::ptr::null_mut()) };
-        let aimed = aim(2, other) == STATUS_SUCCESS && aim(0, other) == STATUS_SUCCESS;
-        let holding = insert(2);
-        irql::lower(old);
-        while holding && HELD.load(Ordering::Acquire) == 0 {
-            core::hint::spin_loop();
-        }
-        let queued = insert(0);
-        // SAFETY: the test DPCs are static and initialised.
-        let removed = unsafe {
-            (
-                KeRemoveQueueDpc(DPCS[0].ptr()),
-                KeRemoveQueueDpc(DPCS[0].ptr()),
-            )
-        };
-        HOLD.store(0, Ordering::Release);
-        flush();
-        if !aimed || !holding || !queued {
-            return Err("DPCs could not be queued for another processor");
-        }
-        if removed != (1, 0) || RUNS.load(Ordering::Acquire) != 0 {
-            return Err("a DPC waiting on another processor's queue was not removed once");
-        }
-    }
-    Ok(processors)
-}
-
-/// A DPC of high importance is queued in front of the others. Returns
-/// the number run.
-pub fn importance_test() -> Result<u32, &'static str> {
-    prepare();
-    // SAFETY: the test DPCs are static and initialised.
-    unsafe { KeSetImportanceDpc(DPCS[2].ptr(), u32::from(HIGH_IMPORTANCE)) };
-    let old = irql::raise(irql::DISPATCH_LEVEL);
-    let accepted = insert(0) && insert(1) && insert(2);
-    irql::lower(old);
-    flush();
-    if !accepted || RUNS.load(Ordering::Acquire) != 3 {
-        return Err("three queued DPCs did not each run once");
-    }
-    // Contexts are 1, 2, 3; the third is the important one.
-    if TRACE.load(Ordering::Relaxed) != 0x312 {
-        return Err("a DPC of high importance did not run before those queued earlier");
-    }
-    Ok(3)
-}
-
-/// An address in the frame of the stack tests' routine, when it last ran.
-static SEEN_SP: AtomicU64 = AtomicU64::new(0);
-/// Set by the thread the stack test's routine wakes.
-static WOKEN: AtomicU32 = AtomicU32::new(0);
-static WAKE: crate::test::Slot<nk_ntabi::ke::KEVENT> = crate::test::Slot::new();
-
-/// The stack tests' routine: note where its frame is and on which
-/// processor, and set the event it was given, if any.
-///
-/// # Safety
-/// Called as a DPC routine; `context` is null or an initialised event.
-unsafe extern "C" fn locate(_: *mut KDPC, context: *mut c_void, _: *mut c_void, _: *mut c_void) {
-    let here = 0u8;
-    SEEN_SP.store(
-        core::hint::black_box(&raw const here) as u64,
-        Ordering::Relaxed,
-    );
-    SEEN_CPU.store(super::pcr::current_processor(), Ordering::Relaxed);
-    if !context.is_null() {
-        // SAFETY: per the contract.
-        unsafe { super::wait::KeSetEvent(context.cast(), 0, 0) };
-    }
-    RUNS.fetch_add(1, Ordering::Release);
-}
-
-/// A DPC routine runs on its processor's DPC stack, here and on another
-/// processor, and not on the stack of the thread it interrupts; that
-/// thread is on its own stack afterwards; and a thread the routine wakes
-/// runs before the interrupted one goes on. Returns the other processor
-/// used.
-pub fn stack_test() -> Result<u32, &'static str> {
-    fn holds(stack: Stack, address: u64) -> bool {
-        (stack.base..stack.top).contains(&address)
-    }
-    fn dpc_stack_holds(processor: u32, address: u64) -> bool {
-        arch::percpu_of(processor as usize).is_some_and(|p| holds(p.dpcs().stack(), address))
-    }
-    fn queue(_: usize) {
-        insert(0);
-    }
-    fn waiter(_: usize) {
-        // SAFETY: a static event, initialised before this thread is made.
-        unsafe {
-            super::wait::KeWaitForSingleObject(WAKE.ptr().cast(), 0, 0, 0, core::ptr::null())
-        };
-        WOKEN.store(1, Ordering::Release);
-    }
-    let own = super::thread::current_stack();
-    let me = super::pcr::current_processor();
-
-    // SAFETY: static storage for a `KDPC`, not queued.
-    unsafe { KeInitializeDpc(DPCS[0].ptr(), Some(locate), core::ptr::null_mut()) };
-    RUNS.store(0, Ordering::Relaxed);
-    if !insert(0) || RUNS.load(Ordering::Acquire) != 1 {
-        return Err("a DPC queued at PASSIVE_LEVEL had not run when the insert returned");
-    }
-    let seen = SEEN_SP.load(Ordering::Relaxed);
-    if holds(own, seen) {
-        return Err("a DPC routine ran on the stack of the thread it interrupted");
-    }
-    if !dpc_stack_holds(SEEN_CPU.load(Ordering::Relaxed), seen) {
-        return Err("a DPC routine did not run on its processor's DPC stack");
-    }
-    let here = 0u8;
-    if !holds(own, core::hint::black_box(&raw const here) as u64) {
-        return Err("after a DPC the thread was not on its own stack");
-    }
-
-    let target = super::smp::online_count() as u32 - 1;
-    RUNS.store(0, Ordering::Relaxed);
-    super::ipi::call_on(target as usize, queue, 0);
-    if runs(1) != 1 {
-        return Err("a DPC queued at the interprocessor IRQL did not run once");
-    }
-    if SEEN_CPU.load(Ordering::Relaxed) != target
-        || !dpc_stack_holds(target, SEEN_SP.load(Ordering::Relaxed))
-    {
-        return Err("a DPC routine did not run on the DPC stack of the processor it was queued on");
-    }
-
-    // A thread of higher priority, waiting. The routine wakes it; the
-    // switch to it is made at the end of the DPC interrupt, on this
-    // thread's stack, before the insert returns.
-    let threads = super::thread::count();
-    WOKEN.store(0, Ordering::Relaxed);
-    // SAFETY: static storage for an event nothing waits on; then static
-    // storage for a `KDPC`, not queued.
-    unsafe {
-        super::wait::KeInitializeEvent(WAKE.ptr(), 0, 0);
-        KeInitializeDpc(DPCS[0].ptr(), Some(locate), WAKE.ptr().cast());
-    }
-    super::thread::create(waiter, 0, super::thread::NORMAL_PRIORITY + 1, 1 << me)?;
-    let queued = insert(0);
-    let woken = WOKEN.load(Ordering::Acquire);
-    super::thread::settle(threads);
-    if !queued || woken != 1 {
-        return Err("a thread woken by a DPC routine did not run before the interrupted thread");
-    }
-    Ok(target)
-}
-
-/// A DPC that never returns. The clock tick must notice.
-pub fn stuck_test() {
     /// # Safety
     /// Called as a DPC routine; it dereferences none of its arguments.
-    unsafe extern "C" fn spin(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
-        loop {
+    unsafe extern "C" fn dawdle(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
+        // Slow everywhere but on the processor of the thread that will
+        // flush: its own DPC must not be what keeps it.
+        if super::super::pcr::current_processor() != SLOW_ORIGIN.load(Ordering::Acquire) {
+            time::stall(5_000);
+        }
+        SLOW_DONE.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The processor the test's thread queued the slow DPCs from.
+    static SLOW_ORIGIN: AtomicU32 = AtomicU32::new(0);
+
+    fn plant_slow(_: usize) {
+        let dpc = SLOW.0[super::super::pcr::current_processor() as usize]
+            .get()
+            .cast::<KDPC>();
+        // SAFETY: static storage, this processor's own; the DPC is not
+        // queued, the last test's having run before its flush returned.
+        unsafe {
+            KeInitializeDpc(dpc, Some(dawdle), core::ptr::null_mut());
+            KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
+        }
+    }
+
+    /// A flush returns only when the DPCs queued before it, on every
+    /// processor, have run to their end. Returns how many it waited for.
+    pub fn flush_test() -> Result<u32, &'static str> {
+        SLOW_DONE.store(0, Ordering::Release);
+        // Raised while the DPCs are queued: the thread stays on its
+        // processor, whose DPC runs, at once, only when the level comes
+        // down again. The others are then still dawdling.
+        let old = irql::raise(irql::DISPATCH_LEVEL);
+        SLOW_ORIGIN.store(super::super::pcr::current_processor(), Ordering::Release);
+        super::super::ipi::call_all(plant_slow, 0);
+        irql::lower(old);
+        flush();
+        let done = SLOW_DONE.load(Ordering::Acquire);
+        if done as usize != super::super::smp::online_count() {
+            return Err("a flush returned before a DPC queued ahead of it had finished");
+        }
+        Ok(done)
+    }
+
+    /// A DPC of the kernel's own, for the tests.
+    struct TestDpc(UnsafeCell<core::mem::MaybeUninit<KDPC>>);
+
+    // SAFETY: accessed only through the DPC routines, by pointer, as a
+    // driver's would be.
+    unsafe impl Sync for TestDpc {}
+
+    impl TestDpc {
+        const fn new() -> Self {
+            Self(UnsafeCell::new(core::mem::MaybeUninit::uninit()))
+        }
+        fn ptr(&self) -> *mut KDPC {
+            self.0.get().cast()
+        }
+    }
+
+    static DPCS: [TestDpc; 3] = [const { TestDpc::new() }; 3];
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    /// What the routines saw, four bits a run: the context they were given.
+    static TRACE: AtomicU32 = AtomicU32::new(0);
+    /// IRQL, processor, and whether the arguments arrived, of the last run.
+    static SEEN_IRQL: AtomicU32 = AtomicU32::new(0);
+    static SEEN_CPU: AtomicU32 = AtomicU32::new(0);
+    static SEEN_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
+
+    /// The test DPCs' routine: note what it sees.
+    ///
+    /// # Safety
+    /// Called as a DPC routine; it dereferences none of its arguments.
+    unsafe extern "C" fn record(
+        _: *mut KDPC,
+        context: *mut c_void,
+        a1: *mut c_void,
+        a2: *mut c_void,
+    ) {
+        SEEN_IRQL.store(u32::from(irql::current()), Ordering::Relaxed);
+        SEEN_CPU.store(super::super::pcr::current_processor(), Ordering::Relaxed);
+        SEEN_ARGUMENTS.store(
+            u32::from(a1.addr() == 0x1111 && a2.addr() == 0x2222),
+            Ordering::Relaxed,
+        );
+        let _ = TRACE.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+            Some(t << 4 | context.addr() as u32)
+        });
+        RUNS.fetch_add(1, Ordering::Release);
+    }
+
+    /// Wait up to a second for `wanted` runs; returns the count seen.
+    fn runs(wanted: u32) -> u32 {
+        for _ in 0..1000 {
+            if RUNS.load(Ordering::Acquire) >= wanted {
+                break;
+            }
+            time::stall(1000);
+        }
+        RUNS.load(Ordering::Acquire)
+    }
+
+    fn insert(n: usize) -> bool {
+        // SAFETY: the test DPCs are static and initialised by `prepare`.
+        unsafe {
+            KeInsertQueueDpc(DPCS[n].ptr(), 0x1111 as *mut c_void, 0x2222 as *mut c_void) != 0
+        }
+    }
+
+    fn prepare() {
+        for (n, dpc) in DPCS.iter().enumerate() {
+            // SAFETY: static storage for a `KDPC`, not queued.
+            unsafe { KeInitializeDpc(dpc.ptr(), Some(record), (n + 1) as *mut c_void) };
+        }
+        RUNS.store(0, Ordering::Relaxed);
+        TRACE.store(0, Ordering::Relaxed);
+    }
+
+    /// Queued below DISPATCH_LEVEL, a DPC runs at once: once, at
+    /// DISPATCH_LEVEL, on the same processor, with what it was queued with.
+    pub fn run_test() -> Result<(), &'static str> {
+        prepare();
+        if !insert(0) {
+            return Err("a fresh DPC was refused");
+        }
+        if RUNS.load(Ordering::Acquire) != 1 {
+            return Err("a DPC queued at PASSIVE_LEVEL had not run when the insert returned");
+        }
+        if SEEN_IRQL.load(Ordering::Relaxed) != u32::from(irql::DISPATCH_LEVEL) {
+            return Err("the routine did not run at DISPATCH_LEVEL");
+        }
+        if SEEN_ARGUMENTS.load(Ordering::Relaxed) != 1 || TRACE.load(Ordering::Relaxed) != 1 {
+            return Err("the routine did not get its context and arguments");
+        }
+        if SEEN_CPU.load(Ordering::Relaxed) != super::super::pcr::current_processor() {
+            return Err("the routine ran on another processor");
+        }
+        if irql::current() != irql::PASSIVE_LEVEL {
+            return Err("the IRQL did not come back down");
+        }
+        Ok(())
+    }
+
+    /// At DISPATCH_LEVEL DPCs wait, a queued one is refused a second time,
+    /// and when the IRQL drops they run in the order queued. Returns the
+    /// number run.
+    pub fn order_test() -> Result<u32, &'static str> {
+        prepare();
+        let old = irql::raise(irql::DISPATCH_LEVEL);
+        let accepted = insert(1) && insert(0) && insert(2);
+        let again = insert(0);
+        time::stall(2000);
+        let early = RUNS.load(Ordering::Acquire);
+        irql::lower(old);
+        if !accepted {
+            return Err("a fresh DPC was refused");
+        }
+        if again {
+            return Err("a DPC already queued was accepted again");
+        }
+        if early != 0 {
+            return Err("a DPC ran while the IRQL was at DISPATCH_LEVEL");
+        }
+        if runs(3) != 3 {
+            return Err("three queued DPCs did not each run once");
+        }
+        // Contexts are 1, 2, 3; queued as 2, 1, 3.
+        if TRACE.load(Ordering::Relaxed) != 0x213 {
+            return Err("DPCs did not run in the order they were queued");
+        }
+        Ok(3)
+    }
+
+    /// A waiting DPC can be removed, once, from any place in the queue, and
+    /// then does not run; the others still do. Returns the number removed.
+    pub fn remove_test() -> Result<u32, &'static str> {
+        let mut removed = 0;
+        for victim in 0..3 {
+            prepare();
+            let old = irql::raise(irql::DISPATCH_LEVEL);
+            let accepted = insert(0) && insert(1) && insert(2);
+            // SAFETY: the test DPCs are static and initialised.
+            let (first, second) = unsafe {
+                (
+                    KeRemoveQueueDpc(DPCS[victim].ptr()),
+                    KeRemoveQueueDpc(DPCS[victim].ptr()),
+                )
+            };
+            irql::lower(old);
+            if !accepted || first != 1 {
+                return Err("a queued DPC could not be removed");
+            }
+            if second != 0 {
+                return Err("a DPC was removed twice");
+            }
+            time::stall(2000);
+            if runs(2) != 2 {
+                return Err("after a removal the other DPCs did not each run once");
+            }
+            let expected = [0x23, 0x13, 0x12][victim];
+            if TRACE.load(Ordering::Relaxed) != expected {
+                return Err("the removed DPC ran, or the others ran out of order");
+            }
+            // Removed, it can be queued again.
+            if !insert(victim) || runs(3) != 3 {
+                return Err("a removed DPC could not be queued again");
+            }
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
+    /// A DPC queued from another processor's interrupt handler runs on that
+    /// processor. Returns the processor used.
+    pub fn other_cpu_test() -> Result<u32, &'static str> {
+        fn queue(_: usize) {
+            insert(0);
+        }
+        let target = super::super::smp::online_count() as u32 - 1;
+        prepare();
+        super::super::ipi::call_on(target as usize, queue, 0);
+        if runs(1) != 1 {
+            return Err("a DPC queued at the interprocessor IRQL did not run once");
+        }
+        if SEEN_CPU.load(Ordering::Relaxed) != target {
+            return Err("the DPC did not run on the processor that queued it");
+        }
+        if SEEN_IRQL.load(Ordering::Relaxed) != u32::from(irql::DISPATCH_LEVEL) {
+            return Err("the routine did not run at DISPATCH_LEVEL");
+        }
+        Ok(target)
+    }
+
+    /// Give test DPC `n` the processor at `index` as its target.
+    fn aim(n: usize, index: u32) -> NTSTATUS {
+        let number = PROCESSOR_NUMBER {
+            Group: 0,
+            Number: index as u8,
+            Reserved: 0,
+        };
+        // SAFETY: the test DPCs are static and initialised; the number is a
+        // local.
+        unsafe { KeSetTargetProcessorDpcEx(DPCS[n].ptr(), &raw const number) }
+    }
+
+    fn number_of(n: usize) -> u16 {
+        // SAFETY: the test DPCs are static and initialised.
+        unsafe { (&raw const (*DPCS[n].ptr()).Number).read() }
+    }
+
+    /// Set while the DPC that holds a processor is to go on holding it.
+    static HOLD: AtomicU32 = AtomicU32::new(0);
+    /// Set once that DPC runs.
+    static HELD: AtomicU32 = AtomicU32::new(0);
+
+    /// Keep this processor in its DPC queue run until told to let go.
+    ///
+    /// # Safety
+    /// Called as a DPC routine; it dereferences none of its arguments.
+    unsafe extern "C" fn hold(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
+        HELD.store(1, Ordering::Release);
+        while HOLD.load(Ordering::Acquire) != 0 {
             core::hint::spin_loop();
         }
     }
-    // SAFETY: static storage for a `KDPC`, not queued.
-    unsafe { KeInitializeDpc(DPCS[0].ptr(), Some(spin), core::ptr::null_mut()) };
-    insert(0);
+
+    /// A DPC with a target processor runs there, whoever queues it, for
+    /// every processor; a target that is no processor is refused; a queued
+    /// DPC keeps its target; a DPC without one notes where it was queued;
+    /// a DPC waiting on another processor's queue can be removed from here.
+    /// Returns the processors targeted.
+    pub fn target_test() -> Result<u32, &'static str> {
+        let processors = super::super::smp::online_count() as u32;
+        for target in 0..processors {
+            prepare();
+            if aim(0, target) != STATUS_SUCCESS || number_of(0) != 0x500 + target as u16 {
+                return Err("KeSetTargetProcessorDpcEx did not record a processor as the target");
+            }
+            if !insert(0) {
+                return Err("a fresh DPC with a target was refused");
+            }
+            // Whatever was queued anywhere has run once this returns.
+            flush();
+            if RUNS.load(Ordering::Acquire) != 1 {
+                return Err("a DPC with a target did not run once");
+            }
+            if SEEN_CPU.load(Ordering::Relaxed) != target {
+                return Err("a DPC did not run on its target processor");
+            }
+            if SEEN_IRQL.load(Ordering::Relaxed) != u32::from(irql::DISPATCH_LEVEL)
+                || SEEN_ARGUMENTS.load(Ordering::Relaxed) != 1
+            {
+                return Err("a DPC with a target did not run at DISPATCH_LEVEL with its arguments");
+            }
+            // SAFETY: the test DPCs are static and initialised.
+            let history = unsafe { (&raw const (*DPCS[0].ptr()).ProcessorHistory).read() };
+            if number_of(0) != 0x500 + target as u16 || history != 1 << target {
+                return Err("a DPC that ran on its target does not say so");
+            }
+        }
+
+        prepare();
+        let group_1 = PROCESSOR_NUMBER {
+            Group: 1,
+            Number: 0,
+            Reserved: 0,
+        };
+        // SAFETY: the test DPCs are static and initialised; the number is a
+        // local.
+        let refused = unsafe { KeSetTargetProcessorDpcEx(DPCS[0].ptr(), &raw const group_1) };
+        if aim(0, processors) != STATUS_INVALID_PARAMETER
+            || refused != STATUS_INVALID_PARAMETER
+            || number_of(0) != 0
+        {
+            return Err("a processor there is not was taken as a DPC's target");
+        }
+
+        // Queued, on this processor: its target stays, and so does where an
+        // untargeted one was queued.
+        let old = irql::raise(irql::DISPATCH_LEVEL);
+        let here = super::super::pcr::current_processor();
+        let other = (here + 1) % processors;
+        let aimed = aim(0, here);
+        let queued = insert(0) && insert(1);
+        let again = aim(0, other);
+        let numbers = (number_of(0), number_of(1));
+        irql::lower(old);
+        flush();
+        if aimed != STATUS_SUCCESS || !queued || again != STATUS_SUCCESS {
+            return Err("a DPC was not queued for its own processor, or its target was refused");
+        }
+        if numbers != (0x500 + here as u16, here as u16) {
+            return Err("a queued DPC's number is not its target or the processor that queued it");
+        }
+        if RUNS.load(Ordering::Acquire) != 2 || TRACE.load(Ordering::Relaxed) != 0x12 {
+            return Err("DPCs queued for this processor did not run in order");
+        }
+
+        if processors > 1 {
+            // The other processor is kept in a DPC; one more waits behind
+            // it on its queue, and is taken off from here.
+            prepare();
+            HELD.store(0, Ordering::Release);
+            HOLD.store(1, Ordering::Release);
+            let old = irql::raise(irql::DISPATCH_LEVEL);
+            let other = (super::super::pcr::current_processor() + 1) % processors;
+            // SAFETY: static storage for a `KDPC`, not queued.
+            unsafe { KeInitializeDpc(DPCS[2].ptr(), Some(hold), core::ptr::null_mut()) };
+            let aimed = aim(2, other) == STATUS_SUCCESS && aim(0, other) == STATUS_SUCCESS;
+            let holding = insert(2);
+            irql::lower(old);
+            while holding && HELD.load(Ordering::Acquire) == 0 {
+                core::hint::spin_loop();
+            }
+            let queued = insert(0);
+            // SAFETY: the test DPCs are static and initialised.
+            let removed = unsafe {
+                (
+                    KeRemoveQueueDpc(DPCS[0].ptr()),
+                    KeRemoveQueueDpc(DPCS[0].ptr()),
+                )
+            };
+            HOLD.store(0, Ordering::Release);
+            flush();
+            if !aimed || !holding || !queued {
+                return Err("DPCs could not be queued for another processor");
+            }
+            if removed != (1, 0) || RUNS.load(Ordering::Acquire) != 0 {
+                return Err("a DPC waiting on another processor's queue was not removed once");
+            }
+        }
+        Ok(processors)
+    }
+
+    /// A DPC of high importance is queued in front of the others. Returns
+    /// the number run.
+    pub fn importance_test() -> Result<u32, &'static str> {
+        prepare();
+        // SAFETY: the test DPCs are static and initialised.
+        unsafe { KeSetImportanceDpc(DPCS[2].ptr(), u32::from(HIGH_IMPORTANCE)) };
+        let old = irql::raise(irql::DISPATCH_LEVEL);
+        let accepted = insert(0) && insert(1) && insert(2);
+        irql::lower(old);
+        flush();
+        if !accepted || RUNS.load(Ordering::Acquire) != 3 {
+            return Err("three queued DPCs did not each run once");
+        }
+        // Contexts are 1, 2, 3; the third is the important one.
+        if TRACE.load(Ordering::Relaxed) != 0x312 {
+            return Err("a DPC of high importance did not run before those queued earlier");
+        }
+        Ok(3)
+    }
+
+    /// An address in the frame of the stack tests' routine, when it last ran.
+    static SEEN_SP: AtomicU64 = AtomicU64::new(0);
+    /// Set by the thread the stack test's routine wakes.
+    static WOKEN: AtomicU32 = AtomicU32::new(0);
+    static WAKE: crate::test::Slot<nk_ntabi::ke::KEVENT> = crate::test::Slot::new();
+
+    /// The stack tests' routine: note where its frame is and on which
+    /// processor, and set the event it was given, if any.
+    ///
+    /// # Safety
+    /// Called as a DPC routine; `context` is null or an initialised event.
+    unsafe extern "C" fn locate(
+        _: *mut KDPC,
+        context: *mut c_void,
+        _: *mut c_void,
+        _: *mut c_void,
+    ) {
+        let here = 0u8;
+        SEEN_SP.store(
+            core::hint::black_box(&raw const here) as u64,
+            Ordering::Relaxed,
+        );
+        SEEN_CPU.store(super::super::pcr::current_processor(), Ordering::Relaxed);
+        if !context.is_null() {
+            // SAFETY: per the contract.
+            unsafe { super::super::wait::KeSetEvent(context.cast(), 0, 0) };
+        }
+        RUNS.fetch_add(1, Ordering::Release);
+    }
+
+    /// A DPC routine runs on its processor's DPC stack, here and on another
+    /// processor, and not on the stack of the thread it interrupts; that
+    /// thread is on its own stack afterwards; and a thread the routine wakes
+    /// runs before the interrupted one goes on. Returns the other processor
+    /// used.
+    pub fn stack_test() -> Result<u32, &'static str> {
+        fn holds(stack: Stack, address: u64) -> bool {
+            (stack.base..stack.top).contains(&address)
+        }
+        fn dpc_stack_holds(processor: u32, address: u64) -> bool {
+            arch::percpu_of(processor as usize).is_some_and(|p| holds(p.dpcs().stack(), address))
+        }
+        fn queue(_: usize) {
+            insert(0);
+        }
+        fn waiter(_: usize) {
+            // SAFETY: a static event, initialised before this thread is made.
+            unsafe {
+                super::super::wait::KeWaitForSingleObject(
+                    WAKE.ptr().cast(),
+                    0,
+                    0,
+                    0,
+                    core::ptr::null(),
+                )
+            };
+            WOKEN.store(1, Ordering::Release);
+        }
+        let own = super::super::thread::current_stack();
+        let me = super::super::pcr::current_processor();
+
+        // SAFETY: static storage for a `KDPC`, not queued.
+        unsafe { KeInitializeDpc(DPCS[0].ptr(), Some(locate), core::ptr::null_mut()) };
+        RUNS.store(0, Ordering::Relaxed);
+        if !insert(0) || RUNS.load(Ordering::Acquire) != 1 {
+            return Err("a DPC queued at PASSIVE_LEVEL had not run when the insert returned");
+        }
+        let seen = SEEN_SP.load(Ordering::Relaxed);
+        if holds(own, seen) {
+            return Err("a DPC routine ran on the stack of the thread it interrupted");
+        }
+        if !dpc_stack_holds(SEEN_CPU.load(Ordering::Relaxed), seen) {
+            return Err("a DPC routine did not run on its processor's DPC stack");
+        }
+        let here = 0u8;
+        if !holds(own, core::hint::black_box(&raw const here) as u64) {
+            return Err("after a DPC the thread was not on its own stack");
+        }
+
+        let target = super::super::smp::online_count() as u32 - 1;
+        RUNS.store(0, Ordering::Relaxed);
+        super::super::ipi::call_on(target as usize, queue, 0);
+        if runs(1) != 1 {
+            return Err("a DPC queued at the interprocessor IRQL did not run once");
+        }
+        if SEEN_CPU.load(Ordering::Relaxed) != target
+            || !dpc_stack_holds(target, SEEN_SP.load(Ordering::Relaxed))
+        {
+            return Err(
+                "a DPC routine did not run on the DPC stack of the processor it was queued on",
+            );
+        }
+
+        // A thread of higher priority, waiting. The routine wakes it; the
+        // switch to it is made at the end of the DPC interrupt, on this
+        // thread's stack, before the insert returns.
+        let threads = super::super::thread::count();
+        WOKEN.store(0, Ordering::Relaxed);
+        // SAFETY: static storage for an event nothing waits on; then static
+        // storage for a `KDPC`, not queued.
+        unsafe {
+            super::super::wait::KeInitializeEvent(WAKE.ptr(), 0, 0);
+            KeInitializeDpc(DPCS[0].ptr(), Some(locate), WAKE.ptr().cast());
+        }
+        super::super::thread::create(
+            waiter,
+            0,
+            super::super::thread::NORMAL_PRIORITY + 1,
+            1 << me,
+        )?;
+        let queued = insert(0);
+        let woken = WOKEN.load(Ordering::Acquire);
+        super::super::thread::settle(threads);
+        if !queued || woken != 1 {
+            return Err(
+                "a thread woken by a DPC routine did not run before the interrupted thread",
+            );
+        }
+        Ok(target)
+    }
+
+    /// A DPC that never returns. The clock tick must notice.
+    pub fn stuck_test() {
+        /// # Safety
+        /// Called as a DPC routine; it dereferences none of its arguments.
+        unsafe extern "C" fn spin(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+        // SAFETY: static storage for a `KDPC`, not queued.
+        unsafe { KeInitializeDpc(DPCS[0].ptr(), Some(spin), core::ptr::null_mut()) };
+        insert(0);
+    }
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

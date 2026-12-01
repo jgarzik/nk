@@ -218,6 +218,7 @@ pub unsafe extern "C" fn EmClientRuleEvaluate(
     unsafe { answer(rule, state, complete) }
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the routine registered for a callback, and how
 /// many providers supply an entry type.
 pub fn registered(callback: &GUID, entry: &GUID) -> (Option<usize>, usize) {

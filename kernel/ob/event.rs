@@ -9,10 +9,13 @@
 
 #![allow(non_snake_case)]
 
-use super::handle::{self, OBJ_KERNEL_HANDLE};
+use super::handle;
+#[cfg(feature = "selftest")]
+use super::handle::OBJ_KERNEL_HANDLE;
 use super::object::{self, ObRef, ObjectType};
 use crate::ke::wait;
 use core::ffi::c_void;
+#[cfg(feature = "selftest")]
 use nk_ntabi::io::KERNEL_MODE;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
@@ -1363,223 +1366,6 @@ pub unsafe extern "C" fn NtQueryEvent(
     }
 }
 
-// ---- tests --------------------------------------------------------------
-
-/// Events made and waited on through handles, as a driver does it, and
-/// the other things a handle can be waited on for. Returns the waits
-/// made.
-pub fn self_test() -> Result<u32, &'static str> {
-    use crate::ke::{thread, time};
-    const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
-    let attributes = |flags: u32| OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: core::ptr::null(),
-        Attributes: flags,
-        SecurityDescriptor: core::ptr::null_mut(),
-        SecurityQualityOfService: core::ptr::null_mut(),
-    };
-    let create = |given: Option<&OBJECT_ATTRIBUTES>, kind: u32, state: u8| {
-        let mut opened = core::ptr::dangling_mut::<c_void>();
-        let given = given.map_or(core::ptr::null(), core::ptr::from_ref);
-        // SAFETY: locals that outlive the call.
-        let status =
-            unsafe { ZwCreateEvent(&raw mut opened, EVENT_ALL_ACCESS, given, kind, state) };
-        (status, opened)
-    };
-    let wait_on = |opened: *mut c_void, alertable: u8, ms: Option<i64>| {
-        let due = ms.map(|ms| -ms * 10_000);
-        let timeout = due.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
-        // SAFETY: the due time is a local.
-        unsafe { ZwWaitForSingleObject(opened, alertable, timeout) }
-    };
-    let close = |opened: *mut c_void| handle::close(opened as u64);
-    let kernel = attributes(OBJ_KERNEL_HANDLE);
-
-    // A notification event, signalled, through a kernel handle.
-    let (status, event) = create(Some(&kernel), 0, 1);
-    if status != STATUS_SUCCESS || (event as i64) >= 0 {
-        return Err("an event could not be created with a kernel handle");
-    }
-    let mut body = core::ptr::null_mut();
-    // SAFETY: the output is a local; the reference is dropped below.
-    let found = unsafe {
-        handle::ObReferenceObjectByHandle(
-            event,
-            EVENT_ALL_ACCESS,
-            object::ExEventObjectType.value(),
-            KERNEL_MODE,
-            &raw mut body,
-            core::ptr::null_mut(),
-        )
-    };
-    if found != STATUS_SUCCESS {
-        close(event);
-        return Err("the handle of a new event does not name an event object");
-    }
-    let asked = time::interrupt_time();
-    // SAFETY: the event, referenced above until the end of the block.
-    let notification = unsafe {
-        let signalled = wait_on(event, 0, Some(0));
-        wait::KeResetEvent(body.cast());
-        let reset = [wait_on(event, 0, Some(0)), wait_on(event, 0, Some(20))];
-        let waited = time::interrupt_time() - asked;
-        wait::KeSetEvent(body.cast(), 0, 0);
-        let set = [wait_on(event, 0, None), wait_on(event, 0, None)];
-        object::dereference(body.cast());
-        (signalled, reset, waited >= 200_000, set)
-    };
-    let closed = close(event);
-    if notification != (0, [STATUS_TIMEOUT; 2], true, [0; 2]) || closed != STATUS_SUCCESS {
-        return Err("a wait by handle did not follow the event's state and the time limit");
-    }
-
-    // A synchronization event satisfies one wait. No attributes: the
-    // handle is a kernel handle all the same.
-    let (status, event) = create(None, 1, 1);
-    let kernel_handle = (event as i64) < 0;
-    let once = [wait_on(event, 0, Some(0)), wait_on(event, 0, Some(0))];
-    let closed = close(event);
-    if status != STATUS_SUCCESS || !kernel_handle || closed != STATUS_SUCCESS {
-        return Err("an event could not be created without object attributes");
-    }
-    if once != [0, STATUS_TIMEOUT] {
-        return Err("a synchronization event by handle did not satisfy exactly one wait");
-    }
-
-    // Named events: temporary, collision, OBJ_OPENIF, ZwOpenEvent,
-    // permanent + ZwMakeTemporaryObject, and what is still refused.
-    let named: alloc::vec::Vec<u16> = "\\NkNamedEvent".encode_utf16().collect();
-    let name = nk_ntabi::io::UNICODE_STRING {
-        Length: (named.len() * 2) as u16,
-        MaximumLength: (named.len() * 2) as u16,
-        Buffer: named.as_ptr().cast_mut(),
-    };
-    let with_name = |flags: u32| OBJECT_ATTRIBUTES {
-        ObjectName: &raw const name,
-        ..attributes(flags)
-    };
-    let open = |given: &OBJECT_ATTRIBUTES| {
-        let mut opened = core::ptr::dangling_mut::<c_void>();
-        // SAFETY: locals that outlive the call.
-        let status = unsafe { ZwOpenEvent(&raw mut opened, EVENT_ALL_ACCESS, given) };
-        (status, opened)
-    };
-    let (status, first) = create(Some(&with_name(OBJ_KERNEL_HANDLE)), 0, 1);
-    if status != STATUS_SUCCESS {
-        return Err("a named event could not be created");
-    }
-    let collision = create(Some(&with_name(OBJ_KERNEL_HANDLE)), 0, 0).0;
-    let (existed, second) = create(Some(&with_name(OBJ_KERNEL_HANDLE | OBJ_OPENIF)), 0, 0);
-    let (opened_status, third) = open(&with_name(OBJ_KERNEL_HANDLE));
-    let waited = (wait_on(second, 0, Some(0)), wait_on(third, 0, Some(0)));
-    close(first);
-    close(second);
-    close(third);
-    // Temporary: the name is gone once the last handle closes.
-    let gone = open(&with_name(OBJ_KERNEL_HANDLE)).0;
-    if collision != STATUS_OBJECT_NAME_COLLISION
-        || existed != STATUS_OBJECT_NAME_EXISTS
-        || opened_status != STATUS_SUCCESS
-        || waited != (0, 0)
-        || gone != STATUS_OBJECT_NAME_NOT_FOUND
-    {
-        return Err("a temporary named event did not follow Windows' rules");
-    }
-    // Permanent: outlives its handle until ZwMakeTemporaryObject.
-    let (status, perm) = create(Some(&with_name(OBJ_KERNEL_HANDLE | OBJ_PERMANENT)), 0, 0);
-    if status != STATUS_SUCCESS {
-        return Err("a permanent named event could not be created");
-    }
-    close(perm);
-    let (reopened_status, reopened) = open(&with_name(OBJ_KERNEL_HANDLE));
-    if reopened_status != STATUS_SUCCESS {
-        return Err("a permanent named event lost its name with its handle");
-    }
-    let made_temp = super::directory::ZwMakeTemporaryObject(reopened);
-    close(reopened);
-    let gone_after = open(&with_name(OBJ_KERNEL_HANDLE)).0;
-    if made_temp != STATUS_SUCCESS || gone_after != STATUS_OBJECT_NAME_NOT_FOUND {
-        return Err("a permanent event made temporary kept its name after close");
-    }
-
-    // What is refused, and that a refusal writes no handle.
-    let short = OBJECT_ATTRIBUTES {
-        Length: 24,
-        ..attributes(0)
-    };
-    let untouched = core::ptr::dangling_mut::<c_void>();
-    let (excl_status, excl_handle) =
-        create(Some(&with_name(OBJ_KERNEL_HANDLE | OBJ_EXCLUSIVE)), 0, 0);
-    if excl_status != STATUS_SUCCESS {
-        return Err("OBJ_EXCLUSIVE event creation failed");
-    }
-    close(excl_handle);
-
-    let refused = [
-        create(Some(&kernel), 2, 0),
-        create(Some(&short), 0, 0),
-        create(Some(&attributes(0x1)), 0, 0),
-        create(Some(&with_name(OBJ_OPENLINK)), 0, 0),
-    ];
-    let expected = [
-        STATUS_INVALID_PARAMETER,
-        STATUS_INVALID_PARAMETER,
-        STATUS_INVALID_PARAMETER,
-        STATUS_INVALID_PARAMETER,
-    ];
-    if refused
-        .iter()
-        .zip(expected)
-        .any(|(got, status)| *got != (status, untouched))
-    {
-        return Err("an event that cannot be made was not refused, or a handle was written");
-    }
-
-    // A thread through its handle: not signalled until it has ended.
-    fn sleeper(_: usize) {
-        // SAFETY: no object is involved.
-        unsafe { wait::wait(None, Some(-300_000)) };
-    }
-    let started = thread::create_referenced(sleeper, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-    // SAFETY: a thread this test holds a reference to, which it gives
-    // up once the handle holds the thread.
-    let opened = unsafe {
-        let opened = handle::open(started.cast(), SYNCHRONIZE);
-        object::dereference(started.cast());
-        opened.map_err(|_| "no memory for a handle")? as *mut c_void
-    };
-    let of_thread = [wait_on(opened, 0, Some(0)), wait_on(opened, 0, None)];
-    let again = wait_on(opened, 0, Some(0));
-    close(opened);
-    if of_thread != [STATUS_TIMEOUT, 0] || again != 0 {
-        return Err("a wait on a thread's handle did not last until the thread ended");
-    }
-
-    // The process never ends; null is no handle; and a wait by handle
-    // is alertable when asked to be.
-    let process = wait_on(-1i64 as *mut c_void, 0, Some(0));
-    let nothing = wait_on(core::ptr::null_mut(), 0, Some(0));
-    let (status, event) = create(Some(&kernel), 0, 0);
-    if status != STATUS_SUCCESS {
-        return Err("no memory for an event");
-    }
-    let alerts = [
-        crate::ps::ZwAlertThread(-2i64 as *mut c_void),
-        wait_on(event, 0, Some(0)),
-        wait_on(event, 1, Some(0)),
-        wait_on(event, 1, Some(0)),
-    ];
-    close(event);
-    if process != STATUS_TIMEOUT || nothing != STATUS_INVALID_HANDLE {
-        return Err("a wait on the process or on no handle did not say so");
-    }
-    if alerts != [0, STATUS_TIMEOUT, STATUS_ALERTED, STATUS_TIMEOUT] {
-        return Err("an alertable wait by handle was not alerted, or another was");
-    }
-    Ok(16)
-}
-
 pub use crate::svc::zw::{ZwCreateEvent, ZwOpenEvent, ZwWaitForSingleObject};
 
 /// [`IoCreateNotificationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatenotificationevent):
@@ -1635,3 +1421,228 @@ pub unsafe extern "C" fn IoCreateNotificationEvent(
     unsafe { event_handle.write(h) };
     ptr.cast()
 }
+
+// ---- tests --------------------------------------------------------------
+
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
+
+    /// Events made and waited on through handles, as a driver does it, and
+    /// the other things a handle can be waited on for. Returns the waits
+    /// made.
+    pub fn self_test() -> Result<u32, &'static str> {
+        use crate::ke::{thread, time};
+        const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
+        let attributes = |flags: u32| OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: core::ptr::null(),
+            Attributes: flags,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let create = |given: Option<&OBJECT_ATTRIBUTES>, kind: u32, state: u8| {
+            let mut opened = core::ptr::dangling_mut::<c_void>();
+            let given = given.map_or(core::ptr::null(), core::ptr::from_ref);
+            // SAFETY: locals that outlive the call.
+            let status =
+                unsafe { ZwCreateEvent(&raw mut opened, EVENT_ALL_ACCESS, given, kind, state) };
+            (status, opened)
+        };
+        let wait_on = |opened: *mut c_void, alertable: u8, ms: Option<i64>| {
+            let due = ms.map(|ms| -ms * 10_000);
+            let timeout = due.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
+            // SAFETY: the due time is a local.
+            unsafe { ZwWaitForSingleObject(opened, alertable, timeout) }
+        };
+        let close = |opened: *mut c_void| handle::close(opened as u64);
+        let kernel = attributes(OBJ_KERNEL_HANDLE);
+
+        // A notification event, signalled, through a kernel handle.
+        let (status, event) = create(Some(&kernel), 0, 1);
+        if status != STATUS_SUCCESS || (event as i64) >= 0 {
+            return Err("an event could not be created with a kernel handle");
+        }
+        let mut body = core::ptr::null_mut();
+        // SAFETY: the output is a local; the reference is dropped below.
+        let found = unsafe {
+            handle::ObReferenceObjectByHandle(
+                event,
+                EVENT_ALL_ACCESS,
+                object::ExEventObjectType.value(),
+                KERNEL_MODE,
+                &raw mut body,
+                core::ptr::null_mut(),
+            )
+        };
+        if found != STATUS_SUCCESS {
+            close(event);
+            return Err("the handle of a new event does not name an event object");
+        }
+        let asked = time::interrupt_time();
+        // SAFETY: the event, referenced above until the end of the block.
+        let notification = unsafe {
+            let signalled = wait_on(event, 0, Some(0));
+            wait::KeResetEvent(body.cast());
+            let reset = [wait_on(event, 0, Some(0)), wait_on(event, 0, Some(20))];
+            let waited = time::interrupt_time() - asked;
+            wait::KeSetEvent(body.cast(), 0, 0);
+            let set = [wait_on(event, 0, None), wait_on(event, 0, None)];
+            object::dereference(body.cast());
+            (signalled, reset, waited >= 200_000, set)
+        };
+        let closed = close(event);
+        if notification != (0, [STATUS_TIMEOUT; 2], true, [0; 2]) || closed != STATUS_SUCCESS {
+            return Err("a wait by handle did not follow the event's state and the time limit");
+        }
+
+        // A synchronization event satisfies one wait. No attributes: the
+        // handle is a kernel handle all the same.
+        let (status, event) = create(None, 1, 1);
+        let kernel_handle = (event as i64) < 0;
+        let once = [wait_on(event, 0, Some(0)), wait_on(event, 0, Some(0))];
+        let closed = close(event);
+        if status != STATUS_SUCCESS || !kernel_handle || closed != STATUS_SUCCESS {
+            return Err("an event could not be created without object attributes");
+        }
+        if once != [0, STATUS_TIMEOUT] {
+            return Err("a synchronization event by handle did not satisfy exactly one wait");
+        }
+
+        // Named events: temporary, collision, OBJ_OPENIF, ZwOpenEvent,
+        // permanent + ZwMakeTemporaryObject, and what is still refused.
+        let named: alloc::vec::Vec<u16> = "\\NkNamedEvent".encode_utf16().collect();
+        let name = nk_ntabi::io::UNICODE_STRING {
+            Length: (named.len() * 2) as u16,
+            MaximumLength: (named.len() * 2) as u16,
+            Buffer: named.as_ptr().cast_mut(),
+        };
+        let with_name = |flags: u32| OBJECT_ATTRIBUTES {
+            ObjectName: &raw const name,
+            ..attributes(flags)
+        };
+        let open = |given: &OBJECT_ATTRIBUTES| {
+            let mut opened = core::ptr::dangling_mut::<c_void>();
+            // SAFETY: locals that outlive the call.
+            let status = unsafe { ZwOpenEvent(&raw mut opened, EVENT_ALL_ACCESS, given) };
+            (status, opened)
+        };
+        let (status, first) = create(Some(&with_name(OBJ_KERNEL_HANDLE)), 0, 1);
+        if status != STATUS_SUCCESS {
+            return Err("a named event could not be created");
+        }
+        let collision = create(Some(&with_name(OBJ_KERNEL_HANDLE)), 0, 0).0;
+        let (existed, second) = create(Some(&with_name(OBJ_KERNEL_HANDLE | OBJ_OPENIF)), 0, 0);
+        let (opened_status, third) = open(&with_name(OBJ_KERNEL_HANDLE));
+        let waited = (wait_on(second, 0, Some(0)), wait_on(third, 0, Some(0)));
+        close(first);
+        close(second);
+        close(third);
+        // Temporary: the name is gone once the last handle closes.
+        let gone = open(&with_name(OBJ_KERNEL_HANDLE)).0;
+        if collision != STATUS_OBJECT_NAME_COLLISION
+            || existed != STATUS_OBJECT_NAME_EXISTS
+            || opened_status != STATUS_SUCCESS
+            || waited != (0, 0)
+            || gone != STATUS_OBJECT_NAME_NOT_FOUND
+        {
+            return Err("a temporary named event did not follow Windows' rules");
+        }
+        // Permanent: outlives its handle until ZwMakeTemporaryObject.
+        let (status, perm) = create(Some(&with_name(OBJ_KERNEL_HANDLE | OBJ_PERMANENT)), 0, 0);
+        if status != STATUS_SUCCESS {
+            return Err("a permanent named event could not be created");
+        }
+        close(perm);
+        let (reopened_status, reopened) = open(&with_name(OBJ_KERNEL_HANDLE));
+        if reopened_status != STATUS_SUCCESS {
+            return Err("a permanent named event lost its name with its handle");
+        }
+        let made_temp = super::super::directory::ZwMakeTemporaryObject(reopened);
+        close(reopened);
+        let gone_after = open(&with_name(OBJ_KERNEL_HANDLE)).0;
+        if made_temp != STATUS_SUCCESS || gone_after != STATUS_OBJECT_NAME_NOT_FOUND {
+            return Err("a permanent event made temporary kept its name after close");
+        }
+
+        // What is refused, and that a refusal writes no handle.
+        let short = OBJECT_ATTRIBUTES {
+            Length: 24,
+            ..attributes(0)
+        };
+        let untouched = core::ptr::dangling_mut::<c_void>();
+        let (excl_status, excl_handle) =
+            create(Some(&with_name(OBJ_KERNEL_HANDLE | OBJ_EXCLUSIVE)), 0, 0);
+        if excl_status != STATUS_SUCCESS {
+            return Err("OBJ_EXCLUSIVE event creation failed");
+        }
+        close(excl_handle);
+
+        let refused = [
+            create(Some(&kernel), 2, 0),
+            create(Some(&short), 0, 0),
+            create(Some(&attributes(0x1)), 0, 0),
+            create(Some(&with_name(OBJ_OPENLINK)), 0, 0),
+        ];
+        let expected = [
+            STATUS_INVALID_PARAMETER,
+            STATUS_INVALID_PARAMETER,
+            STATUS_INVALID_PARAMETER,
+            STATUS_INVALID_PARAMETER,
+        ];
+        if refused
+            .iter()
+            .zip(expected)
+            .any(|(got, status)| *got != (status, untouched))
+        {
+            return Err("an event that cannot be made was not refused, or a handle was written");
+        }
+
+        // A thread through its handle: not signalled until it has ended.
+        fn sleeper(_: usize) {
+            // SAFETY: no object is involved.
+            unsafe { wait::wait(None, Some(-300_000)) };
+        }
+        let started =
+            thread::create_referenced(sleeper, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+        // SAFETY: a thread this test holds a reference to, which it gives
+        // up once the handle holds the thread.
+        let opened = unsafe {
+            let opened = handle::open(started.cast(), SYNCHRONIZE);
+            object::dereference(started.cast());
+            opened.map_err(|_| "no memory for a handle")? as *mut c_void
+        };
+        let of_thread = [wait_on(opened, 0, Some(0)), wait_on(opened, 0, None)];
+        let again = wait_on(opened, 0, Some(0));
+        close(opened);
+        if of_thread != [STATUS_TIMEOUT, 0] || again != 0 {
+            return Err("a wait on a thread's handle did not last until the thread ended");
+        }
+
+        // The process never ends; null is no handle; and a wait by handle
+        // is alertable when asked to be.
+        let process = wait_on(-1i64 as *mut c_void, 0, Some(0));
+        let nothing = wait_on(core::ptr::null_mut(), 0, Some(0));
+        let (status, event) = create(Some(&kernel), 0, 0);
+        if status != STATUS_SUCCESS {
+            return Err("no memory for an event");
+        }
+        let alerts = [
+            crate::ps::ZwAlertThread(-2i64 as *mut c_void),
+            wait_on(event, 0, Some(0)),
+            wait_on(event, 1, Some(0)),
+            wait_on(event, 1, Some(0)),
+        ];
+        close(event);
+        if process != STATUS_TIMEOUT || nothing != STATUS_INVALID_HANDLE {
+            return Err("a wait on the process or on no handle did not say so");
+        }
+        if alerts != [0, STATUS_TIMEOUT, STATUS_ALERTED, STATUS_TIMEOUT] {
+            return Err("an alertable wait by handle was not alerted, or another was");
+        }
+        Ok(16)
+    }
+}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

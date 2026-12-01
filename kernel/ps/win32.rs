@@ -60,6 +60,7 @@ pub unsafe extern "C" fn PsEstablishWin32Callouts(routine: *const c_void) {
     WIN32_CALLOUT.store(routine.cast_mut(), Ordering::Release);
 }
 
+#[cfg(feature = "selftest")]
 /// Clear any registered Win32 callout (for kernel self-tests only).
 pub fn clear_for_test() {
     WIN32_CALLOUT.store(core::ptr::null_mut(), Ordering::Release);

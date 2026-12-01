@@ -10,6 +10,7 @@ mod pci;
 pub mod platform;
 pub mod seh;
 #[cfg(feature = "selftest")]
+#[cfg(feature = "selftest")]
 pub mod seh_test;
 mod smp;
 mod switch;
@@ -19,10 +20,14 @@ pub mod user;
 mod variadic;
 
 pub use atomic::swap_pair;
-pub use chkstk::{chkstk_test, nk_chkstk};
+#[cfg(feature = "selftest")]
+pub use chkstk::chkstk_test;
+pub use chkstk::nk_chkstk;
+#[cfg(feature = "selftest")]
+pub use device::TestSource as InterruptTestSource;
 pub use device::{
-    InterruptVectors, TestSource as InterruptTestSource, acpi_device_interrupts, hal_hardware_id,
-    interrupt_message, isa_line, level_line_polarity, line_enable, line_route, line_set,
+    InterruptVectors, acpi_device_interrupts, hal_hardware_id, interrupt_message, isa_line,
+    level_line_polarity, line_enable, line_route, line_set,
 };
 pub use pci::{AML_FORBIDDEN_PORTS, PCI_PORTS, PciPorts, port_read, port_write};
 pub use user::{
@@ -30,10 +35,11 @@ pub use user::{
     enter_user_mode,
 };
 
+#[cfg(feature = "selftest")]
+pub use gic::{TEST_HIGH, TEST_LOW, TEST_STRAY};
 pub use gic::{
-    TEST_HIGH, TEST_LOW, TEST_STRAY, disable_interrupts, enable_interrupts,
-    init as interrupts_init, interrupt_enable, interrupts_enabled, interrupts_off,
-    interrupts_restore, self_interrupt, stop_others,
+    disable_interrupts, enable_interrupts, init as interrupts_init, interrupt_enable,
+    interrupts_enabled, interrupts_off, interrupts_restore, self_interrupt, stop_others,
 };
 
 /// `(interrupt id, IRQL)` of the interrupt that runs a thread's kernel
@@ -63,17 +69,19 @@ pub fn interrupt_processor(number: usize, vector: u32) {
 
 pub use cpu::{current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, set_irql};
 pub use smp::{prepare as smp_prepare, start as cpu_start};
+#[cfg(feature = "selftest")]
 /// The hardware's own name for the processor running this code: its
 /// MPIDR affinity, asked of the processor itself.
 pub fn hardware_processor() -> u64 {
     platform::current_cpu_id()
 }
 
-pub use switch::{
-    all_registers_survive, call_on_stack, callee_saved_survive, context_switch, new_context,
-    wait_for_interrupt,
-};
-pub use trap::{breakpoint, breakpoints, driver_breakpoint, fp_trap_test};
+#[cfg(feature = "selftest")]
+pub use switch::{all_registers_survive, callee_saved_survive};
+pub use switch::{call_on_stack, context_switch, new_context, wait_for_interrupt};
+pub use trap::driver_breakpoint;
+#[cfg(feature = "selftest")]
+pub use trap::{breakpoint, breakpoints, fp_trap_test};
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use nk_bootinfo::{BootInfo, Serial};
@@ -524,6 +532,7 @@ pub unsafe fn write_kusd_features(page: *mut u8) {
 /// `page` points to the mapped `KUSER_SHARED_DATA` page.
 pub unsafe fn write_kusd_xstate(_page: *mut u8) {}
 
+#[cfg(feature = "selftest")]
 pub fn xstate_self_test() -> Result<(), &'static str> {
     Ok(())
 }

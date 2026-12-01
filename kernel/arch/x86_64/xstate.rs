@@ -379,6 +379,7 @@ pub unsafe fn write_kusd_xstate(page: *mut u8) {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Verify `KeSaveExtendedProcessorState` / `KeRestoreExtendedProcessorState`
 /// and thread context-switch preservation of XMM/YMM extended state.
 pub fn self_test() -> Result<(), &'static str> {

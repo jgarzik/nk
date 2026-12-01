@@ -55,6 +55,7 @@ static SOURCES: SpinLock<Sources> = SpinLock::new(
     },
 );
 
+#[cfg(feature = "selftest")]
 /// The pool memory held for good, as `(blocks, bytes)`: the table, and
 /// the descriptors of removed sources. A leak check must not count it
 /// as lost.

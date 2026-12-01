@@ -83,6 +83,7 @@ pub enum Kind {
     NamedPipe(NAMED_PIPE_CREATE_PARAMETERS),
     /// A mailslot (`NtCreateMailslotFile`): `IRP_MJ_CREATE_MAILSLOT`,
     /// with these parameters.
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     Mailslot(MAILSLOT_CREATE_PARAMETERS),
 }
 
@@ -142,6 +143,7 @@ pub struct Pending {
 
 impl Pending {
     /// Whether the driver returned `STATUS_PENDING` for this request.
+    #[cfg(feature = "selftest")]
     pub fn is_pending(&self) -> bool {
         self.dispatch_status == STATUS_PENDING
     }
@@ -150,6 +152,7 @@ impl Pending {
     /// ([`irp::IoCancelIrp`]). `false` if the driver had no cancel
     /// routine set: the request is past cancelling, or was never
     /// cancellable.
+    #[cfg(feature = "selftest")]
     pub fn cancel(&self) -> bool {
         // SAFETY: the requestor owns the IRP until `wait` frees it.
         unsafe { irp::IoCancelIrp(self.irp) != 0 }
@@ -1549,6 +1552,7 @@ unsafe fn transfer(
     unsafe { send(handle, major, parameters, mode, needs, build) }
 }
 
+#[cfg(feature = "selftest")]
 /// Read up to `buffer.len()` bytes.
 pub fn read(handle: u64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
     // SAFETY: the buffer is borrowed until the request has been waited
@@ -1669,6 +1673,7 @@ pub unsafe fn set_information_as(
 ///
 /// # Safety
 /// `file` is a live `FILE_OBJECT` the caller holds a reference to.
+#[allow(dead_code)] // Wired into NtReadFile/NtWriteFile in Batch 1C.
 pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
     use core::sync::atomic::{AtomicU32, Ordering};
     // SAFETY: per the contract; `Busy`, `Waiters`, and `Lock` are fields of `FILE_OBJECT`.
@@ -1700,6 +1705,7 @@ pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
 /// # Safety
 /// `file` is a live `FILE_OBJECT` whose lock the caller acquired via
 /// [`acquire_file_lock`].
+#[allow(dead_code)] // Wired into NtReadFile/NtWriteFile in Batch 1C.
 pub unsafe fn release_file_lock(file: *mut FILE_OBJECT) {
     use core::sync::atomic::{AtomicU32, Ordering};
     // SAFETY: per the contract.
@@ -1718,6 +1724,7 @@ pub unsafe fn release_file_lock(file: *mut FILE_OBJECT) {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Query volume information `class` of the file into `output`
 /// (`IRP_MJ_QUERY_VOLUME_INFORMATION`, what `NtQueryVolumeInformationFile`
 /// sends): the driver writes a system buffer, copied back on completion.
@@ -1860,6 +1867,7 @@ pub unsafe fn set_completion_context(
     STATUS_SUCCESS
 }
 
+#[cfg(feature = "selftest")]
 /// Convenience wrapper around [`transfer_async`] for asynchronous reads with
 /// no completion APC.
 ///
@@ -3377,6 +3385,7 @@ unsafe fn system_buffer_as(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Send a read without waiting for it.
 ///
 /// # Safety
@@ -3388,6 +3397,7 @@ pub unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoEr
     unsafe { transfer(handle, IRP_MJ_READ, Buffer::of(buffer), None, KERNEL_MODE) }
 }
 
+#[cfg(feature = "selftest")]
 /// Write `buffer`.
 pub fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
     // SAFETY: a write only reads the buffer, which is borrowed until
@@ -3395,6 +3405,7 @@ pub fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
     unsafe { transfer(handle, IRP_MJ_WRITE, Buffer::of(buffer), None, KERNEL_MODE) }?.wait()
 }
 
+#[cfg(feature = "selftest")]
 /// Read or write (`major`) on behalf of user mode, as `NtReadFile` and
 /// `NtWriteFile` do: `buffer` is wherever the requestor says. One the
 /// I/O manager cannot use fails the request with the access violation.
@@ -3444,6 +3455,7 @@ pub unsafe fn device_control_start(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Send a file-system control request (`IRP_MJ_FILE_SYSTEM_CONTROL`,
 /// what `NtFsControlFile` sends) and wait for it. Buffers travel as for
 /// a device control request.
@@ -3649,6 +3661,7 @@ pub unsafe fn control_as(
     unsafe { control(handle, major, code, input, output, mode) }?.wait()
 }
 
+#[cfg(feature = "selftest")]
 /// Send a control request (`major`: device or file-system control) on
 /// behalf of user mode, as `NtDeviceIoControlFile` and
 /// `NtFsControlFile` do, and wait for it. The buffers are wherever the

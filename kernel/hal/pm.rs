@@ -212,6 +212,7 @@ pub extern "C" fn HalAcpiGetFacsMapping() -> *mut c_void {
         })
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: what the machine has, read as `acpi.sys` reads
 /// it, through the slots.
 pub fn test() -> Result<(), &'static str> {

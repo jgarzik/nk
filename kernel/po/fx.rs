@@ -66,10 +66,13 @@ struct Fx {
     base: *mut DEVICE_OBJECT,
     callbacks: PO_FX_CALLBACKS,
     /// `DirectedPowerUpCallback` and `DirectedPowerDownCallback`.
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     directed: [usize; 2],
     context: usize,
     /// `Flags` and `DirectedFxTimeoutInSeconds`, as given.
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     flags: u64,
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     directed_timeout: u32,
     parts: Vec<Part>,
     /// Whether `PoFxStartDevicePowerManagement` has been called.
@@ -1165,6 +1168,7 @@ pub unsafe extern "C" fn PoFxCompleteDirectedPowerDown(handle: *mut c_void) {
     misuse(FX_NO_DIRECTED_TRANSITION, 1, handle.addr(), 0)
 }
 
+#[cfg(feature = "selftest")]
 /// What the self-tests look at.
 pub struct TestState {
     /// How many devices are registered.
@@ -1182,6 +1186,7 @@ pub struct TestState {
     pub other_callbacks: [usize; 4],
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the state of the device `handle` names.
 pub fn test_state(handle: *mut c_void) -> TestState {
     with("the power framework's test", handle, |power, fx| {
@@ -1216,6 +1221,7 @@ pub fn test_state(handle: *mut c_void) -> TestState {
     })
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: how many devices are registered.
 pub fn test_devices() -> usize {
     POWER.lock().fx.len()

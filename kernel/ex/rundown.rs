@@ -443,13 +443,17 @@ pub unsafe extern "C" fn ExWaitForRundownProtectionReleaseCacheAware(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// The reference the test's two threads share.
 static SHARED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "selftest")]
 /// The cache-aware block they share.
 static SHARED_BLOCK: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "selftest")]
 /// How many waits for run-down have returned.
 static RUN_DOWN: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "selftest")]
 fn waiter(cache_aware: usize) {
     // SAFETY: the static reference, or the block the test allocated and
     // keeps until this thread has ended.
@@ -465,6 +469,7 @@ fn waiter(cache_aware: usize) {
     RUN_DOWN.fetch_add(1, Ordering::AcqRel);
 }
 
+#[cfg(feature = "selftest")]
 /// Start a thread that runs the shared object down, and wait until it
 /// has closed the door: `closed` says so.
 fn run_down(cache_aware: bool, closed: impl Fn() -> bool) -> Result<(), &'static str> {
@@ -481,6 +486,7 @@ fn run_down(cache_aware: bool, closed: impl Fn() -> bool) -> Result<(), &'static
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// Holders are counted, nobody gets in once run-down has begun, and the
 /// thread that runs an object down sleeps until the last holder lets
 /// go; for the plain kind and the cache-aware one, allocated and in a

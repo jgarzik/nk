@@ -23,7 +23,9 @@ pub mod registry;
 pub mod root;
 
 pub use engine::{boot_drivers_loaded, driver_failed, settle};
-pub use root::{remove_reported_device, report_detected_device};
+#[cfg(feature = "selftest")]
+pub use root::remove_reported_device;
+pub use root::report_detected_device;
 
 /// Pool tag of the manager's allocations, as Windows spells its own.
 pub const TAG: u32 = u32::from_le_bytes(*b"Pnp ");

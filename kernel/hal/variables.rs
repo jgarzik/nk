@@ -368,170 +368,191 @@ pub unsafe extern "C" fn HalSetEnvironmentVariableEx(
 
 // ---- tests --------------------------------------------------------------
 
-/// A variable of the test's own is written, read, found in both
-/// kinds of enumeration and deleted, through the four exports, on the
-/// machine's real firmware. Returns the calls made.
-pub fn test() -> Result<u32, &'static str> {
-    static GUID: Guid = *b"NK-test-variable";
-    const VALUE: [u8; 5] = [0x4E, 0x4B, 1, 2, 3];
-    const ALL: u32 = 7;
-    let name: Vec<u16> = "NkSelfTest".encode_utf16().chain([0]).collect();
-    let read = |room: u32| {
-        let mut value = [0xEEu8; 16];
-        let (mut length, mut attributes) = (room, 0x5A5A);
-        // SAFETY: locals that outlive the call; `room` is no more than
-        // the buffer.
-        let status = unsafe {
-            NtGetEnvironmentVariableEx(
-                name.as_ptr(),
-                &raw const GUID,
-                value.as_mut_ptr().cast(),
-                &raw mut length,
-                &raw mut attributes,
-            )
-        };
-        (status, length, attributes, value)
-    };
-    let write = |value: &[u8], attributes: u32| {
-        // SAFETY: locals that outlive the call.
-        unsafe {
-            HalSetEnvironmentVariableEx(
-                name.as_ptr(),
-                &raw const GUID,
-                value.as_ptr().cast(),
-                value.len() as u32,
-                attributes,
-            )
-        }
-    };
-    // The list of class `class` in a buffer of `words` 32-bit words
-    // (so aligned): the status, the length, and the list.
-    let list = |class: u32, words: usize| -> Option<(NTSTATUS, u32, Vec<u32>)> {
-        let mut buffer: Vec<u32> = Vec::new();
-        buffer.try_reserve_exact(words).ok()?;
-        buffer.resize(words, 0xEEEE_EEEE);
-        let mut length = (words * 4) as u32;
-        // SAFETY: a buffer of that many bytes, and a local.
-        let status = unsafe {
-            HalEnumerateEnvironmentVariablesEx(class, buffer.as_mut_ptr().cast(), &raw mut length)
-        };
-        Some((status, length, buffer))
-    };
-    // Where the test's variable is in a list: the offset of its entry.
-    let find = |class: u32, list: &[u32]| -> Option<usize> {
-        let bytes: Vec<u8> = list.iter().flat_map(|word| word.to_le_bytes()).collect();
-        let header = if class == 1 { 0x14 } else { 0x20 };
-        let wanted: Vec<u8> = name.iter().flat_map(|unit| unit.to_le_bytes()).collect();
-        let mut at = 0;
-        loop {
-            let entry = bytes.get(at..)?;
-            let next = u32::from_le_bytes(entry.get(..4)?.try_into().ok()?) as usize;
-            if entry.get(header - 16..header)? == GUID
-                && entry.get(header..header + wanted.len())? == wanted
-            {
-                return Some(at);
-            }
-            if next == 0 {
-                return None;
-            }
-            at += next;
-        }
-    };
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-    // What cannot be asked.
-    let (mut total, mut left, mut one) = (0u64, 0u64, 0u64);
-    // SAFETY: three locals.
-    let (info, refused) = unsafe {
-        (
-            NtQueryEnvironmentVariableInfoEx(1, &raw mut total, &raw mut left, &raw mut one),
-            NtQueryEnvironmentVariableInfoEx(6, &raw mut total, &raw mut left, &raw mut one),
-        )
-    };
-    if info != STATUS_SUCCESS || total == 0 || left > total || one == 0 {
-        return Err("the firmware's room for variables was not reported");
-    }
-    if refused != STATUS_INVALID_PARAMETER || write(&VALUE, 6) != STATUS_INVALID_PARAMETER {
-        return Err("a variable that is not non-volatile was not refused");
-    }
-    let mut misaligned = [0u32; 8];
-    let mut length = 16u32;
-    // SAFETY: locals; the buffer's address is off by one on purpose,
-    // and is refused before it is used.
-    let bad = unsafe {
-        [
-            HalEnumerateEnvironmentVariablesEx(3, misaligned.as_mut_ptr().cast(), &raw mut length),
-            HalEnumerateEnvironmentVariablesEx(0, misaligned.as_mut_ptr().cast(), &raw mut length),
-            HalEnumerateEnvironmentVariablesEx(
-                1,
-                misaligned.as_mut_ptr().cast::<u8>().add(1),
-                &raw mut length,
-            ),
-        ]
-    };
-    if bad != [STATUS_INVALID_PARAMETER; 3] || length != 16 {
-        return Err("an enumeration of no known kind, or into a misaligned buffer, was made");
-    }
-
-    // Not there yet (a run that died may have left it: delete first).
-    let _ = write(&[], 1);
-    if read(16) != (STATUS_VARIABLE_NOT_FOUND, 16, 0xDEAD_BEEF, [0xEE; 16])
-        || write(&[], 1) != STATUS_VARIABLE_NOT_FOUND
-    {
-        return Err("a variable that is not there was found, or deleted");
-    }
-    if write(&VALUE, 1) != STATUS_SUCCESS {
-        return Err("a variable could not be written");
-    }
-    let verdict = (|| {
-        let (status, length, attributes, value) = read(16);
-        if (status, length, attributes) != (STATUS_SUCCESS, 5, ALL) || value[..5] != VALUE {
-            return Err("a variable written was not read back with its attributes");
-        }
-        let (status, length, _, value) = read(2);
-        if (status, length) != (STATUS_BUFFER_TOO_SMALL, 5) || value != [0xEE; 16] {
-            return Err("a buffer too small for a variable was not told the size needed");
-        }
-        for class in [1, 2] {
-            let (status, needed, _) = list(class, 0).ok_or("no memory")?;
-            if status != STATUS_BUFFER_TOO_SMALL || needed == 0 {
-                return Err("an enumeration into no buffer did not say the size needed");
+    /// A variable of the test's own is written, read, found in both
+    /// kinds of enumeration and deleted, through the four exports, on the
+    /// machine's real firmware. Returns the calls made.
+    pub fn test() -> Result<u32, &'static str> {
+        static GUID: Guid = *b"NK-test-variable";
+        const VALUE: [u8; 5] = [0x4E, 0x4B, 1, 2, 3];
+        const ALL: u32 = 7;
+        let name: Vec<u16> = "NkSelfTest".encode_utf16().chain([0]).collect();
+        let read = |room: u32| {
+            let mut value = [0xEEu8; 16];
+            let (mut length, mut attributes) = (room, 0x5A5A);
+            // SAFETY: locals that outlive the call; `room` is no more than
+            // the buffer.
+            let status = unsafe {
+                NtGetEnvironmentVariableEx(
+                    name.as_ptr(),
+                    &raw const GUID,
+                    value.as_mut_ptr().cast(),
+                    &raw mut length,
+                    &raw mut attributes,
+                )
+            };
+            (status, length, attributes, value)
+        };
+        let write = |value: &[u8], attributes: u32| {
+            // SAFETY: locals that outlive the call.
+            unsafe {
+                HalSetEnvironmentVariableEx(
+                    name.as_ptr(),
+                    &raw const GUID,
+                    value.as_ptr().cast(),
+                    value.len() as u32,
+                    attributes,
+                )
             }
-            let words = (needed as usize).div_ceil(4) + 16;
-            let (status, used, entries) = list(class, words).ok_or("no memory")?;
-            if status != STATUS_SUCCESS || used != needed {
-                return Err("an enumeration did not fill a buffer of the size it asked for");
-            }
-            let at = find(class, &entries).ok_or("the variable written is not in the list")?;
-            if class == 2 {
-                let entry = &entries[at / 4..];
-                let (offset, length, attributes) = (entry[1] as usize, entry[2], entry[3]);
-                let bytes: Vec<u8> = entry.iter().flat_map(|word| word.to_le_bytes()).collect();
-                if (length, attributes) != (5, ALL) || bytes.get(offset..offset + 5) != Some(&VALUE)
+        };
+        // The list of class `class` in a buffer of `words` 32-bit words
+        // (so aligned): the status, the length, and the list.
+        let list = |class: u32, words: usize| -> Option<(NTSTATUS, u32, Vec<u32>)> {
+            let mut buffer: Vec<u32> = Vec::new();
+            buffer.try_reserve_exact(words).ok()?;
+            buffer.resize(words, 0xEEEE_EEEE);
+            let mut length = (words * 4) as u32;
+            // SAFETY: a buffer of that many bytes, and a local.
+            let status = unsafe {
+                HalEnumerateEnvironmentVariablesEx(
+                    class,
+                    buffer.as_mut_ptr().cast(),
+                    &raw mut length,
+                )
+            };
+            Some((status, length, buffer))
+        };
+        // Where the test's variable is in a list: the offset of its entry.
+        let find = |class: u32, list: &[u32]| -> Option<usize> {
+            let bytes: Vec<u8> = list.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let header = if class == 1 { 0x14 } else { 0x20 };
+            let wanted: Vec<u8> = name.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+            let mut at = 0;
+            loop {
+                let entry = bytes.get(at..)?;
+                let next = u32::from_le_bytes(entry.get(..4)?.try_into().ok()?) as usize;
+                if entry.get(header - 16..header)? == GUID
+                    && entry.get(header..header + wanted.len())? == wanted
                 {
-                    return Err("the list does not hold the variable's value and attributes");
+                    return Some(at);
+                }
+                if next == 0 {
+                    return None;
+                }
+                at += next;
+            }
+        };
+
+        // What cannot be asked.
+        let (mut total, mut left, mut one) = (0u64, 0u64, 0u64);
+        // SAFETY: three locals.
+        let (info, refused) = unsafe {
+            (
+                NtQueryEnvironmentVariableInfoEx(1, &raw mut total, &raw mut left, &raw mut one),
+                NtQueryEnvironmentVariableInfoEx(6, &raw mut total, &raw mut left, &raw mut one),
+            )
+        };
+        if info != STATUS_SUCCESS || total == 0 || left > total || one == 0 {
+            return Err("the firmware's room for variables was not reported");
+        }
+        if refused != STATUS_INVALID_PARAMETER || write(&VALUE, 6) != STATUS_INVALID_PARAMETER {
+            return Err("a variable that is not non-volatile was not refused");
+        }
+        let mut misaligned = [0u32; 8];
+        let mut length = 16u32;
+        // SAFETY: locals; the buffer's address is off by one on purpose,
+        // and is refused before it is used.
+        let bad = unsafe {
+            [
+                HalEnumerateEnvironmentVariablesEx(
+                    3,
+                    misaligned.as_mut_ptr().cast(),
+                    &raw mut length,
+                ),
+                HalEnumerateEnvironmentVariablesEx(
+                    0,
+                    misaligned.as_mut_ptr().cast(),
+                    &raw mut length,
+                ),
+                HalEnumerateEnvironmentVariablesEx(
+                    1,
+                    misaligned.as_mut_ptr().cast::<u8>().add(1),
+                    &raw mut length,
+                ),
+            ]
+        };
+        if bad != [STATUS_INVALID_PARAMETER; 3] || length != 16 {
+            return Err("an enumeration of no known kind, or into a misaligned buffer, was made");
+        }
+
+        // Not there yet (a run that died may have left it: delete first).
+        let _ = write(&[], 1);
+        if read(16) != (STATUS_VARIABLE_NOT_FOUND, 16, 0xDEAD_BEEF, [0xEE; 16])
+            || write(&[], 1) != STATUS_VARIABLE_NOT_FOUND
+        {
+            return Err("a variable that is not there was found, or deleted");
+        }
+        if write(&VALUE, 1) != STATUS_SUCCESS {
+            return Err("a variable could not be written");
+        }
+        let verdict = (|| {
+            let (status, length, attributes, value) = read(16);
+            if (status, length, attributes) != (STATUS_SUCCESS, 5, ALL) || value[..5] != VALUE {
+                return Err("a variable written was not read back with its attributes");
+            }
+            let (status, length, _, value) = read(2);
+            if (status, length) != (STATUS_BUFFER_TOO_SMALL, 5) || value != [0xEE; 16] {
+                return Err("a buffer too small for a variable was not told the size needed");
+            }
+            for class in [1, 2] {
+                let (status, needed, _) = list(class, 0).ok_or("no memory")?;
+                if status != STATUS_BUFFER_TOO_SMALL || needed == 0 {
+                    return Err("an enumeration into no buffer did not say the size needed");
+                }
+                let words = (needed as usize).div_ceil(4) + 16;
+                let (status, used, entries) = list(class, words).ok_or("no memory")?;
+                if status != STATUS_SUCCESS || used != needed {
+                    return Err("an enumeration did not fill a buffer of the size it asked for");
+                }
+                let at = find(class, &entries).ok_or("the variable written is not in the list")?;
+                if class == 2 {
+                    let entry = &entries[at / 4..];
+                    let (offset, length, attributes) = (entry[1] as usize, entry[2], entry[3]);
+                    let bytes: Vec<u8> = entry.iter().flat_map(|word| word.to_le_bytes()).collect();
+                    if (length, attributes) != (5, ALL)
+                        || bytes.get(offset..offset + 5) != Some(&VALUE)
+                    {
+                        return Err("the list does not hold the variable's value and attributes");
+                    }
+                }
+                // One byte short: the size again, and not our business
+                // what fitted.
+                let (status, again, _) =
+                    list(class, (needed as usize - 1) / 4).ok_or("no memory")?;
+                if status != STATUS_BUFFER_TOO_SMALL || again != needed {
+                    return Err("a buffer too small for the list was not told the size needed");
                 }
             }
-            // One byte short: the size again, and not our business
-            // what fitted.
-            let (status, again, _) = list(class, (needed as usize - 1) / 4).ok_or("no memory")?;
-            if status != STATUS_BUFFER_TOO_SMALL || again != needed {
-                return Err("a buffer too small for the list was not told the size needed");
+            // Written again, it is replaced.
+            if write(&[9], 1) != STATUS_SUCCESS || read(16).1 != 1 {
+                return Err("a variable written again was not replaced");
             }
+            Ok(())
+        })();
+        let deleted = write(&[], 1);
+        verdict?;
+        if deleted != STATUS_SUCCESS || read(16).0 != STATUS_VARIABLE_NOT_FOUND {
+            return Err("a variable was not deleted");
         }
-        // Written again, it is replaced.
-        if write(&[9], 1) != STATUS_SUCCESS || read(16).1 != 1 {
-            return Err("a variable written again was not replaced");
+        let (status, _, entries) = list(1, 4096).ok_or("no memory")?;
+        if nt_success(status) && find(1, &entries).is_some() {
+            return Err("a deleted variable is still in the list");
         }
-        Ok(())
-    })();
-    let deleted = write(&[], 1);
-    verdict?;
-    if deleted != STATUS_SUCCESS || read(16).0 != STATUS_VARIABLE_NOT_FOUND {
-        return Err("a variable was not deleted");
+        Ok(24)
     }
-    let (status, _, entries) = list(1, 4096).ok_or("no memory")?;
-    if nt_success(status) && find(1, &entries).is_some() {
-        return Err("a deleted variable is still in the list");
-    }
-    Ok(24)
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

@@ -24,7 +24,9 @@ use super::{query, registry};
 use crate::io::{self, device, service};
 use crate::ke::seh::{self, Guard, Unhandled};
 use crate::ke::{Rank, SpinLock, mutex, wait};
-use crate::ob::object::{self, ObRef};
+use crate::ob::object;
+#[cfg(feature = "selftest")]
+use crate::ob::object::ObRef;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -1479,6 +1481,7 @@ pub fn remove_now(pdo: usize, surprise: bool) {
     serialised(|| remove(pdo, surprise));
 }
 
+#[cfg(feature = "selftest")]
 /// Remove a reported device and delete its PDO once removal completes
 /// (immediately when no descendant is deferred, or from
 /// `finish_remove_subtree` once deferred children finish draining).
@@ -1497,6 +1500,7 @@ pub unsafe fn remove_reported_now(pdo: *mut DEVICE_OBJECT) {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// The last device a driver's `AddDevice` attached on the way up from
 /// `pdo`: the top of its stack.
 ///

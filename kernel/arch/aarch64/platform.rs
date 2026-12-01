@@ -38,6 +38,7 @@ pub struct Firmware {
     /// The console UART, where firmware says it is a PL011 in memory
     /// with an interrupt: the physical address of its registers, and
     /// the interrupt.
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub console: Option<(u64, u32)>,
 }
 

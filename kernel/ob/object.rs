@@ -1678,6 +1678,7 @@ impl TypeVariable {
     }
 
     /// The value drivers read from it.
+    #[cfg(feature = "selftest")]
     pub fn value(&self) -> *const ObjectType {
         self.0
     }
@@ -2595,77 +2596,85 @@ pub unsafe extern "C" fn ObDereferenceObjectDeferDelete(object: *mut c_void) {
 
 // ---- tests --------------------------------------------------------------
 
-/// A type as a driver holding its address sees it, and an object's
-/// header as Windows 10 writes it.
-pub fn type_test() -> Result<(), &'static str> {
-    for (variable, name, index) in [
-        (&ExEventObjectType, "Event", EVENT_TYPE.index()),
-        (&PsThreadType, "Thread", THREAD_TYPE.index()),
-        (&IoDeviceObjectType, "Device", DEVICE_TYPE.index()),
-        (&PsJobType, "Job", JOB_TYPE.index()),
-    ] {
-        // SAFETY: the variable holds the address of a static type.
-        let ty = unsafe { &*variable.value() };
-        if !ty.name().iter().copied().eq(name.encode_utf16()) {
-            return Err("a type does not have Windows' name for it");
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
+
+    /// A type as a driver holding its address sees it, and an object's
+    /// header as Windows 10 writes it.
+    pub fn type_test() -> Result<(), &'static str> {
+        for (variable, name, index) in [
+            (&ExEventObjectType, "Event", EVENT_TYPE.index()),
+            (&PsThreadType, "Thread", THREAD_TYPE.index()),
+            (&IoDeviceObjectType, "Device", DEVICE_TYPE.index()),
+            (&PsJobType, "Job", JOB_TYPE.index()),
+        ] {
+            // SAFETY: the variable holds the address of a static type.
+            let ty = unsafe { &*variable.value() };
+            if !ty.name().iter().copied().eq(name.encode_utf16()) {
+                return Err("a type does not have Windows' name for it");
+            }
+            // SAFETY: reading POD `Length` field of static `OBJECT_TYPE`.
+            let init_len = unsafe { (&raw const (*ty.raw_ptr()).TypeInfo.Length).read() };
+            if usize::from(init_len) != size_of::<OBJECT_TYPE_INITIALIZER>() {
+                return Err("a type's initializer does not state its size");
+            }
+            if ty.index() != index || index < FIRST_TYPE_INDEX {
+                return Err("a type has the wrong index");
+            }
         }
-        // SAFETY: reading POD `Length` field of static `OBJECT_TYPE`.
-        let init_len = unsafe { (&raw const (*ty.raw_ptr()).TypeInfo.Length).read() };
-        if usize::from(init_len) != size_of::<OBJECT_TYPE_INITIALIZER>() {
-            return Err("a type's initializer does not state its size");
+        // Every type is known by its index, and no two share one.
+        for (at, ty) in TYPES.iter().enumerate() {
+            if usize::from(ty.index()) != usize::from(FIRST_TYPE_INDEX) + at {
+                return Err("a type is not listed under its index");
+            }
         }
-        if ty.index() != index || index < FIRST_TYPE_INDEX {
-            return Err("a type has the wrong index");
+        // Objects big enough to get pages of their own, so their headers'
+        // addresses differ in the byte that takes part.
+        let mut bodies = [core::ptr::null_mut::<u8>(); 4];
+        let mut verdict = Ok(());
+        for (pages, body) in bodies.iter_mut().enumerate() {
+            match create(&EVENT_TYPE, (pages + 1) * crate::mm::PAGE_SIZE) {
+                Some(new) => *body = new,
+                None => verdict = Err("no memory"),
+            }
         }
+        let cookie = COOKIE.load(Ordering::Relaxed);
+        let stored = bodies.map(|body| {
+            if body.is_null() {
+                return None;
+            }
+            // SAFETY: a live object made above.
+            let byte = unsafe { (&raw const (*header(body)).TypeIndex).read() };
+            Some((byte, (header(body) as u64 >> 8) as u8))
+        });
+        for (body, stored) in bodies.iter().zip(stored) {
+            let Some((byte, _)) = stored else { continue };
+            let expected = type_index(EVENT_TYPE.index(), cookie, header(*body) as u64);
+            // SAFETY: a live object made above.
+            if byte != expected || !core::ptr::eq(unsafe { type_of(*body) }, &raw const EVENT_TYPE)
+            {
+                verdict = verdict.and(Err("a header does not lead back to the object's type"));
+            }
+        }
+        let differ = |pick: fn((u8, u8)) -> u8| {
+            let mut seen = stored.iter().flatten().map(|s| pick(*s));
+            seen.next().is_some_and(|first| seen.any(|b| b != first))
+        };
+        if verdict.is_ok() && !differ(|(_, address)| address) {
+            verdict = Err("the test's objects all share the address byte");
+        }
+        if verdict.is_ok() && !differ(|(byte, _)| byte) {
+            verdict = Err("the type index is stored as it is, not hidden by the header's address");
+        }
+        for body in bodies {
+            if !body.is_null() {
+                // SAFETY: the creating reference of an object made above.
+                unsafe { dereference(body) };
+            }
+        }
+        verdict
     }
-    // Every type is known by its index, and no two share one.
-    for (at, ty) in TYPES.iter().enumerate() {
-        if usize::from(ty.index()) != usize::from(FIRST_TYPE_INDEX) + at {
-            return Err("a type is not listed under its index");
-        }
-    }
-    // Objects big enough to get pages of their own, so their headers'
-    // addresses differ in the byte that takes part.
-    let mut bodies = [core::ptr::null_mut::<u8>(); 4];
-    let mut verdict = Ok(());
-    for (pages, body) in bodies.iter_mut().enumerate() {
-        match create(&EVENT_TYPE, (pages + 1) * crate::mm::PAGE_SIZE) {
-            Some(new) => *body = new,
-            None => verdict = Err("no memory"),
-        }
-    }
-    let cookie = COOKIE.load(Ordering::Relaxed);
-    let stored = bodies.map(|body| {
-        if body.is_null() {
-            return None;
-        }
-        // SAFETY: a live object made above.
-        let byte = unsafe { (&raw const (*header(body)).TypeIndex).read() };
-        Some((byte, (header(body) as u64 >> 8) as u8))
-    });
-    for (body, stored) in bodies.iter().zip(stored) {
-        let Some((byte, _)) = stored else { continue };
-        let expected = type_index(EVENT_TYPE.index(), cookie, header(*body) as u64);
-        // SAFETY: a live object made above.
-        if byte != expected || !core::ptr::eq(unsafe { type_of(*body) }, &raw const EVENT_TYPE) {
-            verdict = verdict.and(Err("a header does not lead back to the object's type"));
-        }
-    }
-    let differ = |pick: fn((u8, u8)) -> u8| {
-        let mut seen = stored.iter().flatten().map(|s| pick(*s));
-        seen.next().is_some_and(|first| seen.any(|b| b != first))
-    };
-    if verdict.is_ok() && !differ(|(_, address)| address) {
-        verdict = Err("the test's objects all share the address byte");
-    }
-    if verdict.is_ok() && !differ(|(byte, _)| byte) {
-        verdict = Err("the type index is stored as it is, not hidden by the header's address");
-    }
-    for body in bodies {
-        if !body.is_null() {
-            // SAFETY: the creating reference of an object made above.
-            unsafe { dereference(body) };
-        }
-    }
-    verdict
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

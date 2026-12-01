@@ -116,6 +116,7 @@ pub extern "C" fn HalAcpiGetAllTables() -> *mut c_void {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// The pool block [`HalAcpiGetAllTables`] keeps, for the accounting of
 /// what tests leave behind: (blocks, bytes).
 pub fn storage() -> (usize, usize) {
@@ -174,6 +175,7 @@ pub fn init() {
     );
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the exchange and the table lookups, made as
 /// `acpi.sys` makes them, through the slots.
 pub fn test() -> Result<(), &'static str> {
@@ -280,6 +282,7 @@ pub fn test() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the machine states handed over as `acpi.sys`
 /// hands them, through the slot at Windows' offset.
 pub fn machine_state_test() -> Result<(), &'static str> {

@@ -66,14 +66,19 @@ pub unsafe extern "C" fn IoGetBootDiskInformationLite(information: *mut *mut u8)
     STATUS_SUCCESS
 }
 
+#[cfg(feature = "selftest")]
 /// Registry value types.
 const REG_EXPAND_SZ: u32 = 2;
+#[cfg(feature = "selftest")]
 const REG_DWORD: u32 = 4;
 
+#[cfg(feature = "selftest")]
 /// `SERVICE_KERNEL_DRIVER`, `SERVICE_DEMAND_START`,
 /// `SERVICE_ERROR_NORMAL`: what `sc create type= kernel` writes.
 const KERNEL_DRIVER: u32 = 1;
+#[cfg(feature = "selftest")]
 const DEMAND_START: u32 = 3;
+#[cfg(feature = "selftest")]
 const ERROR_NORMAL: u32 = 1;
 
 #[derive(Debug)]
@@ -84,6 +89,7 @@ pub enum ServiceError {
     NoImage(String),
     /// The service's driver is already running.
     Running,
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     NoMemory,
     Driver(DriverError),
 }
@@ -107,6 +113,7 @@ fn key(name: &str) -> String {
     format!("{SERVICES}\\{name}")
 }
 
+#[cfg(feature = "selftest")]
 /// Make the key of the demand-start driver service `name`, whose image
 /// is the boot file `file`. An existing key is given the same values.
 pub fn create(name: &str, file: &str) -> Result<(), ServiceError> {
@@ -150,6 +157,7 @@ pub fn image(name: &str) -> Result<String, ServiceError> {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Whether the driver of the service `name` is running.
 pub fn running(name: &str) -> bool {
     driver::running(name).is_some()

@@ -360,6 +360,7 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: how many watches there are.
 pub fn watches() -> usize {
     WATCHES.lock().count()

@@ -14,7 +14,9 @@
 use super::{PAGE_SIZE, alloc_frames, direct_to_phys, free_frames, phys_to_virt};
 use crate::ke::{Rank, SpinLock};
 use nk_mm::frames::Within;
-use nk_mm::heap::{Arena, HeapError, Usage};
+#[cfg(feature = "selftest")]
+use nk_mm::heap::Usage;
+use nk_mm::heap::{Arena, HeapError};
 use nk_mm::pooltab::{self, Entry};
 
 const ARENA_PAGES: usize = 256;
@@ -48,6 +50,7 @@ impl<T> FrameVec<T> {
     }
 
     /// The frames the array holds.
+    #[cfg(feature = "selftest")]
     fn frames(&self) -> usize {
         Self::pages(self.cap)
     }
@@ -317,6 +320,7 @@ pub fn alloc_zeroed(size: usize, tag: u32) -> *mut u8 {
     ptr
 }
 
+#[cfg(feature = "selftest")]
 /// Live allocations: how many, and how many bytes were asked for.
 pub fn usage() -> Usage {
     let mut pool = POOL.lock();
@@ -332,6 +336,7 @@ pub fn usage() -> Usage {
     total
 }
 
+#[cfg(feature = "selftest")]
 /// Frames the pool holds: its arenas, which are kept once made, the
 /// pages of each live block too large for an arena, and its own records
 /// of both. A leak check counts blocks and bytes for what the pool hands
@@ -350,6 +355,7 @@ pub fn frames() -> u64 {
     (arenas + large + pool.large.frames()) as u64
 }
 
+#[cfg(feature = "selftest")]
 /// Walk every arena checking headers and guard bytes.
 pub fn check() -> Result<(), HeapError> {
     POOL.lock()
@@ -359,6 +365,7 @@ pub fn check() -> Result<(), HeapError> {
         .try_for_each(|(_, arena)| arena.walk(|_, _| {}))
 }
 
+#[cfg(feature = "selftest")]
 pub fn self_test() -> Result<(), &'static str> {
     const TAG: u32 = u32::from_le_bytes(*b"NkTs");
     let before = usage();
@@ -572,6 +579,7 @@ pub extern "C" fn ExAllocatePoolWithTagPriority(
     ExAllocatePoolWithTag(pool_type, number_of_bytes, tag)
 }
 
+#[cfg(feature = "selftest")]
 /// The variants give what the plain routines give: blocks aligned by
 /// size, a block for no bytes, null (and nothing worse) for more than
 /// there is; and the free that names no tag gives it all back. Returns

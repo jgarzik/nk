@@ -16,6 +16,7 @@ pub fn current_processor() -> u32 {
     unsafe { arch::pcr().add(PCR.number).cast::<u32>().read() }
 }
 
+#[cfg(feature = "selftest")]
 /// Check the PCR fields a driver reads in line: self pointer, PRCB,
 /// thread, processor number.
 pub fn self_test() -> Result<(), &'static str> {

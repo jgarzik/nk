@@ -231,6 +231,7 @@ pub fn init() {
     );
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests.
 pub fn test() -> Result<(), &'static str> {
     let mut returned = 77u32;

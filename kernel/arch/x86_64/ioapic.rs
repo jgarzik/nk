@@ -14,7 +14,9 @@
 use super::smp;
 use crate::hal::platform;
 use crate::mm;
-use nk_hal::interrupt::{Line, Polarity, Trigger};
+use nk_hal::interrupt::Line;
+#[cfg(feature = "selftest")]
+use nk_hal::interrupt::{Polarity, Trigger};
 use nk_hal::x86::{
     DEVICE_VECTORS, IoApic, REDIRECTION_MASKED, VectorMap, device_irql_of_vector, io_apic_inputs,
     irql_of_vector, message, redirection, redirection_target,
@@ -208,6 +210,7 @@ impl InterruptVectors {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// A source of real interrupts for the self-tests: a timer of the high
 /// precision event timer, which the kernel does not otherwise use.
 ///
@@ -226,19 +229,30 @@ pub struct TestSource {
 // SAFETY: the pointer names device registers; the service routine and
 // the test use them from different processors by volatile accesses of
 // whole registers.
+#[cfg(feature = "selftest")]
 unsafe impl Sync for TestSource {}
 // SAFETY: as above.
+#[cfg(feature = "selftest")]
 unsafe impl Send for TestSource {}
 
+#[cfg(feature = "selftest")]
 const HPET_CAPABILITIES: usize = 0x000;
+#[cfg(feature = "selftest")]
 const HPET_CONFIGURATION: usize = 0x010;
+#[cfg(feature = "selftest")]
 const HPET_STATUS: usize = 0x020;
+#[cfg(feature = "selftest")]
 const HPET_COUNTER: usize = 0x0F0;
+#[cfg(feature = "selftest")]
 const HPET_ENABLE: u64 = 1;
+#[cfg(feature = "selftest")]
 const TIMER_LEVEL: u64 = 1 << 1;
+#[cfg(feature = "selftest")]
 const TIMER_INTERRUPT: u64 = 1 << 2;
+#[cfg(feature = "selftest")]
 const HPET_PAGE: usize = 0x400;
 
+#[cfg(feature = "selftest")]
 impl TestSource {
     fn register(&self, offset: usize) -> *mut u64 {
         self.registers.wrapping_add(offset).cast()
@@ -331,6 +345,7 @@ impl TestSource {
     }
 }
 
+#[cfg(feature = "selftest")]
 impl Drop for TestSource {
     fn drop(&mut self) {
         self.quiet();

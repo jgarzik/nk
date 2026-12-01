@@ -528,6 +528,7 @@ pub fn init() {
     );
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the controller's version asked as `acpi.sys`
 /// asks it, through the slot at Windows' offset, for the first line a
 /// controller has and for one no controller has.
@@ -577,6 +578,7 @@ pub fn version_test() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the interrupt arbiter's decisions carried out
 /// as `acpi.sys` asks, through the slot at Windows' offset, for a line
 /// nothing uses. Returns whether the line could be moved to a vector

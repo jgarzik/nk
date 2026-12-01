@@ -26,6 +26,7 @@ use nk_ntabi::status::*;
 /// volume dismount.
 static MOUNT_COUNT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "selftest")]
 /// Number of successful non-RAW filesystem mounts since boot.
 pub fn mount_count() -> u64 {
     MOUNT_COUNT.load(Ordering::Acquire)

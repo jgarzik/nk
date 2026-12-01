@@ -453,6 +453,7 @@ pub unsafe extern "C" fn NtPowerInformation(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests.
 pub fn test() -> Result<(), &'static str> {
     let mut platform = 0xFFu8;
@@ -571,6 +572,7 @@ pub fn test() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the internal request to set (else clear) a
 /// device's flags for the low-power idle state, made as `storport.sys`
 /// makes it, with `length` bytes of input.

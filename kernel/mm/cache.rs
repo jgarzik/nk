@@ -392,6 +392,7 @@ pub unsafe fn copy_to_cached_page(
     unsafe { super::user::copy(dst, src, len as usize) }.map_err(|_| STATUS_ACCESS_VIOLATION)
 }
 
+#[cfg(feature = "selftest")]
 /// `MmHardFaultBytesRequired`: how many of the `len` bytes at `va`, in a
 /// mapped view, are in pages that only the file holds.
 pub fn hard_fault_bytes(va: usize, len: usize) -> usize {

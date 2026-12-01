@@ -77,6 +77,7 @@ const BRK_FAST_FAIL: u64 = 0xF003;
 
 static BREAKPOINTS: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(feature = "selftest")]
 /// How many breakpoint exceptions have been taken and resumed.
 pub fn breakpoints() -> u32 {
     BREAKPOINTS.load(Ordering::Relaxed)
@@ -653,10 +654,12 @@ extern "C" fn stack_overflow(sp: u64, pc: u64, far: u64) -> ! {
 
 unsafe extern "C" {
     static nk_vectors: u8;
+    #[cfg(feature = "selftest")]
     fn nk_fp_trap_probe(load: *const FpBlock, store: *mut FpBlock);
     fn nk_fp_clobber() -> u64;
 }
 
+#[cfg(feature = "selftest")]
 /// v0-v31 and FPCR, as `nk_fp_trap_probe` loads and stores them.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -671,6 +674,7 @@ static FP_CLOBBER: AtomicBool = AtomicBool::new(false);
 /// The FPCR the handler ran with during that breakpoint.
 static HANDLER_FPCR: AtomicU64 = AtomicU64::new(u64::MAX);
 
+#[cfg(feature = "selftest")]
 /// An exception must not disturb the vector registers or FPCR of the
 /// code it interrupts, even when the handler (as a driver's code may)
 /// overwrites every one the calling convention lets it; and the handler
@@ -991,6 +995,7 @@ pub fn init() {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Execute a breakpoint instruction: the kernel's own, for its tests.
 pub fn breakpoint() {
     crate::kd::expect_breakpoint(true);

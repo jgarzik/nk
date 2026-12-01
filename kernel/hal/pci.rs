@@ -136,6 +136,7 @@ pub fn provide() {
     );
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the host bridge's first registers read as
 /// `acpi.sys` reads them, through the slot at Windows' offset, and a
 /// function no mechanism reaches.
@@ -312,6 +313,7 @@ fn mechanism(function: Function) -> Option<Mechanism> {
     memory(function).or_else(|| ports(function))
 }
 
+#[cfg(feature = "selftest")]
 /// Bytes of configuration space `function` has, as far as NK can reach
 /// them: 4096 through memory, 256 through the ports, 0 for a bus that
 /// does not exist. Says nothing about whether a device is there.
@@ -485,6 +487,7 @@ pub unsafe extern "C" fn HalSetBusDataByOffset(
     len
 }
 
+#[cfg(feature = "selftest")]
 /// The first 64 bytes of `function`, read through memory and through
 /// the ports: `None` unless both mechanisms reach it.
 pub fn both_mechanisms(function: Function) -> Option<([u8; 64], [u8; 64])> {

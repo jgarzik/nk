@@ -150,6 +150,7 @@ pub unsafe extern "C" fn KeCancelTimer2(timer: *mut KTIMER2, _parameters: *mut c
     unsafe { timer::KeCancelTimer(timer.cast()) }
 }
 
+#[cfg(feature = "selftest")]
 /// A timer in a driver's storage calls its callback with the timer and
 /// its context, once and periodically, and a cancelled one does not.
 /// Returns the callbacks counted.

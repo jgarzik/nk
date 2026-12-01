@@ -558,122 +558,138 @@ pub unsafe extern "C" fn IoRaiseInformationalHardError(
 
 // ---- tests --------------------------------------------------------------
 
-/// What drivers ask about a request, of IRPs the test makes: the
-/// priority in the flags, the requestor's process id, the stack, the
-/// device to verify. Returns the answers checked.
-pub fn test() -> Result<u32, &'static str> {
-    use crate::ke::thread;
-    let request = irp::alloc(1);
-    if request.is_null() {
-        return Err("no memory for an IRP");
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
+
+    /// What drivers ask about a request, of IRPs the test makes: the
+    /// priority in the flags, the requestor's process id, the stack, the
+    /// device to verify. Returns the answers checked.
+    pub fn test() -> Result<u32, &'static str> {
+        use crate::ke::thread;
+        let request = irp::alloc(1);
+        if request.is_null() {
+            return Err("no memory for an IRP");
+        }
+        let me = thread::current().cast::<u8>();
+        let mut device = 0u64;
+        let device = (&raw mut device).cast::<DEVICE_OBJECT>();
+        // SAFETY: the test's own IRP, freed at the end, and the running
+        // thread.
+        let verdict = unsafe {
+            (|| {
+                let noted = || me.add(DEVICE_TO_VERIFY).cast::<*mut DEVICE_OBJECT>().read();
+                // An IRP no thread made.
+                if IoGetIoPriorityHint(request) != IO_PRIORITY_NORMAL
+                    || IoGetPagingIoPriority(request) != IO_PAGING_PRIORITY_INVALID
+                    || IoGetRequestorProcessId(request) != 0
+                    || IoIs32bitProcess(request) != 0
+                    || IoIs32bitProcess(core::ptr::null_mut()) != 0
+                {
+                    return Err("an IRP no thread made was not answered for as one");
+                }
+                let before = noted();
+                IoSetHardErrorOrVerifyDevice(request, device);
+                if noted() != before {
+                    return Err("a device to verify was noted on a thread for an IRP of no thread");
+                }
+                // The running thread's request, with a low priority hint.
+                irp::bind_current_thread(request);
+                (*request).Flags = 2 << 17;
+                let system =
+                    crate::ps::process::PsGetProcessId(crate::ps::process::system().cast());
+                if IoGetIoPriorityHint(request) != IO_PRIORITY_LOW
+                    || IoGetRequestorProcessId(request) as usize != system.addr()
+                    || system.addr() == 0
+                {
+                    return Err("a thread's request does not say its priority and its process");
+                }
+                (*request).Flags = IRP_PAGING_IO | 5 << 17;
+                if IoGetPagingIoPriority(request) != IO_PAGING_PRIORITY_HIGH
+                    || IoGetIoPriorityHint(request) != 4
+                {
+                    return Err("a paging request does not say its priority");
+                }
+                IoSetHardErrorOrVerifyDevice(request, device);
+                let after = noted();
+                IoSetHardErrorOrVerifyDevice(request, before);
+                if after != device || noted() != before {
+                    return Err("the device to verify was not noted on the request's thread");
+                }
+                // The stack this runs on holds a local, and is the thread's.
+                let (mut low, mut high) = (1usize, 1usize);
+                IoGetStackLimits(&raw mut low, &raw mut high);
+                let here = (&raw const low).addr();
+                let stack = thread::current_stack();
+                if !(low <= here && here < high)
+                    || (low as u64, high as u64) != (stack.base, stack.top)
+                {
+                    return Err("the stack limits are not those of the stack the caller is on");
+                }
+                // Attribution: nothing is attributed, so no handle is one.
+                let (version_one, version_two) = (1u32, 2u32);
+                let mut handle = core::ptr::null_mut();
+                if IoRecordIoAttribution(handle, &raw const version_two) != STATUS_REVISION_MISMATCH
+                    || IoRecordIoAttribution(handle, &raw const version_one)
+                        != STATUS_INVALID_HANDLE
+                    || super::super::irpext::IoGetIoAttributionHandle(request, &raw mut handle)
+                        != STATUS_NOT_FOUND
+                {
+                    return Err("I/O attribution was not answered as on a system that has none");
+                }
+                // IoValidateDeviceIoControlAccess: checks major function, mode and
+                // per-request SL_READ_ACCESS_GRANTED / SL_WRITE_ACCESS_GRANTED flags
+                // (not FileObject->ReadAccess/WriteAccess, which belong to share access).
+                let mut fake_file = core::mem::zeroed::<FILE_OBJECT>();
+                let fake_file_ptr = &raw mut fake_file;
+                let loc = irp::next_location(request);
+                (*request).CurrentStackLocation = loc;
+                (*loc).MajorFunction = IRP_MJ_READ;
+                (*loc).FileObject = fake_file_ptr;
+                (*loc).Flags = 0;
+                if IoValidateDeviceIoControlAccess(request, 1) != STATUS_INVALID_PARAMETER {
+                    return Err("IoValidateDeviceIoControlAccess accepted a non-control IRP");
+                }
+                (*loc).MajorFunction = IRP_MJ_DEVICE_CONTROL;
+                (*request).RequestorMode = KERNEL_MODE;
+                if IoValidateDeviceIoControlAccess(request, 3) != STATUS_SUCCESS {
+                    return Err("IoValidateDeviceIoControlAccess refused a kernel-mode request");
+                }
+                (*request).RequestorMode = USER_MODE;
+                // Setting FileObject.ReadAccess alone must not satisfy user-mode IOCTL access.
+                (&raw mut (*fake_file_ptr).ReadAccess).write(1);
+                if IoValidateDeviceIoControlAccess(request, 1) != STATUS_ACCESS_DENIED
+                    || IoValidateDeviceIoControlAccess(request, 2) != STATUS_ACCESS_DENIED
+                    || IoValidateDeviceIoControlAccess(request, 4) != STATUS_INVALID_PARAMETER
+                {
+                    return Err(
+                        "IoValidateDeviceIoControlAccess missed a denied or invalid access",
+                    );
+                }
+                (*loc).Flags = SL_READ_ACCESS_GRANTED;
+                if IoValidateDeviceIoControlAccess(request, 1) != STATUS_SUCCESS
+                    || IoValidateDeviceIoControlAccess(request, 2) != STATUS_ACCESS_DENIED
+                {
+                    return Err(
+                        "IoValidateDeviceIoControlAccess mischecked SL_READ_ACCESS_GRANTED",
+                    );
+                }
+                (*loc).Flags = SL_READ_ACCESS_GRANTED | SL_WRITE_ACCESS_GRANTED;
+                if IoValidateDeviceIoControlAccess(request, 3) != STATUS_SUCCESS {
+                    return Err(
+                        "IoValidateDeviceIoControlAccess mischecked read+write granted flags",
+                    );
+                }
+                Ok(22)
+            })()
+        };
+        // SAFETY: the test's IRP, which no driver holds.
+        unsafe {
+            (*request).Thread = core::ptr::null_mut();
+            irp::IoFreeIrp(request);
+        }
+        verdict
     }
-    let me = thread::current().cast::<u8>();
-    let mut device = 0u64;
-    let device = (&raw mut device).cast::<DEVICE_OBJECT>();
-    // SAFETY: the test's own IRP, freed at the end, and the running
-    // thread.
-    let verdict = unsafe {
-        (|| {
-            let noted = || me.add(DEVICE_TO_VERIFY).cast::<*mut DEVICE_OBJECT>().read();
-            // An IRP no thread made.
-            if IoGetIoPriorityHint(request) != IO_PRIORITY_NORMAL
-                || IoGetPagingIoPriority(request) != IO_PAGING_PRIORITY_INVALID
-                || IoGetRequestorProcessId(request) != 0
-                || IoIs32bitProcess(request) != 0
-                || IoIs32bitProcess(core::ptr::null_mut()) != 0
-            {
-                return Err("an IRP no thread made was not answered for as one");
-            }
-            let before = noted();
-            IoSetHardErrorOrVerifyDevice(request, device);
-            if noted() != before {
-                return Err("a device to verify was noted on a thread for an IRP of no thread");
-            }
-            // The running thread's request, with a low priority hint.
-            irp::bind_current_thread(request);
-            (*request).Flags = 2 << 17;
-            let system = crate::ps::process::PsGetProcessId(crate::ps::process::system().cast());
-            if IoGetIoPriorityHint(request) != IO_PRIORITY_LOW
-                || IoGetRequestorProcessId(request) as usize != system.addr()
-                || system.addr() == 0
-            {
-                return Err("a thread's request does not say its priority and its process");
-            }
-            (*request).Flags = IRP_PAGING_IO | 5 << 17;
-            if IoGetPagingIoPriority(request) != IO_PAGING_PRIORITY_HIGH
-                || IoGetIoPriorityHint(request) != 4
-            {
-                return Err("a paging request does not say its priority");
-            }
-            IoSetHardErrorOrVerifyDevice(request, device);
-            let after = noted();
-            IoSetHardErrorOrVerifyDevice(request, before);
-            if after != device || noted() != before {
-                return Err("the device to verify was not noted on the request's thread");
-            }
-            // The stack this runs on holds a local, and is the thread's.
-            let (mut low, mut high) = (1usize, 1usize);
-            IoGetStackLimits(&raw mut low, &raw mut high);
-            let here = (&raw const low).addr();
-            let stack = thread::current_stack();
-            if !(low <= here && here < high) || (low as u64, high as u64) != (stack.base, stack.top)
-            {
-                return Err("the stack limits are not those of the stack the caller is on");
-            }
-            // Attribution: nothing is attributed, so no handle is one.
-            let (version_one, version_two) = (1u32, 2u32);
-            let mut handle = core::ptr::null_mut();
-            if IoRecordIoAttribution(handle, &raw const version_two) != STATUS_REVISION_MISMATCH
-                || IoRecordIoAttribution(handle, &raw const version_one) != STATUS_INVALID_HANDLE
-                || super::irpext::IoGetIoAttributionHandle(request, &raw mut handle)
-                    != STATUS_NOT_FOUND
-            {
-                return Err("I/O attribution was not answered as on a system that has none");
-            }
-            // IoValidateDeviceIoControlAccess: checks major function, mode and
-            // per-request SL_READ_ACCESS_GRANTED / SL_WRITE_ACCESS_GRANTED flags
-            // (not FileObject->ReadAccess/WriteAccess, which belong to share access).
-            let mut fake_file = core::mem::zeroed::<FILE_OBJECT>();
-            let fake_file_ptr = &raw mut fake_file;
-            let loc = irp::next_location(request);
-            (*request).CurrentStackLocation = loc;
-            (*loc).MajorFunction = IRP_MJ_READ;
-            (*loc).FileObject = fake_file_ptr;
-            (*loc).Flags = 0;
-            if IoValidateDeviceIoControlAccess(request, 1) != STATUS_INVALID_PARAMETER {
-                return Err("IoValidateDeviceIoControlAccess accepted a non-control IRP");
-            }
-            (*loc).MajorFunction = IRP_MJ_DEVICE_CONTROL;
-            (*request).RequestorMode = KERNEL_MODE;
-            if IoValidateDeviceIoControlAccess(request, 3) != STATUS_SUCCESS {
-                return Err("IoValidateDeviceIoControlAccess refused a kernel-mode request");
-            }
-            (*request).RequestorMode = USER_MODE;
-            // Setting FileObject.ReadAccess alone must not satisfy user-mode IOCTL access.
-            (&raw mut (*fake_file_ptr).ReadAccess).write(1);
-            if IoValidateDeviceIoControlAccess(request, 1) != STATUS_ACCESS_DENIED
-                || IoValidateDeviceIoControlAccess(request, 2) != STATUS_ACCESS_DENIED
-                || IoValidateDeviceIoControlAccess(request, 4) != STATUS_INVALID_PARAMETER
-            {
-                return Err("IoValidateDeviceIoControlAccess missed a denied or invalid access");
-            }
-            (*loc).Flags = SL_READ_ACCESS_GRANTED;
-            if IoValidateDeviceIoControlAccess(request, 1) != STATUS_SUCCESS
-                || IoValidateDeviceIoControlAccess(request, 2) != STATUS_ACCESS_DENIED
-            {
-                return Err("IoValidateDeviceIoControlAccess mischecked SL_READ_ACCESS_GRANTED");
-            }
-            (*loc).Flags = SL_READ_ACCESS_GRANTED | SL_WRITE_ACCESS_GRANTED;
-            if IoValidateDeviceIoControlAccess(request, 3) != STATUS_SUCCESS {
-                return Err("IoValidateDeviceIoControlAccess mischecked read+write granted flags");
-            }
-            Ok(22)
-        })()
-    };
-    // SAFETY: the test's IRP, which no driver holds.
-    unsafe {
-        (*request).Thread = core::ptr::null_mut();
-        irp::IoFreeIrp(request);
-    }
-    verdict
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

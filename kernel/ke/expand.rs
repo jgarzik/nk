@@ -311,174 +311,187 @@ unsafe fn unwound(_: *mut c_void) {
 
 // ---- tests --------------------------------------------------------------
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-/// Where the last test callout ran, and the stack limits it was told.
-static SEEN_SP: AtomicUsize = AtomicUsize::new(0);
-static SEEN_LIMITS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static SEEN_BASE: AtomicU64 = AtomicU64::new(0);
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// A callout that notes where it runs and what it is told about its
-/// stack.
-///
-/// # Safety
-/// Takes any parameter.
-unsafe extern "C" fn note(_: *mut c_void) {
-    SEEN_SP.store(stack_pointer(), Ordering::Relaxed);
-    let (mut low, mut high) = (0, 0);
-    // SAFETY: two locals.
-    unsafe { crate::io::irpinfo::IoGetStackLimits(&raw mut low, &raw mut high) };
-    SEEN_LIMITS[0].store(low, Ordering::Relaxed);
-    SEEN_LIMITS[1].store(high, Ordering::Relaxed);
-    let base = thread::object_field::<u64>(thread::current(), nk_ntabi::thread::STACK_BASE);
-    // SAFETY: a field of the running thread's block.
-    SEEN_BASE.store(unsafe { base.read() }, Ordering::Relaxed);
-}
+    /// Where the last test callout ran, and the stack limits it was told.
+    static SEEN_SP: AtomicUsize = AtomicUsize::new(0);
+    static SEEN_LIMITS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+    static SEEN_BASE: AtomicU64 = AtomicU64::new(0);
 
-fn expand(size: usize) -> NTSTATUS {
-    SEEN_SP.store(0, Ordering::Relaxed);
-    // SAFETY: `note` takes any parameter.
-    unsafe {
-        KeExpandKernelStackAndCalloutEx(note, core::ptr::null_mut(), size, 1, core::ptr::null_mut())
-    }
-}
-
-fn on(stack: Stack, address: usize) -> bool {
-    (stack.base as usize..stack.top as usize).contains(&address)
-}
-
-/// A file system's 0x6000 runs on a segment, which the thread's stack
-/// fields and `IoGetStackLimits` report while it does; afterwards the
-/// thread is back on its own stack, the segment given back.
-pub fn switch_test() -> Result<(), &'static str> {
-    let own = thread::current_stack();
-    let status = expand(FILE_SYSTEM_SIZE);
-    let sp = SEEN_SP.load(Ordering::Relaxed);
-    let (low, high) = (
-        SEEN_LIMITS[0].load(Ordering::Relaxed),
-        SEEN_LIMITS[1].load(Ordering::Relaxed),
-    );
-    if status != STATUS_SUCCESS || sp == 0 {
-        return Err("the callout did not run");
-    }
-    if on(own, sp) {
-        return Err("a 0x6000 callout ran on the thread's own stack");
-    }
-    if !(low..high).contains(&sp) || high - low != KERNEL_STACK_SIZE as usize {
-        return Err("IoGetStackLimits did not report the segment the callout ran on");
-    }
-    if SEEN_BASE.load(Ordering::Relaxed) != high as u64 {
-        return Err("KTHREAD.StackBase did not report the segment");
-    }
-    if thread::current_stack() != own || thread::segments_in_use() != 0 {
-        return Err("the thread was not back on its own stack afterwards");
-    }
-    Ok(())
-}
-
-/// A small size with room to spare runs on the current stack; one
-/// above the maximum fails without running.
-pub fn inline_test() -> Result<(), &'static str> {
-    let own = thread::current_stack();
-    if expand(0x800) != STATUS_SUCCESS || !on(own, SEEN_SP.load(Ordering::Relaxed)) {
-        return Err("a small callout did not run on the current stack");
-    }
-    if expand(MAXIMUM_EXPANSION + 1) != STATUS_INVALID_PARAMETER_3
-        || SEEN_SP.load(Ordering::Relaxed) != 0
-    {
-        return Err("a size above the maximum was not refused with STATUS_INVALID_PARAMETER_3");
-    }
-    Ok(())
-}
-
-/// Expand to a segment and raise there, for a handler beneath the
-/// switch to catch.
-///
-/// # Safety
-/// Takes the status to raise.
-pub unsafe extern "C" fn raise_on_segment(code: usize) {
-    /// Raise the status `code`.
+    /// A callout that notes where it runs and what it is told about its
+    /// stack.
     ///
     /// # Safety
-    /// Takes any status.
-    unsafe extern "C" fn raise(code: *mut c_void) {
-        // SAFETY: the routine takes any status.
-        unsafe { arch::seh::nk_entry_ExRaiseStatus(code.addr() as i32) };
+    /// Takes any parameter.
+    unsafe extern "C" fn note(_: *mut c_void) {
+        SEEN_SP.store(stack_pointer(), Ordering::Relaxed);
+        let (mut low, mut high) = (0, 0);
+        // SAFETY: two locals.
+        unsafe { crate::io::irpinfo::IoGetStackLimits(&raw mut low, &raw mut high) };
+        SEEN_LIMITS[0].store(low, Ordering::Relaxed);
+        SEEN_LIMITS[1].store(high, Ordering::Relaxed);
+        let base = thread::object_field::<u64>(thread::current(), nk_ntabi::thread::STACK_BASE);
+        // SAFETY: a field of the running thread's block.
+        SEEN_BASE.store(unsafe { base.read() }, Ordering::Relaxed);
     }
-    // SAFETY: `raise` takes any status.
-    unsafe {
-        KeExpandKernelStackAndCalloutEx(
-            raise,
-            core::ptr::without_provenance_mut(code),
-            FILE_SYSTEM_SIZE,
-            1,
-            core::ptr::null_mut(),
+
+    fn expand(size: usize) -> NTSTATUS {
+        SEEN_SP.store(0, Ordering::Relaxed);
+        // SAFETY: `note` takes any parameter.
+        unsafe {
+            KeExpandKernelStackAndCalloutEx(
+                note,
+                core::ptr::null_mut(),
+                size,
+                1,
+                core::ptr::null_mut(),
+            )
+        }
+    }
+
+    fn on(stack: Stack, address: usize) -> bool {
+        (stack.base as usize..stack.top as usize).contains(&address)
+    }
+
+    /// A file system's 0x6000 runs on a segment, which the thread's stack
+    /// fields and `IoGetStackLimits` report while it does; afterwards the
+    /// thread is back on its own stack, the segment given back.
+    pub fn switch_test() -> Result<(), &'static str> {
+        let own = thread::current_stack();
+        let status = expand(FILE_SYSTEM_SIZE);
+        let sp = SEEN_SP.load(Ordering::Relaxed);
+        let (low, high) = (
+            SEEN_LIMITS[0].load(Ordering::Relaxed),
+            SEEN_LIMITS[1].load(Ordering::Relaxed),
         );
+        if status != STATUS_SUCCESS || sp == 0 {
+            return Err("the callout did not run");
+        }
+        if on(own, sp) {
+            return Err("a 0x6000 callout ran on the thread's own stack");
+        }
+        if !(low..high).contains(&sp) || high - low != KERNEL_STACK_SIZE as usize {
+            return Err("IoGetStackLimits did not report the segment the callout ran on");
+        }
+        if SEEN_BASE.load(Ordering::Relaxed) != high as u64 {
+            return Err("KTHREAD.StackBase did not report the segment");
+        }
+        if thread::current_stack() != own || thread::segments_in_use() != 0 {
+            return Err("the thread was not back on its own stack afterwards");
+        }
+        Ok(())
+    }
+
+    /// A small size with room to spare runs on the current stack; one
+    /// above the maximum fails without running.
+    pub fn inline_test() -> Result<(), &'static str> {
+        let own = thread::current_stack();
+        if expand(0x800) != STATUS_SUCCESS || !on(own, SEEN_SP.load(Ordering::Relaxed)) {
+            return Err("a small callout did not run on the current stack");
+        }
+        if expand(MAXIMUM_EXPANSION + 1) != STATUS_INVALID_PARAMETER_3
+            || SEEN_SP.load(Ordering::Relaxed) != 0
+        {
+            return Err("a size above the maximum was not refused with STATUS_INVALID_PARAMETER_3");
+        }
+        Ok(())
+    }
+
+    /// Expand to a segment and raise there, for a handler beneath the
+    /// switch to catch.
+    ///
+    /// # Safety
+    /// Takes the status to raise.
+    pub unsafe extern "C" fn raise_on_segment(code: usize) {
+        /// Raise the status `code`.
+        ///
+        /// # Safety
+        /// Takes any status.
+        unsafe extern "C" fn raise(code: *mut c_void) {
+            // SAFETY: the routine takes any status.
+            unsafe { arch::seh::nk_entry_ExRaiseStatus(code.addr() as i32) };
+        }
+        // SAFETY: `raise` takes any status.
+        unsafe {
+            KeExpandKernelStackAndCalloutEx(
+                raise,
+                core::ptr::without_provenance_mut(code),
+                FILE_SYSTEM_SIZE,
+                1,
+                core::ptr::null_mut(),
+            );
+        }
+    }
+
+    /// After an exception raised on a segment was handled beneath the
+    /// switch: the thread is back on its own stack, and the next expansion
+    /// works and gives back the segment the unwind left behind.
+    pub fn after_raise_test() -> Result<(), &'static str> {
+        let own = thread::current_stacks().next();
+        let base = thread::object_field::<u64>(thread::current(), nk_ntabi::thread::STACK_BASE);
+        // SAFETY: a field of the running thread's block.
+        let base = unsafe { base.read() };
+        if Some(thread::current_stack()) != own
+            || thread::segments_in_use() != 0
+            || own.map(|stack| stack.top) != Some(base)
+        {
+            return Err("an unwind out of a segment did not put the thread back on its own stack");
+        }
+        switch_test()
+    }
+
+    /// The base of the stack the undo below ran on.
+    static UNDO_STACK: AtomicU64 = AtomicU64::new(0);
+
+    /// An undo that expands again while the unwind out of a segment is
+    /// still running on that segment.
+    ///
+    /// # Safety
+    /// Called once by the unwind.
+    unsafe fn expand_in_undo(_: *mut c_void) {
+        let on = super::super::unwind::stack_holding(stack_pointer() as u64);
+        UNDO_STACK.store(on.map_or(0, |stack| stack.base), Ordering::Relaxed);
+        expand(FILE_SYSTEM_SIZE);
+    }
+
+    /// Raise on a segment beneath a frame whose undo expands again.
+    ///
+    /// # Safety
+    /// Takes the status to raise.
+    pub unsafe extern "C" fn raise_expanding_in_unwind(code: usize) {
+        UNDO_STACK.store(0, Ordering::Relaxed);
+        let guard = Guard::Undo {
+            undo: expand_in_undo,
+            context: core::ptr::null_mut(),
+        };
+        // SAFETY: `raise_on_segment` takes any status.
+        unsafe {
+            seh::call(
+                raise_on_segment as *const () as usize,
+                [code, 0, 0, 0],
+                &guard,
+            )
+        };
+    }
+
+    /// After [`raise_expanding_in_unwind`]: the expansion made during the
+    /// unwind ran on a segment of its own, not on the one the unwind was
+    /// still running on, and the thread is back on its own stack.
+    pub fn unwind_reuse_test() -> Result<(), &'static str> {
+        let undo = UNDO_STACK.load(Ordering::Relaxed);
+        let sp = SEEN_SP.load(Ordering::Relaxed) as u64;
+        if undo == 0 || sp == 0 {
+            return Err("the undo did not run on a stack, or its callout did not run");
+        }
+        if (undo..undo + KERNEL_STACK_SIZE).contains(&sp) {
+            return Err("a segment still under an unwind was used again");
+        }
+        after_raise_test()
     }
 }
-
-/// After an exception raised on a segment was handled beneath the
-/// switch: the thread is back on its own stack, and the next expansion
-/// works and gives back the segment the unwind left behind.
-pub fn after_raise_test() -> Result<(), &'static str> {
-    let own = thread::current_stacks().next();
-    let base = thread::object_field::<u64>(thread::current(), nk_ntabi::thread::STACK_BASE);
-    // SAFETY: a field of the running thread's block.
-    let base = unsafe { base.read() };
-    if Some(thread::current_stack()) != own
-        || thread::segments_in_use() != 0
-        || own.map(|stack| stack.top) != Some(base)
-    {
-        return Err("an unwind out of a segment did not put the thread back on its own stack");
-    }
-    switch_test()
-}
-
-/// The base of the stack the undo below ran on.
-static UNDO_STACK: AtomicU64 = AtomicU64::new(0);
-
-/// An undo that expands again while the unwind out of a segment is
-/// still running on that segment.
-///
-/// # Safety
-/// Called once by the unwind.
-unsafe fn expand_in_undo(_: *mut c_void) {
-    let on = super::unwind::stack_holding(stack_pointer() as u64);
-    UNDO_STACK.store(on.map_or(0, |stack| stack.base), Ordering::Relaxed);
-    expand(FILE_SYSTEM_SIZE);
-}
-
-/// Raise on a segment beneath a frame whose undo expands again.
-///
-/// # Safety
-/// Takes the status to raise.
-pub unsafe extern "C" fn raise_expanding_in_unwind(code: usize) {
-    UNDO_STACK.store(0, Ordering::Relaxed);
-    let guard = Guard::Undo {
-        undo: expand_in_undo,
-        context: core::ptr::null_mut(),
-    };
-    // SAFETY: `raise_on_segment` takes any status.
-    unsafe {
-        seh::call(
-            raise_on_segment as *const () as usize,
-            [code, 0, 0, 0],
-            &guard,
-        )
-    };
-}
-
-/// After [`raise_expanding_in_unwind`]: the expansion made during the
-/// unwind ran on a segment of its own, not on the one the unwind was
-/// still running on, and the thread is back on its own stack.
-pub fn unwind_reuse_test() -> Result<(), &'static str> {
-    let undo = UNDO_STACK.load(Ordering::Relaxed);
-    let sp = SEEN_SP.load(Ordering::Relaxed) as u64;
-    if undo == 0 || sp == 0 {
-        return Err("the undo did not run on a stack, or its callout did not run");
-    }
-    if (undo..undo + KERNEL_STACK_SIZE).contains(&sp) {
-        return Err("a segment still under an unwind was used again");
-    }
-    after_raise_test()
-}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

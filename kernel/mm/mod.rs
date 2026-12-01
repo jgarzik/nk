@@ -365,6 +365,7 @@ pub extern "C" fn MmPrefetchVirtualAddresses(
     nk_ntabi::status::STATUS_SUCCESS
 }
 
+#[cfg(feature = "selftest")]
 /// Frames: allocate, write, free, and get the same count back.
 pub fn frames_self_test() -> Result<(), &'static str> {
     let before = free_frame_count();

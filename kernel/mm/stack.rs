@@ -78,12 +78,14 @@ pub fn free(stack: Stack) {
     release(stack, stack_pages);
 }
 
+#[cfg(any(target_arch = "x86_64", feature = "selftest"))]
 /// Whether `address` is in the unmapped stretch below the stack whose
 /// lowest address is `base`: where an overflowing stack lands.
 pub fn is_overflow(base: u64, address: u64) -> bool {
     nk_bootinfo::below_stack(base, address)
 }
 
+#[cfg(feature = "selftest")]
 /// A stack has the documented shape, holds data, is unmapped below, and
 /// gives everything back when freed.
 pub fn self_test() -> Result<(), &'static str> {

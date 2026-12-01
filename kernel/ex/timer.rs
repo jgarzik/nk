@@ -274,6 +274,7 @@ pub unsafe extern "C" fn ExAllocateTimerInternal2(
     unsafe { ExAllocateTimer(callback, context, attributes & !IDLE_RESILIENT) }
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: an idle-resilient timer is allocated and
 /// deleted as any timer.
 pub fn internal_test() -> Result<(), &'static str> {
@@ -410,289 +411,300 @@ pub unsafe extern "C" fn ExDeleteTimer(
 
 // ---- tests --------------------------------------------------------------
 
-use super::stress;
-use crate::ke::{time, wait};
-use core::sync::atomic::{AtomicPtr, AtomicU32};
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-static CALLS: AtomicU32 = AtomicU32::new(0);
-/// Calls that were not at `DISPATCH_LEVEL` with the timer and context
-/// expected.
-static BAD_CALLS: AtomicU32 = AtomicU32::new(0);
-static EXPECTED: AtomicPtr<ExTimer> = AtomicPtr::new(core::ptr::null_mut());
-static DELETIONS: AtomicU32 = AtomicU32::new(0);
-/// Delete callbacks that found the timer they were for still allocated.
-static TOLD_EARLY: AtomicU32 = AtomicU32::new(0);
+    use super::super::stress;
+    use crate::ke::{time, wait};
+    use core::sync::atomic::{AtomicPtr, AtomicU32};
 
-/// The context the test timers are allocated with.
-const CONTEXT: usize = 0x7E57_C0DE;
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    /// Calls that were not at `DISPATCH_LEVEL` with the timer and context
+    /// expected.
+    static BAD_CALLS: AtomicU32 = AtomicU32::new(0);
+    static EXPECTED: AtomicPtr<ExTimer> = AtomicPtr::new(core::ptr::null_mut());
+    static DELETIONS: AtomicU32 = AtomicU32::new(0);
+    /// Delete callbacks that found the timer they were for still allocated.
+    static TOLD_EARLY: AtomicU32 = AtomicU32::new(0);
 
-/// # Safety
-/// Called as a timer's callback.
-unsafe extern "C" fn tick(timer: *mut ExTimer, context: *mut c_void) {
-    if irql::current() != irql::DISPATCH_LEVEL
-        || timer != EXPECTED.load(Ordering::Acquire)
-        || context.addr() != CONTEXT
-    {
-        BAD_CALLS.fetch_add(1, Ordering::AcqRel);
-    }
-    CALLS.fetch_add(1, Ordering::AcqRel);
-}
+    /// The context the test timers are allocated with.
+    const CONTEXT: usize = 0x7E57_C0DE;
 
-/// # Safety
-/// Called as a timer's delete callback.
-unsafe extern "C" fn gone(context: *mut c_void) {
-    // The owner is told once the timer is gone: its block is no longer
-    // a timer's.
-    let timer = EXPECTED.load(Ordering::Acquire);
-    if pool::info(timer.cast()).is_some_and(|(_, tag)| tag == TAG) {
-        TOLD_EARLY.fetch_add(1, Ordering::AcqRel);
-    }
-    if context.addr() == CONTEXT {
-        DELETIONS.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-fn calls() -> u32 {
-    CALLS.load(Ordering::Acquire)
-}
-
-/// 100 ns units for `ms` milliseconds from now, as a due time.
-const fn in_ms(ms: i64) -> i64 {
-    -ms * 10_000
-}
-
-/// A timer with the test callback.
-fn allocate(attributes: u32) -> Result<*mut ExTimer, &'static str> {
-    // SAFETY: the callback is a function of this file.
-    let timer = unsafe { ExAllocateTimer(Some(tick), CONTEXT as *mut c_void, attributes) };
-    if timer.is_null() {
-        return Err("a timer could not be allocated");
-    }
-    EXPECTED.store(timer, Ordering::Release);
-    Ok(timer)
-}
-
-fn set(timer: *mut ExTimer, due_time: i64, period: i64) -> bool {
-    // SAFETY: a timer the caller allocated and has not deleted.
-    unsafe { ExSetTimer(timer, due_time, period, core::ptr::null_mut()) != 0 }
-}
-
-fn cancel(timer: *mut ExTimer) -> bool {
-    // SAFETY: as `set`.
-    unsafe { ExCancelTimer(timer, core::ptr::null_mut()) != 0 }
-}
-
-/// Delete, cancelling and waiting.
-fn delete(timer: *mut ExTimer) -> bool {
-    // SAFETY: a timer the caller allocated, deleted once.
-    unsafe { ExDeleteTimer(timer, 1, 1, core::ptr::null_mut()) != 0 }
-}
-
-fn sleep(ms: u32) {
-    for _ in 0..ms {
-        stress::nap();
-    }
-}
-
-/// A timer's callback runs once per expiry, at `DISPATCH_LEVEL`, with
-/// the timer and its context; set and cancel say whether the timer was
-/// set. Returns the callbacks seen.
-pub fn callback_test() -> Result<u32, &'static str> {
-    let before = pool::usage();
-    CALLS.store(0, Ordering::Release);
-    BAD_CALLS.store(0, Ordering::Release);
-    let timer = allocate(0)?;
-    let result = (|| {
-        if cancel(timer) {
-            return Err("cancelling a timer never set said it was set");
+    /// # Safety
+    /// Called as a timer's callback.
+    unsafe extern "C" fn tick(timer: *mut ExTimer, context: *mut c_void) {
+        if irql::current() != irql::DISPATCH_LEVEL
+            || timer != EXPECTED.load(Ordering::Acquire)
+            || context.addr() != CONTEXT
+        {
+            BAD_CALLS.fetch_add(1, Ordering::AcqRel);
         }
-        if set(timer, in_ms(20), 0) {
-            return Err("setting a timer never set said it was set");
+        CALLS.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// # Safety
+    /// Called as a timer's delete callback.
+    unsafe extern "C" fn gone(context: *mut c_void) {
+        // The owner is told once the timer is gone: its block is no longer
+        // a timer's.
+        let timer = EXPECTED.load(Ordering::Acquire);
+        if pool::info(timer.cast()).is_some_and(|(_, tag)| tag == TAG) {
+            TOLD_EARLY.fetch_add(1, Ordering::AcqRel);
         }
-        if !stress::until(stress::PROMPT_MS, || calls() == 1) {
-            return Err("a timer's callback was not called");
+        if context.addr() == CONTEXT {
+            DELETIONS.fetch_add(1, Ordering::AcqRel);
         }
-        if cancel(timer) {
-            return Err("a timer that had expired was cancelled as if set");
+    }
+
+    fn calls() -> u32 {
+        CALLS.load(Ordering::Acquire)
+    }
+
+    /// 100 ns units for `ms` milliseconds from now, as a due time.
+    const fn in_ms(ms: i64) -> i64 {
+        -ms * 10_000
+    }
+
+    /// A timer with the test callback.
+    fn allocate(attributes: u32) -> Result<*mut ExTimer, &'static str> {
+        // SAFETY: the callback is a function of this file.
+        let timer = unsafe { ExAllocateTimer(Some(tick), CONTEXT as *mut c_void, attributes) };
+        if timer.is_null() {
+            return Err("a timer could not be allocated");
         }
-        if set(timer, in_ms(10_000), 0) || !set(timer, in_ms(10_000), 0) {
-            return Err("setting a set timer again did not say it was set");
+        EXPECTED.store(timer, Ordering::Release);
+        Ok(timer)
+    }
+
+    fn set(timer: *mut ExTimer, due_time: i64, period: i64) -> bool {
+        // SAFETY: a timer the caller allocated and has not deleted.
+        unsafe { ExSetTimer(timer, due_time, period, core::ptr::null_mut()) != 0 }
+    }
+
+    fn cancel(timer: *mut ExTimer) -> bool {
+        // SAFETY: as `set`.
+        unsafe { ExCancelTimer(timer, core::ptr::null_mut()) != 0 }
+    }
+
+    /// Delete, cancelling and waiting.
+    fn delete(timer: *mut ExTimer) -> bool {
+        // SAFETY: a timer the caller allocated, deleted once.
+        unsafe { ExDeleteTimer(timer, 1, 1, core::ptr::null_mut()) != 0 }
+    }
+
+    fn sleep(ms: u32) {
+        for _ in 0..ms {
+            stress::nap();
         }
-        if !cancel(timer) || cancel(timer) {
-            return Err("a set timer was not cancelled once, and once only");
+    }
+
+    /// A timer's callback runs once per expiry, at `DISPATCH_LEVEL`, with
+    /// the timer and its context; set and cancel say whether the timer was
+    /// set. Returns the callbacks seen.
+    pub fn callback_test() -> Result<u32, &'static str> {
+        let before = pool::usage();
+        CALLS.store(0, Ordering::Release);
+        BAD_CALLS.store(0, Ordering::Release);
+        let timer = allocate(0)?;
+        let result = (|| {
+            if cancel(timer) {
+                return Err("cancelling a timer never set said it was set");
+            }
+            if set(timer, in_ms(20), 0) {
+                return Err("setting a timer never set said it was set");
+            }
+            if !stress::until(stress::PROMPT_MS, || calls() == 1) {
+                return Err("a timer's callback was not called");
+            }
+            if cancel(timer) {
+                return Err("a timer that had expired was cancelled as if set");
+            }
+            if set(timer, in_ms(10_000), 0) || !set(timer, in_ms(10_000), 0) {
+                return Err("setting a set timer again did not say it was set");
+            }
+            if !cancel(timer) || cancel(timer) {
+                return Err("a set timer was not cancelled once, and once only");
+            }
+            sleep(40);
+            if calls() != 1 {
+                return Err("a one-shot timer called back twice, or a cancelled one at all");
+            }
+            if BAD_CALLS.load(Ordering::Acquire) != 0 {
+                return Err("the callback was not at DISPATCH_LEVEL with its timer and context");
+            }
+            Ok(())
+        })();
+        if delete(timer) {
+            return Err("deleting a timer that is not set said it was cancelled");
+        }
+        result?;
+        if pool::usage() != before {
+            return Err(
+                "a timer deleted with waiting was not freed by the time the delete returned",
+            );
+        }
+        Ok(calls())
+    }
+
+    /// A periodic timer calls back again and again until cancelled, and no
+    /// more after. Returns the callbacks seen.
+    pub fn periodic_test() -> Result<u32, &'static str> {
+        CALLS.store(0, Ordering::Release);
+        let timer = allocate(0)?;
+        let result = (|| {
+            if set(timer, in_ms(10), 100_000) {
+                return Err("setting a timer never set said it was set");
+            }
+            if !stress::until(stress::PROMPT_MS, || calls() >= 4) {
+                return Err("a periodic timer did not keep calling back");
+            }
+            if !cancel(timer) {
+                return Err("a periodic timer between expiries was not cancelled as set");
+            }
+            // A callback already queued may still run; then no more.
+            sleep(40);
+            let then = calls();
+            sleep(80);
+            if calls() != then {
+                return Err("a cancelled periodic timer called back");
+            }
+            Ok(then)
+        })();
+        delete(timer);
+        result
+    }
+
+    /// A timer deleted without waiting is cancelled at once and freed by a
+    /// worker; one deleted without cancelling expires once more first; and
+    /// the driver is told when it asked to be. Returns the timers deleted.
+    pub fn delete_test() -> Result<u32, &'static str> {
+        let before = pool::usage();
+        CALLS.store(0, Ordering::Release);
+        DELETIONS.store(0, Ordering::Release);
+        TOLD_EARLY.store(0, Ordering::Release);
+        let freed = || stress::until(stress::PROMPT_MS, || pool::usage() == before);
+
+        // Set far ahead, deleted with cancel and wait: gone on return.
+        let timer = allocate(0)?;
+        set(timer, in_ms(10_000), 0);
+        if !delete(timer) {
+            return Err("deleting a set timer with cancel did not say it was cancelled");
+        }
+        if pool::usage() != before {
+            return Err("a timer deleted with waiting was not freed on return");
+        }
+
+        // The same without waiting, and with a delete callback.
+        let timer = allocate(0)?;
+        set(timer, in_ms(10_000), 100_000);
+        let mut parameters = EXT_DELETE_PARAMETERS {
+            Version: 0,
+            Reserved: 0,
+            DeleteCallback: Some(gone),
+            DeleteContext: CONTEXT as *mut c_void,
+        };
+        // SAFETY: a timer allocated above, deleted once.
+        if unsafe { ExDeleteTimer(timer, 1, 0, &raw mut parameters) } == 0 {
+            return Err("deleting a set timer without waiting did not say it was cancelled");
+        }
+        // The worker frees the timer and then tells its owner: the memory
+        // is seen free before the owner has been told, so the telling is
+        // what is waited for, and the callback itself says whether the
+        // timer was gone by then.
+        if !stress::until(stress::PROMPT_MS, || DELETIONS.load(Ordering::Acquire) == 1) {
+            return Err("the owner of a timer deleted without waiting was not told");
+        }
+        if TOLD_EARLY.load(Ordering::Acquire) != 0 {
+            return Err("a timer's owner was told it was deleted while the timer was still there");
+        }
+        if !freed() {
+            return Err("a timer deleted without waiting was not freed");
+        }
+
+        // Deleted without cancelling: it expires, calls back, and goes.
+        let timer = allocate(0)?;
+        set(timer, in_ms(30), 0);
+        // SAFETY: as above.
+        if unsafe { ExDeleteTimer(timer, 0, 0, core::ptr::null_mut()) } != 0 {
+            return Err("a delete that does not cancel said it cancelled");
+        }
+        if !stress::until(stress::PROMPT_MS, || calls() == 1) || !freed() {
+            return Err("a timer deleted without cancelling did not expire and go");
+        }
+
+        // Not set and not cancelled: nothing to wait for.
+        let timer = allocate(0)?;
+        // SAFETY: as above.
+        unsafe { ExDeleteTimer(timer, 0, 0, core::ptr::null_mut()) };
+        if !freed() {
+            return Err("an unset timer deleted without cancelling was not freed");
         }
         sleep(40);
         if calls() != 1 {
-            return Err("a one-shot timer called back twice, or a cancelled one at all");
+            return Err("a deleted timer called back");
         }
-        if BAD_CALLS.load(Ordering::Acquire) != 0 {
-            return Err("the callback was not at DISPATCH_LEVEL with its timer and context");
+        Ok(4)
+    }
+
+    /// A timer's address can be waited on: by default satisfying a wait
+    /// resets it, a notification timer stays signalled until set again.
+    pub fn wait_test() -> Result<(), &'static str> {
+        let before = pool::usage();
+        let wait_for = |timer: *mut ExTimer, timeout: i64| {
+            // SAFETY: a live timer begins with a dispatcher object.
+            unsafe { wait::wait(Some(timer.cast()), Some(timeout)) }
+        };
+        for notification in [false, true] {
+            let attributes = if notification {
+                nk_ex::timer::NOTIFICATION
+            } else {
+                0
+            };
+            // SAFETY: no callback to call.
+            let timer = unsafe { ExAllocateTimer(None, core::ptr::null_mut(), attributes) };
+            if timer.is_null() {
+                return Err("a timer without a callback could not be allocated");
+            }
+            set(timer, in_ms(20), 0);
+            let asked = time::interrupt_time();
+            let first = wait_for(timer, in_ms(10_000));
+            let waited = time::interrupt_time() - asked;
+            let second = wait_for(timer, 0);
+            let again = set(timer, in_ms(10_000), 0);
+            let third = wait_for(timer, 0);
+            let cancelled = delete(timer);
+            if first != wait::STATUS_SUCCESS || waited < 20 * 10_000 {
+                return Err("a wait on a timer did not end when it expired");
+            }
+            let second_expected = if notification {
+                wait::STATUS_SUCCESS
+            } else {
+                wait::STATUS_TIMEOUT
+            };
+            if second != second_expected {
+                return Err(
+                    "after a wait was satisfied the timer was not in the state of its kind",
+                );
+            }
+            if again || third != wait::STATUS_TIMEOUT || !cancelled {
+                return Err("a timer set again was still signalled, or not set");
+            }
+        }
+        // A high-resolution timer is a timer; an unknown attribute is not.
+        let timer = allocate(nk_ex::timer::HIGH_RESOLUTION)?;
+        if delete(timer) {
+            return Err("an unset high-resolution timer was cancelled");
+        }
+        // SAFETY: no callback to call.
+        if !unsafe { ExAllocateTimer(None, core::ptr::null_mut(), 1) }.is_null() {
+            return Err("a timer was allocated with an attribute Windows does not define");
+        }
+        if pool::usage() != before {
+            return Err("deleted timers were not freed");
         }
         Ok(())
-    })();
-    if delete(timer) {
-        return Err("deleting a timer that is not set said it was cancelled");
     }
-    result?;
-    if pool::usage() != before {
-        return Err("a timer deleted with waiting was not freed by the time the delete returned");
-    }
-    Ok(calls())
 }
-
-/// A periodic timer calls back again and again until cancelled, and no
-/// more after. Returns the callbacks seen.
-pub fn periodic_test() -> Result<u32, &'static str> {
-    CALLS.store(0, Ordering::Release);
-    let timer = allocate(0)?;
-    let result = (|| {
-        if set(timer, in_ms(10), 100_000) {
-            return Err("setting a timer never set said it was set");
-        }
-        if !stress::until(stress::PROMPT_MS, || calls() >= 4) {
-            return Err("a periodic timer did not keep calling back");
-        }
-        if !cancel(timer) {
-            return Err("a periodic timer between expiries was not cancelled as set");
-        }
-        // A callback already queued may still run; then no more.
-        sleep(40);
-        let then = calls();
-        sleep(80);
-        if calls() != then {
-            return Err("a cancelled periodic timer called back");
-        }
-        Ok(then)
-    })();
-    delete(timer);
-    result
-}
-
-/// A timer deleted without waiting is cancelled at once and freed by a
-/// worker; one deleted without cancelling expires once more first; and
-/// the driver is told when it asked to be. Returns the timers deleted.
-pub fn delete_test() -> Result<u32, &'static str> {
-    let before = pool::usage();
-    CALLS.store(0, Ordering::Release);
-    DELETIONS.store(0, Ordering::Release);
-    TOLD_EARLY.store(0, Ordering::Release);
-    let freed = || stress::until(stress::PROMPT_MS, || pool::usage() == before);
-
-    // Set far ahead, deleted with cancel and wait: gone on return.
-    let timer = allocate(0)?;
-    set(timer, in_ms(10_000), 0);
-    if !delete(timer) {
-        return Err("deleting a set timer with cancel did not say it was cancelled");
-    }
-    if pool::usage() != before {
-        return Err("a timer deleted with waiting was not freed on return");
-    }
-
-    // The same without waiting, and with a delete callback.
-    let timer = allocate(0)?;
-    set(timer, in_ms(10_000), 100_000);
-    let mut parameters = EXT_DELETE_PARAMETERS {
-        Version: 0,
-        Reserved: 0,
-        DeleteCallback: Some(gone),
-        DeleteContext: CONTEXT as *mut c_void,
-    };
-    // SAFETY: a timer allocated above, deleted once.
-    if unsafe { ExDeleteTimer(timer, 1, 0, &raw mut parameters) } == 0 {
-        return Err("deleting a set timer without waiting did not say it was cancelled");
-    }
-    // The worker frees the timer and then tells its owner: the memory
-    // is seen free before the owner has been told, so the telling is
-    // what is waited for, and the callback itself says whether the
-    // timer was gone by then.
-    if !stress::until(stress::PROMPT_MS, || DELETIONS.load(Ordering::Acquire) == 1) {
-        return Err("the owner of a timer deleted without waiting was not told");
-    }
-    if TOLD_EARLY.load(Ordering::Acquire) != 0 {
-        return Err("a timer's owner was told it was deleted while the timer was still there");
-    }
-    if !freed() {
-        return Err("a timer deleted without waiting was not freed");
-    }
-
-    // Deleted without cancelling: it expires, calls back, and goes.
-    let timer = allocate(0)?;
-    set(timer, in_ms(30), 0);
-    // SAFETY: as above.
-    if unsafe { ExDeleteTimer(timer, 0, 0, core::ptr::null_mut()) } != 0 {
-        return Err("a delete that does not cancel said it cancelled");
-    }
-    if !stress::until(stress::PROMPT_MS, || calls() == 1) || !freed() {
-        return Err("a timer deleted without cancelling did not expire and go");
-    }
-
-    // Not set and not cancelled: nothing to wait for.
-    let timer = allocate(0)?;
-    // SAFETY: as above.
-    unsafe { ExDeleteTimer(timer, 0, 0, core::ptr::null_mut()) };
-    if !freed() {
-        return Err("an unset timer deleted without cancelling was not freed");
-    }
-    sleep(40);
-    if calls() != 1 {
-        return Err("a deleted timer called back");
-    }
-    Ok(4)
-}
-
-/// A timer's address can be waited on: by default satisfying a wait
-/// resets it, a notification timer stays signalled until set again.
-pub fn wait_test() -> Result<(), &'static str> {
-    let before = pool::usage();
-    let wait_for = |timer: *mut ExTimer, timeout: i64| {
-        // SAFETY: a live timer begins with a dispatcher object.
-        unsafe { wait::wait(Some(timer.cast()), Some(timeout)) }
-    };
-    for notification in [false, true] {
-        let attributes = if notification {
-            nk_ex::timer::NOTIFICATION
-        } else {
-            0
-        };
-        // SAFETY: no callback to call.
-        let timer = unsafe { ExAllocateTimer(None, core::ptr::null_mut(), attributes) };
-        if timer.is_null() {
-            return Err("a timer without a callback could not be allocated");
-        }
-        set(timer, in_ms(20), 0);
-        let asked = time::interrupt_time();
-        let first = wait_for(timer, in_ms(10_000));
-        let waited = time::interrupt_time() - asked;
-        let second = wait_for(timer, 0);
-        let again = set(timer, in_ms(10_000), 0);
-        let third = wait_for(timer, 0);
-        let cancelled = delete(timer);
-        if first != wait::STATUS_SUCCESS || waited < 20 * 10_000 {
-            return Err("a wait on a timer did not end when it expired");
-        }
-        let second_expected = if notification {
-            wait::STATUS_SUCCESS
-        } else {
-            wait::STATUS_TIMEOUT
-        };
-        if second != second_expected {
-            return Err("after a wait was satisfied the timer was not in the state of its kind");
-        }
-        if again || third != wait::STATUS_TIMEOUT || !cancelled {
-            return Err("a timer set again was still signalled, or not set");
-        }
-    }
-    // A high-resolution timer is a timer; an unknown attribute is not.
-    let timer = allocate(nk_ex::timer::HIGH_RESOLUTION)?;
-    if delete(timer) {
-        return Err("an unset high-resolution timer was cancelled");
-    }
-    // SAFETY: no callback to call.
-    if !unsafe { ExAllocateTimer(None, core::ptr::null_mut(), 1) }.is_null() {
-        return Err("a timer was allocated with an attribute Windows does not define");
-    }
-    if pool::usage() != before {
-        return Err("deleted timers were not freed");
-    }
-    Ok(())
-}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

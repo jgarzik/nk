@@ -71,6 +71,7 @@ pub unsafe extern "C" fn HalBugCheckSystem(
     )
 }
 
+#[cfg(feature = "selftest")]
 /// Stop the system as a driver does for a machine check: a record of
 /// two sections, the second a machine check's. For the test that the
 /// stop is Windows'.

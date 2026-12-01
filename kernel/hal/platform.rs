@@ -179,6 +179,7 @@ pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// The census agrees with the processor running this code and, when the
 /// command line states how many processors the machine has (`cpus=<n>`,
 /// set by the test harness to what it asked QEMU for), with that.

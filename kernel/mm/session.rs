@@ -103,6 +103,7 @@ impl SessionViews {
     }
 
     /// Pool `(blocks, bytes)` kept by the view table itself (not active views).
+    #[cfg(feature = "selftest")]
     pub fn storage(&self) -> (usize, usize) {
         let cap = self.mappings.capacity();
         if cap == 0 {
@@ -461,6 +462,7 @@ unsafe impl Send for SystemView {}
 
 static SYSTEM_VIEWS: PushLock<Vec<SystemView>> = PushLock::new(Vec::new());
 
+#[cfg(feature = "selftest")]
 /// Pool `(blocks, bytes)` kept by the system-view table itself.
 pub fn system_views_storage() -> (usize, usize) {
     let cap = SYSTEM_VIEWS.lock().capacity();

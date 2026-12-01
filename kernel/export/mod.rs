@@ -227,6 +227,7 @@ pub unsafe extern "C" fn MmGetSystemRoutineAddress(
 /// Names asked for by `MmGetSystemRoutineAddress` and not found.
 static ABSENT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(feature = "selftest")]
 /// How many look-ups by name have found nothing, so far.
 pub fn absent_lookups() -> usize {
     ABSENT.load(core::sync::atomic::Ordering::Relaxed)

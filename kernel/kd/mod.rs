@@ -101,6 +101,7 @@ pub fn debugger_attached() -> bool {
     DEBUGGER.load(Ordering::Relaxed)
 }
 
+#[cfg(feature = "selftest")]
 /// Say that the breakpoint about to be executed is the kernel's own.
 pub fn expect_breakpoint(expected: bool) {
     EXPECTED_BREAKPOINT.store(expected, Ordering::Relaxed);

@@ -160,7 +160,7 @@ def read_allowed(text):
     return libs, syms
 
 
-def judge(found, libs, syms):
+def judge(found, libs, syms, *, os_build=False):
     """Problems, as text lines, of the uncovered symbols `found` against
     the allowed libraries and symbols; empty if there are none."""
     problems = []
@@ -172,8 +172,9 @@ def judge(found, libs, syms):
             seen_syms.add(name)
         elif not mangled(name):
             problems.append(f"{name} ({lib}, {size} bytes) has no unwind entry and is not listed")
-    problems += [f"library {lib} is listed but has no uncovered code" for lib in sorted(libs - seen_libs)]
-    problems += [f"symbol {name} is listed but is covered or gone" for name in sorted(syms - seen_syms)]
+    if not os_build:
+        problems += [f"library {lib} is listed but has no uncovered code" for lib in sorted(libs - seen_libs)]
+        problems += [f"symbol {name} is listed but is covered or gone" for name in sorted(syms - seen_syms)]
     return problems
 
 
@@ -188,22 +189,29 @@ def summary(found, libs):
             for kind, (count, total) in sorted(totals.items())]
 
 
-def check(arch):
-    build = ROOT / "target" / TARGETS[arch] / "release"
+def check(arch, *, os_build=False):
+    base = ROOT / "target" / "os" if os_build else ROOT / "target"
+    build = base / TARGETS[arch] / "release"
+    label = f"{arch} (os)" if os_build else arch
     image = Image((build / "nkkrnl.efi").read_bytes())
     syms = symbols((build / "nkkrnl.map").read_text())
     found = uncovered(syms, image.code(), image.covered())
     libs, allowed = read_allowed((ROOT / "tools" / "unwind" / f"{arch}.txt").read_text())
-    print(f"unwind coverage {arch}: code without an unwind entry")
+    print(f"unwind coverage {label}: code without an unwind entry")
     print("\n".join(summary(found, libs)))
-    problems = judge(found, libs, allowed)
+    problems = judge(found, libs, allowed, os_build=os_build)
     for problem in problems:
-        print(f"unwind coverage {arch}: {problem}")
+        print(f"unwind coverage {label}: {problem}")
     return not problems
 
 
 def main():
-    ok = all([check(arch) for arch in sys.argv[1:] or list(TARGETS)])
+    args = list(sys.argv[1:])
+    os_build = False
+    if "--os" in args:
+        os_build = True
+        args.remove("--os")
+    ok = all([check(arch, os_build=os_build) for arch in args or list(TARGETS)])
     print("unwind coverage: " + ("ok" if ok else "FAILED (tools/unwind/<arch>.txt)"))
     return 0 if ok else 1
 

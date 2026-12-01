@@ -1065,51 +1065,58 @@ pub unsafe extern "C" fn SeLocateProcessImageName(
 
 // ---- tests --------------------------------------------------------------
 
-/// How many references an object has, the caller's own included.
-///
-/// # Safety
-/// `body` is an object the caller holds a reference to.
-pub unsafe fn references(body: *mut u8) -> i64 {
-    // SAFETY: per the contract.
-    unsafe {
-        let count = object::reference(body) - 1;
-        object::dereference(body);
-        count
-    }
-}
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-/// The System process's token, found the way a binary finds it.
-pub fn token_test() -> Result<(), &'static str> {
-    use nk_ntabi::process::{FAST_REF_COUNT_MASK, TOKEN};
-    // SAFETY: the System process lives for ever, and holds its token.
-    unsafe {
-        let field = process::system().add(TOKEN).cast::<usize>().read();
-        if field == 0 || field & FAST_REF_COUNT_MASK != 0 {
-            return Err("the System process's token field is not a pointer with a zero count");
+    /// How many references an object has, the caller's own included.
+    ///
+    /// # Safety
+    /// `body` is an object the caller holds a reference to.
+    pub unsafe fn references(body: *mut u8) -> i64 {
+        // SAFETY: per the contract.
+        unsafe {
+            let count = object::reference(body) - 1;
+            object::dereference(body);
+            count
         }
-        let body = field as *mut u8;
-        if !core::ptr::eq(object::type_of(body), &raw const object::TOKEN_TYPE) {
-            return Err("the System process's token is not a token object");
-        }
-        let token = of(body);
-        if token.user.sid != nk_se::token::LOCAL_SYSTEM || token.user.attributes != 0 {
-            return Err("the System token's user is not S-1-5-18");
-        }
-        if token.token_type != nk_se::token::TokenType::Primary
-            || token.authentication_id != nk_se::token::SYSTEM_LUID
-            || token.session_id != 0
-        {
-            return Err("the System token is not the system logon's primary token");
-        }
-        if token.token_id < 1000 || token.modified_id <= token.token_id {
-            return Err("the System token was not given ids of its own");
-        }
-        let before = references(body);
-        let referenced = process::reference_primary_token();
-        if referenced != body || references(body) != before + 1 {
-            return Err("referencing the primary token did not reference the System token");
-        }
-        object::dereference(referenced);
     }
-    Ok(())
+
+    /// The System process's token, found the way a binary finds it.
+    pub fn token_test() -> Result<(), &'static str> {
+        use nk_ntabi::process::{FAST_REF_COUNT_MASK, TOKEN};
+        // SAFETY: the System process lives for ever, and holds its token.
+        unsafe {
+            let field = process::system().add(TOKEN).cast::<usize>().read();
+            if field == 0 || field & FAST_REF_COUNT_MASK != 0 {
+                return Err("the System process's token field is not a pointer with a zero count");
+            }
+            let body = field as *mut u8;
+            if !core::ptr::eq(object::type_of(body), &raw const object::TOKEN_TYPE) {
+                return Err("the System process's token is not a token object");
+            }
+            let token = of(body);
+            if token.user.sid != nk_se::token::LOCAL_SYSTEM || token.user.attributes != 0 {
+                return Err("the System token's user is not S-1-5-18");
+            }
+            if token.token_type != nk_se::token::TokenType::Primary
+                || token.authentication_id != nk_se::token::SYSTEM_LUID
+                || token.session_id != 0
+            {
+                return Err("the System token is not the system logon's primary token");
+            }
+            if token.token_id < 1000 || token.modified_id <= token.token_id {
+                return Err("the System token was not given ids of its own");
+            }
+            let before = references(body);
+            let referenced = process::reference_primary_token();
+            if referenced != body || references(body) != before + 1 {
+                return Err("referencing the primary token did not reference the System token");
+            }
+            object::dereference(referenced);
+        }
+        Ok(())
+    }
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

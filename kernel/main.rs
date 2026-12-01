@@ -6,7 +6,6 @@
 
 #![no_std]
 #![no_main]
-#![cfg_attr(not(feature = "selftest"), allow(dead_code, unused_imports))]
 
 extern crate alloc;
 
@@ -39,29 +38,11 @@ mod svc;
 mod test;
 #[cfg(not(feature = "selftest"))]
 mod test {
-    //! Minimal boot-abort and static slot shim when built without `selftest`.
+    //! Minimal boot-abort helper when built without `selftest`.
     use core::fmt;
 
     pub fn abort(stage: &str, why: fmt::Arguments<'_>) -> ! {
         crate::kd::bugcheck(format_args!("NK boot stage {stage} failed: {why}"))
-    }
-
-    pub struct Slot<T>(core::cell::UnsafeCell<core::mem::MaybeUninit<T>>);
-
-    // SAFETY: in `not(feature = "selftest")` builds, `ex/*` test statics still
-    // instantiate `Slot<T>` via `Slot::new()`, but no test runner calls `ptr()`
-    // or dereferences the inner `MaybeUninit<T>`, so there are no concurrent
-    // accesses.
-    unsafe impl<T> Sync for Slot<T> {}
-
-    impl<T> Slot<T> {
-        pub const fn new() -> Self {
-            Self(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()))
-        }
-
-        pub fn ptr(&self) -> *mut T {
-            self.0.get().cast()
-        }
     }
 }
 mod tm;

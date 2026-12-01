@@ -565,6 +565,7 @@ pub fn load_nonvolatile_vectors(context: &Context) {
     unsafe { nk_load_xmm6_to_15(context.FltSave.XmmRegisters[6..].as_ptr()) };
 }
 
+#[cfg(feature = "selftest")]
 /// Make `context`'s first argument register hold `value`, and move its
 /// stack pointer down by `drop` bytes.
 pub fn repair(c: &mut Context, value: u64, drop: u64) {

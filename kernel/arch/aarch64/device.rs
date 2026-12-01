@@ -14,6 +14,7 @@
 
 use super::gic;
 use crate::hal::platform;
+#[cfg(feature = "selftest")]
 use crate::mm;
 use nk_hal::arm::{SPI_BASE, bit_of, config_of, priority, route_to, spi_level};
 use nk_hal::interrupt::{Line, Polarity, Trigger};
@@ -160,6 +161,7 @@ impl InterruptVectors {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// A source of real interrupts for the self-tests: the console UART's
 /// transmit interrupt. A PL011 asks for service whenever its transmit
 /// queue has room and the interrupt is unmasked, so unmasking it is
@@ -176,15 +178,22 @@ pub struct TestSource {
 // SAFETY: the pointer names device registers; the service routine and
 // the test use them from different processors by volatile accesses of
 // whole registers.
+#[cfg(feature = "selftest")]
 unsafe impl Sync for TestSource {}
 // SAFETY: as above.
+#[cfg(feature = "selftest")]
 unsafe impl Send for TestSource {}
 
+#[cfg(feature = "selftest")]
 const UART_MASK: usize = 0x038;
+#[cfg(feature = "selftest")]
 const UART_MASKED_STATUS: usize = 0x040;
+#[cfg(feature = "selftest")]
 const UART_TRANSMIT: u32 = 1 << 5;
+#[cfg(feature = "selftest")]
 const UART_PAGE: usize = 0x1000;
 
+#[cfg(feature = "selftest")]
 impl TestSource {
     fn get(&self, offset: usize) -> u32 {
         // SAFETY: a register of the UART, mapped by `find`.
@@ -246,6 +255,7 @@ impl TestSource {
     }
 }
 
+#[cfg(feature = "selftest")]
 impl Drop for TestSource {
     fn drop(&mut self) {
         self.put(UART_MASK, self.was);

@@ -29,6 +29,7 @@ use nk_ntabi::status::{NTSTATUS, STATUS_INSUFFICIENT_RESOURCES};
 /// tests of what the memory manager does then.
 static FAIL_NEXT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "selftest")]
 /// Have the next paging request fail for want of an IRP.
 pub fn fail_next_allocation() {
     FAIL_NEXT.store(true, Ordering::Release);

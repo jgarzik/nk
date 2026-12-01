@@ -1502,6 +1502,7 @@ pub fn module_named(name: &str) -> Option<Module> {
     MODULES.lock().named(name.as_bytes())
 }
 
+#[cfg(feature = "selftest")]
 /// Resolve an exported symbol by name from a loaded driver/library image
 /// (following forwarders to already-loaded modules or the kernel).
 pub fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
@@ -1656,107 +1657,114 @@ pub unsafe extern "C" fn MmUnlockPagableImageSection(_image_section_handle: *mut
 
 // ---- tests --------------------------------------------------------------
 
-/// A place among a library's importers, held by a test as a second
-/// importer would hold it: taken with the library loaded if it was not,
-/// given up when dropped.
-pub struct TestImporter(Vec<u64>);
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-impl TestImporter {
-    /// Import from the library called `name`, as an image whose import
-    /// table names it would.
-    pub fn of(name: &str) -> Result<Self, LoadError> {
+    /// A place among a library's importers, held by a test as a second
+    /// importer would hold it: taken with the library loaded if it was not,
+    /// given up when dropped.
+    pub struct TestImporter(Vec<u64>);
+
+    impl TestImporter {
+        /// Import from the library called `name`, as an image whose import
+        /// table names it would.
+        pub fn of(name: &str) -> Result<Self, LoadError> {
+            serialised(|| {
+                let mut held = Vec::new();
+                let mut pending = Vec::new();
+                if let Err(err) = library(name.as_bytes(), 0, &mut held, &mut pending) {
+                    rollback_pending(pending);
+                    for &lib in &held {
+                        drop_importer(lib);
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = commit_pending(pending) {
+                    for &lib in &held {
+                        drop_importer(lib);
+                    }
+                    return Err(err);
+                }
+                Ok(Self(held))
+            })
+        }
+    }
+
+    impl Drop for TestImporter {
+        fn drop(&mut self) {
+            serialised(|| {
+                for &library in &self.0 {
+                    drop_importer(library);
+                }
+            });
+        }
+    }
+
+    /// Run `f` with a test's own image in the table of images: one that
+    /// exists only as `image`, laid out as in memory, standing there as
+    /// `name` at `base` for as long as `f` takes. `None` if the table has
+    /// no room.
+    ///
+    /// # Safety
+    /// `base` is the start of `image.len()` bytes of address space that are
+    /// nothing else's.
+    pub unsafe fn with_image_for_test<R>(
+        name: &str,
+        base: u64,
+        image: &[u8],
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let module = Module::new(
+            name.as_bytes(),
+            base,
+            image.len() as u64,
+            nk_pe::DataDir::default(),
+            image.as_ptr() as u64,
+        )?;
         serialised(|| {
+            MODULES.lock().insert(module).ok()?;
+            let result = f();
+            MODULES.lock().remove(base);
+            Some(result)
+        })
+    }
+
+    /// What an import of `symbol` from an image is bound to, for a test's
+    /// own image: one that exists only as `image`, the bytes of its export
+    /// directory `exports`, standing in the table of images as the library
+    /// `name` at `base` for as long as this takes.
+    ///
+    /// # Safety
+    /// `base` is the start of `image.len()` bytes of address space that are
+    /// nothing else's.
+    pub unsafe fn bind_for_test(
+        name: &str,
+        base: u64,
+        image: &[u8],
+        exports: nk_pe::DataDir,
+        symbols: &[Symbol<'_>],
+    ) -> Option<Vec<Option<u64>>> {
+        let mut module = Module::new(
+            name.as_bytes(),
+            base,
+            image.len() as u64,
+            nk_pe::DataDir::default(),
+            image.as_ptr() as u64,
+        )?;
+        module.exports = exports;
+        module.library = true;
+        serialised(|| {
+            MODULES.lock().insert(module).ok()?;
             let mut held = Vec::new();
-            let mut pending = Vec::new();
-            if let Err(err) = library(name.as_bytes(), 0, &mut held, &mut pending) {
-                rollback_pending(pending);
-                for &lib in &held {
-                    drop_importer(lib);
-                }
-                return Err(err);
-            }
-            if let Err(err) = commit_pending(pending) {
-                for &lib in &held {
-                    drop_importer(lib);
-                }
-                return Err(err);
-            }
-            Ok(Self(held))
+            let bound = symbols
+                .iter()
+                .map(|&symbol| export_address(&module, symbol, &mut held, 0))
+                .collect();
+            MODULES.lock().remove(base);
+            Some(bound)
         })
     }
 }
-
-impl Drop for TestImporter {
-    fn drop(&mut self) {
-        serialised(|| {
-            for &library in &self.0 {
-                drop_importer(library);
-            }
-        });
-    }
-}
-
-/// Run `f` with a test's own image in the table of images: one that
-/// exists only as `image`, laid out as in memory, standing there as
-/// `name` at `base` for as long as `f` takes. `None` if the table has
-/// no room.
-///
-/// # Safety
-/// `base` is the start of `image.len()` bytes of address space that are
-/// nothing else's.
-pub unsafe fn with_image_for_test<R>(
-    name: &str,
-    base: u64,
-    image: &[u8],
-    f: impl FnOnce() -> R,
-) -> Option<R> {
-    let module = Module::new(
-        name.as_bytes(),
-        base,
-        image.len() as u64,
-        nk_pe::DataDir::default(),
-        image.as_ptr() as u64,
-    )?;
-    serialised(|| {
-        MODULES.lock().insert(module).ok()?;
-        let result = f();
-        MODULES.lock().remove(base);
-        Some(result)
-    })
-}
-
-/// What an import of `symbol` from an image is bound to, for a test's
-/// own image: one that exists only as `image`, the bytes of its export
-/// directory `exports`, standing in the table of images as the library
-/// `name` at `base` for as long as this takes.
-///
-/// # Safety
-/// `base` is the start of `image.len()` bytes of address space that are
-/// nothing else's.
-pub unsafe fn bind_for_test(
-    name: &str,
-    base: u64,
-    image: &[u8],
-    exports: nk_pe::DataDir,
-    symbols: &[Symbol<'_>],
-) -> Option<Vec<Option<u64>>> {
-    let mut module = Module::new(
-        name.as_bytes(),
-        base,
-        image.len() as u64,
-        nk_pe::DataDir::default(),
-        image.as_ptr() as u64,
-    )?;
-    module.exports = exports;
-    module.library = true;
-    serialised(|| {
-        MODULES.lock().insert(module).ok()?;
-        let mut held = Vec::new();
-        let bound = symbols
-            .iter()
-            .map(|&symbol| export_address(&module, symbol, &mut held, 0))
-            .collect();
-        MODULES.lock().remove(base);
-        Some(bound)
-    })
-}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

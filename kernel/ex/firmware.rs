@@ -337,6 +337,7 @@ unsafe fn query_table_unwind(context: *mut c_void) {
     unsafe { object::dereference(context.cast()) };
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the routine and the driver object registered
 /// for `signature`.
 pub fn test_provider(signature: u32) -> Option<(usize, usize)> {

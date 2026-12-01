@@ -573,6 +573,7 @@ pub unsafe extern "C" fn IoCreateDriver(
     status
 }
 
+#[cfg(feature = "selftest")]
 /// Take a driver made by [`builtin`] away again. Its devices are gone:
 /// the caller deleted them.
 pub fn remove_builtin(object: *mut DRIVER_OBJECT) {
@@ -700,6 +701,7 @@ pub(super) fn unload(object: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// Exercise the `ready: false` initialization window used during `DriverEntry`
 /// for selftests: inserts a service-backed record with `ready: false`, runs
 /// `probe` (which can call `IoOpenDriverRegistryKey`), and tears it down.

@@ -525,150 +525,6 @@ pub extern "C" fn KeStallExecutionProcessor(micro_seconds: u32) {
     stall(u64::from(micro_seconds));
 }
 
-// ---- tests --------------------------------------------------------------
-
-fn shared(offset: usize) -> u64 {
-    // SAFETY: as in `publish`; reading as a driver's inlined code does.
-    unsafe {
-        (SHARED_DATA as *const u8)
-            .add(offset)
-            .cast::<u64>()
-            .read_unaligned()
-    }
-}
-
-/// The counter never runs backwards, and a stall lasts at least as long
-/// as asked by it. Returns the readings taken.
-pub fn monotonic_test() -> Result<u64, &'static str> {
-    let mut last = arch::counter();
-    let mut readings = 0;
-    let start = interrupt_time();
-    while interrupt_time() - start < 500_000 {
-        let now = arch::counter();
-        if now < last {
-            return Err("the time counter ran backwards");
-        }
-        last = now;
-        readings += 1;
-    }
-    let before = interrupt_time();
-    stall(2_000);
-    if interrupt_time() - before < 20_000 {
-        return Err("a 2 ms stall returned early");
-    }
-    Ok(readings)
-}
-
-/// The clock interrupt arrives at 64 Hz, give or take, and keeps the
-/// shared page within a tick or two of the counter. Returns the
-/// interrupts seen in a quarter of a second.
-pub fn tick_test() -> Result<u64, &'static str> {
-    let taken = arch::percpu().ticks();
-    let page_before = shared(SHARED_INTERRUPT_TIME);
-    stall(250_000);
-    let seen = arch::percpu().ticks() - taken;
-    // 16 expected. Wide bounds: an emulated machine delivers them late.
-    if !(8..=24).contains(&seen) {
-        return Err("the clock interrupt is not near 64 Hz");
-    }
-    let page = shared(SHARED_INTERRUPT_TIME);
-    let now = interrupt_time();
-    if page > now {
-        return Err("the shared page's interrupt time is ahead of the counter");
-    }
-    if now - page > 4 * TIME_INCREMENT {
-        return Err("the shared page's interrupt time is more than four ticks stale");
-    }
-    if page - page_before < 2_000_000 {
-        return Err("the shared page's interrupt time advanced less than 200 ms in 250 ms");
-    }
-    Ok(seen)
-}
-
-/// The three times in the shared page agree with one another, and the
-/// wall clock is later than 2020. Returns the tick count read.
-pub fn shared_page_test() -> Result<u64, &'static str> {
-    // Read between two ticks. The clock interrupt, on another
-    // processor, writes the three one after another, so a read may find
-    // some of them a tick ahead of the others, and reading one of them
-    // twice does not show it: three values that disagree are read
-    // again, a little later, and only ones that never agree are wrong.
-    let mut wrong = "could not read the shared page between ticks";
-    for _ in 0..8 {
-        let interrupt = shared(SHARED_INTERRUPT_TIME);
-        let system = shared(SHARED_SYSTEM_TIME);
-        let ticks = shared(SHARED_TICK_COUNT);
-        if interrupt != shared(SHARED_INTERRUPT_TIME) {
-            continue;
-        }
-        if ticks != ticks_in(interrupt) {
-            wrong = "the tick count is not the interrupt time in ticks";
-            stall(2_000);
-            continue;
-        }
-        if system - interrupt != BOOT_TIME.load(Ordering::Relaxed) {
-            wrong = "system time is not boot time plus interrupt time";
-            stall(2_000);
-            continue;
-        }
-        // 2020-01-01, in 100 ns units since 1601.
-        if system < 132_223_104_000_000_000 {
-            return Err("the wall clock is earlier than 2020: firmware gave no time");
-        }
-        // Check static KUSER_SHARED_DATA fields and XState save/restore.
-        let page = SHARED_DATA as *const u8;
-        // SAFETY: the shared data page is mapped for the life of the kernel.
-        let (major, build, qpc, cpus, cookie, cycles_per_yield) = unsafe {
-            (
-                page.add(SHARED_NT_MAJOR_VERSION)
-                    .cast::<u32>()
-                    .read_volatile(),
-                page.add(SHARED_NT_BUILD_NUMBER)
-                    .cast::<u32>()
-                    .read_volatile(),
-                page.add(SHARED_QPC_FREQUENCY).cast::<u64>().read_volatile(),
-                page.add(SHARED_ACTIVE_PROCESSOR_COUNT)
-                    .cast::<u32>()
-                    .read_volatile(),
-                page.add(SHARED_COOKIE).cast::<u32>().read_volatile(),
-                page.add(SHARED_CYCLES_PER_YIELD)
-                    .cast::<u16>()
-                    .read_volatile(),
-            )
-        };
-        if major != 10 || build != 19045 {
-            return Err("shared page OS version mismatch");
-        }
-        if cycles_per_yield == 0 {
-            return Err(
-                "shared page CyclesPerYield is zero (ntdll SRW/CV spin would divide by zero)",
-            );
-        }
-        if qpc != frequency() {
-            return Err("shared page QpcFrequency mismatch");
-        }
-        if cpus == 0 {
-            return Err("shared page ActiveProcessorCount is zero");
-        }
-        if cookie == 0 {
-            return Err("shared page Cookie is zero");
-        }
-        arch::xstate_self_test()?;
-        return Ok(ticks);
-    }
-    Err(wrong)
-}
-
-/// Two seconds by NK's clock, marked on the console for the test harness,
-/// which times the marks with the host's clock: an outside check that
-/// NK's second is a second.
-pub fn host_mark_test() -> Result<u64, &'static str> {
-    kprintln!("NK-CLOCK-MARK start");
-    stall(2_000_000);
-    kprintln!("NK-CLOCK-MARK end");
-    Ok(2)
-}
-
 /// [`RtlGetEnabledExtendedFeatures`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlgetenabledextendedfeatures):
 /// the components of `mask` the shared data page says are enabled, user
 /// and supervisor, as Windows' routine reads them there.
@@ -773,3 +629,154 @@ pub unsafe extern "C" fn KeRestoreExtendedProcessorState(xstate_save: *mut XSTAT
         (*xstate_save).XStateContext.Buffer = core::ptr::null_mut();
     }
 }
+
+// ---- tests --------------------------------------------------------------
+
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
+
+    fn shared(offset: usize) -> u64 {
+        // SAFETY: as in `publish`; reading as a driver's inlined code does.
+        unsafe {
+            (SHARED_DATA as *const u8)
+                .add(offset)
+                .cast::<u64>()
+                .read_unaligned()
+        }
+    }
+
+    /// The counter never runs backwards, and a stall lasts at least as long
+    /// as asked by it. Returns the readings taken.
+    pub fn monotonic_test() -> Result<u64, &'static str> {
+        let mut last = arch::counter();
+        let mut readings = 0;
+        let start = interrupt_time();
+        while interrupt_time() - start < 500_000 {
+            let now = arch::counter();
+            if now < last {
+                return Err("the time counter ran backwards");
+            }
+            last = now;
+            readings += 1;
+        }
+        let before = interrupt_time();
+        stall(2_000);
+        if interrupt_time() - before < 20_000 {
+            return Err("a 2 ms stall returned early");
+        }
+        Ok(readings)
+    }
+
+    /// The clock interrupt arrives at 64 Hz, give or take, and keeps the
+    /// shared page within a tick or two of the counter. Returns the
+    /// interrupts seen in a quarter of a second.
+    pub fn tick_test() -> Result<u64, &'static str> {
+        let taken = arch::percpu().ticks();
+        let page_before = shared(SHARED_INTERRUPT_TIME);
+        stall(250_000);
+        let seen = arch::percpu().ticks() - taken;
+        // 16 expected. Wide bounds: an emulated machine delivers them late.
+        if !(8..=24).contains(&seen) {
+            return Err("the clock interrupt is not near 64 Hz");
+        }
+        let page = shared(SHARED_INTERRUPT_TIME);
+        let now = interrupt_time();
+        if page > now {
+            return Err("the shared page's interrupt time is ahead of the counter");
+        }
+        if now - page > 4 * TIME_INCREMENT {
+            return Err("the shared page's interrupt time is more than four ticks stale");
+        }
+        if page - page_before < 2_000_000 {
+            return Err("the shared page's interrupt time advanced less than 200 ms in 250 ms");
+        }
+        Ok(seen)
+    }
+
+    /// The three times in the shared page agree with one another, and the
+    /// wall clock is later than 2020. Returns the tick count read.
+    pub fn shared_page_test() -> Result<u64, &'static str> {
+        // Read between two ticks. The clock interrupt, on another
+        // processor, writes the three one after another, so a read may find
+        // some of them a tick ahead of the others, and reading one of them
+        // twice does not show it: three values that disagree are read
+        // again, a little later, and only ones that never agree are wrong.
+        let mut wrong = "could not read the shared page between ticks";
+        for _ in 0..8 {
+            let interrupt = shared(SHARED_INTERRUPT_TIME);
+            let system = shared(SHARED_SYSTEM_TIME);
+            let ticks = shared(SHARED_TICK_COUNT);
+            if interrupt != shared(SHARED_INTERRUPT_TIME) {
+                continue;
+            }
+            if ticks != ticks_in(interrupt) {
+                wrong = "the tick count is not the interrupt time in ticks";
+                stall(2_000);
+                continue;
+            }
+            if system - interrupt != BOOT_TIME.load(Ordering::Relaxed) {
+                wrong = "system time is not boot time plus interrupt time";
+                stall(2_000);
+                continue;
+            }
+            // 2020-01-01, in 100 ns units since 1601.
+            if system < 132_223_104_000_000_000 {
+                return Err("the wall clock is earlier than 2020: firmware gave no time");
+            }
+            // Check static KUSER_SHARED_DATA fields and XState save/restore.
+            let page = SHARED_DATA as *const u8;
+            // SAFETY: the shared data page is mapped for the life of the kernel.
+            let (major, build, qpc, cpus, cookie, cycles_per_yield) = unsafe {
+                (
+                    page.add(SHARED_NT_MAJOR_VERSION)
+                        .cast::<u32>()
+                        .read_volatile(),
+                    page.add(SHARED_NT_BUILD_NUMBER)
+                        .cast::<u32>()
+                        .read_volatile(),
+                    page.add(SHARED_QPC_FREQUENCY).cast::<u64>().read_volatile(),
+                    page.add(SHARED_ACTIVE_PROCESSOR_COUNT)
+                        .cast::<u32>()
+                        .read_volatile(),
+                    page.add(SHARED_COOKIE).cast::<u32>().read_volatile(),
+                    page.add(SHARED_CYCLES_PER_YIELD)
+                        .cast::<u16>()
+                        .read_volatile(),
+                )
+            };
+            if major != 10 || build != 19045 {
+                return Err("shared page OS version mismatch");
+            }
+            if cycles_per_yield == 0 {
+                return Err(
+                    "shared page CyclesPerYield is zero (ntdll SRW/CV spin would divide by zero)",
+                );
+            }
+            if qpc != frequency() {
+                return Err("shared page QpcFrequency mismatch");
+            }
+            if cpus == 0 {
+                return Err("shared page ActiveProcessorCount is zero");
+            }
+            if cookie == 0 {
+                return Err("shared page Cookie is zero");
+            }
+            arch::xstate_self_test()?;
+            return Ok(ticks);
+        }
+        Err(wrong)
+    }
+
+    /// Two seconds by NK's clock, marked on the console for the test harness,
+    /// which times the marks with the host's clock: an outside check that
+    /// NK's second is a second.
+    pub fn host_mark_test() -> Result<u64, &'static str> {
+        kprintln!("NK-CLOCK-MARK start");
+        stall(2_000_000);
+        kprintln!("NK-CLOCK-MARK end");
+        Ok(2)
+    }
+}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

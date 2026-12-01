@@ -39,6 +39,7 @@ pub extern "C" fn NtInitiatePowerAction(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests.
 pub fn test() -> Result<(), &'static str> {
     // What `acpi.sys` passes, but for one value out of range each.

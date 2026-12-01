@@ -45,6 +45,7 @@ const TAG: u32 = u32::from_le_bytes(*b"ObSc");
 
 static STORE: SpinLock<Store> = SpinLock::new(Rank::Descriptors, Store::new());
 
+#[cfg(feature = "selftest")]
 /// Descriptors stored.
 pub fn stored() -> usize {
     STORE.lock().len()
@@ -332,244 +333,252 @@ pub unsafe extern "C" fn ObReleaseObjectSecurity(
 
 // ---- tests --------------------------------------------------------------
 
-/// The object's descriptor, looked at and let go of again.
-///
-/// # Safety
-/// As [`reference`].
-unsafe fn reference_and_release(body: *mut u8) -> *mut u8 {
-    // SAFETY: per the contract.
-    unsafe {
-        let descriptor = reference(body);
-        if !descriptor.is_null() {
-            release(descriptor);
-        }
-        descriptor
-    }
-}
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-/// A self-relative descriptor that names `owner` and nothing else.
-fn owned_by(owner: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
-    let parts = nk_se::Parts {
-        control: 0,
-        owner: Some(owner),
-        group: None,
-        sacl: None,
-        dacl: None,
-    };
-    let mut bytes = alloc::vec![0u8; parts.relative_length()];
-    parts
-        .write_relative(&mut bytes)
-        .map(|_| bytes)
-        .map_err(|_| "a descriptor could not be built")
-}
-
-/// Log a descriptor as a driver does; the stored copy, or null.
-fn logged(descriptor: &[u8], bias: u32) -> *mut u8 {
-    let mut stored = core::ptr::dangling_mut::<c_void>();
-    // SAFETY: a self-relative descriptor and a local for the result.
-    let status =
-        unsafe { ObLogSecurityDescriptor(descriptor.as_ptr().cast(), &raw mut stored, bias) };
-    if status == STATUS_SUCCESS {
-        stored.cast()
-    } else {
-        core::ptr::null_mut()
-    }
-}
-
-/// The store as a file system uses it: the same bytes, wherever they
-/// are, give one stored copy, counted; other bytes another; the copy
-/// goes with its last reference and not before. Returns the
-/// descriptors logged.
-pub fn store_test() -> Result<u32, &'static str> {
-    let first = owned_by(&nk_se::token::LOCAL_SYSTEM)?;
-    let elsewhere = first.clone();
-    let second = owned_by(&nk_se::token::ADMINISTRATORS)?;
-    let (blocks, entries) = (pool::usage().blocks, stored());
-    let one = logged(&first, 1);
-    if one.is_null() {
-        return Err("no memory for a descriptor");
-    }
-    // SAFETY: stored descriptors this test holds references to, read
-    // while it does.
-    unsafe {
-        let bytes = |at: *mut u8, len: usize| core::slice::from_raw_parts(at, len);
-        if one == first.as_ptr().cast_mut()
-            || bytes(one, first.len()) != &first[..]
-            || one as usize & 0xF != 0
-        {
-            release(one);
-            return Err("logging did not give back an aligned copy of the descriptor");
-        }
-        // Three more references in one go, from other memory.
-        let (again, other) = (logged(&elsewhere, 3), logged(&second, 1));
-        let same = again == one && other != one && !other.is_null();
-        if !same {
-            // Each pointer is let go of as often as it was handed out.
-            for (stored, count) in [(one, 1), (again, 3), (other, 1)] {
-                if !stored.is_null() {
-                    ObDereferenceSecurityDescriptor(stored.cast(), count);
-                }
+    /// The object's descriptor, looked at and let go of again.
+    ///
+    /// # Safety
+    /// As [`reference`].
+    unsafe fn reference_and_release(body: *mut u8) -> *mut u8 {
+        // SAFETY: per the contract.
+        unsafe {
+            let descriptor = reference(body);
+            if !descriptor.is_null() {
+                release(descriptor);
             }
-            return Err("the same bytes did not give the same stored copy, or other bytes did");
-        }
-        let counted = (stored() == entries + 2, pool::usage().blocks == blocks + 2);
-        // Five references to the first now: two more taken, six given
-        // up, and it is still there for the seventh.
-        ObReferenceSecurityDescriptor(one.cast(), 2);
-        ObDereferenceSecurityDescriptor(one.cast(), 2);
-        ObDereferenceSecurityDescriptor(one.cast(), 3);
-        let kept = stored() == entries + 2 && bytes(one, first.len()) == &first[..];
-        ObDereferenceSecurityDescriptor(one.cast(), 1);
-        let gone = stored() == entries + 1;
-        // Stored afresh once it has gone.
-        let anew = logged(&first, 1);
-        let fresh = stored() == entries + 2;
-        if !anew.is_null() {
-            ObDereferenceSecurityDescriptor(anew.cast(), 1);
-        }
-        ObDereferenceSecurityDescriptor(other.cast(), 1);
-        if counted != (true, true) {
-            return Err("two distinct descriptors are not two entries in two blocks");
-        }
-        if !kept {
-            return Err("a descriptor left the store while references remained");
-        }
-        if !gone || !fresh {
-            return Err("a descriptor did not leave the store with its last reference");
+            descriptor
         }
     }
-    if stored() != entries || pool::usage().blocks != blocks {
-        return Err("the store kept a descriptor nothing refers to");
-    }
-    Ok(4)
-}
 
-static LOG_WRONG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static LOG_BYTES: core::sync::atomic::AtomicPtr<alloc::vec::Vec<u8>> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    /// A self-relative descriptor that names `owner` and nothing else.
+    fn owned_by(owner: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
+        let parts = nk_se::Parts {
+            control: 0,
+            owner: Some(owner),
+            group: None,
+            sacl: None,
+            dacl: None,
+        };
+        let mut bytes = alloc::vec![0u8; parts.relative_length()];
+        parts
+            .write_relative(&mut bytes)
+            .map(|_| bytes)
+            .map_err(|_| "a descriptor could not be built")
+    }
 
-/// Threads on every processor log and let go of the same descriptor at
-/// once: while any holds it they all hold one copy, and it is gone
-/// when the last lets go. Returns the descriptors logged.
-pub fn store_smp_test() -> Result<u32, &'static str> {
-    use crate::ke::thread;
-    const ROUNDS: u32 = 2000;
-    fn body(_: usize) {
-        // SAFETY: the test keeps the bytes until every thread has
-        // ended.
-        let bytes = unsafe { &*LOG_BYTES.load(Ordering::Acquire) };
-        for _ in 0..ROUNDS {
-            let stored = logged(bytes, 2);
-            if stored.is_null() {
-                LOG_WRONG.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            // SAFETY: a stored descriptor this thread holds two
-            // references to, read while it does.
-            unsafe {
-                if core::slice::from_raw_parts(stored, bytes.len()) != &bytes[..] {
-                    LOG_WRONG.fetch_add(1, Ordering::Relaxed);
-                }
-                ObDereferenceSecurityDescriptor(stored.cast(), 1);
-                ObDereferenceSecurityDescriptor(stored.cast(), 1);
-            }
+    /// Log a descriptor as a driver does; the stored copy, or null.
+    fn logged(descriptor: &[u8], bias: u32) -> *mut u8 {
+        let mut stored = core::ptr::dangling_mut::<c_void>();
+        // SAFETY: a self-relative descriptor and a local for the result.
+        let status =
+            unsafe { ObLogSecurityDescriptor(descriptor.as_ptr().cast(), &raw mut stored, bias) };
+        if status == STATUS_SUCCESS {
+            stored.cast()
+        } else {
+            core::ptr::null_mut()
         }
     }
-    let mut bytes = owned_by(&nk_se::token::LOCAL_SYSTEM)?;
-    let (blocks, entries, threads_before) = (pool::usage().blocks, stored(), thread::count());
-    LOG_BYTES.store(&raw mut bytes, Ordering::Release);
-    LOG_WRONG.store(0, Ordering::Relaxed);
-    let processors = crate::ke::smp::online_count();
-    let threads = processors.max(2);
-    // The threads read `bytes`: whether or not all of them could be
-    // made, those that were have ended before it goes.
-    let made = (0..threads).try_for_each(|n| {
-        thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors)).map(|_| ())
-    });
-    thread::settle(threads_before);
-    LOG_BYTES.store(core::ptr::null_mut(), Ordering::Release);
-    made?;
-    if LOG_WRONG.load(Ordering::Relaxed) != 0 {
-        return Err("a logged descriptor was not a copy of what was logged");
-    }
-    if stored() != entries || pool::usage().blocks != blocks {
-        return Err("descriptors logged on several processors were left in the store");
-    }
-    Ok(threads as u32 * ROUNDS)
-}
 
-/// An object carries a descriptor in its header as a binary would find
-/// it; a reader's reference outlives a replacement; the object's going
-/// frees what it carried; and objects with equal descriptors share one
-/// stored copy.
-pub fn self_test() -> Result<(), &'static str> {
-    use nk_ntabi::ob::{OBJECT_BODY, OBJECT_HEADER};
-    let first = owned_by(&nk_se::token::LOCAL_SYSTEM)?;
-    let second = owned_by(&nk_se::token::ADMINISTRATORS)?;
-    let before = pool::usage().blocks;
-    let body = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
-        .ok_or("no memory")?;
-    // SAFETY: a live object this test holds the only reference to; the
-    // descriptors are read while referenced.
-    let verdict = unsafe {
-        (|| {
-            let field = || {
-                let header = body.sub(OBJECT_BODY).cast::<OBJECT_HEADER>();
-                (&raw const (*header).SecurityDescriptor)
-                    .read()
-                    .cast::<u8>()
-            };
+    /// The store as a file system uses it: the same bytes, wherever they
+    /// are, give one stored copy, counted; other bytes another; the copy
+    /// goes with its last reference and not before. Returns the
+    /// descriptors logged.
+    pub fn store_test() -> Result<u32, &'static str> {
+        let first = owned_by(&nk_se::token::LOCAL_SYSTEM)?;
+        let elsewhere = first.clone();
+        let second = owned_by(&nk_se::token::ADMINISTRATORS)?;
+        let (blocks, entries) = (pool::usage().blocks, stored());
+        let one = logged(&first, 1);
+        if one.is_null() {
+            return Err("no memory for a descriptor");
+        }
+        // SAFETY: stored descriptors this test holds references to, read
+        // while it does.
+        unsafe {
             let bytes = |at: *mut u8, len: usize| core::slice::from_raw_parts(at, len);
-            if !field().is_null() || !reference(body).is_null() {
-                return Err("a new object already has a security descriptor");
+            if one == first.as_ptr().cast_mut()
+                || bytes(one, first.len()) != &first[..]
+                || one as usize & 0xF != 0
+            {
+                release(one);
+                return Err("logging did not give back an aligned copy of the descriptor");
             }
-            if !set(body, &first) {
-                return Err("no memory for a descriptor");
+            // Three more references in one go, from other memory.
+            let (again, other) = (logged(&elsewhere, 3), logged(&second, 1));
+            let same = again == one && other != one && !other.is_null();
+            if !same {
+                // Each pointer is let go of as often as it was handed out.
+                for (stored, count) in [(one, 1), (again, 3), (other, 1)] {
+                    if !stored.is_null() {
+                        ObDereferenceSecurityDescriptor(stored.cast(), count);
+                    }
+                }
+                return Err("the same bytes did not give the same stored copy, or other bytes did");
             }
-            let held = reference(body);
-            if held.is_null() || held != field() || held as usize & 0xF != 0 {
-                return Err("the header does not point at the descriptor, count bits clear");
+            let counted = (stored() == entries + 2, pool::usage().blocks == blocks + 2);
+            // Five references to the first now: two more taken, six given
+            // up, and it is still there for the seventh.
+            ObReferenceSecurityDescriptor(one.cast(), 2);
+            ObDereferenceSecurityDescriptor(one.cast(), 2);
+            ObDereferenceSecurityDescriptor(one.cast(), 3);
+            let kept = stored() == entries + 2 && bytes(one, first.len()) == &first[..];
+            ObDereferenceSecurityDescriptor(one.cast(), 1);
+            let gone = stored() == entries + 1;
+            // Stored afresh once it has gone.
+            let anew = logged(&first, 1);
+            let fresh = stored() == entries + 2;
+            if !anew.is_null() {
+                ObDereferenceSecurityDescriptor(anew.cast(), 1);
             }
-            if bytes(held, first.len()) != &first[..] || pool::usage().blocks != before + 2 {
-                return Err("the object's descriptor is not a copy in one block of its own");
+            ObDereferenceSecurityDescriptor(other.cast(), 1);
+            if counted != (true, true) {
+                return Err("two distinct descriptors are not two entries in two blocks");
             }
-            // Replaced while a reader holds the old one.
-            if !set(body, &second) {
-                release(held);
-                return Err("no memory for a descriptor");
-            }
-            let now = reference(body);
-            let kept = bytes(held, first.len()) == &first[..] && pool::usage().blocks == before + 3;
-            let replaced = now != held && bytes(now, second.len()) == &second[..];
-            release(now);
-            release(held);
             if !kept {
-                return Err("a descriptor was freed while a reader held it");
+                return Err("a descriptor left the store while references remained");
             }
-            if !replaced || pool::usage().blocks != before + 2 {
-                return Err("replacing a descriptor did not leave the new one alone");
+            if !gone || !fresh {
+                return Err("a descriptor did not leave the store with its last reference");
             }
-            // A second object with the same descriptor shares the copy.
-            let twin = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
-                .ok_or("no memory")?;
-            let shared = set(twin, &second) && {
-                let theirs = reference(twin);
-                let same = theirs == field() && pool::usage().blocks == before + 3;
-                release(theirs);
-                same
-            };
-            object::dereference(twin);
-            if !shared || reference_and_release(body) != field() {
-                return Err("two objects with one descriptor do not share its stored copy");
-            }
-            Ok(())
-        })()
-    };
-    // SAFETY: the creating reference.
-    unsafe { object::dereference(body) };
-    verdict?;
-    if pool::usage().blocks != before {
-        return Err("an object's descriptor outlived the object");
+        }
+        if stored() != entries || pool::usage().blocks != blocks {
+            return Err("the store kept a descriptor nothing refers to");
+        }
+        Ok(4)
     }
-    Ok(())
+
+    static LOG_WRONG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static LOG_BYTES: core::sync::atomic::AtomicPtr<alloc::vec::Vec<u8>> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+    /// Threads on every processor log and let go of the same descriptor at
+    /// once: while any holds it they all hold one copy, and it is gone
+    /// when the last lets go. Returns the descriptors logged.
+    pub fn store_smp_test() -> Result<u32, &'static str> {
+        use crate::ke::thread;
+        const ROUNDS: u32 = 2000;
+        fn body(_: usize) {
+            // SAFETY: the test keeps the bytes until every thread has
+            // ended.
+            let bytes = unsafe { &*LOG_BYTES.load(Ordering::Acquire) };
+            for _ in 0..ROUNDS {
+                let stored = logged(bytes, 2);
+                if stored.is_null() {
+                    LOG_WRONG.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                // SAFETY: a stored descriptor this thread holds two
+                // references to, read while it does.
+                unsafe {
+                    if core::slice::from_raw_parts(stored, bytes.len()) != &bytes[..] {
+                        LOG_WRONG.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ObDereferenceSecurityDescriptor(stored.cast(), 1);
+                    ObDereferenceSecurityDescriptor(stored.cast(), 1);
+                }
+            }
+        }
+        let mut bytes = owned_by(&nk_se::token::LOCAL_SYSTEM)?;
+        let (blocks, entries, threads_before) = (pool::usage().blocks, stored(), thread::count());
+        LOG_BYTES.store(&raw mut bytes, Ordering::Release);
+        LOG_WRONG.store(0, Ordering::Relaxed);
+        let processors = crate::ke::smp::online_count();
+        let threads = processors.max(2);
+        // The threads read `bytes`: whether or not all of them could be
+        // made, those that were have ended before it goes.
+        let made = (0..threads).try_for_each(|n| {
+            thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors)).map(|_| ())
+        });
+        thread::settle(threads_before);
+        LOG_BYTES.store(core::ptr::null_mut(), Ordering::Release);
+        made?;
+        if LOG_WRONG.load(Ordering::Relaxed) != 0 {
+            return Err("a logged descriptor was not a copy of what was logged");
+        }
+        if stored() != entries || pool::usage().blocks != blocks {
+            return Err("descriptors logged on several processors were left in the store");
+        }
+        Ok(threads as u32 * ROUNDS)
+    }
+
+    /// An object carries a descriptor in its header as a binary would find
+    /// it; a reader's reference outlives a replacement; the object's going
+    /// frees what it carried; and objects with equal descriptors share one
+    /// stored copy.
+    pub fn self_test() -> Result<(), &'static str> {
+        use nk_ntabi::ob::{OBJECT_BODY, OBJECT_HEADER};
+        let first = owned_by(&nk_se::token::LOCAL_SYSTEM)?;
+        let second = owned_by(&nk_se::token::ADMINISTRATORS)?;
+        let before = pool::usage().blocks;
+        let body = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
+            .ok_or("no memory")?;
+        // SAFETY: a live object this test holds the only reference to; the
+        // descriptors are read while referenced.
+        let verdict = unsafe {
+            (|| {
+                let field = || {
+                    let header = body.sub(OBJECT_BODY).cast::<OBJECT_HEADER>();
+                    (&raw const (*header).SecurityDescriptor)
+                        .read()
+                        .cast::<u8>()
+                };
+                let bytes = |at: *mut u8, len: usize| core::slice::from_raw_parts(at, len);
+                if !field().is_null() || !reference(body).is_null() {
+                    return Err("a new object already has a security descriptor");
+                }
+                if !set(body, &first) {
+                    return Err("no memory for a descriptor");
+                }
+                let held = reference(body);
+                if held.is_null() || held != field() || held as usize & 0xF != 0 {
+                    return Err("the header does not point at the descriptor, count bits clear");
+                }
+                if bytes(held, first.len()) != &first[..] || pool::usage().blocks != before + 2 {
+                    return Err("the object's descriptor is not a copy in one block of its own");
+                }
+                // Replaced while a reader holds the old one.
+                if !set(body, &second) {
+                    release(held);
+                    return Err("no memory for a descriptor");
+                }
+                let now = reference(body);
+                let kept =
+                    bytes(held, first.len()) == &first[..] && pool::usage().blocks == before + 3;
+                let replaced = now != held && bytes(now, second.len()) == &second[..];
+                release(now);
+                release(held);
+                if !kept {
+                    return Err("a descriptor was freed while a reader held it");
+                }
+                if !replaced || pool::usage().blocks != before + 2 {
+                    return Err("replacing a descriptor did not leave the new one alone");
+                }
+                // A second object with the same descriptor shares the copy.
+                let twin = object::create(&object::EVENT_TYPE, size_of::<nk_ntabi::ke::KEVENT>())
+                    .ok_or("no memory")?;
+                let shared = set(twin, &second) && {
+                    let theirs = reference(twin);
+                    let same = theirs == field() && pool::usage().blocks == before + 3;
+                    release(theirs);
+                    same
+                };
+                object::dereference(twin);
+                if !shared || reference_and_release(body) != field() {
+                    return Err("two objects with one descriptor do not share its stored copy");
+                }
+                Ok(())
+            })()
+        };
+        // SAFETY: the creating reference.
+        unsafe { object::dereference(body) };
+        verdict?;
+        if pool::usage().blocks != before {
+            return Err("an object's descriptor outlived the object");
+        }
+        Ok(())
+    }
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

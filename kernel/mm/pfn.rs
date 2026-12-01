@@ -235,6 +235,7 @@ pub fn is_pinned(pfn: u64) -> bool {
     pfn < db.len() && db.is_pinned(pfn)
 }
 
+#[cfg(feature = "selftest")]
 /// The state of the frame at physical address `pa`: where it is, and
 /// its reference and share counts.
 pub fn state(pa: u64) -> (Location, u16, u32) {
@@ -243,6 +244,7 @@ pub fn state(pa: u64) -> (Location, u16, u32) {
     (e.location(), e.ref_count, e.share_count)
 }
 
+#[cfg(feature = "selftest")]
 /// Check the database's invariants (`PfnDb::check`).
 pub fn check() -> Result<(), &'static str> {
     let mut guard = lock();

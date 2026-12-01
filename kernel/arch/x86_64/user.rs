@@ -787,6 +787,7 @@ pub unsafe extern "C" fn NtRaiseException(
 /// `process::create_minimal` kernel self-tests that have no mapped `ntdll.dll`.
 static TEST_CALLBACK_DISPATCHER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "selftest")]
 /// Set or clear the fallback callback dispatcher VA for minimal self-test processes.
 pub fn set_test_callback_dispatcher(va: u64) {
     TEST_CALLBACK_DISPATCHER.store(va, Ordering::Release);
@@ -1273,6 +1274,7 @@ static OBSERVER_RIP: AtomicU64 = AtomicU64::new(0);
 static OBSERVER_INFO0: AtomicU64 = AtomicU64::new(0);
 static OBSERVER_INFO1: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "selftest")]
 /// Arm or disarm the Ring 3 exception observer used by `user.stub`.
 pub fn set_exception_observer(armed: bool) {
     if armed {
@@ -1284,6 +1286,7 @@ pub fn set_exception_observer(armed: bool) {
     OBSERVER_ARMED.store(armed, Ordering::Release);
 }
 
+#[cfg(feature = "selftest")]
 /// Last user-mode exception recorded while the observer was armed:
 /// `(code, rip, info0, info1)`.
 pub fn observed_exception() -> (u32, u64, u64, u64) {

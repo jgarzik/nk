@@ -84,7 +84,7 @@ boot-fast: build build-os fixtures
 boot-gate: build build-os fixtures
 	@tools/boot_test.py --gate batch
 
-boot-arm: build-arm build-os-arm fixtures-arm
+boot-arm: build-arm fixtures-arm
 	@tools/boot_test.py --gate arm
 
 boot-full: build build-arm build-os build-os-arm fixtures
@@ -121,9 +121,11 @@ test-arm: fixtures-arm
 clippy:
 	$(CARGO) clippy --all-targets -- -D warnings
 	$(CARGO) clippy --release --target $(X86) $(KERNEL_CRATES) $(USER_CRATES) -- -D warnings
+	$(CARGO) clippy --release --target $(X86) -p nkkrnl --no-default-features -- -D warnings
 
 clippy-arm:
 	$(CARGO) clippy --release --target $(ARM) $(KERNEL_CRATES) -- -D warnings
+	$(CARGO) clippy --release --target $(ARM) -p nkkrnl --no-default-features -- -D warnings
 
 fmt:
 	$(CARGO) fmt --all
@@ -146,8 +148,9 @@ ledger-check: fixtures
 
 # The code of the kernel image that has no unwind entry is prebuilt
 # library code, a leaf, or a symbol listed in tools/unwind/.
-unwind-check: build
+unwind-check: build build-os
 	@tools/unwind_coverage.py x86_64
+	@tools/unwind_coverage.py --os x86_64
 
 unwind-check-arm: build-arm
 	@tools/unwind_coverage.py aarch64

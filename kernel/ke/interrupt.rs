@@ -32,11 +32,13 @@ pub fn register(vector: u32, level: u8, handler: Handler) {
     arch::interrupt_enable(vector, level);
 }
 
+#[cfg(feature = "selftest")]
 /// Stop handling `vector`. An interrupt on it afterwards is a stray.
 pub fn unregister(vector: u32) {
     HANDLERS[vector as usize].store(core::ptr::null_mut(), Ordering::Release);
 }
 
+#[cfg(feature = "selftest")]
 /// How many interrupts have arrived on vectors without a handler.
 pub fn strays() -> u32 {
     STRAY.load(Ordering::Relaxed)
@@ -97,122 +99,129 @@ pub fn dispatch(vector: u32, level: u8, eoi: impl FnOnce()) {
 
 // ---- tests --------------------------------------------------------------
 
-static COUNT: AtomicU32 = AtomicU32::new(0);
-/// IRQL seen by the last handler run.
-static SEEN_IRQL: AtomicU32 = AtomicU32::new(u32::MAX);
-/// Order of events in the nesting tests, four bits each.
-static TRACE: AtomicU32 = AtomicU32::new(0);
-/// What the handler on the low vector should do besides counting.
-static LOW_FIRES_HIGH: AtomicU32 = AtomicU32::new(0);
-static HIGH_FIRES_LOW: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-fn trace(event: u32) {
-    let _ = TRACE.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-        Some(t << 4 | event)
-    });
-}
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    /// IRQL seen by the last handler run.
+    static SEEN_IRQL: AtomicU32 = AtomicU32::new(u32::MAX);
+    /// Order of events in the nesting tests, four bits each.
+    static TRACE: AtomicU32 = AtomicU32::new(0);
+    /// What the handler on the low vector should do besides counting.
+    static LOW_FIRES_HIGH: AtomicU32 = AtomicU32::new(0);
+    static HIGH_FIRES_LOW: AtomicU32 = AtomicU32::new(0);
 
-fn low_handler(_: u32) {
-    SEEN_IRQL.store(u32::from(irql::current()), Ordering::Relaxed);
-    trace(1);
-    if LOW_FIRES_HIGH.swap(0, Ordering::Relaxed) != 0 {
-        arch::self_interrupt(arch::TEST_HIGH.0);
-        settle();
+    fn trace(event: u32) {
+        let _ = TRACE.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+            Some(t << 4 | event)
+        });
     }
-    trace(2);
-    COUNT.fetch_add(1, Ordering::Relaxed);
-}
 
-fn high_handler(_: u32) {
-    trace(3);
-    if HIGH_FIRES_LOW.swap(0, Ordering::Relaxed) != 0 {
-        arch::self_interrupt(arch::TEST_LOW.0);
-        settle();
+    fn low_handler(_: u32) {
+        SEEN_IRQL.store(u32::from(irql::current()), Ordering::Relaxed);
+        trace(1);
+        if LOW_FIRES_HIGH.swap(0, Ordering::Relaxed) != 0 {
+            arch::self_interrupt(arch::TEST_HIGH.0);
+            settle();
+        }
+        trace(2);
+        COUNT.fetch_add(1, Ordering::Relaxed);
     }
-    trace(4);
-}
 
-/// Give an interrupt this processor sent itself time to arrive, if it is
-/// going to: delivery may lag the request by a few instructions.
-fn settle() {
-    for _ in 0..20_000 {
-        core::hint::spin_loop();
+    fn high_handler(_: u32) {
+        trace(3);
+        if HIGH_FIRES_LOW.swap(0, Ordering::Relaxed) != 0 {
+            arch::self_interrupt(arch::TEST_LOW.0);
+            settle();
+        }
+        trace(4);
+    }
+
+    /// Give an interrupt this processor sent itself time to arrive, if it is
+    /// going to: delivery may lag the request by a few instructions.
+    fn settle() {
+        for _ in 0..20_000 {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Interrupts arrive once, at their IRQL, are held off while the IRQL is
+    /// at or above theirs, nest by priority, and a stray one is survived.
+    pub fn self_test() -> Result<(), &'static str> {
+        let (low, low_level) = arch::TEST_LOW;
+        let (high, high_level) = arch::TEST_HIGH;
+        let (stray, stray_level) = arch::TEST_STRAY;
+        register(low, low_level, low_handler);
+        register(high, high_level, high_handler);
+        let check = || {
+            // Delivered once, at its level, and the level comes back down.
+            COUNT.store(0, Ordering::Relaxed);
+            arch::self_interrupt(low);
+            settle();
+            if COUNT.load(Ordering::Relaxed) != 1 {
+                return Err("a self-interrupt did not arrive exactly once");
+            }
+            if SEEN_IRQL.load(Ordering::Relaxed) != u32::from(low_level) {
+                return Err("the handler did not run at its vector's IRQL");
+            }
+            if irql::current() != irql::PASSIVE_LEVEL {
+                return Err("the IRQL did not return to PASSIVE_LEVEL after the interrupt");
+            }
+            // A second one arrives too: the controller was told the first
+            // had finished.
+            arch::self_interrupt(low);
+            settle();
+            if COUNT.load(Ordering::Relaxed) != 2 {
+                return Err("a second interrupt on the same vector did not arrive");
+            }
+
+            // Held off while the IRQL is at its level, delivered on lowering.
+            let old = irql::raise(low_level);
+            arch::self_interrupt(low);
+            settle();
+            let early = COUNT.load(Ordering::Relaxed);
+            irql::lower(old);
+            settle();
+            if early != 2 {
+                return Err("an interrupt arrived while the IRQL was at its level");
+            }
+            if COUNT.load(Ordering::Relaxed) != 3 {
+                return Err("an interrupt held off by the IRQL was lost");
+            }
+
+            // A more urgent interrupt preempts a handler...
+            TRACE.store(0, Ordering::Relaxed);
+            LOW_FIRES_HIGH.store(1, Ordering::Relaxed);
+            arch::self_interrupt(low);
+            settle();
+            if TRACE.load(Ordering::Relaxed) != 0x1342 {
+                return Err("a higher-priority interrupt did not preempt a handler");
+            }
+            // ...and a less urgent one waits for it to finish.
+            TRACE.store(0, Ordering::Relaxed);
+            HIGH_FIRES_LOW.store(1, Ordering::Relaxed);
+            arch::self_interrupt(high);
+            settle();
+            if TRACE.load(Ordering::Relaxed) != 0x3412 {
+                return Err("a lower-priority interrupt did not wait for a handler to finish");
+            }
+
+            // An interrupt nobody handles is counted and survived.
+            let before = strays();
+            arch::interrupt_enable(stray, stray_level);
+            arch::self_interrupt(stray);
+            settle();
+            if strays() != before + 1 {
+                return Err("a stray interrupt was not counted once");
+            }
+            Ok(())
+        };
+        let verdict = check();
+        unregister(low);
+        unregister(high);
+        verdict
     }
 }
-
-/// Interrupts arrive once, at their IRQL, are held off while the IRQL is
-/// at or above theirs, nest by priority, and a stray one is survived.
-pub fn self_test() -> Result<(), &'static str> {
-    let (low, low_level) = arch::TEST_LOW;
-    let (high, high_level) = arch::TEST_HIGH;
-    let (stray, stray_level) = arch::TEST_STRAY;
-    register(low, low_level, low_handler);
-    register(high, high_level, high_handler);
-    let check = || {
-        // Delivered once, at its level, and the level comes back down.
-        COUNT.store(0, Ordering::Relaxed);
-        arch::self_interrupt(low);
-        settle();
-        if COUNT.load(Ordering::Relaxed) != 1 {
-            return Err("a self-interrupt did not arrive exactly once");
-        }
-        if SEEN_IRQL.load(Ordering::Relaxed) != u32::from(low_level) {
-            return Err("the handler did not run at its vector's IRQL");
-        }
-        if irql::current() != irql::PASSIVE_LEVEL {
-            return Err("the IRQL did not return to PASSIVE_LEVEL after the interrupt");
-        }
-        // A second one arrives too: the controller was told the first
-        // had finished.
-        arch::self_interrupt(low);
-        settle();
-        if COUNT.load(Ordering::Relaxed) != 2 {
-            return Err("a second interrupt on the same vector did not arrive");
-        }
-
-        // Held off while the IRQL is at its level, delivered on lowering.
-        let old = irql::raise(low_level);
-        arch::self_interrupt(low);
-        settle();
-        let early = COUNT.load(Ordering::Relaxed);
-        irql::lower(old);
-        settle();
-        if early != 2 {
-            return Err("an interrupt arrived while the IRQL was at its level");
-        }
-        if COUNT.load(Ordering::Relaxed) != 3 {
-            return Err("an interrupt held off by the IRQL was lost");
-        }
-
-        // A more urgent interrupt preempts a handler...
-        TRACE.store(0, Ordering::Relaxed);
-        LOW_FIRES_HIGH.store(1, Ordering::Relaxed);
-        arch::self_interrupt(low);
-        settle();
-        if TRACE.load(Ordering::Relaxed) != 0x1342 {
-            return Err("a higher-priority interrupt did not preempt a handler");
-        }
-        // ...and a less urgent one waits for it to finish.
-        TRACE.store(0, Ordering::Relaxed);
-        HIGH_FIRES_LOW.store(1, Ordering::Relaxed);
-        arch::self_interrupt(high);
-        settle();
-        if TRACE.load(Ordering::Relaxed) != 0x3412 {
-            return Err("a lower-priority interrupt did not wait for a handler to finish");
-        }
-
-        // An interrupt nobody handles is counted and survived.
-        let before = strays();
-        arch::interrupt_enable(stray, stray_level);
-        arch::self_interrupt(stray);
-        settle();
-        if strays() != before + 1 {
-            return Err("a stray interrupt was not counted once");
-        }
-        Ok(())
-    };
-    let verdict = check();
-    unregister(low);
-    unregister(high);
-    verdict
-}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

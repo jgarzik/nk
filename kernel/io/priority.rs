@@ -90,6 +90,7 @@ pub unsafe extern "C" fn IoUnregisterPriorityCallback(driver: *mut DRIVER_OBJECT
     }
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests, with a driver object of the test's own.
 ///
 /// # Safety

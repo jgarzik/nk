@@ -350,96 +350,103 @@ impl<T> Deref for Forced<'_, T> {
 
 // ---- tests --------------------------------------------------------------
 
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use nk_ntabi::ke::KDPC;
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-/// A lock ordinary code takes, and one an interrupt handler takes.
-static OUTER: SpinLock<u64> = SpinLock::new(Rank::Drivers, 0);
-static INNER: SpinLock<u64> = SpinLock::new(Rank::DpcQueue, 0);
-static FLOODING: AtomicBool = AtomicBool::new(false);
-/// Interrupts the handler has taken.
-static HANDLED: AtomicU64 = AtomicU64::new(0);
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use nk_ntabi::ke::KDPC;
 
-/// The most interrupts the test sends.
-const FLOOD: u64 = 200_000;
+    /// A lock ordinary code takes, and one an interrupt handler takes.
+    static OUTER: SpinLock<u64> = SpinLock::new(Rank::Drivers, 0);
+    static INNER: SpinLock<u64> = SpinLock::new(Rank::DpcQueue, 0);
+    static FLOODING: AtomicBool = AtomicBool::new(false);
+    /// Interrupts the handler has taken.
+    static HANDLED: AtomicU64 = AtomicU64::new(0);
 
-struct FloodDpc(UnsafeCell<core::mem::MaybeUninit<KDPC>>);
-// SAFETY: accessed only through the DPC routines, by pointer.
-unsafe impl Sync for FloodDpc {}
-static FLOOD_DPC: FloodDpc = FloodDpc(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+    /// The most interrupts the test sends.
+    const FLOOD: u64 = 200_000;
 
-fn take_inner(_: u32) {
-    *INNER.lock() += 1;
-    HANDLED.fetch_add(1, Ordering::Release);
-}
+    struct FloodDpc(UnsafeCell<core::mem::MaybeUninit<KDPC>>);
+    // SAFETY: accessed only through the DPC routines, by pointer.
+    unsafe impl Sync for FloodDpc {}
+    static FLOOD_DPC: FloodDpc = FloodDpc(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
 
-/// Interrupt processor 0 over and over, from another processor.
-///
-/// # Safety
-/// Called as a DPC routine; it dereferences none of its arguments.
-unsafe extern "C" fn flood(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
-    // As many as fit in a third of a second: an emulated machine is
-    // slow, and a DPC must not run long.
-    let deadline = super::time::interrupt_time() + 3_000_000;
-    for sent in 0..FLOOD {
-        if super::time::interrupt_time() > deadline {
-            break;
-        }
-        arch::interrupt_processor(0, arch::TEST_LOW.0);
-        // Wait for it to be taken, so that none merges with the next.
-        let mut patience = 100_000;
-        while HANDLED.load(Ordering::Acquire) <= sent && patience > 0 {
-            core::hint::spin_loop();
-            patience -= 1;
-        }
+    fn take_inner(_: u32) {
+        *INNER.lock() += 1;
+        HANDLED.fetch_add(1, Ordering::Release);
     }
-    FLOODING.store(false, Ordering::Release);
-}
 
-fn start_flood(_: usize) {
-    // SAFETY: static storage for a `KDPC` that is not queued.
-    unsafe {
-        let dpc = FLOOD_DPC.0.get().cast::<KDPC>();
-        super::dpc::KeInitializeDpc(dpc, Some(flood), core::ptr::null_mut());
-        super::dpc::KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
-    }
-}
-
-/// Interrupts whose handler takes a lock arrive, from another processor
-/// and so at any instant, while this one takes and releases a lock as
-/// fast as it can. The record of locks held must survive. Returns how
-/// many times the handler took its lock.
-pub fn interrupted_test() -> Result<u64, &'static str> {
-    let (vector, level) = arch::TEST_LOW;
-    *INNER.lock() = 0;
-    HANDLED.store(0, Ordering::Relaxed);
-    super::interrupt::register(vector, level, take_inner);
-    let other = super::smp::online_count() - 1;
-    let mut taken = 0u64;
-    if other == 0 {
-        // Alone: the interrupts can only come between the locks.
-        for _ in 0..FLOOD / 100 {
-            arch::self_interrupt(vector);
-            *OUTER.lock() += 1;
-            taken += 1;
+    /// Interrupt processor 0 over and over, from another processor.
+    ///
+    /// # Safety
+    /// Called as a DPC routine; it dereferences none of its arguments.
+    unsafe extern "C" fn flood(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
+        // As many as fit in a third of a second: an emulated machine is
+        // slow, and a DPC must not run long.
+        let deadline = super::super::time::interrupt_time() + 3_000_000;
+        for sent in 0..FLOOD {
+            if super::super::time::interrupt_time() > deadline {
+                break;
+            }
+            arch::interrupt_processor(0, arch::TEST_LOW.0);
+            // Wait for it to be taken, so that none merges with the next.
+            let mut patience = 100_000;
+            while HANDLED.load(Ordering::Acquire) <= sent && patience > 0 {
+                core::hint::spin_loop();
+                patience -= 1;
+            }
         }
-    } else {
-        FLOODING.store(true, Ordering::Release);
-        super::ipi::call_on(other, start_flood, 0);
-        while FLOODING.load(Ordering::Acquire) {
-            *OUTER.lock() += 1;
-            taken += 1;
+        FLOODING.store(false, Ordering::Release);
+    }
+
+    fn start_flood(_: usize) {
+        // SAFETY: static storage for a `KDPC` that is not queued.
+        unsafe {
+            let dpc = FLOOD_DPC.0.get().cast::<KDPC>();
+            super::super::dpc::KeInitializeDpc(dpc, Some(flood), core::ptr::null_mut());
+            super::super::dpc::KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
         }
     }
-    super::time::stall(1000);
-    super::interrupt::unregister(vector);
-    let handled = *INNER.lock();
-    if taken == 0 || handled == 0 {
-        return Err("no lock was taken under interrupts");
+
+    /// Interrupts whose handler takes a lock arrive, from another processor
+    /// and so at any instant, while this one takes and releases a lock as
+    /// fast as it can. The record of locks held must survive. Returns how
+    /// many times the handler took its lock.
+    pub fn interrupted_test() -> Result<u64, &'static str> {
+        let (vector, level) = arch::TEST_LOW;
+        *INNER.lock() = 0;
+        HANDLED.store(0, Ordering::Relaxed);
+        super::super::interrupt::register(vector, level, take_inner);
+        let other = super::super::smp::online_count() - 1;
+        let mut taken = 0u64;
+        if other == 0 {
+            // Alone: the interrupts can only come between the locks.
+            for _ in 0..FLOOD / 100 {
+                arch::self_interrupt(vector);
+                *OUTER.lock() += 1;
+                taken += 1;
+            }
+        } else {
+            FLOODING.store(true, Ordering::Release);
+            super::super::ipi::call_on(other, start_flood, 0);
+            while FLOODING.load(Ordering::Acquire) {
+                *OUTER.lock() += 1;
+                taken += 1;
+            }
+        }
+        super::super::time::stall(1000);
+        super::super::interrupt::unregister(vector);
+        let handled = *INNER.lock();
+        if taken == 0 || handled == 0 {
+            return Err("no lock was taken under interrupts");
+        }
+        if irql::current() != irql::PASSIVE_LEVEL {
+            return Err("the IRQL did not come back down");
+        }
+        Ok(handled)
     }
-    if irql::current() != irql::PASSIVE_LEVEL {
-        return Err("the IRQL did not come back down");
-    }
-    Ok(handled)
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

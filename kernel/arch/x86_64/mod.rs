@@ -10,6 +10,7 @@ mod pci;
 pub mod platform;
 pub mod seh;
 #[cfg(feature = "selftest")]
+#[cfg(feature = "selftest")]
 pub mod seh_test;
 mod smp;
 mod switch;
@@ -19,19 +20,24 @@ pub mod user;
 mod variadic;
 pub mod xstate;
 
+#[cfg(feature = "selftest")]
+pub use xstate::self_test as xstate_self_test;
 pub use xstate::{
     AREA_BUF_SIZE as XSTATE_BUF_SIZE, align_area as xstate_align_area,
     area_size as xstate_area_size, enabled_mask as xstate_enabled_mask,
     init_area as xstate_init_area, restore as xstate_restore, restore_mask as xstate_restore_mask,
-    save as xstate_save, save_mask as xstate_save_mask, self_test as xstate_self_test,
-    write_kusd_features, write_kusd_xstate,
+    save as xstate_save, save_mask as xstate_save_mask, write_kusd_features, write_kusd_xstate,
 };
 
 pub use atomic::swap_pair;
-pub use chkstk::{chkstk_test, nk_chkstk};
+#[cfg(feature = "selftest")]
+pub use chkstk::chkstk_test;
+pub use chkstk::nk_chkstk;
+#[cfg(feature = "selftest")]
+pub use ioapic::TestSource as InterruptTestSource;
 pub use ioapic::{
-    InterruptVectors, TestSource as InterruptTestSource, acpi_device_interrupts, hal_hardware_id,
-    interrupt_message, isa_line, level_line_polarity, line_enable, line_route, line_set,
+    InterruptVectors, acpi_device_interrupts, hal_hardware_id, interrupt_message, isa_line,
+    level_line_polarity, line_enable, line_route, line_set,
 };
 pub use pci::{AML_FORBIDDEN_PORTS, PCI_PORTS, PciPorts, port_read, port_write};
 
@@ -50,17 +56,19 @@ pub use user::{
     KeUserModeCallback, NtCallbackReturn, NtContinue, NtContinueEx, NtRaiseException,
     enter_user_mode,
 };
+#[cfg(feature = "selftest")]
 /// The hardware's own name for the processor running this code: its
 /// local APIC id, asked of the processor itself.
 pub fn hardware_processor() -> u64 {
     platform::current_cpu_id()
 }
 
-pub use switch::{
-    all_registers_survive, call_on_stack, callee_saved_survive, context_switch, new_context,
-    wait_for_interrupt,
-};
-pub use trap::{breakpoint, breakpoints, driver_breakpoint, fp_trap_test, simd_exception_code};
+#[cfg(feature = "selftest")]
+pub use switch::{all_registers_survive, callee_saved_survive};
+pub use switch::{call_on_stack, context_switch, new_context, wait_for_interrupt};
+pub use trap::driver_breakpoint;
+#[cfg(feature = "selftest")]
+pub use trap::{breakpoint, breakpoints, fp_trap_test, simd_exception_code};
 
 use nk_bootinfo::{BootInfo, Serial};
 
