@@ -1009,6 +1009,112 @@ pub unsafe extern "C" fn MmProbeAndLockProcessPages(
     }
 }
 
+/// [`MmAreMdlPagesCached`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmaremdlpagescached):
+/// return `1` (`TRUE`) if all physical pages described by `mdl` are cacheable
+/// RAM, `0` otherwise (`fvevol.sys`).
+///
+/// # Safety
+/// `mdl` is a live MDL whose PFN array is populated.
+pub unsafe extern "C" fn MmAreMdlPagesCached(mdl: *mut MDL) -> u8 {
+    if mdl.is_null() {
+        return 0;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let count = pages(mdl);
+        let pfn_ptr = pfns(mdl);
+        for i in 0..count {
+            let pfn = pfn_ptr.add(i).read_unaligned();
+            if !crate::mm::is_ram(pfn << 12, PAGE_SIZE as u64) {
+                return 0;
+            }
+        }
+    }
+    1
+}
+
+/// [`MmProbeAndLockSelectedPages`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmprobeandlockselectedpages):
+/// probe and lock a list of `FILE_SEGMENT_ELEMENT` page addresses into `mdl`
+/// (`fvevol.sys`), raising SEH on failure.
+///
+/// # Safety
+/// `mdl` is an unlocked MDL; `segment_array` holds `pages(mdl)` `u64` page VAs.
+pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
+    mdl: *mut MDL,
+    segment_array: *const u64,
+    access_mode: i8,
+    operation: u32,
+) {
+    if mdl.is_null() || segment_array.is_null() {
+        // SAFETY: raises SEH status into caller's handler.
+        unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(STATUS_INVALID_PARAMETER) };
+    }
+    // SAFETY: `mdl` checked non-null.
+    let count = unsafe { pages(mdl) };
+    let mut segs = alloc::vec::Vec::new();
+    if segs.try_reserve_exact(count).is_err() {
+        // SAFETY: raises SEH status into caller's handler.
+        unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES) };
+    }
+    for i in 0..count {
+        // SAFETY: `segment_array` has at least `count` entries per caller contract.
+        let va = unsafe { segment_array.add(i).read_unaligned() as usize };
+        segs.push(va);
+    }
+    // SAFETY: per caller contract; delegates to `probe_and_lock_scatter`.
+    if let Err(st) = unsafe { probe_and_lock_scatter(mdl, &segs, access_mode, operation) } {
+        // SAFETY: raises SEH status into caller's handler.
+        unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(st) };
+    }
+}
+
+/// [`MmMapMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapmdl):
+/// map `mdl` into system space with `protect` and invoke optional `callback`
+/// (`pmem.sys`).
+///
+/// # Safety
+/// `mdl` is a live locked/built MDL; `callback` is null or a valid `PMM_MDL_ROUTINE`.
+pub unsafe extern "C" fn MmMapMdl(
+    mdl: *mut MDL,
+    protect: u32,
+    callback: Option<unsafe extern "C" fn(*mut MDL, *mut c_void)>,
+    context: *mut c_void,
+) -> NTSTATUS {
+    if mdl.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let cache_type = if protect & 0x200 != 0 {
+        0 // MmNonCached
+    } else if protect & 0x400 != 0 {
+        2 // MmWriteCombined
+    } else {
+        1 // MmCached
+    };
+    // SAFETY: per caller contract.
+    let va =
+        unsafe { MmMapLockedPagesSpecifyCache(mdl, 0, cache_type, core::ptr::null_mut(), 0, 16) };
+    if va.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if let Some(cb) = callback {
+        // SAFETY: per caller contract.
+        unsafe { cb(mdl, context) };
+    }
+    STATUS_SUCCESS
+}
+
+/// `MmMapMemoryDumpMdlEx`: crash-dump MDL mapping helper (`pmem.sys`). NK has
+/// no crash-dump channel; returns `STATUS_NOT_SUPPORTED`. Parameters are unused
+/// while crash-dump I/O is absent.
+pub extern "C" fn MmMapMemoryDumpMdlEx(
+    _va: *mut c_void,
+    _page_count: usize,
+    _mdl: *mut MDL,
+    _flags: u32,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_SUPPORTED
+}
+
 /// [`MmAdvanceMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmadvancemdl):
 /// advance the start of `mdl`'s virtual memory range by `number_of_bytes`,
 /// unlocking any completely skipped pages and shifting the PFN array.

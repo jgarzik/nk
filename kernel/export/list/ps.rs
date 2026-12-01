@@ -189,4 +189,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, crate::svc::zw::ZwSetInformationJobObject),
     export!(Implemented, crate::svc::zw::ZwTerminateJobObject),
     export!(Partial, crate::ps::NtSetInformationThread),
+    export!(Implemented, ps::process::PsIsCurrentThreadPrefetching),
+    export!(Implemented, ps::process::PsSetCurrentThreadPrefetching),
+    export!(Implemented, ps::process::PfFileInfoNotify),
 ];

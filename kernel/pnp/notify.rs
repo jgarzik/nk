@@ -685,6 +685,19 @@ pub unsafe fn report_target_change(
     }
 }
 
+/// [`IoReportTargetDeviceChange`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioreporttargetdevicechange):
+/// synchronously deliver a custom target-device PnP notification (`fvevol.sys`).
+///
+/// # Safety
+/// Same as [`IoReportTargetDeviceChangeAsynchronous`], called at `PASSIVE_LEVEL`.
+pub unsafe extern "C" fn IoReportTargetDeviceChange(
+    physical_device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
+    notification_structure: *const TARGET_DEVICE_CUSTOM_NOTIFICATION,
+) -> NTSTATUS {
+    // SAFETY: per caller contract.
+    unsafe { report_target_change(physical_device_object, notification_structure) }
+}
+
 /// The worker's part of [`IoReportTargetDeviceChangeAsynchronous`].
 ///
 /// # Safety

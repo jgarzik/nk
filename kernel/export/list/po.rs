@@ -55,4 +55,9 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, po::thermal::PoGetThermalRequestSupport),
     export!(Implemented, po::thermal::PoSetThermalActiveCooling),
     export!(Implemented, po::thermal::PoSetThermalPassiveCooling),
+    export!(Implemented, po::absent::PoCreatePowerRequest),
+    export!(Implemented, po::absent::PoSetPowerRequest),
+    export!(Implemented, po::absent::PoClearPowerRequest),
+    export!(Implemented, po::absent::PoDeletePowerRequest),
+    export!(Implemented, po::absent::PoRegisterDeviceForIdleDetection),
 ];

@@ -290,4 +290,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         Implemented,
         ex::spinlock::ExTryConvertSharedSpinLockExclusive
     ),
+    export!(Implemented, ex::firmware::ExGetSystemFirmwareTable),
+    export!(Implemented, ex::firmware::ExVerifySuite),
+    export!(Implemented, ex::work::IoTryQueueWorkItem),
 ];

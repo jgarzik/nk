@@ -90,6 +90,43 @@ pub unsafe extern "C" fn IoUnregisterPriorityCallback(driver: *mut DRIVER_OBJECT
     }
 }
 
+/// `IoBoostThreadIo`: temporarily boost I/O priority for `thread` (`fvevol.sys`).
+/// Parameters are unused while NK schedules all I/O uniformly.
+#[allow(non_snake_case)]
+pub extern "C" fn IoBoostThreadIo(_thread: *mut core::ffi::c_void, _flags: u32) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+/// `IoGetFsTrackOffsetState`: query storage filesystem track-offset state on
+/// `irp` (`spaceport.sys`, `fvevol.sys`). Returns `STATUS_NOT_FOUND` when no
+/// track-offset context is attached; output parameters are unused on absence.
+#[allow(non_snake_case)]
+pub extern "C" fn IoGetFsTrackOffsetState(
+    _irp: *mut core::ffi::c_void,
+    _state: *mut core::ffi::c_void,
+    _length: *mut u32,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_FOUND
+}
+
+/// `IoSetAdapterCryptoEngineExtension`: attach an inline hardware crypto engine
+/// extension to a storage adapter (`fvevol.sys`). NK has no inline adapter
+/// crypto hardware; `_device` and `_extension` are unused and the call returns
+/// `STATUS_NOT_SUPPORTED`.
+#[allow(non_snake_case)]
+pub extern "C" fn IoSetAdapterCryptoEngineExtension(
+    _device: *mut DRIVER_OBJECT,
+    _extension: *mut core::ffi::c_void,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_SUPPORTED
+}
+
+/// `IoClearAdapterCryptoEngineExtension`: detach an inline hardware crypto
+/// engine extension (`fvevol.sys`). `_device` is unused while inline crypto
+/// hardware is absent.
+#[allow(non_snake_case)]
+pub extern "C" fn IoClearAdapterCryptoEngineExtension(_device: *mut core::ffi::c_void) {}
+
 #[cfg(feature = "selftest")]
 /// For the self-tests, with a driver object of the test's own.
 ///

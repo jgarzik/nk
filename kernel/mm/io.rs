@@ -153,6 +153,41 @@ pub extern "C" fn MmMapIoSpaceEx(
         .map_or(core::ptr::null_mut(), |va| va.cast())
 }
 
+/// [`MmMapIoSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapiospace):
+/// map a physical range into system space with `MEMORY_CACHING_TYPE`
+/// (`0` = NonCached, `1` = Cached, `2` = WriteCombined).
+pub extern "C" fn MmMapIoSpace(
+    physical_address: i64,
+    number_of_bytes: usize,
+    cache_type: u32,
+) -> *mut c_void {
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_NOCACHE: u32 = 0x200;
+    const PAGE_WRITECOMBINE: u32 = 0x400;
+    let protect = match cache_type {
+        0 => PAGE_READWRITE | PAGE_NOCACHE,
+        1 => PAGE_READWRITE,
+        2 => PAGE_READWRITE | PAGE_WRITECOMBINE,
+        _ => return core::ptr::null_mut(),
+    };
+    MmMapIoSpaceEx(physical_address, number_of_bytes, protect)
+}
+
+/// `MmSetPermanentCacheAttribute`: set a permanent caching attribute on a
+/// physical range (`scmbus.sys`). NK manages cache attributes through page
+/// table mappings; `_physical_address` and `_cache_type` are ignored for valid
+/// non-zero ranges.
+pub extern "C" fn MmSetPermanentCacheAttribute(
+    _physical_address: i64,
+    number_of_bytes: usize,
+    _cache_type: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    if number_of_bytes == 0 {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
 /// [`MmUnmapIoSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmapiospace):
 /// remove a mapping `MmMapIoSpaceEx` made, named by the address and
 /// length it was made with.

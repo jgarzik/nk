@@ -347,6 +347,34 @@ pub unsafe extern "C" fn NtPowerInformation(
             }
             STATUS_SUCCESS
         }
+        PDC_INVOCATION if !is_user && input_length >= 16 => {
+            // `pdc.sys` registers with the power manager in two kernel-only calls:
+            // phase 0 (`output_length == 160`) receives the 20-slot kernel PDC
+            // callback table; phase 1 (`output_length == 0`) commits activation.
+            // NK stays in S0/D0 with no Modern Standby / DRIPS transitions, so
+            // kernel PDC callbacks succeed without changing platform power state.
+            extern "C" fn pdc_noop() -> NTSTATUS {
+                STATUS_SUCCESS
+            }
+            if output_length == 160 {
+                if output.is_null() {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                let p = pdc_noop as *const () as usize;
+                // SAFETY: kernel-mode `output` is 160 bytes (`20 * size_of::<usize>()`).
+                unsafe {
+                    let dst = output.cast::<usize>();
+                    for i in 0..20 {
+                        dst.add(i).write_unaligned(p);
+                    }
+                }
+                STATUS_SUCCESS
+            } else if output_length == 0 {
+                STATUS_SUCCESS
+            } else {
+                STATUS_NOT_SUPPORTED
+            }
+        }
         PDC_INVOCATION | QUERY_POTENTIAL_DRIPS_CONSTRAINT => STATUS_NOT_SUPPORTED,
         // Level 41 (`SessionPowerInit` / Win32k power init): kernel-only!
         // Returns raw kernel `PBOOLEAN` pointers to Win32k; must never be
@@ -414,6 +442,14 @@ pub unsafe extern "C" fn NtPowerInformation(
                             request::drips_clear_device_flags(device, flags)
                         }
                     }
+                }
+                // `PowerInternalAcpiInterfaceRegister` (0x00): `acpiex.sys`
+                // registers its ACPI extension callback table (kernel-only).
+                0x00 => {
+                    if is_user {
+                        return STATUS_ACCESS_DENIED;
+                    }
+                    zero_output(output, output_length)
                 }
                 // Win32k / Winlogon session & display internal power notifications
                 // (reapply brightness 0x2, session power state 0x10..=0x1e):

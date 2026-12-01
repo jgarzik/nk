@@ -156,3 +156,113 @@ pub unsafe extern "C" fn PoRequestShutdownEvent(
 /// `PoSetUserPresent`: notify power manager of interactive user presence (no-op).
 #[allow(non_snake_case)]
 pub extern "C" fn PoSetUserPresent(_session_id: u32) {}
+
+const TAG_PO_REQ: u32 = u32::from_le_bytes(*b"PoRq");
+const MAX_POWER_REQUEST_TYPES: usize = 6;
+
+/// Pool-allocated power request object tracking active reference counts per
+/// `POWER_REQUEST_TYPE`. NK stays in S0/D0, so requests never block sleep.
+#[repr(C)]
+struct PowerRequestObj {
+    counts: [core::sync::atomic::AtomicU32; MAX_POWER_REQUEST_TYPES],
+}
+
+/// [`PoCreatePowerRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pocreatepowerrequest):
+/// create a power request object. NK remains in S0/D0, so `_device_object` and
+/// `_context` are unused after validating `power_request`.
+///
+/// # Safety
+/// `power_request` is a writable pointer.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn PoCreatePowerRequest(
+    power_request: *mut *mut c_void,
+    _device_object: *mut c_void,
+    _context: *const c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    if power_request.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    let raw = crate::mm::pool::alloc_zeroed(size_of::<PowerRequestObj>(), TAG_PO_REQ);
+    if raw.is_null() {
+        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: per caller contract.
+    unsafe { power_request.write_unaligned(raw.cast()) };
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// [`PoSetPowerRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-posetpowerrequest):
+/// increment the reference count for `request_type` on `power_request`.
+///
+/// # Safety
+/// `power_request` was returned by [`PoCreatePowerRequest`].
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn PoSetPowerRequest(
+    power_request: *mut c_void,
+    request_type: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    if power_request.is_null() || (request_type as usize) >= MAX_POWER_REQUEST_TYPES {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: live `PowerRequestObj` allocated by `PoCreatePowerRequest`.
+    let obj = unsafe { &*power_request.cast::<PowerRequestObj>() };
+    obj.counts[request_type as usize].fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// [`PoClearPowerRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-poclearpowerrequest):
+/// decrement the reference count for `request_type` on `power_request`.
+///
+/// # Safety
+/// `power_request` was returned by [`PoCreatePowerRequest`].
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn PoClearPowerRequest(
+    power_request: *mut c_void,
+    request_type: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    if power_request.is_null() || (request_type as usize) >= MAX_POWER_REQUEST_TYPES {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: live `PowerRequestObj` allocated by `PoCreatePowerRequest`.
+    let obj = unsafe { &*power_request.cast::<PowerRequestObj>() };
+    let slot = &obj.counts[request_type as usize];
+    let _ = slot.try_update(
+        core::sync::atomic::Ordering::AcqRel,
+        core::sync::atomic::Ordering::Acquire,
+        |v| v.checked_sub(1),
+    );
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// [`PoDeletePowerRequest`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-podeletepowerrequest):
+/// free a power request created by [`PoCreatePowerRequest`].
+///
+/// # Safety
+/// `power_request` is null or was returned by [`PoCreatePowerRequest`].
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn PoDeletePowerRequest(power_request: *mut c_void) {
+    if !power_request.is_null() {
+        let _ = crate::mm::pool::free(power_request.cast());
+    }
+}
+
+/// Shared idle counter returned by [`PoRegisterDeviceForIdleDetection`].
+/// NK keeps devices in D0 without idle power-down (`doc/design/absent.md`).
+static IDLE_COUNTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// [`PoRegisterDeviceForIdleDetection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-poregisterdeviceforidledetection):
+/// register `device_object` for idle detection; returns a writable idle counter
+/// pointer (`PoSetDeviceBusy` zeroes it). Parameters are ignored because NK
+/// keeps all devices in D0 without idle power-down.
+#[allow(non_snake_case)]
+pub extern "C" fn PoRegisterDeviceForIdleDetection(
+    device_object: *mut c_void,
+    _conservation_idle_time: u32,
+    _performance_idle_time: u32,
+    _state: u32,
+) -> *mut u32 {
+    if device_object.is_null() {
+        return core::ptr::null_mut();
+    }
+    IDLE_COUNTER.as_ptr()
+}

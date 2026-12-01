@@ -625,6 +625,22 @@ pub unsafe extern "C" fn MmForceSectionClosed(
     u8::from(closed)
 }
 
+/// [`MmForceSectionClosedEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmforcesectionclosedex):
+/// extended variant of [`MmForceSectionClosed`]. Reclaims both idle data and
+/// image sections via [`MmForceSectionClosed`]; `_flags` is ignored because NK
+/// checks both section pointers together.
+///
+/// # Safety
+/// `sop` is a file's section object pointers.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn MmForceSectionClosedEx(
+    sop: *mut SECTION_OBJECT_POINTERS,
+    _flags: u32,
+) -> u8 {
+    // SAFETY: per caller contract.
+    unsafe { MmForceSectionClosed(sop, 0) }
+}
+
 /// [`MmDoesFileHaveUserWritableReferences`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmdoesfilehaveuserwritablereferences):
 /// whether the data section has writable user views, as 1 or 0.
 ///

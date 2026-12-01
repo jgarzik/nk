@@ -114,6 +114,29 @@ pub unsafe extern "C" fn PsGetProcessSecurityPort(_process: *mut c_void) -> *mut
     core::ptr::null_mut()
 }
 
+/// `PsIsCurrentThreadPrefetching`: whether the current thread is performing
+/// Superfetch/prefetch I/O (`fileinfo.sys`). Prefetcher is disabled -> `0`.
+#[allow(non_snake_case)]
+pub extern "C" fn PsIsCurrentThreadPrefetching() -> u8 {
+    0
+}
+
+/// `PsSetCurrentThreadPrefetching`: toggle per-thread prefetching flag
+/// (`fileinfo.sys`), returning the previous value (`0`). Flag is ignored while
+/// prefetcher is absent.
+#[allow(non_snake_case)]
+pub extern "C" fn PsSetCurrentThreadPrefetching(_prefetching: u8) -> u8 {
+    0
+}
+
+/// `PfFileInfoNotify`: notify the prefetcher of `fileinfo.sys` minifilter
+/// registration (`fileinfo.sys`). No-op while prefetcher is absent; parameters
+/// are ignored.
+#[allow(non_snake_case)]
+pub extern "C" fn PfFileInfoNotify(_kind: u32, _info: *mut c_void, _info_len: u32) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
 /// Access the per-process Win32 callout initialization state (`0`/`1`/`2`).
 ///
 /// # Safety

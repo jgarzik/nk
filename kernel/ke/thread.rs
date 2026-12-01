@@ -2565,6 +2565,17 @@ pub unsafe extern "C" fn KeQueryPriorityThread(thread: *mut core::ffi::c_void) -
     })
 }
 
+/// `KeQueryEffectivePriorityThread`: return the thread's effective scheduling
+/// priority (`fvevol.sys`).
+///
+/// # Safety
+/// `thread` is a live `KTHREAD`/`ETHREAD`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeQueryEffectivePriorityThread(thread: *mut core::ffi::c_void) -> i32 {
+    // SAFETY: per caller contract.
+    unsafe { KeQueryPriorityThread(thread) }
+}
+
 /// `KeSetActualBasePriorityThread`: set a thread's base and current priority,
 /// returning the previous base priority.
 ///

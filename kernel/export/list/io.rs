@@ -251,4 +251,15 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, io::controller::IoAllocateController),
     export!(Implemented, io::controller::IoFreeController),
     export!(Implemented, crate::ps::silo::IoGetSiloParameters),
+    export!(Implemented, io::priority::IoBoostThreadIo),
+    export!(Implemented, io::priority::IoGetFsTrackOffsetState),
+    export!(Implemented, io::priority::IoSetAdapterCryptoEngineExtension),
+    export!(
+        Implemented,
+        io::priority::IoClearAdapterCryptoEngineExtension
+    ),
+    export!(Implemented, io::mdl::MmAreMdlPagesCached),
+    export!(Implemented, io::mdl::MmProbeAndLockSelectedPages),
+    export!(Implemented, io::mdl::MmMapMdl),
+    export!(Implemented, io::mdl::MmMapMemoryDumpMdlEx),
 ];

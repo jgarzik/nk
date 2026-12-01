@@ -185,4 +185,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         Implemented,
         crate::hal::description::KeFindConfigurationEntry
     ),
+    export!(Implemented, ke::KeSweepLocalCaches),
+    export!(Implemented, ke::thread::KeQueryEffectivePriorityThread),
+    export!(Implemented, ke::smp::KeQueryNodeMaximumProcessorCount),
 ];
