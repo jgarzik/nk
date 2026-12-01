@@ -14,6 +14,10 @@ path = "main.rs"
 test = false
 bench = false
 
+[features]
+default = ["selftest"]
+selftest = ["dep:nk-selftest", "dep:nk-oracle"]
+
 [dependencies]
 nk-acpi = { path = "../lib/acpi" }
 nk-alpc = { path = "../lib/alpc" }
@@ -31,7 +35,7 @@ nk-nls = { path = "../lib/nls" }
 nk-ntabi = { path = "../lib/ntabi" }
 nk-pnp = { path = "../lib/pnp" }
 nk-ob = { path = "../lib/ob" }
-nk-oracle = { path = "../lib/oracle" }
+nk-oracle = { path = "../lib/oracle", optional = true }
 nk-pe = { path = "../lib/pe" }
 nk-ps = { path = "../lib/ps" }
 nk-whea = { path = "../lib/whea" }
@@ -42,7 +46,7 @@ nk-cm = { path = "../lib/cm" }
 nk-se = { path = "../lib/se" }
 nk-tm = { path = "../lib/tm" }
 nk-unwind = { path = "../lib/unwind" }
-nk-selftest = { path = "../lib/selftest" }
+nk-selftest = { path = "../lib/selftest", optional = true }
 
 [lints]
 workspace = true

@@ -6,6 +6,7 @@
 
 #![no_std]
 #![no_main]
+#![cfg_attr(not(feature = "selftest"), allow(dead_code, unused_imports))]
 
 extern crate alloc;
 
@@ -31,13 +32,48 @@ mod ps;
 mod rt;
 mod rtl;
 mod se;
+#[cfg(feature = "selftest")]
 mod selftest;
 mod svc;
+#[cfg(feature = "selftest")]
 mod test;
+#[cfg(not(feature = "selftest"))]
+mod test {
+    //! Minimal boot-abort and static slot shim when built without `selftest`.
+    use core::fmt;
+
+    pub fn abort(stage: &str, why: fmt::Arguments<'_>) -> ! {
+        crate::kd::bugcheck(format_args!("NK boot stage {stage} failed: {why}"))
+    }
+
+    pub struct Slot<T>(core::cell::UnsafeCell<core::mem::MaybeUninit<T>>);
+
+    // SAFETY: unused in self-test-free release builds (dead-stripped by LTO).
+    unsafe impl<T> Sync for Slot<T> {}
+
+    impl<T> Slot<T> {
+        pub const fn new() -> Self {
+            Self(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()))
+        }
+
+        pub fn ptr(&self) -> *mut T {
+            self.0.get().cast()
+        }
+    }
+}
 mod tm;
 mod whea;
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use nk_bootinfo::BootInfo;
+
+/// True when the kernel is running in OS boot mode (`--no-default-features` or
+/// `boot=os` on the kernel command line), rather than the boot self-test runner.
+static OS_BOOT: AtomicBool = AtomicBool::new(false);
+
+pub fn os_boot_active() -> bool {
+    OS_BOOT.load(Ordering::Acquire)
+}
 
 /// Kernel entry point, named in `build.rs`.
 ///
@@ -182,5 +218,57 @@ fn system_thread(info: usize) {
     if let Err(why) = io::service::start_boot_services() {
         test::abort("io.boot-start", format_args!("{why}"));
     }
-    test::run_all(selftest::GROUPS, info)
+    let want_os_boot = cfg!(not(feature = "selftest"))
+        || info
+            .cmdline()
+            .split_ascii_whitespace()
+            .any(|w| w == "boot=os");
+    if want_os_boot {
+        run_os_boot(info)
+    }
+    #[cfg(feature = "selftest")]
+    {
+        test::run_all(selftest::GROUPS, info)
+    }
+    #[cfg(not(feature = "selftest"))]
+    {
+        run_os_boot(info)
+    }
+}
+
+/// Self-test-free OS boot path: wait for the boot volume (`\SystemRoot`) to
+/// mount, launch `\SystemRoot\System32\smss.exe` (or `init=<nt-path>`), and
+/// stay up until `NtShutdownSystem` or the initial session manager exits.
+fn run_os_boot(info: &BootInfo) -> ! {
+    OS_BOOT.store(true, Ordering::Release);
+    let init_path = info
+        .cmdline()
+        .split_ascii_whitespace()
+        .find_map(|w| w.strip_prefix("init="))
+        .unwrap_or("\\SystemRoot\\System32\\smss.exe");
+
+    let (init_proc, _init_th) = match ps::user::start_first(info, init_path, init_path) {
+        Ok(pair) => pair,
+        Err(st) => test::abort(
+            "os-boot",
+            format_args!("failed to start {init_path}: {st:#010x}"),
+        ),
+    };
+    kprintln!("NK-OS-BOOT started {init_path}");
+
+    // Wait until the initial process terminates (or `NtShutdownSystem` powers off).
+    // SAFETY: `init_proc` is a live `EPROCESS` dispatcher object.
+    unsafe { ke::wait::wait(Some(init_proc.body().cast()), None) };
+    // SAFETY: `init_proc` is live; `EXIT_STATUS` is a plain `NTSTATUS` field.
+    let exit = unsafe {
+        init_proc
+            .body()
+            .add(nk_ntabi::process::EXIT_STATUS)
+            .cast::<nk_ntabi::status::NTSTATUS>()
+            .read()
+    };
+    cc::lazy::shutdown_flush();
+    io::shutdown::shutdown_system();
+    kprintln!("NK-OS-BOOT exit={:#010x}", exit as u32);
+    hal::power_off_or_halt()
 }

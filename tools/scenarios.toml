@@ -1634,6 +1634,30 @@ disk = "ahci"
 disk_image = "fat32-smss-gpt"
 disk_expect = "smss-hive"
 
+# Phase 11 self-test-free OS release boot proof: nkkrnl built with
+# `--no-default-features` (zero selftest code compiled in) boots directly into
+# unmodified Windows 10 smss.exe -> autochk.exe -> nkt.exe --sm-subsys ->
+# NtShutdownSystem(ShutdownPowerOff) with clean ACPI power-off and verified
+# on-disk hive/transcript state.
+
+[x86_64-os-boot]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+expect = "os-boot"
+paths = [
+    "kernel/main.rs",
+    "kernel/Cargo.toml",
+    "kernel/ps/",
+    "user/nkt/",
+    "tools/mkesp.py",
+    "tools/judge.py",
+]
+registry = ["storage", "volumes", "mount", "fat", "smss"]
+disk = "ahci"
+disk_image = "fat32-smss-gpt"
+disk_expect = "smss-hive"
+
 # Phase 9 Win32 base proof: unmodified Windows 10 22H2 smss.exe -> csrss.exe
 # (csrsrv + basesrv, no winsrv) -> wininit.exe -> detached cmd.exe proofs
 # (`ver`, `echo`/`dir`/`type`, `kernel32!CreateProcessW` `cmd /c ver`, `exit 7`).

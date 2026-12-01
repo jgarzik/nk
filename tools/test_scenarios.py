@@ -17,7 +17,7 @@ KEYS = {
     "arch", "tier", "smp", "accel", "cmdline", "expect", "match", "then", "must_fail",
     "golden", "canonical", "disk", "disk_size", "disk_image", "disk_expect", "registry",
     "paths", "usb", "usb_kbd", "serial2", "hotplug", "nic", "net_peer", "memory",
-    "no_i8042", "vga",
+    "no_i8042", "vga", "kernel",
 }
 
 
@@ -45,7 +45,9 @@ class Scenarios(unittest.TestCase):
                 self.assertIn(sc["arch"], ("x86_64", "aarch64"))
                 self.assertIn(sc["tier"], ("gate", "soak"))
                 expect = sc.get("expect", "ok")
-                self.assertIn(expect, ("ok", "bugcheck", "fail"))
+                self.assertIn(expect, ("ok", "bugcheck", "fail", "os-boot"))
+                if "kernel" in sc:
+                    self.assertIn(sc["kernel"], ("default", "os"))
                 self.assertEqual("match" in sc, expect == "bugcheck")
                 self.assertEqual("must_fail" in sc, expect == "fail")
                 if "match" in sc:
@@ -132,13 +134,13 @@ class Scenarios(unittest.TestCase):
         # With nothing changed, the batch gate still boots all that must pass.
         self.assertEqual(boot_test.select(SCENARIOS, "batch", []),
                          [n for n in gate if SCENARIOS[n]["arch"] == "x86_64"
-                          and SCENARIOS[n].get("expect", "ok") == "ok"])
+                          and SCENARIOS[n].get("expect", "ok") in ("ok", "os-boot")])
 
     def test_the_gate_proves_failures_are_seen(self):
         for arch in ("x86_64", "aarch64"):
             kinds = {sc.get("expect", "ok") for sc in SCENARIOS.values()
                      if sc["arch"] == arch and sc["tier"] == "gate"}
-            self.assertEqual(kinds, {"ok", "bugcheck", "fail"}, arch)
+            self.assertTrue(kinds.issuperset({"ok", "bugcheck", "fail"}), arch)
 
     def test_golden_lists_are_used_and_well_formed(self):
         used = {sc["golden"] for sc in SCENARIOS.values() if "golden" in sc}

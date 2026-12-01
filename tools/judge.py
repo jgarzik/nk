@@ -182,12 +182,33 @@ def _bugcheck_problems(log, match, then, timed_out):
     return problems
 
 
+def _os_boot_problems(log, timed_out):
+    """Problems of a self-test-free OS boot (`expect = "os-boot"`)."""
+    problems = [f"malformed test line: {l}" for l in log.malformed]
+    problems += log.verify
+    problems += [l for _, l in log.fatal]
+    if timed_out:
+        problems.append(f"timeout after {timed_out}s: the kernel did not power off")
+    if log.plans or log.tests or log.completes:
+        problems.append("self-test lines emitted during a self-test-free OS boot")
+    started = [l for l in log.lines if l.startswith("NK-OS-BOOT started ")]
+    stopped = [
+        l for l in log.lines
+        if l.startswith("NK-OS-BOOT shutdown=") or l == "NK-OS-BOOT exit=0x00000000"
+    ]
+    if len(started) != 1:
+        problems.append(f"expected one NK-OS-BOOT started line, found {len(started)}")
+    if len(stopped) != 1:
+        problems.append(f"expected clean NK-OS-BOOT shutdown/exit line, found {len(stopped)}")
+    return problems
+
+
 def judge(text, expect="ok", *, golden=None, degraded=False, match=None,
           then=None, must_fail=(), timed_out=0, marks=None):
     """Return the list of problems; an empty list means the boot passed.
 
     text       the serial log
-    expect     "ok", "bugcheck" or "fail"
+    expect     "ok", "bugcheck", "fail" or "os-boot"
     golden     {name: "ok"|"skip"} to compare against, or None
     degraded   driver fixtures are missing: ok may become skip
     match      regular expression the bugcheck line must contain
@@ -200,6 +221,8 @@ def judge(text, expect="ok", *, golden=None, degraded=False, match=None,
     log = Log(text)
     if expect == "bugcheck":
         return _bugcheck_problems(log, match or "", then, timed_out)
+    if expect == "os-boot":
+        return _os_boot_problems(log, timed_out)
 
     problems = _run_problems(log, timed_out) + _clock_problems(log, marks)
     # A run that never finished has said why above; listing every test it

@@ -7,7 +7,7 @@ CARGO ?= cargo
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 DIST := target/dist
 
-.PHONY: help dist build build-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test clippy clippy-arm fmt fmt-check fixtures ledger ledger-check unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
+.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test clippy clippy-arm fmt fmt-check fixtures ledger ledger-check unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
 
 help:
 	@echo "NK make targets:"
@@ -55,6 +55,14 @@ build:
 build-arm:
 	$(CARGO) build --release --target $(ARM) $(KERNEL_CRATES)
 
+# Self-test-free OS release kernels (nkkrnl built without the `selftest`
+# feature into a separate target dir so default test builds keep their cache).
+build-os:
+	$(CARGO) build --release --target $(X86) -p nkkrnl --no-default-features --target-dir target/os
+
+build-os-arm:
+	$(CARGO) build --release --target $(ARM) -p nkkrnl --no-default-features --target-dir target/os
+
 # Boot tests pick up whatever fixtures are downloaded; a missing one is
 # reported by the kernel as a SKIP.
 check: build fixtures
@@ -70,16 +78,16 @@ check-arm: build-arm fixtures
 # that must end in a bugcheck or a reported failure whose `paths` changed
 # since this gate last passed. boot-full: all of them, on both
 # architectures.
-boot-fast: build fixtures
+boot-fast: build build-os fixtures
 	@tools/boot_test.py --gate fast
 
-boot-gate: build fixtures
+boot-gate: build build-os fixtures
 	@tools/boot_test.py --gate batch
 
-boot-arm: build-arm fixtures
+boot-arm: build-arm build-os-arm fixtures
 	@tools/boot_test.py --gate arm
 
-boot-full: build build-arm fixtures
+boot-full: build build-arm build-os build-os-arm fixtures
 	@tools/boot_test.py --gate full
 
 run: build fixtures

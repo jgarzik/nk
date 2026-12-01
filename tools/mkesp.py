@@ -37,8 +37,11 @@ SIZE_MB = 64
 BOOT_NAME = {"x86_64": "BOOTX64.EFI", "aarch64": "BOOTAA64.EFI"}
 
 
-def binaries(arch):
+def binaries(arch, kernel_variant="default"):
     out = ROOT / "target" / f"{arch}-unknown-uefi" / "release"
+    if kernel_variant == "os":
+        krnl = ROOT / "target" / "os" / f"{arch}-unknown-uefi" / "release" / "nkkrnl.efi"
+        return out / "nkload.efi", krnl
     return out / "nkload.efi", out / "nkkrnl.efi"
 
 
@@ -187,16 +190,16 @@ def hive():
     return (path, None) if path.exists() else (None, fx["file"])
 
 
-def build(arch, image, drivers=True, cmdline="", registry=()):
+def build(arch, image, drivers=True, cmdline="", registry=(), kernel_variant="default"):
     """Write the ESP image for `arch` to `image`. `registry` names further
     registry files (fixtures/registry-<name>.txt) to lay over the hive
     after registry-overlay.txt. Returns the names of the
     driver fixtures that should be on it but are not downloaded (or a
     marker when drivers were left out on purpose)."""
-    loader, kernel = binaries(arch)
+    loader, kernel = binaries(arch, kernel_variant=kernel_variant)
     for f in (loader, kernel):
         if not f.exists():
-            raise SystemExit(f"mkesp: {f} not built (run: make build / build-arm)")
+            raise SystemExit(f"mkesp: {f} not built (run: make build / build-os / build-arm)")
     image.parent.mkdir(parents=True, exist_ok=True)
     image.unlink(missing_ok=True)
     with open(image, "wb") as f:

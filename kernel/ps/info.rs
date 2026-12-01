@@ -1705,8 +1705,13 @@ pub unsafe extern "C" fn NtSetThreadExecutionState(
 }
 
 /// `NtShutdownSystem`: flush dirty cache pages on shutdown/reboot request.
-pub extern "C" fn NtShutdownSystem(_action: u32) -> NTSTATUS {
+pub extern "C" fn NtShutdownSystem(action: u32) -> NTSTATUS {
     crate::cc::lazy::shutdown_flush();
+    if crate::os_boot_active() && matches!(action, 1 | 2) {
+        crate::io::shutdown::shutdown_system();
+        kprintln!("NK-OS-BOOT shutdown={action}");
+        crate::hal::power_off_or_halt()
+    }
     STATUS_SUCCESS
 }
 

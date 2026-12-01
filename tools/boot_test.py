@@ -1610,7 +1610,8 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
             missing = ["(prebuilt image)"]
         else:
             missing = mkesp.build(arch, esp, cmdline=kernel_cmdline(sc),
-                                  registry=sc.get("registry", ()))
+                                  registry=sc.get("registry", ()),
+                                  kernel_variant=sc.get("kernel", "default"))
         shutil.copyfile(FIRMWARE[arch][1], directory / "vars.fd")
         if disk:
             make_disk(sc, data)
@@ -1783,7 +1784,7 @@ def select(scenarios, gate, changed):
             run = sc["arch"] == "x86_64" and (name == "x86_64" or selected)
         elif gate == "batch":
             run = sc["arch"] == "x86_64" and (
-                sc.get("expect", "ok") == "ok" or changed is None or selected)
+                sc.get("expect", "ok") in ("ok", "os-boot") or changed is None or selected)
         elif gate == "arm":
             run = sc["arch"] == "aarch64"
         else:

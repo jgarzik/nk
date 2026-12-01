@@ -1059,7 +1059,9 @@ pub fn words_test() -> Result<(), &'static str> {
     })();
     KeLeaveCriticalRegion();
     result?;
-    crate::selftest::mup::address_wait_unit_test()
+    #[cfg(feature = "selftest")]
+    crate::selftest::mup::address_wait_unit_test()?;
+    Ok(())
 }
 
 /// This thread holds the lock one way and a helper wants it another.
