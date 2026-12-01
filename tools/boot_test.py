@@ -1720,8 +1720,12 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 text = (directory / "serial.log").read_text(errors="replace")
         log = judge.Log(text)
         golden = load_golden(sc["golden"]) if "golden" in sc and not bless else None
+        allow_skip = (
+            sc.get("allow_skip") == "winvm" and not os.environ.get("NK_REQUIRE_WINVM")
+        )
         problems = judge.judge(
             text, sc.get("expect", "ok"), golden=golden, degraded=bool(missing),
+            allow_skip=allow_skip,
             match=sc.get("match"), then=sc.get("then"),
             must_fail=sc.get("must_fail", ()),
             timed_out=timed_out, marks=marks,

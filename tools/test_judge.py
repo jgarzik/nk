@@ -45,7 +45,23 @@ class ExpectOk(unittest.TestCase):
 
     def test_good_boot_passes(self):
         self.assertEqual(judge(GOOD, golden=GOLDEN), [])
-        self.assertEqual(judge(GOOD), [])
+        # Without a golden list, a boot with zero skips passes; a boot with
+        # unexpected skips fails unless explicitly allowed (`allow_skip=True`).
+        no_skip = edit(
+            edit(GOOD, "NK-TEST sioctl.neither:SKIP needs SEH\n", ""),
+            "NK-TEST-PLAN 3",
+            "NK-TEST-PLAN 2",
+        )
+        no_skip = edit(no_skip, "pass=2 fail=0 skip=1", "pass=2 fail=0 skip=0")
+        self.assertEqual(judge(no_skip), [])
+        self.assertTrue(any("unexpected skip" in p for p in judge(GOOD)))
+        self.assertEqual(judge(GOOD, allow_skip=True), [])
+        self.assertEqual(judge(GOOD, degraded=True), [])
+
+    def test_torn_verify_and_markers_are_malformed(self):
+        self.assertProblem(GOOD + "prefix NK-VERIFY bad irql\n", "malformed test line")
+        self.assertProblem(GOOD + "prefix NK-CLOCK-MARK start\n", "malformed test line")
+        self.assertProblem(GOOD + "prefix NK-OS-BOOT started smss\n", "malformed test line")
 
     def test_carriage_returns_and_blank_lines_are_tolerated(self):
         self.assertEqual(judge(GOOD.replace("\n", "\r\n\r\n"), golden=GOLDEN), [])

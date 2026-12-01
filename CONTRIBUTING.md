@@ -40,9 +40,9 @@ If unsure whether something qualifies, ask before writing it.
   and HAL primitives only; treat a driver failure as a missing kernel
   contract, not an invitation to reimplement the driver ([doc/DESIGN.md](doc/DESIGN.md#scope)).
 - **Stay portable.** CPU-specific code lives in `kernel/arch/`; pure
-  logic in `lib/`. arm64 boot testing is deferred until x86-64 completes
-  the Phase 11 WinPE rescue-disk milestone: arm64 must still compile
-  cleanly (`make clippy-arm` in `make gate`) and is booted by `make gate-full`.
+  logic in `lib/`. Both x86-64 and arm64 compile and boot in CI on every
+  push and PR (`make gate` on x86-64, `make gate-arm` on `ubuntu-24.04-arm`,
+  and `make gate-full` runs both locally).
 - **Document design decisions, not symbol dumps.** Update docs in the same
   commit: explain *why*, invariants, end-to-end flows, and departures from
   Windows — link to Microsoft's docs rather than restating NT textbooks,

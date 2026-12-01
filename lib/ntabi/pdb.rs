@@ -14,12 +14,21 @@ use crate::pcr;
 use nk_pdb::{Layout, Pdb, Types};
 use std::path::PathBuf;
 
+fn x64_fixtures_required() -> bool {
+    std::env::var_os("NK_REQUIRE_FIXTURES").is_some()
+        && std::env::var("NK_FIXTURES_ARCH").as_deref() != Ok("aarch64")
+}
+
 /// The kernel's type records, or `None` (with a note) without the fixture.
+/// Panics when `NK_REQUIRE_FIXTURES=1` (unless `NK_FIXTURES_ARCH=aarch64`).
 fn kernel_types() -> Option<Types> {
     let path: PathBuf = [env!("CARGO_MANIFEST_DIR"), "..", "..", "target", "fixtures"]
         .iter()
         .collect();
     let Ok(file) = std::fs::read(path.join("ntkrnlmp.x64.pdb")) else {
+        if x64_fixtures_required() {
+            panic!("NK_REQUIRE_FIXTURES=1: missing target/fixtures/ntkrnlmp.x64.pdb");
+        }
         eprintln!("SKIP: no kernel symbols (target/fixtures/ntkrnlmp.x64.pdb)");
         return None;
     };
@@ -28,11 +37,15 @@ fn kernel_types() -> Option<Types> {
 }
 
 /// `ntdll.dll`'s type records, or `None` (with a note) without the fixture.
+/// Panics when `NK_REQUIRE_FIXTURES=1` (unless `NK_FIXTURES_ARCH=aarch64`).
 fn ntdll_types() -> Option<Types> {
     let path: PathBuf = [env!("CARGO_MANIFEST_DIR"), "..", "..", "target", "fixtures"]
         .iter()
         .collect();
     let Ok(file) = std::fs::read(path.join("ntdll.x64.pdb")) else {
+        if x64_fixtures_required() {
+            panic!("NK_REQUIRE_FIXTURES=1: missing target/fixtures/ntdll.x64.pdb");
+        }
         eprintln!("SKIP: no ntdll symbols (target/fixtures/ntdll.x64.pdb)");
         return None;
     };

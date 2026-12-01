@@ -121,7 +121,12 @@ def main():
     arch = parse_arch(sys.argv)
     fixtures = load_manifest()
     if arch is not None:
-        fixtures = [fx for fx in fixtures if fx.get("arch") in (arch, "any")]
+        # Include cross-arch `sioctl` because `mkesp.boot_files` stages it as
+        # `wrongarch.sys` for the wrong-architecture PE loader rejection test.
+        fixtures = [
+            fx for fx in fixtures
+            if fx.get("arch") in (arch, "any") or fx.get("name") == "sioctl"
+        ]
     results = {}
     for fx in fixtures:
         results[fx["file"]] = fetch(fx)

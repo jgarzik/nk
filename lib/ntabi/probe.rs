@@ -476,8 +476,15 @@ fn table(arch: &str) -> Option<BTreeMap<String, usize>> {
 fn layouts_match_the_wdk() {
     let x64 = [nk_facts_x64(), seh_facts(), seh_facts_x64()].concat();
     let arm64 = [seh_facts(), seh_facts_arm64()].concat();
+    let require = std::env::var_os("NK_REQUIRE_FIXTURES").is_some();
+    let arm_only = std::env::var("NK_FIXTURES_ARCH").as_deref() == Ok("aarch64");
     for (arch, extra) in [("x64", x64), ("arm64", arm64)] {
         let Some(wdk) = table(arch) else {
+            if require && !(arm_only && arch == "x64") {
+                panic!(
+                    "NK_REQUIRE_FIXTURES=1: missing WDK ABI table target/fixtures/abi-probe.{arch}.txt"
+                );
+            }
             eprintln!("SKIP: no WDK ABI table for {arch} (target/fixtures/abi-probe.{arch}.txt)");
             continue;
         };

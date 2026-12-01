@@ -99,5 +99,23 @@ class BootNames(unittest.TestCase):
             )
 
 
+    def test_boot_drivers_scopes_missing_to_target_arch(self):
+        with tempfile.TemporaryDirectory() as td:
+            fx_dir = Path(td)
+            manifest = tomllib.loads((mkesp.ROOT / "fixtures" / "manifest.toml").read_text())["fixture"]
+            for _, fx in mkesp.boot_files("aarch64", manifest):
+                (fx_dir / fx["file"]).write_bytes(b"")
+            orig = mkesp.FIXTURES
+            try:
+                mkesp.FIXTURES = fx_dir
+                drivers, missing = mkesp.boot_drivers("aarch64")
+                self.assertTrue(drivers)
+                self.assertEqual(missing, [])
+                _, x64_missing = mkesp.boot_drivers("x86_64")
+                self.assertTrue(x64_missing)
+            finally:
+                mkesp.FIXTURES = orig
+
+
 if __name__ == "__main__":
     unittest.main()

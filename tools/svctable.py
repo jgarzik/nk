@@ -14,15 +14,23 @@ Exit codes:
 
 from __future__ import annotations
 
+import os
 import struct
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TSV = ROOT / "kernel" / "svc" / "services.tsv"
-DEFAULT_NTDLL = ROOT / "target" / "fixtures" / "ntdll.dll"
+DEFAULT_NTDLL = ROOT / "target" / "fixtures" / "ntdll.x64.dll"
 DEFAULT_W32_TSV = ROOT / "kernel" / "svc" / "w32_services.tsv"
 DEFAULT_WIN32U = ROOT / "target" / "fixtures" / "win32u.x64.dll"
+
+
+def x64_fixtures_required() -> bool:
+    """True when `NK_REQUIRE_FIXTURES=1` and we are not on an arm64-only fixture set."""
+    return bool(os.environ.get("NK_REQUIRE_FIXTURES")) and (
+        os.environ.get("NK_FIXTURES_ARCH") != "aarch64"
+    )
 
 # Windows 10 19045.2006 x86-64 NT service table size (0..=0x1d6).
 EXPECTED_COUNT = 471

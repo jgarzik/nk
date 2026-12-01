@@ -1547,31 +1547,13 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
     if n == 0 || n > MAX_WAIT || wait_type > 1 || handles.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let hmode = crate::svc::capture::handle_mode(wait_mode);
-    let captured_timeout = if timeout.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract; fault-protected for `UserMode`.
-        match unsafe { crate::svc::capture::read(timeout, wait_mode) } {
-            Ok(t) => Some(t),
-            Err(st) => return st,
-        }
-    };
+    let hmode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
     let mut held: alloc::vec::Vec<ObRef> = alloc::vec::Vec::with_capacity(n);
     let mut ptrs: alloc::vec::Vec<*mut c_void> = alloc::vec::Vec::with_capacity(n);
     for i in 0..n {
-        let Some(entry_addr) = handles
-            .addr()
-            .checked_add(i.saturating_mul(size_of::<*mut c_void>()))
-        else {
-            return STATUS_ACCESS_VIOLATION;
-        };
-        let entry_ptr = core::ptr::with_exposed_provenance::<*mut c_void>(entry_addr);
-        // SAFETY: per the contract; fault-protected for `UserMode`.
-        let h = match unsafe { crate::svc::capture::read(entry_ptr, wait_mode) } {
-            Ok(v) => v,
-            Err(st) => return st,
-        };
+        // SAFETY: `ObWaitForMultipleObjects` is a kernel DDI; `handles` points
+        // to `count` kernel-accessible handle values per the contract.
+        let h = unsafe { handles.add(i).read_unaligned() };
         let (obj, _) = match super::handle::reference_for(h as u64, None, SYNCHRONIZE, hmode) {
             Ok(found) => found,
             Err(st) => return st,
@@ -1590,11 +1572,8 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
     }
     // SAFETY: `KWAIT_BLOCK` is all-zero valid.
     let mut blocks: [nk_ntabi::ke::KWAIT_BLOCK; MAX_WAIT] = unsafe { core::mem::zeroed() };
-    let timeout_ptr = captured_timeout
-        .as_ref()
-        .map_or(core::ptr::null(), core::ptr::from_ref);
     // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`;
-    // `timeout_ptr` is null or points to the captured stack local.
+    // `timeout` is null or a kernel-accessible `LARGE_INTEGER` per the contract.
     let st = unsafe {
         crate::ke::wait::KeWaitForMultipleObjects(
             count,
@@ -1603,7 +1582,7 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
             0,
             wait_mode,
             alertable,
-            timeout_ptr,
+            timeout,
             blocks.as_mut_ptr(),
         )
     };

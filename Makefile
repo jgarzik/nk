@@ -115,8 +115,8 @@ test: fixtures
 	python3 -m unittest discover -s tools -p 'test_*.py'
 
 test-arm: fixtures-arm
-	$(CARGO) test
-	python3 -m unittest discover -s tools -p 'test_*.py'
+	NK_FIXTURES_ARCH=aarch64 $(CARGO) test
+	NK_FIXTURES_ARCH=aarch64 python3 -m unittest discover -s tools -p 'test_*.py'
 
 clippy:
 	$(CARGO) clippy --all-targets -- -D warnings

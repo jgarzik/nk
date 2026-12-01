@@ -55,7 +55,7 @@ Built by `tools/mkesp.py`:
 ## Entry State & Low-Half Page Tables
 
 At `nk_entry(boot_info: *const BootInfo)`:
-- **CPU state:** Boot CPU only, interrupts masked, on a 32 KiB direct-mapped stack aligned to 64 KiB (`nk_bootinfo::KERNEL_STACK_SIZE`). `EFER.NXE` and `CR0.WP` are set on x86-64; EL1 on arm64.
+- **CPU state:** Boot CPU only, interrupts masked, on a 64 KiB direct-mapped stack aligned to 128 KiB (`nk_bootinfo::KERNEL_STACK_SIZE`, `KERNEL_STACK_SHIFT = 16`). `EFER.NXE` and `CR0.WP` are set on x86-64; EL1 on arm64.
 - **Memory map:** Loader allocations (kernel, tables, stack, `BootInfo`, boot files) are tagged `EfiLoaderData`.
 - **Low-half identity map (UEFI runtime only):** NK **never** calls `SetVirtualAddressMap`. Instead, UEFI runtime code/data regions remain identity-mapped in the System process's low half only:
   - **x86-64:** `nkload` builds the minimal identity map (runtime regions + loader trampoline) directly, leaving page zero and ordinary RAM unmapped.

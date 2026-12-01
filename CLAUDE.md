@@ -18,7 +18,10 @@ where the host can unit-test it.
   `ubuntu-24.04-arm`), and `make gate-full` runs both locally.
 - Scope follows the import tables of real binaries (`ledger/`), not the
   size of the Windows export list.
-- NK code is written fresh: read hk, ReactOS and Wine; copy none of them.
+- NK code is written fresh from public Microsoft documentation, WDK headers
+  and samples, public symbols, and black-box behavior of binaries we are
+  licensed to run (`CONTRIBUTING.md#provenance`). Never copy, translate, or
+  consult leaked Windows/WRK code, ReactOS, Wine, or proprietary disassembly.
 
 ## Build / verify
 - Makefile targets only. Three gates: every commit passes `make gate-fast`

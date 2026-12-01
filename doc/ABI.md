@@ -47,7 +47,7 @@ flowchart LR
 | --- | --- |
 | `AUX_ACCESS_DATA` | Private layout allocated by the *caller* (`SeCreateAccessState` writes `0xE0` bytes in this build; verified against PDB). |
 | `EX_TIMER` | Opaque in both headers and PDB; drivers only wait on its address, so NK embeds `KTIMER` at offset 0 and keeps private fields after it. |
-| `ERROR_LOG_ENTRY`, `IO_CONNECT_INTERRUPT_*` | Absent from public PDB/probe; verified by const asserts against observed pinned-kernel disassembly and WDM headers. |
+| `ERROR_LOG_ENTRY`, `IO_CONNECT_INTERRUPT_*` | Absent from public PDB/probe; verified by const asserts against WDM headers and observed driver behavior. |
 | `SE_EXPORTS` past `0x210` | Verified through `SeUserModeDriversSid` (`0x210`) against WDK probe and `cancel.sys`; tail (`0x210..0x230`) unexercised by current fixtures. |
 | `SILO_MONITOR_REGISTRATION` | Follows `ntddk.h` and pinned kernel offsets; not in the WDK probe table. |
 | arm64 private layouts & PCR | No public Windows 10 arm64 kernel/PDB exists. arm64 verifies all public WDK probe fields; `[x18, #0x988]` follows documented convention while unobservable private offsets are NK's own. |

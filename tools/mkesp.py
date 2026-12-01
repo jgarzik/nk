@@ -82,10 +82,9 @@ def boot_drivers(arch):
     the kernel uses on this arch. A fixture that is not downloaded is left
     out and named in the second list; the kernel skips its tests."""
     manifest = tomllib.loads((ROOT / "fixtures" / "manifest.toml").read_text())["fixture"]
-    # Any image that is absent is named, whichever arch it is for.
-    missing = [fx["file"] for fx in manifest
-               if "kind" not in fx and not (FIXTURES / fx["file"]).exists()]
-    drivers = [(name, FIXTURES / fx["file"]) for name, fx in boot_files(arch, manifest)
+    wanted = boot_files(arch, manifest)
+    missing = [fx["file"] for _, fx in wanted if not (FIXTURES / fx["file"]).exists()]
+    drivers = [(name, FIXTURES / fx["file"]) for name, fx in wanted
                if (FIXTURES / fx["file"]).exists()]
     return drivers, missing
 

@@ -17,7 +17,7 @@ KEYS = {
     "arch", "tier", "smp", "accel", "cmdline", "cmdline2", "expect", "match", "then", "must_fail",
     "golden", "canonical", "disk", "disk_size", "disk_image", "disk_expect", "registry",
     "paths", "usb", "usb_kbd", "serial2", "hotplug", "nic", "net_peer", "memory",
-    "no_i8042", "vga", "kernel",
+    "no_i8042", "vga", "kernel", "allow_skip",
 }
 
 
@@ -48,6 +48,9 @@ class Scenarios(unittest.TestCase):
                 self.assertIn(expect, ("ok", "bugcheck", "fail", "os-boot"))
                 if "kernel" in sc:
                     self.assertIn(sc["kernel"], ("default", "os"))
+                if "allow_skip" in sc:
+                    self.assertEqual(sc["allow_skip"], "winvm")
+                    self.assertEqual(expect, "ok")
                 self.assertEqual("match" in sc, expect == "bugcheck")
                 self.assertEqual("must_fail" in sc, expect == "fail")
                 if "match" in sc:
