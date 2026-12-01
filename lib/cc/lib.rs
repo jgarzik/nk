@@ -17,6 +17,7 @@
 //!   map at once or leaves it to the lazy writer.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

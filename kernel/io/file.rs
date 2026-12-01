@@ -3,7 +3,8 @@
 //! `NtCreateFile`, `NtCreateNamedPipeFile`, `NtCreateMailslotFile`,
 //! `NtReadFile`, `NtWriteFile`, `NtFlushBuffersFile`,
 //! `NtDeviceIoControlFile`, `NtFsControlFile` and `NtClose` do on
-//! Windows; the kernel's self-tests are the only caller so far.
+//! Windows, called both by the `Nt*`/`Zw*` system services (`io/zwfile.rs`)
+//! and by kernel self-tests.
 //!
 //! An open resolves its name in the object namespace. The look-up stops
 //! at a device; what is left of the path is the device's to parse, so

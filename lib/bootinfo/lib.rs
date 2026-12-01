@@ -9,6 +9,7 @@
 //! the direct map at [`BootInfo::hhdm_base`].
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 pub mod entropy;
 pub mod sha512;

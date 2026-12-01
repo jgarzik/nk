@@ -9,6 +9,7 @@
 //! `kernel/arch`'s.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 pub mod arm;
 pub mod description;

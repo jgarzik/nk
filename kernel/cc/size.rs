@@ -275,8 +275,7 @@ pub unsafe extern "C" fn CcPurgeCacheSection(
 /// [`CcCoherencyFlushAndPurgeCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccoherencyflushandpurgecache):
 /// flush the range, then (unless bit 0 of `flags`, no purge) purge it;
 /// a purge that fails makes the status `STATUS_CACHE_PAGE_LOCKED`, a
-/// success code. NK maps files in no user view, so there is no user
-/// view's dirt to gather first.
+/// success code (active user views also block purge via `mm::flush::purge_section`).
 ///
 /// # Safety
 /// As [`CcPurgeCacheSection`]; `iosb` writable.

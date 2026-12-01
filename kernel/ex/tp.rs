@@ -106,8 +106,8 @@ pub unsafe fn take_wcp_wake_link(wcp: *mut u8) -> *mut u8 {
 /// `wcp_body` is a live `WaitCompletionPacket` whose `wait_block` was unlinked by `satisfy`.
 pub unsafe fn fire_wcp(wcp_body: *mut u8) {
     let wcp = wcp_body.cast::<WaitCompletionPacket>();
-    // Drop `target` and `iocp` `ObRef`s OUTSIDE `wcp.state` (`Rank::WaitCompletion = 30`)
-    // so final deletion (e.g. `THREAD_TYPE` taking `Rank::ObjectProperties = 22`)
+    // Drop `target` and `iocp` `ObRef`s OUTSIDE `wcp.state` (`Rank::WaitCompletion = 40`)
+    // so final deletion (e.g. `THREAD_TYPE` taking `Rank::ObjectProperties = 24`)
     // never runs while holding a higher-rank spinlock.
     // SAFETY: per the contract.
     let (to_post, _dropped_target) = unsafe {
@@ -320,7 +320,7 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
 
     if signaled_now {
         // Clear `associated` and retrieve `iocp_ref`/`target_ref` to drop
-        // OUTSIDE `wcp.state` (`Rank::WaitCompletion = 30`).
+        // OUTSIDE `wcp.state` (`Rank::WaitCompletion = 40`).
         // SAFETY: `wcp` is live.
         let (iocp_owned, _dropped_target) = unsafe {
             let mut guard = (*wcp).state.lock();

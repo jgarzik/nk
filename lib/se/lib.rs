@@ -22,6 +22,7 @@
 //! documents and which are INFERRED from what Windows does.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

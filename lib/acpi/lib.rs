@@ -6,6 +6,7 @@
 //! host tests (a byte vector) share this code.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 /// Read access to physical memory.
 pub trait PhysMem {

@@ -12,8 +12,10 @@ NK is a research kernel, not a system to deploy.
   Windows 10 Ring 3 binaries (`ntdll.dll`, `smss.exe`, `csrss.exe`,
   `cmd.exe`, etc.) in per-process address spaces and enforces `PreviousMode`
   probing, privilege checks, and `SeAccessCheck` handle/object access
-  checks for NT compatibility, not as a production security boundary
-  (full security hardening is Phase 14).
+  checks for NT compatibility (note: until default security descriptors
+  are assigned at object insertion, process, thread, token, and ALPC
+  objects created without an explicit SD have a null SD), not as a
+  production security boundary (full security hardening is Phase 14).
 - **Known weaknesses** in the memory layout are listed under "Known
   limits" in `doc/BOOT.md`: for example, the direct map is a writable
   alias of kernel text, and driver stack cookies are seeded from the CPU

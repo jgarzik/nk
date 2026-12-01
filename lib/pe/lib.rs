@@ -9,6 +9,7 @@
 //! passes it as a byte slice of `size_of_image` bytes.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 pub mod exports;
 pub mod modules;

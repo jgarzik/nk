@@ -17,6 +17,7 @@
 //! [`Hive::storage`] can say how much pool the tree holds.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

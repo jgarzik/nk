@@ -8,6 +8,10 @@
 //! The numbers are those of the pinned Windows kernel's code
 //! (`WheaAddErrorSourceDeviceDriver`, `WheapInitializeErrorSource`,
 //! `WheapAddErrorSource`, `WheaRemoveErrorSource`).
+//!
+//! `unsafe` (rule 6 of `doc/UNSAFE.md`): this crate uses `unsafe` strictly for
+//! reading/writing packed `#[repr(C)]` WHEA descriptor/record headers into
+//! caller-provided byte buffers after explicit bounds checks.
 
 #![cfg_attr(not(test), no_std)]
 

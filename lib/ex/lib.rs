@@ -29,6 +29,7 @@
 //! terminal's answers when there is no terminal.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 pub mod em;
 pub mod firmware;

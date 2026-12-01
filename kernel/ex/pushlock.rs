@@ -737,7 +737,7 @@ pub unsafe extern "C" fn ExReleaseAutoExpandPushLockShared(token: usize, _flags:
 /// Linked intrusively under `ADDR_WAITERS` keyed by the `EX_PUSH_LOCK` address
 /// (matching Windows `ExBlockPushLock` / `ExUnblockOnAddressPushLockEx(PushLock, Flags)`),
 /// so no heap allocation or free ever happens while holding `Rank::PushLock`
-/// (rank 215 > `Rank::Pool` 40).
+/// (rank 215 > `Rank::Pool` 100).
 struct AddrWaitSlot {
     lock_addr: usize,
     event: UnsafeCell<KEVENT>,

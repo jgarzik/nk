@@ -562,9 +562,9 @@ fn with_thread(
 ///
 /// A class Windows never sets is `STATUS_INVALID_INFO_CLASS`
 /// (`nk_ps::info::can_be_set`). The classes Windows sets and NK does
-/// not are `STATUS_NOT_IMPLEMENTED`: the ledger's "partial". The
-/// caller is kernel mode, so no privilege is asked for a real-time
-/// priority and the handle's access is not checked.
+/// not are `STATUS_NOT_IMPLEMENTED`: the ledger's "partial". Both
+/// kernel-mode callers and user-mode syscalls enter here; `PreviousMode`
+/// drives parameter capture and handle access checks.
 ///
 /// # Safety
 /// `information` points to `length` readable bytes.

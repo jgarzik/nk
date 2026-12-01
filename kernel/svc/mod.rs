@@ -2240,7 +2240,6 @@ pub fn meta(index: u32) -> Option<&'static ServiceMeta> {
 /// # Safety
 /// `args` must satisfy the contract of the invoked service for the current
 /// thread's `PreviousMode`.
-#[allow(dead_code)]
 pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS {
     let Some(entry) = SERVICE_META.get(index as usize) else {
         return STATUS_INVALID_SYSTEM_SERVICE;
