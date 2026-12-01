@@ -2462,6 +2462,26 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                 &raw mut rec_ret,
             )
         };
+        // Record TX_E's enlistment GUID before closing so we can verify
+        // polling + async crash recovery on `C:\KTM.BLF`.
+        let mut en_e_basic = [0u8; 48];
+        let mut en_e_ret = 0u32;
+        // SAFETY: valid handle and writable buffer.
+        let _ = unsafe {
+            zw::ZwQueryInformationEnlistment(
+                en_e,
+                0, // EnlistmentBasicInformation
+                en_e_basic.as_mut_ptr(),
+                en_e_basic.len() as u32,
+                &raw mut en_e_ret,
+            )
+        };
+        let en_e_guid = nk_ntabi::etw::GUID {
+            Data1: u32::from_le_bytes(en_e_basic[0..4].try_into().unwrap_or([0; 4])),
+            Data2: u16::from_le_bytes(en_e_basic[4..6].try_into().unwrap_or([0; 2])),
+            Data3: u16::from_le_bytes(en_e_basic[6..8].try_into().unwrap_or([0; 2])),
+            Data4: en_e_basic[8..16].try_into().unwrap_or([0; 8]),
+        };
         file::close(excl_h);
         let _ = zw::ZwClose(en_e);
         let _ = zw::ZwClose(tx_e);
@@ -2471,6 +2491,250 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         let _ = zw::ZwClose(ptm2_h);
         if nt_success(st_commit_err) || commit_delivered != 0 || lsn_after_err != lsn_before_err {
             return Err("KTM delivered commit or advanced LSN despite WAL write failure");
+        }
+
+        // Polling RM recovery must NOT write `Record::Forget` until the RM
+        // calls `NtCommitComplete`/`NtRollbackComplete`, so a crash before
+        // completion still replays TX_E on the next boot.
+        let mut ptm3_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        if !nt_success(unsafe {
+            zw::ZwCreateTransactionManager(
+                &raw mut ptm3_h,
+                ALL_ACCESS,
+                &raw const oa,
+                &raw const log_us,
+                0,
+                0,
+            )
+        }) {
+            return Err("ZwCreateTransactionManager (ptm3) failed");
+        }
+        // SAFETY: valid TM handle.
+        if !nt_success(unsafe { zw::ZwRecoverTransactionManager(ptm3_h) }) {
+            let _ = zw::ZwClose(ptm3_h);
+            return Err("ZwRecoverTransactionManager (ptm3) failed");
+        }
+        let mut lsn3_before = 0u64;
+        // SAFETY: query `TransactionManagerRecoveryInformation`.
+        let _ = unsafe {
+            zw::ZwQueryInformationTransactionManager(
+                ptm3_h,
+                4,
+                (&raw mut lsn3_before).cast(),
+                8,
+                &raw mut rec_ret,
+            )
+        };
+        let mut prm3_h = core::ptr::null_mut();
+        // SAFETY: polling RM (no callbacks registered).
+        if !nt_success(unsafe {
+            zw::ZwCreateResourceManager(
+                &raw mut prm3_h,
+                ALL_ACCESS,
+                ptm3_h,
+                &raw const PERSIST_RM_GUID,
+                &raw const oa,
+                0,
+                core::ptr::null(),
+            )
+        }) {
+            let _ = zw::ZwClose(ptm3_h);
+            return Err("ZwCreateResourceManager (prm3) failed");
+        }
+        // SAFETY: valid RM handle.
+        let st_poll_rec = unsafe { zw::ZwRecoverResourceManager(prm3_h) };
+        let mut lsn3_after = 0u64;
+        // SAFETY: query `TransactionManagerRecoveryInformation`.
+        let _ = unsafe {
+            zw::ZwQueryInformationTransactionManager(
+                ptm3_h,
+                4,
+                (&raw mut lsn3_after).cast(),
+                8,
+                &raw mut rec_ret,
+            )
+        };
+        let mut poll_en_h = core::ptr::null_mut();
+        // SAFETY: polling RM must be able to open the recovered enlistment by GUID.
+        let st_open_en = unsafe {
+            zw::ZwOpenEnlistment(
+                &raw mut poll_en_h,
+                ALL_ACCESS,
+                prm3_h,
+                &raw const en_e_guid,
+                &raw const oa,
+            )
+        };
+        let mut poll_en_basic = [0u8; 48];
+        let mut poll_en_ret = 0u32;
+        let st_q_en = if nt_success(st_open_en) {
+            // SAFETY: query basic info on a materialized recovery enlistment (`tx == null`).
+            unsafe {
+                zw::ZwQueryInformationEnlistment(
+                    poll_en_h,
+                    0,
+                    poll_en_basic.as_mut_ptr(),
+                    poll_en_basic.len() as u32,
+                    &raw mut poll_en_ret,
+                )
+            }
+        } else {
+            st_open_en
+        };
+        if !poll_en_h.is_null() {
+            let _ = zw::ZwClose(poll_en_h);
+        }
+        // Close without calling `ZwRollbackComplete` to simulate crash before processing.
+        let _ = zw::ZwClose(prm3_h);
+        let _ = zw::ZwClose(ptm3_h);
+        if !nt_success(st_poll_rec)
+            || lsn3_after != lsn3_before
+            || !nt_success(st_open_en)
+            || !nt_success(st_q_en)
+        {
+            return Err(
+                "polling RM recovery prematurely forgot WAL entry or failed enlistment open",
+            );
+        }
+
+        // Async callback RM recovery (`STATUS_PENDING`): TX_E must still replay
+        // (because the polling RM never completed it), must NOT write `Forget`
+        // when the callback returns `STATUS_PENDING`, and MUST write `Forget`
+        // once `TmRollbackComplete` is called asynchronously afterward.
+        static ASYNC_EN_PTR: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        ASYNC_EN_PTR.store(0, Ordering::Release);
+        /// # Safety
+        /// Called by KTM (`TmRecoverResourceManager`) with a live recovery enlistment object.
+        unsafe extern "C" fn async_recover_cb(
+            enlistment: *mut core::ffi::c_void,
+            _rm_key: *mut core::ffi::c_void,
+            _tx_key: *mut core::ffi::c_void,
+            notification: u32,
+            _vclock: *mut i64,
+            _arg_len: u32,
+            _arg: *mut core::ffi::c_void,
+        ) -> NTSTATUS {
+            if notification == TRANSACTION_NOTIFY_ROLLBACK && !enlistment.is_null() {
+                // SAFETY: take a reference so we can complete asynchronously after callback returns.
+                unsafe { object::reference(enlistment.cast()) };
+                ASYNC_EN_PTR.store(enlistment.expose_provenance(), Ordering::Release);
+                return nk_ntabi::status::STATUS_PENDING;
+            }
+            STATUS_SUCCESS
+        }
+        let mut ptm4_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        if !nt_success(unsafe {
+            zw::ZwCreateTransactionManager(
+                &raw mut ptm4_h,
+                ALL_ACCESS,
+                &raw const oa,
+                &raw const log_us,
+                0,
+                0,
+            )
+        }) {
+            return Err("ZwCreateTransactionManager (ptm4) failed");
+        }
+        // SAFETY: valid TM handle.
+        if !nt_success(unsafe { zw::ZwRecoverTransactionManager(ptm4_h) }) {
+            let _ = zw::ZwClose(ptm4_h);
+            return Err("ZwRecoverTransactionManager (ptm4) failed");
+        }
+        let mut lsn4_before = 0u64;
+        // SAFETY: query `TransactionManagerRecoveryInformation`.
+        let _ = unsafe {
+            zw::ZwQueryInformationTransactionManager(
+                ptm4_h,
+                4,
+                (&raw mut lsn4_before).cast(),
+                8,
+                &raw mut rec_ret,
+            )
+        };
+        let mut prm4_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        if !nt_success(unsafe {
+            zw::ZwCreateResourceManager(
+                &raw mut prm4_h,
+                ALL_ACCESS,
+                ptm4_h,
+                &raw const PERSIST_RM_GUID,
+                &raw const oa,
+                0,
+                core::ptr::null(),
+            )
+        }) {
+            let _ = zw::ZwClose(ptm4_h);
+            return Err("ZwCreateResourceManager (prm4) failed");
+        }
+        let mut prm4_obj = core::ptr::null_mut();
+        // SAFETY: valid handle.
+        let _ = unsafe {
+            handle::ObReferenceObjectByHandle(
+                prm4_h,
+                0,
+                &raw const object::RM_TYPE,
+                0,
+                &raw mut prm4_obj,
+                core::ptr::null_mut(),
+            )
+        };
+        // SAFETY: register async recovery callback.
+        let _ = unsafe {
+            tm::TmEnableCallbacks(prm4_obj, Some(async_recover_cb), core::ptr::null_mut())
+        };
+        // SAFETY: deliver recovered TX_E to async callback.
+        let st_async_rec = unsafe { tm::TmRecoverResourceManager(prm4_obj) };
+        let mut lsn4_mid = 0u64;
+        // SAFETY: query `log_offset` right after `STATUS_PENDING` callback returned.
+        let _ = unsafe {
+            zw::ZwQueryInformationTransactionManager(
+                ptm4_h,
+                4,
+                (&raw mut lsn4_mid).cast(),
+                8,
+                &raw mut rec_ret,
+            )
+        };
+        let saved_en = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(
+            ASYNC_EN_PTR.load(Ordering::Acquire),
+        );
+        let st_async_done = if !saved_en.is_null() {
+            // SAFETY: `saved_en` is pinned by the OB reference taken in `async_recover_cb`.
+            let st = unsafe { tm::TmRollbackComplete(saved_en, core::ptr::null()) };
+            // SAFETY: drop temporary reference taken in `async_recover_cb`.
+            unsafe { object::dereference(saved_en.cast()) };
+            st
+        } else {
+            nk_ntabi::status::STATUS_UNSUCCESSFUL
+        };
+        let mut lsn4_after = 0u64;
+        // SAFETY: query `log_offset` after async `TmRollbackComplete`.
+        let _ = unsafe {
+            zw::ZwQueryInformationTransactionManager(
+                ptm4_h,
+                4,
+                (&raw mut lsn4_after).cast(),
+                8,
+                &raw mut rec_ret,
+            )
+        };
+        // SAFETY: release RM object ref.
+        unsafe { object::dereference(prm4_obj.cast()) };
+        let _ = zw::ZwClose(prm4_h);
+        let _ = zw::ZwClose(ptm4_h);
+        if !nt_success(st_async_rec)
+            || saved_en.is_null()
+            || lsn4_mid != lsn4_before
+            || !nt_success(st_async_done)
+            || lsn4_after <= lsn4_mid
+        {
+            return Err(
+                "async callback RM recovery prematurely forgot WAL entry or failed completion",
+            );
         }
 
         // Set/Query TransactionPropertiesInformation and unsupported class rejection.

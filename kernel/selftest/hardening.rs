@@ -3571,7 +3571,328 @@ nk_harden_ss_end:
             if st_assign != STATUS_SUCCESS || !silo.is_null() {
                 return Err("PsGetCurrentSilo failed or returned non-null in a regular job");
             }
+
+            // 11. `NtDuplicateObject` SD access check on UserMode access expansion:
+            //     permissive SD allows upgrading SYNCHRONIZE -> EVENT_ALL_ACCESS,
+            //     while restrictive SD denies it with `STATUS_ACCESS_DENIED`.
+            let test_dup_sd = |sddl: &str, expect_ok: bool| -> Result<(), &'static str> {
+                let sd_bytes = nk_se::sddl::parse(sddl).map_err(|_| "sddl parse failed")?;
+                let sd_ptr = ubuf.wrapping_add(0x500);
+                let oa_ptr = ubuf.wrapping_add(0x600).cast::<OBJECT_ATTRIBUTES>();
+                let ev_out = ubuf.wrapping_add(0x640).cast::<*mut c_void>();
+                let dup_out = ubuf.wrapping_add(0x648).cast::<*mut c_void>();
+                // SAFETY: `ubuf` is mapped writable user memory (4 KiB).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(sd_bytes.as_ptr(), sd_ptr, sd_bytes.len());
+                    oa_ptr.write(OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: core::ptr::null_mut(),
+                        Attributes: 0,
+                        SecurityDescriptor: sd_ptr.cast(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    });
+                }
+                let st_c = as_user_mode(|| {
+                    // SAFETY: mapped user pointers.
+                    unsafe { crate::ob::event::NtCreateEvent(ev_out, 0x0010_0000, oa_ptr, 0, 0) }
+                });
+                if st_c != STATUS_SUCCESS {
+                    return Err("NtCreateEvent with explicit SD failed");
+                }
+                // SAFETY: mapped user memory.
+                let h = unsafe { ev_out.read() };
+                let st_d = as_user_mode(|| {
+                    // SAFETY: mapped user pointers.
+                    unsafe {
+                        crate::ob::directory::NtDuplicateObject(
+                            (-1isize) as *mut c_void,
+                            h,
+                            (-1isize) as *mut c_void,
+                            dup_out,
+                            0x001F_0003, // EVENT_ALL_ACCESS > SYNCHRONIZE
+                            0,
+                            0,
+                        )
+                    }
+                });
+                let _ = as_user_mode(|| crate::ps::NtClose(h));
+                if st_d == STATUS_SUCCESS {
+                    // SAFETY: mapped user memory.
+                    let dh = unsafe { dup_out.read() };
+                    let _ = as_user_mode(|| crate::ps::NtClose(dh));
+                }
+                if expect_ok && st_d != STATUS_SUCCESS {
+                    return Err("NtDuplicateObject denied UserMode upgrade allowed by object SD");
+                }
+                if !expect_ok && st_d != STATUS_ACCESS_DENIED {
+                    return Err("NtDuplicateObject allowed UserMode upgrade denied by object SD");
+                }
+                Ok(())
+            };
+            test_dup_sd("O:SYG:SYD:P(A;;0x001F0003;;;WD)", true)?;
+            test_dup_sd("O:SYG:SYD:P(A;;0x00100000;;;WD)", false)?;
+
+            // 12. `NtGetEnvironmentVariableEx` / `NtQueryEnvironmentVariableInfoEx`
+            //     must return `STATUS_PRIVILEGE_NOT_HELD` when `PreviousMode == UserMode`,
+            //     even for a SYSTEM token (matching Windows kernel-mode-only contract).
+            {
+                let mut total = 0u64;
+                let mut left = 0u64;
+                let mut one = 0u64;
+                let mut val_len = 0u32;
+                let name_u16 = [u16::from(b'X'), 0];
+                let guid = [0u8; 16];
+                let st_qenv = as_user_mode(|| {
+                    // SAFETY: kernel pointers would fault if probed as user; must fail with
+                    // `STATUS_PRIVILEGE_NOT_HELD` before touching pointers.
+                    unsafe {
+                        crate::hal::variables::NtQueryEnvironmentVariableInfoEx(
+                            1,
+                            &raw mut total,
+                            &raw mut left,
+                            &raw mut one,
+                        )
+                    }
+                });
+                let st_genv = as_user_mode(|| {
+                    // SAFETY: same as above.
+                    unsafe {
+                        crate::hal::variables::NtGetEnvironmentVariableEx(
+                            name_u16.as_ptr(),
+                            &raw const guid,
+                            core::ptr::null_mut(),
+                            &raw mut val_len,
+                            core::ptr::null_mut(),
+                        )
+                    }
+                });
+                if st_qenv != STATUS_PRIVILEGE_NOT_HELD || st_genv != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err(
+                        "Nt{Get,Query}EnvironmentVariable*Ex did not return STATUS_PRIVILEGE_NOT_HELD in UserMode",
+                    );
+                }
+            }
+
+            // 13. ALPC abandoned sync requests must not leak `DELIVERED_SENDERS`
+            //     records when the client times out and the server's reply fails.
+            {
+                use nk_ntabi::alpc::{
+                    ALPC_MSGFLG_REPLY_MESSAGE, ALPC_MSGFLG_SYNC_REQUEST, ALPC_PORT_ATTRIBUTES,
+                    PORT_MESSAGE,
+                };
+                let before_senders = crate::alpc::delivered_sender_count();
+                let mut name_buf = [0u16; 32];
+                let port_name = "\\NkHardenAlpcAbandon";
+                for (i, ch) in port_name.encode_utf16().enumerate() {
+                    name_buf[i] = ch;
+                }
+                let mut name_us = UNICODE_STRING {
+                    Length: (port_name.len() * 2) as u16,
+                    MaximumLength: (port_name.len() * 2 + 2) as u16,
+                    Buffer: name_buf.as_mut_ptr(),
+                };
+                let oa_srv = OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: &raw mut name_us,
+                    Attributes: 0x40 | 0x200, // OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                };
+                let mut pattr: ALPC_PORT_ATTRIBUTES =
+                    // SAFETY: POD.
+                    unsafe { core::mem::zeroed() };
+                pattr.MaxMessageLength = 256;
+                let mut srv_port = core::ptr::null_mut();
+                // SAFETY: kernel pointers.
+                if unsafe {
+                    crate::alpc::NtAlpcCreatePort(
+                        &raw mut srv_port,
+                        &raw const oa_srv,
+                        &raw const pattr,
+                    )
+                } != STATUS_SUCCESS
+                {
+                    return Err("ALPC abandon test: NtAlpcCreatePort failed");
+                }
+                // Spawn acceptor thread to accept one client connection.
+                static ACCEPT_DONE: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                ACCEPT_DONE.store(0, Ordering::Release);
+                fn accept_worker(srv_addr: usize) {
+                    let srv = core::ptr::with_exposed_provenance_mut::<c_void>(srv_addr);
+                    let mut conn_msg: PORT_MESSAGE =
+                        // SAFETY: POD.
+                        unsafe { core::mem::zeroed() };
+                    let mut rlen = size_of::<PORT_MESSAGE>();
+                    // SAFETY: kernel pointers.
+                    let st = unsafe {
+                        crate::alpc::NtAlpcSendWaitReceivePort(
+                            srv,
+                            0,
+                            core::ptr::null(),
+                            core::ptr::null_mut(),
+                            &raw mut conn_msg,
+                            &raw mut rlen,
+                            core::ptr::null_mut(),
+                            core::ptr::null(),
+                        )
+                    };
+                    if st == STATUS_SUCCESS {
+                        let oa_comm = OBJECT_ATTRIBUTES {
+                            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                            RootDirectory: core::ptr::null_mut(),
+                            ObjectName: core::ptr::null_mut(),
+                            Attributes: 0x200, // OBJ_KERNEL_HANDLE
+                            SecurityDescriptor: core::ptr::null_mut(),
+                            SecurityQualityOfService: core::ptr::null_mut(),
+                        };
+                        let mut comm = core::ptr::null_mut();
+                        // SAFETY: kernel pointers.
+                        let _ = unsafe {
+                            crate::alpc::NtAlpcAcceptConnectPort(
+                                &raw mut comm,
+                                srv,
+                                0,
+                                &raw const oa_comm,
+                                core::ptr::null(),
+                                core::ptr::null_mut(),
+                                &raw mut conn_msg,
+                                core::ptr::null_mut(),
+                                1,
+                            )
+                        };
+                        ACCEPT_DONE.store(comm.expose_provenance(), Ordering::Release);
+                    }
+                }
+                let before_t = crate::ke::thread::count();
+                let _ = crate::ke::thread::create(
+                    accept_worker,
+                    srv_port.expose_provenance(),
+                    crate::ke::thread::NORMAL_PRIORITY,
+                    crate::ke::thread::ANYWHERE,
+                )
+                .map_err(|_| "ALPC abandon test: thread create failed")?;
+                let mut cli_port = core::ptr::null_mut();
+                // SAFETY: kernel pointers.
+                let st_conn = unsafe {
+                    crate::alpc::NtAlpcConnectPort(
+                        &raw mut cli_port,
+                        &raw const name_us,
+                        core::ptr::null(),
+                        &raw const pattr,
+                        0,
+                        core::ptr::null(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                crate::ke::thread::settle(before_t);
+                let comm_port = core::ptr::with_exposed_provenance_mut::<c_void>(
+                    ACCEPT_DONE.load(Ordering::Acquire),
+                );
+                if st_conn != STATUS_SUCCESS || comm_port.is_null() {
+                    if !cli_port.is_null() {
+                        let _ = crate::ps::NtClose(cli_port);
+                    }
+                    if !comm_port.is_null() {
+                        let _ = crate::ps::NtClose(comm_port);
+                    }
+                    let _ = crate::ps::NtClose(srv_port);
+                    return Err("ALPC abandon test: connect failed");
+                }
+                // Client sends a sync request with a 1ms timeout and abandons it.
+                let mut req: PORT_MESSAGE =
+                    // SAFETY: POD.
+                    unsafe { core::mem::zeroed() };
+                req.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+                let mut reply_buf: PORT_MESSAGE =
+                    // SAFETY: POD.
+                    unsafe { core::mem::zeroed() };
+                let mut reply_len = size_of::<PORT_MESSAGE>();
+                let short_to: i64 = -10_000; // 1 ms
+                // SAFETY: kernel pointers.
+                let st_req = unsafe {
+                    crate::alpc::NtAlpcSendWaitReceivePort(
+                        cli_port,
+                        ALPC_MSGFLG_SYNC_REQUEST,
+                        &raw const req,
+                        core::ptr::null_mut(),
+                        &raw mut reply_buf,
+                        &raw mut reply_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                // Server receives the now-abandoned request and tries to reply.
+                let mut srv_msg: PORT_MESSAGE =
+                    // SAFETY: POD.
+                    unsafe { core::mem::zeroed() };
+                let mut srv_len = size_of::<PORT_MESSAGE>();
+                // SAFETY: kernel pointers.
+                let st_recv = unsafe {
+                    crate::alpc::NtAlpcSendWaitReceivePort(
+                        srv_port,
+                        0,
+                        core::ptr::null(),
+                        core::ptr::null_mut(),
+                        &raw mut srv_msg,
+                        &raw mut srv_len,
+                        core::ptr::null_mut(),
+                        &raw const short_to,
+                    )
+                };
+                if st_recv == STATUS_SUCCESS {
+                    // Server attempts to reply to the abandoned message -> fails,
+                    // and MUST remove the `DELIVERED_SENDERS` entry.
+                    // SAFETY: kernel pointers.
+                    let _ = unsafe {
+                        crate::alpc::NtAlpcSendWaitReceivePort(
+                            comm_port,
+                            ALPC_MSGFLG_REPLY_MESSAGE,
+                            &raw const srv_msg,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null(),
+                        )
+                    };
+                }
+                let after_senders = crate::alpc::delivered_sender_count();
+                let _ = crate::ps::NtClose(cli_port);
+                let _ = crate::ps::NtClose(comm_port);
+                let _ = crate::ps::NtClose(srv_port);
+                if st_req != STATUS_TIMEOUT
+                    || st_recv != STATUS_SUCCESS
+                    || after_senders > before_senders
+                {
+                    return Err("ALPC abandoned sync request leaked DELIVERED_SENDERS record");
+                }
+            }
             Ok(())
-        })?
+        })??;
+
+        // 14. Cross-process `thaw_transactions`: a process holding no freeze must
+        //     receive `STATUS_NOT_LOCKED` and must NOT release another process's hold.
+        crate::tm::freeze_transactions(None, false);
+        let cross_thaw =
+            with_attached_proc(b"h-thaw.exe", |_other_proc| -> Result<(), &'static str> {
+                let st = crate::tm::thaw_transactions();
+                if st != STATUS_NOT_LOCKED {
+                    return Err("thaw_transactions released another process's freeze hold");
+                }
+                Ok(())
+            });
+        let owner_thaw = crate::tm::thaw_transactions();
+        cross_thaw??;
+        if owner_thaw != STATUS_SUCCESS {
+            return Err("owner process could not thaw its own freeze hold");
+        }
+        Ok(())
     }
 }

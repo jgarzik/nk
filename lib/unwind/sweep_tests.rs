@@ -212,7 +212,14 @@ fn x64_records_parse_and_total_as_surveyed() {
         }
     }
     eprintln!("x64 parse sweep: {functions} functions, {matched} images match the survey");
-    assert!(functions == 0 || matched >= 3);
+    let min_matched = if std::env::var("NK_FIXTURES_ARCH").as_deref() == Ok("aarch64") {
+        // `fixtures-arm` stages only the cross-arch `sioctl.x64.sys` fixture
+        // for wrong-arch loader rejection (`wrongarch.sys`).
+        1
+    } else {
+        3
+    };
+    assert!(functions == 0 || matched >= min_matched);
 }
 
 /// Registers and the stack as a prolog run forwards leaves them.
@@ -649,7 +656,12 @@ fn arm64_records_parse_and_total_as_surveyed() {
         }
     }
     eprintln!("arm64 parse sweep: {functions} functions, {matched} images match the survey");
-    assert!(functions == 0 || matched >= 3);
+    let min_matched = if std::env::var("NK_FIXTURES_ARCH").as_deref() == Ok("x86_64") {
+        1
+    } else {
+        3
+    };
+    assert!(functions == 0 || matched >= min_matched);
 }
 
 /// A function's code sequences, as the unwinder is meant to read them.

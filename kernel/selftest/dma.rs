@@ -5,7 +5,8 @@
 
 use crate::hal::dma::{HalTranslateBusAddress, IoGetDmaAdapter};
 use crate::io::mdl::{
-    MmAllocatePagesForMdlEx, MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache, MmUnmapLockedPages,
+    IoFreeMdl, MmAllocatePagesForMdlEx, MmFreePagesFromMdl, MmMapLockedPagesSpecifyCache,
+    MmUnmapLockedPages,
 };
 use crate::ke::kspin::{KeGetCurrentIrql, KeLowerIrql, KfRaiseIrql};
 use crate::mm::io::{MmGetPhysicalAddress, MmGetVirtualForPhysical};
@@ -17,7 +18,7 @@ use core::mem::MaybeUninit;
 use nk_bootinfo::BootInfo;
 use nk_mm::protect::MM_CACHED;
 use nk_ntabi::dma::*;
-use nk_ntabi::io::{KERNEL_MODE, MDL};
+use nk_ntabi::io::{KERNEL_MODE, MDL, MDL_MAPPED_TO_SYSTEM_VA, MDL_SOURCE_IS_NONPAGED_POOL};
 use nk_ntabi::pcr::DISPATCH_LEVEL;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_SUCCESS,
@@ -107,6 +108,40 @@ type BuildMdl = unsafe extern "C" fn(
 ) -> NTSTATUS;
 type AdapterInfo = unsafe extern "C" fn(*mut DMA_ADAPTER, *mut DMA_ADAPTER_INFO) -> NTSTATUS;
 type FlushBuffer = unsafe extern "C" fn(*mut DMA_ADAPTER, *mut MDL, u8) -> NTSTATUS;
+type TransferInfo = unsafe extern "C" fn(
+    *mut DMA_ADAPTER,
+    *mut MDL,
+    u64,
+    u32,
+    u8,
+    *mut DMA_TRANSFER_INFO,
+) -> NTSTATUS;
+type AllocateChannelEx = unsafe extern "C" fn(
+    *mut DMA_ADAPTER,
+    *mut c_void,
+    *mut c_void,
+    u32,
+    u32,
+    Option<DRIVER_CONTROL>,
+    *mut c_void,
+    *mut *mut c_void,
+) -> NTSTATUS;
+type MapEx = unsafe extern "C" fn(
+    *mut DMA_ADAPTER,
+    *mut MDL,
+    *mut c_void,
+    u64,
+    u32,
+    *mut u32,
+    u8,
+    *mut SCATTER_GATHER_LIST,
+    u32,
+    *const c_void,
+    *mut c_void,
+) -> NTSTATUS;
+type FlushEx =
+    unsafe extern "C" fn(*mut DMA_ADAPTER, *mut MDL, *mut c_void, u64, u32, u8) -> NTSTATUS;
+type FreeAdapterObj = unsafe extern "C" fn(*mut DMA_ADAPTER, u32);
 
 /// An adapter and its table, as a driver holds them.
 struct Adapter {
@@ -720,7 +755,57 @@ fn bounce(width: u32) -> Result<u32, &'static str> {
             return Err("the list of a bounced transfer was not built");
         }
         let list = elements(executed.list);
-        device(&list, |at, address| address.write(from_device(start + at)));
+        // `BuildMdlFromScatterGatherList` on a multi-page bounced list must
+        // NOT mark `MDL_SOURCE_IS_NONPAGED_POOL` / `MDL_MAPPED_TO_SYSTEM_VA`
+        // with a direct-map pointer to only the first bounce frame; callers
+        // must map all PFNs contiguously via `MmMapLockedPagesSpecifyCache`
+        // and free with `IoFreeMdl` without `MmUnlockPages`.
+        let build_mdl: BuildMdl = a.op(|o| o.BuildMdlFromScatterGatherList);
+        let mut target_mdl = core::ptr::null_mut();
+        if build_mdl(a.adapter, executed.list, buffer.mdl, &raw mut target_mdl) != STATUS_SUCCESS
+            || target_mdl.is_null()
+            || target_mdl == buffer.mdl
+        {
+            put(a.adapter, executed.list, 0);
+            return Err("BuildMdlFromScatterGatherList failed on bounced list");
+        }
+        let bad_flags =
+            (*target_mdl).MdlFlags & (MDL_SOURCE_IS_NONPAGED_POOL | MDL_MAPPED_TO_SYSTEM_VA) != 0
+                || !(*target_mdl).MappedSystemVa.is_null();
+        if bad_flags {
+            IoFreeMdl(target_mdl);
+            put(a.adapter, executed.list, 0);
+            return Err(
+                "BuildMdlFromScatterGatherList pre-set MappedSystemVa/SOURCE_IS_NONPAGED_POOL on bounced MDL",
+            );
+        }
+        let mapped = MmMapLockedPagesSpecifyCache(
+            target_mdl,
+            KERNEL_MODE,
+            MM_CACHED,
+            core::ptr::null_mut(),
+            0,
+            16,
+        );
+        if mapped.is_null() {
+            IoFreeMdl(target_mdl);
+            put(a.adapter, executed.list, 0);
+            return Err("MmMapLockedPagesSpecifyCache failed on bounced SGL MDL");
+        }
+        // Write through the contiguous system mapping across all bounce pages
+        // and verify every SGL bounce element received the exact bytes.
+        for i in 0..length {
+            mapped.cast::<u8>().add(i).write(from_device(start + i));
+        }
+        let mut mdl_matches = true;
+        device(&list, |at, address| {
+            mdl_matches &= address.read() == from_device(start + at);
+        });
+        IoFreeMdl(target_mdl);
+        if !mdl_matches {
+            put(a.adapter, executed.list, 0);
+            return Err("bounced SGL MDL contiguous mapping did not write all bounce pages");
+        }
         let early = buffer.holds(start, length, from_device);
         put(a.adapter, executed.list, 0);
         if early {
@@ -841,6 +926,94 @@ fn map_registers(width: Option<u32>) -> Result<u32, &'static str> {
         let free_again = channel(&mut second, 2);
         if busy != STATUS_INSUFFICIENT_RESOURCES || free_again != STATUS_SUCCESS {
             return Err("a kept adapter channel was not held until freed");
+        }
+        // DMA v3 (`GetDmaTransferInfo` + `AllocateAdapterChannelEx` +
+        // `MapTransferEx` + `FlushAdapterBuffersEx` + `FreeAdapterObject`)
+        // with bounced device-to-memory transfer and non-zero offset: must
+        // bounce through `map_register_base`, deliver device bytes to `buffer`,
+        // and leak zero physical frames.
+        let get_info: TransferInfo = a.op(|o| o.GetDmaTransferInfo);
+        let alloc_ex: AllocateChannelEx = a.op(|o| o.AllocateAdapterChannelEx);
+        let map_ex: MapEx = a.op(|o| o.MapTransferEx);
+        let flush_ex: FlushEx = a.op(|o| o.FlushAdapterBuffersEx);
+        let free_obj: FreeAdapterObj = a.op(|o| o.FreeAdapterObject);
+        buffer.fill(|_| 0);
+        let v3_offset = (PAGE + 0x10) as u64;
+        let v3_len = (PAGE + 0x20) as u32;
+        let mut info = DMA_TRANSFER_INFO {
+            Version: DMA_TRANSFER_INFO_VERSION1,
+            MapRegisterCount: 0,
+            ScatterGatherElementCount: 0,
+            ScatterGatherListSize: 0,
+            LogicalPageCount: 0,
+        };
+        if get_info(a.adapter, buffer.mdl, v3_offset, v3_len, 0, &raw mut info) != STATUS_SUCCESS
+            || info.MapRegisterCount == 0
+            || info.ScatterGatherListSize == 0
+        {
+            return Err("GetDmaTransferInfo failed for DMA v3 bounced transfer");
+        }
+        let sgl_buf = ExAllocatePoolWithTag(0, info.ScatterGatherListSize as usize, TAG);
+        if sgl_buf.is_null() {
+            return Err("no pool for DMA v3 SGL");
+        }
+        let free_before = mm::physical_memory().1;
+        let mut v3_base = core::ptr::null_mut();
+        let st_alloc = alloc_ex(
+            a.adapter,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            info.MapRegisterCount,
+            0,
+            None,
+            core::ptr::null_mut(),
+            &raw mut v3_base,
+        );
+        if st_alloc != STATUS_SUCCESS || v3_base.is_null() {
+            ExFreePool(sgl_buf);
+            return Err("AllocateAdapterChannelEx failed");
+        }
+        let mut mapped_len = v3_len;
+        let st_map = map_ex(
+            a.adapter,
+            buffer.mdl,
+            v3_base,
+            v3_offset,
+            0,
+            &raw mut mapped_len,
+            0,
+            sgl_buf.cast(),
+            info.ScatterGatherListSize,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        );
+        if st_map != STATUS_SUCCESS || mapped_len != v3_len {
+            free_obj(a.adapter, DEALLOCATE_OBJECT);
+            ExFreePool(sgl_buf);
+            return Err("MapTransferEx failed on DMA v3 transfer");
+        }
+        let v3_elems = elements(sgl_buf.cast());
+        let v3_within = v3_elems
+            .iter()
+            .all(|&(addr, len)| addr + u64::from(len) <= limit);
+        device(&v3_elems, |at, addr| {
+            addr.write(from_device(v3_offset as usize + at));
+        });
+        let st_flush = flush_ex(a.adapter, buffer.mdl, v3_base, v3_offset, v3_len, 0);
+        free_obj(a.adapter, DEALLOCATE_OBJECT);
+        ExFreePool(sgl_buf);
+        let free_after = mm::physical_memory().1;
+        if !v3_within {
+            return Err("MapTransferEx gave an address beyond the device's reach");
+        }
+        if st_flush != STATUS_SUCCESS
+            || !buffer.holds(v3_offset as usize, v3_len as usize, from_device)
+            || !buffer.holds(0, v3_offset as usize, |_| 0)
+        {
+            return Err("DMA v3 FlushAdapterBuffersEx did not copy bounced device data");
+        }
+        if free_after < free_before {
+            return Err("DMA v3 MapTransferEx leaked bounce frames");
         }
         Ok(runs)
     }

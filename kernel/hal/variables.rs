@@ -11,9 +11,10 @@
 //! not to be entered twice at once, so one lock is held across each
 //! call; Windows keeps to the boot processor instead.
 //!
-//! On Windows the two `Nt` routines are for kernel-mode callers only
-//! (`STATUS_PRIVILEGE_NOT_HELD` for any other): NK's exports have no
-//! other callers.
+//! On Windows the two `Nt` routines are kernel-mode-only (`STATUS_PRIVILEGE_NOT_HELD`
+//! whenever `PreviousMode != KernelMode`), and NK follows that contract directly
+//! (neither routine is exposed in the user-mode SSDT; callers are kernel drivers
+//! such as `pshed.dll`).
 
 #![allow(non_snake_case)]
 
@@ -25,16 +26,12 @@ use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_hal::variables::{self as rules, NAME_UNITS, Variables};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
-use nk_ntabi::se::LUID;
 use nk_ntabi::status::*;
 
 /// Held across each call into the firmware's variable services at
 /// `PASSIVE_LEVEL` (never a `DISPATCH_LEVEL` spinlock, since UEFI runtime
 /// flash/NVRAM calls can take milliseconds and expect BSP passive execution).
 static FIRMWARE: PushLock<()> = PushLock::new(());
-
-/// Maximum variable buffer size accepted from `UserMode` callers (1 MiB).
-const MAX_USER_VAR_BYTES: usize = 1024 * 1024;
 
 /// Offsets in `EFI_RUNTIME_SERVICES`: its header's revision and size,
 /// and the four services.
@@ -115,25 +112,6 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
     result
 }
 
-/// Read a NUL-terminated UTF-16 variable name from `name` respecting `mode`
-/// (probing user pointers before entering firmware).
-///
-/// # Safety
-/// For `KernelMode`, `name` points to readable NUL-terminated UTF-16 units;
-/// for `UserMode`, `capture::read` validates every unit.
-unsafe fn capture_name(name: *const u16, mode: i8) -> Result<[u16; NAME_UNITS], NTSTATUS> {
-    let mut copy = [0u16; NAME_UNITS];
-    for (index, slot) in copy.iter_mut().enumerate() {
-        // SAFETY: per the contract; `capture::read` probes user addresses.
-        let unit = unsafe { capture::read(name.add(index), mode) }?;
-        if unit == 0 {
-            return Ok(copy);
-        }
-        *slot = unit;
-    }
-    Ok([0; NAME_UNITS])
-}
-
 /// The name at `name`, as the HAL passes it to firmware: copied, and
 /// terminated. A name that does not fit the HAL's buffer reaches
 /// firmware empty, as the pinned kernel's bounded copy leaves it.
@@ -141,8 +119,16 @@ unsafe fn capture_name(name: *const u16, mode: i8) -> Result<[u16; NAME_UNITS], 
 /// # Safety
 /// `name` points to 16-bit units that end with a zero.
 unsafe fn name_of(name: *const u16) -> [u16; NAME_UNITS] {
-    // SAFETY: kernel-mode caller contract.
-    unsafe { capture_name(name, 0) }.unwrap_or([0; NAME_UNITS])
+    let mut copy = [0u16; NAME_UNITS];
+    for (index, slot) in copy.iter_mut().enumerate() {
+        // SAFETY: kernel-mode caller contract.
+        let unit = unsafe { name.add(index).read_unaligned() };
+        if unit == 0 {
+            return copy;
+        }
+        *slot = unit;
+    }
+    [0; NAME_UNITS]
 }
 
 /// `GetVariable`: the firmware's status as Windows', and the size and
@@ -227,45 +213,22 @@ pub unsafe extern "C" fn NtGetEnvironmentVariableEx(
 ) -> NTSTATUS {
     let mode = capture::mode();
     if capture::is_user(mode) {
-        let priv_luid = LUID {
-            LowPart: nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE as u32,
-            HighPart: 0,
-        };
-        if crate::se::access::SeSinglePrivilegeCheck(priv_luid, mode) == 0 {
-            return STATUS_PRIVILEGE_NOT_HELD;
-        }
+        return STATUS_PRIVILEGE_NOT_HELD;
     }
     if !has_firmware() {
         return STATUS_NOT_IMPLEMENTED;
     }
-    // SAFETY: per the contract; `capture::*` probes user pointers before
+    // SAFETY: kernel-mode caller contract; stage into kernel memory before
     // `firmware_call` switches to `SYSTEM_CR3`.
     unsafe {
-        let name = match capture_name(name, mode) {
-            Ok(n) => n,
-            Err(st) => return st,
-        };
-        let guid = match capture::read(vendor_guid, mode) {
-            Ok(g) => g,
-            Err(st) => return st,
-        };
-        let room = match capture::read(value_length, mode) {
-            Ok(r) => r as usize,
-            Err(st) => return st,
-        };
-        if capture::is_user(mode) && room > MAX_USER_VAR_BYTES {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        let name = name_of(name);
+        let guid = vendor_guid.read_unaligned();
+        let room = value_length.read_unaligned() as usize;
+        if room != 0 && value.is_null() {
+            return STATUS_INVALID_PARAMETER;
         }
-        if room != 0 {
-            if value.is_null() {
-                return STATUS_INVALID_PARAMETER;
-            }
-            if let Err(st) = capture::probe_write(value.addr(), room, 1, mode) {
-                return st;
-            }
-        }
-        // Always pass a kernel-space buffer to firmware so UEFI never touches a
-        // user address after CR3 switches to `SYSTEM_CR3`.
+        // Always pass a kernel-space buffer to firmware so UEFI runs against
+        // non-paged kernel memory under `SYSTEM_CR3`.
         let mut kbuf: Vec<u8> = Vec::new();
         if room != 0 {
             if kbuf.try_reserve_exact(room).is_err() {
@@ -281,17 +244,11 @@ pub unsafe extern "C" fn NtGetEnvironmentVariableEx(
         let (status, size, found) = get(&name, &guid, dst, room);
         if status == 0 && size != 0 {
             let to_copy = size.min(room);
-            if let Err(st) = capture::copy_to_caller(value.cast(), &kbuf[..to_copy], mode) {
-                return st;
-            }
+            core::ptr::copy_nonoverlapping(kbuf.as_ptr(), value.cast(), to_copy);
         }
-        if let Err(st) = capture::write(value_length, size as u32, mode) {
-            return st;
-        }
-        if !attributes.is_null()
-            && let Err(st) = capture::write(attributes, found.unwrap_or(0xDEAD_BEEF), mode)
-        {
-            return st;
+        value_length.write_unaligned(size as u32);
+        if !attributes.is_null() {
+            attributes.write_unaligned(found.unwrap_or(0xDEAD_BEEF));
         }
         if status == u64::MAX {
             return STATUS_NOT_IMPLEMENTED;
@@ -317,13 +274,7 @@ pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
 ) -> NTSTATUS {
     let mode = capture::mode();
     if capture::is_user(mode) {
-        let priv_luid = LUID {
-            LowPart: nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE as u32,
-            HighPart: 0,
-        };
-        if crate::se::access::SeSinglePrivilegeCheck(priv_luid, mode) == 0 {
-            return STATUS_PRIVILEGE_NOT_HELD;
-        }
+        return STATUS_PRIVILEGE_NOT_HELD;
     }
     if !has_firmware() {
         return STATUS_NOT_IMPLEMENTED;
@@ -340,7 +291,7 @@ pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
     let mut k_rem_storage = 0u64;
     let mut k_max_var = 0u64;
     // SAFETY: the firmware's own routine, of that signature; pointers are
-    // kernel-stack locals so UEFI never touches user memory under `SYSTEM_CR3`.
+    // kernel-stack locals so UEFI runs against non-paged kernel memory under `SYSTEM_CR3`.
     let st = rules::nt_status(call(|| unsafe {
         let query: QueryVariableInfo = core::mem::transmute(address);
         query(
@@ -351,17 +302,11 @@ pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
         )
     }));
     if nk_ntabi::status::nt_success(st) {
-        // SAFETY: per the contract; `capture::write` probes user pointers.
+        // SAFETY: kernel-mode caller contract.
         unsafe {
-            if let Err(err) = capture::write(maximum_storage, k_max_storage, mode) {
-                return err;
-            }
-            if let Err(err) = capture::write(remaining_storage, k_rem_storage, mode) {
-                return err;
-            }
-            if let Err(err) = capture::write(maximum_variable_size, k_max_var, mode) {
-                return err;
-            }
+            maximum_storage.write_unaligned(k_max_storage);
+            remaining_storage.write_unaligned(k_rem_storage);
+            maximum_variable_size.write_unaligned(k_max_var);
         }
     }
     st

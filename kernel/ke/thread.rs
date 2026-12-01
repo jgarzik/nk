@@ -1085,12 +1085,9 @@ pub unsafe fn is_terminating(thread: *mut Thread) -> bool {
 }
 
 /// [`KeExpandKernelStackAndCallout`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-keexpandkernelstackandcallout):
-/// invoke `callout(parameter)` with at least `size` bytes of kernel stack.
-/// NK's 64 KiB kernel stacks satisfy standard expansion requests directly.
-///
-/// Delegate `KeExpandKernelStackAndCallout` to the real segmented-stack
-/// expander (`ke::expand::KeExpandKernelStackAndCalloutEx`) rather than running
-/// `callout` on the current stack.
+/// invoke `callout(parameter)` with at least `size` bytes of kernel stack at
+/// `IRQL <= DISPATCH_LEVEL`, delegating to the segmented-stack expander
+/// (`ke::expand::KeExpandKernelStackAndCalloutEx`).
 ///
 /// # Safety
 /// `callout` is a valid `EXPAND_STACK_CALLOUT` function pointer.
@@ -1103,14 +1100,16 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCallout(
     let Some(func) = callout else {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER_1;
     };
-    // SAFETY: per the contract; `wait = 1`, `context = null` matches WDK
-    // `KeExpandKernelStackAndCallout` forwarding to `KeExpandKernelStackAndCalloutEx`.
+    let wait = u8::from(irql::current() < irql::DISPATCH_LEVEL);
+    // SAFETY: per the contract; pass `wait = 0` at `DISPATCH_LEVEL` so callers
+    // at `DISPATCH_LEVEL` run on the current stack instead of failing with
+    // `STATUS_INVALID_PARAMETER_4`.
     unsafe {
         super::expand::KeExpandKernelStackAndCalloutEx(
             func,
             parameter,
             size,
-            1,
+            wait,
             core::ptr::null_mut(),
         )
     }
@@ -1656,18 +1655,32 @@ fn dispatch(leaving: Leaving) {
     let allows = unsafe { field::<u64>(me, layout::AFFINITY).read() } & 1 << here != 0;
     let leaving = leaving.or_move(idle_thread, allows);
     if leaving == Leaving::Wait {
-        // From the commit on, a waker may make this thread ready and
-        // another processor may want it: publish `swap_busy` and `WAITING`
-        // BEFORE `wait.commit()` so a concurrent `make_ready(me)` setting
-        // `READY` can never be overwritten back to `WAITING`.
+        // Publish `swap_busy` before `wait.commit()` so a waker on another
+        // processor cannot switch onto our stack before we leave it, but only
+        // transition `STATE` from `RUNNING` to `WAITING` AFTER `wait.commit()`
+        // succeeds (via CAS). That way:
+        // - If `wait.commit()` fails (claimed `BeforeSleep`), `STATE` never
+        //   flickers to `WAITING` while we are still running.
+        // - If a waker claims `Asleep` and calls `make_ready(me)` (setting
+        //   `READY`) right after `wait.commit()`, the CAS sees `READY` and
+        //   does not overwrite it back to `WAITING`.
         // SAFETY: `me` is the running thread.
         unsafe {
             (*me).swap_busy.store(true, Ordering::Release);
-            set_state(me, layout::state::WAITING);
             if !(*me).wait.commit() {
-                set_state(me, layout::state::RUNNING);
                 (*me).swap_busy.store(false, Ordering::Release);
                 return;
+            }
+            if AtomicU8::from_ptr(field(me, layout::STATE))
+                .compare_exchange(
+                    layout::state::RUNNING,
+                    layout::state::WAITING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                AtomicU8::from_ptr(field(me, layout::RUNNING)).store(0, Ordering::Relaxed);
             }
         }
     }

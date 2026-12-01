@@ -38,7 +38,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_hal::dma::{self, Description, Limits, Runs};
 use nk_mm::frames::Within;
 use nk_ntabi::dma::*;
-use nk_ntabi::io::{DEVICE_OBJECT, MDL, MDL_SOURCE_IS_NONPAGED_POOL};
+use nk_ntabi::io::{DEVICE_OBJECT, MDL, MDL_PARTIAL};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
     STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
@@ -987,23 +987,27 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         let new_mdl = raw.cast::<MDL>();
-        let (first_off, start_va, mapped_va) = if count > 0 {
+        let (first_off, start_va) = if count > 0 {
             let first_pa = elements.read().Address as u64;
             (
                 (first_pa & (PAGE - 1)) as u32,
                 mm::phys_to_virt(first_pa & !(PAGE - 1)).cast::<c_void>(),
-                mm::phys_to_virt(first_pa).cast::<c_void>(),
             )
         } else {
-            (0, core::ptr::null_mut(), core::ptr::null_mut())
+            (0, core::ptr::null_mut())
         };
         (*new_mdl).Size = mdl_bytes as i16;
-        // Use `MDL_SOURCE_IS_NONPAGED_POOL` (not `MDL_PAGES_LOCKED`) because
-        // bounce frames are owned by `list` and drivers free `target` via
-        // `IoFreeMdl` without calling `MmUnlockPages`.
-        (*new_mdl).MdlFlags = MDL_SOURCE_IS_NONPAGED_POOL;
+        // Leave `MappedSystemVa` unset and mark `MDL_PARTIAL` (not
+        // `MDL_SOURCE_IS_NONPAGED_POOL` or `MDL_MAPPED_TO_SYSTEM_VA`, since
+        // non-adjacent bounce frames are not contiguous in the direct map, and
+        // not `MDL_PAGES_LOCKED`, since bounce frames are owned by `list` and
+        // drivers free `target` via `IoFreeMdl` without `MmUnlockPages`).
+        // Callers map all PFNs contiguously via `MmMapLockedPagesSpecifyCache`
+        // (including `MmGetSystemAddressForMdlSafe`), and `IoFreeMdl` unmaps
+        // any `MDL_PARTIAL_HAS_BEEN_MAPPED` system VA on free.
+        (*new_mdl).MdlFlags = MDL_PARTIAL;
         (*new_mdl).StartVa = start_va;
-        (*new_mdl).MappedSystemVa = mapped_va;
+        (*new_mdl).MappedSystemVa = core::ptr::null_mut();
         (*new_mdl).ByteOffset = first_off;
         (*new_mdl).ByteCount = total_bytes;
         let pfns = new_mdl.add(1).cast::<u64>();
@@ -1473,6 +1477,10 @@ unsafe extern "C" fn CancelAdapterChannel(
 }
 
 /// `MapTransferEx`: DMA v3 scatter/gather transfer mapping into caller's `sgl`.
+/// Reachable runs are emitted directly; unreachable pages bounce through the
+/// pre-allocated map registers in `map_register_base` (indexed 0..pages of this
+/// transfer, matching [`FlushAdapterBuffersEx`]) so no extra bounce frames are
+/// allocated or leaked.
 ///
 /// # Safety
 /// Called by a driver through its adapter's table.
@@ -1480,7 +1488,7 @@ unsafe extern "C" fn CancelAdapterChannel(
 unsafe extern "C" fn MapTransferEx(
     adapter: *mut DMA_ADAPTER,
     mdl: *mut MDL,
-    _map_register_base: *mut c_void,
+    map_register_base: *mut c_void,
     offset: u64,
     _device_offset: u32,
     length: *mut u32,
@@ -1496,20 +1504,59 @@ unsafe extern "C" fn MapTransferEx(
     // SAFETY: per caller contract.
     unsafe {
         let req_len = length.read();
-        match build_offset(
-            adapter,
-            mdl,
-            offset,
-            req_len,
-            write_to_device != 0,
-            sgl.cast(),
-            sgl_length as usize,
-            false,
-        ) {
-            Ok(_) => STATUS_SUCCESS,
-            Err(status) => status,
+        let Some(pages) = pages_of_offset(mdl, offset, req_len) else {
+            return STATUS_BUFFER_TOO_SMALL;
+        };
+        let min_bytes =
+            size_of::<SCATTER_GATHER_LIST>() + pages as usize * size_of::<SCATTER_GATHER_ELEMENT>();
+        if (sgl_length as usize) < min_bytes {
+            return STATUS_BUFFER_TOO_SMALL;
         }
+        let highest = own(adapter).limits.highest();
+        let elements = (&raw mut (*sgl).Elements).cast::<SCATTER_GATHER_ELEMENT>();
+        let mut count = 0u32;
+        let mut emit = |run: dma::Run| {
+            elements.add(count as usize).write(SCATTER_GATHER_ELEMENT {
+                Address: run.address as i64,
+                Length: run.length,
+                Reserved: 0,
+            });
+            count += 1;
+        };
+        let mut runs = Runs::new();
+        let mut page_idx = 0usize;
+        let mut err = STATUS_SUCCESS;
+        let whole = walk_offset(mdl, offset, req_len, |pa, len| {
+            let idx = page_idx;
+            page_idx += 1;
+            if dma::reachable(pa, len, highest) {
+                runs.add(pa, len, false).map(&mut emit);
+                return true;
+            }
+            if map_register_base.is_null() {
+                err = STATUS_INVALID_PARAMETER;
+                return false;
+            }
+            let bounce = register(map_register_base, idx) + pa % PAGE;
+            if write_to_device != 0 {
+                copy(pa, bounce, len, true);
+            }
+            runs.add(bounce, len, true).map(&mut emit);
+            true
+        });
+        if !whole {
+            return if err != STATUS_SUCCESS {
+                err
+            } else {
+                STATUS_BUFFER_TOO_SMALL
+            };
+        }
+        runs.finish().map(&mut emit);
+        (*sgl).NumberOfElements = count;
+        (*sgl).Reserved = 0;
+        length.write(req_len);
     }
+    STATUS_SUCCESS
 }
 
 /// `GetScatterGatherListEx`: DMA v3 pool-allocated scatter/gather list builder.
@@ -1658,15 +1705,12 @@ unsafe extern "C" fn FlushAdapterBuffersEx(
     unsafe {
         let highest = own(adapter).limits.highest();
         if write_to_device == 0 && !base.is_null() {
-            let mut page_idx = (offset / PAGE) as usize;
-            let mut first = true;
+            let mut page_idx = 0usize;
             walk_offset(mdl, offset, length, |pa, len| {
-                if !first {
-                    page_idx += 1;
-                }
-                first = false;
+                let idx = page_idx;
+                page_idx += 1;
                 if !dma::reachable(pa, len, highest) {
-                    let bounce = register(base, page_idx) + pa % PAGE;
+                    let bounce = register(base, idx) + pa % PAGE;
                     copy(pa, bounce, len, false);
                 }
                 true

@@ -398,6 +398,19 @@ mod embedded_tests {
         {
             return Err("a size above the maximum was not refused with STATUS_INVALID_PARAMETER_3");
         }
+        // `KeExpandKernelStackAndCallout` is documented for IRQL <= DISPATCH_LEVEL
+        // and must succeed at DISPATCH_LEVEL when the current stack has room.
+        SEEN_SP.store(0, Ordering::Relaxed);
+        let old = irql::current();
+        crate::arch::set_irql(irql::DISPATCH_LEVEL);
+        // SAFETY: `note` takes a null parameter.
+        let dispatch_st = unsafe {
+            thread::KeExpandKernelStackAndCallout(Some(note), core::ptr::null_mut(), 0x400)
+        };
+        crate::arch::set_irql(old);
+        if dispatch_st != STATUS_SUCCESS || SEEN_SP.load(Ordering::Relaxed) == 0 {
+            return Err("KeExpandKernelStackAndCallout failed at DISPATCH_LEVEL");
+        }
         Ok(())
     }
 

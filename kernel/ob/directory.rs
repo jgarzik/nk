@@ -816,19 +816,73 @@ pub(super) unsafe fn duplicate_object_in(
 
     // SAFETY: `obj` is a live referenced object.
     let ty = unsafe { object::type_of(obj.body()) };
-    let access = if (options & DUPLICATE_SAME_ACCESS) != 0
-        || desired_access == nk_se::access::MAXIMUM_ALLOWED
-    {
+    let access = if (options & DUPLICATE_SAME_ACCESS) != 0 {
         info.granted
-    } else {
-        let mapped = ty.map_generic(desired_access);
-        // For `UserMode`, prevent handle privilege escalation: a duplicated
-        // handle may not acquire access rights beyond what the source handle
-        // already held unless the caller passes an access check on the object.
-        if crate::svc::capture::is_user(mode) && (mapped & !info.granted) != 0 {
-            return STATUS_ACCESS_DENIED;
+    } else if !crate::svc::capture::is_user(mode) {
+        if desired_access == nk_se::access::MAXIMUM_ALLOWED {
+            info.granted
+        } else {
+            ty.map_generic(desired_access)
         }
-        mapped
+    } else {
+        // Check whether the object has an attached security descriptor and
+        // evaluate `requested` against it via `SeAccessCheck`. File handles
+        // never expand access via `NtDuplicateObject`, and objects with no
+        // attached SD cannot authorize access beyond `info.granted`.
+        let check_object_sd = |requested: u32| -> Result<u32, NTSTATUS> {
+            if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            let mapping = ty.generic_mapping();
+            if core::ptr::eq(ty, &raw const object::DEVICE_TYPE) {
+                // SAFETY: `obj` is a live referenced `DEVICE_OBJECT`.
+                let copy = unsafe { crate::io::device::copy_security(obj.body().cast()) };
+                let Some(bytes) = copy else {
+                    return Err(STATUS_ACCESS_DENIED);
+                };
+                // SAFETY: `bytes` is a valid self-relative SD; `mapping` is static.
+                return unsafe {
+                    crate::se::access::check_current_subject(
+                        bytes.as_ptr(),
+                        mapping,
+                        requested,
+                        mode,
+                        false,
+                    )
+                };
+            }
+            // SAFETY: `obj` is a live referenced object.
+            let sd = unsafe { super::security::reference(obj.body()) };
+            if sd.is_null() {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            // SAFETY: `sd` is a referenced stored self-relative SD.
+            let res = unsafe {
+                crate::se::access::check_current_subject(sd, mapping, requested, mode, false)
+            };
+            // SAFETY: balances `security::reference` above.
+            unsafe { super::security::release(sd) };
+            res
+        };
+        if desired_access == nk_se::access::MAXIMUM_ALLOWED {
+            match check_object_sd(nk_se::access::MAXIMUM_ALLOWED) {
+                Ok(sd_max) => info.granted | sd_max,
+                Err(_) => info.granted,
+            }
+        } else {
+            let mapped = ty.map_generic(desired_access);
+            let extra = mapped & !info.granted;
+            if extra != 0 {
+                let granted_extra = match check_object_sd(extra) {
+                    Ok(g) => g,
+                    Err(st) => return st,
+                };
+                if (granted_extra & extra) != extra {
+                    return STATUS_ACCESS_DENIED;
+                }
+            }
+            mapped
+        }
     };
     let attrs = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
         info.attributes

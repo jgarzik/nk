@@ -14,7 +14,7 @@ use crate::svc::capture;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use nk_ntabi::etw::GUID;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::KEVENT;
@@ -163,6 +163,7 @@ pub unsafe extern "C" fn NtCreateTransactionManager(
             volatile: (create_options & TRANSACTION_MANAGER_VOLATILE) != 0 || log_name.is_empty(),
             virtual_clock: AtomicI64::new(0),
             log_offset: AtomicU64::new(0),
+            persisted_pins: AtomicUsize::new(0),
             log_file_name: log_name,
             log_lock: crate::ex::pushlock::PushLock::new(()),
             state: SpinLock::new(
@@ -549,6 +550,7 @@ pub unsafe extern "C" fn NtCreateResourceManager(
                     rm_key: 0,
                     recovered: false,
                     notifications: VecDeque::new(),
+                    recovery_enlistments: Vec::new(),
                 },
             ),
         });
@@ -1795,7 +1797,7 @@ pub unsafe extern "C" fn NtQueryInformationEnlistment(
             EN_BASIC_INFO => {
                 // `ENLISTMENT_BASIC_INFORMATION`: EnlistmentId(16) + TransactionId(16) + RmId(16) = 48B.
                 payload.extend_from_slice(&guid_key(&(*en).guid));
-                payload.extend_from_slice(&guid_key(&(*(*en).tx).guid));
+                payload.extend_from_slice(&guid_key(&(*en).tx_guid));
                 payload.extend_from_slice(&guid_key(&(*(*en).rm).guid));
                 STATUS_SUCCESS
             }

@@ -45,7 +45,7 @@ sequenceDiagram
   - `HalGetMemoryCachingRequirements` reports an empty firmware caching table.
 - **UEFI runtime & firmware variables (`kernel/hal/variables.rs`, `kernel/ex/firmware.rs`):**
   - All UEFI runtime calls (`ResetSystem`, `GetTime`, `GetVariable`, `SetVariable`, `QueryVariableInfo`) run through `arch::firmware_call`, saving/restoring FPU/SIMD state (`fxsave64`/`fxrstor64` on x86-64; `q0..q31` + `FPCR`/`FPSR` on arm64) and switching to the System address space where UEFI runtime regions are identity-mapped ([BOOT.md](../BOOT.md)).
-  - Variable services serialize under a `PASSIVE_LEVEL` `PushLock` (never a `DISPATCH_LEVEL` spinlock), pin the caller to CPU 0 (BSP) for the duration of the firmware call, enforce `SeSystemEnvironmentPrivilege` for `UserMode`, and pre-capture/bounce all caller buffers into kernel memory before switching CR3. `ZwSetSystemInformation(75)` records ACPI firmware-table providers (`acpi.sys`).
+  - Variable services serialize under a `PASSIVE_LEVEL` `PushLock` (never a `DISPATCH_LEVEL` spinlock), pin the caller to CPU 0 (BSP) for the duration of the firmware call, reject `UserMode` callers on the kernel-only `Nt{Get,Query}EnvironmentVariable*Ex` exports with `STATUS_PRIVILEGE_NOT_HELD`, and stage caller buffers into non-paged kernel memory before switching CR3. `ZwSetSystemInformation(75)` records ACPI firmware-table providers (`acpi.sys`).
 - **Boot-visible HAL/KD variables (`kernel/kd/variables.rs`):** `Mm64BitPhysicalAddress = true`, `InitSafeBootMode = 0`, `KdDebuggerEnabled = false`, `KdDebuggerNotPresent = true`, and `KdComPortInUse` publishes NK's serial console port so `acpi.sys` and `serial.sys` never claim COM1.
 
 ---
