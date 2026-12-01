@@ -52,10 +52,60 @@ fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
     arch::firmware_call(call)
 }
 
-/// Power the machine off through UEFI runtime services; halt if firmware
-/// offers none.
+/// Power the machine off through UEFI runtime services, falling back to ACPI
+/// PM1a/PM1b `_S5` sleep (`SLP_TYPx | SLP_EN`) if firmware offers none or
+/// `ResetSystem` returns, and finally halting (BOOT-7).
 pub fn power_off_or_halt() -> ! {
-    reset_or_halt(RESET_SHUTDOWN)
+    let table = EFI_RUNTIME.load(Ordering::Relaxed);
+    if table != 0 {
+        firmware_call(|| {
+            // SAFETY: `table` is firmware's runtime services table,
+            // identity mapped and valid for the life of the system; the
+            // slot holds ResetSystem, which takes no pointers for shutdown.
+            unsafe {
+                let reset = ((table + RESET_SYSTEM) as *const ResetSystem).read();
+                reset(RESET_SHUTDOWN, 0, 0, core::ptr::null())
+            }
+        });
+    }
+    acpi_pm1_power_off();
+    crate::kd::halt()
+}
+
+/// Attempt ACPI S5 soft-off by writing `(SLP_TYPx << 10) | SLP_EN` to the
+/// FADT `PM1a_CNT` (and `PM1b_CNT`) control register(s).
+fn acpi_pm1_power_off() {
+    const SLP_EN: u16 = 1 << 13;
+    let Some(fadt) = platform::acpi_table(b"FACP", None, None) else {
+        return;
+    };
+    let Some(dsdt) = platform::acpi_table(b"DSDT", None, None) else {
+        return;
+    };
+    let Some((typa, typb)) = nk_acpi::s5_sleep_type(dsdt) else {
+        return;
+    };
+    let regs = nk_acpi::pm_registers(fadt);
+    // regs[3] = PM1a_CNT, regs[4] = PM1b_CNT.
+    for (reg, typ) in [(regs[3], typa), (regs[4], typb)] {
+        if let Some(r) = reg {
+            let val = (u16::from(typ) << 10) | SLP_EN;
+            match r.space {
+                nk_acpi::RegisterSpace::Port(port) => {
+                    // SAFETY: firmware-described ACPI PM1 control port.
+                    unsafe { arch::io_out16(port, val) };
+                }
+                nk_acpi::RegisterSpace::Memory(pa) => {
+                    // SAFETY: firmware-described ACPI PM1 control MMIO in direct map.
+                    unsafe {
+                        crate::mm::phys_to_virt(pa)
+                            .cast::<u16>()
+                            .write_volatile(val)
+                    };
+                }
+            }
+        }
+    }
 }
 
 /// Reboot the machine through UEFI runtime services (`EfiResetCold`); halt if

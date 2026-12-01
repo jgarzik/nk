@@ -15,9 +15,9 @@ mod efi;
 mod entropy;
 
 use nk_bootinfo::{
-    BootInfo, FirmwareUse, HHDM_BASE, HIVE_MODULE, KERNEL_BASE, KERNEL_STACK_SIZE, MAX_MODULES,
-    MODULE_NAME_LEN, Module, OVERLAY_MODULE, Serial, has_ram, ram_top, regions, stack_top_in,
-    windows_time,
+    BlockRam, BootInfo, FirmwareUse, HHDM_BASE, HIVE_MODULE, KERNEL_BASE, KERNEL_STACK_SIZE,
+    MAX_MODULES, MODULE_NAME_LEN, Module, OVERLAY_MODULE, Serial, block_ram_kind, has_ram, ram_top,
+    regions, stack_top_in, windows_time,
 };
 use nk_mm::pt::{self, Prot, TableMem};
 use nk_pe::Pe;
@@ -138,16 +138,46 @@ fn build_tables(
     desc_size: usize,
 ) -> Result<u64, &'static str> {
     let mut t = Tables;
-    let root = t.alloc_table().ok_or("out of memory for page tables")?;
+    // Place the root page table below 4 GiB so x86-64 AP bootstrap can load
+    // CR3 in 32-bit protected mode even on >4 GiB machines (BOOT-1).
+    let root = efi::alloc_pages_below(1, u64::from(u32::MAX))
+        .or_else(|| t.alloc_table())
+        .ok_or("out of memory for page tables")?;
     let top = arch::map_top(ram_top(map, desc_size)).next_multiple_of(BLOCK_2M);
     let fail = |_| "cannot build page tables";
 
-    // The direct map, in 2 MiB blocks: RAM where the memory map has RAM,
-    // device memory elsewhere (UART, interrupt controller).
+    // The direct map (BOOT-3): 2 MiB cached RW where the entire block is
+    // cacheable RAM, 2 MiB device/uncached where no cacheable RAM lies, and
+    // 4 KiB pages for mixed blocks so Reserved/NVS/Unusable ranges are never
+    // mapped cached RW.
     for block in (0..top).step_by(BLOCK_2M as usize) {
-        let ram = has_ram(map, desc_size, block, BLOCK_2M);
-        let prot = if ram { Prot::RW } else { Prot::DEVICE };
-        pt::map(&mut t, arch, root, HHDM_BASE + block, block, 1, prot).map_err(fail)?;
+        match block_ram_kind(map, desc_size, block, BLOCK_2M) {
+            BlockRam::AllRam => {
+                pt::map(&mut t, arch, root, HHDM_BASE + block, block, 1, Prot::RW).map_err(fail)?;
+            }
+            BlockRam::NoRam => {
+                pt::map(
+                    &mut t,
+                    arch,
+                    root,
+                    HHDM_BASE + block,
+                    block,
+                    1,
+                    Prot::DEVICE,
+                )
+                .map_err(fail)?;
+            }
+            BlockRam::Mixed => {
+                for page in (block..block + BLOCK_2M).step_by(4096) {
+                    let prot = if has_ram(map, desc_size, page, 4096) {
+                        Prot::RW
+                    } else {
+                        Prot::DEVICE
+                    };
+                    pt::map(&mut t, arch, root, HHDM_BASE + page, page, 0, prot).map_err(fail)?;
+                }
+            }
+        }
     }
 
     // The identity map holds only what must run or be reached at its

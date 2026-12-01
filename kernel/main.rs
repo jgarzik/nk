@@ -70,17 +70,15 @@ unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     // else writes; it lives in loader-reserved memory for the whole run.
     let info: &'static BootInfo = unsafe { &*info };
     // First of all: the processor block is where locks and IRQL keep
-    // their state, and the console takes a lock.
+    // their state, and the console takes a lock. Validate BootInfo before
+    // trusting any field (BOOT-6).
     arch::cpu_init();
+    if !info.is_valid() {
+        arch::halt();
+    }
     kd::console_init(info);
     hal::init(info);
     kprintln!("NK {} ({})", env!("CARGO_PKG_VERSION"), arch::NAME);
-    if !info.is_valid() {
-        test::abort(
-            "boot",
-            format_args!("BootInfo magic/version mismatch: loader and kernel differ"),
-        );
-    }
     arch::mm_init(info);
     ex::bootgfx::init(info);
     if let Err(why) = mm::init(info) {
@@ -150,7 +148,12 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
             ke::time::update_processor_count(running);
             kprintln!("ke: {running} processors running");
         }
-        Err(why) => test::abort("ke.smp", format_args!("{why}")),
+        Err(why) => {
+            // Non-fatal BSP-only fallback (BOOT-1): keep booting on processor 0
+            // if secondary processor bring-up fails on unusual hardware.
+            ke::time::update_processor_count(1);
+            kprintln!("ke: SMP bring-up failed ({why}); continuing BSP-only");
+        }
     }
     if let Err(why) = ex::work::init() {
         test::abort("ex.work", format_args!("{why}"));

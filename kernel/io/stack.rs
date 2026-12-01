@@ -121,7 +121,18 @@ pub unsafe fn send_synchronous_from(
             held.into_raw();
             return (returned, 0);
         }
-        ke::wait::wait(Some((&raw mut waiting.done).cast()), None);
+        // 30-second PnP start watchdog (BOOT-7) so a driver that hangs
+        // `IRP_MN_START_DEVICE` reports a timeout instead of stalling boot.
+        let wait_timeout = (major == IRP_MJ_PNP && minor == nk_ntabi::pnp::IRP_MN_START_DEVICE)
+            .then_some(-300_000_000i64);
+        let wait_st = ke::wait::wait(Some((&raw mut waiting.done).cast()), wait_timeout);
+        if wait_st == STATUS_TIMEOUT as u32 {
+            kprintln!("pnp: START_DEVICE watchdog expired for device {device:p} (top={top:p})");
+            // Leak the IRP/Waiting/reference because the driver still owns the IRP.
+            Box::leak(waiting);
+            held.into_raw();
+            return (nk_ntabi::status::STATUS_IO_TIMEOUT, 0);
+        }
         irp::free(request);
         let result = (&raw const waiting.status_block).read();
         (result.Status, result.Information)

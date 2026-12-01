@@ -75,6 +75,14 @@ const ACPI_20_TABLE: Guid = Guid(
     0x11D3,
     [0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81],
 );
+/// ACPI 1.0 `EFI_ACPI_TABLE_GUID` fallback when firmware exposes only an
+/// ACPI 1.0 RSDP (BOOT-7).
+const ACPI_10_TABLE: Guid = Guid(
+    0xEB9D2D30,
+    0x2D88,
+    0x11D3,
+    [0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D],
+);
 /// `EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID`.
 const GRAPHICS_OUTPUT: Guid = Guid(
     0x9042A9DE,
@@ -379,11 +387,29 @@ macro_rules! println {
     }};
 }
 
+/// `AllocateMaxAddress` mode for `BootServices::AllocatePages`.
+const ALLOCATE_MAX_ADDRESS: u32 = 1;
+
 /// Allocate `pages` zeroed 4 KiB pages. Returns the physical address.
 pub fn alloc_pages(pages: usize) -> Option<u64> {
     let mut addr = 0u64;
     // SAFETY: AllocatePages writes one address through the out pointer.
     let s = unsafe { (bs().allocate_pages)(ALLOCATE_ANY_PAGES, LOADER_DATA, pages, &raw mut addr) };
+    if s != SUCCESS {
+        return None;
+    }
+    // SAFETY: firmware just gave us `pages` pages at `addr`, identity mapped.
+    unsafe { core::ptr::write_bytes(addr as *mut u8, 0, pages * 4096) };
+    Some(addr)
+}
+
+/// Allocate `pages` zeroed 4 KiB pages at or below physical address `max_addr`
+/// (BOOT-1: guarantees x86-64 AP bootstrap CR3 lies below 4 GiB).
+pub fn alloc_pages_below(pages: usize, max_addr: u64) -> Option<u64> {
+    let mut addr = max_addr;
+    // SAFETY: AllocatePages writes one address through the out pointer.
+    let s =
+        unsafe { (bs().allocate_pages)(ALLOCATE_MAX_ADDRESS, LOADER_DATA, pages, &raw mut addr) };
     if s != SUCCESS {
         return None;
     }
@@ -429,7 +455,8 @@ pub fn page_slice(addr: u64, len: usize) -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len) }
 }
 
-/// The ACPI RSDP from the configuration table, or 0.
+/// The ACPI RSDP from the configuration table (ACPI 2.0 preferred, ACPI 1.0
+/// fallback), or 0.
 pub fn rsdp() -> u64 {
     // SAFETY: firmware guarantees `nconfig` entries at `config`.
     let tables = unsafe { core::slice::from_raw_parts(st().config, st().nconfig) };
@@ -437,6 +464,7 @@ pub fn rsdp() -> u64 {
     tables
         .iter()
         .find(|t| same(&t.guid, &ACPI_20_TABLE))
+        .or_else(|| tables.iter().find(|t| same(&t.guid, &ACPI_10_TABLE)))
         .map_or(0, |t| t.table as u64)
 }
 

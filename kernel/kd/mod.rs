@@ -11,9 +11,15 @@ use nk_bootinfo::BootInfo;
 
 static CONSOLE: SpinLock<Option<Uart>> = SpinLock::new(Rank::Console, None);
 
+/// When `bugcheck=halt` is passed on the kernel command line (for bare-metal
+/// debugging, BOOT-2), fatal stops halt with the screen/serial preserved
+/// instead of powering off immediately.
+static BUGCHECK_HALT: AtomicBool = AtomicBool::new(false);
+
 pub fn console_init(info: &BootInfo) {
     *CONSOLE.lock() = Uart::new(info);
     variables::init(info);
+    BUGCHECK_HALT.store(info.option("bugcheck") == Some("halt"), Ordering::Relaxed);
     DEBUGGER.store(info.option("debug") == Some("on"), Ordering::Relaxed);
     let traced = |what| {
         info.option("trace")
@@ -205,6 +211,9 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
         // and nothing more is called.
         Err(stopper) if stopper == here => {
             print_forced(format_args!("\na second error while stopping: {why}\n"));
+            if BUGCHECK_HALT.load(Ordering::Relaxed) {
+                halt()
+            }
             crate::hal::power_off_or_halt()
         }
         // One processor reports; any other that gets here just stops.
@@ -221,6 +230,9 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
     // SAFETY: this processor alone runs, at HIGH_LEVEL, and gets here
     // once.
     unsafe { crate::ke::bugcheck::run_callbacks() };
+    if BUGCHECK_HALT.load(Ordering::Relaxed) {
+        halt()
+    }
     crate::hal::power_off_or_halt()
 }
 
@@ -228,79 +240,63 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
 /// current stack page with `prefix` (for `trace=miss` diagnostics).
 #[allow(dead_code)]
 pub fn dump_stack_trace(prefix: &str) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let rsp: usize;
-        // SAFETY: reading the current stack pointer has no side effects.
-        unsafe {
-            core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
-        }
-        let start = (rsp + 7) & !7;
-        let end = start.saturating_add(1024);
-        let mut printed = 0usize;
-        let mut p = start;
-        while p + 8 <= end && printed < 12 {
-            // SAFETY: `p` is 8-byte aligned within the live 24 KiB kernel stack.
-            let word = unsafe { (p as *const u64).read_volatile() };
-            if word >= 0xFFFF_8000_0000_0000
-                && let Some(m) = crate::ldr::module_containing(word)
-            {
-                let name = core::str::from_utf8(m.name()).unwrap_or("?");
-                if name == "ntoskrnl.exe" {
-                    p += 8;
-                    continue;
-                }
-                let rva = word - m.base;
-                if printed == 0 {
-                    print(format_args!("{prefix}:"));
-                }
-                print(format_args!(" {name}+{rva:#x}"));
-                printed += 1;
+    let sp = arch::stack_pointer();
+    let start = (sp + 7) & !7;
+    let end = start.saturating_add(1024);
+    let mut printed = 0usize;
+    let mut p = start;
+    while p + 8 <= end && printed < 12 {
+        // SAFETY: `p` is 8-byte aligned within the live kernel stack.
+        let word = unsafe { (p as *const u64).read_volatile() };
+        if word >= 0xFFFF_8000_0000_0000
+            && let Some(m) = crate::ldr::module_containing(word)
+        {
+            let name = core::str::from_utf8(m.name()).unwrap_or("?");
+            if name == "ntoskrnl.exe" {
+                p += 8;
+                continue;
             }
-            p += 8;
+            let rva = word - m.base;
+            if printed == 0 {
+                print(format_args!("{prefix}:"));
+            }
+            print(format_args!(" {name}+{rva:#x}"));
+            printed += 1;
         }
-        if printed > 0 {
-            print(format_args!("\n"));
-        }
+        p += 8;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = prefix;
+    if printed > 0 {
+        print(format_args!("\n"));
+    }
 }
 
 /// Print up to 10 resolved return addresses (`image+0xRVA`) scanned from the
 /// stopping processor's current stack page. Never faults and avoids printing
 /// the word "BUGCHECK" so negative test judges match only the stop line.
 fn dump_fatal_stack() {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let rsp: usize;
-        // SAFETY: reading the current stack pointer has no side effects.
-        unsafe {
-            core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags))
-        };
-        let start = (rsp + 7) & !7;
-        // Stay strictly within the current 4 KiB page so we cannot trigger a
-        // secondary fault on an unmapped guard page.
-        let end = (start & !0xFFF).saturating_add(0x1000);
-        let mut printed = 0usize;
-        let mut p = start;
-        while p + 8 <= end && printed < 10 {
-            // SAFETY: `p` is 8-byte aligned within the live current stack page.
-            let word = unsafe { (p as *const u64).read_volatile() };
-            if word >= 0xFFFF_8000_0000_0000
-                && let Some(loc) = crate::ldr::try_locate_fatal(word)
-            {
-                if printed == 0 {
-                    print_forced(format_args!("STACK:"));
-                }
-                print_forced(format_args!(" {loc}"));
-                printed += 1;
+    let sp = arch::stack_pointer();
+    let start = (sp + 7) & !7;
+    // Stay strictly within the current 4 KiB page so we cannot trigger a
+    // secondary fault on an unmapped guard page.
+    let end = (start & !0xFFF).saturating_add(0x1000);
+    let mut printed = 0usize;
+    let mut p = start;
+    while p + 8 <= end && printed < 10 {
+        // SAFETY: `p` is 8-byte aligned within the live current stack page.
+        let word = unsafe { (p as *const u64).read_volatile() };
+        if word >= 0xFFFF_8000_0000_0000
+            && let Some(loc) = crate::ldr::try_locate_fatal(word)
+        {
+            if printed == 0 {
+                print_forced(format_args!("STACK:"));
             }
-            p += 8;
+            print_forced(format_args!(" {loc}"));
+            printed += 1;
         }
-        if printed > 0 {
-            print_forced(format_args!("\n"));
-        }
+        p += 8;
+    }
+    if printed > 0 {
+        print_forced(format_args!("\n"));
     }
 }
 

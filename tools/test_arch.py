@@ -15,8 +15,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # `target_arch` bridges, mapped to their exact ceiling line count so new arch
 # leaks cannot creep into portable kernel modules.
 TARGET_ARCH_ALLOWLIST: dict[str, int] = {
-    "kernel/hal/description.rs": 4,
-    "kernel/kd/mod.rs": 3,
     "kernel/ke/time.rs": 1,
     "kernel/ldr/mod.rs": 1,
     "kernel/mm/stack.rs": 1,
