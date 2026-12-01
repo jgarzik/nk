@@ -718,6 +718,25 @@ impl<T> Tree<T> {
         before - self.counts().objects
     }
 
+    /// Take every symbolic-link entry whose object is `object` out of the
+    /// tree, and return how many were removed.
+    pub fn remove_link_object(&mut self, object: &T) -> usize
+    where
+        T: PartialEq,
+    {
+        let before = self.counts().symbolic_links;
+        let below = self
+            .directories
+            .iter_mut()
+            .flatten()
+            .map(|d| &mut d.entries);
+        for entries in core::iter::once(&mut self.root).chain(below) {
+            entries.retain(|e| !matches!(&e.node, Node::SymbolicLink(_, o) if o == object));
+            entries.shrink_to_fit();
+        }
+        before - self.counts().symbolic_links
+    }
+
     /// The entries in the tree. The directories the kernel creates at
     /// boot are entries like any other: leak accounting compares
     /// [`Counts::leaves`], or the total before and after.
@@ -1749,5 +1768,21 @@ mod tests {
         }
         // The generator reaches both kinds of answer in quantity.
         assert!(found > 2000 && failed > 2000, "{found} {failed}");
+    }
+
+    #[test]
+    fn remove_link_object_removes_only_matching_symlinks() {
+        let mut tree = booted();
+        tree.insert_link(None, &w("\\GLOBAL??\\UNC"), EXACT, &w("\\Device\\Mup"), 42)
+            .unwrap();
+        tree.insert_object(None, &w("\\Device\\SameId"), EXACT, 42)
+            .unwrap();
+        assert_eq!(tree.remove_link_object(&42), 1);
+        assert_eq!(
+            look(&tree, "\\GLOBAL??\\UNC", THE_LINK),
+            Err(Error::NameNotFound)
+        );
+        assert_eq!(look(&tree, "\\Device\\SameId", ANY_CASE), ok("obj:42", ""));
+        assert_eq!(tree.remove_link_object(&42), 0);
     }
 }

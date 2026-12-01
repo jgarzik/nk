@@ -413,7 +413,20 @@ pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
         crate::ob::insert(&path, body)
     };
     match named {
-        STATUS_SUCCESS => Ok(()),
+        STATUS_SUCCESS => {
+            if winpe && info.system_partition.sig_type == 2 {
+                // Seed `MountedDevices\DosDevices\X:` with `DMIO:ID:<part_guid>` so
+                // `mountmgr.sys` assigns `X:` (matching WinPE `MININT` ground truth).
+                let mut dmio = [0u8; 24];
+                dmio[..8].copy_from_slice(b"DMIO:ID:");
+                dmio[8..24].copy_from_slice(&info.system_partition.sig);
+                let _ = write_path(
+                    "Machine\\System\\MountedDevices",
+                    &[("\\DosDevices\\X:", 3 /* REG_BINARY */, &dmio)],
+                );
+            }
+            Ok(())
+        }
         _ => Err("the registry's root could not be named"),
     }
 }

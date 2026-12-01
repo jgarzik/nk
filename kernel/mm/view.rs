@@ -2485,9 +2485,23 @@ pub unsafe extern "C" fn NtCreateSection(
         const FILE_READ_DATA: u32 = 0x0001;
         const FILE_WRITE_DATA: u32 = 0x0002;
         const FILE_EXECUTE: u32 = 0x0020;
-        let mut req_file_access = FILE_READ_DATA;
-        if is_image
-            || matches!(
+        let is_image_no_execute =
+            (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
+        // Per Windows `NtCreateSection` contract: `SEC_IMAGE` requires only
+        // `FILE_EXECUTE` on `FileHandle` (e.g. `smss.exe` opens KnownDLLs with
+        // `FILE_EXECUTE | SYNCHRONIZE` without `FILE_READ_DATA`);
+        // `SEC_IMAGE_NO_EXECUTE` requires `FILE_READ_DATA`.
+        let mut req_file_access = if is_image {
+            if is_image_no_execute {
+                FILE_READ_DATA
+            } else {
+                FILE_EXECUTE
+            }
+        } else {
+            FILE_READ_DATA
+        };
+        if !is_image
+            && matches!(
                 section_page_protection & 0xFF,
                 PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
             )
@@ -3291,8 +3305,11 @@ pub fn init_physical_memory_section() {
         // SAFETY: `sec_ref` holds a live reference to `body`.
         let _ = unsafe { ob::security::set(body, &sd) };
     }
-    // SAFETY: `sec_ref` was created with leaf name `PhysicalMemory`; we keep a
-    // permanent reference alive for the lifetime of the kernel.
+    // SAFETY: `sec_ref` was created with leaf name `PhysicalMemory`; mark it
+    // permanent so closing a driver handle (e.g. `mssmbios.sys`) never removes
+    // `\Device\PhysicalMemory` from the namespace.
+    unsafe { crate::ob::object::set_permanent(body, true) };
+    // SAFETY: `body` is a live `SECTION_TYPE` object kept alive by `sec_ref`.
     if unsafe { crate::ob::insert(&full, body) } == STATUS_SUCCESS {
         core::mem::forget(sec_ref);
     }
@@ -3466,6 +3483,11 @@ pub unsafe extern "C" fn MmCreateSection(
         )
     };
     if !nt_success(st) {
+        if crate::kd::trace_miss() {
+            kprintln!(
+                "mm-miss: MmCreateSection(prot={section_page_protection:#x} attr={allocation_attributes:#x}) -> {st:#x}"
+            );
+        }
         return st;
     }
     let obj = match handle::reference_for(
@@ -3566,6 +3588,20 @@ pub unsafe extern "C" fn MmMapViewOfSection(
     };
     let _ = handle::close_for(proc_h, nk_ob::handles::Mode::Kernel);
     let _ = handle::close_for(sec_h, nk_ob::handles::Mode::Kernel);
+    if !nt_success(st) && crate::kd::trace_miss() {
+        let is_sys = process == crate::ps::process::system().cast();
+        // SAFETY: `process` is a live `EPROCESS`.
+        let pid = unsafe {
+            process
+                .cast::<u8>()
+                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                .cast::<u64>()
+                .read()
+        };
+        kprintln!(
+            "mm-miss: MmMapViewOfSection(proc={process:p} pid={pid} is_sys={is_sys} sec={section_object:p} alloc={allocation_type:#x} prot={win32_protect:#x}) -> {st:#x}"
+        );
+    }
     st
 }
 

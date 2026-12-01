@@ -734,11 +734,18 @@ pub unsafe extern "C" fn MmMapViewInSystemSpaceEx(
         // SAFETY: per the contract.
         let off = unsafe { section_offset.read() };
         if off != 0 {
+            if crate::kd::trace_miss() {
+                kprintln!("mm-miss: MmMapViewInSystemSpaceEx nonzero offset={off:#x}");
+            }
             return STATUS_NOT_SUPPORTED;
         }
     }
     // SAFETY: per the contract.
-    unsafe { MmMapViewInSystemSpace(section, mapped_base, view_size) }
+    let st = unsafe { MmMapViewInSystemSpace(section, mapped_base, view_size) };
+    if st < 0 && crate::kd::trace_miss() {
+        kprintln!("mm-miss: MmMapViewInSystemSpaceEx -> {st:#x}");
+    }
+    st
 }
 
 /// Unmap `mapped_pages` pages starting at `base` in bounded 64-page chunks,

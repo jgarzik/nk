@@ -751,22 +751,50 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
         Ok(s) => s,
         Err(st) => return st,
     };
-    let body = match super::create_link(
+    let (body, existed) = match super::create_link(
         start.as_ref().map(ObRef::body),
         &name,
         &target,
         oa.attributes & OBJ_PERMANENT != 0,
     ) {
-        Ok(b) => b,
-        Err(st) => return st,
+        Ok(b) => (b, false),
+        Err(STATUS_OBJECT_NAME_COLLISION) if oa.attributes & OBJ_OPENIF != 0 => {
+            // SAFETY: open the existing symbolic link itself (`OBJ_OPENLINK`).
+            match unsafe {
+                super::open_by_name(
+                    oa.root,
+                    &name,
+                    oa.attributes | OBJ_OPENLINK,
+                    Some(&object::SYMBOLIC_LINK_TYPE),
+                    desired_access,
+                    mode,
+                    core::ptr::null_mut(),
+                )
+            } {
+                Ok((existing, _granted)) => (existing.into_raw(), true),
+                Err(st) => return st,
+            }
+        }
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtCreateSymbolicLinkObject(name={:?}, target={:?}, attrs={:#x}) -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&name),
+                    alloc::string::String::from_utf16_lossy(&target),
+                    oa.attributes,
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     drop(start);
-    if let Some(ref sd_bytes) = sd {
+    if !existed && let Some(ref sd_bytes) = sd {
         // SAFETY: `body` is a live symbolic link object.
         let _ = unsafe { super::security::set(body, sd_bytes) };
     }
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
-    // SAFETY: `body` carries the caller reference from `create_link`.
+    // SAFETY: `body` carries the caller reference from `create_link` or `open_by_name`.
     unsafe {
         let opened = handle::open_with(
             body,
@@ -784,7 +812,11 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
                     let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
                     return st;
                 }
-                STATUS_SUCCESS
+                if existed {
+                    STATUS_OBJECT_NAME_EXISTS
+                } else {
+                    STATUS_SUCCESS
+                }
             }
             Err(st) => st,
         }

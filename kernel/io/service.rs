@@ -259,13 +259,15 @@ pub fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static 
                 Err(e) => kprintln!("io: boot-fs service Fastfat failed: {e:?}"),
             }
         }
-        crate::pnp::boot_drivers_loaded();
         driver::reinitialize_boot_drivers();
         if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
             kprintln!("io: ensure_system_root after Start=0 failed: {st:#010x}");
+        } else {
+            crate::cm::hive::load_drivers_hive();
         }
         let phase1 = cm::boot_start_phase(1)?;
         start_service_list(&phase1, false)?;
+        crate::pnp::engine::retry_deferred_after_sysroot();
     } else {
         let all = cm::boot_start()?;
         start_service_list(&all, true)?;

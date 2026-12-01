@@ -523,12 +523,14 @@ pub static DIRECTORY_TYPE: ObjectType = ObjectType::new(
 /// Symbolic links (`OBJECT_SYMBOLIC_LINK`). Generic rights from
 /// `ObpSymbolicLinkMapping`.
 pub static SYMBOLIC_LINK_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 7, &SYMBOLIC_LINK_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0000,
-        GenericExecute: 0x0002_0001,
-        GenericAll: 0x000F_0001,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 7, &SYMBOLIC_LINK_NAME, None)
+        .closing(super::event_handle_closed)
+        .rights(GENERIC_MAPPING {
+            GenericRead: 0x0002_0001,
+            GenericWrite: 0x0002_0000,
+            GenericExecute: 0x0002_0001,
+            GenericAll: 0x000F_0001,
+        });
 /// Drivers (`DRIVER_OBJECT`).
 pub static DRIVER_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 8, &DRIVER_NAME, None);
 

@@ -137,6 +137,8 @@ impl Longest {
 pub struct Hive {
     /// Key 0 is the root, once there is one.
     keys: Vec<Key>,
+    /// Number of deleted entries in `keys` (skip linear reuse scan when 0).
+    deleted: usize,
 }
 
 /// The value a symbolic link keeps its target in, `SymbolicLinkValue`,
@@ -194,7 +196,10 @@ impl Default for Hive {
 impl Hive {
     /// An empty registry, without even a root.
     pub const fn new() -> Self {
-        Self { keys: Vec::new() }
+        Self {
+            keys: Vec::new(),
+            deleted: 0,
+        }
     }
 
     /// The root key, made on first use.
@@ -221,19 +226,27 @@ impl Hive {
         };
         // The place of a deleted key nobody has open any more, or a
         // new one.
-        match self
-            .keys
-            .iter()
-            .position(|old| old.deleted && old.open == 0)
-        {
+        let vacant = if self.deleted > 0 {
+            self.keys
+                .iter()
+                .position(|old| old.deleted && old.open == 0)
+        } else {
+            None
+        };
+        match vacant {
             Some(vacant) => {
                 self.keys[vacant] = key;
+                self.deleted -= 1;
                 Ok(vacant)
             }
             None => {
-                self.keys
-                    .try_reserve_exact(1)
-                    .map_err(|_| Error::NoMemory)?;
+                if self.keys.len() < 8 {
+                    self.keys
+                        .try_reserve_exact(1)
+                        .map_err(|_| Error::NoMemory)?;
+                } else {
+                    self.keys.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                }
                 self.keys.push(key);
                 Ok(self.keys.len() - 1)
             }
@@ -285,6 +298,7 @@ impl Hive {
         gone.values = Vec::new();
         gone.class = Vec::new();
         gone.security = Vec::new();
+        self.deleted += 1;
         Ok(())
     }
 
@@ -357,6 +371,9 @@ impl Hive {
         }
         for idx in all {
             let gone = &mut self.keys[idx];
+            if !gone.deleted {
+                self.deleted += 1;
+            }
             gone.deleted = true;
             gone.children = Vec::new();
             gone.name = Vec::new();
@@ -405,11 +422,11 @@ impl Hive {
     }
 
     fn child(&self, key: usize, name: &[u16]) -> Option<usize> {
-        self.keys[key]
-            .children
-            .iter()
-            .copied()
-            .find(|&child| same(&self.keys[child].name, name))
+        let children = &self.keys[key].children;
+        children
+            .binary_search_by(|&child| order(&self.keys[child].name, name))
+            .ok()
+            .map(|pos| children[pos])
     }
 
     /// The key `key` leads to: itself, or for a symbolic link the key
@@ -488,10 +505,12 @@ impl Hive {
     fn add_child(&mut self, key: usize, name: &[u16]) -> Result<usize, Error> {
         // Room in the parent first, so that a failure leaves no key
         // behind that nothing leads to.
-        self.keys[key]
-            .children
-            .try_reserve_exact(1)
-            .map_err(|_| Error::NoMemory)?;
+        let children = &mut self.keys[key].children;
+        if children.len() < 8 {
+            children.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+        } else {
+            children.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        }
         let new = self.add(name, key)?;
         let at = self.keys[key]
             .children
@@ -536,7 +555,11 @@ impl Hive {
             value.data = data;
         } else {
             let name = exact(name)?;
-            values.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+            if values.len() < 8 {
+                values.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+            } else {
+                values.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            }
             values.push(Value { name, kind, data });
         }
         self.keys[index].longest.raise(longest);

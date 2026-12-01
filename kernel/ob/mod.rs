@@ -449,8 +449,13 @@ pub fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
             .tree
             .insert_link(None, path, OPTIONS, target, Entry(link));
         if let Ok(dir) = inserted {
-            // SAFETY: a named object made above.
-            unsafe { object::entered(link, directory(&ns, dir)) };
+            // SAFETY: a named object made above; kernel-created symlinks
+            // (`IoCreateSymbolicLink`, `\SystemRoot`, `\DosDevices`) are
+            // permanent until explicitly removed or made temporary.
+            unsafe {
+                object::set_permanent(link, true);
+                object::entered(link, directory(&ns, dir));
+            }
         }
         inserted
     };
@@ -719,7 +724,19 @@ pub unsafe fn open_by_name_with_state(
     let handle_mode = crate::svc::capture::handle_mode(mode);
 
     let (found, rest) = if root.is_null() {
-        lookup_with_access(None, path, open_link, mode, force_access_check)?
+        match lookup_with_access(None, path, open_link, mode, force_access_check) {
+            Ok(v) => v,
+            Err(st) => {
+                if crate::kd::trace_miss() && !crate::svc::capture::is_user(mode) {
+                    kprintln!(
+                        "ob-miss: open_by_name({:?}) -> {:#x}",
+                        alloc::string::String::from_utf16_lossy(path),
+                        st as u32
+                    );
+                }
+                return Err(st);
+            }
+        }
     } else {
         let (root_ref, _) = handle::reference_for(root as u64, None, 0, handle_mode)?;
         // SAFETY: `root_ref` holds a reference.
@@ -1178,7 +1195,16 @@ unsafe fn delete_object_name_check(body: *mut u8) {
         if keeps {
             return;
         }
-        if ns.tree.remove_object(&Entry(body)) == 0 {
+        let removed = if core::ptr::eq(
+            // SAFETY: per the contract.
+            unsafe { object::type_of(body) },
+            &raw const object::SYMBOLIC_LINK_TYPE,
+        ) {
+            ns.tree.remove_link_object(&Entry(body))
+        } else {
+            ns.tree.remove_object(&Entry(body))
+        };
+        if removed == 0 {
             // It has no name: never had one, or lost it already.
             return;
         }

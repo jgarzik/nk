@@ -241,7 +241,9 @@ pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTAT
             .add(nk_ntabi::process::SESSION)
             .cast::<*mut Session>()
             .read();
-        if let Some(space) = super::process::address_space(proc_body) {
+        if proc_body != super::process::system()
+            && let Some(space) = super::process::address_space(proc_body)
+        {
             // Serialize PML4[498] installation and `EPROCESS.Session` publication
             // under the process's address-space lock, then broadcast an SMP CR3
             // reload to every CPU currently running `space.root()`.

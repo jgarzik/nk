@@ -633,6 +633,31 @@ fn flush_mount_by_key(key: KeyId) -> NTSTATUS {
     flush_mount_locked(key)
 }
 
+/// True once `\Registry\Machine\DRIVERS` has been loaded from `\SystemRoot`.
+static DRIVERS_HIVE_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Load `\SystemRoot\System32\Config\DRIVERS` onto `\Registry\Machine\DRIVERS`
+/// once `\SystemRoot` is mounted so PnP can match non-boot inbox drivers (VGA,
+/// USB xHCI, e1000) before user mode starts.
+pub fn load_drivers_hive() {
+    if DRIVERS_HIVE_LOADED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if crate::ob::lookup(None, &wide("\\SystemRoot")).is_err() {
+        DRIVERS_HIVE_LOADED.store(false, Ordering::Release);
+        return;
+    }
+    match load_hive_internal(
+        "\\Registry\\Machine\\DRIVERS",
+        "\\SystemRoot\\System32\\Config\\DRIVERS",
+        KERNEL_MODE,
+    ) {
+        Ok(_) => kprintln!("cm: loaded \\SystemRoot\\System32\\Config\\DRIVERS"),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {}
+        Err(st) => kprintln!("cm: could not load DRIVERS hive: {st:#x}"),
+    }
+}
+
 /// `NtInitializeRegistry`: bind boot-loaded `SYSTEM` hive to disk
 /// (`\SystemRoot\System32\Config\SYSTEM`), import crash-recovered `HvLE` state
 /// if replayed, load extra on-disk machine/default hives if present, and
@@ -722,10 +747,6 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
                 "\\Registry\\Machine\\SECURITY",
                 "\\SystemRoot\\System32\\Config\\SECURITY",
             ),
-            (
-                "\\Registry\\Machine\\DRIVERS",
-                "\\SystemRoot\\System32\\Config\\DRIVERS",
-            ),
         ] {
             if let Err(st) = load_hive_internal(reg, file, KERNEL_MODE) {
                 // Missing optional hives are normal in minimal images.
@@ -734,6 +755,7 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
                 }
             }
         }
+        load_drivers_hive();
     }
 
     STATUS_SUCCESS

@@ -278,6 +278,27 @@ pub fn boot_drivers_loaded() {
     settle();
 }
 
+/// Reset devices that could not install or load their driver before
+/// `\SystemRoot` and the `DRIVERS` hive were mounted (`problem 28`/`39`) back
+/// to `State::Identified`, then mark boot drivers loaded and settle PnP.
+pub fn retry_deferred_after_sysroot() {
+    for pdo in node::all() {
+        node::with(pdo, |n| {
+            if n.state == State::Failed
+                && matches!(
+                    n.problem,
+                    node::CM_PROB_FAILED_INSTALL | node::CM_PROB_DRIVER_FAILED_LOAD
+                )
+            {
+                n.state = State::Identified;
+                n.problem = node::PROBLEM_NONE;
+            }
+        });
+    }
+    REQUESTS.lock().failed.clear();
+    boot_drivers_loaded();
+}
+
 /// The boot-start service `name` failed to initialise.
 pub fn driver_failed(name: &str) {
     let mut requests = REQUESTS.lock();

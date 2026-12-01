@@ -213,7 +213,8 @@ pub fn init(time: u64) -> Result<(), &'static str> {
             .add(layout::DIRECTORY_TABLE_BASE)
             .cast::<u64>()
             .write(arch::kernel_address_space());
-        (&raw mut (*process.cast::<Process>()).space).write(None);
+        (&raw mut (*process.cast::<Process>()).space)
+            .write(Some(crate::mm::space::AddressSpace::for_system()));
         (&raw mut (*process.cast::<Process>()).user).write(None);
         (&raw mut (*process.cast::<Process>()).seq)
             .write(NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed));

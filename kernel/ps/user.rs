@@ -186,13 +186,18 @@ unsafe fn create_peb_in_attached(
         Some(p) => p.command_line.clone(),
         None => wide_nul(cmd_line),
     };
+    let winpe = crate::cm::is_winpe();
     let cur_dir_w = match caller_params.filter(|p| !p.current_dir.is_empty()) {
         Some(p) => p.current_dir.clone(),
-        None => wide_nul("C:\\"),
+        None => wide_nul(if winpe { "X:\\" } else { "C:\\" }),
     };
     let dll_path_w = match caller_params.filter(|p| !p.dll_path.is_empty()) {
         Some(p) => p.dll_path.clone(),
-        None => wide_nul("C:\\Windows\\System32"),
+        None => wide_nul(if winpe {
+            "X:\\Windows\\System32"
+        } else {
+            "C:\\Windows\\System32"
+        }),
     };
     let win_title_w = match caller_params.filter(|p| !p.window_title.is_empty()) {
         Some(p) => p.window_title.clone(),
@@ -209,9 +214,13 @@ unsafe fn create_peb_in_attached(
         .unwrap_or_default();
     let env_w: Vec<u16> = match caller_params.filter(|p| !p.environment.is_empty()) {
         Some(p) => p.environment.clone(),
-        None => "SystemRoot=C:\\Windows\0Path=C:\\Windows\\System32\0\0"
-            .encode_utf16()
-            .collect(),
+        None => (if winpe {
+            "SystemRoot=X:\\Windows\0Path=X:\\Windows\\System32\0\0"
+        } else {
+            "SystemRoot=C:\\Windows\0Path=C:\\Windows\\System32\0\0"
+        })
+        .encode_utf16()
+        .collect(),
     };
 
     let extra_bytes = (img_w.len()

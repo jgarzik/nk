@@ -768,7 +768,14 @@ pub unsafe extern "C" fn NtAllocateVirtualMemory(
         ALLOC_GRANULARITY,
     ) {
         Ok(res) => res,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() && !capture::is_user(mode) {
+                kprintln!(
+                    "mm-miss: NtAllocateVirtualMemory(base={req_base:#x} sz={req_size:#x} type={allocation_type:#x} prot={protect:#x}) -> {st:#x}"
+                );
+            }
+            return st;
+        }
     };
     // SAFETY: per the contract; `capture::write` probes and fault-protects user pointers.
     if let Err(st) = unsafe {
@@ -868,7 +875,14 @@ pub unsafe extern "C" fn NtAllocateVirtualMemoryEx(
         align,
     ) {
         Ok(res) => res,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() && !capture::is_user(mode) {
+                kprintln!(
+                    "mm-miss: NtAllocateVirtualMemoryEx(base={req_base:#x} sz={req_size:#x} type={allocation_type:#x} prot={page_protection:#x}) -> {st:#x}"
+                );
+            }
+            return st;
+        }
     };
     // SAFETY: per the contract; `capture::write` probes and fault-protects user pointers.
     if let Err(st) = unsafe {
@@ -3035,6 +3049,19 @@ fn resolve_in_space(
             super::view::fault_mapped_page(space, vad, &section_ref, page, access, mm_prot, raw)
         }
     }
+}
+
+/// True if `va` falls inside a VAD of the current process's [`AddressSpace`].
+pub fn has_vad_at(va: u64) -> bool {
+    let proc = process::PsGetCurrentProcess().cast::<u8>();
+    if proc.is_null() {
+        return false;
+    }
+    // SAFETY: current process is live.
+    let Some(space) = (unsafe { process::address_space(proc) }) else {
+        return false;
+    };
+    space.read().vads.find_containing(va).is_some()
 }
 
 /// Entry point from `mm::fault::page_fault` for any low-half virtual address.

@@ -264,7 +264,8 @@ pub unsafe fn probe_and_lock(
         let page_count = pages(mdl);
         let in_user_process =
             crate::arch::current_address_space() != crate::arch::kernel_address_space();
-        let is_user_range = in_user_process && start < user::USER_PROBE_ADDRESS;
+        let is_user_range =
+            start < user::USER_PROBE_ADDRESS && (in_user_process || mm::vm::has_vad_at(start));
         if is_user_range {
             (*mdl).Process = crate::ps::process::PsGetCurrentProcess();
         }
@@ -752,6 +753,11 @@ pub unsafe extern "C" fn MmAllocatePagesForMdlEx(
     while done < total {
         let count = run.min(total - done);
         let Some(pa) = mm::alloc_frames_within(count, &within) else {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "mm-miss: MmAllocatePagesForMdlEx OOM total={total} done={done} low={low_address:#x} high={high_address:#x} skip={skip:#x}"
+                );
+            }
             // SAFETY: the first `done` entries were written below, and
             // the MDL is the one just allocated.
             unsafe {
