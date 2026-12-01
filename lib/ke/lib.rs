@@ -703,6 +703,22 @@ impl TimerBuckets {
         }
     }
 
+    /// Visit every listed entry across all buckets in order.
+    ///
+    /// # Safety
+    /// Every listed link in the table is valid for the duration of the call.
+    pub unsafe fn for_each(&self, mut f: impl FnMut(*mut ListEntry)) {
+        for &head in &self.heads {
+            let mut at = head;
+            while !at.is_null() {
+                // SAFETY: per the contract.
+                let next = unsafe { (&raw const (*at).next).read() };
+                f(at);
+                at = next;
+            }
+        }
+    }
+
     /// Unlist `entry`, which is listed with due time `due`.
     ///
     /// # Safety

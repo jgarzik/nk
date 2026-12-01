@@ -187,19 +187,27 @@ fn read_headers(file: &[u8]) -> Result<(Headers, usize, usize), PeError> {
         return Err(PeError::BadHeader);
     }
     let pe = hdr(u32_at(file, 0x3C))? as usize;
-    if file.get(pe..pe.saturating_add(4)) != Some(b"PE\0\0") {
+    let pe_end = pe.checked_add(4).ok_or(PeError::BadHeader)?;
+    if file.get(pe..pe_end) != Some(b"PE\0\0") {
         return Err(PeError::BadHeader);
     }
-    let coff = pe + 4;
+    let coff = pe_end;
     let machine = hdr(u16_at(file, coff))?;
     let nsections = hdr(u16_at(file, coff + 2))? as usize;
     let timestamp = hdr(u32_at(file, coff + 4))?;
     let opt_size = hdr(u16_at(file, coff + 16))? as usize;
-    let opt = coff + 20;
+    let opt = coff.checked_add(20).ok_or(PeError::BadHeader)?;
+    if opt_size < 112 {
+        return Err(PeError::BadHeader);
+    }
+    let sections_off = opt.checked_add(opt_size).ok_or(PeError::BadHeader)?;
     if hdr(u16_at(file, opt))? != 0x20B {
         return Err(PeError::NotPe32Plus);
     }
-    let ndirs = (hdr(u32_at(file, opt + 108))? as usize).min(16);
+    let max_dirs = (opt_size - 112) / 8;
+    let ndirs = (hdr(u32_at(file, opt + 108))? as usize)
+        .min(16)
+        .min(max_dirs);
     let mut dirs = [DataDir::default(); 16];
     for (i, d) in dirs.iter_mut().enumerate().take(ndirs) {
         d.rva = hdr(u32_at(file, opt + 112 + 8 * i))?;
@@ -227,13 +235,24 @@ fn read_headers(file: &[u8]) -> Result<(Headers, usize, usize), PeError> {
         loader_flags: hdr(u32_at(file, opt + 104))?,
         dirs,
     };
-    Ok((headers, opt + opt_size, nsections))
+    Ok((headers, sections_off, nsections))
 }
 
 /// The headers of an image laid out in memory, of which `image` is at
 /// least the first page.
 pub fn image_headers(image: &[u8]) -> Result<Headers, PeError> {
     read_headers(image).map(|(headers, ..)| headers)
+}
+
+/// Whether `section` is a discardable writable+executable initialization section
+/// (such as `INIT` with `0xe2000020` in `e1g6032e.x64.sys`) that is permitted
+/// during `DriverEntry` and immediately torn down / stripped of W+X once
+/// `DriverEntry` returns `STATUS_SUCCESS`. Non-writable `R|X` `INIT` sections
+/// (e.g. `ACPI.sys`, which places boot-time `AddDevice` in `R|X` `INIT`) are
+/// already W^X-compliant and stay mapped read-execute.
+pub fn is_discardable_init(section: &Section) -> bool {
+    const DISCARD_WX: u32 = SCN_MEM_DISCARDABLE | SCN_MEM_WRITE | SCN_MEM_EXECUTE;
+    section.characteristics & DISCARD_WX == DISCARD_WX
 }
 
 /// As [`Pe::page_flags`], for an image laid out in memory, of which
@@ -246,7 +265,53 @@ pub fn image_page_flags(image: &[u8], rva: u32) -> Option<u32> {
         .0
         .iter()
         .map(|h| section_at(h));
-    page_flags(&headers, sections, rva)
+    page_flags_filtered(&headers, sections, rva, |_| true)
+}
+
+/// As [`image_page_flags`], excluding discardable initialization sections
+/// ([`is_discardable_init`]). Used after `DriverEntry` to re-protect shared
+/// pages or unmap pure-`INIT` pages.
+pub fn image_page_flags_without_discardable_init(image: &[u8], rva: u32) -> Option<u32> {
+    let (headers, off, count) = read_headers(image).ok()?;
+    let table = image.get(off..off.checked_add(count.checked_mul(SECTION_HEADER_SIZE)?)?)?;
+    let sections = table
+        .as_chunks::<SECTION_HEADER_SIZE>()
+        .0
+        .iter()
+        .map(|h| section_at(h));
+    page_flags_filtered(&headers, sections, rva, |s| !is_discardable_init(s))
+}
+
+/// Whether the 4 KiB page containing `rva` in the mapped image `image`
+/// overlaps any discardable initialization section ([`is_discardable_init`]).
+pub fn image_page_has_discardable_init(image: &[u8], rva: u32) -> bool {
+    let Ok((_headers, off, count)) = read_headers(image) else {
+        return false;
+    };
+    let Some(end) = count
+        .checked_mul(SECTION_HEADER_SIZE)
+        .and_then(|n| off.checked_add(n))
+    else {
+        return false;
+    };
+    let Some(table) = image.get(off..end) else {
+        return false;
+    };
+    let page_start = u64::from(rva & !0xFFF);
+    let page_end = page_start + 0x1000;
+    table
+        .as_chunks::<SECTION_HEADER_SIZE>()
+        .0
+        .iter()
+        .map(|h| section_at(h))
+        .any(|s| {
+            if !is_discardable_init(&s) {
+                return false;
+            }
+            let s_start = u64::from(s.rva);
+            let s_end = s_start + u64::from(s.mem_size());
+            s_start < page_end && s_end > page_start
+        })
 }
 
 /// Decode one entry of the section table.
@@ -264,22 +329,15 @@ fn section_at(h: &[u8]) -> Section {
     }
 }
 
-fn page_flags(
+fn page_flags_filtered(
     headers: &Headers,
-    mut sections: impl Iterator<Item = Section>,
+    sections: impl Iterator<Item = Section>,
     rva: u32,
+    include: impl Fn(&Section) -> bool,
 ) -> Option<u32> {
-    if headers.section_alignment >= 0x1000 {
-        if rva < headers.size_of_headers {
-            return Some(SCN_MEM_READ);
-        }
-        return sections
-            .find(|s| rva >= s.rva && u64::from(rva) < u64::from(s.rva) + u64::from(s.mem_size()))
-            .map(|s| s.characteristics);
-    }
-    // Sub-page section alignment (e.g. WDK `/ALIGN:128`): multiple sections
-    // and the headers may share a 4 KiB page, so union the flags of every
-    // region overlapping that page.
+    // Union the flags of every included region overlapping the 4 KiB page
+    // containing `rva`. This handles both sub-page alignments (e.g. `/ALIGN:128`)
+    // and any crafted image with overlapping sections on the same page.
     let page_start = u64::from(rva & !0xFFF);
     let page_end = page_start + 0x1000;
     let mut flags = 0u32;
@@ -289,6 +347,9 @@ fn page_flags(
         matched = true;
     }
     for s in sections {
+        if !include(&s) {
+            continue;
+        }
         let s_start = u64::from(s.rva);
         let s_end = s_start + u64::from(s.mem_size());
         if s_start < page_end && s_end > page_start {
@@ -327,7 +388,10 @@ impl<'a> Pe<'a> {
                     .ok_or(PeError::BadHeader)?,
             )
             .ok_or(PeError::BadHeader)?;
-        if table_end > header_bytes.len() || u64::from(headers.size_of_headers) > file_len {
+        if table_end > header_bytes.len()
+            || u64::from(headers.size_of_headers) > file_len
+            || headers.size_of_headers > headers.size_of_image
+        {
             return Err(PeError::BadHeader);
         }
         let pe = Self {
@@ -370,10 +434,18 @@ impl<'a> Pe<'a> {
     }
 
     /// Section characteristics (`SCN_MEM_*`) governing the image page at
-    /// `rva`: the section that covers it, or read-only for the headers.
+    /// `rva`: the sections that cover it, or read-only for the headers.
     /// `None` for a page no section covers, which should stay unmapped.
     pub fn page_flags(&self, rva: u32) -> Option<u32> {
-        page_flags(&self.headers, self.sections(), rva)
+        page_flags_filtered(&self.headers, self.sections(), rva, |_| true)
+    }
+
+    /// As [`page_flags`], excluding discardable initialization sections
+    /// ([`is_discardable_init`]).
+    pub fn page_flags_without_discardable_init(&self, rva: u32) -> Option<u32> {
+        page_flags_filtered(&self.headers, self.sections(), rva, |s| {
+            !is_discardable_init(s)
+        })
     }
 
     /// Lay the file out as it sits in memory: headers, then each section at
@@ -410,22 +482,25 @@ pub fn relocate(image: &mut [u8], h: &Headers, new_base: u64) -> Result<(), PeEr
     let end = off
         .checked_add(dir.size as usize)
         .ok_or(PeError::OutOfBounds)?;
-    while off + 8 <= end {
+    while off.checked_add(8).is_some_and(|n| n <= end) {
         let page = u32_at(image, off)? as usize;
         let block = u32_at(image, off + 4)? as usize;
-        if block < 8 || off + block > end {
+        let next_off = off.checked_add(block).ok_or(PeError::OutOfBounds)?;
+        if block < 8 || !block.is_multiple_of(2) || next_off > end {
             return Err(PeError::OutOfBounds);
         }
         for i in (8..block).step_by(2) {
             let entry = u16_at(image, off + i)?;
-            let at = page + (entry & 0xFFF) as usize;
+            let at = page
+                .checked_add((entry & 0xFFF) as usize)
+                .ok_or(PeError::OutOfBounds)?;
             match entry >> 12 {
                 REL_ABSOLUTE => {}
                 REL_DIR64 => put_u64(image, at, u64_at(image, at)?.wrapping_add(delta))?,
                 other => return Err(PeError::UnsupportedReloc(other)),
             }
         }
-        off += block;
+        off = next_off;
     }
     Ok(())
 }
@@ -463,21 +538,37 @@ impl ImportCursor {
     fn next(&mut self, image: &[u8]) -> Result<Option<RawImport>, PeError> {
         loop {
             let lookup = u32_at(image, self.desc)?;
-            let dll_rva = u32_at(image, self.desc + 12)?;
-            let iat = u32_at(image, self.desc + 16)?;
+            let dll_rva = u32_at(
+                image,
+                self.desc.checked_add(12).ok_or(PeError::OutOfBounds)?,
+            )?;
+            let iat = u32_at(
+                image,
+                self.desc.checked_add(16).ok_or(PeError::OutOfBounds)?,
+            )?;
             if dll_rva == 0 {
                 return Ok(None);
             }
             // The lookup table is optional; the unbound IAT holds the same data.
             let names = if lookup != 0 { lookup } else { iat } as usize;
-            let thunk = u64_at(image, names + 8 * self.index)?;
+            let thunk_off = self
+                .index
+                .checked_mul(8)
+                .and_then(|o| names.checked_add(o))
+                .ok_or(PeError::OutOfBounds)?;
+            let thunk = u64_at(image, thunk_off)?;
             if thunk == 0 {
-                self.desc += IMPORT_DESC_SIZE;
+                self.desc = self
+                    .desc
+                    .checked_add(IMPORT_DESC_SIZE)
+                    .ok_or(PeError::OutOfBounds)?;
                 self.index = 0;
                 continue;
             }
-            let off = u32::try_from(8 * self.index)
-                .ok()
+            let off = self
+                .index
+                .checked_mul(8)
+                .and_then(|o| u32::try_from(o).ok())
                 .and_then(|o| iat.checked_add(o));
             self.index += 1;
             return Ok(Some(RawImport {

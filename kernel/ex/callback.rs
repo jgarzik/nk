@@ -87,6 +87,11 @@ const SYSTEM: [&str; 3] = [
     "\\Callback\\ProcessorAdd",
 ];
 
+/// Pointers to the permanent system callback objects created by [`init`],
+/// scanned by the driver unload sweep (ARCH-2).
+static SYSTEM_OBJECTS: [core::sync::atomic::AtomicPtr<Callback>; SYSTEM.len()] =
+    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; SYSTEM.len()];
+
 fn wide(text: &str) -> alloc::vec::Vec<u16> {
     text.encode_utf16().collect()
 }
@@ -131,11 +136,40 @@ fn create_permanent(path: &[u16], allow_multiple: bool) -> Result<*mut u8, NTSTA
 
 /// Make the callback objects Windows has from the start.
 pub fn init() -> Result<(), &'static str> {
-    for name in SYSTEM {
-        create_permanent(&wide(name), true)
+    for (slot, name) in SYSTEM_OBJECTS.iter().zip(SYSTEM) {
+        let body = create_permanent(&wide(name), true)
             .map_err(|_| "cannot make the system's callback objects")?;
+        slot.store(body.cast(), core::sync::atomic::Ordering::Release);
     }
     Ok(())
+}
+
+/// Check whether any registration on the permanent system callback objects
+/// points into `[base, end)` (ARCH-2 driver-unload sweep).
+pub fn check_range_unused(base: u64, end: u64) -> usize {
+    let mut hits = 0usize;
+    let _lock = LOCK.lock();
+    for slot in &SYSTEM_OBJECTS {
+        let cb = slot.load(core::sync::atomic::Ordering::Acquire);
+        if cb.is_null() {
+            continue;
+        }
+        // SAFETY: `cb` is a permanent system `Callback` object; `LOCK` guards
+        // its `registrations` list.
+        unsafe {
+            let head = &raw mut (*cb).registrations;
+            let mut at = (&raw const (*head).Flink).read();
+            while at != head {
+                let reg = at.cast::<Registration>();
+                let func = (&raw const (*reg).function).read() as u64;
+                if func >= base && func < end {
+                    hits += 1;
+                }
+                at = (&raw const (*at).Flink).read();
+            }
+        }
+    }
+    hits
 }
 
 /// [`ExCreateCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-excreatecallback):

@@ -150,6 +150,33 @@ class ArchitectureFitnessTests(unittest.TestCase):
             "Forbidden `static mut` found:\n" + "\n".join(offenders),
         )
 
+    def test_no_duplicate_kernel_exports(self) -> None:
+        """Every kernel export name in `kernel/export/list/*.rs` must be unique (LDR-3)."""
+        seen: dict[str, str] = {}
+        dups: list[str] = []
+        for path in sorted((ROOT / "kernel/export/list").glob("*.rs")):
+            text = re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
+            names: list[str] = []
+            for m in re.finditer(r"export!\s*\(\s*\w+\s*,\s*([^)]+)\)", text):
+                names.append(m.group(1).strip().split("::")[-1])
+            for m in re.finditer(
+                r'export_(?:variable|entry)!\s*\(\s*\w+\s*,\s*"([^"]+)"', text
+            ):
+                names.append(m.group(1))
+            for m in re.finditer(r"trap_list!\s*\{([^}]*)\}", text, re.S):
+                names.extend(re.findall(r"\b[A-Za-z_]\w*\b", m.group(1)))
+            for name in names:
+                if name in seen:
+                    dups.append(f"{name}: {seen[name]} and {path.name}")
+                else:
+                    seen[name] = path.name
+        self.assertGreater(len(seen), 100, "unexpectedly few kernel exports parsed")
+        self.assertEqual(
+            dups,
+            [],
+            "Duplicate kernel export names found:\n" + "\n".join(dups),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

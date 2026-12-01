@@ -181,21 +181,54 @@ struct Library {
     unload: Option<u64>,
 }
 
+/// Maximum accepted PE `SizeOfImage` for a kernel driver or library (256 MiB, LDR-4).
+pub const MAX_IMAGE_SIZE: usize = 256 << 20;
+
+/// Number of recently unloaded driver VA ranges kept unmapped in quarantine
+/// before their virtual addresses are returned to `mm::map` for reuse (ARCH-2).
+/// Fixed-size inline ring (zero pool allocations).
+const VA_QUARANTINE_SLOTS: usize = 8;
+
+/// Fixed-size ring of quarantined `(base, pages)` driver VA ranges.
+struct VaQuarantine {
+    slots: [Option<(u64, usize)>; VA_QUARANTINE_SLOTS],
+    next: usize,
+}
+
+impl VaQuarantine {
+    const fn new() -> Self {
+        Self {
+            slots: [None; VA_QUARANTINE_SLOTS],
+            next: 0,
+        }
+    }
+
+    /// Quarantine `(base, pages)`, returning the oldest evicted range (if any)
+    /// to hand back to `mm::map::free_va`.
+    fn push(&mut self, base: u64, pages: usize) -> Option<(u64, usize)> {
+        let evicted = self.slots[self.next].replace((base, pages));
+        self.next = (self.next + 1) % VA_QUARANTINE_SLOTS;
+        evicted
+    }
+}
+
 /// What serialises loading and unloading, and the libraries, which
 /// belong to whoever holds it.
 struct Loader {
     mutex: UnsafeCell<MaybeUninit<KMUTANT>>,
     libraries: UnsafeCell<Vec<Library>>,
+    quarantine: UnsafeCell<VaQuarantine>,
 }
 
 // SAFETY: the mutex is reached through the kernel's mutex routines,
-// which lock for themselves; the list only by the thread that holds the
-// mutex (`with_libraries`).
+// which lock for themselves; `libraries` and `quarantine` only by the thread
+// that holds the mutex (`serialised`).
 unsafe impl Sync for Loader {}
 
 static LOADER: Loader = Loader {
     mutex: UnsafeCell::new(MaybeUninit::uninit()),
     libraries: UnsafeCell::new(Vec::new()),
+    quarantine: UnsafeCell::new(VaQuarantine::new()),
 };
 
 /// Run `f` as the one load or unload in progress. The mutex is taken
@@ -236,8 +269,14 @@ pub enum LoadError {
     Pe(PeError),
     /// Not linked as a native (kernel-mode) image.
     NotNative(u16),
-    /// Sections are not page aligned, so cannot be protected separately.
+    /// Sections are not validly aligned (power-of-two, and matching
+    /// `FileAlignment` when sub-page).
     Unaligned,
+    /// `SizeOfImage` is zero or exceeds [`MAX_IMAGE_SIZE`].
+    ImageTooLarge,
+    /// A non-discardable section or mapped page requests both write and
+    /// execute permissions (W^X violation).
+    WriteExecute,
     NoMemory,
     /// Its name is too long to keep, or too many images are loaded.
     TooMany,
@@ -277,7 +316,11 @@ impl LoadError {
     /// nowhere. The rest follow the status codes' own meanings.
     pub fn status(&self) -> NTSTATUS {
         match self {
-            Self::Pe(_) | Self::NotNative(_) | Self::Unaligned => STATUS_INVALID_IMAGE_FORMAT,
+            Self::Pe(_)
+            | Self::NotNative(_)
+            | Self::Unaligned
+            | Self::ImageTooLarge
+            | Self::WriteExecute => STATUS_INVALID_IMAGE_FORMAT,
             Self::NoMemory | Self::TooMany | Self::TooDeep { .. } => STATUS_INSUFFICIENT_RESOURCES,
             Self::Unresolved { symbol, .. } if symbol.starts_with('#') => {
                 STATUS_DRIVER_ORDINAL_NOT_FOUND
@@ -581,7 +624,7 @@ fn rollback_pending(pending: Vec<PendingInit>) {
         MODULES.lock().remove(entry.image.base);
     }
     for entry in pending {
-        release(&entry.image);
+        release(&entry.image, false);
         unmap_view(entry.module.view, entry.image.pages);
     }
     with_libraries(Vec::shrink_to_fit);
@@ -619,18 +662,18 @@ fn rollback_transaction(
         if rem_list.try_reserve(1).is_ok() {
             rem_list.push(entry);
         } else {
-            release(&entry.image);
+            release(&entry.image, false);
             unmap_view(entry.module.view, entry.image.pages);
         }
     }
     for (entry, _) in initialized {
-        release(&entry.image);
+        release(&entry.image, false);
         unmap_view(entry.module.view, entry.image.pages);
     }
-    release(&failed.image);
+    release(&failed.image, false);
     unmap_view(failed.module.view, failed.image.pages);
     for entry in rem_list {
-        release(&entry.image);
+        release(&entry.image, false);
         unmap_view(entry.module.view, entry.image.pages);
     }
     with_libraries(Vec::shrink_to_fit);
@@ -780,6 +823,94 @@ pub fn load_boot(name: &str, file: &[u8]) -> Result<Image, LoadError> {
     .inspect_err(|error| refused(name, error))
 }
 
+/// Validate PE headers, section alignment, image size cap, and W^X policy
+/// (LDR-4). Mirrors Windows: non-discardable `WRITE|EXECUTE` sections or pages
+/// are strictly rejected, while discardable `INIT` sections (such as in
+/// `e1g6032e.x64.sys`) are permitted during `DriverEntry` and torn down
+/// immediately afterward by [`discard_init`].
+fn validate_headers(pe: &Pe<'_>) -> Result<nk_pe::Headers, LoadError> {
+    let h = pe.headers();
+    if h.subsystem != SUBSYSTEM_NATIVE {
+        return Err(LoadError::NotNative(h.subsystem));
+    }
+    if h.section_alignment == 0 || !h.section_alignment.is_power_of_two() {
+        return Err(LoadError::Unaligned);
+    }
+    if h.section_alignment < PAGE_SIZE as u32 {
+        if h.section_alignment != h.file_alignment {
+            return Err(LoadError::Unaligned);
+        }
+    } else if h.file_alignment != 0
+        && (!h.file_alignment.is_power_of_two() || h.file_alignment > h.section_alignment)
+    {
+        return Err(LoadError::Unaligned);
+    }
+    let size = h.size_of_image as usize;
+    if size == 0 || size > MAX_IMAGE_SIZE {
+        return Err(LoadError::ImageTooLarge);
+    }
+    const WX: u32 = nk_pe::SCN_MEM_WRITE | nk_pe::SCN_MEM_EXECUTE;
+    for s in pe.sections() {
+        if s.characteristics & WX == WX && !nk_pe::is_discardable_init(&s) {
+            return Err(LoadError::WriteExecute);
+        }
+    }
+    for rva in (0..h.size_of_image).step_by(PAGE_SIZE) {
+        if let Some(flags) = pe.page_flags_without_discardable_init(rva)
+            && flags & WX == WX
+        {
+            return Err(LoadError::WriteExecute);
+        }
+    }
+    Ok(h)
+}
+
+/// Discard or re-protect every page of `image` that overlaps a discardable
+/// initialization section (`INIT` or discardable W+X) once `DriverEntry`
+/// returns `STATUS_SUCCESS`, mirroring Windows' `MmFreeDriverInitialization`
+/// so no writable+executable `INIT` pages survive initialization (LDR-4).
+pub fn discard_init(image: &Image) {
+    if image.shared || image.pages == 0 {
+        return;
+    }
+    serialised(|| {
+        let Some(module) = MODULES.lock().containing(image.base) else {
+            return;
+        };
+        if module.base != image.base || module.unloading {
+            return;
+        }
+        // SAFETY: `serialised` holds the loader mutex, keeping `module.view`
+        // live while we inspect the read-only header/section table.
+        let view_bytes = unsafe { view(&module) };
+        for rva in (0..image.size as u32).step_by(PAGE_SIZE) {
+            if !nk_pe::image_page_has_discardable_init(view_bytes, rva) {
+                continue;
+            }
+            let va = image.base + u64::from(rva);
+            let pa = image.phys + u64::from(rva);
+            match nk_pe::image_page_flags_without_discardable_init(view_bytes, rva) {
+                Some(flags) => {
+                    let prot = Prot {
+                        write: flags & nk_pe::SCN_MEM_WRITE != 0,
+                        exec: flags & nk_pe::SCN_MEM_EXECUTE != 0,
+                        user: false,
+                        cache: nk_mm::pt::Cache::Cached,
+                    };
+                    let _ = map::remap(va, 1, |_| pa, Some(prot));
+                }
+                None => {
+                    // SAFETY: `DriverEntry` has completed; pure-`INIT` pages
+                    // are no longer executable or accessible. Their backing
+                    // frames remain part of `image.phys` and are freed on
+                    // unload.
+                    unsafe { map::unmap(va, 1) };
+                }
+            }
+        }
+    });
+}
+
 /// Load an image, as a driver or as a `library`, `depth` libraries deep
 /// in the imports of the image whose load began it. For the holder of
 /// the loader's mutex.
@@ -801,16 +932,7 @@ fn load_image(
     let pe = Pe::parse(file).map_err(LoadError::Pe)?;
     pe.check_machine(nk_pe::MACHINE_NATIVE)
         .map_err(LoadError::Pe)?;
-    let h = pe.headers();
-    if h.subsystem != SUBSYSTEM_NATIVE {
-        return Err(LoadError::NotNative(h.subsystem));
-    }
-    let subpage_valid = h.section_alignment != 0
-        && h.section_alignment.is_power_of_two()
-        && h.section_alignment == h.file_alignment;
-    if h.section_alignment < PAGE_SIZE as u32 && !subpage_valid {
-        return Err(LoadError::Unaligned);
-    }
+    let h = validate_headers(&pe)?;
     let size = h.size_of_image as usize;
     let pages = size.div_ceil(PAGE_SIZE);
     let phys = mm::alloc_frames(pages).ok_or(LoadError::NoMemory)?;
@@ -837,11 +959,11 @@ fn load_image(
         .map_into(mem)
         .and_then(|()| nk_pe::relocate(mem, &h, base))
     {
-        release(&image);
+        release(&image, false);
         return Err(LoadError::Pe(e));
     }
     let Some(view) = map_view(phys, pages, |rva| pe.page_flags(rva)) else {
-        release(&image);
+        release(&image, false);
         return Err(LoadError::NoMemory);
     };
     let entered = Module::new(
@@ -858,7 +980,7 @@ fn load_image(
     });
     if !entered {
         unmap_view(view, pages);
-        release(&image);
+        release(&image, false);
         return Err(LoadError::TooMany);
     }
 
@@ -965,7 +1087,7 @@ fn load_image(
     })();
     if let Err(e) = built {
         MODULES.lock().remove(base);
-        release(&image);
+        release(&image, false);
         unmap_view(view, pages);
         return Err(e);
     }
@@ -1179,16 +1301,7 @@ fn load_session_inner(
     let pe = Pe::parse(file).map_err(LoadError::Pe)?;
     pe.check_machine(nk_pe::MACHINE_NATIVE)
         .map_err(LoadError::Pe)?;
-    let h = pe.headers();
-    if h.subsystem != SUBSYSTEM_NATIVE {
-        return Err(LoadError::NotNative(h.subsystem));
-    }
-    let subpage_valid = h.section_alignment != 0
-        && h.section_alignment.is_power_of_two()
-        && h.section_alignment == h.file_alignment;
-    if h.section_alignment < PAGE_SIZE as u32 && !subpage_valid {
-        return Err(LoadError::Unaligned);
-    }
+    let h = validate_headers(&pe)?;
     let size = h.size_of_image as usize;
     let pages = size.div_ceil(PAGE_SIZE);
     let phys = mm::alloc_frames(pages).ok_or(LoadError::NoMemory)?;
@@ -1429,13 +1542,23 @@ fn load_session_inner(
 }
 
 /// Give back an image's memory and addresses, and its place among the
-/// importers of the libraries it had bound to.
-fn release(image: &Image) {
+/// importers of the libraries it had bound to. When `quarantine_va` is true
+/// (real unload of a driver that ran), the VA range is held unmapped in the
+/// quarantine ring before being returned to `mm::map` for reuse.
+fn release(image: &Image, quarantine_va: bool) {
     // SAFETY: the image is unloaded or never ran: nothing runs in it or
     // refers to it any more.
     unsafe {
         map::unmap(image.base, image.pages);
-        map::free_va(image.base, image.pages);
+        if quarantine_va && image.pages != 0 {
+            // SAFETY: caller holds `LOADER` mutex (`serialised`).
+            let evicted = (*LOADER.quarantine.get()).push(image.base, image.pages);
+            if let Some((old_base, old_pages)) = evicted {
+                map::free_va(old_base, old_pages);
+            }
+        } else {
+            map::free_va(image.base, image.pages);
+        }
     }
     mm::free_frames(image.phys, image.pages);
     for &library in &image.libraries {
@@ -1469,7 +1592,7 @@ fn unload_image(image: &Image) {
     let module = MODULES.lock().remove(image.base);
     // The image's addresses go back first, so that the next image of
     // this size is given them again and its view the view's.
-    release(image);
+    release(image, true);
     if let Some(module) = module {
         unmap_view(module.view, image.pages);
     }

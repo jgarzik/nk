@@ -94,6 +94,9 @@ unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     if let Err(why) = ldr::init(info) {
         test::abort("ldr.init", format_args!("{why}"));
     }
+    if let Err(why) = export::init() {
+        test::abort("export.init", format_args!("{why}"));
+    }
 
     // Leave the loader's stack, which lies in the direct map with ordinary
     // memory below it, for one with nothing mapped below.

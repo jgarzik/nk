@@ -400,6 +400,39 @@ pub unsafe extern "C" fn KeSetTimerEx(
     }
 }
 
+/// Check whether any active timer on any online processor has a DPC routine
+/// pointing into `[base, end)` (ARCH-2 driver-unload sweep).
+pub fn check_range_unused(base: u64, end: u64) -> usize {
+    let mut hits = 0usize;
+    let online = super::smp::online();
+    for cpu in 0..u64::BITS as usize {
+        if online & (1u64 << cpu) == 0 {
+            continue;
+        }
+        let Some(table) = arch::percpu_of(cpu).map(|p| p.timers()) else {
+            continue;
+        };
+        let buckets = table.buckets.lock();
+        // SAFETY: listed timers and their DPCs stay valid while listed and
+        // `buckets` lock prevents concurrent removal/expiry.
+        unsafe {
+            buckets.for_each(|link| {
+                let timer = timer_of(link);
+                let timer_dpc = (&raw const (*timer).Dpc).read();
+                if !timer_dpc.is_null()
+                    && let Some(routine) = (&raw const (*timer_dpc).DeferredRoutine).read()
+                {
+                    let addr = routine as usize as u64;
+                    if addr >= base && addr < end {
+                        hits += 1;
+                    }
+                }
+            });
+        }
+    }
+    hits
+}
+
 /// [`KeSetCoalescableTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetcoalescabletimer):
 /// `KeSetTimerEx` for a timer that may expire up to `tolerable_delay`
 /// milliseconds late so that Windows can expire several together. NK

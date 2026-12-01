@@ -380,6 +380,33 @@ pub fn dispatch_thread(pid: u64, tid: u64, create: bool) {
     }
 }
 
+/// Check whether any registered process, thread, or image-load notify routine
+/// points into `[base, end)`. Returns the count of surviving pointers (ARCH-2).
+pub fn check_range_unused(base: u64, end: u64) -> usize {
+    let in_range = |addr: usize| {
+        let a = addr as u64;
+        a >= base && a < end
+    };
+    let tables = TABLES.lock();
+    let mut hits = 0usize;
+    for slot in tables.process.iter().flatten() {
+        if in_range(slot.item.routine) {
+            hits += 1;
+        }
+    }
+    for slot in tables.thread.iter().flatten() {
+        if in_range(slot.item) {
+            hits += 1;
+        }
+    }
+    for slot in tables.image.iter().flatten() {
+        if in_range(slot.item) {
+            hits += 1;
+        }
+    }
+    hits
+}
+
 /// Dispatch registered load-image notify routines at `PASSIVE_LEVEL`.
 ///
 /// # Safety

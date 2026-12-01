@@ -1661,33 +1661,65 @@ pub unsafe fn own_record(body: *mut u8) -> *mut u8 {
     unsafe { block(body) }
 }
 
-/// Safely return the `own_front` record of an unnamed object `body` iff `body`
-/// is an OB-allocated pool object of type `expected`. Returns `None` if `body`
-/// is null, not in the kernel pool (e.g. a driver's stack-allocated dummy
-/// `FILE_OBJECT`), or has a different object type.
+/// Safely verify whether `body` is an OB-allocated pool object (named or
+/// unnamed) of type `expected`, returning the start of its pool block if so.
+/// Returns `None` if `body` is null, not in the kernel pool (e.g. a stack or
+/// raw-pool dummy struct), or has a different object type.
 ///
 /// # Safety
 /// `body` is null or a readable pointer to a struct.
-pub unsafe fn own_record_if_type(body: *mut u8, expected: &'static ObjectType) -> Option<*mut u8> {
+unsafe fn verified_block_of_type(body: *mut u8, expected: &'static ObjectType) -> Option<*mut u8> {
     if body.is_null() {
         return None;
     }
     let own = expected.own_front();
-    if own == 0 {
+    let named_prefix = size_of::<OBJECT_HEADER_NAME_INFO>();
+    for (extra, want_named) in [(0usize, false), (named_prefix, true)] {
+        let front = own + extra + OBJECT_BODY;
+        let candidate = body.wrapping_sub(front);
+        let Some((block_size, tag)) = pool::info(candidate) else {
+            continue;
+        };
+        if tag != TAG || block_size < front {
+            continue;
+        }
+        // SAFETY: `candidate` is verified to be a live `TAG` OB pool block
+        // large enough to hold `own_front`, optional `NAME_INFO`, and
+        // `OBJECT_HEADER` immediately before `body`.
+        let (has_name_info, ty) = unsafe {
+            let mask = (&raw const (*header(body)).InfoMask).read();
+            (mask & OB_INFOMASK_NAME != 0, type_of(body))
+        };
+        if has_name_info == want_named && core::ptr::eq(ty, expected) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Safely check whether `body` is an OB-allocated pool object (named or
+/// unnamed) of type `expected`.
+///
+/// # Safety
+/// `body` is null or a readable pointer to a struct.
+pub unsafe fn is_object_of_type(body: *mut u8, expected: &'static ObjectType) -> bool {
+    // SAFETY: per the contract.
+    unsafe { verified_block_of_type(body, expected).is_some() }
+}
+
+/// Safely return the `own_front` record of an object `body` iff `body` is an
+/// OB-allocated pool object of type `expected` whose `own_front` is non-zero.
+/// Returns `None` if `body` is null, not in the kernel pool (e.g. a driver's
+/// stack-allocated dummy `FILE_OBJECT`), or has a different object type.
+///
+/// # Safety
+/// `body` is null or a readable pointer to a struct.
+pub unsafe fn own_record_if_type(body: *mut u8, expected: &'static ObjectType) -> Option<*mut u8> {
+    if expected.own_front() == 0 {
         return None;
     }
-    let candidate = body.wrapping_sub(OBJECT_BODY + own);
-    let (block_size, tag) = pool::info(candidate)?;
-    if tag != TAG || block_size < own + OBJECT_BODY {
-        return None;
-    }
-    // SAFETY: `candidate` is verified to be a live `TAG` OB pool block with
-    // `OBJECT_HEADER` at `candidate + own`; check the type matches `expected`.
-    let ty = unsafe { type_of(body) };
-    if !core::ptr::eq(ty, expected) {
-        return None;
-    }
-    Some(candidate)
+    // SAFETY: per the contract.
+    unsafe { verified_block_of_type(body, expected) }
 }
 
 /// Allocate a zeroed object of `size` bytes and type `ty`, with one

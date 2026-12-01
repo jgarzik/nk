@@ -56,6 +56,7 @@ pub fn register_object_types() {
     });
     object::DRIVER_TYPE.register_procedures(TypeProcedures {
         delete: Some(driver::deleted),
+        own_front: driver::DRIVER_EXT_FRONT,
         ..Default::default()
     });
     object::FILE_TYPE.register_procedures(TypeProcedures {

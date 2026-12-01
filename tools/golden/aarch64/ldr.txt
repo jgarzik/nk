@@ -1,6 +1,7 @@
 ldr.module.kernel ok
 ldr.import.kernel-names ok
 ldr.module.driver ok
+ldr.reject.hardened-pe ok
 ldr.reject.wrong-machine ok
 ldr.reject.unresolved-import ok
 ldr.reject.missing-library ok

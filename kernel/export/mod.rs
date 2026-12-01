@@ -9,6 +9,9 @@
 //! corpus imports them, not to fill out the Windows export list.
 
 use crate::rtl;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -127,6 +130,37 @@ fn all() -> impl Iterator<Item = &'static Export> {
     list::ALL.iter().flat_map(|exports| exports.iter())
 }
 
+/// Sorted index of all kernel exports built once at boot by [`init`] for
+/// O(log N) binary-search resolution (LDR-3).
+static SORTED_PTR: AtomicPtr<&'static Export> = AtomicPtr::new(core::ptr::null_mut());
+static SORTED_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Build the sorted export index once at boot and verify there are no
+/// duplicate export names across `kernel/export/list/*.rs`.
+pub fn init() -> Result<(), &'static str> {
+    if !SORTED_PTR.load(Ordering::Acquire).is_null() {
+        return Ok(());
+    }
+    let count = all().count();
+    let mut entries: Vec<&'static Export> = Vec::new();
+    entries
+        .try_reserve_exact(count)
+        .map_err(|_| "no memory for kernel export index")?;
+    entries.extend(all());
+    entries.sort_unstable_by_key(|e| e.name.as_bytes());
+    for pair in entries.windows(2) {
+        if pair[0].name == pair[1].name {
+            kprintln!("export: duplicate kernel export name: {}", pair[0].name);
+            return Err("duplicate kernel export name");
+        }
+    }
+    let len = entries.len();
+    let leaked = Box::leak(entries.into_boxed_slice());
+    SORTED_LEN.store(len, Ordering::Relaxed);
+    SORTED_PTR.store(leaked.as_mut_ptr(), Ordering::Release);
+    Ok(())
+}
+
 /// The address a driver's import of `module!name` binds to.
 ///
 /// `hal.dll` is another name for the kernel here. In the Windows build NK
@@ -135,6 +169,17 @@ fn all() -> impl Iterator<Item = &'static Export> {
 pub fn resolve(module: &[u8], name: &[u8]) -> Option<u64> {
     if !is_kernel(module) {
         return None;
+    }
+    let ptr = SORTED_PTR.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        let len = SORTED_LEN.load(Ordering::Relaxed);
+        // SAFETY: `init()` leaked an immutable boxed slice of `len` entries
+        // before publishing `ptr` with `Release`.
+        let sorted = unsafe { core::slice::from_raw_parts(ptr, len) };
+        return sorted
+            .binary_search_by_key(&name, |e| e.name.as_bytes())
+            .ok()
+            .map(|i| sorted[i].addr as u64);
     }
     all()
         .find(|e| e.name.as_bytes() == name)

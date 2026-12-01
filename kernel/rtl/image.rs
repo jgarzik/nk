@@ -388,6 +388,7 @@ mod embedded_tests {
         put(0, b"MZ");
         put(0x3C, &0x80u32.to_le_bytes());
         put(0x80, b"PE\0\0");
+        put(0x84 + 16, &240u16.to_le_bytes());
         let opt = 0x80 + 4 + 20;
         put(opt, &0x20Bu16.to_le_bytes());
         put(opt + 60, &0x400u32.to_le_bytes());
