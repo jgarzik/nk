@@ -199,6 +199,9 @@ nk_trap_common:
     je 1f
     lea rcx, [rip + nk_enter_user_iret]
     cmp rax, rcx
+    je 1f
+    lea rcx, [rip + nk_call_user_mode_iret]
+    cmp rax, rcx
     jne 2f
 1:
     swapgs
@@ -226,6 +229,9 @@ nk_trap_common:
     cmp rax, rcx
     je 5f
     lea rcx, [rip + nk_enter_user_iret]
+    cmp rax, rcx
+    je 5f
+    lea rcx, [rip + nk_call_user_mode_iret]
     cmp rax, rcx
     jne 3f
 5:

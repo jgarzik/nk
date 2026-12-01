@@ -125,6 +125,9 @@ unsafe extern "C" fn expired(_: *mut KDPC, timer: *mut c_void, _: *mut c_void, _
                 &Guard::Base(Unhandled::KernelMode),
             );
         }
+        // Full fence between clearing `TIMER_PENDING` (in timer expiry) and
+        // checking `LAST_EXPIRY`, pairing with `ExDeleteTimer(cancel=0)`.
+        core::sync::atomic::fence(Ordering::SeqCst);
         if state(timer).load(Ordering::Acquire) == LAST_EXPIRY {
             retire_later(timer);
         }
@@ -383,6 +386,9 @@ pub unsafe extern "C" fn ExDeleteTimer(
             // processor's DPCs are held off.
             let old = irql::raise(irql::DISPATCH_LEVEL);
             state(timer).store(LAST_EXPIRY, Ordering::Release);
+            // Full fence prevents store-load reordering between publishing
+            // `LAST_EXPIRY` and checking `timer::pending`, pairing with `expired`.
+            core::sync::atomic::fence(Ordering::SeqCst);
             // Not set: there is no expiry to keep it for. An expiry
             // that is just finishing sees the mark, or this does.
             if !timer::pending(timer.cast()) {

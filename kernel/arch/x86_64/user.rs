@@ -97,6 +97,15 @@ nk_syscall_entry:
     stmxcsr dword ptr [rsp + 0x140 + 0x2C]
     mov dword ptr [rsp + 0x140 + 0x00], 0x1F80
     ldmxcsr dword ptr [rsp + 0x140 + 0x00]
+    // Save volatile XMM0..5 into KTRAP_FRAME so the `iretq` return path and
+    // `context_from_trap` (user APC delivery) never disclose uninitialized
+    // kernel stack bytes to Ring 3.
+    movups [rsp + 0x140 + 0x70], xmm0
+    movups [rsp + 0x140 + 0x80], xmm1
+    movups [rsp + 0x140 + 0x90], xmm2
+    movups [rsp + 0x140 + 0xA0], xmm3
+    movups [rsp + 0x140 + 0xB0], xmm4
+    movups [rsp + 0x140 + 0xC0], xmm5
 
     // Populate KEXCEPTION_FRAME with nonvolatile GPRs and XMM6..15 so context
     // inspection and `NtContinue` work uniformly across syscall frames.
@@ -1041,7 +1050,7 @@ pub unsafe extern "C" fn NtCallbackReturn(
         let saved_ef = frame.saved_ef;
         let saved_prev_mode = frame.saved_prev_mode;
 
-        core::arch::asm!("cli", options(nomem, nostack));
+        core::arch::asm!("cli", options(nostack));
         let nest = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL).read();
         thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL)
             .write(nest.saturating_sub(1));

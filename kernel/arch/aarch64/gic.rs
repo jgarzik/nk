@@ -303,13 +303,14 @@ pub fn interrupt() {
 
 pub fn enable_interrupts() {
     // SAFETY: the vectors and the GIC are set up; interrupts above the
-    // current IRQL may now arrive.
-    unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) };
+    // current IRQL may now arrive. Not `nomem`: acts as compiler barrier.
+    unsafe { asm!("msr daifclr, #2", options(nostack)) };
 }
 
 pub fn disable_interrupts() {
-    // SAFETY: masking interrupts touches no memory.
-    unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
+    // SAFETY: masks interrupts. Not `nomem`: acts as compiler barrier so
+    // critical-section accesses stay inside the masked region.
+    unsafe { asm!("msr daifset, #2", options(nostack)) };
 }
 
 /// Whether interrupts (IRQ) are enabled on this processor.

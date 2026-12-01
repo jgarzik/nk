@@ -88,24 +88,31 @@ pub unsafe fn take_wcp_wake_link(wcp: *mut u8) -> *mut u8 {
 /// `wcp_body` is a live `WaitCompletionPacket` whose `wait_block` was unlinked by `satisfy`.
 pub unsafe fn fire_wcp(wcp_body: *mut u8) {
     let wcp = wcp_body.cast::<WaitCompletionPacket>();
+    // Drop `target` and `iocp` `ObRef`s OUTSIDE `wcp.state` (`Rank::WaitCompletion = 30`)
+    // so final deletion (e.g. `THREAD_TYPE` taking `Rank::ObjectProperties = 22`)
+    // never runs while holding a higher-rank spinlock.
     // SAFETY: per the contract.
-    let to_post = unsafe {
+    let (to_post, _dropped_target) = unsafe {
         let mut guard = (*wcp).state.lock();
         if !guard.associated {
-            None
+            (None, None)
         } else {
             guard.associated = false;
             let iocp = guard.iocp.take();
-            let _target = guard.target.take();
-            Some((
-                iocp,
-                guard.key,
-                guard.apc_context,
-                guard.io_status,
-                guard.io_info,
-            ))
+            let target = guard.target.take();
+            (
+                Some((
+                    iocp,
+                    guard.key,
+                    guard.apc_context,
+                    guard.io_status,
+                    guard.io_info,
+                )),
+                target,
+            )
         }
     };
+    drop(_dropped_target);
     if let Some((Some(iocp), key, apc_context, status, info)) = to_post {
         // SAFETY: `iocp` is a live `IO_COMPLETION_TYPE` object; `completion::post` is DISPATCH-safe.
         let _ = unsafe { completion::post(iocp.body(), key, apc_context, status, info) };
@@ -294,14 +301,17 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
     };
 
     if signaled_now {
-        // Clear `associated` and retrieve `iocp_ref` to post immediately.
+        // Clear `associated` and retrieve `iocp_ref`/`target_ref` to drop
+        // OUTSIDE `wcp.state` (`Rank::WaitCompletion = 30`).
         // SAFETY: `wcp` is live.
-        let iocp_owned = unsafe {
+        let (iocp_owned, _dropped_target) = unsafe {
             let mut guard = (*wcp).state.lock();
             guard.associated = false;
-            guard.target = None;
-            guard.iocp.take()
+            let target = guard.target.take();
+            let iocp = guard.iocp.take();
+            (iocp, target)
         };
+        drop(_dropped_target);
         if let Some(iocp_owned) = iocp_owned {
             // SAFETY: `iocp_owned` is live.
             let post_st = unsafe {
@@ -384,13 +394,16 @@ pub extern "C" fn NtCancelWaitCompletionPacket(
         }
     };
     if unlinked {
-        // SAFETY: `wcp` is live; clear association and release self-reference from link.
+        // SAFETY: `wcp` is live; clear association and drop `ObRef`s outside
+        // `wcp.state` before releasing the self-reference from the wait link.
         unsafe {
-            let mut guard = (*wcp).state.lock();
-            guard.associated = false;
-            guard.iocp = None;
-            guard.target = None;
-            drop(guard);
+            let (dropped_iocp, dropped_target) = {
+                let mut guard = (*wcp).state.lock();
+                guard.associated = false;
+                (guard.iocp.take(), guard.target.take())
+            };
+            drop(dropped_iocp);
+            drop(dropped_target);
             object::dereference(wcp_ref.body());
         }
         STATUS_SUCCESS

@@ -201,6 +201,17 @@ fn acquire(lock: &TicketLock, id: usize, rank: Rank) -> u8 {
     old_irql
 }
 
+/// Take `lock` if immediately free, returning the previous IRQL on success.
+fn try_acquire(lock: &TicketLock, id: usize, rank: Rank) -> Option<u8> {
+    let old_irql = enter(id, rank);
+    if lock.try_lock() {
+        Some(old_irql)
+    } else {
+        leave(id, old_irql);
+        None
+    }
+}
+
 /// Free `lock` and undo [`acquire`].
 fn release(lock: &TicketLock, id: usize, old_irql: u8) {
     lock.unlock();
@@ -270,6 +281,14 @@ impl<T> SpinLock<T> {
             lock: self,
             old_irql: acquire(&self.lock, self.id(), self.rank),
         }
+    }
+
+    /// Take the lock only if immediately uncontended; never spins.
+    pub fn try_lock(&self) -> Option<Guard<'_, T>> {
+        try_acquire(&self.lock, self.id(), self.rank).map(|old_irql| Guard {
+            lock: self,
+            old_irql,
+        })
     }
 
     /// Take the lock even if it is held, checking nothing. For the path

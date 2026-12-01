@@ -951,11 +951,21 @@ pub unsafe fn resume_thread(thread: *mut Thread) -> u32 {
         }
     };
     if prev == 1 {
-        // SAFETY: `thread` was suspended before starting; check state is INITIALIZED.
-        let state =
-            unsafe { AtomicU8::from_ptr(field(thread, layout::STATE)).load(Ordering::Acquire) };
-        if state == layout::state::INITIALIZED {
-            // SAFETY: unstarted thread transitioning to READY once.
+        // SAFETY: `thread` was suspended before starting; atomically claim the
+        // `INITIALIZED -> READY` transition so a concurrent `request_terminate`
+        // cannot double-enqueue `thread` onto a ready queue.
+        let claimed = unsafe {
+            AtomicU8::from_ptr(field(thread, layout::STATE))
+                .compare_exchange(
+                    layout::state::INITIALIZED,
+                    layout::state::READY,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        };
+        if claimed {
+            // SAFETY: unstarted thread transitioning to READY exactly once.
             unsafe { begin(thread) };
         }
     }
@@ -981,13 +991,24 @@ pub unsafe fn request_terminate(target: *mut Thread, status: nk_ntabi::status::N
             Ordering::Acquire,
         );
         (*target).terminating.store(true, Ordering::Release);
-        let st = AtomicU8::from_ptr(field(target, layout::STATE)).load(Ordering::Acquire);
+        let state_atom = AtomicU8::from_ptr(field(target, layout::STATE));
+        let st = state_atom.load(Ordering::Acquire);
         if st == layout::state::TERMINATED {
             return;
         }
         if st == layout::state::INITIALIZED {
             (*target).suspend_count.store(0, Ordering::Release);
-            begin(target);
+            if state_atom
+                .compare_exchange(
+                    layout::state::INITIALIZED,
+                    layout::state::READY,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                begin(target);
+            }
             return;
         }
         // Wake if sleeping in `wait_objects` (even non-alertable).
@@ -1206,8 +1227,12 @@ pub unsafe fn begin(thread: *mut Thread) {
 /// As [`begin`].
 pub unsafe fn discard(thread: *mut Thread) {
     // SAFETY: per the contract: the thread is on no queue and never
-    // ran, so nothing waits on it and nothing uses its stack.
+    // ran, so nothing waits on it and nothing uses its stack. Mark
+    // `TERMINATED` before freeing the stack so no concurrent caller
+    // holding a handle from `CID_TABLE` can schedule it onto freed memory.
     unsafe {
+        AtomicU8::from_ptr(field(thread, layout::STATE))
+            .store(layout::state::TERMINATED, Ordering::Release);
         mm::stack::free((*thread).stack);
         ob::object::dereference(thread.cast());
     }
@@ -1562,12 +1587,15 @@ fn dispatch(leaving: Leaving) {
     let leaving = leaving.or_move(idle_thread, allows);
     if leaving == Leaving::Wait {
         // From the commit on, a waker may make this thread ready and
-        // another processor may want it: `swap_busy` first. If a waker
-        // has already claimed it, it does not sleep at all.
+        // another processor may want it: publish `swap_busy` and `WAITING`
+        // BEFORE `wait.commit()` so a concurrent `make_ready(me)` setting
+        // `READY` can never be overwritten back to `WAITING`.
         // SAFETY: `me` is the running thread.
         unsafe {
             (*me).swap_busy.store(true, Ordering::Release);
+            set_state(me, layout::state::WAITING);
             if !(*me).wait.commit() {
+                set_state(me, layout::state::RUNNING);
                 (*me).swap_busy.store(false, Ordering::Release);
                 return;
             }
@@ -1627,9 +1655,9 @@ fn dispatch(leaving: Leaving) {
             (*me).swap_busy.store(true, Ordering::Release);
             match leaving {
                 Leaving::Exit => set_state(me, layout::state::TERMINATED),
-                Leaving::Wait => set_state(me, layout::state::WAITING),
-                // Queued once this processor's queue is let go.
-                Leaving::Move => {}
+                // `WAITING` was published before `wait.commit()`; do not clobber
+                // a concurrent `READY` written by a waker.
+                Leaving::Wait | Leaving::Move => {}
                 _ if idle_thread => set_state(me, layout::state::READY),
                 _ => {
                     set_state(me, layout::state::READY);
@@ -2090,15 +2118,20 @@ pub fn idle_loop() -> ! {
         dispatcher.switch_wanted.store(false, Ordering::Release);
         yield_now();
         // An interrupt between deciding to halt and halting would be
-        // slept through, so decide with interrupts off.
+        // slept through, so decide with interrupts off — but never spin
+        // on `ready.lock()` with interrupts masked (a remote holder may be
+        // preempted into an `IPI_LEVEL` broadcast waiting on this CPU).
         arch::disable_interrupts();
-        if dispatcher.ready.lock().highest().is_none()
-            && !dispatcher.switch_wanted.load(Ordering::Acquire)
-        {
-            arch::wait_for_interrupt();
-        } else {
-            arch::enable_interrupts();
+        if let Some(ready) = dispatcher.ready.try_lock() {
+            let halt =
+                ready.highest().is_none() && !dispatcher.switch_wanted.load(Ordering::Acquire);
+            drop(ready);
+            if halt {
+                arch::wait_for_interrupt();
+                continue;
+            }
         }
+        arch::enable_interrupts();
     }
 }
 

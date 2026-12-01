@@ -105,6 +105,18 @@ impl<T> PushLock<T> {
     pub fn get_mut(&mut self) -> &mut T {
         self.value.get_mut()
     }
+
+    /// Release an exclusive hold from an SEH `Guard::Undo` unwind handler whose
+    /// Rust stack frame (and `WriteGuard::drop`) is being unwound past.
+    ///
+    /// # Safety
+    /// The calling thread holds an exclusive `WriteGuard` on `self` whose
+    /// `Drop` will not run because SEH is unwinding past its frame.
+    pub unsafe fn unlock_for_unwind(&self) {
+        // SAFETY: per the contract.
+        unsafe { release(self.lock.get(), pushlock::release_exclusive) };
+        crate::ke::mutex::KeLeaveCriticalRegion();
+    }
 }
 
 impl<T> Deref for ReadGuard<'_, T> {
@@ -750,20 +762,23 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
 
     let inserted = {
         let mut list = ADDR_WAITERS.lock();
+        // Publish waiter presence in `*lock` + SeqCst fence BEFORE comparing
+        // `*address`, pairing with `ExUnblockOnAddressPushLockEx`'s SeqCst
+        // fence + `*lock` load so no concurrent wake can be lost.
+        // SAFETY: `lock` is a live `EX_PUSH_LOCK` per contract.
+        let w = unsafe { word(lock) };
+        let cur = w.load(Ordering::Relaxed);
+        w.store(cur.saturating_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
         // SAFETY: checked non-null and valid `address_size` above.
         let same = unsafe { addr_bytes_equal(address, compare_address, address_size) };
         if same {
             // SAFETY: `list_ref` is not yet in any list; `ADDR_WAITERS` is held.
             unsafe { (*list_ref).next.get().write(list.head) };
             list.head = list_ref;
-            // Reflect active waiter count in `*lock` so inlined fast-path
-            // checks (`*PushLock != 0`) observe queued waiters.
-            // SAFETY: `lock` is a live `EX_PUSH_LOCK` per contract.
-            let w = unsafe { word(lock) };
-            let cur = w.load(Ordering::Relaxed);
-            w.store(cur.saturating_add(1), Ordering::Release);
             true
         } else {
+            w.store(cur, Ordering::Release);
             false
         }
     };

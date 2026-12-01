@@ -813,7 +813,8 @@ pub unsafe fn call_on_stack(top: u64, call: extern "C" fn(usize), argument: usiz
 pub fn wait_for_interrupt() {
     // SAFETY: `wfi` returns when an interrupt is pending even while
     // interrupts are masked, so none is missed; then they are unmasked.
-    unsafe { core::arch::asm!("wfi", "msr daifclr, #2", options(nomem, nostack)) };
+    // Not `nomem`: prevents reordering state checks past the halt boundary.
+    unsafe { core::arch::asm!("wfi", "msr daifclr, #2", options(nostack)) };
 }
 
 /// Fill every register a call preserves, the vector ones included, with

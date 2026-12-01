@@ -48,7 +48,7 @@ flowchart TB
    - `pnp::engine::ENGINE` may acquire `ldr::LOADER` (loading a driver for a device), never the reverse.
    - `AddressSpace` (`mm::space`) is taken before `PFN` (`Band 2`) and never held across `PagefileBacking::frames` or `mm::pagefile::PAGEFILES`.
    - `Session::views` / `SYSTEM_VIEWS` may take `PagefileBacking::frames`, never `ps::session::SESSIONS`.
-   - Because `DIRECTORY_TYPE`, `EN_TYPE`, `FILE_TYPE`, `KEY_TYPE`, and `PROCESS_TYPE` delete procedures take passive locks or call driver/RM callbacks, `ObjectType::deletes_at_passive()` defers final deletion to a `PASSIVE_LEVEL` worker whenever the last reference drops above `PASSIVE_LEVEL`.
+   - Because delete procedures may take passive locks or call driver/Win32k/RM callbacks, `ObjectType::deletes_at_passive()` is safe-by-default: any type with a `DeleteProcedure` defers final deletion to a `PASSIVE_LEVEL` worker whenever the last reference drops above `PASSIVE_LEVEL`, except the small built-in whitelist of strictly `DISPATCH_LEVEL`-safe destructors (`THREAD_TYPE`, `DEVICE_TYPE`, `TOKEN_TYPE`, `IO_COMPLETION_TYPE`, `WAIT_COMPLETION_PACKET_TYPE`, `CALLBACK_TYPE`).
 2. **Memory & Cache core (`Band 2`):**
    - `Band 1` tables hold heap-allocated `Vec`/`BTreeMap`s, so they may allocate from `Pool` (40) while held — therefore `Pool` ranks *below* all subsystem tables.
    - `Pool` (40) and `Mm Map` (50) each take `PFN/Frames` (60), never each other.

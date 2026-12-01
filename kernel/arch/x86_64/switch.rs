@@ -639,8 +639,9 @@ pub unsafe fn call_on_stack(top: u64, call: extern "C" fn(usize), argument: usiz
 /// Called with interrupts disabled; returns with them enabled.
 pub fn wait_for_interrupt() {
     // SAFETY: `sti` takes effect after the next instruction, so an
-    // interrupt cannot arrive between enabling and halting.
-    unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+    // interrupt cannot arrive between enabling and halting. Not `nomem`:
+    // prevents reordering state checks past the halt boundary.
+    unsafe { core::arch::asm!("sti", "hlt", options(nostack)) };
 }
 
 /// Fill every register a call preserves, the vector ones included, with

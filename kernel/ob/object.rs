@@ -119,12 +119,25 @@ impl ObjectType {
         }))
     }
 
-    /// Read-only view of the underlying `OBJECT_TYPE`.
+    /// Raw pointer to the underlying `OBJECT_TYPE` (never forms `&OBJECT_TYPE`
+    /// because drivers such as `win32kbase.sys` may mutate `TypeInfo` in place).
     #[inline]
-    fn raw(&self) -> &OBJECT_TYPE {
-        // SAFETY: `ObjectType` is initialized before use; Win32k in-place
-        // updates to `TypeInfo` finish during `Win32kBaseDriverEntry`.
-        unsafe { &*self.0.get() }
+    fn raw_ptr(&self) -> *const OBJECT_TYPE {
+        self.0.get()
+    }
+
+    /// Type index (`OBJECT_TYPE.Index`).
+    #[inline]
+    pub fn index(&self) -> u8 {
+        // SAFETY: `self` points to a live `OBJECT_TYPE`; `Index` is immutable.
+        unsafe { (&raw const (*self.raw_ptr()).Index).read() }
+    }
+
+    /// Delete procedure (`OBJECT_TYPE.TypeInfo.DeleteProcedure`).
+    #[inline]
+    fn delete_procedure(&self) -> Option<OB_DELETE_METHOD> {
+        // SAFETY: `self` points to a live `OBJECT_TYPE`.
+        unsafe { (&raw const (*self.raw_ptr()).TypeInfo.DeleteProcedure).read() }
     }
 
     /// The same type, whose `close` is called whenever a handle to one
@@ -185,7 +198,8 @@ impl ObjectType {
 
     /// What the type does when a handle to one of its objects opens.
     pub fn open_procedure(&self) -> Option<OB_OPEN_METHOD> {
-        let p = self.raw().TypeInfo.OpenProcedure;
+        // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
+        let p = unsafe { (&raw const (*self.raw_ptr()).TypeInfo.OpenProcedure).read() };
         if p.is_null() {
             None
         } else {
@@ -196,12 +210,14 @@ impl ObjectType {
 
     /// What the type does when a handle to one of its objects closes.
     pub fn close_procedure(&self) -> Option<OB_CLOSE_METHOD> {
-        self.raw().TypeInfo.CloseProcedure
+        // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
+        unsafe { (&raw const (*self.raw_ptr()).TypeInfo.CloseProcedure).read() }
     }
 
     /// What the type does to parse a name below an object of this type.
     pub fn parse_procedure(&self) -> Option<OB_PARSE_METHOD> {
-        let p = self.raw().TypeInfo.ParseProcedure;
+        // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
+        let p = unsafe { (&raw const (*self.raw_ptr()).TypeInfo.ParseProcedure).read() };
         if p.is_null() {
             None
         } else {
@@ -213,7 +229,8 @@ impl ObjectType {
     /// What the type does for security descriptor operations.
     #[allow(dead_code)]
     pub fn security_procedure(&self) -> Option<OB_SECURITY_METHOD> {
-        let p = self.raw().TypeInfo.SecurityProcedure;
+        // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
+        let p = unsafe { (&raw const (*self.raw_ptr()).TypeInfo.SecurityProcedure).read() };
         if p.is_null() {
             None
         } else {
@@ -225,7 +242,8 @@ impl ObjectType {
     /// What the type does when queried for an object's name.
     #[allow(dead_code)]
     pub fn query_name_procedure(&self) -> Option<OB_QUERYNAME_METHOD> {
-        let p = self.raw().TypeInfo.QueryNameProcedure;
+        // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
+        let p = unsafe { (&raw const (*self.raw_ptr()).TypeInfo.QueryNameProcedure).read() };
         if p.is_null() {
             None
         } else {
@@ -236,7 +254,8 @@ impl ObjectType {
 
     /// What the type does to decide whether a handle may be closed.
     pub fn okay_to_close_procedure(&self) -> Option<OB_OKAYTOCLOSE_METHOD> {
-        let p = self.raw().TypeInfo.OkayToCloseProcedure;
+        // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.
+        let p = unsafe { (&raw const (*self.raw_ptr()).TypeInfo.OkayToCloseProcedure).read() };
         if p.is_null() {
             None
         } else {
@@ -248,7 +267,8 @@ impl ObjectType {
     /// `access` with its generic rights replaced by the rights they
     /// stand for in this type.
     pub fn map_generic(&self, access: u32) -> u32 {
-        let mapping = &self.raw().TypeInfo.GenericMapping;
+        // SAFETY: `self` points to a live `OBJECT_TYPE`; copy POD `GENERIC_MAPPING`.
+        let mapping = unsafe { (&raw const (*self.raw_ptr()).TypeInfo.GenericMapping).read() };
         nk_se::access::map_generic(
             access,
             &nk_se::access::GenericMapping {
@@ -266,8 +286,7 @@ impl ObjectType {
     pub fn resolve_access(&self, access: u32) -> u32 {
         let mapped = self.map_generic(access);
         if mapped & nk_se::access::MAXIMUM_ALLOWED != 0 {
-            (mapped & !nk_se::access::MAXIMUM_ALLOWED)
-                | self.raw().TypeInfo.GenericMapping.GenericAll
+            (mapped & !nk_se::access::MAXIMUM_ALLOWED) | self.generic_all()
         } else {
             mapped
         }
@@ -275,7 +294,8 @@ impl ObjectType {
 
     /// This type's `GenericAll` access mask.
     pub fn generic_all(&self) -> u32 {
-        self.raw().TypeInfo.GenericMapping.GenericAll
+        // SAFETY: `self` points to a live `OBJECT_TYPE`; read POD field.
+        unsafe { (&raw const (*self.raw_ptr()).TypeInfo.GenericMapping.GenericAll).read() }
     }
 
     /// How many bytes of NK's own an object of this type carries at
@@ -292,26 +312,33 @@ impl ObjectType {
         }
     }
 
-    /// Whether the type's delete procedure must run at `PASSIVE_LEVEL`:
-    /// a file's sends its driver the close request, and directories, keys,
-    /// and processes take passive push locks (`ob::NAMESPACE`, `cm::HIVE`,
-    /// `ob::handle::HandleTable`).
+    /// Whether the type's delete procedure must run at `PASSIVE_LEVEL`.
+    ///
+    /// Safe by default: any type with a `DeleteProcedure` (including `ALPC_PORT_TYPE`,
+    /// `SECTION_TYPE`, `JOB_TYPE`, `TIMER_TYPE`, KTM types, all Win32k types,
+    /// silo-context types, and driver-created types) defers final deletion to a
+    /// `PASSIVE_LEVEL` worker when the last reference drops above `PASSIVE_LEVEL`,
+    /// except the small whitelist of built-in types whose destructors are strictly
+    /// `DISPATCH_LEVEL`-safe (notably `THREAD_TYPE`, required for synchronous
+    /// burial in `after_switch`).
     fn deletes_at_passive(&self) -> bool {
-        core::ptr::eq(self, &raw const FILE_TYPE)
-            || core::ptr::eq(self, &raw const DIRECTORY_TYPE)
-            || core::ptr::eq(self, &raw const KEY_TYPE)
-            || core::ptr::eq(self, &raw const PROCESS_TYPE)
-            || core::ptr::eq(self, &raw const EN_TYPE)
+        if self.delete_procedure().is_none() {
+            return false;
+        }
+        !(core::ptr::eq(self, &raw const THREAD_TYPE)
+            || core::ptr::eq(self, &raw const DEVICE_TYPE)
+            || core::ptr::eq(self, &raw const TOKEN_TYPE)
+            || core::ptr::eq(self, &raw const IO_COMPLETION_TYPE)
+            || core::ptr::eq(self, &raw const WAIT_COMPLETION_PACKET_TYPE)
+            || core::ptr::eq(self, &raw const CALLBACK_TYPE))
     }
 
     /// The type's name.
     pub fn name(&self) -> &'static [u16] {
         // SAFETY: `new` made the counted string from a static slice.
         unsafe {
-            core::slice::from_raw_parts(
-                self.raw().Name.Buffer,
-                usize::from(self.raw().Name.Length) / 2,
-            )
+            let name = (&raw const (*self.raw_ptr()).Name).read();
+            core::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2)
         }
     }
 }
@@ -1797,7 +1824,7 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
         let header = block.add(front).cast::<OBJECT_HEADER>();
         (&raw mut (*header).PointerCount).write(1);
         (&raw mut (*header).TypeIndex).write(type_index(
-            ty.raw().Index,
+            ty.index(),
             COOKIE.load(Ordering::Relaxed),
             header as u64,
         ));
@@ -1881,10 +1908,10 @@ static EXCLUSIVE_OWNERS: crate::ke::SpinLock<Option<alloc::collections::BTreeMap
 /// # Safety
 /// `body` is a live object from [`create`].
 pub unsafe fn set_exclusive(body: *mut u8, owner_pid: u64) {
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; atomic RMW avoids racing with `set_permanent`.
     unsafe {
-        let flags = &raw mut (*header(body)).Flags;
-        flags.write(flags.read() | nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT);
+        AtomicU8::from_ptr(&raw mut (*header(body)).Flags)
+            .fetch_or(nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT, Ordering::AcqRel);
     }
     EXCLUSIVE_OWNERS
         .lock()
@@ -1903,7 +1930,9 @@ pub unsafe fn check_exclusive(body: *mut u8, mode: i8) -> Result<(), NTSTATUS> {
     }
     // SAFETY: per the contract.
     let is_excl = unsafe {
-        (&raw const (*header(body)).Flags).read() & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0
+        AtomicU8::from_ptr(&raw mut (*header(body)).Flags).load(Ordering::Acquire)
+            & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT
+            != 0
     };
     if !is_excl {
         return Ok(());
@@ -1925,15 +1954,14 @@ pub unsafe fn check_exclusive(body: *mut u8, mode: i8) -> Result<(), NTSTATUS> {
 /// # Safety
 /// As [`permanent`].
 pub unsafe fn set_permanent(body: *mut u8, permanent: bool) {
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; atomic RMW avoids racing with `set_exclusive`.
     unsafe {
-        let flags = &raw mut (*header(body)).Flags;
-        let old = flags.read();
-        flags.write(if permanent {
-            old | nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT
+        let flags = AtomicU8::from_ptr(&raw mut (*header(body)).Flags);
+        if permanent {
+            flags.fetch_or(nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT, Ordering::AcqRel);
         } else {
-            old & !nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT
-        });
+            flags.fetch_and(!nk_ntabi::ob::OB_FLAG_PERMANENT_OBJECT, Ordering::AcqRel);
+        }
     }
 }
 
@@ -2027,10 +2055,13 @@ unsafe fn delete(body: *mut u8) {
                 create_info.cast::<PendingCreate>(),
             ));
         }
-        if let Some(delete) = type_of(body).raw().TypeInfo.DeleteProcedure {
+        if let Some(delete) = type_of(body).delete_procedure() {
             delete(body.cast());
         }
-        if (&raw const (*header(body)).Flags).read() & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT != 0 {
+        if AtomicU8::from_ptr(&raw mut (*header(body)).Flags).load(Ordering::Acquire)
+            & nk_ntabi::ob::OB_FLAG_EXCLUSIVE_OBJECT
+            != 0
+        {
             let mut guard = EXCLUSIVE_OWNERS.lock();
             if let Some(map) = guard.as_mut() {
                 map.remove(&(body as usize));
@@ -2595,26 +2626,28 @@ pub unsafe extern "C" fn ObDereferenceObjectDeferDelete(object: *mut c_void) {
 /// header as Windows 10 writes it.
 pub fn type_test() -> Result<(), &'static str> {
     for (variable, name, index) in [
-        (&ExEventObjectType, "Event", EVENT_TYPE.raw().Index),
-        (&PsThreadType, "Thread", THREAD_TYPE.raw().Index),
-        (&IoDeviceObjectType, "Device", DEVICE_TYPE.raw().Index),
-        (&PsJobType, "Job", JOB_TYPE.raw().Index),
+        (&ExEventObjectType, "Event", EVENT_TYPE.index()),
+        (&PsThreadType, "Thread", THREAD_TYPE.index()),
+        (&IoDeviceObjectType, "Device", DEVICE_TYPE.index()),
+        (&PsJobType, "Job", JOB_TYPE.index()),
     ] {
         // SAFETY: the variable holds the address of a static type.
         let ty = unsafe { &*variable.value() };
         if !ty.name().iter().copied().eq(name.encode_utf16()) {
             return Err("a type does not have Windows' name for it");
         }
-        if usize::from(ty.raw().TypeInfo.Length) != size_of::<OBJECT_TYPE_INITIALIZER>() {
+        // SAFETY: reading POD `Length` field of static `OBJECT_TYPE`.
+        let init_len = unsafe { (&raw const (*ty.raw_ptr()).TypeInfo.Length).read() };
+        if usize::from(init_len) != size_of::<OBJECT_TYPE_INITIALIZER>() {
             return Err("a type's initializer does not state its size");
         }
-        if ty.raw().Index != index || index < FIRST_TYPE_INDEX {
+        if ty.index() != index || index < FIRST_TYPE_INDEX {
             return Err("a type has the wrong index");
         }
     }
     // Every type is known by its index, and no two share one.
     for (at, ty) in TYPES.iter().enumerate() {
-        if usize::from(ty.raw().Index) != usize::from(FIRST_TYPE_INDEX) + at {
+        if usize::from(ty.index()) != usize::from(FIRST_TYPE_INDEX) + at {
             return Err("a type is not listed under its index");
         }
     }
@@ -2639,7 +2672,7 @@ pub fn type_test() -> Result<(), &'static str> {
     });
     for (body, stored) in bodies.iter().zip(stored) {
         let Some((byte, _)) = stored else { continue };
-        let expected = type_index(EVENT_TYPE.raw().Index, cookie, header(*body) as u64);
+        let expected = type_index(EVENT_TYPE.index(), cookie, header(*body) as u64);
         // SAFETY: a live object made above.
         if byte != expected || !core::ptr::eq(unsafe { type_of(*body) }, &raw const EVENT_TYPE) {
             verdict = verdict.and(Err("a header does not lead back to the object's type"));

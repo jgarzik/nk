@@ -298,12 +298,19 @@ pub extern "C" fn KeFlushQueuedDpcs() {
     flush();
 }
 
+/// Serializes concurrent `PASSIVE_LEVEL`/`APC_LEVEL` `KeGenericCallDpc`
+/// broadcasts so two CPUs cannot both raise to `DISPATCH_LEVEL` and deadlock
+/// waiting for each other's high-importance DPCs to run.
+static GENERIC_CALL_LOCK: crate::ex::pushlock::PushLock<()> =
+    crate::ex::pushlock::PushLock::new(());
+
 /// Shared synchronization barrier passed as `SystemArgument2` to
 /// [`KeGenericCallDpc`] routines.
 struct CallDpcSync {
     total: usize,
     arrived: core::sync::atomic::AtomicUsize,
     generation: core::sync::atomic::AtomicUsize,
+    aborted: core::sync::atomic::AtomicBool,
 }
 
 /// Shared state for a single [`KeGenericCallDpc`] broadcast across all active
@@ -315,6 +322,34 @@ struct GenericCallState {
     done: core::sync::atomic::AtomicUsize,
     exited: core::sync::atomic::AtomicUsize,
     sync: CallDpcSync,
+}
+
+/// Unwind context for the initiator's local `KeGenericCallDpc` call: waits
+/// for remote CPUs to leave `state`/`dpcs` on this stack and restores IRQL
+/// before an SEH unwind discards the frame.
+struct GenericCallUnwind {
+    state: *const GenericCallState,
+    old_irql: u8,
+    locked: bool,
+}
+
+/// # Safety
+/// `ctx` points to a live [`GenericCallUnwind`] on the initiator's stack.
+unsafe fn generic_call_unwind(ctx: *mut c_void) {
+    // SAFETY: per the contract.
+    let u = unsafe { &*ctx.cast::<GenericCallUnwind>() };
+    // SAFETY: `state` lives on the initiator's stack until this cleanup returns.
+    let st = unsafe { &*u.state };
+    st.sync.aborted.store(true, Ordering::Release);
+    st.exited.fetch_sub(1, Ordering::AcqRel);
+    while st.exited.load(Ordering::Acquire) != 0 {
+        core::hint::spin_loop();
+    }
+    irql::lower(u.old_irql);
+    if u.locked {
+        // SAFETY: SEH unwind skips `Drop` of `_serial` on `KeGenericCallDpc`'s frame.
+        unsafe { GENERIC_CALL_LOCK.unlock_for_unwind() };
+    }
 }
 
 /// Wrapper DPC routine run on remote CPUs for [`KeGenericCallDpc`].
@@ -356,6 +391,8 @@ pub unsafe extern "C" fn KeGenericCallDpc(
     let Some(routine) = routine else {
         return;
     };
+    let locked = irql::current() < irql::DISPATCH_LEVEL;
+    let _serial = locked.then(|| GENERIC_CALL_LOCK.lock());
     let old_irql = irql::raise(irql::DISPATCH_LEVEL);
     let active = super::smp::online_count();
     let me = super::pcr::current_processor() as usize;
@@ -368,6 +405,7 @@ pub unsafe extern "C" fn KeGenericCallDpc(
             total: active,
             arrived: core::sync::atomic::AtomicUsize::new(0),
             generation: core::sync::atomic::AtomicUsize::new(0),
+            aborted: core::sync::atomic::AtomicBool::new(false),
         },
     };
     let mut dpcs = [const { MaybeUninit::<KDPC>::uninit() }; MAX_CPUS];
@@ -390,15 +428,29 @@ pub unsafe extern "C" fn KeGenericCallDpc(
             }
         }
     }
-    // Run on the current processor directly.
+    // Run on the current processor under `seh::call` with `Guard::Undo` so an
+    // exception cannot unwind `dpcs`/`state` out from under remote CPUs or leak
+    // `DISPATCH_LEVEL`.
     let my_dpc = dpcs[me].as_mut_ptr();
-    // SAFETY: local `KDPC` and `state`; we are at DISPATCH_LEVEL.
+    let unwind_ctx = GenericCallUnwind {
+        state: &raw const state,
+        old_irql,
+        locked,
+    };
+    // SAFETY: local `KDPC`, `state`, and `unwind_ctx`; we are at DISPATCH_LEVEL.
     unsafe {
-        routine(
-            my_dpc,
-            context,
-            (&raw const state.done).cast_mut().cast(),
-            (&raw const state.sync).cast_mut().cast(),
+        seh::call(
+            routine as usize,
+            [
+                my_dpc.addr(),
+                context.addr(),
+                (&raw const state.done).addr(),
+                (&raw const state.sync).addr(),
+            ],
+            &Guard::Undo {
+                undo: generic_call_unwind,
+                context: (&raw const unwind_ctx).cast_mut().cast(),
+            },
         );
     }
     state.exited.fetch_sub(1, Ordering::AcqRel);
@@ -444,7 +496,9 @@ pub unsafe extern "C" fn KeSignalCallDpcSynchronize(system_argument2: *mut c_voi
             .store(epoch.wrapping_add(1), Ordering::Release);
         1
     } else {
-        while sync.generation.load(Ordering::Acquire) == epoch {
+        while sync.generation.load(Ordering::Acquire) == epoch
+            && !sync.aborted.load(Ordering::Acquire)
+        {
             core::hint::spin_loop();
         }
         0
