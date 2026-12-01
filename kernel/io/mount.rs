@@ -223,6 +223,35 @@ unsafe fn take_if_free(vpb: *mut VPB) -> *mut DEVICE_OBJECT {
     }
 }
 
+/// Dismount a RAW volume by replacing its storage device's `VPB` with a fresh
+/// unmounted block so subsequent opens re-run the filesystem mount walk while
+/// existing handles on the dismounted `vpb` remain valid until closed.
+///
+/// # Safety
+/// `vpb` is a live `VPB` belonging to a RAW volume.
+pub unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
+    let fresh =
+        crate::mm::pool::alloc_zeroed(size_of::<VPB>(), u32::from_le_bytes(*b"Vpb ")).cast::<VPB>();
+    if fresh.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: per the contract; `VPB_LOCK` serializes all `VPB` swaps.
+    unsafe {
+        let _lock = VPB_LOCK.lock();
+        let real = (*vpb).RealDevice;
+        (*vpb).Flags &= !(VPB_MOUNTED | VPB_LOCKED);
+        if !real.is_null() && (*real).Vpb.cast::<VPB>() == vpb {
+            (*fresh).Type = IO_TYPE_VPB;
+            (*fresh).Size = size_of::<VPB>() as i16;
+            (*fresh).RealDevice = real;
+            (*real).Vpb = fresh.cast();
+            return STATUS_SUCCESS;
+        }
+    }
+    let _ = crate::mm::pool::free(fresh.cast());
+    STATUS_SUCCESS
+}
+
 /// Delete a RAW volume device taken out of its block, if there is one.
 fn dismount(volume: *mut DEVICE_OBJECT) {
     if !volume.is_null() {
@@ -314,7 +343,10 @@ pub unsafe extern "C" fn IoVerifyVolume(
                 (st, false)
             } else if st == STATUS_WRONG_VOLUME {
                 let _lock = VPB_LOCK.lock();
-                (*vpb).Flags &= !VPB_MOUNTED;
+                let current_vpb = (*device).Vpb.cast::<VPB>();
+                if !current_vpb.is_null() {
+                    (*current_vpb).Flags &= !VPB_MOUNTED;
+                }
                 (st, true)
             } else {
                 (st, false)
