@@ -408,10 +408,40 @@ pub const fn session_space_supported() -> bool {
 /// Per-session PDPT hook (no-op on arm64 while `TTBR1_EL1` is shared globally).
 pub fn set_session_pdpt(_root: u64, _pdpt: u64) {}
 
+/// `PROCESSOR_ARCHITECTURE_ARM64` (12) for `SystemProcessorInformation`.
+pub const PROCESSOR_ARCHITECTURE: u16 = 12;
+
+/// `IMAGE_FILE_MACHINE_ARM64` (`0xAA64`) for `SystemSupportedProcessorArchitectures`.
+pub const IMAGE_FILE_MACHINE: u16 = 0xAA64;
+
+/// ARMv8-A requires Break-Before-Make when replacing a valid leaf PTE's output
+/// address or attributes to prevent TLB conflict aborts.
+pub const REQUIRES_BBM: bool = true;
+
+/// Hardware Access Flag bit (`AF`) in a 4 KiB ARM64 leaf descriptor (bit 10).
+pub const PTE_ACCESSED_BIT: u64 = 1 << 10;
+
+/// Minimum data-cache line size in bytes read from `CTR_EL0.DminLine`
+/// (`4 << ((ctr >> 16) & 0xF)`, at least 16).
+#[inline]
+fn dcache_line_size() -> usize {
+    let ctr: u64;
+    // SAFETY: `CTR_EL0` is an architectural read-only cache-type register.
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+    let shift = ((ctr >> 16) & 0xF) as u32;
+    (4usize << shift).max(16)
+}
+
+/// Broadcast a full inner-shareable instruction-cache invalidation.
+pub fn flush_icache_all() {
+    // SAFETY: inner-shareable I-cache invalidation + synchronization barrier.
+    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+}
+
 /// Clean and invalidate data cache lines covering `[base, base + length)` to PoC.
 pub fn invalidate_cache_range(base: usize, length: usize) {
-    const LINE: usize = 64;
-    let start = base & !(LINE - 1);
+    let line = dcache_line_size();
+    let start = base & !(line - 1);
     let end = base.saturating_add(length);
     let mut addr = start;
     while addr < end {
@@ -420,7 +450,7 @@ pub fn invalidate_cache_range(base: usize, length: usize) {
         unsafe {
             core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack, preserves_flags));
         }
-        addr = addr.saturating_add(LINE);
+        addr = addr.saturating_add(line);
     }
     // SAFETY: complete cache maintenance across the inner-shareable domain.
     unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
@@ -542,19 +572,16 @@ pub fn counter() -> u64 {
 /// instruction (the code will run from a different virtual address than
 /// it was written through).
 pub fn sync_icache(start: *const u8, len: usize) {
-    // The smallest cache line the architecture allows; a larger real line
-    // just means some redundant operations.
-    const LINE: usize = 16;
-    let end = start as usize + len;
-    let mut addr = start as usize & !(LINE - 1);
+    let line = dcache_line_size();
+    let end = (start as usize).saturating_add(len);
+    let mut addr = start as usize & !(line - 1);
     while addr < end {
         // SAFETY: cache maintenance on a mapped address has no
         // memory-safety effect.
         unsafe { core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack)) };
-        addr += LINE;
+        addr = addr.saturating_add(line);
     }
-    // SAFETY: as above.
-    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+    flush_icache_all();
 }
 
 /// Size of the per-thread extended-state inline buffer (unused on arm64).
@@ -617,15 +644,14 @@ pub fn xstate_self_test() -> Result<(), &'static str> {
 /// the cached lines, for a device that reads or writes the range
 /// behind the processor's back.
 pub fn sync_dcache(start: *const u8, len: usize) {
-    // The smallest cache line the architecture allows.
-    const LINE: usize = 16;
-    let end = start as usize + len;
-    let mut addr = start as usize & !(LINE - 1);
+    let line = dcache_line_size();
+    let end = (start as usize).saturating_add(len);
+    let mut addr = start as usize & !(line - 1);
     while addr < end {
         // SAFETY: cache maintenance on a mapped address has no
         // memory-safety effect.
         unsafe { core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack)) };
-        addr += LINE;
+        addr = addr.saturating_add(line);
     }
     // SAFETY: as above.
     unsafe { core::arch::asm!("dsb ish", options(nostack)) };

@@ -60,10 +60,13 @@ struct PagefileState {
     files: [Option<ActivePagefile>; MAX_PAGEFILES],
 }
 
-static PAGEFILES: PushLock<PagefileState> = PushLock::new(PagefileState {
-    pool: PagefilePool::new(),
-    files: [const { None }; MAX_PAGEFILES],
-});
+static PAGEFILES: PushLock<PagefileState> = PushLock::ranked(
+    crate::ex::pushlock::PassiveRank::Pagefiles,
+    PagefileState {
+        pool: PagefilePool::new(),
+        files: [const { None }; MAX_PAGEFILES],
+    },
+);
 
 static HAS_PAGEFILE: AtomicBool = AtomicBool::new(false);
 static PAGES_SWAPPED_OUT: AtomicU64 = AtomicU64::new(0);

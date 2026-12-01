@@ -460,7 +460,8 @@ struct SystemView {
 // object; `SYSTEM_VIEWS` serializes all access under its push lock.
 unsafe impl Send for SystemView {}
 
-static SYSTEM_VIEWS: PushLock<Vec<SystemView>> = PushLock::new(Vec::new());
+static SYSTEM_VIEWS: PushLock<Vec<SystemView>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::SessionViews, Vec::new());
 
 #[cfg(feature = "selftest")]
 /// Pool `(blocks, bytes)` kept by the system-view table itself.

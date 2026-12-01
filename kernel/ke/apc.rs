@@ -429,9 +429,12 @@ pub unsafe extern "C" fn KeInsertQueueApc(
             if (*apc).ApcMode != KERNEL_MODE {
                 // User-mode APC: wake the target if it is currently in an
                 // alertable `UserMode` wait, marking `UserApcPendingAll`.
+                // Full `SeqCst` fence after linking into the user APC queue
+                // pairs with the `SeqCst` fence in `wait::alertable_wait_begins`.
                 fence(Ordering::SeqCst);
                 let flags = misc_flags(target).load(Ordering::Acquire);
-                let wait_mode = byte(target, WAIT_MODE) as i8;
+                let wait_mode = AtomicU8::from_ptr(thread::object_field::<u8>(target, WAIT_MODE))
+                    .load(Ordering::Acquire) as i8;
                 if (flags & MISC_FLAG_ALERTABLE) != 0 && wait_mode == USER_MODE {
                     user_pending_slot(target).fetch_or(1, Ordering::Release);
                     if let Some(found) = thread::wait_register(target).claim(STATUS_USER_APC as u32)
@@ -520,6 +523,29 @@ pub unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
     }
 }
 
+/// Unwind context for [`deliver`] so an SEH exception inside a driver's
+/// `KernelRoutine` or `NormalRoutine` never leaks `KERNEL_APC_IN_PROGRESS` /
+/// `SPECIAL_APC_IN_PROGRESS` or leaves IRQL below `APC_LEVEL`.
+struct ApcDeliverUndo {
+    thread: *mut thread::Thread,
+    flag: u8,
+    raise_to_apc: bool,
+}
+
+/// # Safety
+/// `ctx` points to a live [`ApcDeliverUndo`] on the unwinding stack frame of
+/// [`deliver`].
+unsafe fn apc_deliver_unwind(ctx: *mut c_void) {
+    // SAFETY: per the contract.
+    unsafe {
+        let u = &*ctx.cast::<ApcDeliverUndo>();
+        if u.raise_to_apc && irql::current() < APC_LEVEL {
+            irql::raise(APC_LEVEL);
+        }
+        in_progress(u.thread).fetch_and(!u.flag, Ordering::Relaxed);
+    }
+}
+
 /// `KiDeliverApc` for kernel mode: run the running thread's kernel APCs
 /// that the rules allow now, special before normal. Called at
 /// `APC_LEVEL`, and returns there.
@@ -566,20 +592,65 @@ pub fn deliver() {
                 KERNEL_APC_IN_PROGRESS
             };
             in_progress(me).fetch_or(flag, Ordering::Relaxed);
+            let mut undo_kernel = ApcDeliverUndo {
+                thread: me,
+                flag,
+                raise_to_apc: false,
+            };
+            let guard_kernel = super::seh::Guard::Undo {
+                undo: apc_deliver_unwind,
+                context: (&raw mut undo_kernel).cast(),
+            };
             if let Some(kernel) = kernel {
-                kernel(
+                struct KernelArgs {
+                    func: nk_ntabi::ke::PKKERNEL_ROUTINE,
+                    apc: *mut KAPC,
+                    normal: *mut Option<nk_ntabi::ke::PKNORMAL_ROUTINE>,
+                    context: *mut *mut c_void,
+                    arg1: *mut *mut c_void,
+                    arg2: *mut *mut c_void,
+                }
+                /// # Safety
+                /// `p` points to a live `KernelArgs` on `deliver`'s frame.
+                unsafe extern "C" fn invoke_kernel(p: *mut KernelArgs) {
+                    // SAFETY: `p` lives on `deliver`'s frame.
+                    unsafe {
+                        let a = &*p;
+                        (a.func)(a.apc, a.normal, a.context, a.arg1, a.arg2);
+                    }
+                }
+                let mut ka = KernelArgs {
+                    func: kernel,
                     apc,
-                    &raw mut normal,
-                    &raw mut context,
-                    &raw mut argument1,
-                    &raw mut argument2,
+                    normal: &raw mut normal,
+                    context: &raw mut context,
+                    arg1: &raw mut argument1,
+                    arg2: &raw mut argument2,
+                };
+                super::seh::call(
+                    invoke_kernel as *const () as usize,
+                    [(&raw mut ka).addr(), 0, 0, 0],
+                    &guard_kernel,
                 );
             }
             if step == Step::Normal
                 && let Some(normal) = normal
             {
+                let mut undo_normal = ApcDeliverUndo {
+                    thread: me,
+                    flag,
+                    raise_to_apc: true,
+                };
+                let guard_normal = super::seh::Guard::Undo {
+                    undo: apc_deliver_unwind,
+                    context: (&raw mut undo_normal).cast(),
+                };
                 irql::lower(irql::PASSIVE_LEVEL);
-                normal(context, argument1, argument2);
+                super::seh::call(
+                    normal as usize,
+                    [context.addr(), argument1.addr(), argument2.addr(), 0],
+                    &guard_normal,
+                );
                 irql::raise(APC_LEVEL);
             }
             in_progress(me).fetch_and(!flag, Ordering::Relaxed);

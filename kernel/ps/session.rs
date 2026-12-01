@@ -43,7 +43,8 @@ const _: () = {
 
 /// Table of allocated sessions (entries live until machine shutdown, so raw
 /// pointers stored in `EPROCESS.Session` remain valid forever).
-static SESSIONS: PushLock<Vec<(u32, usize)>> = PushLock::new(Vec::new());
+static SESSIONS: PushLock<Vec<(u32, usize)>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::Sessions, Vec::new());
 
 /// Session ID of the active local interactive console session (Session 0
 /// initially; updated to Session 1 when interactive session boots or via
@@ -91,7 +92,10 @@ pub fn get_or_create(session_id: u32) -> *mut Session {
         session_id,
         process_refs: AtomicU32::new(0),
         pdpt,
-        views: PushLock::new(SessionViews::new()),
+        views: PushLock::ranked(
+            crate::ex::pushlock::PassiveRank::SessionViews,
+            SessionViews::new(),
+        ),
     });
     let raw = Box::into_raw(boxed);
     table.push((session_id, raw.expose_provenance()));

@@ -180,7 +180,11 @@ pub fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
             Ok(translated(vector, info))
         }
         Raw::Messages(count) => {
-            if count == 0 {
+            // Classic PCI MSI requires a power-of-two aligned vector block
+            // (1..=16) because hardware ORs the message index into the low
+            // bits of `MessageData`. Arbitrary non-power-of-two counts belong
+            // to MSI-X (`Raw::MessagesSpread`).
+            if !count.is_power_of_two() || count > 16 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let Some(processor) = nk_hal::interrupt::target(allowed, 0) else {
@@ -190,42 +194,26 @@ pub fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
             if arch::interrupt_message(0, usize::from(processor)).is_none() {
                 return Err(STATUS_NOT_SUPPORTED);
             }
-            let (first, first_level) = if count.is_power_of_two() && count <= 16 {
-                state
-                    .vectors
-                    .messages(count)
-                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?
-            } else {
-                state
-                    .vectors
-                    .messages_contiguous(count)
-                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?
-            };
+            let (first, level) = state
+                .vectors
+                .messages(count)
+                .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
             let processor = nk_hal::interrupt::target(allowed, spread(first)).unwrap_or(processor);
-            let first_info = Info {
-                level: first_level,
+            let info = Info {
+                level,
                 processor,
                 line: None,
             };
             for vector in first..first + count {
-                let level = if vector == first {
-                    first_level
-                } else {
-                    arch::InterruptVectors::device_irql(vector)
-                };
                 state.entries[vector as usize] = Some(Entry {
-                    info: Info {
-                        level,
-                        processor,
-                        line: None,
-                    },
+                    info,
                     first,
                     count,
                     users: 1,
                     enabled: false,
                 });
             }
-            Ok(translated(first, first_info))
+            Ok(translated(first, info))
         }
         Raw::MessagesSpread(count) => {
             if count == 0 {

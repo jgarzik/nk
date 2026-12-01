@@ -345,7 +345,7 @@ fn current_sysdll() -> Option<crate::ps::sysdll::MappedSysDll> {
 const USER_FRAME_EXTRA_OFFSET: u64 = ((size_of::<CONTEXT>() as u64) + 15) & !15;
 
 /// Deliver a pending user-mode APC by redirecting `frame` to `KiUserApcDispatcher`.
-fn deliver_user_apc(frame: &mut Frame) -> bool {
+pub(super) fn deliver_user_apc(frame: &mut Frame) -> bool {
     let Some(sysdll) = current_sysdll() else {
         return false;
     };
@@ -971,6 +971,10 @@ pub fn syscall_dispatch(frame: &mut Frame) {
 
     if !thread::take_force_iret() {
         frame.x[0] = ret_x0;
+    }
+    // SAFETY: `me` is the live current `Thread`.
+    if unsafe { thread::is_terminating(me) } {
+        thread::exit();
     }
     if crate::ke::apc::user_pending(me) {
         let _ = deliver_user_apc(frame);

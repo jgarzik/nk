@@ -44,7 +44,8 @@ use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
 
-static HIVE: PushLock<Hive> = PushLock::new(Hive::new());
+static HIVE: PushLock<Hive> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::CmHive, Hive::new());
 
 /// Persist a self-relative security descriptor directly on the registry key
 /// node in [`HIVE`] so subsequent opens observe it, `remove_subtree`/`delete`

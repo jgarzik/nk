@@ -33,66 +33,98 @@ pub enum Rank {
     FileSystems = 12,
     /// In-flight asynchronous IRPs tracked for `NtCancelIoFile(Ex)` (`io::irp`).
     AsyncIrps = 13,
-    /// The device tree and what drivers asked of the Plug and Play
-    /// manager (`pnp`).
-    DeviceTree = 20,
+    /// `KQUEUE` attach/rundown serialization (`ke::queue::QUEUE_ATTACH_LOCK`,
+    /// precedes `KQUEUE`'s `ObjectLock`).
+    QueueAttach = 14,
+    /// Per-`FILE_OBJECT` device object hints (`io::file::DEVICE_OBJECT_HINTS`).
+    IoDeviceHints = 15,
+    /// Per-`FILE_OBJECT` KTM transaction parameter blocks (`io::file::TXN_PARAMETERS`).
+    IoTxnParameters = 16,
+    /// Plug and Play inter-device dependencies (`pnp::depend`).
+    PnpDependencies = 17,
+    /// Plug and Play device interfaces (`pnp::interface`).
+    PnpInterfaces = 18,
+    /// Plug and Play notification registrations (`pnp::notify::REGISTRATIONS`).
+    PnpNotifyRegistrations = 19,
+    /// Plug and Play serialized notification FIFO (`pnp::notify::DISPATCH_QUEUE`).
+    PnpNotifyQueue = 20,
+    /// The Plug and Play device tree (`pnp::node::TREE`).
+    DeviceTree = 21,
+    /// Asynchronous Plug and Play engine requests (`pnp::engine::REQUESTS`).
+    PnpRequests = 22,
     /// Making a type of object (`ob::object::MAKING`).
-    ObjectTypes = 21,
+    ObjectTypes = 23,
     /// Per-thread and per-job key/value properties (`ps::silo::PROPERTIES`).
-    ObjectProperties = 22,
+    ObjectProperties = 24,
     /// Per-file-object filter contexts (`fsrtl::context::FILEOBJECT_CONTEXTS`).
-    FsContexts = 23,
+    FsContexts = 25,
+    /// File-system stack-overflow work queues (`fsrtl::overflow`).
+    FsOverflow = 26,
+    /// Opportunistic lock state and pending IRPs (`fsrtl::oplock`).
+    FsOplock = 27,
+    /// Byte-range file locks and pending IRPs (`fsrtl::lock`).
+    FsFileLock = 28,
+    /// Directory change notification pending IRPs (`fsrtl::notify`).
+    FsNotify = 29,
+    /// Kernel Transaction Manager global registry (`tm::TM_REGISTRY`).
+    TmRegistry = 30,
+    /// Kernel Transaction Manager current-transaction map (`tm::CURRENT_TX`).
+    TmCurrent = 31,
+    /// Kernel Transaction Manager per-object locks (`tm`).
+    TmObject = 32,
+    /// Expanded kernel-stack segment pool (`ke::expand`).
+    KernelStackExpand = 33,
     /// Whether a volume parameter block is mounted, on what, and its
     /// reference count (`io::mount`).
-    Vpb = 24,
+    Vpb = 34,
     /// Devices' reference counts, delete-pending marks and attachment
     /// chains (`io::device`).
-    IoDatabase = 25,
+    IoDatabase = 35,
     /// The errata manager's database (`ex::em`).
-    Errata = 26,
+    Errata = 36,
     /// Devices registered with WMI and the requests owed them
     /// (`io::wmi`).
-    IoWmi = 27,
+    IoWmi = 37,
     /// The sources of hardware errors (`whea`).
-    Whea = 28,
+    Whea = 38,
     /// Which interrupts each device has been given (`io::interrupt`).
-    DeviceInterrupts = 29,
+    DeviceInterrupts = 39,
     /// Wait completion packet state (`ex::tp`).
-    WaitCompletion = 30,
+    WaitCompletion = 40,
     /// The routines registered with the kernel debugger for power
     /// transitions (`kd::debugger`).
-    KdPower = 31,
+    KdPower = 41,
     /// The process/thread/image notify routines drivers registered
     /// (`ps::notify`).
-    ProcessNotify = 32,
+    ProcessNotify = 42,
     /// The global process/thread client-ID table (`ps::cid::CID_TABLE`).
-    CidTable = 33,
+    CidTable = 43,
     /// The watches on registry keys (`cm::notify`).
-    RegistryWatches = 34,
+    RegistryWatches = 44,
     /// I/O completion port queues (`io::completion`).
-    IoCompletion = 35,
+    IoCompletion = 45,
     /// The ranges of the dynamic kernel region that are handed out
     /// (`mm::map`).
-    Mappings = 36,
+    Mappings = 46,
     /// The power manager's records (`po`).
-    Power = 37,
+    Power = 47,
     /// The firmware table providers drivers registered (`ex::firmware`).
-    FirmwareTables = 38,
+    FirmwareTables = 48,
     /// The executive pool (`mm::pool`).
-    Pool = 40,
+    Pool = 100,
     /// The cache manager's shared cache maps, their counts and lists
     /// (`cc::MASTER`).
-    CcMaster = 41,
+    CcMaster = 101,
     /// The cache manager's views (`cc::VACBS`).
-    CcVacbs = 42,
+    CcVacbs = 102,
     /// The cache manager's dirty-page counts, dirty marks, deferred
     /// writes and work queue (`cc::DIRTY`).
-    CcDirty = 43,
+    CcDirty = 103,
     /// Kernel address space and page tables (`mm::map`).
-    AddressSpace = 50,
+    AddressSpace = 110,
     /// The page-frame-number database and the frame allocator
     /// (`mm::pfn`).
-    Pfn = 60,
+    Pfn = 120,
     /// The interprocessor call in progress (`ke::ipi`).
     Ipi = 200,
     /// A queue of work items (`ex::work`).

@@ -36,6 +36,32 @@ use nk_ex::pushlock::{self, Access, Acquire, NotHeld, Release, Wake};
 use nk_ntabi::ex::EX_PUSH_LOCK;
 use nk_ntabi::ke::KEVENT;
 
+/// Optional passive-lock acquisition rank for [`PushLock`] (`doc/LOCKING.md`).
+///
+/// Under debug/selftest builds, acquiring a ranked `PushLock` verifies that no
+/// passive lock of equal or higher rank is already held on the current thread,
+/// catching passive-lock inversions immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PassiveRank {
+    /// Unranked (no ordering check).
+    Unranked = 0,
+    /// Registry mounted-hive table (`cm::hive::MOUNTS`).
+    CmMounts = 1,
+    /// In-memory registry hive tree (`cm::HIVE`).
+    CmHive = 2,
+    /// Active session directory (`ps::session::SESSIONS`).
+    Sessions = 3,
+    /// Per-`AddressSpace` multi-phase swap serializer (`mm::space::AddressSpace::swap_lock`).
+    AddressSpaceSwap = 4,
+    /// Per-`AddressSpace` VAD + PTE lock (`mm::space::AddressSpace::lock`).
+    AddressSpace = 5,
+    /// Per-session and system view tables (`ps::session::Session::views`, `mm::session::SYSTEM_VIEWS`).
+    SessionViews = 6,
+    /// Active paging-file registry (`mm::pagefile::PAGEFILES`).
+    Pagefiles = 7,
+}
+
 /// A passive reader/writer lock built on [`EX_PUSH_LOCK`].
 ///
 /// Acquiring enters a kernel critical region (`KeEnterCriticalRegion`) and
@@ -43,6 +69,7 @@ use nk_ntabi::ke::KEVENT;
 /// spin lock held. Releasing leaves the critical region.
 pub struct PushLock<T> {
     lock: UnsafeCell<EX_PUSH_LOCK>,
+    rank: PassiveRank,
     value: UnsafeCell<T>,
 }
 
@@ -63,8 +90,14 @@ pub struct WriteGuard<'a, T> {
 impl<T> PushLock<T> {
     /// A new unlocked push lock protecting `value`.
     pub const fn new(value: T) -> Self {
+        Self::ranked(PassiveRank::Unranked, value)
+    }
+
+    /// A new unlocked push lock with an explicit passive-lock ordering rank.
+    pub const fn ranked(rank: PassiveRank, value: T) -> Self {
         Self {
             lock: UnsafeCell::new(0),
+            rank,
             value: UnsafeCell::new(value),
         }
     }
@@ -79,9 +112,45 @@ impl<T> PushLock<T> {
         }
     }
 
+    #[inline]
+    fn enter_rank(&self) {
+        #[cfg(any(debug_assertions, feature = "selftest"))]
+        {
+            let r = self.rank as u8;
+            if r != 0
+                && let Some(mask) = crate::ke::thread::current_passive_ranks()
+            {
+                let held = mask.load(Ordering::Relaxed);
+                let bit = 1u32 << r;
+                if held >= bit {
+                    crate::kd::bugcheck(format_args!(
+                        "passive lock rank inversion: acquiring {:?} (rank {r}) while holding mask {held:#x}",
+                        self.rank
+                    ));
+                }
+                mask.store(held | bit, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn leave_rank(&self) {
+        #[cfg(any(debug_assertions, feature = "selftest"))]
+        {
+            let r = self.rank as u8;
+            if r != 0
+                && let Some(mask) = crate::ke::thread::current_passive_ranks()
+            {
+                let bit = 1u32 << r;
+                mask.fetch_and(!bit, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Acquire exclusive access (writer), entering a critical region.
     pub fn lock(&self) -> WriteGuard<'_, T> {
         self.check_irql();
+        self.enter_rank();
         crate::ke::mutex::KeEnterCriticalRegion();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Exclusive) };
@@ -94,6 +163,7 @@ impl<T> PushLock<T> {
         T: Sync,
     {
         self.check_irql();
+        self.enter_rank();
         crate::ke::mutex::KeEnterCriticalRegion();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Shared) };
@@ -116,6 +186,7 @@ impl<T> PushLock<T> {
         // SAFETY: per the contract.
         unsafe { release(self.lock.get(), pushlock::release_exclusive) };
         crate::ke::mutex::KeLeaveCriticalRegion();
+        self.leave_rank();
     }
 }
 
@@ -132,6 +203,7 @@ impl<T> Drop for ReadGuard<'_, T> {
         // SAFETY: matching shared acquire in `PushLock::read`.
         unsafe { release(self.lock.lock.get(), pushlock::release_shared) };
         crate::ke::mutex::KeLeaveCriticalRegion();
+        self.lock.leave_rank();
     }
 }
 
@@ -155,6 +227,7 @@ impl<T> Drop for WriteGuard<'_, T> {
         // SAFETY: matching exclusive acquire in `PushLock::lock`.
         unsafe { release(self.lock.lock.get(), pushlock::release_exclusive) };
         crate::ke::mutex::KeLeaveCriticalRegion();
+        self.lock.leave_rank();
     }
 }
 

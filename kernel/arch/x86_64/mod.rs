@@ -488,6 +488,21 @@ pub fn counter() -> u64 {
     u64::from(hi) << 32 | u64::from(lo)
 }
 
+/// `PROCESSOR_ARCHITECTURE_AMD64` (9) for `SystemProcessorInformation`.
+pub const PROCESSOR_ARCHITECTURE: u16 = 9;
+
+/// `IMAGE_FILE_MACHINE_AMD64` (`0x8664`) for `SystemSupportedProcessorArchitectures`.
+pub const IMAGE_FILE_MACHINE: u16 = 0x8664;
+
+/// x86-64 permits in-place modification of present leaf PTEs followed by `invlpg`.
+pub const REQUIRES_BBM: bool = false;
+
+/// Hardware Accessed bit in a 4 KiB x86-64 leaf PTE (bit 5).
+pub const PTE_ACCESSED_BIT: u64 = 1 << 5;
+
+/// No-op on x86-64 (coherent instruction cache).
+pub fn flush_icache_all() {}
+
 /// Make freshly written code executable. x86 keeps instruction and data
 /// caches coherent by itself.
 pub fn sync_icache(_start: *const u8, _len: usize) {}

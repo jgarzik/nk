@@ -406,11 +406,13 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             Some(answer) => answer,
             None => return STATUS_INSUFFICIENT_RESOURCES,
         },
-        // `SystemProcessorInformation` (1) & `SystemEmulationProcessorInformation` (63): 12 bytes (AMD64 = 9).
+        // `SystemProcessorInformation` (1) & `SystemEmulationProcessorInformation` (63): 12 bytes.
         1 | 63 => fixed(Fixed::Exactly(12), &|| {
             // SAFETY: per the contract; length is 12 bytes.
             unsafe {
-                buffer.cast::<u16>().write_unaligned(9); // PROCESSOR_ARCHITECTURE_AMD64
+                buffer
+                    .cast::<u16>()
+                    .write_unaligned(crate::arch::PROCESSOR_ARCHITECTURE);
                 buffer.add(2).cast::<u16>().write_unaligned(6); // ProcessorLevel
                 buffer.add(4).cast::<u16>().write_unaligned(0); // ProcessorRevision
                 buffer

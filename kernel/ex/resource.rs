@@ -172,9 +172,13 @@ unsafe fn owners<'a>(resource: *mut ERESOURCE) -> &'a mut [OwnerEntry] {
 /// asks again.
 ///
 /// # Safety
-/// `resource` points to an initialised `ERESOURCE`; the caller is below
-/// `DISPATCH_LEVEL`.
-unsafe fn grow(resource: *mut ERESOURCE) {
+/// Grow `resource`'s owner table. Returns `false` immediately without sleeping
+/// if pool is exhausted and `!may_wait`.
+///
+/// # Safety
+/// `resource` points to an initialised `ERESOURCE`; when `may_wait` is true,
+/// the caller is below `DISPATCH_LEVEL`.
+unsafe fn grow(resource: *mut ERESOURCE, may_wait: bool) -> bool {
     // SAFETY: per the contract.
     unsafe {
         let seen = {
@@ -186,8 +190,11 @@ unsafe fn grow(resource: *mut ERESOURCE) {
         let fresh =
             pool::alloc_zeroed(size as usize * size_of::<OWNER_ENTRY>(), TAG).cast::<OWNER_ENTRY>();
         if fresh.is_null() {
+            if !may_wait {
+                return false;
+            }
             wait::wait(None, Some(-100_000));
-            return;
+            return true;
         }
         let stale = {
             let _lock = Locked::take(resource);
@@ -206,6 +213,7 @@ unsafe fn grow(resource: *mut ERESOURCE) {
         if !stale.is_null() {
             let _ = pool::free(stale.cast());
         }
+        true
     }
 }
 
@@ -255,7 +263,9 @@ unsafe fn acquire(resource: *mut ERESOURCE, may_wait: bool, how: Option<Shared>)
                 Acquire::WouldBlock => return false,
                 Acquire::TableFull => {
                     drop(lock);
-                    grow(resource);
+                    if !grow(resource, may_wait) {
+                        return false;
+                    }
                 }
                 Acquire::Wait => {
                     wait::KeInitializeEvent(event, 1, 0);

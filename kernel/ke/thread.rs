@@ -142,6 +142,10 @@ pub struct Thread {
     hide_from_debugger: AtomicBool,
     /// UTF-16 thread description set by `NtSetInformationThread(ThreadNameInformation)`.
     thread_name: crate::ex::pushlock::PushLock<alloc::vec::Vec<u16>>,
+    /// Bitmask of ranked passive `PushLock`s currently held by this thread
+    /// (checked in debug/selftest builds).
+    #[cfg(any(debug_assertions, feature = "selftest"))]
+    held_passive_ranks: AtomicU32,
 }
 
 /// The most segments unwinds can have left with frames still on them:
@@ -1047,6 +1051,10 @@ pub unsafe fn is_terminating(thread: *mut Thread) -> bool {
 /// invoke `callout(parameter)` with at least `size` bytes of kernel stack.
 /// NK's 64 KiB kernel stacks satisfy standard expansion requests directly.
 ///
+/// Delegate `KeExpandKernelStackAndCallout` to the real segmented-stack
+/// expander (`ke::expand::KeExpandKernelStackAndCalloutEx`) rather than running
+/// `callout` on the current stack.
+///
 /// # Safety
 /// `callout` is a valid `EXPAND_STACK_CALLOUT` function pointer.
 #[allow(non_snake_case)]
@@ -1055,16 +1063,32 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCallout(
     parameter: *mut core::ffi::c_void,
     size: usize,
 ) -> nk_ntabi::status::NTSTATUS {
-    const MAX_EXPANSION: usize = 72 * 1024;
-    if size > MAX_EXPANSION {
-        return nk_ntabi::status::STATUS_INVALID_PARAMETER_3;
-    }
     let Some(func) = callout else {
         return nk_ntabi::status::STATUS_INVALID_PARAMETER_1;
     };
-    // SAFETY: per the contract.
-    unsafe { func(parameter) };
-    nk_ntabi::status::STATUS_SUCCESS
+    // SAFETY: per the contract; `wait = 1`, `context = null` matches WDK
+    // `KeExpandKernelStackAndCallout` forwarding to `KeExpandKernelStackAndCalloutEx`.
+    unsafe {
+        super::expand::KeExpandKernelStackAndCalloutEx(
+            func,
+            parameter,
+            size,
+            1,
+            core::ptr::null_mut(),
+        )
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "selftest"))]
+/// Return the current thread's held passive-lock rank bitmask, or `None`
+/// before threading is initialized.
+pub fn current_passive_ranks() -> Option<&'static AtomicU32> {
+    let me = current();
+    if me.is_null() {
+        return None;
+    }
+    // SAFETY: `me` is the live current `Thread` on this CPU.
+    Some(unsafe { &(*me).held_passive_ranks })
 }
 
 /// [`KeSetKernelStackSwapEnable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-kesetkernelstackswapenable):

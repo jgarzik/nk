@@ -14,7 +14,7 @@
 
 use super::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
 use crate::arch;
-use crate::ex::pushlock::{PushLock, ReadGuard, WriteGuard};
+use crate::ex::pushlock::{PassiveRank, PushLock, ReadGuard, WriteGuard};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -302,16 +302,19 @@ impl AddressSpace {
         arch::copy_kernel_half(root);
         let space = Self {
             root,
-            lock: PushLock::new(AddressSpaceInner {
-                vads: VadTree::new(),
-                committed_pages: 0,
-                peak_commit: 0,
-                secured: Vec::new(),
-                next_secure_id: 0,
-                locked_pages: BTreeMap::new(),
-                write_watch: BTreeMap::new(),
-            }),
-            swap_lock: PushLock::new(()),
+            lock: PushLock::ranked(
+                PassiveRank::AddressSpace,
+                AddressSpaceInner {
+                    vads: VadTree::new(),
+                    committed_pages: 0,
+                    peak_commit: 0,
+                    secured: Vec::new(),
+                    next_secure_id: 0,
+                    locked_pages: BTreeMap::new(),
+                    write_watch: BTreeMap::new(),
+                },
+            ),
+            swap_lock: PushLock::ranked(PassiveRank::AddressSpaceSwap, ()),
         };
         let kusd_frame = crate::ke::time::shared_data_frame();
         if kusd_frame != 0
@@ -385,6 +388,38 @@ impl AddressSpace {
     pub fn fetch_and_pte(&self, va: u64, mask: u64) -> Option<u64> {
         debug_assert!(va >> 63 == 0);
         leaf_atomic(self.root, va).map(|slot| slot.fetch_and(mask, Ordering::AcqRel))
+    }
+
+    /// Atomically set bits in an existing leaf PTE (`entry |= bits`) without
+    /// racing against concurrent hardware `Accessed`/`Dirty` bit updates.
+    /// Returns the previous raw PTE if the leaf table exists.
+    pub fn fetch_or_pte(&self, va: u64, bits: u64) -> Option<u64> {
+        debug_assert!(va >> 63 == 0);
+        leaf_atomic(self.root, va).map(|slot| slot.fetch_or(bits, Ordering::AcqRel))
+    }
+
+    /// Replace an existing leaf PTE for low-half `va` with `new`, obeying
+    /// architecture Break-Before-Make rules (`arch::REQUIRES_BBM`): on arm64,
+    /// replacing one valid descriptor with another first clears the entry to
+    /// invalid (`0`), broadcasts `tlbi vaae1is` + `dsb ish; isb`, and only then
+    /// writes `new` + `dsb ishst; isb` so real silicon never takes a TLB
+    /// conflict abort. Returns `(previous_raw_pte, flushed_tlb)`.
+    pub fn replace_pte_bbm(&self, va: u64, new: u64) -> Option<(u64, bool)> {
+        debug_assert!(va >> 63 == 0);
+        let slot = leaf_atomic(self.root, va)?;
+        let arch_pt = arch::pt_arch();
+        if arch::REQUIRES_BBM && arch_pt.present(new) {
+            let old = slot.swap(0, Ordering::AcqRel);
+            if arch_pt.present(old) {
+                arch::flush_tlb_page(va);
+            }
+            slot.store(new, Ordering::Release);
+            arch::mapping_sync();
+            Some((old, true))
+        } else {
+            let old = slot.swap(new, Ordering::AcqRel);
+            Some((old, false))
+        }
     }
 
     /// Map one 4 KiB page at low-half virtual address `va` to physical frame

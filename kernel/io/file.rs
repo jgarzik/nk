@@ -569,13 +569,15 @@ pub fn open(request: &OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
 /// `IoCreateFileEx` / `IoCreateFileSpecifyDeviceObjectHint` /
 /// `IoCopyDeviceObjectHint`, keyed by `FILE_OBJECT` address.
 static DEVICE_OBJECT_HINTS: ke::SpinLock<alloc::collections::BTreeMap<usize, usize>> =
-    ke::SpinLock::new(ke::Rank::FsContexts, alloc::collections::BTreeMap::new());
+    ke::SpinLock::new(ke::Rank::IoDeviceHints, alloc::collections::BTreeMap::new());
 
 /// Per-`FILE_OBJECT` KTM transaction parameter block recorded from
 /// `IO_DRIVER_CREATE_CONTEXT.TxnParameters` and queried by
 /// `IoGetTransactionParameterBlock`, keyed by `FILE_OBJECT` address.
-static TXN_PARAMETERS: ke::SpinLock<alloc::collections::BTreeMap<usize, usize>> =
-    ke::SpinLock::new(ke::Rank::FsContexts, alloc::collections::BTreeMap::new());
+static TXN_PARAMETERS: ke::SpinLock<alloc::collections::BTreeMap<usize, usize>> = ke::SpinLock::new(
+    ke::Rank::IoTxnParameters,
+    alloc::collections::BTreeMap::new(),
+);
 
 /// Return the KTM `TXN_PARAMETER_BLOCK` pointer associated with `file`, or null.
 pub fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {

@@ -27,25 +27,19 @@ const HIGH_WATER_FRAMES: u64 = 1024; // 4 MiB
 /// Priority 16 (`LOW_REALTIME_PRIORITY`), matching Windows' balance set manager.
 const TRIMMER_PRIORITY: u8 = 16;
 
-/// If `pte` has the hardware Accessed bit set (x86-64 bit 5), atomically clear
-/// it without clobbering concurrent hardware Dirty bit updates and return `true`.
-/// Always returns `false` on arm64 (AF must stay set to avoid Access Flag faults).
-#[cfg(target_arch = "x86_64")]
+/// If `pte` has the hardware Accessed / Access Flag bit set (x86-64 bit 5,
+/// arm64 AF bit 10), atomically clear it without clobbering concurrent
+/// hardware Dirty bit updates and return `true`. On arm64 the next EL0 access
+/// takes an Access Flag fault handled in `mm::vm::handle_user_fault`.
 #[inline]
 fn try_age_pte(space: &AddressSpace, va: u64, pte: u64) -> bool {
-    const X64_ACCESSED: u64 = 1 << 5;
-    if (pte & X64_ACCESSED) != 0 {
-        let _ = space.fetch_and_pte(va, !X64_ACCESSED);
+    let accessed = arch::PTE_ACCESSED_BIT;
+    if (pte & accessed) != 0 {
+        let _ = space.fetch_and_pte(va, !accessed);
         true
     } else {
         false
     }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[inline]
-fn try_age_pte(_space: &AddressSpace, _va: u64, _pte: u64) -> bool {
-    false
 }
 
 /// One page demoted from a user PTE back to `Prototype`, waiting for TLB

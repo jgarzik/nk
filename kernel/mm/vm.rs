@@ -68,7 +68,7 @@ pub enum UserFault {
 
 /// Target process referenced by a VM system call (`NtCurrentProcess` or an
 /// opened `Process` handle).
-pub(super) struct TargetProcess {
+pub(crate) struct TargetProcess {
     proc: *mut u8,
     _owned: Option<object::ObRef>,
 }
@@ -82,7 +82,7 @@ pub(super) fn resolve_target_process(
 }
 
 impl TargetProcess {
-    fn resolve(
+    pub(crate) fn resolve(
         process_handle: *mut c_void,
         desired_access: u32,
         mode: i8,
@@ -104,7 +104,7 @@ impl TargetProcess {
         })
     }
 
-    pub(super) fn space(&self) -> Result<&AddressSpace, NTSTATUS> {
+    pub(crate) fn space(&self) -> Result<&AddressSpace, NTSTATUS> {
         // SAFETY: `self.proc` is either the current process or kept alive by `self._owned`.
         unsafe { process::address_space(self.proc) }.ok_or(STATUS_INVALID_HANDLE)
     }
@@ -261,11 +261,11 @@ fn protect_one_page(
             }
             .encode()
         };
-        // Atomically exchange the live PTE so any hardware Dirty bit set by a
-        // concurrent write is captured and preserved in the PFN database (and
-        // write-watch set) before `new_entry` replaces it.
-        let swapped = space
-            .exchange_existing_pte(va, new_entry)
+        // Replace the live PTE using Break-Before-Make where required (arm64),
+        // atomically capturing any hardware Dirty bit set by a concurrent write
+        // so it is preserved in the PFN database and write-watch set.
+        let (swapped, flushed) = space
+            .replace_pte_bbm(va, new_entry)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         if vad.write_watch && arch_pt.dirty(swapped) {
             inner.record_write_watch(vad.start, va);
@@ -281,7 +281,7 @@ fn protect_one_page(
         {
             super::pfn::mark_modified_if_prototype(pa / PAGE_SIZE as u64);
         }
-        Ok((mm_to_win32(old_mm), true))
+        Ok((mm_to_win32(old_mm), !flushed))
     } else {
         match UserSwPte::decode(old) {
             UserSwPte::Zero => Err(STATUS_NOT_COMMITTED),
@@ -2357,6 +2357,12 @@ fn resolve_in_space(
             Access::Execute => executable,
         };
         if already_ok {
+            // Re-set the hardware Access Flag (`AF` on arm64) if the working-set
+            // trimmer cleared it for page aging.
+            if (raw & arch::PTE_ACCESSED_BIT) == 0 {
+                let _ = space.fetch_or_pte(page, arch::PTE_ACCESSED_BIT);
+                arch::mapping_sync();
+            }
             if access == Access::Write && vad.write_watch {
                 inner.record_write_watch(vad.start, page);
             }
@@ -2369,9 +2375,11 @@ fn resolve_in_space(
             && vad.write_watch
             && arch_pt.is_write_watch_armed(raw)
         {
-            let disarmed = arch_pt.disarm_write_watch(raw);
-            let _ = space.fetch_and_pte(page, !(raw ^ disarmed));
-            arch::flush_tlb_page(page);
+            let disarmed = arch_pt.disarm_write_watch(raw) | arch::PTE_ACCESSED_BIT;
+            let _ = space.replace_pte_bbm(page, disarmed);
+            if !arch::REQUIRES_BBM {
+                arch::flush_tlb_page(page);
+            }
             inner.record_write_watch(vad.start, page);
             return UserFault::Resolved;
         }
@@ -2395,12 +2403,21 @@ fn resolve_in_space(
                 free_frames(new_pa, 1);
                 return UserFault::AccessViolation;
             };
-            let new_pte = valid_user_pte(new_pa, hw_prot, false);
-            if space.write_pte(page, new_pte).is_err() {
-                free_frames(new_pa, 1);
-                return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+            if executable {
+                arch::sync_icache(phys_to_virt(new_pa), PAGE_SIZE);
             }
-            arch::flush_tlb_page(page);
+            let new_pte = valid_user_pte(new_pa, hw_prot, false);
+            match space.replace_pte_bbm(page, new_pte) {
+                Some((_, flushed)) => {
+                    if !flushed {
+                        arch::flush_tlb_page(page);
+                    }
+                }
+                None => {
+                    free_frames(new_pa, 1);
+                    return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                }
+            }
             // Release old frame ownership per VAD kind.
             match vad.kind {
                 VadKind::Private => free_frames(old_pa, 1),

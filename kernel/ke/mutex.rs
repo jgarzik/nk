@@ -322,8 +322,8 @@ pub unsafe extern "C" fn ExAcquireFastMutexUnsafe(mutex: *mut FAST_MUTEX) {
             // Held: the count now says one more thread waits, and the
             // holder's release will hand the mutex over through the
             // event, to one waiter per release.
-            (&raw mut (*mutex).Contention)
-                .write((&raw const (*mutex).Contention).read().wrapping_add(1));
+            core::sync::atomic::AtomicU32::from_ptr(&raw mut (*mutex).Contention)
+                .fetch_add(1, Ordering::Relaxed);
             wait::wait(Some((&raw mut (*mutex).Event).cast()), None);
         }
         fast_owner(mutex).store(thread::current().cast(), Ordering::Release);

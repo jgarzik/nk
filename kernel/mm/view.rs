@@ -1757,6 +1757,11 @@ pub fn fault_mapped_page(
                 }
                 return UserFault::AccessViolation;
             };
+            if hw_prot.exec {
+                // Ensure freshly loaded/relocated image code pages are visible
+                // to the instruction cache on weakly-ordered architectures (arm64).
+                arch::sync_icache(phys_to_virt(install_pa), PAGE_SIZE);
+            }
             let inner = space.lock();
             if !vad_still_prototype(space, &inner, vad, page) {
                 if owned_priv {

@@ -160,13 +160,12 @@ impl TmRegistry {
 }
 
 /// Global KTM GUID lookup table for `NtOpen*` and `NtEnumerateTransactionObject`.
-/// Never held simultaneously with any per-object `SpinLock` (all share `Rank::FsContexts`).
-static TM_REGISTRY: SpinLock<TmRegistry> = SpinLock::new(Rank::FsContexts, TmRegistry::new());
+static TM_REGISTRY: SpinLock<TmRegistry> = SpinLock::new(Rank::TmRegistry, TmRegistry::new());
 
 /// Per-thread current transaction table (`ETHREAD` addr -> `Transaction` addr)
 /// used by `TmCurrentTransaction`.
 static CURRENT_TX: SpinLock<BTreeMap<usize, usize>> =
-    SpinLock::new(Rank::FsContexts, BTreeMap::new());
+    SpinLock::new(Rank::TmCurrent, BTreeMap::new());
 
 /// Global freeze depth for `NtFreezeTransactions` / `NtThawTransactions`.
 static FREEZE_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -892,7 +891,7 @@ pub unsafe extern "C" fn TmCreateEnlistment(
             enlistment_key: AtomicUsize::new(enlistment_key.expose_provenance()),
             key_refs: AtomicU32::new(1),
             persisted: AtomicBool::new(false),
-            recovery_info: SpinLock::new(Rank::FsContexts, Vec::new()),
+            recovery_info: SpinLock::new(Rank::TmObject, Vec::new()),
         });
     }
     // SAFETY: `tx` and `en` are live; enroll and publish together under one lock.

@@ -40,7 +40,7 @@ struct Interface {
     waiting: bool,
 }
 
-static INTERFACES: SpinLock<Vec<Interface>> = SpinLock::new(Rank::DeviceTree, Vec::new());
+static INTERFACES: SpinLock<Vec<Interface>> = SpinLock::new(Rank::PnpInterfaces, Vec::new());
 
 /// The registry key of the interface `link`, and of its one instance
 /// (the reference string's, `#` for none).

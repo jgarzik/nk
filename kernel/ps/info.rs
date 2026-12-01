@@ -1550,12 +1550,53 @@ pub unsafe extern "C" fn NtGetNlsSectionPtr(
     STATUS_SUCCESS
 }
 
-/// `NtFlushInstructionCache`: no-op on x86-64 (coherent icache).
+/// `NtFlushInstructionCache`: synchronize instruction and data caches for
+/// `[base_address, base_address + length)` in `process_handle` (no-op on x86-64;
+/// cleans D-cache to PoU via direct-map physical frames and broadcasts
+/// `ic ialluis` on arm64 so JIT and self-modifying user code execute cleanly).
 pub extern "C" fn NtFlushInstructionCache(
-    _process_handle: *mut c_void,
-    _base_address: *const c_void,
-    _length: usize,
+    process_handle: *mut c_void,
+    base_address: *const c_void,
+    length: usize,
 ) -> NTSTATUS {
+    use nk_mm::pt::Arch;
+    const PROCESS_VM_WRITE: u32 = 0x0020;
+    let mode = capture::mode();
+    let target = match crate::mm::vm::TargetProcess::resolve(process_handle, PROCESS_VM_WRITE, mode)
+    {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    if base_address.is_null() || length == 0 {
+        crate::arch::flush_icache_all();
+        return STATUS_SUCCESS;
+    }
+    let start = base_address.addr() as u64;
+    let Some(end) = start.checked_add(length as u64) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if !crate::mm::user::in_range(start as usize, length) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if let Ok(space) = target.space() {
+        let arch_pt = crate::arch::pt_arch();
+        let page_size = crate::mm::PAGE_SIZE as u64;
+        let _guard = space.read();
+        let mut va = start & !(page_size - 1);
+        while va < end {
+            let pte = space.read_pte(va);
+            if arch_pt.present(pte) {
+                let pa = arch_pt.addr(pte);
+                let lo = va.max(start) - va;
+                let hi = (va + page_size).min(end) - va;
+                let kva = crate::mm::phys_to_virt(pa + lo);
+                crate::arch::sync_icache(kva, (hi - lo) as usize);
+            }
+            va = va.saturating_add(page_size);
+        }
+    } else {
+        crate::arch::flush_icache_all();
+    }
     STATUS_SUCCESS
 }
 

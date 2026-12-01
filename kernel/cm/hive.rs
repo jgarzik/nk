@@ -64,7 +64,8 @@ static FLUSH_LOCK: PushLock<()> = PushLock::new(());
 
 /// Mounted disk-backed hives. Always acquired outside [`super::HIVE`] and never
 /// held across filesystem I/O or hive serialization (see `doc/LOCKING.md`).
-static MOUNTS: PushLock<Vec<MountedHive>> = PushLock::new(Vec::new());
+static MOUNTS: PushLock<Vec<MountedHive>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::CmMounts, Vec::new());
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
 static REGISTRY_INITIALIZED: AtomicBool = AtomicBool::new(false);
 

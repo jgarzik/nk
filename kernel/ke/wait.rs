@@ -148,8 +148,10 @@ unsafe fn alertable_wait_begins(me: *mut thread::Thread, mode: i8) -> bool {
         {
             return true;
         }
-        thread::object_field::<i8>(me, WAIT_MODE).write(mode);
-        misc_flags(me).fetch_or(MISC_FLAG_ALERTABLE, Ordering::Relaxed);
+        AtomicU8::from_ptr(thread::object_field::<u8>(me, WAIT_MODE))
+            .store(mode as u8, Ordering::Release);
+        misc_flags(me).fetch_or(MISC_FLAG_ALERTABLE, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
         false
     }
 }
@@ -189,9 +191,11 @@ pub unsafe fn alert(thread: *mut thread::Thread, mode: i8) -> bool {
             if waiting.load(Ordering::Relaxed) != 0 {
                 (true, false)
             } else {
-                let alertable = misc_flags(thread).load(Ordering::Relaxed) & MISC_FLAG_ALERTABLE
+                let alertable = misc_flags(thread).load(Ordering::Acquire) & MISC_FLAG_ALERTABLE
                     != 0
-                    && mode <= thread::object_field::<i8>(thread, WAIT_MODE).read();
+                    && mode
+                        <= AtomicU8::from_ptr(thread::object_field::<u8>(thread, WAIT_MODE))
+                            .load(Ordering::Acquire) as i8;
                 let claimed = if alertable {
                     thread::wait_register(thread).claim(STATUS_ALERTED)
                 } else {

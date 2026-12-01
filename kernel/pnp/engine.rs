@@ -102,7 +102,7 @@ struct Requests {
 }
 
 static REQUESTS: SpinLock<Requests> = SpinLock::new(
-    Rank::DeviceTree,
+    Rank::PnpRequests,
     Requests {
         actions: Vec::new(),
         failed: Vec::new(),

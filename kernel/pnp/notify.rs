@@ -73,7 +73,7 @@ struct Registration {
     reason = "a registration's address is the handle a driver holds"
 )]
 static REGISTRATIONS: SpinLock<Vec<alloc::boxed::Box<Registration>>> =
-    SpinLock::new(Rank::DeviceTree, Vec::new());
+    SpinLock::new(Rank::PnpNotifyRegistrations, Vec::new());
 
 /// Release the object references held by a removed registration, outside
 /// `REGISTRATIONS`.
@@ -235,7 +235,7 @@ struct DispatchQueue {
 /// ordering is preserved and no two worker threads execute notifications
 /// out of order or concurrently for one registration.
 static DISPATCH_QUEUE: SpinLock<DispatchQueue> = SpinLock::new(
-    Rank::DeviceTree,
+    Rank::PnpNotifyQueue,
     DispatchQueue {
         events: VecDeque::new(),
         running: false,

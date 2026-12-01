@@ -771,7 +771,23 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
     let class = (vector & 3 == 0).then_some(frame.esr >> 26);
 
     if vector & 3 == 1 {
-        return super::gic::interrupt();
+        super::gic::interrupt();
+        if from_user {
+            let me = crate::ke::thread::current();
+            if !me.is_null() {
+                // SAFETY: `me` is the live current `Thread`.
+                if unsafe { crate::ke::thread::is_terminating(me) } {
+                    super::enable_interrupts();
+                    crate::ke::thread::exit();
+                }
+                if crate::ke::apc::user_pending(me) {
+                    super::enable_interrupts();
+                    let _ = super::user::deliver_user_apc(frame);
+                    super::disable_interrupts();
+                }
+            }
+        }
+        return;
     }
 
     // EL0 synchronous traps: `svc` system calls and user-mode exceptions.
@@ -815,11 +831,19 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
                     Some(Ok(())) => return,
                     Some(Err(status)) => {
                         super::enable_interrupts();
-                        super::user::handle_user_exception(
-                            frame,
-                            STATUS_IN_PAGE_ERROR,
-                            &[access, frame.far, u64::from(status as u32)],
-                        );
+                        if status == nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION {
+                            super::user::handle_user_exception(
+                                frame,
+                                status as u32,
+                                &[access, frame.far],
+                            );
+                        } else {
+                            super::user::handle_user_exception(
+                                frame,
+                                STATUS_IN_PAGE_ERROR,
+                                &[access, frame.far, u64::from(status as u32)],
+                            );
+                        }
                         super::disable_interrupts();
                         return;
                     }

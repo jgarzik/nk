@@ -152,11 +152,8 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
             }
             // Bits: low 16 = IMAGE_FILE_MACHINE_*, bit 16 = KernelMode,
             // bit 17 = UserMode, bit 18 = Native, bit 19 = Process.
-            #[cfg(target_arch = "x86_64")]
-            const NATIVE_ENTRY: u32 = 0x000F_8664;
-            #[cfg(target_arch = "aarch64")]
-            const NATIVE_ENTRY: u32 = 0x000F_AA64;
-            let entries: [u32; 2] = [NATIVE_ENTRY, 0];
+            let native_entry: u32 = 0x000F_0000 | u32::from(crate::arch::IMAGE_FILE_MACHINE);
+            let entries: [u32; 2] = [native_entry, 0];
             // SAFETY: `output` has at least 8 writable bytes; fault-protected for `UserMode`.
             if let Err(status) = unsafe {
                 crate::svc::capture::copy_to_caller(

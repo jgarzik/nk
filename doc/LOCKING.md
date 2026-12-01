@@ -32,28 +32,28 @@ IRQL is the hardware interrupt controller's priority mask and nothing else — N
 
 ```mermaid
 flowchart TB
-    P["Passive Locks (PASSIVE_LEVEL / APC_LEVEL)<br/>Mutexes: pnp::ENGINE -> ldr::LOADER · ps::silo::MONITORS · cc::BCB_MUTEX<br/>PushLocks: ob::NAMESPACE, cm::HIVE, AddressSpace, HandleTable, Section, Pagefiles"]
-    OBJ["Dispatcher ObjectLock (DISPATCH_LEVEL, unranked bit 7 of Header.Type)<br/>Event · Semaphore · Timer · Mutant · KQUEUE · Thread<br/>(Exception: QUEUE_ATTACH_LOCK at Band 1 precedes KQUEUE's ObjectLock)"]
-    B1["Band 1 (Ranks 10–39, DISPATCH_LEVEL)<br/>Subsystem tables: Drivers, FS, AsyncIrps, PnP, ObTypes, FsRtl/KTM/Queue,<br/>VPB, IoDevice, WMI, CID, RegistryWatches, IoCompletion, ExTimers, PushLockWaiters"]
-    B2["Band 2 (Ranks 40–60, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool (40) -> Cc Master/Dirty/Vacb (41–43) -> Mm Map (50) -> PFN / Frames (60)"]
-    B3["Band 3 (Ranks 200–239, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>IPI (200) -> ReadyQueues (210) -> Connect (212) -> Work/APC/TimerTable (214–225)<br/>-> SD/Silo/Impersonate (230–233) -> ObjectHeaderLock (235)"]
-    B4["Band 4 (Ranks 240–255, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PCI Config -> DPC Queues -> Bugcheck Callbacks -> Image Table -> Console"]
+    P["Passive Locks (PASSIVE_LEVEL / APC_LEVEL; debug rank-checked PushLocks)<br/>Mutexes: pnp::ENGINE -> ldr::LOADER · ps::silo::MONITORS · cc::BCB_MUTEX<br/>Ranked PushLocks: CmMounts(1) -> CmHive(2) -> Sessions(3) -> AddressSpaceSwap(4)<br/>-> AddressSpace(5) -> SessionViews(6) -> Pagefiles(7); hal::variables::FIRMWARE"]
+    OBJ["Dispatcher ObjectLock (DISPATCH_LEVEL, unranked bit 7 of Header.Type)<br/>Event · Semaphore · Timer · Mutant · KQUEUE · Thread<br/>(Exception: QueueAttach at Band 1 precedes KQUEUE's ObjectLock)"]
+    B1["Band 1 (Ranks 10–48, DISPATCH_LEVEL)<br/>Distinct per-subsystem tables: Drivers(10) · Shutdown(11) · FileSystems(12) · AsyncIrps(13)<br/>QueueAttach(14) · IoDeviceHints(15) · IoTxnParameters(16) · PnP(17–22)<br/>ObTypes/Props(23–24) · FsRtl(25–29) · KTM(30–32) · StackExpand(33) · Vpb..FirmwareTables(34–48)"]
+    B2["Band 2 (Ranks 100–120, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool (100) -> CcMaster (101) -> CcVacbs (102) -> CcDirty (103) -> Mm Map (110) -> PFN / Frames (120)"]
+    B3["Band 3 (Ranks 200–235, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>IPI (200) -> WorkQueue (210) -> InterruptConnect (212) -> PushLock (215) -> Apc (216)<br/>-> Uuid/Routing/Callbacks (217–219) -> Ready (220) -> TimerTable (230) -> SD/Silo/Impersonation (232–234) -> ObjectHeader (235)"]
+    B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig (238) -> DpcQueue (240) -> BugCheckCallbacks (242) -> Modules (245) -> Console (250)"]
 
     P --> OBJ --> B1 --> B2 --> B3 --> B4
 ```
 
 ### Critical Cross-Subsystem Ordering Invariants
 
-1. **Passive locks before spin locks:** Sleeping locks (`PushLock`, `KMUTANT`, guarded mutex) are never acquired while holding any `SpinLock` or above `APC_LEVEL`.
+1. **Passive locks before spin locks:** Sleeping locks (`PushLock`, `KMUTANT`, guarded mutex) are never acquired while holding any `SpinLock` or above `APC_LEVEL`. Under debug and selftest builds, ranked `PushLock`s enforce strict ascending `PassiveRank` order via per-thread `Thread::held_passive_ranks`.
    - `pnp::engine::ENGINE` may acquire `ldr::LOADER` (loading a driver for a device), never the reverse.
-   - `AddressSpace` (`mm::space`) is taken before `PFN` (`Band 2`) and never held across `PagefileBacking::frames` or `mm::pagefile::PAGEFILES`.
-   - `Session::views` / `SYSTEM_VIEWS` may take `PagefileBacking::frames`, never `ps::session::SESSIONS`.
+   - `AddressSpace::swap_lock` (`PassiveRank::AddressSpaceSwap`) serializes multi-phase swap-outs around `AddressSpace::lock` (`PassiveRank::AddressSpace`) and `mm::pagefile::PAGEFILES` (`PassiveRank::Pagefiles`); `AddressSpace::lock` is taken before `PFN` (`Band 2`) and never held across `PagefileBacking::frames` or `PAGEFILES`.
+   - `Session::views` / `SYSTEM_VIEWS` (`PassiveRank::SessionViews`) may take `PagefileBacking::frames`, never `ps::session::SESSIONS` (`PassiveRank::Sessions`).
    - Because delete procedures may take passive locks or call driver/Win32k/RM callbacks, `ObjectType::deletes_at_passive()` is safe-by-default: any type with a `DeleteProcedure` defers final deletion to a `PASSIVE_LEVEL` worker whenever the last reference drops above `PASSIVE_LEVEL`, except the small built-in whitelist of strictly `DISPATCH_LEVEL`-safe destructors (`THREAD_TYPE`, `DEVICE_TYPE`, `TOKEN_TYPE`, `IO_COMPLETION_TYPE`, `WAIT_COMPLETION_PACKET_TYPE`, `CALLBACK_TYPE`).
 2. **Memory & Cache core (`Band 2`):**
-   - `Band 1` tables hold heap-allocated `Vec`/`BTreeMap`s, so they may allocate from `Pool` (40) while held — therefore `Pool` ranks *below* all subsystem tables.
-   - `Pool` (40) and `Mm Map` (50) each take `PFN/Frames` (60), never each other.
-   - `Cc Master` (41) -> `Dirty` (42) -> `Vacb` (43) -> `Map` (50) -> `PFN` (60). Cache manager BCB guarded mutexes sit at `APC_LEVEL` *inside* a filesystem's own `ERESOURCE`s so filesystem lock order is never inverted.
-   - `ObjectHeaderLock` (235) sits above `Pool` so security-descriptor replacement frees the old block *after* releasing it.
+   - `Band 1` tables (`10..=48`) hold heap-allocated `Vec`/`BTreeMap`s, so they may allocate from `Pool` (100) while held — therefore `Pool` ranks *below* all subsystem tables.
+   - `Pool` (100) and `Mm Map` (110) each take `PFN/Frames` (120), never each other.
+   - `CcMaster` (101) -> `CcVacbs` (102) -> `CcDirty` (103) -> `Map` (110) -> `PFN` (120). Cache manager BCB guarded mutexes sit at `APC_LEVEL` *inside* a filesystem's own `ERESOURCE`s so filesystem lock order is never inverted.
+   - `ObjectHeader` (235) sits above `Pool` so security-descriptor replacement frees the old block *after* releasing it.
 3. **Never call drivers, complete IRPs, or wake waiters under a spin lock:**
    - Every subsystem (`fsrtl::oplock`, `fsrtl::notify`, `fsrtl::lock`, `tm`, `io::irp`, `pnp::notify`, `ke::object`) collects IRPs to complete, callbacks to invoke, objects to dereference, and threads to ready (`Woken`) into locals, drops the spin lock, and only then invokes `IofCompleteRequest`, `KeSetEvent`, `woken.ready()`, or `object::dereference`.
 4. **IPI & `HIGH_LEVEL` (`Band 3` / `Band 4`):**
