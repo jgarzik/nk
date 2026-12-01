@@ -418,9 +418,8 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         if !token.is_null() {
             object::dereference(token);
         }
-        let sec_slot = process.add(layout::SECTION_OBJECT).cast::<*mut u8>();
-        let sec = sec_slot.read();
-        sec_slot.write(core::ptr::null_mut());
+        let sec_slot = process.add(layout::SECTION_OBJECT).cast::<AtomicPtr<u8>>();
+        let sec = (*sec_slot).swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !sec.is_null() {
             object::dereference(sec);
         }

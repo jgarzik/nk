@@ -65,6 +65,9 @@ impl PageLockState {
     }
 }
 
+/// Maximum secured ranges (`MmSecureVirtualMemory`) per process.
+const MAX_SECURED_RANGES: usize = 4096;
+
 /// Mutable virtual-memory state protected by [`AddressSpace::lock`].
 pub struct AddressSpaceInner {
     pub vads: VadTree,
@@ -77,18 +80,30 @@ pub struct AddressSpaceInner {
     pub locked_pages: BTreeMap<u64, PageLockState>,
     /// Per-VAD written-page sets for `MEM_WRITE_WATCH` private regions (VAD base -> page VAs).
     pub write_watch: BTreeMap<u64, BTreeSet<u64>>,
+    /// Set once exit-time address-space teardown (`clean_user_mappings`) has run;
+    /// subsequent VM syscalls fail with `STATUS_PROCESS_IS_TERMINATING`.
+    pub torn_down: bool,
 }
 
 impl AddressSpaceInner {
-    pub fn charge_commit(&mut self, pages: u64) {
+    /// Charge `pages` against both the system-wide commit limit and this
+    /// address space's commit counter. Returns `false` if the global commit
+    /// limit would be exceeded.
+    pub fn try_charge_commit(&mut self, pages: u64) -> bool {
+        if !super::try_charge_commit(pages) {
+            return false;
+        }
         self.committed_pages = self.committed_pages.saturating_add(pages);
         if self.committed_pages > self.peak_commit {
             self.peak_commit = self.committed_pages;
         }
+        true
     }
 
     pub fn uncharge_commit(&mut self, pages: u64) {
-        self.committed_pages = self.committed_pages.saturating_sub(pages);
+        let actual = pages.min(self.committed_pages);
+        self.committed_pages -= actual;
+        super::uncharge_commit(actual);
     }
 
     /// True if any secured range overlaps `[start, end)`.
@@ -104,8 +119,12 @@ impl AddressSpaceInner {
             .any(|r| r.overlaps(start, end) && !r.allows_protect(new_protect))
     }
 
-    /// Register a new secured range and return its unique id.
-    pub fn add_secure(&mut self, start: u64, end: u64, probe_mode: u32) -> u64 {
+    /// Register a new secured range and return its unique id, or `None` on
+    /// quota/allocation failure.
+    pub fn add_secure(&mut self, start: u64, end: u64, probe_mode: u32) -> Option<u64> {
+        if self.secured.len() >= MAX_SECURED_RANGES || self.secured.try_reserve(1).is_err() {
+            return None;
+        }
         self.next_secure_id = self.next_secure_id.wrapping_add(1).max(1);
         let id = self.next_secure_id;
         self.secured.push(SecureRange {
@@ -114,7 +133,7 @@ impl AddressSpaceInner {
             end,
             probe_mode,
         });
-        id
+        Some(id)
     }
 
     /// Remove a secured range by id.
@@ -134,19 +153,12 @@ impl AddressSpaceInner {
             .is_some_and(|state| state.is_locked())
     }
 
-    /// Drop any working-set lock records inside `[start, end)`.
+    /// Drop any working-set lock records inside `[start, end)` without allocating.
     pub fn clear_locks_in(&mut self, start: u64, end: u64) {
         if self.locked_pages.is_empty() {
             return;
         }
-        let keys: Vec<u64> = self
-            .locked_pages
-            .range(start..end)
-            .map(|(&k, _)| k)
-            .collect();
-        for k in keys {
-            self.locked_pages.remove(&k);
-        }
+        self.locked_pages.retain(|&k, _| !(start..end).contains(&k));
     }
 
     /// Record a write to `page` inside a `MEM_WRITE_WATCH` VAD rooted at `vad_start`.
@@ -274,19 +286,6 @@ fn leaf_atomic(root: u64, va: u64) -> Option<&'static AtomicU64> {
     Some(unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) })
 }
 
-/// If intermediate tables exist for `va`, atomically swap its leaf PTE to `0`
-/// and return the previous raw entry (capturing any concurrent hardware Dirty
-/// bit); otherwise return `0` without allocating.
-fn clear_leaf_raw(root: u64, va: u64) -> u64 {
-    let Some(slot) = leaf_atomic(root, va) else {
-        return 0;
-    };
-    if slot.load(Ordering::Relaxed) == 0 {
-        return 0;
-    }
-    slot.swap(0, Ordering::AcqRel)
-}
-
 impl AddressSpace {
     /// Allocate a fresh user address space with an empty low half, the shared
     /// kernel half, and a read-only user mapping of `KUSER_SHARED_DATA` at
@@ -306,6 +305,7 @@ impl AddressSpace {
                     next_secure_id: 0,
                     locked_pages: BTreeMap::new(),
                     write_watch: BTreeMap::new(),
+                    torn_down: false,
                 },
             ),
             swap_lock: PushLock::ranked(PassiveRank::AddressSpaceSwap, ()),
@@ -359,21 +359,6 @@ impl AddressSpace {
     pub fn write_pte(&self, va: u64, entry: u64) -> Result<(), MapError> {
         debug_assert!(va >> 63 == 0);
         write_leaf_raw(self.root, va, entry)
-    }
-
-    /// Atomically zero the leaf PTE for low-half `va` (without allocating tables)
-    /// and return its previous raw value while holding the lock.
-    pub fn clear_pte(&self, va: u64) -> u64 {
-        debug_assert!(va >> 63 == 0);
-        clear_leaf_raw(self.root, va)
-    }
-
-    /// Atomically swap an existing leaf PTE for low-half `va` with `new`
-    /// (without allocating tables), returning the prior raw entry so hardware
-    /// `Accessed`/`Dirty` bits set concurrently by other CPUs are never lost.
-    pub fn exchange_existing_pte(&self, va: u64, new: u64) -> Option<u64> {
-        debug_assert!(va >> 63 == 0);
-        leaf_atomic(self.root, va).map(|slot| slot.swap(new, Ordering::AcqRel))
     }
 
     /// Atomically clear bits in an existing leaf PTE (`entry &= mask`) without
@@ -453,9 +438,169 @@ impl AddressSpace {
         pt::translate(&UserTables, &arch_pt, self.root, va)
     }
 
-    /// Free all private committed frames tracked by VADs, all user intermediate
-    /// page-table frames, and the root table. No processor may be executing in
-    /// this address space.
+    /// Visit every non-zero leaf PTE in low-half `[start, end)`, skipping
+    /// absent PML4/PDPT/PD subtrees in O(1). Stops early if `f(va, slot)`
+    /// returns `false`. Caller must hold `self.lock()` or `self.read()`.
+    pub fn walk_ptes(&self, start: u64, end: u64, mut f: impl FnMut(u64, &AtomicU64) -> bool) {
+        if self.root == 0 || start >= end {
+            return;
+        }
+        debug_assert!(end <= nk_mm::vad::USER_PROBE_VA);
+        let arch_pt = arch::pt_arch();
+        walk_ptes_level(&arch_pt, self.root, 3, 0, start, end, &mut f);
+    }
+
+    /// Return the first virtual address in `[start, end)` whose leaf PTE is
+    /// non-zero, skipping absent page-table subtrees in O(1).
+    pub fn find_first_nonzero_pte(&self, start: u64, end: u64) -> Option<u64> {
+        let mut found = None;
+        self.walk_ptes(start, end, |va, _| {
+            found = Some(va);
+            false
+        });
+        found
+    }
+
+    /// Atomically swap every non-zero leaf PTE in low-half `[start, end)` to
+    /// `0`, skipping absent subtrees in O(1), and invoke `on_old(va, old_raw)`
+    /// for each non-zero entry cleared. Caller must hold `self.lock()`.
+    pub fn clear_range(&self, start: u64, end: u64, mut on_old: impl FnMut(u64, u64)) {
+        self.walk_ptes(start, end, |va, slot| {
+            let old = slot.swap(0, Ordering::AcqRel);
+            if old != 0 {
+                on_old(va, old);
+            }
+            true
+        });
+    }
+
+    /// Detach and free any completely empty intermediate user page tables
+    /// (PT/PD/PDPT) touching `[start, end)`. When `flush_tlb` is true, shoots
+    /// down cached paging-structure entries across CPUs BEFORE freeing detached
+    /// table frames. Caller must hold `self.lock()`.
+    pub fn prune_empty_tables(&self, start: u64, end: u64, flush_tlb: bool) {
+        if self.root == 0 || start >= end {
+            return;
+        }
+        debug_assert!(end <= nk_mm::vad::USER_PROBE_VA);
+        let arch_pt = arch::pt_arch();
+        let mut batch = PruneBatch {
+            frames: [0u64; 64],
+            len: 0,
+            flush_tlb,
+        };
+        prune_level(&arch_pt, self.root, 3, 0, start, end, &mut batch);
+        batch.flush();
+    }
+
+    /// Tear down all user-mode VADs, private frames, pagefile slots, mapped
+    /// views, and emptied intermediate user page tables at process exit
+    /// (`MmCleanProcessAddressSpace`, `M-04`), leaving only `root` and the
+    /// `KUSER_SHARED_DATA` mapping alive until `Drop`. Safe to call even from
+    /// the exiting process's own last thread; idempotent.
+    pub fn clean_user_mappings(&self) {
+        self.clean_user_mappings_inner(true);
+    }
+
+    fn clean_user_mappings_inner(&self, flush_tlb: bool) {
+        let root = self.root;
+        if root == 0 {
+            return;
+        }
+        let arch_pt = arch::pt_arch();
+        let vads = {
+            let mut inner = self.lock.lock();
+            if inner.torn_down {
+                return;
+            }
+            inner.torn_down = true;
+            let committed = inner.committed_pages;
+            inner.uncharge_commit(committed);
+            inner.locked_pages.clear();
+            inner.write_watch.clear();
+            inner.secured.clear();
+            let vads = inner.vads.drain_all();
+
+            for &vad in &vads {
+                match vad.kind {
+                    VadKind::Private => {
+                        let mut batch = [0u64; 64];
+                        let mut batch_len = 0usize;
+                        let mut flush_lo = u64::MAX;
+                        let mut flush_hi = 0u64;
+
+                        let flush_and_free =
+                            |batch: &[u64], len: &mut usize, lo: &mut u64, hi: &mut u64| {
+                                if flush_tlb && *hi > *lo {
+                                    arch::flush_tlb_range(
+                                        *lo,
+                                        ((*hi - *lo) / PAGE_SIZE as u64) as usize,
+                                    );
+                                    *lo = u64::MAX;
+                                    *hi = 0;
+                                }
+                                for &pa in &batch[..*len] {
+                                    free_frames(pa, 1);
+                                }
+                                *len = 0;
+                            };
+
+                        self.clear_range(vad.start, vad.end, |va, old| {
+                            let pa_opt = if arch_pt.present(old) {
+                                flush_lo = flush_lo.min(va);
+                                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                                Some(arch_pt.addr(old))
+                            } else {
+                                match UserSwPte::decode(old) {
+                                    UserSwPte::Transition { pfn, .. } => {
+                                        Some(pfn * PAGE_SIZE as u64)
+                                    }
+                                    UserSwPte::Pagefile {
+                                        pf_index,
+                                        page_offset,
+                                        ..
+                                    } => {
+                                        super::pagefile::free_slot(pf_index, page_offset);
+                                        None
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(pa) = pa_opt {
+                                batch[batch_len] = pa;
+                                batch_len += 1;
+                                if batch_len == batch.len() {
+                                    flush_and_free(
+                                        &batch,
+                                        &mut batch_len,
+                                        &mut flush_lo,
+                                        &mut flush_hi,
+                                    );
+                                }
+                            }
+                        });
+                        flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+                    }
+                    VadKind::Mapped { .. } => {
+                        super::view::unmap_vad_ptes(self, vad, flush_tlb);
+                    }
+                }
+            }
+            if !vads.is_empty() {
+                self.prune_empty_tables(0, nk_mm::vad::USER_PROBE_VA, flush_tlb);
+            }
+            vads
+        };
+        for vad in vads {
+            if matches!(vad.kind, VadKind::Mapped { .. }) {
+                super::view::unmap_vad_finish(vad);
+            }
+        }
+    }
+
+    /// Free all remaining private committed frames tracked by VADs, all user
+    /// intermediate page-table frames, and the root table. No processor may be
+    /// executing in this address space.
     pub fn destroy(&mut self) {
         let root = self.root;
         if root == 0 {
@@ -471,46 +616,8 @@ impl AddressSpace {
             arch::current_address_space(),
             "cannot destroy the currently active address space"
         );
+        self.clean_user_mappings_inner(false);
         let arch_pt = arch::pt_arch();
-        let vads = {
-            let mut inner = self.lock.lock();
-            inner.committed_pages = 0;
-            inner.vads.drain_all()
-        };
-        for vad in vads {
-            match vad.kind {
-                VadKind::Private => {
-                    let mut va = vad.start;
-                    while va < vad.end {
-                        let old = clear_leaf_raw(root, va);
-                        if old != 0 {
-                            if arch_pt.present(old) {
-                                free_frames(arch_pt.addr(old), 1);
-                            } else {
-                                match UserSwPte::decode(old) {
-                                    UserSwPte::Transition { pfn, .. } => {
-                                        free_frames(pfn * PAGE_SIZE as u64, 1);
-                                    }
-                                    UserSwPte::Pagefile {
-                                        pf_index,
-                                        page_offset,
-                                        ..
-                                    } => {
-                                        super::pagefile::free_slot(pf_index, page_offset);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        va += PAGE_SIZE as u64;
-                    }
-                }
-                VadKind::Mapped { .. } => {
-                    super::view::unmap_vad_ptes(self, vad, false);
-                    super::view::unmap_vad_finish(vad);
-                }
-            }
-        }
         self.root = 0;
         free_subtables(&arch_pt, root, 3, USER_ROOT_SLOTS);
         free_frames(root, 1);
@@ -521,6 +628,141 @@ impl Drop for AddressSpace {
     fn drop(&mut self) {
         self.destroy();
     }
+}
+
+/// Recursively walk non-zero leaf PTEs in `[lo, hi)` under `table` at `level`,
+/// skipping non-present intermediate tables in O(1).
+fn walk_ptes_level(
+    arch_pt: &impl Arch,
+    table: u64,
+    level: u8,
+    table_base: u64,
+    lo: u64,
+    hi: u64,
+    f: &mut impl FnMut(u64, &AtomicU64) -> bool,
+) -> bool {
+    let shift = 12 + 9 * u32::from(level);
+    let span = 1u64 << shift;
+    let first_idx = ((lo - table_base) >> shift) as usize;
+    let last_idx = ((hi - 1 - table_base) >> shift) as usize;
+    if level == 0 {
+        let base_ptr = phys_to_virt(table).cast::<u64>();
+        for idx in first_idx..=last_idx {
+            // SAFETY: `table` is a live page-table frame reachable through the
+            // direct map while the caller holds `AddressSpace::lock`; `idx < 512`.
+            let slot = unsafe { AtomicU64::from_ptr(base_ptr.add(idx)) };
+            if slot.load(Ordering::Relaxed) != 0 {
+                let va = table_base + (idx as u64) * span;
+                if !f(va, slot) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    let tables = UserTables;
+    for idx in first_idx..=last_idx {
+        let entry = tables.read(table, idx);
+        if !arch_pt.present(entry) || arch_pt.is_leaf(entry, level) {
+            continue;
+        }
+        let slot_base = table_base + (idx as u64) * span;
+        let sub_lo = lo.max(slot_base);
+        let sub_hi = hi.min(slot_base + span);
+        if !walk_ptes_level(
+            arch_pt,
+            arch_pt.addr(entry),
+            level - 1,
+            slot_base,
+            sub_lo,
+            sub_hi,
+            f,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+struct PruneBatch {
+    frames: [u64; 64],
+    len: usize,
+    flush_tlb: bool,
+}
+
+impl PruneBatch {
+    fn push(&mut self, pa: u64) {
+        self.frames[self.len] = pa;
+        self.len += 1;
+        if self.len == self.frames.len() {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        if self.flush_tlb {
+            // Exceeds `FULL_TLB_FLUSH_THRESHOLD` (32) with low-half VA so both
+            // x86-64 (CR3 reload) and arm64 (`tlbi vmalle1is`) flush cached
+            // intermediate paging-structure entries before frames are reused.
+            arch::flush_tlb_range(0, 64);
+        }
+        for &pa in &self.frames[..self.len] {
+            free_frames(pa, 1);
+        }
+        self.len = 0;
+    }
+}
+
+fn table_all_zero(table: u64) -> bool {
+    let tables = UserTables;
+    for idx in 0..512 {
+        if tables.read(table, idx) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Recursively detach empty child page tables overlapping `[lo, hi)` under
+/// `table` at `level`. Returns `true` if `table` itself (for `level < 3`) is
+/// now completely empty and can be detached by its parent.
+fn prune_level(
+    arch_pt: &impl Arch,
+    table: u64,
+    level: u8,
+    table_base: u64,
+    lo: u64,
+    hi: u64,
+    batch: &mut PruneBatch,
+) -> bool {
+    if level == 0 {
+        return table_all_zero(table);
+    }
+    let shift = 12 + 9 * u32::from(level);
+    let span = 1u64 << shift;
+    let first_idx = ((lo - table_base) >> shift) as usize;
+    let last_idx = ((hi - 1 - table_base) >> shift) as usize;
+    let mut tables = UserTables;
+    let mut detached_any = false;
+    for idx in first_idx..=last_idx {
+        let entry = tables.read(table, idx);
+        if !arch_pt.present(entry) || arch_pt.is_leaf(entry, level) {
+            continue;
+        }
+        let child = arch_pt.addr(entry);
+        let slot_base = table_base + (idx as u64) * span;
+        let sub_lo = lo.max(slot_base);
+        let sub_hi = hi.min(slot_base + span);
+        if prune_level(arch_pt, child, level - 1, slot_base, sub_lo, sub_hi, batch) {
+            tables.write(table, idx, 0);
+            batch.push(child);
+            detached_any = true;
+        }
+    }
+    level < 3 && detached_any && table_all_zero(table)
 }
 
 /// Recursively free all non-leaf child page tables under `table` (at `level`,

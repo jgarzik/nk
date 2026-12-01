@@ -956,7 +956,7 @@ mod x64 {
                 return Err("NtCreateSection(i64::MAX) did not return STATUS_SECTION_TOO_BIG");
             }
 
-            // Finding 7: large sparse 4 GiB pagefile section + extend to 8 GiB succeeds in O(1)!
+            // Finding 7: large sparse 4 GiB SEC_RESERVE pagefile section + extend to 8 GiB succeeds in O(1)!
             // SAFETY: valid user slot.
             unsafe { max_sz_ptr.write(4i64 << 30) };
             let st_4g = as_user_mode(|| {
@@ -968,7 +968,7 @@ mod x64 {
                         core::ptr::null(),
                         max_sz_ptr,
                         PAGE_READWRITE,
-                        SEC_COMMIT,
+                        nk_ntabi::mm::SEC_RESERVE,
                         core::ptr::null_mut(),
                     )
                 }

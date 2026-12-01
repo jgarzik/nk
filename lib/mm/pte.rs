@@ -24,6 +24,10 @@ const PF_INDEX_SHIFT: u32 = 1;
 const PF_INDEX_MASK: u64 = 0xF << PF_INDEX_SHIFT;
 const PROTOTYPE: u64 = 1 << 10;
 const TRANSITION: u64 = 1 << 11;
+/// Marker bit for an explicitly decommitted page inside a lazily committed
+/// (`default_committed`) private VAD (valid only when `VALID`, `PROTOTYPE`,
+/// `TRANSITION`, and `page_offset` are all zero).
+const DECOMMITTED: u64 = 1 << 12;
 const PFN_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 const PROT_SHIFT: u32 = 5;
 const PROT_MASK: u64 = 0x1F << PROT_SHIFT;
@@ -40,8 +44,13 @@ pub const ARM64_WW_BIT: u64 = 1 << 56;
 /// Decoded state of a user-mode leaf PTE when bit 0 (`VALID`) is clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserSwPte {
-    /// Uncommitted / reserved-only (0).
+    /// No per-page override (`0`): inherits the enclosing VAD's default state
+    /// (reserved-only when `!vad.default_committed`, demand-zero with
+    /// `vad.protect` on a lazily committed private VAD, or default prototype on
+    /// a mapped VAD).
     Zero,
+    /// Explicitly decommitted page inside a lazily committed private VAD.
+    Decommitted,
     /// Demand-zero committed page with 5-bit `mm_prot` (`1..=31`).
     DemandZero { mm_prot: u8 },
     /// Swapped out to disk paging file `pf_index` (`0..16`) at 1-based
@@ -54,14 +63,18 @@ pub enum UserSwPte {
     /// Private frame held in a non-valid software PTE (e.g. `PAGE_NOACCESS`,
     /// `PAGE_GUARD`, or in-flight swap-out transition).
     Transition { pfn: u64, mm_prot: u8 },
-    /// Prototype pointer referencing a section's prototype PTE.
-    Prototype { proto_va: u64 },
+    /// Prototype pointer referencing a section's prototype PTE, with an
+    /// optional per-page 5-bit `mm_prot` override (`0` = inherit VAD/image
+    /// default; `1..=31` = explicit protection from `NtProtectVirtualMemory`,
+    /// preserved across working-set trim).
+    Prototype { proto_va: u64, mm_prot: u8 },
 }
 
 impl UserSwPte {
     pub const fn encode(self) -> u64 {
         match self {
             Self::Zero => 0,
+            Self::Decommitted => DECOMMITTED,
             Self::DemandZero { mm_prot } => ((mm_prot as u64) & 0x1F) << PROT_SHIFT,
             Self::Pagefile {
                 pf_index,
@@ -77,7 +90,9 @@ impl UserSwPte {
             Self::Transition { pfn, mm_prot } => {
                 ((pfn << 12) & PFN_MASK) | TRANSITION | (((mm_prot as u64) & 0x1F) << PROT_SHIFT)
             }
-            Self::Prototype { proto_va } => (proto_va << 16) | PROTOTYPE,
+            Self::Prototype { proto_va, mm_prot } => {
+                (proto_va << 16) | PROTOTYPE | (((mm_prot as u64) & 0x1F) << PROT_SHIFT)
+            }
         }
     }
 
@@ -88,6 +103,7 @@ impl UserSwPte {
         } else if entry & PROTOTYPE != 0 {
             Self::Prototype {
                 proto_va: ((entry as i64) >> 16) as u64,
+                mm_prot: ((entry & PROT_MASK) >> PROT_SHIFT) as u8,
             }
         } else if entry & TRANSITION != 0 {
             Self::Transition {
@@ -103,6 +119,8 @@ impl UserSwPte {
                     page_offset,
                     mm_prot,
                 }
+            } else if entry & DECOMMITTED != 0 {
+                Self::Decommitted
             } else {
                 Self::DemandZero { mm_prot }
             }
@@ -280,6 +298,7 @@ mod tests {
     fn user_sw_pte_round_trips() {
         for pte in [
             UserSwPte::Zero,
+            UserSwPte::Decommitted,
             UserSwPte::DemandZero { mm_prot: 4 },
             UserSwPte::DemandZero { mm_prot: 4 | 0x10 },
             UserSwPte::Pagefile {
@@ -302,6 +321,15 @@ mod tests {
             },
             UserSwPte::Prototype {
                 proto_va: 0xFFFF_9100_0000_2008,
+                mm_prot: 0,
+            },
+            UserSwPte::Prototype {
+                proto_va: 0,
+                mm_prot: 1,
+            },
+            UserSwPte::Prototype {
+                proto_va: 0xFFFF_9100_0000_2008,
+                mm_prot: 4 | 0x10,
             },
         ] {
             let raw = pte.encode();

@@ -107,11 +107,20 @@ pub fn flush_all() {
     }
 }
 
+/// Outcome of attempting to flush one cluster from `Location::Modified`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClusterOutcome {
+    /// No writable modified pages were available.
+    Empty,
+    /// Cluster was flushed to disk and frames moved to `Standby`.
+    Wrote,
+    /// Backing I/O failed; frames were re-marked `MODIFIED` and require backoff.
+    Failed,
+}
+
 /// Attempt to gather and write one contiguous cluster of up to `WRITE_CLUSTER`
 /// modified pages starting from the oldest frame on `Location::Modified`.
-/// Returns `true` if a cluster was processed (even if write failed), `false` if
-/// `Location::Modified` is empty or skipped.
-fn write_one_cluster(mdl: *mut MDL) -> bool {
+fn write_one_cluster(mdl: *mut MDL) -> ClusterOutcome {
     let gathered: Option<(
         *mut ControlArea,
         *mut Subsection,
@@ -122,7 +131,7 @@ fn write_one_cluster(mdl: *mut MDL) -> bool {
         let mut g = pfn::lock();
         let max_scan = pfn::frames(&mut g).db.count(Location::Modified);
         if max_scan == 0 {
-            return false;
+            return ClusterOutcome::Empty;
         }
         let mut chosen = None;
         for _ in 0..max_scan {
@@ -185,7 +194,7 @@ fn write_one_cluster(mdl: *mut MDL) -> bool {
 
     let Some((ca_ptr, ss_ptr, start, frames_buf, nframes)) = gathered else {
         section::reap();
-        return false;
+        return ClusterOutcome::Empty;
     };
     let frames = &frames_buf[..nframes];
 
@@ -281,28 +290,52 @@ fn write_one_cluster(mdl: *mut MDL) -> bool {
     section::reap();
     // SAFETY: initialized in `init()`.
     unsafe { crate::ke::wait::KeSetEvent(EVENTS.progress.get().cast(), 0, 0) };
-    true
+    if nt_error(write_status) {
+        ClusterOutcome::Failed
+    } else {
+        ClusterOutcome::Wrote
+    }
 }
 
 fn writer_thread(_arg: usize) {
     let mut storage = MaybeUninit::<WriterMdl>::zeroed();
     let mdl = storage.as_mut_ptr().cast::<MDL>();
+    let mut consecutive_failures = 0u32;
     loop {
         let mut wrote_any = false;
+        let mut failed = false;
         // Drain up to 16 clusters per wakeup so modified pages rapidly become Standby.
         for _ in 0..16 {
-            if !write_one_cluster(mdl) {
-                break;
+            match write_one_cluster(mdl) {
+                ClusterOutcome::Wrote => {
+                    consecutive_failures = 0;
+                    wrote_any = true;
+                }
+                ClusterOutcome::Empty => {
+                    consecutive_failures = 0;
+                    break;
+                }
+                ClusterOutcome::Failed => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    failed = true;
+                    break;
+                }
             }
-            wrote_any = true;
         }
-        if wrote_any && pfn::modified_count() > 0 {
+        if !failed && wrote_any && pfn::modified_count() > 0 {
             continue;
         }
-        // Sleep until kicked or periodic 250 ms sweep.
+        // On persistent write errors, back off exponentially (100 ms -> 2 s)
+        // instead of hot-spinning at priority 17 (`M-09`).
+        let timeout_100ns = if failed {
+            let shift = consecutive_failures.saturating_sub(1).min(4);
+            -((1_000_000i64 << shift).min(20_000_000))
+        } else {
+            -2_500_000 // periodic 250 ms sweep
+        };
         // SAFETY: initialized in `init()`.
         unsafe {
-            crate::ke::wait::wait(Some(EVENTS.wake.get().cast()), Some(-2_500_000));
+            crate::ke::wait::wait(Some(EVENTS.wake.get().cast()), Some(timeout_100ns));
         }
     }
 }

@@ -11,6 +11,7 @@ pub static GROUP: Group = Group {
         "user.section",
         "user.session",
         "user.callback",
+        "user.mm-hardening",
     ],
     run,
     manual: false,
@@ -104,6 +105,7 @@ fn run(r: &mut Report, _info: &BootInfo) {
     r.skip("user.section", format_args!("unsupported arch"));
     r.skip("user.session", format_args!("unsupported arch"));
     r.skip("user.callback", format_args!("unsupported arch"));
+    r.skip("user.mm-hardening", format_args!("unsupported arch"));
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -2657,6 +2659,535 @@ nk_user_stub_cb_end:
         win32::clear_for_test();
         final_res
     }
+
+    /// Regression suite covering MM audit fixes (`M-01`, `M-02`, `M-03`, `M-04`,
+    /// `M-06`, `M-07`, `M-14`, `M-16`):
+    /// - 64 TiB `MEM_RESERVE | MEM_COMMIT` and `SEC_COMMIT` fail fast with
+    ///   `STATUS_COMMITMENT_LIMIT` and zero frame churn;
+    /// - 2 TiB reservation queries and releases in O(1) via subtree-skipping
+    ///   page-table walker, freeing emptied page tables on release;
+    /// - Exit-time address-space teardown frees private frames immediately
+    ///   while parent still holds the `EPROCESS` reference and rejects further
+    ///   VM syscalls with `STATUS_PROCESS_IS_TERMINATING`;
+    /// - `KUSER_SHARED_DATA` maps only 4 KiB (`0x7FFE_0000..0x7FFE_1000`);
+    ///   `0x7FFE_1000` reports `MEM_RESERVE` and raises AV on read;
+    /// - `NtLockVirtualMemory` enforces working-set quota (`STATUS_WORKING_SET_QUOTA`);
+    /// - `NtProtectVirtualMemory` on a data-file view survives working-set trim;
+    /// - `MEM_COMMIT` on non-reserve mapped view fails (`STATUS_CONFLICTING_ADDRESSES`)
+    ///   and `NtProtectVirtualMemory` enforces section max protection;
+    /// - `MmIsIoSpaceActive` tracks real `MmMapIoSpaceEx`/`MmUnmapIoSpace` state.
+    pub fn run_mm_hardening() -> Result<(), &'static str> {
+        use crate::mm::view::MmCreateSection;
+        use crate::svc::zw;
+        use core::ffi::c_void;
+        use core::mem::MaybeUninit;
+        use nk_mm::protect::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        };
+        use nk_ntabi::ke::KAPC_STATE;
+        use nk_ntabi::mm::{
+            MEMORY_BASIC_INFORMATION, MEMORY_BASIC_INFORMATION_CLASS, SEC_COMMIT, VIEW_UNMAP,
+        };
+        use nk_ntabi::status::{
+            STATUS_COMMITMENT_LIMIT, STATUS_CONFLICTING_ADDRESSES, STATUS_PROCESS_IS_TERMINATING,
+            STATUS_SECTION_PROTECTION, STATUS_SUCCESS, STATUS_WORKING_SET_QUOTA,
+        };
+
+        // 1. M-16: `MmIsIoSpaceActive` tracks real active I/O space mappings.
+        if mm::MmIsIoSpaceActive(-1, 4096) != 0 || mm::MmIsIoSpaceActive(0x1000, 0) != 0 {
+            return Err("MmIsIoSpaceActive accepted invalid range");
+        }
+        let test_pa = mm::alloc_frames(1).ok_or("no frame for MmIsIoSpaceActive test")?;
+        if mm::MmIsIoSpaceActive(test_pa as i64, mm::PAGE_SIZE) != 0 {
+            mm::free_frames(test_pa, 1);
+            return Err("MmIsIoSpaceActive reported unmapped PA as active");
+        }
+        let mapped_io = mm::io::MmMapIoSpaceEx(test_pa as i64, mm::PAGE_SIZE, PAGE_READWRITE);
+        if mapped_io.is_null() {
+            mm::free_frames(test_pa, 1);
+            return Err("MmMapIoSpaceEx failed");
+        }
+        let active_while_mapped = mm::MmIsIoSpaceActive(test_pa as i64, mm::PAGE_SIZE);
+        mm::io::MmUnmapIoSpace(mapped_io, mm::PAGE_SIZE);
+        let active_after_unmap = mm::MmIsIoSpaceActive(test_pa as i64, mm::PAGE_SIZE);
+        mm::free_frames(test_pa, 1);
+        if active_while_mapped != 1 || active_after_unmap != 0 {
+            return Err("MmIsIoSpaceActive did not reflect MmMapIoSpaceEx/MmUnmapIoSpace state");
+        }
+
+        // 2. Attach to a fresh user process for VM/section/KUSD/quota checks.
+        // SAFETY: `process::system()` is always live.
+        let proc_ref = unsafe { process::create_minimal(b"mmhard", process::system(), false) }
+            .map_err(|_| "create_minimal(mmhard) failed")?;
+        let proc = proc_ref.body();
+        let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
+        // SAFETY: `proc` is live; detached before dropping `proc_ref`.
+        unsafe { process::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
+
+        let cur = (-1isize) as *mut c_void;
+        let vm_res = (|| -> Result<(), &'static str> {
+            // 2a. M-01: 64 TiB commit fails fast with STATUS_COMMITMENT_LIMIT and 0 frame churn.
+            let frames_before = mm::free_frame_count();
+            let mut huge_base: *mut c_void = core::ptr::null_mut();
+            let mut huge_sz: usize = 64usize << 40; // 64 TiB
+            // SAFETY: kernel-mode ZwAllocateVirtualMemory.
+            let st_huge = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    cur,
+                    &raw mut huge_base,
+                    0,
+                    &raw mut huge_sz,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if st_huge != STATUS_COMMITMENT_LIMIT {
+                return Err("64 TiB commit did not fail with STATUS_COMMITMENT_LIMIT");
+            }
+            if mm::free_frame_count() != frames_before {
+                return Err("failed 64 TiB commit mutated free frame count");
+            }
+
+            // 64 TiB SEC_COMMIT pagefile section must also fail with STATUS_COMMITMENT_LIMIT.
+            let huge_sec_sz: i64 = (64i64) << 40;
+            let mut sec_h: *mut c_void = core::ptr::null_mut();
+            // SAFETY: kernel-mode ZwCreateSection.
+            let st_sec_huge = unsafe {
+                zw::ZwCreateSection(
+                    &raw mut sec_h,
+                    0x000F_001F,
+                    core::ptr::null(),
+                    &raw const huge_sec_sz,
+                    PAGE_READWRITE,
+                    SEC_COMMIT,
+                    core::ptr::null_mut(),
+                )
+            };
+            if st_sec_huge != STATUS_COMMITMENT_LIMIT {
+                if st_sec_huge == STATUS_SUCCESS {
+                    let _ = zw::ZwClose(sec_h);
+                }
+                return Err("64 TiB SEC_COMMIT section did not fail with STATUS_COMMITMENT_LIMIT");
+            }
+
+            // 2b. M-02: 2 TiB reservation + O(1) query + sparse 1-page commit + release + PT prune.
+            let frames_pre_2tb = mm::free_frame_count();
+            let mut tb_base: *mut c_void = core::ptr::null_mut();
+            let mut tb_sz: usize = 2usize << 40; // 2 TiB
+            // SAFETY: kernel-mode ZwAllocateVirtualMemory.
+            if unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    cur,
+                    &raw mut tb_base,
+                    0,
+                    &raw mut tb_sz,
+                    MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            } != STATUS_SUCCESS
+            {
+                return Err("2 TiB MEM_RESERVE failed");
+            }
+            let mut mbi = MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+            let mut ret_len = 0usize;
+            // SAFETY: kernel-mode ZwQueryVirtualMemory.
+            let st_q2tb = unsafe {
+                zw::ZwQueryVirtualMemory(
+                    cur,
+                    tb_base,
+                    MEMORY_BASIC_INFORMATION_CLASS,
+                    mbi.as_mut_ptr().cast(),
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                    &raw mut ret_len,
+                )
+            };
+            if st_q2tb != STATUS_SUCCESS {
+                let mut fsz = 0usize;
+                // SAFETY: releasing `tb_base`.
+                let _ = unsafe {
+                    zw::ZwFreeVirtualMemory(cur, &raw mut tb_base, &raw mut fsz, MEM_RELEASE)
+                };
+                return Err("ZwQueryVirtualMemory on 2 TiB reservation failed");
+            }
+            // SAFETY: initialized by ZwQueryVirtualMemory.
+            let mbi = unsafe { mbi.assume_init() };
+            if mbi.State != MEM_RESERVE || mbi.RegionSize != (2u64 << 40) {
+                let mut fsz = 0usize;
+                // SAFETY: releasing `tb_base`.
+                let _ = unsafe {
+                    zw::ZwFreeVirtualMemory(cur, &raw mut tb_base, &raw mut fsz, MEM_RELEASE)
+                };
+                return Err("2 TiB reservation query returned wrong state/size");
+            }
+            let mut one_va = tb_base
+                .cast::<u8>()
+                .wrapping_add(1usize << 30)
+                .cast::<c_void>();
+            let mut one_sz = mm::PAGE_SIZE;
+            // SAFETY: committing 1 page inside 2 TiB VAD.
+            if unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    cur,
+                    &raw mut one_va,
+                    0,
+                    &raw mut one_sz,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            } != STATUS_SUCCESS
+            {
+                let mut fsz = 0usize;
+                // SAFETY: releasing `tb_base`.
+                let _ = unsafe {
+                    zw::ZwFreeVirtualMemory(cur, &raw mut tb_base, &raw mut fsz, MEM_RELEASE)
+                };
+                return Err("1-page commit inside 2 TiB VAD failed");
+            }
+            let val: u64 = 0xCAFE_BABE_1234_5678;
+            // SAFETY: `one_va` is committed RW; `mm::user::copy` fault-protects it.
+            if unsafe { mm::user::copy(one_va.cast(), (&raw const val).cast(), 8) }.is_err() {
+                let mut fsz = 0usize;
+                // SAFETY: releasing `tb_base`.
+                let _ = unsafe {
+                    zw::ZwFreeVirtualMemory(cur, &raw mut tb_base, &raw mut fsz, MEM_RELEASE)
+                };
+                return Err("faulting committed page inside 2 TiB VAD failed");
+            }
+            let mut fsz = 0usize;
+            // SAFETY: releasing entire 2 TiB VAD (must also prune intermediate page tables).
+            if unsafe { zw::ZwFreeVirtualMemory(cur, &raw mut tb_base, &raw mut fsz, MEM_RELEASE) }
+                != STATUS_SUCCESS
+            {
+                return Err("releasing 2 TiB VAD failed");
+            }
+            if mm::free_frame_count() != frames_pre_2tb {
+                return Err("2 TiB VAD release leaked data or intermediate page-table frames");
+            }
+
+            // 2c. M-07: KUSD maps only 4 KiB (`0x7FFE_0000..0x7FFE_1000`); +0x1000 raises AV.
+            let kusd_p0 = core::ptr::with_exposed_provenance::<c_void>(0x7FFE_0000);
+            let kusd_p1 = core::ptr::with_exposed_provenance::<c_void>(0x7FFE_1000);
+            let mut m0 = MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+            let mut m1 = MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+            // SAFETY: kernel-mode ZwQueryVirtualMemory.
+            let st_q0 = unsafe {
+                zw::ZwQueryVirtualMemory(
+                    cur,
+                    kusd_p0,
+                    MEMORY_BASIC_INFORMATION_CLASS,
+                    m0.as_mut_ptr().cast(),
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                    &raw mut ret_len,
+                )
+            };
+            // SAFETY: kernel-mode ZwQueryVirtualMemory.
+            let st_q1 = unsafe {
+                zw::ZwQueryVirtualMemory(
+                    cur,
+                    kusd_p1,
+                    MEMORY_BASIC_INFORMATION_CLASS,
+                    m1.as_mut_ptr().cast(),
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                    &raw mut ret_len,
+                )
+            };
+            if st_q0 != STATUS_SUCCESS || st_q1 != STATUS_SUCCESS {
+                return Err("ZwQueryVirtualMemory on KUSD window failed");
+            }
+            // SAFETY: both initialized above.
+            let (m0, m1) = unsafe { (m0.assume_init(), m1.assume_init()) };
+            if m0.State != MEM_COMMIT
+                || m0.RegionSize != mm::PAGE_SIZE as u64
+                || m0.Protect != PAGE_READONLY
+            {
+                return Err("KUSD page 0 query did not report 4 KiB COMMIT RO");
+            }
+            if m1.State != MEM_RESERVE
+                || m1.RegionSize != (60 * 1024)
+                || m1.Protect != 0
+                || m1.AllocationProtect != PAGE_NOACCESS
+            {
+                return Err("KUSD+0x1000 did not report 60 KiB RESERVE/NOACCESS");
+            }
+            let mut kusd_word = 0u64;
+            // SAFETY: `mm::user::copy` fault-protects the read; +0x1000 must AV.
+            if unsafe { mm::user::copy((&raw mut kusd_word).cast(), kusd_p1.cast(), 8) }.is_ok() {
+                return Err("reading KUSD+0x1000 succeeded instead of raising AV");
+            }
+
+            // 2d. M-03: VirtualLock working-set quota returns STATUS_WORKING_SET_QUOTA.
+            let mut ql_base: *mut c_void = core::ptr::null_mut();
+            let mut ql_sz: usize = 300 * mm::PAGE_SIZE;
+            // SAFETY: kernel-mode ZwAllocateVirtualMemory.
+            if unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    cur,
+                    &raw mut ql_base,
+                    0,
+                    &raw mut ql_sz,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            } != STATUS_SUCCESS
+            {
+                return Err("allocating 300 pages for VirtualLock quota test failed");
+            }
+            let mut lb = ql_base;
+            let mut ls = ql_sz;
+            // SAFETY: kernel-mode ZwLockVirtualMemory(MAP_PROCESS = 1).
+            let st_lock = unsafe { zw::ZwLockVirtualMemory(cur, &raw mut lb, &raw mut ls, 1) };
+            let mut fsz = 0usize;
+            // SAFETY: releasing `ql_base`.
+            let _ = unsafe {
+                zw::ZwFreeVirtualMemory(cur, &raw mut ql_base, &raw mut fsz, MEM_RELEASE)
+            };
+            if st_lock != STATUS_WORKING_SET_QUOTA {
+                return Err(
+                    "ZwLockVirtualMemory(300 pages) did not return STATUS_WORKING_SET_QUOTA",
+                );
+            }
+
+            // 2e. M-14: MEM_COMMIT rejected on non-SEC_RESERVE mapped view + section max-prot check.
+            let ro_sec_sz: i64 = mm::PAGE_SIZE as i64;
+            let mut ro_sec: *mut c_void = core::ptr::null_mut();
+            // SAFETY: kernel-mode ZwCreateSection(PAGE_READONLY | SEC_COMMIT).
+            if unsafe {
+                zw::ZwCreateSection(
+                    &raw mut ro_sec,
+                    0x000F_001F,
+                    core::ptr::null(),
+                    &raw const ro_sec_sz,
+                    PAGE_READONLY,
+                    SEC_COMMIT,
+                    core::ptr::null_mut(),
+                )
+            } != STATUS_SUCCESS
+            {
+                return Err("creating RO SEC_COMMIT section failed");
+            }
+            let mut ro_view: *mut c_void = core::ptr::null_mut();
+            let mut ro_vsz: usize = mm::PAGE_SIZE;
+            // SAFETY: mapping RO view.
+            let st_map = unsafe {
+                zw::ZwMapViewOfSection(
+                    ro_sec,
+                    cur,
+                    &raw mut ro_view,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut ro_vsz,
+                    VIEW_UNMAP,
+                    0,
+                    PAGE_READONLY,
+                )
+            };
+            if st_map != STATUS_SUCCESS {
+                let _ = zw::ZwClose(ro_sec);
+                return Err("mapping RO view failed");
+            }
+            let mut c_va = ro_view;
+            let mut c_sz = mm::PAGE_SIZE;
+            // SAFETY: MEM_COMMIT on SEC_COMMIT mapped view must fail.
+            let st_mc = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    cur,
+                    &raw mut c_va,
+                    0,
+                    &raw mut c_sz,
+                    MEM_COMMIT,
+                    PAGE_READONLY,
+                )
+            };
+            let mut p_va = ro_view;
+            let mut p_sz = mm::PAGE_SIZE;
+            let mut old_p = 0u32;
+            // SAFETY: upgrading RO section view to RW must fail with STATUS_SECTION_PROTECTION.
+            let st_prot = unsafe {
+                zw::ZwProtectVirtualMemory(
+                    cur,
+                    &raw mut p_va,
+                    &raw mut p_sz,
+                    PAGE_READWRITE,
+                    &raw mut old_p,
+                )
+            };
+            let _ = zw::ZwUnmapViewOfSection(cur, ro_view);
+            let _ = zw::ZwClose(ro_sec);
+            if st_mc != STATUS_CONFLICTING_ADDRESSES {
+                return Err("MEM_COMMIT on SEC_COMMIT mapped view did not fail");
+            }
+            if st_prot != STATUS_SECTION_PROTECTION {
+                return Err(
+                    "NtProtectVirtualMemory(RW) on RO section did not return STATUS_SECTION_PROTECTION",
+                );
+            }
+
+            // 2f. M-06: NtProtectVirtualMemory(RO) on a data-file view survives working-set trim.
+            let vol = super::super::nkfs::Volume::new()?;
+            let mut df_sec: *mut c_void = core::ptr::null_mut();
+            let df_sz: i64 = (4 * mm::PAGE_SIZE) as i64;
+            // SAFETY: `vol.file` is a live NkFs `FILE_OBJECT`.
+            let st_df = unsafe {
+                MmCreateSection(
+                    &raw mut df_sec,
+                    0x000F_001F,
+                    core::ptr::null(),
+                    &raw const df_sz,
+                    PAGE_READWRITE,
+                    SEC_COMMIT,
+                    core::ptr::null_mut(),
+                    vol.file,
+                )
+            };
+            if st_df != STATUS_SUCCESS || df_sec.is_null() {
+                return Err("MmCreateSection(NkFs) failed");
+            }
+            let df_res = (|| -> Result<(), &'static str> {
+                let mut df_view: *mut c_void = core::ptr::null_mut();
+                let mut df_vsz: usize = mm::PAGE_SIZE;
+                // SAFETY: mapping data-file view via `MmMapViewOfSection`.
+                if unsafe {
+                    mm::view::MmMapViewOfSection(
+                        df_sec,
+                        proc.cast(),
+                        &raw mut df_view,
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        &raw mut df_vsz,
+                        VIEW_UNMAP,
+                        0,
+                        PAGE_READWRITE,
+                    )
+                } != STATUS_SUCCESS
+                {
+                    return Err("MmMapViewOfSection(NkFs) failed");
+                }
+                let sentinel: u64 = 0x5452_494D_5052_4F54;
+                // SAFETY: `df_view` is mapped RW.
+                if unsafe { mm::user::copy(df_view.cast(), (&raw const sentinel).cast(), 8) }
+                    .is_err()
+                {
+                    let _ = zw::ZwUnmapViewOfSection(cur, df_view);
+                    return Err("initial RW write to data-file view failed");
+                }
+                let mut pb = df_view;
+                let mut ps = mm::PAGE_SIZE;
+                let mut op = 0u32;
+                // SAFETY: downgrade page to PAGE_READONLY.
+                if unsafe {
+                    zw::ZwProtectVirtualMemory(
+                        cur,
+                        &raw mut pb,
+                        &raw mut ps,
+                        PAGE_READONLY,
+                        &raw mut op,
+                    )
+                } != STATUS_SUCCESS
+                {
+                    let _ = zw::ZwUnmapViewOfSection(cur, df_view);
+                    return Err("ZwProtectVirtualMemory(RO) on data-file view failed");
+                }
+                // Force working-set trim to demote the resident PTE back to `Prototype`.
+                let _ = mm::trim::trim_pass(64, true);
+                let bad: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+                // SAFETY: `mm::user::copy` fault-protects the write; must AV after trim!
+                if unsafe { mm::user::copy(df_view.cast(), (&raw const bad).cast(), 8) }.is_ok() {
+                    let _ = zw::ZwUnmapViewOfSection(cur, df_view);
+                    return Err(
+                        "write to RO data-file view SUCCEEDED after trim (M-06 regression)",
+                    );
+                }
+                let mut got = 0u64;
+                // SAFETY: reading the RO page after trim must still return `sentinel`.
+                if unsafe { mm::user::copy((&raw mut got).cast(), df_view.cast(), 8) }.is_err()
+                    || got != sentinel
+                {
+                    let _ = zw::ZwUnmapViewOfSection(cur, df_view);
+                    return Err("read from RO data-file view after trim mismatched sentinel");
+                }
+                let _ = zw::ZwUnmapViewOfSection(cur, df_view);
+                Ok(())
+            })();
+            // SAFETY: owned section reference from `MmCreateSection`.
+            unsafe { object::dereference(df_sec.cast()) };
+            mm::writer::flush_all();
+            let _ = mm::flush::purge_section(vol.sop(), None, false);
+            drop(vol);
+            df_res?;
+
+            // 2g. M-04: Allocate & fault 64 private pages, then verify exit-time teardown
+            // frees them immediately while `proc_ref` is still held!
+            let mut priv_base: *mut c_void = core::ptr::null_mut();
+            let mut priv_sz: usize = 64 * mm::PAGE_SIZE;
+            // SAFETY: kernel-mode ZwAllocateVirtualMemory.
+            if unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    cur,
+                    &raw mut priv_base,
+                    0,
+                    &raw mut priv_sz,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            } != STATUS_SUCCESS
+            {
+                return Err("allocating 64 private pages for M-04 test failed");
+            }
+            for i in 0..64usize {
+                let p = priv_base.cast::<u8>().wrapping_add(i * mm::PAGE_SIZE);
+                let v = (i as u64) + 1;
+                // SAFETY: `p` is committed RW.
+                if unsafe { mm::user::copy(p, (&raw const v).cast(), 8) }.is_err() {
+                    return Err("faulting 64 private pages for M-04 test failed");
+                }
+            }
+            Ok(())
+        })();
+
+        // SAFETY: matching attach above.
+        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        vm_res?;
+
+        // Process still holds 64 private pages + intermediate page tables.
+        let frames_before_exit = mm::free_frame_count();
+        // SAFETY: `proc_ref` keeps `proc` alive while simulating process termination.
+        unsafe { crate::ps::user::mark_process_terminated(proc, STATUS_SUCCESS) };
+        let frames_after_exit = mm::free_frame_count();
+        if frames_after_exit < frames_before_exit + 64 {
+            drop(proc_ref);
+            return Err(
+                "exit-time teardown did not immediately free private frames while handle held",
+            );
+        }
+        // Further VM allocation against the terminated process must fail with
+        // `STATUS_PROCESS_IS_TERMINATING`.
+        // SAFETY: `proc` is live while `proc_ref` is held.
+        unsafe { process::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
+        let mut after_base: *mut c_void = core::ptr::null_mut();
+        let mut after_sz: usize = mm::PAGE_SIZE;
+        // SAFETY: kernel-mode ZwAllocateVirtualMemory against torn-down address space.
+        let st_after = unsafe {
+            zw::ZwAllocateVirtualMemory(
+                cur,
+                &raw mut after_base,
+                0,
+                &raw mut after_sz,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        // SAFETY: matching attach above.
+        unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
+        drop(proc_ref);
+        if st_after != STATUS_PROCESS_IS_TERMINATING {
+            return Err(
+                "VM allocation on terminated process did not return STATUS_PROCESS_IS_TERMINATING",
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -2706,6 +3237,15 @@ fn run(r: &mut Report, _info: &BootInfo) {
             ),
         ),
         Err(why) => r.fail("user.callback", format_args!("{why}")),
+    }
+    match x64::run_mm_hardening() {
+        Ok(()) => r.ok_with(
+            "user.mm-hardening",
+            format_args!(
+                "commit limit, 2 TiB lazy/prune, exit teardown, KUSD 4K, VirtualLock quota, trim prot, M-14/M-16"
+            ),
+        ),
+        Err(why) => r.fail("user.mm-hardening", format_args!("{why}")),
     }
 }
 

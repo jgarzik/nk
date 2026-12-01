@@ -65,6 +65,9 @@ pub struct Vad {
     pub committed_pages: u64,
     /// Whether this private VAD was reserved with `MEM_WRITE_WATCH`.
     pub write_watch: bool,
+    /// True when untouched (`0`) leaf PTEs inside this VAD are lazily committed
+    /// (demand-zero with `protect` for `Private`, or default prototype for `Mapped`).
+    pub default_committed: bool,
 }
 
 /// A range pinned in a user address space via `MmSecureVirtualMemory`.
@@ -387,6 +390,7 @@ mod tests {
             kind: VadKind::Private,
             committed_pages: 0,
             write_watch: false,
+            default_committed: false,
         }
     }
 

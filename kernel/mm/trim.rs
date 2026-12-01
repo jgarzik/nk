@@ -91,6 +91,9 @@ pub fn trimmed_pages() -> u64 {
 fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (usize, bool) {
     let arch_pt = arch::pt_arch();
     let inner = space.lock();
+    if inner.torn_down {
+        return (0, false);
+    }
     let mut trimmed = 0usize;
     let mut dirtied_any = false;
     let mut flush_lo = u64::MAX;
@@ -148,51 +151,65 @@ fn trim_space(space: &AddressSpace, target_pages: usize, force_hot: bool) -> (us
             continue;
         }
 
-        let mut va = vad.start;
-        while va < vad.end && trimmed < target_pages {
-            let pte = space.read_pte(va);
-            if pte != 0 && arch_pt.present(pte) {
-                if !force_hot && try_age_pte(space, va, pte) {
-                    // Two-hand clock aging: atomically cleared Accessed bit.
-                    flush_lo = flush_lo.min(va);
-                    flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
-                } else {
-                    let pa = arch_pt.addr(pte);
-                    // Only demote unpinned, unlocked shared prototype frames (leave
-                    // MDL-pinned, NtLockVirtualMemory-locked, and private CoW frames resident).
-                    if !inner.is_page_locked(va)
-                        && !pfn::is_pinned(pa / PAGE_SIZE as u64)
-                        && view::is_shared_frame(*vad, va, pa)
-                    {
-                        let proto = UserSwPte::Prototype { proto_va: 0 }.encode();
-                        if let Some(old) = space.exchange_existing_pte(va, proto) {
-                            let dirty = share_write && arch_pt.dirty(old);
-                            let old_pa = arch_pt.addr(old);
-                            flush_lo = flush_lo.min(va);
-                            flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
-                            batch[batch_len] = EvictEntry {
-                                ca,
-                                file_offset: offset + (va - vad.start),
-                                pa: old_pa,
-                                dirty,
-                            };
-                            batch_len += 1;
-                            trimmed += 1;
-                            if batch_len == batch.len() {
-                                flush_batch(
-                                    &batch,
-                                    &mut batch_len,
-                                    &mut flush_lo,
-                                    &mut flush_hi,
-                                    &mut dirtied_any,
-                                );
-                            }
-                        }
-                    }
+        let vad_copy = *vad;
+        space.walk_ptes(vad_copy.start, vad_copy.end, |va, slot| {
+            if trimmed >= target_pages {
+                return false;
+            }
+            let pte = slot.load(Ordering::Relaxed);
+            if !arch_pt.present(pte) {
+                return true;
+            }
+            if !force_hot && try_age_pte(space, va, pte) {
+                // Two-hand clock aging: atomically cleared Accessed bit.
+                flush_lo = flush_lo.min(va);
+                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                return true;
+            }
+            let pa = arch_pt.addr(pte);
+            // Only demote unpinned, unlocked shared prototype frames (leave
+            // MDL-pinned, NtLockVirtualMemory-locked, and private CoW frames resident).
+            if !inner.is_page_locked(va)
+                && !pfn::is_pinned(pa / PAGE_SIZE as u64)
+                && view::is_shared_frame(vad_copy, va, pa)
+            {
+                // Preserve per-page protection in `UserSwPte::Prototype` (`M-06`)
+                // so `NtProtectVirtualMemory` restrictions survive working-set trim.
+                let mm_prot = user_hw_to_mm(
+                    arch_pt.logical_writable(pte),
+                    arch_pt.executable(pte),
+                    (pte & arch_pt.cow_bit()) != 0,
+                );
+                let proto = UserSwPte::Prototype {
+                    proto_va: 0,
+                    mm_prot,
+                }
+                .encode();
+                let old = slot.swap(proto, Ordering::AcqRel);
+                let dirty = share_write && arch_pt.dirty(old);
+                let old_pa = arch_pt.addr(old);
+                flush_lo = flush_lo.min(va);
+                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                batch[batch_len] = EvictEntry {
+                    ca,
+                    file_offset: offset + (va - vad_copy.start),
+                    pa: old_pa,
+                    dirty,
+                };
+                batch_len += 1;
+                trimmed += 1;
+                if batch_len == batch.len() {
+                    flush_batch(
+                        &batch,
+                        &mut batch_len,
+                        &mut flush_lo,
+                        &mut flush_hi,
+                        &mut dirtied_any,
+                    );
                 }
             }
-            va += PAGE_SIZE as u64;
-        }
+            trimmed < target_pages
+        });
     }
     flush_batch(
         &batch,
@@ -255,6 +272,9 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
         // Phase 1: gather candidates under `space.lock()`.
         {
             let mut inner = space.lock();
+            if inner.torn_down {
+                break;
+            }
             let mut flush_lo = u64::MAX;
             let mut flush_hi = 0u64;
             let mut dirty_ww = [(0u64, 0u64); pagefile::SWAP_WRITE_CLUSTER];
@@ -267,10 +287,17 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
                 if !matches!(vad.kind, VadKind::Private) || vad.end <= cursor_va {
                     continue;
                 }
-                let mut va = vad.start.max(cursor_va);
-                while va < vad.end && ncands < want {
-                    let pte = space.read_pte(va);
-                    if pte != 0 && arch_pt.present(pte) && !inner.is_page_locked(va) {
+                let scan_start = vad.start.max(cursor_va);
+                let vad_start = vad.start;
+                let vad_ww = vad.write_watch;
+                let vad_end = vad.end;
+                space.walk_ptes(scan_start, vad_end, |va, slot| {
+                    if ncands >= want {
+                        return false;
+                    }
+                    cursor_va = va + PAGE_SIZE as u64;
+                    let pte = slot.load(Ordering::Relaxed);
+                    if arch_pt.present(pte) && !inner.is_page_locked(va) {
                         if !force_hot && try_age_pte(space, va, pte) {
                             flush_lo = flush_lo.min(va);
                             flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
@@ -284,29 +311,28 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
                                     (pte & arch_pt.cow_bit()) != 0,
                                 );
                                 let trans_raw = UserSwPte::Transition { pfn, mm_prot }.encode();
-                                if let Some(old) = space.exchange_existing_pte(va, trans_raw) {
-                                    if vad.write_watch && arch_pt.dirty(old) {
-                                        dirty_ww[n_dirty_ww] = (vad.start, va);
-                                        n_dirty_ww += 1;
-                                    }
-                                    flush_lo = flush_lo.min(va);
-                                    flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
-                                    cands[ncands] = SwapCandidate {
-                                        va,
-                                        pfn,
-                                        mm_prot,
-                                        trans_raw,
-                                        slot: None,
-                                    };
-                                    ncands += 1;
-                                } else {
-                                    pfn::unpin_frame(pfn);
+                                let old = slot.swap(trans_raw, Ordering::AcqRel);
+                                if vad_ww && arch_pt.dirty(old) {
+                                    dirty_ww[n_dirty_ww] = (vad_start, va);
+                                    n_dirty_ww += 1;
                                 }
+                                flush_lo = flush_lo.min(va);
+                                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                                cands[ncands] = SwapCandidate {
+                                    va,
+                                    pfn,
+                                    mm_prot,
+                                    trans_raw,
+                                    slot: None,
+                                };
+                                ncands += 1;
                             }
                         }
                     }
-                    va += PAGE_SIZE as u64;
-                    cursor_va = va;
+                    ncands < want
+                });
+                if ncands < want {
+                    cursor_va = cursor_va.max(vad_end);
                 }
             }
             for &(vad_start, va) in &dirty_ww[..n_dirty_ww] {

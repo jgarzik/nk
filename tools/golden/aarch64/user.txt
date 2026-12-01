@@ -3,3 +3,4 @@ user.vm ok
 user.section ok
 user.session skip
 user.callback ok
+user.mm-hardening ok

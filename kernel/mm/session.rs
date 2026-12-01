@@ -503,7 +503,7 @@ pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usi
 struct SystemView {
     base: u64,
     pages: usize,
-    _section: ObRef,
+    section: ObRef,
 }
 
 // SAFETY: `ObRef` holds a counted reference to a thread-safe kernel section
@@ -512,6 +512,34 @@ unsafe impl Send for SystemView {}
 
 static SYSTEM_VIEWS: PushLock<Vec<SystemView>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::SessionViews, Vec::new());
+static SYSTEM_VIEW_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Fast lock-free check whether any global system-space views are mapped.
+#[inline]
+pub fn has_system_views() -> bool {
+    SYSTEM_VIEW_COUNT.load(Ordering::Acquire) != 0
+}
+
+/// Resolve a kernel-mode demand fault inside a `SEC_RESERVE` system-space view
+/// (`MmMapViewInSystemSpace`) once the backing section page has been committed.
+pub fn fault_system_view(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
+    if user_mode || !has_system_views() {
+        return None;
+    }
+    let page_va = va & !(PAGE_SIZE as u64 - 1);
+    let views = SYSTEM_VIEWS.lock();
+    let entry = views
+        .iter()
+        .find(|v| page_va >= v.base && page_va < v.base + (v.pages * PAGE_SIZE) as u64)?;
+    let page_idx = (page_va - entry.base) / PAGE_SIZE as u64;
+    // SAFETY: `entry.section` pins the section object.
+    let pa = unsafe { view::section_committed_frame(entry.section.body(), page_idx) }?;
+    if map::map(page_va, pa, 1, Prot::RW).is_err() {
+        return Some(Err(STATUS_INSUFFICIENT_RESOURCES));
+    }
+    arch::flush_tlb_page(page_va);
+    Some(Ok(()))
+}
 
 #[cfg(feature = "selftest")]
 /// Pool `(blocks, bytes)` kept by the system-view table itself.
@@ -525,7 +553,9 @@ pub fn system_views_storage() -> (usize, usize) {
 }
 
 /// [`MmMapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapviewinsystemspace):
-/// map a section object into global kernel system space.
+/// map a section object into global kernel system space. Honors `SEC_RESERVE`
+/// sections by mapping only already-committed pages upfront and resolving later
+/// committed pages on demand (`M-16`).
 ///
 /// # Safety
 /// `section` is a live `SECTION_TYPE` object; `mapped_base` and `view_size`
@@ -539,7 +569,7 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    let Some((max_size, _)) = (unsafe { view::section_info(section.cast()) }) else {
+    let Some((max_size, initial_commit)) = (unsafe { view::section_info(section.cast()) }) else {
         return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: per the contract.
@@ -568,19 +598,28 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     for i in 0..pages {
-        // SAFETY: `held_section` pins the section object.
-        let pa = match unsafe { view::section_ensure_frame(held_section.body(), i as u64) } {
-            Ok(pa) => pa,
-            Err(st) => {
-                // SAFETY: freshly allocated VA range not yet published.
-                unsafe {
-                    map::unmap(base, i);
-                    map::free_va(base, pages);
+        let pa_opt = if initial_commit {
+            // SAFETY: `held_section` pins the section object.
+            match unsafe { view::section_ensure_frame(held_section.body(), i as u64) } {
+                Ok(pa) => Some(pa),
+                Err(st) => {
+                    // SAFETY: freshly allocated VA range not yet published.
+                    unsafe {
+                        map::unmap(base, i);
+                        map::free_va(base, pages);
+                    }
+                    return st;
                 }
-                return st;
             }
+        } else {
+            // `SEC_RESERVE`: map only pages already committed; leave the rest
+            // unmapped for demand resolution (`fault_system_view`).
+            // SAFETY: `held_section` pins the section object.
+            unsafe { view::section_committed_frame(held_section.body(), i as u64) }
         };
-        if map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err() {
+        if let Some(pa) = pa_opt
+            && map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err()
+        {
             // SAFETY: freshly allocated VA range not yet published.
             unsafe {
                 map::unmap(base, i);
@@ -589,11 +628,24 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
-    SYSTEM_VIEWS.lock().push(SystemView {
-        base,
-        pages,
-        _section: held_section,
-    });
+    {
+        let mut views = SYSTEM_VIEWS.lock();
+        if views.try_reserve(1).is_err() {
+            drop(views);
+            // SAFETY: freshly allocated VA range not yet published.
+            unsafe {
+                map::unmap(base, pages);
+                map::free_va(base, pages);
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        views.push(SystemView {
+            base,
+            pages,
+            section: held_section,
+        });
+        SYSTEM_VIEW_COUNT.store(views.len(), Ordering::Release);
+    }
     // SAFETY: per the contract.
     unsafe {
         mapped_base.write(base as *mut c_void);
@@ -634,7 +686,9 @@ pub extern "C" fn MmUnmapViewInSystemSpace(mapped_base: *mut c_void) -> NTSTATUS
         let Some(pos) = views.iter().position(|v| v.base == base) else {
             return STATUS_NOT_MAPPED_VIEW;
         };
-        views.swap_remove(pos)
+        let entry = views.swap_remove(pos);
+        SYSTEM_VIEW_COUNT.store(views.len(), Ordering::Release);
+        entry
     };
     // SAFETY: `removed` owned `[base, base + pages * PAGE_SIZE)`.
     unsafe {

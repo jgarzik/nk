@@ -860,19 +860,27 @@ pub fn reap() {
     }
 }
 
-/// Take a standby page from its file for the allocator: the oldest.
-/// False if standby is empty.
-pub fn reclaim(g: &mut Guard) -> bool {
+/// Pop the oldest standby page from its file, restore its prototype PTE, and
+/// return its PFN directly (leaving its bitmap bit allocated) so single-frame
+/// allocation (`pfn::take(1)`) finishes in O(1) without re-scanning the bitmap.
+pub fn reclaim_one(g: &mut Guard) -> Option<u64> {
     let f = pfn::frames(g);
-    let Some((frame, pte, original)) = f.db.reclaim() else {
-        return false;
-    };
-    pfn::give_back_released(g, frame);
+    let (frame, pte, original) = f.db.reclaim()?;
     let (ss, index) = locate_proto(original, pte);
     // SAFETY: a page in memory keeps its subsection alive.
     let ss = unsafe { &*ss };
     ss.protos[index].store(original, Ordering::Relaxed);
     page_left(g, ss);
+    Some(frame)
+}
+
+/// Take a standby page from its file for the allocator: the oldest.
+/// False if standby is empty.
+pub fn reclaim(g: &mut Guard) -> bool {
+    let Some(frame) = reclaim_one(g) else {
+        return false;
+    };
+    pfn::give_back_released(g, frame);
     true
 }
 

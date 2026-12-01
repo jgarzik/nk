@@ -905,11 +905,26 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
     if !first_to_terminate {
         return;
     }
-    // Terminate sibling threads before closing the process handle table.
+    // Terminate sibling threads before closing handles and tearing down user
+    // virtual mappings (`MmCleanProcessAddressSpace`, `M-04`).
     // SAFETY: per the contract.
     unsafe {
         terminate_other_threads(proc_ptr, exit_status);
         crate::ob::handle::close_all_handles(proc_ptr);
+        super::win32::on_process_exit(proc_ptr);
+        if let Some(space) = super::process::address_space(proc_ptr) {
+            space.clean_user_mappings();
+        }
+        // Release `EPROCESS.SectionObject` at exit time so the executable image
+        // file is unpinned immediately even while a parent still holds a handle
+        // to the terminated process (`M-04`).
+        let sec_slot = proc_ptr
+            .add(proc_layout::SECTION_OBJECT)
+            .cast::<core::sync::atomic::AtomicPtr<u8>>();
+        let sec = (*sec_slot).swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !sec.is_null() {
+            object::dereference(sec);
+        }
         let pid = proc_ptr
             .add(proc_layout::UNIQUE_PROCESS_ID)
             .cast::<u64>()

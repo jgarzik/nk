@@ -203,56 +203,67 @@ fn map_entries(_: &Guard, ss: *mut Subsection, va: u64, pages: usize) {
 /// `front_of_list`, to be reused first) or modified.
 pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
     let va = slot.0 as u64;
-    let mut g = pfn::lock();
-    let ss = OWNER[slot_index(va)].swap(core::ptr::null_mut(), Ordering::AcqRel);
-    // SAFETY: a mapped view keeps its subsection; null is a slot never
-    // mapped, a caller's bug.
-    let Some(ss) = (unsafe { ss.as_ref() }) else {
-        crate::kd::bugcheck(format_args!(
-            "mm: unmapping system-cache slot {va:#x}, which maps nothing"
-        ));
-    };
-    // SAFETY: a subsection's control area outlives it.
-    let ca = unsafe { &*ss.ca };
-    if !core::ptr::eq(ca, s.ca()) {
-        crate::kd::bugcheck(format_args!("mm: slot {va:#x} maps another section"));
-    }
     let mut old = [0u64; SUBSECTION_PAGES];
-    for (i, slot_entry) in old.iter_mut().enumerate() {
-        *slot_entry = entry(va + (i * PAGE_SIZE) as u64).swap(0, Ordering::AcqRel);
-    }
+    let (ss_ptr, ca_ptr) = {
+        let _g = pfn::lock();
+        let ss = OWNER[slot_index(va)].swap(core::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: a mapped view keeps its subsection; null is a slot never
+        // mapped, a caller's bug.
+        let Some(ss_ref) = (unsafe { ss.as_ref() }) else {
+            crate::kd::bugcheck(format_args!(
+                "mm: unmapping system-cache slot {va:#x}, which maps nothing"
+            ));
+        };
+        let ca = ss_ref.ca;
+        if !core::ptr::eq(ca, s.ca()) {
+            crate::kd::bugcheck(format_args!("mm: slot {va:#x} maps another section"));
+        }
+        for (i, slot_entry) in old.iter_mut().enumerate() {
+            *slot_entry = entry(va + (i * PAGE_SIZE) as u64).swap(0, Ordering::AcqRel);
+        }
+        (ss, ca)
+    };
+    // Perform cross-CPU TLB shootdown outside `pfn::lock()` (`M-13`).
+    // `ss.views`, `ca.mapped_views`, and each present frame's `share_count`
+    // remain elevated until the second lock acquisition below, pinning them.
     arch::flush_tlb_range(va, SUBSECTION_PAGES);
     let a = arch::pt_arch();
-    let no_write = ca.no_write();
     let mut dirty = 0;
-    for (i, &e) in old.iter().enumerate() {
-        if !a.present(e) {
-            continue;
-        }
-        let frame = a.addr(e) / PAGE_SIZE as u64;
-        let db = &mut pfn::frames(&mut g).db;
-        if a.dirty(e) {
-            db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
-            dirty += 1;
-        }
-        match db.unshare(frame, no_write, front_of_list) {
-            Ok(nk_mm::pfn::Unshared::Transition | nk_mm::pfn::Unshared::Listed(_)) => {
-                ss.protos[i].store(Proto::Transition(frame).encode(), Ordering::Relaxed);
+    {
+        let mut g = pfn::lock();
+        // SAFETY: `ss_ptr` and `ca_ptr` remain pinned by `ss.views`/`ca.mapped_views`.
+        let ss = unsafe { &*ss_ptr };
+        // SAFETY: as above.
+        let ca = unsafe { &*ca_ptr };
+        let no_write = ca.no_write();
+        for (i, &e) in old.iter().enumerate() {
+            if !a.present(e) {
+                continue;
             }
-            Ok(nk_mm::pfn::Unshared::StillMapped) => {}
-            Err(e) => crate::kd::bugcheck(format_args!("mm: unmapping a view: {}", e.0)),
+            let frame = a.addr(e) / PAGE_SIZE as u64;
+            let db = &mut pfn::frames(&mut g).db;
+            if a.dirty(e) {
+                db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                dirty += 1;
+            }
+            match db.unshare(frame, no_write, front_of_list) {
+                Ok(nk_mm::pfn::Unshared::Transition | nk_mm::pfn::Unshared::Listed(_)) => {
+                    ss.protos[i].store(Proto::Transition(frame).encode(), Ordering::Relaxed);
+                }
+                Ok(nk_mm::pfn::Unshared::StillMapped) => {}
+                Err(e) => crate::kd::bugcheck(format_args!("mm: unmapping a view: {}", e.0)),
+            }
         }
+        ss.views.set(ss.views.get() - 1);
+        ss.view_va.set(0);
+        ca.mapped_views.set(ca.mapped_views.get() - 1);
+        ca.cache_views.set(ca.cache_views.get() - 1);
+        section::unused_subsection(&g, ss);
+        section::check(&g, ca);
     }
-    ss.views.set(ss.views.get() - 1);
-    ss.view_va.set(0);
-    ca.mapped_views.set(ca.mapped_views.get() - 1);
-    ca.cache_views.set(ca.cache_views.get() - 1);
-    section::unused_subsection(&g, ss);
-    section::check(&g, ca);
-    drop(g);
     section::reap();
     section::trace(format_args!(
-        "unmap view {va:#x} of {ca:p}, {dirty} pages dirty"
+        "unmap view {va:#x} of {ca_ptr:p}, {dirty} pages dirty"
     ));
 }
 

@@ -1,9 +1,9 @@
 //! Physical frame allocator: one bit per 4 KiB frame.
 //!
-//! First-fit over a bitmap, with contiguous runs for the callers that need
-//! them (page tables need one frame; driver images and pool arenas need
-//! many). Simple and auditable beats fast here: the allocator is not on
-//! any hot path yet.
+//! Next-fit over a bitmap with a cursor (`next_hint`) and word-level
+//! `trailing_ones` scanning for single-frame allocations, plus contiguous
+//! runs for callers that need them (page tables need one frame; driver
+//! images and pool arenas need many).
 
 use crate::PAGE_SIZE;
 
@@ -12,6 +12,8 @@ pub struct FrameBitmap<'a> {
     bits: &'a mut [u64],
     nframes: u64,
     free: u64,
+    /// Next-fit scan cursor (in frames) to avoid O(n) rescan from frame 0.
+    next_hint: u64,
 }
 
 impl<'a> FrameBitmap<'a> {
@@ -29,6 +31,7 @@ impl<'a> FrameBitmap<'a> {
             bits,
             nframes,
             free: 0,
+            next_hint: 0,
         }
     }
 
@@ -76,27 +79,67 @@ impl<'a> FrameBitmap<'a> {
         }
     }
 
-    /// Allocate `count` contiguous frames. Returns the first frame number.
+    /// Allocate `count` contiguous frames using next-fit from `next_hint`.
+    /// Returns the first frame number.
     pub fn alloc(&mut self, count: u64) -> Option<u64> {
-        if count == 0 || count > self.free {
+        if count == 0 || count > self.free || self.nframes == 0 {
             return None;
         }
-        let mut start = 0;
-        while start + count <= self.nframes {
-            // Skip whole words that are entirely in use.
-            if start % 64 == 0 && self.bits[(start / 64) as usize] == u64::MAX {
-                start += 64;
-                continue;
-            }
-            match (start..start + count).find(|&p| self.used(p)) {
-                Some(busy) => start = busy + 1,
-                None => {
-                    self.reserve(start, count);
-                    return Some(start);
+        let hint = self.next_hint % self.nframes;
+        if count == 1 {
+            let nwords = Self::words_for(self.nframes);
+            let start_word = (hint / 64) as usize;
+            let start_bit = (hint % 64) as u32;
+            // First word, masking bits below `start_bit` as used.
+            let first_masked = self.bits[start_word] | ((1u64 << start_bit) - 1);
+            if first_masked != u64::MAX {
+                let pfn = (start_word as u64) * 64 + u64::from(first_masked.trailing_ones());
+                if pfn < self.nframes {
+                    self.reserve(pfn, 1);
+                    self.next_hint = (pfn + 1) % self.nframes;
+                    return Some(pfn);
                 }
             }
+            for step in 1..=nwords {
+                let w = (start_word + step) % nwords;
+                let word = self.bits[w];
+                if word != u64::MAX {
+                    let pfn = (w as u64) * 64 + u64::from(word.trailing_ones());
+                    if pfn < self.nframes {
+                        self.reserve(pfn, 1);
+                        self.next_hint = (pfn + 1) % self.nframes;
+                        return Some(pfn);
+                    }
+                }
+            }
+            return None;
         }
-        None
+        // Contiguous multi-frame next-fit: scan `[hint, nframes)` then wrap to `[0, limit)`.
+        let scan = |this: &Self, from: u64, limit: u64| -> Option<u64> {
+            let mut start = from;
+            while start + count <= limit {
+                if start % 64 == 0 && this.bits[(start / 64) as usize] == u64::MAX {
+                    start += 64;
+                    continue;
+                }
+                match (start..start + count).find(|&p| this.used(p)) {
+                    Some(busy) => start = busy + 1,
+                    None => return Some(start),
+                }
+            }
+            None
+        };
+        let found = scan(self, hint, self.nframes).or_else(|| {
+            if hint > 0 {
+                let wrap_limit = hint.saturating_add(count - 1).min(self.nframes);
+                scan(self, 0, wrap_limit)
+            } else {
+                None
+            }
+        })?;
+        self.reserve(found, count);
+        self.next_hint = (found + count) % self.nframes;
+        Some(found)
     }
 
     /// Return frames from [`alloc`](Self::alloc). Returns false, changing
@@ -556,16 +599,21 @@ mod tests {
     }
 
     #[test]
-    fn contiguous_first_fit() {
+    fn contiguous_next_fit() {
         let mut bits = [0u64; 4];
         let mut f = FrameBitmap::new(&mut bits, 256);
         f.release(8, 4); // a hole too small for 8
         f.release(100, 32);
         assert_eq!(f.alloc(8), Some(100));
-        assert_eq!(f.alloc(4), Some(8));
-        assert_eq!(f.alloc(1), Some(108));
+        // Next-fit continues from cursor 108 rather than rescanning from 0.
+        assert_eq!(f.alloc(4), Some(108));
+        assert_eq!(f.alloc(1), Some(112));
+        // A run too large for the remainder of 113..132 wraps and fails.
         assert_eq!(f.alloc(64), None, "no run that long");
-        assert_eq!(f.free_frames(), 23);
+        // Exhausting the tail wraps back to the earlier hole at 8..12.
+        assert_eq!(f.alloc(19), Some(113));
+        assert_eq!(f.alloc(4), Some(8));
+        assert_eq!(f.free_frames(), 0);
         assert_eq!(f.alloc(0), None);
     }
 
