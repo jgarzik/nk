@@ -8,18 +8,19 @@
 //! same ground from the outside once they are listed.
 
 use crate::ex::work;
-use crate::io::file::{self, IoResult};
-use crate::io::{device, irp};
-use crate::ke::{dpc, time, timer, wait};
+use crate::io::file::{self, IoResult, OpenRequest};
+use crate::io::{device, irp, zwfile};
+use crate::ke::{dpc, thread, time, timer, wait};
 use crate::mm::pool;
+use crate::ob;
 use crate::test::{Group, Report, Slot};
 use core::ffi::c_void;
 use core::fmt::Display;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::ex::WORK_QUEUE_ITEM;
 use nk_ntabi::io::*;
-use nk_ntabi::ke::{KDPC, KTIMER};
+use nk_ntabi::ke::{KDPC, KEVENT, KTIMER};
 use nk_ntabi::status::*;
 
 pub static GROUP: Group = Group {
@@ -30,6 +31,9 @@ pub static GROUP: Group = Group {
         "io.pend-inline",
         "io.cancel",
         "io.cancel-race",
+        "io.cancel-async-exit",
+        "io.cancel-sync-io",
+        "io.file-lock-contention",
     ],
     run,
     manual: false,
@@ -388,6 +392,305 @@ fn counted<N: Display>(r: &mut Report, name: &str, what: &str, result: Result<N,
     }
 }
 
+/// IO-2: An async IRP issued by a thread that exits without cancelling must be
+/// cancelled automatically by `cancel_thread_irps` via the thread's intrusive
+/// `irp_list`.
+fn cancel_async_on_exit(_opened: u64) -> Result<u32, &'static str> {
+    struct Ctx {
+        handle: u64,
+        iosb: IO_STATUS_BLOCK,
+        done: KEVENT,
+        dispatch_status: AtomicI32,
+        worker_exiting: AtomicBool,
+    }
+    fn worker(arg: usize) {
+        let ctx = arg as *mut Ctx;
+        // SAFETY: `ctx` lives on the parent stack until `done` signals and
+        // `thread::settle` confirms this thread exited.
+        unsafe {
+            let st = match file::control_async(
+                (*ctx).handle,
+                IRP_MJ_DEVICE_CONTROL,
+                code(HOLD),
+                None,
+                0,
+                0,
+                &raw mut (*ctx).iosb,
+                file::Buffer::NONE,
+                file::Buffer::NONE,
+                KERNEL_MODE,
+            ) {
+                Ok(s) | Err(s) => s,
+            };
+            (*ctx).dispatch_status.store(st, Ordering::Release);
+            (*ctx).worker_exiting.store(true, Ordering::Release);
+            // Exit immediately with the async IRP still pending!
+        }
+    }
+
+    let req = OpenRequest {
+        create_options: 0, // asynchronous file (no FO_SYNCHRONOUS_IO)
+        ..OpenRequest::new("\\Device\\NkPend")
+    };
+    let (async_handle, _) = file::open(&req).map_err(|_| "could not open async handle")?;
+    let mut ctx = Ctx {
+        handle: async_handle,
+        iosb: IO_STATUS_BLOCK {
+            Status: STATUS_PENDING,
+            Information: 0,
+        },
+        // SAFETY: zeroed KEVENT initialized immediately below.
+        done: unsafe { core::mem::zeroed() },
+        dispatch_status: AtomicI32::new(-1),
+        worker_exiting: AtomicBool::new(false),
+    };
+    // SAFETY: local KEVENT.
+    unsafe { wait::KeInitializeEvent(&raw mut ctx.done, 0, 0) };
+    let before_threads = thread::count();
+    let cancelled_before = CANCELLED.load(Ordering::Acquire);
+    let spawn = thread::create(
+        worker,
+        (&raw mut ctx).addr(),
+        thread::NORMAL_PRIORITY,
+        thread::ANYWHERE,
+    );
+    if spawn.is_err() {
+        let _ = file::close(async_handle);
+        return Err("could not spawn async-exit worker");
+    }
+    thread::settle(before_threads);
+    // Wait briefly for deferred APC/worker completion after thread exit cancel.
+    for _ in 0..200 {
+        if CANCELLED.load(Ordering::Acquire) > cancelled_before && ctx.iosb.Status != STATUS_PENDING
+        {
+            break;
+        }
+        // SAFETY: relative 1 ms delay at PASSIVE_LEVEL.
+        unsafe { wait::wait(None, Some(-10_000)) };
+    }
+    let _ = file::close(async_handle);
+    if ctx.dispatch_status.load(Ordering::Acquire) != STATUS_PENDING {
+        return Err("async HOLD did not pend");
+    }
+    if CANCELLED.load(Ordering::Acquire) <= cancelled_before || ctx.iosb.Status != STATUS_CANCELLED
+    {
+        return Err("pending async IRP was not cancelled when its issuing thread exited");
+    }
+    Ok(1)
+}
+
+/// IO-3: `NtCancelSynchronousIoFile` cancels a synchronous IRP pending on a
+/// target thread and wakes the blocked thread with `STATUS_CANCELLED`.
+fn cancel_sync_io(opened: u64) -> Result<u32, &'static str> {
+    struct SyncCtx {
+        handle: u64,
+        iosb: IO_STATUS_BLOCK,
+        thread_ptr: AtomicUsize,
+        result: AtomicI32,
+        finished: AtomicBool,
+    }
+    fn sync_worker(arg: usize) {
+        let ctx = arg as *mut SyncCtx;
+        // SAFETY: `ctx` outlives this worker thread.
+        unsafe {
+            (*ctx)
+                .thread_ptr
+                .store(thread::current().addr(), Ordering::Release);
+            let st = zwfile::NtDeviceIoControlFile(
+                (*ctx).handle as *mut c_void,
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                &raw mut (*ctx).iosb,
+                code(HOLD),
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+                0,
+            );
+            (*ctx).result.store(st, Ordering::Release);
+            (*ctx).finished.store(true, Ordering::Release);
+        }
+    }
+
+    let mut ctx = SyncCtx {
+        handle: opened,
+        iosb: IO_STATUS_BLOCK {
+            Status: STATUS_PENDING,
+            Information: 0,
+        },
+        thread_ptr: AtomicUsize::new(0),
+        result: AtomicI32::new(-1),
+        finished: AtomicBool::new(false),
+    };
+    let before_threads = thread::count();
+    thread::create(
+        sync_worker,
+        (&raw mut ctx).addr(),
+        thread::NORMAL_PRIORITY,
+        thread::ANYWHERE,
+    )
+    .map_err(|_| "could not spawn sync-cancel worker")?;
+    // Wait until worker is inside the pended HOLD request.
+    let mut worker_t = 0usize;
+    for _ in 0..200 {
+        worker_t = ctx.thread_ptr.load(Ordering::Acquire);
+        if worker_t != 0 && !HELD.load(Ordering::Acquire).is_null() {
+            break;
+        }
+        // SAFETY: 1 ms sleep at PASSIVE_LEVEL.
+        unsafe { wait::wait(None, Some(-10_000)) };
+    }
+    if worker_t == 0 {
+        return Err("sync-cancel worker never started");
+    }
+    // Open a kernel handle to the worker thread and invoke NtCancelSynchronousIoFile.
+    // SAFETY: `worker_t` is a live thread object kept alive until `NtCancelSynchronousIoFile` wakes it.
+    let th_handle = unsafe { ob::handle::open(worker_t as *mut u8, 0x001F_FFFF) }
+        .map_err(|_| "could not open handle to sync-cancel worker thread")?;
+    let mut cancel_iosb = IO_STATUS_BLOCK {
+        Status: STATUS_UNSUCCESSFUL,
+        Information: 0,
+    };
+    // SAFETY: kernel-mode call with valid thread handle and local IOSBs.
+    let cancel_st = unsafe {
+        zwfile::NtCancelSynchronousIoFile(
+            th_handle as *mut c_void,
+            &raw mut ctx.iosb,
+            &raw mut cancel_iosb,
+        )
+    };
+    let _ = ob::handle::close(th_handle);
+    thread::settle(before_threads);
+    if cancel_st != STATUS_SUCCESS || cancel_iosb.Status != STATUS_SUCCESS {
+        return Err("NtCancelSynchronousIoFile did not cancel the synchronous IRP");
+    }
+    if !ctx.finished.load(Ordering::Acquire)
+        || ctx.result.load(Ordering::Acquire) != STATUS_CANCELLED
+    {
+        return Err("sync-cancel worker did not wake with STATUS_CANCELLED");
+    }
+    Ok(1)
+}
+
+/// IO-8: Contended `acquire_file_lock` / `release_file_lock` must never
+/// underflow `FILE_OBJECT.Waiters`, and an alerted `FO_ALERTABLE_IO` waiter
+/// must return `STATUS_ALERTED` promptly without corrupting `Waiters`.
+fn file_lock_contention(_opened: u64) -> Result<u32, &'static str> {
+    struct LockCtx {
+        file: *mut FILE_OBJECT,
+        rounds: u32,
+        completed: AtomicU32,
+        alert_status: AtomicI32,
+        alert_thread: AtomicUsize,
+    }
+    fn contender(arg: usize) {
+        let ctx = arg as *mut LockCtx;
+        // SAFETY: `ctx` and `(*ctx).file` outlive all worker threads.
+        unsafe {
+            for _ in 0..(*ctx).rounds {
+                if file::acquire_file_lock((*ctx).file, KERNEL_MODE) == STATUS_SUCCESS {
+                    time::stall(20);
+                    file::release_file_lock((*ctx).file);
+                    (*ctx).completed.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+    fn alertable_waiter(arg: usize) {
+        let ctx = arg as *mut LockCtx;
+        // SAFETY: `ctx` and `(*ctx).file` outlive this thread.
+        unsafe {
+            (*ctx)
+                .alert_thread
+                .store(thread::current().addr(), Ordering::Release);
+            let st = file::acquire_file_lock((*ctx).file, KERNEL_MODE);
+            (*ctx).alert_status.store(st, Ordering::Release);
+            if st == STATUS_SUCCESS {
+                file::release_file_lock((*ctx).file);
+            }
+        }
+    }
+
+    let req = OpenRequest {
+        create_options: FILE_SYNCHRONOUS_IO_ALERT | FILE_NON_DIRECTORY_FILE,
+        ..OpenRequest::new("\\Device\\NkPend")
+    };
+    let (h, _) = file::open(&req).map_err(|_| "could not open alertable sync file")?;
+    let (fo_ref, _) =
+        file::reference_file_for_io(h, KERNEL_MODE, file::Needs::All(0)).map_err(|_| "file ref")?;
+    let fo = fo_ref.body().cast::<FILE_OBJECT>();
+
+    let mut ctx = LockCtx {
+        file: fo,
+        rounds: 40,
+        completed: AtomicU32::new(0),
+        alert_status: AtomicI32::new(-1),
+        alert_thread: AtomicUsize::new(0),
+    };
+
+    // Part 1: Alertable waiter returns STATUS_ALERTED while lock is held.
+    // SAFETY: `fo_ref` keeps `fo` live.
+    if unsafe { file::acquire_file_lock(fo, KERNEL_MODE) } != STATUS_SUCCESS {
+        let _ = file::close(h);
+        return Err("initial acquire_file_lock failed");
+    }
+    let before_threads = thread::count();
+    thread::create(
+        alertable_waiter,
+        (&raw mut ctx).addr(),
+        thread::NORMAL_PRIORITY,
+        thread::ANYWHERE,
+    )
+    .map_err(|_| "could not spawn alertable waiter")?;
+    for _ in 0..200 {
+        let t = ctx.alert_thread.load(Ordering::Acquire);
+        // SAFETY: `fo` is live; wait until waiter increments `Waiters`.
+        if t != 0 && unsafe { (&raw const (*fo).Waiters).read_volatile() } > 0 {
+            // SAFETY: `t` is the live waiter thread.
+            unsafe { wait::alert(t as *mut thread::Thread, KERNEL_MODE) };
+            break;
+        }
+        // SAFETY: 1 ms delay.
+        unsafe { wait::wait(None, Some(-10_000)) };
+    }
+    thread::settle(before_threads);
+    // SAFETY: release lock held by parent.
+    unsafe { file::release_file_lock(fo) };
+
+    let alert_st = ctx.alert_status.load(Ordering::Acquire);
+    // SAFETY: `fo` is live.
+    let waiters_after_alert = unsafe { (&raw const (*fo).Waiters).read_volatile() };
+
+    // Part 2: Heavy 2-thread contention to verify `Waiters` stays balanced.
+    let before_threads2 = thread::count();
+    for _ in 0..2 {
+        thread::create(
+            contender,
+            (&raw mut ctx).addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        )
+        .map_err(|_| "could not spawn contender")?;
+    }
+    thread::settle(before_threads2);
+    // SAFETY: `fo` is live.
+    let waiters_after = unsafe { (&raw const (*fo).Waiters).read_volatile() };
+    drop(fo_ref);
+    let _ = file::close(h);
+
+    if alert_st != STATUS_ALERTED {
+        return Err("alerted FO_ALERTABLE_IO waiter did not return STATUS_ALERTED");
+    }
+    if waiters_after_alert != 0 || waiters_after != 0 {
+        return Err("FILE_OBJECT.Waiters leaked or underflowed under contention/alert");
+    }
+    if ctx.completed.load(Ordering::Acquire) != ctx.rounds * 2 {
+        return Err("contended acquire_file_lock lost acquisitions");
+    }
+    Ok(ctx.completed.load(Ordering::Acquire))
+}
+
 fn run(r: &mut Report, _: &BootInfo) {
     counted(
         r,
@@ -420,6 +723,24 @@ fn run(r: &mut Report, _: &BootInfo) {
         "io.cancel-race",
         "of 300 came back cancelled:",
         with_driver(cancel_race),
+    );
+    counted(
+        r,
+        "io.cancel-async-exit",
+        "cancelled:",
+        with_driver(cancel_async_on_exit),
+    );
+    counted(
+        r,
+        "io.cancel-sync-io",
+        "cancelled:",
+        with_driver(cancel_sync_io),
+    );
+    counted(
+        r,
+        "io.file-lock-contention",
+        "acquisitions:",
+        with_driver(file_lock_contention),
     );
 }
 

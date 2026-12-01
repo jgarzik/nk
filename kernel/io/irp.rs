@@ -4,12 +4,13 @@
 
 use super::{TAG_IO_BUFFER, TAG_IRP};
 use crate::ke::seh::{self, Guard};
-use crate::ke::spinlock::{Rank, SpinLock};
 use crate::mm::pool;
 use crate::{kd, ke};
 use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use nk_ntabi::io::*;
+use nk_ntabi::ke::LIST_ENTRY;
 use nk_ntabi::status::*;
 
 /// Dynamic per-request limit on unavoidable buffered I/O kernel bounce buffers
@@ -104,12 +105,39 @@ pub unsafe fn release_system_buffer_charge(irp: *mut IRP) {
     }
 }
 
+/// Mutually exclusive Stage 2 completion carrier stored inside [`Private`]:
+/// either the `IopCompleteRequest` special kernel APC or (when completing at
+/// `>= DISPATCH_LEVEL` without an active thread APC target) the embedded
+/// `WORK_QUEUE_ITEM` queued to a system worker with zero heap allocation (IO-7).
+#[repr(C)]
+union DeferredSlot {
+    apc: ManuallyDrop<nk_ntabi::ke::KAPC>,
+    work_item: ManuallyDrop<nk_ntabi::ex::WORK_QUEUE_ITEM>,
+}
+
 /// What NK keeps about an IRP it allocated itself, behind the stack
 /// locations and outside what Windows lays out: the locations are
 /// cleared as the request completes, and an IRP in a driver's own
 /// memory (`IoInitializeIrp`) has no such block.
 #[repr(C)]
 struct Private {
+    /// Back-pointer to the owning `IRP` so intrusive `file_link` walks recover
+    /// the IRP in O(1) without relying on `IRP.Size`.
+    irp_self: *mut IRP,
+    /// Intrusive link in `(*tracked_file).IrpList`, guarded by
+    /// `NkFileExt.irp_lock` (ARCH-5, IO-2).
+    file_link: LIST_ENTRY,
+    /// Thread whose intrusive `irp_list` (`IRP.ThreadListEntry`) currently
+    /// contains this IRP, or null. Holds one OB reference on the thread until
+    /// unlinked in [`untrack_irp`].
+    tracked_thread: AtomicPtr<ke::thread::Thread>,
+    /// `FILE_OBJECT` whose intrusive `IrpList` (`file_link`) currently
+    /// contains this IRP, or null. Holds one OB reference on the file object
+    /// until unlinked in [`untrack_irp`].
+    tracked_file: AtomicPtr<FILE_OBJECT>,
+    /// Caller's `IO_STATUS_BLOCK` address (for `NtCancelIoFileEx` and
+    /// `NtCancelSynchronousIoFile` filtering).
+    caller_iosb: usize,
     /// How many bytes the requestor's own buffer (`UserBuffer`) holds,
     /// for a buffered request whose results are copied to it on
     /// completion ([`ROOM_KNOWN`]).
@@ -117,9 +145,8 @@ struct Private {
     flags: usize,
     /// Bytes charged to `SYSTEM_BUFFER_BYTES` for this IRP's `SystemBuffer`.
     system_buffer_charge: usize,
-    /// Special kernel APC used by `IofCompleteRequest` to run
-    /// `IopCompleteRequest` in `irp->Thread`'s context at `APC_LEVEL`.
-    apc: nk_ntabi::ke::KAPC,
+    /// Embedded APC / worker item for Stage 2 completion (zero DISPATCH alloc).
+    deferred: DeferredSlot,
     /// File object held by an asynchronous IRP until completion runs.
     held_file: *mut FILE_OBJECT,
     /// Optional caller event object held by an asynchronous IRP until
@@ -134,28 +161,12 @@ struct Private {
     /// Raw caller event handle bits (bit 0 suppresses IOCP notification).
     user_event_raw: usize,
     /// Lifetime references held by final completion (1) plus any concurrent
-    /// `cancel_async_irps` callers; `free` runs when this hits 0.
+    /// cancellers; `free_now` runs when this hits 0.
     live_refs: AtomicU32,
     /// Dynamic priority boost passed to `IofCompleteRequest`, forwarded to
     /// event signaling in `complete_request`.
     priority_boost: i8,
 }
-
-/// Active asynchronous IRP record tracked for `NtCancelIoFile` / `NtCancelIoFileEx`.
-#[derive(Clone, Copy)]
-struct AsyncIrpEntry {
-    irp: usize,
-    file: usize,
-    thread: usize,
-    user_iosb: usize,
-}
-
-static ACTIVE_ASYNC_IRPS: SpinLock<Vec<AsyncIrpEntry>> = SpinLock::new(Rank::AsyncIrps, Vec::new());
-/// IRPs enrolled via `IoQueueThreadIrp`, stored as `(irp_addr, thread_addr)`.
-static THREAD_QUEUED_IRPS: SpinLock<Vec<(usize, usize)>> =
-    SpinLock::new(Rank::AsyncIrps, Vec::new());
-static THREAD_QUEUED_COUNT: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
 
 /// `Private.flags`: `room` has been set.
 const ROOM_KNOWN: usize = 1;
@@ -167,8 +178,61 @@ const REQUESTOR_KEEPS: usize = 2;
 const USER_IOSB_IS_USER: usize = 4;
 /// `Private.flags`: also signal `OriginalFileObject->Event` on completion.
 const SIGNAL_FILE_EVENT: usize = 8;
-/// `Private.flags`: registered in `ACTIVE_ASYNC_IRPS`.
-const ASYNC_TRACKED: usize = 16;
+/// `Private.flags`: synchronous I/O request cancellable by
+/// `NtCancelSynchronousIoFile` (IO-3).
+const SYNC_TRACKED: usize = 16;
+/// `Private.flags`: asynchronous completion ownership configured via
+/// [`set_async_completion`].
+const ASYNC_COMPLETION: usize = 32;
+
+/// Intrusive doubly-linked list insert at tail of sentinel `head`.
+///
+/// # Safety
+/// Caller holds the lock guarding `head`; `entry` is not currently linked.
+unsafe fn list_insert_tail(head: *mut LIST_ENTRY, entry: *mut LIST_ENTRY) {
+    // SAFETY: per the contract.
+    unsafe {
+        let prev = (*head).Blink;
+        (*entry).Flink = head;
+        (*entry).Blink = prev;
+        (*prev).Flink = entry;
+        (*head).Blink = entry;
+    }
+}
+
+/// Intrusive doubly-linked list remove `entry`, resetting it to self-linked.
+///
+/// # Safety
+/// Caller holds the lock guarding the list containing `entry`.
+unsafe fn list_remove(entry: *mut LIST_ENTRY) {
+    // SAFETY: per the contract.
+    unsafe {
+        let next = (*entry).Flink;
+        let prev = (*entry).Blink;
+        if !next.is_null() && !prev.is_null() && next != entry && prev != entry {
+            (*prev).Flink = next;
+            (*next).Blink = prev;
+        }
+        (*entry).Flink = entry;
+        (*entry).Blink = entry;
+    }
+}
+
+/// Container-of for `IRP.ThreadListEntry`.
+fn irp_from_thread_link(entry: *mut LIST_ENTRY) -> *mut IRP {
+    entry
+        .cast::<u8>()
+        .wrapping_sub(core::mem::offset_of!(IRP, ThreadListEntry))
+        .cast::<IRP>()
+}
+
+/// Container-of for `Private.file_link`.
+fn private_from_file_link(entry: *mut LIST_ENTRY) -> *mut Private {
+    entry
+        .cast::<u8>()
+        .wrapping_sub(core::mem::offset_of!(Private, file_link))
+        .cast::<Private>()
+}
 
 /// Make `packet_size` bytes at `irp` an IRP with `locations` stack
 /// locations, positioned one past the first of them, so that the
@@ -212,6 +276,10 @@ pub fn alloc(stack_size: i8) -> *mut IRP {
     unsafe {
         init(irp, size as u16, locations as i8);
         let priv_block = irp.cast::<u8>().add(size).cast::<Private>();
+        (*priv_block).irp_self = irp;
+        let fl = &raw mut (*priv_block).file_link;
+        (*fl).Flink = fl;
+        (*fl).Blink = fl;
         (*priv_block).live_refs.store(1, Ordering::Relaxed);
     }
     irp
@@ -276,12 +344,136 @@ pub unsafe fn requestor_keeps(irp: *mut IRP) {
     }
 }
 
+/// Link an NK-allocated `irp` onto its owning `Thread`'s intrusive `irp_list`
+/// (`IRP.ThreadListEntry`), holding one OB reference on the thread until
+/// [`untrack_irp`] unlinks it. Idempotent if `irp` is already linked.
+///
+/// # Safety
+/// `irp` is a live IRP whose `Thread` field is null or a valid `Thread`.
+unsafe fn enroll_thread_irp(irp: *mut IRP, sync_iosb: Option<usize>) {
+    // SAFETY: per the contract.
+    unsafe {
+        let Some(priv_block) = private(irp) else {
+            return;
+        };
+        let thread = (*irp).Thread.cast::<ke::thread::Thread>();
+        if thread.is_null()
+            || !crate::ob::object::is_object_of_type(thread.cast(), &crate::ob::object::THREAD_TYPE)
+        {
+            return;
+        }
+        if let Some(iosb) = sync_iosb {
+            (*priv_block).flags |= SYNC_TRACKED;
+            (*priv_block).caller_iosb = iosb;
+        }
+        if (*priv_block)
+            .tracked_thread
+            .compare_exchange(
+                core::ptr::null_mut(),
+                thread,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        crate::ob::object::reference(thread.cast());
+        ke::thread::with_irp_list(thread, |head| {
+            list_insert_tail(head, &raw mut (*irp).ThreadListEntry);
+        });
+    }
+}
+
+/// Enroll a synchronous NK-allocated `irp` onto the current thread's intrusive
+/// `irp_list` so `NtCancelSynchronousIoFile` (IO-3) and thread exit can cancel
+/// it safely.
+///
+/// # Safety
+/// `irp` came from [`alloc`], has its `Thread` bound, and has not been sent.
+pub unsafe fn enroll_sync_irp(irp: *mut IRP, caller_iosb: usize) {
+    // SAFETY: per the contract.
+    unsafe { enroll_thread_irp(irp, Some(caller_iosb)) };
+}
+
+/// Link an NK-allocated async `irp` onto `(*file).IrpList` (`Private.file_link`)
+/// under `NkFileExt.irp_lock`, holding one OB reference on `file` until
+/// [`untrack_irp`] unlinks it.
+///
+/// # Safety
+/// `irp` is a live NK-allocated IRP; `file` is a live `FILE_OBJECT`.
+unsafe fn enroll_file_irp(irp: *mut IRP, file: *mut FILE_OBJECT, caller_iosb: usize) {
+    // SAFETY: per the contract.
+    unsafe {
+        let Some(priv_block) = private(irp) else {
+            return;
+        };
+        let Some(file_ext) = super::file::ext(file) else {
+            return;
+        };
+        (*priv_block).caller_iosb = caller_iosb;
+        if (*priv_block)
+            .tracked_file
+            .compare_exchange(
+                core::ptr::null_mut(),
+                file,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        crate::ob::object::reference(file.cast());
+        let _guard = file_ext.irp_lock.lock();
+        list_insert_tail(&raw mut (*file).IrpList, &raw mut (*priv_block).file_link);
+    }
+}
+
+/// Unlink `irp` from both its owning thread's `irp_list` and its `FILE_OBJECT`'s
+/// `IrpList` (if linked), releasing the corresponding OB references. Must run
+/// BEFORE `live_refs` drops to 0.
+///
+/// # Safety
+/// `irp` is a live IRP.
+unsafe fn untrack_irp(irp: *mut IRP) {
+    // SAFETY: per the contract.
+    unsafe {
+        let Some(priv_block) = private(irp) else {
+            return;
+        };
+        let thread = (*priv_block)
+            .tracked_thread
+            .swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !thread.is_null() {
+            ke::thread::with_irp_list(thread, |_| {
+                list_remove(&raw mut (*irp).ThreadListEntry);
+            });
+            crate::ob::object::dereference(thread.cast());
+        }
+        let file = (*priv_block)
+            .tracked_file
+            .swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !file.is_null() {
+            if let Some(file_ext) = super::file::ext(file) {
+                let _guard = file_ext.irp_lock.lock();
+                list_remove(&raw mut (*priv_block).file_link);
+            }
+            crate::ob::object::dereference(file.cast());
+        }
+    }
+}
+
 /// Configure asynchronous completion ownership on an NK-allocated IRP:
 /// `IopCompleteRequest` will signal `OriginalFileObject->Event` (when
 /// `signal_file_event` is set and `FO_SKIP_SET_EVENT` is clear), write
 /// `UserIosb` via fault-protected user copy when `user_iosb` is set,
 /// post to `OriginalFileObject->CompletionContext` or queue `apc_routine`,
 /// drop the owned `held_event` and `held_file` references, and release `irp`.
+///
+/// Also enrolls `irp` on both `(*irp->Thread).irp_list` (so thread exit
+/// cancels pending async IRPs, IO-2) and `(*held_file).IrpList` (for
+/// `NtCancelIoFile` / `NtCancelIoFileEx`, ARCH-5).
 ///
 /// # Safety
 /// `irp` came from [`alloc`] and has not been sent; ownership of one
@@ -319,26 +511,10 @@ pub unsafe fn set_async_completion(
         if user_iosb {
             (*private).flags |= USER_IOSB_IS_USER;
         }
-        (*private).flags |= ASYNC_TRACKED;
-        let entry = AsyncIrpEntry {
-            irp: irp.expose_provenance(),
-            file: held_file.expose_provenance(),
-            thread: (*irp).Thread.expose_provenance(),
-            user_iosb: (*irp).UserIosb.expose_provenance(),
-        };
-        let mut active = ACTIVE_ASYNC_IRPS.lock();
-        active.push(entry);
-    }
-}
-
-/// Remove `irp` from `ACTIVE_ASYNC_IRPS` (called on final completion or discard).
-fn untrack_async(irp: *mut IRP) {
-    let addr = irp.addr();
-    let mut active = ACTIVE_ASYNC_IRPS.lock();
-    if let Some(pos) = active.iter().position(|e| e.irp == addr) {
-        active.swap_remove(pos);
-        if active.is_empty() {
-            active.shrink_to_fit();
+        (*private).flags |= ASYNC_COMPLETION;
+        enroll_thread_irp(irp, None);
+        if !held_file.is_null() {
+            enroll_file_irp(irp, held_file, (*irp).UserIosb.addr());
         }
     }
 }
@@ -362,6 +538,80 @@ unsafe fn release_irp_ref(irp: *mut IRP) {
     }
 }
 
+/// Stack-backed collector for pinned IRPs to cancel after dropping list locks
+/// (avoids heap allocation in the common <=16 IRP case).
+struct CancelBatch {
+    inline: [*mut IRP; 16],
+    inline_len: usize,
+    overflow: Vec<*mut IRP>,
+}
+
+impl CancelBatch {
+    fn new() -> Self {
+        Self {
+            inline: [core::ptr::null_mut(); 16],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    /// Pin `irp`'s `live_refs` and record it if still alive (`live_refs > 0`).
+    ///
+    /// # Safety
+    /// Caller holds the list lock keeping `irp` alive until `live_refs` bumps.
+    unsafe fn pin(&mut self, irp: *mut IRP) {
+        // SAFETY: per the contract.
+        let pinned = unsafe {
+            if let Some(p) = private(irp) {
+                (*p).live_refs
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        (n > 0).then(|| n + 1)
+                    })
+                    .is_ok()
+            } else {
+                false
+            }
+        };
+        if !pinned {
+            return;
+        }
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = irp;
+            self.inline_len += 1;
+        } else if self.overflow.try_reserve(1).is_ok() {
+            self.overflow.push(irp);
+        } else {
+            // SAFETY: could not store pointer; drop the pin we just took.
+            unsafe { release_irp_ref(irp) };
+        }
+    }
+
+    /// Cancel every pinned IRP and release its temporary pin. Returns how many
+    /// `IoCancelIrp` calls succeeded.
+    fn cancel_all(self) -> usize {
+        let mut cancelled = 0usize;
+        for &irp in &self.inline[..self.inline_len] {
+            // SAFETY: `live_refs` pin keeps `irp` alive across `IoCancelIrp`.
+            unsafe {
+                if IoCancelIrp(irp) != 0 {
+                    cancelled += 1;
+                }
+                release_irp_ref(irp);
+            }
+        }
+        for irp in self.overflow {
+            // SAFETY: `live_refs` pin keeps `irp` alive across `IoCancelIrp`.
+            unsafe {
+                if IoCancelIrp(irp) != 0 {
+                    cancelled += 1;
+                }
+                release_irp_ref(irp);
+            }
+        }
+        cancelled
+    }
+}
+
 /// Cancel in-flight asynchronous IRPs matching `file` (and optionally `thread`
 /// and/or `user_iosb`). Returns the number of IRPs cancelled.
 ///
@@ -372,54 +622,62 @@ pub unsafe fn cancel_async_irps(
     thread_filter: Option<usize>,
     iosb_filter: Option<usize>,
 ) -> usize {
-    let file_addr = file.addr();
-    let mut targets = Vec::new();
+    let Some(file_ext) = super::file::ext(file) else {
+        return 0;
+    };
+    let mut batch = CancelBatch::new();
     {
-        let active = ACTIVE_ASYNC_IRPS.lock();
-        for e in active.iter() {
-            if e.file != file_addr {
-                continue;
-            }
-            if let Some(t) = thread_filter
-                && e.thread != t
-            {
-                continue;
-            }
-            if let Some(iosb) = iosb_filter
-                && e.user_iosb != iosb
-            {
-                continue;
-            }
-            let irp = core::ptr::with_exposed_provenance_mut::<IRP>(e.irp);
-            // SAFETY: `irp` is in `ACTIVE_ASYNC_IRPS` while we hold the lock,
-            // so `complete_request` cannot free it before `live_refs` increments.
-            let pinned = unsafe {
-                if let Some(p) = private(irp) {
-                    (*p).live_refs
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                            (n > 0).then(|| n + 1)
-                        })
-                        .is_ok()
-                } else {
-                    false
-                }
-            };
-            if pinned {
-                targets.push(irp);
-            }
-        }
-    }
-    let mut cancelled = 0usize;
-    for irp in targets {
-        // SAFETY: `live_refs` pin keeps `irp` alive across `IoCancelIrp`.
+        let _guard = file_ext.irp_lock.lock();
+        // SAFETY: `file` is live and `irp_lock` guards `(*file).IrpList`.
         unsafe {
-            if IoCancelIrp(irp) != 0 {
-                cancelled += 1;
+            let head = &raw mut (*file).IrpList;
+            let mut at = (*head).Flink;
+            while !at.is_null() && at != head {
+                let p = private_from_file_link(at);
+                let irp = (*p).irp_self;
+                let matches_thread = thread_filter.is_none_or(|t| (*irp).Thread.addr() == t);
+                let matches_iosb = iosb_filter.is_none_or(|iosb| (*p).caller_iosb == iosb);
+                if matches_thread && matches_iosb {
+                    batch.pin(irp);
+                }
+                at = (*at).Flink;
             }
-            release_irp_ref(irp);
         }
     }
-    cancelled
+    batch.cancel_all()
+}
+
+/// Cancel in-flight synchronous IRPs belonging to `thread` (optionally filtered
+/// by `caller_iosb`), implementing `NtCancelSynchronousIoFile` (IO-3). Returns
+/// the number of IRPs cancelled.
+///
+/// # Safety
+/// `thread` is a live `Thread` object.
+pub unsafe fn cancel_synchronous_irps(
+    thread: *mut ke::thread::Thread,
+    iosb_filter: Option<usize>,
+) -> usize {
+    if thread.is_null() {
+        return 0;
+    }
+    let mut batch = CancelBatch::new();
+    // SAFETY: `thread` is live; `with_irp_list` guards its `irp_list`.
+    unsafe {
+        ke::thread::with_irp_list(thread, |head| {
+            let mut at = (*head).Flink;
+            while !at.is_null() && at != head {
+                let irp = irp_from_thread_link(at);
+                if let Some(p) = private(irp)
+                    && (*p).flags & SYNC_TRACKED != 0
+                    && iosb_filter.is_none_or(|iosb| (*p).caller_iosb == iosb)
+                {
+                    batch.pin(irp);
+                }
+                at = (*at).Flink;
+            }
+        });
+    }
+    batch.cancel_all()
 }
 
 /// The stack location the next driver will see (`IoGetNextIrpStackLocation`).
@@ -486,13 +744,29 @@ pub unsafe extern "C" fn invalid_device_request(
 }
 
 /// [`IoAllocateIrpEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioallocateirpex):
-/// allocate an IRP with `stack_size` locations for `device_object`.
-pub extern "C" fn IoAllocateIrpEx(
-    _device_object: *mut DEVICE_OBJECT,
+/// allocate an IRP with `stack_size` locations for `device_object`, adding an
+/// extra stack location when `DO_DEVICE_IRP_REQUIRES_EXTENSION` (`0x0800_0000`)
+/// is set.
+///
+/// # Safety
+/// `device_object` is null or a live `DEVICE_OBJECT`.
+pub unsafe extern "C" fn IoAllocateIrpEx(
+    device_object: *mut DEVICE_OBJECT,
     stack_size: i8,
     charge_quota: u8,
 ) -> *mut IRP {
-    IoAllocateIrp(stack_size, charge_quota)
+    if stack_size <= 0 {
+        return core::ptr::null_mut();
+    }
+    let mut needed = stack_size;
+    if !device_object.is_null() {
+        // SAFETY: `device_object` is non-null and live per caller contract.
+        let flags = unsafe { (&raw const (*device_object).Flags).read() };
+        if flags & 0x0800_0000 != 0 {
+            needed = needed.saturating_add(1);
+        }
+    }
+    IoAllocateIrp(needed, charge_quota)
 }
 
 /// Context for a completion routine installed by [`IoSetCompletionRoutineEx`].
@@ -767,19 +1041,15 @@ unsafe extern "C" fn iop_complete_rundown(apc: *mut nk_ntabi::ke::KAPC) {
 
 /// Worker trampoline used when `finish` is invoked at `>= DISPATCH_LEVEL` and
 /// no special kernel APC can be queued to the owning thread (threadless or
-/// already-exited thread).
+/// already-exited thread). Uses the `WORK_QUEUE_ITEM` embedded inside
+/// `Private.deferred` with zero heap allocation (IO-7).
 ///
 /// # Safety
-/// `ctx` is a heap-allocated `(WORK_QUEUE_ITEM, *mut IRP)` box created by `finish`.
+/// `ctx` is the live `*mut IRP` whose `Private.deferred.work_item` was queued
+/// by `finish`.
 unsafe extern "C" fn deferred_complete_worker(ctx: *mut core::ffi::c_void) {
-    // SAFETY: per the contract; reclaims the `Box` and finishes `irp` at `PASSIVE_LEVEL`.
-    unsafe {
-        let boxed =
-            alloc::boxed::Box::from_raw(ctx.cast::<(nk_ntabi::ex::WORK_QUEUE_ITEM, *mut IRP)>());
-        let irp = boxed.1;
-        drop(boxed);
-        complete_request(irp);
-    }
+    // SAFETY: per the contract; finishes `irp` at `PASSIVE_LEVEL`.
+    unsafe { complete_request(ctx.cast::<IRP>()) };
 }
 
 /// Final completion: associated and synchronous paging requests finish inline,
@@ -788,8 +1058,9 @@ unsafe extern "C" fn deferred_complete_worker(ctx: *mut core::ffi::c_void) {
 /// `IopCompleteRequest` as a special kernel APC to `irp->Thread` so
 /// `UserBuffer` / `UserIosb` copy-out runs in the requesting thread's address
 /// space at `APC_LEVEL`; if called at `>= DISPATCH_LEVEL` without an owning
-/// thread (or after the thread exited), completion is deferred to a worker
-/// thread rather than running `complete_request` at `DISPATCH_LEVEL`.
+/// thread (or after the thread exited), completion is deferred via the
+/// `WORK_QUEUE_ITEM` embedded in `Private.deferred` (zero `DISPATCH_LEVEL`
+/// allocation, IO-7).
 ///
 /// # Safety
 /// `irp` must be a live IRP whose stack has fully unwound.
@@ -810,15 +1081,17 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
             && (*irp).PendingReturned == 0
             && thread == ke::thread::current()
             && (irql == nk_ntabi::pcr::APC_LEVEL || ke::apc::special_apcs_blocked(thread));
-        if let Some(priv_block) = private(irp) {
+        let priv_opt = private(irp);
+        if let Some(priv_block) = priv_opt {
             (*priv_block).priority_boost = priority_boost;
         }
         if !thread.is_null()
             && !deferred_inline
             && !same_thread_blocked
-            && let Some(priv_block) = private(irp)
+            && let Some(priv_block) = priv_opt
         {
-            let apc = &raw mut (*priv_block).apc;
+            let apc =
+                core::ptr::addr_of_mut!((*priv_block).deferred.apc).cast::<nk_ntabi::ke::KAPC>();
             ke::apc::KeInitializeApc(
                 apc,
                 thread.cast(),
@@ -839,14 +1112,16 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
                 return;
             }
         }
-        if at_dispatch {
+        if at_dispatch && let Some(priv_block) = priv_opt {
             // Never run Stage 2 `complete_request` (paged user copy-out, passive
-            // handles/objects) inline at DISPATCH_LEVEL.
-            let item: nk_ntabi::ex::WORK_QUEUE_ITEM = core::mem::zeroed();
-            let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new((item, irp)));
-            (*raw).0.WorkerRoutine = Some(deferred_complete_worker);
-            (*raw).0.Parameter = raw.cast();
-            crate::ex::work::ExQueueWorkItem(&raw mut (*raw).0, 1 /* DelayedWorkQueue */);
+            // handles/objects) inline at DISPATCH_LEVEL, and never allocate
+            // from the pool here: reuse the embedded `WORK_QUEUE_ITEM` slot.
+            let item = core::ptr::addr_of_mut!((*priv_block).deferred.work_item)
+                .cast::<nk_ntabi::ex::WORK_QUEUE_ITEM>();
+            item.write(core::mem::zeroed());
+            (*item).WorkerRoutine = Some(deferred_complete_worker);
+            (*item).Parameter = irp.cast();
+            crate::ex::work::ExQueueWorkItem(item, 1 /* DelayedWorkQueue */);
             return;
         }
         complete_request(irp);
@@ -870,8 +1145,8 @@ pub unsafe fn bind_current_thread(irp: *mut IRP) {
 
 /// [`IoQueueThreadIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioqueuethreadirp):
 /// associate `irp` with its owning thread (binding to the current thread if
-/// unbound) and enroll it in per-thread IRP tracking so completion/free unlinks
-/// it and thread exit cancels any still-pending IRPs.
+/// unbound) and enroll it onto the thread's intrusive `irp_list` so
+/// completion/free unlinks it and thread exit cancels any still-pending IRPs.
 ///
 /// # Safety
 /// `irp` is a live IRP allocated by `IoAllocateIrp` / `IoBuild*Request`.
@@ -884,87 +1159,33 @@ pub unsafe extern "C" fn IoQueueThreadIrp(irp: *mut IRP) {
         if (*irp).Thread.is_null() {
             bind_current_thread(irp);
         }
-        // Only track NK-allocated IRPs (which carry `Private.live_refs`) so
-        // `cancel_thread_irps` can pin each IRP across `IoCancelIrp` without UAF.
-        if private(irp).is_none() {
-            return;
-        }
-        let irp_addr = irp.expose_provenance();
-        let thread_addr = (*irp).Thread.expose_provenance();
-        let mut queued = THREAD_QUEUED_IRPS.lock();
-        if !queued.iter().any(|&(i, _)| i == irp_addr) {
-            queued.push((irp_addr, thread_addr));
-            THREAD_QUEUED_COUNT.store(queued.len(), Ordering::Release);
-        }
+        enroll_thread_irp(irp, None);
     }
 }
 
-/// Remove `irp` from per-thread IRP tracking on completion or free.
-fn untrack_thread_irp(irp: *mut IRP) {
-    if THREAD_QUEUED_COUNT.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let addr = irp.addr();
-    let mut queued = THREAD_QUEUED_IRPS.lock();
-    if let Some(pos) = queued.iter().position(|&(i, _)| i == addr) {
-        queued.swap_remove(pos);
-        if queued.is_empty() {
-            queued.shrink_to_fit();
-        }
-        THREAD_QUEUED_COUNT.store(queued.len(), Ordering::Release);
-    }
-}
-
-/// Cancel all still-pending IRPs queued to `thread` via `IoQueueThreadIrp`.
+/// Cancel all still-pending IRPs on `thread`'s intrusive `irp_list` (including
+/// NK async IRPs, synchronous IRPs, and driver `IoQueueThreadIrp` IRPs, IO-2).
 ///
 /// # Safety
 /// `thread` is the exiting `ETHREAD`, called at `PASSIVE_LEVEL`.
 pub unsafe fn cancel_thread_irps(thread: *mut u8) {
-    if thread.is_null() || THREAD_QUEUED_COUNT.load(Ordering::Acquire) == 0 {
+    if thread.is_null() {
         return;
     }
-    let tid = thread.addr();
-    let mut targets = Vec::new();
-    {
-        let mut queued = THREAD_QUEUED_IRPS.lock();
-        let mut i = 0;
-        while i < queued.len() {
-            if queued[i].1 == tid {
-                let (irp_addr, _) = queued.swap_remove(i);
-                let irp = core::ptr::with_exposed_provenance_mut::<IRP>(irp_addr);
-                // SAFETY: `irp` is still in `THREAD_QUEUED_IRPS` under the lock,
-                // so neither `complete_request` nor `free` can release it until
-                // `live_refs` drops to 0.
-                let pinned = unsafe {
-                    if let Some(p) = private(irp) {
-                        (*p).live_refs
-                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                                (n > 0).then(|| n + 1)
-                            })
-                            .is_ok()
-                    } else {
-                        false
-                    }
-                };
-                if pinned {
-                    targets.push(irp);
-                }
-            } else {
-                i += 1;
+    let thread = thread.cast::<ke::thread::Thread>();
+    let mut batch = CancelBatch::new();
+    // SAFETY: `thread` is live; `with_irp_list` guards its intrusive `irp_list`.
+    unsafe {
+        ke::thread::with_irp_list(thread, |head| {
+            let mut at = (*head).Flink;
+            while !at.is_null() && at != head {
+                let irp = irp_from_thread_link(at);
+                batch.pin(irp);
+                at = (*at).Flink;
             }
-        }
-        if queued.is_empty() {
-            queued.shrink_to_fit();
-        }
-        THREAD_QUEUED_COUNT.store(queued.len(), Ordering::Release);
+        });
     }
-    for irp in targets {
-        // SAFETY: `live_refs` pin keeps `irp` alive across `IoCancelIrp`.
-        unsafe {
-            let _ = IoCancelIrp(irp);
-            release_irp_ref(irp);
-        }
-    }
+    let _ = batch.cancel_all();
 }
 
 /// Stage 2 final completion (`IopCompleteRequest` body): copies buffered
@@ -986,7 +1207,7 @@ unsafe fn complete_request(irp: *mut IRP) {
             keeps,
             user_iosb,
             signal_file_event,
-            async_tracked,
+            async_completion,
             held_file,
             held_event,
             held_thread,
@@ -999,7 +1220,7 @@ unsafe fn complete_request(irp: *mut IRP) {
                 (*private).flags & REQUESTOR_KEEPS != 0,
                 (*private).flags & USER_IOSB_IS_USER != 0,
                 (*private).flags & SIGNAL_FILE_EVENT != 0,
-                (*private).flags & ASYNC_TRACKED != 0,
+                (*private).flags & ASYNC_COMPLETION != 0,
                 (*private).held_file,
                 (*private).held_event,
                 (*private).held_thread,
@@ -1021,10 +1242,7 @@ unsafe fn complete_request(irp: *mut IRP) {
                 0,
             ),
         };
-        if async_tracked {
-            untrack_async(irp);
-        }
-        untrack_thread_irp(irp);
+        untrack_irp(irp);
         let irp_thread = (*irp).Thread;
         // User-mode copy-out (buffered output and UserIosb) is only safe when
         // executing in the requesting process's address space. If the issuing
@@ -1048,10 +1266,17 @@ unsafe fn complete_request(irp: *mut IRP) {
                 let count = (*irp).IoStatus.Information;
                 // The driver reports how much it wrote. A count larger
                 // than the buffer it was given means it overran it.
+                // IO-10: Allow non-pool caller-supplied `SystemBuffer` when
+                // `ROOM_KNOWN` supplies the explicit bound below.
                 match pool::info(buffer) {
                     Some((size, _)) if count <= size => {}
-                    _ => kd::bugcheck(format_args!(
+                    Some(_) => kd::bugcheck(format_args!(
                         "driver completed a buffered request with Information={count:#x}, larger than its buffer"
+                    )),
+                    None if room.is_some() => {}
+                    None if count == 0 => {}
+                    None => kd::bugcheck(format_args!(
+                        "driver completed a buffered request with non-pool SystemBuffer {buffer:p} and unknown room (Information={count:#x})"
                     )),
                 }
                 // Nor may it report more than the requestor has room
@@ -1091,7 +1316,7 @@ unsafe fn complete_request(irp: *mut IRP) {
         // error via the syscall return value alone — skip UserIosb, IOCP
         // completion packet, user APC, and event signaling to avoid double
         // completion of the caller's OVERLAPPED structure.
-        let sync_error_async = async_tracked && nt_error(result.Status) && !pending_returned;
+        let sync_error_async = async_completion && nt_error(result.Status) && !pending_returned;
         if !(*irp).UserIosb.is_null() && !sync_error_async {
             if user_iosb {
                 if can_copy_user {
@@ -1341,7 +1566,7 @@ unsafe fn free_now(irp: *mut IRP) {
 pub unsafe fn free(irp: *mut IRP) {
     // SAFETY: per the contract.
     unsafe {
-        untrack_thread_irp(irp);
+        untrack_irp(irp);
         let should_free = match private(irp) {
             Some(p) => (*p).live_refs.fetch_sub(1, Ordering::AcqRel) <= 1,
             None => true,
@@ -1398,6 +1623,9 @@ pub unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16, stack_
             pool::info(irp.cast()),
             Some((block, TAG_IRP)) if block == usize::from(packet_size) + size_of::<Private>()
         );
+        if own {
+            untrack_irp(irp);
+        }
         init(irp, packet_size, stack_size);
         if own {
             let priv_block = irp
@@ -1405,6 +1633,10 @@ pub unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16, stack_
                 .add(usize::from(packet_size))
                 .cast::<Private>();
             priv_block.write_bytes(0, 1);
+            (*priv_block).irp_self = irp;
+            let fl = &raw mut (*priv_block).file_link;
+            (*fl).Flink = fl;
+            (*fl).Blink = fl;
             // Restore the owner reference so `IoReuseIrp` preserves `live_refs == 1`.
             (*priv_block).live_refs.store(1, Ordering::Release);
         }

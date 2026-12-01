@@ -670,7 +670,7 @@ register_services! {
         io_request_to_cancel: *mut IO_STATUS_BLOCK,
         io_status_block: *mut IO_STATUS_BLOCK,
     );
-    unsafe Partial, NtCancelSynchronousIoFile => crate::io::zwfile::NtCancelSynchronousIoFile, ZwCancelSynchronousIoFile(
+    unsafe Implemented, NtCancelSynchronousIoFile => crate::io::zwfile::NtCancelSynchronousIoFile, ZwCancelSynchronousIoFile(
         thread_handle: *mut c_void,
         io_request_to_cancel: *mut IO_STATUS_BLOCK,
         io_status_block: *mut IO_STATUS_BLOCK,

@@ -31,11 +31,13 @@ pub enum Rank {
     Shutdown = 11,
     /// The registered file systems (`io::fs`).
     FileSystems = 12,
-    /// In-flight asynchronous IRPs tracked for `NtCancelIoFile(Ex)` (`io::irp`).
-    AsyncIrps = 13,
+    /// Per-thread intrusive IRP list (`ke::thread::Thread.irp_lock`, `io::irp`).
+    ThreadIrps = 13,
     /// `KQUEUE` attach/rundown serialization (`ke::queue::QUEUE_ATTACH_LOCK`,
     /// precedes `KQUEUE`'s `ObjectLock`).
     QueueAttach = 14,
+    /// Per-file intrusive IRP list (`io::file::NkFileExt.irp_lock`, `FILE_OBJECT.IrpList`).
+    FileIrps = 15,
     /// Plug and Play inter-device dependencies (`pnp::depend`).
     PnpDependencies = 17,
     /// Plug and Play device interfaces (`pnp::interface`).
@@ -193,8 +195,9 @@ const _: () = {
         Rank::Drivers,
         Rank::Shutdown,
         Rank::FileSystems,
-        Rank::AsyncIrps,
+        Rank::ThreadIrps,
         Rank::QueueAttach,
+        Rank::FileIrps,
         Rank::PnpDependencies,
         Rank::PnpInterfaces,
         Rank::PnpNotifyRegistrations,

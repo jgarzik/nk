@@ -148,6 +148,11 @@ pub struct Thread {
     /// Per-thread stack of ranked passive `PushLock`s currently held by this
     /// thread (unconditionally checked in all builds, KE-1).
     held_passive_ranks: core::cell::UnsafeCell<nk_ke::PassiveHeld>,
+    /// Guards this thread's intrusive `irp_list` (`IRP.ThreadListEntry`) at
+    /// `Rank::ThreadIrps` (ARCH-5, IO-2, IO-3).
+    irp_lock: SpinLock<()>,
+    /// Intrusive circular sentinel head of in-flight IRPs owned by this thread.
+    irp_list: core::cell::UnsafeCell<nk_ntabi::ke::LIST_ENTRY>,
 }
 
 /// The most segments unwinds can have left with frames still on them:
@@ -722,6 +727,10 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         (&raw mut (*thread).ready_since).write(AtomicU64::new(0));
         (&raw mut (*thread).held_passive_ranks)
             .write(core::cell::UnsafeCell::new(nk_ke::PassiveHeld::new()));
+        (&raw mut (*thread).irp_lock).write(SpinLock::new(Rank::ThreadIrps, ()));
+        let irp_head = (&raw mut (*thread).irp_list).cast::<nk_ntabi::ke::LIST_ENTRY>();
+        (*irp_head).Flink = irp_head;
+        (*irp_head).Blink = irp_head;
         // Every thread NK makes is a system thread.
         field::<u32>(thread, layout::MISC_FLAGS).write(layout::MISC_FLAG_SYSTEM_THREAD);
         super::apc::init_thread(thread);
@@ -2680,6 +2689,22 @@ pub unsafe fn raise_ready_selftest(from: u8, to: u8) -> bool {
         let moved = priority(thread) == to;
         enqueue(&mut ready, here, thread, !moved);
         moved
+    }
+}
+
+/// Run `f` with `thread`'s intrusive IRP list sentinel head (`IRP.ThreadListEntry`)
+/// while holding `thread`'s `Rank::ThreadIrps` spin lock (ARCH-5, IO-2, IO-3).
+///
+/// # Safety
+/// `thread` is a live `Thread` object.
+pub unsafe fn with_irp_list<R>(
+    thread: *mut Thread,
+    f: impl FnOnce(*mut nk_ntabi::ke::LIST_ENTRY) -> R,
+) -> R {
+    // SAFETY: per the contract; `irp_lock` guards `irp_list`.
+    unsafe {
+        let _guard = (*thread).irp_lock.lock();
+        f((*thread).irp_list.get())
     }
 }
 

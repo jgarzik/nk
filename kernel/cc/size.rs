@@ -45,8 +45,8 @@ pub unsafe fn set_file_sizes(file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> N
     };
     let new_size = sizes.FileSize as u64;
     let Some(scm) = scm else {
-        if !sop.is_null() {
-            flush::purge_section(sop, Some((page_up(new_size), 0)), false);
+        if !sop.is_null() && !flush::purge_section(sop, Some((page_up(new_size), 0)), false) {
+            return STATUS_USER_MAPPED_FILE;
         }
         return STATUS_SUCCESS;
     };
@@ -75,11 +75,16 @@ fn resize(scm: &Scm, sizes: &CC_FILE_SIZES) -> NTSTATUS {
     if new_size < old_size && scm.flags() & flag::PIN_ACCESS == 0 {
         let first = page_up(new_size).div_ceil(VIEW_BYTES) as usize;
         vacb::unmap_views(scm, first, Busy::Wait);
+        // IO-5: Verify section purge succeeds (e.g. no active user view pinning
+        // the truncated tail) BEFORE discarding dirty accounting, pinned BCBs,
+        // or shrinking `scm.file_size`.
+        if !flush::purge_section(scm.sop, Some((page_up(new_size), 0)), false) {
+            return STATUS_USER_MAPPED_FILE;
+        }
         let page = PAGE_SIZE as u64;
         let gone = scm.with_bcbs(|_, mbcb| mbcb.truncate(new_size.div_ceil(page)));
         charge(scm, -(gone as i64));
         super::pin::discard_from(scm, page_up(new_size));
-        flush::purge_section(scm.sop, Some((page_up(new_size), 0)), false);
     }
     let _m = MASTER.lock();
     scm.file_size
