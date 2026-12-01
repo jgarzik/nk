@@ -126,7 +126,17 @@ pub fn assign_security(creation: &Creation<'_>) -> Result<Vec<u8>, AssignError> 
         None => &token.owner,
     };
     let has_sacl = explicit.control & SE_SACL_PRESENT != 0;
-    if has_sacl && user_mode && !token.privilege_enabled(SE_SECURITY_PRIVILEGE) {
+    // Windows does not require `SeSecurityPrivilege` when a user-mode caller
+    // supplies a SACL containing only mandatory/trust/attribute/scoped-policy
+    // label ACEs (`0x11..=0x14`, e.g. `smss.exe` setting integrity labels on
+    // `\KnownDlls` and `\Sessions`).
+    let label_only_sacl = explicit.sacl.is_some_and(|sacl| {
+        acl_used(sacl).is_some()
+            && aces(sacl).next().is_some()
+            && aces(sacl).all(|ace| matches!(ace.kind, 0x11..=0x14))
+    });
+    if has_sacl && !label_only_sacl && user_mode && !token.privilege_enabled(SE_SECURITY_PRIVILEGE)
+    {
         return Err(AssignError::PrivilegeNotHeld);
     }
     let object = Object {
@@ -835,5 +845,26 @@ mod tests {
             assign(Some(&with_dacl(&many)), None, &long, true, true),
             Err(AssignError::InvalidAcl)
         );
+    }
+
+    #[test]
+    fn mandatory_label_sacl_does_not_require_security_privilege() {
+        let token = Token::system();
+        // SYSTEM_MANDATORY_LABEL_ACE (type 0x11, NO_WRITE_UP = 1, S-1-16-16384).
+        const LABEL_SID: ([u8; crate::SID_MAX_SIZE], usize) = crate::sid(16, &[0x4000]);
+        let label = acl(&[(0x11, 0, 1, &LABEL_SID.0[..LABEL_SID.1])]);
+        let explicit = Parts {
+            control: SE_SACL_PRESENT,
+            sacl: Some(&label),
+            ..Parts::default()
+        };
+        let block = assign(None, Some(&explicit), &token, true, false)
+            .expect("mandatory-label-only SACL must not require SeSecurityPrivilege");
+        let made = parse_relative(&block).unwrap();
+        assert_eq!(
+            made.control,
+            SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_SACL_PRESENT
+        );
+        assert_eq!(made.sacl.unwrap(), label);
     }
 }
