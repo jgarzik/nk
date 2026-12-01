@@ -439,16 +439,31 @@ struct PendingInit {
 }
 
 /// Read a kernel driver or library image by filename: first from the boot
-/// loader's `\NK\drivers` handoff modules, then from
-/// `\SystemRoot\System32\drivers\` and `\SystemRoot\System32\` once the system
-/// volume is mounted.
+/// loader's handoff modules, then from `\SystemRoot\System32\drivers\` and
+/// `\SystemRoot\System32\` once the system volume is mounted.
 pub fn read_driver_image_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+    read_service_image_bytes(None, name)
+}
+
+/// Read a service driver image, honoring an explicit `ImagePath` (such as
+/// `\SystemRoot\System32\DriverStore\FileRepository\...\BasicDisplay.sys`)
+/// before falling back to standard `System32\drivers` / `System32` lookup.
+/// Boot-handoff modules from `nkload` are checked first by basename.
+pub fn read_service_image_bytes(
+    full_nt_path: Option<&str>,
+    name: &str,
+) -> Option<alloc::borrow::Cow<'static, [u8]>> {
     if let Some(data) = boot_file(name) {
         return Some(alloc::borrow::Cow::Borrowed(data));
     }
     let sysroot: Vec<u16> = "\\SystemRoot".encode_utf16().collect();
     if crate::ob::lookup(None, &sysroot).is_err() {
         return None;
+    }
+    if let Some(path) = full_nt_path
+        && let Ok(bytes) = crate::io::file::read_file_bytes(path)
+    {
+        return Some(alloc::borrow::Cow::Owned(bytes));
     }
     for prefix in [
         "\\SystemRoot\\System32\\drivers\\",

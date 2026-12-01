@@ -643,60 +643,65 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
     }
 
     // Bind `\Registry\Machine\SYSTEM` to `\SystemRoot\System32\Config\SYSTEM`
-    // if `\SystemRoot` is available in the object namespace.
+    // if `\SystemRoot` is available in the object namespace. In WinPE (`MININT`)
+    // mode Windows keeps `SYSTEM` in-memory only (not backed in `hivelist`).
     let has_sysroot = crate::ob::lookup(None, &wide("\\SystemRoot")).is_ok();
     if has_sysroot {
-        let sys_path = "\\SystemRoot\\System32\\Config\\SYSTEM";
-        let sys_key = {
-            let hive = HIVE.read();
-            hive.open(KeyId::from_index(0), &wide("MACHINE\\SYSTEM"))
-                .ok()
-        };
-        if let Some(root) = sys_key {
-            let (seq, last_flushed) = match read_and_recover_hive(sys_path, KERNEL_MODE) {
-                Ok((img, seq, replayed)) => {
-                    if replayed > 0 {
-                        // Crash recovery replayed `.LOG1`/`.LOG2` onto the
-                        // on-disk SYSTEM hive: stage-validate and import the
-                        // recovered state into the live SYSTEM key.
-                        match stage_regf_image(&img) {
-                            Ok((staged, staged_root)) => {
-                                let mut hive = HIVE.lock();
-                                if let Err(e) = hive.graft(root, &staged, staged_root) {
-                                    kprintln!("cm: failed to graft recovered SYSTEM hive: {e:?}");
+        update_hivelist("\\REGISTRY\\MACHINE\\HARDWARE", Some(""));
+        if !super::is_winpe() {
+            let sys_path = "\\SystemRoot\\System32\\Config\\SYSTEM";
+            let sys_key = {
+                let hive = HIVE.read();
+                hive.open(KeyId::from_index(0), &wide("MACHINE\\SYSTEM"))
+                    .ok()
+            };
+            if let Some(root) = sys_key {
+                let (seq, last_flushed) = match read_and_recover_hive(sys_path, KERNEL_MODE) {
+                    Ok((img, seq, replayed)) => {
+                        if replayed > 0 {
+                            // Crash recovery replayed `.LOG1`/`.LOG2` onto the
+                            // on-disk SYSTEM hive: stage-validate and import the
+                            // recovered state into the live SYSTEM key.
+                            match stage_regf_image(&img) {
+                                Ok((staged, staged_root)) => {
+                                    let mut hive = HIVE.lock();
+                                    if let Err(e) = hive.graft(root, &staged, staged_root) {
+                                        kprintln!(
+                                            "cm: failed to graft recovered SYSTEM hive: {e:?}"
+                                        );
+                                    }
+                                }
+                                Err(st) => {
+                                    kprintln!("cm: failed to stage recovered SYSTEM hive: {st:#x}");
                                 }
                             }
-                            Err(st) => {
-                                kprintln!("cm: failed to stage recovered SYSTEM hive: {st:#x}");
-                            }
                         }
+                        (seq, Some(img))
                     }
-                    (seq, Some(img))
+                    Err(_) => (1, None),
+                };
+                {
+                    let mut mounts = MOUNTS.lock();
+                    if !mounts.iter().any(|m| m.root == root) {
+                        mounts.push(MountedHive {
+                            mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
+                            root,
+                            reg_path: String::from("\\REGISTRY\\MACHINE\\SYSTEM"),
+                            file_path: String::from(sys_path),
+                            sequence: seq,
+                            next_log: 0,
+                            // Mark dirty so the first NtFlushKey persists boot/overlay state.
+                            dirty: true,
+                            generation: 1,
+                            last_flushed,
+                        });
+                    }
                 }
-                Err(_) => (1, None),
-            };
-            {
-                let mut mounts = MOUNTS.lock();
-                if !mounts.iter().any(|m| m.root == root) {
-                    mounts.push(MountedHive {
-                        mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
-                        root,
-                        reg_path: String::from("\\REGISTRY\\MACHINE\\SYSTEM"),
-                        file_path: String::from(sys_path),
-                        sequence: seq,
-                        next_log: 0,
-                        // Mark dirty so the first NtFlushKey persists boot/overlay state.
-                        dirty: true,
-                        generation: 1,
-                        last_flushed,
-                    });
-                }
+                update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
+                // Flush SYSTEM immediately once writable so boot/BootExecute
+                // mutations and `hivelist` updates reach disk + `.LOG1`.
+                let _ = flush_mount_by_key(root);
             }
-            update_hivelist("\\REGISTRY\\MACHINE\\HARDWARE", Some(""));
-            update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
-            // Flush SYSTEM immediately once writable so boot/BootExecute
-            // mutations and `hivelist` updates reach disk + `.LOG1`.
-            let _ = flush_mount_by_key(root);
         }
 
         // Load additional standard hives if present on the boot volume.
@@ -716,6 +721,10 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
             (
                 "\\Registry\\Machine\\SECURITY",
                 "\\SystemRoot\\System32\\Config\\SECURITY",
+            ),
+            (
+                "\\Registry\\Machine\\DRIVERS",
+                "\\SystemRoot\\System32\\Config\\DRIVERS",
             ),
         ] {
             if let Err(st) = load_hive_internal(reg, file, KERNEL_MODE) {

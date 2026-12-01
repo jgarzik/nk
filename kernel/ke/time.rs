@@ -30,7 +30,8 @@ use nk_ntabi::ke::{
     SHARED_NT_MINOR_VERSION, SHARED_NT_PRODUCT_TYPE, SHARED_NT_SYSTEM_ROOT,
     SHARED_NUMBER_OF_PHYSICAL_PAGES, SHARED_PRODUCT_TYPE_IS_VALID, SHARED_QPC_DATA,
     SHARED_QPC_FREQUENCY, SHARED_SYSTEM_CALL, SHARED_SYSTEM_TIME, SHARED_TEST_RET_INSTRUCTION,
-    SHARED_TICK_COUNT, SHARED_TICK_MULTIPLIER, SHARED_UNPARKED_PROCESSOR_COUNT,
+    SHARED_TICK_COUNT, SHARED_TICK_MULTIPLIER, SHARED_TIME_ZONE_BIAS,
+    SHARED_UNPARKED_PROCESSOR_COUNT,
 };
 use nk_ntabi::seh::x64::{XSTATE_CONTEXT, XSTATE_SAVE};
 use nk_ntabi::status::{
@@ -46,6 +47,11 @@ static SHARED_DATA_FRAME: AtomicU64 = AtomicU64::new(0);
 #[allow(dead_code)]
 pub fn shared_data_frame() -> u64 {
     SHARED_DATA_FRAME.load(Ordering::Acquire)
+}
+
+/// Publish `KUSER_SHARED_DATA.TimeZoneBias` (100 ns units).
+pub fn set_time_zone_bias(bias_100ns: i64) {
+    publish(SHARED_TIME_ZONE_BIAS, bias_100ns as u64);
 }
 
 /// Update `KUSER_SHARED_DATA.ActiveConsoleId` (offset `0x2D8`, verified against
@@ -195,8 +201,9 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
         page.add(SHARED_IMAGE_NUMBER_HIGH)
             .cast::<u16>()
             .write_volatile(image_machine);
+        let drive = if info.is_winpe() { b'X' } else { b'C' };
         let root_utf16: [u16; 11] = [
-            u16::from(b'C'),
+            u16::from(drive),
             u16::from(b':'),
             u16::from(b'\\'),
             u16::from(b'W'),

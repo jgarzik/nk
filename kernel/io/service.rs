@@ -134,27 +134,49 @@ pub fn create(name: &str, file: &str) -> Result<(), ServiceError> {
     .map_err(|_| ServiceError::NoMemory)
 }
 
-/// The boot file that is the image of the service `name`: the last
-/// part of its key's `ImagePath`, or `<name>.sys` for a key without
-/// one, which is the file Windows takes from `System32\drivers` then.
-pub fn image(name: &str) -> Result<String, ServiceError> {
-    let Ok((_, path)) = cm::read(&key(name), "ImagePath") else {
+/// Return `(full_nt_path, basename)` for the service `name`.
+///
+/// Honors full `ImagePath` locations (including `DriverStore\FileRepository\...`)
+/// normalized under `\SystemRoot\`, defaulting to
+/// `\SystemRoot\System32\drivers\<name>.sys` when `ImagePath` is absent.
+fn image_spec(name: &str) -> Result<(String, String), ServiceError> {
+    let Ok((_, raw)) = cm::read(&key(name), "ImagePath") else {
         return if cm::exists(&key(name)) {
-            Ok(format!("{name}.sys"))
+            let file = format!("{name}.sys");
+            let full = format!("\\SystemRoot\\System32\\drivers\\{file}");
+            Ok((full, file))
         } else {
             Err(ServiceError::NoKey)
         };
     };
-    let path: Vec<u16> = path
+    let units: Vec<u16> = raw
         .as_chunks::<2>()
         .0
         .iter()
         .map(|c| u16::from_le_bytes(*c))
         .collect();
-    match String::from_utf16(nk_rtl::image_file(&path)) {
-        Ok(file) if !file.is_empty() => Ok(file),
-        _ => Err(ServiceError::NoKey),
-    }
+    let trimmed: &[u16] = match units.iter().position(|&u| u == 0) {
+        Some(n) => &units[..n],
+        None => &units,
+    };
+    let file = match String::from_utf16(nk_rtl::image_file(trimmed)) {
+        Ok(file) if !file.is_empty() => file,
+        _ => return Err(ServiceError::NoKey),
+    };
+    let full_raw = String::from_utf16_lossy(trimmed);
+    let trimmed_str = full_raw.trim();
+    let full = if trimmed_str.starts_with('\\') {
+        String::from(trimmed_str)
+    } else {
+        let rel = nk_cm::regf::normalize_windows_relative(trimmed_str);
+        format!("\\SystemRoot\\{rel}")
+    };
+    Ok((full, file))
+}
+
+/// The boot file basename that is the image of the service `name`.
+pub fn image(name: &str) -> Result<String, ServiceError> {
+    image_spec(name).map(|(_, file)| file)
 }
 
 #[cfg(feature = "selftest")]
@@ -163,7 +185,7 @@ pub fn running(name: &str) -> bool {
     driver::running(name).is_some()
 }
 
-/// Start the driver of the service `name`: find its image ([`image`]),
+/// Start the driver of the service `name`: find its image ([`image_spec`]),
 /// load it and run its entry point.
 pub fn start(name: &str) -> Result<*mut DRIVER_OBJECT, ServiceError> {
     start_as(name, false)
@@ -173,11 +195,11 @@ pub fn start(name: &str) -> Result<*mut DRIVER_OBJECT, ServiceError> {
 /// `boot`: one whose image a boot driver started before has loaded as a
 /// library is started from that image (`ldr::load_boot`).
 fn start_as(name: &str, boot: bool) -> Result<*mut DRIVER_OBJECT, ServiceError> {
-    let file = image(name)?;
+    let (full, file) = image_spec(name)?;
     if driver::running(name).is_some() {
         return Err(ServiceError::Running);
     }
-    let Some(image) = ldr::read_driver_image_bytes(&file) else {
+    let Some(image) = ldr::read_service_image_bytes(Some(&full), &file) else {
         return Err(ServiceError::NoImage(file));
     };
     driver::load(name, &file, &image, boot).map_err(ServiceError::Driver)
@@ -186,45 +208,70 @@ fn start_as(name: &str, boot: bool) -> Result<*mut DRIVER_OBJECT, ServiceError> 
 /// `SERVICE_ERROR_CRITICAL`: a boot without this driver has failed.
 const ERROR_CRITICAL: u32 = 3;
 
-/// Start the drivers the registry says start at boot: `Start` 0 (boot)
-/// and 1 (system), in the order `cm::boot_start` gives. Windows' loader
-/// and I/O manager do this before anything else runs.
-///
-/// A service whose image is not among the boot files is passed over,
-/// with a line in the log: the boot files stand for a driver directory
-/// that holds only what a test image was given. Any other failure is
-/// logged, and fails the boot if the key's
-/// [`ErrorControl`](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-createservicew)
-/// is critical. (Windows then restarts with the last-known-good control
-/// set and fails only if that is what was running; NK has one control
-/// set to run.)
-pub fn start_boot_services() -> Result<(), &'static str> {
-    for (name, error_control) in cm::boot_start()? {
-        match start_as(&name, true) {
+fn start_service_list(services: &[(String, u32)], boot: bool) -> Result<(), &'static str> {
+    let kind = if boot { "boot-start" } else { "system-start" };
+    for (name, error_control) in services {
+        match start_as(name, boot) {
             Ok(_) => {
-                kprintln!("io: boot-start service {name} started");
+                kprintln!("io: {kind} service {name} started");
                 // The devices this driver serves are started, and what
                 // they bring enumerated, before the next driver's turn,
                 // as on Windows.
                 crate::pnp::settle();
             }
             Err(ServiceError::NoImage(file)) => {
-                kprintln!("io: boot-start service {name} skipped: no boot file {file}");
+                kprintln!("io: {kind} service {name} skipped: no boot file {file}");
             }
             Err(e) => {
-                kprintln!("io: boot-start service {name} failed: {e:?}");
-                crate::pnp::driver_failed(&name);
-                if error_control == ERROR_CRITICAL {
+                kprintln!("io: {kind} service {name} failed: {e:?}");
+                crate::pnp::driver_failed(name);
+                if *error_control == ERROR_CRITICAL {
                     return Err("a boot-start driver whose failure is critical did not start");
                 }
             }
         }
     }
-    // From here on a device's driver is loaded when the device needs
-    // it. The boot drivers' reinitialisation routines run once the
-    // devices they serve have been started.
-    crate::pnp::boot_drivers_loaded();
-    driver::reinitialize_boot_drivers();
+    Ok(())
+}
+
+/// Start the drivers the registry says start at boot: `Start` 0 (boot)
+/// and 1 (system), in the order `cm::boot_start` gives.
+///
+/// In flat-boot mode (`info.is_flat()`), NK follows Windows' `IoInitSystem`
+/// two-stage sequence: start `Start=0` boot drivers and the preloaded boot FS
+/// driver (`Fastfat`), mount `\Device\BootDevice` / `\SystemRoot`, then start
+/// `Start=1` system drivers directly from `\SystemRoot` (honoring `ImagePath`,
+/// including `DriverStore\FileRepository\...`). Legacy `\NK\drivers` images
+/// keep the single-pass boot order before any volume is mounted.
+pub fn start_boot_services(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
+    if info.is_flat() {
+        let phase0 = cm::boot_start_phase(0)?;
+        start_service_list(&phase0, true)?;
+        // In Windows/WinPE hives `Fastfat` is `Start=3` (demand-start); winload
+        // preloads the boot volume's FS driver and the kernel starts it before
+        // mounting `\SystemRoot`.
+        if driver::running("Fastfat").is_none() && cm::exists(&key("Fastfat")) {
+            match start_as("Fastfat", true) {
+                Ok(_) => {
+                    kprintln!("io: boot-fs service Fastfat started");
+                    crate::pnp::settle();
+                }
+                Err(e) => kprintln!("io: boot-fs service Fastfat failed: {e:?}"),
+            }
+        }
+        crate::pnp::boot_drivers_loaded();
+        driver::reinitialize_boot_drivers();
+        if let Err(st) = crate::ps::sysdll::ensure_system_root(info) {
+            kprintln!("io: ensure_system_root after Start=0 failed: {st:#010x}");
+        }
+        let phase1 = cm::boot_start_phase(1)?;
+        start_service_list(&phase1, false)?;
+    } else {
+        let all = cm::boot_start()?;
+        start_service_list(&all, true)?;
+        crate::pnp::boot_drivers_loaded();
+        driver::reinitialize_boot_drivers();
+    }
     // NK has started: the third of the points where Windows calls the
     // other reinitialisation routines.
     STARTED.store(true, core::sync::atomic::Ordering::Release);

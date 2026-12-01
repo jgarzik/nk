@@ -101,11 +101,22 @@ pub fn start_order(
     group_order: &[&[u16]],
     tag_order: &[(&[u16], &[u32])],
 ) -> Result<Vec<usize>, OrderError> {
+    start_order_for(services, group_order, tag_order, &STARTS)
+}
+
+/// As [`start_order`], restricted to the `Start` values listed in `starts`, in
+/// the order they appear in `starts`.
+pub fn start_order_for(
+    services: &[Service<'_>],
+    group_order: &[&[u16]],
+    tag_order: &[(&[u16], &[u32])],
+    starts: &[u32],
+) -> Result<Vec<usize>, OrderError> {
     let mut order = Vec::new();
     order
         .try_reserve_exact(services.len())
         .map_err(|_| OrderError::NoMemory)?;
-    for start in STARTS {
+    for &start in starts {
         let first = order.len();
         order.extend((0..services.len()).filter(|&index| services[index].start == start));
         let phase = &mut order[first..];
@@ -237,6 +248,17 @@ fn slices<'a>(
 /// A key that is no driver's (`Type`) is left out; a control set with
 /// no `Services` key starts nothing.
 pub fn boot_start(hive: &Hive, control_set: KeyId) -> Result<Vec<KeyId>, OrderError> {
+    services_for_start(hive, control_set, &STARTS)
+}
+
+/// As [`boot_start`], restricted to the `Start` values listed in `starts`
+/// (for splitting `Start = 0` boot drivers from `Start = 1` system drivers
+/// around `\SystemRoot` mount).
+pub fn services_for_start(
+    hive: &Hive,
+    control_set: KeyId,
+    starts: &[u32],
+) -> Result<Vec<KeyId>, OrderError> {
     const SERVICES: [u16; 8] = ascii(b"Services");
     const GROUP_ORDER: [u16; 25] = ascii(b"Control\\ServiceGroupOrder");
     const TAG_ORDER: [u16; 22] = ascii(b"Control\\GroupOrderList");
@@ -305,7 +327,7 @@ pub fn boot_start(hive: &Hive, control_set: KeyId) -> Result<Vec<KeyId>, OrderEr
         push(&mut tags, (*group, &list[..]))?;
     }
     let mut keys = Vec::new();
-    for index in start_order(&described, &groups, &tags)? {
+    for index in start_order_for(&described, &groups, &tags, starts)? {
         push(&mut keys, found[index].key)?;
     }
     Ok(keys)

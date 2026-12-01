@@ -172,7 +172,7 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     if let Err(why) = ex::callback::init() {
         test::abort("ex.callback", format_args!("{why}"));
     }
-    if let Err(why) = cm::init() {
+    if let Err(why) = cm::init(info) {
         test::abort("cm", format_args!("{why}"));
     }
     fsrtl::init();
@@ -219,7 +219,7 @@ fn system_thread(info: usize) {
     }
     // The HAL's device and its child are known before any driver starts.
     pnp::settle();
-    if let Err(why) = io::service::start_boot_services() {
+    if let Err(why) = io::service::start_boot_services(info) {
         test::abort("io.boot-start", format_args!("{why}"));
     }
     let want_os_boot = cfg!(not(feature = "selftest"))

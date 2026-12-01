@@ -186,7 +186,12 @@ fn refusal(error: ImportError) -> &'static str {
 /// operations `overlay` carried out there, and `CurrentControlSet`, a
 /// symbolic link to the control set `Select\Current` names, as on
 /// Windows. Returns the root.
-fn build(hive: &mut Hive, file: Option<&[u8]>, overlay: &[Op]) -> Result<KeyId, &'static str> {
+fn build(
+    hive: &mut Hive,
+    file: Option<&[u8]>,
+    overlay: &[Op],
+    winpe: bool,
+) -> Result<KeyId, &'static str> {
     const NO_MEMORY: &str = "no memory for the registry";
     let now = now();
     // Make a key if it is not there, stamped as made now.
@@ -275,6 +280,19 @@ fn build(hive: &mut Hive, file: Option<&[u8]>, overlay: &[Op]) -> Result<KeyId, 
     for below in CONTROL_SET {
         make(hive, system, &alloc::format!("{set}{below}")).map_err(|_| NO_MEMORY)?;
     }
+    if winpe {
+        let ctrl = make(hive, system, &alloc::format!("{set}\\Control")).map_err(|_| NO_MEMORY)?;
+        make(hive, ctrl, "MiniNT").map_err(|_| NO_MEMORY)?;
+        if hive.value(ctrl, &wide("SystemStartOptions")).is_err() {
+            hive.set_value(
+                ctrl,
+                &wide("SystemStartOptions"),
+                REG_SZ,
+                &wide_sz(" NOEXECUTE=OPTIN  MININT  NOVGA"),
+            )
+            .map_err(|_| NO_MEMORY)?;
+        }
+    }
     let link = make(hive, system, "CurrentControlSet").map_err(|_| NO_MEMORY)?;
     hive.link_to(
         link,
@@ -343,12 +361,22 @@ fn overlay(text: &[u8]) -> Result<Vec<Op>, &'static str> {
     })
 }
 
+/// True when booted in WinPE (`MININT`) mode: `Control\MiniNT` exists and
+/// `SYSTEM` stays in memory rather than flushing back to disk.
+static WINPE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn is_winpe() -> bool {
+    WINPE_MODE.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Make the registry, from the SYSTEM hive and the registry overlay
 /// the loader read, where it read one (`doc/BOOT.md`), and name its
 /// root `\Registry`. A hive or an overlay that cannot be used fails
 /// the boot.
-pub fn init() -> Result<(), &'static str> {
+pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the registry";
+    let winpe = info.is_winpe();
+    WINPE_MODE.store(winpe, core::sync::atomic::Ordering::Release);
     let file = crate::ldr::boot_file(nk_bootinfo::HIVE_MODULE);
     let laid = match crate::ldr::boot_file(nk_bootinfo::OVERLAY_MODULE) {
         Some(text) => overlay(text)?,
@@ -356,7 +384,7 @@ pub fn init() -> Result<(), &'static str> {
     };
     let root = {
         let mut hive = HIVE.lock();
-        let root = build(&mut hive, file, &laid)?;
+        let root = build(&mut hive, file, &laid, winpe)?;
         // The key object made below counts as an open of the root.
         hive.opened(root);
         root
@@ -673,16 +701,27 @@ pub fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NTSTATUS> {
 /// order they start (`nk_cm::services::boot_start`): each one's name
 /// and its `ErrorControl`. For the kernel's own use.
 pub fn boot_start() -> Result<Vec<(String, u32)>, &'static str> {
+    boot_start_for(&[0, 1])
+}
+
+/// As [`boot_start`], restricted to a single `Start` value (`0` = boot-start,
+/// `1` = system-start).
+pub fn boot_start_phase(start: u32) -> Result<Vec<(String, u32)>, &'static str> {
+    boot_start_for(&[start])
+}
+
+fn boot_start_for(starts: &[u32]) -> Result<Vec<(String, u32)>, &'static str> {
     const NO_MEMORY: &str = "no memory for the list of boot-start services";
     let mut hive = HIVE.lock();
     let root = hive.root().map_err(|_| NO_MEMORY)?;
     let set = hive
         .open(root, &wide("Machine\\System\\CurrentControlSet"))
         .map_err(|_| "there is no current control set")?;
-    let keys = nk_cm::services::boot_start(&hive, set).map_err(|error| match error {
-        OrderError::NoMemory => NO_MEMORY,
-        OrderError::Cycle(_) => "boot-start services depend on each other in a circle",
-    })?;
+    let keys =
+        nk_cm::services::services_for_start(&hive, set, starts).map_err(|error| match error {
+            OrderError::NoMemory => NO_MEMORY,
+            OrderError::Cycle(_) => "boot-start services depend on each other in a circle",
+        })?;
     let mut services = Vec::new();
     services
         .try_reserve_exact(keys.len())
@@ -1730,7 +1769,7 @@ mod embedded_tests {
         copy.try_reserve_exact(file.len())
             .map_err(|_| "no memory")?;
         copy.extend_from_slice(file);
-        let verdict = |file: &[u8]| build(&mut Hive::new(), Some(file), &[]).map(|_| ());
+        let verdict = |file: &[u8]| build(&mut Hive::new(), Some(file), &[], false).map(|_| ());
         if verdict(&copy).is_err() {
             return Err("the hive the kernel booted with was refused the second time");
         }
@@ -1770,7 +1809,7 @@ mod embedded_tests {
         }
         let laid = overlay(b"key Select\nvalue Current dword 2\nkey ControlSet002\\NkOverlay\n")?;
         let mut hive = Hive::new();
-        let root = build(&mut hive, None, &laid)?;
+        let root = build(&mut hive, None, &laid, false)?;
         let path = wide("Machine\\System\\CurrentControlSet\\NkOverlay");
         match hive.open(root, &path) {
             Ok(_) => Ok(()),

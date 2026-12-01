@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: io.service.boot-start
 file: kernel/main.rs
-replace:     if let Err(why) = io::service::start_boot_services() {
+replace:     if let Err(why) = io::service::start_boot_services(info) {
 with:     if let Err(why) = Ok::<(), &str>(()) {
