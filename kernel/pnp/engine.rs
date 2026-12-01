@@ -857,7 +857,12 @@ fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
     let exempt = |holder: usize| node::is_at_or_above(holder, pdo);
     let is_pci_bridge_parent = found.parent != 0
         && node::get(found.parent).is_some_and(|p| {
-            p.instance.len() >= 4 && p.instance[..4].eq_ignore_ascii_case("PCI\\")
+            p.instance
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PCI\\"))
+                && p.service
+                    .as_deref()
+                    .is_some_and(|svc| svc.eq_ignore_ascii_case("pci"))
         });
     let assignment = with_claims(|claims| {
         let parent_windows = if is_pci_bridge_parent {
@@ -884,7 +889,7 @@ fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
     // are what they are.
     let as_stated = crate::hal::bus::is_hal_device(found.parent);
     let mut translated = Vec::new();
-    for partial in &assignment.partials {
+    for (idx, partial) in assignment.partials.iter().enumerate() {
         if partial.kind != TYPE_INTERRUPT || as_stated {
             translated.push(partial.clone());
             continue;
@@ -898,7 +903,8 @@ fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
         } else {
             None
         };
-        match translate_interrupt(partial, pci_irq) {
+        let spread = assignment.spread_interrupts.contains(&idx);
+        match translate_interrupt(partial, pci_irq, spread) {
             Ok((resources, partials, vector)) => {
                 given.interrupts.extend(resources);
                 given.vectors.push(vector);
@@ -1052,6 +1058,7 @@ fn route_pci_interrupt(found: &Node) -> Option<nk_pnp::prt::PrtIrq> {
 fn translate_interrupt(
     partial: &Partial,
     pci_irq: Option<nk_pnp::prt::PrtIrq>,
+    spread: bool,
 ) -> Result<(Vec<io::interrupt::Resource>, Vec<Partial>, u32), NTSTATUS> {
     use crate::hal::interrupt::{self as hal, Line, Polarity, Raw, Trigger};
     let (_, count, number, raw_affinity) =
@@ -1059,7 +1066,11 @@ fn translate_interrupt(
     let message = partial.is_message();
     let shared = partial.share == nk_pnp::resources::SHARE_SHARED;
     let raw = if message {
-        Raw::Messages(u32::from(count))
+        if spread {
+            Raw::MessagesSpread(u32::from(count))
+        } else {
+            Raw::Messages(u32::from(count))
+        }
     } else if let Some(irq) = pci_irq {
         Raw::Line(Line {
             gsi: irq.gsi,
@@ -1133,7 +1144,7 @@ fn translate_interrupt(
 
 /// Assigned resource ranges currently claimed by `pdo` in the PnP arbiter
 /// (for PCIe bridge-window verification in self-tests).
-#[allow(dead_code)]
+#[cfg(feature = "selftest")]
 pub fn assigned_ranges(pdo: usize) -> Vec<assign::Range> {
     with_claims(|claims| claims.assigned_ranges(pdo))
 }

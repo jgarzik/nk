@@ -48,7 +48,10 @@ mod test {
 
     pub struct Slot<T>(core::cell::UnsafeCell<core::mem::MaybeUninit<T>>);
 
-    // SAFETY: unused in self-test-free release builds (dead-stripped by LTO).
+    // SAFETY: in `not(feature = "selftest")` builds, `ex/*` test statics still
+    // instantiate `Slot<T>` via `Slot::new()`, but no test runner calls `ptr()`
+    // or dereferences the inner `MaybeUninit<T>`, so there are no concurrent
+    // accesses.
     unsafe impl<T> Sync for Slot<T> {}
 
     impl<T> Slot<T> {
@@ -236,9 +239,10 @@ fn system_thread(info: usize) {
     }
 }
 
-/// Self-test-free OS boot path: wait for the boot volume (`\SystemRoot`) to
-/// mount, launch `\SystemRoot\System32\smss.exe` (or `init=<nt-path>`), and
-/// stay up until `NtShutdownSystem` or the initial session manager exits.
+/// Self-test-free OS boot path: launch `\SystemRoot\System32\smss.exe` (or
+/// `init=<nt-path>`) via `ps::user::start_first` (which maps `\SystemRoot`
+/// through `ensure_system_root`), and stay up until `NtShutdownSystem` or the
+/// initial session manager exits.
 fn run_os_boot(info: &BootInfo) -> ! {
     OS_BOOT.store(true, Ordering::Release);
     let init_path = info

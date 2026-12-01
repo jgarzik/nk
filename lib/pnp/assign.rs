@@ -189,6 +189,9 @@ pub struct Assignment {
     pub partials: Vec<Partial>,
     /// What it now holds, to be recorded in the [`Claims`].
     pub ranges: Vec<Range>,
+    /// Indices into `partials` of multi-message MSI-X descriptors whose
+    /// requirement requested `IrqPolicySpreadMessagesAcrossAllProcessors`.
+    pub spread_interrupts: Vec<usize>,
 }
 
 /// The first multiple of `alignment` at or above `value`.
@@ -296,8 +299,12 @@ pub fn assign_in_windows(
                 });
                 match placed {
                     Some(Placed::Unsupported) => return Err(Failure::Unsupported(at)),
-                    Some(Placed::At(partial, range)) => {
+                    Some(Placed::At(partial, range, spread)) => {
+                        let idx = result.partials.len();
                         push(&mut result.partials, partial)?;
+                        if spread {
+                            push(&mut result.spread_interrupts, idx)?;
+                        }
                         if let Some(range) = range {
                             push(&mut result.ranges, range)?;
                         }
@@ -318,8 +325,9 @@ fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Failure> {
 }
 
 enum Placed {
-    /// The descriptor and, if it claims anything, the claim.
-    At(Partial, Option<Range>),
+    /// The descriptor, its claim (if any), and whether a multi-message
+    /// interrupt requested `IrqPolicySpreadMessagesAcrossAllProcessors`.
+    At(Partial, Option<Range>, bool),
     Unsupported,
 }
 
@@ -391,25 +399,28 @@ fn place(
         let count = wanted.maximum.checked_sub(wanted.minimum)? + 1;
         // `IO_RESOURCE_DESCRIPTOR.u.Interrupt`: AffinityPolicy at data[8..12],
         // TargetedProcessors (KAFFINITY) at data[16..24]. Preserve an explicit
-        // target mask (`IrqPolicySpecifiedProcessors` = 4) when specified.
+        // target mask (`IrqPolicySpecifiedProcessors` = 4) and record spread
+        // requests (`IrqPolicySpreadMessagesAcrossAllProcessors` = 5).
         const IRQ_POLICY_SPECIFIED_PROCESSORS: u32 = 4;
+        const IRQ_POLICY_SPREAD_MESSAGES_ACROSS_ALL_PROCESSORS: u32 = 5;
         let policy = u32::from_le_bytes(descriptor.data[8..12].try_into().unwrap());
         let affinity = if policy == IRQ_POLICY_SPECIFIED_PROCESSORS {
             u64::from_le_bytes(descriptor.data[16..24].try_into().unwrap())
         } else {
             0
         };
+        let spread = count > 1 && policy == IRQ_POLICY_SPREAD_MESSAGES_ACROSS_ALL_PROCESSORS;
         let partial = Partial::raw_messages(
             descriptor.share,
             descriptor.flags,
             u16::try_from(count).ok()?,
             affinity,
         );
-        return Some(Placed::At(partial, None));
+        return Some(Placed::At(partial, None, spread));
     }
     if wanted.length == 0 {
         // Nothing is asked for: the descriptor is passed on.
-        return Some(Placed::At(choice.partial(wanted.minimum), None));
+        return Some(Placed::At(choice.partial(wanted.minimum), None, false));
     }
     // A choice that names one place may have it though it is kept for
     // another device.
@@ -441,7 +452,11 @@ fn place(
         (choice.allows(start, length) && free(&choice.range(start))).then_some(start)
     });
     if let Some(start) = configured {
-        return Some(Placed::At(choice.partial(start), Some(choice.range(start))));
+        return Some(Placed::At(
+            choice.partial(start),
+            Some(choice.range(start)),
+            false,
+        ));
     }
     if space == Space::Interrupt && wanted.minimum != wanted.maximum {
         // A line of the driver's or the bus's choosing: NK chooses none.
@@ -473,7 +488,7 @@ fn place(
             )
         })
     };
-    found.map(|(start, range)| Placed::At(choice.partial(start), Some(range)))
+    found.map(|(start, range)| Placed::At(choice.partial(start), Some(range), false))
 }
 
 #[cfg(test)]
@@ -1115,5 +1130,28 @@ mod tests {
             assign_in_windows(&list(vec![huge]), &[], &claims, &exempt, &windows),
             Err(Failure::Conflict(0))
         );
+    }
+
+    #[test]
+    fn message_spread_policy_is_recorded_only_for_multi_message_spread() {
+        let mut spread_req = IoDescriptor::interrupt(0, 1, INTERRUPT_MESSAGE, 0, 3);
+        spread_req.data[8..12].copy_from_slice(&5u32.to_le_bytes()); // IrqPolicySpreadMessagesAcrossAllProcessors
+
+        let mut single_spread = IoDescriptor::interrupt(0, 1, INTERRUPT_MESSAGE, 0, 0);
+        single_spread.data[8..12].copy_from_slice(&5u32.to_le_bytes());
+
+        let mut default_req = IoDescriptor::interrupt(0, 1, INTERRUPT_MESSAGE, 0, 3);
+        default_req.data[8..12].copy_from_slice(&0u32.to_le_bytes());
+
+        let claims = Claims::new();
+        let assigned = assign(
+            &list(vec![default_req, spread_req, single_spread]),
+            &[],
+            &claims,
+            NOBODY,
+        )
+        .unwrap();
+        assert_eq!(assigned.partials.len(), 3);
+        assert_eq!(assigned.spread_interrupts, vec![1]);
     }
 }

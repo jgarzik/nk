@@ -41,7 +41,6 @@ pub enum Raw {
     /// Multi-queue MSI-X message block whose vectors are spread round-robin
     /// across all running processors allowed by the requested affinity mask
     /// (each vector carries its own target processor and LAPIC message address).
-    #[allow(dead_code)]
     MessagesSpread(u32),
 }
 

@@ -87,7 +87,7 @@ pub fn withdraw(device: *mut DEVICE_OBJECT) {
 
 /// Return the translated message-signalled interrupt resources currently
 /// assigned to `device` by the PnP manager.
-#[allow(dead_code)]
+#[cfg(feature = "selftest")]
 pub fn device_messages(device: *mut DEVICE_OBJECT) -> Vec<Resource> {
     of(device, true)
 }
