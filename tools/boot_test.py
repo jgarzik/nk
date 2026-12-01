@@ -153,10 +153,10 @@ def smp_of(sc):
     return int(sc.get("smp", SMP))
 
 
-def kernel_cmdline(sc):
+def kernel_cmdline(sc, key="cmdline"):
     """The scenario's command line, plus the CPU count the kernel should
     find, so that a processor that fails to show up fails a test."""
-    words = sc.get("cmdline", "").split()
+    words = sc.get(key, "").split()
     extra = os.environ.get("NK_EXTRA_CMDLINE", "").split()
     if extra:
         words.extend(extra)
@@ -1654,6 +1654,53 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
             )
             text = (directory / "serial.log").read_text(errors="replace")
+        if "cmdline2" in sc and not image:
+            boot1_log = judge.Log(text)
+            boot1_problems = []
+            if timed_out:
+                boot1_problems.append("boot 1 timed out before abrupt power-off")
+            if boot1_log.fatal:
+                boot1_problems.append(f"boot 1 fatal: {boot1_log.fatal[0][1]}")
+            if "NK-CRASH-SEED-POWEROFF" not in text:
+                boot1_problems.append("boot 1 did not reach NK-CRASH-SEED-POWEROFF")
+            boot1_problems += host_errors
+            if not boot1_problems and sc.get("disk_expect") == "ntfs-crash-replay":
+                boot1_problems += ntfsdisk.verify_logfile_dirty(data)
+            if boot1_problems:
+                print(f"boot test {name}: FAILED (boot 1)")
+                for p in boot1_problems:
+                    print(f"  {p}")
+                print(f"  last serial lines ({directory / 'serial.log'}):")
+                for line in boot1_log.tail():
+                    print(f"    {line}")
+                return 1
+            (directory / "serial.log").rename(directory / "boot1-serial.log")
+            missing = mkesp.build(arch, esp, cmdline=kernel_cmdline(sc, "cmdline2"),
+                                  registry=sc.get("registry", ()),
+                                  kernel_variant=sc.get("kernel", "default"))
+            shutil.copyfile(FIRMWARE[arch][1], directory / "vars.fd")
+            # Keep `data.img` untouched from Boot 1 so Boot 2 mounts the dirty
+            # volume and replays `$LogFile`.
+            timed_out, marks, host_errors = boot(
+                arch, smp_of(sc), directory, interactive, disk=disk,
+                usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
+                nic=nic, net_peer=net_peer, memory=memory,
+                no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
+            )
+            text = (directory / "serial.log").read_text(errors="replace")
+            if judge.firmware_hung(text, timed_out):
+                print(f"boot test {name}: firmware never started the loader on boot 2; booting once more")
+                for kept in ("serial.log", "hang-registers.txt"):
+                    if (directory / kept).exists():
+                        (directory / kept).rename(directory / f"firmware-hang-boot2.{kept}")
+                shutil.copyfile(FIRMWARE[arch][1], directory / "vars.fd")
+                timed_out, marks, host_errors = boot(
+                    arch, smp_of(sc), directory, interactive, disk=disk,
+                    usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
+                    nic=nic, net_peer=net_peer, memory=memory,
+                    no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
+                )
+                text = (directory / "serial.log").read_text(errors="replace")
         log = judge.Log(text)
         golden = load_golden(sc["golden"]) if "golden" in sc and not bless else None
         problems = judge.judge(

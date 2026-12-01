@@ -52,7 +52,26 @@ pub static PAGEFILE: Group = Group {
     manual: true,
 };
 
-pub static GROUPS: &[&Group] = &[&READ, &WRITE, &RECOVERY, &PAGEFILE];
+pub static CRASH_SEED: Group = Group {
+    names: &["ntfs.crash_seed"],
+    run: run_crash_seed,
+    manual: true,
+};
+
+pub static CRASH_REPLAY: Group = Group {
+    names: &["ntfs.crash_replay"],
+    run: run_crash_replay,
+    manual: true,
+};
+
+pub static GROUPS: &[&Group] = &[
+    &READ,
+    &WRITE,
+    &RECOVERY,
+    &PAGEFILE,
+    &CRASH_SEED,
+    &CRASH_REPLAY,
+];
 
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
@@ -749,4 +768,151 @@ fn run_pagefile(r: &mut Report, _: &BootInfo) {
         return;
     }
     r.check("ntfs.pagefile", pagefile_proof);
+}
+
+const CRASH_LOG_PAYLOAD: &[u8] = b"ntfs-crash-seeded-record-v1\r\n";
+const CRASH_NESTED_PAYLOAD: &[u8] = b"nested-crash-entry\r\n";
+const CRASH_RECOVERED_PAYLOAD: &[u8] = b"ntfs-post-crash-replay-ok\r\n";
+
+fn crash_seed_proof() -> Result<(), &'static str> {
+    if !crate::io::service::running("CLFS") {
+        return Err("clfs.sys was not started");
+    }
+    // 1. Write and flush CRASH_LOG.TXT so ntfs.sys records $LogFile + data.
+    let req = OpenRequest {
+        desired_access: GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_OVERWRITE_IF,
+        create_options: FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:\\CRASH_LOG.TXT")
+    };
+    let (h, _) = file::open(&req).map_err(|_| "create CRASH_LOG.TXT failed")?;
+    let w = file::write_at(h, 0, CRASH_LOG_PAYLOAD).map_err(|_| "write CRASH_LOG.TXT failed")?;
+    if w.status != STATUS_SUCCESS {
+        file::close(h);
+        return Err("write CRASH_LOG.TXT returned error");
+    }
+    let fl = file::flush(h).map_err(|_| "flush CRASH_LOG.TXT failed");
+    file::close(h);
+    if !nt_success(fl?.status) {
+        return Err("flush CRASH_LOG.TXT returned error");
+    }
+
+    // 2. Create CRASH_DIR and CRASH_DIR\ITEM.TXT, flush ITEM.TXT, and leave
+    //    the volume mounted and dirty (no lock/dismount, no shutdown flush).
+    let dir_req = OpenRequest {
+        desired_access: GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_CREATE,
+        create_options: FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:\\CRASH_DIR")
+    };
+    let (dh, _) = file::open(&dir_req).map_err(|_| "create CRASH_DIR failed")?;
+    file::close(dh);
+
+    let item_req = OpenRequest {
+        desired_access: GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_OVERWRITE_IF,
+        create_options: FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:\\CRASH_DIR\\ITEM.TXT")
+    };
+    let (ih, _) = file::open(&item_req).map_err(|_| "create CRASH_DIR\\ITEM.TXT failed")?;
+    let iw = file::write_at(ih, 0, CRASH_NESTED_PAYLOAD)
+        .map_err(|_| "write CRASH_DIR\\ITEM.TXT failed")?;
+    if iw.status != STATUS_SUCCESS {
+        file::close(ih);
+        return Err("write CRASH_DIR\\ITEM.TXT returned error");
+    }
+    let ifl = file::flush(ih).map_err(|_| "flush CRASH_DIR\\ITEM.TXT failed");
+    file::close(ih);
+    if !nt_success(ifl?.status) {
+        return Err("flush CRASH_DIR\\ITEM.TXT returned error");
+    }
+
+    // Simulate sudden power loss while volume C: is still mounted and dirty
+    // (skipping FSCTL_LOCK_VOLUME, FSCTL_DISMOUNT_VOLUME, and shutdown_flush).
+    kprintln!("NK-CRASH-SEED-POWEROFF");
+    crate::hal::power_off_or_halt()
+}
+
+fn crash_replay_proof() -> Result<(), &'static str> {
+    if !crate::io::service::running("CLFS") {
+        return Err("clfs.sys was not started");
+    }
+    // 1. Mount C: (unmodified ntfs.sys replays $LogFile from the unclean Boot 1
+    //    shutdown) and verify the crash-seeded files survived intact.
+    let log_bytes = read_all("\\??\\C:\\CRASH_LOG.TXT", 1024)?;
+    if log_bytes != CRASH_LOG_PAYLOAD {
+        kprintln!("ntfs.crash_replay: CRASH_LOG.TXT mismatch: {:?}", log_bytes);
+        return Err("CRASH_LOG.TXT lost or corrupted across unclean crash replay");
+    }
+    let nested_bytes = read_all("\\??\\C:\\CRASH_DIR\\ITEM.TXT", 1024)?;
+    if nested_bytes != CRASH_NESTED_PAYLOAD {
+        return Err("CRASH_DIR\\ITEM.TXT lost or corrupted across unclean crash replay");
+    }
+    // 2. Verify pre-existing volume data and ADS remain intact.
+    if read_all("\\??\\C:\\HELLO.TXT", 1024)? != b"NK reads NTFS\r\n" {
+        return Err("HELLO.TXT damaged after unclean crash replay");
+    }
+    if read_all("\\??\\C:\\HELLO.TXT:stream1", 1024)? != b"NK NTFS ADS payload\r\n" {
+        return Err("HELLO.TXT:stream1 ADS damaged after unclean crash replay");
+    }
+    // 3. Perform a post-recovery write to prove the volume is writable and
+    //    healthy after $LogFile replay, then cleanly flush and dismount C:.
+    let rec_req = OpenRequest {
+        desired_access: GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+        share_access: SHARE_ALL,
+        disposition: FILE_OVERWRITE_IF,
+        create_options: FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ..OpenRequest::new("\\??\\C:\\RECOVERED.TXT")
+    };
+    let (rh, _) = file::open(&rec_req).map_err(|_| "create RECOVERED.TXT failed")?;
+    let rw =
+        file::write_at(rh, 0, CRASH_RECOVERED_PAYLOAD).map_err(|_| "write RECOVERED.TXT failed")?;
+    if rw.status != STATUS_SUCCESS {
+        file::close(rh);
+        return Err("write RECOVERED.TXT returned error");
+    }
+    let rfl = file::flush(rh).map_err(|_| "flush RECOVERED.TXT failed");
+    file::close(rh);
+    if !nt_success(rfl?.status) {
+        return Err("flush RECOVERED.TXT returned error");
+    }
+    lock_and_dismount_c()?;
+    Ok(())
+}
+
+fn run_crash_seed(r: &mut Report, _: &BootInfo) {
+    crate::test::keeps_what_it_started();
+    if crate::ldr::boot_file("ntfs.sys").is_none() {
+        r.skip_rest(format_args!("module ntfs.sys not provided"));
+        return;
+    }
+    if let Err(why) = load_check() {
+        r.fail("ntfs.crash_seed", format_args!("{why}"));
+        return;
+    }
+    if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+        r.fail("ntfs.crash_seed", format_args!("{why}"));
+        return;
+    }
+    r.check("ntfs.crash_seed", crash_seed_proof);
+}
+
+fn run_crash_replay(r: &mut Report, _: &BootInfo) {
+    crate::test::keeps_what_it_started();
+    if crate::ldr::boot_file("ntfs.sys").is_none() {
+        r.skip_rest(format_args!("module ntfs.sys not provided"));
+        return;
+    }
+    if let Err(why) = load_check() {
+        r.fail("ntfs.crash_replay", format_args!("{why}"));
+        return;
+    }
+    if let Err(why) = super::volumes::arrives("\\GLOBAL??\\C:") {
+        r.fail("ntfs.crash_replay", format_args!("{why}"));
+        return;
+    }
+    r.check("ntfs.crash_replay", crash_replay_proof);
 }

@@ -9,6 +9,7 @@ integrity with `ntfsfix -n` and `fls`, and file/ADS contents with `ntfscat`.
 """
 
 import os
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -36,6 +37,7 @@ CHECKS = {
     "ntfs-unchanged",
     "ntfs-written",
     "ntfs-recovery",
+    "ntfs-crash-replay",
     "ntfs-pagefile",
 }
 
@@ -69,6 +71,9 @@ OVERWRITE_AT, OVERWRITE = 100 * 1024, 1024
 CUT_TO = 140 * 1024
 SUBDIR_CHILD = b"created inside NTFS subdir\r\n"
 RECOVERY_CONTENT = b"ntfs-committed-record-v1\r\n"
+CRASH_LOG_CONTENT = b"ntfs-crash-seeded-record-v1\r\n"
+CRASH_NESTED_CONTENT = b"nested-crash-entry\r\n"
+CRASH_RECOVERED_CONTENT = b"ntfs-post-crash-replay-ok\r\n"
 PAGEFILE_BYTES = 16 * 1024 * 1024
 
 
@@ -174,6 +179,47 @@ def _fls_entries(part):
     return entries
 
 
+def _logfile_restart_areas(part):
+    """Parse both 4 KiB `RSTR` restart pages from `$LogFile`.
+
+    Returns a list of `(cur_lsn, client_in_use_list, flags)` tuples sorted by
+    `cur_lsn` descending (latest restart area first).
+    """
+    lf = _ntfscat(part, "$LogFile")
+    if lf is None or len(lf) < 8192:
+        return []
+    areas = []
+    for off in (0, 4096):
+        if lf[off:off + 4] != b"RSTR":
+            continue
+        ra_off = struct.unpack_from("<H", lf, off + 0x18)[0]
+        if ra_off < 0x20 or ra_off + 0x10 > 4096:
+            continue
+        cur_lsn, _clients, _free, inuse, flags = struct.unpack_from("<QHHHH", lf, off + ra_off)
+        areas.append((cur_lsn, inuse, flags))
+    areas.sort(key=lambda t: t[0], reverse=True)
+    return areas
+
+
+def verify_logfile_dirty(path):
+    """Confirm Boot 1 left `$LogFile` genuinely unclean (active client and
+    `RESTART_VOLUME_IS_CLEAN` bit 0x2 clear on the latest `RSTR` page)."""
+    path = Path(path)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmpdir:
+        part = Path(tmpdir) / "part.ntfs"
+        _extract_partition(path, part)
+        areas = _logfile_restart_areas(part)
+        if not areas:
+            return ["NTFS disk (boot 1): $LogFile has no valid RSTR restart areas"]
+        cur_lsn, inuse, flags = areas[0]
+        if cur_lsn == 0 or inuse == 0xFFFF or (flags & 0x2) != 0:
+            return [
+                f"NTFS disk (boot 1): expected dirty $LogFile before replay, "
+                f"got lsn={cur_lsn:#x} inuse={inuse:#x} flags={flags:#x}"
+            ]
+    return []
+
+
 def verify(path, expect):
     """Verify the NTFS partition on `path` against `expect`. Returns error strings."""
     if expect not in CHECKS:
@@ -245,6 +291,22 @@ def verify(path, expect):
             got_rec = _ntfscat(part, "COMMITTED.TXT")
             if got_rec != RECOVERY_CONTENT:
                 errors.append(f"NTFS disk: COMMITTED.TXT mismatch ({got_rec!r})")
+
+        elif expect == "ntfs-crash-replay":
+            areas = _logfile_restart_areas(part)
+            if not areas or (areas[0][2] & 0x2) == 0:
+                errors.append(
+                    f"NTFS disk: $LogFile not marked clean after crash replay ({areas!r})"
+                )
+            for path_name, want in (
+                ("CRASH_LOG.TXT", CRASH_LOG_CONTENT),
+                ("CRASH_DIR/ITEM.TXT", CRASH_NESTED_CONTENT),
+                ("RECOVERED.TXT", CRASH_RECOVERED_CONTENT),
+                ("HELLO.TXT", FILES["HELLO.TXT"]),
+            ):
+                got = _ntfscat(part, path_name)
+                if got != want:
+                    errors.append(f"NTFS disk: {path_name} mismatch ({got!r})")
 
         elif expect == "ntfs-pagefile":
             pf = _ntfscat(part, "pagefile.sys")

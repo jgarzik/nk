@@ -1899,6 +1899,31 @@ disk = "ahci"
 disk_image = "ntfs-gpt"
 disk_expect = "ntfs-recovery"
 
+# Two-boot unclean NTFS crash-replay proof: Boot 1 writes/flushes files and
+# abruptly powers off without dismounting (`hal::power_off_or_halt`), leaving
+# the NTFS volume dirty; Boot 2 mounts the same disk under unmodified ntfs.sys
+# so `$LogFile` replays cleanly, verifies seeded files, writes a post-replay
+# file, dismounts cleanly, and host `ntfsfix -n` + `ntfscat` checks the volume.
+[x86_64-ntfs-crash-replay]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cc/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/tm/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+    "tools/boot_test.py",
+]
+cmdline = "test=ntfs.crash_seed"
+cmdline2 = "test=ntfs.crash_replay"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-crash-replay"
+
 [x86_64-ntfs-pagefile]
 arch = "x86_64"
 tier = "gate"
