@@ -1890,10 +1890,13 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             Data4: [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80],
         };
         static SKIP_COMMIT_COMPLETE: AtomicU32 = AtomicU32::new(0);
+        static READONLY_ON_PREPARE: AtomicU32 = AtomicU32::new(0);
         static RECOVER_COMMIT_MATCH: AtomicU32 = AtomicU32::new(0);
         static RECOVER_ROLLBACK_MATCH: AtomicU32 = AtomicU32::new(0);
         static RECOVER_FORGOT_LEAK: AtomicU32 = AtomicU32::new(0);
+        static RECOVER_READONLY_LEAK: AtomicU32 = AtomicU32::new(0);
         static RECOVER_LAST_SEEN: AtomicU32 = AtomicU32::new(0);
+        static COMMIT_DELIVERED: AtomicU32 = AtomicU32::new(0);
 
         /// # Safety
         /// Invoked by KTM during 2PC commit/rollback/recovery with valid pointers.
@@ -1922,6 +1925,8 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                     RECOVER_ROLLBACK_MATCH.fetch_add(1, Ordering::AcqRel);
                 } else if payload == b"ktm-txC-forgotten" {
                     RECOVER_FORGOT_LEAK.fetch_add(1, Ordering::AcqRel);
+                } else if payload == b"ktm-txD-readonly" {
+                    RECOVER_READONLY_LEAK.fetch_add(1, Ordering::AcqRel);
                 } else if notification == TRANSACTION_NOTIFY_LAST_RECOVER {
                     RECOVER_LAST_SEEN.fetch_add(1, Ordering::AcqRel);
                 }
@@ -1934,9 +1939,14 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
                         let _ = tm::TmPrePrepareComplete(enlistment, tm_virtual_clock);
                     }
                     TRANSACTION_NOTIFY_PREPARE => {
-                        let _ = tm::TmPrepareComplete(enlistment, tm_virtual_clock);
+                        if READONLY_ON_PREPARE.load(Ordering::Acquire) != 0 {
+                            let _ = tm::TmReadOnlyEnlistment(enlistment, tm_virtual_clock);
+                        } else {
+                            let _ = tm::TmPrepareComplete(enlistment, tm_virtual_clock);
+                        }
                     }
                     TRANSACTION_NOTIFY_COMMIT => {
+                        COMMIT_DELIVERED.fetch_add(1, Ordering::AcqRel);
                         if SKIP_COMMIT_COMPLETE.load(Ordering::Acquire) == 0 {
                             let _ = tm::TmCommitComplete(enlistment, tm_virtual_clock);
                         }
@@ -1970,6 +1980,30 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         };
         if !nt_success(st_ptm) {
             return Err("ZwCreateTransactionManager (persistent) failed");
+        }
+        // Before recovery, a persistent TM is offline and must reject new transactions.
+        let mut offline_tx_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_offline_tx = unsafe {
+            zw::ZwCreateTransaction(
+                &raw mut offline_tx_h,
+                ALL_ACCESS,
+                &raw const oa,
+                core::ptr::null(),
+                ptm_h,
+                0,
+                0,
+                0,
+                core::ptr::null(),
+                core::ptr::null(),
+            )
+        };
+        if st_offline_tx != nk_ntabi::status::STATUS_TRANSACTIONMANAGER_NOT_ONLINE {
+            if nt_success(st_offline_tx) {
+                let _ = zw::ZwClose(offline_tx_h);
+            }
+            let _ = zw::ZwClose(ptm_h);
+            return Err("unrecovered persistent TM allowed ZwCreateTransaction");
         }
         // SAFETY: valid handle; creates empty log file on C:\KTM.BLF.
         let st_rec_init = unsafe { zw::ZwRecoverTransactionManager(ptm_h) };
@@ -2103,11 +2137,21 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
 
         // TX_C: committed AND forgotten (TmCommitComplete writes Forget -> must NOT replay).
         SKIP_COMMIT_COMPLETE.store(0, Ordering::Release);
+        READONLY_ON_PREPARE.store(0, Ordering::Release);
         let (tx_c, en_c) = make_tx_en(b"ktm-txC-forgotten")?;
         // SAFETY: synchronous full commit + Forget.
         let st_c = unsafe { zw::ZwCommitTransaction(tx_c, 1) };
 
+        // TX_D: marks enlistment read-only during PREPARE -> must log Forget and NOT replay.
+        READONLY_ON_PREPARE.store(1, Ordering::Release);
+        let (tx_d, en_d) = make_tx_en(b"ktm-txD-readonly")?;
+        // SAFETY: synchronous commit with read-only vote during prepare.
+        let st_d = unsafe { zw::ZwCommitTransaction(tx_d, 1) };
+        READONLY_ON_PREPARE.store(0, Ordering::Release);
+
         // Tear down all pre-crash handles and object refs.
+        let _ = zw::ZwClose(en_d);
+        let _ = zw::ZwClose(tx_d);
         let _ = zw::ZwClose(en_c);
         let _ = zw::ZwClose(tx_c);
         let _ = zw::ZwClose(en_b);
@@ -2118,8 +2162,8 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         unsafe { object::dereference(prm_obj.cast()) };
         let _ = zw::ZwClose(prm_h);
         let _ = zw::ZwClose(ptm_h);
-        if !nt_success(st_c) {
-            return Err("persistent TX_C commit failed");
+        if !nt_success(st_c) || !nt_success(st_d) {
+            return Err("persistent TX_C/TX_D commit failed");
         }
 
         // Force a real volume flush + lock + dismount of C: so fastfat.sys
@@ -2150,6 +2194,7 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         RECOVER_COMMIT_MATCH.store(0, Ordering::Release);
         RECOVER_ROLLBACK_MATCH.store(0, Ordering::Release);
         RECOVER_FORGOT_LEAK.store(0, Ordering::Release);
+        RECOVER_READONLY_LEAK.store(0, Ordering::Release);
         RECOVER_LAST_SEEN.store(0, Ordering::Release);
 
         let mut ptm2_h = core::ptr::null_mut();
@@ -2222,17 +2267,183 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             unsafe { tm::TmEnableCallbacks(prm2_obj, Some(persist_rm_cb), core::ptr::null_mut()) };
         // SAFETY: deliver recovered notifications + LAST_RECOVER.
         let st_rm_rec = unsafe { tm::TmRecoverResourceManager(prm2_obj) };
-        // SAFETY: release ref.
-        unsafe { object::dereference(prm2_obj.cast()) };
-        let _ = zw::ZwClose(prm2_h);
-        let _ = zw::ZwClose(ptm2_h);
         if !nt_success(st_rm_rec)
             || RECOVER_COMMIT_MATCH.load(Ordering::Acquire) != 1
             || RECOVER_ROLLBACK_MATCH.load(Ordering::Acquire) != 1
             || RECOVER_FORGOT_LEAK.load(Ordering::Acquire) != 0
+            || RECOVER_READONLY_LEAK.load(Ordering::Acquire) != 0
             || RECOVER_LAST_SEEN.load(Ordering::Acquire) != 1
         {
+            // SAFETY: release ref.
+            unsafe { object::dereference(prm2_obj.cast()) };
+            let _ = zw::ZwClose(prm2_h);
+            let _ = zw::ZwClose(ptm2_h);
             return Err("persistent KTM RM recovery notifications mismatch");
+        }
+
+        // Rollforward on an already-online TM must advance virtual_clock
+        // without re-replaying the log, shrinking log_offset, or redelivering
+        // already-drained recovery notifications.
+        let target_clk: i64 = 9999;
+        // SAFETY: valid handle and readable clock pointer.
+        let st_rf = unsafe { zw::ZwRollforwardTransactionManager(ptm2_h, &raw const target_clk) };
+        let mut basic_tm = [0u8; 24];
+        let mut basic_ret = 0u32;
+        // SAFETY: query `TransactionManagerBasicInformation` (class 0).
+        let st_qbasic = unsafe {
+            zw::ZwQueryInformationTransactionManager(
+                ptm2_h,
+                0,
+                basic_tm.as_mut_ptr(),
+                basic_tm.len() as u32,
+                &raw mut basic_ret,
+            )
+        };
+        let got_clk = i64::from_le_bytes(basic_tm[16..24].try_into().unwrap_or([0; 8]));
+        let mut lsn_after_rf = 0u64;
+        // SAFETY: query `TransactionManagerRecoveryInformation` (class 4).
+        let _ = unsafe {
+            zw::ZwQueryInformationTransactionManager(
+                ptm2_h,
+                4,
+                (&raw mut lsn_after_rf).cast(),
+                8,
+                &raw mut rec_ret,
+            )
+        };
+        // SAFETY: second RM recovery must NOT redeliver already-recovered enlistments.
+        let st_rm_rec2 = unsafe { tm::TmRecoverResourceManager(prm2_obj) };
+        if !nt_success(st_rf)
+            || !nt_success(st_qbasic)
+            || got_clk < target_clk
+            || lsn_after_rf != rec_lsn
+            || !nt_success(st_rm_rec2)
+            || RECOVER_COMMIT_MATCH.load(Ordering::Acquire) != 1
+            || RECOVER_ROLLBACK_MATCH.load(Ordering::Acquire) != 1
+        {
+            // SAFETY: release ref.
+            unsafe { object::dereference(prm2_obj.cast()) };
+            let _ = zw::ZwClose(prm2_h);
+            let _ = zw::ZwClose(ptm2_h);
+            return Err(
+                "ZwRollforwardTransactionManager on online TM redelivered or corrupted state",
+            );
+        }
+
+        // Durability failure check: create & enlist TX_E on `ptm2_h`, then lock
+        // `C:\KTM.BLF` exclusively so the WAL Commit write fails with sharing
+        // violation. KTM must fail the commit without delivering COMMIT to the RM
+        // and without advancing `log_offset`.
+        let mut tx_e = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        if !nt_success(unsafe {
+            zw::ZwCreateTransaction(
+                &raw mut tx_e,
+                ALL_ACCESS,
+                &raw const oa,
+                core::ptr::null(),
+                ptm2_h,
+                0,
+                0,
+                0,
+                core::ptr::null(),
+                core::ptr::null(),
+            )
+        }) {
+            // SAFETY: release ref.
+            unsafe { object::dereference(prm2_obj.cast()) };
+            let _ = zw::ZwClose(prm2_h);
+            let _ = zw::ZwClose(ptm2_h);
+            return Err("ZwCreateTransaction (TX_E) failed");
+        }
+        let mut tx_e_obj = core::ptr::null_mut();
+        // SAFETY: valid handle.
+        let _ = unsafe {
+            handle::ObReferenceObjectByHandle(
+                tx_e,
+                0,
+                &raw const object::TX_TYPE,
+                0,
+                &raw mut tx_e_obj,
+                core::ptr::null_mut(),
+            )
+        };
+        let mut en_e = core::ptr::null_mut();
+        // SAFETY: live RM and TX objects.
+        let st_en_e = unsafe {
+            tm::TmCreateEnlistment(
+                &raw mut en_e,
+                0,
+                ALL_ACCESS,
+                &raw const oa,
+                prm2_obj,
+                tx_e_obj,
+                0,
+                FULL_MASK,
+                core::ptr::null_mut(),
+            )
+        };
+        // SAFETY: drop temporary TX ref.
+        unsafe { object::dereference(tx_e_obj.cast()) };
+        if !nt_success(st_en_e) {
+            let _ = zw::ZwClose(tx_e);
+            // SAFETY: release ref.
+            unsafe { object::dereference(prm2_obj.cast()) };
+            let _ = zw::ZwClose(prm2_h);
+            let _ = zw::ZwClose(ptm2_h);
+            return Err("TmCreateEnlistment (TX_E) failed");
+        }
+        let mut lsn_before_err = 0u64;
+        // SAFETY: query `log_offset` after TX_E enlistment.
+        let _ = unsafe {
+            zw::ZwQueryInformationTransactionManager(
+                ptm2_h,
+                4,
+                (&raw mut lsn_before_err).cast(),
+                8,
+                &raw mut rec_ret,
+            )
+        };
+        let excl_req = OpenRequest {
+            desired_access: 0x8000_0000 | 0x0010_0000, // GENERIC_READ | SYNCHRONIZE
+            share_access: 0,                           // exclusive — blocks WAL open for write
+            disposition: 1,                            // FILE_OPEN
+            create_options: 0x40 | 0x20,
+            ..OpenRequest::new("\\??\\C:\\KTM.BLF")
+        };
+        let (excl_h, _) = file::open(&excl_req).map_err(|_| {
+            let _ = zw::ZwClose(en_e);
+            let _ = zw::ZwClose(tx_e);
+            // SAFETY: release ref.
+            unsafe { object::dereference(prm2_obj.cast()) };
+            let _ = zw::ZwClose(prm2_h);
+            let _ = zw::ZwClose(ptm2_h);
+            "exclusive open of C:\\KTM.BLF failed"
+        })?;
+        COMMIT_DELIVERED.store(0, Ordering::Release);
+        // SAFETY: WAL write for Prepare/Commit must fail due to sharing violation.
+        let st_commit_err = unsafe { zw::ZwCommitTransaction(tx_e, 1) };
+        let commit_delivered = COMMIT_DELIVERED.load(Ordering::Acquire);
+        let mut lsn_after_err = 0u64;
+        // SAFETY: query `log_offset` after failed commit.
+        let _ = unsafe {
+            zw::ZwQueryInformationTransactionManager(
+                ptm2_h,
+                4,
+                (&raw mut lsn_after_err).cast(),
+                8,
+                &raw mut rec_ret,
+            )
+        };
+        file::close(excl_h);
+        let _ = zw::ZwClose(en_e);
+        let _ = zw::ZwClose(tx_e);
+        // SAFETY: release ref.
+        unsafe { object::dereference(prm2_obj.cast()) };
+        let _ = zw::ZwClose(prm2_h);
+        let _ = zw::ZwClose(ptm2_h);
+        if nt_success(st_commit_err) || commit_delivered != 0 || lsn_after_err != lsn_before_err {
+            return Err("KTM delivered commit or advanced LSN despite WAL write failure");
         }
 
         // Set/Query TransactionPropertiesInformation and unsupported class rejection.

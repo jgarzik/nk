@@ -164,6 +164,7 @@ pub unsafe extern "C" fn NtCreateTransactionManager(
             virtual_clock: AtomicI64::new(0),
             log_offset: AtomicU64::new(0),
             log_file_name: log_name,
+            log_lock: crate::ex::pushlock::PushLock::new(()),
             state: SpinLock::new(
                 Rank::FsContexts,
                 TmInner {
@@ -951,7 +952,17 @@ pub unsafe extern "C" fn NtCreateTransaction(
             TRANSACTIONMANAGER_BIND_TRANSACTION,
             mode,
         ) {
-            Ok(b) => b,
+            Ok(b) => {
+                // Reject new transactions on a persistent TM until initial
+                // log recovery (`NtRecoverTransactionManager`) brings it online.
+                // SAFETY: `b` is a live referenced `TransactionManager`.
+                if !unsafe { super::is_tm_online(b.cast()) } {
+                    // SAFETY: release TM handle reference.
+                    unsafe { object::dereference(b) };
+                    return STATUS_TRANSACTIONMANAGER_NOT_ONLINE;
+                }
+                b
+            }
             Err(st) => return st,
         }
     };
@@ -1156,8 +1167,10 @@ pub unsafe extern "C" fn NtCommitTransaction(tx_handle: *mut c_void, wait: u8) -
     let status = match res {
         Ok(actions) => {
             // SAFETY: `tx` is live and referenced.
-            unsafe { dispatch_actions(tx, actions) };
-            if wait != 0 {
+            let dst = unsafe { dispatch_actions(tx, actions) };
+            if !nt_success(dst) {
+                dst
+            } else if wait != 0 {
                 // SAFETY: wait until 2PC completes (interruptible for `UserMode`).
                 let wst = unsafe {
                     ke::wait::wait_as(Some((&raw mut (*tx).done_event).cast()), None, mode, false)
@@ -1200,8 +1213,10 @@ pub unsafe extern "C" fn NtRollbackTransaction(tx_handle: *mut c_void, wait: u8)
     let status = match res {
         Ok(actions) => {
             // SAFETY: `tx` is live.
-            unsafe { dispatch_actions(tx, actions) };
-            if wait != 0 {
+            let dst = unsafe { dispatch_actions(tx, actions) };
+            if !nt_success(dst) {
+                dst
+            } else if wait != 0 {
                 // SAFETY: wait until rollback finishes (interruptible for `UserMode`).
                 let wst = unsafe {
                     ke::wait::wait_as(Some((&raw mut (*tx).done_event).cast()), None, mode, false)
@@ -1835,19 +1850,27 @@ pub unsafe extern "C" fn NtSetInformationEnlistment(
                     Ok(bytes) => {
                         let en = body.cast::<Enlistment>();
                         // SAFETY: `en` is live.
-                        unsafe {
-                            *(*en).recovery_info.lock() = bytes.clone();
-                            if !(*en).tx.is_null() {
+                        let pst = unsafe {
+                            if !(*en).tx.is_null() && (*en).persisted.load(Ordering::Acquire) {
                                 super::persist_record(
                                     (*(*en).tx).tm,
                                     &nk_tm::log::Record::RecoveryInfo {
                                         en_guid: guid_key(&(*en).guid),
-                                        recovery_info: bytes,
+                                        recovery_info: bytes.clone(),
                                     },
-                                );
+                                )
+                            } else {
+                                Ok(())
                             }
+                        };
+                        match pst {
+                            Ok(()) => {
+                                // SAFETY: `en` is live.
+                                unsafe { *(*en).recovery_info.lock() = bytes };
+                                STATUS_SUCCESS
+                            }
+                            Err(s) => s,
                         }
-                        STATUS_SUCCESS
                     }
                     Err(s) => s,
                 }
