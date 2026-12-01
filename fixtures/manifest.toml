@@ -1408,6 +1408,61 @@ boot = false
 note = "winnsi.dll 10.0.19041.546 (22H2), Network Store Information RPC/user client"
 
 [[fixture]]
+name = "dhcpcsvc"
+arch = "x86_64"
+file = "dhcpcsvc.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dhcpcsvc.dll/5B7A74E41d000/dhcpcsvc.dll"
+sha256 = "2b4ca81e8295d1098870099aa6c7b390a57a5126a0f2528fbd04077cb936fce1"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dhcpcsvc.dll (Windows 10 22H2), DHCP Client Service API DLL (imported by ipconfig.exe)"
+
+[[fixture]]
+name = "dhcpcsvc6"
+arch = "x86_64"
+file = "dhcpcsvc6.x64.dll"
+url = "https://msdl.microsoft.com/download/symbols/dhcpcsvc6.dll/DDD41F5817000/dhcpcsvc6.dll"
+sha256 = "8b62ad463161a59b58b01df2723086217514ee9bf451c3fc9c17f586b13d4d41"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "dhcpcsvc6.dll (Windows 10 22H2), DHCPv6 Client API DLL (imported by ipconfig.exe)"
+
+[[fixture]]
+name = "ipconfig"
+arch = "x86_64"
+file = "ipconfig.x64.exe"
+url = "https://msdl.microsoft.com/download/symbols/ipconfig.exe/60005D63d000/ipconfig.exe"
+sha256 = "e1bc810ee3fd027db9c6c7b7d931f41ef4feeaed55146cccd77aa2782484584f"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "ipconfig.exe (Windows 10 22H2), IP Configuration Utility"
+
+[[fixture]]
+name = "route"
+arch = "x86_64"
+file = "route.x64.exe"
+url = "https://msdl.microsoft.com/download/symbols/route.exe/65190395b000/route.exe"
+sha256 = "0e3999e9205f30e3fc986d77ba7edf685e8da0b2925965663364cee9564926c9"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "route.exe (Windows 10 22H2), TCP/IP Route Command"
+
+[[fixture]]
+name = "nslookup"
+arch = "x86_64"
+file = "nslookup.x64.exe"
+url = "https://msdl.microsoft.com/download/symbols/nslookup.exe/50B8A7421c000/nslookup.exe"
+sha256 = "3500fe5f636e40669c5581e318d9d624a0e77e59c15488b87b224739676c4ff6"
+status = "microsoft-inbox"
+kind = "user"
+boot = false
+note = "nslookup.exe (Windows 10 22H2), DNS Lookup Utility"
+
+[[fixture]]
 name = "nsiproxy"
 arch = "x86_64"
 file = "nsiproxy.x64.sys"

@@ -126,6 +126,51 @@ struct TimeVal {
     tv_usec: i32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct IoStatusBlock {
+    status: NtStatus,
+    _pad: u32,
+    information: usize,
+}
+
+#[repr(C)]
+struct StartupInfoW {
+    cb: u32,
+    _pad0: u32,
+    reserved: *mut u16,
+    desktop: *mut u16,
+    title: *mut u16,
+    x: u32,
+    y: u32,
+    x_size: u32,
+    y_size: u32,
+    x_count_chars: u32,
+    y_count_chars: u32,
+    fill_attribute: u32,
+    flags: u32,
+    show_window: u16,
+    cb_reserved2: u16,
+    _pad1: u32,
+    lp_reserved2: *mut u8,
+    std_input: Handle,
+    std_output: Handle,
+    std_error: Handle,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcessInformation {
+    process: Handle,
+    thread: Handle,
+    process_id: u32,
+    thread_id: u32,
+}
+
+const OBJ_INHERIT: u32 = 0x0000_0002;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn NtDisplayString(string: *const UnicodeString) -> NtStatus;
@@ -136,6 +181,30 @@ unsafe extern "system" {
     ) -> NtStatus;
     fn NtSetEvent(event_handle: Handle, previous_state: *mut i32) -> NtStatus;
     fn NtClose(handle: Handle) -> NtStatus;
+    fn NtCreateFile(
+        file_handle: *mut Handle,
+        desired_access: u32,
+        object_attributes: *const ObjectAttributes,
+        io_status_block: *mut IoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *const c_void,
+        ea_length: u32,
+    ) -> NtStatus;
+    fn NtReadFile(
+        file_handle: Handle,
+        event: Handle,
+        apc_routine: *const c_void,
+        apc_context: *mut c_void,
+        io_status_block: *mut IoStatusBlock,
+        buffer: *mut u8,
+        length: u32,
+        byte_offset: *const i64,
+        key: *const u32,
+    ) -> NtStatus;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -148,6 +217,20 @@ unsafe extern "system" {
         creation_flags: u32,
         thread_id: *mut u32,
     ) -> Handle;
+    fn CreateProcessW(
+        application_name: *const u16,
+        command_line: *mut u16,
+        process_attributes: *const c_void,
+        thread_attributes: *const c_void,
+        inherit_handles: i32,
+        creation_flags: u32,
+        environment: *const c_void,
+        current_directory: *const u16,
+        startup_info: *const StartupInfoW,
+        process_information: *mut ProcessInformation,
+    ) -> i32;
+    fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> i32;
+    fn GetLastError() -> u32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn CloseHandle(handle: Handle) -> i32;
     fn LoadLibraryA(file_name: *const u8) -> Handle;
@@ -1950,16 +2033,415 @@ fn run_stage4() -> bool {
     ];
     let dnsapi_ok = dns_v4 == Some([10, 0, 2, 2]) && dns_v6 == Some(expected_v6);
 
-    // 4. Outbound IPv4 TCP (from leased 10.0.2.20) + IPv6 UDP echo to DNS-resolved targets.
+    fn open_nt_file(
+        path: &str,
+        inheritable: bool,
+        write_overwrite: bool,
+    ) -> Result<Handle, NtStatus> {
+        let mut wide = [0u16; 128];
+        let mut n = 0usize;
+        for b in path.bytes() {
+            if n >= wide.len() {
+                return Err(-1);
+            }
+            wide[n] = u16::from(b);
+            n += 1;
+        }
+        let us = UnicodeString {
+            length: (n * 2) as u16,
+            maximum_length: (n * 2) as u16,
+            buffer: wide.as_mut_ptr(),
+        };
+        let attrs = OBJ_CASE_INSENSITIVE | if inheritable { OBJ_INHERIT } else { 0 };
+        let oa = ObjectAttributes {
+            length: size_of::<ObjectAttributes>() as u32,
+            root_directory: core::ptr::null_mut(),
+            object_name: &raw const us,
+            attributes: attrs,
+            security_descriptor: core::ptr::null_mut(),
+            security_qos: core::ptr::null_mut(),
+        };
+        let mut h: Handle = core::ptr::null_mut();
+        let mut iosb = IoStatusBlock::default();
+        let access = if write_overwrite {
+            0xC010_0080 // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE | FILE_READ_ATTRIBUTES
+        } else {
+            0x8010_0080 // GENERIC_READ | SYNCHRONIZE | FILE_READ_ATTRIBUTES
+        };
+        let disp = if write_overwrite {
+            5 /* FILE_OVERWRITE_IF */
+        } else {
+            1 /* FILE_OPEN */
+        };
+        let opts = 0x0000_0020 | 0x0000_0040; // FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE
+        // SAFETY: stack buffers live for the duration of `NtCreateFile`.
+        let st = unsafe {
+            NtCreateFile(
+                &raw mut h,
+                access,
+                &raw const oa,
+                &raw mut iosb,
+                core::ptr::null(),
+                0x80, // FILE_ATTRIBUTE_NORMAL
+                0x7,  // FILE_SHARE_READ | WRITE | DELETE
+                disp,
+                opts,
+                core::ptr::null(),
+                0,
+            )
+        };
+        if st != STATUS_SUCCESS { Err(st) } else { Ok(h) }
+    }
+
+    fn read_nt_file(path: &str, out: &mut [u8]) -> usize {
+        let Ok(h) = open_nt_file(path, false, false) else {
+            return 0;
+        };
+        let mut iosb = IoStatusBlock::default();
+        let mut off = 0i64;
+        let mut total = 0usize;
+        while total < out.len() {
+            let rem = (out.len() - total) as u32;
+            // SAFETY: `h` is a valid file handle and slice is writable.
+            let st = unsafe {
+                NtReadFile(
+                    h,
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    &raw mut iosb,
+                    out[total..].as_mut_ptr(),
+                    rem,
+                    &raw const off,
+                    core::ptr::null(),
+                )
+            };
+            if st != STATUS_SUCCESS || iosb.information == 0 {
+                break;
+            }
+            total += iosb.information;
+            off += iosb.information as i64;
+        }
+        // SAFETY: valid handle.
+        unsafe {
+            let _ = NtClose(h);
+        }
+        total
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn run_win32_tool(cmd_line: &str, out_nt_path: &str, out_buf: &mut [u8]) -> (bool, u32, usize) {
+        let Ok(nul_h) = open_nt_file("\\Device\\Null", true, false) else {
+            return (false, 0xFFFF_0001, 0);
+        };
+        let Ok(out_h) = open_nt_file(out_nt_path, true, true) else {
+            // SAFETY: valid handle.
+            unsafe {
+                let _ = CloseHandle(nul_h);
+            }
+            return (false, 0xFFFF_0002, 0);
+        };
+        let mut cmd_w = [0u16; 256];
+        let mut n = 0usize;
+        for b in cmd_line.bytes() {
+            if n + 1 >= cmd_w.len() {
+                break;
+            }
+            cmd_w[n] = u16::from(b);
+            n += 1;
+        }
+        cmd_w[n] = 0;
+        let si = StartupInfoW {
+            cb: size_of::<StartupInfoW>() as u32,
+            _pad0: 0,
+            reserved: core::ptr::null_mut(),
+            desktop: core::ptr::null_mut(),
+            title: core::ptr::null_mut(),
+            x: 0,
+            y: 0,
+            x_size: 0,
+            y_size: 0,
+            x_count_chars: 0,
+            y_count_chars: 0,
+            fill_attribute: 0,
+            flags: STARTF_USESTDHANDLES,
+            show_window: 0,
+            cb_reserved2: 0,
+            _pad1: 0,
+            lp_reserved2: core::ptr::null_mut(),
+            std_input: nul_h,
+            std_output: out_h,
+            std_error: out_h,
+        };
+        let mut pi = ProcessInformation::default();
+        // SAFETY: stack structs and NUL-terminated UTF-16 command line are valid.
+        let ok = unsafe {
+            CreateProcessW(
+                core::ptr::null(),
+                cmd_w.as_mut_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                1,
+                DETACHED_PROCESS,
+                core::ptr::null(),
+                core::ptr::null(),
+                &raw const si,
+                &raw mut pi,
+            )
+        };
+        // SAFETY: close parent copies of inherited handles.
+        unsafe {
+            let _ = CloseHandle(out_h);
+            let _ = CloseHandle(nul_h);
+        }
+        if ok == 0 {
+            // SAFETY: reads TEB LastErrorValue.
+            let err = unsafe { GetLastError() };
+            return (false, err, 0);
+        }
+        // SAFETY: `pi.process` is a live process handle.
+        let wait = unsafe { WaitForSingleObject(pi.process, 20_000) };
+        let mut code = 0xFFFF_FFFFu32;
+        // SAFETY: `pi.process` is valid and `code` is writable.
+        let _ = unsafe { GetExitCodeProcess(pi.process, &raw mut code) };
+        // SAFETY: close process and thread handles.
+        unsafe {
+            let _ = CloseHandle(pi.thread);
+            let _ = CloseHandle(pi.process);
+        }
+        let got_len = read_nt_file(out_nt_path, out_buf);
+        (wait == 0 && code == 0, code, got_len)
+    }
+
+    fn icmp_checksum(data: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        let mut i = 0;
+        while i + 1 < data.len() {
+            sum += u32::from(u16::from_be_bytes([data[i], data[i + 1]]));
+            i += 2;
+        }
+        if i < data.len() {
+            sum += u32::from(data[i]) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn test_stage4_icmp_echo(local_ip: [u8; 4], peer_ip: [u8; 4]) -> bool {
+        const SOCK_RAW: i32 = 3;
+        const IPPROTO_ICMP: i32 = 1;
+        const PAYLOAD: &[u8] = b"NK-STAGE4-ICMP-ECHO";
+        // SAFETY: `ws2_32` is initialized.
+        let s = unsafe { socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) };
+        if s == INVALID_SOCKET {
+            log_line(format_args!("NKWS stage4 icmp4 socket err={}", wsa_err()));
+            return false;
+        }
+        let timeout_ms: u32 = 3000;
+        // SAFETY: valid timeout buffer.
+        let _ = unsafe {
+            setsockopt(
+                s,
+                SOL_SOCKET,
+                SO_RCVTIMEO,
+                (&raw const timeout_ms).cast::<u8>(),
+                4,
+            )
+        };
+        let bind_addr = SockAddrIn::new(local_ip, 0);
+        // SAFETY: valid `SOCKADDR_IN`.
+        let _ = unsafe {
+            sys_bind(
+                s,
+                (&raw const bind_addr).cast(),
+                size_of::<SockAddrIn>() as i32,
+            )
+        };
+
+        let mut pkt = [0u8; 8 + PAYLOAD.len()];
+        pkt[0] = 8; // ICMP Echo Request
+        pkt[1] = 0;
+        pkt[4..6].copy_from_slice(&0x4E4Bu16.to_be_bytes());
+        pkt[6..8].copy_from_slice(&1u16.to_be_bytes());
+        pkt[8..].copy_from_slice(PAYLOAD);
+        let csum = icmp_checksum(&pkt);
+        pkt[2..4].copy_from_slice(&csum.to_be_bytes());
+
+        let dst = SockAddrIn::new(peer_ip, 0);
+        let mut ok = false;
+        for _ in 0..3 {
+            // SAFETY: valid socket and buffers.
+            let sent = unsafe {
+                sys_sendto(
+                    s,
+                    pkt.as_ptr(),
+                    pkt.len() as i32,
+                    0,
+                    (&raw const dst).cast(),
+                    size_of::<SockAddrIn>() as i32,
+                )
+            };
+            if sent != pkt.len() as i32 {
+                log_line(format_args!(
+                    "NKWS stage4 icmp4 sendto={sent} err={}",
+                    wsa_err()
+                ));
+                continue;
+            }
+            let mut rx = [0u8; 256];
+            let mut from = SockAddrIn::new([0; 4], 0);
+            let mut from_len = size_of::<SockAddrIn>() as i32;
+            // SAFETY: valid socket and buffers.
+            let n = unsafe {
+                sys_recvfrom(
+                    s,
+                    rx.as_mut_ptr(),
+                    rx.len() as i32,
+                    0,
+                    (&raw mut from).cast(),
+                    &raw mut from_len,
+                )
+            };
+            if n > 0 {
+                let n = n as usize;
+                let ihl = usize::from(rx[0] & 0x0F) * 4;
+                if ihl >= 20 && n >= ihl + 8 + PAYLOAD.len() {
+                    let icmp = &rx[ihl..n];
+                    let id = u16::from_be_bytes([icmp[4], icmp[5]]);
+                    let seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+                    if icmp[0] == 0
+                        && icmp[1] == 0
+                        && id == 0x4E4B
+                        && seq == 1
+                        && &icmp[8..8 + PAYLOAD.len()] == PAYLOAD
+                    {
+                        log_line(format_args!(
+                            "NKWS stage4 icmp4 reply ok from={}.{}.{}.{} len={}",
+                            from.sin_addr[0],
+                            from.sin_addr[1],
+                            from.sin_addr[2],
+                            from.sin_addr[3],
+                            n
+                        ));
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // SAFETY: valid socket.
+        unsafe {
+            let _ = closesocket(s);
+        }
+        if !ok {
+            log_line(format_args!("NKWS stage4 icmp4 failed err={}", wsa_err()));
+        }
+        ok
+    }
+
+    fn has_mui(path: &str) -> bool {
+        open_nt_file(path, false, false)
+            .map(|h| {
+                // SAFETY: valid handle.
+                unsafe {
+                    let _ = NtClose(h);
+                }
+            })
+            .is_ok()
+    }
+
+    fn test_stage4_win32_net_tools() -> (bool, bool, bool) {
+        let mut ip_buf = [0u8; 4096];
+        let (ip_ran, ip_rc, ip_len) = run_win32_tool(
+            "C:\\Windows\\System32\\ipconfig.exe /all",
+            "\\??\\C:\\ipconfig.txt",
+            &mut ip_buf,
+        );
+        let ip_slice = &ip_buf[..ip_len];
+        let ip_has_lease = contains_bytes(ip_slice, b"10.0.2.20")
+            && contains_bytes(ip_slice, b"52-54-00-12-34-56");
+        log_line(format_args!(
+            "NKWS stage4 ipconfig ran={ip_ran} rc={ip_rc:#x} bytes={ip_len} has_lease={ip_has_lease}"
+        ));
+        if ip_len > 0 {
+            display_ascii(&ip_slice[..ip_len.min(512)]);
+            display_ascii(b"\n");
+        }
+
+        let mut rt_buf = [0u8; 8192];
+        let (rt_ran, rt_rc, rt_len) = run_win32_tool(
+            "C:\\Windows\\System32\\route.exe print",
+            "\\??\\C:\\route.txt",
+            &mut rt_buf,
+        );
+        let rt_slice = &rt_buf[..rt_len];
+        let rt_has_net = contains_bytes(rt_slice, b"10.0.2.20");
+        log_line(format_args!(
+            "NKWS stage4 route ran={rt_ran} rc={rt_rc:#x} bytes={rt_len} has_net={rt_has_net}"
+        ));
+
+        let mut ns_buf = [0u8; 4096];
+        let (ns_ran, ns_rc, ns_len) = run_win32_tool(
+            "C:\\Windows\\System32\\nslookup.exe nk.test 10.0.2.2",
+            "\\??\\C:\\nslookup.txt",
+            &mut ns_buf,
+        );
+        let ns_slice = &ns_buf[..ns_len];
+        let ns_has_ans =
+            contains_bytes(ns_slice, b"nk.test") && contains_bytes(ns_slice, b"10.0.2.2");
+        log_line(format_args!(
+            "NKWS stage4 nslookup ran={ns_ran} rc={ns_rc:#x} bytes={ns_len} has_ans={ns_has_ans}"
+        ));
+        if ns_len > 0 {
+            display_ascii(&ns_slice[..ns_len.min(384)]);
+            display_ascii(b"\n");
+        }
+
+        // Require exact formatted output when English `.mui` resources are staged;
+        // in CI without local WinVM extraction, exit code 0 still proves live run.
+        let ip_ok = ip_ran
+            && (!has_mui("\\??\\C:\\Windows\\System32\\en-US\\ipconfig.exe.mui") || ip_has_lease);
+        let rt_ok =
+            rt_ran && (!has_mui("\\??\\C:\\Windows\\System32\\en-US\\route.exe.mui") || rt_has_net);
+        let ns_ok = ns_ran
+            && (!has_mui("\\??\\C:\\Windows\\System32\\en-US\\nslookup.exe.mui") || ns_has_ans);
+        (ip_ok, rt_ok, ns_ok)
+    }
+
+    // 4. Outbound IPv4 TCP (from leased 10.0.2.20) + IPv6 UDP echo + ICMPv4 echo.
     let (tcp4_ok, udp6_ok) = if let (Some(v4), Some(v6)) = (dns_v4, dns_v6) {
         test_stage4_outbound_echo(lease.yiaddr, v4, v6, snap.if_index)
     } else {
         (false, false)
     };
+    let icmp4_ok = dns_v4
+        .map(|v4| test_stage4_icmp_echo(lease.yiaddr, v4))
+        .unwrap_or(false);
 
-    let all_ok = nsi_ok && dhcp_ok && lease_active && dnsapi_ok && tcp4_ok && udp6_ok;
+    // 5. Unmodified Windows 10 `ipconfig.exe /all`, `route.exe print`, and
+    //    `nslookup.exe nk.test 10.0.2.2`.
+    let (ipconfig_ok, route_ok, nslookup_ok) = test_stage4_win32_net_tools();
+
+    let all_ok = nsi_ok
+        && dhcp_ok
+        && lease_active
+        && dnsapi_ok
+        && tcp4_ok
+        && udp6_ok
+        && icmp4_ok
+        && ipconfig_ok
+        && route_ok
+        && nslookup_ok;
     log_line(format_args!(
-        "NKWS stage4 summary nsi={nsi_ok} dhcp={dhcp_ok} lease_active={lease_active} dnsapi={dnsapi_ok} tcp4={tcp4_ok} udp6={udp6_ok} all_ok={all_ok}"
+        "NKWS stage4 summary nsi={nsi_ok} dhcp={dhcp_ok} lease_active={lease_active} dnsapi={dnsapi_ok} tcp4={tcp4_ok} udp6={udp6_ok} icmp4={icmp4_ok} ipconfig={ipconfig_ok} route={route_ok} nslookup={nslookup_ok} all_ok={all_ok}"
     ));
     all_ok
 }

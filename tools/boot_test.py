@@ -1185,12 +1185,22 @@ def run_stage4_peer(directory, stop_event, errors):
                         log_lines.append(f"stage4 udp6 echo ok len={len(upay)}")
                 continue
 
-            # IPv4: DHCPv4(67), DNS(53), TCP echo(7790)
+            # IPv4: ICMP(1), DHCPv4(67), DNS(53), TCP echo(7790)
             v4 = parse_ipv4_frame(frame)
             if v4 is None:
                 continue
             _dmac, smac, proto, sip, dip, pay = v4
-            if proto == 17 and len(pay) >= 8:
+            if proto == 1 and dip == NET_PEER_IP and len(pay) >= 8 and pay[0] == 8:
+                ident, seq = struct.unpack("!HH", pay[4:8])
+                reply_icmp = struct.pack("!BBHHH", 0, 0, 0, ident, seq) + pay[8:]
+                csum = inet_checksum(reply_icmp)
+                reply_icmp = reply_icmp[:2] + struct.pack("!H", csum) + reply_icmp[4:]
+                ip_id += 1
+                send_eth_frame(s, build_ipv4_frame(smac, NET_PEER_MAC, 1, NET_PEER_IP, sip, reply_icmp, ident=ip_id))
+                log_lines.append(
+                    f"stage4 icmp4 echo ok src={'.'.join(str(b) for b in sip)} id={ident:#x} seq={seq}"
+                )
+            elif proto == 17 and len(pay) >= 8:
                 sport, dport, ulen, _ = struct.unpack("!HHHH", pay[:8])
                 upay = pay[8:ulen]
                 if dport == 67 and len(upay) >= 240 and upay[236:240] == DHCP_MAGIC_COOKIE:
@@ -1739,7 +1749,14 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         if expect == "ok" and counts[0] > 0 and net_peer == "stage4-peer":
             peer_log_path = directory / "net-peer.log"
             peer_log = peer_log_path.read_text(errors="replace") if peer_log_path.exists() else ""
-            for marker in ("dhcp ack ok", "dns A ok", "dns AAAA ok", "stage4 tcp4 echo ok", "stage4 udp6 echo ok"):
+            for marker in (
+                "dhcp ack ok",
+                "dns A ok",
+                "dns AAAA ok",
+                "stage4 tcp4 echo ok",
+                "stage4 udp6 echo ok",
+                "stage4 icmp4 echo ok",
+            ):
                 if marker not in peer_log:
                     problems.append(f"stage4-peer did not record {marker!r} in net-peer.log")
         if expect == "ok" and counts[0] > 0 and console_nonce is not None:
