@@ -34,13 +34,13 @@ flowchart LR
   - `MmGetPhysicalAddress` is lock-free (safe at any IRQL) via direct-map arithmetic or atomic page-table walks.
   - Contiguous allocations (`mm/contig.rs`) allocate zeroed, non-executable, physically contiguous pages within caller bounds (`Within`) accounted as pool.
 - **Interrupt routing & `acpi.sys` arbiter cooperation (`hal/interrupt.rs`, `ke/kinterrupt.rs`):**
-  - x86-64 maps MADT ISO overrides on I/O APICs and allocates consecutive aligned vectors for MSI (up to 16 messages). arm64 routes GICv3 SPIs by hardware ID.
+  - x86-64 maps MADT ISO overrides on I/O APICs and allocates consecutive aligned vectors for legacy MSI (power-of-two up to 16) as well as arbitrary contiguous vector counts across IRQL classes for multi-queue MSI-X (`VectorMap::take_contiguous`). arm64 routes GICv3 SPIs by hardware ID.
   - Although NK assigns device interrupts directly, `acpi.sys` invokes its own arbiter for the FADT SCI via `HalAddInterruptRemapping`; NK honors that placement (`hal::interrupt::assign_line`) and stores it so `IoConnectInterruptEx` (line, message, or fully specified) connects cleanly.
   - Shared-vector dispatch follows Windows rules (level-triggered stops at first claiming ISR; edge-triggered loops until a clean pass). Disconnection drains walkers via the lock-free chain gate ([LOCKING.md](../LOCKING.md)).
-- **Bus-master DMA (`kernel/hal/dma.rs`):** No IOMMU today, so bus addresses equal physical addresses and coherent platforms require no cache flushing. `IoGetDmaAdapter` builds adapters for bus-master `DEVICE_DESCRIPTION` v0–v3 (24/32/64-bit or `DmaAddressWidth`), populating `DMA_OPERATIONS`:
+- **Bus-master DMA (`kernel/hal/dma.rs`):** No IOMMU today, so bus addresses equal physical addresses and coherent platforms require no cache flushing. `IoGetDmaAdapter` builds adapters for bus-master `DEVICE_DESCRIPTION` v0–v3 (24/32/64-bit or `DmaAddressWidth`), populating both v1/v2 and v3 transfer/SGL `DMA_OPERATIONS` (`GetDmaTransferInfo`, `InitializeDmaTransferContext`, `AllocateAdapterChannelEx`, `CancelAdapterChannel`, `MapTransferEx`, `GetScatterGatherListEx`, `BuildScatterGatherListEx`, `FlushAdapterBuffersEx`, `FreeAdapterObject`, `CancelMappedTransfer`):
   - **Common buffers:** contiguous memory within device reach.
-  - **Scatter/gather lists & map registers:** adjacent reachable pages coalesce into one S/G element; out-of-reach pages automatically get bounce pages (tracked via `SCATTER_GATHER_LIST.Reserved`) with copy-in before DMA write and copy-out on `PutScatterGatherList` / `FlushAdapterBuffers`.
-  - Execution callbacks run synchronously at `DISPATCH_LEVEL`; keeping a channel causes subsequent allocations to return `STATUS_INSUFFICIENT_RESOURCES` until freed.
+  - **Scatter/gather lists & map registers:** adjacent reachable pages coalesce into one S/G element; out-of-reach pages automatically get bounce pages (tracked via `SCATTER_GATHER_LIST.Reserved`) with copy-in before DMA write and copy-out on `PutScatterGatherList` / `FlushAdapterBuffers{,Ex}`. `BuildMdlFromScatterGatherList` returns the original MDL when unbounced and builds a non-paged bounce-PFN MDL (`MDL_SOURCE_IS_NONPAGED_POOL`) when bounced.
+  - Execution callbacks run synchronously at `DISPATCH_LEVEL`; `AllocateAdapterChannel{,Ex}` uses a `CHANNEL_BUSY` CAS sentinel so concurrent callers never race or clobber a kept channel.
 
 ---
 
@@ -50,8 +50,7 @@ flowchart LR
 | --- | --- |
 | IOMMU & DMA remapping | No IOMMU driver yet (Phase 14); bus addresses are physical addresses and `HalQuerySystemInformation` reports no IOMMU reservations (`STATUS_NOT_FOUND`). |
 | arm64 MSI / I/O ports / active-low | No GIC ITS / GICv2m MSI driver, no active-low SPI support, and `HalTranslateBusAddress` fails for I/O ports on arm64. |
-| System DMA & DMA v3 transfer contexts | Legacy ISA system-DMA, DMA domains, common-buffer vectors, and v3 transfer-context `DMA_OPERATIONS` slots trap by name (`DMA_OPERATIONS.<slot>`). |
-| `BuildMdlFromScatterGatherList` | Returns the original MDL when unbounced; bugchecks if the transfer required bounce pages. |
+| System DMA, DMA domains & common-buffer vectors | Legacy ISA system-DMA (`ReadDmaCounter`, `ConfigureAdapterChannel`), IOMMU DMA domains, and common-buffer vectors trap by name (`DMA_OPERATIONS.<slot>`). |
 
 ---
 

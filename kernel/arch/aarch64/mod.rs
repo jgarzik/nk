@@ -323,6 +323,82 @@ pub fn firmware_leave(saved: u64) {
     }
 }
 
+/// Run a UEFI runtime service call while preserving NEON/FP state (q0..q31,
+/// FPCR, FPSR) and switching `TTBR0_EL1` to `LOW_ROOT` where firmware runtime
+/// regions are identity-mapped.
+pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
+    #[repr(C, align(16))]
+    struct FpSave {
+        q: [[u64; 2]; 32],
+        fpcr: u64,
+        fpsr: u64,
+    }
+    let mut fp = FpSave {
+        q: [[0; 2]; 32],
+        fpcr: 0,
+        fpsr: 0,
+    };
+    // SAFETY: `fp` is 16-byte aligned on the stack and FP/SIMD (`CPACR_EL1.FPEN`)
+    // is enabled at boot.
+    unsafe {
+        core::arch::asm!(
+            "stp q0, q1, [{p}, #0]",
+            "stp q2, q3, [{p}, #32]",
+            "stp q4, q5, [{p}, #64]",
+            "stp q6, q7, [{p}, #96]",
+            "stp q8, q9, [{p}, #128]",
+            "stp q10, q11, [{p}, #160]",
+            "stp q12, q13, [{p}, #192]",
+            "stp q14, q15, [{p}, #224]",
+            "stp q16, q17, [{p}, #256]",
+            "stp q18, q19, [{p}, #288]",
+            "stp q20, q21, [{p}, #320]",
+            "stp q22, q23, [{p}, #352]",
+            "stp q24, q25, [{p}, #384]",
+            "stp q26, q27, [{p}, #416]",
+            "stp q28, q29, [{p}, #448]",
+            "stp q30, q31, [{p}, #480]",
+            "mrs {c}, fpcr",
+            "mrs {s}, fpsr",
+            p = in(reg) fp.q.as_mut_ptr(),
+            c = out(reg) fp.fpcr,
+            s = out(reg) fp.fpsr,
+            options(nostack),
+        );
+    }
+    let saved = firmware_enter();
+    let result = call();
+    firmware_leave(saved);
+    // SAFETY: restoring the exact state saved above.
+    unsafe {
+        core::arch::asm!(
+            "ldp q0, q1, [{p}, #0]",
+            "ldp q2, q3, [{p}, #32]",
+            "ldp q4, q5, [{p}, #64]",
+            "ldp q6, q7, [{p}, #96]",
+            "ldp q8, q9, [{p}, #128]",
+            "ldp q10, q11, [{p}, #160]",
+            "ldp q12, q13, [{p}, #192]",
+            "ldp q14, q15, [{p}, #224]",
+            "ldp q16, q17, [{p}, #256]",
+            "ldp q18, q19, [{p}, #288]",
+            "ldp q20, q21, [{p}, #320]",
+            "ldp q22, q23, [{p}, #352]",
+            "ldp q24, q25, [{p}, #384]",
+            "ldp q26, q27, [{p}, #416]",
+            "ldp q28, q29, [{p}, #448]",
+            "ldp q30, q31, [{p}, #480]",
+            "msr fpcr, {c}",
+            "msr fpsr, {s}",
+            p = in(reg) fp.q.as_ptr(),
+            c = in(reg) fp.fpcr,
+            s = in(reg) fp.fpsr,
+            options(nostack),
+        );
+    }
+    result
+}
+
 /// Whether this architecture maps per-session kernel address space into
 /// process page tables (`false` on arm64 while `TTBR1_EL1` is shared globally).
 pub const fn session_space_supported() -> bool {

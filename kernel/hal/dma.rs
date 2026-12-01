@@ -38,7 +38,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_hal::dma::{self, Description, Limits, Runs};
 use nk_mm::frames::Within;
 use nk_ntabi::dma::*;
-use nk_ntabi::io::{DEVICE_OBJECT, MDL};
+use nk_ntabi::io::{DEVICE_OBJECT, MDL, MDL_SOURCE_IS_NONPAGED_POOL};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
     STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
@@ -50,6 +50,12 @@ const TAG_REGISTERS: u32 = u32::from_le_bytes(*b"DmaR");
 const ADAPTER_MAGIC: u32 = u32::from_le_bytes(*b"NKDA");
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"NKDT");
 const REGISTERS_MAGIC: u32 = u32::from_le_bytes(*b"NKDR");
+const TRANSFER_CTX_MAGIC: u32 = u32::from_le_bytes(*b"NKDC");
+/// Size of a Windows DMA v3 transfer context (`DMA_TRANSFER_CONTEXT_SIZE_V1`).
+const TRANSFER_CTX_BYTES: usize = 128;
+/// Sentinel stored in `Own.channel` while an `AllocateAdapterChannel{,Ex}`
+/// execution routine is running so a concurrent caller cannot race in.
+const CHANNEL_BUSY: *mut Registers = core::ptr::without_provenance_mut(1);
 const PAGE: u64 = PAGE_SIZE as u64;
 
 /// NK's state of an adapter.
@@ -410,6 +416,56 @@ unsafe fn walk(
     true
 }
 
+/// Walk `length` bytes starting at byte `offset` from the beginning of the
+/// `mdl` chain (for DMA v3 routines that take `(mdl, offset: u64, length)`).
+///
+/// # Safety
+/// `mdl` is a chain of live MDLs whose pages are filled in.
+unsafe fn walk_offset(
+    mut mdl: *mut MDL,
+    mut offset: u64,
+    length: u32,
+    mut piece: impl FnMut(u64, u32) -> bool,
+) -> bool {
+    let mut left = length;
+    while left != 0 {
+        if mdl.is_null() {
+            return false;
+        }
+        // SAFETY: per the contract.
+        let (byte_offset, count, next) =
+            unsafe { ((*mdl).ByteOffset, (*mdl).ByteCount, (*mdl).Next) };
+        if offset >= u64::from(count) {
+            offset -= u64::from(count);
+            mdl = next;
+            continue;
+        }
+        let skip = offset as u32;
+        offset = 0;
+        let take = (count - skip).min(left);
+        for p in dma::pieces(byte_offset + skip, take) {
+            // SAFETY: the page is one of the MDL's.
+            let pa = unsafe { frame(mdl, p.page) } * PAGE + u64::from(p.offset);
+            if !piece(pa, p.length) {
+                return false;
+            }
+        }
+        left -= take;
+        mdl = next;
+    }
+    true
+}
+
+/// Number of pages spanned by `length` bytes starting at `offset` into `mdl`.
+///
+/// # Safety
+/// As [`walk_offset`].
+unsafe fn pages_of_offset(mdl: *mut MDL, offset: u64, length: u32) -> Option<u32> {
+    let mut pages = 0;
+    // SAFETY: per the contract.
+    unsafe { walk_offset(mdl, offset, length, |_, _| (pages += 1, true).1) }.then_some(pages)
+}
+
 /// Copy `length` bytes between memory at physical address `pa` and the
 /// bounce page at `bounce`: to the bounce page, or back from it.
 ///
@@ -552,6 +608,86 @@ unsafe fn build(
         });
         if !whole {
             // No frame the device reaches is free.
+            unbounce(record, bounced, false);
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        runs.finish().map(&mut emit);
+        record.write(Record {
+            magic: RECORD_MAGIC,
+            bounces: bounced,
+            allocated: if allocated {
+                buffer
+            } else {
+                core::ptr::null_mut()
+            },
+        });
+        (*list).NumberOfElements = count;
+        (*list).Reserved = record as usize;
+        Ok(list)
+    }
+}
+
+/// Build the scatter/gather list of a transfer starting at byte `offset` into
+/// `mdl` (used by DMA v3 `*Ex` operations).
+///
+/// # Safety
+/// As [`own`] and [`walk_offset`]; `buffer` is valid for `buffer_bytes` bytes
+/// and aligned for a list.
+#[allow(clippy::too_many_arguments, reason = "a transfer is this many facts")]
+unsafe fn build_offset(
+    adapter: *mut DMA_ADAPTER,
+    mdl: *mut MDL,
+    offset: u64,
+    length: u32,
+    write_to_device: bool,
+    buffer: *mut u8,
+    buffer_bytes: usize,
+    allocated: bool,
+) -> Result<*mut SCATTER_GATHER_LIST, NTSTATUS> {
+    // SAFETY: per the contract.
+    unsafe {
+        let limits = own(adapter).limits;
+        let pages = pages_of_offset(mdl, offset, length).ok_or(STATUS_BUFFER_TOO_SMALL)?;
+        if buffer_bytes < list_bytes(pages) {
+            return Err(STATUS_BUFFER_TOO_SMALL);
+        }
+        let list = buffer.cast::<SCATTER_GATHER_LIST>();
+        let elements = (&raw mut (*list).Elements).cast::<SCATTER_GATHER_ELEMENT>();
+        let record = elements.add(pages as usize).cast::<Record>();
+        let bounces = record.add(1).cast::<Bounce>();
+        let (mut count, mut bounced) = (0u32, 0u32);
+        let mut emit = |run: dma::Run| {
+            elements.add(count as usize).write(SCATTER_GATHER_ELEMENT {
+                Address: run.address as i64,
+                Length: run.length,
+                Reserved: 0,
+            });
+            count += 1;
+        };
+        let mut runs = Runs::new();
+        let within = reach(&limits);
+        let whole = walk_offset(mdl, offset, length, |pa, len| {
+            if dma::reachable(pa, len, limits.highest()) {
+                runs.add(pa, len, false).map(&mut emit);
+                return true;
+            }
+            let Some(page) = mm::alloc_frames_within(1, &within) else {
+                return false;
+            };
+            let bounce = page + pa % PAGE;
+            if write_to_device {
+                copy(pa, bounce, len, true);
+            }
+            bounces.add(bounced as usize).write(Bounce {
+                memory: pa,
+                bounce,
+                length: len,
+            });
+            bounced += 1;
+            runs.add(bounce, len, true).map(&mut emit);
+            true
+        });
+        if !whole {
             unbounce(record, bounced, false);
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
@@ -808,8 +944,9 @@ unsafe extern "C" fn PutScatterGatherList(
 /// `BuildMdlFromScatterGatherList`: an MDL for the memory the device is
 /// really using. With nothing bounced that is the original MDL, which
 /// is what the documentation says is returned then. For a bounced
-/// transfer NK builds none, and stops rather than hand back an MDL of
-/// memory the device does not use.
+/// transfer, allocates a non-paged MDL whose PFN array describes the
+/// bounce (and any direct) pages referenced by `list` so the caller can
+/// map or free it via `IoFreeMdl`.
 ///
 /// # Safety
 /// Called by a driver through its adapter's table, with this
@@ -820,14 +957,71 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
     original: *mut MDL,
     target: *mut *mut MDL,
 ) -> NTSTATUS {
+    if list.is_null() || target.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
     // SAFETY: as the driver's call.
     unsafe {
-        if (*record_of(list)).bounces != 0 {
-            crate::kd::bugcheck(format_args!(
-                "BuildMdlFromScatterGatherList: NK does not implement this for a bounced transfer"
-            ));
+        if (*record_of(list)).bounces == 0 {
+            target.write(original);
+            return STATUS_SUCCESS;
         }
-        target.write(original);
+        let count = (*list).NumberOfElements as usize;
+        let elements = (&raw const (*list).Elements).cast::<SCATTER_GATHER_ELEMENT>();
+        let mut total_bytes: u32 = 0;
+        let mut total_pages: usize = 0;
+        for i in 0..count {
+            let elem = elements.add(i).read();
+            let Some(next_total) = total_bytes.checked_add(elem.Length) else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
+            total_bytes = next_total;
+            if elem.Length != 0 {
+                let off = (elem.Address as u64 & (PAGE - 1)) as u32;
+                total_pages += dma::span(off, elem.Length) as usize;
+            }
+        }
+        let mdl_bytes = size_of::<MDL>() + total_pages * size_of::<u64>();
+        let raw = pool::alloc_zeroed(mdl_bytes, TAG_LIST);
+        if raw.is_null() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        let new_mdl = raw.cast::<MDL>();
+        let (first_off, start_va, mapped_va) = if count > 0 {
+            let first_pa = elements.read().Address as u64;
+            (
+                (first_pa & (PAGE - 1)) as u32,
+                mm::phys_to_virt(first_pa & !(PAGE - 1)).cast::<c_void>(),
+                mm::phys_to_virt(first_pa).cast::<c_void>(),
+            )
+        } else {
+            (0, core::ptr::null_mut(), core::ptr::null_mut())
+        };
+        (*new_mdl).Size = mdl_bytes as i16;
+        // Use `MDL_SOURCE_IS_NONPAGED_POOL` (not `MDL_PAGES_LOCKED`) because
+        // bounce frames are owned by `list` and drivers free `target` via
+        // `IoFreeMdl` without calling `MmUnlockPages`.
+        (*new_mdl).MdlFlags = MDL_SOURCE_IS_NONPAGED_POOL;
+        (*new_mdl).StartVa = start_va;
+        (*new_mdl).MappedSystemVa = mapped_va;
+        (*new_mdl).ByteOffset = first_off;
+        (*new_mdl).ByteCount = total_bytes;
+        let pfns = new_mdl.add(1).cast::<u64>();
+        let mut pfn_idx = 0usize;
+        for i in 0..count {
+            let elem = elements.add(i).read();
+            if elem.Length == 0 {
+                continue;
+            }
+            let base_pfn = (elem.Address as u64) / PAGE;
+            let off = (elem.Address as u64 & (PAGE - 1)) as u32;
+            let n = dma::span(off, elem.Length) as usize;
+            for j in 0..n {
+                pfns.add(pfn_idx).write(base_pfn + j as u64);
+                pfn_idx += 1;
+            }
+        }
+        target.write(new_mdl);
     }
     STATUS_SUCCESS
 }
@@ -933,10 +1127,10 @@ unsafe fn page_of(mdl: *mut MDL, va: usize) -> usize {
     (va >> 12).wrapping_sub(unsafe { (*mdl).StartVa } as usize >> 12)
 }
 
-/// `AllocateAdapterChannel`: allocate map registers and call the
-/// execution routine with them, at once: NK never makes a request wait.
-/// `STATUS_INSUFFICIENT_RESOURCES` for more registers than the adapter
-/// has, while an earlier allocation is still kept, or with no memory.
+/// `AllocateAdapterChannel`: atomically claim the adapter channel, allocate
+/// map registers, and invoke `routine` at `DISPATCH_LEVEL`. Uses a
+/// `CHANNEL_BUSY` CAS sentinel so concurrent callers cannot both pass the
+/// occupancy check or overwrite each other's kept channel.
 ///
 /// # Safety
 /// Called by a driver through its adapter's table, with this
@@ -954,13 +1148,24 @@ unsafe extern "C" fn AllocateAdapterChannel(
     // SAFETY: as the driver's call.
     unsafe {
         let own = own(adapter);
-        if number_of_map_registers > own.limits.map_registers
-            || !own.channel.load(Ordering::Acquire).is_null()
+        if number_of_map_registers > own.limits.map_registers {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if own
+            .channel
+            .compare_exchange(
+                core::ptr::null_mut(),
+                CHANNEL_BUSY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
         {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         let base = registers(adapter, number_of_map_registers);
         if base.is_null() {
+            own.channel.store(core::ptr::null_mut(), Ordering::Release);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         let action = execute(
@@ -973,9 +1178,34 @@ unsafe extern "C" fn AllocateAdapterChannel(
             ],
         ) as u32;
         match action {
-            KEEP_OBJECT => own.channel.store(base, Ordering::Release),
-            DEALLOCATE_OBJECT_KEEP_REGISTERS => {}
-            _ => free_registers(base),
+            KEEP_OBJECT => {
+                // Only install `base` if the callback did not already release
+                // the channel via `FreeAdapterChannel`/`FreeAdapterObject`.
+                if own
+                    .channel
+                    .compare_exchange(CHANNEL_BUSY, base, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    free_registers(base);
+                }
+            }
+            DEALLOCATE_OBJECT_KEEP_REGISTERS => {
+                let _ = own.channel.compare_exchange(
+                    CHANNEL_BUSY,
+                    core::ptr::null_mut(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            _ => {
+                let _ = own.channel.compare_exchange(
+                    CHANNEL_BUSY,
+                    core::ptr::null_mut(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                free_registers(base);
+            }
         }
     }
     STATUS_SUCCESS
@@ -993,7 +1223,7 @@ unsafe extern "C" fn FreeAdapterChannel(adapter: *mut DMA_ADAPTER) {
         let kept = own(adapter)
             .channel
             .swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !kept.is_null() {
+        if !kept.is_null() && kept != CHANNEL_BUSY {
             free_registers(kept);
         }
     }
@@ -1097,6 +1327,385 @@ unsafe extern "C" fn FlushAdapterBuffers(
     1
 }
 
+// ---- DMA v3 operations -----------------------------------------------------
+
+/// `GetDmaTransferInfo`: compute map registers, scatter/gather element count,
+/// and SGL buffer bytes for a DMA v3 transfer described by `(mdl, offset, length)`.
+///
+/// # Safety
+/// Called by a driver through its adapter's table.
+unsafe extern "C" fn GetDmaTransferInfo(
+    _adapter: *mut DMA_ADAPTER,
+    mdl: *mut MDL,
+    offset: u64,
+    length: u32,
+    _write_only: u8,
+    transfer_info: *mut DMA_TRANSFER_INFO,
+) -> NTSTATUS {
+    if transfer_info.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let version = (&raw const (*transfer_info).Version).read();
+        if !matches!(
+            version,
+            DMA_TRANSFER_INFO_VERSION1 | DMA_TRANSFER_INFO_VERSION2
+        ) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        let pages = if mdl.is_null() {
+            Some(dma::span((offset & (PAGE - 1)) as u32, length))
+        } else {
+            pages_of_offset(mdl, offset, length)
+        };
+        let Some(pages) = pages else {
+            return STATUS_BUFFER_TOO_SMALL;
+        };
+        let Ok(bytes) = u32::try_from(list_bytes(pages)) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        (&raw mut (*transfer_info).MapRegisterCount).write(pages);
+        (&raw mut (*transfer_info).ScatterGatherElementCount).write(pages);
+        (&raw mut (*transfer_info).ScatterGatherListSize).write(bytes);
+        if version == DMA_TRANSFER_INFO_VERSION2 {
+            (&raw mut (*transfer_info).LogicalPageCount).write(pages);
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `InitializeDmaTransferContext`: initialize a caller-allocated 128-byte
+/// `DMA_TRANSFER_CONTEXT` buffer.
+///
+/// # Safety
+/// `dma_transfer_context` points to at least `DMA_TRANSFER_CONTEXT_SIZE_V1`
+/// (128) writable bytes.
+unsafe extern "C" fn InitializeDmaTransferContext(
+    _adapter: *mut DMA_ADAPTER,
+    dma_transfer_context: *mut c_void,
+) -> NTSTATUS {
+    if dma_transfer_context.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        dma_transfer_context
+            .cast::<u8>()
+            .write_bytes(0, TRANSFER_CTX_BYTES);
+        dma_transfer_context.cast::<u32>().write(TRANSFER_CTX_MAGIC);
+    }
+    STATUS_SUCCESS
+}
+
+/// `AllocateAdapterChannelEx`: DMA v3 adapter channel allocation (supports both
+/// callback mode and synchronous `execution_routine == None` mode returning
+/// `*map_register_base`).
+///
+/// # Safety
+/// Called by a driver through its adapter's table.
+#[allow(clippy::too_many_arguments, reason = "the operation's signature")]
+unsafe extern "C" fn AllocateAdapterChannelEx(
+    adapter: *mut DMA_ADAPTER,
+    device: *mut DEVICE_OBJECT,
+    _dma_transfer_context: *mut c_void,
+    number_of_map_registers: u32,
+    _flags: u32,
+    execution_routine: Option<DRIVER_CONTROL>,
+    execution_context: *mut c_void,
+    map_register_base: *mut *mut c_void,
+) -> NTSTATUS {
+    if let Some(routine) = execution_routine {
+        // SAFETY: per caller contract.
+        return unsafe {
+            AllocateAdapterChannel(
+                adapter,
+                device,
+                number_of_map_registers,
+                Some(routine),
+                execution_context,
+            )
+        };
+    }
+    if map_register_base.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: as the driver's call.
+    unsafe {
+        let own = own(adapter);
+        if number_of_map_registers > own.limits.map_registers {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if own
+            .channel
+            .compare_exchange(
+                core::ptr::null_mut(),
+                CHANNEL_BUSY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        let base = registers(adapter, number_of_map_registers);
+        if base.is_null() {
+            own.channel.store(core::ptr::null_mut(), Ordering::Release);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        own.channel.store(base, Ordering::Release);
+        map_register_base.write(base.cast());
+    }
+    STATUS_SUCCESS
+}
+
+/// `CancelAdapterChannel`: NK executes adapter-channel allocations synchronously,
+/// so no queued request is ever pending to cancel.
+///
+/// # Safety
+/// Called by a driver through its adapter's table.
+unsafe extern "C" fn CancelAdapterChannel(
+    _adapter: *mut DMA_ADAPTER,
+    _device: *mut DEVICE_OBJECT,
+    _dma_transfer_context: *mut c_void,
+) -> u8 {
+    0
+}
+
+/// `MapTransferEx`: DMA v3 scatter/gather transfer mapping into caller's `sgl`.
+///
+/// # Safety
+/// Called by a driver through its adapter's table.
+#[allow(clippy::too_many_arguments, reason = "the operation's signature")]
+unsafe extern "C" fn MapTransferEx(
+    adapter: *mut DMA_ADAPTER,
+    mdl: *mut MDL,
+    _map_register_base: *mut c_void,
+    offset: u64,
+    _device_offset: u32,
+    length: *mut u32,
+    write_to_device: u8,
+    sgl: *mut SCATTER_GATHER_LIST,
+    sgl_length: u32,
+    _completion_routine: *const c_void,
+    _completion_context: *mut c_void,
+) -> NTSTATUS {
+    if mdl.is_null() || length.is_null() || sgl.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let req_len = length.read();
+        match build_offset(
+            adapter,
+            mdl,
+            offset,
+            req_len,
+            write_to_device != 0,
+            sgl.cast(),
+            sgl_length as usize,
+            false,
+        ) {
+            Ok(_) => STATUS_SUCCESS,
+            Err(status) => status,
+        }
+    }
+}
+
+/// `GetScatterGatherListEx`: DMA v3 pool-allocated scatter/gather list builder.
+///
+/// # Safety
+/// Called by a driver through its adapter's table.
+#[allow(clippy::too_many_arguments, reason = "the operation's signature")]
+unsafe extern "C" fn GetScatterGatherListEx(
+    adapter: *mut DMA_ADAPTER,
+    device: *mut DEVICE_OBJECT,
+    _dma_transfer_context: *mut c_void,
+    mdl: *mut MDL,
+    offset: u64,
+    length: u32,
+    _flags: u32,
+    execution_routine: Option<DRIVER_LIST_CONTROL>,
+    context: *mut c_void,
+    write_to_device: u8,
+    _completion_routine: *const c_void,
+    _completion_context: *mut c_void,
+    sgl_out: *mut *mut SCATTER_GATHER_LIST,
+) -> NTSTATUS {
+    if execution_routine.is_none() && sgl_out.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: as the driver's call.
+    unsafe {
+        let Some(pages) = pages_of_offset(mdl, offset, length) else {
+            return STATUS_BUFFER_TOO_SMALL;
+        };
+        let bytes = list_bytes(pages);
+        let buffer = pool::alloc(bytes, TAG_LIST);
+        if buffer.is_null() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        match build_offset(
+            adapter,
+            mdl,
+            offset,
+            length,
+            write_to_device != 0,
+            buffer,
+            bytes,
+            true,
+        ) {
+            Ok(list) => {
+                if !sgl_out.is_null() {
+                    sgl_out.write(list);
+                }
+                if let Some(routine) = execution_routine {
+                    execute(
+                        routine as usize,
+                        [
+                            device as usize,
+                            current_irp(device),
+                            list as usize,
+                            context as usize,
+                        ],
+                    );
+                }
+                STATUS_SUCCESS
+            }
+            Err(status) => {
+                let _ = pool::free(buffer);
+                status
+            }
+        }
+    }
+}
+
+/// `BuildScatterGatherListEx`: DMA v3 caller-buffered scatter/gather list builder.
+///
+/// # Safety
+/// Called by a driver through its adapter's table.
+#[allow(clippy::too_many_arguments, reason = "the operation's signature")]
+unsafe extern "C" fn BuildScatterGatherListEx(
+    adapter: *mut DMA_ADAPTER,
+    device: *mut DEVICE_OBJECT,
+    _dma_transfer_context: *mut c_void,
+    mdl: *mut MDL,
+    offset: u64,
+    length: u32,
+    _flags: u32,
+    execution_routine: Option<DRIVER_LIST_CONTROL>,
+    context: *mut c_void,
+    write_to_device: u8,
+    buffer: *mut c_void,
+    buffer_length: u32,
+    _completion_routine: *const c_void,
+    _completion_context: *mut c_void,
+    sgl_out: *mut *mut SCATTER_GATHER_LIST,
+) -> NTSTATUS {
+    if buffer.is_null() || (execution_routine.is_none() && sgl_out.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: as the driver's call.
+    unsafe {
+        match build_offset(
+            adapter,
+            mdl,
+            offset,
+            length,
+            write_to_device != 0,
+            buffer.cast(),
+            buffer_length as usize,
+            false,
+        ) {
+            Ok(list) => {
+                if !sgl_out.is_null() {
+                    sgl_out.write(list);
+                }
+                if let Some(routine) = execution_routine {
+                    execute(
+                        routine as usize,
+                        [
+                            device as usize,
+                            current_irp(device),
+                            list as usize,
+                            context as usize,
+                        ],
+                    );
+                }
+                STATUS_SUCCESS
+            }
+            Err(status) => status,
+        }
+    }
+}
+
+/// `FlushAdapterBuffersEx`: DMA v3 buffer flush at byte `offset` into `mdl`.
+///
+/// # Safety
+/// Called by a driver through its adapter's table.
+unsafe extern "C" fn FlushAdapterBuffersEx(
+    adapter: *mut DMA_ADAPTER,
+    mdl: *mut MDL,
+    base: *mut c_void,
+    offset: u64,
+    length: u32,
+    write_to_device: u8,
+) -> NTSTATUS {
+    if mdl.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: as the driver's call.
+    unsafe {
+        let highest = own(adapter).limits.highest();
+        if write_to_device == 0 && !base.is_null() {
+            let mut page_idx = (offset / PAGE) as usize;
+            let mut first = true;
+            walk_offset(mdl, offset, length, |pa, len| {
+                if !first {
+                    page_idx += 1;
+                }
+                first = false;
+                if !dma::reachable(pa, len, highest) {
+                    let bounce = register(base, page_idx) + pa % PAGE;
+                    copy(pa, bounce, len, false);
+                }
+                true
+            });
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `FreeAdapterObject`: DMA v3 release of a kept adapter channel.
+///
+/// # Safety
+/// Called by a driver through its adapter's table.
+unsafe extern "C" fn FreeAdapterObject(adapter: *mut DMA_ADAPTER, allocation_action: u32) {
+    // SAFETY: as the driver's call.
+    unsafe {
+        match allocation_action {
+            DEALLOCATE_OBJECT => FreeAdapterChannel(adapter),
+            DEALLOCATE_OBJECT_KEEP_REGISTERS => {
+                let _ = own(adapter)
+                    .channel
+                    .swap(core::ptr::null_mut(), Ordering::AcqRel);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `CancelMappedTransfer`: synchronous bus-master transfers are never queued.
+///
+/// # Safety
+/// Called by a driver through its adapter's table.
+unsafe extern "C" fn CancelMappedTransfer(
+    _adapter: *mut DMA_ADAPTER,
+    _dma_transfer_context: *mut c_void,
+) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
 // ---- the table ---------------------------------------------------------------
 
 /// The operations NK has no routine for: each stops the system, naming
@@ -1117,17 +1726,7 @@ mod absent {
     }
     absent!(
         ReadDmaCounter,
-        GetDmaTransferInfo,
-        InitializeDmaTransferContext,
-        AllocateAdapterChannelEx,
         ConfigureAdapterChannel,
-        CancelAdapterChannel,
-        MapTransferEx,
-        GetScatterGatherListEx,
-        BuildScatterGatherListEx,
-        FlushAdapterBuffersEx,
-        FreeAdapterObject,
-        CancelMappedTransfer,
         AllocateDomainCommonBuffer,
         JoinDmaDomain,
         LeaveDmaDomain,
@@ -1163,18 +1762,18 @@ static OPERATIONS: Operations = Operations(DMA_OPERATIONS {
     BuildScatterGatherList: BuildScatterGatherList as *const (),
     BuildMdlFromScatterGatherList: BuildMdlFromScatterGatherList as *const (),
     GetDmaAdapterInfo: GetDmaAdapterInfo as *const (),
-    GetDmaTransferInfo: absent::GetDmaTransferInfo as *const (),
-    InitializeDmaTransferContext: absent::InitializeDmaTransferContext as *const (),
+    GetDmaTransferInfo: GetDmaTransferInfo as *const (),
+    InitializeDmaTransferContext: InitializeDmaTransferContext as *const (),
     AllocateCommonBufferEx: AllocateCommonBufferEx as *const (),
-    AllocateAdapterChannelEx: absent::AllocateAdapterChannelEx as *const (),
+    AllocateAdapterChannelEx: AllocateAdapterChannelEx as *const (),
     ConfigureAdapterChannel: absent::ConfigureAdapterChannel as *const (),
-    CancelAdapterChannel: absent::CancelAdapterChannel as *const (),
-    MapTransferEx: absent::MapTransferEx as *const (),
-    GetScatterGatherListEx: absent::GetScatterGatherListEx as *const (),
-    BuildScatterGatherListEx: absent::BuildScatterGatherListEx as *const (),
-    FlushAdapterBuffersEx: absent::FlushAdapterBuffersEx as *const (),
-    FreeAdapterObject: absent::FreeAdapterObject as *const (),
-    CancelMappedTransfer: absent::CancelMappedTransfer as *const (),
+    CancelAdapterChannel: CancelAdapterChannel as *const (),
+    MapTransferEx: MapTransferEx as *const (),
+    GetScatterGatherListEx: GetScatterGatherListEx as *const (),
+    BuildScatterGatherListEx: BuildScatterGatherListEx as *const (),
+    FlushAdapterBuffersEx: FlushAdapterBuffersEx as *const (),
+    FreeAdapterObject: FreeAdapterObject as *const (),
+    CancelMappedTransfer: CancelMappedTransfer as *const (),
     AllocateDomainCommonBuffer: absent::AllocateDomainCommonBuffer as *const (),
     FlushDmaBuffer: FlushDmaBuffer as *const (),
     JoinDmaDomain: absent::JoinDmaDomain as *const (),

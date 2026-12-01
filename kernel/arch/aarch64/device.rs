@@ -146,6 +146,11 @@ impl InterruptVectors {
         None
     }
 
+    /// Arbitrary contiguous message vectors: none without ITS.
+    pub fn messages_contiguous(&mut self, _count: u32) -> Option<(u32, u8)> {
+        None
+    }
+
     /// Nothing was taken.
     pub fn release(&mut self, _vector: u32, _count: u32) {}
 

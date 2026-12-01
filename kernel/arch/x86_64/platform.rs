@@ -45,8 +45,30 @@ pub struct Firmware {
     pub pm_timer: Option<nk_acpi::PmTimer>,
     /// Physical address of the high precision event timer's registers,
     /// where the machine has one.
-    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub hpet: Option<u64>,
+}
+
+/// Physical `(base, length)` MMIO ranges owned by platform interrupt
+/// controllers and fixed timers, used to seed PnP resource reservations.
+pub fn controller_mmio_ranges(
+    controllers: &Controllers,
+    firmware: &Firmware,
+) -> alloc::vec::Vec<(u64, u64)> {
+    let mut ranges = alloc::vec::Vec::new();
+    if controllers.local_apic != 0 {
+        ranges.push((controllers.local_apic, 0x1000));
+    }
+    for io in controllers.io_apics() {
+        if io.address != 0 {
+            ranges.push((io.address, 0x1000));
+        }
+    }
+    if let Some(hpet) = firmware.hpet
+        && hpet != 0
+    {
+        ranges.push((hpet, 0x1000));
+    }
+    ranges
 }
 
 /// Read it from the ACPI tables `find` returns.

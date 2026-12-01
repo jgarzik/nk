@@ -18,15 +18,23 @@
 #![allow(non_snake_case)]
 
 use super::{EFI_RUNTIME, firmware_call};
-use crate::ke::{Rank, SpinLock};
+use crate::ex::pushlock::PushLock;
+use crate::svc::capture;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_hal::variables::{self as rules, NAME_UNITS, Variables};
+use nk_ntabi::interrupt::GROUP_AFFINITY;
+use nk_ntabi::se::LUID;
 use nk_ntabi::status::*;
 
-/// Held across each call into the firmware's variable services.
-static FIRMWARE: SpinLock<()> = SpinLock::new(Rank::FirmwareVariables, ());
+/// Held across each call into the firmware's variable services at
+/// `PASSIVE_LEVEL` (never a `DISPATCH_LEVEL` spinlock, since UEFI runtime
+/// flash/NVRAM calls can take milliseconds and expect BSP passive execution).
+static FIRMWARE: PushLock<()> = PushLock::new(());
+
+/// Maximum variable buffer size accepted from `UserMode` callers (1 MiB).
+const MAX_USER_VAR_BYTES: usize = 1024 * 1024;
 
 /// Offsets in `EFI_RUNTIME_SERVICES`: its header's revision and size,
 /// and the four services.
@@ -75,10 +83,55 @@ fn has_firmware() -> bool {
     EFI_RUNTIME.load(Ordering::Relaxed) != 0
 }
 
-/// Call a variable service: one call at a time.
+/// Call a variable service: one call at a time at `PASSIVE_LEVEL`, pinned to
+/// the boot processor (CPU 0) with FPU/SIMD state preserved across firmware.
 fn call<R>(service: impl FnOnce() -> R) -> R {
+    crate::ke::irql::expect_passive("UEFI runtime variable service");
     let _one_at_a_time = FIRMWARE.lock();
-    firmware_call(service)
+    let mut bsp = GROUP_AFFINITY {
+        Mask: 1,
+        Group: 0,
+        Reserved: [0; 3],
+    };
+    let mut prev = GROUP_AFFINITY {
+        Mask: 0,
+        Group: 0,
+        Reserved: [0; 3],
+    };
+    let pinned = !crate::ke::pcr::current_thread().is_null();
+    if pinned {
+        // SAFETY: local `GROUP_AFFINITY` structs at `PASSIVE_LEVEL`.
+        unsafe {
+            crate::ke::thread::KeSetSystemGroupAffinityThread(&raw mut bsp, &raw mut prev);
+        }
+    }
+    let result = firmware_call(service);
+    if pinned {
+        // SAFETY: balances `KeSetSystemGroupAffinityThread` above.
+        unsafe {
+            crate::ke::thread::KeRevertToUserGroupAffinityThread(&raw mut prev);
+        }
+    }
+    result
+}
+
+/// Read a NUL-terminated UTF-16 variable name from `name` respecting `mode`
+/// (probing user pointers before entering firmware).
+///
+/// # Safety
+/// For `KernelMode`, `name` points to readable NUL-terminated UTF-16 units;
+/// for `UserMode`, `capture::read` validates every unit.
+unsafe fn capture_name(name: *const u16, mode: i8) -> Result<[u16; NAME_UNITS], NTSTATUS> {
+    let mut copy = [0u16; NAME_UNITS];
+    for (index, slot) in copy.iter_mut().enumerate() {
+        // SAFETY: per the contract; `capture::read` probes user addresses.
+        let unit = unsafe { capture::read(name.add(index), mode) }?;
+        if unit == 0 {
+            return Ok(copy);
+        }
+        *slot = unit;
+    }
+    Ok([0; NAME_UNITS])
 }
 
 /// The name at `name`, as the HAL passes it to firmware: copied, and
@@ -88,17 +141,8 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
 /// # Safety
 /// `name` points to 16-bit units that end with a zero.
 unsafe fn name_of(name: *const u16) -> [u16; NAME_UNITS] {
-    let mut copy = [0u16; NAME_UNITS];
-    for (index, slot) in copy.iter_mut().enumerate() {
-        // SAFETY: per the contract, every unit up to the zero is
-        // readable.
-        let unit = unsafe { name.add(index).read_unaligned() };
-        if unit == 0 {
-            return copy;
-        }
-        *slot = unit;
-    }
-    [0; NAME_UNITS]
+    // SAFETY: kernel-mode caller contract.
+    unsafe { capture_name(name, 0) }.unwrap_or([0; NAME_UNITS])
 }
 
 /// `GetVariable`: the firmware's status as Windows', and the size and
@@ -181,18 +225,73 @@ pub unsafe extern "C" fn NtGetEnvironmentVariableEx(
     value_length: *mut u32,
     attributes: *mut u32,
 ) -> NTSTATUS {
+    let mode = capture::mode();
+    if capture::is_user(mode) {
+        let priv_luid = LUID {
+            LowPart: nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE as u32,
+            HighPart: 0,
+        };
+        if crate::se::access::SeSinglePrivilegeCheck(priv_luid, mode) == 0 {
+            return STATUS_PRIVILEGE_NOT_HELD;
+        }
+    }
     if !has_firmware() {
         return STATUS_NOT_IMPLEMENTED;
     }
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; `capture::*` probes user pointers before
+    // `firmware_call` switches to `SYSTEM_CR3`.
     unsafe {
-        let name = name_of(name);
-        let guid = vendor_guid.read_unaligned();
-        let room = value_length.read_unaligned() as usize;
-        let (status, size, found) = get(&name, &guid, value, room);
-        value_length.write_unaligned(size as u32);
-        if !attributes.is_null() {
-            attributes.write_unaligned(found.unwrap_or(0xDEAD_BEEF));
+        let name = match capture_name(name, mode) {
+            Ok(n) => n,
+            Err(st) => return st,
+        };
+        let guid = match capture::read(vendor_guid, mode) {
+            Ok(g) => g,
+            Err(st) => return st,
+        };
+        let room = match capture::read(value_length, mode) {
+            Ok(r) => r as usize,
+            Err(st) => return st,
+        };
+        if capture::is_user(mode) && room > MAX_USER_VAR_BYTES {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if room != 0 {
+            if value.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if let Err(st) = capture::probe_write(value.addr(), room, 1, mode) {
+                return st;
+            }
+        }
+        // Always pass a kernel-space buffer to firmware so UEFI never touches a
+        // user address after CR3 switches to `SYSTEM_CR3`.
+        let mut kbuf: Vec<u8> = Vec::new();
+        if room != 0 {
+            if kbuf.try_reserve_exact(room).is_err() {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            kbuf.resize(room, 0);
+        }
+        let dst = if room == 0 {
+            core::ptr::null_mut()
+        } else {
+            kbuf.as_mut_ptr().cast()
+        };
+        let (status, size, found) = get(&name, &guid, dst, room);
+        if status == 0 && size != 0 {
+            let to_copy = size.min(room);
+            if let Err(st) = capture::copy_to_caller(value.cast(), &kbuf[..to_copy], mode) {
+                return st;
+            }
+        }
+        if let Err(st) = capture::write(value_length, size as u32, mode) {
+            return st;
+        }
+        if !attributes.is_null()
+            && let Err(st) = capture::write(attributes, found.unwrap_or(0xDEAD_BEEF), mode)
+        {
+            return st;
         }
         if status == u64::MAX {
             return STATUS_NOT_IMPLEMENTED;
@@ -216,6 +315,16 @@ pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
     remaining_storage: *mut u64,
     maximum_variable_size: *mut u64,
 ) -> NTSTATUS {
+    let mode = capture::mode();
+    if capture::is_user(mode) {
+        let priv_luid = LUID {
+            LowPart: nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE as u32,
+            HighPart: 0,
+        };
+        if crate::se::access::SeSinglePrivilegeCheck(priv_luid, mode) == 0 {
+            return STATUS_PRIVILEGE_NOT_HELD;
+        }
+    }
     if !has_firmware() {
         return STATUS_NOT_IMPLEMENTED;
     }
@@ -227,17 +336,35 @@ pub unsafe extern "C" fn NtQueryEnvironmentVariableInfoEx(
     };
     let attributes =
         attributes | rules::VARIABLE_BOOTSERVICE_ACCESS | rules::VARIABLE_RUNTIME_ACCESS;
-    // SAFETY: the firmware's own routine, of that signature; per the
-    // contract for the three pointers.
-    rules::nt_status(call(|| unsafe {
+    let mut k_max_storage = 0u64;
+    let mut k_rem_storage = 0u64;
+    let mut k_max_var = 0u64;
+    // SAFETY: the firmware's own routine, of that signature; pointers are
+    // kernel-stack locals so UEFI never touches user memory under `SYSTEM_CR3`.
+    let st = rules::nt_status(call(|| unsafe {
         let query: QueryVariableInfo = core::mem::transmute(address);
         query(
             attributes,
-            maximum_storage,
-            remaining_storage,
-            maximum_variable_size,
+            &raw mut k_max_storage,
+            &raw mut k_rem_storage,
+            &raw mut k_max_var,
         )
-    }))
+    }));
+    if nk_ntabi::status::nt_success(st) {
+        // SAFETY: per the contract; `capture::write` probes user pointers.
+        unsafe {
+            if let Err(err) = capture::write(maximum_storage, k_max_storage, mode) {
+                return err;
+            }
+            if let Err(err) = capture::write(remaining_storage, k_rem_storage, mode) {
+                return err;
+            }
+            if let Err(err) = capture::write(maximum_variable_size, k_max_var, mode) {
+                return err;
+            }
+        }
+    }
+    st
 }
 
 /// The firmware, for an enumeration.

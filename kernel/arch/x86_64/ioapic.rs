@@ -193,6 +193,16 @@ impl InterruptVectors {
         self.taking(count)
     }
 
+    /// `count` consecutive device vectors without power-of-two or single-IRQL
+    /// restrictions (for arbitrary MSI-X table sizes).
+    pub fn messages_contiguous(&mut self, count: u32) -> Option<(u32, u8)> {
+        for (vector, _) in [super::TEST_LOW, super::TEST_HIGH, super::TEST_STRAY] {
+            self.0.reserve(vector);
+        }
+        let first = self.0.take_contiguous(count)?;
+        Some((first, irql_of_vector(first)))
+    }
+
     /// Give back `count` vectors from `line` or `messages`.
     pub fn release(&mut self, vector: u32, count: u32) {
         self.0.give_back(vector, count);

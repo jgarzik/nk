@@ -12,7 +12,10 @@ use crate::arch;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use nk_acpi::{PM_REGISTERS, RegisterSpace};
-use nk_ntabi::status::{NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_NOT_SUPPORTED, STATUS_SUCCESS};
+use nk_ntabi::status::{
+    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
+    STATUS_SUCCESS,
+};
 
 /// How a block is reached.
 const ABSENT: u32 = 0;
@@ -20,11 +23,12 @@ const PORT: u32 = 1;
 const MEMORY: u32 = 2;
 
 /// One register block: how it is reached, where (a port, or the address
-/// its memory is mapped at), and the size of an access.
+/// its memory is mapped at), the size of an access, and total mapped length.
 struct Block {
     kind: AtomicU32,
     base: AtomicUsize,
     access: AtomicU32,
+    length: AtomicU32,
 }
 
 static BLOCKS: [Block; PM_REGISTERS] = [const {
@@ -32,6 +36,7 @@ static BLOCKS: [Block; PM_REGISTERS] = [const {
         kind: AtomicU32::new(ABSENT),
         base: AtomicUsize::new(0),
         access: AtomicU32::new(0),
+        length: AtomicU32::new(0),
     }
 }; PM_REGISTERS];
 
@@ -42,6 +47,7 @@ pub fn init() {
     if let Some(fadt) = platform::acpi_table(b"FACP", None, None) {
         for (block, register) in BLOCKS.iter().zip(nk_acpi::pm_registers(fadt)) {
             let Some(register) = register else { continue };
+            let mapped_len = register.length.max(8);
             let (kind, base) = match register.space {
                 RegisterSpace::Port(port) => (PORT, usize::from(port)),
                 RegisterSpace::Memory(at) => {
@@ -52,7 +58,7 @@ pub fn init() {
                         cache: nk_mm::pt::Cache::Uncached,
                     };
                     // Mapped for good: the block is the machine's.
-                    match crate::mm::io::map_physical(at, 8, protection) {
+                    match crate::mm::io::map_physical(at, mapped_len as usize, protection) {
                         Some(mapped) => (MEMORY, mapped.addr()),
                         None => continue,
                     }
@@ -60,6 +66,7 @@ pub fn init() {
             };
             block.base.store(base, Ordering::Relaxed);
             block.access.store(register.access, Ordering::Relaxed);
+            block.length.store(mapped_len, Ordering::Relaxed);
             block.kind.store(kind, Ordering::Release);
         }
     }
@@ -155,7 +162,12 @@ pub unsafe extern "C" fn HalAcpiPmRegisterRead(
     if size > length {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    // SAFETY: the caller's buffer, of at least the access size.
+    let block_len = block.length.load(Ordering::Relaxed);
+    if offset.checked_add(size).is_none_or(|end| end > block_len) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: the caller's buffer, of at least the access size; `[offset, offset + size)`
+    // lies within the mapped block length.
     unsafe {
         let value = access(block, offset, None).to_le_bytes();
         core::ptr::copy_nonoverlapping(value.as_ptr(), buffer, size as usize);
@@ -184,6 +196,10 @@ pub unsafe extern "C" fn HalAcpiPmRegisterWrite(
     let size = block.access.load(Ordering::Relaxed);
     if size > length {
         return STATUS_BUFFER_TOO_SMALL;
+    }
+    let block_len = block.length.load(Ordering::Relaxed);
+    if offset.checked_add(size).is_none_or(|end| end > block_len) {
+        return STATUS_INVALID_PARAMETER;
     }
     let mut value = [0u8; 4];
     // SAFETY: the caller's buffer, of at least the access size.

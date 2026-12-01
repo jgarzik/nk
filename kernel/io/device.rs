@@ -218,6 +218,30 @@ unsafe fn destroy(device: *mut DEVICE_OBJECT) {
     }
 }
 
+/// Mark `device` and every device attached above it `DOE_REMOVE_PENDING` under
+/// `DATABASE`, rejecting new opens and attachments immediately on surprise
+/// removal.
+///
+/// # Safety
+/// `device` is a live `DEVICE_OBJECT` (typically a PDO held by the PnP tree).
+pub unsafe fn mark_remove_pending(device: *mut DEVICE_OBJECT) {
+    if device.is_null() {
+        return;
+    }
+    let _g = DATABASE.lock();
+    let mut cur = device;
+    // SAFETY: walking `AttachedDevice` under `DATABASE`.
+    unsafe {
+        while !cur.is_null() {
+            let ext = extra(cur);
+            if !ext.is_null() {
+                (*ext).ExtensionFlags |= DOE_REMOVE_PENDING;
+            }
+            cur = (*cur).AttachedDevice;
+        }
+    }
+}
+
 /// The object manager's call when the last pointer to a device has
 /// gone: free the security descriptor it was given, and the power
 /// manager's block.

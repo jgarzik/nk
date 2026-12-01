@@ -38,8 +38,30 @@ pub struct Firmware {
     /// The console UART, where firmware says it is a PL011 in memory
     /// with an interrupt: the physical address of its registers, and
     /// the interrupt.
-    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub console: Option<(u64, u32)>,
+}
+
+/// Physical `(base, length)` MMIO ranges owned by the GIC and console UART,
+/// used to seed PnP resource reservations.
+pub fn controller_mmio_ranges(
+    controllers: &Controllers,
+    firmware: &Firmware,
+) -> alloc::vec::Vec<(u64, u64)> {
+    let mut ranges = alloc::vec::Vec::new();
+    if controllers.distributor != 0 {
+        ranges.push((controllers.distributor, 0x1_0000));
+    }
+    for r in controllers.redistributors() {
+        if r.address != 0 && r.length != 0 {
+            ranges.push((r.address, r.length));
+        }
+    }
+    if let Some((uart, _)) = firmware.console
+        && uart != 0
+    {
+        ranges.push((uart, 0x1000));
+    }
+    ranges
 }
 
 /// Read it from the ACPI tables `find` returns.
