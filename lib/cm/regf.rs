@@ -526,6 +526,144 @@ impl<'a> Regf<'a> {
         }
         Err(Lookup::NoValue)
     }
+
+    /// Enumerate boot-start (`Start == 0`, `Type` in `{1, 2, 8}`) driver
+    /// services from the hive's active control set (`Select\Current`,
+    /// defaulting to `ControlSet001`). Calls `visit(service_name, image_path)`
+    /// with ASCII/UTF-8 paths normalized relative to `\Windows\` (e.g.
+    /// `System32\drivers\acpi.sys`); services without an explicit `ImagePath`
+    /// default to `System32\drivers\<name>.sys`.
+    pub fn for_each_boot_start_driver(
+        &self,
+        mut visit: impl FnMut(&str, &str),
+    ) -> Result<(), RegfError> {
+        let mut cur_buf = [0u8; 4];
+        let current = match self.read_value(&["Select"], "Current", &mut cur_buf) {
+            Ok(4) => u32::from_le_bytes(cur_buf),
+            Ok(_) | Err(Lookup::NoKey | Lookup::NoValue | Lookup::TooLong(_)) => 1,
+            Err(Lookup::Bad(e)) => return Err(e),
+        };
+        let cs_name = alloc::format!("ControlSet{current:03}");
+        let root = self.root()?;
+        let Some(cs_key) = self
+            .subkeys(&root)?
+            .collect::<Result<alloc::vec::Vec<_>, _>>()?
+            .into_iter()
+            .find(|k| same_name(k.name, &cs_name))
+        else {
+            return Ok(());
+        };
+        let Some(svcs_key) = self
+            .subkeys(&cs_key)?
+            .collect::<Result<alloc::vec::Vec<_>, _>>()?
+            .into_iter()
+            .find(|k| same_name(k.name, "Services"))
+        else {
+            return Ok(());
+        };
+
+        let mut svc_name = alloc::string::String::new();
+        let mut img_path = alloc::string::String::new();
+        let mut raw_buf = alloc::vec::Vec::new();
+
+        for sub in self.subkeys(&svcs_key)? {
+            let sub = sub?;
+            let mut start: Option<u32> = None;
+            let mut kind: Option<u32> = None;
+            let mut has_image = false;
+            img_path.clear();
+
+            for v in self.values(&sub)? {
+                let v = v?;
+                if same_name(v.name, "Start") && v.kind == 4 {
+                    raw_buf.clear();
+                    for piece in self.data(&v)? {
+                        raw_buf.extend_from_slice(piece?);
+                    }
+                    if raw_buf.len() >= 4 {
+                        start = Some(u32::from_le_bytes([
+                            raw_buf[0], raw_buf[1], raw_buf[2], raw_buf[3],
+                        ]));
+                    }
+                } else if same_name(v.name, "Type") && v.kind == 4 {
+                    raw_buf.clear();
+                    for piece in self.data(&v)? {
+                        raw_buf.extend_from_slice(piece?);
+                    }
+                    if raw_buf.len() >= 4 {
+                        kind = Some(u32::from_le_bytes([
+                            raw_buf[0], raw_buf[1], raw_buf[2], raw_buf[3],
+                        ]));
+                    }
+                } else if same_name(v.name, "ImagePath") && (v.kind == 1 || v.kind == 2) {
+                    raw_buf.clear();
+                    for piece in self.data(&v)? {
+                        raw_buf.extend_from_slice(piece?);
+                    }
+                    img_path.clear();
+                    for &pair in raw_buf.as_chunks::<2>().0 {
+                        let u = u16::from_le_bytes(pair);
+                        if u == 0 {
+                            break;
+                        }
+                        if let Some(ch) = char::from_u32(u32::from(u)) {
+                            img_path.push(ch);
+                        }
+                    }
+                    has_image = !img_path.is_empty();
+                }
+            }
+
+            if start != Some(0) {
+                continue;
+            }
+            if !matches!(kind, Some(1 | 2 | 8)) {
+                continue;
+            }
+            svc_name.clear();
+            for u in sub.name.units() {
+                if let Some(ch) = char::from_u32(u32::from(u)) {
+                    svc_name.push(ch);
+                }
+            }
+            if !has_image {
+                img_path.clear();
+                img_path.push_str("System32\\drivers\\");
+                img_path.push_str(&svc_name);
+                img_path.push_str(".sys");
+            }
+            let rel = normalize_windows_relative(&img_path);
+            if !rel.is_empty() {
+                visit(&svc_name, rel);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Strip `\SystemRoot\`, `\??\<drive>:\Windows\`, or leading `\` from a
+/// Windows service `ImagePath` so it is relative to `\Windows\`.
+pub fn normalize_windows_relative(path: &str) -> &str {
+    let s = path.trim();
+    if let Some(rest) = strip_prefix_ascii_ci(s, "\\SystemRoot\\") {
+        return rest;
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(s, "%SystemRoot%\\") {
+        return rest;
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(s, "\\Windows\\") {
+        return rest;
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(s, "Windows\\") {
+        return rest;
+    }
+    s.trim_start_matches('\\')
+}
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
 }
 
 /// The subkeys of a key. After an error it yields nothing more.
