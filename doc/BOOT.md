@@ -65,6 +65,10 @@ At `nk_entry(boot_info: *const BootInfo)`:
 
 Every UEFI runtime call (including `ResetSystem` for power-off and `GetVariable`/`SetVariable`) passes through a single choke point, `hal::firmware_call`, which temporarily switches to the System address space so identity-mapped runtime regions are reachable regardless of the caller's process, then restores the caller's address space.
 
+## `\SystemRoot` Volume Discovery
+
+`ps::sysdll::ensure_system_root` discovers volume devices dynamically via enabled PnP `GUID_DEVINTERFACE_VOLUME` interfaces and `\Device` enumeration (`HarddiskVolume*`, `Ramdisk*`), preferring the volume matching `BootInfo::system_partition` and falling back to the first volume containing `\Windows\System32\ntdll.dll`, then links `\Device\BootDevice` and `\SystemRoot -> \Device\BootDevice\Windows`.
+
 ## Known Limits
 
 - UEFI runtime code regions are mapped RWX because firmware runtime images mix code and data (arm64 relies on firmware leaving `SCTLR_EL1.WXN` clear).

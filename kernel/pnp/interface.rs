@@ -410,6 +410,16 @@ pub unsafe extern "C" fn IoSetDeviceInterfacePropertyData(
     }
 }
 
+/// Return the symbolic link names of all currently enabled device interfaces
+/// of class `class`.
+pub fn enabled_links(class: &[u8; 16]) -> Vec<String> {
+    let list = INTERFACES.lock();
+    list.iter()
+        .filter(|iface| iface.enabled && iface.class == *class)
+        .map(|iface| iface.link.clone())
+        .collect()
+}
+
 /// [`IoGetDeviceInterfaces`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetdeviceinterfaces):
 /// return a pool-allocated `REG_MULTI_SZ` list of symbolic link names for all
 /// registered (and, unless `DEVICE_INTERFACE_INCLUDE_NONACTIVE` is set, enabled)

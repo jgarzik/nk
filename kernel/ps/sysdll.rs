@@ -134,111 +134,114 @@ fn volume_matches(vol_name: &str, part: &SystemPartition) -> bool {
     }
 }
 
-/// Read an entire file from the NT namespace (e.g. `\SystemRoot\System32\ntdll.dll`).
-pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
-    const GENERIC_READ_SYNC: u32 = 0x8010_0000;
-    const SHARE_READ_WRITE: u32 = 0x3;
-    let req = OpenRequest {
-        desired_access: GENERIC_READ_SYNC,
-        share_access: SHARE_READ_WRITE,
-        ..OpenRequest::new(path)
+/// Re-export [`crate::io::file::read_file_bytes`] so existing callers keep working
+/// while `ldr` and `io` depend only on `io::file` (no upward cycle into `ps`).
+pub use crate::io::file::read_file_bytes;
+
+/// `GUID_DEVINTERFACE_VOLUME` (`{53F5630D-B6BF-11D0-94F2-00A0C91EFB8B}`).
+const GUID_DEVINTERFACE_VOLUME: [u8; 16] = [
+    0x0D, 0x63, 0xF5, 0x53, 0xBF, 0xB6, 0xD0, 0x11, 0x94, 0xF2, 0x00, 0xA0, 0xC9, 0x1E, 0xFB, 0x8B,
+];
+
+/// Discover candidate mounted/mountable volume device names dynamically from
+/// registered PnP `GUID_DEVINTERFACE_VOLUME` interfaces and `\Device` directory
+/// entries (`HarddiskVolume*`, `Ramdisk*`), without hardcoding volume indices.
+fn discover_volumes() -> Vec<String> {
+    let mut volumes: Vec<String> = Vec::new();
+    let mut push_unique = |name: String| {
+        if !volumes.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
+            volumes.push(name);
+        }
     };
-    let (handle, _) = file::open(&req)?;
-    let mut std_info = [0u8; 24];
-    let q = file::query_information(handle, 5, &mut std_info);
-    if let Err(e) = q {
-        file::close(handle);
-        return Err(match e {
-            file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-            file::IoError::Handle(s) | file::IoError::Refused(s) => s,
-            file::IoError::NotCompleted { dispatch_status: s }
-            | file::IoError::StatusMismatch {
-                dispatch_status: s, ..
-            } => s,
-        });
+
+    // 1. Registered & enabled PnP volume interfaces (`GUID_DEVINTERFACE_VOLUME`).
+    for link in crate::pnp::interface::enabled_links(&GUID_DEVINTERFACE_VOLUME) {
+        let w = wide(&link);
+        if let Ok((obj, rest)) = ob::lookup(None, &w)
+            && rest.is_empty()
+        {
+            // SAFETY: `obj` keeps the resolved volume `DEVICE_OBJECT` alive.
+            let canonical = unsafe { ob::query_name(obj.body()) }
+                .map(|u| String::from_utf16_lossy(&u))
+                .unwrap_or(link);
+            push_unique(canonical);
+        }
     }
-    let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
-    if eof <= 0 || eof > 64 * 1024 * 1024 {
-        file::close(handle);
-        return Err(STATUS_INVALID_IMAGE_FORMAT);
-    }
-    let total = eof as usize;
-    let mut buf = vec![0u8; total];
-    let mut off = 0usize;
-    while off < total {
-        let chunk = (total - off).min(64 * 1024);
-        match file::read_at(handle, off as i64, &mut buf[off..off + chunk]) {
-            Ok(r) if r.information > 0 => off += r.information,
-            Ok(_) => break,
-            Err(e) => {
-                file::close(handle);
-                return Err(match e {
-                    file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-                    file::IoError::Handle(s) | file::IoError::Refused(s) => s,
-                    file::IoError::NotCompleted { dispatch_status: s }
-                    | file::IoError::StatusMismatch {
-                        dispatch_status: s, ..
-                    } => s,
-                });
+
+    // 2. Scan `\Device` for `HarddiskVolume*` and `Ramdisk*` device objects
+    //    (covers volmgr volumes and WinPE RAMDisk volumes regardless of index).
+    if let Ok((dev_dir, rest)) = ob::lookup(None, &wide("\\Device"))
+        && rest.is_empty()
+        && let Ok(entries) = ob::list_directory(dev_dir.body())
+    {
+        for entry in entries {
+            let name = String::from_utf16_lossy(&entry.name);
+            let is_vol = name
+                .get(..14)
+                .is_some_and(|p| p.eq_ignore_ascii_case("HarddiskVolume"))
+                || name
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("Ramdisk"));
+            if is_vol {
+                push_unique(format!("\\Device\\{name}"));
             }
         }
     }
-    file::close(handle);
-    buf.truncate(off);
-    Ok(buf)
+    volumes
 }
 
 /// Ensure `\Device\BootDevice` and `\SystemRoot` symbolic links point to the
 /// Windows system partition containing `\Windows\System32\ntdll.dll`.
+///
+/// Discovers volumes dynamically via PnP `GUID_DEVINTERFACE_VOLUME` interfaces
+/// and `\Device` enumeration (`HarddiskVolume*`, `Ramdisk*`), preferring the
+/// volume matching `BootInfo::system_partition` and falling back to the first
+/// volume containing `\Windows\System32\ntdll.dll`.
 pub fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
     let sysroot = wide("\\SystemRoot");
     if ob::lookup(None, &sysroot).is_ok() {
         return Ok(());
     }
 
-    // Wait up to 10 seconds for `\Device\HarddiskVolume1` to be published by `volmgr.sys`.
-    let vol1 = wide("\\Device\\HarddiskVolume1");
-    let mut appeared = false;
+    // Poll up to 10 seconds for a matching volume to arrive (e.g. while PnP
+    // starts `storahci`/`stornvme` -> `disk` -> `partmgr` -> `volmgr`).
+    let mut chosen: Option<String> = None;
+    let mut fallback: Option<String> = None;
+    let mut ticks_since_fallback = 0u32;
     for _ in 0..100 {
-        if ob::lookup(None, &vol1).is_ok_and(|(_, rest)| rest.is_empty()) {
-            appeared = true;
+        let volumes = discover_volumes();
+        for name in &volumes {
+            if info.system_partition.is_present() && volume_matches(name, &info.system_partition) {
+                chosen = Some(name.clone());
+                break;
+            }
+            if fallback.is_none() {
+                let probe = format!("{name}\\Windows\\System32\\ntdll.dll");
+                let req = OpenRequest {
+                    desired_access: 0x8010_0000,
+                    share_access: 0x3,
+                    ..OpenRequest::new(&probe)
+                };
+                if let Ok((h, _)) = file::open(&req) {
+                    file::close(h);
+                    fallback = Some(name.clone());
+                }
+            }
+        }
+        if chosen.is_some() {
             break;
+        }
+        if fallback.is_some() {
+            if !info.system_partition.is_present() || ticks_since_fallback >= 5 {
+                chosen = fallback.take();
+                break;
+            }
+            ticks_since_fallback += 1;
         }
         // SAFETY: delay wait with no dispatcher object.
         unsafe { crate::ke::wait::wait(None, Some(-1_000_000)) };
     }
-    if !appeared {
-        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
-    }
-
-    // Pick the volume matching `BootInfo::system_partition`, falling back to
-    // the first volume that contains `\Windows\System32\ntdll.dll`.
-    let mut chosen: Option<alloc::string::String> = None;
-    for n in 1..=8u32 {
-        let name = format!("\\Device\\HarddiskVolume{n}");
-        let w = wide(&name);
-        if !ob::lookup(None, &w).is_ok_and(|(_, rest)| rest.is_empty()) {
-            continue;
-        }
-        if info.system_partition.is_present() && volume_matches(&name, &info.system_partition) {
-            chosen = Some(name);
-            break;
-        }
-        if chosen.is_none() {
-            let probe = format!("{name}\\Windows\\System32\\ntdll.dll");
-            let req = OpenRequest {
-                desired_access: 0x8010_0000,
-                share_access: 0x3,
-                ..OpenRequest::new(&probe)
-            };
-            if let Ok((h, _)) = file::open(&req) {
-                file::close(h);
-                chosen = Some(name);
-            }
-        }
-    }
-
-    let Some(target) = chosen else {
+    let Some(target) = chosen.or(fallback) else {
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
     };
 

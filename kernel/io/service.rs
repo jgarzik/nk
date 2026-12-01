@@ -177,10 +177,10 @@ fn start_as(name: &str, boot: bool) -> Result<*mut DRIVER_OBJECT, ServiceError> 
     if driver::running(name).is_some() {
         return Err(ServiceError::Running);
     }
-    let Some(image) = ldr::boot_file(&file) else {
+    let Some(image) = ldr::read_driver_image_bytes(&file) else {
         return Err(ServiceError::NoImage(file));
     };
-    driver::load(name, &file, image, boot).map_err(ServiceError::Driver)
+    driver::load(name, &file, &image, boot).map_err(ServiceError::Driver)
 }
 
 /// `SERVICE_ERROR_CRITICAL`: a boot without this driver has failed.

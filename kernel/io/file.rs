@@ -3920,3 +3920,63 @@ pub unsafe extern "C" fn IoCreateStreamFileObjectLite(
     // SAFETY: per the contract.
     unsafe { create_stream_file_object(file, device, true, core::ptr::null_mut()) }
 }
+
+/// Read an entire file from the NT namespace (e.g. `\SystemRoot\System32\ntdll.dll`),
+/// bounded to 64 MiB.
+pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
+    const GENERIC_READ_SYNC: u32 = 0x8010_0000;
+    const SHARE_READ_WRITE: u32 = 0x3;
+    let req = OpenRequest {
+        desired_access: GENERIC_READ_SYNC,
+        share_access: SHARE_READ_WRITE,
+        ..OpenRequest::new(path)
+    };
+    let (handle, _) = open(&req)?;
+    let mut std_info = [0u8; 24];
+    let q = query_information(handle, 5, &mut std_info);
+    if let Err(e) = q {
+        close(handle);
+        return Err(match e {
+            IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+            IoError::Handle(s) | IoError::Refused(s) => s,
+            IoError::NotCompleted { dispatch_status: s }
+            | IoError::StatusMismatch {
+                dispatch_status: s, ..
+            } => s,
+        });
+    }
+    let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
+    if eof <= 0 || eof > 64 * 1024 * 1024 {
+        close(handle);
+        return Err(STATUS_INVALID_IMAGE_FORMAT);
+    }
+    let total = eof as usize;
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(total).is_err() {
+        close(handle);
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    buf.resize(total, 0);
+    let mut off = 0usize;
+    while off < total {
+        let chunk = (total - off).min(64 * 1024);
+        match read_at(handle, off as i64, &mut buf[off..off + chunk]) {
+            Ok(r) if r.information > 0 => off += r.information,
+            Ok(_) => break,
+            Err(e) => {
+                close(handle);
+                return Err(match e {
+                    IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+                    IoError::Handle(s) | IoError::Refused(s) => s,
+                    IoError::NotCompleted { dispatch_status: s }
+                    | IoError::StatusMismatch {
+                        dispatch_status: s, ..
+                    } => s,
+                });
+            }
+        }
+    }
+    close(handle);
+    buf.truncate(off);
+    Ok(buf)
+}

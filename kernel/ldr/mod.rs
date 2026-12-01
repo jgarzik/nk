@@ -400,23 +400,32 @@ struct PendingInit {
     image: Image,
 }
 
-/// Read a kernel library image by filename: first from the boot loader's
-/// `\NK\drivers` handoff modules, then from `\SystemRoot\System32\drivers\`
-/// and `\SystemRoot\System32\` once the system volume is mounted.
-fn read_library_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+/// Read a kernel driver or library image by filename: first from the boot
+/// loader's `\NK\drivers` handoff modules, then from
+/// `\SystemRoot\System32\drivers\` and `\SystemRoot\System32\` once the system
+/// volume is mounted.
+pub fn read_driver_image_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
     if let Some(data) = boot_file(name) {
         return Some(alloc::borrow::Cow::Borrowed(data));
+    }
+    let sysroot: Vec<u16> = "\\SystemRoot".encode_utf16().collect();
+    if crate::ob::lookup(None, &sysroot).is_err() {
+        return None;
     }
     for prefix in [
         "\\SystemRoot\\System32\\drivers\\",
         "\\SystemRoot\\System32\\",
     ] {
         let path = alloc::format!("{prefix}{name}");
-        if let Ok(bytes) = crate::ps::sysdll::read_file_bytes(&path) {
+        if let Ok(bytes) = crate::io::file::read_file_bytes(&path) {
             return Some(alloc::borrow::Cow::Owned(bytes));
         }
     }
     None
+}
+
+fn read_library_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+    read_driver_image_bytes(name)
 }
 
 /// Whether `full_path` refers to a standard System32 location (or a bare
@@ -425,16 +434,44 @@ fn is_standard_system_image_path(full_path: &str) -> bool {
     if !full_path.contains('\\') {
         return true;
     }
-    const PREFIXES: &[&str] = &[
-        "\\SystemRoot\\System32\\",
-        "\\??\\C:\\Windows\\System32\\",
-        "\\Device\\HarddiskVolume1\\Windows\\System32\\",
-    ];
-    PREFIXES.iter().any(|p| {
-        full_path
-            .get(..p.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(p))
-    })
+    const SYSROOT_PREFIX: &str = "\\SystemRoot\\System32\\";
+    if full_path
+        .get(..SYSROOT_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(SYSROOT_PREFIX))
+    {
+        return true;
+    }
+    // `\??\<letter>:\Windows\System32\` for any ASCII drive letter.
+    let bytes = full_path.as_bytes();
+    if bytes.len() >= 24
+        && bytes[..4] == *b"\\??\\"
+        && bytes[4].is_ascii_alphabetic()
+        && full_path
+            .get(5..24)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(":\\Windows\\System32\\"))
+    {
+        return true;
+    }
+    // `<resolved \Device\BootDevice>\Windows\System32\` (dynamic, never hardcoded).
+    let boot_dev: Vec<u16> = "\\Device\\BootDevice".encode_utf16().collect();
+    if let Ok((obj, rest)) = crate::ob::lookup(None, &boot_dev)
+        && rest.is_empty()
+    {
+        // SAFETY: `obj` keeps the resolved boot volume device object alive.
+        if let Some(target_w) = unsafe { crate::ob::query_name(obj.body()) } {
+            let prefix = alloc::format!(
+                "{}\\Windows\\System32\\",
+                String::from_utf16_lossy(&target_w)
+            );
+            if full_path
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Read a kernel image's raw PE bytes for `MmLoadSystemImage`: try the exact
@@ -446,7 +483,7 @@ pub fn read_system_image_bytes(full_path: &str) -> Option<alloc::borrow::Cow<'st
         return None;
     }
     if full_path.contains('\\')
-        && let Ok(bytes) = crate::ps::sysdll::read_file_bytes(full_path)
+        && let Ok(bytes) = crate::io::file::read_file_bytes(full_path)
     {
         return Some(alloc::borrow::Cow::Owned(bytes));
     }

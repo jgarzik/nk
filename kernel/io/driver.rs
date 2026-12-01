@@ -93,7 +93,7 @@ pub fn load_demand_service(service_name: &str, path: &str) -> NTSTATUS {
     let bytes = if let Some(boot_data) = ldr::boot_file(leaf) {
         alloc::borrow::Cow::Borrowed(boot_data)
     } else {
-        match crate::ps::sysdll::read_file_bytes(path) {
+        match crate::io::file::read_file_bytes(path) {
             Ok(data) => alloc::borrow::Cow::Owned(data),
             Err(st) => return st,
         }

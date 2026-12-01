@@ -653,7 +653,11 @@ fn add_drivers(pdo: usize) -> bool {
                 return true;
             }
             None => match service::image(&name) {
-                Ok(file) if crate::ldr::boot_file(&file).is_some() => {
+                Ok(file)
+                    if crate::ldr::boot_file(&file).is_some()
+                        || (BOOT_DRIVERS_LOADED.load(Ordering::Acquire)
+                            && crate::ldr::read_driver_image_bytes(&file).is_some()) =>
+                {
                     if !BOOT_DRIVERS_LOADED.load(Ordering::Acquire) {
                         // Its turn among the boot-start drivers has
                         // not come: the device waits.
