@@ -157,8 +157,12 @@ pub enum Proto {
     Valid(u64),
     /// In memory, on a list or under I/O: the frame number.
     Transition(u64),
-    /// In the file only: the address of the subsection.
+    /// In the file only (or unallocated demand-zero for a pagefile section):
+    /// the address of the subsection.
     Subsection(u64),
+    /// Swapped out to disk paging file `pf_index` (`0..16`) at 1-based
+    /// `page_offset` (`>= 1`) for a pagefile-backed section (`ARCH-6` / `M-10`).
+    Pagefile { pf_index: u8, page_offset: u32 },
     /// Not a page of any section.
     Zero,
 }
@@ -169,6 +173,16 @@ impl Proto {
             Self::Valid(pfn) => pfn << 12 | VALID,
             Self::Transition(pfn) => pfn << 12 & PFN_MASK | TRANSITION | MM_READWRITE << 5,
             Self::Subsection(address) => pack(address) | PROTOTYPE | MM_READWRITE << 5,
+            Self::Pagefile {
+                pf_index,
+                page_offset,
+            } => {
+                debug_assert!(page_offset != 0);
+                debug_assert!(pf_index < 16);
+                (u64::from(page_offset) << 32)
+                    | (MM_READWRITE << PROT_SHIFT)
+                    | ((u64::from(pf_index) & 0xF) << PF_INDEX_SHIFT)
+            }
             Self::Zero => 0,
         }
     }
@@ -181,7 +195,15 @@ impl Proto {
         } else if entry & TRANSITION != 0 {
             Self::Transition((entry & PFN_MASK) >> 12)
         } else {
-            Self::Zero
+            let page_offset = (entry >> 32) as u32;
+            if page_offset != 0 {
+                Self::Pagefile {
+                    pf_index: ((entry & PF_INDEX_MASK) >> PF_INDEX_SHIFT) as u8,
+                    page_offset,
+                }
+            } else {
+                Self::Zero
+            }
         }
     }
 }
@@ -262,6 +284,14 @@ mod tests {
             Proto::Transition(0xF_FFFF_FFFF),
             Proto::Subsection(0xFFFF_9100_0000_1238),
             Proto::Subsection(0x0000_7FFF_0000_0040),
+            Proto::Pagefile {
+                pf_index: 0,
+                page_offset: 1,
+            },
+            Proto::Pagefile {
+                pf_index: 15,
+                page_offset: 0x00AB_CDEF,
+            },
             Proto::Zero,
         ] {
             assert_eq!(Proto::decode(p.encode()), p);

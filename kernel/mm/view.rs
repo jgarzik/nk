@@ -12,11 +12,9 @@ use super::space::{AddressSpace, valid_user_pte};
 use super::vm::{UserFault, resolve_target_process};
 use super::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
 use crate::arch;
-use crate::ex::pushlock::PushLock;
 use crate::io::file;
 use crate::ob::{self, handle, object};
 use crate::svc::capture;
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -52,14 +50,17 @@ const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
 const PROCESS_VM_OPERATION: u32 = 0x0008;
 const SUBSECTION_BYTES: u64 = (SUBSECTION_PAGES * PAGE_SIZE) as u64;
 
-/// Backing storage for an anonymous pagefile-backed section.
+/// Backing storage for an anonymous pagefile-backed section (`ARCH-6` / `M-10`).
 ///
-/// Uses a sparse map from 4 KiB page index to physical frame address so
-/// large `MaximumSize` or `NtExtendSection` requests allocate O(1) metadata
-/// instead of a proportional eager table.
+/// Backed by a standalone [`ControlArea`] with sparse 256 KiB prototype-PTE
+/// subsections so pagefile section frames live in `PfnDb` as `flag::PROTOTYPE`
+/// entries, participate in working-set trimming, MDL pinning, and disk paging-file
+/// swap-out (`Proto::Pagefile`), and allocate O(1) metadata for large `SEC_RESERVE`
+/// sections.
 pub(super) struct PagefileBacking {
-    /// Sparse mapping: 4 KiB page index -> physical frame address.
-    frames: PushLock<BTreeMap<u64, u64>>,
+    /// Standalone backing `ControlArea` (`flags = NO_MODIFIED_WRITING`,
+    /// `file == null`, `sop == null`).
+    ca: *mut ControlArea,
     max_size: AtomicU64,
     /// Global commit pages charged by this section (`0` for `SEC_RESERVE`).
     committed_charge: AtomicU64,
@@ -67,18 +68,237 @@ pub(super) struct PagefileBacking {
     alloc_attrs: u32,
 }
 
-impl Drop for PagefileBacking {
-    fn drop(&mut self) {
-        let frames = self.frames.get_mut();
-        for &pa in frames.values() {
-            if pa != 0 {
-                free_frames(pa, 1);
+// SAFETY: `ca` is exclusively synchronized by `pfn::PFN` and kept alive until `Drop`.
+unsafe impl Send for PagefileBacking {}
+// SAFETY: as above.
+unsafe impl Sync for PagefileBacking {}
+
+impl PagefileBacking {
+    /// Share physical frame for 4 KiB page `page_idx` (taking a PFN share count
+    /// and returning its physical address). When `alloc_if_missing` is `false`,
+    /// returns `Ok(None)` if the page has not been committed yet; pages swapped
+    /// to disk (`Proto::Pagefile`) are transparently paged back in.
+    fn share_page(&self, page_idx: u64, alloc_if_missing: bool) -> Result<Option<u64>, NTSTATUS> {
+        if page_idx.saturating_mul(PAGE_SIZE as u64) >= self.max_size.load(Ordering::Acquire) {
+            return Err(STATUS_INVALID_VIEW_SIZE);
+        }
+        let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
+        let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
+
+        if !alloc_if_missing {
+            let mut g = pfn::lock();
+            // SAFETY: `self.ca` is live while `self` is borrowed.
+            let ca_ref = unsafe { &*self.ca };
+            let ss_ptr = ca_ref.subsection(&g, ss_idx);
+            if ss_ptr.is_null() {
+                return Ok(None);
+            }
+            // SAFETY: valid under `pfn::lock()`.
+            let proto = unsafe { &(*ss_ptr).protos[pg_idx] };
+            match Proto::decode(proto.load(Ordering::Relaxed)) {
+                Proto::Valid(frame) | Proto::Transition(frame) => {
+                    if pfn::frames(&mut g).db.share(frame).is_ok() {
+                        proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+                        return Ok(Some(frame * PAGE_SIZE as u64));
+                    }
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                }
+                Proto::Subsection(_) | Proto::Zero => return Ok(None),
+                Proto::Pagefile { .. } => {
+                    // Fall through to the full page-in path below.
+                }
             }
         }
-        frames.clear();
+
+        section::ensure_dir_capacity(self.ca, ss_idx + 1)?;
+        let ss_ptr = hold_subsection(self.ca, ss_idx)?;
+        let result = (|| -> Result<Option<u64>, NTSTATUS> {
+            loop {
+                enum Action {
+                    Shared(u64),
+                    Missing,
+                    AllocZero,
+                    SwapIn {
+                        raw: u64,
+                        pf_index: u8,
+                        page_offset: u32,
+                    },
+                }
+                let action = {
+                    let mut g = pfn::lock();
+                    // SAFETY: `ss_ptr` is pinned by `hold_subsection`.
+                    let proto = unsafe { &(*ss_ptr).protos[pg_idx] };
+                    let raw = proto.load(Ordering::Relaxed);
+                    match Proto::decode(raw) {
+                        Proto::Valid(frame) | Proto::Transition(frame) => {
+                            if pfn::frames(&mut g).db.share(frame).is_ok() {
+                                proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+                                Action::Shared(frame * PAGE_SIZE as u64)
+                            } else {
+                                return Err(STATUS_INSUFFICIENT_RESOURCES);
+                            }
+                        }
+                        Proto::Subsection(_) | Proto::Zero => {
+                            if alloc_if_missing {
+                                Action::AllocZero
+                            } else {
+                                Action::Missing
+                            }
+                        }
+                        Proto::Pagefile {
+                            pf_index,
+                            page_offset,
+                        } => Action::SwapIn {
+                            raw,
+                            pf_index,
+                            page_offset,
+                        },
+                    }
+                };
+                match action {
+                    Action::Shared(pa) => return Ok(Some(pa)),
+                    Action::Missing => return Ok(None),
+                    Action::AllocZero => {
+                        let Some(pa) = alloc_frames(1) else {
+                            return Err(STATUS_INSUFFICIENT_RESOURCES);
+                        };
+                        let frame = pa / PAGE_SIZE as u64;
+                        let won = {
+                            let mut g = pfn::lock();
+                            // SAFETY: `ss_ptr` and `self.ca` are live.
+                            let ss = unsafe { &*ss_ptr };
+                            // SAFETY: as above.
+                            let ca = unsafe { &*self.ca };
+                            let proto = &ss.protos[pg_idx];
+                            let cur = proto.load(Ordering::Relaxed);
+                            if matches!(Proto::decode(cur), Proto::Subsection(_) | Proto::Zero) {
+                                let proto_addr = core::ptr::from_ref(proto).addr() as u64;
+                                let original = Proto::Subsection(ss_ptr.addr() as u64).encode();
+                                let db = &mut pfn::frames(&mut g).db;
+                                db.allocate(frame, proto_addr, original, false);
+                                db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                                proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+                                ss.resident.set(ss.resident.get() + 1);
+                                ca.pfn_refs.set(ca.pfn_refs.get() + 1);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if won {
+                            return Ok(Some(pa));
+                        }
+                        free_frames(pa, 1);
+                    }
+                    Action::SwapIn {
+                        raw,
+                        pf_index,
+                        page_offset,
+                    } => {
+                        if !super::pagefile::pin_slot(pf_index, page_offset) {
+                            continue;
+                        }
+                        struct SlotPin(u8, u32);
+                        impl Drop for SlotPin {
+                            fn drop(&mut self) {
+                                super::pagefile::unpin_slot(self.0, self.1);
+                            }
+                        }
+                        let _pin = SlotPin(pf_index, page_offset);
+                        // Re-verify `proto == raw` after pinning to prevent ABA.
+                        let still_same = {
+                            let _g = pfn::lock();
+                            // SAFETY: `ss_ptr` is pinned by `hold_subsection`.
+                            unsafe { (*ss_ptr).protos[pg_idx].load(Ordering::Relaxed) == raw }
+                        };
+                        if !still_same {
+                            continue;
+                        }
+                        let Some(pa) = alloc_frames(1) else {
+                            return Err(STATUS_INSUFFICIENT_RESOURCES);
+                        };
+                        let st = super::pagefile::read_page(pf_index, page_offset, pa);
+                        if nt_error(st) {
+                            free_frames(pa, 1);
+                            return Err(st);
+                        }
+                        let frame = pa / PAGE_SIZE as u64;
+                        let won = {
+                            let mut g = pfn::lock();
+                            // SAFETY: `ss_ptr` and `self.ca` are live.
+                            let ss = unsafe { &*ss_ptr };
+                            // SAFETY: as above.
+                            let ca = unsafe { &*self.ca };
+                            let proto = &ss.protos[pg_idx];
+                            if proto.load(Ordering::Relaxed) == raw {
+                                let proto_addr = core::ptr::from_ref(proto).addr() as u64;
+                                let original = Proto::Subsection(ss_ptr.addr() as u64).encode();
+                                let db = &mut pfn::frames(&mut g).db;
+                                db.allocate(frame, proto_addr, original, false);
+                                db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+                                proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+                                ss.resident.set(ss.resident.get() + 1);
+                                ss.swapped.set(ss.swapped.get().saturating_sub(1));
+                                ca.pfn_refs.set(ca.pfn_refs.get() + 1);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if won {
+                            super::pagefile::free_slot(pf_index, page_offset);
+                            return Ok(Some(pa));
+                        }
+                        free_frames(pa, 1);
+                    }
+                }
+            }
+        })();
+        release_subsection_hold(ss_ptr);
+        result
+    }
+}
+
+impl Drop for PagefileBacking {
+    fn drop(&mut self) {
+        section::purge_backing_control_area(self.ca);
         let charge = self.committed_charge.swap(0, Ordering::Relaxed);
         super::uncharge_commit(charge);
     }
+}
+
+/// Ensure subsection `ss_idx` exists in `ca` and pin it with a temporary
+/// `ss.views += 1` reference (balanced by [`release_subsection_hold`]).
+fn hold_subsection(
+    ca: *mut ControlArea,
+    ss_idx: usize,
+) -> Result<*mut section::Subsection, NTSTATUS> {
+    let mut spare = section::spare_subsection();
+    let found = {
+        let g = pfn::lock();
+        // SAFETY: caller guarantees `ca` is live.
+        let found = section::subsection_or(&g, unsafe { &*ca }, ss_idx, &mut spare);
+        if let Some(ss) = found {
+            // SAFETY: valid under `pfn::lock()`.
+            let ss_ref = unsafe { &*ss };
+            ss_ref.views.set(ss_ref.views.get() + 1);
+        }
+        found
+    };
+    section::drop_spare(spare);
+    found.ok_or(STATUS_INSUFFICIENT_RESOURCES)
+}
+
+/// Release a temporary `ss.views` reference taken by [`hold_subsection`].
+fn release_subsection_hold(ss: *mut section::Subsection) {
+    {
+        let g = pfn::lock();
+        // SAFETY: held by our temporary view reference until here.
+        let ss_ref = unsafe { &*ss };
+        ss_ref.views.set(ss_ref.views.get().saturating_sub(1));
+        section::unused_subsection(&g, ss_ref);
+    }
+    section::reap();
 }
 
 /// Backing metadata for a file-backed data section (the actual `ControlArea`
@@ -238,7 +458,11 @@ impl ImageSource {
     }
 }
 
-/// Backing storage for a `SEC_IMAGE` PE32+ section.
+/// Backing storage for a `SEC_IMAGE` PE32+ section (`ARCH-6` / `M-10`).
+///
+/// Preferred-base shared prototype frames live in `PfnDb` under `ca`'s
+/// 256 KiB subsections so image code/rodata frames participate uniformly in
+/// working-set trimming, `Location::Standby` caching/reclaim, and MDL pinning.
 pub(super) struct ImageBacking {
     info: SECTION_IMAGE_INFORMATION,
     preferred_base: u64,
@@ -252,56 +476,96 @@ pub(super) struct ImageBacking {
     relocs: Vec<u8>,
     /// Per-page descriptors (`image_size / PAGE_SIZE` entries).
     pages: Vec<ImagePageDesc>,
-    /// Shared prototype frames for views mapped at `preferred_base` (`0` = not yet paged in).
-    proto_frames: PushLock<Vec<u64>>,
+    /// Standalone backing `ControlArea` (`flag::IMAGE | flag::NO_MODIFIED_WRITING`)
+    /// owning preferred-base prototype-PTE subsections in `PfnDb`.
+    ca: *mut ControlArea,
 }
 
+// SAFETY: `ca` is exclusively synchronized by `pfn::PFN` and kept alive until `Drop`.
+unsafe impl Send for ImageBacking {}
+// SAFETY: as above.
+unsafe impl Sync for ImageBacking {}
+
 impl ImageBacking {
-    /// Materialize prototype page `idx` into `proto_frames` on demand (used by
+    /// Materialize prototype page `idx` onto `Location::Standby` (used by
     /// `MmPrefetchPages` on image sections), performing paging I/O outside
-    /// `proto_frames.lock()`.
+    /// `pfn::lock()`.
     pub(super) fn prefetch_page(&self, idx: usize) {
-        let _ = self.get_or_load_proto_frame(idx);
+        if let Ok(pa) = self.share_proto_frame(idx) {
+            release_proto_page(self.ca, idx as u64, pa, false);
+        }
     }
 
-    /// Return the shared prototype frame for image page `idx`, paging it in
-    /// outside `proto_frames.lock()` on first access.
-    fn get_or_load_proto_frame(&self, idx: usize) -> Result<u64, NTSTATUS> {
+    /// Return the shared preferred-base prototype frame for image page `idx`
+    /// with a PFN share count held (balanced by [`release_proto_page`]),
+    /// paging it in outside `pfn::lock()` on first access or after standby reclaim.
+    fn share_proto_frame(&self, idx: usize) -> Result<u64, NTSTATUS> {
         if idx >= self.pages.len() {
             return Err(STATUS_ACCESS_VIOLATION);
         }
-        {
-            let protos = self.proto_frames.read();
-            if let Some(&pa) = protos.get(idx)
-                && pa != 0
-            {
-                return Ok(pa);
+        let ss_idx = idx / SUBSECTION_PAGES;
+        let pg_idx = idx % SUBSECTION_PAGES;
+        let ss_ptr = hold_subsection(self.ca, ss_idx)?;
+        let result = (|| -> Result<u64, NTSTATUS> {
+            loop {
+                {
+                    let mut g = pfn::lock();
+                    // SAFETY: `ss_ptr` is pinned by `hold_subsection`.
+                    let proto = unsafe { &(*ss_ptr).protos[pg_idx] };
+                    match Proto::decode(proto.load(Ordering::Relaxed)) {
+                        Proto::Valid(frame) | Proto::Transition(frame) => {
+                            if pfn::frames(&mut g).db.share(frame).is_ok() {
+                                proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+                                return Ok(frame * PAGE_SIZE as u64);
+                            }
+                            return Err(STATUS_INSUFFICIENT_RESOURCES);
+                        }
+                        Proto::Subsection(_) | Proto::Zero => {}
+                        Proto::Pagefile { .. } => return Err(STATUS_IN_PAGE_ERROR),
+                    }
+                }
+                let Some(pa) = alloc_frames(1) else {
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                };
+                // SAFETY: fresh 4 KiB frame in the direct map.
+                let page_buf = unsafe { &mut *phys_to_virt(pa).cast::<[u8; PAGE_SIZE]>() };
+                if let Err(st) = self.fill_page(idx, page_buf) {
+                    free_frames(pa, 1);
+                    return Err(st);
+                }
+                let frame = pa / PAGE_SIZE as u64;
+                let won = {
+                    let mut g = pfn::lock();
+                    // SAFETY: `ss_ptr` and `self.ca` are live.
+                    let ss = unsafe { &*ss_ptr };
+                    // SAFETY: as above.
+                    let ca = unsafe { &*self.ca };
+                    let proto = &ss.protos[pg_idx];
+                    if matches!(
+                        Proto::decode(proto.load(Ordering::Relaxed)),
+                        Proto::Subsection(_) | Proto::Zero
+                    ) {
+                        let proto_addr = core::ptr::from_ref(proto).addr() as u64;
+                        let original = Proto::Subsection(ss_ptr.addr() as u64).encode();
+                        pfn::frames(&mut g)
+                            .db
+                            .allocate(frame, proto_addr, original, false);
+                        proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+                        ss.resident.set(ss.resident.get() + 1);
+                        ca.pfn_refs.set(ca.pfn_refs.get() + 1);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if won {
+                    return Ok(pa);
+                }
+                free_frames(pa, 1);
             }
-        }
-        let Some(pa) = alloc_frames(1) else {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        };
-        // SAFETY: fresh 4 KiB frame in the direct map.
-        let page_buf = unsafe { &mut *phys_to_virt(pa).cast::<[u8; PAGE_SIZE]>() };
-        if let Err(st) = self.fill_page(idx, page_buf) {
-            free_frames(pa, 1);
-            return Err(st);
-        }
-        let mut protos = self.proto_frames.lock();
-        let Some(slot) = protos.get_mut(idx) else {
-            drop(protos);
-            free_frames(pa, 1);
-            return Err(STATUS_ACCESS_VIOLATION);
-        };
-        if *slot == 0 {
-            *slot = pa;
-            Ok(pa)
-        } else {
-            let existing = *slot;
-            drop(protos);
-            free_frames(pa, 1);
-            Ok(existing)
-        }
+        })();
+        release_subsection_hold(ss_ptr);
+        result
     }
 
     /// Fill `dst` (4096 bytes) with the un-relocated contents of image page `idx`.
@@ -364,13 +628,7 @@ fn read_unrelocated_source(
 
 impl Drop for ImageBacking {
     fn drop(&mut self) {
-        let frames = self.proto_frames.get_mut();
-        for pa in frames.iter_mut() {
-            if *pa != 0 {
-                free_frames(*pa, 1);
-                *pa = 0;
-            }
-        }
+        section::purge_backing_control_area(self.ca);
     }
 }
 
@@ -522,14 +780,11 @@ fn parse_image_backing_from_source(
         }
     }
 
-    let mut proto_vec = Vec::new();
-    if proto_vec.try_reserve_exact(npages).is_err() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
-    proto_vec.resize(npages, 0u64);
+    let ca = section::create_backing_control_area(image_size, nk_mm::section::flag::IMAGE, false)?;
 
     let mut file_name = Vec::new();
     if file_name.try_reserve_exact(name.len()).is_err() {
+        section::purge_backing_control_area(ca);
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     file_name.extend_from_slice(name);
@@ -544,7 +799,7 @@ fn parse_image_backing_from_source(
         source,
         relocs,
         pages,
-        proto_frames: PushLock::new(proto_vec),
+        ca,
     }))
 }
 
@@ -631,35 +886,40 @@ pub fn create_pagefile_section_from_bytes(
     if !super::try_charge_commit(npages) {
         return Err(STATUS_COMMITMENT_LIMIT);
     }
-    let mut frames = BTreeMap::new();
-    for idx in 0..npages {
-        let Some(pa) = alloc_frames(1) else {
-            for &prev in frames.values() {
-                free_frames(prev, 1);
-            }
+    let ca = match section::create_backing_control_area(size, 0, false) {
+        Ok(ca) => ca,
+        Err(st) => {
             super::uncharge_commit(npages);
-            return Err(STATUS_NO_MEMORY);
-        };
-        let off = (idx as usize) * PAGE_SIZE;
-        let len = bytes.len().saturating_sub(off).min(PAGE_SIZE);
-        // SAFETY: `pa` is a freshly allocated physical frame accessible via the direct map.
-        unsafe {
-            let dst = phys_to_virt(pa);
-            core::ptr::write_bytes(dst, 0, PAGE_SIZE);
-            if len > 0 {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), dst, len);
-            }
+            return Err(st);
         }
-        frames.insert(idx, pa);
-    }
+    };
     let backing = Arc::new(PagefileBacking {
-        frames: PushLock::new(frames),
+        ca,
         max_size: AtomicU64::new(size),
         committed_charge: AtomicU64::new(npages),
         protect,
         alloc_attrs: SEC_COMMIT,
     });
-    // SAFETY: `ca` and `ica` are null (pagefile section).
+    for idx in 0..npages {
+        let pa = match backing.share_page(idx, true) {
+            Ok(Some(pa)) => pa,
+            Ok(None) => return Err(STATUS_NO_MEMORY),
+            Err(st) => return Err(st),
+        };
+        let off = (idx as usize) * PAGE_SIZE;
+        let len = bytes.len().saturating_sub(off).min(PAGE_SIZE);
+        // SAFETY: `pa` is a shared prototype frame accessible via the direct map.
+        unsafe {
+            let dst = phys_to_virt(pa);
+            if len > 0 {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), dst, len);
+            }
+        }
+        // Release the initialization share count so the frame rests cleanly on
+        // `Location::ModifiedNoWrite` until mapped into a process.
+        release_proto_page(backing.ca, idx, pa, true);
+    }
+    // SAFETY: `ca` and `ica` are null (pagefile section owns its backing `ControlArea`).
     unsafe {
         section::create_user_section(
             size,
@@ -698,9 +958,16 @@ fn create_pagefile_section_named(
     } else {
         0
     };
+    let ca = match section::create_backing_control_area(size, 0, true) {
+        Ok(ca) => ca,
+        Err(st) => {
+            super::uncharge_commit(charge);
+            return Err(st);
+        }
+    };
     let alloc_attrs = if committed { SEC_COMMIT } else { SEC_RESERVE };
     let backing = Arc::new(PagefileBacking {
-        frames: PushLock::new(BTreeMap::new()),
+        ca,
         max_size: AtomicU64::new(size),
         committed_charge: AtomicU64::new(charge),
         protect,
@@ -1275,9 +1542,29 @@ pub unsafe fn map_view_in_space(
     Ok((base, view_size, status))
 }
 
+/// Return the `ControlArea` owning PFN prototype subsections for `section_body`
+/// (DataFile's shared `ControlArea`, PagefileBacking's standalone `ControlArea`,
+/// or ImageBacking's standalone `ControlArea`; null for `PhysicalMemory`).
+///
+/// # Safety
+/// `section_body` points to a live `SECTION_TYPE` object.
+pub(super) unsafe fn section_backing_ca(section_body: *const u8) -> *mut ControlArea {
+    // SAFETY: per the contract.
+    match unsafe { section::user_section(section_body) } {
+        Some(UserSection::DataFile(_)) => {
+            // SAFETY: per the contract.
+            unsafe { section::section_ca(section_body) }
+        }
+        Some(UserSection::Pagefile(pf)) => pf.ca,
+        Some(UserSection::Image(img)) => img.ca,
+        Some(UserSection::PhysicalMemory) | None => core::ptr::null_mut(),
+    }
+}
+
 /// Clear all PTEs belonging to a `VadKind::Mapped` VAD, shoot down TLBs across
-/// CPUs (when `flush_tlb` is true), and THEN free private CoW / relocated frames
-/// and release shared data-file PFN share counts.
+/// CPUs (when `flush_tlb` is true), and THEN release shared prototype PFN share
+/// counts and free private CoW / relocated frames uniformly across `DataFile`,
+/// `Pagefile`, and `Image` sections (`ARCH-6` / `M-10`).
 ///
 /// Caller MUST hold `space.lock()` (or be inside `AddressSpace::destroy()` where
 /// no other thread accesses `space`) and MUST follow with [`unmap_vad_finish`]
@@ -1295,166 +1582,82 @@ pub fn unmap_vad_ptes(space: &AddressSpace, vad: Vad, flush_tlb: bool) {
     let section_body = core::ptr::with_exposed_provenance_mut::<u8>(sec_addr);
     // SAFETY: the VAD holds a reference to `section_body` until `unmap_vad_finish`.
     let user_sec = unsafe { section::user_section(section_body) };
-    // SAFETY: as above.
-    let ca = unsafe { section::section_ca(section_body) };
     let arch_pt = arch::pt_arch();
     let do_flush = flush_tlb && space.root() != 0;
 
-    match user_sec {
-        Some(UserSection::Pagefile(pf)) => {
-            let frames = pf.frames.lock();
-            let mut batch = [0u64; 64];
-            let mut batch_len = 0usize;
-            let mut flush_lo = u64::MAX;
-            let mut flush_hi = 0u64;
-
-            let flush_and_free = |batch: &[u64], len: &mut usize, lo: &mut u64, hi: &mut u64| {
-                if do_flush && *hi > *lo {
-                    arch::flush_tlb_range(*lo, ((*hi - *lo) / PAGE_SIZE as u64) as usize);
-                    *lo = u64::MAX;
-                    *hi = 0;
-                }
-                for &pa in &batch[..*len] {
-                    free_frames(pa, 1);
-                }
-                *len = 0;
-            };
-
-            space.clear_range(vad.start, vad.end, |va, old| {
-                let pa_opt = if arch_pt.present(old) {
-                    flush_lo = flush_lo.min(va);
-                    flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
-                    Some(arch_pt.addr(old))
-                } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
-                    Some(pfn * PAGE_SIZE as u64)
-                } else {
-                    None
-                };
-                if let Some(pa) = pa_opt {
-                    let idx = (offset + (va - vad.start)) / PAGE_SIZE as u64;
-                    let shared_pa = frames.get(&idx).copied().unwrap_or(0);
-                    if pa != shared_pa {
-                        // Private CoW copy owned solely by this view.
-                        batch[batch_len] = pa;
-                        batch_len += 1;
-                        if batch_len == batch.len() {
-                            flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
-                        }
-                    }
-                }
-            });
-            flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+    if matches!(user_sec, Some(UserSection::PhysicalMemory)) {
+        let mut flush_lo = u64::MAX;
+        let mut flush_hi = 0u64;
+        space.clear_range(vad.start, vad.end, |va, old| {
+            if arch_pt.present(old) {
+                flush_lo = flush_lo.min(va);
+                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+            }
+        });
+        if do_flush && flush_hi > flush_lo {
+            arch::flush_tlb_range(
+                flush_lo,
+                ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
+            );
         }
-        Some(UserSection::Image(img)) => {
-            let is_relocated = vad.start != img.preferred_base;
-            let protos = img.proto_frames.lock();
-            let mut batch = [0u64; 64];
-            let mut batch_len = 0usize;
-            let mut flush_lo = u64::MAX;
-            let mut flush_hi = 0u64;
+        return;
+    }
 
-            let flush_and_free = |batch: &[u64], len: &mut usize, lo: &mut u64, hi: &mut u64| {
-                if do_flush && *hi > *lo {
-                    arch::flush_tlb_range(*lo, ((*hi - *lo) / PAGE_SIZE as u64) as usize);
-                    *lo = u64::MAX;
-                    *hi = 0;
-                }
-                for &pa in &batch[..*len] {
-                    free_frames(pa, 1);
-                }
-                *len = 0;
-            };
-
-            space.clear_range(vad.start, vad.end, |va, old| {
-                let pa_opt = if arch_pt.present(old) {
-                    flush_lo = flush_lo.min(va);
-                    flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
-                    Some(arch_pt.addr(old))
-                } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
-                    Some(pfn * PAGE_SIZE as u64)
-                } else {
-                    None
-                };
-                if let Some(pa) = pa_opt {
-                    let idx = ((va - vad.start) / PAGE_SIZE as u64) as usize;
-                    let shared_pa = if is_relocated {
-                        0
-                    } else {
-                        protos.get(idx).copied().unwrap_or(0)
-                    };
-                    if pa != shared_pa {
-                        // Relocated page or CoW private copy.
-                        batch[batch_len] = pa;
-                        batch_len += 1;
-                        if batch_len == batch.len() {
-                            flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
-                        }
-                    }
-                }
-            });
-            flush_and_free(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
+    // Relocated `SEC_IMAGE` views own every mapped frame privately (none share `img.ca`).
+    let ca = match user_sec {
+        Some(UserSection::Image(img)) if vad.start != img.preferred_base => core::ptr::null_mut(),
+        Some(_) => {
+            // SAFETY: the VAD holds a reference to `section_body`.
+            unsafe { section_backing_ca(section_body) }
         }
-        Some(UserSection::PhysicalMemory) => {
-            let mut flush_lo = u64::MAX;
-            let mut flush_hi = 0u64;
-            space.clear_range(vad.start, vad.end, |va, old| {
-                if arch_pt.present(old) {
-                    flush_lo = flush_lo.min(va);
-                    flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
-                }
-            });
-            if do_flush && flush_hi > flush_lo {
-                arch::flush_tlb_range(
-                    flush_lo,
-                    ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
-                );
+        None => return,
+    };
+
+    let mut batch = [(0u64, 0u64, false); 64];
+    let mut batch_len = 0usize;
+    let mut flush_lo = u64::MAX;
+    let mut flush_hi = 0u64;
+
+    let flush_and_release =
+        |batch: &[(u64, u64, bool)], len: &mut usize, lo: &mut u64, hi: &mut u64| {
+            if do_flush && *hi > *lo {
+                arch::flush_tlb_range(*lo, ((*hi - *lo) / PAGE_SIZE as u64) as usize);
+                *lo = u64::MAX;
+                *hi = 0;
+            }
+            for &(page_idx, pa, dirty) in &batch[..*len] {
+                release_proto_page(ca, page_idx, pa, dirty);
+            }
+            *len = 0;
+        };
+
+    space.clear_range(vad.start, vad.end, |va, old| {
+        let entry = if arch_pt.present(old) {
+            flush_lo = flush_lo.min(va);
+            flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+            Some((
+                (offset + (va - vad.start)) / PAGE_SIZE as u64,
+                arch_pt.addr(old),
+                share_write && arch_pt.dirty(old),
+            ))
+        } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
+            Some((
+                (offset + (va - vad.start)) / PAGE_SIZE as u64,
+                pfn * PAGE_SIZE as u64,
+                false,
+            ))
+        } else {
+            None
+        };
+        if let Some(item) = entry {
+            batch[batch_len] = item;
+            batch_len += 1;
+            if batch_len == batch.len() {
+                flush_and_release(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
             }
         }
-        Some(UserSection::DataFile(_)) => {
-            let mut batch = [(0u64, 0u64, false); 64];
-            let mut batch_len = 0usize;
-            let mut flush_lo = u64::MAX;
-            let mut flush_hi = 0u64;
-
-            let flush_and_release =
-                |batch: &[(u64, u64, bool)], len: &mut usize, lo: &mut u64, hi: &mut u64| {
-                    if do_flush && *hi > *lo {
-                        arch::flush_tlb_range(*lo, ((*hi - *lo) / PAGE_SIZE as u64) as usize);
-                        *lo = u64::MAX;
-                        *hi = 0;
-                    }
-                    for &(file_off, pa, dirty) in &batch[..*len] {
-                        release_data_page(ca, file_off, pa, dirty);
-                    }
-                    *len = 0;
-                };
-
-            space.clear_range(vad.start, vad.end, |va, old| {
-                let entry = if arch_pt.present(old) {
-                    flush_lo = flush_lo.min(va);
-                    flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
-                    Some((
-                        offset + (va - vad.start),
-                        arch_pt.addr(old),
-                        share_write && arch_pt.dirty(old),
-                    ))
-                } else if let UserSwPte::Transition { pfn, .. } = UserSwPte::decode(old) {
-                    Some((offset + (va - vad.start), pfn * PAGE_SIZE as u64, false))
-                } else {
-                    None
-                };
-                if let Some(item) = entry {
-                    batch[batch_len] = item;
-                    batch_len += 1;
-                    if batch_len == batch.len() {
-                        flush_and_release(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
-                    }
-                }
-            });
-            flush_and_release(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
-        }
-        None => {}
-    }
+    });
+    flush_and_release(&batch, &mut batch_len, &mut flush_lo, &mut flush_hi);
 }
 
 /// Complete teardown of a `VadKind::Mapped` VAD after `space.lock()` has been
@@ -1487,16 +1690,17 @@ pub fn unmap_vad_finish(vad: Vad) {
     unsafe { object::dereference(section_body) };
 }
 
-/// Demote a shared data-file frame evicted by the working-set trimmer: drop its
-/// PFN share count, propagate `dirty` into `flag::MODIFIED`, and return `true`
-/// if the frame landed on `Location::Modified` (so the trimmer wakes the writer).
-pub(super) fn trim_data_page(ca: *mut ControlArea, file_offset: u64, pa: u64, dirty: bool) -> bool {
+/// Demote a shared prototype frame (`DataFile`, `Pagefile`, or `Image`) evicted
+/// by the working-set trimmer: drop its PFN share count, propagate `dirty` into
+/// `flag::MODIFIED`, and return `true` if the frame landed on `Location::Modified`
+/// (so the trimmer wakes the mapped-page writer).
+pub(super) fn trim_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirty: bool) -> bool {
     if ca.is_null() {
         return false;
     }
     let frame = pa / PAGE_SIZE as u64;
-    let ss_idx = (file_offset / SUBSECTION_BYTES) as usize;
-    let pg_idx = ((file_offset % SUBSECTION_BYTES) / PAGE_SIZE as u64) as usize;
+    let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
+    let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
     let mut g = pfn::lock();
     // SAFETY: caller holds `space.lock()` and `vad` pins the section + `ca`.
     let ca_ref = unsafe { &*ca };
@@ -1524,21 +1728,22 @@ pub(super) fn trim_data_page(ca: *mut ControlArea, file_offset: u64, pa: u64, di
             false
         }
         Ok(nk_mm::pfn::Unshared::StillMapped) => false,
-        Err(e) => crate::kd::bugcheck(format_args!("mm: trimming user data-file page: {}", e.0)),
+        Err(e) => crate::kd::bugcheck(format_args!("mm: trimming user section page: {}", e.0)),
     }
 }
 
-/// Release a frame referenced by a data-file view: if it matches the section's
-/// prototype frame, drop its PFN share count (and propagate `dirty`); otherwise
-/// it was a private CoW copy so free it directly.
-fn release_data_page(ca: *mut ControlArea, file_offset: u64, pa: u64, dirty: bool) {
+/// Release a frame referenced by a mapped view (`DataFile`, `Pagefile`, or
+/// `Image`): if it matches the section's prototype frame in `ca`, drop its PFN
+/// share count (and propagate `dirty`); otherwise it was a private CoW or
+/// relocated image copy so free it directly.
+fn release_proto_page(ca: *mut ControlArea, page_idx: u64, pa: u64, dirty: bool) {
     if ca.is_null() {
         free_frames(pa, 1);
         return;
     }
     let frame = pa / PAGE_SIZE as u64;
-    let ss_idx = (file_offset / SUBSECTION_BYTES) as usize;
-    let pg_idx = ((file_offset % SUBSECTION_BYTES) / PAGE_SIZE as u64) as usize;
+    let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
+    let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
     let (is_shared, kick_writer) = {
         let mut g = pfn::lock();
         // SAFETY: `ca` is alive via the VAD's section reference.
@@ -1576,7 +1781,7 @@ fn release_data_page(ca: *mut ControlArea, file_offset: u64, pa: u64, dirty: boo
                 }
                 Ok(nk_mm::pfn::Unshared::StillMapped) => {}
                 Err(e) => {
-                    crate::kd::bugcheck(format_args!("mm: unmapping user data-file page: {}", e.0));
+                    crate::kd::bugcheck(format_args!("mm: unmapping user section page: {}", e.0));
                 }
             }
         }
@@ -1602,23 +1807,25 @@ pub fn cow_released_frame(vad: Vad, page: u64, old_pa: u64) {
     };
     let section_body = core::ptr::with_exposed_provenance_mut::<u8>(sec_addr);
     // SAFETY: `vad` holds a live reference to `section_body`.
-    let ca = unsafe { section::section_ca(section_body) };
-    if !ca.is_null() {
-        release_data_page(ca, offset + (page - vad.start), old_pa, false);
+    let user_sec = unsafe { section::user_section(section_body) };
+    if matches!(user_sec, Some(UserSection::PhysicalMemory)) {
+        return;
     }
-    // For Pagefile and Image sections, `old_pa` is either the shared prototype
-    // frame (still owned by the section) or a relocated image page (if relocated,
-    // free `old_pa`!).
-    // SAFETY: `vad` holds a live reference to `section_body`.
-    if let Some(UserSection::Image(img)) = (unsafe { section::user_section(section_body) })
-        && vad.start != img.preferred_base
-    {
-        free_frames(old_pa, 1);
-    }
+    let ca = match user_sec {
+        Some(UserSection::Image(img)) if vad.start != img.preferred_base => core::ptr::null_mut(),
+        Some(_) => {
+            // SAFETY: `vad` holds a live reference to `section_body`.
+            unsafe { section_backing_ca(section_body) }
+        }
+        None => core::ptr::null_mut(),
+    };
+    let page_idx = (offset + (page - vad.start)) / PAGE_SIZE as u64;
+    release_proto_page(ca, page_idx, old_pa, false);
 }
 
 /// True if `pa` is currently a section-owned shared prototype frame for `(vad, page)`
-/// (as opposed to a private CoW copy owned exclusively by this process's PTE).
+/// (as opposed to a private CoW copy or relocated image frame owned exclusively by
+/// this process's PTE).
 pub fn is_shared_frame(vad: Vad, page: u64, pa: u64) -> bool {
     let VadKind::Mapped {
         section: sec_addr,
@@ -1630,41 +1837,31 @@ pub fn is_shared_frame(vad: Vad, page: u64, pa: u64) -> bool {
     };
     let section_body = core::ptr::with_exposed_provenance::<u8>(sec_addr);
     // SAFETY: `vad` keeps `section_body` alive under `space.lock()`.
-    match unsafe { section::user_section(section_body) } {
-        Some(UserSection::Pagefile(pf)) => {
-            let idx = (offset + (page - vad.start)) / PAGE_SIZE as u64;
-            pf.frames.read().get(&idx).copied() == Some(pa)
-        }
-        Some(UserSection::Image(img)) => {
-            if vad.start != img.preferred_base {
-                return false;
-            }
-            let idx = ((page - vad.start) / PAGE_SIZE as u64) as usize;
-            img.proto_frames.read().get(idx).copied() == Some(pa)
-        }
-        Some(UserSection::PhysicalMemory) => true,
-        Some(UserSection::DataFile(_)) => {
+    let ca = match unsafe { section::user_section(section_body) } {
+        Some(UserSection::PhysicalMemory) => return true,
+        Some(UserSection::Image(img)) if vad.start != img.preferred_base => return false,
+        Some(_) => {
             // SAFETY: `vad` keeps `section_body` alive.
-            let ca = unsafe { section::section_ca(section_body) };
-            if ca.is_null() {
-                return false;
-            }
-            let file_offset = offset + (page - vad.start);
-            let ss_idx = (file_offset / SUBSECTION_BYTES) as usize;
-            let pg_idx = ((file_offset % SUBSECTION_BYTES) / PAGE_SIZE as u64) as usize;
-            let frame = pa / PAGE_SIZE as u64;
-            let g = pfn::lock();
-            // SAFETY: `ca` is live via `vad`.
-            let ss = unsafe { (*ca).subsection(&g, ss_idx) };
-            if ss.is_null() {
-                return false;
-            }
-            // SAFETY: valid under PFN lock.
-            let proto = unsafe { (*ss).protos[pg_idx].load(Ordering::Relaxed) };
-            matches!(Proto::decode(proto), Proto::Valid(f) if f == frame)
+            unsafe { section_backing_ca(section_body) }
         }
-        None => false,
+        None => return false,
+    };
+    if ca.is_null() {
+        return false;
     }
+    let page_idx = (offset + (page - vad.start)) / PAGE_SIZE as u64;
+    let ss_idx = (page_idx / SUBSECTION_PAGES as u64) as usize;
+    let pg_idx = (page_idx % SUBSECTION_PAGES as u64) as usize;
+    let frame = pa / PAGE_SIZE as u64;
+    let g = pfn::lock();
+    // SAFETY: `ca` is live via `vad`.
+    let ss = unsafe { (*ca).subsection(&g, ss_idx) };
+    if ss.is_null() {
+        return false;
+    }
+    // SAFETY: valid under PFN lock.
+    let proto = unsafe { (*ss).protos[pg_idx].load(Ordering::Relaxed) };
+    matches!(Proto::decode(proto), Proto::Valid(f) if f == frame)
 }
 
 /// True if `section_body` is a `SEC_RESERVE` pagefile section whose view ranges
@@ -1850,43 +2047,43 @@ pub fn fault_mapped_page(
                 return UserFault::AccessViolation;
             }
             let idx = file_off / PAGE_SIZE as u64;
-            let shared_pa = {
-                let mut frames = pf.frames.lock();
-                if let Some(&pa) = frames.get(&idx) {
-                    pa
-                } else {
-                    let Some(pa) = alloc_frames(1) else {
+            let shared_pa = match pf.share_page(idx, true) {
+                Ok(Some(pa)) => pa,
+                Ok(None) => return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES),
+                Err(st) => return UserFault::InPageError(st),
+            };
+            let (install_pa, eff_prot, used_shared) =
+                if access == Access::Write && mm_is_cow(mm_prot) {
+                    let Some(priv_pa) = alloc_frames(1) else {
+                        release_proto_page(pf.ca, idx, shared_pa, false);
                         return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                     };
-                    frames.insert(idx, pa);
-                    pa
-                }
-            };
-            let (install_pa, eff_prot) = if access == Access::Write && mm_is_cow(mm_prot) {
-                let Some(priv_pa) = alloc_frames(1) else {
-                    return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
+                    // SAFETY: both frames are valid 4 KiB pages in the direct map.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            phys_to_virt(shared_pa),
+                            phys_to_virt(priv_pa),
+                            PAGE_SIZE,
+                        );
+                    }
+                    release_proto_page(pf.ca, idx, shared_pa, false);
+                    (priv_pa, mm_break_cow(mm_prot), false)
+                } else {
+                    (shared_pa, mm_prot, true)
                 };
-                // SAFETY: both frames are valid 4 KiB pages in the direct map.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        phys_to_virt(shared_pa),
-                        phys_to_virt(priv_pa),
-                        PAGE_SIZE,
-                    );
-                }
-                (priv_pa, mm_break_cow(mm_prot))
-            } else {
-                (shared_pa, mm_prot)
-            };
             let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
-                if install_pa != shared_pa {
+                if used_shared {
+                    release_proto_page(pf.ca, idx, shared_pa, false);
+                } else {
                     free_frames(install_pa, 1);
                 }
                 return UserFault::AccessViolation;
             };
             let inner = space.lock();
             if !vad_still_expected(space, &inner, vad, page, expected_raw) {
-                if install_pa != shared_pa {
+                if used_shared {
+                    release_proto_page(pf.ca, idx, shared_pa, false);
+                } else {
                     free_frames(install_pa, 1);
                 }
                 return UserFault::Resolved;
@@ -1895,7 +2092,9 @@ pub fn fault_mapped_page(
                 .write_pte(page, valid_user_pte(install_pa, hw_prot, cow))
                 .is_err()
             {
-                if install_pa != shared_pa {
+                if used_shared {
+                    release_proto_page(pf.ca, idx, shared_pa, false);
+                } else {
                     free_frames(install_pa, 1);
                 }
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
@@ -1969,13 +2168,14 @@ pub fn fault_mapped_page(
                 };
                 (pa, true, eff)
             } else {
-                // Preferred base: share prototype frames across processes!
-                let proto_pa = match img.get_or_load_proto_frame(idx) {
+                // Preferred base: share PFN prototype frames across processes!
+                let proto_pa = match img.share_proto_frame(idx) {
                     Ok(pa) => pa,
                     Err(st) => return UserFault::InPageError(st),
                 };
                 if access == Access::Write && mm_is_cow(mm_prot) {
                     let Some(priv_pa) = alloc_frames(1) else {
+                        release_proto_page(img.ca, idx as u64, proto_pa, false);
                         return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                     };
                     // SAFETY: both frames are valid 4 KiB pages in the direct map.
@@ -1986,6 +2186,7 @@ pub fn fault_mapped_page(
                             PAGE_SIZE,
                         );
                     }
+                    release_proto_page(img.ca, idx as u64, proto_pa, false);
                     (priv_pa, true, mm_break_cow(mm_prot))
                 } else {
                     (proto_pa, false, mm_prot)
@@ -1995,6 +2196,8 @@ pub fn fault_mapped_page(
             let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
                 if owned_priv {
                     free_frames(install_pa, 1);
+                } else {
+                    release_proto_page(img.ca, idx as u64, install_pa, false);
                 }
                 return UserFault::AccessViolation;
             };
@@ -2007,6 +2210,8 @@ pub fn fault_mapped_page(
             if !vad_still_expected(space, &inner, vad, page, expected_raw) {
                 if owned_priv {
                     free_frames(install_pa, 1);
+                } else {
+                    release_proto_page(img.ca, idx as u64, install_pa, false);
                 }
                 return UserFault::Resolved;
             }
@@ -2016,6 +2221,8 @@ pub fn fault_mapped_page(
             {
                 if owned_priv {
                     free_frames(install_pa, 1);
+                } else {
+                    release_proto_page(img.ca, idx as u64, install_pa, false);
                 }
                 return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
             }
@@ -2082,10 +2289,11 @@ pub fn fault_mapped_page(
             release_ss_hold();
             let shared_pa = frame * PAGE_SIZE as u64;
 
+            let file_page = file_offset / PAGE_SIZE as u64;
             let (install_pa, eff_prot, used_shared) =
                 if access == Access::Write && mm_is_cow(mm_prot) {
                     let Some(priv_pa) = alloc_frames(1) else {
-                        release_data_page(ca, file_offset, shared_pa, false);
+                        release_proto_page(ca, file_page, shared_pa, false);
                         return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
                     };
                     // SAFETY: both frames are valid 4 KiB pages in the direct map.
@@ -2096,7 +2304,7 @@ pub fn fault_mapped_page(
                             PAGE_SIZE,
                         );
                     }
-                    release_data_page(ca, file_offset, shared_pa, false);
+                    release_proto_page(ca, file_page, shared_pa, false);
                     (priv_pa, mm_break_cow(mm_prot), false)
                 } else {
                     (shared_pa, mm_prot, true)
@@ -2104,7 +2312,7 @@ pub fn fault_mapped_page(
 
             let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
                 if used_shared {
-                    release_data_page(ca, file_offset, shared_pa, false);
+                    release_proto_page(ca, file_page, shared_pa, false);
                 } else {
                     free_frames(install_pa, 1);
                 }
@@ -2114,7 +2322,7 @@ pub fn fault_mapped_page(
             let inner = space.lock();
             if !vad_still_expected(space, &inner, vad, page, expected_raw) {
                 if used_shared {
-                    release_data_page(ca, file_offset, shared_pa, false);
+                    release_proto_page(ca, file_page, shared_pa, false);
                 } else {
                     free_frames(install_pa, 1);
                 }
@@ -2125,7 +2333,7 @@ pub fn fault_mapped_page(
                 .is_err()
             {
                 if used_shared {
-                    release_data_page(ca, file_offset, shared_pa, false);
+                    release_proto_page(ca, file_page, shared_pa, false);
                 } else {
                     free_frames(install_pa, 1);
                 }
@@ -3007,21 +3215,39 @@ pub unsafe extern "C" fn NtExtendSection(
             if new_aligned > USER_PROBE_VA {
                 return STATUS_SECTION_TOO_BIG;
             }
-            let _frames = pf.frames.lock();
-            let cur = pf.max_size.load(Ordering::Acquire);
-            if new_aligned > cur {
-                if (pf.alloc_attrs & SEC_RESERVE) == 0 {
-                    let delta_pages = (new_aligned - cur) / PAGE_SIZE as u64;
-                    if !super::try_charge_commit(delta_pages) {
+            let mut cur = pf.max_size.load(Ordering::Acquire);
+            loop {
+                if new_aligned <= cur {
+                    break cur;
+                }
+                let delta_pages = if (pf.alloc_attrs & SEC_RESERVE) == 0 {
+                    let dp = (new_aligned - cur) / PAGE_SIZE as u64;
+                    if !super::try_charge_commit(dp) {
                         return STATUS_COMMITMENT_LIMIT;
                     }
-                    pf.committed_charge.fetch_add(delta_pages, Ordering::AcqRel);
+                    dp
+                } else {
+                    0
+                };
+                match pf.max_size.compare_exchange_weak(
+                    cur,
+                    new_aligned,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        if delta_pages != 0 {
+                            pf.committed_charge.fetch_add(delta_pages, Ordering::AcqRel);
+                        }
+                        section::grow_backing_size(pf.ca, new_aligned);
+                        // SAFETY: `sec_ob` keeps `body` alive.
+                        break unsafe { section::grow_section_size(body, new_aligned) };
+                    }
+                    Err(actual) => {
+                        super::uncharge_commit(delta_pages);
+                        cur = actual;
+                    }
                 }
-                pf.max_size.store(new_aligned, Ordering::Release);
-                // SAFETY: `sec_ob` keeps `body` alive.
-                unsafe { section::grow_section_size(body, new_aligned) }
-            } else {
-                cur
             }
         }
         UserSection::DataFile(df) => {
@@ -3092,37 +3318,57 @@ pub(super) unsafe fn section_info(section_body: *const u8) -> Option<(u64, bool)
     }
 }
 
-/// Return the already-committed physical frame for 4 KiB page `page_index` of
-/// `section_body`, if any. Used by session-space demand faults when a
-/// `SEC_RESERVE` section's pages were committed via a user view
-/// (`NtAllocateVirtualMemory(MEM_COMMIT)`).
+/// Ensure page `page_index` of a `SEC_RESERVE` pagefile section is backed by
+/// a committed prototype frame (without retaining an extra PFN share count).
 ///
 /// # Safety
 /// `section_body` must point to a live `SECTION_TYPE` object body.
-pub(super) unsafe fn section_committed_frame(
+pub(super) unsafe fn section_commit_page(
+    section_body: *const u8,
+    page_index: u64,
+) -> Result<(), NTSTATUS> {
+    // SAFETY: per the contract.
+    let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    match user_sec {
+        UserSection::Pagefile(pf) => {
+            let pa = pf
+                .share_page(page_index, true)?
+                .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            release_proto_page(pf.ca, page_index, pa, true);
+            Ok(())
+        }
+        UserSection::PhysicalMemory => Ok(()),
+        _ => Err(STATUS_NOT_SUPPORTED),
+    }
+}
+
+/// If 4 KiB page `page_index` of `section_body` is already committed (resident
+/// or swapped out), take a PFN share count on it (paging it back in if needed)
+/// and return its physical address. Balanced by [`section_unshare_frame`].
+///
+/// # Safety
+/// `section_body` must point to a live `SECTION_TYPE` object body.
+pub(super) unsafe fn section_share_if_committed(
     section_body: *const u8,
     page_index: u64,
 ) -> Option<u64> {
     // SAFETY: per the contract.
     let user_sec = unsafe { section::user_section(section_body) }?;
     match user_sec {
-        UserSection::Pagefile(pf) => pf
-            .frames
-            .lock()
-            .get(&page_index)
-            .copied()
-            .filter(|&pa| pa != 0),
+        UserSection::Pagefile(pf) => pf.share_page(page_index, false).ok().flatten(),
         _ => None,
     }
 }
 
 /// Ensure physical backing frame for 4 KiB page `page_index` of `section_body`,
-/// returning its physical address. Currently supports pagefile-backed sections
-/// (used by Win32k/CSRSS shared session views and desktop heaps).
+/// taking a PFN share count and returning its physical address. Balanced by
+/// [`section_unshare_frame`].
 ///
 /// # Safety
 /// `section_body` must point to a live `SECTION_TYPE` object body.
-pub(super) unsafe fn section_ensure_frame(
+pub(super) unsafe fn section_share_frame(
     section_body: *const u8,
     page_index: u64,
 ) -> Result<u64, NTSTATUS> {
@@ -3131,23 +3377,25 @@ pub(super) unsafe fn section_ensure_frame(
         return Err(STATUS_INVALID_PARAMETER);
     };
     match user_sec {
-        UserSection::Pagefile(pf) => {
-            let max_bytes = pf.max_size.load(Ordering::Acquire);
-            if page_index.saturating_mul(PAGE_SIZE as u64) >= max_bytes {
-                return Err(STATUS_INVALID_VIEW_SIZE);
-            }
-            let mut frames = pf.frames.lock();
-            if let Some(&pa) = frames.get(&page_index)
-                && pa != 0
-            {
-                return Ok(pa);
-            }
-            let pa = alloc_frames(1).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-            frames.insert(page_index, pa);
-            Ok(pa)
-        }
+        UserSection::Pagefile(pf) => pf
+            .share_page(page_index, true)?
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES),
         UserSection::PhysicalMemory => Ok(page_index.saturating_mul(PAGE_SIZE as u64)),
         _ => Err(STATUS_NOT_SUPPORTED),
+    }
+}
+
+/// Release a PFN share count previously acquired by [`section_share_frame`] or
+/// [`section_share_if_committed`] (e.g. when unmapping a session or system view).
+///
+/// # Safety
+/// `section_body` must point to a live `SECTION_TYPE` object body and `pa` must
+/// have been obtained from [`section_share_frame`] / [`section_share_if_committed`]
+/// for `page_index` after shooting down all TLBs referencing it.
+pub(super) unsafe fn section_unshare_frame(section_body: *const u8, page_index: u64, pa: u64) {
+    // SAFETY: per the contract.
+    if let Some(UserSection::Pagefile(pf)) = unsafe { section::user_section(section_body) } {
+        release_proto_page(pf.ca, page_index, pa, true);
     }
 }
 

@@ -285,8 +285,8 @@ fn resolve_inner(
                     break hard_fault(g, ss_ref, index, target, taken);
                 }
             },
-            Proto::Zero => crate::kd::bugcheck(format_args!(
-                "mm: a prototype PTE of subsection {ss:p} is empty"
+            Proto::Zero | Proto::Pagefile { .. } => crate::kd::bugcheck(format_args!(
+                "mm: a prototype PTE of file subsection {ss:p} is empty or pagefile"
             )),
         }
     };

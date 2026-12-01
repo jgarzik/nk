@@ -49,6 +49,8 @@ pub struct Subsection {
     pub views: Cell<u32>,
     /// Its pages that are in memory.
     pub resident: Cell<u32>,
+    /// Its pages currently swapped out to a disk paging file (`Proto::Pagefile`).
+    pub swapped: Cell<u32>,
     /// The system-cache view that maps it, or 0.
     pub view_va: Cell<u64>,
     next: AtomicPtr<Subsection>,
@@ -156,6 +158,12 @@ impl ControlArea {
         self.flags.get() & flag::NO_MODIFIED_WRITING != 0
     }
 
+    /// True if this control area backs an anonymous pagefile section
+    /// (neither a data-file nor an image section).
+    pub fn is_pagefile(&self) -> bool {
+        (self.flags.get() & (flag::FILE | flag::IMAGE)) == 0
+    }
+
     /// The counts the truncate and purge rules read.
     pub fn counts(&self) -> rule::Counts {
         rule::Counts {
@@ -203,6 +211,181 @@ fn grow(g: &Guard, ca: &ControlArea, size: u64, dir: *mut *mut Subsection, len: 
     }
     ca.size.set(size);
     dir.cast()
+}
+
+/// Create a standalone backing `ControlArea` (no `FILE_OBJECT` / `SOP`) for
+/// `ImageBacking` (`flag::IMAGE`) or `PagefileBacking` (`0`). When `sparse_dir`
+/// is true, starts with a 1-slot subsection directory that grows lazily via
+/// [`ensure_dir_capacity`] so multi-GiB `SEC_RESERVE` sections allocate O(1)
+/// metadata upfront (`ARCH-6` / `M-10`).
+pub(super) fn create_backing_control_area(
+    size: u64,
+    flags: u32,
+    sparse_dir: bool,
+) -> Result<*mut ControlArea, NTSTATUS> {
+    let size = size
+        .next_multiple_of(PAGE_SIZE as u64)
+        .max(PAGE_SIZE as u64);
+    let fresh =
+        pool::alloc_zeroed(size_of::<ControlArea>(), TAG_CONTROL_AREA).cast::<ControlArea>();
+    let len = if sparse_dir {
+        1
+    } else {
+        rule::subsections(size).max(1)
+    };
+    let dir = pool::alloc_zeroed(len * size_of::<usize>(), TAG_DIRECTORY).cast::<*mut Subsection>();
+    if fresh.is_null() || dir.is_null() {
+        for block in [fresh.cast::<u8>(), dir.cast::<u8>()] {
+            if !block.is_null() {
+                free(block);
+            }
+        }
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    // SAFETY: `fresh` is newly allocated and exclusively owned here.
+    unsafe {
+        (&raw mut (*fresh).sop).write(core::ptr::null_mut());
+        (&raw mut (*fresh).file).write(core::ptr::null_mut());
+        let ca = &*fresh;
+        ca.size.set(size);
+        ca.dir.set(dir);
+        ca.dir_len.set(len);
+        ca.section_refs.set(1);
+        ca.locked_pages.set(1);
+        ca.flags.set(flags | flag::NO_MODIFIED_WRITING);
+    }
+    Ok(fresh)
+}
+
+/// Ensure a backing `ControlArea`'s subsection directory has at least `needed`
+/// entries, allocating outside `pfn::lock()` and swapping atomically under it.
+pub(super) fn ensure_dir_capacity(ca_ptr: *mut ControlArea, needed: usize) -> Result<(), NTSTATUS> {
+    {
+        let _g = pfn::lock();
+        // SAFETY: caller owns a live reference to `ca_ptr`.
+        let ca = unsafe { &*ca_ptr };
+        if ca.dir_len.get() >= needed {
+            return Ok(());
+        }
+    }
+    let new_len = needed.next_power_of_two().max(1);
+    let Some(bytes) = new_len.checked_mul(size_of::<usize>()) else {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    let new_dir = pool::alloc_zeroed(bytes, TAG_DIRECTORY).cast::<*mut Subsection>();
+    if new_dir.is_null() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let unused = {
+        let g = pfn::lock();
+        // SAFETY: caller owns a live reference to `ca_ptr`.
+        let ca = unsafe { &*ca_ptr };
+        if new_len > ca.dir_len.get() {
+            let old = ca.dir.get();
+            for i in 0..ca.dir_len.get() {
+                // SAFETY: both directories cover `0..ca.dir_len`.
+                unsafe { new_dir.add(i).write(ca.subsection(&g, i)) };
+            }
+            ca.dir.set(new_dir);
+            ca.dir_len.set(new_len);
+            old.cast::<u8>()
+        } else {
+            new_dir.cast::<u8>()
+        }
+    };
+    free(unused);
+    Ok(())
+}
+
+/// Record a larger logical byte size on a backing `ControlArea` in O(1)
+/// (subsection directory slots grow lazily on fault via [`ensure_dir_capacity`]).
+pub(super) fn grow_backing_size(ca_ptr: *mut ControlArea, new_size: u64) {
+    let _g = pfn::lock();
+    // SAFETY: caller owns a live reference to `ca_ptr`.
+    let ca = unsafe { &*ca_ptr };
+    if new_size > ca.size.get() {
+        ca.size.set(new_size);
+    }
+}
+
+/// Purge all unmapped resident (`Standby` / `ModifiedNoWrite`) frames and
+/// disk swap slots (`Proto::Pagefile`) owned by a standalone backing
+/// `ControlArea`, release its owning `section_refs`, and reap it.
+pub(super) fn purge_backing_control_area(ca_ptr: *mut ControlArea) {
+    if ca_ptr.is_null() {
+        return;
+    }
+    // Drain swapped `Proto::Pagefile` slots in fixed stack batches so we never
+    // allocate from the kernel pool (rank 100) while holding `pfn::lock()` (rank 120).
+    let mut resume_ss = 0usize;
+    loop {
+        let mut batch = [(0u8, 0u32); 64];
+        let mut nbatch = 0usize;
+        let done = {
+            let mut g = pfn::lock();
+            // SAFETY: caller owns the final backing reference to `ca_ptr`.
+            let ca = unsafe { &*ca_ptr };
+            let dir_len = ca.dir_len.get();
+            let start_ss = resume_ss;
+            let mut finished = true;
+            'outer: for idx in start_ss..dir_len {
+                let ss_ptr = ca.subsection(&g, idx);
+                if ss_ptr.is_null() {
+                    continue;
+                }
+                // SAFETY: valid subsection under `pfn::lock()`.
+                let ss = unsafe { &*ss_ptr };
+                let ss_original = Proto::Subsection(ss_ptr.addr() as u64).encode();
+                for proto in &ss.protos {
+                    match Proto::decode(proto.load(Ordering::Relaxed)) {
+                        Proto::Transition(frame) => {
+                            let loc = pfn::frames(&mut g).db.get(frame).location();
+                            let listed = matches!(
+                                loc,
+                                nk_mm::pfn::Location::Standby
+                                    | nk_mm::pfn::Location::Modified
+                                    | nk_mm::pfn::Location::ModifiedNoWrite
+                                    | nk_mm::pfn::Location::Bad
+                            );
+                            if listed && let Ok((_, orig)) = pfn::frames(&mut g).db.release(frame) {
+                                pfn::give_back_released(&mut g, frame);
+                                proto.store(orig, Ordering::Relaxed);
+                                page_left(&g, ss);
+                            }
+                        }
+                        Proto::Pagefile {
+                            pf_index,
+                            page_offset,
+                        } => {
+                            if nbatch == batch.len() {
+                                resume_ss = idx;
+                                finished = false;
+                                break 'outer;
+                            }
+                            proto.store(ss_original, Ordering::Relaxed);
+                            ss.swapped.set(ss.swapped.get().saturating_sub(1));
+                            batch[nbatch] = (pf_index, page_offset);
+                            nbatch += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                unused_subsection(&g, ss);
+            }
+            if finished {
+                ca.section_refs.set(ca.section_refs.get().saturating_sub(1));
+                check(&g, ca);
+            }
+            finished
+        };
+        for &(pf_index, page_offset) in &batch[..nbatch] {
+            super::pagefile::free_slot(pf_index, page_offset);
+        }
+        if done {
+            break;
+        }
+    }
+    reap();
 }
 
 /// `MmCreateCacheManagerSection`: the data section of `file`, sized
@@ -755,10 +938,10 @@ pub fn page_left(g: &Guard, ss: &Subsection) {
     check(g, ca);
 }
 
-/// Put `ss` on the list to free if nothing maps it and none of its
-/// pages is in memory.
+/// Put `ss` on the list to free if nothing maps it, none of its pages is in
+/// memory, and none of its pages is swapped out to a paging file.
 pub fn unused_subsection(g: &Guard, ss: &Subsection) {
-    if ss.views.get() != 0 || ss.resident.get() != 0 {
+    if ss.views.get() != 0 || ss.resident.get() != 0 || ss.swapped.get() != 0 {
         return;
     }
     // SAFETY: a subsection's control area outlives it.
@@ -785,11 +968,13 @@ pub fn check(_: &Guard, ca: &ControlArea) {
     }
     ca.flags.set(ca.flags.get() | flag::BEING_DELETED);
     let me = core::ptr::from_ref(ca).cast_mut();
-    // SAFETY: the file system's block lives as long as the file object
-    // the control area references.
-    unsafe {
-        if (*ca.sop).DataSectionObject == me.cast() {
-            (*ca.sop).DataSectionObject = core::ptr::null_mut();
+    if !ca.sop.is_null() {
+        // SAFETY: the file system's block lives as long as the file object
+        // the control area references.
+        unsafe {
+            if (*ca.sop).DataSectionObject == me.cast() {
+                (*ca.sop).DataSectionObject = core::ptr::null_mut();
+            }
         }
     }
     push(&REAP_CONTROL_AREAS, me, |c| &c.next);
@@ -835,7 +1020,9 @@ pub fn reap() {
                 (*ca).file
             ));
             free((*ca).dir.get().cast());
-            object::dereference((*ca).file.cast());
+            if !(*ca).file.is_null() {
+                object::dereference((*ca).file.cast());
+            }
             free(ca.cast());
             ca = next;
         }

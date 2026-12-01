@@ -3161,6 +3161,189 @@ nk_user_stub_cb_end:
                 "exit-time teardown did not immediately free private frames while handle held",
             );
         }
+        // 9. ARCH-6 / M-10: preferred-base `SEC_IMAGE` and `Pagefile` sections
+        //    live on PFN prototype subsections, trim cleanly to `Standby` /
+        //    `ModifiedNoWrite`, and soft-fault back to the same physical frame.
+        {
+            use nk_mm::pfn::Location;
+            use nk_mm::protect::PAGE_EXECUTE_READ;
+            use nk_ntabi::mm::SECTION_ALL_ACCESS;
+
+            // SAFETY: `process::system()` is always live.
+            let p_ref = unsafe { process::create_minimal(b"mmproto", process::system(), false) }
+                .map_err(|_| "create_minimal(mmproto) failed")?;
+            let p_body = p_ref.body();
+            // SAFETY: `p_ref` keeps `p_body` alive.
+            let p_space =
+                unsafe { process::address_space(p_body) }.ok_or("mmproto has no address space")?;
+            let mut p_apc = MaybeUninit::<KAPC_STATE>::zeroed();
+            // SAFETY: `p_body` is live; balanced with detach below.
+            unsafe { process::KeStackAttachProcess(p_body.cast(), p_apc.as_mut_ptr()) };
+
+            let proto_res: Result<(), &'static str> = (|| {
+                let cur = (-1isize) as *mut c_void;
+
+                // 9a. Preferred-base `SEC_IMAGE` -> fault `.text` -> trim -> `Standby` -> soft-fault.
+                let pref: u64 = 0x0000_0001_4100_0000;
+                let pe_bytes = synthetic_pe_image(pref);
+                let img_name: alloc::vec::Vec<u16> =
+                    "\\Device\\Test\\proto_trim.exe".encode_utf16().collect();
+                let img_sec = mm::view::create_image_section_from_bytes(&img_name, &pe_bytes)
+                    .map_err(|_| "create_image_section_from_bytes(proto_trim) failed")?;
+                // SAFETY: `img_sec` is a live section object and `p_space` is `p_body`'s space.
+                let (img_base, _img_sz, img_st) = unsafe {
+                    mm::view::map_view_in_space(
+                        img_sec.body(),
+                        p_space,
+                        0,
+                        0,
+                        0,
+                        0,
+                        PAGE_EXECUTE_READ,
+                        nk_mm::vad::USER_PROBE_VA,
+                    )
+                }
+                .map_err(|_| "map preferred SEC_IMAGE for PFN trim test failed")?;
+                if img_st != STATUS_SUCCESS || img_base != pref {
+                    return Err("SEC_IMAGE PFN trim test did not map at preferred base");
+                }
+                let text_va = img_base + 0x1000;
+                let mut text_before = 0u64;
+                // SAFETY: `mm::user::copy` safely faults in `.text`.
+                if unsafe {
+                    mm::user::copy(
+                        (&raw mut text_before).cast(),
+                        text_va as *const u8,
+                        size_of::<u64>(),
+                    )
+                }
+                .is_err()
+                {
+                    let _ = zw::ZwUnmapViewOfSection(cur, img_base as *mut c_void);
+                    return Err("initial fault of SEC_IMAGE .text failed");
+                }
+                let img_pa = p_space
+                    .translate(text_va)
+                    .ok_or("SEC_IMAGE .text not mapped after fault")?;
+                if mm::pfn::state(img_pa) != (Location::Active, 1, 1) {
+                    let _ = zw::ZwUnmapViewOfSection(cur, img_base as *mut c_void);
+                    return Err("SEC_IMAGE .text frame is not PFN Active(1, 1)");
+                }
+                let _ = mm::trim::trim_pass(512, true);
+                if p_space.translate(text_va).is_some()
+                    || mm::pfn::state(img_pa).0 != Location::Standby
+                {
+                    let _ = zw::ZwUnmapViewOfSection(cur, img_base as *mut c_void);
+                    return Err("trimmed SEC_IMAGE .text frame did not transition to Standby");
+                }
+                let mut text_after = 0u64;
+                // SAFETY: soft-faults from `Standby` back into `Active`.
+                if unsafe {
+                    mm::user::copy(
+                        (&raw mut text_after).cast(),
+                        text_va as *const u8,
+                        size_of::<u64>(),
+                    )
+                }
+                .is_err()
+                    || text_after != text_before
+                    || p_space.translate(text_va) != Some(img_pa)
+                    || mm::pfn::state(img_pa) != (Location::Active, 1, 1)
+                {
+                    let _ = zw::ZwUnmapViewOfSection(cur, img_base as *mut c_void);
+                    return Err("SEC_IMAGE .text soft-fault from Standby failed");
+                }
+                let _ = zw::ZwUnmapViewOfSection(cur, img_base as *mut c_void);
+                drop(img_sec);
+
+                // 9b. `Pagefile` section -> fault & write -> trim -> `ModifiedNoWrite` -> soft-fault.
+                let mut pf_sec: *mut c_void = core::ptr::null_mut();
+                let pf_sz: i64 = (4 * mm::PAGE_SIZE) as i64;
+                // SAFETY: kernel-mode ZwCreateSection for anonymous pagefile section.
+                let st_pf = unsafe {
+                    zw::ZwCreateSection(
+                        &raw mut pf_sec,
+                        SECTION_ALL_ACCESS,
+                        core::ptr::null(),
+                        &raw const pf_sz,
+                        PAGE_READWRITE,
+                        SEC_COMMIT,
+                        core::ptr::null_mut(),
+                    )
+                };
+                if st_pf != STATUS_SUCCESS || pf_sec.is_null() {
+                    return Err("ZwCreateSection(pagefile PFN trim) failed");
+                }
+                let mut pf_base: *mut c_void = core::ptr::null_mut();
+                let mut pf_view_sz: usize = 4 * mm::PAGE_SIZE;
+                // SAFETY: kernel-mode ZwMapViewOfSection into attached `mmproto`.
+                let st_map = unsafe {
+                    zw::ZwMapViewOfSection(
+                        pf_sec,
+                        cur,
+                        &raw mut pf_base,
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        &raw mut pf_view_sz,
+                        VIEW_UNMAP,
+                        0,
+                        PAGE_READWRITE,
+                    )
+                };
+                if st_map != STATUS_SUCCESS || pf_base.is_null() {
+                    let _ = zw::ZwClose(pf_sec);
+                    return Err("ZwMapViewOfSection(pagefile PFN trim) failed");
+                }
+                let pf_va = pf_base as u64;
+                let sentinel: u64 = 0xD15E_A5E5_C0DE_BEEF;
+                // SAFETY: `mm::user::copy` faults in page 0 of the RW view.
+                if unsafe { mm::user::copy(pf_va as *mut u8, (&raw const sentinel).cast(), 8) }
+                    .is_err()
+                {
+                    let _ = zw::ZwUnmapViewOfSection(cur, pf_base);
+                    let _ = zw::ZwClose(pf_sec);
+                    return Err("initial write to pagefile section failed");
+                }
+                let pf_pa = p_space
+                    .translate(pf_va)
+                    .ok_or("pagefile section page not mapped after write")?;
+                if mm::pfn::state(pf_pa) != (Location::Active, 1, 1) {
+                    let _ = zw::ZwUnmapViewOfSection(cur, pf_base);
+                    let _ = zw::ZwClose(pf_sec);
+                    return Err("pagefile section frame is not PFN Active(1, 1)");
+                }
+                let _ = mm::trim::trim_pass(512, true);
+                if p_space.translate(pf_va).is_some()
+                    || mm::pfn::state(pf_pa).0 != Location::ModifiedNoWrite
+                {
+                    let _ = zw::ZwUnmapViewOfSection(cur, pf_base);
+                    let _ = zw::ZwClose(pf_sec);
+                    return Err("trimmed pagefile section frame did not enter ModifiedNoWrite");
+                }
+                let mut got: u64 = 0;
+                // SAFETY: soft-faults from `ModifiedNoWrite` back into `Active`.
+                if unsafe { mm::user::copy((&raw mut got).cast(), pf_va as *const u8, 8) }.is_err()
+                    || got != sentinel
+                    || p_space.translate(pf_va) != Some(pf_pa)
+                    || mm::pfn::state(pf_pa) != (Location::Active, 1, 1)
+                {
+                    let _ = zw::ZwUnmapViewOfSection(cur, pf_base);
+                    let _ = zw::ZwClose(pf_sec);
+                    return Err("pagefile section soft-fault from ModifiedNoWrite failed");
+                }
+                let _ = zw::ZwUnmapViewOfSection(cur, pf_base);
+                let _ = zw::ZwClose(pf_sec);
+                Ok(())
+            })();
+
+            // SAFETY: matching attach above.
+            unsafe { process::KeUnstackDetachProcess(p_apc.as_mut_ptr()) };
+            drop(p_ref);
+            proto_res?;
+            mm::pfn::check()?;
+        }
+
         // Further VM allocation against the terminated process must fail with
         // `STATUS_PROCESS_IS_TERMINATING`.
         // SAFETY: `proc` is live while `proc_ref` is held.

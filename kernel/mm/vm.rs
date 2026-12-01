@@ -622,8 +622,8 @@ fn allocate_vm(
                 let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
                 let sec_page = (offset + (va - vad.start)) / PAGE_SIZE as u64;
                 // SAFETY: `vad` holds a counted section reference while `space.lock()` is held.
-                match unsafe { super::view::section_ensure_frame(sec_ptr, sec_page) } {
-                    Ok(_) | Err(STATUS_NOT_SUPPORTED) => {}
+                match unsafe { super::view::section_commit_page(sec_ptr, sec_page) } {
+                    Ok(()) | Err(STATUS_NOT_SUPPORTED) => {}
                     Err(st) => {
                         inner.uncharge_commit(to_charge);
                         return Err(st);

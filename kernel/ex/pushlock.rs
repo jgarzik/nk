@@ -160,6 +160,7 @@ impl<T> PushLock<T> {
 
     /// Exclusive mutable access when the caller owns `&mut Self` (no lock needed;
     /// safe at any IRQL, e.g., inside `Drop`).
+    #[allow(dead_code)]
     pub fn get_mut(&mut self) -> &mut T {
         self.value.get_mut()
     }
