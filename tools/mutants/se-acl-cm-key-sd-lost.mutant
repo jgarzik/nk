@@ -1,0 +1,6 @@
+# If parse_key does not attach a registry key's persisted security descriptor
+# before ob::open_by_name runs check_access, se.acl must fail.
+scenario: x86_64-se-acl
+fails: se.acl
+file: kernel/cm/mod.rs
+remove:             let _ = unsafe { crate::ob::security::set(body, &sd) };

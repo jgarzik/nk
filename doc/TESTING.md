@@ -47,7 +47,7 @@ flowchart LR
 
 ## Boot Harness & Verifiers
 
-`tools/boot_test.py` builds a fresh EFI system partition (`tools/mkesp.py`) per scenario in `target/qemu/<scenario>/`, boots QEMU (KVM on x86-64 unless `NO_KVM=1`; TCG emulation on arm64), captures serial output, and judges the result (`tools/judge.py`).
+`tools/boot_test.py` builds a fresh EFI system partition (`tools/mkesp.py`) per scenario in `target/qemu/<scenario>/`, boots QEMU (KVM on x86-64 and native arm64 hosts when `/dev/kvm` is accessible unless `NO_KVM=1`; TCG emulation otherwise), captures serial output, and judges the result (`tools/judge.py`). Multi-boot scenarios (`cmdline2`) run a second boot against the same persisted data disk to verify unclean crash-replay recovery.
 
 ### Kernel Verdict Protocol & Resource Leak Checks
 Kernel self-test groups (`kernel/selftest/`) emit structured serial markers:
@@ -67,7 +67,7 @@ Each scenario declaratively configures:
 - **Registry overlays (`registry`):** text overlays from `fixtures/registry-*.txt` layered on top of `\NK\SYSTEM` at boot (e.g., storage, volumes, mount, fat, ntfs, clfs, fsrec, crypto, net, win32, ramdisk).
 - **Expected outcome (`expect`):** `ok` (all verdicts pass, golden list intact, zero `NK-VERIFY`), `bugcheck` (must stop with `match = "..."`), or `fail` (negative test that must fail a specific check).
 - **Attached hardware & host peers:**
-  - **Disks (`tools/datadisk.py`, `tools/fatdisk.py`, `tools/ntfsdisk.py`):** AHCI or NVMe raw/FAT32/NTFS GPT/MBR images built unprivileged (`mtools`, `mkfs.ntfs`, `ntfscp`, `sfdisk`) and independently verified *after* QEMU exits using `fsck.fat`, `ntfsfix -n`, `fls`, `ntfscat`, and REGF hive validators.
+  - **Disks (`tools/datadisk.py`, `tools/fatdisk.py`, `tools/ntfsdisk.py`):** AHCI, NVMe, or PCIe-root-port-bridged NVMe (`nvme-bridge`) raw/FAT32/NTFS GPT/MBR images built unprivileged (`mtools`, `mkfs.ntfs`, `ntfscp`, `sfdisk`) and independently verified *after* QEMU exits using `fsck.fat`, `ntfsfix -n`, `fls`, `ntfscat`, `$LogFile` `RSTR` dirty/clean checks, and REGF hive validators.
   - **Networking (`-netdev stream`):** offline host Python peers (`ndis-echo`, `tcpip-peer`, `winsock-peer`) validating raw Ethernet, ARP/ICMP, and TCP/UDP traffic.
   - **Hotplug, Serial, Display & Input (QMP):** COM2 Unix-socket loopback, QMP xHCI USB keyboard hot-attach/surprise-remove/reattach, and QMP `send-key` + `screendump` calibrated 8×16 glyph verification (`tools/screendump.py`) for interactive `conhost.exe` + `cmd.exe`.
 
