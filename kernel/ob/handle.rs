@@ -40,12 +40,11 @@ const CURRENT_PROCESS: u64 = -1i64 as u64;
 /// `PROCESS_ALL_ACCESS`).
 const ALL_ACCESS: u32 = 0x001F_FFFF;
 
+/// `OBJ_KERNEL_HANDLE`: the opener wants the kernel handle.
+pub use nk_ntabi::ob::OBJ_KERNEL_HANDLE;
 /// Handle attributes as `OBJECT_ATTRIBUTES` and
 /// `OBJECT_HANDLE_INFORMATION` spell them.
-const OBJ_PROTECT_CLOSE: u32 = 0x1;
-const OBJ_INHERIT: u32 = 0x2;
-/// `OBJ_KERNEL_HANDLE`: the opener wants the kernel handle.
-pub const OBJ_KERNEL_HANDLE: u32 = 0x200;
+use nk_ntabi::ob::{OBJ_INHERIT, OBJ_PROTECT_CLOSE};
 
 /// An object in a handle table.
 struct Entry(*mut u8);

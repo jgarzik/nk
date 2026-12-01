@@ -2759,6 +2759,22 @@ pub unsafe extern "C" fn IoSetInformation(
     }
 }
 
+/// Shared `FILE_FULL_EA_INFORMATION` buffer validation used by both
+/// `IoCheckEaBufferValidity` and `NtCreateFile` / `NtSetEaFile`.
+pub fn validate_ea_buffer(buf: &[u8]) -> Result<(), (NTSTATUS, usize)> {
+    nk_io::ea::validate_full_ea_list(buf).map_err(|off| (STATUS_EA_LIST_INCONSISTENT, off))
+}
+
+/// Shared `FILE_QUOTA_INFORMATION` buffer validation used by both
+/// `IoCheckQuotaBufferValidity` and `NtSetQuotaInformationFile`.
+pub fn validate_quota_buffer(buf: &[u8], aligned_8: bool) -> Result<(), (NTSTATUS, usize)> {
+    nk_io::quota::validate_quota_list(buf, aligned_8).map_err(|err| match err {
+        nk_io::quota::QuotaError::LengthTooLarge => (STATUS_EA_LIST_INCONSISTENT, 0),
+        nk_io::quota::QuotaError::Misaligned => (STATUS_DATATYPE_MISALIGNMENT, 0),
+        nk_io::quota::QuotaError::Inconsistent(off) => (STATUS_QUOTA_LIST_INCONSISTENT, off),
+    })
+}
+
 /// [`IoCheckEaBufferValidity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iocheckeabuffervalidity):
 /// validate a `FILE_FULL_EA_INFORMATION` buffer and report the failing offset.
 ///
@@ -2780,14 +2796,14 @@ pub unsafe extern "C" fn IoCheckEaBufferValidity(
     }
     // SAFETY: per caller contract.
     let buf = unsafe { core::slice::from_raw_parts(ea_buffer, ea_length as usize) };
-    match nk_io::ea::validate_full_ea_list(buf) {
+    match validate_ea_buffer(buf) {
         Ok(()) => STATUS_SUCCESS,
-        Err(off) => {
+        Err((status, off)) => {
             if !error_offset.is_null() {
                 // SAFETY: per the contract.
                 unsafe { error_offset.write_unaligned(off as u32) };
             }
-            STATUS_EA_LIST_INCONSISTENT
+            status
         }
     }
 }
@@ -2821,28 +2837,14 @@ pub unsafe extern "C" fn IoCheckQuotaBufferValidity(
     let aligned_8 = (quota_buffer.addr() & 7) == 0;
     // SAFETY: per caller contract.
     let buf = unsafe { core::slice::from_raw_parts(quota_buffer, quota_length as usize) };
-    match nk_io::quota::validate_quota_list(buf, aligned_8) {
+    match validate_quota_buffer(buf, aligned_8) {
         Ok(()) => STATUS_SUCCESS,
-        Err(nk_io::quota::QuotaError::LengthTooLarge) => {
-            if !error_offset.is_null() {
-                // SAFETY: per the contract.
-                unsafe { error_offset.write_unaligned(0) };
-            }
-            STATUS_EA_LIST_INCONSISTENT
-        }
-        Err(nk_io::quota::QuotaError::Misaligned) => {
-            if !error_offset.is_null() {
-                // SAFETY: per the contract.
-                unsafe { error_offset.write_unaligned(0) };
-            }
-            STATUS_DATATYPE_MISALIGNMENT
-        }
-        Err(nk_io::quota::QuotaError::Inconsistent(off)) => {
+        Err((status, off)) => {
             if !error_offset.is_null() {
                 // SAFETY: per the contract.
                 unsafe { error_offset.write_unaligned(off as u32) };
             }
-            STATUS_QUOTA_LIST_INCONSISTENT
+            status
         }
     }
 }

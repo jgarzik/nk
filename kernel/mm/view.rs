@@ -42,16 +42,15 @@ use nk_ntabi::mm::{
     SECTION_IMAGE_INFORMATION, SECTION_IMAGE_INFORMATION_CLASS, SECTION_MAP_EXECUTE,
     SECTION_MAP_READ, SECTION_MAP_WRITE, SECTION_QUERY, VIEW_SHARE, VIEW_UNMAP,
 };
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{
+    OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES,
+};
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 use nk_pe::{DIR_BASERELOC, MACHINE_NATIVE, Pe, SCN_MEM_EXECUTE, SCN_MEM_READ, SCN_MEM_WRITE};
 
 const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
 const PROCESS_VM_OPERATION: u32 = 0x0008;
-const OBJ_INHERIT: u32 = 0x2;
-const OBJ_PERMANENT: u32 = 0x10;
-const OBJ_OPENIF: u32 = 0x80;
 const SUBSECTION_BYTES: u64 = (SUBSECTION_PAGES * PAGE_SIZE) as u64;
 
 /// Backing storage for an anonymous pagefile-backed section.
@@ -2159,7 +2158,6 @@ pub unsafe extern "C" fn NtCreateSection(
         || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
     let is_partition_owner = (allocation_attributes & SEC_PARTITION_OWNER_HANDLE) != 0;
 
-    const OBJ_FORCE_ACCESS_CHECK: u32 = 0x400;
     let (root, name, attrs, sd_ptr) = match oa {
         Some(oa) => (
             oa.root,

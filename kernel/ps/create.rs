@@ -13,12 +13,10 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{OBJ_INHERIT, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_ntabi::user::{CLIENT_ID, RTL_USER_PROCESS_PARAMETERS};
 use nk_ob::handles::Attributes;
-
-const OBJ_INHERIT: u32 = 0x2;
 
 const PROCESS_CREATE_FLAGS_INHERIT_HANDLES: u32 = 0x0000_0004;
 /// Windows `PROCESS_CREATE_FLAGS_CREATE_SESSION` (`ntdll!RtlCreateUserProcessEx`

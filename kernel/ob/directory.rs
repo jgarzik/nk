@@ -13,12 +13,9 @@ use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 
 /// Object attributes (`wdm.h`).
-const OBJ_INHERIT: u32 = 0x2;
-const OBJ_PERMANENT: u32 = 0x10;
-const OBJ_EXCLUSIVE: u32 = 0x20;
-const OBJ_OPENIF: u32 = 0x80;
-const OBJ_OPENLINK: u32 = 0x100;
-const OBJ_FORCE_ACCESS_CHECK: u32 = 0x400;
+use nk_ntabi::ob::{
+    OBJ_EXCLUSIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT,
+};
 
 /// Whether the object `body` is of the type `ty`.
 ///

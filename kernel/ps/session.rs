@@ -324,7 +324,7 @@ pub unsafe extern "C" fn NtOpenSession(
     desired_access: u32,
     object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
-    const OBJ_INHERIT: u32 = 0x2;
+    use nk_ntabi::ob::OBJ_INHERIT;
 
     let mode = crate::svc::capture::mode();
     // SAFETY: per the contract.

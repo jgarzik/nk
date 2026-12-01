@@ -14,13 +14,9 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 use nk_ntabi::ke::KEVENT;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
-
-const OBJ_INHERIT: u32 = 0x2;
-const OBJ_PERMANENT: u32 = 0x10;
-const OBJ_OPENIF: u32 = 0x80;
 
 const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
 const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;

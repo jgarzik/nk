@@ -10,7 +10,6 @@ mod pci;
 pub mod platform;
 pub mod seh;
 #[cfg(feature = "selftest")]
-#[cfg(feature = "selftest")]
 pub mod seh_test;
 mod smp;
 mod switch;
@@ -410,6 +409,13 @@ pub fn set_session_pdpt(_root: u64, _pdpt: u64) {}
 
 /// `PROCESSOR_ARCHITECTURE_ARM64` (12) for `SystemProcessorInformation`.
 pub const PROCESSOR_ARCHITECTURE: u16 = 12;
+
+/// NUL-terminated ASCII processor brand string for `SystemProcessorBrandString`.
+pub const PROCESSOR_BRAND: &[u8] = b"ARMv8 Virtual CPU\0";
+
+/// Number of top-level page-table entries owned by a user address space
+/// (all `0..512` in arm64's `TTBR0_EL1`).
+pub const USER_ROOT_SLOTS: usize = 512;
 
 /// `IMAGE_FILE_MACHINE_ARM64` (`0xAA64`) for `SystemSupportedProcessorArchitectures`.
 pub const IMAGE_FILE_MACHINE: u16 = 0xAA64;

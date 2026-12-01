@@ -19,7 +19,7 @@ NK's core rule is **no fake success**: anything NK does not implement either ret
 | Code Integrity, Secure Boot & MAC | Deferred to Phase 14 (`SeAccessCheck` runs on UserMode and `OBJ_FORCE_ACCESS_CHECK` opens) | [security.md](security.md) |
 | 32-bit / WoW64 & arm64 MS binaries | 64-bit only; Microsoft publishes no arm64 Windows 10 binaries NK may use | [processes.md](processes.md) |
 | Secondary filesystems | FAT32, NTFS 3.1, RAW, `npfs`, `msfs`, `wimmount` run; `exfat`/`udfs`/`cdfs`/network redirectors unexercised | [io.md](io.md) |
-| Persistent KTM log replay & dirty NTFS crash replay | In-memory KTM 2PC and clean NTFS lock/dismount/remount are proven; crash-log replay is Phase 13 | [tm.md](tm.md) |
+| Persistent KTM CLFS-native log replay & dirty NTFS crash replay | In-memory KTM 2PC, WAL-backed KTM recovery/compaction, and clean NTFS lock/dismount/remount are proven; CLFS-interleaved KTM recovery & dirty NTFS crash-log replay are Phase 13 | [tm.md](tm.md) |
 | Dynamic clock tick & multi-group CPUs | Fixed 64 Hz tick; single processor group (`<= 64` CPUs) | [processors.md](processors.md) |
 | PnP query-remove, eject, stop, rebalance & INF install | Surprise removal and driver-database matching work; userspace PnP install is Phase 13 | [pnp.md](pnp.md) |
 

@@ -377,6 +377,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         super::win32::on_process_exit(process);
         super::job::on_process_exit(process);
         let pid = process.add(layout::UNIQUE_PROCESS_ID).cast::<u64>().read();
+        crate::tm::on_process_exit(pid as usize);
         super::cid::remove(pid);
         let table_slot = process
             .add(layout::OBJECT_TABLE)

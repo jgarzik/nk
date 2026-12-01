@@ -29,11 +29,21 @@ pub struct PagefileStats {
     pub peak_used_pages: u64,
 }
 
+/// Per-file usage snapshot returned by [`PagefilePool::entry_stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagefileEntryStats {
+    pub index: u8,
+    pub total_pages: u32,
+    pub used_pages: u32,
+    pub peak_used_pages: u32,
+}
+
 /// Bitmap allocator for one paging file. Bit = 1 means allocated/reserved.
 struct SlotMap {
     total_pages: u32,
     max_pages: u32,
     used_pages: u32,
+    peak_used_pages: u32,
     priority: u32,
     /// Next-fit scan hint (in 4 KiB pages, always `>= 1`).
     hint: u32,
@@ -57,6 +67,7 @@ impl SlotMap {
             total_pages: initial_pages,
             max_pages,
             used_pages: 0,
+            peak_used_pages: 0,
             priority,
             hint: 1,
             words,
@@ -113,6 +124,9 @@ impl SlotMap {
                         self.set(p + k as u32);
                     }
                     self.used_pages += len as u32;
+                    if self.used_pages > self.peak_used_pages {
+                        self.peak_used_pages = self.used_pages;
+                    }
                     let next = p + len as u32;
                     self.hint = if next < limit { next } else { 1 };
                     return Some((p, len));
@@ -334,6 +348,17 @@ impl PagefilePool {
         accepted
     }
 
+    /// Per-file usage statistics for `SystemPageFileInformation`.
+    pub fn entry_stats(&self, pf_index: u8) -> Option<PagefileEntryStats> {
+        let m = self.slots.get(pf_index as usize)?.as_ref()?;
+        Some(PagefileEntryStats {
+            index: pf_index,
+            total_pages: m.total_pages.saturating_sub(1),
+            used_pages: m.used_pages,
+            peak_used_pages: m.peak_used_pages,
+        })
+    }
+
     /// Aggregate statistics across all active paging files.
     pub fn stats(&self) -> PagefileStats {
         let mut count = 0usize;
@@ -477,5 +502,13 @@ mod tests {
         assert!(!pool.extend_pagefile(pf0, 129));
         assert!(pool.extend_pagefile(pf0, 80));
         assert_eq!(pool.stats().total_pages, (80 - 1) + (20 - 1));
+        let st1 = pool.entry_stats(pf1).unwrap();
+        assert_eq!(st1.total_pages, 19);
+        assert_eq!(st1.used_pages, 3);
+        assert_eq!(st1.peak_used_pages, 3);
+        assert!(pool.free_slot(pf1, 1));
+        let st1_after = pool.entry_stats(pf1).unwrap();
+        assert_eq!(st1_after.used_pages, 2);
+        assert_eq!(st1_after.peak_used_pages, 3);
     }
 }

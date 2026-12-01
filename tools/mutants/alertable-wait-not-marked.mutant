@@ -3,4 +3,4 @@
 scenario: x86_64
 fails: wait.alert
 file: kernel/ke/wait.rs
-remove:         misc_flags(me).fetch_or(MISC_FLAG_ALERTABLE, Ordering::Relaxed);
+remove:         misc_flags(me).fetch_or(MISC_FLAG_ALERTABLE, Ordering::Release);

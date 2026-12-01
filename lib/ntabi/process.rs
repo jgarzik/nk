@@ -92,3 +92,19 @@ pub const IMAGE_FILE_NAME_LEN: usize = 15;
 
 /// The id of the System process, as on Windows.
 pub const SYSTEM_PROCESS_ID: u64 = 4;
+
+/// `PROCESS_DEVICEMAP_INFORMATION` query layout (`ProcessDeviceMap`, class 23).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(non_snake_case)]
+pub struct PROCESS_DEVICEMAP_INFORMATION_QUERY {
+    pub DriveMap: u32,
+    pub DriveType: [u8; 32],
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<PROCESS_DEVICEMAP_INFORMATION_QUERY>() == 36);
+    assert!(offset_of!(PROCESS_DEVICEMAP_INFORMATION_QUERY, DriveMap) == 0);
+    assert!(offset_of!(PROCESS_DEVICEMAP_INFORMATION_QUERY, DriveType) == 4);
+};

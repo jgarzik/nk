@@ -116,8 +116,18 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     if let Err(why) = arch::interrupts_init() {
         test::abort("hal.interrupts", format_args!("{why}"));
     }
-    // Threads are objects: the object manager comes first.
+    // Threads are objects: the object manager comes first, followed by
+    // subsystem-owned ObjectType procedure registrations.
     ob::object::init(arch::counter());
+    ke::thread::register_object_types();
+    ps::register_object_types();
+    se::token::register_object_types();
+    io::register_object_types();
+    cm::register_object_types();
+    mm::section::register_object_types();
+    ex::tp::register_object_types();
+    alpc::register_object_types();
+    tm::register_object_types();
     if let Err(why) = ps::process::init(info.boot_time) {
         test::abort("ps.process", format_args!("{why}"));
     }

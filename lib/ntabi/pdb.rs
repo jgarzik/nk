@@ -1656,6 +1656,10 @@ fn security_structures_match_the_kernel() {
     );
 
     // The byte layouts `nk_se` works with.
+    assert_eq!(
+        nk_se::ABSOLUTE_SIZE,
+        size_of::<crate::se::SECURITY_DESCRIPTOR>()
+    );
     let relative = types
         .layout("_SECURITY_DESCRIPTOR_RELATIVE")
         .expect("_SECURITY_DESCRIPTOR_RELATIVE");

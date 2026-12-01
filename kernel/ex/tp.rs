@@ -22,11 +22,29 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, Ordering};
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, KTIMER2, KWAIT_BLOCK, WAIT_BLOCK_ACTIVE, WAIT_BLOCK_INACTIVE,
 };
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{
+    OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT, OBJECT_ATTRIBUTES,
+};
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 
-const OBJ_INHERIT: u32 = 0x2;
+/// Register wait-completion-packet, Timer2, and worker-factory delete
+/// procedures with the object manager.
+pub fn register_object_types() {
+    use object::TypeProcedures;
+    object::WAIT_COMPLETION_PACKET_TYPE.register_procedures(TypeProcedures {
+        delete: Some(wcp_deleted),
+        ..Default::default()
+    });
+    object::TIMER_TYPE.register_procedures(TypeProcedures {
+        delete: Some(timer2_deleted),
+        ..Default::default()
+    });
+    object::WORKER_FACTORY_TYPE.register_procedures(TypeProcedures {
+        delete: Some(wf_deleted),
+        ..Default::default()
+    });
+}
 
 /// `STATUS_ASSOCIATION_ALREADY_EXISTS` / `STATUS_INVALID_PARAMETER` when WCP already bound.
 const STATUS_CANCELLED_WCP: NTSTATUS = 0xC000_0120u32 as NTSTATUS;
@@ -617,11 +635,6 @@ pub unsafe extern "C" fn NtCreateTimer(
     object_attributes: *const OBJECT_ATTRIBUTES,
     timer_type: u32,
 ) -> NTSTATUS {
-    const OBJ_PERMANENT: u32 = 0x10;
-    const OBJ_EXCLUSIVE: u32 = 0x20;
-    const OBJ_OPENIF: u32 = 0x80;
-    const OBJ_OPENLINK: u32 = 0x100;
-
     if timer_type > 1 {
         return STATUS_INVALID_PARAMETER;
     }

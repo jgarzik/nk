@@ -1546,7 +1546,7 @@ pub unsafe extern "C" fn NtEnumerateTransactionObject(
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtFreezeTransactions(
     _freeze_timeout: *const i64,
-    _thaw_timeout: *const i64,
+    thaw_timeout: *const i64,
 ) -> NTSTATUS {
     const SE_BACKUP_PRIVILEGE: nk_ntabi::se::LUID = nk_ntabi::se::LUID {
         LowPart: 17,
@@ -1558,7 +1558,16 @@ pub unsafe extern "C" fn NtFreezeTransactions(
     {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
-    freeze_transactions();
+    let thaw_opt = if thaw_timeout.is_null() {
+        None
+    } else {
+        // SAFETY: per the contract.
+        match unsafe { capture::read(thaw_timeout, mode) } {
+            Ok(v) => Some(v),
+            Err(st) => return st,
+        }
+    };
+    freeze_transactions(thaw_opt, capture::is_user(mode));
     STATUS_SUCCESS
 }
 

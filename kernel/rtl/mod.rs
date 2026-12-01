@@ -1265,8 +1265,7 @@ pub unsafe extern "C" fn RtlCreateSystemVolumeInformationFolder(
     const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
     const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
     const FILE_OPEN_IF: u32 = 3;
-    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
-    const OBJ_KERNEL_HANDLE: u32 = 0x200;
+    use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE};
 
     if volume_root_path.is_null() {
         return STATUS_INVALID_PARAMETER;

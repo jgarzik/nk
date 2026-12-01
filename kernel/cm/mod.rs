@@ -44,6 +44,15 @@ use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
 
+/// Register `KEY_TYPE`'s delete and parse procedures with the object manager.
+pub fn register_object_types() {
+    object::KEY_TYPE.register_procedures(object::TypeProcedures {
+        delete: Some(closed),
+        parse: Some(parse_key),
+        ..Default::default()
+    });
+}
+
 static HIVE: PushLock<Hive> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::CmHive, Hive::new());
 

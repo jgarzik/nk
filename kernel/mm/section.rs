@@ -645,6 +645,14 @@ pub fn control_area(_: &Guard, sop: *mut SECTION_OBJECT_POINTERS) -> Option<&'st
     unsafe { (*sop).DataSectionObject.cast::<ControlArea>().as_ref() }
 }
 
+/// Register `SECTION_TYPE`'s delete procedure with the object manager.
+pub fn register_object_types() {
+    SECTION_TYPE.register_procedures(object::TypeProcedures {
+        delete: Some(deleted),
+        ..Default::default()
+    });
+}
+
 /// The section object's delete procedure.
 ///
 /// # Safety

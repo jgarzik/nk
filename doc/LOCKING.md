@@ -50,7 +50,7 @@ flowchart TB
    - `Session::views` / `SYSTEM_VIEWS` (`PassiveRank::SessionViews`) may take `PagefileBacking::frames`, never `ps::session::SESSIONS` (`PassiveRank::Sessions`).
    - Because delete procedures may take passive locks or call driver/Win32k/RM callbacks, `ObjectType::deletes_at_passive()` is safe-by-default: any type with a `DeleteProcedure` defers final deletion to a `PASSIVE_LEVEL` worker whenever the last reference drops above `PASSIVE_LEVEL`, except the small built-in whitelist of strictly `DISPATCH_LEVEL`-safe destructors (`THREAD_TYPE`, `DEVICE_TYPE`, `TOKEN_TYPE`, `IO_COMPLETION_TYPE`, `WAIT_COMPLETION_PACKET_TYPE`, `CALLBACK_TYPE`).
 2. **Memory & Cache core (`Band 2`):**
-   - `Band 1` tables (`10..=48`) hold heap-allocated `Vec`/`BTreeMap`s, so they may allocate from `Pool` (100) while held — therefore `Pool` ranks *below* all subsystem tables.
+   - `Band 1` tables (`10..=49`) hold heap-allocated `Vec`/`BTreeMap`s, so they may allocate from `Pool` (100) while held — therefore `Pool` ranks *below* all subsystem tables.
    - `Pool` (100) and `Mm Map` (110) each take `PFN/Frames` (120), never each other.
    - `CcMaster` (101) -> `CcVacbs` (102) -> `CcDirty` (103) -> `Map` (110) -> `PFN` (120). Cache manager BCB guarded mutexes sit at `APC_LEVEL` *inside* a filesystem's own `ERESOURCE`s so filesystem lock order is never inverted.
    - `ObjectHeader` (235) sits above `Pool` so security-descriptor replacement frees the old block *after* releasing it.

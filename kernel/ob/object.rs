@@ -26,7 +26,7 @@ use crate::ke::irql;
 use crate::mm::pool;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use nk_ntabi::ex::{CRITICAL_WORK_QUEUE, WORK_QUEUE_ITEM};
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::LIST_ENTRY;
@@ -147,40 +147,6 @@ impl ObjectType {
         self
     }
 
-    /// The same type, whose `open` is called whenever a handle to one
-    /// of its objects is opened.
-    #[allow(dead_code)]
-    const fn opening(mut self, open: OB_OPEN_METHOD) -> Self {
-        self.0.get_mut().TypeInfo.OpenProcedure = open as *mut c_void;
-        self
-    }
-
-    /// The same type, whose `parse` parses names below objects of this type.
-    const fn parsing(mut self, parse: OB_PARSE_METHOD) -> Self {
-        self.0.get_mut().TypeInfo.ParseProcedure = parse as *mut c_void;
-        self
-    }
-
-    /// The same type, whose `security` queries/sets security descriptors.
-    const fn security(mut self, security: OB_SECURITY_METHOD) -> Self {
-        self.0.get_mut().TypeInfo.SecurityProcedure = security as *mut c_void;
-        self
-    }
-
-    /// The same type, whose `query_name` formats names of objects of this type.
-    #[allow(dead_code)]
-    const fn query_name(mut self, query_name: OB_QUERYNAME_METHOD) -> Self {
-        self.0.get_mut().TypeInfo.QueryNameProcedure = query_name as *mut c_void;
-        self
-    }
-
-    /// The same type, whose `okay_to_close` vetoes handle close.
-    #[allow(dead_code)]
-    const fn okay_to_close(mut self, okay: OB_OKAYTOCLOSE_METHOD) -> Self {
-        self.0.get_mut().TypeInfo.OkayToCloseProcedure = okay as *mut c_void;
-        self
-    }
-
     /// The same type, for which the generic rights mean what `mapping`
     /// says. A type without one has no meaning for them: a handle asked
     /// for generic rights alone is granted nothing.
@@ -297,19 +263,69 @@ impl ObjectType {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; read POD field.
         unsafe { (&raw const (*self.raw_ptr()).TypeInfo.GenericMapping.GenericAll).read() }
     }
+}
+
+/// Subsystem-owned lifecycle callbacks registered onto a static [`ObjectType`]
+/// during early boot (before any objects of that type are allocated).
+#[derive(Default, Clone, Copy)]
+pub struct TypeProcedures {
+    pub open: Option<OB_OPEN_METHOD>,
+    pub close: Option<OB_CLOSE_METHOD>,
+    pub delete: Option<OB_DELETE_METHOD>,
+    pub parse: Option<OB_PARSE_METHOD>,
+    pub security: Option<OB_SECURITY_METHOD>,
+    pub okay_to_close: Option<OB_OKAYTOCLOSE_METHOD>,
+    /// Optional prefix bytes reserved in front of `OBJECT_HEADER` (e.g.
+    /// `ps::silo::CONTEXT_RECORD`). Must be a multiple of pool alignment.
+    pub own_front: usize,
+}
+
+/// Per-static-type `own_front` prefix sizes indexed by `Index - FIRST_TYPE_INDEX`.
+static OWN_FRONT: [AtomicUsize; 36] = [const { AtomicUsize::new(0) }; 36];
+
+impl ObjectType {
+    /// Register subsystem-owned procedures on this static `ObjectType` during
+    /// single-threaded early boot, keeping `kernel/ob` decoupled from upper
+    /// subsystems while preserving fixed exported `.data` `POBJECT_TYPE` globals.
+    pub fn register_procedures(&self, procs: TypeProcedures) {
+        let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
+        if let Some(slot) = OWN_FRONT.get(idx) {
+            slot.store(procs.own_front, Ordering::Release);
+        }
+        // SAFETY: called once during single-threaded early boot before any
+        // concurrent object creation on this type.
+        unsafe {
+            let ti = &raw mut (*self.0.get()).TypeInfo;
+            if let Some(open) = procs.open {
+                (&raw mut (*ti).OpenProcedure).write(open as *mut c_void);
+            }
+            if let Some(close) = procs.close {
+                (&raw mut (*ti).CloseProcedure).write(Some(close));
+            }
+            if let Some(delete) = procs.delete {
+                (&raw mut (*ti).DeleteProcedure).write(Some(delete));
+            }
+            if let Some(parse) = procs.parse {
+                (&raw mut (*ti).ParseProcedure).write(parse as *mut c_void);
+            }
+            if let Some(security) = procs.security {
+                (&raw mut (*ti).SecurityProcedure).write(security as *mut c_void);
+            }
+            if let Some(okay) = procs.okay_to_close {
+                (&raw mut (*ti).OkayToCloseProcedure).write(okay as *mut c_void);
+            }
+        }
+    }
 
     /// How many bytes of NK's own an object of this type carries at
-    /// the very front of its block, before any header: a silo context
-    /// has a record there (`ps::silo`). A multiple of the pool's
-    /// alignment, so the header after it stays aligned.
+    /// the very front of its block, before any header: registered via
+    /// [`TypeProcedures::own_front`]. A multiple of the pool's alignment,
+    /// so the header after it stays aligned.
     fn own_front(&self) -> usize {
-        let has_record = core::ptr::eq(self, &raw const SILO_CONTEXT_PAGED_TYPE)
-            || core::ptr::eq(self, &raw const SILO_CONTEXT_NONPAGED_TYPE);
-        if has_record {
-            crate::ps::silo::CONTEXT_RECORD
-        } else {
-            0
-        }
+        let idx = self.index().wrapping_sub(FIRST_TYPE_INDEX) as usize;
+        OWN_FRONT
+            .get(idx)
+            .map_or(0, |slot| slot.load(Ordering::Acquire))
     }
 
     /// Whether the type's delete procedure must run at `PASSIVE_LEVEL`.
@@ -447,66 +463,45 @@ pub type OB_OKAYTOCLOSE_METHOD = unsafe extern "C" fn(
 ) -> u8;
 
 /// Threads (`ETHREAD`). Generic rights from `PspThreadMapping`.
-pub static THREAD_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 1,
-    &THREAD_NAME,
-    Some(crate::ke::thread::deleted),
-)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0048,
-    GenericWrite: 0x0002_0437,
-    GenericExecute: 0x0012_1800,
-    GenericAll: 0x001F_FFFF,
-});
+pub static THREAD_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 1, &THREAD_NAME, None)
+    .rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0048,
+        GenericWrite: 0x0002_0437,
+        GenericExecute: 0x0012_1800,
+        GenericAll: 0x001F_FFFF,
+    });
 /// Devices (`DEVICE_OBJECT`).
-pub static DEVICE_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 2,
-    &DEVICE_NAME,
-    Some(crate::io::device::deleted),
-)
-.parsing(crate::io::file::parse_device)
-.security(crate::io::device::security_procedure)
-.rights(nk_ntabi::io::FILE_GENERIC_MAPPING);
+pub static DEVICE_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 2, &DEVICE_NAME, None)
+    .rights(nk_ntabi::io::FILE_GENERIC_MAPPING);
 /// Registry keys: an open key's object names the key (`cm`).
-pub static KEY_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 3, &KEY_NAME, Some(crate::cm::closed))
-        .parsing(crate::cm::parse_key)
-        .rights(
-            // `KEY_READ`, `KEY_WRITE`, `KEY_EXECUTE`, `KEY_ALL_ACCESS`.
-            GENERIC_MAPPING {
-                GenericRead: 0x0002_0019,
-                GenericWrite: 0x0002_0006,
-                GenericExecute: 0x0002_0019,
-                GenericAll: 0x000F_003F,
-            },
-        );
+pub static KEY_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 3, &KEY_NAME, None).rights(
+    // `KEY_READ`, `KEY_WRITE`, `KEY_EXECUTE`, `KEY_ALL_ACCESS`.
+    GENERIC_MAPPING {
+        GenericRead: 0x0002_0019,
+        GenericWrite: 0x0002_0006,
+        GenericExecute: 0x0002_0019,
+        GenericAll: 0x000F_003F,
+    },
+);
 
 /// Processes (`EPROCESS`). Generic rights from `PspProcessMapping`.
-pub static PROCESS_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 4,
-    &PROCESS_NAME,
-    Some(crate::ps::process::deleted),
-)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0410,
-    GenericWrite: 0x0002_0BEA,
-    GenericExecute: 0x0012_1001,
-    GenericAll: 0x001F_FFFF,
-});
+pub static PROCESS_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 4, &PROCESS_NAME, None)
+    .rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0410,
+        GenericWrite: 0x0002_0BEA,
+        GenericExecute: 0x0012_1001,
+        GenericAll: 0x001F_FFFF,
+    });
 
 /// Access tokens: the body is NK's own (`se::token`). Generic rights from
 /// `SepTokenMapping`.
-pub static TOKEN_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 5,
-    &TOKEN_NAME,
-    Some(crate::se::token::deleted),
-)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_001A,
-    GenericWrite: 0x0002_01E0,
-    GenericExecute: 0x0002_0005,
-    GenericAll: 0x000F_01FF,
-});
+pub static TOKEN_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 5, &TOKEN_NAME, None)
+    .rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_001A,
+        GenericWrite: 0x0002_01E0,
+        GenericExecute: 0x0002_0005,
+        GenericAll: 0x000F_01FF,
+    });
 
 /// Directories of the namespace (`OBJECT_DIRECTORY`): what is in one
 /// is the namespace's to know (`ob`), which hears of a handle closing
@@ -535,23 +530,13 @@ pub static SYMBOLIC_LINK_TYPE: ObjectType =
         GenericAll: 0x000F_0001,
     });
 /// Drivers (`DRIVER_OBJECT`).
-pub static DRIVER_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 8,
-    &DRIVER_NAME,
-    Some(crate::io::driver::deleted),
-);
+pub static DRIVER_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 8, &DRIVER_NAME, None);
 
 /// Open files (`FILE_OBJECT`): the last handle closing sends the
 /// driver a cleanup request, the last reference going a close request
 /// (`io::file`).
-pub static FILE_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 9,
-    &FILE_NAME,
-    Some(crate::io::file::deleted),
-)
-.closing(crate::io::file::handle_closed)
-.parsing(crate::io::file::parse_file)
-.rights(nk_ntabi::io::FILE_GENERIC_MAPPING);
+pub static FILE_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 9, &FILE_NAME, None)
+    .rights(nk_ntabi::io::FILE_GENERIC_MAPPING);
 
 /// [`IoGetFileObjectGenericMapping`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetfileobjectgenericmapping):
 /// what the generic rights stand for in a file. The answer points into
@@ -566,31 +551,20 @@ pub extern "C" fn IoGetFileObjectGenericMapping() -> *const GENERIC_MAPPING {
 /// Silo contexts (`ps::silo`): what a driver keeps per silo. Windows
 /// has one type for contexts made from paged pool and one for the
 /// rest; a context's routine is called when its last reference goes.
-pub static SILO_CONTEXT_PAGED_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 10,
-    &SILO_CONTEXT_PAGED_NAME,
-    Some(crate::ps::silo::context_deleted),
-);
-pub static SILO_CONTEXT_NONPAGED_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 11,
-    &SILO_CONTEXT_NONPAGED_NAME,
-    Some(crate::ps::silo::context_deleted),
-);
+pub static SILO_CONTEXT_PAGED_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 10, &SILO_CONTEXT_PAGED_NAME, None);
+pub static SILO_CONTEXT_NONPAGED_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 11, &SILO_CONTEXT_NONPAGED_NAME, None);
 
 /// Jobs (`EJOB`, `kernel/ps/job.rs`): generic rights matching Windows'
 /// `PspJobMapping`.
-pub static JOB_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 12,
-    &JOB_NAME,
-    Some(crate::ps::job::deleted),
-)
-.closing(crate::ps::job::closing)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0004,
-    GenericWrite: 0x0002_000B,
-    GenericExecute: 0x0012_0000,
-    GenericAll: 0x001F_001F,
-});
+pub static JOB_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 12, &JOB_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0004,
+        GenericWrite: 0x0002_000B,
+        GenericExecute: 0x0012_0000,
+        GenericAll: 0x001F_001F,
+    });
 
 /// Callback objects (`ex::callback`): a list of the routines drivers
 /// registered. A registration holds a reference, so an object that is
@@ -600,72 +574,55 @@ pub static CALLBACK_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 13, &C
 /// Sections (`mm::section`): a file's data as the memory manager maps
 /// it. The last reference going drops the control area's count of
 /// sections. Generic rights from `MiSectionMapping`.
-pub static SECTION_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 14,
-    &SECTION_NAME,
-    Some(crate::mm::section::deleted),
-)
-.closing(crate::ob::event_handle_closed)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0005,
-    GenericWrite: 0x0002_0002,
-    GenericExecute: 0x0002_0008,
-    GenericAll: 0x000F_001F,
-});
+pub static SECTION_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 14, &SECTION_NAME, None)
+    .closing(super::event_handle_closed)
+    .rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0005,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0002_0008,
+        GenericAll: 0x000F_001F,
+    });
 
 /// I/O completion ports (`io::completion`).
-pub static IO_COMPLETION_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 15,
-    &IO_COMPLETION_NAME,
-    Some(crate::io::completion::deleted),
-)
-.closing(crate::ob::event_handle_closed)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0001,
-    GenericWrite: 0x0002_0002,
-    GenericExecute: 0x0012_0000,
-    GenericAll: 0x001F_0003,
-});
+pub static IO_COMPLETION_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 15, &IO_COMPLETION_NAME, None)
+        .closing(super::event_handle_closed)
+        .rights(GENERIC_MAPPING {
+            GenericRead: 0x0002_0001,
+            GenericWrite: 0x0002_0002,
+            GenericExecute: 0x0012_0000,
+            GenericAll: 0x001F_0003,
+        });
 
 /// Wait completion packets (`ex::tp`).
-pub static WAIT_COMPLETION_PACKET_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 16,
-    &WAIT_COMPLETION_PACKET_NAME,
-    Some(crate::ex::tp::wcp_deleted),
-)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0001,
-    GenericWrite: 0x0002_0001,
-    GenericExecute: 0x0002_0000,
-    GenericAll: 0x001F_0001,
-});
+pub static WAIT_COMPLETION_PACKET_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 16, &WAIT_COMPLETION_PACKET_NAME, None).rights(
+        GENERIC_MAPPING {
+            GenericRead: 0x0002_0001,
+            GenericWrite: 0x0002_0001,
+            GenericExecute: 0x0002_0000,
+            GenericAll: 0x001F_0001,
+        },
+    );
 
 /// User-mode Timer2 objects (`ex::tp` over `KTIMER2`).
-pub static TIMER_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 17,
-    &TIMER_NAME,
-    Some(crate::ex::tp::timer2_deleted),
-)
-.closing(super::event_handle_closed)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0001,
-    GenericWrite: 0x0002_0002,
-    GenericExecute: 0x0012_0000,
-    GenericAll: 0x001F_0003,
-});
+pub static TIMER_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 17, &TIMER_NAME, None)
+    .closing(super::event_handle_closed)
+    .rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0012_0000,
+        GenericAll: 0x001F_0003,
+    });
 
 /// Threadpool worker factories (`ex::tp`).
-pub static WORKER_FACTORY_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 18,
-    &WORKER_FACTORY_NAME,
-    Some(crate::ex::tp::wf_deleted),
-)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0008,
-    GenericWrite: 0x0002_0037,
-    GenericExecute: 0x0002_0000,
-    GenericAll: 0x000F_00FF,
-});
+pub static WORKER_FACTORY_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 18, &WORKER_FACTORY_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0008,
+        GenericWrite: 0x0002_0037,
+        GenericExecute: 0x0002_0000,
+        GenericAll: 0x000F_00FF,
+    });
 
 /// Mutants (`KMUTANT`): `ExpMutantMapping` generic rights.
 pub static MUTANT_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 19, &MUTANT_NAME, None)
@@ -689,18 +646,15 @@ pub static SEMAPHORE_TYPE: ObjectType =
         });
 
 /// ALPC ports (`kernel/alpc`): `AlpcPortObjectType` generic rights.
-pub static ALPC_PORT_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 21,
-    &ALPC_PORT_NAME,
-    Some(crate::alpc::deleted),
-)
-.closing(super::event_handle_closed)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0001,
-    GenericWrite: 0x0001_0001,
-    GenericExecute: 0x0000_0000,
-    GenericAll: 0x001F_0001,
-});
+pub static ALPC_PORT_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 21, &ALPC_PORT_NAME, None)
+        .closing(super::event_handle_closed)
+        .rights(GENERIC_MAPPING {
+            GenericRead: 0x0002_0001,
+            GenericWrite: 0x0001_0001,
+            GenericExecute: 0x0000_0000,
+            GenericAll: 0x001F_0001,
+        });
 
 /// Session objects (`kernel/ps/session.rs`): `MmSessionObjectType` generic rights.
 pub static SESSION_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 22, &SESSION_NAME, None)
@@ -713,101 +667,58 @@ pub static SESSION_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 22, &SE
     });
 
 /// Win32k WindowStation objects (`ExWindowStationObjectType`).
-pub static WINDOW_STATION_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 23,
-    &WINDOW_STATION_NAME,
-    Some(crate::ps::win32::winsta::delete),
-)
-.opening(crate::ps::win32::winsta::open)
-.closing(crate::ps::win32::winsta::close)
-.okay_to_close(crate::ps::win32::winsta::okay_to_close)
-.parsing(crate::ps::win32::winsta_parse)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0303,
-    GenericWrite: 0x0002_001C,
-    GenericExecute: 0x0002_0060,
-    GenericAll: 0x000F_037F,
-});
+pub static WINDOW_STATION_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 23, &WINDOW_STATION_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0303,
+        GenericWrite: 0x0002_001C,
+        GenericExecute: 0x0002_0060,
+        GenericAll: 0x000F_037F,
+    });
 
 /// Win32k Desktop objects (`ExDesktopObjectType`).
-pub static DESKTOP_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 24,
-    &DESKTOP_NAME,
-    Some(crate::ps::win32::desktop::delete),
-)
-.opening(crate::ps::win32::desktop::open)
-.closing(crate::ps::win32::desktop::close)
-.okay_to_close(crate::ps::win32::desktop::okay_to_close)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0041,
-    GenericWrite: 0x0002_00BE,
-    GenericExecute: 0x0002_0100,
-    GenericAll: 0x000F_01FF,
-});
+pub static DESKTOP_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 24, &DESKTOP_NAME, None)
+    .rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0041,
+        GenericWrite: 0x0002_00BE,
+        GenericExecute: 0x0002_0100,
+        GenericAll: 0x000F_01FF,
+    });
 
 /// Win32k Composition objects (`ExCompositionObjectType`).
-pub static COMPOSITION_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 25,
-    &COMPOSITION_NAME,
-    Some(crate::ps::win32::composition::delete),
-)
-.opening(crate::ps::win32::composition::open)
-.closing(crate::ps::win32::composition::close)
-.okay_to_close(crate::ps::win32::composition::okay_to_close)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0001,
-    GenericWrite: 0x0002_0002,
-    GenericExecute: 0x0002_0000,
-    GenericAll: 0x000F_0003,
-});
+pub static COMPOSITION_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 25, &COMPOSITION_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0002_0000,
+        GenericAll: 0x000F_0003,
+    });
 
 /// Win32k RawInputManager objects (`ExRawInputManagerObjectType`).
-pub static RAW_INPUT_MANAGER_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 26,
-    &RAW_INPUT_MANAGER_NAME,
-    Some(crate::ps::win32::raw_input::delete),
-)
-.opening(crate::ps::win32::raw_input::open)
-.closing(crate::ps::win32::raw_input::close)
-.okay_to_close(crate::ps::win32::raw_input::okay_to_close)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0001,
-    GenericWrite: 0x0002_0002,
-    GenericExecute: 0x0002_0000,
-    GenericAll: 0x000F_0003,
-});
+pub static RAW_INPUT_MANAGER_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 26, &RAW_INPUT_MANAGER_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0002_0000,
+        GenericAll: 0x000F_0003,
+    });
 
 /// Win32k CoreMessaging objects (`ExCoreMessagingObjectType`).
-pub static CORE_MESSAGING_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 27,
-    &CORE_MESSAGING_NAME,
-    Some(crate::ps::win32::core_messaging::delete),
-)
-.opening(crate::ps::win32::core_messaging::open)
-.closing(crate::ps::win32::core_messaging::close)
-.okay_to_close(crate::ps::win32::core_messaging::okay_to_close)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0001,
-    GenericWrite: 0x0002_0002,
-    GenericExecute: 0x0002_0000,
-    GenericAll: 0x000F_0003,
-});
+pub static CORE_MESSAGING_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 27, &CORE_MESSAGING_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0002_0000,
+        GenericAll: 0x000F_0003,
+    });
 
 /// Win32k ActivationObject objects (`ExActivationObjectType`).
-pub static ACTIVATION_TYPE: ObjectType = ObjectType::new(
-    FIRST_TYPE_INDEX + 28,
-    &ACTIVATION_NAME,
-    Some(crate::ps::win32::activation::delete),
-)
-.opening(crate::ps::win32::activation::open)
-.closing(crate::ps::win32::activation::close)
-.okay_to_close(crate::ps::win32::activation::okay_to_close)
-.rights(GENERIC_MAPPING {
-    GenericRead: 0x0002_0001,
-    GenericWrite: 0x0002_0002,
-    GenericExecute: 0x0002_0000,
-    GenericAll: 0x000F_0003,
-});
+pub static ACTIVATION_TYPE: ObjectType =
+    ObjectType::new(FIRST_TYPE_INDEX + 28, &ACTIVATION_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0002_0000,
+        GenericAll: 0x000F_0003,
+    });
 
 /// Reserve objects (`NtAllocateReserveObject`: UserApcReserve / IoCompletionReserve).
 pub static RESERVE_OBJECT_TYPE: ObjectType =
@@ -838,44 +749,36 @@ pub static WMI_GUID_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 31, &W
 
 /// Kernel Transaction Manager (KTM) object types (`TmTm`, `TmRm`, `TmEn`, `TmTx`).
 pub static TM_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 32, &TM_NAME, Some(crate::tm::tm_deleted)).rights(
-        GENERIC_MAPPING {
-            GenericRead: 0x0012_0001,
-            GenericWrite: 0x0012_001E,
-            GenericExecute: 0x0012_0000,
-            GenericAll: 0x001F_003F,
-        },
-    );
+    ObjectType::new(FIRST_TYPE_INDEX + 32, &TM_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0012_0001,
+        GenericWrite: 0x0012_001E,
+        GenericExecute: 0x0012_0000,
+        GenericAll: 0x001F_003F,
+    });
 
 pub static RM_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 33, &RM_NAME, Some(crate::tm::rm_deleted)).rights(
-        GENERIC_MAPPING {
-            GenericRead: 0x0012_0001,
-            GenericWrite: 0x0012_007E,
-            GenericExecute: 0x0012_0000,
-            GenericAll: 0x001F_007F,
-        },
-    );
+    ObjectType::new(FIRST_TYPE_INDEX + 33, &RM_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0012_0001,
+        GenericWrite: 0x0012_007E,
+        GenericExecute: 0x0012_0000,
+        GenericAll: 0x001F_007F,
+    });
 
 pub static EN_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 34, &EN_NAME, Some(crate::tm::en_deleted)).rights(
-        GENERIC_MAPPING {
-            GenericRead: 0x0012_0001,
-            GenericWrite: 0x0012_001E,
-            GenericExecute: 0x0012_0000,
-            GenericAll: 0x001F_001F,
-        },
-    );
+    ObjectType::new(FIRST_TYPE_INDEX + 34, &EN_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0012_0001,
+        GenericWrite: 0x0012_001E,
+        GenericExecute: 0x0012_0000,
+        GenericAll: 0x001F_001F,
+    });
 
 pub static TX_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 35, &TX_NAME, Some(crate::tm::tx_deleted)).rights(
-        GENERIC_MAPPING {
-            GenericRead: 0x0012_0001,
-            GenericWrite: 0x0012_003E,
-            GenericExecute: 0x0012_0000,
-            GenericAll: 0x001F_003F,
-        },
-    );
+    ObjectType::new(FIRST_TYPE_INDEX + 35, &TX_NAME, None).rights(GENERIC_MAPPING {
+        GenericRead: 0x0012_0001,
+        GenericWrite: 0x0012_003E,
+        GenericExecute: 0x0012_0000,
+        GenericAll: 0x001F_003F,
+    });
 
 /// Every type, by index from `FIRST_TYPE_INDEX`.
 static TYPES: [&ObjectType; 36] = [
@@ -2152,9 +2055,7 @@ pub unsafe extern "C" fn ObInsertObject(
     new_object: *mut *mut c_void,
     handle: *mut *mut c_void,
 ) -> NTSTATUS {
-    const OBJ_INHERIT: u32 = 0x2;
-    const OBJ_PERMANENT: u32 = 0x10;
-    const OBJ_OPENIF: u32 = 0x80;
+    use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
     if object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }

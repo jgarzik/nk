@@ -48,7 +48,7 @@ use nk_ntabi::status::*;
 const TAG: u32 = u32::from_le_bytes(*b"CBRe");
 
 /// `OBJ_PERMANENT`.
-const OBJ_PERMANENT: u32 = 0x10;
+use nk_ntabi::ob::OBJ_PERMANENT;
 
 /// The body of a callback object.
 #[repr(C)]

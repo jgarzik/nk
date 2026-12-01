@@ -1909,26 +1909,38 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             arg_len: u32,
             arg: *mut core::ffi::c_void,
         ) -> i32 {
-            if enlistment.is_null() {
-                // Recovery notification replayed from disk by `TmRecoverResourceManager`.
-                let payload: &[u8] = if arg.is_null() || arg_len == 0 {
-                    &[]
-                } else {
-                    // SAFETY: kernel buffer owned by `TmRecoverResourceManager` for callback duration.
-                    unsafe { core::slice::from_raw_parts(arg.cast::<u8>(), arg_len as usize) }
-                };
+            if notification == TRANSACTION_NOTIFY_LAST_RECOVER {
+                if enlistment.is_null() {
+                    RECOVER_LAST_SEEN.fetch_add(1, Ordering::AcqRel);
+                }
+                return STATUS_SUCCESS;
+            }
+            if !arg.is_null() && arg_len > 0 {
+                // Recovery notification replayed from disk by `TmRecoverResourceManager`
+                // must deliver a live materialized `EN_TYPE` recovery enlistment so RMs
+                // can invoke `TmCommitComplete` / `TmRollbackComplete` directly on it.
+                if enlistment.is_null() {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                // SAFETY: kernel buffer owned by `TmRecoverResourceManager` for callback duration.
+                let payload =
+                    unsafe { core::slice::from_raw_parts(arg.cast::<u8>(), arg_len as usize) };
                 if notification == TRANSACTION_NOTIFY_COMMIT && payload == b"ktm-txA-commit" {
-                    RECOVER_COMMIT_MATCH.fetch_add(1, Ordering::AcqRel);
+                    // SAFETY: materialized recovery enlistment object from KTM.
+                    if nt_success(unsafe { tm::TmCommitComplete(enlistment, tm_virtual_clock) }) {
+                        RECOVER_COMMIT_MATCH.fetch_add(1, Ordering::AcqRel);
+                    }
                 } else if notification == TRANSACTION_NOTIFY_ROLLBACK
                     && payload == b"ktm-txB-indoubt"
                 {
-                    RECOVER_ROLLBACK_MATCH.fetch_add(1, Ordering::AcqRel);
+                    // SAFETY: materialized recovery enlistment object from KTM.
+                    if nt_success(unsafe { tm::TmRollbackComplete(enlistment, tm_virtual_clock) }) {
+                        RECOVER_ROLLBACK_MATCH.fetch_add(1, Ordering::AcqRel);
+                    }
                 } else if payload == b"ktm-txC-forgotten" {
                     RECOVER_FORGOT_LEAK.fetch_add(1, Ordering::AcqRel);
                 } else if payload == b"ktm-txD-readonly" {
                     RECOVER_READONLY_LEAK.fetch_add(1, Ordering::AcqRel);
-                } else if notification == TRANSACTION_NOTIFY_LAST_RECOVER {
-                    RECOVER_LAST_SEEN.fetch_add(1, Ordering::AcqRel);
                 }
                 return STATUS_SUCCESS;
             }
@@ -2281,6 +2293,20 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
             return Err("persistent KTM RM recovery notifications mismatch");
         }
 
+        // `TmRecoverResourceManager` durably logs `Record::Forget` for each
+        // completed recovery enlistment, advancing `log_offset` past `rec_lsn`.
+        let mut lsn_before_rf = 0u64;
+        // SAFETY: query `TransactionManagerRecoveryInformation` (class 4).
+        let _ = unsafe {
+            zw::ZwQueryInformationTransactionManager(
+                ptm2_h,
+                4,
+                (&raw mut lsn_before_rf).cast(),
+                8,
+                &raw mut rec_ret,
+            )
+        };
+
         // Rollforward on an already-online TM must advance virtual_clock
         // without re-replaying the log, shrinking log_offset, or redelivering
         // already-drained recovery notifications.
@@ -2316,7 +2342,8 @@ fn clfs_ktm_proof() -> Result<(), &'static str> {
         if !nt_success(st_rf)
             || !nt_success(st_qbasic)
             || got_clk < target_clk
-            || lsn_after_rf != rec_lsn
+            || lsn_before_rf <= rec_lsn
+            || lsn_after_rf != lsn_before_rf
             || !nt_success(st_rm_rec2)
             || RECOVER_COMMIT_MATCH.load(Ordering::Acquire) != 1
             || RECOVER_ROLLBACK_MATCH.load(Ordering::Acquire) != 1

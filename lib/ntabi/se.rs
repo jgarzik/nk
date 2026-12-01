@@ -33,7 +33,7 @@ pub struct SECURITY_DESCRIPTOR {
 }
 
 const _: () = {
-    assert!(size_of::<SECURITY_DESCRIPTOR>() == nk_se::ABSOLUTE_SIZE);
+    assert!(size_of::<SECURITY_DESCRIPTOR>() == 40);
     assert!(offset_of!(SECURITY_DESCRIPTOR, Control) == 2);
     assert!(offset_of!(SECURITY_DESCRIPTOR, Owner) == 8);
     assert!(offset_of!(SECURITY_DESCRIPTOR, Group) == 16);

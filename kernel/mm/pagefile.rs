@@ -47,6 +47,16 @@ struct ActivePagefile {
     handle: u64,
     /// Referenced `FILE_OBJECT` for direct paging-I/O IRPs.
     file: *mut FILE_OBJECT,
+    /// NT path passed to `NtCreatePagingFile` (for `SystemPageFileInformation`).
+    name: alloc::vec::Vec<u16>,
+}
+
+/// Snapshot of one active paging file for `SystemPageFileInformation` (class 18).
+pub struct PagefileInfo {
+    pub total_pages: u32,
+    pub used_pages: u32,
+    pub peak_used_pages: u32,
+    pub name: alloc::vec::Vec<u16>,
 }
 
 // SAFETY: `FILE_OBJECT` pointers are reference-counted kernel objects shared
@@ -90,6 +100,24 @@ pub fn swap_counts() -> (u64, u64) {
 #[allow(dead_code)]
 pub fn stats() -> PagefileStats {
     PAGEFILES.read().pool.stats()
+}
+
+/// Per-file usage statistics and NT paths for all active paging files
+/// (`NtQuerySystemInformation(SystemPageFileInformation)`).
+pub fn query_info() -> alloc::vec::Vec<PagefileInfo> {
+    let state = PAGEFILES.read();
+    let mut out = alloc::vec::Vec::new();
+    for (idx, slot) in state.files.iter().enumerate() {
+        if let (Some(pf), Some(st)) = (slot.as_ref(), state.pool.entry_stats(idx as u8)) {
+            out.push(PagefileInfo {
+                total_pages: st.total_pages,
+                used_pages: st.used_pages,
+                peak_used_pages: st.peak_used_pages,
+                name: pf.name.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// Verify `FsRtlIsPagingFile` and `FsRtlIsSystemPagingFile` both recognize the
@@ -217,6 +245,7 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
     state.files[pf_index as usize] = Some(ActivePagefile {
         handle: h,
         file: file_ptr,
+        name: name.to_vec(),
     });
     HAS_PAGEFILE.store(true, Ordering::Release);
     STATUS_SUCCESS

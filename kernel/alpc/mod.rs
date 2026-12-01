@@ -29,15 +29,11 @@ use nk_alpc::{
 use nk_ntabi::alpc::*;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT};
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
 use nk_ntabi::user::CLIENT_ID;
 use nk_ob::handles::Attributes;
-
-const OBJ_INHERIT: u32 = 0x2;
-const OBJ_PERMANENT: u32 = 0x10;
-const OBJ_OPENIF: u32 = 0x80;
 
 const PAGE_READWRITE: u32 = 0x04;
 const SECTION_MAP_WRITE: u32 = 0x0002;
@@ -455,6 +451,14 @@ fn alloc_port_object(port_id: PortId, leaf_name: Option<&[u16]>) -> Result<ObRef
     }
     // SAFETY: `body` has 1 creator reference which `ObRef::adopt` takes over.
     Ok(unsafe { ObRef::adopt(body) })
+}
+
+/// Register `ALPC_PORT_TYPE`'s delete procedure with the object manager.
+pub fn register_object_types() {
+    object::ALPC_PORT_TYPE.register_procedures(object::TypeProcedures {
+        delete: Some(deleted),
+        ..Default::default()
+    });
 }
 
 /// `ALPC_PORT_TYPE` delete procedure: disconnect the port, drop any associated

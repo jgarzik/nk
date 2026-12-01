@@ -46,13 +46,7 @@ impl TableMem for UserTables {
     }
 }
 
-/// Number of top-level entries owned by a user address space (`0..256` on
-/// x86-64 because `256..512` are shared kernel PDPTs; all `0..512` in arm64's
-/// `TTBR0_EL1`).
-#[cfg(target_arch = "x86_64")]
-const USER_ROOT_SLOTS: usize = 256;
-#[cfg(target_arch = "aarch64")]
-const USER_ROOT_SLOTS: usize = 512;
+use crate::arch::USER_ROOT_SLOTS;
 
 /// Per-page working-set lock state (`NtLockVirtualMemory` / `NtUnlockVirtualMemory`).
 ///

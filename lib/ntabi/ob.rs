@@ -79,6 +79,20 @@ const _: () = {
     assert!(size_of::<OBJECT_HEADER_NAME_INFO>() % 16 == 0);
 };
 
+/// `OBJECT_ATTRIBUTES.Attributes` flags (`ntdef.h` / `wdm.h`).
+pub const OBJ_PROTECT_CLOSE: u32 = 0x0000_0001;
+pub const OBJ_INHERIT: u32 = 0x0000_0002;
+pub const OBJ_PERMANENT: u32 = 0x0000_0010;
+pub const OBJ_EXCLUSIVE: u32 = 0x0000_0020;
+pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+pub const OBJ_OPENIF: u32 = 0x0000_0080;
+pub const OBJ_OPENLINK: u32 = 0x0000_0100;
+pub const OBJ_KERNEL_HANDLE: u32 = 0x0000_0200;
+pub const OBJ_FORCE_ACCESS_CHECK: u32 = 0x0000_0400;
+/// `OBJ_VALID_ATTRIBUTES` (`wdm.h` + Windows 10 `OBJ_KERNEL_EXCLUSIVE = 0x10000`,
+/// verified in `ntoskrnl!ObpCaptureObjectCreateInformation` `~0xFFFEE00D`).
+pub const OBJ_VALID_ATTRIBUTES: u32 = 0x0001_1FF2;
+
 /// [`OBJECT_ATTRIBUTES`](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_object_attributes):
 /// how a caller names the object it wants opened or created.
 #[repr(C)]

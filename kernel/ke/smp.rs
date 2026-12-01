@@ -418,7 +418,7 @@ const PROCESSOR_ADD: [u16; 22] = {
     wide
 };
 /// `OBJ_CASE_INSENSITIVE`, with which Windows opens it.
-const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+use nk_ntabi::ob::OBJ_CASE_INSENSITIVE;
 
 /// Open `\Callback\ProcessorAdd`: the object, referenced, or null.
 fn processor_add_object() -> *mut c_void {

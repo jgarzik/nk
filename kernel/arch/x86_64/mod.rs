@@ -10,7 +10,6 @@ mod pci;
 pub mod platform;
 pub mod seh;
 #[cfg(feature = "selftest")]
-#[cfg(feature = "selftest")]
 pub mod seh_test;
 mod smp;
 mod switch;
@@ -490,6 +489,13 @@ pub fn counter() -> u64 {
 
 /// `PROCESSOR_ARCHITECTURE_AMD64` (9) for `SystemProcessorInformation`.
 pub const PROCESSOR_ARCHITECTURE: u16 = 9;
+
+/// NUL-terminated ASCII processor brand string for `SystemProcessorBrandString`.
+pub const PROCESSOR_BRAND: &[u8] = b"QEMU Virtual CPU\0";
+
+/// Number of top-level page-table entries owned by a user address space
+/// (`0..256` on x86-64 because `256..512` are shared kernel PDPTs).
+pub const USER_ROOT_SLOTS: usize = 256;
 
 /// `IMAGE_FILE_MACHINE_AMD64` (`0x8664`) for `SystemSupportedProcessorArchitectures`.
 pub const IMAGE_FILE_MACHINE: u16 = 0x8664;

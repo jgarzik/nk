@@ -357,6 +357,72 @@ pub fn list_directory(dir_body: *mut u8) -> Result<Vec<DirectoryEntry>, NTSTATUS
     Ok(out)
 }
 
+fn contains_ascii_ci(haystack: &[u16], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower.iter())
+            .all(|(&c, &n)| (c as u8).to_ascii_lowercase() == n && c <= 0x7F)
+    })
+}
+
+/// Query the live DOS drive letter map from `\GLOBAL??` (and `\??` if distinct)
+/// for `NtQueryInformationProcess(ProcessDeviceMap)`.
+///
+/// Returns `(drive_map, drive_type)` where bit `i` (`0..26`) marks drive
+/// `'A' + i` and `drive_type[i]` holds its Win32 `DRIVE_*` classification.
+pub fn query_dos_device_map() -> (u32, [u8; 32]) {
+    const DRIVE_REMOVABLE: u8 = 2;
+    const DRIVE_FIXED: u8 = 3;
+    const DRIVE_CDROM: u8 = 5;
+
+    let ns = NAMESPACE.read();
+    let mut drive_map = 0u32;
+    let mut drive_type = [0u8; 32];
+
+    for dir_path in ["\\GLOBAL??", "\\??"] {
+        let Ok(outcome) = ns.tree.lookup(None, &wide(dir_path), OPTIONS) else {
+            continue;
+        };
+        let Found::Directory(dir_id) = outcome.found else {
+            continue;
+        };
+        let Some(iter) = ns.tree.entries(dir_id) else {
+            continue;
+        };
+        for (name, found) in iter {
+            if name.len() != 2 || name[1] != u16::from(b':') {
+                continue;
+            }
+            let c = name[0];
+            let idx = if (u16::from(b'A')..=u16::from(b'Z')).contains(&c) {
+                (c - u16::from(b'A')) as usize
+            } else if (u16::from(b'a')..=u16::from(b'z')).contains(&c) {
+                (c - u16::from(b'a')) as usize
+            } else {
+                continue;
+            };
+            drive_map |= 1u32 << idx;
+            let ty = match found {
+                Found::SymbolicLink(target, _) => {
+                    if contains_ascii_ci(target, b"cdrom") {
+                        DRIVE_CDROM
+                    } else if contains_ascii_ci(target, b"floppy") {
+                        DRIVE_REMOVABLE
+                    } else {
+                        DRIVE_FIXED
+                    }
+                }
+                _ => DRIVE_FIXED,
+            };
+            drive_type[idx] = ty;
+        }
+    }
+    (drive_map, drive_type)
+}
+
 /// Make the symbolic link `path`, which leads to `target`. The target
 /// is not looked at until the link is followed.
 pub fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
@@ -522,8 +588,7 @@ pub unsafe fn check_access(
 }
 
 /// `OBJ_OPENLINK` and `OBJ_FORCE_ACCESS_CHECK` (`ntdef.h`).
-const OBJ_OPENLINK: u32 = 0x100;
-const OBJ_FORCE_ACCESS_CHECK: u32 = 0x400;
+use nk_ntabi::ob::{OBJ_FORCE_ACCESS_CHECK, OBJ_OPENLINK};
 
 /// Unified namespace lookup, `ParseProcedure` dispatch, type check, and
 /// `SeAccessCheck` (`ObOpenObjectByName` / `ObpLookupObjectName`).

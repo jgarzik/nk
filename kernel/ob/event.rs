@@ -23,14 +23,9 @@ use nk_ob::handles::Attributes;
 
 /// `SYNCHRONIZE`: the right to wait on an object.
 const SYNCHRONIZE: u32 = 0x0010_0000;
-/// `OBJ_INHERIT`.
-const OBJ_INHERIT: u32 = 0x2;
-/// `OBJ_PERMANENT`, `OBJ_EXCLUSIVE`, `OBJ_OPENIF`, `OBJ_OPENLINK`, `OBJ_FORCE_ACCESS_CHECK`.
-const OBJ_PERMANENT: u32 = 0x10;
-const OBJ_EXCLUSIVE: u32 = 0x20;
-const OBJ_OPENIF: u32 = 0x80;
-const OBJ_OPENLINK: u32 = 0x100;
-const OBJ_FORCE_ACCESS_CHECK: u32 = 0x400;
+use nk_ntabi::ob::{
+    OBJ_EXCLUSIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT,
+};
 
 /// [`ZwCreateEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwcreateevent):
 /// a new event (`event_type` 0 for a notification event, 1 for a

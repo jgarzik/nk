@@ -68,8 +68,8 @@ pub enum Rank {
     FsNotify = 29,
     /// Kernel Transaction Manager global registry (`tm::TM_REGISTRY`).
     TmRegistry = 30,
-    /// Kernel Transaction Manager current-transaction map (`tm::CURRENT_TX`).
-    TmCurrent = 31,
+    /// Kernel Transaction Manager freeze-hold table (`tm::FREEZERS`).
+    TmFreeze = 31,
     /// Kernel Transaction Manager per-object locks (`tm`).
     TmObject = 32,
     /// Expanded kernel-stack segment pool (`ke::expand`).

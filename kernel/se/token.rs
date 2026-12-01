@@ -33,6 +33,14 @@ use nk_se::token::{
     SE_GROUP_USE_FOR_DENY_ONLY, SE_PRIVILEGE_ENABLED, SidAndAttributes, Token, TokenType,
 };
 
+/// Register `TOKEN_TYPE`'s delete procedure with the object manager.
+pub fn register_object_types() {
+    object::TOKEN_TYPE.register_procedures(object::TypeProcedures {
+        delete: Some(deleted),
+        ..Default::default()
+    });
+}
+
 /// Magic tag identifying a real kernel `TOKEN_TYPE` object body.
 const MAGIC_REAL: u64 = 0x4E4B_544F_4B4E_5245;
 /// Magic tag identifying a caller-buffered pseudo-token built by
