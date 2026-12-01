@@ -199,6 +199,31 @@ fn access_allowed(mm_prot: u8, access: Access) -> bool {
     }
 }
 
+/// Downgrade direct-write protection to copy-on-write (preserving `MM_PROT_GUARD`
+/// if present) whenever `pa` is a shared prototype frame on a `!share_write`
+/// mapped view (`SEC_IMAGE` or `PAGE_WRITECOPY`).
+fn downgrade_shared_write_prot(vad: Vad, va: u64, pa: u64, mm_prot: u8) -> u8 {
+    if matches!(
+        vad.kind,
+        VadKind::Mapped {
+            share_write: false,
+            ..
+        }
+    ) && super::view::is_shared_frame(vad, va, pa)
+    {
+        let guard = mm_prot & MM_PROT_GUARD;
+        let base = mm_prot & !MM_PROT_GUARD;
+        let cow_base = match base {
+            MM_PROT_READWRITE => MM_PROT_WRITECOPY,
+            MM_PROT_EXECUTE_READWRITE => MM_PROT_EXECUTE_WRITECOPY,
+            other => other,
+        };
+        cow_base | guard
+    } else {
+        mm_prot
+    }
+}
+
 /// Update one committed page's PTE to `new_mm_prot`. Returns `Err(STATUS_NOT_COMMITTED)`
 /// if the page is uncommitted (`0`), or `Err(STATUS_INSUFFICIENT_RESOURCES)` if page
 /// tables cannot be allocated. Also returns `(old_win32_prot, needs_tlb_flush)`.
@@ -222,24 +247,9 @@ fn protect_one_page(
         );
         let pa = arch_pt.addr(old);
         // Never grant direct write access to a shared prototype frame on a CoW
-        // or image view: downgrade RW/RWX to WRITECOPY/EXECUTE_WRITECOPY so the
-        // first write breaks CoW cleanly into a private frame.
-        let eff_mm = if matches!(
-            vad.kind,
-            VadKind::Mapped {
-                share_write: false,
-                ..
-            }
-        ) && super::view::is_shared_frame(vad, va, pa)
-        {
-            match new_mm_prot {
-                MM_PROT_READWRITE => MM_PROT_WRITECOPY,
-                MM_PROT_EXECUTE_READWRITE => MM_PROT_EXECUTE_WRITECOPY,
-                other => other,
-            }
-        } else {
-            new_mm_prot
-        };
+        // or image view (even combined with `PAGE_GUARD`): downgrade RW/RWX to
+        // WRITECOPY/EXECUTE_WRITECOPY so the first write breaks CoW cleanly.
+        let eff_mm = downgrade_shared_write_prot(vad, va, pa, new_mm_prot);
         let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_mm) {
             valid_user_pte_for_vad(pa, hw_prot, cow, vad.write_watch)
         } else {
@@ -303,22 +313,7 @@ fn protect_one_page(
             }
             UserSwPte::Transition { pfn, mm_prot } => {
                 let pa = pfn * PAGE_SIZE as u64;
-                let eff_mm = if matches!(
-                    vad.kind,
-                    VadKind::Mapped {
-                        share_write: false,
-                        ..
-                    }
-                ) && super::view::is_shared_frame(vad, va, pa)
-                {
-                    match new_mm_prot {
-                        MM_PROT_READWRITE => MM_PROT_WRITECOPY,
-                        MM_PROT_EXECUTE_READWRITE => MM_PROT_EXECUTE_WRITECOPY,
-                        other => other,
-                    }
-                } else {
-                    new_mm_prot
-                };
+                let eff_mm = downgrade_shared_write_prot(vad, va, pa, new_mm_prot);
                 let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_mm) {
                     valid_user_pte(pa, hw_prot, cow)
                 } else {
@@ -426,6 +421,17 @@ fn allocate_vm(
         if end > vad.end {
             return Err(STATUS_CONFLICTING_ADDRESSES);
         }
+        // Pre-allocate intermediate page tables for `[start, end)` before
+        // mutating any leaf PTE so an OOM cannot leave a partial commit or
+        // wipe already-committed resident pages.
+        let mut pt_va = start;
+        while pt_va < end {
+            if space.ensure_pt(pt_va).is_err() {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            }
+            let next_pt = (pt_va & !0x1F_FFFF).saturating_add(0x20_0000);
+            pt_va = next_pt.min(end);
+        }
         let mut newly_committed = 0u64;
         let mut flushed = false;
         let mut va = start;
@@ -453,12 +459,6 @@ fn allocate_vm(
             if raw == 0 {
                 let dz = UserSwPte::DemandZero { mm_prot }.encode();
                 if space.write_pte(va, dz).is_err() {
-                    // Roll back pages we just marked demand-zero.
-                    let mut undo = start;
-                    while undo < va {
-                        let _ = space.clear_pte(undo);
-                        undo += PAGE_SIZE as u64;
-                    }
                     return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
                 newly_committed += 1;
@@ -1257,7 +1257,10 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let count = (memory_information_length / entry_sz).min(4096);
-            let mut entries = alloc::vec::Vec::with_capacity(count);
+            let mut entries = alloc::vec::Vec::new();
+            if entries.try_reserve_exact(count).is_err() {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
             for i in 0..count {
                 // SAFETY: per the contract; `capture::read` probes user pointers.
                 let e = match unsafe {
@@ -1269,13 +1272,16 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
                 entries.push(e);
             }
             let arch_pt = arch::pt_arch();
-            for e in &mut entries {
-                let pva = page_down(e.va);
-                if pva < USER_PROBE_VA {
-                    let pte = space.read_pte(pva);
-                    e.attrs = u64::from(arch_pt.present(pte));
-                } else {
-                    e.attrs = 0;
+            {
+                let _guard = space.read();
+                for e in &mut entries {
+                    let pva = page_down(e.va);
+                    if pva < USER_PROBE_VA {
+                        let pte = space.read_pte(pva);
+                        e.attrs = u64::from(arch_pt.present(pte));
+                    } else {
+                        e.attrs = 0;
+                    }
                 }
             }
             for (i, e) in entries.into_iter().enumerate() {
@@ -2558,6 +2564,14 @@ fn resolve_in_space(
             }
         }
         UserSwPte::Transition { pfn, mm_prot } => {
+            let pa = pfn * PAGE_SIZE as u64;
+            let is_shared = matches!(
+                vad.kind,
+                VadKind::Mapped {
+                    share_write: false,
+                    ..
+                }
+            ) && super::view::is_shared_frame(vad, page, pa);
             if !mm_is_guard(mm_prot) {
                 // Soft transition fault (e.g., private page demoted to Transition
                 // during swap-out, or PAGE_NOACCESS): validate access and promote
@@ -2568,16 +2582,23 @@ fn resolve_in_space(
                 {
                     return UserFault::AccessViolation;
                 }
-                let eff_prot = if access == Access::Write && mm_is_cow(mm_prot) {
-                    mm_break_cow(mm_prot)
+                // Never break CoW in place on a shared prototype frame: keep
+                // `cow = true` so the hardware write retry allocates a private copy.
+                let safe_prot = if is_shared {
+                    downgrade_shared_write_prot(vad, page, pa, mm_prot)
                 } else {
                     mm_prot
+                };
+                let eff_prot = if !is_shared && access == Access::Write && mm_is_cow(safe_prot) {
+                    mm_break_cow(safe_prot)
+                } else {
+                    safe_prot
                 };
                 let Some((hw_prot, cow)) = mm_to_user_hw(eff_prot) else {
                     return UserFault::AccessViolation;
                 };
                 let new_entry = valid_user_pte_for_vad(
-                    pfn * PAGE_SIZE as u64,
+                    pa,
                     hw_prot,
                     cow,
                     vad.write_watch && access != Access::Write,
@@ -2591,9 +2612,12 @@ fn resolve_in_space(
                 arch::mapping_sync();
                 return UserFault::Resolved;
             }
-            let base_prot = mm_prot & !MM_PROT_GUARD;
-            let pa = pfn * PAGE_SIZE as u64;
-            let eff_prot = if access == Access::Write && mm_is_cow(base_prot) {
+            let base_prot = if is_shared {
+                downgrade_shared_write_prot(vad, page, pa, mm_prot & !MM_PROT_GUARD)
+            } else {
+                mm_prot & !MM_PROT_GUARD
+            };
+            let eff_prot = if !is_shared && access == Access::Write && mm_is_cow(base_prot) {
                 mm_break_cow(base_prot)
             } else {
                 base_prot

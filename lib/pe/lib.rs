@@ -578,7 +578,8 @@ pub fn security_cookie_rva(image: &[u8], h: &Headers, loaded_base: u64) -> Optio
     }
     let va = u64_at(image, dir.rva as usize + LOAD_CONFIG_COOKIE).ok()?;
     let rva = va.checked_sub(loaded_base)?;
-    (va != 0 && rva + 8 <= u64::from(h.size_of_image)).then_some(rva as u32)
+    let end = rva.checked_add(8)?;
+    (va != 0 && end <= u64::from(h.size_of_image)).then_some(rva as u32)
 }
 
 /// The value MSVC leaves in `__security_cookie` for the loader to replace.

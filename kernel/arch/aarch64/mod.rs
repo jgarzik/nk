@@ -373,6 +373,15 @@ pub fn pt_root() -> u64 {
     ttbr & 0x0000_FFFF_FFFF_F000
 }
 
+/// Mask for the 44-bit VA[55:12] operand of `tlbi vaae1is`, clearing upper
+/// sign-extension bits so bits `[47:44]` (`FEAT_TTL`) and `[51:48]` (`RES0`)
+/// stay zero for high-half kernel virtual addresses.
+const TLBI_VA_MASK: u64 = 0x0000_0FFF_FFFF_FFFF;
+
+/// Above this many pages, broadcast a full EL1/EL0 TLB invalidation instead of
+/// looping per-page `tlbi vaae1is`.
+const FULL_TLB_FLUSH_THRESHOLD: usize = 32;
+
 /// Drop any cached translation for the page at `va`, on every processor:
 /// the instruction broadcasts. The table entry the caller just wrote is
 /// made visible to the walkers first (`dsb ishst`): a walk after the
@@ -386,7 +395,7 @@ pub fn flush_tlb_page(va: u64) {
             "tlbi vaae1is, {}",
             "dsb ish",
             "isb",
-            in(reg) va >> 12,
+            in(reg) (va >> 12) & TLBI_VA_MASK,
             options(nostack)
         );
     }
@@ -395,11 +404,28 @@ pub fn flush_tlb_page(va: u64) {
 /// Drop any cached translation for the `pages` pages at `va`, on every
 /// processor: the instructions broadcast, and one barrier ends them all.
 pub fn flush_tlb_range(va: u64, pages: usize) {
+    if pages == 0 {
+        return;
+    }
+    if pages > FULL_TLB_FLUSH_THRESHOLD {
+        // SAFETY: broadcast full EL1/EL0 TLB invalidation with barriers.
+        unsafe {
+            core::arch::asm!(
+                "dsb ishst",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                options(nostack)
+            );
+        }
+        return;
+    }
     // SAFETY: as in `flush_tlb_page`.
     unsafe {
         core::arch::asm!("dsb ishst", options(nostack));
         for page in 0..pages as u64 {
-            core::arch::asm!("tlbi vaae1is, {}", in(reg) (va >> 12) + page, options(nostack));
+            let operand = ((va >> 12).wrapping_add(page)) & TLBI_VA_MASK;
+            core::arch::asm!("tlbi vaae1is, {}", in(reg) operand, options(nostack));
         }
         core::arch::asm!("dsb ish", "isb", options(nostack));
     }

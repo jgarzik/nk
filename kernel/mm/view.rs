@@ -69,7 +69,7 @@ pub(super) struct PagefileBacking {
 
 impl Drop for PagefileBacking {
     fn drop(&mut self) {
-        let mut frames = self.frames.lock();
+        let frames = self.frames.get_mut();
         for &pa in frames.values() {
             if pa != 0 {
                 free_frames(pa, 1);
@@ -326,15 +326,29 @@ fn parse_image_backing(
         }
     }
 
-    // Copy out `.reloc` directory bytes if present.
+    // Copy out `.reloc` directory bytes if present and within `image_size`.
     let reloc_dir = h.dir(DIR_BASERELOC);
     let mut relocs = Vec::new();
     if reloc_dir.rva != 0 && reloc_dir.size != 0 {
-        let mut buf = vec![0u8; reloc_dir.size as usize];
+        let reloc_end = u64::from(reloc_dir.rva).checked_add(u64::from(reloc_dir.size));
+        if reloc_end.is_none_or(|end| end > image_size) {
+            return Err(STATUS_INVALID_IMAGE_FORMAT);
+        }
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(reloc_dir.size as usize).is_err() {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        buf.resize(reloc_dir.size as usize, 0);
         if read_unrelocated_raw(&pages, &file_data, reloc_dir.rva, &mut buf) {
             relocs = buf;
         }
     }
+
+    let mut proto_vec = Vec::new();
+    if proto_vec.try_reserve_exact(npages).is_err() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    proto_vec.resize(npages, 0u64);
 
     let info = build_image_info(&h, file_data.len() as u32);
     Ok(Arc::new(ImageBacking {
@@ -346,7 +360,7 @@ fn parse_image_backing(
         file_data,
         relocs,
         pages,
-        proto_frames: PushLock::new(vec![0u64; npages]),
+        proto_frames: PushLock::new(proto_vec),
     }))
 }
 

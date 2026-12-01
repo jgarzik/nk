@@ -204,6 +204,32 @@ fn read_leaf_raw(root: u64, va: u64) -> u64 {
 }
 
 /// Walk the 4-level page table rooted at `root`, allocating missing user
+/// intermediate tables (with `U/S = 1`) for `va` without modifying the leaf PTE.
+fn ensure_leaf_table(root: u64, va: u64) -> Result<(), MapError> {
+    let arch_pt = arch::pt_arch();
+    let mut tables = UserTables;
+    let mut table = root;
+    for level in (1..=3).rev() {
+        let idx = ((va >> (12 + 9 * level)) & 0x1FF) as usize;
+        let cur = tables.read(table, idx);
+        if !arch_pt.present(cur) {
+            let child = tables.alloc_table().ok_or(MapError::NoMemory)?;
+            tables.write(table, idx, arch_pt.table_for(child, true));
+            table = child;
+        } else if arch_pt.is_leaf(cur, level) {
+            return Err(MapError::AlreadyMapped);
+        } else {
+            let user_bit = arch_pt.user_table_bit();
+            if user_bit != 0 && (cur & user_bit) == 0 {
+                tables.write(table, idx, cur | user_bit);
+            }
+            table = arch_pt.addr(cur);
+        }
+    }
+    Ok(())
+}
+
+/// Walk the 4-level page table rooted at `root`, allocating missing user
 /// intermediate tables (with `U/S = 1`), and write raw `entry` at leaf `va`.
 fn write_leaf_raw(root: u64, va: u64, entry: u64) -> Result<(), MapError> {
     let arch_pt = arch::pt_arch();
@@ -314,6 +340,13 @@ impl AddressSpace {
     pub fn read_pte(&self, va: u64) -> u64 {
         debug_assert!(va >> 63 == 0);
         read_leaf_raw(self.root, va)
+    }
+
+    /// Ensure all intermediate user page tables exist for low-half `va` while
+    /// holding the lock, without modifying the leaf PTE.
+    pub fn ensure_pt(&self, va: u64) -> Result<(), MapError> {
+        debug_assert!(va >> 63 == 0);
+        ensure_leaf_table(self.root, va)
     }
 
     /// Write raw leaf PTE `entry` for low-half `va` while holding the lock.

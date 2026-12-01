@@ -367,9 +367,16 @@ pub fn flush_tlb_page(va: u64) {
     crate::ke::ipi::call_all(flush_local, va as usize);
 }
 
+/// Above this many pages, a full TLB shootdown is faster than looping `invlpg`
+/// (and avoids multi-second IPI stalls on sparse multi-VAD trim ranges).
+const FULL_TLB_FLUSH_THRESHOLD: usize = 32;
+
 /// Drop any cached translation for the `pages` pages at `va`, on every
 /// processor, with one request to each.
 pub fn flush_tlb_range(va: u64, pages: usize) {
+    if pages == 0 {
+        return;
+    }
     let range = [va, pages as u64];
     crate::ke::ipi::call_all(flush_range_local, (&raw const range).addr());
 }
@@ -378,8 +385,44 @@ fn flush_range_local(range: usize) {
     // SAFETY: the caller's pair lives until every processor has
     // answered (`ipi::call` waits).
     let [va, pages] = unsafe { (range as *const [u64; 2]).read() };
+    if pages as usize > FULL_TLB_FLUSH_THRESHOLD {
+        // Low-half user addresses have `PTE.G` clear, so a CR3 reload flushes
+        // them all in one shot. High-half kernel addresses have `PTE.G` set
+        // (with `CR4.PGE`), so toggling `CR4.PGE` flushes global entries too.
+        if va < 0x8000_0000_0000_0000
+            && va
+                .checked_add(pages.saturating_mul(4096))
+                .is_some_and(|end| end <= 0x8000_0000_0000_0000)
+        {
+            // SAFETY: reloading the current CR3 only discards non-global TLBs.
+            unsafe {
+                core::arch::asm!(
+                    "mov {tmp}, cr3",
+                    "mov cr3, {tmp}",
+                    tmp = out(reg) _,
+                    options(nostack)
+                );
+            }
+        } else {
+            // SAFETY: toggling CR4.PGE (bit 7) off and back on inside the IPI
+            // handler (interrupts masked) discards all global and non-global TLBs.
+            unsafe {
+                core::arch::asm!(
+                    "mov {cr4}, cr4",
+                    "mov {cleared}, {cr4}",
+                    "and {cleared}, ~0x80",
+                    "mov cr4, {cleared}",
+                    "mov cr4, {cr4}",
+                    cr4 = out(reg) _,
+                    cleared = out(reg) _,
+                    options(nostack)
+                );
+            }
+        }
+        return;
+    }
     for page in 0..pages {
-        flush_local((va + page * 4096) as usize);
+        flush_local(va.wrapping_add(page.wrapping_mul(4096)) as usize);
     }
 }
 

@@ -4,7 +4,10 @@
 //! a mapping.
 //!
 //! Memory is reached through traits, so the same code runs in the loader,
-//! in the kernel and in host unit tests against fake memory. No `unsafe`.
+//! in the kernel and in host unit tests against fake memory. Every module
+//! except `heap` is safe Rust; `heap::Arena` accesses block headers and guard
+//! bytes through raw pointers so live allocations never alias a Rust slice
+//! over the whole arena (`doc/UNSAFE.md`).
 
 #![cfg_attr(not(test), no_std)]
 
