@@ -9,10 +9,13 @@ prints. With no boot log yet, every import is "missing". The names drivers
 looked up at run time (`MmGetSystemRoutineAddress`) and did not find come
 from the same boot, as `NK-LOOKUP <name> absent` lines.
 
-Usage: ledger.py [--check | --missing <binary>... | --priority]
+Usage: ledger.py [--check] [--arch x86_64|aarch64]
+       ledger.py --missing <binary>...
+       ledger.py --priority
   default     rewrite ledger/<arch>.json
   --check     fail if a committed ledger differs from what would be generated
               (fixtures that are not downloaded make the check a visible SKIP)
+  --arch      limit generation or --check to one architecture (x86_64 or aarch64)
   --missing   print, by area, the kernel names the named corpus binaries
               import that the last x86-64 boot did not export as implemented,
               and the other modules they import from
@@ -514,16 +517,48 @@ def print_priority():
     return 0
 
 
+VALID_ARCHES = ("x86_64", "aarch64")
+
+
+def parse_arches(argv):
+    """Return the tuple of architectures selected by `--arch` in `argv`."""
+    selected = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--arch":
+            if i + 1 >= len(argv):
+                raise ValueError("--arch requires an argument")
+            val = argv[i + 1]
+            i += 2
+        elif arg.startswith("--arch="):
+            val = arg.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+            continue
+        if val not in VALID_ARCHES:
+            raise ValueError(f"unknown architecture: {val}")
+        if val not in selected:
+            selected.append(val)
+    return tuple(selected) if selected else VALID_ARCHES
+
+
 def main():
     if sys.argv[1:2] == ["--missing"] and len(sys.argv) > 2:
         return print_missing(sys.argv[2:])
     if sys.argv[1:2] == ["--priority"]:
         return print_priority()
     check = "--check" in sys.argv
+    try:
+        arches = parse_arches(sys.argv[1:])
+    except ValueError as err:
+        print(f"ledger: {err}", file=sys.stderr)
+        return 2
     manifest = tomllib.loads((ROOT / "fixtures" / "manifest.toml").read_text())["fixture"]
     # Only driver images have import tables.
     # Tables and symbol files are not images: they import nothing.
-    manifest = [fx for fx in manifest if "kind" not in fx]
+    manifest = [fx for fx in manifest if "kind" not in fx and fx["arch"] in arches]
     absent = [fx["file"] for fx in manifest if not (CACHE / fx["file"]).exists()]
     if absent:
         if os.environ.get("NK_REQUIRE_FIXTURES") == "1":
@@ -533,12 +568,19 @@ def main():
         return 0 if check else 1
     subprocess.run(["cargo", "build", "-q", "-p", "peinfo"], check=True, cwd=ROOT)
     rc = 0
-    for arch in ("x86_64", "aarch64"):
-        text = json.dumps(build(arch, [f for f in manifest if f["arch"] == arch]), indent=1) + "\n"
+    for arch in arches:
+        data = build(arch, [f for f in manifest if f["arch"] == arch])
+        text = json.dumps(data, indent=1) + "\n"
         path = ROOT / "ledger" / f"{arch}.json"
         if not check:
             path.write_text(text)
             print(f"wrote {path.relative_to(ROOT)}")
+        elif not data["export_states_from_boot_log"]:
+            print(
+                f"ledger: no boot log for {arch} "
+                f"(target/qemu/exports-{arch}.txt missing; run boot test first)"
+            )
+            rc = 1
         elif not path.exists() or path.read_text() != text:
             print(f"ledger: {path.relative_to(ROOT)} is stale (run: make ledger)")
             rc = 1

@@ -7,7 +7,7 @@ CARGO ?= cargo
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 DIST := target/dist
 
-.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test test-arm clippy clippy-arm fmt fmt-check fixtures fixtures-arm ledger ledger-check unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
+.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test test-arm clippy clippy-arm fmt fmt-check fixtures fixtures-arm ledger ledger-check ledger-check-x86 ledger-check-arm unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
 
 help:
 	@echo "NK make targets:"
@@ -145,6 +145,12 @@ ledger: fixtures
 
 ledger-check: fixtures
 	@tools/ledger.py --check
+
+ledger-check-x86: fixtures
+	@tools/ledger.py --check --arch x86_64
+
+ledger-check-arm: fixtures-arm
+	@tools/ledger.py --check --arch aarch64
 
 # The code of the kernel image that has no unwind entry is prebuilt
 # library code, a leaf, or a symbol listed in tools/unwind/.

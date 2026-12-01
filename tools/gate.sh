@@ -16,9 +16,9 @@ set -u
 cd "$(dirname "$0")/.."
 case "${1:-}" in
 fast)  steps="fmt-check clippy fixtures test,boot-fast unwind-check" ok=GATE-FAST-OK ;;
-batch) steps="fmt-check clippy clippy-arm fixtures ledger-check test,boot-gate unwind-check" ok=GATE-OK ;;
-arm)   steps="clippy-arm fixtures-arm test-arm,boot-arm unwind-check-arm" ok=GATE-ARM-OK ;;
-full)  steps="fmt-check clippy clippy-arm fixtures ledger-check test,boot-full unwind-check unwind-check-arm" ok=GATE-FULL-OK ;;
+batch) steps="fmt-check clippy clippy-arm fixtures test,boot-gate ledger-check-x86 unwind-check" ok=GATE-OK ;;
+arm)   steps="clippy-arm fixtures-arm test-arm,boot-arm ledger-check-arm unwind-check-arm" ok=GATE-ARM-OK ;;
+full)  steps="fmt-check clippy clippy-arm fixtures test,boot-full ledger-check unwind-check unwind-check-arm" ok=GATE-FULL-OK ;;
 *)     echo "usage: $0 fast|batch|arm|full" >&2; exit 2 ;;
 esac
 out=target/gate
@@ -63,7 +63,7 @@ if { [ "$1" = batch ] || [ "$1" = full ]; } && [ -z "$(git status --porcelain)" 
 fi
 grep -h '^tier gate' "$out"/boot-*.out
 if grep -qh '^DEGRADED:' "$out"/boot-*.out 2>/dev/null \
-    || grep -qh '^ledger: SKIP' "$out"/ledger-check.out 2>/dev/null; then
+    || grep -qh '^ledger: SKIP' "$out"/ledger-check*.out 2>/dev/null; then
     grep -h '^DEGRADED:' "$out"/boot-*.out 2>/dev/null || true
     ok=GATE-DEGRADED
 fi
