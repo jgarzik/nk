@@ -7,7 +7,7 @@ CARGO ?= cargo
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 DIST := target/dist
 
-.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test clippy clippy-arm fmt fmt-check fixtures ledger ledger-check unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
+.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test clippy clippy-arm fmt fmt-check fixtures fixtures-arm ledger ledger-check unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
 
 help:
 	@echo "NK make targets:"
@@ -130,6 +130,9 @@ fmt-check:
 # Offline is not a failure (status 2); wrong bytes are (status 1).
 fixtures:
 	@tools/fetch_fixtures.py; rc=$$?; [ $$rc -ne 1 ]
+
+fixtures-arm:
+	@tools/fetch_fixtures.py --arch aarch64; rc=$$?; [ $$rc -ne 1 ]
 
 ledger: fixtures
 	@tools/ledger.py

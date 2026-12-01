@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 case "${1:-}" in
 fast)  steps="fmt-check clippy fixtures test,boot-fast unwind-check" ok=GATE-FAST-OK ;;
 batch) steps="fmt-check clippy clippy-arm fixtures test,boot-gate unwind-check" ok=GATE-OK ;;
-arm)   steps="clippy-arm fixtures test,boot-arm unwind-check-arm" ok=GATE-ARM-OK ;;
+arm)   steps="clippy-arm fixtures-arm test,boot-arm unwind-check-arm" ok=GATE-ARM-OK ;;
 full)  steps="fmt-check clippy clippy-arm fixtures test,boot-full unwind-check unwind-check-arm" ok=GATE-FULL-OK ;;
 *)     echo "usage: $0 fast|batch|arm|full" >&2; exit 2 ;;
 esac
