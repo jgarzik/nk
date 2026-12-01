@@ -1661,6 +1661,35 @@ pub unsafe fn own_record(body: *mut u8) -> *mut u8 {
     unsafe { block(body) }
 }
 
+/// Safely return the `own_front` record of an unnamed object `body` iff `body`
+/// is an OB-allocated pool object of type `expected`. Returns `None` if `body`
+/// is null, not in the kernel pool (e.g. a driver's stack-allocated dummy
+/// `FILE_OBJECT`), or has a different object type.
+///
+/// # Safety
+/// `body` is null or a readable pointer to a struct.
+pub unsafe fn own_record_if_type(body: *mut u8, expected: &'static ObjectType) -> Option<*mut u8> {
+    if body.is_null() {
+        return None;
+    }
+    let own = expected.own_front();
+    if own == 0 {
+        return None;
+    }
+    let candidate = body.wrapping_sub(OBJECT_BODY + own);
+    let (block_size, tag) = pool::info(candidate)?;
+    if tag != TAG || block_size < own + OBJECT_BODY {
+        return None;
+    }
+    // SAFETY: `candidate` is verified to be a live `TAG` OB pool block with
+    // `OBJECT_HEADER` at `candidate + own`; check the type matches `expected`.
+    let ty = unsafe { type_of(body) };
+    if !core::ptr::eq(ty, expected) {
+        return None;
+    }
+    Some(candidate)
+}
+
 /// Allocate a zeroed object of `size` bytes and type `ty`, with one
 /// reference: the caller's.
 pub fn create(ty: &'static ObjectType, size: usize) -> Option<*mut u8> {
@@ -1775,16 +1804,18 @@ pub unsafe fn permanent(body: *mut u8) -> bool {
     }
 }
 
-/// Map from exclusive object body pointer to owning process ID (`OBJ_EXCLUSIVE`).
+/// Map from exclusive object body pointer to owning process creation sequence
+/// number (`OBJ_EXCLUSIVE`, OB-5: immune to PID reuse).
 /// Stored as `Option<BTreeMap<..>>` so the root node is released when empty.
 static EXCLUSIVE_OWNERS: crate::ke::SpinLock<Option<alloc::collections::BTreeMap<usize, u64>>> =
     crate::ke::SpinLock::new(crate::ke::spinlock::Rank::ObjectTypes, None);
 
-/// Mark an object exclusive (`OBJ_EXCLUSIVE`) to `owner_pid`.
+/// Mark an object exclusive (`OBJ_EXCLUSIVE`) to `owner_seq` (from
+/// `ps::process::current_process_seq`). Call before namespace insertion.
 ///
 /// # Safety
 /// `body` is a live object from [`create`].
-pub unsafe fn set_exclusive(body: *mut u8, owner_pid: u64) {
+pub unsafe fn set_exclusive(body: *mut u8, owner_seq: u64) {
     // SAFETY: per the contract; atomic RMW avoids racing with `set_permanent`.
     unsafe {
         AtomicU8::from_ptr(&raw mut (*header(body)).Flags)
@@ -1793,11 +1824,11 @@ pub unsafe fn set_exclusive(body: *mut u8, owner_pid: u64) {
     EXCLUSIVE_OWNERS
         .lock()
         .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(body as usize, owner_pid);
+        .insert(body as usize, owner_seq);
 }
 
 /// Enforce `OBJ_EXCLUSIVE`: if `body` is exclusive and `mode` is user mode,
-/// require the calling process to match the creating process.
+/// require the calling process to match the creating process's sequence number.
 ///
 /// # Safety
 /// `body` is a live object from [`create`].
@@ -1814,7 +1845,7 @@ pub unsafe fn check_exclusive(body: *mut u8, mode: i8) -> Result<(), NTSTATUS> {
     if !is_excl {
         return Ok(());
     }
-    let caller = crate::ps::process::PsGetCurrentProcessId().addr() as u64;
+    let caller = crate::ps::process::current_process_seq();
     let owner = EXCLUSIVE_OWNERS
         .lock()
         .as_ref()
@@ -1890,8 +1921,14 @@ pub unsafe extern "C" fn ObGetObjectType(object: *mut c_void) -> *const OBJECT_T
 /// holds a reference, or which it found under a lock that keeps it
 /// alive.
 pub unsafe fn reference(body: *mut u8) -> i64 {
-    // SAFETY: per the contract.
-    unsafe { pointer_count(body) }.fetch_add(1, Ordering::AcqRel) + 1
+    // SAFETY: per the contract. Check 0->1 resurrection and i64 overflow (OB-10).
+    let prev = unsafe { pointer_count(body) }.fetch_add(1, Ordering::AcqRel);
+    if prev <= 0 || prev >= i64::MAX - 1 {
+        crate::kd::bugcheck(format_args!(
+            "0x00000018 REFERENCE_BY_POINTER: invalid PointerCount {prev} on reference (body={body:#p})"
+        ));
+    }
+    prev + 1
 }
 
 /// Atomically take a reference if `PointerCount > 0`, returning `true` on
@@ -2219,6 +2256,11 @@ fn next_to_free(body: *mut u8) -> *mut *mut u8 {
         .cast()
 }
 
+/// Whether `DEFERRED_WORK` is currently queued (prevents double-queueing while
+/// allowing a worker to re-queue immediately after popping one item so a
+/// blocking delete never stalls subsequent deferred objects, OB-8).
+static DEFERRED_QUEUED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Leave an object's deletion to a worker thread, which runs at
 /// `PASSIVE_LEVEL`. Windows does this for an object whose last
 /// reference goes where its delete procedure cannot run.
@@ -2232,31 +2274,51 @@ unsafe fn defer(body: *mut u8) {
         // SAFETY: per the contract: the header is this function's alone
         // until the object is on the list.
         unsafe { next_to_free(body).write(head) };
-        match DEFERRED.compare_exchange_weak(head, body, Ordering::AcqRel, Ordering::Acquire) {
+        match DEFERRED.compare_exchange_weak(head, body, Ordering::SeqCst, Ordering::Acquire) {
             Ok(_) => break,
             Err(now) => head = now,
         }
     }
-    if head.is_null() {
-        // SAFETY: the item is on no queue: see `DeferredWork`.
+    if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+        // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`, so the static work
+        // item is not currently on any queue.
         unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
     }
 }
 
-/// The work routine: delete every object left for a worker thread.
+/// Pop one deferred object from `DEFERRED`, re-queue `DEFERRED_WORK` if more
+/// objects remain so other critical workers can process them concurrently
+/// (OB-8), and delete the popped object.
 ///
 /// # Safety
 /// Called as a work routine.
 unsafe extern "C" fn delete_deferred(_: *mut c_void) {
-    let mut body = DEFERRED.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    while !body.is_null() {
-        // SAFETY: `defer` put the object there, unreferenced, and wrote
-        // the link, which is read before the object is freed.
-        unsafe {
-            let next = next_to_free(body).read();
-            delete(body);
-            body = next;
+    // Pop a single item from the lock-free stack.
+    let body = loop {
+        let head = DEFERRED.load(Ordering::SeqCst);
+        if head.is_null() {
+            break core::ptr::null_mut();
         }
+        // SAFETY: `head` is a deferred unreferenced object; we read its link
+        // while still owning the pop attempt (re-verified by CAS).
+        let next = unsafe { next_to_free(head).read() };
+        if DEFERRED
+            .compare_exchange_weak(head, next, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+        {
+            break head;
+        }
+    };
+    // `ex::work` already unlinked `DEFERRED_WORK` before invoking us; mark it
+    // available and re-queue immediately if more deferred objects remain.
+    DEFERRED_QUEUED.store(false, Ordering::SeqCst);
+    if !DEFERRED.load(Ordering::SeqCst).is_null() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+        // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
+        unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+    }
+    if !body.is_null() {
+        // SAFETY: `body` was popped exclusively by this worker and has no refs.
+        unsafe { delete(body) };
     }
 }
 

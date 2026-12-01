@@ -304,6 +304,15 @@ unsafe fn submit(file: *mut FILE_OBJECT, irp: *mut IRP) -> Result<IoResult, IoEr
 /// # Safety
 /// `file` must be an open file object.
 pub unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
+    // IO-1: Honor `DeviceObjectHint` recorded in `NkFileExt` so creates and
+    // subsequent requests route directly to the hinted device (bypassing
+    // filters attached above it).
+    if let Some(ext) = ext(file) {
+        let hint = ext.device_hint.load(core::sync::atomic::Ordering::Acquire);
+        if !hint.is_null() {
+            return hint;
+        }
+    }
     // SAFETY: per the contract: an open file holds its device, and the
     // block of a mounted volume it holds a reference to.
     unsafe {
@@ -566,29 +575,89 @@ pub fn open(request: &OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
     open_as(request, &name, &Extra::default()).map(|(handle, result)| (handle, result.information))
 }
 
-/// Per-`FILE_OBJECT` device object hint recorded by
-/// `IoCreateFileEx` / `IoCreateFileSpecifyDeviceObjectHint` /
-/// `IoCopyDeviceObjectHint`, keyed by `FILE_OBJECT` address.
-static DEVICE_OBJECT_HINTS: ke::SpinLock<alloc::collections::BTreeMap<usize, usize>> =
-    ke::SpinLock::new(ke::Rank::IoDeviceHints, alloc::collections::BTreeMap::new());
+/// Magic tag verifying an `NkFileExt` prefix was initialized by [`alloc_file_object`].
+const NK_FILE_EXT_MAGIC: u64 = u64::from_le_bytes(*b"NKFEXT01");
 
-/// Per-`FILE_OBJECT` KTM transaction parameter block recorded from
-/// `IO_DRIVER_CREATE_CONTEXT.TxnParameters` and queried by
-/// `IoGetTransactionParameterBlock`, keyed by `FILE_OBJECT` address.
-static TXN_PARAMETERS: ke::SpinLock<alloc::collections::BTreeMap<usize, usize>> = ke::SpinLock::new(
-    ke::Rank::IoTxnParameters,
-    alloc::collections::BTreeMap::new(),
-);
+/// NK-private per-`FILE_OBJECT` extension stored in `FILE_TYPE`'s `own_front`
+/// prefix (ARCH-1, OB-2, OB-3, IO-1).
+///
+/// Lives in the same pool block as `FILE_OBJECT`, invisible to drivers, and is
+/// torn down in [`deleted`] **after** `IRP_MJ_CLOSE` completes so filters can
+/// look up/remove contexts and read `TxnParameters` during close, and address
+/// reuse can never inherit stale side-table state.
+#[repr(C)]
+pub struct NkFileExt {
+    magic: u64,
+    /// Counted OB reference to `DeviceObjectHint` (`IoCreateFileEx` /
+    /// `IoCreateFileSpecifyDeviceObjectHint` / `IoCopyDeviceObjectHint`).
+    pub device_hint: core::sync::atomic::AtomicPtr<DEVICE_OBJECT>,
+    /// KTM `TXN_PARAMETER_BLOCK` pointer (`IoGetTransactionParameterBlock`).
+    pub txn_parameters: core::sync::atomic::AtomicUsize,
+    /// Per-file-object filter contexts (`FsRtl{Insert,Lookup,Remove}PerFileObjectContext`).
+    pub contexts: ke::SpinLock<Vec<usize>>,
+    /// Target oplock key extracted from `IRP_MJ_CREATE` ECPs; synchronized by
+    /// `fsrtl::oplock::OPLOCK_LOCK` and torn down in [`deleted`].
+    pub oplock_key: core::cell::UnsafeCell<Option<[u8; 16]>>,
+}
+
+// SAFETY: `device_hint` and `txn_parameters` are atomic, `contexts` is guarded
+// by its `SpinLock`, and `oplock_key` is only accessed under `fsrtl::oplock`'s
+// `OPLOCK_LOCK` or during final `deleted` teardown.
+unsafe impl Sync for NkFileExt {}
+
+/// Pool-aligned prefix size reserved in front of `FILE_OBJECT`'s `OBJECT_HEADER`.
+pub const FILE_EXT_FRONT: usize = size_of::<NkFileExt>().next_multiple_of(16);
+
+impl NkFileExt {
+    fn new() -> Self {
+        Self {
+            magic: NK_FILE_EXT_MAGIC,
+            device_hint: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            txn_parameters: core::sync::atomic::AtomicUsize::new(0),
+            contexts: ke::SpinLock::new(ke::Rank::FsContexts, Vec::new()),
+            oplock_key: core::cell::UnsafeCell::new(None),
+        }
+    }
+}
+
+/// Allocate a `FILE_OBJECT` via the object manager and initialize its
+/// `own_front` [`NkFileExt`] prefix.
+fn alloc_file_object() -> Option<*mut u8> {
+    let body = object::create(&object::FILE_TYPE, size_of::<FILE_OBJECT>())?;
+    // SAFETY: `FILE_TYPE` registered `own_front = FILE_EXT_FRONT`; `body` is a
+    // freshly allocated, exclusively owned `FILE_OBJECT`.
+    unsafe {
+        let ext_ptr = object::own_record(body).cast::<NkFileExt>();
+        ext_ptr.write(NkFileExt::new());
+    }
+    Some(body)
+}
+
+/// Return the [`NkFileExt`] prefix of an NK-allocated `FILE_OBJECT`, or `None`
+/// if `file` is null or not an OB-managed `FILE_OBJECT` (e.g. a driver's
+/// stack-allocated dummy struct).
+pub fn ext(file: *mut FILE_OBJECT) -> Option<&'static NkFileExt> {
+    // SAFETY: `own_record_if_type` verifies via `pool::info` before dereferencing.
+    let ptr =
+        unsafe { object::own_record_if_type(file.cast(), &object::FILE_TYPE)? }.cast::<NkFileExt>();
+    // SAFETY: `ptr` points to the live `NkFileExt` prefix of `file`.
+    let r = unsafe { &*ptr };
+    (r.magic == NK_FILE_EXT_MAGIC).then_some(r)
+}
 
 /// Return the KTM `TXN_PARAMETER_BLOCK` pointer associated with `file`, or null.
 pub fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
-    if file.is_null() {
+    let Some(ext) = ext(file) else {
         return core::ptr::null_mut();
+    };
+    let addr = ext
+        .txn_parameters
+        .load(core::sync::atomic::Ordering::Acquire);
+    if addr == 0 {
+        core::ptr::null_mut()
+    } else {
+        core::ptr::with_exposed_provenance_mut(addr)
     }
-    TXN_PARAMETERS.lock().get(&file.addr()).copied().map_or(
-        core::ptr::null_mut(),
-        core::ptr::with_exposed_provenance_mut,
-    )
 }
 
 /// What `ZwCreateFile` takes beyond an [`OpenRequest`].
@@ -702,9 +771,41 @@ pub fn open_as(
     } else {
         core::ptr::null_mut()
     };
-    let Some(body) = object::create(&object::FILE_TYPE, size_of::<FILE_OBJECT>()) else {
+    // IO-1: Validate `DeviceObjectHint` (when provided) belongs to the target
+    // device stack and take a counted OB reference on it before creating the file.
+    let hint_dev = if extra.device_object_hint != 0 {
+        let hint_ptr =
+            core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(extra.device_object_hint);
+        // SAFETY: `device` is counted and `vpb` (when non-null) is referenced.
+        let stack_base = unsafe {
+            if !vpb.is_null() && !(*vpb).DeviceObject.is_null() {
+                (*vpb).DeviceObject
+            } else {
+                device
+            }
+        };
+        // SAFETY: `stack_base` is live; `reference_in_stack` checks pointer
+        // equality under `DATABASE` before taking a reference.
+        if !unsafe { device::reference_in_stack(stack_base, hint_ptr) } {
+            // SAFETY: release references taken above.
+            unsafe {
+                if !vpb.is_null() {
+                    super::mount::release(vpb);
+                }
+                device::dereference(device);
+            }
+            return Err(STATUS_INVALID_DEVICE_OBJECT_PARAMETER);
+        }
+        hint_ptr
+    } else {
+        core::ptr::null_mut()
+    };
+    let Some(body) = alloc_file_object() else {
         // SAFETY: the count and the block's reference taken above.
         unsafe {
+            if !hint_dev.is_null() {
+                object::dereference(hint_dev.cast());
+            }
             if !vpb.is_null() {
                 super::mount::release(vpb);
             }
@@ -786,15 +887,17 @@ pub fn open_as(
         // generic rights mapped to the file rights they stand for.
         se::token::SeCreateAccessState(state, aux, desired, &FILE_GENERIC_MAPPING);
         let named = set_name(file, &target.remainder);
-        if extra.device_object_hint != 0 {
-            DEVICE_OBJECT_HINTS
-                .lock()
-                .insert(file.addr(), extra.device_object_hint);
-        }
-        if extra.txn_parameters != 0 {
-            TXN_PARAMETERS
-                .lock()
-                .insert(file.addr(), extra.txn_parameters);
+        if let Some(file_ext) = ext(file) {
+            if !hint_dev.is_null() {
+                file_ext
+                    .device_hint
+                    .store(hint_dev, core::sync::atomic::Ordering::Release);
+            }
+            if extra.txn_parameters != 0 {
+                file_ext
+                    .txn_parameters
+                    .store(extra.txn_parameters, core::sync::atomic::Ordering::Release);
+            }
         }
         let result = if named {
             self::request(file, major, parameters).and_then(|irp| {
@@ -949,12 +1052,11 @@ pub unsafe extern "C" fn handle_closed(
 /// # Safety
 /// `object` is a file object nothing refers to any more.
 pub unsafe extern "C" fn deleted(object: *mut c_void) {
-    crate::fsrtl::context::file_object_deleted(object.addr());
-    DEVICE_OBJECT_HINTS.lock().remove(&object.addr());
-    TXN_PARAMETERS.lock().remove(&object.addr());
     let file = object.cast::<FILE_OBJECT>();
     // SAFETY: per the contract; the name's block is the I/O manager's
     // own, or one a file system put in its place from the pool.
+    // OB-3: Keep `NkFileExt` (device hint, txn parameters, per-file contexts,
+    // oplock key) intact until AFTER `IRP_MJ_CLEANUP` / `IRP_MJ_CLOSE` complete.
     unsafe {
         let device = (*file).DeviceObject;
         if !device.is_null() {
@@ -973,6 +1075,19 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
                 super::mount::release(vpb);
             }
             device::dereference(device);
+        }
+        // Tear down `NkFileExt` now that the driver's final `IRP_MJ_CLOSE`
+        // callback has returned (ARCH-1, OB-2, OB-3).
+        let ext_ptr = object::own_record(object.cast()).cast::<NkFileExt>();
+        if (*ext_ptr).magic == NK_FILE_EXT_MAGIC {
+            let hint = (*ext_ptr)
+                .device_hint
+                .swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);
+            if !hint.is_null() {
+                object::dereference(hint.cast());
+            }
+            (*ext_ptr).magic = 0;
+            core::ptr::drop_in_place(ext_ptr);
         }
         let comp_ctx = core::sync::atomic::AtomicPtr::from_ptr(&raw mut (*file).CompletionContext)
             .swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel)
@@ -2883,15 +2998,36 @@ pub unsafe extern "C" fn IoCopyDeviceObjectHint(
     source: *mut FILE_OBJECT,
     target: *mut FILE_OBJECT,
 ) -> NTSTATUS {
-    if source.is_null() || target.is_null() {
+    let (Some(src_ext), Some(dst_ext)) = (ext(source), ext(target)) else {
         return STATUS_INVALID_PARAMETER;
-    }
-    let mut hints = DEVICE_OBJECT_HINTS.lock();
-    if hints.contains_key(&target.addr()) {
+    };
+    if !dst_ext
+        .device_hint
+        .load(core::sync::atomic::Ordering::Acquire)
+        .is_null()
+    {
         return STATUS_UNSUCCESSFUL;
     }
-    if let Some(&dev) = hints.get(&source.addr()) {
-        hints.insert(target.addr(), dev);
+    let hint = src_ext
+        .device_hint
+        .load(core::sync::atomic::Ordering::Acquire);
+    if !hint.is_null() {
+        // SAFETY: `source` holds a live reference on `hint`.
+        unsafe { object::reference(hint.cast()) };
+        if dst_ext
+            .device_hint
+            .compare_exchange(
+                core::ptr::null_mut(),
+                hint,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            // SAFETY: lost race to another setter; drop our extra reference.
+            unsafe { object::dereference(hint.cast()) };
+            return STATUS_UNSUCCESSFUL;
+        }
     }
     STATUS_SUCCESS
 }
@@ -3778,7 +3914,7 @@ unsafe fn create_stream_file_object(
         } else {
             (*file).DeviceObject
         };
-        let Some(body) = object::create(&object::FILE_TYPE, size_of::<FILE_OBJECT>()) else {
+        let Some(body) = alloc_file_object() else {
             crate::arch::seh::nk_entry_ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
             unreachable!("ExRaiseStatus returned");
         };

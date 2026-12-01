@@ -56,40 +56,109 @@ struct Slot<T> {
     attributes: Attributes,
 }
 
+/// Sentinel index marking the end of the intrusive FIFO free list.
+const NONE: usize = usize::MAX;
+
+#[derive(Debug)]
+enum Entry<T> {
+    Occupied(Slot<T>),
+    /// Free slot linked into the table's intrusive FIFO free list (`next == NONE` at tail).
+    Free {
+        next: usize,
+    },
+}
+
 /// A handle table's slots, each with its granted access and attributes.
+///
+/// Closed slots are recycled through an intrusive FIFO free list stored inside
+/// `slots` itself (OB-6): recently closed handles are delayed-reused in FIFO
+/// order, `insert`, `close`, and `count` run in O(1), and `close` never allocates.
 #[derive(Debug)]
 pub struct Handles<T> {
-    slots: Vec<Option<Slot<T>>>,
+    slots: Vec<Entry<T>>,
+    free_head: usize,
+    free_tail: usize,
+    open_count: usize,
 }
 
 impl<T> Handles<T> {
     pub const fn new() -> Self {
-        Self { slots: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            free_head: NONE,
+            free_tail: NONE,
+            open_count: 0,
+        }
     }
 
-    /// Open a handle to `object` in the lowest free slot and return its
-    /// index.
+    fn push_free(&mut self, index: usize) {
+        self.slots[index] = Entry::Free { next: NONE };
+        if self.free_tail == NONE {
+            self.free_head = index;
+            self.free_tail = index;
+        } else {
+            self.slots[self.free_tail] = Entry::Free { next: index };
+            self.free_tail = index;
+        }
+    }
+
+    fn unlink_free(&mut self, target: usize) {
+        let mut prev = NONE;
+        let mut cur = self.free_head;
+        while cur != NONE {
+            let next = match self.slots[cur] {
+                Entry::Free { next } => next,
+                Entry::Occupied(_) => break,
+            };
+            if cur == target {
+                if prev == NONE {
+                    self.free_head = next;
+                } else {
+                    self.slots[prev] = Entry::Free { next };
+                }
+                if self.free_tail == target {
+                    self.free_tail = prev;
+                }
+                return;
+            }
+            prev = cur;
+            cur = next;
+        }
+    }
+
+    /// Open a handle to `object` in the oldest free slot (FIFO delayed reuse)
+    /// or a fresh slot and return its index.
     pub fn insert(
         &mut self,
         object: T,
         granted: u32,
         attributes: Attributes,
     ) -> Result<usize, HandleError> {
-        let index = match self.slots.iter().position(Option::is_none) {
-            Some(free) => free,
-            None => {
-                self.slots
-                    .try_reserve(1)
-                    .map_err(|_| HandleError::NoMemory)?;
-                self.slots.push(None);
-                self.slots.len() - 1
+        let index = if self.free_head != NONE {
+            let idx = self.free_head;
+            let next = match self.slots[idx] {
+                Entry::Free { next } => next,
+                Entry::Occupied(_) => NONE,
+            };
+            self.free_head = next;
+            if next == NONE {
+                self.free_tail = NONE;
             }
+            idx
+        } else {
+            self.slots
+                .try_reserve(1)
+                .map_err(|_| HandleError::NoMemory)?;
+            let idx = self.slots.len();
+            self.slots.push(Entry::Free { next: NONE });
+            idx
         };
-        self.slots[index] = Some(Slot {
+        self.slots[index] = Entry::Occupied(Slot {
             object,
             granted,
             attributes,
         });
+        self.open_count += 1;
         Ok(index)
     }
 
@@ -105,30 +174,39 @@ impl<T> Handles<T> {
         attributes: Attributes,
     ) -> Result<(), HandleError> {
         if index < self.slots.len() {
-            if self.slots[index].is_some() {
+            if matches!(self.slots[index], Entry::Occupied(_)) {
                 return Err(HandleError::Invalid);
             }
+            self.unlink_free(index);
         } else {
+            let old_len = self.slots.len();
             let extra = index
                 .checked_add(1)
                 .ok_or(HandleError::NoMemory)?
-                .saturating_sub(self.slots.len());
+                .saturating_sub(old_len);
             self.slots
                 .try_reserve(extra)
                 .map_err(|_| HandleError::NoMemory)?;
-            self.slots.resize_with(index + 1, || None);
+            self.slots
+                .resize_with(index + 1, || Entry::Free { next: NONE });
+            for gap in old_len..index {
+                self.push_free(gap);
+            }
         }
-        self.slots[index] = Some(Slot {
+        self.slots[index] = Entry::Occupied(Slot {
             object,
             granted,
             attributes,
         });
+        self.open_count += 1;
         Ok(())
     }
 
     /// Handle `index`, if it is open.
     pub fn get(&self, index: usize) -> Option<Handle<'_, T>> {
-        let slot = self.slots.get(index)?.as_ref()?;
+        let Entry::Occupied(slot) = self.slots.get(index)? else {
+            return None;
+        };
         Some(Handle {
             object: &slot.object,
             granted: slot.granted,
@@ -153,12 +231,20 @@ impl<T> Handles<T> {
     /// status for user mode, a bug check for a kernel handle) is the
     /// kernel's to decide.
     pub fn close(&mut self, index: usize) -> Result<T, HandleError> {
-        let slot = self.slots.get_mut(index).ok_or(HandleError::Invalid)?;
-        match slot {
-            None => Err(HandleError::Invalid),
-            Some(open) if open.attributes.protect_from_close => Err(HandleError::Protected),
-            Some(_) => slot.take().map(|s| s.object).ok_or(HandleError::Invalid),
+        match self.slots.get(index) {
+            None | Some(Entry::Free { .. }) => return Err(HandleError::Invalid),
+            Some(Entry::Occupied(open)) if open.attributes.protect_from_close => {
+                return Err(HandleError::Protected);
+            }
+            Some(Entry::Occupied(_)) => {}
         }
+        let prev = core::mem::replace(&mut self.slots[index], Entry::Free { next: NONE });
+        let Entry::Occupied(slot) = prev else {
+            return Err(HandleError::Invalid);
+        };
+        self.open_count -= 1;
+        self.push_free(index);
+        Ok(slot.object)
     }
 
     /// Update `index`'s `inherit` and `protect_from_close` attributes.
@@ -167,24 +253,24 @@ impl<T> Handles<T> {
         index: usize,
         attributes: Attributes,
     ) -> Result<(), HandleError> {
-        let slot = self
-            .slots
-            .get_mut(index)
-            .and_then(Option::as_mut)
-            .ok_or(HandleError::Invalid)?;
+        let Some(Entry::Occupied(slot)) = self.slots.get_mut(index) else {
+            return Err(HandleError::Invalid);
+        };
         slot.attributes = attributes;
         Ok(())
     }
 
-    /// Open handles.
+    /// Open handles (O(1)).
     pub fn count(&self) -> usize {
-        self.slots.iter().flatten().count()
+        self.open_count
     }
 
     /// Iterate over every open `(index, Handle)` in slot order.
     pub fn iter(&self) -> impl Iterator<Item = (usize, Handle<'_, T>)> {
-        self.slots.iter().enumerate().filter_map(|(i, slot)| {
-            let slot = slot.as_ref()?;
+        self.slots.iter().enumerate().filter_map(|(i, entry)| {
+            let Entry::Occupied(slot) = entry else {
+                return None;
+            };
             Some((
                 i,
                 Handle {
@@ -200,18 +286,24 @@ impl<T> Handles<T> {
     /// for process handle-table teardown.
     pub fn drain_all(&mut self) -> Vec<T> {
         let mut out = Vec::new();
-        for slot in &mut self.slots {
-            if let Some(open) = slot.take() {
+        self.free_head = NONE;
+        self.free_tail = NONE;
+        let len = self.slots.len();
+        for i in 0..len {
+            let prev = core::mem::replace(&mut self.slots[i], Entry::Free { next: NONE });
+            if let Entry::Occupied(open) = prev {
                 out.push(open.object);
             }
+            self.push_free(i);
         }
+        self.open_count = 0;
         out
     }
 
     /// The memory the table itself occupies, in bytes. It grows with the
     /// most handles ever open at once and is kept.
     pub fn storage(&self) -> usize {
-        self.slots.capacity() * size_of::<Option<Slot<T>>>()
+        self.slots.capacity() * size_of::<Entry<T>>()
     }
 }
 
@@ -237,7 +329,7 @@ mod tests {
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
     #[test]
-    fn handle_slots_are_filled_lowest_first() {
+    fn handle_slots_reuse_in_fifo_order() {
         let mut handles = Handles::new();
         assert_eq!(handles.count(), 0);
         assert_eq!(handles.storage(), 0);
@@ -245,14 +337,16 @@ mod tests {
         assert_eq!(handles.insert('b', WRITE, INHERIT), Ok(1));
         assert_eq!(handles.insert('c', READ | WRITE, PLAIN), Ok(2));
         assert_eq!(handles.count(), 3);
-        // A freed slot in the middle is the next one used.
+        // Closed slots are recycled in FIFO order (delayed reuse, OB-6):
+        // closing 1 then 0 recycles 1 first, then 0, then allocates fresh slot 3.
         assert_eq!(handles.close(1), Ok('b'));
         assert_eq!(handles.close(0), Ok('a'));
         assert_eq!(handles.count(), 1);
-        assert_eq!(handles.insert('d', 0, PLAIN), Ok(0));
-        assert_eq!(handles.insert('e', 0, PLAIN), Ok(1));
+        assert_eq!(handles.insert('d', 0, PLAIN), Ok(1));
+        assert_eq!(handles.insert('e', 0, PLAIN), Ok(0));
         assert_eq!(handles.insert('f', 0, PLAIN), Ok(3));
-        assert_eq!(handles.get(0).map(|h| *h.object), Some('d'));
+        assert_eq!(handles.get(1).map(|h| *h.object), Some('d'));
+        assert_eq!(handles.get(0).map(|h| *h.object), Some('e'));
         assert_eq!(handles.get(2).map(|h| *h.object), Some('c'));
         assert_eq!(handles.count(), 4);
     }

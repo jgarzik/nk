@@ -945,6 +945,7 @@ pub fn create_event(
         start,
         path,
         permanent,
+        false,
         open_if,
         event_type,
         initial_state,
@@ -953,11 +954,14 @@ pub fn create_event(
 }
 
 /// Like [`create_event`], attaching an optional self-relative security
-/// descriptor `sd` before inserting the new event into the namespace.
+/// descriptor `sd` and `OBJ_EXCLUSIVE` owner before inserting the new event
+/// into the namespace (OB-5).
+#[allow(clippy::too_many_arguments)]
 pub fn create_event_with_sd(
     start: Option<*mut u8>,
     path: &[u16],
     permanent: bool,
+    exclusive: bool,
     open_if: bool,
     event_type: u32,
     initial_state: u8,
@@ -972,6 +976,10 @@ pub fn create_event_with_sd(
     // SAFETY: fresh storage of an event's size, initialised before
     // anything else can see it.
     unsafe { crate::ke::wait::KeInitializeEvent(body.cast(), event_type, initial_state) };
+    if exclusive {
+        // SAFETY: `body` is a freshly created event not yet visible in the namespace.
+        unsafe { object::set_exclusive(body, crate::ps::process::current_process_seq()) };
+    }
     if let Some(bytes) = sd {
         // SAFETY: `body` is a freshly created event not yet visible in the
         // namespace; attach its security descriptor before insertion.

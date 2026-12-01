@@ -17,7 +17,6 @@ use crate::ke::{Rank, SpinLock};
 use crate::ob::object;
 use crate::ps::process;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
@@ -164,15 +163,12 @@ struct OplockGlobal {
     /// Live `OplockObject` pointers so IRP cancel routines can safely locate
     /// the owning oplock without dereferencing a freed `OplockObject`.
     objects: Vec<usize>,
-    /// Per-`FILE_OBJECT` target oplock keys extracted from `IRP_MJ_CREATE` ECPs.
-    file_keys: BTreeMap<usize, OplockKey>,
 }
 
 impl OplockGlobal {
     const fn new() -> Self {
         Self {
             objects: Vec::new(),
-            file_keys: BTreeMap::new(),
         }
     }
 }
@@ -454,8 +450,11 @@ unsafe fn resolve_oplock_key(
             {
                 // SAFETY: verified size.
                 let dual = unsafe { ctx.cast::<DualOplockKeyEcpContext>().read_unaligned() };
-                if !file_obj.is_null() && dual.target_key_set != 0 {
-                    g.file_keys.insert(file_obj as usize, dual.target_key);
+                if dual.target_key_set != 0
+                    && let Some(ext) = crate::io::file::ext(file_obj)
+                {
+                    // SAFETY: `OPLOCK_LOCK` is held by caller.
+                    unsafe { *ext.oplock_key.get() = Some(dual.target_key) };
                 }
                 if is_parent && dual.parent_key_set != 0 {
                     return Some(dual.parent_key);
@@ -479,18 +478,19 @@ unsafe fn resolve_oplock_key(
             if st_single == STATUS_SUCCESS && !ctx.is_null() && (ctx_sz as usize) >= 16 {
                 // SAFETY: verified size >= 16.
                 let key = unsafe { ctx.cast::<OplockKey>().read_unaligned() };
-                if !file_obj.is_null() {
-                    g.file_keys.insert(file_obj as usize, key);
+                if let Some(ext) = crate::io::file::ext(file_obj) {
+                    // SAFETY: `OPLOCK_LOCK` is held by caller.
+                    unsafe { *ext.oplock_key.get() = Some(key) };
                 }
                 return Some(key);
             }
         }
     }
-    if !file_obj.is_null() {
-        g.file_keys.get(&(file_obj as usize)).copied()
-    } else {
-        None
-    }
+    let _ = g;
+    crate::io::file::ext(file_obj).and_then(|ext| {
+        // SAFETY: `OPLOCK_LOCK` is held by caller.
+        unsafe { *ext.oplock_key.get() }
+    })
 }
 
 /// Ensure `*oplock` points to an allocated `OplockObject` under `OPLOCK_LOCK`.
@@ -1000,8 +1000,11 @@ unsafe fn check_or_break_impl(
         let mut g = OPLOCK_LOCK.lock();
         // SAFETY: holding `OPLOCK_LOCK`.
         let caller_key = unsafe { resolve_oplock_key(&mut g, irp_ptr, file_obj, is_parent) };
-        if matches!(op, CheckOp::Cleanup) && !file_obj.is_null() {
-            g.file_keys.remove(&(file_obj as usize));
+        if matches!(op, CheckOp::Cleanup)
+            && let Some(ext) = crate::io::file::ext(file_obj)
+        {
+            // SAFETY: holding `OPLOCK_LOCK`.
+            unsafe { *ext.oplock_key.get() = None };
         }
         // SAFETY: holding `OPLOCK_LOCK`.
         let Some(obj) = (unsafe { get_object(oplock) }) else {
@@ -1434,12 +1437,17 @@ pub extern "C" fn FsRtlOplockKeysEqual(fo1: *mut c_void, fo2: *mut c_void) -> u8
     if fo1 == fo2 {
         return 1;
     }
-    let g = OPLOCK_LOCK.lock();
-    match (
-        g.file_keys.get(&(fo1 as usize)),
-        g.file_keys.get(&(fo2 as usize)),
-    ) {
-        (Some(k1), Some(k2)) => u8::from(k1 == k2),
+    let _g = OPLOCK_LOCK.lock();
+    let k1 = crate::io::file::ext(fo1.cast()).and_then(|e| {
+        // SAFETY: `OPLOCK_LOCK` is held.
+        unsafe { *e.oplock_key.get() }
+    });
+    let k2 = crate::io::file::ext(fo2.cast()).and_then(|e| {
+        // SAFETY: `OPLOCK_LOCK` is held.
+        unsafe { *e.oplock_key.get() }
+    });
+    match (k1, k2) {
+        (Some(a), Some(b)) => u8::from(a == b),
         _ => 0,
     }
 }

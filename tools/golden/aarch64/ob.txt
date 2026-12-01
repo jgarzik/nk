@@ -12,6 +12,7 @@ ob.directory-handle ok
 ob.security ok
 ob.security-store ok
 ob.security-store-smp ok
+ob.file-ext ok
 ob.current-thread ok
 ob.handle.open-close-race ok
 ob.signal-wait.full-sem ok

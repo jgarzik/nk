@@ -62,6 +62,7 @@ pub fn register_object_types() {
         close: Some(file::handle_closed),
         delete: Some(file::deleted),
         parse: Some(file::parse_file),
+        own_front: file::FILE_EXT_FRONT,
         ..Default::default()
     });
     object::IO_COMPLETION_TYPE.register_procedures(TypeProcedures {

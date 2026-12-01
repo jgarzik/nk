@@ -218,6 +218,31 @@ unsafe fn destroy(device: *mut DEVICE_OBJECT) {
     }
 }
 
+/// Check whether `hint` lies on the attached device stack starting at `base`,
+/// and if so take an OB reference on `hint` under `DATABASE` (IO-1).
+///
+/// # Safety
+/// `base` is a live `DEVICE_OBJECT`; `hint` is a caller-supplied device pointer
+/// validated solely by pointer equality against live stack members.
+pub unsafe fn reference_in_stack(base: *mut DEVICE_OBJECT, hint: *mut DEVICE_OBJECT) -> bool {
+    if base.is_null() || hint.is_null() {
+        return false;
+    }
+    let _database = DATABASE.lock();
+    let mut cur = base;
+    // SAFETY: walking `AttachedDevice` under `DATABASE` keeps stack members valid.
+    unsafe {
+        while !cur.is_null() {
+            if cur == hint {
+                ob::object::reference(cur.cast());
+                return true;
+            }
+            cur = (*cur).AttachedDevice;
+        }
+    }
+    false
+}
+
 /// Mark `device` and every device attached above it `DOE_REMOVE_PENDING` under
 /// `DATABASE`, rejecting new opens and attachments immediately on surprise
 /// removal.

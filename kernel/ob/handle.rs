@@ -355,6 +355,13 @@ pub unsafe fn open_in(
     } else {
         process
     };
+    let handle_table = if kernel {
+        &TABLE
+    } else {
+        // SAFETY: per the contract.
+        unsafe { process_table(process) }.ok_or(STATUS_INVALID_HANDLE)?
+    };
+    let mut open_called = false;
     if let Some(open_proc) = ty.open_procedure() {
         let mode = if kernel {
             nk_ntabi::io::KERNEL_MODE
@@ -373,26 +380,34 @@ pub unsafe fn open_in(
         if !nt_success(status) {
             return Err(status);
         }
+        open_called = true;
     }
-    let handle_table = if kernel {
-        &TABLE
-    } else {
-        // SAFETY: per the contract.
-        unsafe { process_table(process) }.ok_or(STATUS_INVALID_HANDLE)?
+    let index = {
+        let mut table = handle_table.0.lock();
+        match table.insert(Entry(body), granted, attributes) {
+            Ok(idx) => {
+                // SAFETY: per the contract. The handle gets its reference and its
+                // place in the object's handle count before the table's lock is
+                // released.
+                unsafe {
+                    object::reference(body);
+                    object::handle_count(body).fetch_add(1, Ordering::AcqRel);
+                }
+                idx
+            }
+            Err(err) => {
+                drop(table);
+                // Undo `OpenProcedure` if table insertion failed (OB-7).
+                if open_called && let Some(close_proc) = ty.close_procedure() {
+                    // SAFETY: `body` is referenced by the caller.
+                    let hc = unsafe { object::handle_count(body).load(Ordering::Acquire) } as usize;
+                    // SAFETY: per `OB_CLOSE_METHOD` contract; undo the open above.
+                    unsafe { close_proc(owner.cast(), body.cast(), 0, hc.saturating_add(1)) };
+                }
+                return Err(status(err));
+            }
+        }
     };
-    let mut table = handle_table.0.lock();
-    let index = table
-        .insert(Entry(body), granted, attributes)
-        .map_err(status)?;
-    // SAFETY: per the contract. The handle gets its reference and its
-    // place in the object's handle count before the table's lock is
-    // released, at the end: its number is the lowest free slot's, which
-    // anyone can guess, and a close takes the entry out under the same
-    // lock before it gives either back.
-    unsafe {
-        object::reference(body);
-        object::handle_count(body).fetch_add(1, Ordering::AcqRel);
-    }
     Ok(if kernel {
         kernel_handle(index)
     } else {
@@ -414,8 +429,11 @@ unsafe fn open_in_at(
     attributes: Attributes,
 ) -> Result<u64, NTSTATUS> {
     // SAFETY: per the contract.
+    let handle_table = unsafe { process_table(process) }.ok_or(STATUS_INVALID_HANDLE)?;
+    // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     let mut granted = ty.resolve_access(access);
+    let mut open_called = false;
     if let Some(open_proc) = ty.open_procedure() {
         // SAFETY: per the contract; post-increment handle count per Windows.
         let count = (unsafe { object::handle_count(body).load(Ordering::Acquire) } as u32)
@@ -434,13 +452,19 @@ unsafe fn open_in_at(
         if !nt_success(st) {
             return Err(st);
         }
+        open_called = true;
     }
-    // SAFETY: per the contract.
-    let handle_table = unsafe { process_table(process) }.ok_or(STATUS_INVALID_HANDLE)?;
     let mut table = handle_table.0.lock();
-    table
-        .insert_at(index, Entry(body), granted, attributes)
-        .map_err(status)?;
+    if let Err(err) = table.insert_at(index, Entry(body), granted, attributes) {
+        drop(table);
+        if open_called && let Some(close_proc) = ty.close_procedure() {
+            // SAFETY: `body` is referenced by the caller.
+            let hc = unsafe { object::handle_count(body).load(Ordering::Acquire) } as usize;
+            // SAFETY: undo `OpenProcedure` on insert_at failure (OB-7).
+            unsafe { close_proc(process.cast(), body.cast(), 0, hc.saturating_add(1)) };
+        }
+        return Err(status(err));
+    }
     // SAFETY: per the contract; reference and handle count updated under lock.
     unsafe {
         object::reference(body);
@@ -631,7 +655,7 @@ pub unsafe fn close_in(process: *mut u8, handle: u64, mode: Mode) -> NTSTATUS {
             None
         }
     };
-    if let Some((held, okay_to_close)) = veto_check {
+    let expected_body = if let Some((held, okay_to_close)) = veto_check {
         let prev = match mode {
             Mode::Kernel => nk_ntabi::io::KERNEL_MODE,
             Mode::User => nk_ntabi::io::USER_MODE,
@@ -648,8 +672,21 @@ pub unsafe fn close_in(process: *mut u8, handle: u64, mode: Mode) -> NTSTATUS {
         if allowed == 0 {
             return STATUS_HANDLE_NOT_CLOSABLE;
         }
-    }
-    let closed = handle_table.0.lock().close(index);
+        Some(held.body())
+    } else {
+        None
+    };
+    let closed = {
+        let mut table = handle_table.0.lock();
+        // Re-verify the slot still refers to the same object we checked in
+        // `OkayToCloseProcedure` (OB-7: closes the race with concurrent reuse).
+        if let Some(want) = expected_body
+            && table.get(index).is_none_or(|h| h.object.0 != want)
+        {
+            return STATUS_INVALID_HANDLE;
+        }
+        table.close(index)
+    };
     let body = match closed {
         Ok(Entry(body)) => body,
         Err(HandleError::Protected) if mode == Mode::Kernel => crate::kd::bugcheck(format_args!(

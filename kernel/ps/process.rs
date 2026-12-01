@@ -85,6 +85,23 @@ pub struct Process {
     /// `win32kfull!NtUserNotifyProcessCreate` may pre-populate with a skeleton
     /// `W32PROCESS` before `CALLOUT_PROCESS(initialize = 1)` runs in-process.
     win32_callout_state: core::sync::atomic::AtomicU8,
+    /// Monotonic, never-reused process creation sequence number (used by
+    /// `OBJ_EXCLUSIVE` ownership checks so PID reuse cannot spoof ownership, OB-5).
+    seq: u64,
+}
+
+/// Monotonic generator for `Process::seq` (1 = System process).
+static NEXT_PROCESS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic sequence number of the current thread's owning process (never
+/// reused even if a PID is recycled).
+pub fn current_process_seq() -> u64 {
+    let proc = PsGetCurrentProcess();
+    if proc.is_null() {
+        return 0;
+    }
+    // SAFETY: `PsGetCurrentProcess()` returns a live `Process`.
+    unsafe { (*proc.cast::<Process>()).seq }
 }
 
 /// `PsGetProcessSecurityPort`: return `process`'s security port pointer
@@ -175,6 +192,8 @@ pub fn init(time: u64) -> Result<(), &'static str> {
             .write(arch::kernel_address_space());
         (&raw mut (*process.cast::<Process>()).space).write(None);
         (&raw mut (*process.cast::<Process>()).user).write(None);
+        (&raw mut (*process.cast::<Process>()).seq)
+            .write(NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed));
         // An `EX_FAST_REF`. Its count bits stay zero: NK hands out no
         // references in advance, every one is taken from the object.
         process.add(layout::TOKEN).cast::<*mut u8>().write(token);
@@ -264,6 +283,11 @@ pub unsafe fn create_minimal_unpublished(
 ) -> Result<object::ObRef, NTSTATUS> {
     let process = object::create(&object::PROCESS_TYPE, size_of::<Process>())
         .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+    // SAFETY: fresh `Process` block; assign unique never-reused sequence ID.
+    unsafe {
+        (&raw mut (*process.cast::<Process>()).seq)
+            .write(NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed));
+    }
     let Some(table) = crate::ob::handle::create_table() else {
         // SAFETY: newly created process with no resources attached yet.
         unsafe {

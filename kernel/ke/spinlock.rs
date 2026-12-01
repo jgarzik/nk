@@ -36,10 +36,6 @@ pub enum Rank {
     /// `KQUEUE` attach/rundown serialization (`ke::queue::QUEUE_ATTACH_LOCK`,
     /// precedes `KQUEUE`'s `ObjectLock`).
     QueueAttach = 14,
-    /// Per-`FILE_OBJECT` device object hints (`io::file::DEVICE_OBJECT_HINTS`).
-    IoDeviceHints = 15,
-    /// Per-`FILE_OBJECT` KTM transaction parameter blocks (`io::file::TXN_PARAMETERS`).
-    IoTxnParameters = 16,
     /// Plug and Play inter-device dependencies (`pnp::depend`).
     PnpDependencies = 17,
     /// Plug and Play device interfaces (`pnp::interface`).
@@ -199,8 +195,6 @@ const _: () = {
         Rank::FileSystems,
         Rank::AsyncIrps,
         Rank::QueueAttach,
-        Rank::IoDeviceHints,
-        Rank::IoTxnParameters,
         Rank::PnpDependencies,
         Rank::PnpInterfaces,
         Rank::PnpNotifyRegistrations,

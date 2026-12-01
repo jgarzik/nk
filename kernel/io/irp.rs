@@ -226,10 +226,19 @@ unsafe fn private(irp: *mut IRP) -> Option<*mut Private> {
     // SAFETY: per the contract.
     let size = usize::from(unsafe { (*irp).Size });
     match pool::info(irp.cast()) {
-        Some((block, TAG_IRP)) if block == size + size_of::<Private>() => {
-            // SAFETY: the block is that long, so NK's part follows the
-            // IRP and its locations.
-            Some(unsafe { irp.cast::<u8>().add(size).cast() })
+        Some((block, TAG_IRP)) if block >= size_of::<IRP>() + size_of::<Private>() => {
+            let expected = block - size_of::<Private>();
+            if size != expected {
+                // OB-9: driver mutated `IRP.Size`; report via verifier but still
+                // recover NK's `Private` tail from the trusted pool block size
+                // so held references are never leaked.
+                kd::verify(format_args!(
+                    "IRP {irp:p} Size mismatch ({size} != {expected}); recovering private tail"
+                ));
+            }
+            // SAFETY: the pool block is `block` bytes long, so `Private` sits
+            // at `expected = block - size_of::<Private>()`.
+            Some(unsafe { irp.cast::<u8>().add(expected).cast() })
         }
         _ => None,
     }

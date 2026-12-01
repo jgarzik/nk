@@ -13,6 +13,7 @@ pub const STATUS_ABANDONED_WAIT_0: NTSTATUS = 0x80;
 pub const STATUS_ALERTED: NTSTATUS = 0x101;
 pub const STATUS_TIMEOUT: NTSTATUS = 0x102;
 pub const STATUS_IO_TIMEOUT: NTSTATUS = 0xC000_00B5u32 as i32;
+pub const STATUS_INVALID_DEVICE_OBJECT_PARAMETER: NTSTATUS = 0xC000_0369u32 as i32;
 /// A mirrored volume served the read from its other copy.
 pub const STATUS_FT_READ_FROM_COPY: NTSTATUS = 0x4000_0035;
 /// The medium may have been changed: the volume must be verified.
