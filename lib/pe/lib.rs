@@ -309,13 +309,28 @@ pub struct Pe<'a> {
 
 impl<'a> Pe<'a> {
     pub fn parse(file: &'a [u8]) -> Result<Self, PeError> {
-        let (headers, sections_off, nsections) = read_headers(file)?;
-        let table_end = sections_off + nsections * SECTION_HEADER_SIZE;
-        if table_end > file.len() || headers.size_of_headers as usize > file.len() {
+        Self::parse_header_view(file, file.len() as u64)
+    }
+
+    /// Parse PE32+ headers and section table from a prefix slice `header_bytes`
+    /// of a file whose total on-disk length is `file_len` bytes.
+    ///
+    /// Used by paging-I/O `SEC_IMAGE` creation so large executables/DLLs do
+    /// not need to be buffered whole in kernel non-paged pool.
+    pub fn parse_header_view(header_bytes: &'a [u8], file_len: u64) -> Result<Self, PeError> {
+        let (headers, sections_off, nsections) = read_headers(header_bytes)?;
+        let table_end = sections_off
+            .checked_add(
+                nsections
+                    .checked_mul(SECTION_HEADER_SIZE)
+                    .ok_or(PeError::BadHeader)?,
+            )
+            .ok_or(PeError::BadHeader)?;
+        if table_end > header_bytes.len() || u64::from(headers.size_of_headers) > file_len {
             return Err(PeError::BadHeader);
         }
         let pe = Self {
-            file,
+            file: header_bytes,
             headers,
             sections_off,
             nsections,
@@ -323,7 +338,7 @@ impl<'a> Pe<'a> {
         for s in pe.sections() {
             let mem_end = u64::from(s.rva) + u64::from(s.mem_size());
             let raw_end = u64::from(s.raw_off) + u64::from(s.raw_size);
-            if mem_end > u64::from(headers.size_of_image) || raw_end > file.len() as u64 {
+            if mem_end > u64::from(headers.size_of_image) || raw_end > file_len {
                 return Err(PeError::OutOfBounds);
             }
         }

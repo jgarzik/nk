@@ -850,28 +850,60 @@ impl Engine {
         slot.outcome
     }
 
-    /// Cancel an in-flight message (`NtAlpcCancelMessage`). Removes it from any
-    /// inbox if not yet dequeued, wakes any waiting sender with `Canceled`, and
-    /// returns any unconsumed transferred handle so the caller can dereference it.
+    /// Cancel an in-flight message (`NtAlpcCancelMessage`). Enforces that
+    /// `caller_port` is authorized to cancel `msg_id` (the sender, receiver,
+    /// or a port in the same server group as the receiver). Removes it from
+    /// its inbox if not yet dequeued, wakes any waiting sender with `Canceled`,
+    /// and returns any unconsumed transferred handle so the caller can
+    /// dereference it.
     pub fn cancel_message(
         &mut self,
+        caller_port: PortId,
         msg_id: MessageId,
     ) -> Result<(Wake, Option<HandleTransfer>), AlpcError> {
-        let mut dropped_handle = None;
-        for p in &mut self.ports {
-            if let Some(pos) = p.inbox.iter().position(|m| m.id == msg_id)
-                && let Some(removed) = p.inbox.remove(pos)
-            {
-                p.queued_bytes = p.queued_bytes.saturating_sub(removed.payload.len());
-                dropped_handle = removed.handle;
+        if self.port(caller_port).is_none() {
+            return Err(AlpcError::InvalidPort);
+        }
+        let mut found_in_inbox = false;
+        let mut inbox_loc: Option<(usize, usize)> = None;
+        for (p_idx, p) in self.ports.iter().enumerate() {
+            if let Some(m_pos) = p.inbox.iter().position(|m| m.id == msg_id) {
+                let m = &p.inbox[m_pos];
+                let allowed = m.source_port == caller_port
+                    || p.id == caller_port
+                    || self.same_server_group(caller_port, p.id);
+                if !allowed {
+                    return Err(AlpcError::NotFound);
+                }
+                found_in_inbox = true;
+                inbox_loc = Some((p_idx, m_pos));
                 break;
             }
         }
-        if let Some(slot) = self
+        let pending_idx = self
             .pending
-            .iter_mut()
-            .find(|s| s.id == msg_id && s.outcome.is_none())
+            .iter()
+            .position(|s| s.id == msg_id && s.outcome.is_none());
+        if let Some(s_idx) = pending_idx {
+            let s = &self.pending[s_idx];
+            let allowed = s.waiter_port == caller_port
+                || s.responder_port == caller_port
+                || self.same_server_group(caller_port, s.responder_port);
+            if !allowed {
+                return Err(AlpcError::NotFound);
+            }
+        }
+        let mut dropped_handle = None;
+        if let Some((p_idx, m_pos)) = inbox_loc
+            && let Some(removed) = self.ports[p_idx].inbox.remove(m_pos)
         {
+            self.ports[p_idx].queued_bytes = self.ports[p_idx]
+                .queued_bytes
+                .saturating_sub(removed.payload.len());
+            dropped_handle = removed.handle;
+        }
+        if let Some(s_idx) = pending_idx {
+            let slot = &mut self.pending[s_idx];
             slot.outcome = Some(ReplyOutcome::Canceled);
             return Ok((
                 Wake {
@@ -882,6 +914,7 @@ impl Engine {
                 dropped_handle,
             ));
         }
+        let _ = found_in_inbox;
         Ok((Wake::NONE, dropped_handle))
     }
 
@@ -1191,7 +1224,7 @@ mod tests {
                 0x20,
             )
             .unwrap();
-        let (w, dropped) = eng.cancel_message(m1).unwrap();
+        let (w, dropped) = eng.cancel_message(client, m1).unwrap();
         assert_eq!(w.waiter_token, Some(0x20));
         assert!(dropped.is_none());
         assert_eq!(eng.take_reply(m1), Some(ReplyOutcome::Canceled));
@@ -1364,7 +1397,7 @@ mod tests {
                 0,
             )
             .unwrap();
-        let (_, dropped1) = eng.cancel_message(m1).unwrap();
+        let (_, dropped1) = eng.cancel_message(client, m1).unwrap();
         assert_eq!(dropped1, Some(h1));
 
         let h2 = HandleTransfer {
@@ -1578,7 +1611,7 @@ mod tests {
         let dg = eng.try_receive(conn).unwrap().unwrap();
         assert_eq!(dg.msg_type, LPC_DATAGRAM);
         // Canceling an already-dequeued non-pending message returns Wake::NONE.
-        let (cw, ch) = eng.cancel_message(dg_id).unwrap();
+        let (cw, ch) = eng.cancel_message(client, dg_id).unwrap();
         assert_eq!(cw.waiter_token, None);
         assert!(ch.is_none());
 
@@ -1662,5 +1695,63 @@ mod tests {
         let _ = eng.remove_port(c2);
         let _ = eng.remove_port(s2);
         let _ = eng.remove_port(conn2);
+    }
+
+    #[test]
+    fn cancel_message_enforces_port_ownership() {
+        let mut eng = Engine::new();
+        let conn_a = eng.create_connection_port(0, 256).unwrap();
+        let conn_b = eng.create_connection_port(0, 256).unwrap();
+        let (client_a, m_ca, _) = eng
+            .begin_connect(conn_a, 10, 11, vec![], None, 1, 0, 256)
+            .unwrap();
+        let _ = eng.try_receive(conn_a).unwrap();
+        let (srv_a, _) = eng
+            .accept_connect(conn_a, m_ca, true, 0, vec![], None, 0, 256)
+            .unwrap();
+        let srv_a = srv_a.unwrap();
+        let _ = eng.take_reply(m_ca);
+
+        let (client_b, m_cb, _) = eng
+            .begin_connect(conn_b, 20, 21, vec![], None, 2, 0, 256)
+            .unwrap();
+        let _ = eng.try_receive(conn_b).unwrap();
+        let (srv_b, _) = eng
+            .accept_connect(conn_b, m_cb, true, 0, vec![], None, 0, 256)
+            .unwrap();
+        let _ = srv_b.unwrap();
+        let _ = eng.take_reply(m_cb);
+
+        let (msg_a, _) = eng
+            .send_message(
+                client_a,
+                LPC_REQUEST,
+                0,
+                10,
+                11,
+                0,
+                b"secret".to_vec(),
+                None,
+                None,
+                true,
+                0xA1,
+            )
+            .unwrap();
+
+        // Unrelated ports (client_b, conn_b) must NOT be able to cancel msg_a.
+        assert_eq!(
+            eng.cancel_message(client_b, msg_a),
+            Err(AlpcError::NotFound)
+        );
+        assert_eq!(eng.cancel_message(conn_b, msg_a), Err(AlpcError::NotFound));
+        // Message must still be intact in conn_a's inbox and pending.
+        assert!(eng.has_messages(conn_a));
+        assert!(eng.is_pending_reply(srv_a, msg_a));
+
+        // The server group (srv_a) or sender (client_a) CAN cancel msg_a.
+        let (w, _) = eng.cancel_message(srv_a, msg_a).unwrap();
+        assert_eq!(w.waiter_token, Some(0xA1));
+        assert_eq!(eng.take_reply(msg_a), Some(ReplyOutcome::Canceled));
+        assert!(!eng.has_messages(conn_a));
     }
 }

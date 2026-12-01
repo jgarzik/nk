@@ -2661,7 +2661,7 @@ nk_user_stub_cb_end:
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run(r: &mut Report, _info: &BootInfo) {
-    match x64::run() {
+    match crate::ps::cid::verify_tombstone_rehash().and_then(|()| x64::run()) {
         Ok(()) => r.ok_with(
             "user.stub",
             format_args!("user-mode entry, KUSD RO, TEB, syscall (0..5 args), isolation"),

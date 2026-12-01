@@ -1402,60 +1402,6 @@ pub unsafe fn query_information_object(
     .wait()
 }
 
-/// Read up to `buffer.len()` bytes at byte `offset` directly from a live
-/// `FILE_OBJECT` (kernel mode, synchronous).
-///
-/// # Safety
-/// `file` is a live `FILE_OBJECT`.
-pub unsafe fn read_object_at(
-    file: *mut FILE_OBJECT,
-    offset: i64,
-    buffer: &mut [u8],
-) -> Result<IoResult, IoError> {
-    let buf = Buffer::of(buffer);
-    let len = buf.len;
-    // SAFETY: take a reference consumed by `send_referenced`; `buffer` lives until wait.
-    unsafe {
-        object::reference(file.cast());
-        send_referenced(
-            file,
-            0,
-            IRP_MJ_READ,
-            |_| rw_parameters(len as u32, offset),
-            KERNEL_MODE,
-            |_, irp, _| {
-                let flags = (*(*irp::next_location(irp)).DeviceObject).Flags;
-                if flags & DO_BUFFERED_IO != 0 {
-                    if len != 0 {
-                        let system = irp::alloc_system_buffer(irp, len);
-                        if system.is_null() {
-                            return Err(IoError::NoMemory);
-                        }
-                        (*irp).SystemBuffer = system.cast();
-                        (*irp).Flags =
-                            IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
-                        (*irp).UserBuffer = buf.ptr().cast();
-                        irp::set_requestor_room(irp, len);
-                    }
-                } else if flags & DO_DIRECT_IO != 0 {
-                    if len != 0 {
-                        let described = mdl::IoAllocateMdl(buf.ptr().cast(), len as u32, 0, 0, irp);
-                        if described.is_null() {
-                            return Err(IoError::NoMemory);
-                        }
-                        mdl::probe_and_lock(described, KERNEL_MODE, IO_WRITE_ACCESS)
-                            .map_err(IoError::Refused)?;
-                    }
-                } else {
-                    (*irp).UserBuffer = buf.ptr().cast();
-                }
-                Ok(())
-            },
-        )
-    }?
-    .wait()
-}
-
 /// What a request the I/O manager refused before any driver saw it
 /// comes back as: its status, as a system service returns it. So does
 /// one made through a handle that names no file or was not granted the

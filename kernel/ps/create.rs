@@ -691,15 +691,11 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             }
         } else {
             // SAFETY: `parent_ptr` is live.
-            let parent_job = unsafe { process::PsGetProcessJob(parent_ptr.cast()) };
-            if !parent_job.is_null() {
-                // SAFETY: `parent_job` is live while `parent_ptr` is live.
-                if let Some(jr) = unsafe { ObRef::try_new(parent_job.cast()) } {
-                    // SAFETY: both `jr` and `proc_ref` are live.
-                    let st = unsafe { job::assign_process(jr.body(), proc_ref.body()) };
-                    if !nt_success(st) {
-                        return Err(st);
-                    }
+            if let Some(jr) = unsafe { process::reference_job(parent_ptr) } {
+                // SAFETY: both `jr` and `proc_ref` are live.
+                let st = unsafe { job::assign_process(jr.body(), proc_ref.body()) };
+                if !nt_success(st) {
+                    return Err(st);
                 }
             }
         }

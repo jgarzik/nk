@@ -110,6 +110,8 @@ pub enum Rank {
     Power = 47,
     /// The firmware table providers drivers registered (`ex::firmware`).
     FirmwareTables = 48,
+    /// `EPROCESS.Job` link/reference synchronization (`ps::process`).
+    ProcessJobLink = 49,
     /// The executive pool (`mm::pool`).
     Pool = 100,
     /// The cache manager's shared cache maps, their counts and lists

@@ -41,8 +41,8 @@ const _: () = {
     assert!(offset_of!(Session, session_id) == 8);
 };
 
-/// Table of allocated sessions (entries live until machine shutdown, so raw
-/// pointers stored in `EPROCESS.Session` remain valid forever).
+/// Table of live sessions (Session 0 lives for the life of the machine;
+/// non-zero sessions are reclaimed when their last member process exits).
 static SESSIONS: PushLock<Vec<(u32, usize)>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::Sessions, Vec::new());
 
@@ -70,27 +70,23 @@ pub fn set_console_foreground_pid(pid: u64) {
     crate::ke::time::set_shared_console_foreground_pid(pid);
 }
 
-/// Look up or allocate the permanent [`Session`] record for `session_id`.
-pub fn get_or_create(session_id: u32) -> *mut Session {
-    {
-        let table = SESSIONS.read();
-        if let Some(&(_, ptr)) = table.iter().find(|&&(id, _)| id == session_id) {
-            return core::ptr::with_exposed_provenance_mut(ptr);
-        }
-    }
+/// Look up or allocate the [`Session`] record for `session_id` and increment
+/// its `process_refs` atomically under [`SESSIONS`] so it cannot be reclaimed
+/// before the caller publishes `EPROCESS.Session`.
+fn acquire_session_for_process(session_id: u32) -> *mut Session {
     let mut table = SESSIONS.lock();
     if let Some(&(_, ptr)) = table.iter().find(|&&(id, _)| id == session_id) {
-        return core::ptr::with_exposed_provenance_mut(ptr);
+        let raw: *mut Session = core::ptr::with_exposed_provenance_mut(ptr);
+        // SAFETY: `raw` is live while `SESSIONS` is locked.
+        unsafe { (*raw).process_refs.fetch_add(1, Ordering::AcqRel) };
+        return raw;
     }
-    use nk_mm::pt::TableMem;
-    let pdpt = crate::mm::map::Tables
-        .alloc_table()
-        .expect("out of memory for session PDPT");
+    let pdpt = crate::mm::alloc_frames(1).expect("out of memory for session PDPT");
     let boxed = Box::new(Session {
         reference_count: AtomicU32::new(1),
         flags: 0,
         session_id,
-        process_refs: AtomicU32::new(0),
+        process_refs: AtomicU32::new(1),
         pdpt,
         views: PushLock::ranked(
             crate::ex::pushlock::PassiveRank::SessionViews,
@@ -100,6 +96,71 @@ pub fn get_or_create(session_id: u32) -> *mut Session {
     let raw = Box::into_raw(boxed);
     table.push((session_id, raw.expose_provenance()));
     raw
+}
+
+/// Decrement `process_refs` on `sess`, reclaiming non-zero sessions once their
+/// last member process has exited.
+///
+/// # Safety
+/// `sess` must be null or a live `Session` whose `process_refs` includes the
+/// caller's process.
+unsafe fn release_session_for_process(sess: *mut Session) {
+    if sess.is_null() {
+        return;
+    }
+    let reclaimed: Option<*mut Session> = {
+        let mut table = SESSIONS.lock();
+        // SAFETY: `sess` is kept alive by our `process_refs` count until decremented here.
+        let (sid, prev, ref_cnt) = unsafe {
+            (
+                (*sess).session_id,
+                (*sess).process_refs.fetch_sub(1, Ordering::AcqRel),
+                (*sess).reference_count.load(Ordering::Acquire),
+            )
+        };
+        if sid != 0 && prev == 1 && ref_cnt == 1 {
+            let addr = sess.addr();
+            if let Some(pos) = table.iter().position(|&(id, ptr)| id == sid && ptr == addr) {
+                table.swap_remove(pos);
+                if table.is_empty() {
+                    table.shrink_to_fit();
+                }
+                Some(sess)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(dead) = reclaimed {
+        // SAFETY: `dead` was removed from `SESSIONS` with zero member processes.
+        unsafe {
+            let sid = (*dead).session_id;
+            let pdpt = (*dead).pdpt;
+            crate::svc::shadow::on_session_exit(sid);
+            super::win32::on_session_exit(sid);
+            crate::ldr::on_session_exit(sid, pdpt);
+            {
+                let mut views = (*dead).views.lock();
+                crate::mm::session::tear_down_views(pdpt, &mut views);
+            }
+            crate::mm::session::free_session_pdpt(pdpt);
+            drop(Box::from_raw(dead));
+        }
+    }
+}
+
+/// Return the session ID of the current (or attached) process, or `None` if it
+/// belongs to no session (e.g. the System process).
+pub fn current_session_id() -> Option<u32> {
+    let sess = current_session();
+    if sess.is_null() {
+        None
+    } else {
+        // SAFETY: current process holds a `process_refs` pin on `sess`.
+        Some(unsafe { (*sess).session_id })
+    }
 }
 
 #[cfg(feature = "selftest")]
@@ -173,9 +234,13 @@ pub fn alloc_session_id() -> u32 {
 /// # Safety
 /// `proc_body` must be a live `EPROCESS`.
 pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTATUS {
-    let sess = get_or_create(session_id);
+    let sess = acquire_session_for_process(session_id);
     // SAFETY: per the contract.
-    unsafe {
+    let old_sess = unsafe {
+        let old = proc_body
+            .add(nk_ntabi::process::SESSION)
+            .cast::<*mut Session>()
+            .read();
         if let Some(space) = super::process::address_space(proc_body) {
             // Serialize PML4[498] installation and `EPROCESS.Session` publication
             // under the process's address-space lock, then broadcast an SMP CR3
@@ -186,7 +251,6 @@ pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTAT
         } else {
             super::process::set_session_ptr(proc_body, sess.cast());
         }
-        (*sess).process_refs.fetch_add(1, Ordering::Relaxed);
 
         // Update primary token's session ID as well (Windows keeps them aligned).
         let tok = super::process::PsReferencePrimaryToken(proc_body.cast());
@@ -197,8 +261,34 @@ pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTAT
 
         // Update `PEB.SessionId` if this is a user process with a mapped PEB.
         super::user::update_peb_session_id(proc_body, session_id);
+        old
+    };
+    if !old_sess.is_null() {
+        // SAFETY: `old_sess` was previously held by `proc_body`.
+        unsafe { release_session_for_process(old_sess) };
     }
     STATUS_SUCCESS
+}
+
+/// Detach an exiting `EPROCESS` from its session (called from `process::deleted`
+/// after its `AddressSpace` is dropped so no PML4 still references `Session::pdpt`).
+///
+/// # Safety
+/// `proc_body` is an `EPROCESS` being deleted with exclusive ownership.
+pub unsafe fn leave_process_session(proc_body: *mut u8) {
+    // SAFETY: per the contract.
+    let old_sess = unsafe {
+        let slot = proc_body
+            .add(nk_ntabi::process::SESSION)
+            .cast::<*mut Session>();
+        let prev = slot.read();
+        slot.write(core::ptr::null_mut());
+        prev
+    };
+    if !old_sess.is_null() {
+        // SAFETY: `old_sess` was owned by `proc_body`.
+        unsafe { release_session_for_process(old_sess) };
+    }
 }
 
 /// Body of a `SESSION_TYPE` kernel object (`\KernelObjects\Session<N>`).

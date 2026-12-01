@@ -1004,6 +1004,8 @@ struct SessionImage {
     pages: usize,
     template: Vec<SessionPage>,
     mapped_sessions: Vec<SessionMapping>,
+    /// Export-driver library references held by this session image template.
+    _libraries: Vec<u64>,
 }
 
 /// Session-space images loaded into `SESSION_IMAGE_BASE..SESSION_IMAGE_END`.
@@ -1410,6 +1412,7 @@ fn load_session_inner(
             session_id: sess_id,
             private_frames: first_priv_frames,
         }],
+        _libraries: held,
     });
     Ok((
         Image {
@@ -1481,11 +1484,13 @@ fn drop_importer(base: u64) {
     if MODULES.lock().count_importer(base, -1) != Some(0) {
         return;
     }
-    let found = with_libraries(|libraries| {
-        let at = libraries.iter().position(|l| l.image.base == base)?;
-        Some((at, libraries[at].unload?))
+    let routine = with_libraries(|libraries| {
+        libraries
+            .iter()
+            .find(|l| l.image.base == base)
+            .and_then(|l| l.unload)
     });
-    let Some((at, routine)) = found else {
+    let Some(routine) = routine else {
         return;
     };
     // SAFETY: the export called `DllUnload` of a loaded library, which
@@ -1502,13 +1507,18 @@ fn drop_importer(base: u64) {
         kprintln!("ldr: a library's DllUnload failed, status {status:#010x}: it stays loaded");
         return;
     }
+    // Re-locate `base` after `DllUnload` because `DllUnload` may have loaded or
+    // unloaded other libraries while the recursive loader mutex was held.
     let library = with_libraries(|libraries| {
-        let library = libraries.remove(at);
+        let pos = libraries.iter().position(|l| l.image.base == base)?;
+        let library = libraries.remove(pos);
         // An empty list holds no memory, so leak checks see none.
         libraries.shrink_to_fit();
-        library
+        Some(library)
     });
-    unload_image(&library.image);
+    if let Some(library) = library {
+        unload_image(&library.image);
+    }
 }
 
 /// Every image in memory, the kernel's own first and the rest in the
@@ -1591,6 +1601,21 @@ pub fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
 /// The image `address` is in: the kernel's own or a loaded driver's.
 pub fn module_containing(address: u64) -> Option<Module> {
     MODULES.lock().containing(address)
+}
+
+/// Inspect the read-only view of the loaded image containing `address` while
+/// serialized against concurrent image unloads (at `PASSIVE_LEVEL`).
+pub fn with_module_view<R>(address: u64, f: impl FnOnce(&Module, &[u8]) -> R) -> Option<R> {
+    serialised(|| {
+        let module = MODULES.lock().containing(address)?;
+        if module.unloading {
+            return None;
+        }
+        // SAFETY: `serialised` holds the loader mutex, preventing `unload_image`
+        // from unmapping `module.view` for the duration of `f`.
+        let image = unsafe { view(&module) };
+        Some(f(&module, image))
+    })
 }
 
 /// Where `address` is, for the report of a fatal error: prints as

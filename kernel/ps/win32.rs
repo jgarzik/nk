@@ -14,8 +14,10 @@
 #![allow(non_snake_case)]
 #![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 
+use crate::ex::pushlock::PushLock;
+use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use nk_ntabi::status::*;
 
 /// Unified Win32k callout routine signature (Windows 10 19045).
@@ -47,23 +49,64 @@ pub struct Win32ThreadCalloutParams {
     pub _pad: u32,
 }
 
-/// Registered Win32k callout dispatcher (`W32CalloutDispatchThunk`), or null.
-static WIN32_CALLOUT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+/// Fast-path flag indicating at least one Win32k callout is registered.
+static HAS_WIN32_CALLOUT: AtomicBool = AtomicBool::new(false);
+/// Per-session registered Win32k callout dispatchers (`(session_id, fn_addr)`).
+static WIN32_CALLOUTS: PushLock<Vec<(Option<u32>, usize)>> = PushLock::new(Vec::new());
+
+/// Look up the Win32k callout dispatcher for the current session (falling back
+/// to a global/Session-0 registration when no session-specific entry exists).
+fn current_callout_ptr() -> *mut c_void {
+    if !HAS_WIN32_CALLOUT.load(Ordering::Acquire) {
+        return core::ptr::null_mut();
+    }
+    let sid = super::session::current_session_id();
+    let list = WIN32_CALLOUTS.read();
+    let addr = list
+        .iter()
+        .find(|&&(k, _)| k == sid)
+        .or_else(|| list.iter().find(|&&(k, _)| k.is_none()))
+        .or_else(|| list.iter().find(|&&(k, _)| k == Some(0)))
+        .map(|&(_, a)| a)
+        .unwrap_or(0);
+    core::ptr::with_exposed_provenance_mut(addr)
+}
 
 /// [`PsEstablishWin32Callouts`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/):
-/// register `win32k.sys`'s unified callout dispatcher.
+/// register `win32k.sys`'s unified callout dispatcher for the calling session.
 ///
 /// # Safety
 /// `routine` must be null (to clear in tests) or a valid [`Win32CalloutFn`]
 /// code pointer that remains live for as long as it is registered.
 pub unsafe extern "C" fn PsEstablishWin32Callouts(routine: *const c_void) {
-    WIN32_CALLOUT.store(routine.cast_mut(), Ordering::Release);
+    let sid = super::session::current_session_id();
+    let mut list = WIN32_CALLOUTS.lock();
+    list.retain(|&(k, _)| k != sid);
+    if !routine.is_null() {
+        list.push((sid, routine.expose_provenance()));
+    } else if list.is_empty() {
+        list.shrink_to_fit();
+    }
+    HAS_WIN32_CALLOUT.store(!list.is_empty(), Ordering::Release);
+}
+
+/// Remove any Win32k callout entry registered for `session_id` on session exit.
+pub fn on_session_exit(session_id: u32) {
+    let mut list = WIN32_CALLOUTS.lock();
+    list.retain(|&(k, _)| k != Some(session_id));
+    if list.is_empty() {
+        list.shrink_to_fit();
+    }
+    HAS_WIN32_CALLOUT.store(!list.is_empty(), Ordering::Release);
 }
 
 #[cfg(feature = "selftest")]
 /// Clear any registered Win32 callout (for kernel self-tests only).
 pub fn clear_for_test() {
-    WIN32_CALLOUT.store(core::ptr::null_mut(), Ordering::Release);
+    let mut list = WIN32_CALLOUTS.lock();
+    list.clear();
+    list.shrink_to_fit();
+    HAS_WIN32_CALLOUT.store(false, Ordering::Release);
 }
 
 /// Invoke the registered Win32k callout dispatcher if one is established.
@@ -71,9 +114,17 @@ pub fn clear_for_test() {
 /// # Safety
 /// `params` must match the parameter layout expected for `callout_type`.
 pub unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> NTSTATUS {
-    let raw = WIN32_CALLOUT.load(Ordering::Acquire);
+    let raw = current_callout_ptr();
     if raw.is_null() {
         return STATUS_SUCCESS;
+    }
+    if crate::mm::session::is_session_address(raw.addr() as u64) {
+        let Some(sid) = super::session::current_session_id() else {
+            return STATUS_SUCCESS;
+        };
+        if !crate::ldr::is_session_image_mapped("win32k.sys", sid) {
+            return STATUS_SUCCESS;
+        }
     }
     // SAFETY: `raw` was registered via `PsEstablishWin32Callouts` as a valid `Win32CalloutFn`.
     let func: Win32CalloutFn = unsafe { core::mem::transmute(raw) };
@@ -88,7 +139,7 @@ pub fn ensure_gui_thread() -> NTSTATUS {
     if !super::process::PsGetCurrentThreadWin32Thread().is_null() {
         return STATUS_SUCCESS;
     }
-    if WIN32_CALLOUT.load(Ordering::Acquire).is_null() {
+    if current_callout_ptr().is_null() {
         return STATUS_SUCCESS;
     }
     let proc_ptr = super::process::PsGetCurrentProcess();
@@ -142,17 +193,14 @@ pub fn ensure_gui_thread() -> NTSTATUS {
 /// session space and `win32k.sys` is not mapped in the caller's session, or if
 /// the caller has no window station atom table.
 pub fn query_global_atom_table() -> *mut c_void {
-    let raw = WIN32_CALLOUT.load(Ordering::Acquire);
+    let raw = current_callout_ptr();
     if raw.is_null() {
         return core::ptr::null_mut();
     }
     if crate::mm::session::is_session_address(raw.addr() as u64) {
-        let sess = super::session::current_session();
-        if sess.is_null() {
+        let Some(sid) = super::session::current_session_id() else {
             return core::ptr::null_mut();
-        }
-        // SAFETY: `sess` is a live permanent `Session` record.
-        let sid = unsafe { (*sess).session_id };
+        };
         if !crate::ldr::is_session_image_mapped("win32k.sys", sid) {
             return core::ptr::null_mut();
         }
@@ -173,7 +221,7 @@ pub fn query_global_atom_table() -> *mut c_void {
 /// # Safety
 /// `thread` must be a live `ETHREAD` belonging to the exiting thread.
 pub unsafe fn on_thread_exit(thread: *mut u8) {
-    if thread.is_null() || WIN32_CALLOUT.load(Ordering::Acquire).is_null() {
+    if thread.is_null() || current_callout_ptr().is_null() {
         return;
     }
     // SAFETY: per the contract.
@@ -194,7 +242,7 @@ pub unsafe fn on_thread_exit(thread: *mut u8) {
 /// # Safety
 /// `process` must be a live `EPROCESS` undergoing teardown.
 pub unsafe fn on_process_exit(process: *mut u8) {
-    if process.is_null() || WIN32_CALLOUT.load(Ordering::Acquire).is_null() {
+    if process.is_null() || current_callout_ptr().is_null() {
         return;
     }
     // SAFETY: per the contract.

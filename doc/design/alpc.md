@@ -45,8 +45,8 @@ sequenceDiagram
 - **Out-of-band transfers (`ALPC_MESSAGE_ATTRIBUTES`):**
   - **Data views (`NtAlpcCreatePortSection`, `NtAlpcCreateSectionView`):** Maps shared section views (up to 64 MiB per ALPC section) between sender and receiver address spaces (`mm::view`) so large CSR/RPC payloads avoid inline copying (inline payloads cap at 64 KiB).
   - **Handle passing (`ALPC_MESSAGE_HANDLE_ATTRIBUTE`):** Duplicates handles safely across sender and receiver handle tables on delivery.
-  - **Security contexts:** Captures client `SECURITY_QUALITY_OF_SERVICE` and supports `NtAlpcImpersonateClientOfPort` / `NtAlpcQueryInformation` (`AlpcBasicInformation`, `AlpcClientSidInformation`, etc.).
-- **Clean cancellation & teardown:** `NtAlpcCancelMessage` resolves pending reply slots cleanly; deleting a port object cancels pending waits, unlinks views, and notifies peers without holding `ALPC_LOCK` across waits or IOCP posts.
+  - **Security contexts & per-message sender tokens:** Captures client `SECURITY_QUALITY_OF_SERVICE` and stores authenticated per-message sender metadata + snapshotted sender tokens in a dedicated `DELIVERED_SENDERS` map (cleaned on reply, cancel, or port delete — never evicting live pending requests on a fixed global cap) for `NtAlpcImpersonateClientOfPort`, `NtAlpcOpenSender{Process,Thread}`, and `NtAlpcQueryInformationMessage`.
+- **Clean cancellation, fault rollback & teardown:** `NtAlpcCancelMessage` enforces port ownership (only the sender, receiver, or receiver's server group may cancel a `MessageId`) and resolves pending reply slots cleanly. Copy-out faults in `NtAlpcSendWaitReceivePort`, `NtAlpcCreateSectionView`, `NtAlpcCreateResourceReserve`, and `NtAlpcCreateSecurityContext` roll back mapped views, duplicated handles, reserves, and security contexts before returning `STATUS_ACCESS_VIOLATION`. Deleting a port cancels pending waits, unlinks views, purges sender records, and notifies peers without holding `STATE` across waits or IOCP posts.
 
 ---
 

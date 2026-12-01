@@ -12,6 +12,7 @@ use crate::svc::capture;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU32, Ordering};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
@@ -165,6 +166,8 @@ pub struct Job {
     ready: KEVENT,
     /// `EJOB.JobLock` (`ERESOURCE`) exposed via `PsGetJobLock`.
     job_lock: nk_ntabi::ex::ERESOURCE,
+    /// Session ID associated with this job (`EJOB.SessionId`).
+    session_id: AtomicU32,
     inner: PushLock<JobInner>,
 }
 
@@ -240,6 +243,18 @@ pub unsafe extern "C" fn PsGetJobUIRestrictionsClass(job: *mut c_void) -> u32 {
     unsafe { (*job.cast::<Job>()).inner.lock().ui_restrictions }
 }
 
+/// `PsGetJobSessionId`: return the session ID of `job` (`u32::MAX` if null).
+///
+/// # Safety
+/// `job` is null or a live `Job` (`EJOB`).
+pub unsafe extern "C" fn PsGetJobSessionId(job: *mut c_void) -> u32 {
+    if job.is_null() {
+        return u32::MAX;
+    }
+    // SAFETY: per the contract.
+    unsafe { (*job.cast::<Job>()).session_id.load(Ordering::Acquire) }
+}
+
 /// `PsGetProcessCommonJob`: return the common job shared by two processes, or null.
 ///
 /// # Safety
@@ -252,13 +267,12 @@ pub unsafe extern "C" fn PsGetProcessCommonJob(
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract.
-    let j1 = unsafe { super::process::PsGetProcessJob(process1) };
+    let j1 = unsafe { super::process::reference_job(process1.cast()) };
     // SAFETY: per the contract.
-    let j2 = unsafe { super::process::PsGetProcessJob(process2) };
-    if !j1.is_null() && j1 == j2 {
-        j1
-    } else {
-        core::ptr::null_mut()
+    let j2 = unsafe { super::process::reference_job(process2.cast()) };
+    match (j1, j2) {
+        (Some(a), Some(b)) if a.body() == b.body() => a.body().cast(),
+        _ => core::ptr::null_mut(),
     }
 }
 
@@ -439,11 +453,15 @@ pub unsafe extern "C" fn NtCreateJobObject(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let job = body.cast::<Job>();
+    // SAFETY: current process is live.
+    let creator_sid =
+        unsafe { super::process::PsGetProcessSessionId(super::process::PsGetCurrentProcess()) };
     // SAFETY: freshly allocated `Job` storage.
     unsafe {
         wait::KeInitializeEvent(&raw mut (*job).ready, 0 /* NotificationEvent */, 0);
         (&raw mut (*job).job_lock).write_bytes(0, 1);
         let _ = crate::ex::resource::ExInitializeResourceLite(&raw mut (*job).job_lock);
+        (&raw mut (*job).session_id).write(AtomicU32::new(creator_sid));
         (&raw mut (*job).inner).write(PushLock::new(JobInner {
             members: Vec::new(),
             member_pids: Vec::new(),
@@ -616,13 +634,9 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
     let mode = capture::mode();
     // Note: Windows allows `job_handle == NULL` to query the current process's job!
     let job_ref = if job_handle.is_null() {
+        let cur = super::process::PsGetCurrentProcess().cast::<u8>();
         // SAFETY: current process is live.
-        let jp = unsafe { super::process::PsGetProcessJob(super::process::PsGetCurrentProcess()) };
-        if jp.is_null() {
-            return STATUS_ACCESS_DENIED;
-        }
-        // SAFETY: `jp` is a live `Job` owned by the current process.
-        match unsafe { ObRef::try_new(jp.cast()) } {
+        match unsafe { super::process::reference_job(cur) } {
             Some(r) => r,
             None => return STATUS_ACCESS_DENIED,
         }
@@ -900,10 +914,9 @@ pub extern "C" fn NtIsProcessInJob(
     const STATUS_PROCESS_NOT_IN_JOB_CODE: NTSTATUS = 0x0000_0123;
     const STATUS_PROCESS_IN_JOB_CODE: NTSTATUS = 0x0000_0124;
     // SAFETY: `proc_ref` is a live `EPROCESS`.
-    let assigned = unsafe { super::process::job_ptr(proc_ref.body()) };
-    if assigned.is_null() {
+    let Some(assigned) = (unsafe { super::process::reference_job(proc_ref.body()) }) else {
         return STATUS_PROCESS_NOT_IN_JOB_CODE;
-    }
+    };
     if job_handle.is_null() {
         return STATUS_PROCESS_IN_JOB_CODE;
     }
@@ -916,7 +929,7 @@ pub extern "C" fn NtIsProcessInJob(
         Ok(r) => r,
         Err(st) => return st,
     };
-    if assigned.cast::<u8>() == job_ref.body() {
+    if assigned.body() == job_ref.body() {
         STATUS_PROCESS_IN_JOB_CODE
     } else {
         STATUS_PROCESS_NOT_IN_JOB_CODE

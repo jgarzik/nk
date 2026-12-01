@@ -717,10 +717,20 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         field::<*mut u8>(thread, layout::APC_STATE_PROCESS).write(process);
         let tid = crate::ps::process::new_thread_id();
         field::<[u64; 2]>(thread, layout::CID).write([nk_ntabi::process::SYSTEM_PROCESS_ID, tid]);
-        crate::ps::cid::insert_thread(tid, thread.cast());
         set_state(thread, state);
     }
     Some(thread)
+}
+
+/// Publish `thread` into `PspCidTable` once its owning process (`CID[0]`),
+/// TEB, and start address are initialized.
+///
+/// # Safety
+/// `thread` is a live `Thread` not yet published in `PspCidTable`.
+pub unsafe fn publish_cid(thread: *mut Thread) {
+    // SAFETY: per the contract.
+    let tid = unsafe { field::<[u64; 2]>(thread, layout::CID).read()[1] };
+    crate::ps::cid::insert_thread(tid, thread.cast());
 }
 
 /// Make the context this processor is running in its idle thread. Once
@@ -728,7 +738,10 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
 pub fn init_cpu(stack: Stack) -> Result<(), &'static str> {
     let thread = allocate(stack, 0, layout::state::RUNNING).ok_or("no memory for a thread")?;
     // SAFETY: nothing else has the thread yet.
-    unsafe { (&raw mut (*thread).idle).write(true) };
+    unsafe {
+        (&raw mut (*thread).idle).write(true);
+        publish_cid(thread);
+    }
     arch::percpu()
         .dispatcher()
         .idle
@@ -754,9 +767,10 @@ fn create_thread(
     keep: bool,
 ) -> Result<*mut Thread, &'static str> {
     let thread = new_thread(entry, argument, thread_priority, affinity, true)?;
-    // SAFETY: the thread is whole and on no queue. The caller's
-    // reference is taken first: the thread may run and end at once.
+    // SAFETY: the thread is whole and on no queue. Publish its CID and take the
+    // caller's reference before making it ready: the thread may run and end at once.
     unsafe {
+        publish_cid(thread);
         if keep {
             ob::object::reference(thread.cast());
         }
@@ -770,6 +784,21 @@ fn create_thread(
 /// [`discard`] takes it back. For a creator that has something to do
 /// that may fail before the thread may run.
 pub fn create_unstarted(
+    entry: Entry,
+    argument: usize,
+    thread_priority: u8,
+    affinity: u64,
+) -> Result<*mut Thread, &'static str> {
+    let thread = create_unstarted_unpublished(entry, argument, thread_priority, affinity)?;
+    // SAFETY: system thread is ready to publish into `PspCidTable`.
+    unsafe { publish_cid(thread) };
+    Ok(thread)
+}
+
+/// Create an unstarted thread without publishing it in `PspCidTable` yet;
+/// callers that assign a non-System process, TEB, or start address call
+/// [`publish_cid`] after initialization completes.
+pub fn create_unstarted_unpublished(
     entry: Entry,
     argument: usize,
     thread_priority: u8,
@@ -1346,7 +1375,10 @@ pub fn create_uncounted_unstarted(
     thread_priority: u8,
     affinity: u64,
 ) -> Result<*mut Thread, &'static str> {
-    new_thread(entry, argument, thread_priority, affinity, false)
+    let thread = new_thread(entry, argument, thread_priority, affinity, false)?;
+    // SAFETY: worker thread is initialized and ready to publish into `PspCidTable`.
+    unsafe { publish_cid(thread) };
+    Ok(thread)
 }
 
 #[cfg(feature = "selftest")]
@@ -2129,6 +2161,7 @@ pub unsafe fn clear_queue_from_link(link: *mut nk_ntabi::ke::LIST_ENTRY) {
 /// End the calling thread.
 pub fn exit() -> ! {
     irql::expect_passive("thread exit");
+    crate::svc::shadow::on_thread_exit();
     super::queue::thread_exit();
     // SAFETY: cancelling any IRPs queued to this exiting thread at PASSIVE_LEVEL.
     unsafe { crate::io::irp::cancel_thread_irps(current().cast()) };

@@ -156,10 +156,14 @@ pub extern "C" fn PsGetJobSilo(job: *mut c_void, _silo: *mut *mut c_void) -> NTS
     ))
 }
 
-/// `PsGetJobSessionId`: session ID of a job object (0 on NK's single-session
-/// kernel, `u32::MAX` for null).
-pub extern "C" fn PsGetJobSessionId(job: *mut c_void) -> u32 {
-    if job.is_null() { u32::MAX } else { 0 }
+/// `PsGetJobSessionId`: return the session ID associated with `job`
+/// (`u32::MAX` for null).
+///
+/// # Safety
+/// `job` is null or a live `Job` (`EJOB`).
+pub unsafe extern "C" fn PsGetJobSessionId(job: *mut c_void) -> u32 {
+    // SAFETY: per the contract.
+    unsafe { super::job::PsGetJobSessionId(job) }
 }
 
 /// `PsGetJobServerSilo`: the server silo a job belongs to (always null = host

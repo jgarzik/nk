@@ -220,12 +220,44 @@ pub fn init(time: u64) -> Result<(), &'static str> {
 
 /// Create a minimal non-System process object with its own per-process handle
 /// table (`EPROCESS.ObjectTable`), unique PID, copied primary token reference
-/// from `parent`, and optional `OBJ_INHERIT` handle duplication.
+/// from `parent`, and optional `OBJ_INHERIT` handle duplication, and publish
+/// its PID in `PspCidTable`.
 ///
 /// # Safety
 /// `parent` is a live `EPROCESS` (typically [`system()`] or the current
 /// process).
+#[cfg(feature = "selftest")]
 pub unsafe fn create_minimal(
+    name: &[u8],
+    parent: *mut u8,
+    inherit: bool,
+) -> Result<object::ObRef, NTSTATUS> {
+    // SAFETY: per the contract.
+    let held = unsafe { create_minimal_unpublished(name, parent, inherit) }?;
+    // SAFETY: `held` is fully initialized for minimal process use.
+    unsafe { publish_cid(held.body()) };
+    Ok(held)
+}
+
+/// Publish `process` into `PspCidTable` once all user-mode fields (`Session`,
+/// `PEB`, `SectionObject`, `UserProcessState`) are initialized.
+///
+/// # Safety
+/// `process` is a live `EPROCESS` not yet published in `PspCidTable`.
+pub unsafe fn publish_cid(process: *mut u8) {
+    // SAFETY: per the contract.
+    let pid = unsafe { process.add(layout::UNIQUE_PROCESS_ID).cast::<u64>().read() };
+    super::cid::insert_process(pid, process);
+}
+
+/// Create a minimal non-System process object without publishing its PID in
+/// `PspCidTable` yet; full user-mode callers finish initializing `Session`,
+/// `PEB`, and `UserProcessState` before calling [`publish_cid`].
+///
+/// # Safety
+/// `parent` is a live `EPROCESS` (typically [`system()`] or the current
+/// process).
+pub unsafe fn create_minimal_unpublished(
     name: &[u8],
     parent: *mut u8,
     inherit: bool,
@@ -325,7 +357,6 @@ pub unsafe fn create_minimal(
     // SAFETY: `process` has its initial reference; `ObRef::adopt` cleans it up
     // on error via `deleted`.
     let held = unsafe { object::ObRef::adopt(process) };
-    super::cid::insert_process(pid, held.body());
     if inherit {
         // SAFETY: both `parent` and `process` are live with valid tables.
         unsafe { crate::ob::handle::inherit_handles(parent, held.body()) }?;
@@ -335,7 +366,7 @@ pub unsafe fn create_minimal(
 
 /// `PROCESS_TYPE`'s delete procedure: unregisters the PID, tears down the
 /// process's handle table (if still present), drops its primary token
-/// reference, and destroys its user address space.
+/// reference, destroys its user address space, and detaches from its session.
 ///
 /// # Safety
 /// `body` is a `Process` object with no remaining references.
@@ -370,6 +401,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         }
         core::ptr::drop_in_place(&raw mut (*process.cast::<Process>()).user);
         core::ptr::drop_in_place(&raw mut (*process.cast::<Process>()).space);
+        super::session::leave_process_session(process);
     }
 }
 
@@ -809,15 +841,24 @@ pub unsafe fn set_session_ptr(process: *mut u8, session: *mut c_void) {
     }
 }
 
-/// Atomically bind `EPROCESS.Job` from `0` to `job`. Returns `true` iff the
-/// process had no prior job and `job` was installed (caller transfers one
-/// reference on success).
-/// Read the raw `EPROCESS.Job` pointer without taking ownership.
+/// Serializes `EPROCESS.Job` reference acquisition against `take_job_ptr` so
+/// concurrent readers can take an `ObRef` on a process's job without racing
+/// with `on_process_exit` dereferencing and freeing it.
+static JOB_LINK_LOCK: crate::ke::spinlock::SpinLock<()> =
+    crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::ProcessJobLink, ());
+
+/// Safely take a live [`object::ObRef`] on `process`'s assigned `Job` object,
+/// if any, synchronized against concurrent `take_job_ptr` during process exit.
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe fn job_ptr(process: *mut u8) -> *mut c_void {
-    // SAFETY: per the contract.
+pub unsafe fn reference_job(process: *mut u8) -> Option<object::ObRef> {
+    if process.is_null() {
+        return None;
+    }
+    let _g = JOB_LINK_LOCK.lock();
+    // SAFETY: per the contract; `JOB_LINK_LOCK` prevents `take_job_ptr` from
+    // releasing `EPROCESS.Job`'s reference until `ObRef::try_new` completes.
     let raw = unsafe {
         process
             .add(layout::JOB)
@@ -826,13 +867,19 @@ pub unsafe fn job_ptr(process: *mut u8) -> *mut c_void {
             .expect("EPROCESS.Job non-null")
             .load(Ordering::Acquire)
     };
-    core::ptr::with_exposed_provenance_mut(raw)
+    if raw == 0 {
+        return None;
+    }
+    let ptr = core::ptr::with_exposed_provenance_mut::<u8>(raw);
+    // SAFETY: `ptr` is kept alive by `EPROCESS.Job`'s reference under `JOB_LINK_LOCK`.
+    unsafe { object::ObRef::try_new(ptr) }
 }
 
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
 pub unsafe fn try_set_job_ptr(process: *mut u8, job: *mut c_void) -> bool {
+    let _g = JOB_LINK_LOCK.lock();
     // SAFETY: per the contract.
     unsafe {
         process
@@ -873,6 +920,7 @@ pub unsafe fn is_terminating(process: *mut u8) -> bool {
 /// # Safety
 /// `process` is a live `EPROCESS`.
 pub unsafe fn take_job_ptr(process: *mut u8) -> *mut c_void {
+    let _g = JOB_LINK_LOCK.lock();
     // SAFETY: per the contract.
     let raw = unsafe {
         process
