@@ -163,19 +163,23 @@ pub unsafe fn reference(vpb: *mut VPB) {
 }
 
 /// Give up an open's reference to `vpb`; the last one of a device being
-/// deleted dismounts it.
+/// deleted or a dismounted RAW block deletes its RAW volume device (and frees
+/// the block when detached by [`dismount_raw`]).
 ///
 /// # Safety
 /// The caller holds a reference from [`mounted`]. Called at
 /// `PASSIVE_LEVEL`.
 pub unsafe fn release(vpb: *mut VPB) {
     // SAFETY: per the contract.
-    let volume = unsafe {
+    let (volume, free_vpb) = unsafe {
         let _lock = VPB_LOCK.lock();
         (*vpb).ReferenceCount -= 1;
         take_if_free(vpb)
     };
     dismount(volume);
+    if free_vpb {
+        let _ = crate::mm::pool::free(vpb.cast());
+    }
 }
 
 /// `device`, which has a block, is being deleted (`IoDeleteDevice`,
@@ -187,45 +191,51 @@ pub unsafe fn release(vpb: *mut VPB) {
 /// `PASSIVE_LEVEL`, with no lock held.
 pub unsafe fn device_deleted(device: *mut DEVICE_OBJECT) {
     // SAFETY: per the contract.
-    let volume = unsafe {
+    let (volume, free_vpb) = unsafe {
         let vpb = (*device).Vpb.cast::<VPB>();
         let _lock = VPB_LOCK.lock();
         (*vpb).Flags |= VPB_REMOVE_PENDING;
         take_if_free(vpb)
     };
     dismount(volume);
+    debug_assert!(!free_vpb);
 }
 
 /// The volume device of `vpb`, taken out of it, if its device is being
-/// deleted and RAW's volume is mounted with nothing open on it: its one
-/// reference left is the mount's own ([`mounted_by`]). Another file
-/// system's volume is that file system's to dismount. The caller holds
-/// the lock.
+/// deleted (or `vpb` was detached by [`dismount_raw`]) and RAW's volume has
+/// nothing open on it: its one reference left is the mount's own
+/// ([`mounted_by`]). Also returns whether `vpb` was detached from `RealDevice`
+/// and must be freed by the caller after `VPB_LOCK` is dropped. Another file
+/// system's volume is that file system's to dismount. The caller holds the
+/// lock.
 ///
 /// # Safety
 /// `vpb` is a live block.
-unsafe fn take_if_free(vpb: *mut VPB) -> *mut DEVICE_OBJECT {
+unsafe fn take_if_free(vpb: *mut VPB) -> (*mut DEVICE_OBJECT, bool) {
     // SAFETY: per the contract; the lock is held.
     unsafe {
         let flags = (*vpb).Flags;
-        if flags & VPB_REMOVE_PENDING == 0
-            || flags & VPB_MOUNTED == 0
-            || (*vpb).ReferenceCount != 1
-            || !raw::owns((*vpb).DeviceObject)
-        {
-            return core::ptr::null_mut();
-        }
         let volume = (*vpb).DeviceObject;
+        if flags & VPB_REMOVE_PENDING == 0
+            || (*vpb).ReferenceCount != 1
+            || volume.is_null()
+            || !raw::owns(volume)
+        {
+            return (core::ptr::null_mut(), false);
+        }
+        let detached = flags & VPB_MOUNTED == 0;
         (*vpb).DeviceObject = core::ptr::null_mut();
         (*vpb).Flags &= !VPB_MOUNTED;
         (*vpb).ReferenceCount = 0;
-        volume
+        (volume, detached)
     }
 }
 
 /// Dismount a RAW volume by replacing its storage device's `VPB` with a fresh
 /// unmounted block so subsequent opens re-run the filesystem mount walk while
-/// existing handles on the dismounted `vpb` remain valid until closed.
+/// existing handles on the dismounted `vpb` remain valid until closed. When
+/// the last handle referencing `vpb` closes, [`release`] deletes the detached
+/// RAW volume device and frees `vpb`.
 ///
 /// # Safety
 /// `vpb` is a live `VPB` belonging to a RAW volume.
@@ -236,19 +246,28 @@ pub unsafe fn dismount_raw(vpb: *mut VPB) -> NTSTATUS {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     // SAFETY: per the contract; `VPB_LOCK` serializes all `VPB` swaps.
-    unsafe {
+    let (swapped, volume, free_vpb) = unsafe {
         let _lock = VPB_LOCK.lock();
         let real = (*vpb).RealDevice;
-        (*vpb).Flags &= !(VPB_MOUNTED | VPB_LOCKED);
         if !real.is_null() && (*real).Vpb.cast::<VPB>() == vpb {
             (*fresh).Type = IO_TYPE_VPB;
             (*fresh).Size = size_of::<VPB>() as i16;
             (*fresh).RealDevice = real;
             (*real).Vpb = fresh.cast();
-            return STATUS_SUCCESS;
+            (*vpb).Flags = ((*vpb).Flags & !(VPB_MOUNTED | VPB_LOCKED)) | VPB_REMOVE_PENDING;
+            let (volume, free_vpb) = take_if_free(vpb);
+            (true, volume, free_vpb)
+        } else {
+            (false, core::ptr::null_mut(), false)
         }
+    };
+    if !swapped {
+        let _ = crate::mm::pool::free(fresh.cast());
     }
-    let _ = crate::mm::pool::free(fresh.cast());
+    dismount(volume);
+    if free_vpb {
+        let _ = crate::mm::pool::free(vpb.cast());
+    }
     STATUS_SUCCESS
 }
 

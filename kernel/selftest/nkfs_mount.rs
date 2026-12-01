@@ -40,6 +40,7 @@ pub static GROUP: Group = Group {
         "io.mount.expand-raise",
         "io.mount.close",
         "io.mount.unregister-race",
+        "io.mount.raw-dismount",
     ],
     run,
     manual: false,
@@ -473,6 +474,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("io.mount.unregister-race", || {
         unregister_race_test(disk_driver)
     });
+    r.check("io.mount.raw-dismount", || raw_dismount_test(disk_driver));
     let _ = pool::free(fs_driver.cast());
     let _ = pool::free(disk_driver.cast());
 }
@@ -587,6 +589,47 @@ fn unregister_race_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static 
     }
     if RACE_MOUNTS.load(Ordering::Relaxed) == 0 {
         return Err("mounter thread did not run any mount walks");
+    }
+    Ok(())
+}
+
+/// Repeatedly open a disk through RAW, issue `FSCTL_DISMOUNT_VOLUME` (twice to
+/// test idempotency), close the handle, and verify the detached RAW volume
+/// device and old `VPB` are freed without leaking pool blocks or device refs.
+fn raw_dismount_test(disk_driver: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
+    const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
+    const NAME: &str = "\\Device\\NkMountRawDismount";
+    let Some(disk) = create_device(disk_driver, Some(NAME), FILE_DEVICE_DISK) else {
+        return Err("no memory for the raw-dismount disk");
+    };
+    let before = pool::usage();
+    let verdict = (|| -> Result<(), &'static str> {
+        for _ in 0..2 {
+            let mut req = file::OpenRequest::new(NAME);
+            req.desired_access = 0xC010_0000; // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
+            let (h, _) = file::open(&req).map_err(|_| "RAW open failed")?;
+            let r1 = file::fs_control(h, FSCTL_DISMOUNT_VOLUME, &[], &mut [])
+                .map_err(|_| "first FSCTL_DISMOUNT_VOLUME failed")?;
+            let r2 = file::fs_control(h, FSCTL_DISMOUNT_VOLUME, &[], &mut [])
+                .map_err(|_| "second FSCTL_DISMOUNT_VOLUME failed")?;
+            file::close(h);
+            if r1.status != STATUS_SUCCESS || r2.status != STATUS_SUCCESS {
+                return Err("FSCTL_DISMOUNT_VOLUME did not return STATUS_SUCCESS");
+            }
+        }
+        Ok(())
+    })();
+    let after_cycles = pool::usage();
+    // SAFETY: `disk` has no open handles after both cycles closed.
+    let ref_count = unsafe { (*disk).ReferenceCount };
+    // SAFETY: test-owned disk device.
+    unsafe { device::IoDeleteDevice(disk) };
+    verdict?;
+    if ref_count != 0 {
+        return Err("detached RAW volume device kept a reference on the disk device");
+    }
+    if after_cycles.blocks != before.blocks || after_cycles.bytes != before.bytes {
+        return Err("FSCTL_DISMOUNT_VOLUME leaked a RAW volume device or detached VPB");
     }
     Ok(())
 }
