@@ -83,9 +83,17 @@ pub struct AddressSpaceInner {
     /// Set once exit-time address-space teardown (`clean_user_mappings`) has run;
     /// subsequent VM syscalls fail with `STATUS_PROCESS_IS_TERMINATING`.
     pub torn_down: bool,
+    /// Set when process termination had to defer `clean_user_mappings` because
+    /// a sibling thread was still alive; rejects new VM allocations/maps while
+    /// keeping existing mappings intact until `AddressSpace::drop`.
+    pub terminating: bool,
 }
 
 impl AddressSpaceInner {
+    /// True once the process is terminating or its user mappings have been torn down.
+    pub fn is_closing(&self) -> bool {
+        self.torn_down || self.terminating
+    }
     /// Charge `pages` against both the system-wide commit limit and this
     /// address space's commit counter. Returns `false` if the global commit
     /// limit would be exceeded.
@@ -306,6 +314,7 @@ impl AddressSpace {
                     locked_pages: BTreeMap::new(),
                     write_watch: BTreeMap::new(),
                     torn_down: false,
+                    terminating: false,
                 },
             ),
             swap_lock: PushLock::ranked(PassiveRank::AddressSpaceSwap, ()),
@@ -493,6 +502,14 @@ impl AddressSpace {
         batch.flush();
     }
 
+    /// Mark the address space terminating without freeing live user mappings
+    /// yet. Used when a sibling thread did not finish exiting before the exit
+    /// wait timeout, deferring frame/page-table teardown to [`Self::destroy`]
+    /// once every thread has exited and dropped its process reference.
+    pub fn mark_terminating(&self) {
+        self.lock.lock().terminating = true;
+    }
+
     /// Tear down all user-mode VADs, private frames, pagefile slots, mapped
     /// views, and emptied intermediate user page tables at process exit
     /// (`MmCleanProcessAddressSpace`, `M-04`), leaving only `root` and the
@@ -513,6 +530,7 @@ impl AddressSpace {
             if inner.torn_down {
                 return;
             }
+            inner.terminating = true;
             inner.torn_down = true;
             let committed = inner.committed_pages;
             inner.uncharge_commit(committed);

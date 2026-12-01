@@ -296,6 +296,11 @@ pub fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
         .iter_mut()
         .find(|v| page_va >= v.base && page_va < v.base + (v.pages * PAGE_SIZE) as u64)?;
     let page_idx = ((page_va - entry.base) / PAGE_SIZE as u64) as usize;
+    if entry.committed[page_idx] {
+        // Another CPU resolved this page while we waited for the view lock.
+        arch::flush_tlb_page(page_va);
+        return Some(Ok(()));
+    }
     let sec_page = entry.first_page + page_idx as u64;
     // SAFETY: `entry.section` pins the section object.
     let pa = unsafe { view::section_share_if_committed(entry.section.body(), sec_page) }?;
@@ -586,6 +591,11 @@ pub fn fault_system_view(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS
         .iter()
         .find(|v| page_va >= v.base && page_va < v.base + (v.pages * PAGE_SIZE) as u64)?;
     let page_idx = (page_va - entry.base) / PAGE_SIZE as u64;
+    if map::translate(page_va).is_some() {
+        // Another CPU resolved this page while we waited for `SYSTEM_VIEWS`.
+        arch::flush_tlb_page(page_va);
+        return Some(Ok(()));
+    }
     // SAFETY: `entry.section` pins the section object.
     let pa = unsafe { view::section_share_if_committed(entry.section.body(), page_idx) }?;
     if map::map(page_va, pa, 1, Prot::RW).is_err() {
@@ -653,42 +663,16 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
     let Some(base) = map::alloc_va(pages) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    let rollback_system = |base: u64, mapped_pages: usize, sec: *const u8| {
-        let mut pas = [(0u64, 0u64); 64];
-        let mut n = 0usize;
-        let flush_batch = |pas: &[(u64, u64)], n: &mut usize| {
-            for &(pg, pa) in &pas[..*n] {
-                // SAFETY: `sec` is pinned by `held_section`; mappings removed before unshare.
-                unsafe { view::section_unshare_frame(sec, pg, pa) };
-            }
-            *n = 0;
-        };
-        for j in 0..mapped_pages {
-            let va = base + (j * PAGE_SIZE) as u64;
-            if let Some(pa) = map::translate(va) {
-                pas[n] = (j as u64, pa);
-                n += 1;
-                if n == pas.len() {
-                    // SAFETY: freshly allocated unpublished range.
-                    unsafe { map::unmap(base, mapped_pages) };
-                    flush_batch(&pas, &mut n);
-                }
-            }
-        }
-        // SAFETY: freshly allocated unpublished range.
-        unsafe {
-            map::unmap(base, mapped_pages);
-            map::free_va(base, pages);
-        }
-        flush_batch(&pas, &mut n);
-    };
     for i in 0..pages {
         let pa_opt = if initial_commit {
             // SAFETY: `held_section` pins the section object.
             match unsafe { view::section_share_frame(held_section.body(), i as u64) } {
                 Ok(pa) => Some(pa),
                 Err(st) => {
-                    rollback_system(base, i, held_section.body());
+                    // SAFETY: unpublished VA range with first `i` pages potentially mapped.
+                    unsafe {
+                        unmap_and_unshare_system_range(base, i, pages, held_section.body());
+                    }
                     return st;
                 }
             }
@@ -702,8 +686,10 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
             && map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err()
         {
             // SAFETY: `pa` was just shared above and never mapped.
-            unsafe { view::section_unshare_frame(held_section.body(), i as u64, pa) };
-            rollback_system(base, i, held_section.body());
+            unsafe {
+                view::section_unshare_frame(held_section.body(), i as u64, pa);
+                unmap_and_unshare_system_range(base, i, pages, held_section.body());
+            }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
@@ -711,7 +697,10 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
         let mut views = SYSTEM_VIEWS.lock();
         if views.try_reserve(1).is_err() {
             drop(views);
-            rollback_system(base, pages, held_section.body());
+            // SAFETY: unpublished VA range with `pages` pages potentially mapped.
+            unsafe {
+                unmap_and_unshare_system_range(base, pages, pages, held_section.body());
+            }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         views.push(SystemView {
@@ -752,6 +741,47 @@ pub unsafe extern "C" fn MmMapViewInSystemSpaceEx(
     unsafe { MmMapViewInSystemSpace(section, mapped_base, view_size) }
 }
 
+/// Unmap `mapped_pages` pages starting at `base` in bounded 64-page chunks,
+/// releasing each shared frame's PFN share count only after its chunk's TLB
+/// shootdown completes, then release the `total_pages` VA reservation.
+///
+/// # Safety
+/// The caller exclusively owns the `total_pages`-page system-space VA
+/// reservation at `base` and pins `section` for the duration of the call.
+pub(crate) unsafe fn unmap_and_unshare_system_range(
+    base: u64,
+    mapped_pages: usize,
+    total_pages: usize,
+    section: *const u8,
+) {
+    let mut i = 0usize;
+    while i < mapped_pages {
+        let mut batch = [(0u64, 0u64); 64];
+        let mut len = 0usize;
+        let chunk_start = i;
+        while i < mapped_pages && len < batch.len() {
+            let va = base + (i * PAGE_SIZE) as u64;
+            if let Some(pa) = map::translate(va) {
+                batch[len] = (i as u64, pa);
+                len += 1;
+            }
+            i += 1;
+        }
+        // SAFETY: per contract, caller exclusively owns `[base, base + total_pages * PAGE_SIZE)`.
+        unsafe {
+            map::unmap(base + (chunk_start * PAGE_SIZE) as u64, i - chunk_start);
+        }
+        for &(sec_page, pa) in &batch[..len] {
+            // SAFETY: `section` is pinned by caller; `map::unmap` flushed TLBs above.
+            unsafe { view::section_unshare_frame(section, sec_page, pa) };
+        }
+    }
+    // SAFETY: all pages in `[base, base + total_pages * PAGE_SIZE)` were unmapped above.
+    unsafe {
+        map::free_va(base, total_pages);
+    }
+}
+
 /// [`MmUnmapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmapviewinsystemspace):
 /// unmap a view mapped by [`MmMapViewInSystemSpace`].
 pub extern "C" fn MmUnmapViewInSystemSpace(mapped_base: *mut c_void) -> NTSTATUS {
@@ -765,35 +795,14 @@ pub extern "C" fn MmUnmapViewInSystemSpace(mapped_base: *mut c_void) -> NTSTATUS
         SYSTEM_VIEW_COUNT.store(views.len(), Ordering::Release);
         entry
     };
-    // Collect mapped PAs in batches, unmap + flush TLB, then release PFN share counts.
-    let mut i = 0usize;
-    while i < removed.pages {
-        let mut batch = [(0u64, 0u64); 64];
-        let mut len = 0usize;
-        let chunk_start = i;
-        while i < removed.pages && len < batch.len() {
-            let va = removed.base + (i * PAGE_SIZE) as u64;
-            if let Some(pa) = map::translate(va) {
-                batch[len] = (i as u64, pa);
-                len += 1;
-            }
-            i += 1;
-        }
-        // SAFETY: `removed` exclusively owns `[base, base + pages * PAGE_SIZE)`.
-        unsafe {
-            map::unmap(
-                removed.base + (chunk_start * PAGE_SIZE) as u64,
-                i - chunk_start,
-            );
-        }
-        for &(sec_page, pa) in &batch[..len] {
-            // SAFETY: `removed.section` pins the section; `map::unmap` flushed TLBs above.
-            unsafe { view::section_unshare_frame(removed.section.body(), sec_page, pa) };
-        }
-    }
-    // SAFETY: all pages in `[base, base + pages * PAGE_SIZE)` were unmapped above.
+    // SAFETY: `removed` exclusively owns `[base, base + pages * PAGE_SIZE)` and pins `section`.
     unsafe {
-        map::free_va(removed.base, removed.pages);
+        unmap_and_unshare_system_range(
+            removed.base,
+            removed.pages,
+            removed.pages,
+            removed.section.body(),
+        );
     }
     drop(removed);
     STATUS_SUCCESS

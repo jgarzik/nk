@@ -878,13 +878,15 @@ pub unsafe fn create_thread(
 }
 
 /// Terminate all live threads belonging to `proc_ptr` OTHER than the calling
-/// thread and wait for them to exit.
+/// thread and wait for them to exit. Returns `true` if every sibling thread
+/// exited within the wait timeout, or `false` if any sibling is still running
+/// (e.g. blocked inside a kernel driver).
 ///
 /// # Safety
 /// `proc_ptr` is a live non-System `EPROCESS`.
-pub unsafe fn terminate_other_threads(proc_ptr: *mut u8, exit_status: NTSTATUS) {
+pub unsafe fn terminate_other_threads(proc_ptr: *mut u8, exit_status: NTSTATUS) -> bool {
     if proc_ptr.is_null() || proc_ptr == super::process::system() {
-        return;
+        return true;
     }
     // SAFETY: per the contract.
     let pid = unsafe {
@@ -904,15 +906,20 @@ pub unsafe fn terminate_other_threads(proc_ptr: *mut u8, exit_status: NTSTATUS) 
     }
     // Wait for each sibling thread to finish exiting (bounded safety timeout).
     let timeout: i64 = -50_000_000; // 5 seconds relative
+    let mut all_exited = true;
     for th_ref in &threads {
         let th = th_ref.body().cast::<thread::Thread>();
         if th != me {
             // SAFETY: `th_ref` keeps `th` alive and `th` is a dispatcher object.
-            unsafe {
-                crate::ke::wait::KeWaitForSingleObject(th.cast(), 0, 0, 0, &raw const timeout);
+            let st = unsafe {
+                crate::ke::wait::KeWaitForSingleObject(th.cast(), 0, 0, 0, &raw const timeout)
+            };
+            if st != STATUS_SUCCESS {
+                all_exited = false;
             }
         }
     }
+    all_exited
 }
 
 /// Mark `proc_ptr` terminated with `exit_status`, terminate all other threads
@@ -946,14 +953,21 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
         return;
     }
     // Terminate sibling threads before closing handles and tearing down user
-    // virtual mappings (`MmCleanProcessAddressSpace`, `M-04`).
+    // virtual mappings (`MmCleanProcessAddressSpace`, `M-04`). If any sibling
+    // did not exit within the wait timeout (still executing in the kernel),
+    // defer address-space teardown to `AddressSpace::drop` at final process
+    // deletion so live sibling mappings and page tables are never freed under it.
     // SAFETY: per the contract.
     unsafe {
-        terminate_other_threads(proc_ptr, exit_status);
+        let all_exited = terminate_other_threads(proc_ptr, exit_status);
         crate::ob::handle::close_all_handles(proc_ptr);
         super::win32::on_process_exit(proc_ptr);
         if let Some(space) = super::process::address_space(proc_ptr) {
-            space.clean_user_mappings();
+            if all_exited {
+                space.clean_user_mappings();
+            } else {
+                space.mark_terminating();
+            }
         }
         // Release `EPROCESS.SectionObject` at exit time so the executable image
         // file is unpinned immediately even while a parent still holds a handle

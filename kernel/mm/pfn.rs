@@ -73,9 +73,9 @@ pub fn init(mut bitmap: FrameBitmap<'static>, nframes: u64) -> Result<(), &'stat
 
 /// Take `count` frames where `within` allows, recording them as the
 /// kernel's. When none are free, standby pages are taken from their
-/// files ([`super::section::reclaim`]), oldest first, until the run can
-/// be had, standby is empty, or the contiguous reclaim bound is reached.
-/// Returns the first frame number. Not zeroed.
+/// files ([`super::section::reclaim`]), oldest first, in batches until
+/// the run can be had or standby is empty. Returns the first frame
+/// number. Not zeroed.
 pub fn take(guard: &mut Guard, count: u64, within: Option<&Within>) -> Option<u64> {
     if count == 1 && within.is_none() {
         let f = frames(guard);
@@ -89,8 +89,7 @@ pub fn take(guard: &mut Guard, count: u64, within: Option<&Within>) -> Option<u6
         }
         return None;
     }
-    let max_reclaim = count.saturating_mul(16).clamp(64, 512);
-    let mut reclaimed = 0u64;
+    let batch = count.clamp(1, 64);
     loop {
         let f = frames(guard);
         let run = match within {
@@ -103,10 +102,13 @@ pub fn take(guard: &mut Guard, count: u64, within: Option<&Within>) -> Option<u6
             }
             return Some(first);
         }
-        if reclaimed >= max_reclaim || !super::section::reclaim(guard) {
+        let mut reclaimed = 0u64;
+        while reclaimed < batch && super::section::reclaim(guard) {
+            reclaimed += 1;
+        }
+        if reclaimed == 0 {
             return None;
         }
-        reclaimed += 1;
     }
 }
 

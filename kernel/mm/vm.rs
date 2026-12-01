@@ -508,7 +508,7 @@ fn allocate_vm(
     };
 
     let mut inner = space.lock();
-    if inner.torn_down {
+    if inner.is_closing() {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
 
@@ -891,14 +891,33 @@ pub unsafe extern "C" fn NtAllocateVirtualMemoryEx(
 /// range walker, shoot down TLBs, free resident frames and swap slots, and
 /// optionally mark `[start, end)` with `UserSwPte::Decommitted` (for partial
 /// `MEM_DECOMMIT` inside a `default_committed` VAD) or prune emptied user page
-/// tables. Returns the number of committed pages released.
+/// tables. When `mark_decommitted` is true, page tables for `[start, end)` are
+/// pre-allocated before any PTE is cleared so OOM fails cleanly without losing
+/// decommit markers or drifting commit accounting.
 fn decommit_private_range(
     space: &AddressSpace,
     vad: Vad,
     start: u64,
     end: u64,
     mark_decommitted: bool,
-) -> u64 {
+) -> Result<u64, NTSTATUS> {
+    if mark_decommitted {
+        const PT_SPAN: u64 = 512 * PAGE_SIZE as u64;
+        let mut pt_va = start & !(PT_SPAN - 1);
+        while pt_va < end {
+            if space.ensure_pt(pt_va).is_err() {
+                if pt_va > start {
+                    space.prune_empty_tables(start, pt_va, true);
+                }
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            }
+            let Some(next) = pt_va.checked_add(PT_SPAN) else {
+                break;
+            };
+            pt_va = next;
+        }
+    }
+
     let arch_pt = arch::pt_arch();
     let total_pages = (end - start) / PAGE_SIZE as u64;
     let mut non_default_decommitted = 0u64;
@@ -967,18 +986,19 @@ fn decommit_private_range(
         let marker = UserSwPte::Decommitted.encode();
         let mut va = start;
         while va < end {
-            let _ = space.write_pte(va, marker);
+            let ok = space.write_pte(va, marker);
+            debug_assert!(ok.is_ok(), "pre-allocated page table missing for {va:#x}");
             va += PAGE_SIZE as u64;
         }
     } else {
         space.prune_empty_tables(start, end, true);
     }
 
-    if vad.default_committed {
+    Ok(if vad.default_committed {
         total_pages.saturating_sub(already_decommitted)
     } else {
         non_default_decommitted
-    }
+    })
 }
 
 /// [`NtFreeVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfreevirtualmemory).
@@ -1016,7 +1036,7 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
 
     let start = page_down(req_base);
     let mut inner = space.lock();
-    if inner.torn_down {
+    if inner.is_closing() {
         return STATUS_PROCESS_IS_TERMINATING;
     }
     let Some(vad) = inner.vads.find_containing(start).copied() else {
@@ -1034,7 +1054,10 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
             if inner.is_secured(vad.start, vad.end) {
                 return STATUS_UNABLE_TO_FREE_VM;
             }
-            let decommitted = decommit_private_range(space, vad, vad.start, vad.end, false);
+            let decommitted = match decommit_private_range(space, vad, vad.start, vad.end, false) {
+                Ok(n) => n,
+                Err(st) => return st,
+            };
             inner.clear_locks_in(vad.start, vad.end);
             inner.write_watch.remove(&vad.start);
             inner.vads.remove(vad.start);
@@ -1050,7 +1073,10 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
             if inner.is_secured(start, end) {
                 return STATUS_UNABLE_TO_FREE_VM;
             }
-            let decommitted = decommit_private_range(space, vad, start, end, false);
+            let decommitted = match decommit_private_range(space, vad, start, end, false) {
+                Ok(n) => n,
+                Err(st) => return st,
+            };
             inner.clear_locks_in(start, end);
             let old_ww = inner.write_watch.remove(&vad.start);
             inner.vads.remove(vad.start);
@@ -1107,7 +1133,10 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
         }
         let whole_vad = start == vad.start && end == vad.end;
         let mark_decommitted = vad.default_committed && !whole_vad;
-        let decommitted = decommit_private_range(space, vad, start, end, mark_decommitted);
+        let decommitted = match decommit_private_range(space, vad, start, end, mark_decommitted) {
+            Ok(n) => n,
+            Err(st) => return st,
+        };
         inner.clear_locks_in(start, end);
         if let Some(set) = inner.write_watch.get_mut(&vad.start) {
             set.retain(|&p| !(start..end).contains(&p));
@@ -2632,8 +2661,15 @@ fn resolve_in_space(
 
     // Proactively reclaim/write-back under low physical memory BEFORE acquiring
     // `space.lock()`, covering private demand-zero, CoW, page-in, and all
-    // section fault paths (`M-11`).
-    if crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL {
+    // section fault paths (`M-11`). Only run at `PASSIVE_LEVEL` when APCs are
+    // enabled and no ranked passive locks are held, because `ensure_free_frames`
+    // acquires other processes' `AddressSpace` push locks (rank 5) and may wait
+    // on the modified-page writer (which could deadlock on FS resources/fast
+    // mutexes or trigger a passive-lock rank violation).
+    if crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL
+        && crate::ke::mutex::KeAreApcsDisabled() == 0
+        && crate::ke::thread::with_passive_ranks(|h| h.depth() == 0).unwrap_or(true)
+    {
         super::trim::ensure_free_frames(super::trim::LOW_WATER_FRAMES);
     }
 

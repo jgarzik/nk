@@ -65,6 +65,10 @@ fn run(r: &mut Report, _info: &BootInfo) {
             "ring3-security-boundary",
             x64::check_ring3_security_boundary,
         ),
+        (
+            "system-view-and-decommit",
+            x64::check_system_view_and_decommit,
+        ),
     ];
     for &(name, check) in checks {
         if let Err(why) = check() {
@@ -4202,6 +4206,176 @@ nk_harden_ss_end:
         if owner_thaw != STATUS_SUCCESS {
             return Err("owner process could not thaw its own freeze hold");
         }
+        Ok(())
+    }
+
+    /// Regression checks for system-space demand-fault idempotency, >64-page
+    /// system-view rollback frame accounting, and partial `MEM_DECOMMIT` in a
+    /// lazily committed private VAD.
+    pub fn check_system_view_and_decommit() -> Result<(), &'static str> {
+        use nk_ntabi::mm::SEC_RESERVE;
+
+        // 1. Concurrent/repeat `fault_system_view` on an already-mapped page
+        //    must return `Some(Ok(()))` without `AlreadyMapped` or share leaks.
+        let mut sec_h: *mut c_void = core::ptr::null_mut();
+        let max_sz: i64 = (2 * mm::PAGE_SIZE) as i64;
+        // SAFETY: kernel pointers for `ZwCreateSection`.
+        let st = unsafe {
+            zw::ZwCreateSection(
+                &raw mut sec_h,
+                SECTION_ALL_ACCESS,
+                core::ptr::null(),
+                &raw const max_sz,
+                PAGE_READWRITE,
+                SEC_RESERVE,
+                core::ptr::null_mut(),
+            )
+        };
+        if st != STATUS_SUCCESS {
+            return Err("ZwCreateSection(SEC_RESERVE) failed");
+        }
+        let sec_obj = handle::reference(sec_h as u64, Some(&raw const object::SECTION_TYPE))
+            .map_err(|_| "reference SEC_RESERVE section failed")?;
+        let mut view_base: *mut c_void = core::ptr::null_mut();
+        let mut view_sz: usize = 0;
+        // SAFETY: `sec_obj` pins the section object; kernel out-pointers.
+        let st = unsafe {
+            mm::session::MmMapViewInSystemSpace(
+                sec_obj.body().cast(),
+                &raw mut view_base,
+                &raw mut view_sz,
+            )
+        };
+        if st != STATUS_SUCCESS {
+            let _ = crate::ps::NtClose(sec_h);
+            return Err("MmMapViewInSystemSpace(SEC_RESERVE) failed");
+        }
+        // Commit page 0 via `section_share_frame` then release our temporary share,
+        // leaving page 0 committed in the section's backing table.
+        // SAFETY: `sec_obj` pins the section object.
+        let committed_pa = unsafe { mm::view::section_share_frame(sec_obj.body(), 0) }
+            .map_err(|_| "section_share_frame(0) failed")?;
+        // SAFETY: `sec_obj` pins the section object.
+        unsafe { mm::view::section_unshare_frame(sec_obj.body(), 0, committed_pa) };
+
+        let va0 = view_base.addr() as u64;
+        let f1 = mm::session::fault_system_view(va0, false);
+        let f2 = mm::session::fault_system_view(va0, false);
+        let unmap_st = mm::session::MmUnmapViewInSystemSpace(view_base);
+        drop(sec_obj);
+        let _ = crate::ps::NtClose(sec_h);
+        if !matches!(f1, Some(Ok(()))) || !matches!(f2, Some(Ok(()))) {
+            return Err("repeat fault_system_view on already-mapped page failed");
+        }
+        if unmap_st != STATUS_SUCCESS {
+            return Err("MmUnmapViewInSystemSpace failed");
+        }
+
+        // 2. Rollback of a >64-page system view (130 pages) must unshare every
+        //    mapped page (pages 64..129 must not leak their share counts).
+        const ROLLBACK_PAGES: usize = 130;
+        let frames_before = mm::pfn::free_plus_standby();
+        let mut big_h: *mut c_void = core::ptr::null_mut();
+        let big_sz: i64 = (ROLLBACK_PAGES * mm::PAGE_SIZE) as i64;
+        // SAFETY: kernel pointers for `ZwCreateSection`.
+        let st = unsafe {
+            zw::ZwCreateSection(
+                &raw mut big_h,
+                SECTION_ALL_ACCESS,
+                core::ptr::null(),
+                &raw const big_sz,
+                PAGE_READWRITE,
+                SEC_COMMIT,
+                core::ptr::null_mut(),
+            )
+        };
+        if st != STATUS_SUCCESS {
+            return Err("ZwCreateSection(130 pages) failed");
+        }
+        let big_obj = handle::reference(big_h as u64, Some(&raw const object::SECTION_TYPE))
+            .map_err(|_| "reference 130-page section failed")?;
+        let base = mm::map::alloc_va(ROLLBACK_PAGES).ok_or("alloc_va(130) failed")?;
+        for i in 0..ROLLBACK_PAGES {
+            // SAFETY: `big_obj` pins the section object.
+            let pa = unsafe { mm::view::section_share_frame(big_obj.body(), i as u64) }
+                .map_err(|_| "section_share_frame(rollback) failed")?;
+            mm::map::map(base + (i * mm::PAGE_SIZE) as u64, pa, 1, Prot::RW)
+                .map_err(|_| "map::map(rollback) failed")?;
+        }
+        // SAFETY: we exclusively own the unpublished `base` VA reservation and pin `big_obj`.
+        unsafe {
+            mm::session::unmap_and_unshare_system_range(
+                base,
+                ROLLBACK_PAGES,
+                ROLLBACK_PAGES,
+                big_obj.body(),
+            );
+        }
+        drop(big_obj);
+        let _ = crate::ps::NtClose(big_h);
+        let frames_after = mm::pfn::free_plus_standby();
+        if frames_after + 8 < frames_before {
+            return Err("rollback of >64-page system view leaked physical frames");
+        }
+
+        // 3. Partial `MEM_DECOMMIT` inside a lazily committed private VAD writes
+        //    decommit markers and uncharges commit accurately.
+        with_attached_proc(b"h-decom.exe", |_proc| -> Result<(), &'static str> {
+            let mut base: *mut c_void = core::ptr::null_mut();
+            let mut sz: usize = 8 * mm::PAGE_SIZE;
+            // SAFETY: kernel-mode ZwAllocateVirtualMemory in attached process.
+            let st = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    (-1isize) as *mut c_void,
+                    &raw mut base,
+                    0,
+                    &raw mut sz,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if st != STATUS_SUCCESS {
+                return Err("ZwAllocateVirtualMemory(8 pages) failed");
+            }
+            // Decommit the middle 4 pages (without touching them first so PT is allocated).
+            let mut d_base = base.wrapping_byte_add(2 * mm::PAGE_SIZE);
+            let mut d_sz: usize = 4 * mm::PAGE_SIZE;
+            // SAFETY: kernel-mode ZwFreeVirtualMemory(MEM_DECOMMIT).
+            let st_decom = unsafe {
+                zw::ZwFreeVirtualMemory(
+                    (-1isize) as *mut c_void,
+                    &raw mut d_base,
+                    &raw mut d_sz,
+                    MEM_DECOMMIT,
+                )
+            };
+            if st_decom != STATUS_SUCCESS {
+                return Err("partial ZwFreeVirtualMemory(MEM_DECOMMIT) failed");
+            }
+            // Querying a decommitted page must report MEM_RESERVE (not MEM_COMMIT).
+            let mut mbi = MaybeUninit::<nk_ntabi::mm::MEMORY_BASIC_INFORMATION>::zeroed();
+            let mut ret_len = 0usize;
+            // SAFETY: kernel pointers for ZwQueryVirtualMemory.
+            let st_q = unsafe {
+                zw::ZwQueryVirtualMemory(
+                    (-1isize) as *mut c_void,
+                    base.wrapping_byte_add(3 * mm::PAGE_SIZE),
+                    0,
+                    mbi.as_mut_ptr().cast(),
+                    size_of::<nk_ntabi::mm::MEMORY_BASIC_INFORMATION>(),
+                    &raw mut ret_len,
+                )
+            };
+            if st_q != STATUS_SUCCESS {
+                return Err("ZwQueryVirtualMemory after partial MEM_DECOMMIT failed");
+            }
+            // SAFETY: `ZwQueryVirtualMemory` succeeded and initialized `mbi`.
+            let state = unsafe { mbi.assume_init().State };
+            if state != MEM_RESERVE {
+                return Err("decommitted middle page did not report MEM_RESERVE");
+            }
+            Ok(())
+        })??;
         Ok(())
     }
 }

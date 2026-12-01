@@ -1399,7 +1399,7 @@ pub unsafe fn map_view_in_space(
         );
 
     let mut inner = space.lock();
-    if inner.torn_down {
+    if inner.is_closing() {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
     if inner.vads.len() >= super::vm::MAX_VADS_PER_PROCESS {
@@ -3368,7 +3368,7 @@ pub(super) unsafe fn section_share_if_committed(
 ///
 /// # Safety
 /// `section_body` must point to a live `SECTION_TYPE` object body.
-pub(super) unsafe fn section_share_frame(
+pub(crate) unsafe fn section_share_frame(
     section_body: *const u8,
     page_index: u64,
 ) -> Result<u64, NTSTATUS> {
@@ -3392,7 +3392,7 @@ pub(super) unsafe fn section_share_frame(
 /// `section_body` must point to a live `SECTION_TYPE` object body and `pa` must
 /// have been obtained from [`section_share_frame`] / [`section_share_if_committed`]
 /// for `page_index` after shooting down all TLBs referencing it.
-pub(super) unsafe fn section_unshare_frame(section_body: *const u8, page_index: u64, pa: u64) {
+pub(crate) unsafe fn section_unshare_frame(section_body: *const u8, page_index: u64, pa: u64) {
     // SAFETY: per the contract.
     if let Some(UserSection::Pagefile(pf)) = unsafe { section::user_section(section_body) } {
         release_proto_page(pf.ca, page_index, pa, true);
