@@ -351,3 +351,53 @@ unsafe extern "C" fn nk_cc_copy_write_ex(
         u8::from(or_raise(context, r))
     }
 }
+
+/// [`CcFastCopyRead`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccfastcopyread):
+/// blocking 32-bit-offset cached read entered through `nk_entry_CcFastCopyRead`.
+///
+/// # Safety
+/// Called as `CcFastCopyRead(file, file_offset, length, page_count, buffer, iosb)`
+/// with `context` from `nk_with_caller_context`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nk_cc_fast_copy_read(
+    file: *mut FILE_OBJECT,
+    file_offset: u32,
+    length: u32,
+    context: *mut Context,
+) {
+    // SAFETY: per caller contract.
+    unsafe {
+        let _page_count = fourth_argument(&*context) as u32;
+        let buffer = stack_argument(&*context, 4) as *mut u8;
+        let iosb = stack_argument(&*context, 5) as *mut IO_STATUS_BLOCK;
+        let r = copy_read(file, u64::from(file_offset), length, true, buffer);
+        let done = or_raise(context, r);
+        if done && !iosb.is_null() {
+            iosb.write_unaligned(IO_STATUS_BLOCK {
+                Status: STATUS_SUCCESS,
+                Information: length as usize,
+            });
+        }
+    }
+}
+
+/// [`CcFastCopyWrite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccfastcopywrite):
+/// blocking 32-bit-offset cached write entered through `nk_entry_CcFastCopyWrite`.
+///
+/// # Safety
+/// Called as `CcFastCopyWrite(file, file_offset, length, buffer)` with `context`
+/// from `nk_with_caller_context`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nk_cc_fast_copy_write(
+    file: *mut FILE_OBJECT,
+    file_offset: u32,
+    length: u32,
+    context: *mut Context,
+) {
+    // SAFETY: per caller contract.
+    unsafe {
+        let buffer = fourth_argument(&*context) as *const u8;
+        let r = copy_write(file, u64::from(file_offset), length, true, buffer);
+        let _ = or_raise(context, r);
+    }
+}

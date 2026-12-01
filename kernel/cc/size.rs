@@ -485,6 +485,36 @@ pub unsafe extern "C" fn CcSetReadAheadGranularity(file: *mut FILE_OBJECT, granu
     }
 }
 
+/// `READ_AHEAD_PARAMETERS` passed to [`CcSetReadAheadGranularityEx`] (`ntifs.h`).
+#[repr(C)]
+pub struct ReadAheadParameters {
+    pub node_byte_size: u16,
+    pub _pad: u16,
+    pub granularity: u32,
+    pub pipelined_request_size: u32,
+    pub read_ahead_growth_percentage: u32,
+}
+
+/// [`CcSetReadAheadGranularityEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccsetreadaheadgranularityex):
+/// extended read-ahead granularity configuration (`rdbss.sys`). Applies
+/// `parameters.granularity` via [`CcSetReadAheadGranularity`].
+///
+/// # Safety
+/// `file` is a cached file object; `parameters` is null or readable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CcSetReadAheadGranularityEx(
+    file: *mut FILE_OBJECT,
+    parameters: *const ReadAheadParameters,
+) {
+    if parameters.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    let granularity = unsafe { (&raw const (*parameters).granularity).read_unaligned() };
+    // SAFETY: per caller contract.
+    unsafe { CcSetReadAheadGranularity(file, granularity) };
+}
+
 /// The map of a file object an attribute is set on: one with a file
 /// object caching it.
 ///

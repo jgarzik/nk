@@ -719,3 +719,64 @@ pub extern "C" fn FsRtlRegisterMupCalls(
     MUP_CALLS.store(mup_calls.addr(), core::sync::atomic::Ordering::Release);
     nk_ntabi::status::STATUS_SUCCESS
 }
+
+/// Pool tag for UNC provider handles (`FsRtlRegisterUncProviderEx2`).
+const TAG_UNC_REG: u32 = u32::from_le_bytes(*b"FsUn");
+
+/// [`FsRtlRegisterUncProviderEx2`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlregisteruncproviderex):
+/// register a network redirector with MUP (`rdbss.sys`) and return an opaque
+/// registration handle in `*mup_handle`. `_device_name`, `_device_object`, and
+/// `_provider_info` are unused while NK does not forward remote UNC opens to
+/// external redirectors.
+///
+/// # Safety
+/// `mup_handle` is writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlRegisterUncProviderEx2(
+    mup_handle: *mut *mut core::ffi::c_void,
+    _device_name: *const nk_ntabi::io::UNICODE_STRING,
+    _device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
+    _provider_info: *const core::ffi::c_void,
+) -> nk_ntabi::status::NTSTATUS {
+    if mup_handle.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    let token = crate::mm::pool::alloc_zeroed(16, TAG_UNC_REG);
+    if token.is_null() {
+        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: per caller contract.
+    unsafe { mup_handle.write_unaligned(token.cast()) };
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// [`FsRtlDeregisterUncProvider`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlderegisteruncprovider):
+/// release a handle returned by [`FsRtlRegisterUncProviderEx2`].
+///
+/// # Safety
+/// `handle` is null or a handle previously returned by `FsRtlRegisterUncProviderEx2`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlDeregisterUncProvider(handle: *mut core::ffi::c_void) {
+    if !handle.is_null() {
+        let _ = crate::mm::pool::free(handle.cast());
+    }
+}
+
+/// [`FsRtlLogCcFlushError`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtllogccflusherror):
+/// log a delayed-write cache flush error (`rdbss.sys`). `_file_name`,
+/// `_device_object`, `_section_object_pointer`, and `_flags` are unused beyond
+/// reporting `status`.
+#[allow(non_snake_case)]
+pub extern "C" fn FsRtlLogCcFlushError(
+    _file_name: *const nk_ntabi::io::UNICODE_STRING,
+    _device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
+    _section_object_pointer: *const nk_ntabi::io::SECTION_OBJECT_POINTERS,
+    status: nk_ntabi::status::NTSTATUS,
+    _flags: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    kprintln!(
+        "fsrtl: CcFlushCache error logged (status {:#010x})",
+        status as u32
+    );
+    nk_ntabi::status::STATUS_SUCCESS
+}

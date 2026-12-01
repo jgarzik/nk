@@ -62151,10 +62151,10 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
   "total": 471,
-  "implemented": 246,
+  "implemented": 247,
   "partial": 70,
   "traps": 0,
-  "missing": 155,
+  "missing": 154,
   "registered": [
    {
     "number": 0,
@@ -63587,6 +63587,11 @@
     "state": "partial"
    },
    {
+    "number": 428,
+    "name": "NtSetSystemTime",
+    "state": "implemented"
+   },
+   {
     "number": 429,
     "name": "NtSetThreadExecutionState",
     "state": "implemented"
@@ -63752,10 +63757,10 @@
   "binaries": 60,
   "kernel_names": {
    "total": 1740,
-   "implemented": 1584,
-   "partial": 121,
+   "implemented": 1589,
+   "partial": 122,
    "traps": 1,
-   "missing": 34
+   "missing": 28
   },
   "high_priority": {
    "note": "high-priority Microsoft driver subsystems (storport.sys, tcpip.sys, ndis.sys, afd.sys, ntfs.sys): static kernel import gaps, shared cross-subsystem gaps, and transitive in-corpus closure (static import coverage is not functional completion; private ABI layouts, dynamic lookups, and runtime semantics are not captured)",
@@ -64329,10 +64334,10 @@
     "version": "10.0.19041.1865",
     "kernel": {
      "total": 240,
-     "implemented": 189,
-     "partial": 22,
+     "implemented": 193,
+     "partial": 23,
      "traps": 0,
-     "missing": 29
+     "missing": 24
     },
     "by_ordinal": 0,
     "other_modules": {
@@ -64541,10 +64546,10 @@
     "version": "10.0.19041.1266",
     "kernel": {
      "total": 78,
-     "implemented": 62,
+     "implemented": 63,
      "partial": 11,
      "traps": 0,
-     "missing": 5
+     "missing": 4
     },
     "by_ordinal": 0,
     "other_modules": {
@@ -65183,7 +65188,7 @@
    "names": 3064,
    "by_ordinal_only": 23,
    "forwarded": 0,
-   "exported_by_nk": 1778,
+   "exported_by_nk": 1881,
    "nk_names_it_lacks": [
     "ExAllocateTimerInternal2",
     "KeRemoveQueueApc",

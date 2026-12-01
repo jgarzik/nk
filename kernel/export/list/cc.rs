@@ -84,4 +84,15 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, cc::throttle::CcCanIWrite),
     export!(Implemented, cc::throttle::CcDeferWrite),
     export!(Implemented, cc::lazy::CcWaitForCurrentLazyWriterActivity),
+    export_entry!(
+        Implemented,
+        "CcFastCopyRead",
+        arch::seh::nk_entry_CcFastCopyRead
+    ),
+    export_entry!(
+        Implemented,
+        "CcFastCopyWrite",
+        arch::seh::nk_entry_CcFastCopyWrite
+    ),
+    export!(Implemented, cc::size::CcSetReadAheadGranularityEx),
 ];

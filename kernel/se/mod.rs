@@ -2268,3 +2268,15 @@ pub unsafe extern "C" fn SeReleaseSecurityDescriptor(
         let _ = crate::mm::pool::free(captured_sd.cast());
     }
 }
+
+/// [`LsaFreeReturnBuffer`](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsafreereturnbuffer):
+/// free a kernel buffer allocated by LSA (`rdbss.sys`).
+///
+/// # Safety
+/// `buffer` is null or a pool buffer allocated by kernel LSA.
+pub unsafe extern "C" fn LsaFreeReturnBuffer(buffer: *mut c_void) -> NTSTATUS {
+    if !buffer.is_null() {
+        let _ = crate::mm::pool::free(buffer.cast());
+    }
+    STATUS_SUCCESS
+}

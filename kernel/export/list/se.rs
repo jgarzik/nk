@@ -169,4 +169,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         se::sid::nk_variadic_RtlInitializeSidEx
     ),
     export!(Implemented, se::sid::RtlCheckTokenCapability),
+    export!(Implemented, se::LsaFreeReturnBuffer),
 ];

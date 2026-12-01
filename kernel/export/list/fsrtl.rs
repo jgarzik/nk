@@ -241,4 +241,10 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, fsrtl::FsRtlIs32BitProcess),
     export!(Implemented, fsrtl::FsRtlSendModernAppTermination),
     export!(Implemented, fsrtl::FsRtlRegisterMupCalls),
+    export!(Implemented, fsrtl::oplock::FsRtlCheckUpperOplock),
+    export!(Implemented, fsrtl::oplock::FsRtlUpperOplockFsctrl),
+    export!(Implemented, fsrtl::lock::FsRtlGetNextFileLock),
+    export!(Implemented, fsrtl::FsRtlRegisterUncProviderEx2),
+    export!(Implemented, fsrtl::FsRtlDeregisterUncProvider),
+    export!(Implemented, fsrtl::FsRtlLogCcFlushError),
 ];
