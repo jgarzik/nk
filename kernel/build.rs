@@ -70,6 +70,10 @@ fn generate_service_table(out_dir: &std::path::Path) {
         rows.push((num, name, stack_args, has_stub));
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "host build script generating static Rust source"
+    )]
     let mut code = String::with_capacity(48 * 1024);
     writeln!(
         code,

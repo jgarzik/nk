@@ -133,7 +133,7 @@ unsafe fn read_param_string(
             mode,
         )
     }?;
-    let mut out = Vec::with_capacity(units + 1);
+    let mut out = crate::rt::try_vec_with_capacity::<u16>(units + 1)?;
     for c in raw.as_chunks::<2>().0 {
         out.push(u16::from_le_bytes(*c));
     }

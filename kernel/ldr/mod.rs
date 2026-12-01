@@ -1434,7 +1434,9 @@ fn load_session_inner(
             mem[rva as usize..rva as usize + 8].copy_from_slice(&security_cookie().to_le_bytes());
         }
 
-        let mut template = Vec::with_capacity(pages);
+        let Ok(mut template) = crate::rt::try_vec_with_capacity(pages) else {
+            return Err(LoadError::NoMemory);
+        };
         for i in 0..pages {
             let rva = (i * PAGE_SIZE) as u32;
             if let Some(flags) = pe.page_flags(rva) {

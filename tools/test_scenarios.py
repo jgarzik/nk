@@ -172,6 +172,30 @@ class Scenarios(unittest.TestCase):
                          "in tools/golden/blocked.txt, and only those")
         self.assertTrue(all(reason.strip() for reason in blocked().values()))
 
+    def test_every_kernel_source_covered_by_fast_gate_paths(self):
+        """Every non-arm64/non-selftest `kernel/**/*.rs` file must be matched by at
+        least one x86-64 gate-tier scenario's `paths` (TEST-6)."""
+        all_paths = []
+        for sc in SCENARIOS.values():
+            if sc.get("arch") == "x86_64" and sc.get("tier") == "gate":
+                all_paths.extend(sc.get("paths", ()))
+        uncovered = []
+        for src in sorted((TOOLS.parent / "kernel").rglob("*.rs")):
+            rel = src.relative_to(TOOLS.parent).as_posix()
+            if (
+                rel.startswith("kernel/arch/aarch64/")
+                or rel.startswith("kernel/selftest/")
+                or rel.startswith("kernel/testhooks/")
+            ):
+                continue
+            if not any(rel == p or (p.endswith("/") and rel.startswith(p)) for p in all_paths):
+                uncovered.append(rel)
+        self.assertEqual(
+            uncovered,
+            [],
+            f"kernel source files not covered by any x86_64 gate scenario paths: {uncovered}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

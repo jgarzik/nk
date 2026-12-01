@@ -32,10 +32,13 @@ mod rt;
 mod rtl;
 mod se;
 #[cfg(feature = "selftest")]
+#[allow(clippy::disallowed_methods)]
 mod selftest;
 mod svc;
 #[cfg(feature = "selftest")]
 mod test;
+#[cfg(feature = "selftest")]
+pub mod testhooks;
 #[cfg(not(feature = "selftest"))]
 mod test {
     //! Minimal boot-abort helper when built without `selftest`.

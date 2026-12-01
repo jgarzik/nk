@@ -1451,8 +1451,12 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
         return STATUS_INVALID_PARAMETER;
     }
     let hmode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
-    let mut held: alloc::vec::Vec<ObRef> = alloc::vec::Vec::with_capacity(n);
-    let mut ptrs: alloc::vec::Vec<*mut c_void> = alloc::vec::Vec::with_capacity(n);
+    let Ok(mut held) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut c_void>(n) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     for i in 0..n {
         // SAFETY: `ObWaitForMultipleObjects` is a kernel DDI; `handles` points
         // to `count` kernel-accessible handle values per the contract.

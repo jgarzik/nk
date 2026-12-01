@@ -454,7 +454,7 @@ pub unsafe extern "C" fn NtWaitForMultipleObjects(
             Err(st) => return st,
         }
     };
-    let mut raw_handles = alloc::vec![core::ptr::null_mut::<c_void>(); n];
+    let mut raw_handles = [core::ptr::null_mut::<c_void>(); MAX_WAIT];
     // SAFETY: per the contract; `copy_from_caller` probes user pointers.
     let cp = unsafe {
         crate::svc::capture::copy_from_caller(
@@ -470,9 +470,13 @@ pub unsafe extern "C" fn NtWaitForMultipleObjects(
         return st;
     }
     let hmode = crate::svc::capture::handle_mode(mode);
-    let mut refs: alloc::vec::Vec<ObRef> = alloc::vec::Vec::with_capacity(n);
-    let mut ptrs: alloc::vec::Vec<*mut c_void> = alloc::vec::Vec::with_capacity(n);
-    for &h in &raw_handles {
+    let Ok(mut refs) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut c_void>(n) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    for &h in &raw_handles[..n] {
         let (held, _) = match handle::reference_for(h as u64, None, SYNCHRONIZE, hmode) {
             Ok(found) => found,
             Err(st) => return st,

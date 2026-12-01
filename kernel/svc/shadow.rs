@@ -214,7 +214,9 @@ pub unsafe extern "C" fn KeAddSystemServiceTable(
     let table_addr = base.addr() as u64;
     let module = crate::ldr::module_containing(table_addr);
 
-    let mut entries = Vec::with_capacity(limit as usize);
+    let Ok(mut entries) = crate::rt::try_vec_with_capacity(limit as usize) else {
+        return 0;
+    };
     for i in 0..(limit as usize) {
         // SAFETY: caller guarantees `base` has `limit` entries and `number` has `limit` bytes.
         let raw = unsafe { base.add(i).read() };

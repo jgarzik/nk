@@ -1017,7 +1017,9 @@ pub unsafe extern "C" fn NtQueryObject(
                     let Some(str_va) = information.addr().checked_add(hdr_size) else {
                         return STATUS_ACCESS_VIOLATION;
                     };
-                    let mut buf = alloc::vec![0u8; needed as usize];
+                    let Ok(mut buf) = crate::rt::try_zeroed_bytes(needed as usize) else {
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    };
                     write_unicode_header(&mut buf[..hdr_size], 0, 2, str_va);
                     (needed, buf)
                 }
@@ -1033,7 +1035,9 @@ pub unsafe extern "C" fn NtQueryObject(
                     let Some(str_va) = information.addr().checked_add(hdr_size) else {
                         return STATUS_ACCESS_VIOLATION;
                     };
-                    let mut buf = alloc::vec![0u8; needed as usize];
+                    let Ok(mut buf) = crate::rt::try_zeroed_bytes(needed as usize) else {
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    };
                     write_unicode_header(&mut buf[..hdr_size], us_len, us_max, str_va);
                     for (i, &u) in units.iter().enumerate() {
                         buf[hdr_size + i * 2..hdr_size + i * 2 + 2]

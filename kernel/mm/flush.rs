@@ -352,6 +352,10 @@ fn gather(
     event: &mut MaybeUninit<KEVENT>,
     waiter: &mut FlushWaiter,
 ) -> Gathered {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixed WRITE_CLUSTER (16-frame) flush batch vector"
+    )]
     let mut frames = Vec::with_capacity(WRITE_CLUSTER);
     let a = arch::pt_arch();
     let mut g = pfn::lock();

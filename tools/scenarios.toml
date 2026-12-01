@@ -1655,6 +1655,31 @@ disk = "ahci"
 disk_image = "fat32-smss-gpt"
 disk_expect = "smss-hive"
 
+# Self-test-free OS release kernel (`--no-default-features`) exercising driver
+# load, FAT32 mount, unmodified ntdll.dll, VM/sections/sync/threads/VEH/OB/
+# process-spawn directly via nkt.exe (ARCH-7 / TEST-1).
+
+[x86_64-os-nkt]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+expect = "os-boot"
+paths = [
+    "kernel/main.rs",
+    "kernel/ps/",
+    "kernel/mm/",
+    "kernel/ob/",
+    "kernel/io/",
+    "kernel/cm/",
+    "kernel/svc/",
+    "user/nkt/",
+]
+cmdline = "init=\\SystemRoot\\System32\\nkt.exe"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-sys-gpt"
+disk_expect = "sys-clean"
+
 # Phase 9 Win32 base proof: unmodified Windows 10 22H2 smss.exe -> csrss.exe
 # (csrsrv + basesrv, no winsrv) -> wininit.exe -> detached cmd.exe proofs
 # (`ver`, `echo`/`dir`/`type`, `kernel32!CreateProcessW` `cmd /c ver`, `exit 7`).

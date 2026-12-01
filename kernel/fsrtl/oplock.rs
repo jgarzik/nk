@@ -315,6 +315,10 @@ unsafe fn collect_break_irps(
     obj: &mut OplockObject,
     breaks: Vec<BreakCompletion>,
 ) -> Vec<(*mut IRP, BreakCompletion)> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "collects IRP completions already owned by oplock state under OPLOCK_LOCK"
+    )]
     let mut out = Vec::with_capacity(breaks.len());
     for bc in breaks {
         if let Some(pos) = obj
@@ -338,6 +342,10 @@ unsafe fn collect_break_irps(
 /// # Safety
 /// Caller holds `OPLOCK_LOCK` and `obj` is a valid `OplockObject`.
 unsafe fn drain_claimable_waiters(obj: &mut OplockObject) -> Vec<Waiter> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "collects claimable waiters already queued in OplockObject under OPLOCK_LOCK"
+    )]
     let mut out = Vec::with_capacity(obj.waiters.len());
     let mut i = 0;
     while i < obj.waiters.len() {

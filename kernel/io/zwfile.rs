@@ -2628,7 +2628,9 @@ unsafe fn scatter_gather_io(
     {
         return st;
     }
-    let mut segs = alloc::vec::Vec::with_capacity(n_segs);
+    let Ok(mut segs) = crate::rt::try_vec_with_capacity::<usize>(n_segs) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     for i in 0..n_segs {
         // SAFETY: full `[segment_array .. segment_array + n_segs]` range was
         // checked for wraparound and probed for `mode` above.

@@ -334,10 +334,9 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             unsafe { write_info_out(information, length, return_length, bytes, mode) }
         }
         PROCESS_IMAGE_FILE_NAME_CLASS | PROCESS_IMAGE_FILE_NAME_WIN32_CLASS => {
-            // SAFETY: `proc_body` is live.
-            let path: Vec<u16> = unsafe { process::user_state(proc_body) }
-                .map(|s| s.image_path.clone())
-                .unwrap_or_default();
+            // SAFETY: `proc_body` is live; `image_path` is immutable after creation.
+            let path: &[u16] =
+                unsafe { process::user_state(proc_body) }.map_or(&[], |s| s.image_path.as_slice());
             let str_bytes = path.len() * 2;
             let total = size_of::<UNICODE_STRING>() + str_bytes + 2;
             if !return_length.is_null() {
@@ -366,7 +365,9 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                 MaximumLength: us_max,
                 Buffer: core::ptr::with_exposed_provenance_mut(buf_va),
             };
-            let mut out = Vec::with_capacity(total);
+            let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(total) else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
             // SAFETY: `UNICODE_STRING` is plain data.
             out.extend_from_slice(unsafe {
                 core::slice::from_raw_parts(
@@ -374,7 +375,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                     size_of::<UNICODE_STRING>(),
                 )
             });
-            for unit in path {
+            for &unit in path {
                 out.extend_from_slice(&unit.to_le_bytes());
             }
             out.extend_from_slice(&0u16.to_le_bytes());

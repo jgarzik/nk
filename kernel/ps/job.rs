@@ -291,6 +291,10 @@ fn clone_iocp(inner: &JobInner) -> Option<(ObRef, usize)> {
 /// removes `EPROCESS`) before freeing the object, every raw pointer in
 /// `inner.members` is guaranteed un-freed while `inner` is held.
 fn snapshot_live_members(inner: &JobInner) -> Vec<ObRef> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded job member snapshot used on non-failing teardown path"
+    )]
     let mut out = Vec::with_capacity(inner.members.len());
     for &proc_addr in &inner.members {
         let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(proc_addr);
@@ -759,7 +763,10 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
             }
             let max_fit = ((length as usize) - 8) / size_of::<usize>();
             let fit = count.min(max_fit);
-            let mut out = Vec::with_capacity(8 + fit * size_of::<usize>());
+            let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(8 + fit * size_of::<usize>())
+            else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
             out.extend_from_slice(&(count as u32).to_le_bytes());
             out.extend_from_slice(&(fit as u32).to_le_bytes());
             for &pid in inner.member_pids.iter().take(fit) {

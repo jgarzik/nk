@@ -152,8 +152,9 @@ unwind-check: build build-os
 	@tools/unwind_coverage.py x86_64
 	@tools/unwind_coverage.py --os x86_64
 
-unwind-check-arm: build-arm
+unwind-check-arm: build-arm build-os-arm
 	@tools/unwind_coverage.py aarch64
+	@tools/unwind_coverage.py --os aarch64
 
 # Downloads the binaries of fixtures/corpus.toml and checks that the
 # committed import lists, which the ledger counts, are what they import.

@@ -1823,7 +1823,8 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         expect = sc.get("expect", "ok")
         counts = log.completes[0] if log.completes else (0, 0, 0)
         detail = f"pass={counts[0]} skip={counts[2]}" if expect == "ok" else f"expected {expect}"
-        print(f"boot test {name}: PASSED ({detail})")
+        degraded_tag = ", degraded" if missing else ""
+        print(f"boot test {name}: PASSED ({detail}{degraded_tag})")
         passed = True
         return 0
     finally:
@@ -1958,14 +1959,18 @@ def run_tier(tier, scenarios, repeat=1, label=None, names=None):
         return name if repeat == 1 else f"{name}.{instance}", proc.returncode, out
 
     failed = []
+    degraded_boots = 0
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
     try:
         for name, status, out in pool.map(one, runs):
             if status == 0:
                 # A long run says only what went wrong, and what was
                 # retried.
+                last_line = out.strip().splitlines()[-1]
+                if ", degraded)" in last_line:
+                    degraded_boots += 1
                 if repeat == 1:
-                    print(out.strip().splitlines()[-1])
+                    print(last_line)
                 for line in out.splitlines():
                     if repeat > 1 and "once more" in line:
                         print(line)
@@ -1991,6 +1996,8 @@ def run_tier(tier, scenarios, repeat=1, label=None, names=None):
         print(f"{label}: {len(names)} scenarios passed")
     else:
         print(f"{label}: {len(runs)} boots passed ({len(names)} scenarios, {repeat} times each)")
+    if degraded_boots:
+        print(f"DEGRADED: {degraded_boots} boot(s) ran with missing fixtures")
     return 0
 
 

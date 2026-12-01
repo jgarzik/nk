@@ -181,6 +181,12 @@ class ExpectOk(unittest.TestCase):
         self.assertEqual(judge(text, golden=GOLDEN, degraded=True), [])
         # A new or vanished test is still a problem.
         self.assertProblem(edit(text, "mm.pool", "mm.other"), "mm.other", degraded=True)
+        # An unreasoned or non-fixture skip is NOT allowed even under degraded=True (TEST-5).
+        bad_skip = edit(GOOD, "NK-TEST mm.pool:OK", "NK-TEST mm.pool:SKIP")
+        bad_skip = edit(bad_skip, "pass=2 fail=0 skip=1", "pass=1 fail=0 skip=2")
+        self.assertProblem(
+            bad_skip, "mm.pool: golden list says ok, the run says skip", degraded=True
+        )
 
     def test_skip_that_became_ok_must_be_blessed(self):
         text = edit(GOOD, "NK-TEST sioctl.neither:SKIP needs SEH", "NK-TEST sioctl.neither:OK")

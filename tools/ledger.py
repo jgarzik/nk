@@ -23,6 +23,7 @@ Usage: ledger.py [--check | --missing <binary>... | --priority]
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -525,6 +526,9 @@ def main():
     manifest = [fx for fx in manifest if "kind" not in fx]
     absent = [fx["file"] for fx in manifest if not (CACHE / fx["file"]).exists()]
     if absent:
+        if os.environ.get("NK_REQUIRE_FIXTURES") == "1":
+            print(f"ledger: FAIL, NK_REQUIRE_FIXTURES=1 with missing fixtures: {', '.join(absent)}")
+            return 1
         print(f"ledger: SKIP, fixtures not downloaded: {', '.join(absent)} (run: make fixtures)")
         return 0 if check else 1
     subprocess.run(["cargo", "build", "-q", "-p", "peinfo"], check=True, cwd=ROOT)

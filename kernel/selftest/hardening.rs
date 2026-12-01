@@ -3663,10 +3663,7 @@ nk_harden_ss_end:
                 // `execute_flags`, and `cookie` are backed by real per-process state.
                 // SAFETY: `proc` is our freshly created minimal process with no user state yet.
                 unsafe {
-                    process::set_user_state(
-                        proc,
-                        crate::ps::user::UserProcessState::minimal_for_test(),
-                    );
+                    process::set_user_state(proc, crate::testhooks::minimal_user_process_state());
                 }
                 let cur_thr = crate::ke::thread::current();
                 let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
@@ -3830,6 +3827,118 @@ nk_harden_ss_end:
                     return Err(
                         "SEC-10: SystemBootEntropyInformation was not denied from UserMode",
                     );
+                }
+
+                // `ARCH-3`: deterministic OOM injection (`testhooks::watch(1)`)
+                // across fallible syscall groups must return an NTSTATUS error
+                // without panicking or leaking.
+                {
+                    // (a) OB: `NtQueryObject(ObjectNameInformation)` under OOM.
+                    let qobj_ev_slot = ubuf.wrapping_add(0x900).cast::<*mut c_void>();
+                    let st_qe = as_user_mode(|| {
+                        // SAFETY: mapped user pointer.
+                        unsafe {
+                            crate::ob::event::NtCreateEvent(
+                                qobj_ev_slot,
+                                0x001F_0003,
+                                core::ptr::null(),
+                                0,
+                                0,
+                            )
+                        }
+                    });
+                    if st_qe != STATUS_SUCCESS {
+                        return Err("ARCH-3 OOM test: NtCreateEvent failed");
+                    }
+                    // SAFETY: mapped user pointer.
+                    let qobj_ev = unsafe { qobj_ev_slot.read() };
+                    let out_buf = ubuf.wrapping_add(0x920);
+                    crate::testhooks::watch(1);
+                    let st_qobj_oom = as_user_mode(|| {
+                        // SAFETY: mapped writable user buffer.
+                        unsafe {
+                            crate::ob::directory::NtQueryObject(
+                                qobj_ev,
+                                1, // ObjectNameInformation
+                                out_buf.cast(),
+                                256,
+                                core::ptr::null_mut(),
+                            )
+                        }
+                    });
+                    let _ = crate::testhooks::unwatch();
+                    let _ = as_user_mode(|| crate::ps::NtClose(qobj_ev));
+                    if st_qobj_oom != STATUS_INSUFFICIENT_RESOURCES {
+                        return Err(
+                            "ARCH-3: NtQueryObject(Name) under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                        );
+                    }
+
+                    // (b) PS: `NtQueryInformationProcess(ProcessImageFileName)` under OOM.
+                    crate::testhooks::watch(1);
+                    let st_pimg_oom = as_user_mode(|| {
+                        // SAFETY: mapped writable user buffer.
+                        unsafe {
+                            crate::ps::info::NtQueryInformationProcess(
+                                (-1isize) as *mut c_void,
+                                27, // ProcessImageFileName
+                                out_buf.cast(),
+                                256,
+                                core::ptr::null_mut(),
+                            )
+                        }
+                    });
+                    let _ = crate::testhooks::unwatch();
+                    if st_pimg_oom != STATUS_INSUFFICIENT_RESOURCES {
+                        return Err(
+                            "ARCH-3: NtQueryInformationProcess(ImageFileName) under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                        );
+                    }
+
+                    // (c) RTL: `NtAddAtomEx` under OOM.
+                    let atom_name = ubuf.wrapping_add(0xA40).cast::<u16>();
+                    let atom_out = ubuf.wrapping_add(0xA60).cast::<u16>();
+                    // SAFETY: mapped writable user memory.
+                    unsafe {
+                        atom_name.write(u16::from(b'A'));
+                        atom_name.add(1).write(u16::from(b'B'));
+                        atom_name.add(2).write(0);
+                    }
+                    crate::testhooks::watch(1);
+                    let st_atom_oom = as_user_mode(|| {
+                        // SAFETY: mapped user pointers.
+                        unsafe { crate::rtl::atom::NtAddAtomEx(atom_name, 4, atom_out, 0) }
+                    });
+                    let _ = crate::testhooks::unwatch();
+                    if st_atom_oom != STATUS_INSUFFICIENT_RESOURCES {
+                        return Err(
+                            "ARCH-3: NtAddAtomEx under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                        );
+                    }
+
+                    // (d) OB wait: `NtWaitForMultipleObjects` under OOM.
+                    let wait_arr = ubuf.wrapping_add(0xA70).cast::<*mut c_void>();
+                    // SAFETY: mapped writable user memory.
+                    unsafe { wait_arr.write((-1isize) as *mut c_void) };
+                    crate::testhooks::watch(1);
+                    let st_wait_oom = as_user_mode(|| {
+                        // SAFETY: mapped user pointers.
+                        unsafe {
+                            crate::ob::event::NtWaitForMultipleObjects(
+                                1,
+                                wait_arr,
+                                1,
+                                0,
+                                core::ptr::null(),
+                            )
+                        }
+                    });
+                    let _ = crate::testhooks::unwatch();
+                    if st_wait_oom != STATUS_INSUFFICIENT_RESOURCES {
+                        return Err(
+                            "ARCH-3: NtWaitForMultipleObjects under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                        );
+                    }
                 }
             }
 

@@ -61,6 +61,10 @@ impl CidTable {
     /// and re-inserting live inline entries (plus promoting overflow entries
     /// back inline while load remains below 75%).
     fn rehash_inline(&mut self) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounded inline CID table rehash (<= 512 entries)"
+        )]
         let mut live = alloc::vec::Vec::with_capacity(self.count);
         for slot in self.slots.iter_mut() {
             if slot.id != 0 && slot.id != TOMBSTONE {

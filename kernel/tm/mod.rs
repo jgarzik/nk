@@ -907,6 +907,10 @@ unsafe fn dispatch_actions_inner(
     let targets: Vec<(*mut Enlistment, u32)> = {
         // SAFETY: `tx` is live.
         let inner = unsafe { (*tx).state.lock() };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "collects live transaction enlistments on commit/rollback notification"
+        )]
         let mut out = Vec::with_capacity(actions.len());
         for act in actions {
             if let Some(&(_, addr)) = inner

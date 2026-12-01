@@ -12,17 +12,47 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Explicit allowlist of non-arch/non-selftest kernel files permitted to contain
-# `target_arch` bridges, mapped to their exact ceiling line count so new arch
-# leaks cannot creep into portable kernel modules.
-TARGET_ARCH_ALLOWLIST: dict[str, int] = {
-    "kernel/ke/time.rs": 1,
-    "kernel/ldr/mod.rs": 1,
-    "kernel/mm/stack.rs": 1,
-    "kernel/ps/win32.rs": 1,
-    "kernel/rtl/crt.rs": 2,
-    "kernel/rtl/mod.rs": 4,
-    "kernel/svc/shadow.rs": 1,
+# `target_arch` bridges: `(ceiling, owner, target_phase, reason)` so new arch
+# leaks cannot creep into portable kernel modules and exceptions carry expiry
+# metadata (§9.7 & §9.10).
+TARGET_ARCH_ALLOWLIST: dict[str, tuple[int, str, str, str]] = {
+    "kernel/ke/time.rs": (1, "ke", "permanent", "KUSD arch-specific feature mask bridge"),
+    "kernel/ldr/mod.rs": (1, "ldr", "permanent", "native PE machine type constant"),
+    "kernel/mm/stack.rs": (1, "mm", "Phase 14", "guard-stack arch layout constant"),
+    "kernel/ps/win32.rs": (1, "ps", "Phase 14", "Win32k x86-64-only gate"),
+    "kernel/rtl/crt.rs": (2, "rtl", "permanent", "varargs / ABI bridge"),
+    "kernel/rtl/mod.rs": (4, "rtl", "permanent", "native CPU feature query bridge"),
+    "kernel/svc/shadow.rs": (1, "svc", "Phase 14", "shadow SSDT x86-64-only gate"),
 }
+
+# Shrinking allowlist of address-keyed global `SpinLock` tables (`§9.1` & `§9.10`).
+# Every entry carries `(owner, target_phase, reason)`. May only shrink.
+ADDR_TABLE_ALLOWLIST: dict[tuple[str, str], tuple[str, str, str]] = {
+    (
+        "kernel/io/interrupt.rs",
+        "DEVICES",
+    ): ("io", "permanent", "global relation mapping devices to interrupt registrations"),
+    (
+        "kernel/mm/map.rs",
+        "LIVE",
+    ): ("mm", "permanent", "global dynamic kernel VA -> mapping table"),
+    (
+        "kernel/mm/map.rs",
+        "RESERVED",
+    ): ("mm", "permanent", "global dynamic kernel VA -> reserved range table"),
+    (
+        "kernel/ps/silo.rs",
+        "PROPERTIES",
+    ): ("ps", "Phase 14", "silo/job/thread property side table pending own_front migration"),
+}
+
+# Shrinking ceilings for §9.5 (Implemented exports with `_`-prefixed parameters
+# lacking an explicit ignored/unused doc rationale) and §9.6 (`cfg(feature = "selftest")`
+# occurrences outside `kernel/selftest/`, `kernel/testhooks/`, `kernel/main.rs`, `kernel/rt.rs`).
+MAX_UNDOCUMENTED_IMPL_IGNORED_PARAMS = 260
+MAX_SELFTEST_CFG_OCCURRENCES = 335
+MAX_SELFTEST_CFG_FILES = 123
+VALID_TARGET_PHASES = {"Phase 12", "Phase 13", "Phase 14", "Phase 15", "permanent"}
 
 # Canonical `OBJ_*` attribute constants live in `lib/ntabi/ob.rs` alone.
 DUPLICATE_OBJ_RE = re.compile(
@@ -124,7 +154,7 @@ class ArchitectureFitnessTests(unittest.TestCase):
         unexpected = {
             rel: n
             for rel, n in counts.items()
-            if rel not in TARGET_ARCH_ALLOWLIST or n > TARGET_ARCH_ALLOWLIST[rel]
+            if rel not in TARGET_ARCH_ALLOWLIST or n > TARGET_ARCH_ALLOWLIST[rel][0]
         }
         self.assertEqual(
             unexpected,
@@ -176,6 +206,101 @@ class ArchitectureFitnessTests(unittest.TestCase):
             [],
             "Duplicate kernel export names found:\n" + "\n".join(dups),
         )
+
+    def test_no_new_address_keyed_global_spinlock_tables(self) -> None:
+        """No new address-keyed global `SpinLock` tables outside allowlist (§9.1)."""
+        addr_pat = re.compile(
+            r"static\s+([A-Z0-9_]+)\s*:\s*SpinLock<[^;>]*(?:BTreeMap|Vec)<[^;>]*\b(?:usize|u64)\b"
+        )
+        found: set[tuple[str, str]] = set()
+        for path in sorted((ROOT / "kernel").rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel.startswith("kernel/selftest/"):
+                continue
+            for m in addr_pat.finditer(path.read_text(encoding="utf-8")):
+                found.add((rel, m.group(1)))
+        unexpected = sorted(found - set(ADDR_TABLE_ALLOWLIST))
+        self.assertEqual(
+            unexpected,
+            [],
+            "New address-keyed global SpinLock table(s) outside ADDR_TABLE_ALLOWLIST:\n"
+            + "\n".join(f"  {rel}: static {name}" for rel, name in unexpected),
+        )
+
+    def test_selftest_cfg_hooks_confined_and_non_growing(self) -> None:
+        """`cfg(feature = \"selftest\")` outside selftest/testhooks must not grow (§9.6)."""
+        counts: dict[str, int] = {}
+        for path in sorted((ROOT / "kernel").rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if (
+                rel.startswith("kernel/selftest/")
+                or rel.startswith("kernel/testhooks/")
+                or rel in ("kernel/main.rs", "kernel/rt.rs")
+            ):
+                continue
+            n = sum(
+                1
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if 'feature = "selftest"' in line and not line.lstrip().startswith("//")
+            )
+            if n > 0:
+                counts[rel] = n
+        total = sum(counts.values())
+        self.assertLessEqual(
+            len(counts),
+            MAX_SELFTEST_CFG_FILES,
+            f"Too many non-selftest files with cfg(feature = \"selftest\"): "
+            f"{len(counts)} > {MAX_SELFTEST_CFG_FILES}; put new hooks in kernel/testhooks/",
+        )
+        self.assertLessEqual(
+            total,
+            MAX_SELFTEST_CFG_OCCURRENCES,
+            f"Too many non-selftest cfg(feature = \"selftest\") hooks: "
+            f"{total} > {MAX_SELFTEST_CFG_OCCURRENCES}; put new hooks in kernel/testhooks/",
+        )
+
+    def test_implemented_exports_ignored_params_non_growing(self) -> None:
+        """`Implemented` exports with undocumented `_`-prefixed parameters must not grow (§9.5)."""
+        impl_exports: set[str] = set()
+        for path in sorted((ROOT / "kernel/export/list").glob("*.rs")):
+            text = re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
+            for m in re.finditer(r"export!\s*\(\s*Implemented\s*,\s*([^)]+)\)", text):
+                impl_exports.add(m.group(1).strip().split("::")[-1])
+        fn_pat = re.compile(
+            r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+([A-Za-z_]\w*)\s*\(([^)]*)\)', re.S
+        )
+        ignored = 0
+        for path in sorted((ROOT / "kernel").rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel.startswith("kernel/selftest/"):
+                continue
+            text = path.read_text(encoding="utf-8")
+            for m in fn_pat.finditer(text):
+                name, params = m.group(1), m.group(2)
+                if name not in impl_exports:
+                    continue
+                if re.search(r"\b_[a-zA-Z0-9_]+\s*:", params):
+                    # Exempt exports whose doc comment explicitly explains ignored/unused params.
+                    preceding = text[max(0, m.start() - 600) : m.start()]
+                    if not re.search(r"///.*\b(?:ignored|unused|reserved)\b", preceding, re.I):
+                        ignored += 1
+        self.assertLessEqual(
+            ignored,
+            MAX_UNDOCUMENTED_IMPL_IGNORED_PARAMS,
+            f"Undocumented `_`-param Implemented exports grew: {ignored} > {MAX_UNDOCUMENTED_IMPL_IGNORED_PARAMS}",
+        )
+
+    def test_allowlist_exceptions_have_owner_and_target_phase(self) -> None:
+        """Every architectural allowlist entry must carry owner, phase, and reason (§9.10)."""
+        for rel, (ceiling, owner, phase, reason) in TARGET_ARCH_ALLOWLIST.items():
+            self.assertGreater(ceiling, 0, rel)
+            self.assertTrue(owner.strip(), rel)
+            self.assertIn(phase, VALID_TARGET_PHASES, f"{rel}: invalid phase {phase!r}")
+            self.assertTrue(reason.strip(), rel)
+        for key, (owner, phase, reason) in ADDR_TABLE_ALLOWLIST.items():
+            self.assertTrue(owner.strip(), str(key))
+            self.assertIn(phase, VALID_TARGET_PHASES, f"{key}: invalid phase {phase!r}")
+            self.assertTrue(reason.strip(), str(key))
 
 
 if __name__ == "__main__":
