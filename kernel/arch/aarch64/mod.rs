@@ -19,10 +19,14 @@ pub mod user;
 mod variadic;
 
 pub use atomic::swap_pair;
-pub use chkstk::{chkstk_test, nk_chkstk};
+#[cfg(feature = "selftest")]
+pub use chkstk::chkstk_test;
+pub use chkstk::nk_chkstk;
+#[cfg(feature = "selftest")]
+pub use device::TestSource as InterruptTestSource;
 pub use device::{
-    InterruptVectors, TestSource as InterruptTestSource, acpi_device_interrupts, hal_hardware_id,
-    interrupt_message, isa_line, level_line_polarity, line_enable, line_route, line_set,
+    InterruptVectors, acpi_device_interrupts, hal_hardware_id, interrupt_message, isa_line,
+    level_line_polarity, line_enable, line_route, line_set,
 };
 pub use pci::{AML_FORBIDDEN_PORTS, PCI_PORTS, PciPorts, port_read, port_write};
 pub use user::{
@@ -30,10 +34,11 @@ pub use user::{
     enter_user_mode,
 };
 
+#[cfg(feature = "selftest")]
+pub use gic::{TEST_HIGH, TEST_LOW, TEST_STRAY};
 pub use gic::{
-    TEST_HIGH, TEST_LOW, TEST_STRAY, disable_interrupts, enable_interrupts,
-    init as interrupts_init, interrupt_enable, interrupts_enabled, interrupts_off,
-    interrupts_restore, self_interrupt, stop_others,
+    disable_interrupts, enable_interrupts, init as interrupts_init, interrupt_enable,
+    interrupts_enabled, interrupts_off, interrupts_restore, self_interrupt, stop_others,
 };
 
 /// `(interrupt id, IRQL)` of the interrupt that runs a thread's kernel
@@ -63,17 +68,19 @@ pub fn interrupt_processor(number: usize, vector: u32) {
 
 pub use cpu::{current_thread, irql, pcr, percpu, percpu_of, prepare as cpu_prepare, set_irql};
 pub use smp::{prepare as smp_prepare, start as cpu_start};
+#[cfg(feature = "selftest")]
 /// The hardware's own name for the processor running this code: its
 /// MPIDR affinity, asked of the processor itself.
 pub fn hardware_processor() -> u64 {
     platform::current_cpu_id()
 }
 
-pub use switch::{
-    all_registers_survive, call_on_stack, callee_saved_survive, context_switch, new_context,
-    wait_for_interrupt,
-};
-pub use trap::{breakpoint, breakpoints, driver_breakpoint, fp_trap_test};
+#[cfg(feature = "selftest")]
+pub use switch::{all_registers_survive, callee_saved_survive};
+pub use switch::{call_on_stack, context_switch, new_context, wait_for_interrupt};
+pub use trap::driver_breakpoint;
+#[cfg(feature = "selftest")]
+pub use trap::{breakpoint, breakpoints, fp_trap_test};
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use nk_bootinfo::{BootInfo, Serial};
@@ -315,6 +322,82 @@ pub fn firmware_leave(saved: u64) {
     }
 }
 
+/// Run a UEFI runtime service call while preserving NEON/FP state (q0..q31,
+/// FPCR, FPSR) and switching `TTBR0_EL1` to `LOW_ROOT` where firmware runtime
+/// regions are identity-mapped.
+pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
+    #[repr(C, align(16))]
+    struct FpSave {
+        q: [[u64; 2]; 32],
+        fpcr: u64,
+        fpsr: u64,
+    }
+    let mut fp = FpSave {
+        q: [[0; 2]; 32],
+        fpcr: 0,
+        fpsr: 0,
+    };
+    // SAFETY: `fp` is 16-byte aligned on the stack and FP/SIMD (`CPACR_EL1.FPEN`)
+    // is enabled at boot.
+    unsafe {
+        core::arch::asm!(
+            "stp q0, q1, [{p}, #0]",
+            "stp q2, q3, [{p}, #32]",
+            "stp q4, q5, [{p}, #64]",
+            "stp q6, q7, [{p}, #96]",
+            "stp q8, q9, [{p}, #128]",
+            "stp q10, q11, [{p}, #160]",
+            "stp q12, q13, [{p}, #192]",
+            "stp q14, q15, [{p}, #224]",
+            "stp q16, q17, [{p}, #256]",
+            "stp q18, q19, [{p}, #288]",
+            "stp q20, q21, [{p}, #320]",
+            "stp q22, q23, [{p}, #352]",
+            "stp q24, q25, [{p}, #384]",
+            "stp q26, q27, [{p}, #416]",
+            "stp q28, q29, [{p}, #448]",
+            "stp q30, q31, [{p}, #480]",
+            "mrs {c}, fpcr",
+            "mrs {s}, fpsr",
+            p = in(reg) fp.q.as_mut_ptr(),
+            c = out(reg) fp.fpcr,
+            s = out(reg) fp.fpsr,
+            options(nostack),
+        );
+    }
+    let saved = firmware_enter();
+    let result = call();
+    firmware_leave(saved);
+    // SAFETY: restoring the exact state saved above.
+    unsafe {
+        core::arch::asm!(
+            "ldp q0, q1, [{p}, #0]",
+            "ldp q2, q3, [{p}, #32]",
+            "ldp q4, q5, [{p}, #64]",
+            "ldp q6, q7, [{p}, #96]",
+            "ldp q8, q9, [{p}, #128]",
+            "ldp q10, q11, [{p}, #160]",
+            "ldp q12, q13, [{p}, #192]",
+            "ldp q14, q15, [{p}, #224]",
+            "ldp q16, q17, [{p}, #256]",
+            "ldp q18, q19, [{p}, #288]",
+            "ldp q20, q21, [{p}, #320]",
+            "ldp q22, q23, [{p}, #352]",
+            "ldp q24, q25, [{p}, #384]",
+            "ldp q26, q27, [{p}, #416]",
+            "ldp q28, q29, [{p}, #448]",
+            "ldp q30, q31, [{p}, #480]",
+            "msr fpcr, {c}",
+            "msr fpsr, {s}",
+            p = in(reg) fp.q.as_ptr(),
+            c = in(reg) fp.fpcr,
+            s = in(reg) fp.fpsr,
+            options(nostack),
+        );
+    }
+    result
+}
+
 /// Whether this architecture maps per-session kernel address space into
 /// process page tables (`false` on arm64 while `TTBR1_EL1` is shared globally).
 pub const fn session_space_supported() -> bool {
@@ -324,10 +407,47 @@ pub const fn session_space_supported() -> bool {
 /// Per-session PDPT hook (no-op on arm64 while `TTBR1_EL1` is shared globally).
 pub fn set_session_pdpt(_root: u64, _pdpt: u64) {}
 
+/// `PROCESSOR_ARCHITECTURE_ARM64` (12) for `SystemProcessorInformation`.
+pub const PROCESSOR_ARCHITECTURE: u16 = 12;
+
+/// NUL-terminated ASCII processor brand string for `SystemProcessorBrandString`.
+pub const PROCESSOR_BRAND: &[u8] = b"ARMv8 Virtual CPU\0";
+
+/// Number of top-level page-table entries owned by a user address space
+/// (all `0..512` in arm64's `TTBR0_EL1`).
+pub const USER_ROOT_SLOTS: usize = 512;
+
+/// `IMAGE_FILE_MACHINE_ARM64` (`0xAA64`) for `SystemSupportedProcessorArchitectures`.
+pub const IMAGE_FILE_MACHINE: u16 = 0xAA64;
+
+/// ARMv8-A requires Break-Before-Make when replacing a valid leaf PTE's output
+/// address or attributes to prevent TLB conflict aborts.
+pub const REQUIRES_BBM: bool = true;
+
+/// Hardware Access Flag bit (`AF`) in a 4 KiB ARM64 leaf descriptor (bit 10).
+pub const PTE_ACCESSED_BIT: u64 = 1 << 10;
+
+/// Minimum data-cache line size in bytes read from `CTR_EL0.DminLine`
+/// (`4 << ((ctr >> 16) & 0xF)`, at least 16).
+#[inline]
+fn dcache_line_size() -> usize {
+    let ctr: u64;
+    // SAFETY: `CTR_EL0` is an architectural read-only cache-type register.
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+    let shift = ((ctr >> 16) & 0xF) as u32;
+    (4usize << shift).max(16)
+}
+
+/// Broadcast a full inner-shareable instruction-cache invalidation.
+pub fn flush_icache_all() {
+    // SAFETY: inner-shareable I-cache invalidation + synchronization barrier.
+    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+}
+
 /// Clean and invalidate data cache lines covering `[base, base + length)` to PoC.
 pub fn invalidate_cache_range(base: usize, length: usize) {
-    const LINE: usize = 64;
-    let start = base & !(LINE - 1);
+    let line = dcache_line_size();
+    let start = base & !(line - 1);
     let end = base.saturating_add(length);
     let mut addr = start;
     while addr < end {
@@ -336,7 +456,7 @@ pub fn invalidate_cache_range(base: usize, length: usize) {
         unsafe {
             core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack, preserves_flags));
         }
-        addr = addr.saturating_add(LINE);
+        addr = addr.saturating_add(line);
     }
     // SAFETY: complete cache maintenance across the inner-shareable domain.
     unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
@@ -373,6 +493,15 @@ pub fn pt_root() -> u64 {
     ttbr & 0x0000_FFFF_FFFF_F000
 }
 
+/// Mask for the 44-bit VA[55:12] operand of `tlbi vaae1is`, clearing upper
+/// sign-extension bits so bits `[47:44]` (`FEAT_TTL`) and `[51:48]` (`RES0`)
+/// stay zero for high-half kernel virtual addresses.
+const TLBI_VA_MASK: u64 = 0x0000_0FFF_FFFF_FFFF;
+
+/// Above this many pages, broadcast a full EL1/EL0 TLB invalidation instead of
+/// looping per-page `tlbi vaae1is`.
+const FULL_TLB_FLUSH_THRESHOLD: usize = 32;
+
 /// Drop any cached translation for the page at `va`, on every processor:
 /// the instruction broadcasts. The table entry the caller just wrote is
 /// made visible to the walkers first (`dsb ishst`): a walk after the
@@ -386,7 +515,7 @@ pub fn flush_tlb_page(va: u64) {
             "tlbi vaae1is, {}",
             "dsb ish",
             "isb",
-            in(reg) va >> 12,
+            in(reg) (va >> 12) & TLBI_VA_MASK,
             options(nostack)
         );
     }
@@ -395,11 +524,28 @@ pub fn flush_tlb_page(va: u64) {
 /// Drop any cached translation for the `pages` pages at `va`, on every
 /// processor: the instructions broadcast, and one barrier ends them all.
 pub fn flush_tlb_range(va: u64, pages: usize) {
+    if pages == 0 {
+        return;
+    }
+    if pages > FULL_TLB_FLUSH_THRESHOLD {
+        // SAFETY: broadcast full EL1/EL0 TLB invalidation with barriers.
+        unsafe {
+            core::arch::asm!(
+                "dsb ishst",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                options(nostack)
+            );
+        }
+        return;
+    }
     // SAFETY: as in `flush_tlb_page`.
     unsafe {
         core::arch::asm!("dsb ishst", options(nostack));
         for page in 0..pages as u64 {
-            core::arch::asm!("tlbi vaae1is, {}", in(reg) (va >> 12) + page, options(nostack));
+            let operand = ((va >> 12).wrapping_add(page)) & TLBI_VA_MASK;
+            core::arch::asm!("tlbi vaae1is, {}", in(reg) operand, options(nostack));
         }
         core::arch::asm!("dsb ish", "isb", options(nostack));
     }
@@ -432,19 +578,16 @@ pub fn counter() -> u64 {
 /// instruction (the code will run from a different virtual address than
 /// it was written through).
 pub fn sync_icache(start: *const u8, len: usize) {
-    // The smallest cache line the architecture allows; a larger real line
-    // just means some redundant operations.
-    const LINE: usize = 16;
-    let end = start as usize + len;
-    let mut addr = start as usize & !(LINE - 1);
+    let line = dcache_line_size();
+    let end = (start as usize).saturating_add(len);
+    let mut addr = start as usize & !(line - 1);
     while addr < end {
         // SAFETY: cache maintenance on a mapped address has no
         // memory-safety effect.
         unsafe { core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack)) };
-        addr += LINE;
+        addr = addr.saturating_add(line);
     }
-    // SAFETY: as above.
-    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+    flush_icache_all();
 }
 
 /// Size of the per-thread extended-state inline buffer (unused on arm64).
@@ -498,6 +641,7 @@ pub unsafe fn write_kusd_features(page: *mut u8) {
 /// `page` points to the mapped `KUSER_SHARED_DATA` page.
 pub unsafe fn write_kusd_xstate(_page: *mut u8) {}
 
+#[cfg(feature = "selftest")]
 pub fn xstate_self_test() -> Result<(), &'static str> {
     Ok(())
 }
@@ -506,15 +650,14 @@ pub fn xstate_self_test() -> Result<(), &'static str> {
 /// the cached lines, for a device that reads or writes the range
 /// behind the processor's back.
 pub fn sync_dcache(start: *const u8, len: usize) {
-    // The smallest cache line the architecture allows.
-    const LINE: usize = 16;
-    let end = start as usize + len;
-    let mut addr = start as usize & !(LINE - 1);
+    let line = dcache_line_size();
+    let end = (start as usize).saturating_add(len);
+    let mut addr = start as usize & !(line - 1);
     while addr < end {
         // SAFETY: cache maintenance on a mapped address has no
         // memory-safety effect.
         unsafe { core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack)) };
-        addr += LINE;
+        addr = addr.saturating_add(line);
     }
     // SAFETY: as above.
     unsafe { core::arch::asm!("dsb ish", options(nostack)) };

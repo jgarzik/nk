@@ -19,7 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nk_mm::pt::{Arch, MapError, Prot, TableMem};
+use nk_mm::pt::{Arch, MapError, Prot};
 use nk_mm::space::Space;
 use nk_ntabi::status::*;
 
@@ -79,6 +79,56 @@ pub fn flush_session_image_range(base: u64, pages: usize) {
     }
 }
 
+/// Tear down any remaining session-space mapped views on session exit.
+pub fn tear_down_views(pdpt: u64, views: &mut SessionViews) {
+    for entry in views.mappings.drain(..) {
+        for i in 0..entry.pages {
+            unmap_session_page(pdpt, entry.base + (i * PAGE_SIZE) as u64);
+        }
+        views.va.give_back(entry.base, entry.pages);
+        if entry.pages > 0 {
+            arch::flush_tlb_range(entry.base, entry.pages);
+        }
+        drop(entry.section);
+    }
+    views.mappings.shrink_to_fit();
+}
+
+/// Reclaim a destroyed session's PDPT frame and all child PD/PT page-table
+/// frames installed beneath it.
+///
+/// # Safety
+/// No live process PML4 still references `pdpt` and all session views/images
+/// have already been unmapped.
+pub unsafe fn free_session_pdpt(pdpt: u64) {
+    if pdpt == 0 {
+        return;
+    }
+    let arch_pt = arch::pt_arch();
+    let read_slot = |table: u64, idx: usize| -> u64 {
+        // SAFETY: `table` is a live page-table frame reachable through HHDM.
+        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
+            .load(Ordering::Relaxed)
+    };
+    for pdpt_idx in 0..512usize {
+        let pd_e = read_slot(pdpt, pdpt_idx);
+        if !arch_pt.present(pd_e) {
+            continue;
+        }
+        let pd = arch_pt.addr(pd_e);
+        for pd_idx in 0..512usize {
+            let pt_e = read_slot(pd, pd_idx);
+            if !arch_pt.present(pt_e) {
+                continue;
+            }
+            let pt = arch_pt.addr(pt_e);
+            crate::mm::free_frames(pt, 1);
+        }
+        crate::mm::free_frames(pd, 1);
+    }
+    crate::mm::free_frames(pdpt, 1);
+}
+
 /// One active view mapped in a session's address space.
 struct SessionView {
     base: u64,
@@ -103,6 +153,7 @@ impl SessionViews {
     }
 
     /// Pool `(blocks, bytes)` kept by the view table itself (not active views).
+    #[cfg(feature = "selftest")]
     pub fn storage(&self) -> (usize, usize) {
         let cap = self.mappings.capacity();
         if cap == 0 {
@@ -135,7 +186,7 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
     let pd = {
         let e = read_slot(pdpt, pdpt_idx);
         if !arch_pt.present(e) {
-            let f = map::Tables.alloc_table().ok_or(MapError::NoMemory)?;
+            let f = crate::mm::alloc_frames(1).ok_or(MapError::NoMemory)?;
             write_slot(pdpt, pdpt_idx, arch_pt.table(f));
             f
         } else {
@@ -145,7 +196,7 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
     let pt = {
         let e = read_slot(pd, pd_idx);
         if !arch_pt.present(e) {
-            let f = map::Tables.alloc_table().ok_or(MapError::NoMemory)?;
+            let f = crate::mm::alloc_frames(1).ok_or(MapError::NoMemory)?;
             write_slot(pd, pd_idx, arch_pt.table(f));
             f
         } else {
@@ -459,8 +510,10 @@ struct SystemView {
 // object; `SYSTEM_VIEWS` serializes all access under its push lock.
 unsafe impl Send for SystemView {}
 
-static SYSTEM_VIEWS: PushLock<Vec<SystemView>> = PushLock::new(Vec::new());
+static SYSTEM_VIEWS: PushLock<Vec<SystemView>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::SessionViews, Vec::new());
 
+#[cfg(feature = "selftest")]
 /// Pool `(blocks, bytes)` kept by the system-view table itself.
 pub fn system_views_storage() -> (usize, usize) {
     let cap = SYSTEM_VIEWS.lock().capacity();

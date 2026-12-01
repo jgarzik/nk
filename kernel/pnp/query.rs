@@ -195,6 +195,7 @@ pub unsafe fn bus_information(device: *mut DEVICE_OBJECT) -> Option<super::node:
     }
 }
 
+#[cfg(feature = "selftest")]
 /// The bytes of the `CM_RESOURCE_LIST` the pool block at `address`
 /// begins with; `None` if it is not a pool block or holds no whole
 /// list.

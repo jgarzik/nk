@@ -238,154 +238,163 @@ pub unsafe fn register(routine: usize, initialize: usize, context: usize) -> NTS
 
 // ---- tests --------------------------------------------------------------
 
-/// Concurrent callers racing `register` elect a single winner before any
-/// per-CPU DPC or timing state is touched, and initialisation is
-/// synchronised against concurrent `record` calls on each processor.
-pub fn self_test() -> Result<(), &'static str> {
-    use super::thread;
-    use alloc::boxed::Box;
-    use core::sync::atomic::AtomicU32;
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-    struct Fixture {
-        registry: Registry,
-        timings: [Timing; 2],
-        init_calls: AtomicU32,
-        init_saw_published: AtomicBool,
-        init_saw_record_race: AtomicBool,
-        wins: AtomicU32,
-        rejects: AtomicU32,
-        stop_recording: AtomicBool,
-        start: AtomicBool,
-    }
+    /// Concurrent callers racing `register` elect a single winner before any
+    /// per-CPU DPC or timing state is touched, and initialisation is
+    /// synchronised against concurrent `record` calls on each processor.
+    pub fn self_test() -> Result<(), &'static str> {
+        use super::super::thread;
+        use alloc::boxed::Box;
+        use core::sync::atomic::AtomicU32;
 
-    extern "C" fn dummy_routine(_: *mut c_void, _: usize) {}
+        struct Fixture {
+            registry: Registry,
+            timings: [Timing; 2],
+            init_calls: AtomicU32,
+            init_saw_published: AtomicBool,
+            init_saw_record_race: AtomicBool,
+            wins: AtomicU32,
+            rejects: AtomicU32,
+            stop_recording: AtomicBool,
+            start: AtomicBool,
+        }
 
-    extern "C" fn test_init(state: *mut KENTROPY_TIMING_STATE, size: usize, context: usize) {
-        // SAFETY: `context` points to the live `Fixture` until all threads exit.
-        let fx = unsafe { &*(context as *const Fixture) };
-        if size != STATE_BYTES || fx.registry.routine.load(Ordering::Acquire) != 0 {
-            fx.init_saw_published.store(true, Ordering::Release);
-        }
-        fx.init_calls.fetch_add(1, Ordering::AcqRel);
-        // Hold ownership across yields so both a racing `register` and a
-        // racing `record_sample` collide with initialisation.
-        // SAFETY: exclusive ownership while `gate == GATE_INITIALIZING`.
-        let before = unsafe { (&raw const (*state).EntropyCount).read() };
-        for _ in 0..8 {
-            thread::yield_now();
-        }
-        // SAFETY: as above.
-        let after = unsafe { (&raw const (*state).EntropyCount).read() };
-        if before != after {
-            fx.init_saw_record_race.store(true, Ordering::Release);
-        }
-    }
+        extern "C" fn dummy_routine(_: *mut c_void, _: usize) {}
 
-    fn registrar(arg: usize) {
-        // SAFETY: `arg` points to the live `Fixture`.
-        let fx = unsafe { &*(arg as *const Fixture) };
-        while !fx.start.load(Ordering::Acquire) {
-            thread::yield_now();
+        extern "C" fn test_init(state: *mut KENTROPY_TIMING_STATE, size: usize, context: usize) {
+            // SAFETY: `context` points to the live `Fixture` until all threads exit.
+            let fx = unsafe { &*(context as *const Fixture) };
+            if size != STATE_BYTES || fx.registry.routine.load(Ordering::Acquire) != 0 {
+                fx.init_saw_published.store(true, Ordering::Release);
+            }
+            fx.init_calls.fetch_add(1, Ordering::AcqRel);
+            // Hold ownership across yields so both a racing `register` and a
+            // racing `record_sample` collide with initialisation.
+            // SAFETY: exclusive ownership while `gate == GATE_INITIALIZING`.
+            let before = unsafe { (&raw const (*state).EntropyCount).read() };
+            for _ in 0..8 {
+                thread::yield_now();
+            }
+            // SAFETY: as above.
+            let after = unsafe { (&raw const (*state).EntropyCount).read() };
+            if before != after {
+                fx.init_saw_record_race.store(true, Ordering::Release);
+            }
         }
+
+        fn registrar(arg: usize) {
+            // SAFETY: `arg` points to the live `Fixture`.
+            let fx = unsafe { &*(arg as *const Fixture) };
+            while !fx.start.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            // SAFETY: valid test callbacks.
+            let status = unsafe {
+                fx.registry.register_on(
+                    fx.timings.iter(),
+                    dummy_routine as *const () as usize,
+                    test_init as *const () as usize,
+                    arg,
+                )
+            };
+            if status == STATUS_SUCCESS {
+                fx.wins.fetch_add(1, Ordering::AcqRel);
+            } else if status == STATUS_INVALID_PARAMETER {
+                fx.rejects.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        fn recorder(arg: usize) {
+            // SAFETY: `arg` points to the live `Fixture`.
+            let fx = unsafe { &*(arg as *const Fixture) };
+            while !fx.stop_recording.load(Ordering::Acquire) {
+                for t in &fx.timings {
+                    t.record_sample(&fx.registry.routine, false);
+                }
+                thread::yield_now();
+            }
+        }
+
+        let fx = Box::new(Fixture {
+            registry: Registry::new(),
+            timings: [Timing::new(), Timing::new()],
+            init_calls: AtomicU32::new(0),
+            init_saw_published: AtomicBool::new(false),
+            init_saw_record_race: AtomicBool::new(false),
+            wins: AtomicU32::new(0),
+            rejects: AtomicU32::new(0),
+            stop_recording: AtomicBool::new(false),
+            start: AtomicBool::new(false),
+        });
+        let ptr = core::ptr::from_ref(&*fx).addr();
+
+        // Null routine is rejected without claiming the registry.
+        // SAFETY: rejected before any callback is invoked.
+        let null_status = unsafe {
+            fx.registry
+                .register_on(fx.timings.iter(), 0, test_init as *const () as usize, ptr)
+        };
+        if null_status != STATUS_INVALID_PARAMETER {
+            return Err("null entropy routine was not rejected");
+        }
+
+        let before = thread::count();
+        let t_rec =
+            thread::create_referenced(recorder, ptr, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+        let t1 =
+            thread::create_referenced(registrar, ptr, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+        let t2 =
+            thread::create_referenced(registrar, ptr, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+        fx.start.store(true, Ordering::Release);
+
+        for t in [t1, t2] {
+            // SAFETY: referenced thread object.
+            unsafe {
+                super::super::wait::wait(Some(t.cast()), None);
+                crate::ob::object::dereference(t.cast());
+            }
+        }
+        fx.stop_recording.store(true, Ordering::Release);
+        // SAFETY: referenced thread object.
+        unsafe {
+            super::super::wait::wait(Some(t_rec.cast()), None);
+            crate::ob::object::dereference(t_rec.cast());
+        }
+        thread::settle(before);
+
+        // A later call is also rejected without touching `initialize`.
         // SAFETY: valid test callbacks.
-        let status = unsafe {
+        let late = unsafe {
             fx.registry.register_on(
                 fx.timings.iter(),
                 dummy_routine as *const () as usize,
                 test_init as *const () as usize,
-                arg,
+                ptr,
             )
         };
-        if status == STATUS_SUCCESS {
-            fx.wins.fetch_add(1, Ordering::AcqRel);
-        } else if status == STATUS_INVALID_PARAMETER {
-            fx.rejects.fetch_add(1, Ordering::AcqRel);
+        if late != STATUS_INVALID_PARAMETER {
+            return Err("a second entropy registration after completion was not rejected");
         }
-    }
-
-    fn recorder(arg: usize) {
-        // SAFETY: `arg` points to the live `Fixture`.
-        let fx = unsafe { &*(arg as *const Fixture) };
-        while !fx.stop_recording.load(Ordering::Acquire) {
-            for t in &fx.timings {
-                t.record_sample(&fx.registry.routine, false);
-            }
-            thread::yield_now();
+        if fx.wins.load(Ordering::Acquire) != 1 || fx.rejects.load(Ordering::Acquire) != 1 {
+            return Err("concurrent entropy registration did not elect exactly one winner");
         }
-    }
-
-    let fx = Box::new(Fixture {
-        registry: Registry::new(),
-        timings: [Timing::new(), Timing::new()],
-        init_calls: AtomicU32::new(0),
-        init_saw_published: AtomicBool::new(false),
-        init_saw_record_race: AtomicBool::new(false),
-        wins: AtomicU32::new(0),
-        rejects: AtomicU32::new(0),
-        stop_recording: AtomicBool::new(false),
-        start: AtomicBool::new(false),
-    });
-    let ptr = core::ptr::from_ref(&*fx).addr();
-
-    // Null routine is rejected without claiming the registry.
-    // SAFETY: rejected before any callback is invoked.
-    let null_status = unsafe {
-        fx.registry
-            .register_on(fx.timings.iter(), 0, test_init as *const () as usize, ptr)
-    };
-    if null_status != STATUS_INVALID_PARAMETER {
-        return Err("null entropy routine was not rejected");
-    }
-
-    let before = thread::count();
-    let t_rec =
-        thread::create_referenced(recorder, ptr, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-    let t1 = thread::create_referenced(registrar, ptr, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-    let t2 = thread::create_referenced(registrar, ptr, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-    fx.start.store(true, Ordering::Release);
-
-    for t in [t1, t2] {
-        // SAFETY: referenced thread object.
-        unsafe {
-            super::wait::wait(Some(t.cast()), None);
-            crate::ob::object::dereference(t.cast());
+        if fx.init_calls.load(Ordering::Acquire) != 2 {
+            return Err("entropy initializer did not run exactly once per processor");
         }
+        if fx.init_saw_published.load(Ordering::Acquire) {
+            return Err("entropy initializer ran after routine was published");
+        }
+        if fx.init_saw_record_race.load(Ordering::Acquire) {
+            return Err("record() mutated timing state concurrently with register()");
+        }
+        if fx.registry.routine.load(Ordering::Acquire) != dummy_routine as *const () as usize {
+            return Err("published entropy routine does not match the winner");
+        }
+        Ok(())
     }
-    fx.stop_recording.store(true, Ordering::Release);
-    // SAFETY: referenced thread object.
-    unsafe {
-        super::wait::wait(Some(t_rec.cast()), None);
-        crate::ob::object::dereference(t_rec.cast());
-    }
-    thread::settle(before);
-
-    // A later call is also rejected without touching `initialize`.
-    // SAFETY: valid test callbacks.
-    let late = unsafe {
-        fx.registry.register_on(
-            fx.timings.iter(),
-            dummy_routine as *const () as usize,
-            test_init as *const () as usize,
-            ptr,
-        )
-    };
-    if late != STATUS_INVALID_PARAMETER {
-        return Err("a second entropy registration after completion was not rejected");
-    }
-    if fx.wins.load(Ordering::Acquire) != 1 || fx.rejects.load(Ordering::Acquire) != 1 {
-        return Err("concurrent entropy registration did not elect exactly one winner");
-    }
-    if fx.init_calls.load(Ordering::Acquire) != 2 {
-        return Err("entropy initializer did not run exactly once per processor");
-    }
-    if fx.init_saw_published.load(Ordering::Acquire) {
-        return Err("entropy initializer ran after routine was published");
-    }
-    if fx.init_saw_record_race.load(Ordering::Acquire) {
-        return Err("record() mutated timing state concurrently with register()");
-    }
-    if fx.registry.routine.load(Ordering::Acquire) != dummy_routine as *const () as usize {
-        return Err("published entropy routine does not match the winner");
-    }
-    Ok(())
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

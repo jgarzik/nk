@@ -37,6 +37,7 @@ impl<const N: usize> Table<N> {
 
     /// The routine in the slot at `offset` now: NK's, or the one a
     /// driver stored.
+    #[cfg(feature = "selftest")]
     pub fn routine(&self, offset: usize) -> *mut () {
         self.slots[(offset - FIRST_SLOT) / 8].load(Ordering::Acquire)
     }
@@ -47,6 +48,7 @@ impl<const N: usize> Table<N> {
     }
 
     /// The version drivers read.
+    #[cfg(feature = "selftest")]
     pub fn version(&self) -> u32 {
         self.version.load(Ordering::Relaxed) as u32
     }
@@ -138,6 +140,7 @@ nk_ntabi::hal_dispatch_slots!(public);
 nk_ntabi::hal_acpi_dispatch_slots!(acpi);
 nk_ntabi::hal_private_dispatch_slots!(private);
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the tables are what the imports bind to, laid
 /// out as Windows', every slot holding a routine.
 pub fn layout_test() -> Result<(), &'static str> {

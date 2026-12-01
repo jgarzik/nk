@@ -28,6 +28,7 @@ pub mod security;
 use crate::ex::pushlock::PushLock;
 use alloc::vec::Vec;
 use nk_ntabi::io::UNICODE_STRING;
+use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::{OBJECT_DIRECTORY_SIZE, OBJECT_SYMBOLIC_LINK};
 use nk_ntabi::status::*;
 use nk_ob::tree::{DirId, Error, Found, Options, Removed, Tree};
@@ -356,6 +357,72 @@ pub fn list_directory(dir_body: *mut u8) -> Result<Vec<DirectoryEntry>, NTSTATUS
     Ok(out)
 }
 
+fn contains_ascii_ci(haystack: &[u16], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower.iter())
+            .all(|(&c, &n)| (c as u8).to_ascii_lowercase() == n && c <= 0x7F)
+    })
+}
+
+/// Query the live DOS drive letter map from `\GLOBAL??` (and `\??` if distinct)
+/// for `NtQueryInformationProcess(ProcessDeviceMap)`.
+///
+/// Returns `(drive_map, drive_type)` where bit `i` (`0..26`) marks drive
+/// `'A' + i` and `drive_type[i]` holds its Win32 `DRIVE_*` classification.
+pub fn query_dos_device_map() -> (u32, [u8; 32]) {
+    const DRIVE_REMOVABLE: u8 = 2;
+    const DRIVE_FIXED: u8 = 3;
+    const DRIVE_CDROM: u8 = 5;
+
+    let ns = NAMESPACE.read();
+    let mut drive_map = 0u32;
+    let mut drive_type = [0u8; 32];
+
+    for dir_path in ["\\GLOBAL??", "\\??"] {
+        let Ok(outcome) = ns.tree.lookup(None, &wide(dir_path), OPTIONS) else {
+            continue;
+        };
+        let Found::Directory(dir_id) = outcome.found else {
+            continue;
+        };
+        let Some(iter) = ns.tree.entries(dir_id) else {
+            continue;
+        };
+        for (name, found) in iter {
+            if name.len() != 2 || name[1] != u16::from(b':') {
+                continue;
+            }
+            let c = name[0];
+            let idx = if (u16::from(b'A')..=u16::from(b'Z')).contains(&c) {
+                (c - u16::from(b'A')) as usize
+            } else if (u16::from(b'a')..=u16::from(b'z')).contains(&c) {
+                (c - u16::from(b'a')) as usize
+            } else {
+                continue;
+            };
+            drive_map |= 1u32 << idx;
+            let ty = match found {
+                Found::SymbolicLink(target, _) => {
+                    if contains_ascii_ci(target, b"cdrom") {
+                        DRIVE_CDROM
+                    } else if contains_ascii_ci(target, b"floppy") {
+                        DRIVE_REMOVABLE
+                    } else {
+                        DRIVE_FIXED
+                    }
+                }
+                _ => DRIVE_FIXED,
+            };
+            drive_type[idx] = ty;
+        }
+    }
+    (drive_map, drive_type)
+}
+
 /// Make the symbolic link `path`, which leads to `target`. The target
 /// is not looked at until the link is followed.
 pub fn insert_link(path: &[u16], target: &[u16]) -> NTSTATUS {
@@ -521,8 +588,7 @@ pub unsafe fn check_access(
 }
 
 /// `OBJ_OPENLINK` and `OBJ_FORCE_ACCESS_CHECK` (`ntdef.h`).
-const OBJ_OPENLINK: u32 = 0x100;
-const OBJ_FORCE_ACCESS_CHECK: u32 = 0x400;
+use nk_ntabi::ob::{OBJ_FORCE_ACCESS_CHECK, OBJ_OPENLINK};
 
 /// Unified namespace lookup, `ParseProcedure` dispatch, type check, and
 /// `SeAccessCheck` (`ObOpenObjectByName` / `ObpLookupObjectName`).
@@ -1424,6 +1490,7 @@ pub unsafe extern "C" fn directory_deleted(object: *mut core::ffi::c_void) {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Number of entries in the namespace, the boot directories included
 /// (for leak checks, which compare).
 pub fn count() -> usize {
@@ -1432,311 +1499,322 @@ pub fn count() -> usize {
 
 // ---- tests --------------------------------------------------------------
 
-use crate::mm::pool;
-use nk_ntabi::ke::KEVENT;
-use nk_ntabi::ob::{OB_INFOMASK_NAME, OBJECT_BODY, OBJECT_HEADER, OBJECT_HEADER_NAME_INFO};
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-/// An event object made to be called `path`.
-fn named_event(path: &str) -> Result<*mut u8, &'static str> {
-    object::create_named(&object::EVENT_TYPE, size_of::<KEVENT>(), leaf(&wide(path)))
-        .ok_or("no memory")
-}
+    use crate::mm::pool;
+    use nk_ntabi::ke::KEVENT;
+    use nk_ntabi::ob::{OB_INFOMASK_NAME, OBJECT_BODY, OBJECT_HEADER, OBJECT_HEADER_NAME_INFO};
 
-/// What `path` leads to and the rest of the path, as text; the
-/// look-up's reference is dropped at once, so the pointer is only an
-/// identity.
-fn find(path: &str) -> Result<(*mut u8, alloc::string::String), NTSTATUS> {
-    let (body, rest) = lookup(None, &wide(path))?;
-    Ok((body.body(), alloc::string::String::from_utf16_lossy(&rest)))
-}
+    /// An event object made to be called `path`.
+    fn named_event(path: &str) -> Result<*mut u8, &'static str> {
+        object::create_named(&object::EVENT_TYPE, size_of::<KEVENT>(), leaf(&wide(path)))
+            .ok_or("no memory")
+    }
 
-fn found(body: *mut u8, rest: &str) -> Result<(*mut u8, alloc::string::String), NTSTATUS> {
-    Ok((body, rest.into()))
-}
+    /// What `path` leads to and the rest of the path, as text; the
+    /// look-up's reference is dropped at once, so the pointer is only an
+    /// identity.
+    fn find(path: &str) -> Result<(*mut u8, alloc::string::String), NTSTATUS> {
+        let (body, rest) = lookup(None, &wide(path))?;
+        Ok((body.body(), alloc::string::String::from_utf16_lossy(&rest)))
+    }
 
-/// Paths: what is missing where, what is malformed, case, collisions
-/// and the remainder below an object. Returns the look-ups made.
-pub fn paths_test() -> Result<u32, &'static str> {
-    const AT: &str = "\\BaseNamedObjects\\NkPaths";
-    let before = (count(), pool::usage().blocks);
-    let (first, second) = (named_event(AT)?, named_event(AT)?);
-    // SAFETY: two live named objects this test holds references to
-    // until the end, where it takes their names away first.
-    let verdict = unsafe {
-        (|| {
-            let missing = [
-                ("\\Device\\NkNone", STATUS_OBJECT_NAME_NOT_FOUND),
-                ("\\BaseNamedObjects\\NkPaths", STATUS_OBJECT_NAME_NOT_FOUND),
-                ("\\NkNoDirectory\\X", STATUS_OBJECT_PATH_NOT_FOUND),
-                ("\\Device\\NkNone\\X", STATUS_OBJECT_PATH_NOT_FOUND),
-                ("Device\\Null", STATUS_OBJECT_PATH_SYNTAX_BAD),
-                ("", STATUS_OBJECT_PATH_SYNTAX_BAD),
-                ("\\Device\\\\X", STATUS_OBJECT_NAME_INVALID),
-                ("\\Device\\", STATUS_OBJECT_NAME_INVALID),
-            ];
-            for (path, expected) in missing {
-                if find(path) != Err(expected) {
-                    return Err("a path that leads nowhere did not fail with its own status");
+    fn found(body: *mut u8, rest: &str) -> Result<(*mut u8, alloc::string::String), NTSTATUS> {
+        Ok((body, rest.into()))
+    }
+
+    /// Paths: what is missing where, what is malformed, case, collisions
+    /// and the remainder below an object. Returns the look-ups made.
+    pub fn paths_test() -> Result<u32, &'static str> {
+        const AT: &str = "\\BaseNamedObjects\\NkPaths";
+        let before = (count(), pool::usage().blocks);
+        let (first, second) = (named_event(AT)?, named_event(AT)?);
+        // SAFETY: two live named objects this test holds references to
+        // until the end, where it takes their names away first.
+        let verdict = unsafe {
+            (|| {
+                let missing = [
+                    ("\\Device\\NkNone", STATUS_OBJECT_NAME_NOT_FOUND),
+                    ("\\BaseNamedObjects\\NkPaths", STATUS_OBJECT_NAME_NOT_FOUND),
+                    ("\\NkNoDirectory\\X", STATUS_OBJECT_PATH_NOT_FOUND),
+                    ("\\Device\\NkNone\\X", STATUS_OBJECT_PATH_NOT_FOUND),
+                    ("Device\\Null", STATUS_OBJECT_PATH_SYNTAX_BAD),
+                    ("", STATUS_OBJECT_PATH_SYNTAX_BAD),
+                    ("\\Device\\\\X", STATUS_OBJECT_NAME_INVALID),
+                    ("\\Device\\", STATUS_OBJECT_NAME_INVALID),
+                ];
+                for (path, expected) in missing {
+                    if find(path) != Err(expected) {
+                        return Err("a path that leads nowhere did not fail with its own status");
+                    }
                 }
-            }
-            let (root, device) = (find("\\"), find("\\Device"));
-            let is_directory = |found: &Result<(*mut u8, alloc::string::String), NTSTATUS>| {
-                found.as_ref().is_ok_and(|(body, rest)| {
-                    rest.is_empty()
-                        && core::ptr::eq(object::type_of(*body), &raw const object::DIRECTORY_TYPE)
-                })
-            };
-            if !is_directory(&root) || !is_directory(&device) || root == device {
-                return Err("the root and \\Device are not two directory objects");
-            }
-            if find("\\DEVICE") != device || find("\\device") != device {
-                return Err("a directory was not found whatever the case of its name");
-            }
-
-            if insert(&wide(AT), first) != STATUS_SUCCESS {
-                return Err("an object could not be given a name");
-            }
-            let taken = [
-                insert(&wide(AT), second),
-                insert(&wide("\\BASENAMEDOBJECTS\\nkpaths"), second),
-                insert_link(&wide(AT), &wide("\\Device")),
-            ];
-            if taken != [STATUS_OBJECT_NAME_COLLISION; 3] {
-                return Err("a name that is taken was given out again");
-            }
-            let refused = [
-                (
-                    insert(&wide("\\NkNoDirectory\\X"), second),
-                    STATUS_OBJECT_PATH_NOT_FOUND,
-                ),
-                (
-                    insert(&wide("\\BaseNamedObjects\\NkPaths\\X"), second),
-                    STATUS_OBJECT_TYPE_MISMATCH,
-                ),
-                (
-                    insert(&wide("BaseNamedObjects\\X"), second),
-                    STATUS_OBJECT_PATH_SYNTAX_BAD,
-                ),
-                (insert(&wide("\\"), second), STATUS_OBJECT_NAME_COLLISION),
-            ];
-            if refused.iter().any(|(status, expected)| status != expected) {
-                return Err("a name that cannot be was not refused with its own status");
-            }
-            let leads = [
-                (AT, ""),
-                ("\\basenamedobjects\\NKPATHS", ""),
-                ("\\BaseNamedObjects\\NkPaths\\", "\\"),
-                ("\\BaseNamedObjects\\nkpaths\\Rest\\Of It", "\\Rest\\Of It"),
-            ];
-            for (path, rest) in leads {
-                if find(path) != found(first, rest) {
-                    return Err("a path did not lead to its object and the rest of the path");
+                let (root, device) = (find("\\"), find("\\Device"));
+                let is_directory = |found: &Result<(*mut u8, alloc::string::String), NTSTATUS>| {
+                    found.as_ref().is_ok_and(|(body, rest)| {
+                        rest.is_empty()
+                            && core::ptr::eq(
+                                object::type_of(*body),
+                                &raw const object::DIRECTORY_TYPE,
+                            )
+                    })
+                };
+                if !is_directory(&root) || !is_directory(&device) || root == device {
+                    return Err("the root and \\Device are not two directory objects");
                 }
-            }
-            remove(first);
-            if find(AT) != Err(STATUS_OBJECT_NAME_NOT_FOUND) {
-                return Err("a name taken away still leads to its object");
-            }
-            Ok(missing.len() + leads.len() + 5)
-        })()
-    };
-    // SAFETY: the creating references; neither object has a name now.
-    unsafe {
-        remove(first);
-        object::dereference(first);
-        object::dereference(second);
-    }
-    let looked = verdict?;
-    if (count(), pool::usage().blocks) != before {
-        return Err("names or memory were left behind");
-    }
-    Ok(looked as u32)
-}
-
-/// Symbolic links: followed in the middle of a path and at its end,
-/// through the three names of the DOS-devices directory; rings and
-/// links to nothing lead nowhere. Returns the look-ups made.
-pub fn links_test() -> Result<u32, &'static str> {
-    const TARGET: &str = "\\BaseNamedObjects\\NkTarget";
-    let before = (count(), pool::usage().blocks);
-    let target = named_event(TARGET)?;
-    let link = |path: &str, to: &str| insert_link(&wide(path), &wide(to));
-    let unlink = |path: &str| remove_link(&wide(path));
-    // SAFETY: a live named object this test holds a reference to until
-    // the end, where it takes the name away first.
-    let verdict = unsafe {
-        (|| {
-            if insert(&wide(TARGET), target) != STATUS_SUCCESS {
-                return Err("an object could not be given a name");
-            }
-            let made = [
-                link("\\??\\NkLink", TARGET),
-                link("\\DosDevices\\NkSecond", "\\??\\NkLink"),
-                link("\\GLOBAL??\\NkDirectory", "\\BaseNamedObjects"),
-                link("\\??\\NkRingA", "\\??\\NkRingB"),
-                link("\\??\\NkRingB", "\\??\\NkRingA"),
-                link("\\??\\NkNowhere", "\\Device\\NkNone"),
-            ];
-            if made != [STATUS_SUCCESS; 6] {
-                return Err("a symbolic link could not be made");
-            }
-            if link("\\DosDevices\\nklink", "\\Device") != STATUS_OBJECT_NAME_COLLISION
-                || link("\\GLOBAL??\\NKLINK", "\\Device") != STATUS_OBJECT_NAME_COLLISION
-            {
-                return Err("a link's name was given out again under another spelling");
-            }
-            let leads = [
-                ("\\??\\NkLink", ""),
-                ("\\DosDevices\\NKLINK", ""),
-                ("\\GLOBAL??\\nklink", ""),
-                ("\\??\\NkLink\\Below", "\\Below"),
-                ("\\??\\NkSecond", ""),
-                ("\\DosDevices\\NkSecond\\a\\b", "\\a\\b"),
-                ("\\??\\NkDirectory\\NkTarget", ""),
-                ("\\??\\NkDirectory\\nktarget\\", "\\"),
-            ];
-            for (path, rest) in leads {
-                if find(path) != found(target, rest) {
-                    return Err("a symbolic link did not lead to its target");
+                if find("\\DEVICE") != device || find("\\device") != device {
+                    return Err("a directory was not found whatever the case of its name");
                 }
-            }
-            let nowhere = [
-                ("\\??\\NkRingA", STATUS_OBJECT_NAME_NOT_FOUND),
-                ("\\??\\NkRingB\\x", STATUS_OBJECT_NAME_NOT_FOUND),
-                ("\\??\\NkNowhere", STATUS_OBJECT_NAME_NOT_FOUND),
-                ("\\??\\NkNowhere\\x", STATUS_OBJECT_PATH_NOT_FOUND),
-                ("\\??\\NkNoLink", STATUS_OBJECT_NAME_NOT_FOUND),
-            ];
-            for (path, expected) in nowhere {
-                if find(path) != Err(expected) {
-                    return Err("a ring of links, or a link to nothing, led somewhere");
-                }
-            }
-            // Only a link is removed as one.
-            if unlink(TARGET) != STATUS_OBJECT_TYPE_MISMATCH
-                || unlink("\\Device") != STATUS_OBJECT_TYPE_MISMATCH
-                || unlink("\\??\\NkNoLink") != STATUS_OBJECT_NAME_NOT_FOUND
-                || find(TARGET) != found(target, "")
-            {
-                return Err("something that is not a link was removed as one, or not refused");
-            }
-            // The link goes; what it led to stays.
-            if unlink("\\DosDevices\\nklink") != STATUS_SUCCESS
-                || unlink("\\??\\NkLink") != STATUS_OBJECT_NAME_NOT_FOUND
-                || find("\\??\\NkLink") != Err(STATUS_OBJECT_NAME_NOT_FOUND)
-                || find("\\??\\NkSecond") != Err(STATUS_OBJECT_NAME_NOT_FOUND)
-                || find(TARGET) != found(target, "")
-            {
-                return Err("removing a link did not remove the link alone");
-            }
-            Ok(leads.len() + nowhere.len() + 5)
-        })()
-    };
-    for path in [
-        "\\??\\NkLink",
-        "\\??\\NkSecond",
-        "\\??\\NkDirectory",
-        "\\??\\NkRingA",
-        "\\??\\NkRingB",
-        "\\??\\NkNowhere",
-    ] {
-        unlink(path);
-    }
-    // SAFETY: the creating reference, after the name is gone.
-    unsafe {
-        remove(target);
-        object::dereference(target);
-    }
-    let looked = verdict?;
-    if (count(), pool::usage().blocks) != before {
-        return Err("names or memory were left behind");
-    }
-    Ok(looked as u32)
-}
 
-/// What a binary reading an object's header finds about its name.
-///
-/// # Safety
-/// `body` is a live object.
-unsafe fn read_name(body: *mut u8) -> Option<(*mut u8, alloc::string::String, i32)> {
-    // SAFETY: per the contract; the arithmetic is Windows': the header
-    // ends where the body begins, and name information ends where the
-    // header begins.
-    unsafe {
-        let header = body.sub(OBJECT_BODY).cast::<OBJECT_HEADER>();
-        if (*header).InfoMask & OB_INFOMASK_NAME == 0 {
-            return None;
-        }
-        let info = header.cast::<OBJECT_HEADER_NAME_INFO>().sub(1);
-        let name = (&raw const (*info).Name).read();
-        let text = if name.Buffer.is_null() {
-            alloc::string::String::new()
-        } else {
-            let characters = core::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2);
-            alloc::string::String::from_utf16_lossy(characters)
+                if insert(&wide(AT), first) != STATUS_SUCCESS {
+                    return Err("an object could not be given a name");
+                }
+                let taken = [
+                    insert(&wide(AT), second),
+                    insert(&wide("\\BASENAMEDOBJECTS\\nkpaths"), second),
+                    insert_link(&wide(AT), &wide("\\Device")),
+                ];
+                if taken != [STATUS_OBJECT_NAME_COLLISION; 3] {
+                    return Err("a name that is taken was given out again");
+                }
+                let refused = [
+                    (
+                        insert(&wide("\\NkNoDirectory\\X"), second),
+                        STATUS_OBJECT_PATH_NOT_FOUND,
+                    ),
+                    (
+                        insert(&wide("\\BaseNamedObjects\\NkPaths\\X"), second),
+                        STATUS_OBJECT_TYPE_MISMATCH,
+                    ),
+                    (
+                        insert(&wide("BaseNamedObjects\\X"), second),
+                        STATUS_OBJECT_PATH_SYNTAX_BAD,
+                    ),
+                    (insert(&wide("\\"), second), STATUS_OBJECT_NAME_COLLISION),
+                ];
+                if refused.iter().any(|(status, expected)| status != expected) {
+                    return Err("a name that cannot be was not refused with its own status");
+                }
+                let leads = [
+                    (AT, ""),
+                    ("\\basenamedobjects\\NKPATHS", ""),
+                    ("\\BaseNamedObjects\\NkPaths\\", "\\"),
+                    ("\\BaseNamedObjects\\nkpaths\\Rest\\Of It", "\\Rest\\Of It"),
+                ];
+                for (path, rest) in leads {
+                    if find(path) != found(first, rest) {
+                        return Err("a path did not lead to its object and the rest of the path");
+                    }
+                }
+                remove(first);
+                if find(AT) != Err(STATUS_OBJECT_NAME_NOT_FOUND) {
+                    return Err("a name taken away still leads to its object");
+                }
+                Ok(missing.len() + leads.len() + 5)
+            })()
         };
-        Some(((*info).Directory.cast(), text, (*info).ReferenceCount))
+        // SAFETY: the creating references; neither object has a name now.
+        unsafe {
+            remove(first);
+            object::dereference(first);
+            object::dereference(second);
+        }
+        let looked = verdict?;
+        if (count(), pool::usage().blocks) != before {
+            return Err("names or memory were left behind");
+        }
+        Ok(looked as u32)
     }
-}
 
-/// A named object's header leads to its name and its directory, as on
-/// Windows; an unnamed object's says it has neither; and both kinds
-/// are freed whole.
-pub fn name_info_test() -> Result<(), &'static str> {
-    const AT: &str = "\\KernelObjects\\NkNamed";
-    let before = (count(), pool::usage().blocks);
-    let (root, directory) = (find("\\"), find("\\KernelObjects"));
-    let (Ok((root, _)), Ok((directory, _))) = (root, directory) else {
-        return Err("a boot directory is missing");
-    };
-    let named = named_event(AT)?;
-    let Some(plain) = object::create(&object::EVENT_TYPE, size_of::<KEVENT>()) else {
-        // SAFETY: the creating reference.
-        unsafe { object::dereference(named) };
-        return Err("no memory");
-    };
-    // SAFETY: live objects this test holds references to until the end.
-    let verdict = unsafe {
-        (|| {
-            if pool::usage().blocks != before.1 + 2 {
-                return Err("a named object is not one pool block");
+    /// Symbolic links: followed in the middle of a path and at its end,
+    /// through the three names of the DOS-devices directory; rings and
+    /// links to nothing lead nowhere. Returns the look-ups made.
+    pub fn links_test() -> Result<u32, &'static str> {
+        const TARGET: &str = "\\BaseNamedObjects\\NkTarget";
+        let before = (count(), pool::usage().blocks);
+        let target = named_event(TARGET)?;
+        let link = |path: &str, to: &str| insert_link(&wide(path), &wide(to));
+        let unlink = |path: &str| remove_link(&wide(path));
+        // SAFETY: a live named object this test holds a reference to until
+        // the end, where it takes the name away first.
+        let verdict = unsafe {
+            (|| {
+                if insert(&wide(TARGET), target) != STATUS_SUCCESS {
+                    return Err("an object could not be given a name");
+                }
+                let made = [
+                    link("\\??\\NkLink", TARGET),
+                    link("\\DosDevices\\NkSecond", "\\??\\NkLink"),
+                    link("\\GLOBAL??\\NkDirectory", "\\BaseNamedObjects"),
+                    link("\\??\\NkRingA", "\\??\\NkRingB"),
+                    link("\\??\\NkRingB", "\\??\\NkRingA"),
+                    link("\\??\\NkNowhere", "\\Device\\NkNone"),
+                ];
+                if made != [STATUS_SUCCESS; 6] {
+                    return Err("a symbolic link could not be made");
+                }
+                if link("\\DosDevices\\nklink", "\\Device") != STATUS_OBJECT_NAME_COLLISION
+                    || link("\\GLOBAL??\\NKLINK", "\\Device") != STATUS_OBJECT_NAME_COLLISION
+                {
+                    return Err("a link's name was given out again under another spelling");
+                }
+                let leads = [
+                    ("\\??\\NkLink", ""),
+                    ("\\DosDevices\\NKLINK", ""),
+                    ("\\GLOBAL??\\nklink", ""),
+                    ("\\??\\NkLink\\Below", "\\Below"),
+                    ("\\??\\NkSecond", ""),
+                    ("\\DosDevices\\NkSecond\\a\\b", "\\a\\b"),
+                    ("\\??\\NkDirectory\\NkTarget", ""),
+                    ("\\??\\NkDirectory\\nktarget\\", "\\"),
+                ];
+                for (path, rest) in leads {
+                    if find(path) != found(target, rest) {
+                        return Err("a symbolic link did not lead to its target");
+                    }
+                }
+                let nowhere = [
+                    ("\\??\\NkRingA", STATUS_OBJECT_NAME_NOT_FOUND),
+                    ("\\??\\NkRingB\\x", STATUS_OBJECT_NAME_NOT_FOUND),
+                    ("\\??\\NkNowhere", STATUS_OBJECT_NAME_NOT_FOUND),
+                    ("\\??\\NkNowhere\\x", STATUS_OBJECT_PATH_NOT_FOUND),
+                    ("\\??\\NkNoLink", STATUS_OBJECT_NAME_NOT_FOUND),
+                ];
+                for (path, expected) in nowhere {
+                    if find(path) != Err(expected) {
+                        return Err("a ring of links, or a link to nothing, led somewhere");
+                    }
+                }
+                // Only a link is removed as one.
+                if unlink(TARGET) != STATUS_OBJECT_TYPE_MISMATCH
+                    || unlink("\\Device") != STATUS_OBJECT_TYPE_MISMATCH
+                    || unlink("\\??\\NkNoLink") != STATUS_OBJECT_NAME_NOT_FOUND
+                    || find(TARGET) != found(target, "")
+                {
+                    return Err("something that is not a link was removed as one, or not refused");
+                }
+                // The link goes; what it led to stays.
+                if unlink("\\DosDevices\\nklink") != STATUS_SUCCESS
+                    || unlink("\\??\\NkLink") != STATUS_OBJECT_NAME_NOT_FOUND
+                    || find("\\??\\NkLink") != Err(STATUS_OBJECT_NAME_NOT_FOUND)
+                    || find("\\??\\NkSecond") != Err(STATUS_OBJECT_NAME_NOT_FOUND)
+                    || find(TARGET) != found(target, "")
+                {
+                    return Err("removing a link did not remove the link alone");
+                }
+                Ok(leads.len() + nowhere.len() + 5)
+            })()
+        };
+        for path in [
+            "\\??\\NkLink",
+            "\\??\\NkSecond",
+            "\\??\\NkDirectory",
+            "\\??\\NkRingA",
+            "\\??\\NkRingB",
+            "\\??\\NkNowhere",
+        ] {
+            unlink(path);
+        }
+        // SAFETY: the creating reference, after the name is gone.
+        unsafe {
+            remove(target);
+            object::dereference(target);
+        }
+        let looked = verdict?;
+        if (count(), pool::usage().blocks) != before {
+            return Err("names or memory were left behind");
+        }
+        Ok(looked as u32)
+    }
+
+    /// What a binary reading an object's header finds about its name.
+    ///
+    /// # Safety
+    /// `body` is a live object.
+    unsafe fn read_name(body: *mut u8) -> Option<(*mut u8, alloc::string::String, i32)> {
+        // SAFETY: per the contract; the arithmetic is Windows': the header
+        // ends where the body begins, and name information ends where the
+        // header begins.
+        unsafe {
+            let header = body.sub(OBJECT_BODY).cast::<OBJECT_HEADER>();
+            if (*header).InfoMask & OB_INFOMASK_NAME == 0 {
+                return None;
             }
-            if read_name(plain).is_some() {
-                return Err("an object made without a name says it has name information");
-            }
-            if read_name(named) != Some((core::ptr::null_mut(), "NkNamed".into(), 1)) {
-                return Err("a named object not yet in a directory does not say so");
-            }
-            if insert(&wide(AT), named) != STATUS_SUCCESS {
-                return Err("an object could not be given a name");
-            }
-            if read_name(named) != Some((directory, "NkNamed".into(), 1)) {
-                return Err("a named object's header does not lead to its directory and name");
-            }
-            if read_name(directory) != Some((root, "KernelObjects".into(), 1))
-                || read_name(root).is_some()
-            {
-                return Err("a directory's header does not lead to the root");
-            }
-            if !core::ptr::eq(object::type_of(named), &raw const object::EVENT_TYPE) {
-                return Err("a named object does not know its type");
-            }
+            let info = header.cast::<OBJECT_HEADER_NAME_INFO>().sub(1);
+            let name = (&raw const (*info).Name).read();
+            let text = if name.Buffer.is_null() {
+                alloc::string::String::new()
+            } else {
+                let characters =
+                    core::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2);
+                alloc::string::String::from_utf16_lossy(characters)
+            };
+            Some(((*info).Directory.cast(), text, (*info).ReferenceCount))
+        }
+    }
+
+    /// A named object's header leads to its name and its directory, as on
+    /// Windows; an unnamed object's says it has neither; and both kinds
+    /// are freed whole.
+    pub fn name_info_test() -> Result<(), &'static str> {
+        const AT: &str = "\\KernelObjects\\NkNamed";
+        let before = (count(), pool::usage().blocks);
+        let (root, directory) = (find("\\"), find("\\KernelObjects"));
+        let (Ok((root, _)), Ok((directory, _))) = (root, directory) else {
+            return Err("a boot directory is missing");
+        };
+        let named = named_event(AT)?;
+        let Some(plain) = object::create(&object::EVENT_TYPE, size_of::<KEVENT>()) else {
+            // SAFETY: the creating reference.
+            unsafe { object::dereference(named) };
+            return Err("no memory");
+        };
+        // SAFETY: live objects this test holds references to until the end.
+        let verdict = unsafe {
+            (|| {
+                if pool::usage().blocks != before.1 + 2 {
+                    return Err("a named object is not one pool block");
+                }
+                if read_name(plain).is_some() {
+                    return Err("an object made without a name says it has name information");
+                }
+                if read_name(named) != Some((core::ptr::null_mut(), "NkNamed".into(), 1)) {
+                    return Err("a named object not yet in a directory does not say so");
+                }
+                if insert(&wide(AT), named) != STATUS_SUCCESS {
+                    return Err("an object could not be given a name");
+                }
+                if read_name(named) != Some((directory, "NkNamed".into(), 1)) {
+                    return Err("a named object's header does not lead to its directory and name");
+                }
+                if read_name(directory) != Some((root, "KernelObjects".into(), 1))
+                    || read_name(root).is_some()
+                {
+                    return Err("a directory's header does not lead to the root");
+                }
+                if !core::ptr::eq(object::type_of(named), &raw const object::EVENT_TYPE) {
+                    return Err("a named object does not know its type");
+                }
+                remove(named);
+                if read_name(named) != Some((core::ptr::null_mut(), "".into(), 1)) {
+                    return Err("an object that lost its name still says where it was");
+                }
+                Ok(())
+            })()
+        };
+        // SAFETY: the creating references.
+        unsafe {
             remove(named);
-            if read_name(named) != Some((core::ptr::null_mut(), "".into(), 1)) {
-                return Err("an object that lost its name still says where it was");
-            }
-            Ok(())
-        })()
-    };
-    // SAFETY: the creating references.
-    unsafe {
-        remove(named);
-        object::dereference(named);
-        object::dereference(plain);
+            object::dereference(named);
+            object::dereference(plain);
+        }
+        verdict?;
+        if (count(), pool::usage().blocks) != before {
+            return Err("a named or an unnamed object was not freed whole");
+        }
+        Ok(())
     }
-    verdict?;
-    if (count(), pool::usage().blocks) != before {
-        return Err("a named or an unnamed object was not freed whole");
-    }
-    Ok(())
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

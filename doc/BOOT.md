@@ -55,7 +55,7 @@ Built by `tools/mkesp.py`:
 ## Entry State & Low-Half Page Tables
 
 At `nk_entry(boot_info: *const BootInfo)`:
-- **CPU state:** Boot CPU only, interrupts masked, on a 32 KiB direct-mapped stack aligned to 64 KiB (`nk_bootinfo::KERNEL_STACK_SIZE`). `EFER.NXE` and `CR0.WP` are set on x86-64; EL1 on arm64.
+- **CPU state:** Boot CPU only, interrupts masked, on a 64 KiB direct-mapped stack aligned to 128 KiB (`nk_bootinfo::KERNEL_STACK_SIZE`, `KERNEL_STACK_SHIFT = 16`). `EFER.NXE` and `CR0.WP` are set on x86-64; EL1 on arm64.
 - **Memory map:** Loader allocations (kernel, tables, stack, `BootInfo`, boot files) are tagged `EfiLoaderData`.
 - **Low-half identity map (UEFI runtime only):** NK **never** calls `SetVirtualAddressMap`. Instead, UEFI runtime code/data regions remain identity-mapped in the System process's low half only:
   - **x86-64:** `nkload` builds the minimal identity map (runtime regions + loader trampoline) directly, leaving page zero and ordinary RAM unmapped.
@@ -64,6 +64,10 @@ At `nk_entry(boot_info: *const BootInfo)`:
 ## Firmware Calls & Power Off
 
 Every UEFI runtime call (including `ResetSystem` for power-off and `GetVariable`/`SetVariable`) passes through a single choke point, `hal::firmware_call`, which temporarily switches to the System address space so identity-mapped runtime regions are reachable regardless of the caller's process, then restores the caller's address space.
+
+## `\SystemRoot` Volume Discovery
+
+`ps::sysdll::ensure_system_root` discovers volume devices dynamically via enabled PnP `GUID_DEVINTERFACE_VOLUME` interfaces and `\Device` enumeration (`HarddiskVolume*`, `Ramdisk*`), preferring the volume matching `BootInfo::system_partition` and falling back to the first volume containing `\Windows\System32\ntdll.dll`, then links `\Device\BootDevice` and `\SystemRoot -> \Device\BootDevice\Windows`.
 
 ## Known Limits
 

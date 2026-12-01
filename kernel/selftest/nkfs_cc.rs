@@ -357,7 +357,11 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         }
         unpin(bcb);
         // SAFETY: nkfs's map, live while cached.
-        let dirty = unsafe { (*cc::scm_of(file)).dirty_pages.get() };
+        let dirty = unsafe {
+            (*cc::scm_of(file))
+                .dirty_pages
+                .load(core::sync::atomic::Ordering::Acquire)
+        };
         nkfs::take_log();
         let mut iosb = IO_STATUS_BLOCK {
             Status: STATUS_PENDING,
@@ -368,7 +372,11 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         let log = nkfs::take_log();
         let held = nkfs::held_at_write();
         // SAFETY: as above.
-        let after = unsafe { (*cc::scm_of(file)).dirty_pages.get() };
+        let after = unsafe {
+            (*cc::scm_of(file))
+                .dirty_pages
+                .load(core::sync::atomic::Ordering::Acquire)
+        };
         let written = log
             .iter()
             .any(|r| r.major == IRP_MJ_WRITE && r.offset == 0x6000 && r.cache_manager_active);
@@ -606,7 +614,11 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
         // SAFETY: the pinned page.
         let zeroed = (0..0x1000).all(|i| unsafe { ((buffer + i) as *const u8).read() } == 0);
         // SAFETY: nkfs's map.
-        let dirty = unsafe { (*cc::scm_of(file)).dirty_pages.get() };
+        let dirty = unsafe {
+            (*cc::scm_of(file))
+                .dirty_pages
+                .load(core::sync::atomic::Ordering::Acquire)
+        };
         // SAFETY: a pinned BCB; write it out to leave the map clean.
         unsafe { cc::pin::CcRepinBcb(bcb as *mut c_void) };
         unpin(bcb);
@@ -749,7 +761,11 @@ fn flush_all(sop: *mut SECTION_OBJECT_POINTERS) -> IO_STATUS_BLOCK {
 
 fn dirty_pages(file: *mut FILE_OBJECT) -> u64 {
     // SAFETY: nkfs's cached file's map.
-    unsafe { (*cc::scm_of(file)).dirty_pages.get() }
+    unsafe {
+        (*cc::scm_of(file))
+            .dirty_pages
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// The copy, flush, size and MDL interfaces on a file cached for copying.
@@ -993,7 +1009,10 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         // SAFETY: nkfs's map.
         let (section, size) = unsafe {
             let scm = &*cc::scm_of(file);
-            (scm.section_size.get(), scm.file_size.get())
+            (
+                scm.section_size.load(core::sync::atomic::Ordering::Acquire),
+                scm.file_size.load(core::sync::atomic::Ordering::Acquire),
+            )
         };
         if dirty != 0 {
             Err("shrinking the file left dirty data beyond its end")

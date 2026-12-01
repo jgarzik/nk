@@ -71,7 +71,7 @@ fn resize(scm: &Scm, sizes: &CC_FILE_SIZES) -> NTSTATUS {
         return status;
     }
     let new_size = sizes.FileSize as u64;
-    let old_size = scm.file_size.get() as u64;
+    let old_size = scm.file_size.load(core::sync::atomic::Ordering::Acquire) as u64;
     if new_size < old_size && scm.flags() & flag::PIN_ACCESS == 0 {
         let first = page_up(new_size).div_ceil(VIEW_BYTES) as usize;
         vacb::unmap_views(scm, first, Busy::Wait);
@@ -82,13 +82,24 @@ fn resize(scm: &Scm, sizes: &CC_FILE_SIZES) -> NTSTATUS {
         flush::purge_section(scm.sop, Some((page_up(new_size), 0)), false);
     }
     let _m = MASTER.lock();
-    scm.file_size.set(sizes.FileSize);
+    scm.file_size
+        .store(sizes.FileSize, core::sync::atomic::Ordering::Release);
     let valid = sizes.ValidDataLength;
-    if valid < scm.valid_data_length.get() {
-        scm.valid_data_length.set(valid);
+    if valid
+        < scm
+            .valid_data_length
+            .load(core::sync::atomic::Ordering::Acquire)
+    {
+        scm.valid_data_length
+            .store(valid, core::sync::atomic::Ordering::Release);
     }
-    if valid < scm.valid_data_goal.get() {
-        scm.valid_data_goal.set(valid);
+    if valid
+        < scm
+            .valid_data_goal
+            .load(core::sync::atomic::Ordering::Acquire)
+    {
+        scm.valid_data_goal
+            .store(valid, core::sync::atomic::Ordering::Release);
     }
     STATUS_SUCCESS
 }

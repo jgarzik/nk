@@ -23,7 +23,7 @@ use nk_ntabi::status::{STATUS_ABANDONED_WAIT_0, STATUS_ALERTED, STATUS_TIMEOUT, 
 /// before a queue's [`ObjectLock`] and never held across `woken.ready()` or
 /// blocking waits, guaranteeing `KeRundownQueue` cannot return while another
 /// processor is still accessing the queue in `release_active_slot_locked`.
-static QUEUE_ATTACH_LOCK: SpinLock<()> = SpinLock::new(Rank::FsContexts, ());
+static QUEUE_ATTACH_LOCK: SpinLock<()> = SpinLock::new(Rank::QueueAttach, ());
 
 /// Flag stored in `KQUEUE.Header.TimerMiscFlags` once [`KeRundownQueue`] has
 /// run down the queue; waiting and subsequent [`KeRemoveQueue`] callers receive

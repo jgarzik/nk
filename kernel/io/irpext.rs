@@ -545,218 +545,6 @@ pub unsafe extern "C" fn IoGetAdapterCryptoEngineExtension(
     STATUS_SUCCESS
 }
 
-// ---- tests --------------------------------------------------------------
-
-/// A GUID whose every part is `n`.
-fn id(n: u8) -> GUID {
-    GUID {
-        Data1: u32::from(n) * 0x0101_0101,
-        Data2: u16::from(n) * 0x0101,
-        Data3: u16::from(n) * 0x0101,
-        Data4: [n; 8],
-    }
-}
-
-/// The activity id of `irp`, or the status of asking.
-fn activity_of(irp: *mut IRP) -> Result<[u8; 16], NTSTATUS> {
-    let mut got = id(0xEE);
-    // SAFETY: the test's own IRP and a local.
-    match unsafe { IoGetActivityIdIrp(irp, &raw mut got) } {
-        // SAFETY: a GUID is sixteen plain bytes.
-        STATUS_SUCCESS => Ok(unsafe { core::mem::transmute::<GUID, [u8; 16]>(got) }),
-        status => Err(status),
-    }
-}
-
-fn bytes(guid: GUID) -> [u8; 16] {
-    // SAFETY: a GUID is sixteen plain bytes.
-    unsafe { core::mem::transmute::<GUID, [u8; 16]>(guid) }
-}
-
-/// The generic extension of `irp`, or the status of asking.
-fn generic_of(irp: *mut IRP) -> Result<[u8; 4], NTSTATUS> {
-    let mut got = [0xEE; 4];
-    // SAFETY: the test's own IRP and a local.
-    match unsafe { IoGetGenericIrpExtension(irp, got.as_mut_ptr(), 4) } {
-        STATUS_SUCCESS => Ok(got),
-        status => Err(status),
-    }
-}
-
-/// Extensions of an IRP: the generic one in the pointer's place and
-/// then in a block, the activity id, what is copied to another IRP,
-/// what survives a reuse, and that the block goes with the IRP.
-/// Returns the facts checked.
-pub fn extension_test() -> Result<u32, &'static str> {
-    use super::irp;
-    let before = pool::usage().blocks;
-    let (first, second) = (irp::alloc(1), irp::alloc(2));
-    if first.is_null() || second.is_null() {
-        return Err("no memory for two IRPs");
-    }
-    // SAFETY: two IRPs of the test's own, freed at the end.
-    let verdict = unsafe {
-        (|| {
-            let set = |irp, data: [u8; 4], size: u16, overwrite: bool| {
-                IoSetGenericIrpExtension(irp, data.as_ptr(), size, u8::from(overwrite))
-            };
-            let handle = |irp| {
-                let mut none = core::ptr::null_mut();
-                (
-                    IoGetIoAttributionHandle(irp, &raw mut none),
-                    IoGetAdapterCryptoEngineExtension(irp, &raw mut none),
-                )
-            };
-            // A new IRP has nothing.
-            if activity_of(first) != Err(STATUS_NOT_FOUND)
-                || generic_of(first) != Err(STATUS_NOT_FOUND)
-                || handle(first) != (STATUS_NOT_FOUND, STATUS_NOT_FOUND)
-                || IoPropagateIrpExtension(first, second, 0x3F) != STATUS_SUCCESS
-                || !(*second).IrpExtension.is_null()
-            {
-                return Err("an IRP without an extension was found to have one");
-            }
-            // A generic extension alone lives in the pointer's place.
-            if set(first, [1, 2, 3, 4], 5, true) != STATUS_INVALID_PARAMETER
-                || set(first, [1, 2, 3, 4], 4, false) != STATUS_SUCCESS
-                || (*first).AllocationFlags != IRP_ALLOCATION_GENERIC_INLINE
-                || (*first).IrpExtension.addr() != 0x0403_0201
-                || pool::usage().blocks != before + 2
-            {
-                return Err("a generic extension alone was not kept in the IRP itself");
-            }
-            if set(first, [9, 9, 9, 9], 4, false) != STATUS_ALREADY_COMMITTED
-                || set(first, [5, 6, 0, 0], 2, true) != STATUS_SUCCESS
-                || generic_of(first) != Ok([5, 6, 3, 4])
-                || activity_of(first) != Err(STATUS_NOT_FOUND)
-                || handle(first) != (STATUS_NOT_FOUND, STATUS_NOT_FOUND)
-            {
-                return Err("a generic extension was not kept, overwritten or read back");
-            }
-            // An activity id needs the block; the generic bytes move.
-            let given = id(0x11);
-            if IoSetActivityIdIrp(first, &raw const given) != STATUS_SUCCESS
-                || (*first).AllocationFlags != IRP_ALLOCATION_EXTENSION
-                || pool::usage().blocks != before + 3
-                || activity_of(first) != Ok(bytes(id(0x11)))
-                || generic_of(first) != Ok([5, 6, 3, 4])
-            {
-                return Err("an activity id did not move the IRP's extensions into a block");
-            }
-            let block = (*first).IrpExtension.cast::<IOP_IRP_EXTENSION>();
-            if ((*block).ExtensionFlags, (*block).TypesAllocated) != (1, 0b101) {
-                return Err("the extension block does not say what it holds");
-            }
-            // No id given: the thread's own, which no thread of NK has.
-            if IoSetActivityIdIrp(second, core::ptr::null()) != STATUS_NOT_SUPPORTED
-                || !(*second).IrpExtension.is_null()
-                || (*second).AllocationFlags != 0
-                || pool::usage().blocks != before + 3
-            {
-                return Err("an IRP was given an activity id from a thread that has none");
-            }
-            // Copied: what the flags name, and no more.
-            if IoPropagateIrpExtension(first, second, IRP_PROPAGATE_GENERIC) != STATUS_SUCCESS
-                || generic_of(second) != Ok([5, 6, 3, 4])
-                || activity_of(second) != Err(STATUS_NOT_FOUND)
-                || (*second).AllocationFlags != IRP_ALLOCATION_GENERIC_INLINE
-            {
-                return Err("the generic extension alone was not copied to another IRP");
-            }
-            if IoPropagateIrpExtensionEx(first, second, 0x1000, 0x3E) != STATUS_SUCCESS
-                || activity_of(second) != Ok(bytes(id(0x11)))
-                || generic_of(second) != Ok([5, 6, 3, 4])
-            {
-                return Err("the activity id was not copied to another IRP");
-            }
-            // From an IRP whose generic extension is in the field.
-            release(second, None, true);
-            if set(second, [7, 7, 7, 7], 4, true) != STATUS_SUCCESS
-                || set(first, [0, 0, 0, 0], 4, true) != STATUS_SUCCESS
-                || IoPropagateIrpExtension(second, first, IRP_PROPAGATE_ACTIVITY_ID)
-                    != STATUS_SUCCESS
-                || generic_of(first) != Ok([0, 0, 0, 0])
-                || IoPropagateIrpExtension(second, first, 0x3F) != STATUS_SUCCESS
-                || generic_of(first) != Ok([7, 7, 7, 7])
-            {
-                return Err("a generic extension kept in an IRP was not copied as asked");
-            }
-            // Reused: the block and the activity id stay, the rest goes.
-            irp::IoReuseIrp(first, STATUS_SUCCESS);
-            irp::IoReuseIrp(second, STATUS_SUCCESS);
-            if (*first).IrpExtension.cast() != block
-                || (*first).AllocationFlags != IRP_ALLOCATION_EXTENSION
-                || activity_of(first) != Ok(bytes(id(0x11)))
-                || generic_of(first) != Err(STATUS_NOT_FOUND)
-                || (*second).AllocationFlags != 0
-                || !(*second).IrpExtension.is_null()
-                || generic_of(second) != Err(STATUS_NOT_FOUND)
-            {
-                return Err("a reused IRP did not keep its block and activity id alone");
-            }
-            Ok(27)
-        })()
-    };
-    // SAFETY: the test's IRPs, which no driver holds.
-    unsafe {
-        irp::IoFreeIrp(first);
-        irp::IoFreeIrp(second);
-    }
-    let facts = verdict?;
-    if pool::usage().blocks != before {
-        return Err("an IRP's extension block was not freed with the IRP");
-    }
-    Ok(facts)
-}
-
-/// The activity id a thread works under: taken from an IRP and given
-/// back.
-pub fn thread_activity_test() -> Result<(), &'static str> {
-    use super::irp;
-    if IoIsActivityTracingEnabled() != 0 {
-        return Err("I/O tracing was reported as on");
-    }
-    let request = irp::alloc(1);
-    if request.is_null() {
-        return Err("no memory for an IRP");
-    }
-    let at_first = IoGetActivityIdThread();
-    let mut propagated = id(0);
-    let mut original = core::ptr::without_provenance::<GUID>(0x5A5A);
-    // SAFETY: the test's own IRP, freed at the end; locals that
-    // outlive the thread's use of them.
-    let verdict = unsafe {
-        (|| {
-            if IoPropagateActivityIdToThread(request, &raw mut propagated, &raw mut original)
-                != STATUS_NOT_FOUND
-                || original.addr() != 0x5A5A
-                || IoGetActivityIdThread() != at_first
-            {
-                return Err("an IRP without an activity id gave a thread one");
-            }
-            let given = id(0x22);
-            if IoSetActivityIdIrp(request, &raw const given) != STATUS_SUCCESS
-                || IoPropagateActivityIdToThread(request, &raw mut propagated, &raw mut original)
-                    != STATUS_SUCCESS
-                || bytes((&raw const propagated).read()) != bytes(id(0x22))
-                || IoGetActivityIdThread() != &raw const propagated
-                || original != at_first
-            {
-                return Err("a thread was not given the IRP's activity id");
-            }
-            IoClearActivityIdThread(original);
-            if IoGetActivityIdThread() != at_first {
-                return Err("a thread's activity id was not given back");
-            }
-            Ok(())
-        })()
-    };
-    IoClearActivityIdThread(at_first);
-    // SAFETY: the test's IRP, which no driver holds.
-    unsafe { irp::IoFreeIrp(request) };
-    verdict
-}
-
 /// [`IoGetFsZeroingOffset`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iogetfszeroingoffset):
 /// the offset from which a file system must zero a read's buffer, if
 /// whoever issued the request asked for it (its zeroing-offset
@@ -876,3 +664,225 @@ pub unsafe extern "C" fn IoIrpHasFsTrackOffsetExtensionType(irp: *const IRP) -> 
 /// log an ETW activity-ID transfer event between two activity IDs. When I/O
 /// activity tracing is disabled (as on NK), this is a no-op.
 pub extern "C" fn IoTransferActivityId(_dest: *const GUID, _src: *const GUID) {}
+
+// ---- tests --------------------------------------------------------------
+
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
+
+    /// A GUID whose every part is `n`.
+    fn id(n: u8) -> GUID {
+        GUID {
+            Data1: u32::from(n) * 0x0101_0101,
+            Data2: u16::from(n) * 0x0101,
+            Data3: u16::from(n) * 0x0101,
+            Data4: [n; 8],
+        }
+    }
+
+    /// The activity id of `irp`, or the status of asking.
+    fn activity_of(irp: *mut IRP) -> Result<[u8; 16], NTSTATUS> {
+        let mut got = id(0xEE);
+        // SAFETY: the test's own IRP and a local.
+        match unsafe { IoGetActivityIdIrp(irp, &raw mut got) } {
+            // SAFETY: a GUID is sixteen plain bytes.
+            STATUS_SUCCESS => Ok(unsafe { core::mem::transmute::<GUID, [u8; 16]>(got) }),
+            status => Err(status),
+        }
+    }
+
+    fn bytes(guid: GUID) -> [u8; 16] {
+        // SAFETY: a GUID is sixteen plain bytes.
+        unsafe { core::mem::transmute::<GUID, [u8; 16]>(guid) }
+    }
+
+    /// The generic extension of `irp`, or the status of asking.
+    fn generic_of(irp: *mut IRP) -> Result<[u8; 4], NTSTATUS> {
+        let mut got = [0xEE; 4];
+        // SAFETY: the test's own IRP and a local.
+        match unsafe { IoGetGenericIrpExtension(irp, got.as_mut_ptr(), 4) } {
+            STATUS_SUCCESS => Ok(got),
+            status => Err(status),
+        }
+    }
+
+    /// Extensions of an IRP: the generic one in the pointer's place and
+    /// then in a block, the activity id, what is copied to another IRP,
+    /// what survives a reuse, and that the block goes with the IRP.
+    /// Returns the facts checked.
+    pub fn extension_test() -> Result<u32, &'static str> {
+        use super::super::irp;
+        let before = pool::usage().blocks;
+        let (first, second) = (irp::alloc(1), irp::alloc(2));
+        if first.is_null() || second.is_null() {
+            return Err("no memory for two IRPs");
+        }
+        // SAFETY: two IRPs of the test's own, freed at the end.
+        let verdict = unsafe {
+            (|| {
+                let set = |irp, data: [u8; 4], size: u16, overwrite: bool| {
+                    IoSetGenericIrpExtension(irp, data.as_ptr(), size, u8::from(overwrite))
+                };
+                let handle = |irp| {
+                    let mut none = core::ptr::null_mut();
+                    (
+                        IoGetIoAttributionHandle(irp, &raw mut none),
+                        IoGetAdapterCryptoEngineExtension(irp, &raw mut none),
+                    )
+                };
+                // A new IRP has nothing.
+                if activity_of(first) != Err(STATUS_NOT_FOUND)
+                    || generic_of(first) != Err(STATUS_NOT_FOUND)
+                    || handle(first) != (STATUS_NOT_FOUND, STATUS_NOT_FOUND)
+                    || IoPropagateIrpExtension(first, second, 0x3F) != STATUS_SUCCESS
+                    || !(*second).IrpExtension.is_null()
+                {
+                    return Err("an IRP without an extension was found to have one");
+                }
+                // A generic extension alone lives in the pointer's place.
+                if set(first, [1, 2, 3, 4], 5, true) != STATUS_INVALID_PARAMETER
+                    || set(first, [1, 2, 3, 4], 4, false) != STATUS_SUCCESS
+                    || (*first).AllocationFlags != IRP_ALLOCATION_GENERIC_INLINE
+                    || (*first).IrpExtension.addr() != 0x0403_0201
+                    || pool::usage().blocks != before + 2
+                {
+                    return Err("a generic extension alone was not kept in the IRP itself");
+                }
+                if set(first, [9, 9, 9, 9], 4, false) != STATUS_ALREADY_COMMITTED
+                    || set(first, [5, 6, 0, 0], 2, true) != STATUS_SUCCESS
+                    || generic_of(first) != Ok([5, 6, 3, 4])
+                    || activity_of(first) != Err(STATUS_NOT_FOUND)
+                    || handle(first) != (STATUS_NOT_FOUND, STATUS_NOT_FOUND)
+                {
+                    return Err("a generic extension was not kept, overwritten or read back");
+                }
+                // An activity id needs the block; the generic bytes move.
+                let given = id(0x11);
+                if IoSetActivityIdIrp(first, &raw const given) != STATUS_SUCCESS
+                    || (*first).AllocationFlags != IRP_ALLOCATION_EXTENSION
+                    || pool::usage().blocks != before + 3
+                    || activity_of(first) != Ok(bytes(id(0x11)))
+                    || generic_of(first) != Ok([5, 6, 3, 4])
+                {
+                    return Err("an activity id did not move the IRP's extensions into a block");
+                }
+                let block = (*first).IrpExtension.cast::<IOP_IRP_EXTENSION>();
+                if ((*block).ExtensionFlags, (*block).TypesAllocated) != (1, 0b101) {
+                    return Err("the extension block does not say what it holds");
+                }
+                // No id given: the thread's own, which no thread of NK has.
+                if IoSetActivityIdIrp(second, core::ptr::null()) != STATUS_NOT_SUPPORTED
+                    || !(*second).IrpExtension.is_null()
+                    || (*second).AllocationFlags != 0
+                    || pool::usage().blocks != before + 3
+                {
+                    return Err("an IRP was given an activity id from a thread that has none");
+                }
+                // Copied: what the flags name, and no more.
+                if IoPropagateIrpExtension(first, second, IRP_PROPAGATE_GENERIC) != STATUS_SUCCESS
+                    || generic_of(second) != Ok([5, 6, 3, 4])
+                    || activity_of(second) != Err(STATUS_NOT_FOUND)
+                    || (*second).AllocationFlags != IRP_ALLOCATION_GENERIC_INLINE
+                {
+                    return Err("the generic extension alone was not copied to another IRP");
+                }
+                if IoPropagateIrpExtensionEx(first, second, 0x1000, 0x3E) != STATUS_SUCCESS
+                    || activity_of(second) != Ok(bytes(id(0x11)))
+                    || generic_of(second) != Ok([5, 6, 3, 4])
+                {
+                    return Err("the activity id was not copied to another IRP");
+                }
+                // From an IRP whose generic extension is in the field.
+                release(second, None, true);
+                if set(second, [7, 7, 7, 7], 4, true) != STATUS_SUCCESS
+                    || set(first, [0, 0, 0, 0], 4, true) != STATUS_SUCCESS
+                    || IoPropagateIrpExtension(second, first, IRP_PROPAGATE_ACTIVITY_ID)
+                        != STATUS_SUCCESS
+                    || generic_of(first) != Ok([0, 0, 0, 0])
+                    || IoPropagateIrpExtension(second, first, 0x3F) != STATUS_SUCCESS
+                    || generic_of(first) != Ok([7, 7, 7, 7])
+                {
+                    return Err("a generic extension kept in an IRP was not copied as asked");
+                }
+                // Reused: the block and the activity id stay, the rest goes.
+                irp::IoReuseIrp(first, STATUS_SUCCESS);
+                irp::IoReuseIrp(second, STATUS_SUCCESS);
+                if (*first).IrpExtension.cast() != block
+                    || (*first).AllocationFlags != IRP_ALLOCATION_EXTENSION
+                    || activity_of(first) != Ok(bytes(id(0x11)))
+                    || generic_of(first) != Err(STATUS_NOT_FOUND)
+                    || (*second).AllocationFlags != 0
+                    || !(*second).IrpExtension.is_null()
+                    || generic_of(second) != Err(STATUS_NOT_FOUND)
+                {
+                    return Err("a reused IRP did not keep its block and activity id alone");
+                }
+                Ok(27)
+            })()
+        };
+        // SAFETY: the test's IRPs, which no driver holds.
+        unsafe {
+            irp::IoFreeIrp(first);
+            irp::IoFreeIrp(second);
+        }
+        let facts = verdict?;
+        if pool::usage().blocks != before {
+            return Err("an IRP's extension block was not freed with the IRP");
+        }
+        Ok(facts)
+    }
+
+    /// The activity id a thread works under: taken from an IRP and given
+    /// back.
+    pub fn thread_activity_test() -> Result<(), &'static str> {
+        use super::super::irp;
+        if IoIsActivityTracingEnabled() != 0 {
+            return Err("I/O tracing was reported as on");
+        }
+        let request = irp::alloc(1);
+        if request.is_null() {
+            return Err("no memory for an IRP");
+        }
+        let at_first = IoGetActivityIdThread();
+        let mut propagated = id(0);
+        let mut original = core::ptr::without_provenance::<GUID>(0x5A5A);
+        // SAFETY: the test's own IRP, freed at the end; locals that
+        // outlive the thread's use of them.
+        let verdict = unsafe {
+            (|| {
+                if IoPropagateActivityIdToThread(request, &raw mut propagated, &raw mut original)
+                    != STATUS_NOT_FOUND
+                    || original.addr() != 0x5A5A
+                    || IoGetActivityIdThread() != at_first
+                {
+                    return Err("an IRP without an activity id gave a thread one");
+                }
+                let given = id(0x22);
+                if IoSetActivityIdIrp(request, &raw const given) != STATUS_SUCCESS
+                    || IoPropagateActivityIdToThread(
+                        request,
+                        &raw mut propagated,
+                        &raw mut original,
+                    ) != STATUS_SUCCESS
+                    || bytes((&raw const propagated).read()) != bytes(id(0x22))
+                    || IoGetActivityIdThread() != &raw const propagated
+                    || original != at_first
+                {
+                    return Err("a thread was not given the IRP's activity id");
+                }
+                IoClearActivityIdThread(original);
+                if IoGetActivityIdThread() != at_first {
+                    return Err("a thread's activity id was not given back");
+                }
+                Ok(())
+            })()
+        };
+        IoClearActivityIdThread(at_first);
+        // SAFETY: the test's IRP, which no driver holds.
+        unsafe { irp::IoFreeIrp(request) };
+        verdict
+    }
+}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

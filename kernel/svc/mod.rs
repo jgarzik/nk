@@ -2278,6 +2278,7 @@ pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS
     status
 }
 
+#[cfg(feature = "selftest")]
 /// Exercise `ExGetPreviousMode`, `PreviousModeGuard`, `Zw*` thunk mode
 /// switching, and out-of-range SSDT dispatch.
 pub fn self_test() -> Result<(), &'static str> {

@@ -27,8 +27,10 @@ pub mod wait;
 
 pub use spinlock::{Rank, Ranked, SpinLock};
 
+#[cfg(feature = "selftest")]
 use crate::arch;
 
+#[cfg(feature = "selftest")]
 /// Take a breakpoint exception and come back: proves the vector table,
 /// the entry stub's register save/restore and the handler all work.
 pub fn trap_self_test() -> Result<(), &'static str> {

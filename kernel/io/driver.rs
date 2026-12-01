@@ -48,6 +48,8 @@ pub enum DriverError {
     EntryFailed(NTSTATUS),
 }
 
+const TAG_DRIVER_NAME: u32 = u32::from_le_bytes(*b"IoDn");
+
 fn wide(prefix: &str, name: &str) -> Vec<u16> {
     prefix
         .encode_utf16()
@@ -63,6 +65,42 @@ fn counted(s: &mut [u16]) -> UNICODE_STRING {
         MaximumLength: (bytes + 2) as u16,
         Buffer: s.as_mut_ptr(),
     }
+}
+
+/// Allocate a non-paged pool copy of `wide_name` owned by `DRIVER_OBJECT`
+/// (freed in [`deleted`]) and return `(DriverName, ServiceKeyName)` pointing
+/// into that buffer so both strings remain valid as long as any reference to
+/// `DRIVER_OBJECT` exists, even after unload removes the driver [`Record`].
+fn alloc_driver_name_strings(
+    wide_name: &[u16],
+    service_offset: usize,
+) -> Option<(UNICODE_STRING, UNICODE_STRING)> {
+    let total_bytes = wide_name.len().checked_mul(2)?;
+    let raw = pool::alloc(total_bytes, TAG_DRIVER_NAME).cast::<u16>();
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` has room for `wide_name.len()` `u16` code units.
+    unsafe {
+        core::ptr::copy_nonoverlapping(wide_name.as_ptr(), raw, wide_name.len());
+    }
+    let full_bytes = (wide_name.len().saturating_sub(1)) * 2;
+    let driver_us = UNICODE_STRING {
+        Length: full_bytes as u16,
+        MaximumLength: total_bytes as u16,
+        Buffer: raw,
+    };
+    let svc_off = service_offset.min(wide_name.len().saturating_sub(1));
+    let svc_len = (wide_name.len().saturating_sub(1) - svc_off) * 2;
+    let svc_max = (wide_name.len() - svc_off) * 2;
+    // SAFETY: `svc_off < wide_name.len()`, so `raw.add(svc_off)` is in-bounds.
+    let svc_buf = unsafe { raw.add(svc_off) };
+    let svc_us = UNICODE_STRING {
+        Length: svc_len as u16,
+        MaximumLength: svc_max as u16,
+        Buffer: svc_buf,
+    };
+    Some((driver_us, svc_us))
 }
 
 /// The running driver of the service `name`, if it is running.
@@ -93,7 +131,7 @@ pub fn load_demand_service(service_name: &str, path: &str) -> NTSTATUS {
     let bytes = if let Some(boot_data) = ldr::boot_file(leaf) {
         alloc::borrow::Cow::Borrowed(boot_data)
     } else {
-        match crate::ps::sysdll::read_file_bytes(path) {
+        match crate::io::file::read_file_bytes(path) {
             Ok(data) => alloc::borrow::Cow::Owned(data),
             Err(st) => return st,
         }
@@ -292,13 +330,18 @@ pub(super) fn load(
         ldr::load(file_name, file)
     };
     let image = loaded.map_err(DriverError::Load)?;
-    let mut driver_name = wide("\\Driver\\", name);
+    let driver_name = wide("\\Driver\\", name);
+    let Some((driver_us, service_us)) = alloc_driver_name_strings(&driver_name, 8) else {
+        ldr::unload(&image);
+        return Err(DriverError::NoMemory);
+    };
     // The driver object is an object called `\Driver\<service>`, with
     // its extension behind it.
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let path = &driver_name[..driver_name.len() - 1];
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
+        let _ = pool::free(driver_us.Buffer.cast());
         ldr::unload(&image);
         return Err(DriverError::NoMemory);
     };
@@ -307,6 +350,7 @@ pub(super) fn load(
     // before it gives up the reference.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
+        let _ = pool::free(driver_us.Buffer.cast());
         // SAFETY: the creating reference of an object nothing else has.
         unsafe { ob::object::dereference(body) };
         ldr::unload(&image);
@@ -322,20 +366,21 @@ pub(super) fn load(
     let image_size = image.size;
     // Publish the record with `ready: false` BEFORE calling `DriverEntry` so
     // `IoOpenDriverRegistryKey` can locate the service path during entry
-    // without reporting the driver as running yet. The backing `Vec<u16>`
-    // buffers stay at stable heap addresses while `Record` lives in `DRIVERS`.
+    // without reporting the driver as running yet. `DriverName` and
+    // `ServiceKeyName` are backed by `DRIVER_OBJECT`-owned pool memory freed
+    // in `driver::deleted`.
     // SAFETY: `object` is a fresh zeroed block holding a DRIVER_OBJECT
     // followed by its DRIVER_EXTENSION.
     unsafe {
         let extension = object.add(1).cast::<DRIVER_EXTENSION>();
         (*extension).DriverObject = object;
-        (*extension).ServiceKeyName = counted(&mut driver_name[8..]);
+        (*extension).ServiceKeyName = service_us;
         (*object).Type = IO_TYPE_DRIVER;
         (*object).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*object).DriverStart = image_base as PVOID;
         (*object).DriverSize = image_size as u32;
         (*object).DriverExtension = extension;
-        (*object).DriverName = counted(&mut driver_name);
+        (*object).DriverName = driver_us;
         let entry: DRIVER_INITIALIZE = core::mem::transmute(entry_addr);
         (*object).DriverInit = Some(entry);
         // Every request type starts out rejected, as on Windows.
@@ -439,16 +484,23 @@ pub fn builtin_in(
     name: &str,
     setup: impl FnOnce(*mut DRIVER_OBJECT),
 ) -> Result<*mut DRIVER_OBJECT, DriverError> {
-    let mut driver_name = wide(prefix, name);
+    let driver_name = wide(prefix, name);
+    let service_off = prefix.encode_utf16().count();
+    let (driver_us, service_us) =
+        alloc_driver_name_strings(&driver_name, service_off).ok_or(DriverError::NoMemory)?;
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let path = &driver_name[..driver_name.len() - 1];
-    let body = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
-        .ok_or(DriverError::NoMemory)?;
+    let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
+    else {
+        let _ = pool::free(driver_us.Buffer.cast());
+        return Err(DriverError::NoMemory);
+    };
     let object = body.cast::<DRIVER_OBJECT>();
     // SAFETY: a named object made above; `remove_builtin` takes the
     // name away before it gives up the reference.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
+        let _ = pool::free(driver_us.Buffer.cast());
         // SAFETY: the creating reference of an object nothing else has.
         unsafe { ob::object::dereference(body) };
         return Err(DriverError::Name(named));
@@ -458,11 +510,11 @@ pub fn builtin_in(
     unsafe {
         let extension = object.add(1).cast::<DRIVER_EXTENSION>();
         (*extension).DriverObject = object;
-        (*extension).ServiceKeyName = counted(&mut driver_name[prefix.len()..]);
+        (*extension).ServiceKeyName = service_us;
         (*object).Type = IO_TYPE_DRIVER;
         (*object).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*object).DriverExtension = extension;
-        (*object).DriverName = counted(&mut driver_name);
+        (*object).DriverName = driver_us;
         (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
     setup(object);
@@ -513,17 +565,23 @@ pub unsafe extern "C" fn IoCreateDriver(
     } else {
         ("\\Driver\\", name_str.as_str())
     };
-    let mut wide_name = wide(prefix, leaf);
+    let wide_name = wide(prefix, leaf);
+    let service_off = prefix.encode_utf16().count();
+    let Some((driver_us, service_us)) = alloc_driver_name_strings(&wide_name, service_off) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let path = &wide_name[..wide_name.len() - 1];
     let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
     else {
+        let _ = pool::free(driver_us.Buffer.cast());
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     let object = body.cast::<DRIVER_OBJECT>();
     // SAFETY: newly created named `DRIVER_TYPE` object.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
+        let _ = pool::free(driver_us.Buffer.cast());
         // SAFETY: creator's sole reference.
         unsafe { ob::object::dereference(body) };
         return named;
@@ -532,12 +590,12 @@ pub unsafe extern "C" fn IoCreateDriver(
     unsafe {
         let extension = object.add(1).cast::<DRIVER_EXTENSION>();
         (*extension).DriverObject = object;
-        (*extension).ServiceKeyName = counted(&mut wide_name[prefix.len()..]);
+        (*extension).ServiceKeyName = service_us;
         (*object).Type = IO_TYPE_DRIVER;
         (*object).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*object).DriverExtension = extension;
         (*object).DriverInit = Some(init_fn);
-        (*object).DriverName = counted(&mut wide_name);
+        (*object).DriverName = driver_us;
         (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
     {
@@ -573,6 +631,7 @@ pub unsafe extern "C" fn IoCreateDriver(
     status
 }
 
+#[cfg(feature = "selftest")]
 /// Take a driver made by [`builtin`] away again. Its devices are gone:
 /// the caller deleted them.
 pub fn remove_builtin(object: *mut DRIVER_OBJECT) {
@@ -700,6 +759,7 @@ pub(super) fn unload(object: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// Exercise the `ready: false` initialization window used during `DriverEntry`
 /// for selftests: inserts a service-backed record with `ready: false`, runs
 /// `probe` (which can call `IoOpenDriverRegistryKey`), and tears it down.
@@ -707,15 +767,21 @@ pub(crate) fn with_initializing_driver<R>(
     name: &str,
     probe: impl FnOnce(*mut DRIVER_OBJECT) -> R,
 ) -> Result<R, DriverError> {
-    let mut driver_name = wide("\\Driver\\", name);
+    let driver_name = wide("\\Driver\\", name);
+    let (driver_us, service_us) =
+        alloc_driver_name_strings(&driver_name, 8).ok_or(DriverError::NoMemory)?;
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let path = &driver_name[..driver_name.len() - 1];
-    let body = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
-        .ok_or(DriverError::NoMemory)?;
+    let Some(body) = ob::object::create_named(&ob::object::DRIVER_TYPE, size, ob::leaf(path))
+    else {
+        let _ = pool::free(driver_us.Buffer.cast());
+        return Err(DriverError::NoMemory);
+    };
     let object = body.cast::<DRIVER_OBJECT>();
     // SAFETY: fresh named object.
     let named = unsafe { ob::insert(path, body) };
     if !nt_success(named) {
+        let _ = pool::free(driver_us.Buffer.cast());
         // SAFETY: creating reference of an unused object.
         unsafe { ob::object::dereference(body) };
         return Err(DriverError::Name(named));
@@ -728,11 +794,11 @@ pub(crate) fn with_initializing_driver<R>(
     unsafe {
         let extension = object.add(1).cast::<DRIVER_EXTENSION>();
         (*extension).DriverObject = object;
-        (*extension).ServiceKeyName = counted(&mut driver_name[8..]);
+        (*extension).ServiceKeyName = service_us;
         (*object).Type = IO_TYPE_DRIVER;
         (*object).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*object).DriverExtension = extension;
-        (*object).DriverName = counted(&mut driver_name);
+        (*object).DriverName = driver_us;
         (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
     {
@@ -991,24 +1057,34 @@ pub unsafe extern "C" fn IoGetDriverObjectExtension(
 /// `body` is a driver object nothing refers to any more.
 pub unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: per the contract; each block came from
-    // `IoAllocateDriverObjectExtension`. A driver object made without
-    // an extension has none.
+    // `IoAllocateDriverObjectExtension` or `alloc_driver_name_strings`. A
+    // driver object made without an extension has none.
     unsafe {
-        let extension = (*body.cast::<DRIVER_OBJECT>()).DriverExtension;
-        if extension.is_null() {
-            return;
+        let driver = body.cast::<DRIVER_OBJECT>();
+        let name_buf = (*driver).DriverName.Buffer;
+        (*driver).DriverName.Buffer = core::ptr::null_mut();
+        (*driver).DriverName.Length = 0;
+        (*driver).DriverName.MaximumLength = 0;
+        let extension = (*driver).DriverExtension;
+        if !extension.is_null() {
+            (*extension).ServiceKeyName.Buffer = core::ptr::null_mut();
+            (*extension).ServiceKeyName.Length = 0;
+            (*extension).ServiceKeyName.MaximumLength = 0;
+            let mut next = (*extension).ClientDriverExtension;
+            (*extension).ClientDriverExtension = core::ptr::null_mut();
+            while !next.is_null() {
+                let this = next;
+                next = (*this).NextExtension;
+                let _ = pool::free(this.cast());
+            }
+            let callbacks = (*extension).FsFilterCallbacks;
+            (*extension).FsFilterCallbacks = core::ptr::null_mut();
+            if !callbacks.is_null() {
+                let _ = pool::free(callbacks.cast());
+            }
         }
-        let mut next = (*extension).ClientDriverExtension;
-        (*extension).ClientDriverExtension = core::ptr::null_mut();
-        while !next.is_null() {
-            let this = next;
-            next = (*this).NextExtension;
-            let _ = pool::free(this.cast());
-        }
-        let callbacks = (*extension).FsFilterCallbacks;
-        (*extension).FsFilterCallbacks = core::ptr::null_mut();
-        if !callbacks.is_null() {
-            let _ = pool::free(callbacks.cast());
+        if !name_buf.is_null() {
+            let _ = pool::free(name_buf.cast());
         }
     }
 }

@@ -44,7 +44,7 @@ flowchart TD
 | Guard Kind | Unwind Behavior | When Used |
 | --- | --- | --- |
 | `Guard::Base` | Stops the search as unhandled -> Windows bugcheck (`0x3B` syscall, `0x7E` system thread, `0x1E` DPC/ISR). | Top of a system thread (`DriverEntry`, work item, worker), DPC, ISR, bugcheck callback, or user-mode syscall boundary — no driver frame can lie beneath it. |
-| `Guard::Undo` | Invokes one cleanup callback once as unwind passes the frame. | Kernel-to-driver calls that temporarily hold an IRQL raise (`IoStartPacket`, DMA execution, `KeSynchronizeExecution`), critical region (NK-sent IRPs), mutex (`ps::silo::MONITORS`), reference (`IoWorkItem`), or busy counter (`ExNotifyCallback`, `RtlRunOnceExecuteOnce`, `RtlQueryRegistryValues`, `WHEA`). |
+| `Guard::Undo` | Invokes one cleanup callback once as unwind passes the frame. | Kernel-to-driver calls that temporarily hold an IRQL raise (`IoStartPacket`, `IoAllocateController`/`run_control`, DMA execution, `KeSynchronizeExecution`, `ke::apc::deliver`), critical region (NK-sent IRPs), mutex (`ps::silo::MONITORS`), reference (`IoWorkItem`), or busy counter (`ExNotifyCallback`, `RtlRunOnceExecuteOnce`, `RtlQueryRegistryValues`, `WHEA`). |
 | `Guard::Nothing` | Lets unwind pass through with no cleanup. | Driver-to-driver paths (`IoCallDriver`, completion/cancel routines, CSQ callbacks) where leaving an in-flight IRP or driver-owned lock untouched matches Windows (the driver that raised may still own the IRP). |
 
 - **Nested & collided unwinds:** Exceptions raised inside a filter/handler set `EXCEPTION_NESTED_CALL`; an unwind begun inside a `__finally` takes over the in-progress unwind target so no `__finally` runs twice.

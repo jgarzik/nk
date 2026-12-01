@@ -464,7 +464,9 @@ fn place(
     }
     // The lowest place the choice allows that nobody holds (and inside a
     // parent bridge window when the parent is a bridge with windows for this
-    // space).
+    // space). For 64-bit memory requirements (`maximum > 4 GiB`), prefer
+    // windows above 4 GiB first so large 64-bit BARs do not exhaust scarce
+    // 32-bit MMIO space, falling back to below-4 GiB windows if needed.
     let found = if windows.is_empty() {
         scan_interval(
             &choice,
@@ -475,6 +477,28 @@ fn place(
             own,
             fixed,
         )
+    } else if space == Space::Memory && wanted.maximum > u64::from(u32::MAX) {
+        let try_win = |&(ws, we): &(u64, u64)| {
+            scan_interval(
+                &choice,
+                wanted.minimum.max(ws),
+                wanted.maximum.min(we),
+                claims,
+                exempt,
+                own,
+                fixed,
+            )
+        };
+        windows
+            .iter()
+            .filter(|&&(ws, _)| ws > u64::from(u32::MAX))
+            .find_map(try_win)
+            .or_else(|| {
+                windows
+                    .iter()
+                    .filter(|&&(ws, _)| ws <= u64::from(u32::MAX))
+                    .find_map(try_win)
+            })
     } else {
         windows.iter().find_map(|&(ws, we)| {
             scan_interval(
@@ -1153,5 +1177,119 @@ mod tests {
         .unwrap();
         assert_eq!(assigned.partials.len(), 3);
         assert_eq!(assigned.spread_interrupts, vec![1]);
+    }
+
+    #[test]
+    fn wide_64bit_bar_prefers_above_4g_bridge_window_over_32bit() {
+        let bridge = 200usize;
+        let mut claims = Claims::new();
+        let win32 = Range {
+            space: Space::Memory,
+            start: 0xC000_0000,
+            end: 0xC0FF_FFFF,
+            shared: false,
+        };
+        let win64 = Range {
+            space: Space::Memory,
+            start: 0x0000_0008_0000_0000,
+            end: 0x0000_0008_00FF_FFFF,
+            shared: false,
+        };
+        assert!(claims.claim(bridge, &[win32, win64]));
+        let windows = claims.assigned_ranges(bridge);
+        let exempt = |h: usize| h == bridge;
+
+        // 64-bit relocatable BAR with minimum=0, maximum=u64::MAX picks win64 first.
+        let bar64_any = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x10_0000,
+                alignment: 0x10_0000,
+                minimum: 0,
+                maximum: u64::MAX,
+            },
+        );
+        let a = assign_in_windows(
+            &list(vec![bar64_any.clone()]),
+            &[],
+            &claims,
+            &exempt,
+            &windows,
+        )
+        .unwrap();
+        assert_eq!(
+            a.partials[0].as_range(),
+            Some((0x0000_0008_0000_0000, 0x10_0000))
+        );
+
+        // If win64 is full, the same 64-bit BAR falls back into win32.
+        assert!(claims.claim(201, &[win64]));
+        let b = assign_in_windows(&list(vec![bar64_any]), &[], &claims, &exempt, &windows).unwrap();
+        assert_eq!(b.partials[0].as_range(), Some((0xC000_0000, 0x10_0000)));
+    }
+
+    #[test]
+    fn seeded_ram_and_firmware_claims_block_relocatable_bars_but_allow_fixed_acpi() {
+        let system = usize::MAX;
+        let mut claims = Claims::new();
+        // Hard RAM claim [0x0000_0000 ..= 0x7FFF_FFFF]
+        assert!(claims.claim(
+            system,
+            &[Range {
+                space: Space::Memory,
+                start: 0,
+                end: 0x7FFF_FFFF,
+                shared: false,
+            }]
+        ));
+        // Soft firmware reservation for ECAM [0xB000_0000 ..= 0xBFFF_FFFF]
+        assert!(claims.keep(
+            system,
+            &[Range {
+                space: Space::Memory,
+                start: 0xB000_0000,
+                end: 0xBFFF_FFFF,
+                shared: false,
+            }]
+        ));
+        // Relocatable BAR starting at 0 skips RAM and skips kept ECAM.
+        let bar = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x10_0000,
+                alignment: 0x10_0000,
+                minimum: 0xB000_0000,
+                maximum: 0xD000_0000,
+            },
+        );
+        let assigned = assign(&list(vec![bar]), &[], &claims, NOBODY).unwrap();
+        assert_eq!(
+            assigned.partials[0].as_range(),
+            Some((0xC000_0000, 0x10_0000))
+        );
+        // Fixed ACPI motherboard resource at ECAM base still succeeds over kept range.
+        let acpi_ecam = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x1000_0000,
+                alignment: 1,
+                minimum: 0xB000_0000,
+                maximum: 0xBFFF_FFFF,
+            },
+        );
+        let assigned_acpi = assign(&list(vec![acpi_ecam]), &[], &claims, NOBODY).unwrap();
+        assert_eq!(
+            assigned_acpi.partials[0].as_range(),
+            Some((0xB000_0000, 0x1000_0000))
+        );
     }
 }

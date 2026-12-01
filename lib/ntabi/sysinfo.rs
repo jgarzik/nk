@@ -9,7 +9,34 @@ use core::ffi::c_void;
 /// `SYSTEM_INFORMATION_CLASS`: the classes NK answers.
 pub const SYSTEM_BASIC_INFORMATION_CLASS: u32 = 0;
 pub const SYSTEM_MODULE_INFORMATION_CLASS: u32 = 11;
+/// `SystemPageFileInformation`: linked list of active paging files.
+pub const SYSTEM_PAGEFILE_INFORMATION_CLASS: u32 = 18;
 pub const SYSTEM_KERNEL_DEBUGGER_INFORMATION_CLASS: u32 = 35;
+
+/// `SYSTEM_PAGEFILE_INFORMATION` (`SystemPageFileInformation`, class 18).
+///
+/// Entries form a variable-length linked list inside the caller's output
+/// buffer (`NextEntryOffset == 0` on the last entry); the NUL-terminated UTF-16
+/// `PageFileName` buffer immediately follows the fixed 32-byte header.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SYSTEM_PAGEFILE_INFORMATION {
+    pub NextEntryOffset: u32,
+    pub TotalSize: u32,
+    pub TotalInUse: u32,
+    pub PeakUsage: u32,
+    pub PageFileName: crate::io::UNICODE_STRING,
+}
+
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<SYSTEM_PAGEFILE_INFORMATION>() == 0x20);
+    assert!(offset_of!(SYSTEM_PAGEFILE_INFORMATION, NextEntryOffset) == 0x00);
+    assert!(offset_of!(SYSTEM_PAGEFILE_INFORMATION, TotalSize) == 0x04);
+    assert!(offset_of!(SYSTEM_PAGEFILE_INFORMATION, TotalInUse) == 0x08);
+    assert!(offset_of!(SYSTEM_PAGEFILE_INFORMATION, PeakUsage) == 0x0C);
+    assert!(offset_of!(SYSTEM_PAGEFILE_INFORMATION, PageFileName) == 0x10);
+};
 pub const SYSTEM_ISOLATED_USER_MODE_INFORMATION_CLASS: u32 = 165;
 /// `SystemHypervisorInformation`: 16 bytes of Hyper-V enlightenment flags
 /// (`HvlQueryEnlightenmentInfo`).

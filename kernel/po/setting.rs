@@ -171,8 +171,11 @@ pub extern "C" fn PoUnregisterPowerSettingCallback(handle: *mut c_void) -> NTSTA
 /// A coalescing callback a driver registered.
 pub(super) struct Coalescing {
     handle: usize,
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     callback: usize,
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     client_owns_disk: bool,
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     context: usize,
 }
 
@@ -232,6 +235,7 @@ pub extern "C" fn PoUnregisterCoalescingCallback(handle: *mut c_void) {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: how many registrations there are for power
 /// settings, and the coalescing registration `handle` names: its
 /// routine, whether its client owns the disk, and its context.

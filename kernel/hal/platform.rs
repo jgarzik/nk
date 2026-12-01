@@ -108,6 +108,52 @@ pub fn acpi_table(
     Some(unsafe { core::slice::from_raw_parts(table.as_ptr(), table.len()) })
 }
 
+/// Machine-wide reserved physical `(start, length)` ranges collected from UEFI
+/// and ACPI tables to seed PnP resource arbitration.
+pub struct ReservedPhysicalRanges {
+    pub ram: alloc::vec::Vec<(u64, u64)>,
+    pub mmio: alloc::vec::Vec<(u64, u64)>,
+}
+
+/// Return machine-wide reserved physical ranges: system RAM (hard-excluded from
+/// device BAR arbitration) and firmware-reserved MMIO (ECAM, APIC/IOAPIC/HPET/
+/// GIC, UEFI reserved regions) kept out of relocatable BAR allocation.
+pub fn reserved_physical_ranges() -> ReservedPhysicalRanges {
+    let mut ram = alloc::vec::Vec::new();
+    let mut mmio = alloc::vec::Vec::new();
+    if let Some(info) = boot_info() {
+        // SAFETY: loader left the UEFI memory map in direct-mapped reserved memory.
+        let map = unsafe {
+            core::slice::from_raw_parts(mm::phys_to_virt(info.mmap_phys), info.mmap_len as usize)
+        };
+        for r in nk_bootinfo::regions(map, info.mmap_desc_size as usize) {
+            let len = r.pages.saturating_mul(4096);
+            if len == 0 {
+                continue;
+            }
+            if r.kind == 0 {
+                // EFI_RESERVED_MEMORY_TYPE: keep out of relocatable BARs while
+                // still allowing fixed ACPI motherboard resource claims.
+                mmio.push((r.phys, len));
+            } else if r.is_ram() {
+                ram.push((r.phys, len));
+            }
+        }
+    }
+    let p = get();
+    for (_, entry) in p.ecam() {
+        let (base, bytes) = entry.span();
+        if bytes != 0 {
+            mmio.push((base, bytes));
+        }
+    }
+    mmio.extend(arch_platform::controller_mmio_ranges(
+        &p.controllers,
+        &p.firmware,
+    ));
+    ReservedPhysicalRanges { ram, mmio }
+}
+
 /// The platform description. Panics before [`init`].
 pub fn get() -> &'static Platform {
     let p = PLATFORM.load(Ordering::Acquire);
@@ -179,6 +225,7 @@ pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// The census agrees with the processor running this code and, when the
 /// command line states how many processors the machine has (`cpus=<n>`,
 /// set by the test harness to what it asked QEMU for), with that.

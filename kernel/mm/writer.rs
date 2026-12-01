@@ -9,7 +9,7 @@ use super::section::{self, ControlArea, Subsection};
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use nk_mm::pfn::flag;
+use nk_mm::pfn::{Location, flag};
 use nk_mm::pte::Proto;
 use nk_mm::section::SUBSECTION_PAGES;
 use nk_ntabi::io::{IO_STATUS_BLOCK, MDL, MDL_PAGES_LOCKED};
@@ -120,57 +120,67 @@ fn write_one_cluster(mdl: *mut MDL) -> bool {
         usize,
     )> = {
         let mut g = pfn::lock();
-        let Some((_, pte, original)) = pfn::frames(&mut g).db.first_modified() else {
-            return false;
-        };
-        let (ss_ptr, first_idx) = section::locate_proto(original, pte);
-        // SAFETY: `first_modified` returned a resident prototype frame belonging to `ss_ptr`.
-        let ss = unsafe { &*ss_ptr };
-        let ca_ptr = ss.ca;
-        // SAFETY: `ss` belongs to live `ca_ptr`.
-        let ca = unsafe { &*ca_ptr };
-        if ca.file.is_null() || ca.no_write() {
+        let max_scan = pfn::frames(&mut g).db.count(Location::Modified);
+        if max_scan == 0 {
             return false;
         }
-        // Hold both `ControlArea` and `Subsection` alive across the I/O.
-        ca.flushes.set(ca.flushes.get() + 1);
-        ss.views.set(ss.views.get() + 1);
-
-        let hi = (first_idx + WRITE_CLUSTER).min(SUBSECTION_PAGES);
-        let mut frames = [0u64; WRITE_CLUSTER];
-        let mut nframes = 0usize;
-        for proto in ss.protos.iter().take(hi).skip(first_idx) {
-            let decoded = Proto::decode(proto.load(Ordering::Relaxed));
-            let (Proto::Transition(frame) | Proto::Valid(frame)) = decoded else {
+        let mut chosen = None;
+        for _ in 0..max_scan {
+            let Some((head_pfn, pte, original)) = pfn::frames(&mut g).db.first_modified() else {
                 break;
             };
-            let db = &mut pfn::frames(&mut g).db;
-            let e = *db.get(frame);
-            if !e.has(flag::MODIFIED)
-                || e.has(flag::WRITE_IN_PROGRESS)
-                || e.has(flag::READ_IN_PROGRESS)
-            {
-                break;
+            let (ss_ptr, first_idx) = section::locate_proto(original, pte);
+            // SAFETY: `first_modified` returned a resident prototype frame belonging to `ss_ptr`.
+            let ss = unsafe { &*ss_ptr };
+            let ca_ptr = ss.ca;
+            // SAFETY: `ss` belongs to live `ca_ptr`.
+            let ca = unsafe { &*ca_ptr };
+            if ca.file.is_null() || ca.no_write() {
+                pfn::frames(&mut g).db.rotate_modified(head_pfn);
+                continue;
             }
-            if db.reference(frame).is_err() {
-                break;
-            }
-            let entry = db.get_mut(frame);
-            entry.flags = (entry.flags & !flag::MODIFIED) | flag::WRITE_IN_PROGRESS;
-            frames[nframes] = frame;
-            nframes += 1;
-        }
+            // Hold both `ControlArea` and `Subsection` alive across the I/O.
+            ca.flushes.set(ca.flushes.get() + 1);
+            ss.views.set(ss.views.get() + 1);
 
-        if nframes == 0 {
-            ss.views.set(ss.views.get() - 1);
-            ca.flushes.set(ca.flushes.get() - 1);
-            section::unused_subsection(&g, ss);
-            section::check(&g, ca);
-            None
-        } else {
+            let hi = (first_idx + WRITE_CLUSTER).min(SUBSECTION_PAGES);
+            let mut frames = [0u64; WRITE_CLUSTER];
+            let mut nframes = 0usize;
+            for proto in ss.protos.iter().take(hi).skip(first_idx) {
+                let decoded = Proto::decode(proto.load(Ordering::Relaxed));
+                let (Proto::Transition(frame) | Proto::Valid(frame)) = decoded else {
+                    break;
+                };
+                let db = &mut pfn::frames(&mut g).db;
+                let e = *db.get(frame);
+                if !e.has(flag::MODIFIED)
+                    || e.has(flag::WRITE_IN_PROGRESS)
+                    || e.has(flag::READ_IN_PROGRESS)
+                {
+                    break;
+                }
+                if db.reference(frame).is_err() {
+                    break;
+                }
+                let entry = db.get_mut(frame);
+                entry.flags = (entry.flags & !flag::MODIFIED) | flag::WRITE_IN_PROGRESS;
+                frames[nframes] = frame;
+                nframes += 1;
+            }
+
+            if nframes == 0 {
+                ss.views.set(ss.views.get() - 1);
+                ca.flushes.set(ca.flushes.get() - 1);
+                section::unused_subsection(&g, ss);
+                section::check(&g, ca);
+                pfn::frames(&mut g).db.rotate_modified(head_pfn);
+                continue;
+            }
             IN_FLIGHT_CLUSTERS.fetch_add(1, Ordering::AcqRel);
-            Some((ca_ptr, ss_ptr, first_idx, frames, nframes))
+            chosen = Some((ca_ptr, ss_ptr, first_idx, frames, nframes));
+            break;
         }
+        chosen
     };
 
     let Some((ca_ptr, ss_ptr, start, frames_buf, nframes)) = gathered else {

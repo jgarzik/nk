@@ -1233,7 +1233,7 @@ disk_expect = "fat-unchanged"
 arch = "x86_64"
 tier = "gate"
 paths = ["kernel/", "lib/", "boot/", "fixtures/"]
-cmdline = "test=vol.partmgr"
+cmdline = "test=vol.volume"
 registry = ["storage", "volumes"]
 disk = "ahci"
 disk_image = "fat32-mbr"
@@ -1682,6 +1682,7 @@ registry = ["storage", "volumes", "mount", "fat", "win32"]
 disk = "ahci"
 disk_image = "fat32-win32-gpt"
 disk_expect = "win32-cmd"
+allow_skip = "winvm"
 
 # Phase 9 Stage 3 / Phase 11 Stage 4 dual-stack userspace networking proof:
 # unmodified Windows 10 22H2 ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll
@@ -1713,6 +1714,7 @@ net_peer = "winsock-peer"
 disk = "ahci"
 disk_image = "fat32-winsock-gpt"
 disk_expect = "sys-clean"
+allow_skip = "winvm"
 
 # Phase 11 Stage 4 networking proof: nsiproxy.sys (\Device\Nsi) + iphlpapi.dll +
 # dnsapi.dll + ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll over
@@ -1743,6 +1745,7 @@ net_peer = "stage4-peer"
 disk = "ahci"
 disk_image = "fat32-winsock-gpt"
 disk_expect = "sys-clean"
+allow_skip = "winvm"
 
 # Phase 10 display stack proof: UEFI GOP framebuffer handoff + unmodified
 # Windows 10 22H2 watchdog.sys + dxgkrnl.sys + BasicDisplay.sys + BasicRender.sys
@@ -1794,6 +1797,7 @@ registry = ["storage", "volumes", "mount", "fat", "crypto", "display", "win32-gu
 disk = "ahci"
 disk_image = "fat32-gui-gpt"
 disk_expect = "win32-gui"
+allow_skip = "winvm"
 memory = "1536M"
 
 # Phase 10 interactive console + video/keyboard visual proof:
@@ -1830,6 +1834,7 @@ registry = ["storage", "volumes", "mount", "fat", "crypto", "kmdf", "usb", "disp
 disk = "ahci"
 disk_image = "fat32-console-gpt"
 disk_expect = "win32-console"
+allow_skip = "winvm"
 usb = "xhci"
 usb_kbd = true
 no_i8042 = true

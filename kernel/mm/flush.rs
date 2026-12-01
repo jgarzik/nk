@@ -112,20 +112,23 @@ fn purge(g: &mut Guard, ca: &ControlArea, range: Option<(u64, u32)>) -> bool {
         for (j, proto) in ss.protos.iter().enumerate().take(hi).skip(lo) {
             let frame = match Proto::decode(proto.load(Ordering::Relaxed)) {
                 Proto::Valid(frame) => {
-                    // Mapped by its view only: out of the view first.
-                    let va = view + (j * PAGE_SIZE) as u64;
-                    let entry = super::cache::entry_of(va);
-                    let old = entry.swap(
-                        pte::prototype_pointer(core::ptr::from_ref(proto).addr() as u64),
-                        Ordering::AcqRel,
-                    );
-                    arch::flush_tlb_page(va);
-                    let db = &mut pfn::frames(g).db;
-                    if a.present(old) && a.dirty(old) {
-                        db.get_mut(frame).flags |= flag::MODIFIED;
-                    }
-                    if let Err(e) = db.unshare(frame, no_write, false) {
-                        crate::kd::bugcheck(format_args!("mm: purging a mapped page: {}", e.0));
+                    // Mapped by its cache view only: clear the view PTE when a
+                    // view VA is still assigned.
+                    if view != 0 {
+                        let va = view + (j * PAGE_SIZE) as u64;
+                        let entry = super::cache::entry_of(va);
+                        let old = entry.swap(
+                            pte::prototype_pointer(core::ptr::from_ref(proto).addr() as u64),
+                            Ordering::AcqRel,
+                        );
+                        arch::flush_tlb_page(va);
+                        let db = &mut pfn::frames(g).db;
+                        if a.present(old) && a.dirty(old) {
+                            db.get_mut(frame).flags |= flag::MODIFIED;
+                        }
+                        if let Err(e) = db.unshare(frame, no_write, false) {
+                            crate::kd::bugcheck(format_args!("mm: purging a mapped page: {}", e.0));
+                        }
                     }
                     frame
                 }
@@ -631,6 +634,7 @@ pub unsafe extern "C" fn MmDoesFileHaveUserWritableReferences(
     u32::from(section::control_area(&g, sop).is_some_and(|ca| ca.writable_user_refs.get() != 0))
 }
 
+#[cfg(feature = "selftest")]
 /// `MmOnlySystemCacheViewsPresent`: whether every view of the data
 /// section is the system cache's.
 pub fn only_system_cache_views(sop: *mut SECTION_OBJECT_POINTERS) -> bool {
@@ -644,6 +648,7 @@ pub fn available_pages() -> usize {
     (free + standby) as usize
 }
 
+#[cfg(feature = "selftest")]
 /// Where the page at an offset of a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilePage {
@@ -659,6 +664,7 @@ pub enum FilePage {
     },
 }
 
+#[cfg(feature = "selftest")]
 /// The page at `offset` of the file's data section, for tests and
 /// traces.
 pub fn page_of_file(sop: *mut SECTION_OBJECT_POINTERS, offset: u64) -> FilePage {

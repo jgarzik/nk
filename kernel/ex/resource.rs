@@ -172,9 +172,13 @@ unsafe fn owners<'a>(resource: *mut ERESOURCE) -> &'a mut [OwnerEntry] {
 /// asks again.
 ///
 /// # Safety
-/// `resource` points to an initialised `ERESOURCE`; the caller is below
-/// `DISPATCH_LEVEL`.
-unsafe fn grow(resource: *mut ERESOURCE) {
+/// Grow `resource`'s owner table. Returns `false` immediately without sleeping
+/// if pool is exhausted and `!may_wait`.
+///
+/// # Safety
+/// `resource` points to an initialised `ERESOURCE`; when `may_wait` is true,
+/// the caller is below `DISPATCH_LEVEL`.
+unsafe fn grow(resource: *mut ERESOURCE, may_wait: bool) -> bool {
     // SAFETY: per the contract.
     unsafe {
         let seen = {
@@ -186,8 +190,11 @@ unsafe fn grow(resource: *mut ERESOURCE) {
         let fresh =
             pool::alloc_zeroed(size as usize * size_of::<OWNER_ENTRY>(), TAG).cast::<OWNER_ENTRY>();
         if fresh.is_null() {
+            if !may_wait {
+                return false;
+            }
             wait::wait(None, Some(-100_000));
-            return;
+            return true;
         }
         let stale = {
             let _lock = Locked::take(resource);
@@ -206,6 +213,7 @@ unsafe fn grow(resource: *mut ERESOURCE) {
         if !stale.is_null() {
             let _ = pool::free(stale.cast());
         }
+        true
     }
 }
 
@@ -255,7 +263,9 @@ unsafe fn acquire(resource: *mut ERESOURCE, may_wait: bool, how: Option<Shared>)
                 Acquire::WouldBlock => return false,
                 Acquire::TableFull => {
                     drop(lock);
-                    grow(resource);
+                    if !grow(resource, may_wait) {
+                        return false;
+                    }
                 }
                 Acquire::Wait => {
                     wait::KeInitializeEvent(event, 1, 0);
@@ -638,519 +648,535 @@ pub unsafe extern "C" fn ExGetSharedWaiterCount(resource: *mut ERESOURCE) -> u32
 
 // ---- tests --------------------------------------------------------------
 
-use super::stress;
-use crate::ke::mutex::{KeEnterCriticalRegion, KeLeaveCriticalRegion};
-use crate::test::Slot;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use nk_ex::resource::RESOURCE_OWNED_EXCLUSIVE;
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-/// The resource under test, as a driver would keep it.
-static RESOURCE: Slot<ERESOURCE> = Slot::new();
-/// Set to let the helper threads let go and end.
-static GO: Slot<KEVENT> = Slot::new();
-/// How many helpers own the resource.
-static INSIDE: AtomicU32 = AtomicU32::new(0);
-/// What a helper was told when it asked without waiting, twice.
-static TRIED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-/// Helpers that found themselves let in without being owners.
-static WRONG: AtomicU32 = AtomicU32::new(0);
+    use super::super::stress;
+    use crate::ke::mutex::{KeEnterCriticalRegion, KeLeaveCriticalRegion};
+    use crate::test::Slot;
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use nk_ex::resource::RESOURCE_OWNED_EXCLUSIVE;
 
-fn res() -> *mut ERESOURCE {
-    RESOURCE.ptr()
-}
+    /// The resource under test, as a driver would keep it.
+    static RESOURCE: Slot<ERESOURCE> = Slot::new();
+    /// Set to let the helper threads let go and end.
+    static GO: Slot<KEVENT> = Slot::new();
+    /// How many helpers own the resource.
+    static INSIDE: AtomicU32 = AtomicU32::new(0);
+    /// What a helper was told when it asked without waiting, twice.
+    static TRIED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    /// Helpers that found themselves let in without being owners.
+    static WRONG: AtomicU32 = AtomicU32::new(0);
 
-// The exports, on the test's resource. Each is safe to call here: the
-// resource is static and `fresh` initialised it.
-
-fn exclusive(wait: bool) -> bool {
-    // SAFETY: see above.
-    unsafe { ExAcquireResourceExclusiveLite(res(), u8::from(wait)) != 0 }
-}
-
-fn shared(wait: bool) -> bool {
-    // SAFETY: see above.
-    unsafe { ExAcquireResourceSharedLite(res(), u8::from(wait)) != 0 }
-}
-
-fn starving(wait: bool) -> bool {
-    // SAFETY: see above.
-    unsafe { ExAcquireSharedStarveExclusive(res(), u8::from(wait)) != 0 }
-}
-
-fn yielding(wait: bool) -> bool {
-    // SAFETY: see above.
-    unsafe { ExAcquireSharedWaitForExclusive(res(), u8::from(wait)) != 0 }
-}
-
-fn try_exclusive() -> bool {
-    exclusive(false)
-}
-
-fn let_go() {
-    // SAFETY: see above; the caller owns the resource.
-    unsafe { ExReleaseResourceLite(res()) }
-}
-
-/// Whether the caller owns it exclusively, how often it has acquired
-/// it, and the "owned exclusively" flag.
-fn held() -> (bool, u32, u16) {
-    // SAFETY: see above.
-    unsafe {
-        (
-            ExIsResourceAcquiredExclusiveLite(res()) != 0,
-            ExIsResourceAcquiredSharedLite(res()),
-            (&raw const (*res()).Flag).read() & RESOURCE_OWNED_EXCLUSIVE,
-        )
+    fn res() -> *mut ERESOURCE {
+        RESOURCE.ptr()
     }
-}
 
-/// How many threads wait for it exclusively, and shared.
-fn waiters() -> (u32, u32) {
-    // SAFETY: see above.
-    unsafe {
-        (
-            ExGetExclusiveWaiterCount(res()),
-            ExGetSharedWaiterCount(res()),
-        )
-    }
-}
+    // The exports, on the test's resource. Each is safe to call here: the
+    // resource is static and `fresh` initialised it.
 
-/// A new resource, and nothing left over from the test before.
-fn fresh() -> NTSTATUS {
-    INSIDE.store(0, Ordering::Release);
-    WRONG.store(0, Ordering::Release);
-    for tried in &TRIED {
-        tried.store(u32::MAX, Ordering::Release);
+    fn exclusive(wait: bool) -> bool {
+        // SAFETY: see above.
+        unsafe { ExAcquireResourceExclusiveLite(res(), u8::from(wait)) != 0 }
     }
-    // SAFETY: static storage nobody else is using.
-    unsafe {
-        res().cast::<u8>().write_bytes(0xEE, size_of::<ERESOURCE>());
-        wait::KeInitializeEvent(GO.ptr(), 0, 0);
-        ExInitializeResourceLite(res())
-    }
-}
 
-/// Free what the resource holds; the pool must be as it was `before`.
-fn delete(before: nk_mm::heap::Usage) -> Result<(), &'static str> {
-    // SAFETY: the static resource, which no thread uses any more.
-    if unsafe { ExDeleteResourceLite(res()) } != STATUS_SUCCESS {
-        return Err("deleting a resource failed");
+    fn shared(wait: bool) -> bool {
+        // SAFETY: see above.
+        unsafe { ExAcquireResourceSharedLite(res(), u8::from(wait)) != 0 }
     }
-    if pool::usage() != before {
-        return Err("a deleted resource left memory behind");
-    }
-    Ok(())
-}
 
-const WANTS_SHARED: usize = 0;
-const WANTS_EXCLUSIVE: usize = 1;
-const NEWCOMER: usize = 2;
-
-/// Own the resource until told to go, then give it up, checking on the
-/// way that the kernel agrees the thread owns it.
-fn stay(owned: bool, release_by_name: bool) {
-    if !owned {
-        WRONG.fetch_add(1, Ordering::AcqRel);
+    fn starving(wait: bool) -> bool {
+        // SAFETY: see above.
+        unsafe { ExAcquireSharedStarveExclusive(res(), u8::from(wait)) != 0 }
     }
-    INSIDE.fetch_add(1, Ordering::AcqRel);
-    // SAFETY: the static event, initialised by `fresh`.
-    unsafe { wait::wait(Some(GO.ptr().cast()), None) };
-    INSIDE.fetch_sub(1, Ordering::AcqRel);
-    if release_by_name {
-        // SAFETY: the static resource, owned by this thread, named as
-        // `ExGetCurrentResourceThread` names it.
-        unsafe { ExReleaseResourceForThreadLite(res(), thread::current() as usize) };
-    } else {
-        let_go();
-    }
-}
 
-fn helper(mode: usize) {
-    KeEnterCriticalRegion();
-    match mode {
-        WANTS_SHARED => {
-            for (tried, got) in TRIED.iter().zip([exclusive(false), shared(false)]) {
-                if got {
-                    let_go();
-                }
-                tried.store(u32::from(got), Ordering::Release);
-            }
-            shared(true);
-            stay(held() == (false, 1, 0), false);
-        }
-        WANTS_EXCLUSIVE => {
-            exclusive(true);
-            stay(held() == (true, 1, RESOURCE_OWNED_EXCLUSIVE), true);
-        }
-        _ => {
-            for (tried, got) in TRIED.iter().zip([shared(false), starving(false)]) {
-                if got {
-                    let_go();
-                }
-                tried.store(u32::from(got), Ordering::Release);
-            }
+    fn yielding(wait: bool) -> bool {
+        // SAFETY: see above.
+        unsafe { ExAcquireSharedWaitForExclusive(res(), u8::from(wait)) != 0 }
+    }
+
+    fn try_exclusive() -> bool {
+        exclusive(false)
+    }
+
+    fn let_go() {
+        // SAFETY: see above; the caller owns the resource.
+        unsafe { ExReleaseResourceLite(res()) }
+    }
+
+    /// Whether the caller owns it exclusively, how often it has acquired
+    /// it, and the "owned exclusively" flag.
+    fn held() -> (bool, u32, u16) {
+        // SAFETY: see above.
+        unsafe {
+            (
+                ExIsResourceAcquiredExclusiveLite(res()) != 0,
+                ExIsResourceAcquiredSharedLite(res()),
+                (&raw const (*res()).Flag).read() & RESOURCE_OWNED_EXCLUSIVE,
+            )
         }
     }
-    KeLeaveCriticalRegion();
-}
 
-fn start(mode: usize) -> Result<(), &'static str> {
-    thread::create(helper, mode, thread::NORMAL_PRIORITY, thread::ANYWHERE).map(|_| ())
-}
-
-fn inside() -> u32 {
-    INSIDE.load(Ordering::Acquire)
-}
-
-fn tried() -> (u32, u32) {
-    (
-        TRIED[0].load(Ordering::Acquire),
-        TRIED[1].load(Ordering::Acquire),
-    )
-}
-
-/// Let the helpers go and wait for them to end.
-fn finish(threads_before: u32) -> Result<(), &'static str> {
-    // SAFETY: the static event.
-    unsafe { wait::KeSetEvent(GO.ptr(), 0, 0) };
-    stress::ended(threads_before);
-    if held() != (false, 0, 0) || waiters() != (0, 0) {
-        return Err("the resource was not left free");
+    /// How many threads wait for it exclusively, and shared.
+    fn waiters() -> (u32, u32) {
+        // SAFETY: see above.
+        unsafe {
+            (
+                ExGetExclusiveWaiterCount(res()),
+                ExGetSharedWaiterCount(res()),
+            )
+        }
     }
-    Ok(())
-}
 
-/// One thread acquires every way, again and again, and gives up as
-/// often: exclusive access is recursive and takes shared requests as
-/// more of the same; shared access is recursive and does not become
-/// exclusive. Returns the acquisitions made.
-pub fn recursion_test() -> Result<u32, &'static str> {
-    let before = pool::usage();
-    if fresh() != STATUS_SUCCESS || held() != (false, 0, 0) || waiters() != (0, 0) {
-        return Err("a new resource is not free");
+    /// A new resource, and nothing left over from the test before.
+    fn fresh() -> NTSTATUS {
+        INSIDE.store(0, Ordering::Release);
+        WRONG.store(0, Ordering::Release);
+        for tried in &TRIED {
+            tried.store(u32::MAX, Ordering::Release);
+        }
+        // SAFETY: static storage nobody else is using.
+        unsafe {
+            res().cast::<u8>().write_bytes(0xEE, size_of::<ERESOURCE>());
+            wait::KeInitializeEvent(GO.ptr(), 0, 0);
+            ExInitializeResourceLite(res())
+        }
     }
-    let mut acquired = 0;
-    KeEnterCriticalRegion();
-    let result = (|| {
-        let flag = RESOURCE_OWNED_EXCLUSIVE;
-        let ways: [fn() -> bool; 5] = [
-            || exclusive(true),
-            || exclusive(true),
-            || shared(true),
-            || exclusive(false),
-            try_exclusive,
-        ];
-        for (count, way) in (1..).zip(ways) {
-            if !way() || held() != (true, count, flag) {
-                return Err("its exclusive owner did not get the resource once more");
-            }
-            acquired += 1;
-        }
-        for left in (0..5).rev() {
-            let_go();
-            if held() != (left > 0, left, if left > 0 { flag } else { 0 }) {
-                return Err("released as often as acquired, exclusive access is not gone");
-            }
-        }
 
-        if !shared(true) || held() != (false, 1, 0) || !shared(false) || held() != (false, 2, 0) {
-            return Err("shared access was not had, twice");
+    /// Free what the resource holds; the pool must be as it was `before`.
+    fn delete(before: nk_mm::heap::Usage) -> Result<(), &'static str> {
+        // SAFETY: the static resource, which no thread uses any more.
+        if unsafe { ExDeleteResourceLite(res()) } != STATUS_SUCCESS {
+            return Err("deleting a resource failed");
         }
-        if exclusive(false) || try_exclusive() {
-            return Err("a shared owner got exclusive access without waiting");
+        if pool::usage() != before {
+            return Err("a deleted resource left memory behind");
         }
-        if !starving(true) || held() != (false, 3, 0) || !yielding(true) || held() != (false, 4, 0)
-        {
-            return Err("with nobody waiting, the other shared routines did not acquire");
-        }
-        acquired += 4;
-        for left in (0..4).rev() {
-            let_go();
-            if held() != (false, left, 0) {
-                return Err("released as often as acquired, shared access is not gone");
-            }
-        }
+        Ok(())
+    }
 
-        exclusive(true);
-        // SAFETY: the static resource, owned exclusively by this thread.
-        unsafe { ExConvertExclusiveToSharedLite(res()) };
-        if held() != (false, 1, 0) {
-            return Err("exclusive access was not converted to shared");
+    const WANTS_SHARED: usize = 0;
+    const WANTS_EXCLUSIVE: usize = 1;
+    const NEWCOMER: usize = 2;
+
+    /// Own the resource until told to go, then give it up, checking on the
+    /// way that the kernel agrees the thread owns it.
+    fn stay(owned: bool, release_by_name: bool) {
+        if !owned {
+            WRONG.fetch_add(1, Ordering::AcqRel);
         }
-        let_go();
-        for take in [exclusive, shared] {
-            take(true);
-            // SAFETY: the static resource, owned by this thread.
+        INSIDE.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: the static event, initialised by `fresh`.
+        unsafe { wait::wait(Some(GO.ptr().cast()), None) };
+        INSIDE.fetch_sub(1, Ordering::AcqRel);
+        if release_by_name {
+            // SAFETY: the static resource, owned by this thread, named as
+            // `ExGetCurrentResourceThread` names it.
             unsafe { ExReleaseResourceForThreadLite(res(), thread::current() as usize) };
-            if held() != (false, 0, 0) {
-                return Err("a release that names the thread did not release");
-            }
+        } else {
+            let_go();
         }
-        acquired += 3;
-        Ok(())
-    })();
-    KeLeaveCriticalRegion();
-    result?;
-    // SAFETY: the static resource, which nobody owns.
-    if unsafe { ExReinitializeResourceLite(res()) } != STATUS_SUCCESS || held() != (false, 0, 0) {
-        return Err("a reinitialised resource is not as new");
     }
-    delete(before)?;
-    Ok(acquired)
-}
 
-/// A thread waits for shared access behind an exclusive owner, is
-/// counted, and owns the resource when the owner lets go.
-pub fn hand_over_test() -> Result<(), &'static str> {
-    let pool_before = pool::usage();
-    fresh();
-    let before = thread::count();
-    KeEnterCriticalRegion();
-    exclusive(true);
-    let result = start(WANTS_SHARED).and_then(|()| {
-        if !stress::until(stress::PROMPT_MS, || waiters() == (0, 1)) {
-            return Err("a thread refused shared access is not counted as a shared waiter");
-        }
-        if tried() != (0, 0) || inside() != 0 {
-            return Err("a thread got a resource owned exclusively by another");
-        }
-        Ok(())
-    });
-    let_go();
-    let result = result.and_then(|()| {
-        if !stress::until(stress::PROMPT_MS, || inside() == 1) {
-            return Err("the shared waiter was never let in after the owner let go");
-        }
-        if WRONG.load(Ordering::Acquire) != 0 {
-            return Err("the waiter was woken without being made an owner");
-        }
-        if waiters() != (0, 0) || held() != (false, 0, 0) {
-            return Err("after the hand-over somebody still waits, or the old owner still owns");
-        }
-        if !shared(false) || held() != (false, 1, 0) {
-            return Err("a second thread could not share the resource without waiting");
-        }
-        let got_exclusive = exclusive(false);
-        let_go();
-        if got_exclusive {
-            return Err("exclusive access was had to a resource another thread shares");
-        }
-        Ok(())
-    });
-    KeLeaveCriticalRegion();
-    result?;
-    finish(before)?;
-    delete(pool_before)
-}
-
-/// A thread waits for exclusive access behind a shared owner. The owner
-/// still gets the resource again; a newcomer does not, unless it asks
-/// to starve the waiter; and the waiter owns the resource when the
-/// owner has let go as often as it acquired.
-pub fn starve_test() -> Result<(), &'static str> {
-    let pool_before = pool::usage();
-    fresh();
-    let before = thread::count();
-    KeEnterCriticalRegion();
-    shared(true);
-    let mut owed = 1;
-    let result = start(WANTS_EXCLUSIVE).and_then(|()| {
-        if !stress::until(stress::PROMPT_MS, || waiters() == (1, 0)) {
-            return Err("a thread refused exclusive access is not counted as an exclusive waiter");
-        }
-        if inside() != 0 {
-            return Err("a thread got exclusive access to a shared resource");
-        }
-        if !shared(false) {
-            return Err("a shared owner did not get the resource again past a waiter");
-        }
-        owed += 1;
-        if held() != (false, 2, 0) {
-            return Err("the owner's second acquisition was not counted");
-        }
-        if yielding(false) {
-            owed += 1;
-            return Err("the routine that yields to exclusive waiters did not yield");
-        }
-        start(NEWCOMER)?;
-        stress::ended(before + 1);
-        if tried() != (0, 1) {
-            return Err("a newcomer got in past the waiter, or could not by starving it");
-        }
-        Ok(())
-    });
-    for left in (0..owed).rev() {
-        let_go();
-        if left == 1 && result.is_ok() && held() != (false, 1, 0) {
-            KeLeaveCriticalRegion();
-            return Err("one release of two gave up the resource");
-        }
-    }
-    KeLeaveCriticalRegion();
-    result?;
-    if !stress::until(stress::PROMPT_MS, || inside() == 1) {
-        return Err("the exclusive waiter was never let in after the owner let go");
-    }
-    if WRONG.load(Ordering::Acquire) != 0 {
-        return Err("the waiter was woken without being made the owner");
-    }
-    if waiters() != (0, 0) {
-        return Err("after the hand-over somebody is still counted as waiting");
-    }
-    KeEnterCriticalRegion();
-    let got = shared(false);
-    if got {
-        let_go();
-    }
-    KeLeaveCriticalRegion();
-    if got {
-        return Err("a resource owned exclusively was shared without waiting");
-    }
-    finish(before)?;
-    delete(pool_before)
-}
-
-const SHARERS: u32 = 12;
-
-fn sharer(_: usize) {
-    KeEnterCriticalRegion();
-    shared(true);
-    stay(held() == (false, 1, 0), false);
-    KeLeaveCriticalRegion();
-}
-
-/// More threads share the resource than its first owner table has room
-/// for: the table grows, every owner is still an owner afterwards, and
-/// deleting the resource frees the table. Returns the table's entries.
-pub fn table_test() -> Result<u32, &'static str> {
-    let pool_before = pool::usage();
-    fresh();
-    let before = thread::count();
-    for _ in 0..SHARERS {
-        thread::create(sharer, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-    }
-    if !stress::until(stress::PROMPT_MS, || inside() == SHARERS) {
-        return Err("the threads were not all let in to share the resource");
-    }
-    // SAFETY: the static resource; its owners are parked, so its fields
-    // hold still.
-    let (active, size) = unsafe {
-        let _lock = Locked::take(res());
-        (
-            (&raw const (*res()).ActiveEntries).read(),
-            table_size(res()),
-        )
-    };
-    if active != SHARERS || size < SHARERS {
-        return Err("the owners are not all counted, or the table has no room for them");
-    }
-    finish(before)?;
-    if WRONG.load(Ordering::Acquire) != 0 {
-        return Err("an owner was lost when the table grew");
-    }
-    delete(pool_before)?;
-    Ok(size)
-}
-
-const THREADS: usize = 4;
-const ROUNDS: u64 = 2000;
-static WRITERS: AtomicU32 = AtomicU32::new(0);
-static READERS: AtomicU32 = AtomicU32::new(0);
-static CLASHES: AtomicU32 = AtomicU32::new(0);
-/// Written only under exclusive access, by read, dawdle, write.
-static VALUE: AtomicU64 = AtomicU64::new(0);
-static WRITES: AtomicU64 = AtomicU64::new(0);
-
-fn write_inside(round: u64) {
-    if WRITERS.fetch_add(1, Ordering::AcqRel) != 0 || READERS.load(Ordering::Acquire) != 0 {
-        CLASHES.fetch_add(1, Ordering::Relaxed);
-    }
-    let seen = VALUE.load(Ordering::Relaxed);
-    if round % 64 == 0 {
-        thread::yield_now();
-    }
-    VALUE.store(seen + 1, Ordering::Relaxed);
-    WRITES.fetch_add(1, Ordering::Relaxed);
-    WRITERS.fetch_sub(1, Ordering::AcqRel);
-}
-
-fn read_inside(round: u64) {
-    READERS.fetch_add(1, Ordering::AcqRel);
-    let seen = VALUE.load(Ordering::Relaxed);
-    if round % 64 == 2 {
-        thread::yield_now();
-    }
-    if WRITERS.load(Ordering::Acquire) != 0 || VALUE.load(Ordering::Relaxed) != seen {
-        CLASHES.fetch_add(1, Ordering::Relaxed);
-    }
-    READERS.fetch_sub(1, Ordering::AcqRel);
-}
-
-fn contender(index: usize) {
-    for round in 0..ROUNDS {
+    fn helper(mode: usize) {
         KeEnterCriticalRegion();
-        match (round + index as u64) % 5 {
-            0 => {
-                // Exclusive, taken twice over, then turned shared.
-                exclusive(true);
-                shared(true);
-                write_inside(round);
-                let_go();
-                // SAFETY: the static resource, owned exclusively here.
-                unsafe { ExConvertExclusiveToSharedLite(res()) };
-                read_inside(round);
-                let_go();
-            }
-            1 => {
-                if try_exclusive() {
-                    write_inside(round);
-                    let_go();
+        match mode {
+            WANTS_SHARED => {
+                for (tried, got) in TRIED.iter().zip([exclusive(false), shared(false)]) {
+                    if got {
+                        let_go();
+                    }
+                    tried.store(u32::from(got), Ordering::Release);
                 }
-            }
-            2 => {
                 shared(true);
-                shared(true);
-                read_inside(round);
-                let_go();
-                let_go();
+                stay(held() == (false, 1, 0), false);
             }
-            3 => {
-                starving(true);
-                read_inside(round);
-                let_go();
+            WANTS_EXCLUSIVE => {
+                exclusive(true);
+                stay(held() == (true, 1, RESOURCE_OWNED_EXCLUSIVE), true);
             }
             _ => {
-                yielding(true);
-                read_inside(round);
-                // SAFETY: the static resource, owned by this thread.
-                unsafe { ExReleaseResourceForThreadLite(res(), thread::current() as usize) };
+                for (tried, got) in TRIED.iter().zip([shared(false), starving(false)]) {
+                    if got {
+                        let_go();
+                    }
+                    tried.store(u32::from(got), Ordering::Release);
+                }
             }
         }
         KeLeaveCriticalRegion();
     }
-}
 
-/// Threads acquire the resource every way at once: a writer is alone
-/// inside, readers see no write, nobody is left asleep, and nobody is
-/// left an owner. Returns the writes.
-pub fn contention_test() -> Result<u64, &'static str> {
-    let pool_before = pool::usage();
-    fresh();
-    for counter in [&WRITERS, &READERS, &CLASHES] {
-        counter.store(0, Ordering::Release);
+    fn start(mode: usize) -> Result<(), &'static str> {
+        thread::create(helper, mode, thread::NORMAL_PRIORITY, thread::ANYWHERE).map(|_| ())
     }
-    VALUE.store(0, Ordering::Release);
-    WRITES.store(0, Ordering::Release);
-    stress::run(THREADS, contender)?;
-    let writes = WRITES.load(Ordering::Acquire);
-    if CLASHES.load(Ordering::Acquire) != 0 || VALUE.load(Ordering::Acquire) != writes {
-        return Err("a writer was not alone inside the resource");
+
+    fn inside() -> u32 {
+        INSIDE.load(Ordering::Acquire)
     }
-    // SAFETY: the static resource; the threads have ended.
-    let active = unsafe { (&raw const (*res()).ActiveEntries).read() };
-    if active != 0 || held() != (false, 0, 0) || waiters() != (0, 0) {
-        return Err("the resource was not left free");
+
+    fn tried() -> (u32, u32) {
+        (
+            TRIED[0].load(Ordering::Acquire),
+            TRIED[1].load(Ordering::Acquire),
+        )
     }
-    delete(pool_before)?;
-    Ok(writes)
+
+    /// Let the helpers go and wait for them to end.
+    fn finish(threads_before: u32) -> Result<(), &'static str> {
+        // SAFETY: the static event.
+        unsafe { wait::KeSetEvent(GO.ptr(), 0, 0) };
+        stress::ended(threads_before);
+        if held() != (false, 0, 0) || waiters() != (0, 0) {
+            return Err("the resource was not left free");
+        }
+        Ok(())
+    }
+
+    /// One thread acquires every way, again and again, and gives up as
+    /// often: exclusive access is recursive and takes shared requests as
+    /// more of the same; shared access is recursive and does not become
+    /// exclusive. Returns the acquisitions made.
+    pub fn recursion_test() -> Result<u32, &'static str> {
+        let before = pool::usage();
+        if fresh() != STATUS_SUCCESS || held() != (false, 0, 0) || waiters() != (0, 0) {
+            return Err("a new resource is not free");
+        }
+        let mut acquired = 0;
+        KeEnterCriticalRegion();
+        let result = (|| {
+            let flag = RESOURCE_OWNED_EXCLUSIVE;
+            let ways: [fn() -> bool; 5] = [
+                || exclusive(true),
+                || exclusive(true),
+                || shared(true),
+                || exclusive(false),
+                try_exclusive,
+            ];
+            for (count, way) in (1..).zip(ways) {
+                if !way() || held() != (true, count, flag) {
+                    return Err("its exclusive owner did not get the resource once more");
+                }
+                acquired += 1;
+            }
+            for left in (0..5).rev() {
+                let_go();
+                if held() != (left > 0, left, if left > 0 { flag } else { 0 }) {
+                    return Err("released as often as acquired, exclusive access is not gone");
+                }
+            }
+
+            if !shared(true) || held() != (false, 1, 0) || !shared(false) || held() != (false, 2, 0)
+            {
+                return Err("shared access was not had, twice");
+            }
+            if exclusive(false) || try_exclusive() {
+                return Err("a shared owner got exclusive access without waiting");
+            }
+            if !starving(true)
+                || held() != (false, 3, 0)
+                || !yielding(true)
+                || held() != (false, 4, 0)
+            {
+                return Err("with nobody waiting, the other shared routines did not acquire");
+            }
+            acquired += 4;
+            for left in (0..4).rev() {
+                let_go();
+                if held() != (false, left, 0) {
+                    return Err("released as often as acquired, shared access is not gone");
+                }
+            }
+
+            exclusive(true);
+            // SAFETY: the static resource, owned exclusively by this thread.
+            unsafe { ExConvertExclusiveToSharedLite(res()) };
+            if held() != (false, 1, 0) {
+                return Err("exclusive access was not converted to shared");
+            }
+            let_go();
+            for take in [exclusive, shared] {
+                take(true);
+                // SAFETY: the static resource, owned by this thread.
+                unsafe { ExReleaseResourceForThreadLite(res(), thread::current() as usize) };
+                if held() != (false, 0, 0) {
+                    return Err("a release that names the thread did not release");
+                }
+            }
+            acquired += 3;
+            Ok(())
+        })();
+        KeLeaveCriticalRegion();
+        result?;
+        // SAFETY: the static resource, which nobody owns.
+        if unsafe { ExReinitializeResourceLite(res()) } != STATUS_SUCCESS || held() != (false, 0, 0)
+        {
+            return Err("a reinitialised resource is not as new");
+        }
+        delete(before)?;
+        Ok(acquired)
+    }
+
+    /// A thread waits for shared access behind an exclusive owner, is
+    /// counted, and owns the resource when the owner lets go.
+    pub fn hand_over_test() -> Result<(), &'static str> {
+        let pool_before = pool::usage();
+        fresh();
+        let before = thread::count();
+        KeEnterCriticalRegion();
+        exclusive(true);
+        let result = start(WANTS_SHARED).and_then(|()| {
+            if !stress::until(stress::PROMPT_MS, || waiters() == (0, 1)) {
+                return Err("a thread refused shared access is not counted as a shared waiter");
+            }
+            if tried() != (0, 0) || inside() != 0 {
+                return Err("a thread got a resource owned exclusively by another");
+            }
+            Ok(())
+        });
+        let_go();
+        let result = result.and_then(|()| {
+            if !stress::until(stress::PROMPT_MS, || inside() == 1) {
+                return Err("the shared waiter was never let in after the owner let go");
+            }
+            if WRONG.load(Ordering::Acquire) != 0 {
+                return Err("the waiter was woken without being made an owner");
+            }
+            if waiters() != (0, 0) || held() != (false, 0, 0) {
+                return Err(
+                    "after the hand-over somebody still waits, or the old owner still owns",
+                );
+            }
+            if !shared(false) || held() != (false, 1, 0) {
+                return Err("a second thread could not share the resource without waiting");
+            }
+            let got_exclusive = exclusive(false);
+            let_go();
+            if got_exclusive {
+                return Err("exclusive access was had to a resource another thread shares");
+            }
+            Ok(())
+        });
+        KeLeaveCriticalRegion();
+        result?;
+        finish(before)?;
+        delete(pool_before)
+    }
+
+    /// A thread waits for exclusive access behind a shared owner. The owner
+    /// still gets the resource again; a newcomer does not, unless it asks
+    /// to starve the waiter; and the waiter owns the resource when the
+    /// owner has let go as often as it acquired.
+    pub fn starve_test() -> Result<(), &'static str> {
+        let pool_before = pool::usage();
+        fresh();
+        let before = thread::count();
+        KeEnterCriticalRegion();
+        shared(true);
+        let mut owed = 1;
+        let result = start(WANTS_EXCLUSIVE).and_then(|()| {
+            if !stress::until(stress::PROMPT_MS, || waiters() == (1, 0)) {
+                return Err(
+                    "a thread refused exclusive access is not counted as an exclusive waiter",
+                );
+            }
+            if inside() != 0 {
+                return Err("a thread got exclusive access to a shared resource");
+            }
+            if !shared(false) {
+                return Err("a shared owner did not get the resource again past a waiter");
+            }
+            owed += 1;
+            if held() != (false, 2, 0) {
+                return Err("the owner's second acquisition was not counted");
+            }
+            if yielding(false) {
+                owed += 1;
+                return Err("the routine that yields to exclusive waiters did not yield");
+            }
+            start(NEWCOMER)?;
+            stress::ended(before + 1);
+            if tried() != (0, 1) {
+                return Err("a newcomer got in past the waiter, or could not by starving it");
+            }
+            Ok(())
+        });
+        for left in (0..owed).rev() {
+            let_go();
+            if left == 1 && result.is_ok() && held() != (false, 1, 0) {
+                KeLeaveCriticalRegion();
+                return Err("one release of two gave up the resource");
+            }
+        }
+        KeLeaveCriticalRegion();
+        result?;
+        if !stress::until(stress::PROMPT_MS, || inside() == 1) {
+            return Err("the exclusive waiter was never let in after the owner let go");
+        }
+        if WRONG.load(Ordering::Acquire) != 0 {
+            return Err("the waiter was woken without being made the owner");
+        }
+        if waiters() != (0, 0) {
+            return Err("after the hand-over somebody is still counted as waiting");
+        }
+        KeEnterCriticalRegion();
+        let got = shared(false);
+        if got {
+            let_go();
+        }
+        KeLeaveCriticalRegion();
+        if got {
+            return Err("a resource owned exclusively was shared without waiting");
+        }
+        finish(before)?;
+        delete(pool_before)
+    }
+
+    const SHARERS: u32 = 12;
+
+    fn sharer(_: usize) {
+        KeEnterCriticalRegion();
+        shared(true);
+        stay(held() == (false, 1, 0), false);
+        KeLeaveCriticalRegion();
+    }
+
+    /// More threads share the resource than its first owner table has room
+    /// for: the table grows, every owner is still an owner afterwards, and
+    /// deleting the resource frees the table. Returns the table's entries.
+    pub fn table_test() -> Result<u32, &'static str> {
+        let pool_before = pool::usage();
+        fresh();
+        let before = thread::count();
+        for _ in 0..SHARERS {
+            thread::create(sharer, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+        }
+        if !stress::until(stress::PROMPT_MS, || inside() == SHARERS) {
+            return Err("the threads were not all let in to share the resource");
+        }
+        // SAFETY: the static resource; its owners are parked, so its fields
+        // hold still.
+        let (active, size) = unsafe {
+            let _lock = Locked::take(res());
+            (
+                (&raw const (*res()).ActiveEntries).read(),
+                table_size(res()),
+            )
+        };
+        if active != SHARERS || size < SHARERS {
+            return Err("the owners are not all counted, or the table has no room for them");
+        }
+        finish(before)?;
+        if WRONG.load(Ordering::Acquire) != 0 {
+            return Err("an owner was lost when the table grew");
+        }
+        delete(pool_before)?;
+        Ok(size)
+    }
+
+    const THREADS: usize = 4;
+    const ROUNDS: u64 = 2000;
+    static WRITERS: AtomicU32 = AtomicU32::new(0);
+    static READERS: AtomicU32 = AtomicU32::new(0);
+    static CLASHES: AtomicU32 = AtomicU32::new(0);
+    /// Written only under exclusive access, by read, dawdle, write.
+    static VALUE: AtomicU64 = AtomicU64::new(0);
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+
+    fn write_inside(round: u64) {
+        if WRITERS.fetch_add(1, Ordering::AcqRel) != 0 || READERS.load(Ordering::Acquire) != 0 {
+            CLASHES.fetch_add(1, Ordering::Relaxed);
+        }
+        let seen = VALUE.load(Ordering::Relaxed);
+        if round % 64 == 0 {
+            thread::yield_now();
+        }
+        VALUE.store(seen + 1, Ordering::Relaxed);
+        WRITES.fetch_add(1, Ordering::Relaxed);
+        WRITERS.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn read_inside(round: u64) {
+        READERS.fetch_add(1, Ordering::AcqRel);
+        let seen = VALUE.load(Ordering::Relaxed);
+        if round % 64 == 2 {
+            thread::yield_now();
+        }
+        if WRITERS.load(Ordering::Acquire) != 0 || VALUE.load(Ordering::Relaxed) != seen {
+            CLASHES.fetch_add(1, Ordering::Relaxed);
+        }
+        READERS.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn contender(index: usize) {
+        for round in 0..ROUNDS {
+            KeEnterCriticalRegion();
+            match (round + index as u64) % 5 {
+                0 => {
+                    // Exclusive, taken twice over, then turned shared.
+                    exclusive(true);
+                    shared(true);
+                    write_inside(round);
+                    let_go();
+                    // SAFETY: the static resource, owned exclusively here.
+                    unsafe { ExConvertExclusiveToSharedLite(res()) };
+                    read_inside(round);
+                    let_go();
+                }
+                1 => {
+                    if try_exclusive() {
+                        write_inside(round);
+                        let_go();
+                    }
+                }
+                2 => {
+                    shared(true);
+                    shared(true);
+                    read_inside(round);
+                    let_go();
+                    let_go();
+                }
+                3 => {
+                    starving(true);
+                    read_inside(round);
+                    let_go();
+                }
+                _ => {
+                    yielding(true);
+                    read_inside(round);
+                    // SAFETY: the static resource, owned by this thread.
+                    unsafe { ExReleaseResourceForThreadLite(res(), thread::current() as usize) };
+                }
+            }
+            KeLeaveCriticalRegion();
+        }
+    }
+
+    /// Threads acquire the resource every way at once: a writer is alone
+    /// inside, readers see no write, nobody is left asleep, and nobody is
+    /// left an owner. Returns the writes.
+    pub fn contention_test() -> Result<u64, &'static str> {
+        let pool_before = pool::usage();
+        fresh();
+        for counter in [&WRITERS, &READERS, &CLASHES] {
+            counter.store(0, Ordering::Release);
+        }
+        VALUE.store(0, Ordering::Release);
+        WRITES.store(0, Ordering::Release);
+        stress::run(THREADS, contender)?;
+        let writes = WRITES.load(Ordering::Acquire);
+        if CLASHES.load(Ordering::Acquire) != 0 || VALUE.load(Ordering::Acquire) != writes {
+            return Err("a writer was not alone inside the resource");
+        }
+        // SAFETY: the static resource; the threads have ended.
+        let active = unsafe { (&raw const (*res()).ActiveEntries).read() };
+        if active != 0 || held() != (false, 0, 0) || waiters() != (0, 0) {
+            return Err("the resource was not left free");
+        }
+        delete(pool_before)?;
+        Ok(writes)
+    }
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

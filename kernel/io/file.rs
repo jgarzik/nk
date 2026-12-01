@@ -83,6 +83,7 @@ pub enum Kind {
     NamedPipe(NAMED_PIPE_CREATE_PARAMETERS),
     /// A mailslot (`NtCreateMailslotFile`): `IRP_MJ_CREATE_MAILSLOT`,
     /// with these parameters.
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     Mailslot(MAILSLOT_CREATE_PARAMETERS),
 }
 
@@ -142,6 +143,7 @@ pub struct Pending {
 
 impl Pending {
     /// Whether the driver returned `STATUS_PENDING` for this request.
+    #[cfg(feature = "selftest")]
     pub fn is_pending(&self) -> bool {
         self.dispatch_status == STATUS_PENDING
     }
@@ -150,6 +152,7 @@ impl Pending {
     /// ([`irp::IoCancelIrp`]). `false` if the driver had no cancel
     /// routine set: the request is past cancelling, or was never
     /// cancellable.
+    #[cfg(feature = "selftest")]
     pub fn cancel(&self) -> bool {
         // SAFETY: the requestor owns the IRP until `wait` frees it.
         unsafe { irp::IoCancelIrp(self.irp) != 0 }
@@ -566,13 +569,15 @@ pub fn open(request: &OpenRequest<'_>) -> Result<(u64, usize), NTSTATUS> {
 /// `IoCreateFileEx` / `IoCreateFileSpecifyDeviceObjectHint` /
 /// `IoCopyDeviceObjectHint`, keyed by `FILE_OBJECT` address.
 static DEVICE_OBJECT_HINTS: ke::SpinLock<alloc::collections::BTreeMap<usize, usize>> =
-    ke::SpinLock::new(ke::Rank::FsContexts, alloc::collections::BTreeMap::new());
+    ke::SpinLock::new(ke::Rank::IoDeviceHints, alloc::collections::BTreeMap::new());
 
 /// Per-`FILE_OBJECT` KTM transaction parameter block recorded from
 /// `IO_DRIVER_CREATE_CONTEXT.TxnParameters` and queried by
 /// `IoGetTransactionParameterBlock`, keyed by `FILE_OBJECT` address.
-static TXN_PARAMETERS: ke::SpinLock<alloc::collections::BTreeMap<usize, usize>> =
-    ke::SpinLock::new(ke::Rank::FsContexts, alloc::collections::BTreeMap::new());
+static TXN_PARAMETERS: ke::SpinLock<alloc::collections::BTreeMap<usize, usize>> = ke::SpinLock::new(
+    ke::Rank::IoTxnParameters,
+    alloc::collections::BTreeMap::new(),
+);
 
 /// Return the KTM `TXN_PARAMETER_BLOCK` pointer associated with `file`, or null.
 pub fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
@@ -1397,60 +1402,6 @@ pub unsafe fn query_information_object(
     .wait()
 }
 
-/// Read up to `buffer.len()` bytes at byte `offset` directly from a live
-/// `FILE_OBJECT` (kernel mode, synchronous).
-///
-/// # Safety
-/// `file` is a live `FILE_OBJECT`.
-pub unsafe fn read_object_at(
-    file: *mut FILE_OBJECT,
-    offset: i64,
-    buffer: &mut [u8],
-) -> Result<IoResult, IoError> {
-    let buf = Buffer::of(buffer);
-    let len = buf.len;
-    // SAFETY: take a reference consumed by `send_referenced`; `buffer` lives until wait.
-    unsafe {
-        object::reference(file.cast());
-        send_referenced(
-            file,
-            0,
-            IRP_MJ_READ,
-            |_| rw_parameters(len as u32, offset),
-            KERNEL_MODE,
-            |_, irp, _| {
-                let flags = (*(*irp::next_location(irp)).DeviceObject).Flags;
-                if flags & DO_BUFFERED_IO != 0 {
-                    if len != 0 {
-                        let system = irp::alloc_system_buffer(irp, len);
-                        if system.is_null() {
-                            return Err(IoError::NoMemory);
-                        }
-                        (*irp).SystemBuffer = system.cast();
-                        (*irp).Flags =
-                            IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER | IRP_INPUT_OPERATION;
-                        (*irp).UserBuffer = buf.ptr().cast();
-                        irp::set_requestor_room(irp, len);
-                    }
-                } else if flags & DO_DIRECT_IO != 0 {
-                    if len != 0 {
-                        let described = mdl::IoAllocateMdl(buf.ptr().cast(), len as u32, 0, 0, irp);
-                        if described.is_null() {
-                            return Err(IoError::NoMemory);
-                        }
-                        mdl::probe_and_lock(described, KERNEL_MODE, IO_WRITE_ACCESS)
-                            .map_err(IoError::Refused)?;
-                    }
-                } else {
-                    (*irp).UserBuffer = buf.ptr().cast();
-                }
-                Ok(())
-            },
-        )
-    }?
-    .wait()
-}
-
 /// What a request the I/O manager refused before any driver saw it
 /// comes back as: its status, as a system service returns it. So does
 /// one made through a handle that names no file or was not granted the
@@ -1549,6 +1500,7 @@ unsafe fn transfer(
     unsafe { send(handle, major, parameters, mode, needs, build) }
 }
 
+#[cfg(feature = "selftest")]
 /// Read up to `buffer.len()` bytes.
 pub fn read(handle: u64, buffer: &mut [u8]) -> Result<IoResult, IoError> {
     // SAFETY: the buffer is borrowed until the request has been waited
@@ -1667,6 +1619,9 @@ pub unsafe fn set_information_as(
 /// Acquire a synchronous file object's per-file serialization lock
 /// (`IopAcquireFileObjectLock`).
 ///
+/// Uses a Dekker-ordered `SeqCst` double-check around `waiters` so a concurrent
+/// `release_file_lock` cannot miss a newly queued waiter.
+///
 /// # Safety
 /// `file` is a live `FILE_OBJECT` the caller holds a reference to.
 pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
@@ -1678,16 +1633,23 @@ pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
         let alertable = (*file).Flags & FO_ALERTABLE_IO != 0;
         loop {
             if busy
-                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
                 return STATUS_SUCCESS;
             }
-            waiters.fetch_add(1, Ordering::AcqRel);
+            waiters.fetch_add(1, Ordering::SeqCst);
+            if busy
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                waiters.fetch_sub(1, Ordering::SeqCst);
+                return STATUS_SUCCESS;
+            }
             let st = ke::wait::wait_as(Some((&raw mut (*file).Lock).cast()), None, mode, alertable)
                 as NTSTATUS;
             if !nt_success(st) {
-                waiters.fetch_sub(1, Ordering::AcqRel);
+                waiters.fetch_sub(1, Ordering::SeqCst);
                 return st;
             }
         }
@@ -1706,9 +1668,9 @@ pub unsafe fn release_file_lock(file: *mut FILE_OBJECT) {
     unsafe {
         let busy = AtomicU32::from_ptr(&raw mut (*file).Busy);
         let waiters = AtomicU32::from_ptr(&raw mut (*file).Waiters);
-        busy.store(0, Ordering::Release);
+        busy.store(0, Ordering::SeqCst);
         if waiters
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n > 0).then(|| n - 1)
             })
             .is_ok()
@@ -1718,6 +1680,7 @@ pub unsafe fn release_file_lock(file: *mut FILE_OBJECT) {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Query volume information `class` of the file into `output`
 /// (`IRP_MJ_QUERY_VOLUME_INFORMATION`, what `NtQueryVolumeInformationFile`
 /// sends): the driver writes a system buffer, copied back on completion.
@@ -1860,6 +1823,7 @@ pub unsafe fn set_completion_context(
     STATUS_SUCCESS
 }
 
+#[cfg(feature = "selftest")]
 /// Convenience wrapper around [`transfer_async`] for asynchronous reads with
 /// no completion APC.
 ///
@@ -2795,6 +2759,22 @@ pub unsafe extern "C" fn IoSetInformation(
     }
 }
 
+/// Shared `FILE_FULL_EA_INFORMATION` buffer validation used by both
+/// `IoCheckEaBufferValidity` and `NtCreateFile` / `NtSetEaFile`.
+pub fn validate_ea_buffer(buf: &[u8]) -> Result<(), (NTSTATUS, usize)> {
+    nk_io::ea::validate_full_ea_list(buf).map_err(|off| (STATUS_EA_LIST_INCONSISTENT, off))
+}
+
+/// Shared `FILE_QUOTA_INFORMATION` buffer validation used by both
+/// `IoCheckQuotaBufferValidity` and `NtSetQuotaInformationFile`.
+pub fn validate_quota_buffer(buf: &[u8], aligned_8: bool) -> Result<(), (NTSTATUS, usize)> {
+    nk_io::quota::validate_quota_list(buf, aligned_8).map_err(|err| match err {
+        nk_io::quota::QuotaError::LengthTooLarge => (STATUS_EA_LIST_INCONSISTENT, 0),
+        nk_io::quota::QuotaError::Misaligned => (STATUS_DATATYPE_MISALIGNMENT, 0),
+        nk_io::quota::QuotaError::Inconsistent(off) => (STATUS_QUOTA_LIST_INCONSISTENT, off),
+    })
+}
+
 /// [`IoCheckEaBufferValidity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iocheckeabuffervalidity):
 /// validate a `FILE_FULL_EA_INFORMATION` buffer and report the failing offset.
 ///
@@ -2816,14 +2796,14 @@ pub unsafe extern "C" fn IoCheckEaBufferValidity(
     }
     // SAFETY: per caller contract.
     let buf = unsafe { core::slice::from_raw_parts(ea_buffer, ea_length as usize) };
-    match nk_io::ea::validate_full_ea_list(buf) {
+    match validate_ea_buffer(buf) {
         Ok(()) => STATUS_SUCCESS,
-        Err(off) => {
+        Err((status, off)) => {
             if !error_offset.is_null() {
                 // SAFETY: per the contract.
                 unsafe { error_offset.write_unaligned(off as u32) };
             }
-            STATUS_EA_LIST_INCONSISTENT
+            status
         }
     }
 }
@@ -2857,28 +2837,14 @@ pub unsafe extern "C" fn IoCheckQuotaBufferValidity(
     let aligned_8 = (quota_buffer.addr() & 7) == 0;
     // SAFETY: per caller contract.
     let buf = unsafe { core::slice::from_raw_parts(quota_buffer, quota_length as usize) };
-    match nk_io::quota::validate_quota_list(buf, aligned_8) {
+    match validate_quota_buffer(buf, aligned_8) {
         Ok(()) => STATUS_SUCCESS,
-        Err(nk_io::quota::QuotaError::LengthTooLarge) => {
-            if !error_offset.is_null() {
-                // SAFETY: per the contract.
-                unsafe { error_offset.write_unaligned(0) };
-            }
-            STATUS_EA_LIST_INCONSISTENT
-        }
-        Err(nk_io::quota::QuotaError::Misaligned) => {
-            if !error_offset.is_null() {
-                // SAFETY: per the contract.
-                unsafe { error_offset.write_unaligned(0) };
-            }
-            STATUS_DATATYPE_MISALIGNMENT
-        }
-        Err(nk_io::quota::QuotaError::Inconsistent(off)) => {
+        Err((status, off)) => {
             if !error_offset.is_null() {
                 // SAFETY: per the contract.
                 unsafe { error_offset.write_unaligned(off as u32) };
             }
-            STATUS_QUOTA_LIST_INCONSISTENT
+            status
         }
     }
 }
@@ -3377,6 +3343,7 @@ unsafe fn system_buffer_as(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Send a read without waiting for it.
 ///
 /// # Safety
@@ -3388,6 +3355,7 @@ pub unsafe fn read_start(handle: u64, buffer: &mut [u8]) -> Result<Pending, IoEr
     unsafe { transfer(handle, IRP_MJ_READ, Buffer::of(buffer), None, KERNEL_MODE) }
 }
 
+#[cfg(feature = "selftest")]
 /// Write `buffer`.
 pub fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
     // SAFETY: a write only reads the buffer, which is borrowed until
@@ -3395,6 +3363,7 @@ pub fn write(handle: u64, buffer: &[u8]) -> Result<IoResult, IoError> {
     unsafe { transfer(handle, IRP_MJ_WRITE, Buffer::of(buffer), None, KERNEL_MODE) }?.wait()
 }
 
+#[cfg(feature = "selftest")]
 /// Read or write (`major`) on behalf of user mode, as `NtReadFile` and
 /// `NtWriteFile` do: `buffer` is wherever the requestor says. One the
 /// I/O manager cannot use fails the request with the access violation.
@@ -3444,6 +3413,7 @@ pub unsafe fn device_control_start(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Send a file-system control request (`IRP_MJ_FILE_SYSTEM_CONTROL`,
 /// what `NtFsControlFile` sends) and wait for it. Buffers travel as for
 /// a device control request.
@@ -3649,6 +3619,7 @@ pub unsafe fn control_as(
     unsafe { control(handle, major, code, input, output, mode) }?.wait()
 }
 
+#[cfg(feature = "selftest")]
 /// Send a control request (`major`: device or file-system control) on
 /// behalf of user mode, as `NtDeviceIoControlFile` and
 /// `NtFsControlFile` do, and wait for it. The buffers are wherever the
@@ -3906,4 +3877,64 @@ pub unsafe extern "C" fn IoCreateStreamFileObjectLite(
 ) -> *mut FILE_OBJECT {
     // SAFETY: per the contract.
     unsafe { create_stream_file_object(file, device, true, core::ptr::null_mut()) }
+}
+
+/// Read an entire file from the NT namespace (e.g. `\SystemRoot\System32\ntdll.dll`),
+/// bounded to 64 MiB.
+pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
+    const GENERIC_READ_SYNC: u32 = 0x8010_0000;
+    const SHARE_READ_WRITE: u32 = 0x3;
+    let req = OpenRequest {
+        desired_access: GENERIC_READ_SYNC,
+        share_access: SHARE_READ_WRITE,
+        ..OpenRequest::new(path)
+    };
+    let (handle, _) = open(&req)?;
+    let mut std_info = [0u8; 24];
+    let q = query_information(handle, 5, &mut std_info);
+    if let Err(e) = q {
+        close(handle);
+        return Err(match e {
+            IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+            IoError::Handle(s) | IoError::Refused(s) => s,
+            IoError::NotCompleted { dispatch_status: s }
+            | IoError::StatusMismatch {
+                dispatch_status: s, ..
+            } => s,
+        });
+    }
+    let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
+    if eof <= 0 || eof > 64 * 1024 * 1024 {
+        close(handle);
+        return Err(STATUS_INVALID_IMAGE_FORMAT);
+    }
+    let total = eof as usize;
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(total).is_err() {
+        close(handle);
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    buf.resize(total, 0);
+    let mut off = 0usize;
+    while off < total {
+        let chunk = (total - off).min(64 * 1024);
+        match read_at(handle, off as i64, &mut buf[off..off + chunk]) {
+            Ok(r) if r.information > 0 => off += r.information,
+            Ok(_) => break,
+            Err(e) => {
+                close(handle);
+                return Err(match e {
+                    IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+                    IoError::Handle(s) | IoError::Refused(s) => s,
+                    IoError::NotCompleted { dispatch_status: s }
+                    | IoError::StatusMismatch {
+                        dispatch_status: s, ..
+                    } => s,
+                });
+            }
+        }
+    }
+    close(handle);
+    buf.truncate(off);
+    Ok(buf)
 }

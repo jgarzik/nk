@@ -83,7 +83,9 @@ fn wrmsr(msr: u32, value: u64) {
             in("ecx") msr,
             in("eax") value as u32,
             in("edx") (value >> 32) as u32,
-            options(nomem, nostack),
+            // Not `nomem`: x2APIC ICR writes trigger remote IPIs that observe
+            // prior memory stores (e.g. IPI packet payloads).
+            options(nostack),
         );
     }
 }
@@ -251,13 +253,14 @@ pub fn interrupt(vector: u32) {
 
 pub fn enable_interrupts() {
     // SAFETY: the IDT and the APIC are set up; interrupts above the
-    // current IRQL may now arrive.
-    unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+    // current IRQL may now arrive. Not `nomem`: acts as compiler barrier.
+    unsafe { core::arch::asm!("sti", options(nostack)) };
 }
 
 pub fn disable_interrupts() {
-    // SAFETY: masking interrupts touches no memory.
-    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    // SAFETY: masks interrupts. Not `nomem`: acts as compiler barrier so
+    // critical-section accesses stay inside the masked region.
+    unsafe { core::arch::asm!("cli", options(nostack)) };
 }
 
 /// Whether interrupts are enabled on this processor.

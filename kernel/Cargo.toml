@@ -16,7 +16,7 @@ bench = false
 
 [features]
 default = ["selftest"]
-selftest = ["dep:nk-selftest", "dep:nk-oracle"]
+selftest = ["dep:nk-selftest", "dep:nk-oracle", "nk-disk/selftest"]
 
 [dependencies]
 nk-acpi = { path = "../lib/acpi" }

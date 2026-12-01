@@ -46,13 +46,10 @@ pub fn init(info: &BootInfo) {
 /// that stops the system included.
 ///
 /// Runtime code runs at its physical addresses, on the caller's stack.
-/// The architecture makes the address space what that needs before the
-/// call and puts it back after one that returns.
+/// The architecture saves/restores FPU/SIMD state and switches the address
+/// space around the call.
 fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
-    let saved = arch::firmware_enter();
-    let result = call();
-    arch::firmware_leave(saved);
-    result
+    arch::firmware_call(call)
 }
 
 /// Power the machine off through UEFI runtime services; halt if firmware

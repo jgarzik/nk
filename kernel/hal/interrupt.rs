@@ -180,6 +180,10 @@ pub fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
             Ok(translated(vector, info))
         }
         Raw::Messages(count) => {
+            // Classic PCI MSI requires a power-of-two aligned vector block
+            // (1..=16) because hardware ORs the message index into the low
+            // bits of `MessageData`. Arbitrary non-power-of-two counts belong
+            // to MSI-X (`Raw::MessagesSpread`).
             if !count.is_power_of_two() || count > 16 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
@@ -212,7 +216,7 @@ pub fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
             Ok(translated(first, info))
         }
         Raw::MessagesSpread(count) => {
-            if !count.is_power_of_two() || count > 16 {
+            if count == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let Some(fallback) = nk_hal::interrupt::target(allowed, 0) else {
@@ -221,18 +225,30 @@ pub fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
             if arch::interrupt_message(0, usize::from(fallback)).is_none() {
                 return Err(STATUS_NOT_SUPPORTED);
             }
-            let (first, level) = state
-                .vectors
-                .messages(count)
-                .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            let (first, first_level) = if count.is_power_of_two() && count <= 16 {
+                state
+                    .vectors
+                    .messages(count)
+                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?
+            } else {
+                state
+                    .vectors
+                    .messages_contiguous(count)
+                    .ok_or(STATUS_INSUFFICIENT_RESOURCES)?
+            };
             let base_seed = spread(first);
             let mut first_info = Info {
-                level,
+                level: first_level,
                 processor: fallback,
                 line: None,
             };
             for i in 0..count {
                 let vector = first + i;
+                let level = if i == 0 {
+                    first_level
+                } else {
+                    arch::InterruptVectors::device_irql(vector)
+                };
                 let processor = nk_hal::interrupt::target(allowed, base_seed.wrapping_add(i))
                     .unwrap_or(fallback);
                 let info = Info {
@@ -528,6 +544,7 @@ pub fn init() {
     );
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the controller's version asked as `acpi.sys`
 /// asks it, through the slot at Windows' offset, for the first line a
 /// controller has and for one no controller has.
@@ -577,6 +594,7 @@ pub fn version_test() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the interrupt arbiter's decisions carried out
 /// as `acpi.sys` asks, through the slot at Windows' offset, for a line
 /// nothing uses. Returns whether the line could be moved to a vector

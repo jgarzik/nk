@@ -425,6 +425,7 @@ pub unsafe fn drips_clear_device_flags(device: *mut DEVICE_OBJECT, flags: u32) -
     STATUS_SUCCESS
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: how many requests made for drivers have not
 /// completed, and the flags recorded for `device`.
 ///

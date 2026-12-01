@@ -400,23 +400,32 @@ struct PendingInit {
     image: Image,
 }
 
-/// Read a kernel library image by filename: first from the boot loader's
-/// `\NK\drivers` handoff modules, then from `\SystemRoot\System32\drivers\`
-/// and `\SystemRoot\System32\` once the system volume is mounted.
-fn read_library_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+/// Read a kernel driver or library image by filename: first from the boot
+/// loader's `\NK\drivers` handoff modules, then from
+/// `\SystemRoot\System32\drivers\` and `\SystemRoot\System32\` once the system
+/// volume is mounted.
+pub fn read_driver_image_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
     if let Some(data) = boot_file(name) {
         return Some(alloc::borrow::Cow::Borrowed(data));
+    }
+    let sysroot: Vec<u16> = "\\SystemRoot".encode_utf16().collect();
+    if crate::ob::lookup(None, &sysroot).is_err() {
+        return None;
     }
     for prefix in [
         "\\SystemRoot\\System32\\drivers\\",
         "\\SystemRoot\\System32\\",
     ] {
         let path = alloc::format!("{prefix}{name}");
-        if let Ok(bytes) = crate::ps::sysdll::read_file_bytes(&path) {
+        if let Ok(bytes) = crate::io::file::read_file_bytes(&path) {
             return Some(alloc::borrow::Cow::Owned(bytes));
         }
     }
     None
+}
+
+fn read_library_bytes(name: &str) -> Option<alloc::borrow::Cow<'static, [u8]>> {
+    read_driver_image_bytes(name)
 }
 
 /// Whether `full_path` refers to a standard System32 location (or a bare
@@ -425,16 +434,44 @@ fn is_standard_system_image_path(full_path: &str) -> bool {
     if !full_path.contains('\\') {
         return true;
     }
-    const PREFIXES: &[&str] = &[
-        "\\SystemRoot\\System32\\",
-        "\\??\\C:\\Windows\\System32\\",
-        "\\Device\\HarddiskVolume1\\Windows\\System32\\",
-    ];
-    PREFIXES.iter().any(|p| {
-        full_path
-            .get(..p.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(p))
-    })
+    const SYSROOT_PREFIX: &str = "\\SystemRoot\\System32\\";
+    if full_path
+        .get(..SYSROOT_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(SYSROOT_PREFIX))
+    {
+        return true;
+    }
+    // `\??\<letter>:\Windows\System32\` for any ASCII drive letter.
+    let bytes = full_path.as_bytes();
+    if bytes.len() >= 24
+        && bytes[..4] == *b"\\??\\"
+        && bytes[4].is_ascii_alphabetic()
+        && full_path
+            .get(5..24)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(":\\Windows\\System32\\"))
+    {
+        return true;
+    }
+    // `<resolved \Device\BootDevice>\Windows\System32\` (dynamic, never hardcoded).
+    let boot_dev: Vec<u16> = "\\Device\\BootDevice".encode_utf16().collect();
+    if let Ok((obj, rest)) = crate::ob::lookup(None, &boot_dev)
+        && rest.is_empty()
+    {
+        // SAFETY: `obj` keeps the resolved boot volume device object alive.
+        if let Some(target_w) = unsafe { crate::ob::query_name(obj.body()) } {
+            let prefix = alloc::format!(
+                "{}\\Windows\\System32\\",
+                String::from_utf16_lossy(&target_w)
+            );
+            if full_path
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Read a kernel image's raw PE bytes for `MmLoadSystemImage`: try the exact
@@ -446,7 +483,7 @@ pub fn read_system_image_bytes(full_path: &str) -> Option<alloc::borrow::Cow<'st
         return None;
     }
     if full_path.contains('\\')
-        && let Ok(bytes) = crate::ps::sysdll::read_file_bytes(full_path)
+        && let Ok(bytes) = crate::io::file::read_file_bytes(full_path)
     {
         return Some(alloc::borrow::Cow::Owned(bytes));
     }
@@ -967,6 +1004,8 @@ struct SessionImage {
     pages: usize,
     template: Vec<SessionPage>,
     mapped_sessions: Vec<SessionMapping>,
+    /// Export-driver library references held by this session image template.
+    _libraries: Vec<u64>,
 }
 
 /// Session-space images loaded into `SESSION_IMAGE_BASE..SESSION_IMAGE_END`.
@@ -1373,6 +1412,7 @@ fn load_session_inner(
             session_id: sess_id,
             private_frames: first_priv_frames,
         }],
+        _libraries: held,
     });
     Ok((
         Image {
@@ -1444,11 +1484,13 @@ fn drop_importer(base: u64) {
     if MODULES.lock().count_importer(base, -1) != Some(0) {
         return;
     }
-    let found = with_libraries(|libraries| {
-        let at = libraries.iter().position(|l| l.image.base == base)?;
-        Some((at, libraries[at].unload?))
+    let routine = with_libraries(|libraries| {
+        libraries
+            .iter()
+            .find(|l| l.image.base == base)
+            .and_then(|l| l.unload)
     });
-    let Some((at, routine)) = found else {
+    let Some(routine) = routine else {
         return;
     };
     // SAFETY: the export called `DllUnload` of a loaded library, which
@@ -1465,13 +1507,18 @@ fn drop_importer(base: u64) {
         kprintln!("ldr: a library's DllUnload failed, status {status:#010x}: it stays loaded");
         return;
     }
+    // Re-locate `base` after `DllUnload` because `DllUnload` may have loaded or
+    // unloaded other libraries while the recursive loader mutex was held.
     let library = with_libraries(|libraries| {
-        let library = libraries.remove(at);
+        let pos = libraries.iter().position(|l| l.image.base == base)?;
+        let library = libraries.remove(pos);
         // An empty list holds no memory, so leak checks see none.
         libraries.shrink_to_fit();
-        library
+        Some(library)
     });
-    unload_image(&library.image);
+    if let Some(library) = library {
+        unload_image(&library.image);
+    }
 }
 
 /// Every image in memory, the kernel's own first and the rest in the
@@ -1502,6 +1549,7 @@ pub fn module_named(name: &str) -> Option<Module> {
     MODULES.lock().named(name.as_bytes())
 }
 
+#[cfg(feature = "selftest")]
 /// Resolve an exported symbol by name from a loaded driver/library image
 /// (following forwarders to already-loaded modules or the kernel).
 pub fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
@@ -1553,6 +1601,21 @@ pub fn module_export(module_name: &str, name: &[u8]) -> Option<u64> {
 /// The image `address` is in: the kernel's own or a loaded driver's.
 pub fn module_containing(address: u64) -> Option<Module> {
     MODULES.lock().containing(address)
+}
+
+/// Inspect the read-only view of the loaded image containing `address` while
+/// serialized against concurrent image unloads (at `PASSIVE_LEVEL`).
+pub fn with_module_view<R>(address: u64, f: impl FnOnce(&Module, &[u8]) -> R) -> Option<R> {
+    serialised(|| {
+        let module = MODULES.lock().containing(address)?;
+        if module.unloading {
+            return None;
+        }
+        // SAFETY: `serialised` holds the loader mutex, preventing `unload_image`
+        // from unmapping `module.view` for the duration of `f`.
+        let image = unsafe { view(&module) };
+        Some(f(&module, image))
+    })
 }
 
 /// Where `address` is, for the report of a fatal error: prints as
@@ -1656,107 +1719,114 @@ pub unsafe extern "C" fn MmUnlockPagableImageSection(_image_section_handle: *mut
 
 // ---- tests --------------------------------------------------------------
 
-/// A place among a library's importers, held by a test as a second
-/// importer would hold it: taken with the library loaded if it was not,
-/// given up when dropped.
-pub struct TestImporter(Vec<u64>);
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-impl TestImporter {
-    /// Import from the library called `name`, as an image whose import
-    /// table names it would.
-    pub fn of(name: &str) -> Result<Self, LoadError> {
+    /// A place among a library's importers, held by a test as a second
+    /// importer would hold it: taken with the library loaded if it was not,
+    /// given up when dropped.
+    pub struct TestImporter(Vec<u64>);
+
+    impl TestImporter {
+        /// Import from the library called `name`, as an image whose import
+        /// table names it would.
+        pub fn of(name: &str) -> Result<Self, LoadError> {
+            serialised(|| {
+                let mut held = Vec::new();
+                let mut pending = Vec::new();
+                if let Err(err) = library(name.as_bytes(), 0, &mut held, &mut pending) {
+                    rollback_pending(pending);
+                    for &lib in &held {
+                        drop_importer(lib);
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = commit_pending(pending) {
+                    for &lib in &held {
+                        drop_importer(lib);
+                    }
+                    return Err(err);
+                }
+                Ok(Self(held))
+            })
+        }
+    }
+
+    impl Drop for TestImporter {
+        fn drop(&mut self) {
+            serialised(|| {
+                for &library in &self.0 {
+                    drop_importer(library);
+                }
+            });
+        }
+    }
+
+    /// Run `f` with a test's own image in the table of images: one that
+    /// exists only as `image`, laid out as in memory, standing there as
+    /// `name` at `base` for as long as `f` takes. `None` if the table has
+    /// no room.
+    ///
+    /// # Safety
+    /// `base` is the start of `image.len()` bytes of address space that are
+    /// nothing else's.
+    pub unsafe fn with_image_for_test<R>(
+        name: &str,
+        base: u64,
+        image: &[u8],
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let module = Module::new(
+            name.as_bytes(),
+            base,
+            image.len() as u64,
+            nk_pe::DataDir::default(),
+            image.as_ptr() as u64,
+        )?;
         serialised(|| {
+            MODULES.lock().insert(module).ok()?;
+            let result = f();
+            MODULES.lock().remove(base);
+            Some(result)
+        })
+    }
+
+    /// What an import of `symbol` from an image is bound to, for a test's
+    /// own image: one that exists only as `image`, the bytes of its export
+    /// directory `exports`, standing in the table of images as the library
+    /// `name` at `base` for as long as this takes.
+    ///
+    /// # Safety
+    /// `base` is the start of `image.len()` bytes of address space that are
+    /// nothing else's.
+    pub unsafe fn bind_for_test(
+        name: &str,
+        base: u64,
+        image: &[u8],
+        exports: nk_pe::DataDir,
+        symbols: &[Symbol<'_>],
+    ) -> Option<Vec<Option<u64>>> {
+        let mut module = Module::new(
+            name.as_bytes(),
+            base,
+            image.len() as u64,
+            nk_pe::DataDir::default(),
+            image.as_ptr() as u64,
+        )?;
+        module.exports = exports;
+        module.library = true;
+        serialised(|| {
+            MODULES.lock().insert(module).ok()?;
             let mut held = Vec::new();
-            let mut pending = Vec::new();
-            if let Err(err) = library(name.as_bytes(), 0, &mut held, &mut pending) {
-                rollback_pending(pending);
-                for &lib in &held {
-                    drop_importer(lib);
-                }
-                return Err(err);
-            }
-            if let Err(err) = commit_pending(pending) {
-                for &lib in &held {
-                    drop_importer(lib);
-                }
-                return Err(err);
-            }
-            Ok(Self(held))
+            let bound = symbols
+                .iter()
+                .map(|&symbol| export_address(&module, symbol, &mut held, 0))
+                .collect();
+            MODULES.lock().remove(base);
+            Some(bound)
         })
     }
 }
-
-impl Drop for TestImporter {
-    fn drop(&mut self) {
-        serialised(|| {
-            for &library in &self.0 {
-                drop_importer(library);
-            }
-        });
-    }
-}
-
-/// Run `f` with a test's own image in the table of images: one that
-/// exists only as `image`, laid out as in memory, standing there as
-/// `name` at `base` for as long as `f` takes. `None` if the table has
-/// no room.
-///
-/// # Safety
-/// `base` is the start of `image.len()` bytes of address space that are
-/// nothing else's.
-pub unsafe fn with_image_for_test<R>(
-    name: &str,
-    base: u64,
-    image: &[u8],
-    f: impl FnOnce() -> R,
-) -> Option<R> {
-    let module = Module::new(
-        name.as_bytes(),
-        base,
-        image.len() as u64,
-        nk_pe::DataDir::default(),
-        image.as_ptr() as u64,
-    )?;
-    serialised(|| {
-        MODULES.lock().insert(module).ok()?;
-        let result = f();
-        MODULES.lock().remove(base);
-        Some(result)
-    })
-}
-
-/// What an import of `symbol` from an image is bound to, for a test's
-/// own image: one that exists only as `image`, the bytes of its export
-/// directory `exports`, standing in the table of images as the library
-/// `name` at `base` for as long as this takes.
-///
-/// # Safety
-/// `base` is the start of `image.len()` bytes of address space that are
-/// nothing else's.
-pub unsafe fn bind_for_test(
-    name: &str,
-    base: u64,
-    image: &[u8],
-    exports: nk_pe::DataDir,
-    symbols: &[Symbol<'_>],
-) -> Option<Vec<Option<u64>>> {
-    let mut module = Module::new(
-        name.as_bytes(),
-        base,
-        image.len() as u64,
-        nk_pe::DataDir::default(),
-        image.as_ptr() as u64,
-    )?;
-    module.exports = exports;
-    module.library = true;
-    serialised(|| {
-        MODULES.lock().insert(module).ok()?;
-        let mut held = Vec::new();
-        let bound = symbols
-            .iter()
-            .map(|&symbol| export_address(&module, symbol, &mut held, 0))
-            .collect();
-        MODULES.lock().remove(base);
-        Some(bound)
-    })
-}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

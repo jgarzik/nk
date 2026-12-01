@@ -19,19 +19,24 @@ pub mod user;
 mod variadic;
 pub mod xstate;
 
+#[cfg(feature = "selftest")]
+pub use xstate::self_test as xstate_self_test;
 pub use xstate::{
     AREA_BUF_SIZE as XSTATE_BUF_SIZE, align_area as xstate_align_area,
     area_size as xstate_area_size, enabled_mask as xstate_enabled_mask,
     init_area as xstate_init_area, restore as xstate_restore, restore_mask as xstate_restore_mask,
-    save as xstate_save, save_mask as xstate_save_mask, self_test as xstate_self_test,
-    write_kusd_features, write_kusd_xstate,
+    save as xstate_save, save_mask as xstate_save_mask, write_kusd_features, write_kusd_xstate,
 };
 
 pub use atomic::swap_pair;
-pub use chkstk::{chkstk_test, nk_chkstk};
+#[cfg(feature = "selftest")]
+pub use chkstk::chkstk_test;
+pub use chkstk::nk_chkstk;
+#[cfg(feature = "selftest")]
+pub use ioapic::TestSource as InterruptTestSource;
 pub use ioapic::{
-    InterruptVectors, TestSource as InterruptTestSource, acpi_device_interrupts, hal_hardware_id,
-    interrupt_message, isa_line, level_line_polarity, line_enable, line_route, line_set,
+    InterruptVectors, acpi_device_interrupts, hal_hardware_id, interrupt_message, isa_line,
+    level_line_polarity, line_enable, line_route, line_set,
 };
 pub use pci::{AML_FORBIDDEN_PORTS, PCI_PORTS, PciPorts, port_read, port_write};
 
@@ -50,17 +55,19 @@ pub use user::{
     KeUserModeCallback, NtCallbackReturn, NtContinue, NtContinueEx, NtRaiseException,
     enter_user_mode,
 };
+#[cfg(feature = "selftest")]
 /// The hardware's own name for the processor running this code: its
 /// local APIC id, asked of the processor itself.
 pub fn hardware_processor() -> u64 {
     platform::current_cpu_id()
 }
 
-pub use switch::{
-    all_registers_survive, call_on_stack, callee_saved_survive, context_switch, new_context,
-    wait_for_interrupt,
-};
-pub use trap::{breakpoint, breakpoints, driver_breakpoint, fp_trap_test, simd_exception_code};
+#[cfg(feature = "selftest")]
+pub use switch::{all_registers_survive, callee_saved_survive};
+pub use switch::{call_on_stack, context_switch, new_context, wait_for_interrupt};
+pub use trap::driver_breakpoint;
+#[cfg(feature = "selftest")]
+pub use trap::{breakpoint, breakpoints, fp_trap_test, simd_exception_code};
 
 use nk_bootinfo::{BootInfo, Serial};
 
@@ -348,6 +355,37 @@ pub fn firmware_leave(saved: u64) {
     }
 }
 
+/// Run a UEFI runtime service call while preserving x87/XMM register state
+/// (the kernel compiles without SSE, while UEFI runtime code freely uses XMM)
+/// and temporarily switching CR3 to the system address space where firmware
+/// regions are identity-mapped.
+pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
+    #[repr(C, align(16))]
+    struct FxSave([u8; 512]);
+    let mut fp = FxSave([0u8; 512]);
+    // SAFETY: `fp` is 16-byte aligned and 512 bytes long; CR0.EM=0 and CR4.OSFXSR=1
+    // are enabled at early boot.
+    unsafe {
+        core::arch::asm!(
+            "fxsave64 [{p}]",
+            p = in(reg) fp.0.as_mut_ptr(),
+            options(nostack),
+        );
+    }
+    let saved = firmware_enter();
+    let result = call();
+    firmware_leave(saved);
+    // SAFETY: `fp` holds the exact image saved above on the same CPU.
+    unsafe {
+        core::arch::asm!(
+            "fxrstor64 [{p}]",
+            p = in(reg) fp.0.as_ptr(),
+            options(nostack),
+        );
+    }
+    result
+}
+
 /// Page-table entry encoding for this CPU.
 pub fn pt_arch() -> nk_mm::pt::X86_64 {
     nk_mm::pt::X86_64
@@ -367,9 +405,16 @@ pub fn flush_tlb_page(va: u64) {
     crate::ke::ipi::call_all(flush_local, va as usize);
 }
 
+/// Above this many pages, a full TLB shootdown is faster than looping `invlpg`
+/// (and avoids multi-second IPI stalls on sparse multi-VAD trim ranges).
+const FULL_TLB_FLUSH_THRESHOLD: usize = 32;
+
 /// Drop any cached translation for the `pages` pages at `va`, on every
 /// processor, with one request to each.
 pub fn flush_tlb_range(va: u64, pages: usize) {
+    if pages == 0 {
+        return;
+    }
     let range = [va, pages as u64];
     crate::ke::ipi::call_all(flush_range_local, (&raw const range).addr());
 }
@@ -378,8 +423,44 @@ fn flush_range_local(range: usize) {
     // SAFETY: the caller's pair lives until every processor has
     // answered (`ipi::call` waits).
     let [va, pages] = unsafe { (range as *const [u64; 2]).read() };
+    if pages as usize > FULL_TLB_FLUSH_THRESHOLD {
+        // Low-half user addresses have `PTE.G` clear, so a CR3 reload flushes
+        // them all in one shot. High-half kernel addresses have `PTE.G` set
+        // (with `CR4.PGE`), so toggling `CR4.PGE` flushes global entries too.
+        if va < 0x8000_0000_0000_0000
+            && va
+                .checked_add(pages.saturating_mul(4096))
+                .is_some_and(|end| end <= 0x8000_0000_0000_0000)
+        {
+            // SAFETY: reloading the current CR3 only discards non-global TLBs.
+            unsafe {
+                core::arch::asm!(
+                    "mov {tmp}, cr3",
+                    "mov cr3, {tmp}",
+                    tmp = out(reg) _,
+                    options(nostack)
+                );
+            }
+        } else {
+            // SAFETY: toggling CR4.PGE (bit 7) off and back on inside the IPI
+            // handler (interrupts masked) discards all global and non-global TLBs.
+            unsafe {
+                core::arch::asm!(
+                    "mov {cr4}, cr4",
+                    "mov {cleared}, {cr4}",
+                    "and {cleared}, ~0x80",
+                    "mov cr4, {cleared}",
+                    "mov cr4, {cr4}",
+                    cr4 = out(reg) _,
+                    cleared = out(reg) _,
+                    options(nostack)
+                );
+            }
+        }
+        return;
+    }
     for page in 0..pages {
-        flush_local((va + page * 4096) as usize);
+        flush_local(va.wrapping_add(page.wrapping_mul(4096)) as usize);
     }
 }
 
@@ -405,6 +486,28 @@ pub fn counter() -> u64 {
     unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
     u64::from(hi) << 32 | u64::from(lo)
 }
+
+/// `PROCESSOR_ARCHITECTURE_AMD64` (9) for `SystemProcessorInformation`.
+pub const PROCESSOR_ARCHITECTURE: u16 = 9;
+
+/// NUL-terminated ASCII processor brand string for `SystemProcessorBrandString`.
+pub const PROCESSOR_BRAND: &[u8] = b"QEMU Virtual CPU\0";
+
+/// Number of top-level page-table entries owned by a user address space
+/// (`0..256` on x86-64 because `256..512` are shared kernel PDPTs).
+pub const USER_ROOT_SLOTS: usize = 256;
+
+/// `IMAGE_FILE_MACHINE_AMD64` (`0x8664`) for `SystemSupportedProcessorArchitectures`.
+pub const IMAGE_FILE_MACHINE: u16 = 0x8664;
+
+/// x86-64 permits in-place modification of present leaf PTEs followed by `invlpg`.
+pub const REQUIRES_BBM: bool = false;
+
+/// Hardware Accessed bit in a 4 KiB x86-64 leaf PTE (bit 5).
+pub const PTE_ACCESSED_BIT: u64 = 1 << 5;
+
+/// No-op on x86-64 (coherent instruction cache).
+pub fn flush_icache_all() {}
 
 /// Make freshly written code executable. x86 keeps instruction and data
 /// caches coherent by itself.

@@ -147,6 +147,7 @@ pub unsafe extern "C" fn IoQueryDeviceDescription(
     STATUS_OBJECT_NAME_NOT_FOUND
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: the keys are there and say what the machine is.
 pub fn test() -> Result<(), &'static str> {
     let key = |number: u32| alloc::format!("{SYSTEM}\\MultifunctionAdapter\\{number}");

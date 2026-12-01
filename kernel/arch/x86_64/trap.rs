@@ -78,6 +78,7 @@ const FAST_FAIL: u64 = 0x29;
 
 static BREAKPOINTS: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(feature = "selftest")]
 /// How many breakpoint exceptions have been taken and resumed.
 pub fn breakpoints() -> u32 {
     BREAKPOINTS.load(Ordering::Relaxed)
@@ -199,6 +200,9 @@ nk_trap_common:
     je 1f
     lea rcx, [rip + nk_enter_user_iret]
     cmp rax, rcx
+    je 1f
+    lea rcx, [rip + nk_call_user_mode_iret]
+    cmp rax, rcx
     jne 2f
 1:
     swapgs
@@ -226,6 +230,9 @@ nk_trap_common:
     cmp rax, rcx
     je 5f
     lea rcx, [rip + nk_enter_user_iret]
+    cmp rax, rcx
+    je 5f
+    lea rcx, [rip + nk_call_user_mode_iret]
     cmp rax, rcx
     jne 3f
 5:
@@ -335,6 +342,7 @@ const STUB_SIZE: u64 = 8;
 unsafe extern "C" {
     /// The 256 entry stubs, by vector, `STUB_SIZE` bytes each.
     static nk_trap_stubs: u8;
+    #[cfg(feature = "selftest")]
     fn nk_fp_trap_probe(load: *const FpBlock, store: *mut FpBlock);
     fn nk_fp_clobber(mxcsr: *mut u32);
 }
@@ -344,6 +352,7 @@ fn stubs() -> u64 {
     &raw const nk_trap_stubs as u64
 }
 
+#[cfg(feature = "selftest")]
 /// XMM0-XMM5 and MXCSR, as `nk_fp_trap_probe` loads and stores them.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -352,6 +361,7 @@ struct FpBlock {
     mxcsr: u32,
 }
 
+#[cfg(feature = "selftest")]
 /// MXCSR as the kernel runs: every exception masked, round to nearest.
 const KERNEL_MXCSR: u32 = 0x1F80;
 /// Set while `fp_trap_test` wants the breakpoint handler to overwrite the
@@ -360,6 +370,7 @@ static FP_CLOBBER: AtomicBool = AtomicBool::new(false);
 /// The MXCSR the handler ran with during that breakpoint.
 static HANDLER_MXCSR: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(feature = "selftest")]
 /// An exception must not disturb the vector registers or MXCSR of the
 /// code it interrupts, even when the handler (as a driver's code may)
 /// uses every volatile one; and the handler must run with the kernel's
@@ -873,6 +884,7 @@ pub fn load() {
     };
 }
 
+#[cfg(feature = "selftest")]
 /// Execute a breakpoint instruction: the kernel's own, for its tests.
 pub fn breakpoint() {
     crate::kd::expect_breakpoint(true);

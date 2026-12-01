@@ -1732,6 +1732,22 @@ pub unsafe extern "C" fn NtSetSecurityObject(
         Ok(c) => c,
         Err(status) => return status,
     };
+    if capture::is_user(mode)
+        && (information & OWNER_SECURITY_INFORMATION) != 0
+        && let Some(owner) = captured.parts().owner
+    {
+        // SAFETY: local subject context, captured and released here.
+        let valid = unsafe {
+            let mut subject: nk_ntabi::se::SECURITY_SUBJECT_CONTEXT = core::mem::zeroed();
+            token::SeCaptureSubjectContext(&raw mut subject);
+            let ok = token::snapshot(token::effective_body(&raw const subject)).valid_owner(owner);
+            token::SeReleaseSubjectContext(&raw mut subject);
+            ok
+        };
+        if !valid {
+            return STATUS_INVALID_OWNER;
+        }
+    }
     let (body, _) =
         match handle::reference_for(handle as u64, None, req_access, capture::handle_mode(mode)) {
             Ok(found) => found,

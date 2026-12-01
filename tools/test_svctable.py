@@ -106,8 +106,13 @@ class SvcTableTests(unittest.TestCase):
 
     def test_committed_table_matches_fixture_when_present(self) -> None:
         rows = svctable.load_tsv(svctable.DEFAULT_TSV)
-        # Verify against target/fixtures/ntdll.dll when staged (SKIP otherwise).
-        svctable.verify_against_ntdll(rows, svctable.DEFAULT_NTDLL)
+        # Verify against target/fixtures/ntdll.x64.dll when staged (required under NK_REQUIRE_FIXTURES=1).
+        verified = svctable.verify_against_ntdll(rows, svctable.DEFAULT_NTDLL)
+        if svctable.x64_fixtures_required():
+            self.assertTrue(
+                verified,
+                f"NK_REQUIRE_FIXTURES=1 requires {svctable.DEFAULT_NTDLL} to be present and verified",
+            )
         # Also verify against local research cache if present on developer host.
         cached = Path.home() / ".cache" / "nk" / "plan" / "fixtures" / "ntdll.dll"
         if cached.is_file():
@@ -121,7 +126,12 @@ class SvcTableTests(unittest.TestCase):
         self.assertEqual(by_name["NtUserPeekMessage"], (0x1001, 2, True))
         self.assertEqual(by_name["NtGdiBitBlt"], (0x1008, 7, True))
         self.assertEqual(by_name["NtUserSetWindowLongPtr"], (0x1523, 0, True))
-        svctable.verify_against_win32u(rows, svctable.DEFAULT_WIN32U)
+        verified = svctable.verify_against_win32u(rows, svctable.DEFAULT_WIN32U)
+        if svctable.x64_fixtures_required():
+            self.assertTrue(
+                verified,
+                f"NK_REQUIRE_FIXTURES=1 requires {svctable.DEFAULT_WIN32U} to be present and verified",
+            )
 
 
 if __name__ == "__main__":

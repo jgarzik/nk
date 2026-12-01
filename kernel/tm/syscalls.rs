@@ -14,7 +14,7 @@ use crate::svc::capture;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use nk_ntabi::etw::GUID;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::KEVENT;
@@ -163,10 +163,11 @@ pub unsafe extern "C" fn NtCreateTransactionManager(
             volatile: (create_options & TRANSACTION_MANAGER_VOLATILE) != 0 || log_name.is_empty(),
             virtual_clock: AtomicI64::new(0),
             log_offset: AtomicU64::new(0),
+            persisted_pins: AtomicUsize::new(0),
             log_file_name: log_name,
             log_lock: crate::ex::pushlock::PushLock::new(()),
             state: SpinLock::new(
-                Rank::FsContexts,
+                Rank::TmObject,
                 TmInner {
                     recovered: false,
                     rms: Vec::new(),
@@ -543,12 +544,13 @@ pub unsafe extern "C" fn NtCreateResourceManager(
             description: desc,
             notify_event: core::mem::zeroed::<KEVENT>(),
             state: SpinLock::new(
-                Rank::FsContexts,
+                Rank::TmObject,
                 RmInner {
                     callback: None,
                     rm_key: 0,
                     recovered: false,
                     notifications: VecDeque::new(),
+                    recovery_enlistments: Vec::new(),
                 },
             ),
         });
@@ -1040,7 +1042,7 @@ pub unsafe extern "C" fn NtCreateTransaction(
             isolation_flags,
             done_event: core::mem::zeroed::<KEVENT>(),
             state: SpinLock::new(
-                Rank::FsContexts,
+                Rank::TmObject,
                 TxInner {
                     timeout: to_val,
                     description: desc,
@@ -1546,7 +1548,7 @@ pub unsafe extern "C" fn NtEnumerateTransactionObject(
 /// Pointer parameters must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtFreezeTransactions(
     _freeze_timeout: *const i64,
-    _thaw_timeout: *const i64,
+    thaw_timeout: *const i64,
 ) -> NTSTATUS {
     const SE_BACKUP_PRIVILEGE: nk_ntabi::se::LUID = nk_ntabi::se::LUID {
         LowPart: 17,
@@ -1558,7 +1560,16 @@ pub unsafe extern "C" fn NtFreezeTransactions(
     {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
-    freeze_transactions();
+    let thaw_opt = if thaw_timeout.is_null() {
+        None
+    } else {
+        // SAFETY: per the contract.
+        match unsafe { capture::read(thaw_timeout, mode) } {
+            Ok(v) => Some(v),
+            Err(st) => return st,
+        }
+    };
+    freeze_transactions(thaw_opt, capture::is_user(mode));
     STATUS_SUCCESS
 }
 
@@ -1786,7 +1797,7 @@ pub unsafe extern "C" fn NtQueryInformationEnlistment(
             EN_BASIC_INFO => {
                 // `ENLISTMENT_BASIC_INFORMATION`: EnlistmentId(16) + TransactionId(16) + RmId(16) = 48B.
                 payload.extend_from_slice(&guid_key(&(*en).guid));
-                payload.extend_from_slice(&guid_key(&(*(*en).tx).guid));
+                payload.extend_from_slice(&guid_key(&(*en).tx_guid));
                 payload.extend_from_slice(&guid_key(&(*(*en).rm).guid));
                 STATUS_SUCCESS
             }

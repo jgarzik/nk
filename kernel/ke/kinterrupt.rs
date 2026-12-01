@@ -244,6 +244,7 @@ fn service(vector: u32) {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Bitmask of logical processors (`1 << cpu`) on which `vector` has fired.
 pub fn delivered_cpus(vector: u32) -> u64 {
     CHAINS
@@ -251,6 +252,7 @@ pub fn delivered_cpus(vector: u32) -> u64 {
         .map_or(0, |c| c.delivered_cpus.load(Ordering::Relaxed))
 }
 
+#[cfg(feature = "selftest")]
 /// How many interrupts on `vector` no service routine claimed.
 pub fn unclaimed(vector: u32) -> u32 {
     CHAINS
@@ -258,6 +260,7 @@ pub fn unclaimed(vector: u32) -> u32 {
         .map_or(0, |c| c.unclaimed.load(Ordering::Relaxed))
 }
 
+#[cfg(feature = "selftest")]
 /// How many interrupt objects are connected to `vector`, and how many
 /// times their service routines have been called between them
 /// (`DispatchCount`).

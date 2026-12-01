@@ -64,15 +64,16 @@ pub unsafe extern "C" fn IoAcquireRemoveLockEx(
     _line: u32,
     _remlock_size: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
+    // SAFETY: per the contract. SeqCst prevents store-load reordering between
+    // `IoCount` and `Removed` (Dekker race with `IoReleaseRemoveLockAndWaitEx`).
     unsafe {
-        count(lock).fetch_add(1, Ordering::AcqRel);
-        if removed(lock).load(Ordering::Acquire) == 0 {
+        count(lock).fetch_add(1, Ordering::SeqCst);
+        if removed(lock).load(Ordering::SeqCst) == 0 {
             return STATUS_SUCCESS;
         }
         // Too late: count it back out, and wake the remover if that was
         // the last.
-        if count(lock).fetch_sub(1, Ordering::AcqRel) == 1 {
+        if count(lock).fetch_sub(1, Ordering::SeqCst) == 1 {
             wait::KeSetEvent(&raw mut (*lock).RemoveEvent, 0, 0);
         }
         STATUS_DELETE_PENDING
@@ -112,9 +113,9 @@ pub unsafe extern "C" fn IoReleaseRemoveLockAndWaitEx(
 ) {
     // SAFETY: per the contract.
     unsafe {
-        removed(lock).store(1, Ordering::Release);
-        count(lock).fetch_sub(1, Ordering::AcqRel);
-        if count(lock).fetch_sub(1, Ordering::AcqRel) > 1 {
+        removed(lock).store(1, Ordering::SeqCst);
+        count(lock).fetch_sub(1, Ordering::SeqCst);
+        if count(lock).fetch_sub(1, Ordering::SeqCst) > 1 {
             wait::wait(Some((&raw mut (*lock).RemoveEvent).cast()), None);
         }
     }

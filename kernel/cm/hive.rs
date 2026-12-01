@@ -64,7 +64,8 @@ static FLUSH_LOCK: PushLock<()> = PushLock::new(());
 
 /// Mounted disk-backed hives. Always acquired outside [`super::HIVE`] and never
 /// held across filesystem I/O or hive serialization (see `doc/LOCKING.md`).
-static MOUNTS: PushLock<Vec<MountedHive>> = PushLock::new(Vec::new());
+static MOUNTS: PushLock<Vec<MountedHive>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::CmMounts, Vec::new());
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
 static REGISTRY_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -243,6 +244,11 @@ fn write_new_file(path: &str, data: &[u8]) -> Result<(), NTSTATUS> {
 /// 3. Write dirty bin pages (or full bins on first flush), truncate if shrunk,
 ///    and flush primary.
 /// 4. Write & flush clean primary base block (`PrimarySequence == SecondarySequence`).
+///
+/// Returns `Ok(())` on full completion, or `Err((status, log_committed))` where
+/// `log_committed == true` means Step 1 already wrote and flushed `log_path` so
+/// the caller MUST alternate `next_log` before any retry to avoid overwriting
+/// the sole valid recovery log.
 fn atomic_flush_hive(
     file_path: &str,
     log_path: &str,
@@ -250,18 +256,28 @@ fn atomic_flush_hive(
     new_seq: u32,
     prev_image: Option<&[u8]>,
     new_image: &[u8],
-) -> Result<(), NTSTATUS> {
-    let dirty = log::diff_dirty_pages(prev_image, new_image).map_err(|e| match e {
-        LogError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-        _ => STATUS_REGISTRY_IO_FAILED,
+) -> Result<(), (NTSTATUS, bool)> {
+    let dirty = log::diff_dirty_pages(prev_image, new_image).map_err(|e| {
+        (
+            match e {
+                LogError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+                _ => STATUS_REGISTRY_IO_FAILED,
+            },
+            false,
+        )
     })?;
-    let log_bytes = log::build_log_file(new_image, new_seq, &dirty).map_err(|e| match e {
-        LogError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-        _ => STATUS_REGISTRY_IO_FAILED,
+    let log_bytes = log::build_log_file(new_image, new_seq, &dirty).map_err(|e| {
+        (
+            match e {
+                LogError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+                _ => STATUS_REGISTRY_IO_FAILED,
+            },
+            false,
+        )
     })?;
 
     // Step 1: Write & flush `.LOG1` / `.LOG2`.
-    write_new_file(log_path, &log_bytes)?;
+    write_new_file(log_path, &log_bytes).map_err(|st| (st, false))?;
 
     // Open primary hive file for atomic update.
     let disposition = if prev_image.is_some() {
@@ -275,7 +291,7 @@ fn atomic_flush_hive(
         disposition,
         ..OpenRequest::new(file_path)
     };
-    let (h, _) = file::open(&req)?;
+    let (h, _) = file::open(&req).map_err(|st| (st, true))?;
 
     let result = (|| -> Result<(), NTSTATUS> {
         // Step 2: Mark primary dirty (`PrimarySequence = new_seq`, `SecondarySequence = prev_seq`).
@@ -317,7 +333,7 @@ fn atomic_flush_hive(
     })();
 
     file::close(h);
-    result
+    result.map_err(|st| (st, true))
 }
 
 /// Mark the mounted hive containing `key` (if any) as dirty. Must be called
@@ -570,7 +586,7 @@ fn flush_mount_locked(key: KeyId) -> NTSTATUS {
             .and_then(|m| m.last_flushed.clone())
     };
 
-    if let Err(st) = atomic_flush_hive(
+    if let Err((st, log_committed)) = atomic_flush_hive(
         &file_path,
         &log_path,
         prev_seq,
@@ -578,6 +594,17 @@ fn flush_mount_locked(key: KeyId) -> NTSTATUS {
         prev_image.as_deref(),
         &new_image,
     ) {
+        if log_committed {
+            // Step 1 committed `.LOG1`/`.LOG2`: alternate `next_log` now so a
+            // subsequent retry never overwrites the sole valid recovery log.
+            let mut mounts = MOUNTS.lock();
+            if let Some(m) = mounts
+                .iter_mut()
+                .find(|m| m.root == root && m.mount_id == mount_id)
+            {
+                m.next_log ^= 1;
+            }
+        }
         return st;
     }
 

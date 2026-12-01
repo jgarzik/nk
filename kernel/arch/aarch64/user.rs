@@ -345,7 +345,7 @@ fn current_sysdll() -> Option<crate::ps::sysdll::MappedSysDll> {
 const USER_FRAME_EXTRA_OFFSET: u64 = ((size_of::<CONTEXT>() as u64) + 15) & !15;
 
 /// Deliver a pending user-mode APC by redirecting `frame` to `KiUserApcDispatcher`.
-fn deliver_user_apc(frame: &mut Frame) -> bool {
+pub(super) fn deliver_user_apc(frame: &mut Frame) -> bool {
     let Some(sysdll) = current_sysdll() else {
         return false;
     };
@@ -396,6 +396,7 @@ static OBSERVER_PC: AtomicU64 = AtomicU64::new(0);
 static OBSERVER_INFO0: AtomicU64 = AtomicU64::new(0);
 static OBSERVER_INFO1: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "selftest")]
 /// Arm or disarm the EL0 exception observer used by `user.stub`.
 pub fn set_exception_observer(armed: bool) {
     if armed {
@@ -407,6 +408,7 @@ pub fn set_exception_observer(armed: bool) {
     OBSERVER_ARMED.store(armed, Ordering::Release);
 }
 
+#[cfg(feature = "selftest")]
 /// Last user-mode exception recorded while the observer was armed:
 /// `(code, pc, info0, info1)`.
 pub fn observed_exception() -> (u32, u64, u64, u64) {
@@ -621,6 +623,7 @@ pub unsafe extern "C" fn NtRaiseException(
 /// `process::create_minimal` kernel self-tests that have no mapped `ntdll.dll`.
 static TEST_CALLBACK_DISPATCHER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "selftest")]
 /// Set or clear the fallback callback dispatcher VA for minimal self-test processes.
 pub fn set_test_callback_dispatcher(va: u64) {
     TEST_CALLBACK_DISPATCHER.store(va, Ordering::Release);
@@ -968,6 +971,10 @@ pub fn syscall_dispatch(frame: &mut Frame) {
 
     if !thread::take_force_iret() {
         frame.x[0] = ret_x0;
+    }
+    // SAFETY: `me` is the live current `Thread`.
+    if unsafe { thread::is_terminating(me) } {
+        thread::exit();
     }
     if crate::ke::apc::user_pending(me) {
         let _ = deliver_user_apc(frame);

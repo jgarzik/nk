@@ -38,6 +38,8 @@ class Log:
                 self.fatal.append((n, line))
             if line.startswith("NK-VERIFY "):
                 self.verify.append(line)
+            elif "NK-VERIFY" in line:
+                self.malformed.append(line)
             if m := TEST.match(line):
                 self.tests.append((m[1], m[2], m[3] or ""))
             elif m := PLAN.match(line):
@@ -46,7 +48,12 @@ class Log:
                 self.completes.append(tuple(int(x) for x in m.groups()))
             elif m := ARMED.match(line):
                 self.armed.append((n, m[1]))
-            elif "NK-TEST" in line or "NK-NEG-ARMED" in line:
+            elif (
+                "NK-TEST" in line
+                or "NK-NEG-ARMED" in line
+                or ("NK-CLOCK-MARK" in line and not line.startswith("NK-CLOCK-MARK"))
+                or ("NK-OS-BOOT" in line and not line.startswith("NK-OS-BOOT "))
+            ):
                 # Torn or interleaved output: two lines run together, or a
                 # line cut short. Never ignore it.
                 self.malformed.append(line)
@@ -203,14 +210,15 @@ def _os_boot_problems(log, timed_out):
     return problems
 
 
-def judge(text, expect="ok", *, golden=None, degraded=False, match=None,
-          then=None, must_fail=(), timed_out=0, marks=None):
+def judge(text, expect="ok", *, golden=None, degraded=False, allow_skip=False,
+          match=None, then=None, must_fail=(), timed_out=0, marks=None):
     """Return the list of problems; an empty list means the boot passed.
 
     text       the serial log
     expect     "ok", "bugcheck", "fail" or "os-boot"
     golden     {name: "ok"|"skip"} to compare against, or None
     degraded   driver fixtures are missing: ok may become skip
+    allow_skip non-golden expect="ok" scenario is allowed to skip (e.g. WinVM)
     match      regular expression the bugcheck line must contain
     then       regular expression a line after the bugcheck line must
                contain: what a bugcheck callback printed
@@ -229,6 +237,18 @@ def judge(text, expect="ok", *, golden=None, degraded=False, match=None,
     # did not reach would only bury that.
     if golden is not None and len(log.completes) == 1:
         problems += _golden_problems(log, golden, degraded)
+    elif (
+        expect == "ok"
+        and len(log.completes) == 1
+        and log.completes[0][2] > 0
+        and not degraded
+        and not allow_skip
+    ):
+        skipped = [f"{n} ({d})".rstrip(" ()") for n, v, d in log.tests if v == "SKIP"]
+        problems.append(
+            f"unexpected skip in non-golden ok scenario ({log.completes[0][2]} skipped): "
+            + ", ".join(skipped)
+        )
     if expect == "ok":
         return problems
 

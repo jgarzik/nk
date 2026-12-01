@@ -581,7 +581,9 @@ unsafe extern "C" {
     fn nk_context_switch(save: *mut u64, load: u64);
     fn nk_thread_start();
     fn nk_call_on_stack(top: u64, call: extern "C" fn(usize), argument: usize);
+    #[cfg(feature = "selftest")]
     fn nk_callee_saved_check(seed: u64, call: extern "C" fn()) -> u32;
+    #[cfg(feature = "selftest")]
     fn nk_all_registers_check(seed: u64, looks: u64) -> u32;
 }
 
@@ -639,10 +641,12 @@ pub unsafe fn call_on_stack(top: u64, call: extern "C" fn(usize), argument: usiz
 /// Called with interrupts disabled; returns with them enabled.
 pub fn wait_for_interrupt() {
     // SAFETY: `sti` takes effect after the next instruction, so an
-    // interrupt cannot arrive between enabling and halting.
-    unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+    // interrupt cannot arrive between enabling and halting. Not `nomem`:
+    // prevents reordering state checks past the halt boundary.
+    unsafe { core::arch::asm!("sti", "hlt", options(nostack)) };
 }
 
+#[cfg(feature = "selftest")]
 /// Fill every register a call preserves, the vector ones included, with
 /// values made from `seed`; call `call`; report whether all of them came
 /// back unchanged. For the test that switches threads inside `call`.
@@ -651,6 +655,7 @@ pub fn callee_saved_survive(seed: u64, call: extern "C" fn()) -> bool {
     unsafe { nk_callee_saved_check(seed, call) == 1 }
 }
 
+#[cfg(feature = "selftest")]
 /// Fill every general and vector register with values made from `seed`
 /// and look at them `looks` times, calling nothing. Whether none
 /// changed. For the test that is interrupted and switched away from

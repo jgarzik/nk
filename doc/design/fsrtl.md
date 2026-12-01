@@ -27,7 +27,7 @@ flowchart LR
     DEF --> DONE
 ```
 
-`FsRtlRegisterFltMgrCalls` plugs `fltmgr.sys` (and minifilters like `wimmount.sys`) into this path so filters intercept create, section sync, flush, and modified-write operations cleanly.
+`FsRtlRegisterFltMgrCalls` plugs `fltmgr.sys` (and minifilters like `wimmount.sys`) into this path so filters intercept create, section sync, flush, and modified-write operations cleanly. Acquire/release dispatch targets `IoGetRelatedDeviceObject(file)` (the top of the attached filter stack) and wraps driver callbacks in `Guard::Undo` so an SEH exception inside a callback always leaves the critical region before unwinding.
 
 ### Cancel-Safe Pending IRP Ownership (Oplocks, Byte-Range Locks & Directory Notify)
 

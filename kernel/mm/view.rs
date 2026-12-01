@@ -42,16 +42,15 @@ use nk_ntabi::mm::{
     SECTION_IMAGE_INFORMATION, SECTION_IMAGE_INFORMATION_CLASS, SECTION_MAP_EXECUTE,
     SECTION_MAP_READ, SECTION_MAP_WRITE, SECTION_QUERY, VIEW_SHARE, VIEW_UNMAP,
 };
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{
+    OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES,
+};
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 use nk_pe::{DIR_BASERELOC, MACHINE_NATIVE, Pe, SCN_MEM_EXECUTE, SCN_MEM_READ, SCN_MEM_WRITE};
 
 const PAGE_MASK: u64 = PAGE_SIZE as u64 - 1;
 const PROCESS_VM_OPERATION: u32 = 0x0008;
-const OBJ_INHERIT: u32 = 0x2;
-const OBJ_PERMANENT: u32 = 0x10;
-const OBJ_OPENIF: u32 = 0x80;
 const SUBSECTION_BYTES: u64 = (SUBSECTION_PAGES * PAGE_SIZE) as u64;
 
 /// Backing storage for an anonymous pagefile-backed section.
@@ -69,7 +68,7 @@ pub(super) struct PagefileBacking {
 
 impl Drop for PagefileBacking {
     fn drop(&mut self) {
-        let mut frames = self.frames.lock();
+        let frames = self.frames.get_mut();
         for &pa in frames.values() {
             if pa != 0 {
                 free_frames(pa, 1);
@@ -100,6 +99,142 @@ struct ImagePageDesc {
     mm_prot: u8,
 }
 
+/// Source bytes for a `SEC_IMAGE` section: either an in-memory buffer (boot
+/// modules / self-test fixtures) or on-demand paging I/O from a live
+/// `FILE_OBJECT`.
+enum ImageSource {
+    Memory(Vec<u8>),
+    File {
+        /// Owns one `FILE_OBJECT` reference for on-demand paging reads.
+        file: object::ObRef,
+        file_size: u64,
+    },
+}
+
+// SAFETY: `ImageSource::File` holds an owned `ObRef` to a kernel `FILE_OBJECT`
+// whose paging reads (`io::paging::page_read`) are safe from any thread.
+unsafe impl Send for ImageSource {}
+// SAFETY: as above; `ImageSource` is read-only after creation.
+unsafe impl Sync for ImageSource {}
+
+/// Issue a synchronous 4 KiB-aligned paging read of `[offset, offset + dst.len())`
+/// from `file_obj` into `dst` without buffering the whole image in pool.
+///
+/// # Safety
+/// `file_obj` is a live `FILE_OBJECT` at `PASSIVE_LEVEL`.
+unsafe fn paging_read_file_range(
+    file_obj: *mut FILE_OBJECT,
+    offset: u64,
+    dst: &mut [u8],
+) -> Result<(), NTSTATUS> {
+    use nk_ntabi::io::{MDL, MDL_IO_PAGE_READ, MDL_PAGES_LOCKED};
+    use nk_ntabi::ke::KEVENT;
+
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let Some(scratch_pa) = alloc_frames(1) else {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    #[repr(C)]
+    struct SinglePageMdl {
+        mdl: MDL,
+        page: u64,
+    }
+    let mut done = 0usize;
+    let res = (|| -> Result<(), NTSTATUS> {
+        while done < dst.len() {
+            let cur_off = offset + done as u64;
+            let page_off = cur_off & !(PAGE_SIZE as u64 - 1);
+            let in_page = (cur_off - page_off) as usize;
+            let chunk = (dst.len() - done).min(PAGE_SIZE - in_page);
+
+            // SAFETY: fresh frame in the direct map.
+            unsafe { core::ptr::write_bytes(phys_to_virt(scratch_pa), 0, PAGE_SIZE) };
+            // SAFETY: POD kernel structs initialized immediately below.
+            let mut io_event: KEVENT = unsafe { core::mem::zeroed() };
+            // SAFETY: fresh local event.
+            unsafe { crate::ke::wait::KeInitializeEvent(&raw mut io_event, 0, 0) };
+            let mut iosb = IO_STATUS_BLOCK {
+                Status: 0,
+                Information: 0,
+            };
+            // SAFETY: POD struct initialized immediately below.
+            let mut sp: SinglePageMdl = unsafe { core::mem::zeroed() };
+            sp.mdl.Size = size_of::<SinglePageMdl>() as i16;
+            sp.mdl.MdlFlags = MDL_PAGES_LOCKED | MDL_IO_PAGE_READ;
+            sp.mdl.StartVa = phys_to_virt(scratch_pa).cast();
+            sp.mdl.ByteCount = PAGE_SIZE as u32;
+            sp.page = scratch_pa / PAGE_SIZE as u64;
+
+            // SAFETY: `file_obj` is live, `sp.mdl` describes `scratch_pa`, and
+            // `io_event`/`iosb` live until completion.
+            let status = unsafe {
+                let sent = crate::io::paging::page_read(
+                    file_obj,
+                    &raw mut sp.mdl,
+                    page_off as i64,
+                    &raw mut io_event,
+                    &raw mut iosb,
+                );
+                if sent == STATUS_PENDING {
+                    crate::ke::wait::KeWaitForSingleObject(
+                        (&raw mut io_event).cast(),
+                        0,
+                        0,
+                        0,
+                        core::ptr::null(),
+                    );
+                }
+                fault::unmap_system(&raw mut sp.mdl);
+                iosb.Status
+            };
+            if nt_error(status) && status != STATUS_END_OF_FILE {
+                return Err(status);
+            }
+            let valid_bytes = if status == STATUS_END_OF_FILE {
+                0
+            } else {
+                iosb.Information.min(PAGE_SIZE)
+            };
+            // SAFETY: `scratch_pa` is a live 4 KiB frame in the direct map.
+            let src = unsafe { core::slice::from_raw_parts(phys_to_virt(scratch_pa), PAGE_SIZE) };
+            for i in 0..chunk {
+                let idx = in_page + i;
+                dst[done + i] = if idx < valid_bytes { src[idx] } else { 0 };
+            }
+            done += chunk;
+        }
+        Ok(())
+    })();
+    free_frames(scratch_pa, 1);
+    res
+}
+
+impl ImageSource {
+    fn read_at(&self, file_off: u64, dst: &mut [u8]) -> Result<(), NTSTATUS> {
+        dst.fill(0);
+        match self {
+            Self::Memory(data) => {
+                let start = file_off as usize;
+                if start < data.len() {
+                    let avail = (data.len() - start).min(dst.len());
+                    dst[..avail].copy_from_slice(&data[start..start + avail]);
+                }
+                Ok(())
+            }
+            Self::File { file, file_size } => {
+                if file_off >= *file_size {
+                    return Ok(());
+                }
+                let avail = ((*file_size - file_off) as usize).min(dst.len());
+                // SAFETY: `file` holds a live `FILE_OBJECT` reference.
+                unsafe { paging_read_file_range(file.body().cast(), file_off, &mut dst[..avail]) }
+            }
+        }
+    }
+}
+
 /// Backing storage for a `SEC_IMAGE` PE32+ section.
 pub(super) struct ImageBacking {
     info: SECTION_IMAGE_INFORMATION,
@@ -107,8 +242,9 @@ pub(super) struct ImageBacking {
     image_size: u64,
     alloc_attrs: u32,
     file_name: Vec<u16>,
-    /// Raw PE file bytes (used for on-demand page fill and cross-page relocs).
-    file_data: Vec<u8>,
+    /// Source of raw PE bytes (on-demand paging I/O from `FILE_OBJECT` for file
+    /// sections, or in-memory buffer for boot/fixture images).
+    source: ImageSource,
     /// `.reloc` directory bytes (copied out of laid-out image range or raw section).
     relocs: Vec<u8>,
     /// Per-page descriptors (`image_size / PAGE_SIZE` entries).
@@ -119,49 +255,79 @@ pub(super) struct ImageBacking {
 
 impl ImageBacking {
     /// Materialize prototype page `idx` into `proto_frames` on demand (used by
-    /// `MmPrefetchPages` on image sections).
+    /// `MmPrefetchPages` on image sections), performing paging I/O outside
+    /// `proto_frames.lock()`.
     pub(super) fn prefetch_page(&self, idx: usize) {
+        let _ = self.get_or_load_proto_frame(idx);
+    }
+
+    /// Return the shared prototype frame for image page `idx`, paging it in
+    /// outside `proto_frames.lock()` on first access.
+    fn get_or_load_proto_frame(&self, idx: usize) -> Result<u64, NTSTATUS> {
         if idx >= self.pages.len() {
-            return;
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        {
+            let protos = self.proto_frames.read();
+            if let Some(&pa) = protos.get(idx)
+                && pa != 0
+            {
+                return Ok(pa);
+            }
+        }
+        let Some(pa) = alloc_frames(1) else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        };
+        // SAFETY: fresh 4 KiB frame in the direct map.
+        let page_buf = unsafe { &mut *phys_to_virt(pa).cast::<[u8; PAGE_SIZE]>() };
+        if let Err(st) = self.fill_page(idx, page_buf) {
+            free_frames(pa, 1);
+            return Err(st);
         }
         let mut protos = self.proto_frames.lock();
-        if let Some(slot) = protos.get_mut(idx)
-            && *slot == 0
-            && let Some(pa) = alloc_frames(1)
-        {
-            // SAFETY: fresh 4 KiB frame in the direct map.
-            let page_buf = unsafe { &mut *phys_to_virt(pa).cast::<[u8; PAGE_SIZE]>() };
-            self.fill_page(idx, page_buf);
+        let Some(slot) = protos.get_mut(idx) else {
+            drop(protos);
+            free_frames(pa, 1);
+            return Err(STATUS_ACCESS_VIOLATION);
+        };
+        if *slot == 0 {
             *slot = pa;
+            Ok(pa)
+        } else {
+            let existing = *slot;
+            drop(protos);
+            free_frames(pa, 1);
+            Ok(existing)
         }
     }
+
     /// Fill `dst` (4096 bytes) with the un-relocated contents of image page `idx`.
-    fn fill_page(&self, idx: usize, dst: &mut [u8; PAGE_SIZE]) {
+    fn fill_page(&self, idx: usize, dst: &mut [u8; PAGE_SIZE]) -> Result<(), NTSTATUS> {
         dst.fill(0);
         if let Some(desc) = self.pages.get(idx)
             && desc.copy_len > 0
         {
-            let start = desc.file_off as usize;
-            let len = usize::from(desc.copy_len);
-            if let Some(src) = self.file_data.get(start..start + len) {
-                dst[..len].copy_from_slice(src);
-            }
+            let len = usize::from(desc.copy_len).min(PAGE_SIZE);
+            self.source
+                .read_at(u64::from(desc.file_off), &mut dst[..len])?;
         }
+        Ok(())
     }
 
     /// Read un-relocated image bytes at arbitrary `rva` (used for cross-page relocs).
     fn read_unrelocated(&self, rva: u32, out: &mut [u8]) -> bool {
-        read_unrelocated_raw(&self.pages, &self.file_data, rva, out)
+        read_unrelocated_source(&self.pages, &self.source, rva, out).is_ok()
     }
 }
 
-/// Read un-relocated image bytes at arbitrary `rva` from raw page descriptors and file bytes.
-fn read_unrelocated_raw(
+/// Read un-relocated image bytes at arbitrary `rva` from raw page descriptors
+/// and an [`ImageSource`].
+fn read_unrelocated_source(
     pages: &[ImagePageDesc],
-    file_data: &[u8],
+    source: &ImageSource,
     rva: u32,
     out: &mut [u8],
-) -> bool {
+) -> Result<(), NTSTATUS> {
     let mut rem = out.len();
     let mut cur_rva = rva as usize;
     let mut dst_off = 0usize;
@@ -170,25 +336,27 @@ fn read_unrelocated_raw(
         let off = cur_rva % PAGE_SIZE;
         let chunk = rem.min(PAGE_SIZE - off);
         let Some(desc) = pages.get(pg) else {
-            return false;
+            return Err(STATUS_INVALID_IMAGE_FORMAT);
         };
         let copy_len = usize::from(desc.copy_len);
-        for i in 0..chunk {
-            let p_off = off + i;
-            out[dst_off + i] = if p_off < copy_len {
-                file_data
-                    .get(desc.file_off as usize + p_off)
-                    .copied()
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+        let slice = &mut out[dst_off..dst_off + chunk];
+        if off >= copy_len {
+            slice.fill(0);
+        } else {
+            let from_file = chunk.min(copy_len - off);
+            source.read_at(
+                u64::from(desc.file_off) + off as u64,
+                &mut slice[..from_file],
+            )?;
+            if from_file < chunk {
+                slice[from_file..].fill(0);
+            }
         }
         rem -= chunk;
         cur_rva += chunk;
         dst_off += chunk;
     }
-    true
+    Ok(())
 }
 
 impl Drop for ImageBacking {
@@ -260,13 +428,16 @@ fn pe_chars_to_mm_prot(chars: u32, no_exec: bool) -> u8 {
     }
 }
 
-/// Parse PE32+ image bytes into an [`ImageBacking`].
-fn parse_image_backing(
+/// Parse PE32+ headers + section table into an [`ImageBacking`] backed by `source`.
+fn parse_image_backing_from_source(
     name: &[u16],
-    file_data: Vec<u8>,
+    header_bytes: &[u8],
+    file_size: u64,
+    source: ImageSource,
     alloc_attrs: u32,
 ) -> Result<Arc<ImageBacking>, NTSTATUS> {
-    let pe = Pe::parse(&file_data).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?;
+    let pe =
+        Pe::parse_header_view(header_bytes, file_size).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?;
     pe.check_machine(MACHINE_NATIVE)
         .map_err(|_| STATUS_IMAGE_MACHINE_TYPE_MISMATCH)?;
     let h = pe.headers();
@@ -287,7 +458,7 @@ fn parse_image_backing(
     ];
 
     // Headers occupy `[0, size_of_headers)` as read-only.
-    let hdr_bytes = (h.size_of_headers as usize).min(file_data.len());
+    let hdr_bytes = (u64::from(h.size_of_headers).min(file_size)) as usize;
     let hdr_pages = hdr_bytes.div_ceil(PAGE_SIZE).min(npages);
     for (p, desc) in pages.iter_mut().enumerate().take(hdr_pages) {
         let off = p * PAGE_SIZE;
@@ -326,28 +497,60 @@ fn parse_image_backing(
         }
     }
 
-    // Copy out `.reloc` directory bytes if present.
+    // Copy out `.reloc` directory bytes if present and within `image_size`.
     let reloc_dir = h.dir(DIR_BASERELOC);
     let mut relocs = Vec::new();
     if reloc_dir.rva != 0 && reloc_dir.size != 0 {
-        let mut buf = vec![0u8; reloc_dir.size as usize];
-        if read_unrelocated_raw(&pages, &file_data, reloc_dir.rva, &mut buf) {
+        let reloc_end = u64::from(reloc_dir.rva).checked_add(u64::from(reloc_dir.size));
+        if reloc_end.is_none_or(|end| end > image_size) {
+            return Err(STATUS_INVALID_IMAGE_FORMAT);
+        }
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(reloc_dir.size as usize).is_err() {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        buf.resize(reloc_dir.size as usize, 0);
+        if read_unrelocated_source(&pages, &source, reloc_dir.rva, &mut buf).is_ok() {
             relocs = buf;
         }
     }
 
-    let info = build_image_info(&h, file_data.len() as u32);
+    let mut proto_vec = Vec::new();
+    if proto_vec.try_reserve_exact(npages).is_err() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    proto_vec.resize(npages, 0u64);
+
+    let info = build_image_info(&h, file_size.min(u64::from(u32::MAX)) as u32);
     Ok(Arc::new(ImageBacking {
         info,
         preferred_base: h.image_base,
         image_size,
         alloc_attrs,
         file_name: name.to_vec(),
-        file_data,
+        source,
         relocs,
         pages,
-        proto_frames: PushLock::new(vec![0u64; npages]),
+        proto_frames: PushLock::new(proto_vec),
     }))
+}
+
+/// Parse PE32+ image bytes into an in-memory [`ImageBacking`].
+fn parse_image_backing(
+    name: &[u16],
+    file_data: Vec<u8>,
+    alloc_attrs: u32,
+) -> Result<Arc<ImageBacking>, NTSTATUS> {
+    let file_size = file_data.len() as u64;
+    let hdr_len = file_data.len().min(64 * 1024);
+    let hdr_copy = file_data[..hdr_len].to_vec();
+    parse_image_backing_from_source(
+        name,
+        &hdr_copy,
+        file_size,
+        ImageSource::Memory(file_data),
+        alloc_attrs,
+    )
 }
 
 fn build_image_info(h: &nk_pe::Headers, file_size: u32) -> SECTION_IMAGE_INFORMATION {
@@ -554,37 +757,33 @@ fn io_err_status(e: file::IoError) -> NTSTATUS {
     }
 }
 
-/// Read the entire contents of an open file handle (`FileHandle`) via `io::file`.
-/// Read an entire file directly from a live `FILE_OBJECT` into a `Vec<u8>`.
+/// Read only the PE header prefix of `file_obj` via paging I/O so file-backed
+/// `SEC_IMAGE` sections do not copy the entire binary into kernel pool.
 ///
 /// # Safety
-/// `file_obj` is a live `FILE_OBJECT`.
-unsafe fn read_entire_file_object(file_obj: *mut FILE_OBJECT) -> Result<Vec<u8>, NTSTATUS> {
-    let mut std_info = [0u8; 24];
+/// `file_obj` is a live `FILE_OBJECT` at `PASSIVE_LEVEL`.
+unsafe fn read_image_headers_object(
+    file_obj: *mut FILE_OBJECT,
+) -> Result<(Vec<u8>, u64), NTSTATUS> {
     // SAFETY: per the contract.
-    unsafe { file::query_information_object(file_obj, 5, &mut std_info) }.map_err(io_err_status)?;
-    let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
-    if eof <= 0 || eof > 64 * 1024 * 1024 {
+    let file_size = unsafe { query_file_size_object(file_obj) }?;
+    if file_size == 0 || file_size > 256 * 1024 * 1024 {
         return Err(STATUS_INVALID_IMAGE_FORMAT);
     }
-    let total = eof as usize;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(total)
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-    buf.resize(total, 0);
-    let mut off = 0usize;
-    while off < total {
-        let chunk = (total - off).min(64 * 1024);
-        // SAFETY: per the contract.
-        let res = unsafe { file::read_object_at(file_obj, off as i64, &mut buf[off..off + chunk]) }
-            .map_err(io_err_status)?;
-        if res.information == 0 {
-            break;
+    let init_len = (file_size as usize).min(PAGE_SIZE);
+    let mut hdr_buf = vec![0u8; init_len];
+    // SAFETY: per the contract.
+    unsafe { paging_read_file_range(file_obj, 0, &mut hdr_buf) }?;
+    if let Ok(h) = nk_pe::image_headers(&hdr_buf) {
+        let want = (u64::from(h.size_of_headers).min(file_size) as usize).min(64 * 1024);
+        if want > hdr_buf.len() {
+            let old_len = hdr_buf.len();
+            hdr_buf.resize(want, 0);
+            // SAFETY: per the contract.
+            unsafe { paging_read_file_range(file_obj, old_len as u64, &mut hdr_buf[old_len..]) }?;
         }
-        off += res.information;
     }
-    buf.truncate(off);
-    Ok(buf)
+    Ok((hdr_buf, file_size))
 }
 
 /// Read a file's `EndOfFile` size directly from a live `FILE_OBJECT`.
@@ -631,9 +830,21 @@ unsafe fn create_file_section_from_object(
                 )
             };
         }
-        // SAFETY: per the contract.
-        let bytes = unsafe { read_entire_file_object(file_obj) }?;
-        let parsed = parse_image_backing(&fname, bytes, allocation_attributes)?;
+        // SAFETY: per the contract; read only the PE headers via paging I/O and
+        // back subsequent page faults directly from `file_obj`.
+        let (hdr_buf, file_size) = unsafe { read_image_headers_object(file_obj) }?;
+        // SAFETY: `file_obj` is a live `FILE_OBJECT`.
+        let file_ref = unsafe { object::ObRef::new(file_obj.cast()) };
+        let parsed = parse_image_backing_from_source(
+            &fname,
+            &hdr_buf,
+            file_size,
+            ImageSource::File {
+                file: file_ref,
+                file_size,
+            },
+            allocation_attributes,
+        )?;
         // SAFETY: per the contract; acquire for section sync around attachment.
         let has_dev = unsafe { !(*file_obj).DeviceObject.is_null() };
         if has_dev {
@@ -985,6 +1196,20 @@ pub unsafe fn map_view_in_space(
     // SAFETY: `section_body` is a live `SECTION_TYPE` object.
     unsafe { object::reference(section_body) };
 
+    // Increment `ControlArea` / `ImageControlArea` view counts BEFORE inserting
+    // the VAD into `inner.vads` so a concurrent `MmPurgeSection` cannot observe
+    // a published user view while `user_refs == 0`.
+    // SAFETY: `section_body` is kept alive by the reference taken above.
+    let ca = unsafe { section::section_ca(section_body) };
+    if !ca.is_null() {
+        adjust_data_view_counts(ca, section_offset, view_size, share_write, true);
+    }
+    // SAFETY: `section_body` is kept alive by the reference taken above.
+    let ica = unsafe { section::section_ica(section_body) };
+    if !ica.is_null() {
+        section::adjust_image_view_counts(ica, true);
+    }
+
     let vad = Vad {
         start: base,
         end,
@@ -1008,22 +1233,18 @@ pub unsafe fn map_view_in_space(
             let _ = space.clear_pte(undo);
             undo += PAGE_SIZE as u64;
         }
+        drop(inner);
+        if !ca.is_null() {
+            adjust_data_view_counts(ca, section_offset, view_size, share_write, false);
+        }
+        if !ica.is_null() {
+            section::adjust_image_view_counts(ica, false);
+        }
         // SAFETY: dropping the reference we just took.
         unsafe { object::dereference(section_body) };
         return Err(STATUS_CONFLICTING_ADDRESSES);
     }
     drop(inner);
-
-    // SAFETY: `section_body` is kept alive by the VAD's reference.
-    let ca = unsafe { section::section_ca(section_body) };
-    if !ca.is_null() {
-        adjust_data_view_counts(ca, section_offset, view_size, share_write, true);
-    }
-    // SAFETY: `section_body` is kept alive by the VAD's reference.
-    let ica = unsafe { section::section_ica(section_body) };
-    if !ica.is_null() {
-        section::adjust_image_view_counts(ica, true);
-    }
 
     Ok((base, view_size, status))
 }
@@ -1675,7 +1896,10 @@ pub fn fault_mapped_page(
                 };
                 // SAFETY: `pa` is our fresh 4 KiB frame in the direct map.
                 let page_buf = unsafe { &mut *phys_to_virt(pa).cast::<[u8; PAGE_SIZE]>() };
-                img.fill_page(idx, page_buf);
+                if let Err(st) = img.fill_page(idx, page_buf) {
+                    free_frames(pa, 1);
+                    return UserFault::InPageError(st);
+                }
                 let page_rva = (idx * PAGE_SIZE) as u32;
                 if apply_page_relocs(&img.relocs, page_rva, delta, page_buf, |rva, dst| {
                     img.read_unrelocated(rva, dst)
@@ -1693,21 +1917,9 @@ pub fn fault_mapped_page(
                 (pa, true, eff)
             } else {
                 // Preferred base: share prototype frames across processes!
-                let proto_pa = {
-                    let mut protos = img.proto_frames.lock();
-                    let Some(slot) = protos.get_mut(idx) else {
-                        return UserFault::AccessViolation;
-                    };
-                    if *slot == 0 {
-                        let Some(pa) = alloc_frames(1) else {
-                            return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES);
-                        };
-                        // SAFETY: fresh frame in the direct map.
-                        let page_buf = unsafe { &mut *phys_to_virt(pa).cast::<[u8; PAGE_SIZE]>() };
-                        img.fill_page(idx, page_buf);
-                        *slot = pa;
-                    }
-                    *slot
+                let proto_pa = match img.get_or_load_proto_frame(idx) {
+                    Ok(pa) => pa,
+                    Err(st) => return UserFault::InPageError(st),
                 };
                 if access == Access::Write && mm_is_cow(mm_prot) {
                     let Some(priv_pa) = alloc_frames(1) else {
@@ -1733,6 +1945,11 @@ pub fn fault_mapped_page(
                 }
                 return UserFault::AccessViolation;
             };
+            if hw_prot.exec {
+                // Ensure freshly loaded/relocated image code pages are visible
+                // to the instruction cache on weakly-ordered architectures (arm64).
+                arch::sync_icache(phys_to_virt(install_pa), PAGE_SIZE);
+            }
             let inner = space.lock();
             if !vad_still_prototype(space, &inner, vad, page) {
                 if owned_priv {
@@ -1941,7 +2158,6 @@ pub unsafe extern "C" fn NtCreateSection(
         || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
     let is_partition_owner = (allocation_attributes & SEC_PARTITION_OWNER_HANDLE) != 0;
 
-    const OBJ_FORCE_ACCESS_CHECK: u32 = 0x400;
     let (root, name, attrs, sd_ptr) = match oa {
         Some(oa) => (
             oa.root,
@@ -2642,9 +2858,14 @@ pub unsafe extern "C" fn NtFlushVirtualMemory(
                     va += PAGE_SIZE as u64;
                 }
                 arch::flush_tlb_range(start, ((end - start) / PAGE_SIZE as u64) as usize);
+                // Hold an object reference on the section across the flush so a
+                // concurrent `NtUnmapViewOfSection` cannot tear down `ca`/`sop`
+                // while `flush_section` runs outside `space.lock()`.
+                // SAFETY: `sec_body` is live while `vad` exists under `space.lock()`.
+                unsafe { object::reference(sec_body) };
                 // SAFETY: `ca` is live while `sec_body` is referenced.
                 let sop = unsafe { (*ca).sop };
-                (sop, offset + (start - vad.start))
+                (sec_body, sop, offset + (start - vad.start))
             })
         } else {
             None
@@ -2652,12 +2873,32 @@ pub unsafe extern "C" fn NtFlushVirtualMemory(
         (start, end - start, ca_info)
     };
 
-    let iosb = if let Some((sop, file_off)) = ca_and_off {
-        super::flush::flush_section(
-            sop,
-            Some((file_off, flush_len as u32)),
-            Some(crate::fsrtl::acquire::CC_FLUSH),
-        )
+    let iosb = if let Some((sec_body, sop, file_off)) = ca_and_off {
+        // Chunk lengths > 16 MiB so `flush_section`'s `u32` byte-length
+        // parameter never truncates large views.
+        const FLUSH_CHUNK: u64 = 16 * 1024 * 1024;
+        let mut done = 0u64;
+        let mut last = IO_STATUS_BLOCK {
+            Status: STATUS_SUCCESS,
+            Information: 0,
+        };
+        while done < flush_len {
+            let part = (flush_len - done).min(FLUSH_CHUNK) as u32;
+            let chunk_iosb = super::flush::flush_section(
+                sop,
+                Some((file_off + done, part)),
+                Some(crate::fsrtl::acquire::CC_FLUSH),
+            );
+            last.Information = last.Information.saturating_add(chunk_iosb.Information);
+            if nt_error(chunk_iosb.Status) {
+                last.Status = chunk_iosb.Status;
+                break;
+            }
+            done += u64::from(part);
+        }
+        // SAFETY: balances `object::reference(sec_body)` taken under `space.lock()`.
+        unsafe { object::dereference(sec_body) };
+        last
     } else {
         IO_STATUS_BLOCK {
             Status: STATUS_SUCCESS,
@@ -2764,6 +3005,12 @@ pub fn init_physical_memory_section() {
         return;
     };
     let body = sec_ref.body();
+    // Restrict `\Device\PhysicalMemory` to `LOCAL_SYSTEM` only (matches
+    // Windows' default kernel-only SD; denies unprivileged Ring 3 opens).
+    if let Ok(sd) = nk_se::sddl::parse("O:SYG:SYD:P(A;;0x000F001F;;;SY)") {
+        // SAFETY: `sec_ref` holds a live reference to `body`.
+        let _ = unsafe { ob::security::set(body, &sd) };
+    }
     // SAFETY: `sec_ref` was created with leaf name `PhysicalMemory`; we keep a
     // permanent reference alive for the lifetime of the kernel.
     if unsafe { crate::ob::insert(&full, body) } == STATUS_SUCCESS {

@@ -4,8 +4,13 @@
 
 #![allow(non_snake_case)]
 
+use crate::ex::rundown;
+use crate::ke::seh::{self, Guard};
 use crate::ke::spinlock::{Rank, SpinLock};
+use alloc::sync::Arc;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use nk_ntabi::ex::EX_RUNDOWN_REF;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::status::*;
 use nk_ntabi::user::{IMAGE_INFO, PS_CREATE_NOTIFY_INFO};
@@ -24,46 +29,105 @@ struct Entry {
     flags: u32,
 }
 
+/// One registered notify routine protected by an `EX_RUNDOWN_REF` so
+/// unregistration waits for every in-flight callback to finish before the
+/// caller's driver can unload.
+struct NotifySlot<T: Copy + PartialEq> {
+    item: T,
+    rundown: UnsafeCell<EX_RUNDOWN_REF>,
+}
+
+// SAFETY: `rundown` uses atomic operations internally; `item` is immutable.
+unsafe impl<T: Copy + PartialEq + Send> Send for NotifySlot<T> {}
+// SAFETY: as above.
+unsafe impl<T: Copy + PartialEq + Sync> Sync for NotifySlot<T> {}
+
+impl<T: Copy + PartialEq> NotifySlot<T> {
+    fn new(item: T) -> Arc<Self> {
+        let slot = Arc::new(Self {
+            item,
+            rundown: UnsafeCell::new(0),
+        });
+        // SAFETY: freshly initialized rundown reference.
+        unsafe { rundown::ExInitializeRundownProtection(slot.rundown.get()) };
+        slot
+    }
+
+    fn acquire(&self) -> bool {
+        // SAFETY: `self.rundown` is initialized for the lifetime of `NotifySlot`.
+        unsafe { rundown::ExAcquireRundownProtection(self.rundown.get()) != 0 }
+    }
+
+    fn release(&self) {
+        // SAFETY: balances a successful `acquire()`.
+        unsafe { rundown::ExReleaseRundownProtection(self.rundown.get()) };
+    }
+
+    fn wait_for_release(&self) {
+        // SAFETY: `self.rundown` is initialized and detached from `TABLES`.
+        unsafe { rundown::ExWaitForRundownProtectionRelease(self.rundown.get()) };
+    }
+}
+
+/// SEH `Guard::Undo` cleanup that releases a notify slot's rundown reference
+/// and drops its `Arc` if a driver callback unwinds via an exception.
+///
+/// # Safety
+/// `ctx` came from `Arc::into_raw` on a `NotifySlot<T>` with an acquired
+/// rundown reference.
+unsafe fn release_slot_unwind<T: Copy + PartialEq>(ctx: *mut c_void) {
+    // SAFETY: per the contract.
+    let slot = unsafe { Arc::from_raw(ctx.cast::<NotifySlot<T>>()) };
+    slot.release();
+    drop(slot);
+}
+
 struct NotifyTables {
-    process: [Option<Entry>; SLOTS],
-    thread: [Option<usize>; SLOTS],
-    image: [Option<usize>; SLOTS],
+    process: [Option<Arc<NotifySlot<Entry>>>; SLOTS],
+    thread: [Option<Arc<NotifySlot<usize>>>; SLOTS],
+    image: [Option<Arc<NotifySlot<usize>>>; SLOTS],
 }
 
 static TABLES: SpinLock<NotifyTables> = SpinLock::new(
     Rank::ProcessNotify,
     NotifyTables {
-        process: [None; SLOTS],
-        thread: [None; SLOTS],
-        image: [None; SLOTS],
+        process: [const { None }; SLOTS],
+        thread: [const { None }; SLOTS],
+        image: [const { None }; SLOTS],
     },
 );
 
 /// `MmVerifyCallbackFunctionCheckFlags`: whether `routine` is code of a
 /// loaded image, and, for an `Ex` registration, one linked with `/INTEGRITYCHECK`.
 fn verify(routine: usize, flags: u32) -> bool {
-    let Some(module) = crate::ldr::module_containing(routine as u64) else {
-        return false;
-    };
-    if flags & EX == 0 {
-        return true;
-    }
-    // SAFETY: the image is loaded for as long as its routine is being registered.
-    let image = unsafe { crate::ldr::view(&module) };
-    nk_pe::image_headers(image)
-        .is_ok_and(|h| h.dll_characteristics & nk_pe::DLLCHARACTERISTICS_FORCE_INTEGRITY != 0)
+    crate::ldr::with_module_view(routine as u64, |_module, image| {
+        if flags & EX == 0 {
+            return true;
+        }
+        nk_pe::image_headers(image)
+            .is_ok_and(|h| h.dll_characteristics & nk_pe::DLLCHARACTERISTICS_FORCE_INTEGRITY != 0)
+    })
+    .unwrap_or(false)
 }
 
 fn set_process(routine: usize, flags: u32) -> NTSTATUS {
     if flags & REMOVE != 0 {
-        let wanted = Some(Entry {
+        let wanted = Entry {
             routine,
             flags: flags & !REMOVE,
-        });
-        let mut tables = TABLES.lock();
-        return match tables.process.iter_mut().find(|slot| **slot == wanted) {
+        };
+        let removed = {
+            let mut tables = TABLES.lock();
+            tables
+                .process
+                .iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|s| s.item == wanted))
+                .and_then(Option::take)
+        };
+        return match removed {
             Some(slot) => {
-                *slot = None;
+                slot.wait_for_release();
+                drop(slot);
                 STATUS_SUCCESS
             }
             None => STATUS_PROCEDURE_NOT_FOUND,
@@ -72,13 +136,18 @@ fn set_process(routine: usize, flags: u32) -> NTSTATUS {
     if !verify(routine, flags) {
         return STATUS_ACCESS_DENIED;
     }
+    let fresh = NotifySlot::new(Entry { routine, flags });
     let mut tables = TABLES.lock();
     match tables.process.iter_mut().find(|slot| slot.is_none()) {
         Some(slot) => {
-            *slot = Some(Entry { routine, flags });
+            *slot = Some(fresh);
             STATUS_SUCCESS
         }
-        None => STATUS_INVALID_PARAMETER,
+        None => {
+            drop(tables);
+            drop(fresh);
+            STATUS_INVALID_PARAMETER
+        }
     }
 }
 
@@ -109,23 +178,36 @@ pub extern "C" fn PsSetCreateProcessNotifyRoutineEx2(
 
 /// [`PsSetCreateThreadNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreatethreadnotifyroutine).
 pub extern "C" fn PsSetCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+    let fresh = NotifySlot::new(routine.addr());
     let mut tables = TABLES.lock();
     match tables.thread.iter_mut().find(|slot| slot.is_none()) {
         Some(slot) => {
-            *slot = Some(routine.addr());
+            *slot = Some(fresh);
             STATUS_SUCCESS
         }
-        None => STATUS_INSUFFICIENT_RESOURCES,
+        None => {
+            drop(tables);
+            drop(fresh);
+            STATUS_INSUFFICIENT_RESOURCES
+        }
     }
 }
 
 /// [`PsRemoveCreateThreadNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psremovecreatethreadnotifyroutine).
 pub extern "C" fn PsRemoveCreateThreadNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
-    let wanted = Some(routine.addr());
-    let mut tables = TABLES.lock();
-    match tables.thread.iter_mut().find(|slot| **slot == wanted) {
+    let wanted = routine.addr();
+    let removed = {
+        let mut tables = TABLES.lock();
+        tables
+            .thread
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|s| s.item == wanted))
+            .and_then(Option::take)
+    };
+    match removed {
         Some(slot) => {
-            *slot = None;
+            slot.wait_for_release();
+            drop(slot);
             STATUS_SUCCESS
         }
         None => STATUS_PROCEDURE_NOT_FOUND,
@@ -134,27 +216,56 @@ pub extern "C" fn PsRemoveCreateThreadNotifyRoutine(routine: *mut c_void) -> NTS
 
 /// [`PsSetLoadImageNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetloadimagenotifyroutine).
 pub extern "C" fn PsSetLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
+    let fresh = NotifySlot::new(routine.addr());
     let mut tables = TABLES.lock();
     match tables.image.iter_mut().find(|slot| slot.is_none()) {
         Some(slot) => {
-            *slot = Some(routine.addr());
+            *slot = Some(fresh);
             STATUS_SUCCESS
         }
-        None => STATUS_INSUFFICIENT_RESOURCES,
+        None => {
+            drop(tables);
+            drop(fresh);
+            STATUS_INSUFFICIENT_RESOURCES
+        }
     }
 }
 
 /// [`PsRemoveLoadImageNotifyRoutine`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psremoveloadimagenotifyroutine).
 pub extern "C" fn PsRemoveLoadImageNotifyRoutine(routine: *mut c_void) -> NTSTATUS {
-    let wanted = Some(routine.addr());
-    let mut tables = TABLES.lock();
-    match tables.image.iter_mut().find(|slot| **slot == wanted) {
+    let wanted = routine.addr();
+    let removed = {
+        let mut tables = TABLES.lock();
+        tables
+            .image
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|s| s.item == wanted))
+            .and_then(Option::take)
+    };
+    match removed {
         Some(slot) => {
-            *slot = None;
+            slot.wait_for_release();
+            drop(slot);
             STATUS_SUCCESS
         }
         None => STATUS_PROCEDURE_NOT_FOUND,
     }
+}
+
+/// Snapshot all currently active slots in `table`, acquiring rundown protection
+/// on each slot while `TABLES` is held.
+fn snapshot_acquired<T: Copy + PartialEq>(
+    table: &[Option<Arc<NotifySlot<T>>>; SLOTS],
+) -> ([Option<Arc<NotifySlot<T>>>; SLOTS], usize) {
+    let mut out: [Option<Arc<NotifySlot<T>>>; SLOTS] = [const { None }; SLOTS];
+    let mut n = 0usize;
+    for slot in table.iter().flatten() {
+        if slot.acquire() {
+            out[n] = Some(Arc::clone(slot));
+            n += 1;
+        }
+    }
+    (out, n)
 }
 
 /// Dispatch registered process-creation or process-exit notify routines at `PASSIVE_LEVEL`.
@@ -171,65 +282,101 @@ pub unsafe fn dispatch_process(
     pid: u64,
     create_info: Option<&mut PS_CREATE_NOTIFY_INFO>,
 ) -> NTSTATUS {
-    let snapshot = { TABLES.lock().process };
+    let (mut snapshot, count) = {
+        let tables = TABLES.lock();
+        snapshot_acquired(&tables.process)
+    };
     let creating = create_info.is_some();
     let info_ptr = match create_info {
         Some(info) => core::ptr::from_mut(info),
         None => core::ptr::null_mut(),
     };
-    for entry in snapshot.into_iter().flatten() {
+    let mut result = STATUS_SUCCESS;
+    for slot_opt in snapshot.iter_mut().take(count) {
+        let Some(slot) = slot_opt.take() else {
+            continue;
+        };
+        if !nt_success(result) {
+            slot.release();
+            drop(slot);
+            continue;
+        }
+        let entry = slot.item;
+        let raw_slot = Arc::into_raw(slot).cast_mut().cast::<c_void>();
+        let guard = Guard::Undo {
+            undo: release_slot_unwind::<Entry>,
+            context: raw_slot,
+        };
         if entry.flags & EX != 0 {
-            // SAFETY: registered via `PsSetCreateProcessNotifyRoutineEx*`.
-            let cb: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut PS_CREATE_NOTIFY_INFO) =
-                unsafe { core::mem::transmute(entry.routine) };
-            // SAFETY: `process` and `info_ptr` are valid per the contract.
+            // SAFETY: registered via `PsSetCreateProcessNotifyRoutineEx*`;
+            // rundown keeps the driver image alive through the call.
             unsafe {
-                cb(
-                    process,
-                    core::ptr::with_exposed_provenance_mut(pid as usize),
-                    info_ptr,
+                seh::call(
+                    entry.routine,
+                    [process.addr(), pid as usize, info_ptr.addr(), 0],
+                    &guard,
                 );
             }
+            // SAFETY: normal return; reclaim the `Arc` and release rundown.
+            let slot = unsafe { Arc::from_raw(raw_slot.cast::<NotifySlot<Entry>>()) };
+            slot.release();
+            drop(slot);
             if !info_ptr.is_null() {
                 // SAFETY: `info_ptr` came from a valid `&mut PS_CREATE_NOTIFY_INFO`.
                 let st = unsafe { (*info_ptr).CreationStatus };
                 if !nt_success(st) {
-                    return st;
+                    result = st;
                 }
             }
         } else {
-            // SAFETY: registered via `PsSetCreateProcessNotifyRoutine`.
-            let cb: unsafe extern "C" fn(*mut c_void, *mut c_void, u8) =
-                unsafe { core::mem::transmute(entry.routine) };
-            // SAFETY: per the contract.
+            // SAFETY: registered via `PsSetCreateProcessNotifyRoutine`;
+            // rundown keeps the driver image alive through the call.
             unsafe {
-                cb(
-                    core::ptr::with_exposed_provenance_mut(parent_pid as usize),
-                    core::ptr::with_exposed_provenance_mut(pid as usize),
-                    u8::from(creating),
+                seh::call(
+                    entry.routine,
+                    [parent_pid as usize, pid as usize, usize::from(creating), 0],
+                    &guard,
                 );
             }
+            // SAFETY: normal return; reclaim the `Arc` and release rundown.
+            let slot = unsafe { Arc::from_raw(raw_slot.cast::<NotifySlot<Entry>>()) };
+            slot.release();
+            drop(slot);
         }
     }
-    STATUS_SUCCESS
+    result
 }
 
 /// Dispatch registered thread-creation or thread-exit notify routines at `PASSIVE_LEVEL`.
 #[allow(dead_code)]
 pub fn dispatch_thread(pid: u64, tid: u64, create: bool) {
-    let snapshot = { TABLES.lock().thread };
-    for routine in snapshot.into_iter().flatten() {
-        // SAFETY: registered via `PsSetCreateThreadNotifyRoutine`.
-        let cb: unsafe extern "C" fn(*mut c_void, *mut c_void, u8) =
-            unsafe { core::mem::transmute(routine) };
-        // SAFETY: passing scalar PID/TID/bool values.
+    let (mut snapshot, count) = {
+        let tables = TABLES.lock();
+        snapshot_acquired(&tables.thread)
+    };
+    for slot_opt in snapshot.iter_mut().take(count) {
+        let Some(slot) = slot_opt.take() else {
+            continue;
+        };
+        let routine = slot.item;
+        let raw_slot = Arc::into_raw(slot).cast_mut().cast::<c_void>();
+        let guard = Guard::Undo {
+            undo: release_slot_unwind::<usize>,
+            context: raw_slot,
+        };
+        // SAFETY: registered via `PsSetCreateThreadNotifyRoutine`; rundown
+        // keeps the driver image alive through the call.
         unsafe {
-            cb(
-                core::ptr::with_exposed_provenance_mut(pid as usize),
-                core::ptr::with_exposed_provenance_mut(tid as usize),
-                u8::from(create),
+            seh::call(
+                routine,
+                [pid as usize, tid as usize, usize::from(create), 0],
+                &guard,
             );
         }
+        // SAFETY: normal return; reclaim the `Arc` and release rundown.
+        let slot = unsafe { Arc::from_raw(raw_slot.cast::<NotifySlot<usize>>()) };
+        slot.release();
+        drop(slot);
     }
 }
 
@@ -243,18 +390,32 @@ pub unsafe fn dispatch_image(
     pid: u64,
     image_info: *const IMAGE_INFO,
 ) {
-    let snapshot = { TABLES.lock().image };
-    for routine in snapshot.into_iter().flatten() {
-        // SAFETY: registered via `PsSetLoadImageNotifyRoutine`.
-        let cb: unsafe extern "C" fn(*const UNICODE_STRING, *mut c_void, *const IMAGE_INFO) =
-            unsafe { core::mem::transmute(routine) };
-        // SAFETY: per the contract.
+    let (mut snapshot, count) = {
+        let tables = TABLES.lock();
+        snapshot_acquired(&tables.image)
+    };
+    for slot_opt in snapshot.iter_mut().take(count) {
+        let Some(slot) = slot_opt.take() else {
+            continue;
+        };
+        let routine = slot.item;
+        let raw_slot = Arc::into_raw(slot).cast_mut().cast::<c_void>();
+        let guard = Guard::Undo {
+            undo: release_slot_unwind::<usize>,
+            context: raw_slot,
+        };
+        // SAFETY: registered via `PsSetLoadImageNotifyRoutine`; rundown keeps
+        // the driver image alive through the call.
         unsafe {
-            cb(
-                full_image_name,
-                core::ptr::with_exposed_provenance_mut(pid as usize),
-                image_info,
+            seh::call(
+                routine,
+                [full_image_name.addr(), pid as usize, image_info.addr(), 0],
+                &guard,
             );
         }
+        // SAFETY: normal return; reclaim the `Arc` and release rundown.
+        let slot = unsafe { Arc::from_raw(raw_slot.cast::<NotifySlot<usize>>()) };
+        slot.release();
+        drop(slot);
     }
 }

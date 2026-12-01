@@ -429,9 +429,12 @@ pub unsafe extern "C" fn KeInsertQueueApc(
             if (*apc).ApcMode != KERNEL_MODE {
                 // User-mode APC: wake the target if it is currently in an
                 // alertable `UserMode` wait, marking `UserApcPendingAll`.
+                // Full `SeqCst` fence after linking into the user APC queue
+                // pairs with the `SeqCst` fence in `wait::alertable_wait_begins`.
                 fence(Ordering::SeqCst);
                 let flags = misc_flags(target).load(Ordering::Acquire);
-                let wait_mode = byte(target, WAIT_MODE) as i8;
+                let wait_mode = AtomicU8::from_ptr(thread::object_field::<u8>(target, WAIT_MODE))
+                    .load(Ordering::Acquire) as i8;
                 if (flags & MISC_FLAG_ALERTABLE) != 0 && wait_mode == USER_MODE {
                     user_pending_slot(target).fetch_or(1, Ordering::Release);
                     if let Some(found) = thread::wait_register(target).claim(STATUS_USER_APC as u32)
@@ -520,6 +523,29 @@ pub unsafe extern "C" fn KeRemoveQueueApc(apc: *mut KAPC) -> u8 {
     }
 }
 
+/// Unwind context for [`deliver`] so an SEH exception inside a driver's
+/// `KernelRoutine` or `NormalRoutine` never leaks `KERNEL_APC_IN_PROGRESS` /
+/// `SPECIAL_APC_IN_PROGRESS` or leaves IRQL below `APC_LEVEL`.
+struct ApcDeliverUndo {
+    thread: *mut thread::Thread,
+    flag: u8,
+    raise_to_apc: bool,
+}
+
+/// # Safety
+/// `ctx` points to a live [`ApcDeliverUndo`] on the unwinding stack frame of
+/// [`deliver`].
+unsafe fn apc_deliver_unwind(ctx: *mut c_void) {
+    // SAFETY: per the contract.
+    unsafe {
+        let u = &*ctx.cast::<ApcDeliverUndo>();
+        if u.raise_to_apc && irql::current() < APC_LEVEL {
+            irql::raise(APC_LEVEL);
+        }
+        in_progress(u.thread).fetch_and(!u.flag, Ordering::Relaxed);
+    }
+}
+
 /// `KiDeliverApc` for kernel mode: run the running thread's kernel APCs
 /// that the rules allow now, special before normal. Called at
 /// `APC_LEVEL`, and returns there.
@@ -566,20 +592,65 @@ pub fn deliver() {
                 KERNEL_APC_IN_PROGRESS
             };
             in_progress(me).fetch_or(flag, Ordering::Relaxed);
+            let mut undo_kernel = ApcDeliverUndo {
+                thread: me,
+                flag,
+                raise_to_apc: false,
+            };
+            let guard_kernel = super::seh::Guard::Undo {
+                undo: apc_deliver_unwind,
+                context: (&raw mut undo_kernel).cast(),
+            };
             if let Some(kernel) = kernel {
-                kernel(
+                struct KernelArgs {
+                    func: nk_ntabi::ke::PKKERNEL_ROUTINE,
+                    apc: *mut KAPC,
+                    normal: *mut Option<nk_ntabi::ke::PKNORMAL_ROUTINE>,
+                    context: *mut *mut c_void,
+                    arg1: *mut *mut c_void,
+                    arg2: *mut *mut c_void,
+                }
+                /// # Safety
+                /// `p` points to a live `KernelArgs` on `deliver`'s frame.
+                unsafe extern "C" fn invoke_kernel(p: *mut KernelArgs) {
+                    // SAFETY: `p` lives on `deliver`'s frame.
+                    unsafe {
+                        let a = &*p;
+                        (a.func)(a.apc, a.normal, a.context, a.arg1, a.arg2);
+                    }
+                }
+                let mut ka = KernelArgs {
+                    func: kernel,
                     apc,
-                    &raw mut normal,
-                    &raw mut context,
-                    &raw mut argument1,
-                    &raw mut argument2,
+                    normal: &raw mut normal,
+                    context: &raw mut context,
+                    arg1: &raw mut argument1,
+                    arg2: &raw mut argument2,
+                };
+                super::seh::call(
+                    invoke_kernel as *const () as usize,
+                    [(&raw mut ka).addr(), 0, 0, 0],
+                    &guard_kernel,
                 );
             }
             if step == Step::Normal
                 && let Some(normal) = normal
             {
+                let mut undo_normal = ApcDeliverUndo {
+                    thread: me,
+                    flag,
+                    raise_to_apc: true,
+                };
+                let guard_normal = super::seh::Guard::Undo {
+                    undo: apc_deliver_unwind,
+                    context: (&raw mut undo_normal).cast(),
+                };
                 irql::lower(irql::PASSIVE_LEVEL);
-                normal(context, argument1, argument2);
+                super::seh::call(
+                    normal as usize,
+                    [context.addr(), argument1.addr(), argument2.addr(), 0],
+                    &guard_normal,
+                );
                 irql::raise(APC_LEVEL);
             }
             in_progress(me).fetch_and(!flag, Ordering::Relaxed);
@@ -931,342 +1002,354 @@ pub extern "C" fn NtQueueApcThreadEx(
 
 // ---- tests --------------------------------------------------------------
 
-use crate::test::Slot;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64};
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-static APCS: [Slot<KAPC>; 4] = [const { Slot::new() }; 4];
-/// What the routines did, four bits an event, the latest lowest.
-static TRACE: AtomicU64 = AtomicU64::new(0);
-/// Routines that ran at the wrong IRQL, or on the wrong thread.
-static WRONG: AtomicU32 = AtomicU32::new(0);
-/// The thread the routines must run on.
-static TARGET: AtomicPtr<thread::Thread> = AtomicPtr::new(core::ptr::null_mut());
+    use crate::test::Slot;
+    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64};
 
-fn note(event: u64) {
-    let _ = TRACE.try_update(Ordering::AcqRel, Ordering::Acquire, |t| {
-        Some(t << 4 | event)
-    });
-}
+    static APCS: [Slot<KAPC>; 4] = [const { Slot::new() }; 4];
+    /// What the routines did, four bits an event, the latest lowest.
+    static TRACE: AtomicU64 = AtomicU64::new(0);
+    /// Routines that ran at the wrong IRQL, or on the wrong thread.
+    static WRONG: AtomicU32 = AtomicU32::new(0);
+    /// The thread the routines must run on.
+    static TARGET: AtomicPtr<thread::Thread> = AtomicPtr::new(core::ptr::null_mut());
 
-fn expect(level: u8) {
-    if irql::current() != level || thread::current() != TARGET.load(Ordering::Acquire) {
-        WRONG.fetch_add(1, Ordering::Relaxed);
+    fn note(event: u64) {
+        let _ = TRACE.try_update(Ordering::AcqRel, Ordering::Acquire, |t| {
+            Some(t << 4 | event)
+        });
     }
-}
 
-/// A kernel routine: notes the APC's number (its system argument 1)
-/// at `APC_LEVEL`.
-///
-/// # Safety
-/// Called by delivery, with a test APC and its arguments.
-unsafe extern "C" fn kernel_note(
-    apc: *mut KAPC,
-    _: *mut Option<PKNORMAL_ROUTINE>,
-    _: *mut *mut c_void,
-    argument1: *mut *mut c_void,
-    _: *mut *mut c_void,
-) {
-    expect(APC_LEVEL);
-    // SAFETY: the arguments of a kernel routine.
-    unsafe {
-        if (*apc).Inserted != 0 {
+    fn expect(level: u8) {
+        if irql::current() != level || thread::current() != TARGET.load(Ordering::Acquire) {
             WRONG.fetch_add(1, Ordering::Relaxed);
         }
-        note((*argument1).addr() as u64);
     }
-}
 
-/// A normal routine: notes its context plus 8 at `PASSIVE_LEVEL`.
-///
-/// # Safety
-/// Called by delivery; touches nothing through its arguments.
-unsafe extern "C" fn normal_note(context: *mut c_void, _: *mut c_void, _: *mut c_void) {
-    expect(irql::PASSIVE_LEVEL);
-    note(context.addr() as u64 + 8);
-}
-
-/// Initialise test APC `n` for `target`: special, or normal with
-/// `normal_note`.
-fn prepare(n: usize, target: *mut thread::Thread, special: bool) -> *mut KAPC {
-    let apc = APCS[n].ptr();
-    // SAFETY: static storage for a KAPC that is not queued.
-    unsafe {
-        KeInitializeApc(
-            apc,
-            target.cast(),
-            u32::from(apc_environment::ORIGINAL),
-            Some(kernel_note),
-            None,
-            (!special).then_some(normal_note as PKNORMAL_ROUTINE),
-            KERNEL_MODE,
-            core::ptr::without_provenance_mut(n),
-        );
-    }
-    apc
-}
-
-/// Queue test APC `n` with its number as argument 1.
-fn queue_it(apc: *mut KAPC, n: usize) -> u8 {
-    // SAFETY: an initialised APC in static storage.
-    unsafe {
-        KeInsertQueueApc(
-            apc,
-            core::ptr::without_provenance_mut(n),
-            core::ptr::null_mut(),
-            0,
-        )
-    }
-}
-
-fn start(target: *mut thread::Thread) {
-    TRACE.store(0, Ordering::Relaxed);
-    WRONG.store(0, Ordering::Relaxed);
-    TARGET.store(target, Ordering::Release);
-}
-
-fn wrong() -> Result<(), &'static str> {
-    if WRONG.load(Ordering::Relaxed) != 0 {
-        return Err("an APC routine ran at the wrong IRQL, on the wrong thread, or still queued");
-    }
-    Ok(())
-}
-
-/// Special APCs run before normal ones, whatever the order they were
-/// queued in; each normal one's kernel routine runs at `APC_LEVEL` and
-/// its normal routine after it at `PASSIVE_LEVEL`. Held back by a
-/// guarded region, they run as it is left.
-pub fn order_test() -> Result<(), &'static str> {
-    let me = thread::current();
-    start(me);
-    KeEnterGuardedRegion();
-    let queued = [
-        queue_it(prepare(0, me, false), 0),
-        queue_it(prepare(1, me, true), 1),
-        queue_it(prepare(2, me, false), 2),
-        queue_it(prepare(3, me, true), 3),
-    ];
-    let held = TRACE.load(Ordering::Acquire);
-    let again = queue_it(APCS[1].ptr(), 1);
-    KeLeaveGuardedRegion();
-    if queued != [1; 4] || again != 0 {
-        return Err("an APC was not queued, or one queued already was queued again");
-    }
-    if held != 0 {
-        return Err("an APC ran inside a guarded region");
-    }
-    // Special 1, 3; then normal 0 (kernel 0, normal 8), 2 (2, 10).
-    if TRACE.load(Ordering::Acquire) != 0x0013_082A {
-        return Err("APCs did not run special first, each normal one's two routines in turn");
-    }
-    wrong()
-}
-
-/// A critical region holds back normal APCs but not special ones, which
-/// arrive at once; leaving it runs the normal ones.
-pub fn critical_test() -> Result<(), &'static str> {
-    let me = thread::current();
-    start(me);
-    super::mutex::KeEnterCriticalRegion();
-    queue_it(prepare(0, me, false), 0);
-    queue_it(prepare(1, me, true), 1);
-    // The interrupt that runs it may lag the request a little.
-    for _ in 0..20_000 {
-        if TRACE.load(Ordering::Acquire) != 0 {
-            break;
+    /// A kernel routine: notes the APC's number (its system argument 1)
+    /// at `APC_LEVEL`.
+    ///
+    /// # Safety
+    /// Called by delivery, with a test APC and its arguments.
+    unsafe extern "C" fn kernel_note(
+        apc: *mut KAPC,
+        _: *mut Option<PKNORMAL_ROUTINE>,
+        _: *mut *mut c_void,
+        argument1: *mut *mut c_void,
+        _: *mut *mut c_void,
+    ) {
+        expect(APC_LEVEL);
+        // SAFETY: the arguments of a kernel routine.
+        unsafe {
+            if (*apc).Inserted != 0 {
+                WRONG.fetch_add(1, Ordering::Relaxed);
+            }
+            note((*argument1).addr() as u64);
         }
-        core::hint::spin_loop();
     }
-    let inside = TRACE.load(Ordering::Acquire);
-    super::mutex::KeLeaveCriticalRegion();
-    if inside != 0x1 {
-        return Err("inside a critical region a special APC did not run, or a normal one did");
-    }
-    if TRACE.load(Ordering::Acquire) != 0x108 {
-        return Err("leaving a critical region did not run the normal APC");
-    }
-    wrong()
-}
 
-/// An APC queued to the running thread while its IRQL is `APC_LEVEL` or
-/// `DISPATCH_LEVEL` waits until the IRQL falls below `APC_LEVEL`, and
-/// runs then, however it came down.
-pub fn irql_test() -> Result<(), &'static str> {
-    let me = thread::current();
-    for level in [APC_LEVEL, irql::DISPATCH_LEVEL] {
+    /// A normal routine: notes its context plus 8 at `PASSIVE_LEVEL`.
+    ///
+    /// # Safety
+    /// Called by delivery; touches nothing through its arguments.
+    unsafe extern "C" fn normal_note(context: *mut c_void, _: *mut c_void, _: *mut c_void) {
+        expect(irql::PASSIVE_LEVEL);
+        note(context.addr() as u64 + 8);
+    }
+
+    /// Initialise test APC `n` for `target`: special, or normal with
+    /// `normal_note`.
+    fn prepare(n: usize, target: *mut thread::Thread, special: bool) -> *mut KAPC {
+        let apc = APCS[n].ptr();
+        // SAFETY: static storage for a KAPC that is not queued.
+        unsafe {
+            KeInitializeApc(
+                apc,
+                target.cast(),
+                u32::from(apc_environment::ORIGINAL),
+                Some(kernel_note),
+                None,
+                (!special).then_some(normal_note as PKNORMAL_ROUTINE),
+                KERNEL_MODE,
+                core::ptr::without_provenance_mut(n),
+            );
+        }
+        apc
+    }
+
+    /// Queue test APC `n` with its number as argument 1.
+    fn queue_it(apc: *mut KAPC, n: usize) -> u8 {
+        // SAFETY: an initialised APC in static storage.
+        unsafe {
+            KeInsertQueueApc(
+                apc,
+                core::ptr::without_provenance_mut(n),
+                core::ptr::null_mut(),
+                0,
+            )
+        }
+    }
+
+    fn start(target: *mut thread::Thread) {
+        TRACE.store(0, Ordering::Relaxed);
+        WRONG.store(0, Ordering::Relaxed);
+        TARGET.store(target, Ordering::Release);
+    }
+
+    fn wrong() -> Result<(), &'static str> {
+        if WRONG.load(Ordering::Relaxed) != 0 {
+            return Err(
+                "an APC routine ran at the wrong IRQL, on the wrong thread, or still queued",
+            );
+        }
+        Ok(())
+    }
+
+    /// Special APCs run before normal ones, whatever the order they were
+    /// queued in; each normal one's kernel routine runs at `APC_LEVEL` and
+    /// its normal routine after it at `PASSIVE_LEVEL`. Held back by a
+    /// guarded region, they run as it is left.
+    pub fn order_test() -> Result<(), &'static str> {
+        let me = thread::current();
         start(me);
-        let old = irql::raise(level);
-        queue_it(prepare(0, me, true), 0xA);
-        let early = TRACE.load(Ordering::Acquire);
-        // Lowered as WDK-built code lowers it, without a call.
-        arch::set_irql(old);
+        KeEnterGuardedRegion();
+        let queued = [
+            queue_it(prepare(0, me, false), 0),
+            queue_it(prepare(1, me, true), 1),
+            queue_it(prepare(2, me, false), 2),
+            queue_it(prepare(3, me, true), 3),
+        ];
+        let held = TRACE.load(Ordering::Acquire);
+        let again = queue_it(APCS[1].ptr(), 1);
+        KeLeaveGuardedRegion();
+        if queued != [1; 4] || again != 0 {
+            return Err("an APC was not queued, or one queued already was queued again");
+        }
+        if held != 0 {
+            return Err("an APC ran inside a guarded region");
+        }
+        // Special 1, 3; then normal 0 (kernel 0, normal 8), 2 (2, 10).
+        if TRACE.load(Ordering::Acquire) != 0x0013_082A {
+            return Err("APCs did not run special first, each normal one's two routines in turn");
+        }
+        wrong()
+    }
+
+    /// A critical region holds back normal APCs but not special ones, which
+    /// arrive at once; leaving it runs the normal ones.
+    pub fn critical_test() -> Result<(), &'static str> {
+        let me = thread::current();
+        start(me);
+        super::super::mutex::KeEnterCriticalRegion();
+        queue_it(prepare(0, me, false), 0);
+        queue_it(prepare(1, me, true), 1);
+        // The interrupt that runs it may lag the request a little.
         for _ in 0..20_000 {
             if TRACE.load(Ordering::Acquire) != 0 {
                 break;
             }
             core::hint::spin_loop();
         }
-        if early != 0 {
-            return Err("an APC ran while the IRQL was at APC_LEVEL or above");
+        let inside = TRACE.load(Ordering::Acquire);
+        super::super::mutex::KeLeaveCriticalRegion();
+        if inside != 0x1 {
+            return Err("inside a critical region a special APC did not run, or a normal one did");
         }
-        if TRACE.load(Ordering::Acquire) != 0xA {
-            return Err("an APC held back by the IRQL did not run when it fell");
+        if TRACE.load(Ordering::Acquire) != 0x108 {
+            return Err("leaving a critical region did not run the normal APC");
         }
+        wrong()
     }
-    wrong()
-}
 
-static GO: Slot<nk_ntabi::ke::KEVENT> = Slot::new();
-static WAITED: AtomicU32 = AtomicU32::new(0);
-static READY: AtomicBool = AtomicBool::new(false);
-
-/// A thread in a wait that is not alertable, entered at
-/// `PASSIVE_LEVEL`, runs a kernel APC queued to it, special or normal,
-/// and goes on waiting: the wait ends when its object is signalled, and
-/// returns what that gives.
-pub fn wait_test() -> Result<u32, &'static str> {
-    fn waiter(_: usize) {
-        READY.store(true, Ordering::Release);
-        // SAFETY: a static, initialised event.
-        let status = unsafe { super::wait::wait(Some(GO.ptr().cast()), Some(-50_000_000)) };
-        WAITED.store(status, Ordering::Release);
-    }
-    // SAFETY: static storage for an event.
-    unsafe { super::wait::KeInitializeEvent(GO.ptr(), 0, 0) };
-    WAITED.store(u32::MAX, Ordering::Relaxed);
-    READY.store(false, Ordering::Relaxed);
-    let before = thread::count();
-    let target = thread::create_unstarted(waiter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-    start(target);
-    // SAFETY: `target` came from `create_unstarted` and has not started.
-    unsafe { thread::begin(target) };
-    let asleep = || {
-        // SAFETY: the thread is referenced.
-        let state = unsafe { byte(target, STATE) };
-        READY.load(Ordering::Acquire) && state == state::WAITING
-    };
-    let mut verdict = Ok(2);
-    while !asleep() {
-        thread::yield_now();
-    }
-    let settle = |events: u64| {
-        while TRACE.load(Ordering::Acquire) != events {
-            thread::yield_now();
-        }
-    };
-    let q0 = queue_it(prepare(0, target, true), 1);
-    settle(0x1);
-    let q1 = queue_it(prepare(1, target, false), 2);
-    settle(0x129);
-    let ran = TRACE.load(Ordering::Acquire);
-    let still = WAITED.load(Ordering::Acquire);
-    // SAFETY: a static, initialised event; the thread is referenced
-    // until the dereference.
-    unsafe {
-        super::wait::KeSetEvent(GO.ptr(), 0, 0);
-        super::wait::wait(Some(target.cast()), None);
-        crate::ob::object::dereference(target.cast());
-    }
-    thread::settle(before);
-    if (q0, q1) != (1, 1) {
-        verdict = Err("a kernel APC could not be queued to the waiting thread");
-    } else if ran != 0x129 {
-        verdict = Err("a waiting thread did not run the kernel APCs queued to it");
-    } else if still != u32::MAX {
-        verdict = Err("a kernel APC ended a wait that is not alertable");
-    } else if WAITED.load(Ordering::Acquire) != super::wait::STATUS_SUCCESS {
-        verdict = Err("the wait a kernel APC interrupted did not end with its object");
-    }
-    verdict.and_then(|n| wrong().map(|()| n))
-}
-
-static SPIN: AtomicBool = AtomicBool::new(false);
-
-/// A kernel APC queued to a thread that is busy elsewhere, running or
-/// ready, at `PASSIVE_LEVEL` runs on that thread. Repeated across many
-/// starts so queuing races with the thread switching in on another
-/// processor.
-pub fn thread_test() -> Result<(), &'static str> {
-    fn busy(_: usize) {
-        while SPIN.load(Ordering::Acquire) {
-            if TRACE.load(Ordering::Acquire) != 0 {
-                break;
+    /// An APC queued to the running thread while its IRQL is `APC_LEVEL` or
+    /// `DISPATCH_LEVEL` waits until the IRQL falls below `APC_LEVEL`, and
+    /// runs then, however it came down.
+    pub fn irql_test() -> Result<(), &'static str> {
+        let me = thread::current();
+        for level in [APC_LEVEL, irql::DISPATCH_LEVEL] {
+            start(me);
+            let old = irql::raise(level);
+            queue_it(prepare(0, me, true), 0xA);
+            let early = TRACE.load(Ordering::Acquire);
+            // Lowered as WDK-built code lowers it, without a call.
+            arch::set_irql(old);
+            for _ in 0..20_000 {
+                if TRACE.load(Ordering::Acquire) != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
-            thread::yield_now();
+            if early != 0 {
+                return Err("an APC ran while the IRQL was at APC_LEVEL or above");
+            }
+            if TRACE.load(Ordering::Acquire) != 0xA {
+                return Err("an APC held back by the IRQL did not run when it fell");
+            }
         }
+        wrong()
     }
-    const ROUNDS: usize = 16;
-    for _ in 0..ROUNDS {
-        SPIN.store(true, Ordering::Release);
+
+    static GO: Slot<nk_ntabi::ke::KEVENT> = Slot::new();
+    static WAITED: AtomicU32 = AtomicU32::new(0);
+    static READY: AtomicBool = AtomicBool::new(false);
+
+    /// A thread in a wait that is not alertable, entered at
+    /// `PASSIVE_LEVEL`, runs a kernel APC queued to it, special or normal,
+    /// and goes on waiting: the wait ends when its object is signalled, and
+    /// returns what that gives.
+    pub fn wait_test() -> Result<u32, &'static str> {
+        fn waiter(_: usize) {
+            READY.store(true, Ordering::Release);
+            // SAFETY: a static, initialised event.
+            let status =
+                unsafe { super::super::wait::wait(Some(GO.ptr().cast()), Some(-50_000_000)) };
+            WAITED.store(status, Ordering::Release);
+        }
+        // SAFETY: static storage for an event.
+        unsafe { super::super::wait::KeInitializeEvent(GO.ptr(), 0, 0) };
+        WAITED.store(u32::MAX, Ordering::Relaxed);
+        READY.store(false, Ordering::Relaxed);
         let before = thread::count();
-        let target = thread::create_unstarted(busy, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+        let target =
+            thread::create_unstarted(waiter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
         start(target);
         // SAFETY: `target` came from `create_unstarted` and has not started.
         unsafe { thread::begin(target) };
-        let queued = queue_it(prepare(0, target, false), 5);
-        while queued == 1 && TRACE.load(Ordering::Acquire) != 0x58 {
+        let asleep = || {
+            // SAFETY: the thread is referenced.
+            let state = unsafe { byte(target, STATE) };
+            READY.load(Ordering::Acquire) && state == state::WAITING
+        };
+        let mut verdict = Ok(2);
+        while !asleep() {
             thread::yield_now();
         }
+        let settle = |events: u64| {
+            while TRACE.load(Ordering::Acquire) != events {
+                thread::yield_now();
+            }
+        };
+        let q0 = queue_it(prepare(0, target, true), 1);
+        settle(0x1);
+        let q1 = queue_it(prepare(1, target, false), 2);
+        settle(0x129);
         let ran = TRACE.load(Ordering::Acquire);
-        SPIN.store(false, Ordering::Release);
-        // SAFETY: the thread is referenced until the dereference.
+        let still = WAITED.load(Ordering::Acquire);
+        // SAFETY: a static, initialised event; the thread is referenced
+        // until the dereference.
         unsafe {
-            super::wait::wait(Some(target.cast()), None);
+            super::super::wait::KeSetEvent(GO.ptr(), 0, 0);
+            super::super::wait::wait(Some(target.cast()), None);
             crate::ob::object::dereference(target.cast());
         }
         thread::settle(before);
-        if queued != 1 {
-            return Err("an APC could not be queued to a busy thread");
+        if (q0, q1) != (1, 1) {
+            verdict = Err("a kernel APC could not be queued to the waiting thread");
+        } else if ran != 0x129 {
+            verdict = Err("a waiting thread did not run the kernel APCs queued to it");
+        } else if still != u32::MAX {
+            verdict = Err("a kernel APC ended a wait that is not alertable");
+        } else if WAITED.load(Ordering::Acquire) != super::super::wait::STATUS_SUCCESS {
+            verdict = Err("the wait a kernel APC interrupted did not end with its object");
         }
-        if ran != 0x58 {
-            return Err("a busy thread did not run the APC queued to it");
+        verdict.and_then(|n| wrong().map(|()| n))
+    }
+
+    static SPIN: AtomicBool = AtomicBool::new(false);
+
+    /// A kernel APC queued to a thread that is busy elsewhere, running or
+    /// ready, at `PASSIVE_LEVEL` runs on that thread. Repeated across many
+    /// starts so queuing races with the thread switching in on another
+    /// processor.
+    pub fn thread_test() -> Result<(), &'static str> {
+        fn busy(_: usize) {
+            while SPIN.load(Ordering::Acquire) {
+                if TRACE.load(Ordering::Acquire) != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+                thread::yield_now();
+            }
         }
-        wrong()?;
+        const ROUNDS: usize = 16;
+        for _ in 0..ROUNDS {
+            SPIN.store(true, Ordering::Release);
+            let before = thread::count();
+            let target =
+                thread::create_unstarted(busy, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+            start(target);
+            // SAFETY: `target` came from `create_unstarted` and has not started.
+            unsafe { thread::begin(target) };
+            let queued = queue_it(prepare(0, target, false), 5);
+            while queued == 1 && TRACE.load(Ordering::Acquire) != 0x58 {
+                thread::yield_now();
+            }
+            let ran = TRACE.load(Ordering::Acquire);
+            SPIN.store(false, Ordering::Release);
+            // SAFETY: the thread is referenced until the dereference.
+            unsafe {
+                super::super::wait::wait(Some(target.cast()), None);
+                crate::ob::object::dereference(target.cast());
+            }
+            thread::settle(before);
+            if queued != 1 {
+                return Err("an APC could not be queued to a busy thread");
+            }
+            if ran != 0x58 {
+                return Err("a busy thread did not run the APC queued to it");
+            }
+            wrong()?;
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-/// A queued APC taken off its queue never runs and can be taken off
-/// only once; an ending thread takes no more APCs.
-pub fn remove_test() -> Result<(), &'static str> {
-    let me = thread::current();
-    start(me);
-    KeEnterGuardedRegion();
-    let apc = prepare(0, me, true);
-    queue_it(apc, 1);
-    // SAFETY: an initialised APC in static storage.
-    let (first, second) = unsafe { (KeRemoveQueueApc(apc), KeRemoveQueueApc(apc)) };
-    // SAFETY: the running thread.
-    let left = unsafe { pending(me).load(Ordering::Relaxed) };
-    KeLeaveGuardedRegion();
-    if (first, second) != (1, 0) {
-        return Err("a queued APC was not removed exactly once");
+    /// A queued APC taken off its queue never runs and can be taken off
+    /// only once; an ending thread takes no more APCs.
+    pub fn remove_test() -> Result<(), &'static str> {
+        let me = thread::current();
+        start(me);
+        KeEnterGuardedRegion();
+        let apc = prepare(0, me, true);
+        queue_it(apc, 1);
+        // SAFETY: an initialised APC in static storage.
+        let (first, second) = unsafe { (KeRemoveQueueApc(apc), KeRemoveQueueApc(apc)) };
+        // SAFETY: the running thread.
+        let left = unsafe { pending(me).load(Ordering::Relaxed) };
+        KeLeaveGuardedRegion();
+        if (first, second) != (1, 0) {
+            return Err("a queued APC was not removed exactly once");
+        }
+        if TRACE.load(Ordering::Acquire) != 0 || left != 0 {
+            return Err("a removed APC ran, or left APCs pending");
+        }
+        wrong()
     }
-    if TRACE.load(Ordering::Acquire) != 0 || left != 0 {
-        return Err("a removed APC ran, or left APCs pending");
-    }
-    wrong()
-}
 
-/// `KeAreAllApcsDisabled` is true in a guarded region, at `APC_LEVEL` or
-/// above and with interrupts off, and only then; a critical region is
-/// not enough.
-pub fn disabled_test() -> Result<(), &'static str> {
-    let free = KeAreAllApcsDisabled();
-    super::mutex::KeEnterCriticalRegion();
-    let critical = KeAreAllApcsDisabled();
-    super::mutex::KeLeaveCriticalRegion();
-    KeEnterGuardedRegion();
-    let guarded = KeAreAllApcsDisabled();
-    KeLeaveGuardedRegion();
-    let old = irql::raise(APC_LEVEL);
-    let raised = KeAreAllApcsDisabled();
-    irql::lower(old);
-    let saved = arch::interrupts_off();
-    let off = KeAreAllApcsDisabled();
-    arch::interrupts_restore(saved);
-    if (free, critical, guarded, raised, off) != (0, 0, 1, 1, 1) {
-        return Err("KeAreAllApcsDisabled's answers are wrong");
+    /// `KeAreAllApcsDisabled` is true in a guarded region, at `APC_LEVEL` or
+    /// above and with interrupts off, and only then; a critical region is
+    /// not enough.
+    pub fn disabled_test() -> Result<(), &'static str> {
+        let free = KeAreAllApcsDisabled();
+        super::super::mutex::KeEnterCriticalRegion();
+        let critical = KeAreAllApcsDisabled();
+        super::super::mutex::KeLeaveCriticalRegion();
+        KeEnterGuardedRegion();
+        let guarded = KeAreAllApcsDisabled();
+        KeLeaveGuardedRegion();
+        let old = irql::raise(APC_LEVEL);
+        let raised = KeAreAllApcsDisabled();
+        irql::lower(old);
+        let saved = arch::interrupts_off();
+        let off = KeAreAllApcsDisabled();
+        arch::interrupts_restore(saved);
+        if (free, critical, guarded, raised, off) != (0, 0, 1, 1, 1) {
+            return Err("KeAreAllApcsDisabled's answers are wrong");
+        }
+        Ok(())
     }
-    Ok(())
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

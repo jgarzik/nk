@@ -40,7 +40,7 @@ struct Interface {
     waiting: bool,
 }
 
-static INTERFACES: SpinLock<Vec<Interface>> = SpinLock::new(Rank::DeviceTree, Vec::new());
+static INTERFACES: SpinLock<Vec<Interface>> = SpinLock::new(Rank::PnpInterfaces, Vec::new());
 
 /// The registry key of the interface `link`, and of its one instance
 /// (the reference string's, `#` for none).
@@ -408,6 +408,16 @@ pub unsafe extern "C" fn IoSetDeviceInterfacePropertyData(
         Ok(()) => STATUS_SUCCESS,
         Err(status) => status,
     }
+}
+
+/// Return the symbolic link names of all currently enabled device interfaces
+/// of class `class`.
+pub fn enabled_links(class: &[u8; 16]) -> Vec<String> {
+    let list = INTERFACES.lock();
+    list.iter()
+        .filter(|iface| iface.enabled && iface.class == *class)
+        .map(|iface| iface.link.clone())
+        .collect()
 }
 
 /// [`IoGetDeviceInterfaces`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetdeviceinterfaces):

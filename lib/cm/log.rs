@@ -226,6 +226,7 @@ pub fn build_log_file(
 struct ParsedEntry<'a> {
     sequence: u32,
     bins_size: u32,
+    root_cell_offset: u32,
     descriptors: &'a [u8],
     dirty_count: usize,
     payload: &'a [u8],
@@ -248,6 +249,7 @@ fn parse_log_entries<'a>(log: &'a [u8]) -> Vec<ParsedEntry<'a>> {
     if file_type != FILE_TYPE_LOG_NEW {
         return out;
     }
+    let root_cell_offset = u32::from_le_bytes([base[0x24], base[0x25], base[0x26], base[0x27]]);
 
     let mut off = LOG_SECTOR;
     while off + HVLE_HEADER <= log.len() {
@@ -316,6 +318,7 @@ fn parse_log_entries<'a>(log: &'a [u8]) -> Vec<ParsedEntry<'a>> {
         out.push(ParsedEntry {
             sequence,
             bins_size,
+            root_cell_offset,
             descriptors,
             dirty_count,
             payload: &entry[payload_start..payload_start + total_dirty],
@@ -393,6 +396,9 @@ pub fn replay(
             primary[dst_start..dst_start + d_sz]
                 .copy_from_slice(&entry.payload[p_off..p_off + d_sz]);
             p_off += d_sz;
+        }
+        if entry.root_cell_offset != 0 {
+            primary[0x24..0x28].copy_from_slice(&entry.root_cell_offset.to_le_bytes());
         }
         primary[0x28..0x2C].copy_from_slice(&entry.bins_size.to_le_bytes());
         last_seq = entry.sequence;
@@ -760,6 +766,33 @@ mod tests {
         assert_eq!(
             h_rec.value(sys_r, &w("Step")).unwrap().2,
             &3u32.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn replay_updates_root_cell_offset_from_log_header() {
+        let mut h = Hive::new();
+        let root = h.root().unwrap();
+        let (sys, _) = h.create(root, &w("System")).unwrap();
+        let v1 = save(&h, sys, 1).unwrap();
+
+        h.set_value(sys, &w("K"), 4, &9u32.to_le_bytes()).unwrap();
+        let mut v2 = save(&h, sys, 2).unwrap();
+        let new_root_off: u32 = 0x120;
+        v2[0x24..0x28].copy_from_slice(&new_root_off.to_le_bytes());
+        let log1 = build_log_file(&v2, 2, &diff_dirty_pages(Some(&v1), &v2).unwrap()).unwrap();
+
+        // Dirty primary still carries v1's old RootCellOffset at 0x24..0x28.
+        let mut torn = v1.clone();
+        torn[0x04..0x08].copy_from_slice(&2u32.to_le_bytes());
+        torn[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        let sum = checksum(&torn[..BASE_BLOCK]);
+        torn[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
+
+        assert_eq!(replay(&mut torn, Some(&log1), None), Ok(1));
+        assert_eq!(
+            u32::from_le_bytes(torn[0x24..0x28].try_into().unwrap()),
+            new_root_off
         );
     }
 }

@@ -36,6 +36,32 @@ use nk_ex::pushlock::{self, Access, Acquire, NotHeld, Release, Wake};
 use nk_ntabi::ex::EX_PUSH_LOCK;
 use nk_ntabi::ke::KEVENT;
 
+/// Optional passive-lock acquisition rank for [`PushLock`] (`doc/LOCKING.md`).
+///
+/// Under debug/selftest builds, acquiring a ranked `PushLock` verifies that no
+/// passive lock of equal or higher rank is already held on the current thread,
+/// catching passive-lock inversions immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PassiveRank {
+    /// Unranked (no ordering check).
+    Unranked = 0,
+    /// Registry mounted-hive table (`cm::hive::MOUNTS`).
+    CmMounts = 1,
+    /// In-memory registry hive tree (`cm::HIVE`).
+    CmHive = 2,
+    /// Active session directory (`ps::session::SESSIONS`).
+    Sessions = 3,
+    /// Per-`AddressSpace` multi-phase swap serializer (`mm::space::AddressSpace::swap_lock`).
+    AddressSpaceSwap = 4,
+    /// Per-`AddressSpace` VAD + PTE lock (`mm::space::AddressSpace::lock`).
+    AddressSpace = 5,
+    /// Per-session and system view tables (`ps::session::Session::views`, `mm::session::SYSTEM_VIEWS`).
+    SessionViews = 6,
+    /// Active paging-file registry (`mm::pagefile::PAGEFILES`).
+    Pagefiles = 7,
+}
+
 /// A passive reader/writer lock built on [`EX_PUSH_LOCK`].
 ///
 /// Acquiring enters a kernel critical region (`KeEnterCriticalRegion`) and
@@ -43,6 +69,7 @@ use nk_ntabi::ke::KEVENT;
 /// spin lock held. Releasing leaves the critical region.
 pub struct PushLock<T> {
     lock: UnsafeCell<EX_PUSH_LOCK>,
+    rank: PassiveRank,
     value: UnsafeCell<T>,
 }
 
@@ -63,8 +90,14 @@ pub struct WriteGuard<'a, T> {
 impl<T> PushLock<T> {
     /// A new unlocked push lock protecting `value`.
     pub const fn new(value: T) -> Self {
+        Self::ranked(PassiveRank::Unranked, value)
+    }
+
+    /// A new unlocked push lock with an explicit passive-lock ordering rank.
+    pub const fn ranked(rank: PassiveRank, value: T) -> Self {
         Self {
             lock: UnsafeCell::new(0),
+            rank,
             value: UnsafeCell::new(value),
         }
     }
@@ -79,9 +112,45 @@ impl<T> PushLock<T> {
         }
     }
 
+    #[inline]
+    fn enter_rank(&self) {
+        #[cfg(any(debug_assertions, feature = "selftest"))]
+        {
+            let r = self.rank as u8;
+            if r != 0
+                && let Some(mask) = crate::ke::thread::current_passive_ranks()
+            {
+                let held = mask.load(Ordering::Relaxed);
+                let bit = 1u32 << r;
+                if held >= bit {
+                    crate::kd::bugcheck(format_args!(
+                        "passive lock rank inversion: acquiring {:?} (rank {r}) while holding mask {held:#x}",
+                        self.rank
+                    ));
+                }
+                mask.store(held | bit, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn leave_rank(&self) {
+        #[cfg(any(debug_assertions, feature = "selftest"))]
+        {
+            let r = self.rank as u8;
+            if r != 0
+                && let Some(mask) = crate::ke::thread::current_passive_ranks()
+            {
+                let bit = 1u32 << r;
+                mask.fetch_and(!bit, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Acquire exclusive access (writer), entering a critical region.
     pub fn lock(&self) -> WriteGuard<'_, T> {
         self.check_irql();
+        self.enter_rank();
         crate::ke::mutex::KeEnterCriticalRegion();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Exclusive) };
@@ -94,6 +163,7 @@ impl<T> PushLock<T> {
         T: Sync,
     {
         self.check_irql();
+        self.enter_rank();
         crate::ke::mutex::KeEnterCriticalRegion();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Shared) };
@@ -104,6 +174,19 @@ impl<T> PushLock<T> {
     /// safe at any IRQL, e.g., inside `Drop`).
     pub fn get_mut(&mut self) -> &mut T {
         self.value.get_mut()
+    }
+
+    /// Release an exclusive hold from an SEH `Guard::Undo` unwind handler whose
+    /// Rust stack frame (and `WriteGuard::drop`) is being unwound past.
+    ///
+    /// # Safety
+    /// The calling thread holds an exclusive `WriteGuard` on `self` whose
+    /// `Drop` will not run because SEH is unwinding past its frame.
+    pub unsafe fn unlock_for_unwind(&self) {
+        // SAFETY: per the contract.
+        unsafe { release(self.lock.get(), pushlock::release_exclusive) };
+        crate::ke::mutex::KeLeaveCriticalRegion();
+        self.leave_rank();
     }
 }
 
@@ -120,6 +203,7 @@ impl<T> Drop for ReadGuard<'_, T> {
         // SAFETY: matching shared acquire in `PushLock::read`.
         unsafe { release(self.lock.lock.get(), pushlock::release_shared) };
         crate::ke::mutex::KeLeaveCriticalRegion();
+        self.lock.leave_rank();
     }
 }
 
@@ -143,6 +227,7 @@ impl<T> Drop for WriteGuard<'_, T> {
         // SAFETY: matching exclusive acquire in `PushLock::lock`.
         unsafe { release(self.lock.lock.get(), pushlock::release_exclusive) };
         crate::ke::mutex::KeLeaveCriticalRegion();
+        self.lock.leave_rank();
     }
 }
 
@@ -750,20 +835,23 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
 
     let inserted = {
         let mut list = ADDR_WAITERS.lock();
+        // Publish waiter presence in `*lock` + SeqCst fence BEFORE comparing
+        // `*address`, pairing with `ExUnblockOnAddressPushLockEx`'s SeqCst
+        // fence + `*lock` load so no concurrent wake can be lost.
+        // SAFETY: `lock` is a live `EX_PUSH_LOCK` per contract.
+        let w = unsafe { word(lock) };
+        let cur = w.load(Ordering::Relaxed);
+        w.store(cur.saturating_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
         // SAFETY: checked non-null and valid `address_size` above.
         let same = unsafe { addr_bytes_equal(address, compare_address, address_size) };
         if same {
             // SAFETY: `list_ref` is not yet in any list; `ADDR_WAITERS` is held.
             unsafe { (*list_ref).next.get().write(list.head) };
             list.head = list_ref;
-            // Reflect active waiter count in `*lock` so inlined fast-path
-            // checks (`*PushLock != 0`) observe queued waiters.
-            // SAFETY: `lock` is a live `EX_PUSH_LOCK` per contract.
-            let w = unsafe { word(lock) };
-            let cur = w.load(Ordering::Relaxed);
-            w.store(cur.saturating_add(1), Ordering::Release);
             true
         } else {
+            w.store(cur, Ordering::Release);
             false
         }
     };
@@ -889,389 +977,397 @@ pub unsafe extern "C" fn ExUnblockOnAddressPushLockEx(lock: *mut EX_PUSH_LOCK, f
 
 // ---- tests --------------------------------------------------------------
 
-use super::stress;
-use crate::ke::mutex::{KeEnterCriticalRegion, KeLeaveCriticalRegion};
-use crate::ke::thread;
-use crate::test::Slot;
-use core::sync::atomic::AtomicU32;
-use nk_ex::pushlock::{LOCKED, SHARE_SHIFT, WAITING};
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-/// The lock under test, as a driver would keep it: a word of its own.
-static LOCK: Slot<EX_PUSH_LOCK> = Slot::new();
-/// Set to let the helper threads let go and end.
-static GO: Slot<KEVENT> = Slot::new();
-/// How many helpers are about to ask for the lock, or have.
-static ASKED: AtomicU32 = AtomicU32::new(0);
-/// How many helpers hold the lock.
-static INSIDE: AtomicU32 = AtomicU32::new(0);
-/// What trying without waiting gave a helper.
-static TRIED: AtomicU32 = AtomicU32::new(0);
+    use super::super::stress;
+    use crate::ke::mutex::{KeEnterCriticalRegion, KeLeaveCriticalRegion};
+    use crate::ke::thread;
+    use crate::test::Slot;
+    use core::sync::atomic::AtomicU32;
+    use nk_ex::pushlock::{LOCKED, SHARE_SHIFT, WAITING};
 
-const EXCLUSIVE: usize = 0;
-const SHARED: usize = 1;
+    /// The lock under test, as a driver would keep it: a word of its own.
+    static LOCK: Slot<EX_PUSH_LOCK> = Slot::new();
+    /// Set to let the helper threads let go and end.
+    static GO: Slot<KEVENT> = Slot::new();
+    /// How many helpers are about to ask for the lock, or have.
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    /// How many helpers hold the lock.
+    static INSIDE: AtomicU32 = AtomicU32::new(0);
+    /// What trying without waiting gave a helper.
+    static TRIED: AtomicU32 = AtomicU32::new(0);
 
-/// `n` shared holders.
-const fn shared_by(n: u64) -> u64 {
-    LOCKED | n << SHARE_SHIFT
-}
+    const EXCLUSIVE: usize = 0;
+    const SHARED: usize = 1;
 
-fn lock_word() -> u64 {
-    // SAFETY: the static word.
-    unsafe { word(LOCK.ptr()) }.load(Ordering::Acquire)
-}
-
-fn take(access: usize) {
-    // SAFETY: the static lock, initialised by `fresh`.
-    unsafe {
-        if access == EXCLUSIVE {
-            ExAcquirePushLockExclusiveEx(LOCK.ptr(), 0);
-        } else {
-            ExAcquirePushLockSharedEx(LOCK.ptr(), 0);
-        }
+    /// `n` shared holders.
+    const fn shared_by(n: u64) -> u64 {
+        LOCKED | n << SHARE_SHIFT
     }
-}
 
-fn let_go(access: usize) {
-    // SAFETY: the static lock, held by the caller in that way.
-    unsafe {
-        if access == EXCLUSIVE {
-            ExReleasePushLockExclusiveEx(LOCK.ptr(), 0);
-        } else {
-            ExReleasePushLockSharedEx(LOCK.ptr(), 0);
-        }
+    fn lock_word() -> u64 {
+        // SAFETY: the static word.
+        unsafe { word(LOCK.ptr()) }.load(Ordering::Acquire)
     }
-}
 
-fn try_exclusive() -> bool {
-    // SAFETY: the static lock.
-    unsafe { ExTryAcquirePushLockExclusiveEx(LOCK.ptr(), 0) != 0 }
-}
-
-/// A new lock, and nothing left over from the test before.
-fn fresh() {
-    // SAFETY: static storage nobody else is using: a push lock is
-    // initialised by zeroing it.
-    unsafe {
-        LOCK.ptr().write(0);
-        wait::KeInitializeEvent(GO.ptr(), 0, 0);
-    }
-    ASKED.store(0, Ordering::Release);
-    INSIDE.store(0, Ordering::Release);
-    TRIED.store(u32::MAX, Ordering::Release);
-}
-
-/// A helper thread: ask for the lock, hold it until told to go.
-fn helper(access: usize) {
-    KeEnterCriticalRegion();
-    if access == EXCLUSIVE {
-        let got = try_exclusive();
-        if got {
-            let_go(EXCLUSIVE);
-        }
-        TRIED.store(u32::from(got), Ordering::Release);
-    }
-    ASKED.fetch_add(1, Ordering::AcqRel);
-    take(access);
-    INSIDE.fetch_add(1, Ordering::AcqRel);
-    // SAFETY: the static event, initialised by `fresh`.
-    unsafe { wait::wait(Some(GO.ptr().cast()), None) };
-    INSIDE.fetch_sub(1, Ordering::AcqRel);
-    let_go(access);
-    KeLeaveCriticalRegion();
-}
-
-fn start(access: usize) -> Result<(), &'static str> {
-    thread::create(helper, access, thread::NORMAL_PRIORITY, thread::ANYWHERE).map(|_| ())
-}
-
-fn inside() -> u32 {
-    INSIDE.load(Ordering::Acquire)
-}
-
-/// Let the helpers go and wait for them to end.
-fn finish(threads_before: u32) -> Result<(), &'static str> {
-    // SAFETY: the static event.
-    unsafe { wait::KeSetEvent(GO.ptr(), 0, 0) };
-    stress::ended(threads_before);
-    if lock_word() != 0 {
-        return Err("the lock was not left free");
-    }
-    Ok(())
-}
-
-/// What the word shows of each way to hold the lock, taken and let go by
-/// one thread: the sequence a driver's own code produces.
-pub fn words_test() -> Result<(), &'static str> {
-    fresh();
-    KeEnterCriticalRegion();
-    let result = (|| {
-        take(EXCLUSIVE);
-        if lock_word() != LOCKED {
-            return Err("held exclusively, the word is not the Locked bit alone");
-        }
-        if try_exclusive() || lock_word() != LOCKED {
-            return Err("a held lock was had again by trying, or the try changed it");
-        }
-        let_go(EXCLUSIVE);
-        if lock_word() != 0 {
-            return Err("released, the word is not zero");
-        }
-        if !try_exclusive() || lock_word() != LOCKED {
-            return Err("a free lock was not had by trying");
-        }
-        // SAFETY: the static lock, held.
-        unsafe { ExReleasePushLockEx(LOCK.ptr(), 0) };
-        if lock_word() != 0 {
-            return Err("the release that is not told the kind did not free an exclusive hold");
-        }
-        take(SHARED);
-        if lock_word() != shared_by(1) {
-            return Err("held shared once, the word is not Locked and a count of one");
-        }
-        take(SHARED);
-        if lock_word() != shared_by(2) {
-            return Err("held shared twice, the count is not two");
-        }
-        if try_exclusive() || lock_word() != shared_by(2) {
-            return Err("a lock held shared was had exclusively by trying");
-        }
-        let_go(SHARED);
-        if lock_word() != shared_by(1) {
-            return Err("one shared release did not take the count to one");
-        }
-        // Sole shared holder upgrades to exclusive in place.
-        // SAFETY: the static lock, held shared by this thread alone.
-        if unsafe { ExTryConvertPushLockSharedToExclusiveEx(LOCK.ptr(), 0) } == 0
-            || lock_word() != LOCKED
-        {
-            return Err("sole shared hold did not convert to exclusive");
-        }
-        // Already exclusive: a second conversion must fail.
-        // SAFETY: the static lock, held exclusively.
-        if unsafe { ExTryConvertPushLockSharedToExclusiveEx(LOCK.ptr(), 0) } != 0
-            || lock_word() != LOCKED
-        {
-            return Err("exclusive hold converted again or changed the word");
-        }
-        // SAFETY: the static lock, held exclusively.
-        unsafe { ExReleasePushLockEx(LOCK.ptr(), 0) };
-        if lock_word() != 0 {
-            return Err("the release that is not told the kind did not free a converted hold");
-        }
-        Ok(())
-    })();
-    KeLeaveCriticalRegion();
-    result?;
-    #[cfg(feature = "selftest")]
-    crate::selftest::mup::address_wait_unit_test()?;
-    Ok(())
-}
-
-/// This thread holds the lock one way and a helper wants it another.
-/// Unless both are shared the helper must wait, with `Locked` and
-/// `Waiting` in the word, and be let in when this thread lets go.
-fn hand_over(held: usize, wanted: usize) -> Result<(), &'static str> {
-    fresh();
-    let before = thread::count();
-    KeEnterCriticalRegion();
-    take(held);
-    let result = start(wanted).and_then(|()| {
-        if held == SHARED && wanted == SHARED {
-            if !stress::until(stress::PROMPT_MS, || inside() == 1) {
-                return Err("a second shared holder was not let in at once");
-            }
-            if lock_word() != shared_by(2) {
-                return Err("two shared holders, and the count is not two");
-            }
-            return Ok(());
-        }
-        if !stress::until(stress::PROMPT_MS, || lock_word() & WAITING != 0) {
-            return Err("a thread refused the lock did not set Waiting");
-        }
-        if inside() != 0 {
-            return Err("a thread was let in to a lock held against it");
-        }
-        if wanted == EXCLUSIVE && TRIED.load(Ordering::Acquire) != 0 {
-            return Err("a held lock was had by trying");
-        }
-        if lock_word() & 0xF != LOCKED | WAITING {
-            return Err("with one waiter the low bits are not Locked and Waiting");
-        }
-        Ok(())
-    });
-    let_go(held);
-    KeLeaveCriticalRegion();
-    result?;
-    if !stress::until(stress::PROMPT_MS, || inside() == 1) {
-        return Err("a waiter was never let in after the holder let go");
-    }
-    let expected = if wanted == EXCLUSIVE {
-        LOCKED
-    } else {
-        shared_by(1)
-    };
-    if lock_word() != expected {
-        return Err("the waiter let in does not hold the lock as it asked");
-    }
-    finish(before)
-}
-
-/// A waiter is woken when the holder lets go, for each pairing of
-/// exclusive and shared. Returns the pairings tried.
-pub fn hand_over_test() -> Result<u32, &'static str> {
-    let pairs = [
-        (EXCLUSIVE, EXCLUSIVE),
-        (SHARED, SHARED),
-        (SHARED, EXCLUSIVE),
-        (EXCLUSIVE, SHARED),
-    ];
-    for (held, wanted) in pairs {
-        hand_over(held, wanted)?;
-    }
-    Ok(pairs.len() as u32)
-}
-
-/// Readers that waited behind a writer are all let in together when it
-/// lets go; and a reader does not join a reader while a writer waits.
-/// Returns the readers let in together.
-pub fn readers_test() -> Result<u32, &'static str> {
-    const READERS: u32 = 3;
-    fresh();
-    let before = thread::count();
-    KeEnterCriticalRegion();
-    take(EXCLUSIVE);
-    let started = (0..READERS).try_for_each(|_| start(SHARED));
-    // Asking and queueing are two steps: give the last one its moment.
-    let queued = started.is_ok()
-        && stress::until(stress::PROMPT_MS, || {
-            ASKED.load(Ordering::Acquire) == READERS && lock_word() & WAITING != 0
-        });
-    for _ in 0..30 {
-        stress::nap();
-    }
-    let early = inside();
-    let_go(EXCLUSIVE);
-    KeLeaveCriticalRegion();
-    started?;
-    if !queued || early != 0 {
-        return Err("readers did not wait for the writer");
-    }
-    if !stress::until(stress::PROMPT_MS, || inside() == READERS) {
-        return Err("the readers that waited were not all let in together");
-    }
-    if lock_word() != shared_by(u64::from(READERS)) {
-        return Err("three readers inside, and the word does not say so");
-    }
-    finish(before)?;
-
-    // A reader holds; a writer queues; a second reader must queue too.
-    fresh();
-    KeEnterCriticalRegion();
-    take(SHARED);
-    let started = start(EXCLUSIVE);
-    let writer_waits =
-        started.is_ok() && stress::until(stress::PROMPT_MS, || lock_word() & WAITING != 0);
-    let started = started.and_then(|()| start(SHARED));
-    let asked =
-        started.is_ok() && stress::until(stress::PROMPT_MS, || ASKED.load(Ordering::Acquire) == 2);
-    for _ in 0..30 {
-        stress::nap();
-    }
-    let (joined, word_then) = (inside(), lock_word());
-    let_go(SHARED);
-    KeLeaveCriticalRegion();
-    started?;
-    if !writer_waits || !asked {
-        return Err("the writer or the second reader never asked");
-    }
-    if joined != 0 || word_then != shared_by(1) | WAITING {
-        return Err("a reader joined the holder past a waiting writer");
-    }
-    // The writer, oldest, is woken alone; the reader after it.
-    if !stress::until(stress::PROMPT_MS, || inside() == 1) {
-        return Err("the writer was never let in");
-    }
-    finish(before)?;
-    Ok(READERS)
-}
-
-const THREADS: usize = 4;
-const ROUNDS: u64 = 2000;
-static WRITERS: AtomicU32 = AtomicU32::new(0);
-static READERS: AtomicU32 = AtomicU32::new(0);
-static WRONG: AtomicU32 = AtomicU32::new(0);
-/// Written only under an exclusive hold, by read, dawdle, write: a lost
-/// update shows two writers inside.
-static VALUE: AtomicU64 = AtomicU64::new(0);
-static WRITES: AtomicU64 = AtomicU64::new(0);
-
-fn contender(index: usize) {
-    let lock = LOCK.ptr();
-    for round in 0..ROUNDS {
-        let kind = (round + index as u64) % 4;
-        KeEnterCriticalRegion();
-        // SAFETY: the static lock; each hold is released the way it was
-        // taken, or by the routine that reads the kind off the word.
+    fn take(access: usize) {
+        // SAFETY: the static lock, initialised by `fresh`.
         unsafe {
-            if kind == 0 || (kind == 1 && ExTryAcquirePushLockExclusiveEx(lock, 0) != 0) {
-                if kind == 0 {
-                    ExAcquirePushLockExclusiveEx(lock, 0);
-                }
-                if WRITERS.fetch_add(1, Ordering::AcqRel) != 0
-                    || READERS.load(Ordering::Acquire) != 0
-                {
-                    WRONG.fetch_add(1, Ordering::Relaxed);
-                }
-                let seen = VALUE.load(Ordering::Relaxed);
-                if round % 64 == 0 {
-                    thread::yield_now();
-                }
-                VALUE.store(seen + 1, Ordering::Relaxed);
-                WRITES.fetch_add(1, Ordering::Relaxed);
-                WRITERS.fetch_sub(1, Ordering::AcqRel);
-                if round % 8 < 4 {
-                    ExReleasePushLockExclusiveEx(lock, 0);
-                } else {
-                    ExReleasePushLockEx(lock, 0);
-                }
-            } else if kind != 1 {
-                ExAcquirePushLockSharedEx(lock, 0);
-                READERS.fetch_add(1, Ordering::AcqRel);
-                let seen = VALUE.load(Ordering::Relaxed);
-                if round % 64 == 2 {
-                    thread::yield_now();
-                }
-                if WRITERS.load(Ordering::Acquire) != 0 || VALUE.load(Ordering::Relaxed) != seen {
-                    WRONG.fetch_add(1, Ordering::Relaxed);
-                }
-                READERS.fetch_sub(1, Ordering::AcqRel);
-                if round % 8 < 4 {
-                    ExReleasePushLockSharedEx(lock, 0);
-                } else {
-                    ExReleasePushLockEx(lock, 0);
-                }
+            if access == EXCLUSIVE {
+                ExAcquirePushLockExclusiveEx(LOCK.ptr(), 0);
+            } else {
+                ExAcquirePushLockSharedEx(LOCK.ptr(), 0);
             }
         }
+    }
+
+    fn let_go(access: usize) {
+        // SAFETY: the static lock, held by the caller in that way.
+        unsafe {
+            if access == EXCLUSIVE {
+                ExReleasePushLockExclusiveEx(LOCK.ptr(), 0);
+            } else {
+                ExReleasePushLockSharedEx(LOCK.ptr(), 0);
+            }
+        }
+    }
+
+    fn try_exclusive() -> bool {
+        // SAFETY: the static lock.
+        unsafe { ExTryAcquirePushLockExclusiveEx(LOCK.ptr(), 0) != 0 }
+    }
+
+    /// A new lock, and nothing left over from the test before.
+    fn fresh() {
+        // SAFETY: static storage nobody else is using: a push lock is
+        // initialised by zeroing it.
+        unsafe {
+            LOCK.ptr().write(0);
+            wait::KeInitializeEvent(GO.ptr(), 0, 0);
+        }
+        ASKED.store(0, Ordering::Release);
+        INSIDE.store(0, Ordering::Release);
+        TRIED.store(u32::MAX, Ordering::Release);
+    }
+
+    /// A helper thread: ask for the lock, hold it until told to go.
+    fn helper(access: usize) {
+        KeEnterCriticalRegion();
+        if access == EXCLUSIVE {
+            let got = try_exclusive();
+            if got {
+                let_go(EXCLUSIVE);
+            }
+            TRIED.store(u32::from(got), Ordering::Release);
+        }
+        ASKED.fetch_add(1, Ordering::AcqRel);
+        take(access);
+        INSIDE.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: the static event, initialised by `fresh`.
+        unsafe { wait::wait(Some(GO.ptr().cast()), None) };
+        INSIDE.fetch_sub(1, Ordering::AcqRel);
+        let_go(access);
         KeLeaveCriticalRegion();
     }
-}
 
-/// Threads take the lock every way at once: a writer is alone inside,
-/// readers see no write, and nobody is left asleep. Returns the writes.
-pub fn contention_test() -> Result<u64, &'static str> {
-    fresh();
-    for counter in [&WRITERS, &READERS, &WRONG] {
-        counter.store(0, Ordering::Release);
+    fn start(access: usize) -> Result<(), &'static str> {
+        thread::create(helper, access, thread::NORMAL_PRIORITY, thread::ANYWHERE).map(|_| ())
     }
-    VALUE.store(0, Ordering::Release);
-    WRITES.store(0, Ordering::Release);
-    stress::run(THREADS, contender)?;
-    let writes = WRITES.load(Ordering::Acquire);
-    if WRONG.load(Ordering::Acquire) != 0 || VALUE.load(Ordering::Acquire) != writes {
-        return Err("a writer was not alone inside the lock");
+
+    fn inside() -> u32 {
+        INSIDE.load(Ordering::Acquire)
     }
-    if lock_word() != 0 {
-        return Err("the lock was not left free");
+
+    /// Let the helpers go and wait for them to end.
+    fn finish(threads_before: u32) -> Result<(), &'static str> {
+        // SAFETY: the static event.
+        unsafe { wait::KeSetEvent(GO.ptr(), 0, 0) };
+        stress::ended(threads_before);
+        if lock_word() != 0 {
+            return Err("the lock was not left free");
+        }
+        Ok(())
     }
-    Ok(writes)
+
+    /// What the word shows of each way to hold the lock, taken and let go by
+    /// one thread: the sequence a driver's own code produces.
+    pub fn words_test() -> Result<(), &'static str> {
+        fresh();
+        KeEnterCriticalRegion();
+        let result = (|| {
+            take(EXCLUSIVE);
+            if lock_word() != LOCKED {
+                return Err("held exclusively, the word is not the Locked bit alone");
+            }
+            if try_exclusive() || lock_word() != LOCKED {
+                return Err("a held lock was had again by trying, or the try changed it");
+            }
+            let_go(EXCLUSIVE);
+            if lock_word() != 0 {
+                return Err("released, the word is not zero");
+            }
+            if !try_exclusive() || lock_word() != LOCKED {
+                return Err("a free lock was not had by trying");
+            }
+            // SAFETY: the static lock, held.
+            unsafe { ExReleasePushLockEx(LOCK.ptr(), 0) };
+            if lock_word() != 0 {
+                return Err("the release that is not told the kind did not free an exclusive hold");
+            }
+            take(SHARED);
+            if lock_word() != shared_by(1) {
+                return Err("held shared once, the word is not Locked and a count of one");
+            }
+            take(SHARED);
+            if lock_word() != shared_by(2) {
+                return Err("held shared twice, the count is not two");
+            }
+            if try_exclusive() || lock_word() != shared_by(2) {
+                return Err("a lock held shared was had exclusively by trying");
+            }
+            let_go(SHARED);
+            if lock_word() != shared_by(1) {
+                return Err("one shared release did not take the count to one");
+            }
+            // Sole shared holder upgrades to exclusive in place.
+            // SAFETY: the static lock, held shared by this thread alone.
+            if unsafe { ExTryConvertPushLockSharedToExclusiveEx(LOCK.ptr(), 0) } == 0
+                || lock_word() != LOCKED
+            {
+                return Err("sole shared hold did not convert to exclusive");
+            }
+            // Already exclusive: a second conversion must fail.
+            // SAFETY: the static lock, held exclusively.
+            if unsafe { ExTryConvertPushLockSharedToExclusiveEx(LOCK.ptr(), 0) } != 0
+                || lock_word() != LOCKED
+            {
+                return Err("exclusive hold converted again or changed the word");
+            }
+            // SAFETY: the static lock, held exclusively.
+            unsafe { ExReleasePushLockEx(LOCK.ptr(), 0) };
+            if lock_word() != 0 {
+                return Err("the release that is not told the kind did not free a converted hold");
+            }
+            Ok(())
+        })();
+        KeLeaveCriticalRegion();
+        result?;
+        #[cfg(feature = "selftest")]
+        crate::selftest::mup::address_wait_unit_test()?;
+        Ok(())
+    }
+
+    /// This thread holds the lock one way and a helper wants it another.
+    /// Unless both are shared the helper must wait, with `Locked` and
+    /// `Waiting` in the word, and be let in when this thread lets go.
+    fn hand_over(held: usize, wanted: usize) -> Result<(), &'static str> {
+        fresh();
+        let before = thread::count();
+        KeEnterCriticalRegion();
+        take(held);
+        let result = start(wanted).and_then(|()| {
+            if held == SHARED && wanted == SHARED {
+                if !stress::until(stress::PROMPT_MS, || inside() == 1) {
+                    return Err("a second shared holder was not let in at once");
+                }
+                if lock_word() != shared_by(2) {
+                    return Err("two shared holders, and the count is not two");
+                }
+                return Ok(());
+            }
+            if !stress::until(stress::PROMPT_MS, || lock_word() & WAITING != 0) {
+                return Err("a thread refused the lock did not set Waiting");
+            }
+            if inside() != 0 {
+                return Err("a thread was let in to a lock held against it");
+            }
+            if wanted == EXCLUSIVE && TRIED.load(Ordering::Acquire) != 0 {
+                return Err("a held lock was had by trying");
+            }
+            if lock_word() & 0xF != LOCKED | WAITING {
+                return Err("with one waiter the low bits are not Locked and Waiting");
+            }
+            Ok(())
+        });
+        let_go(held);
+        KeLeaveCriticalRegion();
+        result?;
+        if !stress::until(stress::PROMPT_MS, || inside() == 1) {
+            return Err("a waiter was never let in after the holder let go");
+        }
+        let expected = if wanted == EXCLUSIVE {
+            LOCKED
+        } else {
+            shared_by(1)
+        };
+        if lock_word() != expected {
+            return Err("the waiter let in does not hold the lock as it asked");
+        }
+        finish(before)
+    }
+
+    /// A waiter is woken when the holder lets go, for each pairing of
+    /// exclusive and shared. Returns the pairings tried.
+    pub fn hand_over_test() -> Result<u32, &'static str> {
+        let pairs = [
+            (EXCLUSIVE, EXCLUSIVE),
+            (SHARED, SHARED),
+            (SHARED, EXCLUSIVE),
+            (EXCLUSIVE, SHARED),
+        ];
+        for (held, wanted) in pairs {
+            hand_over(held, wanted)?;
+        }
+        Ok(pairs.len() as u32)
+    }
+
+    /// Readers that waited behind a writer are all let in together when it
+    /// lets go; and a reader does not join a reader while a writer waits.
+    /// Returns the readers let in together.
+    pub fn readers_test() -> Result<u32, &'static str> {
+        const READERS: u32 = 3;
+        fresh();
+        let before = thread::count();
+        KeEnterCriticalRegion();
+        take(EXCLUSIVE);
+        let started = (0..READERS).try_for_each(|_| start(SHARED));
+        // Asking and queueing are two steps: give the last one its moment.
+        let queued = started.is_ok()
+            && stress::until(stress::PROMPT_MS, || {
+                ASKED.load(Ordering::Acquire) == READERS && lock_word() & WAITING != 0
+            });
+        for _ in 0..30 {
+            stress::nap();
+        }
+        let early = inside();
+        let_go(EXCLUSIVE);
+        KeLeaveCriticalRegion();
+        started?;
+        if !queued || early != 0 {
+            return Err("readers did not wait for the writer");
+        }
+        if !stress::until(stress::PROMPT_MS, || inside() == READERS) {
+            return Err("the readers that waited were not all let in together");
+        }
+        if lock_word() != shared_by(u64::from(READERS)) {
+            return Err("three readers inside, and the word does not say so");
+        }
+        finish(before)?;
+
+        // A reader holds; a writer queues; a second reader must queue too.
+        fresh();
+        KeEnterCriticalRegion();
+        take(SHARED);
+        let started = start(EXCLUSIVE);
+        let writer_waits =
+            started.is_ok() && stress::until(stress::PROMPT_MS, || lock_word() & WAITING != 0);
+        let started = started.and_then(|()| start(SHARED));
+        let asked = started.is_ok()
+            && stress::until(stress::PROMPT_MS, || ASKED.load(Ordering::Acquire) == 2);
+        for _ in 0..30 {
+            stress::nap();
+        }
+        let (joined, word_then) = (inside(), lock_word());
+        let_go(SHARED);
+        KeLeaveCriticalRegion();
+        started?;
+        if !writer_waits || !asked {
+            return Err("the writer or the second reader never asked");
+        }
+        if joined != 0 || word_then != shared_by(1) | WAITING {
+            return Err("a reader joined the holder past a waiting writer");
+        }
+        // The writer, oldest, is woken alone; the reader after it.
+        if !stress::until(stress::PROMPT_MS, || inside() == 1) {
+            return Err("the writer was never let in");
+        }
+        finish(before)?;
+        Ok(READERS)
+    }
+
+    const THREADS: usize = 4;
+    const ROUNDS: u64 = 2000;
+    static WRITERS: AtomicU32 = AtomicU32::new(0);
+    static READERS: AtomicU32 = AtomicU32::new(0);
+    static WRONG: AtomicU32 = AtomicU32::new(0);
+    /// Written only under an exclusive hold, by read, dawdle, write: a lost
+    /// update shows two writers inside.
+    static VALUE: AtomicU64 = AtomicU64::new(0);
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+
+    fn contender(index: usize) {
+        let lock = LOCK.ptr();
+        for round in 0..ROUNDS {
+            let kind = (round + index as u64) % 4;
+            KeEnterCriticalRegion();
+            // SAFETY: the static lock; each hold is released the way it was
+            // taken, or by the routine that reads the kind off the word.
+            unsafe {
+                if kind == 0 || (kind == 1 && ExTryAcquirePushLockExclusiveEx(lock, 0) != 0) {
+                    if kind == 0 {
+                        ExAcquirePushLockExclusiveEx(lock, 0);
+                    }
+                    if WRITERS.fetch_add(1, Ordering::AcqRel) != 0
+                        || READERS.load(Ordering::Acquire) != 0
+                    {
+                        WRONG.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let seen = VALUE.load(Ordering::Relaxed);
+                    if round % 64 == 0 {
+                        thread::yield_now();
+                    }
+                    VALUE.store(seen + 1, Ordering::Relaxed);
+                    WRITES.fetch_add(1, Ordering::Relaxed);
+                    WRITERS.fetch_sub(1, Ordering::AcqRel);
+                    if round % 8 < 4 {
+                        ExReleasePushLockExclusiveEx(lock, 0);
+                    } else {
+                        ExReleasePushLockEx(lock, 0);
+                    }
+                } else if kind != 1 {
+                    ExAcquirePushLockSharedEx(lock, 0);
+                    READERS.fetch_add(1, Ordering::AcqRel);
+                    let seen = VALUE.load(Ordering::Relaxed);
+                    if round % 64 == 2 {
+                        thread::yield_now();
+                    }
+                    if WRITERS.load(Ordering::Acquire) != 0 || VALUE.load(Ordering::Relaxed) != seen
+                    {
+                        WRONG.fetch_add(1, Ordering::Relaxed);
+                    }
+                    READERS.fetch_sub(1, Ordering::AcqRel);
+                    if round % 8 < 4 {
+                        ExReleasePushLockSharedEx(lock, 0);
+                    } else {
+                        ExReleasePushLockEx(lock, 0);
+                    }
+                }
+            }
+            KeLeaveCriticalRegion();
+        }
+    }
+
+    /// Threads take the lock every way at once: a writer is alone inside,
+    /// readers see no write, and nobody is left asleep. Returns the writes.
+    pub fn contention_test() -> Result<u64, &'static str> {
+        fresh();
+        for counter in [&WRITERS, &READERS, &WRONG] {
+            counter.store(0, Ordering::Release);
+        }
+        VALUE.store(0, Ordering::Release);
+        WRITES.store(0, Ordering::Release);
+        stress::run(THREADS, contender)?;
+        let writes = WRITES.load(Ordering::Acquire);
+        if WRONG.load(Ordering::Acquire) != 0 || VALUE.load(Ordering::Acquire) != writes {
+            return Err("a writer was not alone inside the lock");
+        }
+        if lock_word() != 0 {
+            return Err("the lock was not left free");
+        }
+        Ok(writes)
+    }
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

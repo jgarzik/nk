@@ -16,11 +16,11 @@ pub unsafe fn swap_pair(target: *mut u128, old: u128, new: u128) -> bool {
     unsafe {
         core::arch::asm!(
             "2:",
-            "ldxp {low}, {high}, [{target}]",
+            "ldaxp {low}, {high}, [{target}]",
             "cmp {low}, {old_low}",
             "ccmp {high}, {old_high}, #0, eq",
             "b.ne 3f",
-            "stxp {status:w}, {new_low}, {new_high}, [{target}]",
+            "stlxp {status:w}, {new_low}, {new_high}, [{target}]",
             "cbnz {status:w}, 2b",
             "3:",
             // Neither the store nor the branch on its status changes the

@@ -29,6 +29,7 @@ const MAX_PROVIDERS: usize = 1024;
 /// The registered providers. Lock-free: a provider writes at any IRQL.
 static PROVIDERS: Registrations<MAX_PROVIDERS> = Registrations::new();
 
+#[cfg(feature = "selftest")]
 /// How many providers are registered: what a driver leaks if it is
 /// unloaded without unregistering.
 pub fn registered() -> usize {

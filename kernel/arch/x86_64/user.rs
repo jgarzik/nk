@@ -97,6 +97,15 @@ nk_syscall_entry:
     stmxcsr dword ptr [rsp + 0x140 + 0x2C]
     mov dword ptr [rsp + 0x140 + 0x00], 0x1F80
     ldmxcsr dword ptr [rsp + 0x140 + 0x00]
+    // Save volatile XMM0..5 into KTRAP_FRAME so the `iretq` return path and
+    // `context_from_trap` (user APC delivery) never disclose uninitialized
+    // kernel stack bytes to Ring 3.
+    movups [rsp + 0x140 + 0x70], xmm0
+    movups [rsp + 0x140 + 0x80], xmm1
+    movups [rsp + 0x140 + 0x90], xmm2
+    movups [rsp + 0x140 + 0xA0], xmm3
+    movups [rsp + 0x140 + 0xB0], xmm4
+    movups [rsp + 0x140 + 0xC0], xmm5
 
     // Populate KEXCEPTION_FRAME with nonvolatile GPRs and XMM6..15 so context
     // inspection and `NtContinue` work uniformly across syscall frames.
@@ -778,6 +787,7 @@ pub unsafe extern "C" fn NtRaiseException(
 /// `process::create_minimal` kernel self-tests that have no mapped `ntdll.dll`.
 static TEST_CALLBACK_DISPATCHER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "selftest")]
 /// Set or clear the fallback callback dispatcher VA for minimal self-test processes.
 pub fn set_test_callback_dispatcher(va: u64) {
     TEST_CALLBACK_DISPATCHER.store(va, Ordering::Release);
@@ -1041,7 +1051,7 @@ pub unsafe extern "C" fn NtCallbackReturn(
         let saved_ef = frame.saved_ef;
         let saved_prev_mode = frame.saved_prev_mode;
 
-        core::arch::asm!("cli", options(nomem, nostack));
+        core::arch::asm!("cli", options(nostack));
         let nest = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL).read();
         thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL)
             .write(nest.saturating_sub(1));
@@ -1264,6 +1274,7 @@ static OBSERVER_RIP: AtomicU64 = AtomicU64::new(0);
 static OBSERVER_INFO0: AtomicU64 = AtomicU64::new(0);
 static OBSERVER_INFO1: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "selftest")]
 /// Arm or disarm the Ring 3 exception observer used by `user.stub`.
 pub fn set_exception_observer(armed: bool) {
     if armed {
@@ -1275,6 +1286,7 @@ pub fn set_exception_observer(armed: bool) {
     OBSERVER_ARMED.store(armed, Ordering::Release);
 }
 
+#[cfg(feature = "selftest")]
 /// Last user-mode exception recorded while the observer was armed:
 /// `(code, rip, info0, info1)`.
 pub fn observed_exception() -> (u32, u64, u64, u64) {

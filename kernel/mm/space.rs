@@ -14,7 +14,7 @@
 
 use super::{PAGE_SIZE, alloc_frames, free_frames, phys_to_virt};
 use crate::arch;
-use crate::ex::pushlock::{PushLock, ReadGuard, WriteGuard};
+use crate::ex::pushlock::{PassiveRank, PushLock, ReadGuard, WriteGuard};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -46,13 +46,7 @@ impl TableMem for UserTables {
     }
 }
 
-/// Number of top-level entries owned by a user address space (`0..256` on
-/// x86-64 because `256..512` are shared kernel PDPTs; all `0..512` in arm64's
-/// `TTBR0_EL1`).
-#[cfg(target_arch = "x86_64")]
-const USER_ROOT_SLOTS: usize = 256;
-#[cfg(target_arch = "aarch64")]
-const USER_ROOT_SLOTS: usize = 512;
+use crate::arch::USER_ROOT_SLOTS;
 
 /// Per-page working-set lock state (`NtLockVirtualMemory` / `NtUnlockVirtualMemory`).
 ///
@@ -172,6 +166,9 @@ pub struct AddressSpace {
     /// Serialises VAD and page-table edits within this address space at
     /// `PASSIVE_LEVEL` / `APC_LEVEL` (in a critical region).
     lock: PushLock<AddressSpaceInner>,
+    /// Serialises multi-phase working-set swap-out passes on this address space
+    /// so concurrent trimmers do not race across Phase 1 / Phase 2 / Phase 3.
+    swap_lock: PushLock<()>,
 }
 
 /// Construct a valid user-mode 4 KiB hardware PTE, optionally setting the
@@ -201,6 +198,32 @@ fn read_leaf_raw(root: u64, va: u64) -> u64 {
     }
     let idx = ((va >> 12) & 0x1FF) as usize;
     tables.read(table, idx)
+}
+
+/// Walk the 4-level page table rooted at `root`, allocating missing user
+/// intermediate tables (with `U/S = 1`) for `va` without modifying the leaf PTE.
+fn ensure_leaf_table(root: u64, va: u64) -> Result<(), MapError> {
+    let arch_pt = arch::pt_arch();
+    let mut tables = UserTables;
+    let mut table = root;
+    for level in (1..=3).rev() {
+        let idx = ((va >> (12 + 9 * level)) & 0x1FF) as usize;
+        let cur = tables.read(table, idx);
+        if !arch_pt.present(cur) {
+            let child = tables.alloc_table().ok_or(MapError::NoMemory)?;
+            tables.write(table, idx, arch_pt.table_for(child, true));
+            table = child;
+        } else if arch_pt.is_leaf(cur, level) {
+            return Err(MapError::AlreadyMapped);
+        } else {
+            let user_bit = arch_pt.user_table_bit();
+            if user_bit != 0 && (cur & user_bit) == 0 {
+                tables.write(table, idx, cur | user_bit);
+            }
+            table = arch_pt.addr(cur);
+        }
+    }
+    Ok(())
 }
 
 /// Walk the 4-level page table rooted at `root`, allocating missing user
@@ -273,15 +296,19 @@ impl AddressSpace {
         arch::copy_kernel_half(root);
         let space = Self {
             root,
-            lock: PushLock::new(AddressSpaceInner {
-                vads: VadTree::new(),
-                committed_pages: 0,
-                peak_commit: 0,
-                secured: Vec::new(),
-                next_secure_id: 0,
-                locked_pages: BTreeMap::new(),
-                write_watch: BTreeMap::new(),
-            }),
+            lock: PushLock::ranked(
+                PassiveRank::AddressSpace,
+                AddressSpaceInner {
+                    vads: VadTree::new(),
+                    committed_pages: 0,
+                    peak_commit: 0,
+                    secured: Vec::new(),
+                    next_secure_id: 0,
+                    locked_pages: BTreeMap::new(),
+                    write_watch: BTreeMap::new(),
+                },
+            ),
+            swap_lock: PushLock::ranked(PassiveRank::AddressSpaceSwap, ()),
         };
         let kusd_frame = crate::ke::time::shared_data_frame();
         if kusd_frame != 0
@@ -310,10 +337,22 @@ impl AddressSpace {
         self.lock.read()
     }
 
+    /// Serialize multi-phase swap-out operations on this address space.
+    pub fn lock_swap(&self) -> WriteGuard<'_, ()> {
+        self.swap_lock.lock()
+    }
+
     /// Read the raw leaf PTE for low-half `va` while holding the address-space lock.
     pub fn read_pte(&self, va: u64) -> u64 {
         debug_assert!(va >> 63 == 0);
         read_leaf_raw(self.root, va)
+    }
+
+    /// Ensure all intermediate user page tables exist for low-half `va` while
+    /// holding the lock, without modifying the leaf PTE.
+    pub fn ensure_pt(&self, va: u64) -> Result<(), MapError> {
+        debug_assert!(va >> 63 == 0);
+        ensure_leaf_table(self.root, va)
     }
 
     /// Write raw leaf PTE `entry` for low-half `va` while holding the lock.
@@ -345,6 +384,38 @@ impl AddressSpace {
         leaf_atomic(self.root, va).map(|slot| slot.fetch_and(mask, Ordering::AcqRel))
     }
 
+    /// Atomically set bits in an existing leaf PTE (`entry |= bits`) without
+    /// racing against concurrent hardware `Accessed`/`Dirty` bit updates.
+    /// Returns the previous raw PTE if the leaf table exists.
+    pub fn fetch_or_pte(&self, va: u64, bits: u64) -> Option<u64> {
+        debug_assert!(va >> 63 == 0);
+        leaf_atomic(self.root, va).map(|slot| slot.fetch_or(bits, Ordering::AcqRel))
+    }
+
+    /// Replace an existing leaf PTE for low-half `va` with `new`, obeying
+    /// architecture Break-Before-Make rules (`arch::REQUIRES_BBM`): on arm64,
+    /// replacing one valid descriptor with another first clears the entry to
+    /// invalid (`0`), broadcasts `tlbi vaae1is` + `dsb ish; isb`, and only then
+    /// writes `new` + `dsb ishst; isb` so real silicon never takes a TLB
+    /// conflict abort. Returns `(previous_raw_pte, flushed_tlb)`.
+    pub fn replace_pte_bbm(&self, va: u64, new: u64) -> Option<(u64, bool)> {
+        debug_assert!(va >> 63 == 0);
+        let slot = leaf_atomic(self.root, va)?;
+        let arch_pt = arch::pt_arch();
+        if arch::REQUIRES_BBM && arch_pt.present(new) {
+            let old = slot.swap(0, Ordering::AcqRel);
+            if arch_pt.present(old) {
+                arch::flush_tlb_page(va);
+            }
+            slot.store(new, Ordering::Release);
+            arch::mapping_sync();
+            Some((old, true))
+        } else {
+            let old = slot.swap(new, Ordering::AcqRel);
+            Some((old, false))
+        }
+    }
+
     /// Map one 4 KiB page at low-half virtual address `va` to physical frame
     /// `pa` with protection `prot`.
     pub fn map_page(&self, va: u64, pa: u64, prot: Prot) -> Result<(), MapError> {
@@ -361,6 +432,7 @@ impl AddressSpace {
 
     /// Unmap the 4 KiB page at low-half virtual address `va`, returning its
     /// physical frame if mapped, and flush the TLB across processors.
+    #[cfg(feature = "selftest")]
     pub fn unmap_page(&self, va: u64) -> Option<u64> {
         assert!(
             va >> 63 == 0,
@@ -374,6 +446,7 @@ impl AddressSpace {
     }
 
     /// Translate `va` in this address space.
+    #[cfg(feature = "selftest")]
     pub fn translate(&self, va: u64) -> Option<u64> {
         let _guard = self.lock.read();
         let arch_pt = arch::pt_arch();

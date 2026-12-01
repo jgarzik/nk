@@ -73,7 +73,7 @@ struct Registration {
     reason = "a registration's address is the handle a driver holds"
 )]
 static REGISTRATIONS: SpinLock<Vec<alloc::boxed::Box<Registration>>> =
-    SpinLock::new(Rank::DeviceTree, Vec::new());
+    SpinLock::new(Rank::PnpNotifyRegistrations, Vec::new());
 
 /// Release the object references held by a removed registration, outside
 /// `REGISTRATIONS`.
@@ -90,34 +90,9 @@ unsafe fn release_refs(driver: usize, target: usize) {
     }
 }
 
-/// Call `callback(structure, context)` for the registration `id` of `category`,
-/// if it is still registered.
-fn call(id: u64, category: u32, structure: *mut c_void) {
-    let me = crate::ke::pcr::current_thread() as usize;
-    let target = {
-        let mut registrations = REGISTRATIONS.lock();
-        registrations
-            .iter_mut()
-            .find(|r| r.id == id && r.category == category && !r.gone)
-            .and_then(|r| {
-                if r.active_callers.try_reserve_exact(1).is_err() {
-                    return None;
-                }
-                r.calls += 1;
-                r.active_callers.push(me);
-                Some((r.callback, r.context))
-            })
-    };
-    let Some((callback, context)) = target else {
-        return;
-    };
-    // SAFETY: a driver's notification callback, registered for this
-    // category, called at `PASSIVE_LEVEL` with the structure of that
-    // category and the driver's context. Nothing is owed if it is
-    // unwound but the count of calls, which is left raised: the
-    // registration then cannot be taken back, as an entry Windows'
-    // callback never returned from cannot.
-    unsafe { seh::call(callback, [structure.addr(), context, 0, 0], &Guard::Nothing) };
+/// Drop one active callback invocation on `id` by thread `me`, finalizing any
+/// deferred self-unregistration outside `REGISTRATIONS`.
+fn finish_call(id: u64, me: usize) {
     let finalized = {
         let mut registrations = REGISTRATIONS.lock();
         if let Some(at) = registrations.iter().position(|r| r.id == id) {
@@ -146,6 +121,51 @@ fn call(id: u64, category: u32, structure: *mut c_void) {
         // SAFETY: the registration's references, released outside the lock.
         unsafe { release_refs(driver, target) };
     }
+}
+
+/// SEH unwind cleanup for [`call`] when a driver callback raises an exception.
+///
+/// # Safety
+/// `context` points to a `(u64, usize)` (`(id, thread_addr)`) on the frame of
+/// [`call`] that is currently unwinding.
+unsafe fn undo_call(context: *mut c_void) {
+    // SAFETY: per the contract.
+    let (id, me) = unsafe { *context.cast::<(u64, usize)>() };
+    finish_call(id, me);
+}
+
+/// Call `callback(structure, context)` for the registration `id` of `category`,
+/// if it is still registered.
+fn call(id: u64, category: u32, structure: *mut c_void) {
+    let me = crate::ke::pcr::current_thread() as usize;
+    let target = {
+        let mut registrations = REGISTRATIONS.lock();
+        registrations
+            .iter_mut()
+            .find(|r| r.id == id && r.category == category && !r.gone)
+            .and_then(|r| {
+                if r.active_callers.try_reserve_exact(1).is_err() {
+                    return None;
+                }
+                r.calls += 1;
+                r.active_callers.push(me);
+                Some((r.callback, r.context))
+            })
+    };
+    let Some((callback, context)) = target else {
+        return;
+    };
+    let mut unwind_ctx = (id, me);
+    let guard = Guard::Undo {
+        undo: undo_call,
+        context: (&raw mut unwind_ctx).cast(),
+    };
+    // SAFETY: a driver's notification callback, registered for this
+    // category, called at `PASSIVE_LEVEL` with the structure of that
+    // category and the driver's context; `Guard::Undo` releases `calls`
+    // if the callback unwinds via SEH.
+    unsafe { seh::call(callback, [structure.addr(), context, 0, 0], &guard) };
+    finish_call(id, me);
 }
 
 /// Tell `ids` that the interface `link` of `class` arrived or went.
@@ -215,7 +235,7 @@ struct DispatchQueue {
 /// ordering is preserved and no two worker threads execute notifications
 /// out of order or concurrently for one registration.
 static DISPATCH_QUEUE: SpinLock<DispatchQueue> = SpinLock::new(
-    Rank::DeviceTree,
+    Rank::PnpNotifyQueue,
     DispatchQueue {
         events: VecDeque::new(),
         running: false,

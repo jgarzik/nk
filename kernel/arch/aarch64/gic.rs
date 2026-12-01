@@ -20,10 +20,13 @@ use nk_hal::arm::{
     acknowledged, distributor_lines, level_of, priority, redistributor_affinity, sgi,
 };
 
+#[cfg(feature = "selftest")]
 /// `(interrupt id, IRQL)` pairs the interrupt self-test uses: software
 /// generated interrupts this processor sends itself.
 pub const TEST_LOW: (u32, u8) = (5, 5);
+#[cfg(feature = "selftest")]
 pub const TEST_HIGH: (u32, u8) = (7, 7);
+#[cfg(feature = "selftest")]
 pub const TEST_STRAY: (u32, u8) = (6, 6);
 
 /// Interrupt ids below this are private to each processor (software
@@ -303,13 +306,14 @@ pub fn interrupt() {
 
 pub fn enable_interrupts() {
     // SAFETY: the vectors and the GIC are set up; interrupts above the
-    // current IRQL may now arrive.
-    unsafe { asm!("msr daifclr, #2", options(nomem, nostack)) };
+    // current IRQL may now arrive. Not `nomem`: acts as compiler barrier.
+    unsafe { asm!("msr daifclr, #2", options(nostack)) };
 }
 
 pub fn disable_interrupts() {
-    // SAFETY: masking interrupts touches no memory.
-    unsafe { asm!("msr daifset, #2", options(nomem, nostack)) };
+    // SAFETY: masks interrupts. Not `nomem`: acts as compiler barrier so
+    // critical-section accesses stay inside the masked region.
+    unsafe { asm!("msr daifset, #2", options(nostack)) };
 }
 
 /// Whether interrupts (IRQ) are enabled on this processor.

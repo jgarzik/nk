@@ -13,8 +13,11 @@
 //!   obeyed;
 //! - `tag` and requested size are kept per block for leak reports.
 //!
-//! The arena is a byte slice and offsets are returned, so this is safe
-//! code and the host tests can drive it.
+//! The arena manages a raw byte range `[base, base + len)` and returns
+//! payload offsets. Block headers and guard bytes are read and written via
+//! raw pointers rather than a `&mut [u8]` over the whole arena, so live
+//! allocations (Rust `GlobalAlloc` objects or driver pool buffers) never
+//! alias an exclusive Rust reference held by the allocator.
 
 /// Allocation granularity and payload alignment.
 pub const ALIGN: usize = 16;
@@ -54,19 +57,35 @@ struct Block {
     req: u32,
 }
 
-pub struct Arena<'a> {
-    mem: &'a mut [u8],
+pub struct Arena {
+    base: *mut u8,
+    len: usize,
     usage: Usage,
 }
 
-impl<'a> Arena<'a> {
-    /// Take over `mem` as one free block. Its length is rounded down to a
-    /// multiple of `ALIGN`; an arena too small to hold a block is useless
-    /// but harmless.
-    pub fn new(mem: &'a mut [u8]) -> Self {
-        let len = mem.len() & !(ALIGN - 1);
+// SAFETY: `Arena` owns the block metadata inside `[base, base + len)` and is
+// synchronized by its owning lock (e.g., the kernel pool's `SpinLock`).
+unsafe impl Send for Arena {}
+
+impl Arena {
+    /// Take over `[base, base + len)` as one free block. Its length is rounded
+    /// down to a multiple of `ALIGN`; an arena too small to hold a block is
+    /// useless but harmless.
+    ///
+    /// # Safety
+    /// - When `len >= ALIGN`, `base` must be valid for reads and writes of
+    ///   `len & !(ALIGN - 1)` bytes for the entire lifetime of the returned
+    ///   `Arena`.
+    /// - No external code may access block headers, free space, or guard bytes
+    ///   concurrently with `Arena` methods. External callers may hold live
+    ///   references (`&T` / `&mut T`) to allocated payload ranges returned by
+    ///   [`alloc`](Self::alloc) until they pass that offset to
+    ///   [`free`](Self::free); `Arena` never dereferences live payload bytes.
+    pub unsafe fn from_raw_parts(base: *mut u8, len: usize) -> Self {
+        let len = len & !(ALIGN - 1);
         let mut a = Self {
-            mem: &mut mem[..len],
+            base,
+            len,
             usage: Usage::default(),
         };
         if len >= HEADER {
@@ -81,24 +100,32 @@ impl<'a> Arena<'a> {
         a
     }
 
+    pub fn base(&self) -> *mut u8 {
+        self.base
+    }
+
     pub fn len(&self) -> usize {
-        self.mem.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.mem.is_empty()
+        self.len == 0
     }
 
     pub fn usage(&self) -> Usage {
         self.usage
     }
 
-    /// The header at `off`: one slice of `HEADER` bytes, bounds-checked
-    /// once, read as four little-endian words.
+    /// The header at `off`: `HEADER` bytes read via raw pointer as four
+    /// little-endian words without forming a slice over the arena.
     fn get(&self, off: usize) -> Block {
-        let h: &[u8; HEADER] = self.mem[off..off + HEADER]
-            .try_into()
-            .expect("a header's bytes");
+        debug_assert!(off + HEADER <= self.len);
+        let mut h = [0u8; HEADER];
+        // SAFETY: caller verified `off + HEADER <= self.len` and block headers
+        // are exclusively owned by `Arena` (disjoint from live payloads).
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.base.add(off), h.as_mut_ptr(), HEADER);
+        }
         let word =
             |i: usize| u32::from_le_bytes([h[4 * i], h[4 * i + 1], h[4 * i + 2], h[4 * i + 3]]);
         Block {
@@ -109,22 +136,47 @@ impl<'a> Arena<'a> {
         }
     }
 
-    /// Write `b` as the header at `off`, in one slice of `HEADER` bytes.
+    /// Write `b` as the header at `off` via raw pointer.
     fn put(&mut self, off: usize, b: &Block) {
-        let h: &mut [u8; HEADER] = (&mut self.mem[off..off + HEADER])
-            .try_into()
-            .expect("a header's bytes");
+        debug_assert!(off + HEADER <= self.len);
+        let mut h = [0u8; HEADER];
         for (i, v) in [b.units, b.prev_units, b.tag, b.req]
             .into_iter()
             .enumerate()
         {
             h[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
         }
+        // SAFETY: caller verified `off + HEADER <= self.len` and block headers
+        // are exclusively owned by `Arena` (disjoint from live payloads).
+        unsafe {
+            core::ptr::copy_nonoverlapping(h.as_ptr(), self.base.add(off), HEADER);
+        }
+    }
+
+    /// Fill guard bytes `[off, off + count)` via raw pointer.
+    fn fill_guard(&mut self, off: usize, count: usize) {
+        debug_assert!(off + count <= self.len);
+        // SAFETY: guard bytes lie outside live payload ranges and inside the arena.
+        unsafe {
+            core::ptr::write_bytes(self.base.add(off), GUARD_BYTE, count);
+        }
+    }
+
+    /// Verify all guard bytes in `[off, off + count)` still hold `GUARD_BYTE`.
+    fn guard_intact(&self, off: usize, count: usize) -> bool {
+        debug_assert!(off + count <= self.len);
+        for i in 0..count {
+            // SAFETY: guard bytes lie outside live payload ranges and inside the arena.
+            if unsafe { self.base.add(off + i).read() } != GUARD_BYTE {
+                return false;
+            }
+        }
+        true
     }
 
     /// A block header is plausible: nonzero size, inside the arena.
     fn sane(&self, off: usize, b: &Block) -> bool {
-        b.units != 0 && off + b.units as usize * ALIGN <= self.mem.len()
+        b.units != 0 && off + b.units as usize * ALIGN <= self.len
     }
 
     /// Allocate `size` bytes labelled `tag`. Returns the payload offset,
@@ -136,7 +188,7 @@ impl<'a> Arena<'a> {
         let need = (HEADER + size + GUARD).next_multiple_of(ALIGN);
         let stay_in_page = need <= PAGE_SIZE;
         let mut off = 0;
-        while off + HEADER <= self.mem.len() {
+        while off + HEADER <= self.len {
             let b = self.get(off);
             if !self.sane(off, &b) {
                 return None; // corrupt arena: refuse rather than guess
@@ -177,12 +229,12 @@ impl<'a> Arena<'a> {
                             req: 0,
                         };
                         self.put(off + take, &rest);
-                        if off + rem < self.mem.len() {
+                        if off + rem < self.len {
                             let mut next = self.get(off + rem);
                             next.prev_units = rest.units;
                             self.put(off + rem, &next);
                         }
-                    } else if skip > 0 && off + rem < self.mem.len() {
+                    } else if skip > 0 && off + rem < self.len {
                         let mut next = self.get(off + rem);
                         next.prev_units = (take / ALIGN) as u32;
                         self.put(off + rem, &next);
@@ -196,7 +248,7 @@ impl<'a> Arena<'a> {
                             req: size as u32 | USED,
                         },
                     );
-                    self.mem[off + HEADER + size..off + take].fill(GUARD_BYTE);
+                    self.fill_guard(off + HEADER + size, take - HEADER - size);
                     self.usage.blocks += 1;
                     self.usage.bytes += size;
                     return Some(off + HEADER);
@@ -209,7 +261,7 @@ impl<'a> Arena<'a> {
 
     /// Validate that `payload` is a live block; return its header offset.
     fn live(&self, payload: usize) -> Result<(usize, Block), HeapError> {
-        if payload < HEADER || !payload.is_multiple_of(ALIGN) || payload > self.mem.len() {
+        if payload < HEADER || !payload.is_multiple_of(ALIGN) || payload > self.len {
             return Err(HeapError::NotAllocated);
         }
         let off = payload - HEADER;
@@ -223,7 +275,7 @@ impl<'a> Arena<'a> {
             return Err(HeapError::NotAllocated);
         }
         // The neighbours must agree about this block, or it is not one.
-        if off + total < self.mem.len() && self.get(off + total).prev_units != b.units {
+        if off + total < self.len && self.get(off + total).prev_units != b.units {
             return Err(HeapError::NotAllocated);
         }
         if off > 0 {
@@ -249,15 +301,13 @@ impl<'a> Arena<'a> {
         let (mut off, b) = self.live(payload)?;
         let size = (b.req & !USED) as usize;
         let mut total = b.units as usize * ALIGN;
-        let intact = self.mem[off + HEADER + size..off + total]
-            .iter()
-            .all(|&g| g == GUARD_BYTE);
+        let intact = self.guard_intact(off + HEADER + size, total - HEADER - size);
         self.usage.blocks -= 1;
         self.usage.bytes -= size;
 
         let mut prev_units = b.prev_units;
         // Merge with a free successor, then a free predecessor.
-        if off + total < self.mem.len() {
+        if off + total < self.len {
             let next = self.get(off + total);
             if next.req & USED == 0 {
                 total += next.units as usize * ALIGN;
@@ -281,7 +331,7 @@ impl<'a> Arena<'a> {
                 req: 0,
             },
         );
-        if off + total < self.mem.len() {
+        if off + total < self.len {
             let mut next = self.get(off + total);
             next.prev_units = (total / ALIGN) as u32;
             self.put(off + total, &next);
@@ -297,7 +347,7 @@ impl<'a> Arena<'a> {
     /// `each(tag, size)` for every live allocation.
     pub fn walk(&self, mut each: impl FnMut(u32, usize)) -> Result<(), HeapError> {
         let (mut off, mut prev_units, mut seen) = (0, 0, Usage::default());
-        while off < self.mem.len() {
+        while off < self.len {
             let b = self.get(off);
             if !self.sane(off, &b) || b.prev_units != prev_units {
                 return Err(HeapError::Corrupt);
@@ -308,10 +358,7 @@ impl<'a> Arena<'a> {
                 if HEADER + size + GUARD > total {
                     return Err(HeapError::Corrupt);
                 }
-                if self.mem[off + HEADER + size..off + total]
-                    .iter()
-                    .any(|&g| g != GUARD_BYTE)
-                {
+                if !self.guard_intact(off + HEADER + size, total - HEADER - size) {
                     return Err(HeapError::Overrun { tag: b.tag, size });
                 }
                 seen.blocks += 1;
@@ -335,14 +382,51 @@ mod tests {
 
     const TAG: u32 = u32::from_le_bytes(*b"Test");
 
-    fn payload<'m>(a: &'m mut Arena<'_>, off: usize, len: usize) -> &'m mut [u8] {
-        &mut a.mem[off..off + len]
+    fn arena_over(mem: &mut [u8]) -> Arena {
+        // SAFETY: `mem` outlives the returned `Arena` in each test.
+        unsafe { Arena::from_raw_parts(mem.as_mut_ptr(), mem.len()) }
+    }
+
+    fn payload(a: &mut Arena, off: usize, len: usize) -> &mut [u8] {
+        // SAFETY: `off..off + len` is a live payload owned exclusively for `'m`.
+        unsafe { core::slice::from_raw_parts_mut(a.base().add(off), len) }
+    }
+
+    fn write_bytes_at(a: &mut Arena, off: usize, bytes: &[u8]) {
+        // SAFETY: test helper writing inside `[0, a.len())`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), a.base().add(off), bytes.len());
+        }
+    }
+
+    #[test]
+    fn live_payload_reference_survives_allocator_operations() {
+        let mut mem = vec![0u8; 4096];
+        let mut a = arena_over(&mut mem);
+        let p = a.alloc(64, TAG).unwrap();
+        // Hold a live exclusive Rust reference to `p`'s payload across further
+        // allocator operations on sibling blocks (would be Stacked Borrows UB
+        // if `Arena` held `&mut [u8]` over the whole backing buffer).
+        // SAFETY: `p..p + 64` is a live disjoint allocation never touched by
+        // `Arena` until `a.free(p)` after `live_p` is dropped.
+        let live_p: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(a.base().add(p), 64) };
+        live_p.fill(0xA5);
+        let q = a.alloc(32, TAG).unwrap();
+        assert_eq!(a.info(p), Ok((64, TAG)));
+        assert_eq!(a.walk(|_, _| {}), Ok(()));
+        assert_eq!(a.free(q), Ok((32, TAG)));
+        assert!(live_p.iter().all(|&b| b == 0xA5));
+        live_p[0] = 0x5A;
+        assert_eq!(live_p[0], 0x5A);
+        let _ = live_p;
+        assert_eq!(a.free(p), Ok((64, TAG)));
+        assert_eq!(a.usage(), Usage::default());
     }
 
     #[test]
     fn alloc_is_aligned_and_accounted() {
         let mut mem = vec![0u8; 4096];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         let p = a.alloc(100, TAG).unwrap();
         let q = a.alloc(1, TAG).unwrap();
         assert_eq!((p % ALIGN, q % ALIGN), (0, 0));
@@ -369,7 +453,7 @@ mod tests {
     #[test]
     fn zero_size_allocations_are_distinct() {
         let mut mem = vec![0u8; 256];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         let (p, q) = (a.alloc(0, TAG).unwrap(), a.alloc(0, TAG).unwrap());
         assert_ne!(p, q);
         assert_eq!(a.free(p), Ok((0, TAG)));
@@ -379,7 +463,7 @@ mod tests {
     #[test]
     fn free_merges_neighbours_so_the_arena_is_whole_again() {
         let mut mem = vec![0u8; 1024];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         let big = 1024 - HEADER - GUARD;
         let blocks: Vec<usize> = (0..6).map(|_| a.alloc(100, TAG).unwrap()).collect();
         assert_eq!(a.alloc(big, TAG), None);
@@ -397,9 +481,9 @@ mod tests {
     #[test]
     fn overrun_is_detected_on_free_and_on_walk() {
         let mut mem = vec![0u8; 1024];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         let p = a.alloc(24, TAG).unwrap();
-        a.mem[p + 24] = 0; // one byte past the end
+        write_bytes_at(&mut a, p + 24, &[0]); // one byte past the end
         assert_eq!(
             a.walk(|_, _| {}),
             Err(HeapError::Overrun { tag: TAG, size: 24 })
@@ -411,7 +495,7 @@ mod tests {
     #[test]
     fn bad_frees_are_refused() {
         let mut mem = vec![0u8; 1024];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         let p = a.alloc(64, TAG).unwrap();
         for bad in [0, 8, p + 16, p + 1, 4096, usize::MAX & !15] {
             assert_eq!(a.free(bad), Err(HeapError::NotAllocated), "offset {bad:#x}");
@@ -424,12 +508,12 @@ mod tests {
     #[test]
     fn forged_header_inside_a_payload_is_not_a_block() {
         let mut mem = vec![0u8; 1024];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         let p = a.alloc(128, TAG).unwrap();
         // Write something shaped like a used header into the payload.
         let fake = p + 32;
-        a.mem[fake..fake + 4].copy_from_slice(&3u32.to_le_bytes());
-        a.mem[fake + 12..fake + 16].copy_from_slice(&(8 | USED).to_le_bytes());
+        write_bytes_at(&mut a, fake, &3u32.to_le_bytes());
+        write_bytes_at(&mut a, fake + 12, &(8 | USED).to_le_bytes());
         assert_eq!(a.free(fake + HEADER), Err(HeapError::NotAllocated));
         assert!(a.free(p).is_ok());
     }
@@ -441,9 +525,9 @@ mod tests {
 
     /// Overwrite one header field of the block whose payload is at
     /// `payload`, as an overrun of the block before it would.
-    fn smash(a: &mut Arena<'_>, payload: usize, field: usize, value: u32) {
+    fn smash(a: &mut Arena, payload: usize, field: usize, value: u32) {
         let at = payload - HEADER + 4 * field;
-        a.mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        write_bytes_at(a, at, &value.to_le_bytes());
     }
 
     #[test]
@@ -470,7 +554,7 @@ mod tests {
         ];
         for (field, value, walk) in cases {
             let mut mem = vec![0u8; 1024];
-            let mut a = Arena::new(&mut mem);
+            let mut a = arena_over(&mut mem);
             let blocks: Vec<usize> = (0..3).map(|_| a.alloc(64, TAG).unwrap()).collect();
             assert_eq!(a.walk(|_, _| {}), Ok(()));
             smash(&mut a, blocks[1], field, value);
@@ -493,7 +577,7 @@ mod tests {
     #[test]
     fn the_first_block_has_no_predecessor() {
         let mut mem = vec![0u8; 1024];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         let p = a.alloc(64, TAG).unwrap();
         smash(&mut a, p, PREV_UNITS, 6);
         assert_eq!(a.free(p), Err(HeapError::NotAllocated));
@@ -506,7 +590,7 @@ mod tests {
         // the arena would be read past its end.
         for units in [0, 60_000] {
             let mut mem = vec![0u8; 1024];
-            let mut a = Arena::new(&mut mem);
+            let mut a = arena_over(&mut mem);
             a.alloc(64, TAG).unwrap();
             let q = a.alloc(64, TAG).unwrap();
             smash(&mut a, q, UNITS, units);
@@ -519,7 +603,7 @@ mod tests {
     #[test]
     fn the_walk_notices_an_allocation_that_went_missing() {
         let mut mem = vec![0u8; 1024];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         a.alloc(64, 1).unwrap();
         let q = a.alloc(64, 2).unwrap();
         // The header chain stays consistent; only the `USED` bit goes.
@@ -537,7 +621,7 @@ mod tests {
     #[test]
     fn walk_reports_tags() {
         let mut mem = vec![0u8; 1024];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         a.alloc(10, 1).unwrap();
         let q = a.alloc(20, 2).unwrap();
         a.alloc(30, 3).unwrap();
@@ -550,13 +634,13 @@ mod tests {
     #[test]
     fn exhaustion_and_tiny_arenas() {
         let mut mem = vec![0u8; 64];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         assert_eq!(a.alloc(64, TAG), None);
         let p = a.alloc(40, TAG).unwrap();
         assert_eq!(a.alloc(1, TAG), None);
         assert!(a.free(p).is_ok());
         let mut tiny = [0u8; 8];
-        let mut t = Arena::new(&mut tiny);
+        let mut t = arena_over(&mut tiny);
         assert_eq!(t.alloc(0, TAG), None);
         assert!(t.is_empty());
         assert_eq!(t.walk(|_, _| {}), Ok(()));
@@ -566,7 +650,7 @@ mod tests {
     #[test]
     fn stress_against_model() {
         let mut mem = vec![0u8; 16 * 1024];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         let mut live: Vec<(usize, usize, u8)> = Vec::new();
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
         let mut rnd = move || {
@@ -610,7 +694,7 @@ mod tests {
     fn small_allocations_stay_within_one_page() {
         const PAGE: usize = 4096;
         let mut mem = vec![0u8; 4 * PAGE];
-        let mut a = Arena::new(&mut mem);
+        let mut a = arena_over(&mut mem);
         let mut live = Vec::new();
         // Fill near the end of page 0 so the next small allocation would cross
         // the 0x1000 page boundary (or land at 0xFF0 where ptr + 0x10 == 0x1000).

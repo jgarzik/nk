@@ -25,6 +25,7 @@
 
 use super::object::{self, ObRef, ObjectType};
 use crate::ex::pushlock::PushLock;
+use crate::mm::pool;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use nk_ntabi::ob::{handle_index, kernel_handle, process_handle};
@@ -39,12 +40,11 @@ const CURRENT_PROCESS: u64 = -1i64 as u64;
 /// `PROCESS_ALL_ACCESS`).
 const ALL_ACCESS: u32 = 0x001F_FFFF;
 
+/// `OBJ_KERNEL_HANDLE`: the opener wants the kernel handle.
+pub use nk_ntabi::ob::OBJ_KERNEL_HANDLE;
 /// Handle attributes as `OBJECT_ATTRIBUTES` and
 /// `OBJECT_HANDLE_INFORMATION` spell them.
-const OBJ_PROTECT_CLOSE: u32 = 0x1;
-const OBJ_INHERIT: u32 = 0x2;
-/// `OBJ_KERNEL_HANDLE`: the opener wants the kernel handle.
-pub const OBJ_KERNEL_HANDLE: u32 = 0x200;
+use nk_ntabi::ob::{OBJ_INHERIT, OBJ_PROTECT_CLOSE};
 
 /// An object in a handle table.
 struct Entry(*mut u8);
@@ -73,6 +73,7 @@ impl HandleTable {
     }
 
     /// Pool bytes occupied by the table's slot array.
+    #[cfg(feature = "selftest")]
     pub fn storage(&self) -> usize {
         self.0.read().storage()
     }
@@ -250,6 +251,7 @@ unsafe fn table_for<'a>(process: *mut u8, handle: u64) -> Option<&'a HandleTable
     }
 }
 
+#[cfg(feature = "selftest")]
 /// The pool memory the kernel handle table itself occupies, as `(blocks, bytes)`. It
 /// grows with the most handles ever open at once and is kept, so a leak
 /// check must not count it as lost.
@@ -258,6 +260,7 @@ pub fn storage() -> (usize, usize) {
     (usize::from(bytes != 0), bytes)
 }
 
+#[cfg(feature = "selftest")]
 /// Handles that are open in the kernel/System handle table.
 pub fn count() -> usize {
     TABLE.count()
@@ -302,6 +305,7 @@ pub fn is_kernel_handle_open(mode: i8, attributes: u32) -> bool {
     proc.is_null() || proc == crate::ps::process::system()
 }
 
+#[cfg(feature = "selftest")]
 /// Open a kernel handle to an object, granted `access` (generic rights
 /// are turned into what they mean for the object's type). The handle
 /// takes its own reference.
@@ -799,490 +803,6 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
     }
 }
 
-// ---- tests --------------------------------------------------------------
-
-use crate::ke::{thread, time, wait};
-use crate::mm::pool;
-use nk_ntabi::ke::KEVENT;
-
-/// Pool blocks in use, the table's own storage aside.
-fn blocks() -> usize {
-    pool::usage().blocks - storage().0
-}
-
-fn new_event() -> Result<*mut u8, &'static str> {
-    let body = object::create(&object::EVENT_TYPE, size_of::<KEVENT>()).ok_or("no memory")?;
-    // SAFETY: fresh storage of an event's size.
-    unsafe { wait::KeInitializeEvent(body.cast(), 1, 0) };
-    Ok(body)
-}
-
-/// An object lives exactly as long as it is referenced. Returns the
-/// references taken and dropped.
-pub fn reference_test() -> Result<u32, &'static str> {
-    let before = blocks();
-    let body = new_event()?;
-    // SAFETY: `body` is a live object this test holds references to,
-    // until the last line, which gives up the last one.
-    unsafe {
-        if blocks() != before + 1 {
-            return Err("creating an object did not allocate exactly one block");
-        }
-        if !core::ptr::eq(object::type_of(body), &raw const object::EVENT_TYPE) {
-            return Err("an object does not know its type");
-        }
-        let up = [object::reference(body), object::reference(body)];
-        let down = [
-            object::ObfDereferenceObject(body.cast()),
-            object::dereference(body) as isize,
-        ];
-        if up != [2, 3] || down != [2, 1] {
-            return Err("reference counts did not go 2, 3, 2, 1");
-        }
-        // As a driver takes and drops them, with a tag and without:
-        // each returns the count it made, and a tag changes no count.
-        const TAG: u32 = u32::from_le_bytes(*b"NKob");
-        let up = [
-            object::ObfReferenceObject(body.cast()),
-            object::ObfReferenceObjectWithTag(body.cast(), TAG),
-        ];
-        let down = [
-            object::ObfDereferenceObject(body.cast()),
-            object::ObfDereferenceObjectWithTag(body.cast(), TAG),
-        ];
-        if up != [2, 3] || down != [2, 1] {
-            return Err("a driver's references did not count 2, 3, 2, 1");
-        }
-        if blocks() != before + 1 {
-            return Err("an object was freed while still referenced");
-        }
-        if object::dereference(body) != 0 || blocks() != before {
-            return Err("dropping the last reference did not free the object");
-        }
-    }
-    Ok(10)
-}
-
-static SHARED: core::sync::atomic::AtomicPtr<u8> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static SHARED_WRONG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// Threads on every processor take and drop references to one object
-/// at once, as drivers do; none is lost and none invented. Returns the
-/// references taken.
-pub fn shared_reference_test() -> Result<u32, &'static str> {
-    const ROUNDS: u32 = 5000;
-    fn body(_: usize) {
-        let shared = SHARED.load(Ordering::Acquire);
-        for round in 0..ROUNDS {
-            // SAFETY: the test holds a reference to the object until
-            // every thread has ended.
-            unsafe {
-                let up = if round % 2 == 0 {
-                    object::ObfReferenceObject(shared.cast())
-                } else {
-                    object::ObfReferenceObjectWithTag(shared.cast(), 1)
-                };
-                let down = object::ObfDereferenceObjectWithTag(shared.cast(), 1);
-                // The test's own reference is always there besides.
-                if up < 2 || down < 1 {
-                    SHARED_WRONG.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-    }
-    let (pool_before, threads_before) = (blocks(), thread::count());
-    let shared = new_event()?;
-    SHARED.store(shared, Ordering::Release);
-    SHARED_WRONG.store(0, Ordering::Relaxed);
-    let processors = crate::ke::smp::online_count();
-    let threads = processors.max(2) as u32;
-    for n in 0..threads as usize {
-        thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors))?;
-    }
-    thread::settle(threads_before);
-    // SAFETY: the creating reference, which must be the last.
-    let left = unsafe { object::dereference(shared) };
-    if SHARED_WRONG.load(Ordering::Relaxed) != 0 {
-        return Err("a reference returned a count below what was certainly held");
-    }
-    if left != 0 || blocks() != pool_before {
-        return Err("references taken on several processors were lost or invented");
-    }
-    Ok(threads * ROUNDS)
-}
-
-/// A handle names its object until closed, keeps it alive, and is
-/// checked against the type asked for. Returns the look-ups made.
-pub fn handle_test() -> Result<u32, &'static str> {
-    let by_handle = |handle: u64, ty: *const ObjectType| {
-        let mut out = core::ptr::dangling_mut::<c_void>();
-        let mut information = [u32::MAX; 2];
-        // SAFETY: both outputs are locals.
-        let status = unsafe {
-            ObReferenceObjectByHandle(
-                handle as *mut c_void,
-                0,
-                ty,
-                0,
-                &raw mut out,
-                &raw mut information,
-            )
-        };
-        (status, out.cast::<u8>(), information)
-    };
-    let (before, pool_before) = (count(), blocks());
-    let body = new_event()?;
-    let event_type = object::ExEventObjectType.value();
-    // SAFETY: `body` is a live object this test holds references to.
-    unsafe {
-        let handle = open(body, 0).map_err(|_| "no memory for a handle")?;
-        if handle_index(handle, true).is_none() || (handle as i64) >= 0 || handle % 4 != 0 {
-            return Err("a kernel handle does not look like one");
-        }
-        if count() != before + 1 || object::handle_count(body).load(Ordering::Acquire) != 1 {
-            return Err("opening a handle was not counted");
-        }
-        // The right type, and no type asked for.
-        for ty in [event_type, core::ptr::null()] {
-            let (status, found, information) = by_handle(handle, ty);
-            if status != STATUS_SUCCESS || found != body || information != [0, 0] {
-                return Err("a handle did not give back its object");
-            }
-            object::dereference(body);
-        }
-        // The low bits of a handle carry nothing.
-        if by_handle(handle | 3, event_type).0 != STATUS_SUCCESS {
-            return Err("the low two bits of a handle were not ignored");
-        }
-        object::dereference(body);
-        let (status, found, _) = by_handle(handle, &raw const object::THREAD_TYPE);
-        if status != STATUS_OBJECT_TYPE_MISMATCH || !found.is_null() {
-            return Err("a handle to an event was accepted as a thread");
-        }
-        // Nothing is a job: there are none.
-        let (status, found, _) = by_handle(handle, object::PsJobType.value());
-        if status != STATUS_OBJECT_TYPE_MISMATCH || !found.is_null() {
-            return Err("a handle to an event was accepted as a job");
-        }
-        for bogus in [0, handle + 4096, handle & 0xFFFF_FFFF] {
-            let (status, found, _) = by_handle(bogus, core::ptr::null());
-            if status != STATUS_INVALID_HANDLE || !found.is_null() {
-                return Err("something that is not an open handle was accepted");
-            }
-        }
-        // The entry's other name: the System process's own handle.
-        let own = handle & !nk_ntabi::ob::KERNEL_HANDLE;
-        let (status, found, _) = by_handle(own, event_type);
-        if status != STATUS_SUCCESS || found != body {
-            return Err("the System process's own handle does not name the kernel handle's entry");
-        }
-        object::dereference(body);
-        // The creator lets go: the handle alone keeps the object.
-        object::dereference(body);
-        if wait::KeSetEvent(body.cast(), 0, 0) != 0 {
-            return Err("an object kept alive by a handle was not usable");
-        }
-        if close(handle) != STATUS_SUCCESS || close(handle) != STATUS_INVALID_HANDLE {
-            return Err("a handle was not closed exactly once");
-        }
-        if by_handle(handle, core::ptr::null()).0 != STATUS_INVALID_HANDLE {
-            return Err("a closed handle still names its object");
-        }
-    }
-    if count() != before || blocks() != pool_before {
-        return Err("closing the last handle did not free the object");
-    }
-    Ok(12)
-}
-
-/// A thread is an object: it can be waited for, it stays valid after it
-/// ends for as long as it is referenced, and a handle can keep it.
-/// Returns the waits made.
-pub fn thread_test() -> Result<u32, &'static str> {
-    fn body(ms: usize) {
-        let interval = -(ms as i64) * 10_000;
-        // SAFETY: the interval is a local.
-        unsafe { wait::KeDelayExecutionThread(0, 0, &raw const interval) };
-    }
-    let join = |thread: *mut thread::Thread, ms: Option<i64>| {
-        // SAFETY: the test holds a reference to the thread.
-        unsafe { wait::wait(Some(thread.cast()), ms.map(|ms| -ms * 10_000)) }
-    };
-    let (pool_before, threads_before) = (blocks(), thread::count());
-    let started = time::interrupt_time();
-    let short = thread::create_referenced(body, 30, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-    let long = thread::create_referenced(body, 300, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-    // SAFETY: both threads are referenced by this test until the end.
-    unsafe {
-        let handle = open(long.cast(), 0).map_err(|_| "no memory for a handle")?;
-        if join(long, Some(5)) != wait::STATUS_TIMEOUT {
-            return Err("a wait for a running thread did not time out");
-        }
-        if join(short, None) != wait::STATUS_SUCCESS || time::interrupt_time() - started < 300_000 {
-            return Err("a wait for a thread returned before the thread ended");
-        }
-        // Ended, but referenced: still an object, still signalled.
-        if join(short, Some(0)) != wait::STATUS_SUCCESS {
-            return Err("a thread that ended is not signalled");
-        }
-        object::dereference(short.cast());
-        // The other is reached through its handle after the pointer is
-        // given up.
-        object::dereference(long.cast());
-        let by_handle = reference(handle, Some(&raw const object::THREAD_TYPE))
-            .map_err(|_| "a handle to a thread did not give it back")?;
-        if by_handle.body() != long.cast() || join(long, None) != wait::STATUS_SUCCESS {
-            return Err("a thread could not be waited for through its handle");
-        }
-        if time::interrupt_time() - started < 3_000_000 {
-            return Err("a wait for a thread returned before the thread ended");
-        }
-        drop(by_handle);
-        if close(handle) != STATUS_SUCCESS {
-            return Err("the thread's handle could not be closed");
-        }
-    }
-    // A thread seen to have ended is buried: its own reference went
-    // before the waits for it returned.
-    if thread::count() != threads_before || blocks() != pool_before {
-        return Err("threads that ended and were let go of were not freed");
-    }
-    Ok(5)
-}
-
-/// A handle remembers the access it was opened with and its
-/// attributes; user mode gets the object only for access the handle
-/// has, kernel mode always; and a kernel handle is no handle for user
-/// mode. Returns the look-ups made.
-pub fn access_test() -> Result<u32, &'static str> {
-    use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
-    // `EVENT_QUERY_STATE`, `EVENT_MODIFY_STATE`, `SYNCHRONIZE`.
-    const QUERY: u32 = 0x1;
-    const MODIFY: u32 = 0x2;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    let by_handle = |handle: u64, desired: u32, mode: i8| {
-        let mut out = core::ptr::dangling_mut::<c_void>();
-        let mut information = [u32::MAX; 2];
-        // SAFETY: both outputs are locals.
-        let status = unsafe {
-            ObReferenceObjectByHandle(
-                handle as *mut c_void,
-                desired,
-                core::ptr::null(),
-                mode,
-                &raw mut out,
-                &raw mut information,
-            )
-        };
-        if status == STATUS_SUCCESS {
-            // SAFETY: the reference the look-up took.
-            unsafe { object::dereference(out.cast()) };
-        }
-        (status, out.cast::<u8>(), information)
-    };
-    let (before, pool_before) = (count(), blocks());
-    let body = new_event()?;
-    let mut looked = 0;
-    // SAFETY: `body` is a live object this test holds a reference to
-    // until the end.
-    let verdict = unsafe {
-        (|| {
-            let handle = open_with(body, QUERY, Attributes::default(), false)
-                .map_err(|_| "no memory for a handle")?;
-            if (handle as i64) <= 0 || handle % 4 != 0 {
-                return Err("the System process's own handle is not a small positive number");
-            }
-            // The same entry as a kernel handle: nothing for user mode,
-            // whatever it asks; the object for kernel mode.
-            let kernel = handle | nk_ntabi::ob::KERNEL_HANDLE;
-            for desired in [0, QUERY] {
-                looked += 1;
-                let (status, found, information) = by_handle(kernel, desired, USER_MODE);
-                if status != STATUS_INVALID_HANDLE
-                    || !found.is_null()
-                    || information != [u32::MAX; 2]
-                {
-                    return Err("a kernel handle was a handle for user mode");
-                }
-            }
-            looked += 1;
-            if by_handle(kernel, MODIFY, KERNEL_MODE) != (STATUS_SUCCESS, body, [0, QUERY]) {
-                return Err("kernel mode did not get the object through the kernel handle");
-            }
-            // Kernel mode is not held to the handle's access.
-            for desired in [0, QUERY, MODIFY, QUERY | MODIFY | SYNCHRONIZE] {
-                looked += 1;
-                if by_handle(handle, desired, KERNEL_MODE) != (STATUS_SUCCESS, body, [0, QUERY]) {
-                    return Err("kernel mode did not get the object and what the handle is");
-                }
-            }
-            // User mode gets what the handle was granted, and no more.
-            for desired in [0, QUERY] {
-                looked += 1;
-                if by_handle(handle, desired, USER_MODE) != (STATUS_SUCCESS, body, [0, QUERY]) {
-                    return Err("user mode was refused access the handle has");
-                }
-            }
-            for desired in [MODIFY, QUERY | MODIFY, SYNCHRONIZE] {
-                looked += 1;
-                let (status, found, _) = by_handle(handle, desired, USER_MODE);
-                if status != STATUS_ACCESS_DENIED || !found.is_null() {
-                    return Err("user mode was given access the handle does not have");
-                }
-            }
-            // A second handle, with its own access and attributes.
-            let mut second = core::ptr::null_mut();
-            let status = ObOpenObjectByPointer(
-                body.cast(),
-                OBJ_INHERIT,
-                core::ptr::null_mut(),
-                QUERY | MODIFY,
-                object::ExEventObjectType.value(),
-                KERNEL_MODE,
-                &raw mut second,
-            );
-            let second = second as u64;
-            // Asked for with `OBJ_KERNEL_HANDLE` or without, the kernel
-            // handle comes back.
-            let mut third = core::ptr::null_mut();
-            let opened = ObOpenObjectByPointer(
-                body.cast(),
-                OBJ_KERNEL_HANDLE,
-                core::ptr::null_mut(),
-                QUERY,
-                object::ExEventObjectType.value(),
-                KERNEL_MODE,
-                &raw mut third,
-            );
-            let third = third as u64;
-            looked += 1;
-            let kinds = ((second as i64) < 0, (third as i64) < 0);
-            let refused = (
-                by_handle(second, 0, USER_MODE).0,
-                by_handle(third, 0, USER_MODE).0,
-            );
-            if opened != STATUS_SUCCESS || close(third) != STATUS_SUCCESS {
-                return Err("a kernel handle could not be opened by pointer and closed");
-            }
-            if kinds != (true, true) || refused != (STATUS_INVALID_HANDLE, STATUS_INVALID_HANDLE) {
-                return Err(
-                    "an open by pointer did not give a kernel handle, which user mode has no use of",
-                );
-            }
-            // The System process's own name for the second handle's
-            // entry: by it user mode gets what the handle was granted.
-            let own = second & !nk_ntabi::ob::KERNEL_HANDLE;
-            let through = (
-                by_handle(own, MODIFY, USER_MODE),
-                by_handle(own, SYNCHRONIZE, USER_MODE).0,
-                by_handle(handle, MODIFY, USER_MODE).0,
-            );
-            looked += 3;
-            let closed = [close(second), close(handle)];
-            let expected = (
-                (STATUS_SUCCESS, body, [OBJ_INHERIT, QUERY | MODIFY]),
-                STATUS_ACCESS_DENIED,
-                STATUS_ACCESS_DENIED,
-            );
-            if status != STATUS_SUCCESS || through != expected {
-                return Err("a handle opened by pointer does not have the access asked for");
-            }
-            if closed != [STATUS_SUCCESS; 2] {
-                return Err("a handle could not be closed");
-            }
-            // The caller's own thread, by the handle that needs no table.
-            looked += 1;
-            let (status, found, information) = by_handle(CURRENT_THREAD, SYNCHRONIZE, USER_MODE);
-            if status != STATUS_SUCCESS
-                || found != crate::ke::thread::current().cast()
-                || information != [0, ALL_ACCESS]
-            {
-                return Err("NtCurrentThread() is not a handle with every access");
-            }
-            Ok(())
-        })()
-    };
-    // SAFETY: the creating reference.
-    unsafe { object::dereference(body) };
-    verdict?;
-    // Generic rights are granted as what they mean for the type: a
-    // key's `GENERIC_READ` is `KEY_READ`.
-    let path: alloc::vec::Vec<u16> = "\\Registry\\Machine".encode_utf16().collect();
-    let name = nk_ntabi::io::UNICODE_STRING {
-        Length: (path.len() * 2) as u16,
-        MaximumLength: (path.len() * 2) as u16,
-        Buffer: path.as_ptr().cast_mut(),
-    };
-    let attributes = nk_ntabi::ob::OBJECT_ATTRIBUTES {
-        Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: core::ptr::null_mut(),
-        ObjectName: &raw const name,
-        Attributes: 0x240,
-        SecurityDescriptor: core::ptr::null_mut(),
-        SecurityQualityOfService: core::ptr::null_mut(),
-    };
-    let mut key = core::ptr::null_mut();
-    // SAFETY: locals that outlive the call.
-    let opened = unsafe { crate::cm::ZwOpenKey(&raw mut key, 0x8000_0000, &raw const attributes) };
-    // Asked of the entry by the name user mode can use.
-    let own = key as u64 & !nk_ntabi::ob::KERNEL_HANDLE;
-    let information = by_handle(own, 0x0002_0019, USER_MODE);
-    let refused = by_handle(own, 0x2, USER_MODE).0;
-    looked += 2;
-    close(key as u64);
-    drop(path);
-    if opened != STATUS_SUCCESS
-        || (information.0, information.2) != (STATUS_SUCCESS, [0, 0x0002_0019])
-        || refused != STATUS_ACCESS_DENIED
-    {
-        return Err("a handle asked for a generic right was not granted what it means");
-    }
-    if count() != before || blocks() != pool_before {
-        return Err("handles or memory were left behind");
-    }
-    Ok(looked)
-}
-
-/// A handle protected from close: user mode is refused and the handle
-/// stays good; then kernel mode closes it, which must stop the system.
-/// `armed` is called just before that. Returns only if something went
-/// wrong, saying what.
-pub fn protected_close_test(armed: impl FnOnce()) -> &'static str {
-    let Ok(body) = new_event() else {
-        return "no memory";
-    };
-    let mut handle = core::ptr::null_mut();
-    // SAFETY: a live object this test holds a reference to; the handle
-    // is a local.
-    let status = unsafe {
-        ObOpenObjectByPointer(
-            body.cast(),
-            OBJ_PROTECT_CLOSE,
-            core::ptr::null_mut(),
-            0,
-            object::ExEventObjectType.value(),
-            nk_ntabi::io::KERNEL_MODE,
-            &raw mut handle,
-        )
-    };
-    let handle = handle as u64;
-    if status != STATUS_SUCCESS {
-        return "a protected handle could not be opened";
-    }
-    // User mode knows the entry by the System process's own name for it.
-    if close_for(handle & !nk_ntabi::ob::KERNEL_HANDLE, Mode::User) != STATUS_HANDLE_NOT_CLOSABLE {
-        return "user mode was not told that a protected handle cannot be closed";
-    }
-    match reference(handle, None) {
-        Ok(found) if found.body() == body => {}
-        _ => return "a protected handle user mode tried to close no longer names its object",
-    }
-    armed();
-    close(handle);
-    "kernel mode closed a protected kernel handle and the system went on"
-}
-
 /// [`ObFindHandleForObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obfindhandleforobject):
 /// search `process`'s handle table (or the kernel handle table for the System
 /// process) for a handle referring to `object` (and optional `object_type`).
@@ -1358,3 +878,505 @@ pub unsafe extern "C" fn ObQueryObjectAuditingByHandle(
         Err(st) => st,
     }
 }
+
+// ---- tests --------------------------------------------------------------
+
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
+
+    use crate::ke::{thread, time, wait};
+    use crate::mm::pool;
+    use nk_ntabi::ke::KEVENT;
+
+    /// Pool blocks in use, the table's own storage aside.
+    fn blocks() -> usize {
+        pool::usage().blocks - storage().0
+    }
+
+    fn new_event() -> Result<*mut u8, &'static str> {
+        let body = object::create(&object::EVENT_TYPE, size_of::<KEVENT>()).ok_or("no memory")?;
+        // SAFETY: fresh storage of an event's size.
+        unsafe { wait::KeInitializeEvent(body.cast(), 1, 0) };
+        Ok(body)
+    }
+
+    /// An object lives exactly as long as it is referenced. Returns the
+    /// references taken and dropped.
+    pub fn reference_test() -> Result<u32, &'static str> {
+        let before = blocks();
+        let body = new_event()?;
+        // SAFETY: `body` is a live object this test holds references to,
+        // until the last line, which gives up the last one.
+        unsafe {
+            if blocks() != before + 1 {
+                return Err("creating an object did not allocate exactly one block");
+            }
+            if !core::ptr::eq(object::type_of(body), &raw const object::EVENT_TYPE) {
+                return Err("an object does not know its type");
+            }
+            let up = [object::reference(body), object::reference(body)];
+            let down = [
+                object::ObfDereferenceObject(body.cast()),
+                object::dereference(body) as isize,
+            ];
+            if up != [2, 3] || down != [2, 1] {
+                return Err("reference counts did not go 2, 3, 2, 1");
+            }
+            // As a driver takes and drops them, with a tag and without:
+            // each returns the count it made, and a tag changes no count.
+            const TAG: u32 = u32::from_le_bytes(*b"NKob");
+            let up = [
+                object::ObfReferenceObject(body.cast()),
+                object::ObfReferenceObjectWithTag(body.cast(), TAG),
+            ];
+            let down = [
+                object::ObfDereferenceObject(body.cast()),
+                object::ObfDereferenceObjectWithTag(body.cast(), TAG),
+            ];
+            if up != [2, 3] || down != [2, 1] {
+                return Err("a driver's references did not count 2, 3, 2, 1");
+            }
+            if blocks() != before + 1 {
+                return Err("an object was freed while still referenced");
+            }
+            if object::dereference(body) != 0 || blocks() != before {
+                return Err("dropping the last reference did not free the object");
+            }
+        }
+        Ok(10)
+    }
+
+    static SHARED: core::sync::atomic::AtomicPtr<u8> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    static SHARED_WRONG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+    /// Threads on every processor take and drop references to one object
+    /// at once, as drivers do; none is lost and none invented. Returns the
+    /// references taken.
+    pub fn shared_reference_test() -> Result<u32, &'static str> {
+        const ROUNDS: u32 = 5000;
+        fn body(_: usize) {
+            let shared = SHARED.load(Ordering::Acquire);
+            for round in 0..ROUNDS {
+                // SAFETY: the test holds a reference to the object until
+                // every thread has ended.
+                unsafe {
+                    let up = if round % 2 == 0 {
+                        object::ObfReferenceObject(shared.cast())
+                    } else {
+                        object::ObfReferenceObjectWithTag(shared.cast(), 1)
+                    };
+                    let down = object::ObfDereferenceObjectWithTag(shared.cast(), 1);
+                    // The test's own reference is always there besides.
+                    if up < 2 || down < 1 {
+                        SHARED_WRONG.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let (pool_before, threads_before) = (blocks(), thread::count());
+        let shared = new_event()?;
+        SHARED.store(shared, Ordering::Release);
+        SHARED_WRONG.store(0, Ordering::Relaxed);
+        let processors = crate::ke::smp::online_count();
+        let threads = processors.max(2) as u32;
+        for n in 0..threads as usize {
+            thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors))?;
+        }
+        thread::settle(threads_before);
+        // SAFETY: the creating reference, which must be the last.
+        let left = unsafe { object::dereference(shared) };
+        if SHARED_WRONG.load(Ordering::Relaxed) != 0 {
+            return Err("a reference returned a count below what was certainly held");
+        }
+        if left != 0 || blocks() != pool_before {
+            return Err("references taken on several processors were lost or invented");
+        }
+        Ok(threads * ROUNDS)
+    }
+
+    /// A handle names its object until closed, keeps it alive, and is
+    /// checked against the type asked for. Returns the look-ups made.
+    pub fn handle_test() -> Result<u32, &'static str> {
+        let by_handle = |handle: u64, ty: *const ObjectType| {
+            let mut out = core::ptr::dangling_mut::<c_void>();
+            let mut information = [u32::MAX; 2];
+            // SAFETY: both outputs are locals.
+            let status = unsafe {
+                ObReferenceObjectByHandle(
+                    handle as *mut c_void,
+                    0,
+                    ty,
+                    0,
+                    &raw mut out,
+                    &raw mut information,
+                )
+            };
+            (status, out.cast::<u8>(), information)
+        };
+        let (before, pool_before) = (count(), blocks());
+        let body = new_event()?;
+        let event_type = object::ExEventObjectType.value();
+        // SAFETY: `body` is a live object this test holds references to.
+        unsafe {
+            let handle = open(body, 0).map_err(|_| "no memory for a handle")?;
+            if handle_index(handle, true).is_none() || (handle as i64) >= 0 || handle % 4 != 0 {
+                return Err("a kernel handle does not look like one");
+            }
+            if count() != before + 1 || object::handle_count(body).load(Ordering::Acquire) != 1 {
+                return Err("opening a handle was not counted");
+            }
+            // The right type, and no type asked for.
+            for ty in [event_type, core::ptr::null()] {
+                let (status, found, information) = by_handle(handle, ty);
+                if status != STATUS_SUCCESS || found != body || information != [0, 0] {
+                    return Err("a handle did not give back its object");
+                }
+                object::dereference(body);
+            }
+            // The low bits of a handle carry nothing.
+            if by_handle(handle | 3, event_type).0 != STATUS_SUCCESS {
+                return Err("the low two bits of a handle were not ignored");
+            }
+            object::dereference(body);
+            let (status, found, _) = by_handle(handle, &raw const object::THREAD_TYPE);
+            if status != STATUS_OBJECT_TYPE_MISMATCH || !found.is_null() {
+                return Err("a handle to an event was accepted as a thread");
+            }
+            // Nothing is a job: there are none.
+            let (status, found, _) = by_handle(handle, object::PsJobType.value());
+            if status != STATUS_OBJECT_TYPE_MISMATCH || !found.is_null() {
+                return Err("a handle to an event was accepted as a job");
+            }
+            for bogus in [0, handle + 4096, handle & 0xFFFF_FFFF] {
+                let (status, found, _) = by_handle(bogus, core::ptr::null());
+                if status != STATUS_INVALID_HANDLE || !found.is_null() {
+                    return Err("something that is not an open handle was accepted");
+                }
+            }
+            // The entry's other name: the System process's own handle.
+            let own = handle & !nk_ntabi::ob::KERNEL_HANDLE;
+            let (status, found, _) = by_handle(own, event_type);
+            if status != STATUS_SUCCESS || found != body {
+                return Err(
+                    "the System process's own handle does not name the kernel handle's entry",
+                );
+            }
+            object::dereference(body);
+            // The creator lets go: the handle alone keeps the object.
+            object::dereference(body);
+            if wait::KeSetEvent(body.cast(), 0, 0) != 0 {
+                return Err("an object kept alive by a handle was not usable");
+            }
+            if close(handle) != STATUS_SUCCESS || close(handle) != STATUS_INVALID_HANDLE {
+                return Err("a handle was not closed exactly once");
+            }
+            if by_handle(handle, core::ptr::null()).0 != STATUS_INVALID_HANDLE {
+                return Err("a closed handle still names its object");
+            }
+        }
+        if count() != before || blocks() != pool_before {
+            return Err("closing the last handle did not free the object");
+        }
+        Ok(12)
+    }
+
+    /// A thread is an object: it can be waited for, it stays valid after it
+    /// ends for as long as it is referenced, and a handle can keep it.
+    /// Returns the waits made.
+    pub fn thread_test() -> Result<u32, &'static str> {
+        fn body(ms: usize) {
+            let interval = -(ms as i64) * 10_000;
+            // SAFETY: the interval is a local.
+            unsafe { wait::KeDelayExecutionThread(0, 0, &raw const interval) };
+        }
+        let join = |thread: *mut thread::Thread, ms: Option<i64>| {
+            // SAFETY: the test holds a reference to the thread.
+            unsafe { wait::wait(Some(thread.cast()), ms.map(|ms| -ms * 10_000)) }
+        };
+        let (pool_before, threads_before) = (blocks(), thread::count());
+        let started = time::interrupt_time();
+        let short = thread::create_referenced(body, 30, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+        let long = thread::create_referenced(body, 300, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+        // SAFETY: both threads are referenced by this test until the end.
+        unsafe {
+            let handle = open(long.cast(), 0).map_err(|_| "no memory for a handle")?;
+            if join(long, Some(5)) != wait::STATUS_TIMEOUT {
+                return Err("a wait for a running thread did not time out");
+            }
+            if join(short, None) != wait::STATUS_SUCCESS
+                || time::interrupt_time() - started < 300_000
+            {
+                return Err("a wait for a thread returned before the thread ended");
+            }
+            // Ended, but referenced: still an object, still signalled.
+            if join(short, Some(0)) != wait::STATUS_SUCCESS {
+                return Err("a thread that ended is not signalled");
+            }
+            object::dereference(short.cast());
+            // The other is reached through its handle after the pointer is
+            // given up.
+            object::dereference(long.cast());
+            let by_handle = reference(handle, Some(&raw const object::THREAD_TYPE))
+                .map_err(|_| "a handle to a thread did not give it back")?;
+            if by_handle.body() != long.cast() || join(long, None) != wait::STATUS_SUCCESS {
+                return Err("a thread could not be waited for through its handle");
+            }
+            if time::interrupt_time() - started < 3_000_000 {
+                return Err("a wait for a thread returned before the thread ended");
+            }
+            drop(by_handle);
+            if close(handle) != STATUS_SUCCESS {
+                return Err("the thread's handle could not be closed");
+            }
+        }
+        // A thread seen to have ended is buried: its own reference went
+        // before the waits for it returned.
+        if thread::count() != threads_before || blocks() != pool_before {
+            return Err("threads that ended and were let go of were not freed");
+        }
+        Ok(5)
+    }
+
+    /// A handle remembers the access it was opened with and its
+    /// attributes; user mode gets the object only for access the handle
+    /// has, kernel mode always; and a kernel handle is no handle for user
+    /// mode. Returns the look-ups made.
+    pub fn access_test() -> Result<u32, &'static str> {
+        use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
+        // `EVENT_QUERY_STATE`, `EVENT_MODIFY_STATE`, `SYNCHRONIZE`.
+        const QUERY: u32 = 0x1;
+        const MODIFY: u32 = 0x2;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let by_handle = |handle: u64, desired: u32, mode: i8| {
+            let mut out = core::ptr::dangling_mut::<c_void>();
+            let mut information = [u32::MAX; 2];
+            // SAFETY: both outputs are locals.
+            let status = unsafe {
+                ObReferenceObjectByHandle(
+                    handle as *mut c_void,
+                    desired,
+                    core::ptr::null(),
+                    mode,
+                    &raw mut out,
+                    &raw mut information,
+                )
+            };
+            if status == STATUS_SUCCESS {
+                // SAFETY: the reference the look-up took.
+                unsafe { object::dereference(out.cast()) };
+            }
+            (status, out.cast::<u8>(), information)
+        };
+        let (before, pool_before) = (count(), blocks());
+        let body = new_event()?;
+        let mut looked = 0;
+        // SAFETY: `body` is a live object this test holds a reference to
+        // until the end.
+        let verdict = unsafe {
+            (|| {
+                let handle = open_with(body, QUERY, Attributes::default(), false)
+                    .map_err(|_| "no memory for a handle")?;
+                if (handle as i64) <= 0 || handle % 4 != 0 {
+                    return Err("the System process's own handle is not a small positive number");
+                }
+                // The same entry as a kernel handle: nothing for user mode,
+                // whatever it asks; the object for kernel mode.
+                let kernel = handle | nk_ntabi::ob::KERNEL_HANDLE;
+                for desired in [0, QUERY] {
+                    looked += 1;
+                    let (status, found, information) = by_handle(kernel, desired, USER_MODE);
+                    if status != STATUS_INVALID_HANDLE
+                        || !found.is_null()
+                        || information != [u32::MAX; 2]
+                    {
+                        return Err("a kernel handle was a handle for user mode");
+                    }
+                }
+                looked += 1;
+                if by_handle(kernel, MODIFY, KERNEL_MODE) != (STATUS_SUCCESS, body, [0, QUERY]) {
+                    return Err("kernel mode did not get the object through the kernel handle");
+                }
+                // Kernel mode is not held to the handle's access.
+                for desired in [0, QUERY, MODIFY, QUERY | MODIFY | SYNCHRONIZE] {
+                    looked += 1;
+                    if by_handle(handle, desired, KERNEL_MODE) != (STATUS_SUCCESS, body, [0, QUERY])
+                    {
+                        return Err("kernel mode did not get the object and what the handle is");
+                    }
+                }
+                // User mode gets what the handle was granted, and no more.
+                for desired in [0, QUERY] {
+                    looked += 1;
+                    if by_handle(handle, desired, USER_MODE) != (STATUS_SUCCESS, body, [0, QUERY]) {
+                        return Err("user mode was refused access the handle has");
+                    }
+                }
+                for desired in [MODIFY, QUERY | MODIFY, SYNCHRONIZE] {
+                    looked += 1;
+                    let (status, found, _) = by_handle(handle, desired, USER_MODE);
+                    if status != STATUS_ACCESS_DENIED || !found.is_null() {
+                        return Err("user mode was given access the handle does not have");
+                    }
+                }
+                // A second handle, with its own access and attributes.
+                let mut second = core::ptr::null_mut();
+                let status = ObOpenObjectByPointer(
+                    body.cast(),
+                    OBJ_INHERIT,
+                    core::ptr::null_mut(),
+                    QUERY | MODIFY,
+                    object::ExEventObjectType.value(),
+                    KERNEL_MODE,
+                    &raw mut second,
+                );
+                let second = second as u64;
+                // Asked for with `OBJ_KERNEL_HANDLE` or without, the kernel
+                // handle comes back.
+                let mut third = core::ptr::null_mut();
+                let opened = ObOpenObjectByPointer(
+                    body.cast(),
+                    OBJ_KERNEL_HANDLE,
+                    core::ptr::null_mut(),
+                    QUERY,
+                    object::ExEventObjectType.value(),
+                    KERNEL_MODE,
+                    &raw mut third,
+                );
+                let third = third as u64;
+                looked += 1;
+                let kinds = ((second as i64) < 0, (third as i64) < 0);
+                let refused = (
+                    by_handle(second, 0, USER_MODE).0,
+                    by_handle(third, 0, USER_MODE).0,
+                );
+                if opened != STATUS_SUCCESS || close(third) != STATUS_SUCCESS {
+                    return Err("a kernel handle could not be opened by pointer and closed");
+                }
+                if kinds != (true, true)
+                    || refused != (STATUS_INVALID_HANDLE, STATUS_INVALID_HANDLE)
+                {
+                    return Err(
+                        "an open by pointer did not give a kernel handle, which user mode has no use of",
+                    );
+                }
+                // The System process's own name for the second handle's
+                // entry: by it user mode gets what the handle was granted.
+                let own = second & !nk_ntabi::ob::KERNEL_HANDLE;
+                let through = (
+                    by_handle(own, MODIFY, USER_MODE),
+                    by_handle(own, SYNCHRONIZE, USER_MODE).0,
+                    by_handle(handle, MODIFY, USER_MODE).0,
+                );
+                looked += 3;
+                let closed = [close(second), close(handle)];
+                let expected = (
+                    (STATUS_SUCCESS, body, [OBJ_INHERIT, QUERY | MODIFY]),
+                    STATUS_ACCESS_DENIED,
+                    STATUS_ACCESS_DENIED,
+                );
+                if status != STATUS_SUCCESS || through != expected {
+                    return Err("a handle opened by pointer does not have the access asked for");
+                }
+                if closed != [STATUS_SUCCESS; 2] {
+                    return Err("a handle could not be closed");
+                }
+                // The caller's own thread, by the handle that needs no table.
+                looked += 1;
+                let (status, found, information) =
+                    by_handle(CURRENT_THREAD, SYNCHRONIZE, USER_MODE);
+                if status != STATUS_SUCCESS
+                    || found != crate::ke::thread::current().cast()
+                    || information != [0, ALL_ACCESS]
+                {
+                    return Err("NtCurrentThread() is not a handle with every access");
+                }
+                Ok(())
+            })()
+        };
+        // SAFETY: the creating reference.
+        unsafe { object::dereference(body) };
+        verdict?;
+        // Generic rights are granted as what they mean for the type: a
+        // key's `GENERIC_READ` is `KEY_READ`.
+        let path: alloc::vec::Vec<u16> = "\\Registry\\Machine".encode_utf16().collect();
+        let name = nk_ntabi::io::UNICODE_STRING {
+            Length: (path.len() * 2) as u16,
+            MaximumLength: (path.len() * 2) as u16,
+            Buffer: path.as_ptr().cast_mut(),
+        };
+        let attributes = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+            Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const name,
+            Attributes: 0x240,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut key = core::ptr::null_mut();
+        // SAFETY: locals that outlive the call.
+        let opened =
+            unsafe { crate::cm::ZwOpenKey(&raw mut key, 0x8000_0000, &raw const attributes) };
+        // Asked of the entry by the name user mode can use.
+        let own = key as u64 & !nk_ntabi::ob::KERNEL_HANDLE;
+        let information = by_handle(own, 0x0002_0019, USER_MODE);
+        let refused = by_handle(own, 0x2, USER_MODE).0;
+        looked += 2;
+        close(key as u64);
+        drop(path);
+        if opened != STATUS_SUCCESS
+            || (information.0, information.2) != (STATUS_SUCCESS, [0, 0x0002_0019])
+            || refused != STATUS_ACCESS_DENIED
+        {
+            return Err("a handle asked for a generic right was not granted what it means");
+        }
+        if count() != before || blocks() != pool_before {
+            return Err("handles or memory were left behind");
+        }
+        Ok(looked)
+    }
+
+    /// A handle protected from close: user mode is refused and the handle
+    /// stays good; then kernel mode closes it, which must stop the system.
+    /// `armed` is called just before that. Returns only if something went
+    /// wrong, saying what.
+    pub fn protected_close_test(armed: impl FnOnce()) -> &'static str {
+        let Ok(body) = new_event() else {
+            return "no memory";
+        };
+        let mut handle = core::ptr::null_mut();
+        // SAFETY: a live object this test holds a reference to; the handle
+        // is a local.
+        let status = unsafe {
+            ObOpenObjectByPointer(
+                body.cast(),
+                OBJ_PROTECT_CLOSE,
+                core::ptr::null_mut(),
+                0,
+                object::ExEventObjectType.value(),
+                nk_ntabi::io::KERNEL_MODE,
+                &raw mut handle,
+            )
+        };
+        let handle = handle as u64;
+        if status != STATUS_SUCCESS {
+            return "a protected handle could not be opened";
+        }
+        // User mode knows the entry by the System process's own name for it.
+        if close_for(handle & !nk_ntabi::ob::KERNEL_HANDLE, Mode::User)
+            != STATUS_HANDLE_NOT_CLOSABLE
+        {
+            return "user mode was not told that a protected handle cannot be closed";
+        }
+        match reference(handle, None) {
+            Ok(found) if found.body() == body => {}
+            _ => return "a protected handle user mode tried to close no longer names its object",
+        }
+        armed();
+        close(handle);
+        "kernel mode closed a protected kernel handle and the system went on"
+    }
+}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

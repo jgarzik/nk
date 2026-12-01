@@ -14,7 +14,9 @@
 use super::{PAGE_SIZE, alloc_frames, direct_to_phys, free_frames, phys_to_virt};
 use crate::ke::{Rank, SpinLock};
 use nk_mm::frames::Within;
-use nk_mm::heap::{Arena, HeapError, Usage};
+#[cfg(feature = "selftest")]
+use nk_mm::heap::Usage;
+use nk_mm::heap::{Arena, HeapError};
 use nk_mm::pooltab::{self, Entry};
 
 const ARENA_PAGES: usize = 256;
@@ -32,7 +34,7 @@ struct FrameVec<T> {
 }
 
 // SAFETY: the array is reached only under the pool's lock.
-unsafe impl<T> Send for FrameVec<T> {}
+unsafe impl<T: Send> Send for FrameVec<T> {}
 
 impl<T> FrameVec<T> {
     const fn new() -> Self {
@@ -48,6 +50,7 @@ impl<T> FrameVec<T> {
     }
 
     /// The frames the array holds.
+    #[cfg(feature = "selftest")]
     fn frames(&self) -> usize {
         Self::pages(self.cap)
     }
@@ -95,7 +98,7 @@ impl<T> FrameVec<T> {
 struct Pool {
     /// Each arena with the address its offsets are relative to, in order
     /// of address.
-    arenas: FrameVec<(usize, Arena<'static>)>,
+    arenas: FrameVec<(usize, Arena)>,
     /// The arena that last had room: the next request starts there.
     hint: usize,
     /// The large blocks: all `cap` slots in use as the table, `len`
@@ -169,8 +172,9 @@ impl Pool {
         let pa = alloc_frames(ARENA_PAGES)?;
         let base = phys_to_virt(pa);
         // SAFETY: these frames were just allocated for this arena and are
-        // never freed, so the slice is exclusive and lives for ever.
-        let mem = unsafe { core::slice::from_raw_parts_mut(base, ARENA_PAGES * PAGE_SIZE) };
+        // never freed; `Arena` accesses only headers and guard bytes via raw
+        // pointers, never aliasing live allocations handed out by `alloc`.
+        let arena = unsafe { Arena::from_raw_parts(base, ARENA_PAGES * PAGE_SIZE) };
         let at = self
             .arenas
             .as_slice()
@@ -179,14 +183,14 @@ impl Pool {
         unsafe {
             let p = self.arenas.ptr;
             core::ptr::copy(p.add(at), p.add(at + 1), len - at);
-            p.add(at).write((base as usize, Arena::new(mem)));
+            p.add(at).write((base as usize, arena));
         }
         self.arenas.len = len + 1;
         Some(at)
     }
 
     /// The arena holding `addr`.
-    fn arena_of(&mut self, addr: usize) -> Option<&mut (usize, Arena<'static>)> {
+    fn arena_of(&mut self, addr: usize) -> Option<&mut (usize, Arena)> {
         let arenas = self.arenas.as_mut_slice();
         let at = arenas.partition_point(|(b, _)| *b <= addr).checked_sub(1)?;
         let entry = &mut arenas[at];
@@ -232,9 +236,10 @@ pub fn alloc(size: usize, tag: u32) -> *mut u8 {
     let first = pool.hint;
     for step in 0..count {
         let at = (first + step) % count;
-        let (base, arena) = &mut pool.arenas.as_mut_slice()[at];
+        let (_, arena) = &mut pool.arenas.as_mut_slice()[at];
         if let Some(off) = arena.alloc(size, tag) {
-            let block = (*base + off) as *mut u8;
+            // SAFETY: `off` lies inside the arena's `[base, base + len)` allocation.
+            let block = unsafe { arena.base().add(off) };
             pool.hint = at;
             return block;
         }
@@ -243,10 +248,11 @@ pub fn alloc(size: usize, tag: u32) -> *mut u8 {
         return core::ptr::null_mut();
     };
     pool.hint = at;
-    let (base, arena) = &mut pool.arenas.as_mut_slice()[at];
-    arena
-        .alloc(size, tag)
-        .map_or(core::ptr::null_mut(), |off| (*base + off) as *mut u8)
+    let (_, arena) = &mut pool.arenas.as_mut_slice()[at];
+    arena.alloc(size, tag).map_or(core::ptr::null_mut(), |off| {
+        // SAFETY: `off` lies inside the arena's `[base, base + len)` allocation.
+        unsafe { arena.base().add(off) }
+    })
 }
 
 /// Allocate `size` bytes labelled `tag` as whole, zeroed pages whose
@@ -314,6 +320,7 @@ pub fn alloc_zeroed(size: usize, tag: u32) -> *mut u8 {
     ptr
 }
 
+#[cfg(feature = "selftest")]
 /// Live allocations: how many, and how many bytes were asked for.
 pub fn usage() -> Usage {
     let mut pool = POOL.lock();
@@ -329,6 +336,7 @@ pub fn usage() -> Usage {
     total
 }
 
+#[cfg(feature = "selftest")]
 /// Frames the pool holds: its arenas, which are kept once made, the
 /// pages of each live block too large for an arena, and its own records
 /// of both. A leak check counts blocks and bytes for what the pool hands
@@ -347,6 +355,7 @@ pub fn frames() -> u64 {
     (arenas + large + pool.large.frames()) as u64
 }
 
+#[cfg(feature = "selftest")]
 /// Walk every arena checking headers and guard bytes.
 pub fn check() -> Result<(), HeapError> {
     POOL.lock()
@@ -356,6 +365,7 @@ pub fn check() -> Result<(), HeapError> {
         .try_for_each(|(_, arena)| arena.walk(|_, _| {}))
 }
 
+#[cfg(feature = "selftest")]
 pub fn self_test() -> Result<(), &'static str> {
     const TAG: u32 = u32::from_le_bytes(*b"NkTs");
     let before = usage();
@@ -569,6 +579,7 @@ pub extern "C" fn ExAllocatePoolWithTagPriority(
     ExAllocatePoolWithTag(pool_type, number_of_bytes, tag)
 }
 
+#[cfg(feature = "selftest")]
 /// The variants give what the plain routines give: blocks aligned by
 /// size, a block for no bytes, null (and nothing worse) for more than
 /// there is; and the free that names no tag gives it all back. Returns

@@ -13,7 +13,8 @@ use nk_ntabi::io::{DEVICE_OBJECT, UNICODE_STRING};
 use nk_ntabi::status::*;
 use nk_pnp::depend::{Dependencies, flags_valid};
 
-static DEPENDENCIES: SpinLock<Dependencies> = SpinLock::new(Rank::DeviceTree, Dependencies::new());
+static DEPENDENCIES: SpinLock<Dependencies> =
+    SpinLock::new(Rank::PnpDependencies, Dependencies::new());
 
 /// The text of a counted string.
 ///

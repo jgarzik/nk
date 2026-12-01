@@ -405,6 +405,7 @@ pub extern "C" fn KeGetEffectiveIrql() -> KIRQL {
     irql::current()
 }
 
+#[cfg(feature = "selftest")]
 /// A queued spin lock's word names its holder's handle while held and
 /// is zero when free; the routines move the IRQL as they say; and a
 /// second handle queued behind the first is handed the lock by its

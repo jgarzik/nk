@@ -86,15 +86,19 @@ pub unsafe extern "C" fn MmMdlPagesAreZero(mdl: *const MDL) -> u8 {
             return 1;
         }
         let mut off = (*mdl).ByteOffset as usize;
+        if off >= PAGE_SIZE {
+            return 0;
+        }
         let pfn_arr = mdl.add(1).cast::<u64>();
         let mut idx = 0usize;
         while remaining > 0 {
             let chunk = remaining.min(PAGE_SIZE - off);
             let pfn = pfn_arr.add(idx).read();
             let ptr = mm::phys_to_virt(pfn * PAGE_SIZE as u64).add(off);
-            let slice = core::slice::from_raw_parts(ptr, chunk);
-            if slice.iter().any(|&b| b != 0) {
-                return 0;
+            for i in 0..chunk {
+                if ptr.add(i).read() != 0 {
+                    return 0;
+                }
             }
             remaining -= chunk;
             off = 0;
@@ -282,6 +286,10 @@ pub unsafe fn probe_and_lock(
                     }
                 }
             }
+            if access_mode != KERNEL_MODE && user::frame_of(va).is_none() {
+                unlock_locked_pages(mdl, i, true);
+                return Err(STATUS_ACCESS_VIOLATION);
+            }
             if mm::cache::is_cache_va(va) {
                 // A page of a file: in memory, and kept there until unlocked.
                 match mm::cache::lock_page(va) {
@@ -295,11 +303,7 @@ pub unsafe fn probe_and_lock(
                     }
                 }
             }
-            let found = if access_mode == KERNEL_MODE || user::frame_of(va).is_some() {
-                map::lookup(va)
-            } else {
-                None
-            };
+            let found = map::lookup(va);
             let Some((pa, _)) = found.filter(|(_, writable)| allowed(*writable)) else {
                 unlock_locked_pages(mdl, i, true);
                 return Err(STATUS_ACCESS_VIOLATION);

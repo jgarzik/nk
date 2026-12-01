@@ -536,391 +536,400 @@ pub unsafe extern "C" fn IoQueueWorkItemEx(
 
 // ---- tests --------------------------------------------------------------
 
-use crate::ke::{dpc, time};
-use crate::test::Slot;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use nk_ntabi::ke::KDPC;
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-const ITEMS: usize = 256;
-static WORK: [Slot<WORK_QUEUE_ITEM>; ITEMS] = [const { Slot::new() }; ITEMS];
-/// How often each item's routine ran.
-static RAN: [AtomicU32; ITEMS] = [const { AtomicU32::new(0) }; ITEMS];
-static DONE: AtomicU64 = AtomicU64::new(0);
-static WRONG: AtomicU32 = AtomicU32::new(0);
-/// The thread that queued, to tell it from the worker.
-static QUEUER: AtomicUsize = AtomicUsize::new(0);
-static FINISHED: Slot<KEVENT> = Slot::new();
+    use crate::ke::{dpc, time};
+    use crate::test::Slot;
+    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use nk_ntabi::ke::KDPC;
 
-/// # Safety
-/// Called as a work routine with an item's index as its parameter.
-unsafe extern "C" fn count(parameter: *mut c_void) {
-    if irql::current() != irql::PASSIVE_LEVEL
-        || thread::current().addr() == QUEUER.load(Ordering::Acquire)
-    {
-        WRONG.fetch_add(1, Ordering::Relaxed);
-    }
-    RAN[parameter.addr()].fetch_add(1, Ordering::AcqRel);
-    DONE.fetch_add(1, Ordering::AcqRel);
-}
+    const ITEMS: usize = 256;
+    static WORK: [Slot<WORK_QUEUE_ITEM>; ITEMS] = [const { Slot::new() }; ITEMS];
+    /// How often each item's routine ran.
+    static RAN: [AtomicU32; ITEMS] = [const { AtomicU32::new(0) }; ITEMS];
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    static WRONG: AtomicU32 = AtomicU32::new(0);
+    /// The thread that queued, to tell it from the worker.
+    static QUEUER: AtomicUsize = AtomicUsize::new(0);
+    static FINISHED: Slot<KEVENT> = Slot::new();
 
-fn prepare(index: usize) {
-    // What `ExInitializeWorkItem` compiles to in a driver.
-    // SAFETY: static storage for an item that is on no queue.
-    unsafe {
-        let item = WORK[index].ptr();
-        (&raw mut (*item).WorkerRoutine).write(Some(count));
-        (&raw mut (*item).Parameter).write(index as *mut c_void);
-        (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-    }
-}
-
-fn queue(index: usize, queue_type: u32) {
-    // SAFETY: a prepared static item that is on no queue.
-    unsafe { ExQueueWorkItem(WORK[index].ptr(), queue_type) };
-}
-
-/// Sleep until `wanted` routines have run; `false` after five seconds.
-fn finished(wanted: u64) -> bool {
-    let deadline = time::interrupt_time() + 50_000_000;
-    while DONE.load(Ordering::Acquire) < wanted {
-        if time::interrupt_time() > deadline {
-            return false;
-        }
-        // SAFETY: no object is involved.
-        unsafe { wait::wait(None, Some(-10_000)) };
-    }
-    true
-}
-
-fn reset() {
-    for ran in &RAN {
-        ran.store(0, Ordering::Relaxed);
-    }
-    DONE.store(0, Ordering::Relaxed);
-    WRONG.store(0, Ordering::Relaxed);
-    QUEUER.store(thread::current().addr(), Ordering::Release);
-}
-
-/// A work item's routine runs once, at PASSIVE_LEVEL, in another thread,
-/// on each of the three queues, and the item can be queued again
-/// afterwards. Returns the routines run.
-pub fn runs_test() -> Result<u64, &'static str> {
-    reset();
-    for queue_type in 0..QUEUES as u32 {
-        prepare(queue_type as usize);
-        queue(queue_type as usize, queue_type);
-    }
-    if !finished(3) {
-        return Err("a queued work item's routine did not run");
-    }
-    // Used once, an item is free to be queued again.
-    // SAFETY: a prepared static item that is on no queue.
-    if unsafe { ExTryQueueWorkItem(WORK[1].ptr(), 1) } != 1 {
-        return Err("ExTryQueueWorkItem did not say it queued the item");
-    }
-    if !finished(4) {
-        return Err("a work item could not be queued a second time");
-    }
-    let ran: [u32; 3] = core::array::from_fn(|i| RAN[i].load(Ordering::Acquire));
-    if ran != [1, 2, 1] || WRONG.load(Ordering::Relaxed) != 0 {
-        return Err(
-            "a work routine ran the wrong number of times, or not as a worker at PASSIVE_LEVEL",
-        );
-    }
-    Ok(4)
-}
-
-/// Many items queued at once, from threads on every processor and from
-/// DPC routines, each run exactly once. Returns the items.
-pub fn many_test() -> Result<u64, &'static str> {
-    /// Queue the items `first..first + 32` from a thread.
-    fn from_thread(first: usize) {
-        for index in first..first + 32 {
-            queue(index, (index % QUEUES) as u32);
-        }
-    }
     /// # Safety
-    /// Called as a DPC routine; its context is an item index.
-    unsafe extern "C" fn from_dpc(
-        _: *mut KDPC,
-        first: *mut c_void,
-        _: *mut c_void,
-        _: *mut c_void,
-    ) {
-        for index in first.addr()..first.addr() + 16 {
-            queue(index, 1);
+    /// Called as a work routine with an item's index as its parameter.
+    unsafe extern "C" fn count(parameter: *mut c_void) {
+        if irql::current() != irql::PASSIVE_LEVEL
+            || thread::current().addr() == QUEUER.load(Ordering::Acquire)
+        {
+            WRONG.fetch_add(1, Ordering::Relaxed);
         }
-    }
-    static DPCS: [Slot<KDPC>; 4] = [const { Slot::new() }; 4];
-    reset();
-    for index in 0..ITEMS {
-        prepare(index);
-    }
-    // 192 items from six threads, 64 from four DPCs.
-    let threads = thread::count();
-    for n in 0..6 {
-        thread::create(
-            from_thread,
-            n * 32,
-            thread::NORMAL_PRIORITY,
-            thread::ANYWHERE,
-        )?;
-    }
-    for (n, slot) in DPCS.iter().enumerate() {
-        // SAFETY: static storage for a DPC that is not queued.
-        unsafe {
-            dpc::KeInitializeDpc(slot.ptr(), Some(from_dpc), (192 + n * 16) as *mut c_void);
-            dpc::KeInsertQueueDpc(slot.ptr(), core::ptr::null_mut(), core::ptr::null_mut());
-        }
-    }
-    if !finished(ITEMS as u64) {
-        return Err("not every queued work item ran");
-    }
-    // The items have run; the threads that queued them end in their
-    // own time, and are waited for, so that none is left to end under
-    // the next test.
-    super::stress::ended(threads);
-    // SAFETY: no object is involved. Time for a second run to show.
-    unsafe { wait::wait(None, Some(-200_000)) };
-    if RAN.iter().any(|ran| ran.load(Ordering::Acquire) != 1) {
-        return Err("a work item ran more than once, or not at all");
-    }
-    if WRONG.load(Ordering::Relaxed) != 0 {
-        return Err("a work routine did not run as a worker at PASSIVE_LEVEL");
-    }
-    Ok(ITEMS as u64)
-}
-
-/// What the I/O work routine saw.
-static IO_DEVICE: AtomicUsize = AtomicUsize::new(0);
-static IO_ITEM: AtomicUsize = AtomicUsize::new(0);
-
-/// # Safety
-/// Called as an I/O work routine.
-unsafe extern "C" fn io_routine(device: *mut DEVICE_OBJECT, context: *mut c_void) {
-    if irql::current() != irql::PASSIVE_LEVEL
-        || thread::current().addr() == QUEUER.load(Ordering::Acquire)
-    {
-        WRONG.fetch_add(1, Ordering::Relaxed);
-    }
-    IO_DEVICE.store(device.addr(), Ordering::Release);
-    if context.addr() == 2 {
-        // The last use: a routine may free its own item.
-        // SAFETY: the item came from `IoAllocateWorkItem`, and a worker
-        // took it off the queue before calling this.
-        unsafe { IoFreeWorkItem(IO_ITEM.load(Ordering::Acquire) as *mut IO_WORKITEM) };
-    }
-    DONE.fetch_add(1, Ordering::AcqRel);
-    // SAFETY: a static, initialised event.
-    unsafe { wait::KeSetEvent(FINISHED.ptr(), 0, 0) };
-}
-
-/// An I/O work item's routine is given its device and context, the item
-/// can be queued again and freed by its own routine, and the device is
-/// referenced exactly while an item is on its way. Returns the routines
-/// run.
-pub fn io_test(device_object: *mut DEVICE_OBJECT) -> Result<u64, &'static str> {
-    let references = || {
-        // SAFETY: the caller's device is live.
-        unsafe { (&raw const (*device_object).ReferenceCount).read_volatile() }
-    };
-    reset();
-    // SAFETY: static storage for an event nothing waits on.
-    unsafe { wait::KeInitializeEvent(FINISHED.ptr(), 1, 0) };
-    let before = references();
-    // SAFETY: the caller's device is live; the item is queued only
-    // while it is on no queue.
-    unsafe {
-        let item = IoAllocateWorkItem(device_object);
-        if item.is_null() {
-            return Err("no memory for an I/O work item");
-        }
-        IO_ITEM.store(item.addr(), Ordering::Release);
-        for context in 1..=2usize {
-            IO_DEVICE.store(0, Ordering::Release);
-            IoQueueWorkItem(item, Some(io_routine), 1, context as *mut c_void);
-            if wait::wait(Some(FINISHED.ptr().cast()), Some(-50_000_000)) != wait::STATUS_SUCCESS {
-                return Err("an I/O work item's routine did not run");
-            }
-            if IO_DEVICE.load(Ordering::Acquire) != device_object.addr() {
-                return Err("an I/O work routine was not given its device");
-            }
-        }
-    }
-    // The reference goes when the routine has returned, a moment after
-    // it signalled.
-    let deadline = time::interrupt_time() + 20_000_000;
-    while references() != before && time::interrupt_time() < deadline {
-        thread::yield_now();
-    }
-    if references() != before {
-        return Err("the device was left referenced after its work items ran");
-    }
-    if DONE.load(Ordering::Acquire) != 2 || WRONG.load(Ordering::Relaxed) != 0 {
-        return Err("an I/O work routine did not run once per queueing, as a worker");
-    }
-    Ok(2)
-}
-
-/// A device is deleted while a work item of its is still on the way,
-/// over and over, so that the deletion and the item's last reference
-/// meet in every order. The device must be freed exactly once, by
-/// whichever comes second. `make_device` creates one. Returns the
-/// devices deleted.
-pub fn delete_race_test(
-    make_device: fn() -> Option<*mut DEVICE_OBJECT>,
-) -> Result<u64, &'static str> {
-    /// # Safety
-    /// Called as an I/O work routine; the context is its own item.
-    unsafe extern "C" fn routine(_: *mut DEVICE_OBJECT, item: *mut c_void) {
-        // SAFETY: the item came from `IoAllocateWorkItem` and is off
-        // the queue.
-        unsafe { IoFreeWorkItem(item.cast()) };
+        RAN[parameter.addr()].fetch_add(1, Ordering::AcqRel);
         DONE.fetch_add(1, Ordering::AcqRel);
     }
-    const ROUNDS: u64 = 400;
-    reset();
-    let live_blocks = || pool::usage().blocks - thread::uncounted_storage().0;
-    let pool_before = live_blocks();
-    for round in 0..ROUNDS {
-        let device_object = make_device().ok_or("could not create a device object")?;
-        // SAFETY: a live device; the item frees itself in its routine.
+
+    fn prepare(index: usize) {
+        // What `ExInitializeWorkItem` compiles to in a driver.
+        // SAFETY: static storage for an item that is on no queue.
+        unsafe {
+            let item = WORK[index].ptr();
+            (&raw mut (*item).WorkerRoutine).write(Some(count));
+            (&raw mut (*item).Parameter).write(index as *mut c_void);
+            (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
+        }
+    }
+
+    fn queue(index: usize, queue_type: u32) {
+        // SAFETY: a prepared static item that is on no queue.
+        unsafe { ExQueueWorkItem(WORK[index].ptr(), queue_type) };
+    }
+
+    /// Sleep until `wanted` routines have run; `false` after five seconds.
+    fn finished(wanted: u64) -> bool {
+        let deadline = time::interrupt_time() + 50_000_000;
+        while DONE.load(Ordering::Acquire) < wanted {
+            if time::interrupt_time() > deadline {
+                return false;
+            }
+            // SAFETY: no object is involved.
+            unsafe { wait::wait(None, Some(-10_000)) };
+        }
+        true
+    }
+
+    fn reset() {
+        for ran in &RAN {
+            ran.store(0, Ordering::Relaxed);
+        }
+        DONE.store(0, Ordering::Relaxed);
+        WRONG.store(0, Ordering::Relaxed);
+        QUEUER.store(thread::current().addr(), Ordering::Release);
+    }
+
+    /// A work item's routine runs once, at PASSIVE_LEVEL, in another thread,
+    /// on each of the three queues, and the item can be queued again
+    /// afterwards. Returns the routines run.
+    pub fn runs_test() -> Result<u64, &'static str> {
+        reset();
+        for queue_type in 0..QUEUES as u32 {
+            prepare(queue_type as usize);
+            queue(queue_type as usize, queue_type);
+        }
+        if !finished(3) {
+            return Err("a queued work item's routine did not run");
+        }
+        // Used once, an item is free to be queued again.
+        // SAFETY: a prepared static item that is on no queue.
+        if unsafe { ExTryQueueWorkItem(WORK[1].ptr(), 1) } != 1 {
+            return Err("ExTryQueueWorkItem did not say it queued the item");
+        }
+        if !finished(4) {
+            return Err("a work item could not be queued a second time");
+        }
+        let ran: [u32; 3] = core::array::from_fn(|i| RAN[i].load(Ordering::Acquire));
+        if ran != [1, 2, 1] || WRONG.load(Ordering::Relaxed) != 0 {
+            return Err(
+                "a work routine ran the wrong number of times, or not as a worker at PASSIVE_LEVEL",
+            );
+        }
+        Ok(4)
+    }
+
+    /// Many items queued at once, from threads on every processor and from
+    /// DPC routines, each run exactly once. Returns the items.
+    pub fn many_test() -> Result<u64, &'static str> {
+        /// Queue the items `first..first + 32` from a thread.
+        fn from_thread(first: usize) {
+            for index in first..first + 32 {
+                queue(index, (index % QUEUES) as u32);
+            }
+        }
+        /// # Safety
+        /// Called as a DPC routine; its context is an item index.
+        unsafe extern "C" fn from_dpc(
+            _: *mut KDPC,
+            first: *mut c_void,
+            _: *mut c_void,
+            _: *mut c_void,
+        ) {
+            for index in first.addr()..first.addr() + 16 {
+                queue(index, 1);
+            }
+        }
+        static DPCS: [Slot<KDPC>; 4] = [const { Slot::new() }; 4];
+        reset();
+        for index in 0..ITEMS {
+            prepare(index);
+        }
+        // 192 items from six threads, 64 from four DPCs.
+        let threads = thread::count();
+        for n in 0..6 {
+            thread::create(
+                from_thread,
+                n * 32,
+                thread::NORMAL_PRIORITY,
+                thread::ANYWHERE,
+            )?;
+        }
+        for (n, slot) in DPCS.iter().enumerate() {
+            // SAFETY: static storage for a DPC that is not queued.
+            unsafe {
+                dpc::KeInitializeDpc(slot.ptr(), Some(from_dpc), (192 + n * 16) as *mut c_void);
+                dpc::KeInsertQueueDpc(slot.ptr(), core::ptr::null_mut(), core::ptr::null_mut());
+            }
+        }
+        if !finished(ITEMS as u64) {
+            return Err("not every queued work item ran");
+        }
+        // The items have run; the threads that queued them end in their
+        // own time, and are waited for, so that none is left to end under
+        // the next test.
+        super::super::stress::ended(threads);
+        // SAFETY: no object is involved. Time for a second run to show.
+        unsafe { wait::wait(None, Some(-200_000)) };
+        if RAN.iter().any(|ran| ran.load(Ordering::Acquire) != 1) {
+            return Err("a work item ran more than once, or not at all");
+        }
+        if WRONG.load(Ordering::Relaxed) != 0 {
+            return Err("a work routine did not run as a worker at PASSIVE_LEVEL");
+        }
+        Ok(ITEMS as u64)
+    }
+
+    /// What the I/O work routine saw.
+    static IO_DEVICE: AtomicUsize = AtomicUsize::new(0);
+    static IO_ITEM: AtomicUsize = AtomicUsize::new(0);
+
+    /// # Safety
+    /// Called as an I/O work routine.
+    unsafe extern "C" fn io_routine(device: *mut DEVICE_OBJECT, context: *mut c_void) {
+        if irql::current() != irql::PASSIVE_LEVEL
+            || thread::current().addr() == QUEUER.load(Ordering::Acquire)
+        {
+            WRONG.fetch_add(1, Ordering::Relaxed);
+        }
+        IO_DEVICE.store(device.addr(), Ordering::Release);
+        if context.addr() == 2 {
+            // The last use: a routine may free its own item.
+            // SAFETY: the item came from `IoAllocateWorkItem`, and a worker
+            // took it off the queue before calling this.
+            unsafe { IoFreeWorkItem(IO_ITEM.load(Ordering::Acquire) as *mut IO_WORKITEM) };
+        }
+        DONE.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: a static, initialised event.
+        unsafe { wait::KeSetEvent(FINISHED.ptr(), 0, 0) };
+    }
+
+    /// An I/O work item's routine is given its device and context, the item
+    /// can be queued again and freed by its own routine, and the device is
+    /// referenced exactly while an item is on its way. Returns the routines
+    /// run.
+    pub fn io_test(device_object: *mut DEVICE_OBJECT) -> Result<u64, &'static str> {
+        let references = || {
+            // SAFETY: the caller's device is live.
+            unsafe { (&raw const (*device_object).ReferenceCount).read_volatile() }
+        };
+        reset();
+        // SAFETY: static storage for an event nothing waits on.
+        unsafe { wait::KeInitializeEvent(FINISHED.ptr(), 1, 0) };
+        let before = references();
+        // SAFETY: the caller's device is live; the item is queued only
+        // while it is on no queue.
         unsafe {
             let item = IoAllocateWorkItem(device_object);
             if item.is_null() {
                 return Err("no memory for an I/O work item");
             }
-            IoQueueWorkItem(item, Some(routine), (round % 3) as u32, item.cast());
-            // Now and then let the routine get there first.
-            if round % 3 == 0 {
-                thread::yield_now();
+            IO_ITEM.store(item.addr(), Ordering::Release);
+            for context in 1..=2usize {
+                IO_DEVICE.store(0, Ordering::Release);
+                IoQueueWorkItem(item, Some(io_routine), 1, context as *mut c_void);
+                if wait::wait(Some(FINISHED.ptr().cast()), Some(-50_000_000))
+                    != wait::STATUS_SUCCESS
+                {
+                    return Err("an I/O work item's routine did not run");
+                }
+                if IO_DEVICE.load(Ordering::Acquire) != device_object.addr() {
+                    return Err("an I/O work routine was not given its device");
+                }
             }
-            device::IoDeleteDevice(device_object);
         }
-    }
-    if !finished(ROUNDS) {
-        return Err("not every work item ran");
-    }
-    // The last reference goes a moment after the routine returns.
-    let deadline = time::interrupt_time() + 20_000_000;
-    while live_blocks() != pool_before && time::interrupt_time() < deadline {
-        thread::yield_now();
-    }
-    if live_blocks() != pool_before {
-        return Err("a device deleted with a work item on the way was never freed");
-    }
-    Ok(ROUNDS)
-}
-
-/// Blocking every existing worker on a queue and queueing another item
-/// grows the pool dynamically so the extra item still runs, without
-/// perturbing `thread::count()`. Returns the items run.
-pub fn dynamic_test() -> Result<u64, &'static str> {
-    static BLOCK_RELEASE: Slot<KEVENT> = Slot::new();
-    static EXTRA_RAN: Slot<KEVENT> = Slot::new();
-    static ENTERED: AtomicU32 = AtomicU32::new(0);
-    static BLOCK_DONE: AtomicU32 = AtomicU32::new(0);
-    static PEAK_WORKERS: AtomicU32 = AtomicU32::new(0);
-    static DYN_ITEMS: [Slot<WORK_QUEUE_ITEM>; 16] = [const { Slot::new() }; 16];
-
-    /// # Safety
-    /// Called as a work routine while `BLOCK_RELEASE` is live.
-    unsafe extern "C" fn blocker(_: *mut c_void) {
-        ENTERED.fetch_add(1, Ordering::AcqRel);
-        // SAFETY: static notification event, initialised before queueing.
-        unsafe { wait::wait(Some(BLOCK_RELEASE.ptr().cast()), None) };
-        BLOCK_DONE.fetch_add(1, Ordering::AcqRel);
+        // The reference goes when the routine has returned, a moment after
+        // it signalled.
+        let deadline = time::interrupt_time() + 20_000_000;
+        while references() != before && time::interrupt_time() < deadline {
+            thread::yield_now();
+        }
+        if references() != before {
+            return Err("the device was left referenced after its work items ran");
+        }
+        if DONE.load(Ordering::Acquire) != 2 || WRONG.load(Ordering::Relaxed) != 0 {
+            return Err("an I/O work routine did not run once per queueing, as a worker");
+        }
+        Ok(2)
     }
 
-    /// # Safety
-    /// Called as a work routine while `EXTRA_RAN` is live.
-    unsafe extern "C" fn extra(_: *mut c_void) {
-        PEAK_WORKERS.store(QUEUE[1].state.lock().pool.workers(), Ordering::Release);
-        // SAFETY: static notification event, initialised before queueing.
-        unsafe { wait::KeSetEvent(EXTRA_RAN.ptr(), 0, 0) };
+    /// A device is deleted while a work item of its is still on the way,
+    /// over and over, so that the deletion and the item's last reference
+    /// meet in every order. The device must be freed exactly once, by
+    /// whichever comes second. `make_device` creates one. Returns the
+    /// devices deleted.
+    pub fn delete_race_test(
+        make_device: fn() -> Option<*mut DEVICE_OBJECT>,
+    ) -> Result<u64, &'static str> {
+        /// # Safety
+        /// Called as an I/O work routine; the context is its own item.
+        unsafe extern "C" fn routine(_: *mut DEVICE_OBJECT, item: *mut c_void) {
+            // SAFETY: the item came from `IoAllocateWorkItem` and is off
+            // the queue.
+            unsafe { IoFreeWorkItem(item.cast()) };
+            DONE.fetch_add(1, Ordering::AcqRel);
+        }
+        const ROUNDS: u64 = 400;
+        reset();
+        let live_blocks = || pool::usage().blocks - thread::uncounted_storage().0;
+        let pool_before = live_blocks();
+        for round in 0..ROUNDS {
+            let device_object = make_device().ok_or("could not create a device object")?;
+            // SAFETY: a live device; the item frees itself in its routine.
+            unsafe {
+                let item = IoAllocateWorkItem(device_object);
+                if item.is_null() {
+                    return Err("no memory for an I/O work item");
+                }
+                IoQueueWorkItem(item, Some(routine), (round % 3) as u32, item.cast());
+                // Now and then let the routine get there first.
+                if round % 3 == 0 {
+                    thread::yield_now();
+                }
+                device::IoDeleteDevice(device_object);
+            }
+        }
+        if !finished(ROUNDS) {
+            return Err("not every work item ran");
+        }
+        // The last reference goes a moment after the routine returns.
+        let deadline = time::interrupt_time() + 20_000_000;
+        while live_blocks() != pool_before && time::interrupt_time() < deadline {
+            thread::yield_now();
+        }
+        if live_blocks() != pool_before {
+            return Err("a device deleted with a work item on the way was never freed");
+        }
+        Ok(ROUNDS)
     }
 
-    let before_threads = thread::count();
-    let current_workers = QUEUE[1].state.lock().pool.workers() as usize;
-    let blockers = current_workers.min(12);
-    ENTERED.store(0, Ordering::Relaxed);
-    BLOCK_DONE.store(0, Ordering::Relaxed);
-    PEAK_WORKERS.store(0, Ordering::Relaxed);
-    // SAFETY: static notification events, not waited on yet.
-    unsafe {
-        wait::KeInitializeEvent(BLOCK_RELEASE.ptr(), 0, 0);
-        wait::KeInitializeEvent(EXTRA_RAN.ptr(), 0, 0);
-    }
-    for slot in &DYN_ITEMS[..blockers] {
+    /// Blocking every existing worker on a queue and queueing another item
+    /// grows the pool dynamically so the extra item still runs, without
+    /// perturbing `thread::count()`. Returns the items run.
+    pub fn dynamic_test() -> Result<u64, &'static str> {
+        static BLOCK_RELEASE: Slot<KEVENT> = Slot::new();
+        static EXTRA_RAN: Slot<KEVENT> = Slot::new();
+        static ENTERED: AtomicU32 = AtomicU32::new(0);
+        static BLOCK_DONE: AtomicU32 = AtomicU32::new(0);
+        static PEAK_WORKERS: AtomicU32 = AtomicU32::new(0);
+        static DYN_ITEMS: [Slot<WORK_QUEUE_ITEM>; 16] = [const { Slot::new() }; 16];
+
+        /// # Safety
+        /// Called as a work routine while `BLOCK_RELEASE` is live.
+        unsafe extern "C" fn blocker(_: *mut c_void) {
+            ENTERED.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: static notification event, initialised before queueing.
+            unsafe { wait::wait(Some(BLOCK_RELEASE.ptr().cast()), None) };
+            BLOCK_DONE.fetch_add(1, Ordering::AcqRel);
+        }
+
+        /// # Safety
+        /// Called as a work routine while `EXTRA_RAN` is live.
+        unsafe extern "C" fn extra(_: *mut c_void) {
+            PEAK_WORKERS.store(QUEUE[1].state.lock().pool.workers(), Ordering::Release);
+            // SAFETY: static notification event, initialised before queueing.
+            unsafe { wait::KeSetEvent(EXTRA_RAN.ptr(), 0, 0) };
+        }
+
+        let before_threads = thread::count();
+        let current_workers = QUEUE[1].state.lock().pool.workers() as usize;
+        let blockers = current_workers.min(12);
+        ENTERED.store(0, Ordering::Relaxed);
+        BLOCK_DONE.store(0, Ordering::Relaxed);
+        PEAK_WORKERS.store(0, Ordering::Relaxed);
+        // SAFETY: static notification events, not waited on yet.
+        unsafe {
+            wait::KeInitializeEvent(BLOCK_RELEASE.ptr(), 0, 0);
+            wait::KeInitializeEvent(EXTRA_RAN.ptr(), 0, 0);
+        }
+        for slot in &DYN_ITEMS[..blockers] {
+            // SAFETY: static work item off any queue.
+            unsafe {
+                let item = slot.ptr();
+                (&raw mut (*item).WorkerRoutine).write(Some(blocker));
+                (&raw mut (*item).Parameter).write(core::ptr::null_mut());
+                (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
+                ExQueueWorkItem(item, 1);
+            }
+        }
+        let deadline = time::interrupt_time() + 50_000_000;
+        while (ENTERED.load(Ordering::Acquire) as usize) < blockers {
+            if time::interrupt_time() > deadline {
+                // SAFETY: release any workers already blocked before returning.
+                unsafe { wait::KeSetEvent(BLOCK_RELEASE.ptr(), 0, 0) };
+                return Err("base workers did not all start the blocking items");
+            }
+            // SAFETY: no object is involved.
+            unsafe { wait::wait(None, Some(-10_000)) };
+        }
+        // Every worker on queue 1 is blocked; this item needs a dynamic worker.
         // SAFETY: static work item off any queue.
         unsafe {
-            let item = slot.ptr();
-            (&raw mut (*item).WorkerRoutine).write(Some(blocker));
+            let item = DYN_ITEMS[blockers].ptr();
+            (&raw mut (*item).WorkerRoutine).write(Some(extra));
             (&raw mut (*item).Parameter).write(core::ptr::null_mut());
             (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
             ExQueueWorkItem(item, 1);
         }
-    }
-    let deadline = time::interrupt_time() + 50_000_000;
-    while (ENTERED.load(Ordering::Acquire) as usize) < blockers {
-        if time::interrupt_time() > deadline {
-            // SAFETY: release any workers already blocked before returning.
-            unsafe { wait::KeSetEvent(BLOCK_RELEASE.ptr(), 0, 0) };
-            return Err("base workers did not all start the blocking items");
+        // SAFETY: static event.
+        let status = unsafe { wait::wait(Some(EXTRA_RAN.ptr().cast()), Some(-50_000_000)) };
+        let peak_workers = PEAK_WORKERS.load(Ordering::Acquire) as usize;
+        // Release the blockers and wait for them to finish before returning.
+        // SAFETY: static event.
+        unsafe { wait::KeSetEvent(BLOCK_RELEASE.ptr(), 0, 0) };
+        let deadline = time::interrupt_time() + 50_000_000;
+        while (BLOCK_DONE.load(Ordering::Acquire) as usize) < blockers {
+            if time::interrupt_time() > deadline {
+                return Err("blocked workers did not finish after release");
+            }
+            // SAFETY: no object is involved.
+            unsafe { wait::wait(None, Some(-10_000)) };
         }
-        // SAFETY: no object is involved.
-        unsafe { wait::wait(None, Some(-10_000)) };
-    }
-    // Every worker on queue 1 is blocked; this item needs a dynamic worker.
-    // SAFETY: static work item off any queue.
-    unsafe {
-        let item = DYN_ITEMS[blockers].ptr();
-        (&raw mut (*item).WorkerRoutine).write(Some(extra));
-        (&raw mut (*item).Parameter).write(core::ptr::null_mut());
-        (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-        ExQueueWorkItem(item, 1);
-    }
-    // SAFETY: static event.
-    let status = unsafe { wait::wait(Some(EXTRA_RAN.ptr().cast()), Some(-50_000_000)) };
-    let peak_workers = PEAK_WORKERS.load(Ordering::Acquire) as usize;
-    // Release the blockers and wait for them to finish before returning.
-    // SAFETY: static event.
-    unsafe { wait::KeSetEvent(BLOCK_RELEASE.ptr(), 0, 0) };
-    let deadline = time::interrupt_time() + 50_000_000;
-    while (BLOCK_DONE.load(Ordering::Acquire) as usize) < blockers {
-        if time::interrupt_time() > deadline {
-            return Err("blocked workers did not finish after release");
+        if status != wait::STATUS_SUCCESS {
+            return Err("a dynamic worker was not spawned when all workers were blocked");
         }
-        // SAFETY: no object is involved.
-        unsafe { wait::wait(None, Some(-10_000)) };
+        if peak_workers <= blockers {
+            return Err("the queue's worker count did not grow");
+        }
+        if thread::count() != before_threads {
+            return Err("a dynamic executive worker changed thread::count()");
+        }
+        Ok(blockers as u64 + 1)
     }
-    if status != wait::STATUS_SUCCESS {
-        return Err("a dynamic worker was not spawned when all workers were blocked");
-    }
-    if peak_workers <= blockers {
-        return Err("the queue's worker count did not grow");
-    }
-    if thread::count() != before_threads {
-        return Err("a dynamic executive worker changed thread::count()");
-    }
-    Ok(blockers as u64 + 1)
-}
 
-/// A work routine that returns with the IRQL raised. The system must
-/// stop.
-pub fn bad_return_test() {
-    /// # Safety
-    /// Called as a work routine.
-    unsafe extern "C" fn raise(_: *mut c_void) {
-        crate::arch::set_irql(irql::DISPATCH_LEVEL);
-    }
-    // SAFETY: static storage for an item that is on no queue.
-    unsafe {
-        let item = WORK[0].ptr();
-        (&raw mut (*item).WorkerRoutine).write(Some(raise));
-        (&raw mut (*item).Parameter).write(core::ptr::null_mut());
-        (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
-        ExQueueWorkItem(item, 1);
-        wait::wait(None, Some(-20_000_000));
+    /// A work routine that returns with the IRQL raised. The system must
+    /// stop.
+    pub fn bad_return_test() {
+        /// # Safety
+        /// Called as a work routine.
+        unsafe extern "C" fn raise(_: *mut c_void) {
+            crate::arch::set_irql(irql::DISPATCH_LEVEL);
+        }
+        // SAFETY: static storage for an item that is on no queue.
+        unsafe {
+            let item = WORK[0].ptr();
+            (&raw mut (*item).WorkerRoutine).write(Some(raise));
+            (&raw mut (*item).Parameter).write(core::ptr::null_mut());
+            (&raw mut (*item).List.Flink).write(core::ptr::null_mut());
+            ExQueueWorkItem(item, 1);
+            wait::wait(None, Some(-20_000_000));
+        }
     }
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

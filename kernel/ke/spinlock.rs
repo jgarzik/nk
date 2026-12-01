@@ -33,69 +33,100 @@ pub enum Rank {
     FileSystems = 12,
     /// In-flight asynchronous IRPs tracked for `NtCancelIoFile(Ex)` (`io::irp`).
     AsyncIrps = 13,
-    /// The device tree and what drivers asked of the Plug and Play
-    /// manager (`pnp`).
-    DeviceTree = 20,
+    /// `KQUEUE` attach/rundown serialization (`ke::queue::QUEUE_ATTACH_LOCK`,
+    /// precedes `KQUEUE`'s `ObjectLock`).
+    QueueAttach = 14,
+    /// Per-`FILE_OBJECT` device object hints (`io::file::DEVICE_OBJECT_HINTS`).
+    IoDeviceHints = 15,
+    /// Per-`FILE_OBJECT` KTM transaction parameter blocks (`io::file::TXN_PARAMETERS`).
+    IoTxnParameters = 16,
+    /// Plug and Play inter-device dependencies (`pnp::depend`).
+    PnpDependencies = 17,
+    /// Plug and Play device interfaces (`pnp::interface`).
+    PnpInterfaces = 18,
+    /// Plug and Play notification registrations (`pnp::notify::REGISTRATIONS`).
+    PnpNotifyRegistrations = 19,
+    /// Plug and Play serialized notification FIFO (`pnp::notify::DISPATCH_QUEUE`).
+    PnpNotifyQueue = 20,
+    /// The Plug and Play device tree (`pnp::node::TREE`).
+    DeviceTree = 21,
+    /// Asynchronous Plug and Play engine requests (`pnp::engine::REQUESTS`).
+    PnpRequests = 22,
     /// Making a type of object (`ob::object::MAKING`).
-    ObjectTypes = 21,
+    ObjectTypes = 23,
     /// Per-thread and per-job key/value properties (`ps::silo::PROPERTIES`).
-    ObjectProperties = 22,
+    ObjectProperties = 24,
     /// Per-file-object filter contexts (`fsrtl::context::FILEOBJECT_CONTEXTS`).
-    FsContexts = 23,
+    FsContexts = 25,
+    /// File-system stack-overflow work queues (`fsrtl::overflow`).
+    FsOverflow = 26,
+    /// Opportunistic lock state and pending IRPs (`fsrtl::oplock`).
+    FsOplock = 27,
+    /// Byte-range file locks and pending IRPs (`fsrtl::lock`).
+    FsFileLock = 28,
+    /// Directory change notification pending IRPs (`fsrtl::notify`).
+    FsNotify = 29,
+    /// Kernel Transaction Manager global registry (`tm::TM_REGISTRY`).
+    TmRegistry = 30,
+    /// Kernel Transaction Manager freeze-hold table (`tm::FREEZERS`).
+    TmFreeze = 31,
+    /// Kernel Transaction Manager per-object locks (`tm`).
+    TmObject = 32,
+    /// Expanded kernel-stack segment pool (`ke::expand`).
+    KernelStackExpand = 33,
     /// Whether a volume parameter block is mounted, on what, and its
     /// reference count (`io::mount`).
-    Vpb = 24,
+    Vpb = 34,
     /// Devices' reference counts, delete-pending marks and attachment
     /// chains (`io::device`).
-    IoDatabase = 25,
+    IoDatabase = 35,
     /// The errata manager's database (`ex::em`).
-    Errata = 26,
+    Errata = 36,
     /// Devices registered with WMI and the requests owed them
     /// (`io::wmi`).
-    IoWmi = 27,
+    IoWmi = 37,
     /// The sources of hardware errors (`whea`).
-    Whea = 28,
+    Whea = 38,
     /// Which interrupts each device has been given (`io::interrupt`).
-    DeviceInterrupts = 29,
+    DeviceInterrupts = 39,
     /// Wait completion packet state (`ex::tp`).
-    WaitCompletion = 30,
+    WaitCompletion = 40,
     /// The routines registered with the kernel debugger for power
     /// transitions (`kd::debugger`).
-    KdPower = 31,
+    KdPower = 41,
     /// The process/thread/image notify routines drivers registered
     /// (`ps::notify`).
-    ProcessNotify = 32,
+    ProcessNotify = 42,
     /// The global process/thread client-ID table (`ps::cid::CID_TABLE`).
-    CidTable = 33,
+    CidTable = 43,
     /// The watches on registry keys (`cm::notify`).
-    RegistryWatches = 34,
+    RegistryWatches = 44,
     /// I/O completion port queues (`io::completion`).
-    IoCompletion = 35,
+    IoCompletion = 45,
     /// The ranges of the dynamic kernel region that are handed out
     /// (`mm::map`).
-    Mappings = 36,
+    Mappings = 46,
     /// The power manager's records (`po`).
-    Power = 37,
+    Power = 47,
     /// The firmware table providers drivers registered (`ex::firmware`).
-    FirmwareTables = 38,
-    /// The firmware's variable services, entered one call at a time
-    /// (`hal::variables`).
-    FirmwareVariables = 39,
+    FirmwareTables = 48,
+    /// `EPROCESS.Job` link/reference synchronization (`ps::process`).
+    ProcessJobLink = 49,
     /// The executive pool (`mm::pool`).
-    Pool = 40,
+    Pool = 100,
     /// The cache manager's shared cache maps, their counts and lists
     /// (`cc::MASTER`).
-    CcMaster = 41,
+    CcMaster = 101,
     /// The cache manager's views (`cc::VACBS`).
-    CcVacbs = 42,
+    CcVacbs = 102,
     /// The cache manager's dirty-page counts, dirty marks, deferred
     /// writes and work queue (`cc::DIRTY`).
-    CcDirty = 43,
+    CcDirty = 103,
     /// Kernel address space and page tables (`mm::map`).
-    AddressSpace = 50,
+    AddressSpace = 110,
     /// The page-frame-number database and the frame allocator
     /// (`mm::pfn`).
-    Pfn = 60,
+    Pfn = 120,
     /// The interprocessor call in progress (`ke::ipi`).
     Ipi = 200,
     /// A queue of work items (`ex::work`).
@@ -201,6 +232,17 @@ fn acquire(lock: &TicketLock, id: usize, rank: Rank) -> u8 {
     old_irql
 }
 
+/// Take `lock` if immediately free, returning the previous IRQL on success.
+fn try_acquire(lock: &TicketLock, id: usize, rank: Rank) -> Option<u8> {
+    let old_irql = enter(id, rank);
+    if lock.try_lock() {
+        Some(old_irql)
+    } else {
+        leave(id, old_irql);
+        None
+    }
+}
+
 /// Free `lock` and undo [`acquire`].
 fn release(lock: &TicketLock, id: usize, old_irql: u8) {
     lock.unlock();
@@ -272,6 +314,14 @@ impl<T> SpinLock<T> {
         }
     }
 
+    /// Take the lock only if immediately uncontended; never spins.
+    pub fn try_lock(&self) -> Option<Guard<'_, T>> {
+        try_acquire(&self.lock, self.id(), self.rank).map(|old_irql| Guard {
+            lock: self,
+            old_irql,
+        })
+    }
+
     /// Take the lock even if it is held, checking nothing. For the path
     /// that stops the system only: the holder will never run again.
     pub fn force_lock(&self) -> Forced<'_, T> {
@@ -331,96 +381,103 @@ impl<T> Deref for Forced<'_, T> {
 
 // ---- tests --------------------------------------------------------------
 
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use nk_ntabi::ke::KDPC;
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-/// A lock ordinary code takes, and one an interrupt handler takes.
-static OUTER: SpinLock<u64> = SpinLock::new(Rank::Drivers, 0);
-static INNER: SpinLock<u64> = SpinLock::new(Rank::DpcQueue, 0);
-static FLOODING: AtomicBool = AtomicBool::new(false);
-/// Interrupts the handler has taken.
-static HANDLED: AtomicU64 = AtomicU64::new(0);
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use nk_ntabi::ke::KDPC;
 
-/// The most interrupts the test sends.
-const FLOOD: u64 = 200_000;
+    /// A lock ordinary code takes, and one an interrupt handler takes.
+    static OUTER: SpinLock<u64> = SpinLock::new(Rank::Drivers, 0);
+    static INNER: SpinLock<u64> = SpinLock::new(Rank::DpcQueue, 0);
+    static FLOODING: AtomicBool = AtomicBool::new(false);
+    /// Interrupts the handler has taken.
+    static HANDLED: AtomicU64 = AtomicU64::new(0);
 
-struct FloodDpc(UnsafeCell<core::mem::MaybeUninit<KDPC>>);
-// SAFETY: accessed only through the DPC routines, by pointer.
-unsafe impl Sync for FloodDpc {}
-static FLOOD_DPC: FloodDpc = FloodDpc(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+    /// The most interrupts the test sends.
+    const FLOOD: u64 = 200_000;
 
-fn take_inner(_: u32) {
-    *INNER.lock() += 1;
-    HANDLED.fetch_add(1, Ordering::Release);
-}
+    struct FloodDpc(UnsafeCell<core::mem::MaybeUninit<KDPC>>);
+    // SAFETY: accessed only through the DPC routines, by pointer.
+    unsafe impl Sync for FloodDpc {}
+    static FLOOD_DPC: FloodDpc = FloodDpc(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
 
-/// Interrupt processor 0 over and over, from another processor.
-///
-/// # Safety
-/// Called as a DPC routine; it dereferences none of its arguments.
-unsafe extern "C" fn flood(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
-    // As many as fit in a third of a second: an emulated machine is
-    // slow, and a DPC must not run long.
-    let deadline = super::time::interrupt_time() + 3_000_000;
-    for sent in 0..FLOOD {
-        if super::time::interrupt_time() > deadline {
-            break;
-        }
-        arch::interrupt_processor(0, arch::TEST_LOW.0);
-        // Wait for it to be taken, so that none merges with the next.
-        let mut patience = 100_000;
-        while HANDLED.load(Ordering::Acquire) <= sent && patience > 0 {
-            core::hint::spin_loop();
-            patience -= 1;
-        }
+    fn take_inner(_: u32) {
+        *INNER.lock() += 1;
+        HANDLED.fetch_add(1, Ordering::Release);
     }
-    FLOODING.store(false, Ordering::Release);
-}
 
-fn start_flood(_: usize) {
-    // SAFETY: static storage for a `KDPC` that is not queued.
-    unsafe {
-        let dpc = FLOOD_DPC.0.get().cast::<KDPC>();
-        super::dpc::KeInitializeDpc(dpc, Some(flood), core::ptr::null_mut());
-        super::dpc::KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
-    }
-}
-
-/// Interrupts whose handler takes a lock arrive, from another processor
-/// and so at any instant, while this one takes and releases a lock as
-/// fast as it can. The record of locks held must survive. Returns how
-/// many times the handler took its lock.
-pub fn interrupted_test() -> Result<u64, &'static str> {
-    let (vector, level) = arch::TEST_LOW;
-    *INNER.lock() = 0;
-    HANDLED.store(0, Ordering::Relaxed);
-    super::interrupt::register(vector, level, take_inner);
-    let other = super::smp::online_count() - 1;
-    let mut taken = 0u64;
-    if other == 0 {
-        // Alone: the interrupts can only come between the locks.
-        for _ in 0..FLOOD / 100 {
-            arch::self_interrupt(vector);
-            *OUTER.lock() += 1;
-            taken += 1;
+    /// Interrupt processor 0 over and over, from another processor.
+    ///
+    /// # Safety
+    /// Called as a DPC routine; it dereferences none of its arguments.
+    unsafe extern "C" fn flood(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
+        // As many as fit in a third of a second: an emulated machine is
+        // slow, and a DPC must not run long.
+        let deadline = super::super::time::interrupt_time() + 3_000_000;
+        for sent in 0..FLOOD {
+            if super::super::time::interrupt_time() > deadline {
+                break;
+            }
+            arch::interrupt_processor(0, arch::TEST_LOW.0);
+            // Wait for it to be taken, so that none merges with the next.
+            let mut patience = 100_000;
+            while HANDLED.load(Ordering::Acquire) <= sent && patience > 0 {
+                core::hint::spin_loop();
+                patience -= 1;
+            }
         }
-    } else {
-        FLOODING.store(true, Ordering::Release);
-        super::ipi::call_on(other, start_flood, 0);
-        while FLOODING.load(Ordering::Acquire) {
-            *OUTER.lock() += 1;
-            taken += 1;
+        FLOODING.store(false, Ordering::Release);
+    }
+
+    fn start_flood(_: usize) {
+        // SAFETY: static storage for a `KDPC` that is not queued.
+        unsafe {
+            let dpc = FLOOD_DPC.0.get().cast::<KDPC>();
+            super::super::dpc::KeInitializeDpc(dpc, Some(flood), core::ptr::null_mut());
+            super::super::dpc::KeInsertQueueDpc(dpc, core::ptr::null_mut(), core::ptr::null_mut());
         }
     }
-    super::time::stall(1000);
-    super::interrupt::unregister(vector);
-    let handled = *INNER.lock();
-    if taken == 0 || handled == 0 {
-        return Err("no lock was taken under interrupts");
+
+    /// Interrupts whose handler takes a lock arrive, from another processor
+    /// and so at any instant, while this one takes and releases a lock as
+    /// fast as it can. The record of locks held must survive. Returns how
+    /// many times the handler took its lock.
+    pub fn interrupted_test() -> Result<u64, &'static str> {
+        let (vector, level) = arch::TEST_LOW;
+        *INNER.lock() = 0;
+        HANDLED.store(0, Ordering::Relaxed);
+        super::super::interrupt::register(vector, level, take_inner);
+        let other = super::super::smp::online_count() - 1;
+        let mut taken = 0u64;
+        if other == 0 {
+            // Alone: the interrupts can only come between the locks.
+            for _ in 0..FLOOD / 100 {
+                arch::self_interrupt(vector);
+                *OUTER.lock() += 1;
+                taken += 1;
+            }
+        } else {
+            FLOODING.store(true, Ordering::Release);
+            super::super::ipi::call_on(other, start_flood, 0);
+            while FLOODING.load(Ordering::Acquire) {
+                *OUTER.lock() += 1;
+                taken += 1;
+            }
+        }
+        super::super::time::stall(1000);
+        super::super::interrupt::unregister(vector);
+        let handled = *INNER.lock();
+        if taken == 0 || handled == 0 {
+            return Err("no lock was taken under interrupts");
+        }
+        if irql::current() != irql::PASSIVE_LEVEL {
+            return Err("the IRQL did not come back down");
+        }
+        Ok(handled)
     }
-    if irql::current() != irql::PASSIVE_LEVEL {
-        return Err("the IRQL did not come back down");
-    }
-    Ok(handled)
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

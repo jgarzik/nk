@@ -48,7 +48,7 @@ use nk_ntabi::status::*;
 const TAG: u32 = u32::from_le_bytes(*b"CBRe");
 
 /// `OBJ_PERMANENT`.
-const OBJ_PERMANENT: u32 = 0x10;
+use nk_ntabi::ob::OBJ_PERMANENT;
 
 /// The body of a callback object.
 #[repr(C)]
@@ -401,6 +401,7 @@ pub unsafe extern "C" fn ExNotifyCallback(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// A routine for the test: add its context and arguments up.
 extern "C" fn tally(context: *mut c_void, argument1: *mut c_void, argument2: *mut c_void) {
     TALLY.fetch_add(
@@ -409,8 +410,10 @@ extern "C" fn tally(context: *mut c_void, argument1: *mut c_void, argument2: *mu
     );
 }
 
+#[cfg(feature = "selftest")]
 static TALLY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(feature = "selftest")]
 /// Routines registered with an object are called with their contexts
 /// and the notification's arguments until unregistered; an object for
 /// one routine takes one; and the system's objects are found by name.

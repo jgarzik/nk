@@ -179,7 +179,7 @@ impl OplockGlobal {
 
 /// Leaf DISPATCH-level lock protecting all oplock state machines, pending IRP
 /// lists, waiter queues, and per-file-object oplock keys.
-static OPLOCK_LOCK: SpinLock<OplockGlobal> = SpinLock::new(Rank::FsContexts, OplockGlobal::new());
+static OPLOCK_LOCK: SpinLock<OplockGlobal> = SpinLock::new(Rank::FsOplock, OplockGlobal::new());
 
 /// Atomically clear an IRP's cancel routine; returns `true` if we claimed
 /// exclusive completion ownership (cancel routine will NOT run).

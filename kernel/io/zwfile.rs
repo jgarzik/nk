@@ -14,14 +14,8 @@ use super::file::{self, Extra, Kind, OpenRequest};
 use crate::ob::handle::OBJ_KERNEL_HANDLE;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{OBJ_CASE_INSENSITIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
-
-/// `OBJ_INHERIT`, `OBJ_CASE_INSENSITIVE`, `OBJ_FORCE_ACCESS_CHECK`
-/// and `OBJ_VALID_ATTRIBUTES` (`wdm.h`).
-const OBJ_INHERIT: u32 = 0x2;
-const OBJ_CASE_INSENSITIVE: u32 = 0x40;
-const OBJ_FORCE_ACCESS_CHECK: u32 = 0x400;
 
 /// [`ZwCreateFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ntcreatefile):
 /// open or create what the object attributes name, for kernel mode,
@@ -101,8 +95,8 @@ unsafe fn create_file_inner(
             Ok(b) => b,
             Err(status) => return status,
         };
-        if nk_io::ea::validate_full_ea_list(&raw).is_err() {
-            return STATUS_EA_LIST_INCONSISTENT;
+        if let Err((status, _)) = file::validate_ea_buffer(&raw) {
+            return status;
         }
         Some(raw)
     } else {
@@ -277,6 +271,46 @@ fn is_async_file(handle: u64, mode: i8) -> bool {
     })
 }
 
+/// RAII guard holding `FO_SYNCHRONOUS_IO` per-file serialization lock across a
+/// synchronous `NtReadFile` / `NtWriteFile` call.
+struct SyncFileLock {
+    _held: crate::ob::object::ObRef,
+    file: *mut nk_ntabi::io::FILE_OBJECT,
+}
+
+impl SyncFileLock {
+    fn acquire(handle: u64, mode: i8) -> Result<Option<Self>, NTSTATUS> {
+        let hmode = crate::svc::capture::handle_mode(mode);
+        let Ok((held, _)) = crate::ob::handle::reference_for(
+            handle,
+            Some(&raw const crate::ob::object::FILE_TYPE),
+            0,
+            hmode,
+        ) else {
+            return Ok(None);
+        };
+        let file = held.body().cast::<nk_ntabi::io::FILE_OBJECT>();
+        // SAFETY: `held` keeps `file` alive.
+        let sync = unsafe { (*file).Flags & FO_SYNCHRONOUS_IO != 0 };
+        if !sync {
+            return Ok(None);
+        }
+        // SAFETY: `file` is a live referenced `FILE_OBJECT`.
+        let st = unsafe { file::acquire_file_lock(file, mode) };
+        if !nt_success(st) {
+            return Err(st);
+        }
+        Ok(Some(Self { _held: held, file }))
+    }
+}
+
+impl Drop for SyncFileLock {
+    fn drop(&mut self) {
+        // SAFETY: `_held` is dropped after `drop(&mut self)`, so `self.file` is live.
+        unsafe { file::release_file_lock(self.file) };
+    }
+}
+
 /// [`NtReadFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwreadfile):
 /// read up to `length` bytes from `file_handle` at `byte_offset` (or the
 /// file's current byte offset if null or `FILE_USE_FILE_POINTER_POSITION`).
@@ -341,6 +375,10 @@ pub unsafe extern "C" fn NtReadFile(
             Ok(st) | Err(st) => st,
         };
     }
+    let _sync_lock = match SyncFileLock::acquire(h, mode) {
+        Ok(g) => g,
+        Err(st) => return st,
+    };
     let ev_ref = match prepare_io_event(event, mode) {
         Ok(e) => e,
         Err(st) => return st,
@@ -504,6 +542,10 @@ pub unsafe extern "C" fn NtWriteFile(
             Ok(st) | Err(st) => st,
         };
     }
+    let _sync_lock = match SyncFileLock::acquire(h, mode) {
+        Ok(g) => g,
+        Err(st) => return st,
+    };
     let ev_ref = match prepare_io_event(event, mode) {
         Ok(e) => e,
         Err(st) => return st,
@@ -2284,14 +2326,14 @@ pub unsafe extern "C" fn NtSetEaFile(
             Ok(b) => b,
             Err(st) => return st,
         };
-    if let Err(err_off) = nk_io::ea::validate_full_ea_list(&captured) {
+    if let Err((status, err_off)) = file::validate_ea_buffer(&captured) {
         let iosb = IO_STATUS_BLOCK {
-            Status: STATUS_EA_LIST_INCONSISTENT,
+            Status: status,
             Information: err_off,
         };
         // SAFETY: per caller contract.
         let _ = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) };
-        return STATUS_EA_LIST_INCONSISTENT;
+        return status;
     }
     match file::set_ea_captured(file_handle as u64, &captured, mode) {
         Ok(r) => {
@@ -2428,12 +2470,7 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
             Ok(b) => b,
             Err(st) => return st,
         };
-    if let Err(err) = nk_io::quota::validate_quota_list(&captured, (buffer.addr() & 7) == 0) {
-        let (status, off) = match err {
-            nk_io::quota::QuotaError::LengthTooLarge => (STATUS_EA_LIST_INCONSISTENT, 0),
-            nk_io::quota::QuotaError::Misaligned => (STATUS_DATATYPE_MISALIGNMENT, 0),
-            nk_io::quota::QuotaError::Inconsistent(off) => (STATUS_QUOTA_LIST_INCONSISTENT, off),
-        };
+    if let Err((status, off)) = file::validate_quota_buffer(&captured, (buffer.addr() & 7) == 0) {
         let iosb = IO_STATUS_BLOCK {
             Status: status,
             Information: off,

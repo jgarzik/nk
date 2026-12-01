@@ -37,15 +37,15 @@ sequenceDiagram
 - **Dispatch tables (`kernel/hal/dispatch.rs`):** `HalDispatchTable` and `HalPrivateDispatchTable` match the pinned kernel's versions, sizes, and PDB-checked slot orders. Every unimplemented slot holds a named trap (`Hal[Private]DispatchTable[<slot>]`). Slots are read atomically on each use because bus drivers can hook/replace entries at runtime.
 - **ACPI table & PM register mediation (`kernel/hal/{acpi,pm}.rs`):**
   - `HalAcpiGetTable` / `HalGetCachedAcpiTable` locate firmware tables by signature (`RSDT`/`XSDT` alias the active root; `DSDT` resolves through the FADT). `HalAcpiGetAllTables` caches the non-root table list once.
-  - `kernel/hal/pm.rs` exposes the FACS and FADT fixed PM register blocks in Windows' slot order (32-bit ports pre-rev 5, extended GAS addresses from rev 5+, none on hardware-reduced platforms).
+  - `kernel/hal/pm.rs` exposes the FACS and FADT fixed PM register blocks in Windows' slot order (32-bit ports pre-rev 5, extended GAS addresses from rev 5+, none on hardware-reduced platforms), mapping the full FADT/GAS block length (minimum 8 bytes) and bounds-checking read/write offsets against the mapped length.
   - `HalQuerySystemInformation` supplies `acpi.sys` with the x86-64 AML-protected port list (PIC, PIT, RTC, DMA controllers) plus a HAL proxy routine intercepting AML accesses to PCI `0xCF8`/`0xCFC` so AML goes safely through NK's locked PCI config path (arm64 returns an empty port list).
 - **Interrupt & processor identity queries (`kernel/hal/{target,query}.rs`):**
   - `HalGetInterruptTargetInformation`, `HalGetProcessorIdByNtNumber`, `HalConvertDeviceIdtToIrql`, and `HalGetMessageRoutingInfo` expose physical-destination APIC IDs (x86-64) or 32-bit `MPIDR` affinities (arm64) and direct unremapped MSI routing.
   - Secondary interrupt controllers (e.g., GPIO behind another IRQ) are absent: `HalIsInterruptTypeSecondary` returns false and secondary-interrupt queries return Windows' absent failure status.
   - `HalGetMemoryCachingRequirements` reports an empty firmware caching table.
-- **UEFI runtime & firmware variables (`kernel/hal/firmware.rs`, `kernel/ex/firmware.rs`):**
-  - All UEFI runtime calls (`ResetSystem`, `GetTime`, `GetVariable`, `SetVariable`) run through `hal::firmware_call`, temporarily switching to the System address space where UEFI runtime regions are identity-mapped ([BOOT.md](../BOOT.md)).
-  - `ExGetFirmwareEnvironmentVariable` / `NtQuerySystemEnvironmentValueEx` validate alignment, privileges (`SeSystemEnvironmentPrivilege`), and forward to UEFI runtime variables. `ZwSetSystemInformation(75)` records ACPI firmware-table providers (`acpi.sys`).
+- **UEFI runtime & firmware variables (`kernel/hal/variables.rs`, `kernel/ex/firmware.rs`):**
+  - All UEFI runtime calls (`ResetSystem`, `GetTime`, `GetVariable`, `SetVariable`, `QueryVariableInfo`) run through `arch::firmware_call`, saving/restoring FPU/SIMD state (`fxsave64`/`fxrstor64` on x86-64; `q0..q31` + `FPCR`/`FPSR` on arm64) and switching to the System address space where UEFI runtime regions are identity-mapped ([BOOT.md](../BOOT.md)).
+  - Variable services serialize under a `PASSIVE_LEVEL` `PushLock` (never a `DISPATCH_LEVEL` spinlock), pin the caller to CPU 0 (BSP) for the duration of the firmware call, reject `UserMode` callers on the kernel-only `Nt{Get,Query}EnvironmentVariable*Ex` exports with `STATUS_PRIVILEGE_NOT_HELD`, and stage caller buffers into non-paged kernel memory before switching CR3. `ZwSetSystemInformation(75)` records ACPI firmware-table providers (`acpi.sys`).
 - **Boot-visible HAL/KD variables (`kernel/kd/variables.rs`):** `Mm64BitPhysicalAddress = true`, `InitSafeBootMode = 0`, `KdDebuggerEnabled = false`, `KdDebuggerNotPresent = true`, and `KdComPortInUse` publishes NK's serial console port so `acpi.sys` and `serial.sys` never claim COM1.
 
 ---

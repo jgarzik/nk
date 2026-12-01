@@ -77,6 +77,7 @@ const BRK_FAST_FAIL: u64 = 0xF003;
 
 static BREAKPOINTS: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(feature = "selftest")]
 /// How many breakpoint exceptions have been taken and resumed.
 pub fn breakpoints() -> u32 {
     BREAKPOINTS.load(Ordering::Relaxed)
@@ -653,10 +654,12 @@ extern "C" fn stack_overflow(sp: u64, pc: u64, far: u64) -> ! {
 
 unsafe extern "C" {
     static nk_vectors: u8;
+    #[cfg(feature = "selftest")]
     fn nk_fp_trap_probe(load: *const FpBlock, store: *mut FpBlock);
     fn nk_fp_clobber() -> u64;
 }
 
+#[cfg(feature = "selftest")]
 /// v0-v31 and FPCR, as `nk_fp_trap_probe` loads and stores them.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -671,6 +674,7 @@ static FP_CLOBBER: AtomicBool = AtomicBool::new(false);
 /// The FPCR the handler ran with during that breakpoint.
 static HANDLER_FPCR: AtomicU64 = AtomicU64::new(u64::MAX);
 
+#[cfg(feature = "selftest")]
 /// An exception must not disturb the vector registers or FPCR of the
 /// code it interrupts, even when the handler (as a driver's code may)
 /// overwrites every one the calling convention lets it; and the handler
@@ -767,7 +771,23 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
     let class = (vector & 3 == 0).then_some(frame.esr >> 26);
 
     if vector & 3 == 1 {
-        return super::gic::interrupt();
+        super::gic::interrupt();
+        if from_user {
+            let me = crate::ke::thread::current();
+            if !me.is_null() {
+                // SAFETY: `me` is the live current `Thread`.
+                if unsafe { crate::ke::thread::is_terminating(me) } {
+                    super::enable_interrupts();
+                    crate::ke::thread::exit();
+                }
+                if crate::ke::apc::user_pending(me) {
+                    super::enable_interrupts();
+                    let _ = super::user::deliver_user_apc(frame);
+                    super::disable_interrupts();
+                }
+            }
+        }
+        return;
     }
 
     // EL0 synchronous traps: `svc` system calls and user-mode exceptions.
@@ -811,11 +831,19 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
                     Some(Ok(())) => return,
                     Some(Err(status)) => {
                         super::enable_interrupts();
-                        super::user::handle_user_exception(
-                            frame,
-                            STATUS_IN_PAGE_ERROR,
-                            &[access, frame.far, u64::from(status as u32)],
-                        );
+                        if status == nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION {
+                            super::user::handle_user_exception(
+                                frame,
+                                status as u32,
+                                &[access, frame.far],
+                            );
+                        } else {
+                            super::user::handle_user_exception(
+                                frame,
+                                STATUS_IN_PAGE_ERROR,
+                                &[access, frame.far, u64::from(status as u32)],
+                            );
+                        }
                         super::disable_interrupts();
                         return;
                     }
@@ -991,6 +1019,7 @@ pub fn init() {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Execute a breakpoint instruction: the kernel's own, for its tests.
 pub fn breakpoint() {
     crate::kd::expect_breakpoint(true);

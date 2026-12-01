@@ -39,6 +39,7 @@ const TOMBSTONE: u64 = u64::MAX;
 struct CidTable {
     slots: [CidSlot; INLINE_SLOTS],
     count: usize,
+    tombstones: usize,
     overflow: BTreeMap<u64, (usize, bool)>,
 }
 
@@ -47,12 +48,38 @@ impl CidTable {
         Self {
             slots: [CidSlot::EMPTY; INLINE_SLOTS],
             count: 0,
+            tombstones: 0,
             overflow: BTreeMap::new(),
         }
     }
 
     fn hash(id: u64) -> usize {
         ((id >> 2) as usize) & (INLINE_SLOTS - 1)
+    }
+
+    /// Compact the inline open-addressing table by clearing all tombstones
+    /// and re-inserting live inline entries (plus promoting overflow entries
+    /// back inline while load remains below 75%).
+    fn rehash_inline(&mut self) {
+        let mut live = alloc::vec::Vec::with_capacity(self.count);
+        for slot in self.slots.iter_mut() {
+            if slot.id != 0 && slot.id != TOMBSTONE {
+                live.push(*slot);
+            }
+            *slot = CidSlot::EMPTY;
+        }
+        self.count = 0;
+        self.tombstones = 0;
+        for entry in live {
+            self.insert(entry.id, entry.body, entry.is_process);
+        }
+        while self.count * 4 < INLINE_SLOTS * 3 {
+            let Some((&id, &(body, is_process))) = self.overflow.iter().next() else {
+                break;
+            };
+            self.overflow.remove(&id);
+            self.insert(id, body, is_process);
+        }
     }
 
     fn insert(&mut self, id: u64, body: usize, is_process: bool) {
@@ -77,7 +104,13 @@ impl CidTable {
                     first_tomb = Some(idx);
                 }
                 if s == 0 {
-                    let target = first_tomb.unwrap_or(idx);
+                    let target = match first_tomb {
+                        Some(t) => {
+                            self.tombstones = self.tombstones.saturating_sub(1);
+                            t
+                        }
+                        None => idx,
+                    };
                     self.slots[target] = CidSlot {
                         id,
                         body,
@@ -88,6 +121,7 @@ impl CidTable {
                 }
             }
             if let Some(target) = first_tomb {
+                self.tombstones = self.tombstones.saturating_sub(1);
                 self.slots[target] = CidSlot {
                     id,
                     body,
@@ -130,6 +164,10 @@ impl CidTable {
                 self.slots[idx].id = TOMBSTONE;
                 self.slots[idx].body = 0;
                 self.count = self.count.saturating_sub(1);
+                self.tombstones += 1;
+                if self.tombstones > INLINE_SLOTS / 4 {
+                    self.rehash_inline();
+                }
                 return;
             }
             if s == 0 {
@@ -138,6 +176,29 @@ impl CidTable {
         }
         self.overflow.remove(&id);
     }
+}
+
+#[cfg(feature = "selftest")]
+/// Verify that heavy PID/TID churn compacts tombstones instead of degrading
+/// inline open-addressing probes to O(INLINE_SLOTS).
+pub fn verify_tombstone_rehash() -> Result<(), &'static str> {
+    let mut tbl = alloc::boxed::Box::new(CidTable::new());
+    tbl.insert(4, 0x1000, true);
+    for i in 1..=2000u64 {
+        let id = (i + 1) * 4;
+        tbl.insert(id, (id as usize) << 4, false);
+        if tbl.get(id) != Some(((id as usize) << 4, false)) {
+            return Err("cid lookup failed right after insert");
+        }
+        tbl.remove(id);
+    }
+    if tbl.tombstones > INLINE_SLOTS / 4 {
+        return Err("cid table did not rehash tombstones after churn");
+    }
+    if tbl.get(4) != Some((0x1000, true)) {
+        return Err("cid table lost live entry across rehash");
+    }
+    Ok(())
 }
 
 static CID_TABLE: SpinLock<CidTable> = SpinLock::new(Rank::CidTable, CidTable::new());

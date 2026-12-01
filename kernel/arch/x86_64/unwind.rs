@@ -4,7 +4,9 @@
 use core::arch::global_asm;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use nk_ntabi::seh::x64::{CONTEXT, CONTEXT_FULL, CONTEXT_SEGMENTS};
+#[cfg(feature = "selftest")]
+use nk_ntabi::seh::x64::CONTEXT;
+use nk_ntabi::seh::x64::{CONTEXT_FULL, CONTEXT_SEGMENTS};
 use nk_pe::DataDir;
 use nk_unwind::UnwindError;
 use nk_unwind::x64::{self, RSP};
@@ -14,6 +16,7 @@ pub use nk_unwind::x64::Regs;
 /// `ContextFlags` populated by [`nk_rtl_capture_context`].
 pub const CAPTURE_CONTEXT_FLAGS: u32 = CONTEXT_FULL | CONTEXT_SEGMENTS;
 
+#[cfg(feature = "selftest")]
 /// Return `ContextFlags` from an x86-64 `CONTEXT`.
 pub fn context_flags(context: &CONTEXT) -> u32 {
     context.ContextFlags

@@ -85,16 +85,8 @@ pub unsafe extern "C" fn IoCreateDevice(
             .encode_utf16()
             .collect();
     }
-    // A device with a name is an object with a name: `\Device\Null` is
-    // `Null` in the directory `\Device`.
-    let created = if name.is_empty() {
-        ob::object::create(&ob::object::DEVICE_TYPE, total)
-    } else {
-        ob::object::create_named(&ob::object::DEVICE_TYPE, total, ob::leaf(&name))
-    };
-    // A device a file system can be mounted on has a volume parameter
-    // block from the start (`IopCreateVpb`): zeroed but for its type,
-    // its size and the device it belongs to.
+    // Pre-allocate VPB and default SD before creating the `DEVICE_OBJECT` so
+    // an OOM on either never leaks or tears down a half-initialized device.
     let vpb = if device_type_has_vpb(device_type) {
         let vpb = pool::alloc_zeroed(size_of::<VPB>(), VPB_TAG).cast::<VPB>();
         if vpb.is_null() {
@@ -104,7 +96,21 @@ pub unsafe extern "C" fn IoCreateDevice(
     } else {
         core::ptr::null_mut()
     };
+    let Some(default_sd) = crate::se::default_device_sd() else {
+        if !vpb.is_null() {
+            let _ = pool::free(vpb.cast());
+        }
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // A device with a name is an object with a name: `\Device\Null` is
+    // `Null` in the directory `\Device`.
+    let created = if name.is_empty() {
+        ob::object::create(&ob::object::DEVICE_TYPE, total)
+    } else {
+        ob::object::create_named(&ob::object::DEVICE_TYPE, total, ob::leaf(&name))
+    };
     let Some(body) = created else {
+        let _ = pool::free(default_sd);
         if !vpb.is_null() {
             let _ = pool::free(vpb.cast());
         }
@@ -122,11 +128,6 @@ pub unsafe extern "C" fn IoCreateDevice(
             (*device).Vpb = vpb.cast();
         }
     }
-    let Some(default_sd) = crate::se::default_device_sd() else {
-        // SAFETY: fresh device object; `deleted` frees its VPB if attached.
-        unsafe { ob::object::dereference(body) };
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
     // SAFETY: `device` is a fresh, zeroed, exclusively owned block of
     // `total` bytes, 16-byte aligned as the pool guarantees; `driver` and
     // `device_out` are valid per the contract.
@@ -214,6 +215,30 @@ unsafe fn destroy(device: *mut DEVICE_OBJECT) {
         }
         (*device).Type = 0;
         ob::object::dereference(device.cast());
+    }
+}
+
+/// Mark `device` and every device attached above it `DOE_REMOVE_PENDING` under
+/// `DATABASE`, rejecting new opens and attachments immediately on surprise
+/// removal.
+///
+/// # Safety
+/// `device` is a live `DEVICE_OBJECT` (typically a PDO held by the PnP tree).
+pub unsafe fn mark_remove_pending(device: *mut DEVICE_OBJECT) {
+    if device.is_null() {
+        return;
+    }
+    let _g = DATABASE.lock();
+    let mut cur = device;
+    // SAFETY: walking `AttachedDevice` under `DATABASE`.
+    unsafe {
+        while !cur.is_null() {
+            let ext = extra(cur);
+            if !ext.is_null() {
+                (*ext).ExtensionFlags |= DOE_REMOVE_PENDING;
+            }
+            cur = (*cur).AttachedDevice;
+        }
     }
 }
 

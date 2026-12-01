@@ -43,3 +43,29 @@ pub const TAG_FILE_NAME: u32 = u32::from_le_bytes(*b"IoNm");
 pub const TAG_IRP: u32 = u32::from_le_bytes(*b"Irp ");
 /// Buffers the I/O manager allocates for buffered requests.
 pub const TAG_IO_BUFFER: u32 = u32::from_le_bytes(*b"IoSB");
+
+/// Register I/O manager object-type procedures (`DEVICE_TYPE`, `DRIVER_TYPE`,
+/// `FILE_TYPE`, `IO_COMPLETION_TYPE`) with the object manager.
+pub fn register_object_types() {
+    use crate::ob::object::{self, TypeProcedures};
+    object::DEVICE_TYPE.register_procedures(TypeProcedures {
+        delete: Some(device::deleted),
+        parse: Some(file::parse_device),
+        security: Some(device::security_procedure),
+        ..Default::default()
+    });
+    object::DRIVER_TYPE.register_procedures(TypeProcedures {
+        delete: Some(driver::deleted),
+        ..Default::default()
+    });
+    object::FILE_TYPE.register_procedures(TypeProcedures {
+        close: Some(file::handle_closed),
+        delete: Some(file::deleted),
+        parse: Some(file::parse_file),
+        ..Default::default()
+    });
+    object::IO_COMPLETION_TYPE.register_procedures(TypeProcedures {
+        delete: Some(completion::deleted),
+        ..Default::default()
+    });
+}

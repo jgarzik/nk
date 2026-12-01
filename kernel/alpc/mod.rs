@@ -16,6 +16,7 @@ use crate::ob::object::ObRef;
 use crate::ob::{self, handle, object};
 use crate::ps;
 use crate::svc::capture;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -28,22 +29,23 @@ use nk_alpc::{
 use nk_ntabi::alpc::*;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::{DISPATCHER_HEADER, KEVENT};
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
 use nk_ntabi::user::CLIENT_ID;
 use nk_ob::handles::Attributes;
-
-const OBJ_INHERIT: u32 = 0x2;
-const OBJ_PERMANENT: u32 = 0x10;
-const OBJ_OPENIF: u32 = 0x80;
 
 const PAGE_READWRITE: u32 = 0x04;
 const SECTION_MAP_WRITE: u32 = 0x0002;
 const SECTION_MAP_READ: u32 = 0x0004;
 const MAX_ALPC_SECTION_SIZE: usize = 64 * 1024 * 1024;
 const MAX_INLINE_MSG: usize = 65536;
-const RECENT_SENDER_CAP: usize = 256;
+/// Maximum un-replied datagram sender records retained per port.
+const MAX_PORT_DATAGRAM_SENDERS: usize = 1024;
+/// Maximum outstanding request-reply sender records retained per port so
+/// abandoned or never-replied requests cannot grow memory or leak tokens
+/// without bound.
+const MAX_PORT_REQUEST_SENDERS: usize = 1024;
 
 /// Heap-allocated `KEVENT` owned via [`Arc`] so synchronous reply/connect
 /// waiters can never suffer a use-after-free on timeout races.
@@ -152,13 +154,283 @@ struct SecCtx {
 
 /// Authenticated sender metadata recorded strictly on message delivery to
 /// `receiving_port` (never trusted from caller-supplied `ClientId`).
-#[derive(Clone, Copy)]
 struct DeliveredSender {
+    receiving_port: PortId,
+    pid: usize,
+    tid: usize,
+    impersonation_level: u32,
+    expects_reply: bool,
+    sender_token: Option<SendRef>,
+}
+
+/// Snapshot returned from [`lookup_delivered_sender`] outside locks.
+struct SenderSnapshot {
+    pid: usize,
+    tid: usize,
+    impersonation_level: u32,
+    sender_token: Option<ObRef>,
+}
+
+/// Snapshot the primary token of process `pid` for authenticated ALPC sender
+/// impersonation. Runs outside `STATE` and `DELIVERED_SENDERS`.
+fn capture_sender_token(pid: usize) -> Option<SendRef> {
+    if pid == 0 {
+        return None;
+    }
+    let mut proc_ptr = core::ptr::null_mut::<c_void>();
+    // SAFETY: `proc_ptr` is writable.
+    let st = unsafe {
+        ps::cid::PsLookupProcessByProcessId(
+            core::ptr::with_exposed_provenance_mut(pid),
+            &raw mut proc_ptr,
+        )
+    };
+    if !nt_success(st) || proc_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `proc_ptr` is a live referenced `EPROCESS`.
+    let tok = unsafe { ps::process::PsReferencePrimaryToken(proc_ptr) };
+    // SAFETY: release process reference.
+    unsafe { object::dereference(proc_ptr.cast()) };
+    if tok.is_null() {
+        return None;
+    }
+    // SAFETY: `PsReferencePrimaryToken` returned an owned reference.
+    Some(SendRef::from_obref(unsafe { ObRef::adopt(tok.cast()) }))
+}
+
+/// Per-port FIFO queues tracking live datagram and request sender records so
+/// per-port eviction and port-deletion cleanup run in amortized O(1) without
+/// scanning the global sender table.
+#[derive(Default)]
+struct PortSenderQueues {
+    dgrams: VecDeque<u32>,
+    dgram_live: usize,
+    requests: VecDeque<u32>,
+    request_live: usize,
+}
+
+struct DeliveredSenderTable {
+    entries: BTreeMap<u32, DeliveredSender>,
+    ports: BTreeMap<PortId, PortSenderQueues>,
+}
+
+impl DeliveredSenderTable {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            ports: BTreeMap::new(),
+        }
+    }
+
+    fn remove_entry(&mut self, msg_id: u32) -> Option<DeliveredSender> {
+        let removed = self.entries.remove(&msg_id)?;
+        if let Some(q) = self.ports.get_mut(&removed.receiving_port) {
+            if removed.expects_reply {
+                q.request_live = q.request_live.saturating_sub(1);
+            } else {
+                q.dgram_live = q.dgram_live.saturating_sub(1);
+            }
+            if q.dgram_live == 0 && q.request_live == 0 {
+                self.ports.remove(&removed.receiving_port);
+            }
+        }
+        if self.entries.is_empty() {
+            self.entries.clear();
+        }
+        if self.ports.is_empty() {
+            self.ports.clear();
+        }
+        Some(removed)
+    }
+}
+
+/// Per-message authenticated sender table, stored outside [`STATE`] so sender
+/// metadata queries and token captures do not contend with message routing.
+static DELIVERED_SENDERS: PushLock<DeliveredSenderTable> =
+    PushLock::new(DeliveredSenderTable::new());
+
+/// Record an authenticated delivered message in [`DELIVERED_SENDERS`].
+fn record_delivered_sender(
     receiving_port: PortId,
     msg_id: u32,
     pid: usize,
     tid: usize,
     impersonation_level: u32,
+    expects_reply: bool,
+) {
+    if msg_id == 0 || pid == 0 {
+        return;
+    }
+    let sender_token = capture_sender_token(pid);
+    let evicted = {
+        let mut tbl = DELIVERED_SENDERS.lock();
+        let mut old_tokens = Vec::new();
+        if let Some(prev) = tbl.remove_entry(msg_id)
+            && let Some(tok) = prev.sender_token
+        {
+            old_tokens.push(tok);
+        }
+        let (cap, over) = {
+            let q = tbl.ports.entry(receiving_port).or_default();
+            let live = if expects_reply {
+                q.request_live
+            } else {
+                q.dgram_live
+            };
+            let cap = if expects_reply {
+                MAX_PORT_REQUEST_SENDERS
+            } else {
+                MAX_PORT_DATAGRAM_SENDERS
+            };
+            (cap, live >= cap)
+        };
+        if over {
+            loop {
+                let oldest = tbl.ports.get_mut(&receiving_port).and_then(|q| {
+                    if expects_reply {
+                        q.requests.pop_front()
+                    } else {
+                        q.dgrams.pop_front()
+                    }
+                });
+                let Some(oldest_id) = oldest else {
+                    break;
+                };
+                if let Some(removed) = tbl.remove_entry(oldest_id) {
+                    if let Some(tok) = removed.sender_token {
+                        old_tokens.push(tok);
+                    }
+                    let live = tbl.ports.get(&receiving_port).map_or(0, |q| {
+                        if expects_reply {
+                            q.request_live
+                        } else {
+                            q.dgram_live
+                        }
+                    });
+                    if live < cap {
+                        break;
+                    }
+                }
+            }
+        }
+        tbl.entries.insert(
+            msg_id,
+            DeliveredSender {
+                receiving_port,
+                pid,
+                tid,
+                impersonation_level,
+                expects_reply,
+                sender_token,
+            },
+        );
+        let q = tbl.ports.entry(receiving_port).or_default();
+        if expects_reply {
+            q.requests.push_back(msg_id);
+            q.request_live += 1;
+        } else {
+            q.dgrams.push_back(msg_id);
+            q.dgram_live += 1;
+        }
+        old_tokens
+    };
+    drop(evicted);
+}
+
+/// Number of live entries currently in [`DELIVERED_SENDERS`] (for selftest
+/// leak checks).
+#[cfg(feature = "selftest")]
+#[allow(dead_code, reason = "used by user-hardening selftest")]
+pub fn delivered_sender_count() -> usize {
+    DELIVERED_SENDERS.read().entries.len()
+}
+
+/// Remove a single message's sender record (after reply, abandonment, or
+/// cancellation) and drop its token reference outside any ALPC lock.
+fn remove_delivered_sender(msg_id: u32) {
+    if msg_id == 0 {
+        return;
+    }
+    let removed = DELIVERED_SENDERS.lock().remove_entry(msg_id);
+    drop(removed);
+}
+
+/// Remove a sender record on a failed reply only if `msg_id` belongs to
+/// `caller_port`'s server group (never holding `DELIVERED_SENDERS` and `STATE`
+/// simultaneously, and never letting an unrelated port evict another server's
+/// sender record).
+fn remove_delivered_sender_if_owned(caller_port: PortId, msg_id: u32) {
+    if msg_id == 0 {
+        return;
+    }
+    let recv_port = DELIVERED_SENDERS
+        .read()
+        .entries
+        .get(&msg_id)
+        .map(|d| d.receiving_port);
+    let Some(recv_port) = recv_port else {
+        return;
+    };
+    if STATE
+        .read()
+        .engine
+        .same_server_group(caller_port, recv_port)
+    {
+        remove_delivered_sender(msg_id);
+    }
+}
+
+/// Remove all sender records bound to `port_id` on port deletion.
+fn purge_port_delivered_senders(port_id: PortId) {
+    let mut dropped = Vec::new();
+    {
+        let mut tbl = DELIVERED_SENDERS.lock();
+        if let Some(q) = tbl.ports.remove(&port_id) {
+            for k in q.dgrams.into_iter().chain(q.requests) {
+                if let Some(v) = tbl.entries.remove(&k) {
+                    dropped.push(v);
+                }
+            }
+        }
+        if tbl.entries.is_empty() {
+            tbl.entries.clear();
+        }
+        if tbl.ports.is_empty() {
+            tbl.ports.clear();
+        }
+    }
+    drop(dropped);
+}
+
+/// Look up an authenticated sender record for `msg_id` visible to `caller_port`.
+/// Never holds `DELIVERED_SENDERS` and `STATE` simultaneously.
+fn lookup_delivered_sender(caller_port: PortId, msg_id: u32) -> Option<SenderSnapshot> {
+    if msg_id == 0 {
+        return None;
+    }
+    let (recv_port, snap) = {
+        let tbl = DELIVERED_SENDERS.read();
+        let d = tbl.entries.get(&msg_id)?;
+        let tok = d.sender_token.as_ref().map(|sr| {
+            // SAFETY: `sr` holds a live reference while `DELIVERED_SENDERS` is read-locked.
+            unsafe { ObRef::new(sr.body()) }
+        });
+        (
+            d.receiving_port,
+            SenderSnapshot {
+                pid: d.pid,
+                tid: d.tid,
+                impersonation_level: d.impersonation_level,
+                sender_token: tok,
+            },
+        )
+    };
+    STATE
+        .read()
+        .engine
+        .same_server_group(caller_port, recv_port)
+        .then_some(snap)
 }
 
 /// Release the kernel object reference carried by an unconsumed `HandleTransfer`.
@@ -185,9 +457,6 @@ struct AlpcState {
     /// Security contexts (`NtAlpcCreateSecurityContext`).
     sec_ctxs: Vec<SecCtx>,
     next_sec_id: usize,
-    /// Ring buffer of authenticated delivered messages bound to their receiving
-    /// port for `NtAlpcOpenSender*` / `NtAlpcImpersonateClientOfPort`.
-    delivered_senders: Vec<DeliveredSender>,
     /// Per-thread terminate notification ports (`NtRegisterThreadTerminatePort`).
     terminate_ports: Vec<(usize, PortId)>,
     /// System default hard-error port (`NtSetDefaultHardErrorPort`).
@@ -206,46 +475,9 @@ impl AlpcState {
             next_reserve_id: 1,
             sec_ctxs: Vec::new(),
             next_sec_id: 1,
-            delivered_senders: Vec::new(),
             terminate_ports: Vec::new(),
             hard_error_port: None,
         }
-    }
-
-    fn record_delivered(
-        &mut self,
-        receiving_port: PortId,
-        msg_id: u32,
-        pid: usize,
-        tid: usize,
-        impersonation_level: u32,
-    ) {
-        if msg_id == 0 || pid == 0 {
-            return;
-        }
-        if self.delivered_senders.len() >= RECENT_SENDER_CAP {
-            self.delivered_senders.remove(0);
-        }
-        self.delivered_senders.push(DeliveredSender {
-            receiving_port,
-            msg_id,
-            pid,
-            tid,
-            impersonation_level,
-        });
-    }
-
-    fn lookup_sender(&self, caller_port: PortId, msg_id: u32) -> Option<DeliveredSender> {
-        if msg_id == 0 {
-            return None;
-        }
-        self.delivered_senders
-            .iter()
-            .rev()
-            .find(|d| {
-                d.msg_id == msg_id && self.engine.same_server_group(caller_port, d.receiving_port)
-            })
-            .copied()
     }
 
     fn port_body(&self, id: PortId) -> Option<*mut AlpcPort> {
@@ -343,6 +575,14 @@ fn alloc_port_object(port_id: PortId, leaf_name: Option<&[u16]>) -> Result<ObRef
     Ok(unsafe { ObRef::adopt(body) })
 }
 
+/// Register `ALPC_PORT_TYPE`'s delete procedure with the object manager.
+pub fn register_object_types() {
+    object::ALPC_PORT_TYPE.register_procedures(object::TypeProcedures {
+        delete: Some(deleted),
+        ..Default::default()
+    });
+}
+
 /// `ALPC_PORT_TYPE` delete procedure: disconnect the port, drop any associated
 /// IOCP reference, and remove it from the engine.
 ///
@@ -371,10 +611,6 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         if st.sec_ctxs.is_empty() {
             st.sec_ctxs.shrink_to_fit();
         }
-        st.delivered_senders.retain(|d| d.receiving_port != id);
-        if st.delivered_senders.is_empty() {
-            st.delivered_senders.shrink_to_fit();
-        }
         st.terminate_ports.retain(|&(_, pid)| pid != id);
         if st.terminate_ports.is_empty() {
             st.terminate_ports.shrink_to_fit();
@@ -392,6 +628,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
             .collect::<Vec<_>>();
         (ready, dropped)
     };
+    purge_port_delivered_senders(id);
     for ht in dropped_handles {
         release_handle_transfer(ht);
     }
@@ -618,6 +855,8 @@ unsafe fn write_recv_attrs(
     mode: i8,
 ) -> Result<(), NTSTATUS> {
     let mut pending_handle = msg.handle;
+    let mut mapped_view: Option<*mut c_void> = None;
+    let mut opened_handle: Option<u64> = None;
     let res = (|| -> Result<(), NTSTATUS> {
         if attr_ptr.is_null() {
             return Ok(());
@@ -647,6 +886,7 @@ unsafe fn write_recv_attrs(
             && let Ok((vbase, vsize)) =
                 map_alpc_section_into_current(receiving_port, v.section_id, v.view_size)
         {
+            mapped_view = Some(vbase);
             let dv = ALPC_DATA_VIEW_ATTR {
                 Flags: 0,
                 _pad: 0,
@@ -679,6 +919,7 @@ unsafe fn write_recv_attrs(
                 // Release the transfer reference (the new handle holds its own ref).
                 release_handle_transfer(ht);
                 if let Ok(h) = opened {
+                    opened_handle = Some(h);
                     let ha = ALPC_HANDLE_ATTR {
                         Flags: 0,
                         _pad: 0,
@@ -687,12 +928,7 @@ unsafe fn write_recv_attrs(
                         DesiredAccess: access,
                     };
                     // SAFETY: per the contract.
-                    if let Err(st) = unsafe {
-                        capture::write(base.add(off).cast::<ALPC_HANDLE_ATTR>(), ha, mode)
-                    } {
-                        let _ = handle::close_for(h, capture::handle_mode(mode));
-                        return Err(st);
-                    }
+                    unsafe { capture::write(base.add(off).cast::<ALPC_HANDLE_ATTR>(), ha, mode) }?;
                     valid |= ALPC_MESSAGE_HANDLE_ATTRIBUTE;
                 }
             } else {
@@ -707,6 +943,14 @@ unsafe fn write_recv_attrs(
     })();
     if let Some(ht) = pending_handle {
         release_handle_transfer(ht);
+    }
+    if res.is_err() {
+        if let Some(h) = opened_handle {
+            let _ = handle::close_for(h, capture::handle_mode(mode));
+        }
+        if let Some(vbase) = mapped_view {
+            let _ = crate::svc::zw::ZwUnmapViewOfSection((-1isize) as *mut c_void, vbase);
+        }
     }
     res
 }
@@ -793,16 +1037,17 @@ fn wait_for_inbox_message(
             let mut st = STATE.lock();
             match st.engine.try_receive(port_id) {
                 Ok(Some(msg)) => {
-                    st.record_delivered(
+                    let keep_signaled =
+                        st.engine.has_messages(port_id) || st.engine.is_disconnected(port_id);
+                    drop(st);
+                    record_delivered_sender(
                         port_id,
                         msg.id.0,
                         msg.client_pid,
                         msg.client_tid,
                         msg.impersonation_level,
+                        msg.expects_reply,
                     );
-                    let keep_signaled =
-                        st.engine.has_messages(port_id) || st.engine.is_disconnected(port_id);
-                    drop(st);
                     if !keep_signaled {
                         // SAFETY: `port_obj` keeps `AlpcPort` alive.
                         unsafe { wait::KeClearEvent(&raw mut (*p).ready) };
@@ -1073,6 +1318,7 @@ unsafe fn connect_port_common(
             for ht in dropped {
                 release_handle_transfer(ht);
             }
+            remove_delivered_sender(msg_id.0);
             return st;
         }
     };
@@ -1088,15 +1334,18 @@ unsafe fn connect_port_common(
     // Wait for `NtAlpcAcceptConnectPort` (or disconnect/timeout).
     let alertable = (flags & ALPC_MSGFLG_WAIT_ALERTABLE) != 0;
     let wst = waiter.wait_until(timeout_val, alertable, mode);
-    let outcome = {
+    let (outcome, abandoned) = {
         let mut st = STATE.lock();
         st.waiters.retain(|(t, _)| *t != tok);
         if wst == STATUS_SUCCESS {
-            st.engine.take_reply(msg_id)
+            (st.engine.take_reply(msg_id), false)
         } else {
-            st.engine.abandon_pending(msg_id)
+            (st.engine.abandon_pending(msg_id), true)
         }
     };
+    if abandoned {
+        remove_delivered_sender(msg_id.0);
+    }
 
     let Some(outcome) = outcome else {
         return if wst != STATUS_SUCCESS {
@@ -1349,9 +1598,9 @@ pub unsafe extern "C" fn NtAlpcAcceptConnectPort(
         release_handle_transfer(ht);
     }
 
-    let (srv_id_opt, ready_wake) = {
+    let accept_res = {
         let mut st = STATE.lock();
-        let (sid, wake) = match st.engine.accept_connect(
+        match st.engine.accept_connect(
             conn_id,
             MessageId(hdr.MessageId),
             accept_connection != 0,
@@ -1361,11 +1610,19 @@ pub unsafe extern "C" fn NtAlpcAcceptConnectPort(
             p_flags,
             max_len,
         ) {
-            Ok(r) => r,
-            Err(e) => return alpc_err(e),
-        };
-        let rw = ReadyWake::prepare(&mut st, wake);
-        (sid, rw)
+            Ok((sid, wake)) => Ok((sid, ReadyWake::prepare(&mut st, wake))),
+            Err(e) => Err(e),
+        }
+    };
+    let (srv_id_opt, ready_wake) = match accept_res {
+        Ok(r) => {
+            remove_delivered_sender(hdr.MessageId);
+            r
+        }
+        Err(e) => {
+            remove_delivered_sender_if_owned(conn_id, hdr.MessageId);
+            return alpc_err(e);
+        }
     };
 
     if let Some(srv_id) = srv_id_opt {
@@ -1474,6 +1731,7 @@ pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
                     Ok(w) => w,
                     Err(e) => {
                         drop(st);
+                        remove_delivered_sender_if_owned(port_id, hdr.MessageId);
                         if let Some(ht) = handle_tx {
                             release_handle_transfer(ht);
                         }
@@ -1482,6 +1740,7 @@ pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
                 };
                 ReadyWake::prepare(&mut st, wake)
             };
+            remove_delivered_sender(hdr.MessageId);
             ready_wake.fire();
         } else {
             let expects_reply = !receive_message.is_null()
@@ -1553,24 +1812,14 @@ pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
     // message from `port_id`'s inbox.
     let delivered = if let Some((msg_id, waiter, tok)) = sync_wait {
         let wst = waiter.wait_until(timeout_val, alertable, mode);
-        let outcome = {
+        let (outcome, abandoned) = {
             let mut st = STATE.lock();
             st.waiters.retain(|(t, _)| *t != tok);
             if wst == STATUS_SUCCESS {
-                let out = st.engine.take_reply(msg_id);
-                if let Some(ReplyOutcome::Replied(ref m)) = out {
-                    st.record_delivered(
-                        port_id,
-                        m.id.0,
-                        m.client_pid,
-                        m.client_tid,
-                        m.impersonation_level,
-                    );
-                }
-                out
+                (st.engine.take_reply(msg_id), false)
             } else {
                 let abandoned = st.engine.abandon_pending(msg_id);
-                if let Some(ReplyOutcome::Replied(m)) = abandoned {
+                let out = if let Some(ReplyOutcome::Replied(m)) = abandoned {
                     if let Some(ht) = m.handle {
                         drop(st);
                         release_handle_transfer(ht);
@@ -1578,9 +1827,23 @@ pub unsafe extern "C" fn NtAlpcSendWaitReceivePort(
                     None
                 } else {
                     abandoned
-                }
+                };
+                (out, true)
             }
         };
+        if abandoned {
+            remove_delivered_sender(msg_id.0);
+        }
+        if let Some(ReplyOutcome::Replied(ref m)) = outcome {
+            record_delivered_sender(
+                port_id,
+                m.id.0,
+                m.client_pid,
+                m.client_tid,
+                m.impersonation_level,
+                false,
+            );
+        }
         match outcome {
             Some(ReplyOutcome::Replied(msg)) => msg,
             Some(ReplyOutcome::Canceled) => return STATUS_CANCELLED,
@@ -1648,9 +1911,9 @@ pub unsafe extern "C" fn NtAlpcCancelMessage(
     message_context: *mut ALPC_CONTEXT_ATTR,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    if ref_port(port_handle, mode).is_err() {
+    let Ok((_port_obj, port_id)) = ref_port(port_handle, mode) else {
         return STATUS_INVALID_PORT_HANDLE;
-    }
+    };
     if message_context.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1661,11 +1924,12 @@ pub unsafe extern "C" fn NtAlpcCancelMessage(
     };
     let (rw, dropped_handle) = {
         let mut st = STATE.lock();
-        match st.engine.cancel_message(MessageId(ctx.MessageId)) {
+        match st.engine.cancel_message(port_id, MessageId(ctx.MessageId)) {
             Ok((w, dropped)) => (ReadyWake::prepare(&mut st, w), dropped),
             Err(e) => return alpc_err(e),
         }
     };
+    remove_delivered_sender(ctx.MessageId);
     if let Some(ht) = dropped_handle {
         release_handle_transfer(ht);
     }
@@ -1886,7 +2150,7 @@ pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
         Ok(h) => h,
         Err(st) => return st,
     };
-    if STATE.read().lookup_sender(port_id, hdr.MessageId).is_none() {
+    if lookup_delivered_sender(port_id, hdr.MessageId).is_none() {
         return STATUS_INVALID_PARAMETER;
     }
     match message_information_class {
@@ -2062,7 +2326,10 @@ pub unsafe extern "C" fn NtAlpcCreateSectionView(
     // SAFETY: per the contract.
     match unsafe { capture::write(view_attributes, attr, mode) } {
         Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
+        Err(st) => {
+            let _ = crate::svc::zw::ZwUnmapViewOfSection((-1isize) as *mut c_void, base);
+            st
+        }
     }
 }
 
@@ -2108,6 +2375,10 @@ pub unsafe extern "C" fn NtAlpcCreateResourceReserve(
     if !resource_id.is_null() {
         // SAFETY: per the contract.
         if let Err(st) = unsafe { capture::write(resource_id, id as *mut c_void, mode) } {
+            STATE
+                .lock()
+                .reserves
+                .retain(|&(rid, pid, _)| !(rid == id && pid == port_id));
             return st;
         }
     }
@@ -2181,7 +2452,17 @@ pub unsafe extern "C" fn NtAlpcCreateSecurityContext(
     // SAFETY: per the contract.
     match unsafe { capture::write(security_attribute, attr, mode) } {
         Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
+        Err(st) => {
+            let removed = {
+                let mut g = STATE.lock();
+                g.sec_ctxs
+                    .iter()
+                    .position(|c| c.handle == ctx_id && c.port_id == port_id)
+                    .map(|pos| g.sec_ctxs.remove(pos))
+            };
+            drop(removed);
+            st
+        }
     }
 }
 
@@ -2233,13 +2514,27 @@ pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
         Ok(h) => h,
         Err(st) => return st,
     };
-    let Some(sender) = STATE.read().lookup_sender(port_id, hdr.MessageId) else {
+    let Some(sender) = lookup_delivered_sender(port_id, hdr.MessageId) else {
         return STATUS_INVALID_PARAMETER;
     };
     if sender.impersonation_level == 0 {
         // `SecurityAnonymous`: impersonate the anonymous token rather than the
         // client's real identity.
         return crate::se::impersonate::ZwImpersonateAnonymousToken((-2isize) as *mut c_void);
+    }
+    let level = sender.impersonation_level.min(2);
+    if let Some(tok_ref) = sender.sender_token {
+        // SAFETY: current thread and `tok_ref` are live; `PsImpersonateClient`
+        // takes its own reference.
+        return unsafe {
+            crate::se::impersonate::PsImpersonateClient(
+                ps::KeGetCurrentThread(),
+                tok_ref.body().cast(),
+                0,
+                0,
+                level,
+            )
+        };
     }
     let mut proc_ptr = core::ptr::null_mut::<c_void>();
     // SAFETY: `proc_ptr` is writable.
@@ -2262,7 +2557,6 @@ pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
     if tok.is_null() {
         return STATUS_NO_TOKEN;
     }
-    let level = sender.impersonation_level.min(2);
     // SAFETY: current thread and `tok` are live; `PsImpersonateClient` takes its own ref.
     let ist = unsafe {
         crate::se::impersonate::PsImpersonateClient(ps::KeGetCurrentThread(), tok, 0, 0, level)
@@ -2311,7 +2605,7 @@ pub unsafe extern "C" fn NtAlpcOpenSenderProcess(
         Ok(h) => h,
         Err(st) => return st,
     };
-    let Some(sender) = STATE.read().lookup_sender(port_id, hdr.MessageId) else {
+    let Some(sender) = lookup_delivered_sender(port_id, hdr.MessageId) else {
         return STATUS_INVALID_PARAMETER;
     };
     let _ = object_attributes;
@@ -2383,7 +2677,7 @@ pub unsafe extern "C" fn NtAlpcOpenSenderThread(
         Ok(h) => h,
         Err(st) => return st,
     };
-    let Some(sender) = STATE.read().lookup_sender(port_id, hdr.MessageId) else {
+    let Some(sender) = lookup_delivered_sender(port_id, hdr.MessageId) else {
         return STATUS_INVALID_PARAMETER;
     };
     let mut thr_ptr = core::ptr::null_mut::<c_void>();
@@ -2627,6 +2921,7 @@ pub unsafe extern "C" fn NtConnectPort(
             for ht in dropped {
                 release_handle_transfer(ht);
             }
+            remove_delivered_sender(msg_id.0);
             cleanup_client_view(mapped_client_view);
             return st;
         }
@@ -2639,15 +2934,18 @@ pub unsafe extern "C" fn NtConnectPort(
 
     ready_wake.fire();
     let wst = waiter.wait_until(None, false, mode);
-    let outcome = {
+    let (outcome, abandoned) = {
         let mut st = STATE.lock();
         st.waiters.retain(|(t, _)| *t != tok);
         if wst == STATUS_SUCCESS {
-            st.engine.take_reply(msg_id)
+            (st.engine.take_reply(msg_id), false)
         } else {
-            st.engine.abandon_pending(msg_id)
+            (st.engine.abandon_pending(msg_id), true)
         }
     };
+    if abandoned {
+        remove_delivered_sender(msg_id.0);
+    }
 
     match outcome {
         Some(ReplyOutcome::Accepted { payload, .. }) => {
@@ -2855,7 +3153,7 @@ pub unsafe extern "C" fn NtReplyWaitReceivePortEx(
             Err(st) => return st,
         };
         let (pid, tid) = current_ids();
-        let rw = {
+        let reply_res = {
             let mut st = STATE.lock();
             match st.engine.send_reply(
                 port_id,
@@ -2866,10 +3164,18 @@ pub unsafe extern "C" fn NtReplyWaitReceivePortEx(
                 None,
                 None,
             ) {
-                Ok(w) => ReadyWake::prepare(&mut st, w),
-                Err(e) => return alpc_err(e),
+                Ok(w) => Ok(ReadyWake::prepare(&mut st, w)),
+                Err(e) => Err(e),
             }
         };
+        let rw = match reply_res {
+            Ok(rw) => rw,
+            Err(e) => {
+                remove_delivered_sender_if_owned(port_id, hdr.MessageId);
+                return alpc_err(e);
+            }
+        };
+        remove_delivered_sender(hdr.MessageId);
         rw.fire();
     }
     if receive_message.is_null() {
@@ -2953,7 +3259,10 @@ pub unsafe extern "C" fn NtAcceptConnectPort(
         }
     }
     let srv_opt = match result {
-        Ok(s) => s,
+        Ok(s) => {
+            remove_delivered_sender(hdr.MessageId);
+            s
+        }
         Err(e) => return alpc_err(e),
     };
     if let Some(srv_id) = srv_opt {

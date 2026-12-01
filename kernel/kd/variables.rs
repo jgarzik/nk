@@ -64,6 +64,7 @@ pub fn init(info: &BootInfo) {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests: what a driver reads through each import.
 pub fn variables_test(info: &BootInfo) -> Result<(), &'static str> {
     let import = |name: &[u8]| crate::export::resolve(b"ntoskrnl.exe", name);

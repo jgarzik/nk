@@ -17,16 +17,10 @@ use core::ffi::c_void;
 use core::mem::{MaybeUninit, align_of, size_of};
 use nk_mm::probe::{self, ProbeError};
 use nk_ntabi::io::{KERNEL_MODE, UNICODE_STRING};
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJ_VALID_ATTRIBUTES, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
 use nk_ob::handles::Mode;
-
-/// `OBJ_KERNEL_HANDLE` (`wdm.h`): stripped when captured from user mode.
-const OBJ_KERNEL_HANDLE: u32 = 0x200;
-/// `OBJ_VALID_ATTRIBUTES` (`wdm.h` + Windows 10 `OBJ_KERNEL_EXCLUSIVE = 0x10000`,
-/// verified in `ntoskrnl!ObpCaptureObjectCreateInformation` `~0xFFFEE00D`).
-const OBJ_VALID_ATTRIBUTES: u32 = 0x1_1FF2;
 
 /// Maximum captured byte buffer size for single-shot capture helpers (64 MiB).
 const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
@@ -155,6 +149,34 @@ pub unsafe fn write_aligned<T: Copy>(ptr: *mut T, value: T, mode: i8) -> Result<
     }
     // SAFETY: caller contract (kernel) or probed above (user).
     unsafe { write(ptr, value, mode) }
+}
+
+/// Zero-initialize a `#[repr(C)]` output struct, populate its fields via
+/// `init`, and copy the full zero-padded byte image to caller memory `ptr`.
+///
+/// Starting from `MaybeUninit::zeroed()` and initializing fields in place
+/// ensures any compiler-inserted padding bytes between struct fields are
+/// deterministically zeroed and never leak kernel stack contents to user mode.
+///
+/// # Safety
+/// - All-zero bytes must be a valid bit pattern for `T`.
+/// - `init` must initialize fields in place rather than overwriting `*slot`
+///   with a fresh struct literal whose padding bytes may be uninitialized.
+/// - For `KernelMode`, `ptr` must be valid for writing `size_of::<T>()` bytes.
+#[allow(dead_code)]
+pub unsafe fn write_zeroed<T: Copy>(
+    ptr: *mut T,
+    init: impl FnOnce(&mut T),
+    mode: i8,
+) -> Result<(), NTSTATUS> {
+    let mut slot = MaybeUninit::<T>::zeroed();
+    // SAFETY: caller guarantees all-zero bytes are valid for `T`.
+    init(unsafe { slot.assume_init_mut() });
+    // SAFETY: `slot` was zero-initialized before field writes, so all
+    // `size_of::<T>()` bytes (including padding) are initialized.
+    let bytes = unsafe { core::slice::from_raw_parts(slot.as_ptr().cast::<u8>(), size_of::<T>()) };
+    // SAFETY: `copy_to_caller` probes and fault-copies for `UserMode`.
+    unsafe { copy_to_caller(ptr.cast::<u8>(), bytes, mode) }
 }
 
 /// Copy `dst.len()` bytes from caller memory `src` into kernel slice `dst`.
@@ -334,6 +356,7 @@ pub unsafe fn capture_object_attributes(
     }))
 }
 
+#[cfg(feature = "selftest")]
 /// Exercise `capture` with a mapped user page, invalid/kernel pointers,
 /// misalignment, `UNICODE_STRING`, and `OBJECT_ATTRIBUTES`.
 pub fn self_test() -> Result<(), &'static str> {

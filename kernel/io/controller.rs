@@ -83,6 +83,14 @@ pub unsafe extern "C" fn IoDeleteController(controller: *mut CONTROLLER_OBJECT) 
     let _ = pool::free(controller.cast());
 }
 
+/// Lower IRQL back to `old` if a controller callback unwinds via SEH.
+///
+/// # Safety
+/// `ctx` holds the saved prior IRQL as a pointer-sized integer.
+unsafe fn lower_irql_unwind(ctx: *mut c_void) {
+    irql::lower(ctx.addr() as u8);
+}
+
 /// Invoke `routine(device, device->CurrentIrp, null, context)` at
 /// `DISPATCH_LEVEL` and return its `IO_ALLOCATION_ACTION`.
 ///
@@ -97,13 +105,17 @@ unsafe fn run_control(device: *mut DEVICE_OBJECT, routine: usize, context: *mut 
         unsafe { (&raw const (*device).CurrentIrp).read_unaligned() }
     };
     let old = irql::raise(irql::DISPATCH_LEVEL);
+    let guard = Guard::Undo {
+        undo: lower_irql_unwind,
+        context: core::ptr::without_provenance_mut(usize::from(old)),
+    };
     // SAFETY: `DRIVER_CONTROL` executes at `DISPATCH_LEVEL` with no kernel
-    // spinlock held.
+    // spinlock held; `Guard::Undo` lowers IRQL if the callback raises SEH.
     let action = unsafe {
         seh::call(
             routine,
             [device.addr(), current_irp.addr(), 0, context.addr()],
-            &Guard::Nothing,
+            &guard,
         ) as u32
     };
     irql::lower(old);

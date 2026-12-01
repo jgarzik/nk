@@ -19,6 +19,7 @@ use nk_mm::space::{self, Space};
 /// must not count them as lost.
 static TABLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "selftest")]
 /// Frames this module holds as page tables.
 pub fn table_frames() -> u64 {
     TABLE_FRAMES.load(Ordering::Relaxed)
@@ -329,6 +330,7 @@ pub fn lookup(va: u64) -> Option<(u64, bool)> {
     pt::lookup(&Tables, &arch::pt_arch(), arch::pt_root_of(va), va)
 }
 
+#[cfg(feature = "selftest")]
 /// The low half holds firmware's runtime regions, each at its physical
 /// address, and neither address zero nor ordinary memory. Returns the
 /// number of regions.
@@ -356,6 +358,7 @@ pub fn low_half_test() -> Result<usize, &'static str> {
     Ok(regions)
 }
 
+#[cfg(feature = "selftest")]
 /// Map a frame at a fresh address, see the same bytes through both views,
 /// unmap, and confirm the translation is gone.
 pub fn self_test() -> Result<(), &'static str> {

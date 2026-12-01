@@ -24,8 +24,10 @@
 
 #![allow(non_snake_case)]
 
+#[cfg(feature = "selftest")]
+use super::irql;
 use super::object::{self, ObjectLock};
-use super::{Rank, SpinLock, dpc, irql, pcr, time};
+use super::{Rank, SpinLock, dpc, pcr, time};
 use crate::arch;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -453,312 +455,324 @@ pub unsafe extern "C" fn KeReadStateTimer(timer: *mut KTIMER) -> u8 {
 
 // ---- tests --------------------------------------------------------------
 
-use core::sync::atomic::AtomicU32;
-use nk_ke::TIME_INCREMENT;
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-/// A timer and its DPC, the kernel's own, for the tests.
-struct TestTimer(UnsafeCell<core::mem::MaybeUninit<(KTIMER, KDPC)>>);
+    use core::sync::atomic::AtomicU32;
+    use nk_ke::TIME_INCREMENT;
 
-// SAFETY: accessed only through the timer and DPC routines, by pointer,
-// as a driver's would be.
-unsafe impl Sync for TestTimer {}
+    /// A timer and its DPC, the kernel's own, for the tests.
+    struct TestTimer(UnsafeCell<core::mem::MaybeUninit<(KTIMER, KDPC)>>);
 
-static TEST: TestTimer = TestTimer(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
-static FIRED: AtomicU32 = AtomicU32::new(0);
-/// Interrupt time, and processor, of the last firing.
-static FIRED_AT: AtomicU64 = AtomicU64::new(0);
-static FIRED_ON: AtomicU32 = AtomicU32::new(0);
-/// How many more times the DPC should set the timer again itself.
-static CHAIN: AtomicU32 = AtomicU32::new(0);
+    // SAFETY: accessed only through the timer and DPC routines, by pointer,
+    // as a driver's would be.
+    unsafe impl Sync for TestTimer {}
 
-fn test_timer() -> *mut KTIMER {
-    TEST.0.get().cast()
-}
+    static TEST: TestTimer = TestTimer(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+    static FIRED: AtomicU32 = AtomicU32::new(0);
+    /// Interrupt time, and processor, of the last firing.
+    static FIRED_AT: AtomicU64 = AtomicU64::new(0);
+    static FIRED_ON: AtomicU32 = AtomicU32::new(0);
+    /// How many more times the DPC should set the timer again itself.
+    static CHAIN: AtomicU32 = AtomicU32::new(0);
 
-fn test_dpc() -> *mut KDPC {
-    // SAFETY: the offset of the second field of the static pair.
-    unsafe { &raw mut (*TEST.0.get().cast::<(KTIMER, KDPC)>()).1 }
-}
-
-/// 100 ns units for `ms` milliseconds from now, as a due time.
-const fn in_ms(ms: i64) -> i64 {
-    -ms * 10_000
-}
-
-/// # Safety
-/// Called as a DPC routine; it dereferences none of its arguments.
-unsafe extern "C" fn fired(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
-    FIRED_AT.store(time::interrupt_time(), Ordering::Relaxed);
-    FIRED_ON.store(pcr::current_processor(), Ordering::Relaxed);
-    if CHAIN
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-        .is_ok()
-    {
-        // SAFETY: the test timer and DPC are static and initialised.
-        unsafe { KeSetTimer(test_timer(), in_ms(1), test_dpc()) };
+    fn test_timer() -> *mut KTIMER {
+        TEST.0.get().cast()
     }
-    FIRED.fetch_add(1, Ordering::Release);
-}
 
-fn prepare() {
-    // SAFETY: static storage; the timer is pending in no table (every
-    // test cancels before it returns).
-    unsafe {
-        KeInitializeTimer(test_timer());
-        dpc::KeInitializeDpc(test_dpc(), Some(fired), core::ptr::null_mut());
+    fn test_dpc() -> *mut KDPC {
+        // SAFETY: the offset of the second field of the static pair.
+        unsafe { &raw mut (*TEST.0.get().cast::<(KTIMER, KDPC)>()).1 }
     }
-    FIRED.store(0, Ordering::Relaxed);
-    CHAIN.store(0, Ordering::Relaxed);
-}
 
-fn set(due: i64, period: i32) -> bool {
-    // SAFETY: the test timer and DPC are static and initialised.
-    unsafe { KeSetTimerEx(test_timer(), due, period, test_dpc()) != 0 }
-}
-
-fn cancel() -> bool {
-    // SAFETY: as above.
-    unsafe { KeCancelTimer(test_timer()) != 0 }
-}
-
-fn signalled() -> bool {
-    // SAFETY: as above.
-    unsafe { KeReadStateTimer(test_timer()) != 0 }
-}
-
-/// Wait up to `ms` milliseconds for `wanted` firings; returns the count.
-fn await_fired(wanted: u32, ms: u64) -> u32 {
-    let deadline = time::interrupt_time() + ms * 10_000;
-    while FIRED.load(Ordering::Acquire) < wanted && time::interrupt_time() < deadline {
-        core::hint::spin_loop();
+    /// 100 ns units for `ms` milliseconds from now, as a due time.
+    const fn in_ms(ms: i64) -> i64 {
+        -ms * 10_000
     }
-    FIRED.load(Ordering::Acquire)
-}
 
-/// A timer fires once, never before its time and not long after, for a
-/// spread of delays around the tick length. Returns the delays tried.
-pub fn never_early_test() -> Result<u32, &'static str> {
-    let delays = [1, 5, 15, 16, 17, 31, 47, 100];
-    for &ms in &delays {
-        prepare();
-        let asked = time::interrupt_time();
-        if set(in_ms(ms), 0) {
-            return Err("an idle timer was reported pending");
+    /// # Safety
+    /// Called as a DPC routine; it dereferences none of its arguments.
+    unsafe extern "C" fn fired(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
+        FIRED_AT.store(time::interrupt_time(), Ordering::Relaxed);
+        FIRED_ON.store(pcr::current_processor(), Ordering::Relaxed);
+        if CHAIN
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            // SAFETY: the test timer and DPC are static and initialised.
+            unsafe { KeSetTimer(test_timer(), in_ms(1), test_dpc()) };
         }
-        if await_fired(1, ms as u64 + 500) != 1 {
-            return Err("a timer did not fire");
-        }
-        let waited = FIRED_AT.load(Ordering::Relaxed) - asked;
-        if waited < ms as u64 * 10_000 {
-            return Err("a timer fired before its time");
-        }
-        // Due, the next tick, its DPC: two ticks is already generous on
-        // real hardware; an emulated machine gets more.
-        if waited > ms as u64 * 10_000 + 20 * TIME_INCREMENT {
-            return Err("a timer fired more than twenty ticks late");
-        }
-        if !signalled() {
-            return Err("a fired timer is not signalled");
-        }
-        time::stall(2 * TIME_INCREMENT / 10);
-        if FIRED.load(Ordering::Acquire) != 1 {
-            return Err("a one-shot timer fired twice");
-        }
+        FIRED.fetch_add(1, Ordering::Release);
     }
-    Ok(delays.len() as u32)
-}
 
-/// A second timer and DPC, for the test that needs two.
-static SECOND: TestTimer = TestTimer(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
-static SECOND_FIRED: AtomicU32 = AtomicU32::new(0);
-
-/// # Safety
-/// Called as a DPC routine; it dereferences none of its arguments.
-unsafe extern "C" fn second_fired(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mut c_void) {
-    SECOND_FIRED.fetch_add(1, Ordering::Release);
-}
-
-/// Two timers a whole turn of the table apart share a bucket. When the
-/// first is due the second, four seconds off, must stay where it is.
-pub fn shared_bucket_test() -> Result<(), &'static str> {
-    use nk_ke::TIMER_BUCKETS;
-    let second = SECOND.0.get().cast::<KTIMER>();
-    // SAFETY: the offset of the second field of the static pair.
-    let second_dpc = unsafe { &raw mut (*SECOND.0.get().cast::<(KTIMER, KDPC)>()).1 };
-    prepare();
-    SECOND_FIRED.store(0, Ordering::Relaxed);
-    let turn = (TIMER_BUCKETS as u64 * TIME_INCREMENT) as i64;
-    // Raised, so that both are set at the same instant and land in the
-    // same bucket.
-    let old = irql::raise(irql::DISPATCH_LEVEL);
-    // SAFETY: static storage; neither is pending.
-    unsafe {
-        KeInitializeTimer(second);
-        dpc::KeInitializeDpc(second_dpc, Some(second_fired), core::ptr::null_mut());
-        KeSetTimer(second, in_ms(20) - turn, second_dpc);
-    }
-    set(in_ms(20), 0);
-    irql::lower(old);
-    let first_fired = await_fired(1, 500);
-    time::stall(100_000);
-    let early = SECOND_FIRED.load(Ordering::Acquire);
-    // SAFETY: as above.
-    let still_pending = unsafe { KeCancelTimer(second) } != 0;
-    if first_fired != 1 {
-        return Err("the timer that was due did not fire");
-    }
-    if early != 0 || !still_pending {
-        return Err("a timer fired a turn of the table early, with its bucket-mate");
-    }
-    Ok(())
-}
-
-/// Cancelling stops a timer; setting a pending timer replaces its due
-/// time; a system time in the past, or no delay, fires at once.
-pub fn cancel_test() -> Result<(), &'static str> {
-    prepare();
-    set(in_ms(30), 0);
-    if !cancel() || cancel() {
-        return Err("a pending timer was not cancelled exactly once");
-    }
-    if await_fired(1, 80) != 0 {
-        return Err("a cancelled timer fired");
-    }
-    // Far off, then brought forward.
-    set(in_ms(60_000), 0);
-    if !set(in_ms(20), 0) {
-        return Err("setting a pending timer did not report it pending");
-    }
-    if signalled() {
-        return Err("a timer just set is signalled");
-    }
-    if await_fired(1, 500) != 1 {
-        return Err("a timer set again did not fire at its new time");
-    }
-    time::stall(50_000);
-    if FIRED.load(Ordering::Acquire) != 1 || cancel() {
-        return Err("a timer set again kept its old setting too");
-    }
-    // Already due, as a delay and as a system time.
-    set(in_ms(0), 0);
-    if FIRED.load(Ordering::Acquire) != 2 || !signalled() {
-        return Err("a timer with no delay did not fire at once");
-    }
-    set((time::system_time() - 10_000_000) as i64, 0);
-    if FIRED.load(Ordering::Acquire) != 3 {
-        return Err("a timer due at a past system time did not fire at once");
-    }
-    // A system time ahead.
-    let asked = time::interrupt_time();
-    set((time::system_time() + 300_000) as i64, 0);
-    if await_fired(4, 500) != 4 {
-        return Err("a timer due at a system time did not fire");
-    }
-    if FIRED_AT.load(Ordering::Relaxed) - asked < 300_000 {
-        return Err("a timer due at a system time fired early");
-    }
-    Ok(())
-}
-
-/// A periodic timer fires again and again, no oftener than its period
-/// allows, until cancelled. Returns the firings in half a second.
-pub fn periodic_test() -> Result<u32, &'static str> {
-    prepare();
-    // Period 20 ms: 25 firings in 500 ms, less what tick rounding costs.
-    set(in_ms(20), 20);
-    time::stall(500_000);
-    let was_pending = cancel();
-    let fired = FIRED.load(Ordering::Acquire);
-    time::stall(100_000);
-    if !was_pending {
-        return Err("a periodic timer was not pending between firings");
-    }
-    if FIRED.load(Ordering::Acquire) != fired {
-        return Err("a periodic timer fired after it was cancelled");
-    }
-    if !(12..=26).contains(&fired) {
-        return Err("a 20 ms periodic timer did not fire 12 to 26 times in 500 ms");
-    }
-    // A period shorter than the tick must not starve everything else:
-    // the test itself keeps running.
-    prepare();
-    set(in_ms(1), 1);
-    time::stall(200_000);
-    cancel();
-    if FIRED.load(Ordering::Acquire) < 5 {
-        return Err("a 1 ms periodic timer hardly fired");
-    }
-    Ok(fired)
-}
-
-/// A timer's DPC may set the timer again. Returns the firings.
-pub fn chain_test() -> Result<u32, &'static str> {
-    prepare();
-    CHAIN.store(5, Ordering::Relaxed);
-    set(in_ms(1), 0);
-    if await_fired(6, 2000) != 6 {
-        return Err("a timer set again from its own DPC did not keep firing");
-    }
-    time::stall(50_000);
-    if FIRED.load(Ordering::Acquire) != 6 || cancel() {
-        return Err("the chain did not stop");
-    }
-    Ok(6)
-}
-
-/// A DPC that sets the test timer on whatever processor it runs on:
-/// timers are set at DISPATCH_LEVEL or below, not from an interrupt.
-static SETTER: TestTimer = TestTimer(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
-
-/// # Safety
-/// Called as a DPC routine; it dereferences none of its arguments.
-unsafe extern "C" fn set_here(_: *mut KDPC, ms: *mut c_void, _: *mut c_void, _: *mut c_void) {
-    set(in_ms(ms.addr() as i64), 0);
-    SET_DONE.fetch_add(1, Ordering::Release);
-}
-
-static SET_DONE: AtomicU32 = AtomicU32::new(0);
-
-/// Have processor `target` set the test timer `ms` milliseconds ahead.
-fn set_on(target: usize, ms: usize) -> bool {
-    fn queue(_: usize) {
-        // SAFETY: static storage for a `KDPC`, not queued.
+    fn prepare() {
+        // SAFETY: static storage; the timer is pending in no table (every
+        // test cancels before it returns).
         unsafe {
-            let setter = SETTER.0.get().cast::<KDPC>();
-            dpc::KeInsertQueueDpc(setter, core::ptr::null_mut(), core::ptr::null_mut());
+            KeInitializeTimer(test_timer());
+            dpc::KeInitializeDpc(test_dpc(), Some(fired), core::ptr::null_mut());
         }
+        FIRED.store(0, Ordering::Relaxed);
+        CHAIN.store(0, Ordering::Relaxed);
     }
-    let before = SET_DONE.load(Ordering::Acquire);
-    // SAFETY: as above; the context carries the delay.
-    unsafe {
-        dpc::KeInitializeDpc(SETTER.0.get().cast(), Some(set_here), ms as *mut c_void);
-    }
-    super::ipi::call_on(target, queue, 0);
-    for _ in 0..1000 {
-        if SET_DONE.load(Ordering::Acquire) != before {
-            return true;
-        }
-        time::stall(1000);
-    }
-    false
-}
 
-/// A timer set on another processor fires there, and can be cancelled
-/// from here. Returns the processor used.
-pub fn other_cpu_test() -> Result<u32, &'static str> {
-    let target = super::smp::online_count() as u32 - 1;
-    prepare();
-    if !set_on(target as usize, 20) {
-        return Err("the DPC that sets the timer did not run");
+    fn set(due: i64, period: i32) -> bool {
+        // SAFETY: the test timer and DPC are static and initialised.
+        unsafe { KeSetTimerEx(test_timer(), due, period, test_dpc()) != 0 }
     }
-    if await_fired(1, 500) != 1 {
-        return Err("a timer set on another processor did not fire");
+
+    fn cancel() -> bool {
+        // SAFETY: as above.
+        unsafe { KeCancelTimer(test_timer()) != 0 }
     }
-    if FIRED_ON.load(Ordering::Relaxed) != target {
-        return Err("the timer's DPC did not run on the processor that set it");
+
+    fn signalled() -> bool {
+        // SAFETY: as above.
+        unsafe { KeReadStateTimer(test_timer()) != 0 }
     }
-    if !set_on(target as usize, 60_000) || !cancel() {
-        return Err("a timer pending on another processor could not be cancelled");
+
+    /// Wait up to `ms` milliseconds for `wanted` firings; returns the count.
+    fn await_fired(wanted: u32, ms: u64) -> u32 {
+        let deadline = time::interrupt_time() + ms * 10_000;
+        while FIRED.load(Ordering::Acquire) < wanted && time::interrupt_time() < deadline {
+            core::hint::spin_loop();
+        }
+        FIRED.load(Ordering::Acquire)
     }
-    Ok(target)
+
+    /// A timer fires once, never before its time and not long after, for a
+    /// spread of delays around the tick length. Returns the delays tried.
+    pub fn never_early_test() -> Result<u32, &'static str> {
+        let delays = [1, 5, 15, 16, 17, 31, 47, 100];
+        for &ms in &delays {
+            prepare();
+            let asked = time::interrupt_time();
+            if set(in_ms(ms), 0) {
+                return Err("an idle timer was reported pending");
+            }
+            if await_fired(1, ms as u64 + 500) != 1 {
+                return Err("a timer did not fire");
+            }
+            let waited = FIRED_AT.load(Ordering::Relaxed) - asked;
+            if waited < ms as u64 * 10_000 {
+                return Err("a timer fired before its time");
+            }
+            // Due, the next tick, its DPC: two ticks is already generous on
+            // real hardware; an emulated machine gets more.
+            if waited > ms as u64 * 10_000 + 20 * TIME_INCREMENT {
+                return Err("a timer fired more than twenty ticks late");
+            }
+            if !signalled() {
+                return Err("a fired timer is not signalled");
+            }
+            time::stall(2 * TIME_INCREMENT / 10);
+            if FIRED.load(Ordering::Acquire) != 1 {
+                return Err("a one-shot timer fired twice");
+            }
+        }
+        Ok(delays.len() as u32)
+    }
+
+    /// A second timer and DPC, for the test that needs two.
+    static SECOND: TestTimer = TestTimer(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+    static SECOND_FIRED: AtomicU32 = AtomicU32::new(0);
+
+    /// # Safety
+    /// Called as a DPC routine; it dereferences none of its arguments.
+    unsafe extern "C" fn second_fired(
+        _: *mut KDPC,
+        _: *mut c_void,
+        _: *mut c_void,
+        _: *mut c_void,
+    ) {
+        SECOND_FIRED.fetch_add(1, Ordering::Release);
+    }
+
+    /// Two timers a whole turn of the table apart share a bucket. When the
+    /// first is due the second, four seconds off, must stay where it is.
+    pub fn shared_bucket_test() -> Result<(), &'static str> {
+        use nk_ke::TIMER_BUCKETS;
+        let second = SECOND.0.get().cast::<KTIMER>();
+        // SAFETY: the offset of the second field of the static pair.
+        let second_dpc = unsafe { &raw mut (*SECOND.0.get().cast::<(KTIMER, KDPC)>()).1 };
+        prepare();
+        SECOND_FIRED.store(0, Ordering::Relaxed);
+        let turn = (TIMER_BUCKETS as u64 * TIME_INCREMENT) as i64;
+        // Raised, so that both are set at the same instant and land in the
+        // same bucket.
+        let old = irql::raise(irql::DISPATCH_LEVEL);
+        // SAFETY: static storage; neither is pending.
+        unsafe {
+            KeInitializeTimer(second);
+            dpc::KeInitializeDpc(second_dpc, Some(second_fired), core::ptr::null_mut());
+            KeSetTimer(second, in_ms(20) - turn, second_dpc);
+        }
+        set(in_ms(20), 0);
+        irql::lower(old);
+        let first_fired = await_fired(1, 500);
+        time::stall(100_000);
+        let early = SECOND_FIRED.load(Ordering::Acquire);
+        // SAFETY: as above.
+        let still_pending = unsafe { KeCancelTimer(second) } != 0;
+        if first_fired != 1 {
+            return Err("the timer that was due did not fire");
+        }
+        if early != 0 || !still_pending {
+            return Err("a timer fired a turn of the table early, with its bucket-mate");
+        }
+        Ok(())
+    }
+
+    /// Cancelling stops a timer; setting a pending timer replaces its due
+    /// time; a system time in the past, or no delay, fires at once.
+    pub fn cancel_test() -> Result<(), &'static str> {
+        prepare();
+        set(in_ms(30), 0);
+        if !cancel() || cancel() {
+            return Err("a pending timer was not cancelled exactly once");
+        }
+        if await_fired(1, 80) != 0 {
+            return Err("a cancelled timer fired");
+        }
+        // Far off, then brought forward.
+        set(in_ms(60_000), 0);
+        if !set(in_ms(20), 0) {
+            return Err("setting a pending timer did not report it pending");
+        }
+        if signalled() {
+            return Err("a timer just set is signalled");
+        }
+        if await_fired(1, 500) != 1 {
+            return Err("a timer set again did not fire at its new time");
+        }
+        time::stall(50_000);
+        if FIRED.load(Ordering::Acquire) != 1 || cancel() {
+            return Err("a timer set again kept its old setting too");
+        }
+        // Already due, as a delay and as a system time.
+        set(in_ms(0), 0);
+        if FIRED.load(Ordering::Acquire) != 2 || !signalled() {
+            return Err("a timer with no delay did not fire at once");
+        }
+        set((time::system_time() - 10_000_000) as i64, 0);
+        if FIRED.load(Ordering::Acquire) != 3 {
+            return Err("a timer due at a past system time did not fire at once");
+        }
+        // A system time ahead.
+        let asked = time::interrupt_time();
+        set((time::system_time() + 300_000) as i64, 0);
+        if await_fired(4, 500) != 4 {
+            return Err("a timer due at a system time did not fire");
+        }
+        if FIRED_AT.load(Ordering::Relaxed) - asked < 300_000 {
+            return Err("a timer due at a system time fired early");
+        }
+        Ok(())
+    }
+
+    /// A periodic timer fires again and again, no oftener than its period
+    /// allows, until cancelled. Returns the firings in half a second.
+    pub fn periodic_test() -> Result<u32, &'static str> {
+        prepare();
+        // Period 20 ms: 25 firings in 500 ms, less what tick rounding costs.
+        set(in_ms(20), 20);
+        time::stall(500_000);
+        let was_pending = cancel();
+        let fired = FIRED.load(Ordering::Acquire);
+        time::stall(100_000);
+        if !was_pending {
+            return Err("a periodic timer was not pending between firings");
+        }
+        if FIRED.load(Ordering::Acquire) != fired {
+            return Err("a periodic timer fired after it was cancelled");
+        }
+        if !(12..=26).contains(&fired) {
+            return Err("a 20 ms periodic timer did not fire 12 to 26 times in 500 ms");
+        }
+        // A period shorter than the tick must not starve everything else:
+        // the test itself keeps running.
+        prepare();
+        set(in_ms(1), 1);
+        time::stall(200_000);
+        cancel();
+        if FIRED.load(Ordering::Acquire) < 5 {
+            return Err("a 1 ms periodic timer hardly fired");
+        }
+        Ok(fired)
+    }
+
+    /// A timer's DPC may set the timer again. Returns the firings.
+    pub fn chain_test() -> Result<u32, &'static str> {
+        prepare();
+        CHAIN.store(5, Ordering::Relaxed);
+        set(in_ms(1), 0);
+        if await_fired(6, 2000) != 6 {
+            return Err("a timer set again from its own DPC did not keep firing");
+        }
+        time::stall(50_000);
+        if FIRED.load(Ordering::Acquire) != 6 || cancel() {
+            return Err("the chain did not stop");
+        }
+        Ok(6)
+    }
+
+    /// A DPC that sets the test timer on whatever processor it runs on:
+    /// timers are set at DISPATCH_LEVEL or below, not from an interrupt.
+    static SETTER: TestTimer = TestTimer(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+
+    /// # Safety
+    /// Called as a DPC routine; it dereferences none of its arguments.
+    unsafe extern "C" fn set_here(_: *mut KDPC, ms: *mut c_void, _: *mut c_void, _: *mut c_void) {
+        set(in_ms(ms.addr() as i64), 0);
+        SET_DONE.fetch_add(1, Ordering::Release);
+    }
+
+    static SET_DONE: AtomicU32 = AtomicU32::new(0);
+
+    /// Have processor `target` set the test timer `ms` milliseconds ahead.
+    fn set_on(target: usize, ms: usize) -> bool {
+        fn queue(_: usize) {
+            // SAFETY: static storage for a `KDPC`, not queued.
+            unsafe {
+                let setter = SETTER.0.get().cast::<KDPC>();
+                dpc::KeInsertQueueDpc(setter, core::ptr::null_mut(), core::ptr::null_mut());
+            }
+        }
+        let before = SET_DONE.load(Ordering::Acquire);
+        // SAFETY: as above; the context carries the delay.
+        unsafe {
+            dpc::KeInitializeDpc(SETTER.0.get().cast(), Some(set_here), ms as *mut c_void);
+        }
+        super::super::ipi::call_on(target, queue, 0);
+        for _ in 0..1000 {
+            if SET_DONE.load(Ordering::Acquire) != before {
+                return true;
+            }
+            time::stall(1000);
+        }
+        false
+    }
+
+    /// A timer set on another processor fires there, and can be cancelled
+    /// from here. Returns the processor used.
+    pub fn other_cpu_test() -> Result<u32, &'static str> {
+        let target = super::super::smp::online_count() as u32 - 1;
+        prepare();
+        if !set_on(target as usize, 20) {
+            return Err("the DPC that sets the timer did not run");
+        }
+        if await_fired(1, 500) != 1 {
+            return Err("a timer set on another processor did not fire");
+        }
+        if FIRED_ON.load(Ordering::Relaxed) != target {
+            return Err("the timer's DPC did not run on the processor that set it");
+        }
+        if !set_on(target as usize, 60_000) || !cancel() {
+            return Err("a timer pending on another processor could not be cancelled");
+        }
+        Ok(target)
+    }
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

@@ -66,14 +66,19 @@ pub unsafe extern "C" fn IoGetBootDiskInformationLite(information: *mut *mut u8)
     STATUS_SUCCESS
 }
 
+#[cfg(feature = "selftest")]
 /// Registry value types.
 const REG_EXPAND_SZ: u32 = 2;
+#[cfg(feature = "selftest")]
 const REG_DWORD: u32 = 4;
 
+#[cfg(feature = "selftest")]
 /// `SERVICE_KERNEL_DRIVER`, `SERVICE_DEMAND_START`,
 /// `SERVICE_ERROR_NORMAL`: what `sc create type= kernel` writes.
 const KERNEL_DRIVER: u32 = 1;
+#[cfg(feature = "selftest")]
 const DEMAND_START: u32 = 3;
+#[cfg(feature = "selftest")]
 const ERROR_NORMAL: u32 = 1;
 
 #[derive(Debug)]
@@ -84,6 +89,7 @@ pub enum ServiceError {
     NoImage(String),
     /// The service's driver is already running.
     Running,
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     NoMemory,
     Driver(DriverError),
 }
@@ -107,6 +113,7 @@ fn key(name: &str) -> String {
     format!("{SERVICES}\\{name}")
 }
 
+#[cfg(feature = "selftest")]
 /// Make the key of the demand-start driver service `name`, whose image
 /// is the boot file `file`. An existing key is given the same values.
 pub fn create(name: &str, file: &str) -> Result<(), ServiceError> {
@@ -150,6 +157,7 @@ pub fn image(name: &str) -> Result<String, ServiceError> {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Whether the driver of the service `name` is running.
 pub fn running(name: &str) -> bool {
     driver::running(name).is_some()
@@ -169,10 +177,10 @@ fn start_as(name: &str, boot: bool) -> Result<*mut DRIVER_OBJECT, ServiceError> 
     if driver::running(name).is_some() {
         return Err(ServiceError::Running);
     }
-    let Some(image) = ldr::boot_file(&file) else {
+    let Some(image) = ldr::read_driver_image_bytes(&file) else {
         return Err(ServiceError::NoImage(file));
     };
-    driver::load(name, &file, image, boot).map_err(ServiceError::Driver)
+    driver::load(name, &file, &image, boot).map_err(ServiceError::Driver)
 }
 
 /// `SERVICE_ERROR_CRITICAL`: a boot without this driver has failed.
@@ -235,13 +243,17 @@ pub fn stop(name: &str) -> Result<(), &'static str> {
 /// Extract `<name>` from `\Registry\Machine\System\CurrentControlSet\Services\<name>`.
 ///
 /// # Safety
-/// `driver_service_name` is null or points to a counted string.
+/// `driver_service_name` satisfies `mode`.
 unsafe fn parse_service_key(
     routine: &str,
     driver_service_name: *const nk_ntabi::io::UNICODE_STRING,
+    mode: i8,
 ) -> Result<String, NTSTATUS> {
-    // SAFETY: per the contract.
-    let path = unsafe { crate::rtl::copy_unicode(driver_service_name) };
+    if driver_service_name.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    // SAFETY: per the contract; fault-protected for `UserMode`.
+    let path = unsafe { crate::svc::capture::capture_unicode_string(driver_service_name, mode) }?;
     let (root, rest) = crate::ob::lookup(None, &path)?;
     // SAFETY: the look-up's reference; the type is read before it is
     // given up.
@@ -271,11 +283,32 @@ unsafe fn parse_service_key(
         if !cm::exists(&rest) {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         }
+        if crate::svc::capture::is_user(mode) {
+            return Err(STATUS_NOT_IMPLEMENTED);
+        }
         crate::kd::bugcheck(format_args!(
             "{routine}: key \\Registry\\{rest} is not under ...\\Services, which is not implemented"
         ));
     };
     Ok(name)
+}
+
+/// Check `SeLoadDriverPrivilege` for user-mode driver load/unload calls.
+fn require_load_driver_privilege(mode: i8) -> Result<(), NTSTATUS> {
+    if !crate::svc::capture::is_user(mode) {
+        return Ok(());
+    }
+    let ok = crate::se::access::SeSinglePrivilegeCheck(
+        nk_ntabi::se::LUID {
+            LowPart: nk_se::token::SE_LOAD_DRIVER_PRIVILEGE as u32,
+            HighPart: 0,
+        },
+        mode,
+    );
+    if ok == 0 {
+        return Err(STATUS_PRIVILEGE_NOT_HELD);
+    }
+    Ok(())
 }
 
 /// [`ZwLoadDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwloaddriver):
@@ -286,20 +319,20 @@ unsafe fn parse_service_key(
 /// ([`ServiceError::status`]). A name that leads to no key fails with
 /// what the namespace or the registry says of it, as Windows' routine
 /// fails with the status of opening the key. A kernel-mode caller
-/// needs no privilege.
-///
-/// A key that exists elsewhere than under `...\Services`, which
-/// Windows would load from all the same, stops the system by name:
-/// the ledger's "partial".
+/// needs no privilege; a user-mode caller must hold `SeLoadDriverPrivilege`.
 ///
 /// # Safety
-/// `driver_service_name` is null or points to a counted string.
+/// `driver_service_name` is null or points to a counted string matching `PreviousMode`.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn NtLoadDriver(
     driver_service_name: *const nk_ntabi::io::UNICODE_STRING,
 ) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if let Err(status) = require_load_driver_privilege(mode) {
+        return status;
+    }
     // SAFETY: per the contract.
-    let name = match unsafe { parse_service_key("ZwLoadDriver", driver_service_name) } {
+    let name = match unsafe { parse_service_key("ZwLoadDriver", driver_service_name, mode) } {
         Ok(name) => name,
         Err(status) => return status,
     };
@@ -314,15 +347,20 @@ pub unsafe extern "C" fn NtLoadDriver(
 
 /// [`ZwUnloadDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunloaddriver):
 /// unload the driver whose service key `driver_service_name` names.
+/// A user-mode caller must hold `SeLoadDriverPrivilege`.
 ///
 /// # Safety
-/// `driver_service_name` is null or points to a counted string.
+/// `driver_service_name` is null or points to a counted string matching `PreviousMode`.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn NtUnloadDriver(
     driver_service_name: *const nk_ntabi::io::UNICODE_STRING,
 ) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if let Err(status) = require_load_driver_privilege(mode) {
+        return status;
+    }
     // SAFETY: per the contract.
-    let name = match unsafe { parse_service_key("ZwUnloadDriver", driver_service_name) } {
+    let name = match unsafe { parse_service_key("ZwUnloadDriver", driver_service_name, mode) } {
         Ok(name) => name,
         Err(status) => return status,
     };

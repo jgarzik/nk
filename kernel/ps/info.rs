@@ -19,7 +19,7 @@ use nk_ntabi::thread as thread_layout;
 use nk_ntabi::user::*;
 use nk_ob::handles::Attributes;
 
-const OBJ_INHERIT: u32 = 0x2;
+use nk_ntabi::ob::OBJ_INHERIT;
 const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 0x1;
 
 /// `STATUS_PORT_NOT_SET` (returned by `ProcessDebugObjectHandle` when no debugger is attached).
@@ -225,11 +225,12 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             unsafe { write_info_out(information, length, return_length, &val, mode) }
         }
         23 => {
-            // `ProcessDeviceMap` (23): `PROCESS_DEVICEMAP_INFORMATION_EX` (36 bytes):
-            // `DriveMap` bitmask (bit 2 = C: = 0x4) + `DriveType[32]` (`DRIVE_FIXED = 3` at index 2).
-            let mut dm = [0u8; 36];
-            dm[0..4].copy_from_slice(&0x0000_0004u32.to_le_bytes()); // C:
-            dm[4 + 2] = 3; // DRIVE_FIXED
+            // `ProcessDeviceMap` (23): `PROCESS_DEVICEMAP_INFORMATION` query
+            // layout (36 bytes): live drive symlinks from `\GLOBAL??` / `\??`.
+            let (drive_map, drive_type) = crate::ob::query_dos_device_map();
+            let mut dm = [0u8; size_of::<proc_layout::PROCESS_DEVICEMAP_INFORMATION_QUERY>()];
+            dm[0..4].copy_from_slice(&drive_map.to_le_bytes());
+            dm[4..36].copy_from_slice(&drive_type);
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &dm, mode) }
         }
@@ -1550,12 +1551,53 @@ pub unsafe extern "C" fn NtGetNlsSectionPtr(
     STATUS_SUCCESS
 }
 
-/// `NtFlushInstructionCache`: no-op on x86-64 (coherent icache).
+/// `NtFlushInstructionCache`: synchronize instruction and data caches for
+/// `[base_address, base_address + length)` in `process_handle` (no-op on x86-64;
+/// cleans D-cache to PoU via direct-map physical frames and broadcasts
+/// `ic ialluis` on arm64 so JIT and self-modifying user code execute cleanly).
 pub extern "C" fn NtFlushInstructionCache(
-    _process_handle: *mut c_void,
-    _base_address: *const c_void,
-    _length: usize,
+    process_handle: *mut c_void,
+    base_address: *const c_void,
+    length: usize,
 ) -> NTSTATUS {
+    use nk_mm::pt::Arch;
+    const PROCESS_VM_WRITE: u32 = 0x0020;
+    let mode = capture::mode();
+    let target = match crate::mm::vm::TargetProcess::resolve(process_handle, PROCESS_VM_WRITE, mode)
+    {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    if base_address.is_null() || length == 0 {
+        crate::arch::flush_icache_all();
+        return STATUS_SUCCESS;
+    }
+    let start = base_address.addr() as u64;
+    let Some(end) = start.checked_add(length as u64) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if !crate::mm::user::in_range(start as usize, length) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if let Ok(space) = target.space() {
+        let arch_pt = crate::arch::pt_arch();
+        let page_size = crate::mm::PAGE_SIZE as u64;
+        let _guard = space.read();
+        let mut va = start & !(page_size - 1);
+        while va < end {
+            let pte = space.read_pte(va);
+            if arch_pt.present(pte) {
+                let pa = arch_pt.addr(pte);
+                let lo = va.max(start) - va;
+                let hi = (va + page_size).min(end) - va;
+                let kva = crate::mm::phys_to_virt(pa + lo);
+                crate::arch::sync_icache(kva, (hi - lo) as usize);
+            }
+            va = va.saturating_add(page_size);
+        }
+    } else {
+        crate::arch::flush_icache_all();
+    }
     STATUS_SUCCESS
 }
 
@@ -1605,9 +1647,8 @@ pub extern "C" fn NtSerializeBoot() -> NTSTATUS {
 /// # Safety
 /// `luid` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAllocateLocallyUniqueId(luid: *mut u64) -> NTSTATUS {
-    static NEXT_LUID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x1000);
     let mode = capture::mode();
-    let id = NEXT_LUID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let id = crate::se::token::allocate_luid();
     // SAFETY: per the contract.
     match unsafe { capture::write(luid, id, mode) } {
         Ok(()) => STATUS_SUCCESS,

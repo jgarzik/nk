@@ -349,6 +349,7 @@ pub unsafe extern "C" fn ExInterlockedAddLargeInteger(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// The word of a reader/writer spin lock as readers and a writer come
 /// and go, with the IRQL the routines leave; and the lists guarded by a
 /// spin lock, the sequenced list's first entry among them.

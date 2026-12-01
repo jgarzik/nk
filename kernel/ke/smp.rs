@@ -11,7 +11,9 @@ use crate::mm::stack::Stack;
 use crate::ob::handle::OBJ_KERNEL_HANDLE;
 use crate::{arch, mm};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+#[cfg(feature = "selftest")]
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ke::topology::{self, Record};
 use nk_ntabi::interrupt::GROUP_AFFINITY;
@@ -22,10 +24,9 @@ use nk_ntabi::ke::{
     KE_PROCESSOR_CHANGE_NOTIFY_CONTEXT, PROCESSOR_CALLBACK_FUNCTION, PROCESSOR_NUMBER,
 };
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
-use nk_ntabi::status::{
-    NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
-    STATUS_UNSUCCESSFUL,
-};
+use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
+#[cfg(feature = "selftest")]
+use nk_ntabi::status::{STATUS_INFO_LENGTH_MISMATCH, STATUS_UNSUCCESSFUL};
 use nk_ntabi::sysinfo::{
     GROUP_RELATIONSHIP_ENTRY, NUMA_NODE_RELATIONSHIP_ENTRY, PROCESSOR_RELATIONSHIP_ENTRY,
 };
@@ -160,6 +161,7 @@ pub fn ap_main(number: usize) -> ! {
     thread::idle_loop()
 }
 
+#[cfg(feature = "selftest")]
 /// Every processor firmware listed is running, and each takes its own
 /// clock interrupts. Returns the number running.
 pub fn self_test() -> Result<usize, &'static str> {
@@ -416,7 +418,7 @@ const PROCESSOR_ADD: [u16; 22] = {
     wide
 };
 /// `OBJ_CASE_INSENSITIVE`, with which Windows opens it.
-const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+use nk_ntabi::ob::OBJ_CASE_INSENSITIVE;
 
 /// Open `\Callback\ProcessorAdd`: the object, referenced, or null.
 fn processor_add_object() -> *mut c_void {
@@ -602,13 +604,17 @@ pub extern "C" fn KeFlushWriteBuffer() {
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 
+#[cfg(feature = "selftest")]
 /// How often the test's processor-change routine was called, by state.
 static NOTES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+#[cfg(feature = "selftest")]
 /// How often it was told something it should not have been.
 static WRONG_NOTES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "selftest")]
 /// The status it refuses a processor with.
 const REFUSED: NTSTATUS = nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
 
+#[cfg(feature = "selftest")]
 /// The test's processor-change routine: each state's calls come for
 /// the processors in order, each named right. Its context is one more
 /// than the processor to refuse, or zero.
@@ -646,6 +652,7 @@ unsafe extern "C" fn noted(
     }
 }
 
+#[cfg(feature = "selftest")]
 /// A processor-change routine is registered with
 /// `\Callback\ProcessorAdd`; asked to, it is told of each processor
 /// there is, start then completion; refusing one undoes it all.
@@ -692,6 +699,7 @@ fn processor_change_test(processors: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// `KeQueryLogicalProcessorRelationship` tells the length first, then
 /// writes a package and a core for each processor, the node and the
 /// group, and nothing past the length.
@@ -786,6 +794,7 @@ fn relationships_test(processors: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// The processor queries answer for one group and one node holding
 /// every running processor. Returns the processors.
 pub fn queries_test() -> Result<u32, &'static str> {

@@ -44,7 +44,17 @@ use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
 
-static HIVE: PushLock<Hive> = PushLock::new(Hive::new());
+/// Register `KEY_TYPE`'s delete and parse procedures with the object manager.
+pub fn register_object_types() {
+    object::KEY_TYPE.register_procedures(object::TypeProcedures {
+        delete: Some(closed),
+        parse: Some(parse_key),
+        ..Default::default()
+    });
+}
+
+static HIVE: PushLock<Hive> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::CmHive, Hive::new());
 
 /// Persist a self-relative security descriptor directly on the registry key
 /// node in [`HIVE`] so subsequent opens observe it, `remove_subtree`/`delete`
@@ -380,6 +390,7 @@ pub fn init() -> Result<(), &'static str> {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// The pool memory the registry holds, as `(blocks, bytes)`: it keeps
 /// what drivers write to it, which a leak check must not count as lost.
 pub fn storage() -> (usize, usize) {
@@ -571,8 +582,8 @@ pub unsafe extern "C" fn parse_key(
         // security descriptor before `ob::open_by_name` runs `check_access`.
         // Fail closed on allocation failure rather than skipping the DACL.
         if !unsafe { crate::ob::security::set(body, &sd) } {
-            HIVE.lock().closed(key);
-            // SAFETY: releasing our only reference to the freshly created body.
+            // SAFETY: releasing our only reference to `body` triggers `KEY_TYPE`'s
+            // delete procedure (`closed`), which calls `HIVE.lock().closed(key)`.
             unsafe { object::dereference(body) };
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -624,6 +635,9 @@ pub fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTATUS> 
     }
     let set = (!values.is_empty()).then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
     drop(hive);
+    if new || !values.is_empty() {
+        hive::mark_dirty(key);
+    }
     for met in [made, set].into_iter().flatten() {
         met.tell();
     }
@@ -685,6 +699,7 @@ pub fn boot_start() -> Result<Vec<(String, u32)>, &'static str> {
     Ok(services)
 }
 
+#[cfg(feature = "selftest")]
 /// How many handles are open to the key at `path` (from the
 /// registry's root), a query table at work counting as one; `None` if
 /// there is no such key. For the tests.
@@ -789,10 +804,12 @@ pub fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
         hive.set_last_write(parent, now)?;
         Ok(parent)
     });
-    let met = deleted
-        .ok()
-        .map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
+    let dirty_parent = deleted.ok();
+    let met = dirty_parent.map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
     drop(hive);
+    if let Some(parent) = dirty_parent {
+        hive::mark_dirty(parent);
+    }
     if let Some(met) = met {
         met.tell();
     }
@@ -807,17 +824,18 @@ pub fn delete_value(path: &str, name: &str) {
     let name = wide(name);
     let now = now();
     let mut hive = HIVE.lock();
-    let met = hive
+    let changed_key = hive
         .root()
         .and_then(|root| hive.open(root, &path))
         .ok()
         .and_then(|key| {
             hive.delete_value(key, &name).ok()?;
             let _ = hive.set_last_write(key, now);
-            Some(notify::changed(&hive, key, CHANGE_LAST_SET))
+            Some((key, notify::changed(&hive, key, CHANGE_LAST_SET)))
         });
     drop(hive);
-    if let Some(met) = met {
+    if let Some((key, met)) = changed_key {
+        hive::mark_dirty(key);
         met.tell();
     }
 }
@@ -1689,64 +1707,72 @@ pub unsafe extern "C" fn NtQueryMultipleValueKey(
     STATUS_SUCCESS
 }
 
-// ---- tests --------------------------------------------------------------
-
-/// A hive file that needs its log, or whose base block is damaged, or
-/// that is cut short, is refused whole; `file`, the hive the loader
-/// read, is accepted as it is.
-pub fn refused_test(file: &[u8]) -> Result<(), &'static str> {
-    let mut copy = Vec::new();
-    copy.try_reserve_exact(file.len())
-        .map_err(|_| "no memory")?;
-    copy.extend_from_slice(file);
-    let verdict = |file: &[u8]| build(&mut Hive::new(), Some(file), &[]).map(|_| ());
-    if verdict(&copy).is_err() {
-        return Err("the hive the kernel booted with was refused the second time");
-    }
-    // The second sequence number: a write that was begun and not ended.
-    // The base block's checksum covers it.
-    let sum = |copy: &mut [u8]| {
-        let sum = nk_cm::regf::checksum(&copy[..nk_cm::regf::BASE_BLOCK]);
-        copy[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
-    };
-    copy[8] ^= 1;
-    sum(&mut copy);
-    if verdict(&copy) != Err(refusal(ImportError::File(RegfError::Dirty))) {
-        return Err("a hive that was not written out completely was not refused as such");
-    }
-    copy[8] ^= 1;
-    sum(&mut copy);
-    // A byte of the base block the checksum covers.
-    copy[0x30] ^= 0x40;
-    if verdict(&copy) != Err(refusal(ImportError::File(RegfError::Corrupt))) {
-        return Err("a hive with a damaged base block was not refused as such");
-    }
-    copy[0x30] ^= 0x40;
-    if verdict(&copy[..copy.len() - 4096]) != Err(refusal(ImportError::File(RegfError::BadLength)))
-    {
-        return Err("a hive cut short was not refused");
-    }
-    Ok(())
-}
-
-/// An overlay with a line that cannot be read is refused whole, and an
-/// overlay is carried out before the control set is chosen: one that
-/// sets `Select\Current` decides what `CurrentControlSet` leads to.
-pub fn overlay_test() -> Result<(), &'static str> {
-    if overlay(b"key Select\nvalue Current dword\n").is_ok() {
-        return Err("an overlay with a value that has no data was not refused");
-    }
-    let laid = overlay(b"key Select\nvalue Current dword 2\nkey ControlSet002\\NkOverlay\n")?;
-    let mut hive = Hive::new();
-    let root = build(&mut hive, None, &laid)?;
-    let path = wide("Machine\\System\\CurrentControlSet\\NkOverlay");
-    match hive.open(root, &path) {
-        Ok(_) => Ok(()),
-        Err(_) => Err("an overlay's control set is not the current one"),
-    }
-}
-
 pub use crate::svc::zw::{
     ZwCreateKey, ZwDeleteKey, ZwDeleteValueKey, ZwEnumerateKey, ZwEnumerateValueKey, ZwOpenKey,
     ZwQueryKey, ZwQueryValueKey, ZwSetValueKey,
 };
+
+// ---- tests --------------------------------------------------------------
+
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
+
+    /// A hive file that needs its log, or whose base block is damaged, or
+    /// that is cut short, is refused whole; `file`, the hive the loader
+    /// read, is accepted as it is.
+    pub fn refused_test(file: &[u8]) -> Result<(), &'static str> {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(file.len())
+            .map_err(|_| "no memory")?;
+        copy.extend_from_slice(file);
+        let verdict = |file: &[u8]| build(&mut Hive::new(), Some(file), &[]).map(|_| ());
+        if verdict(&copy).is_err() {
+            return Err("the hive the kernel booted with was refused the second time");
+        }
+        // The second sequence number: a write that was begun and not ended.
+        // The base block's checksum covers it.
+        let sum = |copy: &mut [u8]| {
+            let sum = nk_cm::regf::checksum(&copy[..nk_cm::regf::BASE_BLOCK]);
+            copy[0x1FC..0x200].copy_from_slice(&sum.to_le_bytes());
+        };
+        copy[8] ^= 1;
+        sum(&mut copy);
+        if verdict(&copy) != Err(refusal(ImportError::File(RegfError::Dirty))) {
+            return Err("a hive that was not written out completely was not refused as such");
+        }
+        copy[8] ^= 1;
+        sum(&mut copy);
+        // A byte of the base block the checksum covers.
+        copy[0x30] ^= 0x40;
+        if verdict(&copy) != Err(refusal(ImportError::File(RegfError::Corrupt))) {
+            return Err("a hive with a damaged base block was not refused as such");
+        }
+        copy[0x30] ^= 0x40;
+        if verdict(&copy[..copy.len() - 4096])
+            != Err(refusal(ImportError::File(RegfError::BadLength)))
+        {
+            return Err("a hive cut short was not refused");
+        }
+        Ok(())
+    }
+
+    /// An overlay with a line that cannot be read is refused whole, and an
+    /// overlay is carried out before the control set is chosen: one that
+    /// sets `Select\Current` decides what `CurrentControlSet` leads to.
+    pub fn overlay_test() -> Result<(), &'static str> {
+        if overlay(b"key Select\nvalue Current dword\n").is_ok() {
+            return Err("an overlay with a value that has no data was not refused");
+        }
+        let laid = overlay(b"key Select\nvalue Current dword 2\nkey ControlSet002\\NkOverlay\n")?;
+        let mut hive = Hive::new();
+        let root = build(&mut hive, None, &laid)?;
+        let path = wide("Machine\\System\\CurrentControlSet\\NkOverlay");
+        match hive.open(root, &path) {
+            Ok(_) => Ok(()),
+            Err(_) => Err("an overlay's control set is not the current one"),
+        }
+    }
+}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

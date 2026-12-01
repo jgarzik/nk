@@ -26,6 +26,7 @@ use nk_ntabi::status::*;
 /// volume dismount.
 static MOUNT_COUNT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "selftest")]
 /// Number of successful non-RAW filesystem mounts since boot.
 pub fn mount_count() -> u64 {
     MOUNT_COUNT.load(Ordering::Acquire)
@@ -231,6 +232,25 @@ unsafe fn take_if_free(vpb: *mut VPB) -> (*mut DEVICE_OBJECT, bool) {
     }
 }
 
+/// Update `VPB_LOCKED` on `vpb` under `VPB_LOCK`.
+///
+/// # Safety
+/// `vpb` is null or a live `VPB`.
+pub unsafe fn set_vpb_locked(vpb: *mut VPB, locked: bool) {
+    if vpb.is_null() {
+        return;
+    }
+    let _lock = VPB_LOCK.lock();
+    // SAFETY: per the contract; serialized by `VPB_LOCK`.
+    unsafe {
+        if locked {
+            (*vpb).Flags |= VPB_LOCKED;
+        } else {
+            (*vpb).Flags &= !VPB_LOCKED;
+        }
+    }
+}
+
 /// Dismount a RAW volume by replacing its storage device's `VPB` with a fresh
 /// unmounted block so subsequent opens re-run the filesystem mount walk while
 /// existing handles on the dismounted `vpb` remain valid until closed. When
@@ -322,8 +342,10 @@ pub unsafe extern "C" fn IoVerifyVolume(
             if fs_dev.is_null() {
                 return (STATUS_SUCCESS, true);
             }
-            let target = iodev::top(fs_dev);
-            object::reference(target.cast());
+            let target = iodev::IoGetAttachedDeviceReference(fs_dev);
+            if target.is_null() {
+                return (STATUS_SUCCESS, true);
+            }
             let mut event = core::mem::zeroed::<KEVENT>();
             ke::wait::KeInitializeEvent(&raw mut event, 0, 0);
             let mut iosb = IO_STATUS_BLOCK {
@@ -335,7 +357,7 @@ pub unsafe extern "C" fn IoVerifyVolume(
                 object::dereference(target.cast());
                 return (STATUS_INSUFFICIENT_RESOURCES, false);
             }
-            (*request).Flags = IRP_MOUNT_COMPLETION | IRP_SYNCHRONOUS_PAGING_IO;
+            (*request).Flags = IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO;
             (*request).RequestorMode = KERNEL_MODE;
             (*request).UserEvent = &raw mut event;
             (*request).UserIosb = &raw mut iosb;
@@ -361,10 +383,28 @@ pub unsafe extern "C" fn IoVerifyVolume(
                 (*device).Flags &= !DO_VERIFY_VOLUME;
                 (st, false)
             } else if st == STATUS_WRONG_VOLUME {
-                let _lock = VPB_LOCK.lock();
-                let current_vpb = (*device).Vpb.cast::<VPB>();
-                if !current_vpb.is_null() {
-                    (*current_vpb).Flags &= !VPB_MOUNTED;
+                // Swap in a fresh unmounted VPB under `VPB_LOCK` so existing
+                // handles keep their old VPB while remount gets a clean VPB.
+                let fresh =
+                    crate::mm::pool::alloc_zeroed(size_of::<VPB>(), u32::from_le_bytes(*b"Vpb "))
+                        .cast::<VPB>();
+                let mut swapped = false;
+                {
+                    let _lock = VPB_LOCK.lock();
+                    let current_vpb = (*device).Vpb.cast::<VPB>();
+                    if !current_vpb.is_null() {
+                        (*current_vpb).Flags &= !VPB_MOUNTED;
+                        if !fresh.is_null() && current_vpb == vpb {
+                            (*fresh).Type = IO_TYPE_VPB;
+                            (*fresh).Size = size_of::<VPB>() as i16;
+                            (*fresh).RealDevice = device;
+                            (*device).Vpb = fresh.cast();
+                            swapped = true;
+                        }
+                    }
+                }
+                if !fresh.is_null() && !swapped {
+                    let _ = crate::mm::pool::free(fresh.cast());
                 }
                 (st, true)
             } else {

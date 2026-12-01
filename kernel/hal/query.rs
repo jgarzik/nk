@@ -116,6 +116,7 @@ pub unsafe extern "C" fn HalGetMemoryCachingRequirements(
     STATUS_UNSUCCESSFUL
 }
 
+#[cfg(feature = "selftest")]
 /// The queries answer for this machine: every processor has an
 /// identifier of its own and a processor there is not has none; a
 /// device vector's IRQL is the one its translation gave; a message to

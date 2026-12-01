@@ -24,7 +24,9 @@ use super::{query, registry};
 use crate::io::{self, device, service};
 use crate::ke::seh::{self, Guard, Unhandled};
 use crate::ke::{Rank, SpinLock, mutex, wait};
-use crate::ob::object::{self, ObRef};
+use crate::ob::object;
+#[cfg(feature = "selftest")]
+use crate::ob::object::ObRef;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -100,7 +102,7 @@ struct Requests {
 }
 
 static REQUESTS: SpinLock<Requests> = SpinLock::new(
-    Rank::DeviceTree,
+    Rank::PnpRequests,
     Requests {
         actions: Vec::new(),
         failed: Vec::new(),
@@ -111,8 +113,12 @@ static REQUESTS: SpinLock<Requests> = SpinLock::new(
 /// worker threads.
 const PRIORITY: u8 = 12;
 
-/// Make the engine's mutex and start its thread. Once, before anything
-/// else here is used.
+/// Synthetic claim holder for machine-wide reserved physical ranges (UEFI RAM,
+/// ECAM, APIC/IOAPIC/HPET/GIC MMIO) that never matches any real device PDO.
+const SYSTEM_CLAIMS_HOLDER: usize = usize::MAX;
+
+/// Make the engine's mutex, seed machine-wide RAM/MMIO resource reservations,
+/// and start the PnP engine thread. Once, before anything else here is used.
 pub fn init() -> Result<(), &'static str> {
     // SAFETY: the storage of the mutex and of the event, initialised
     // here before any use: a synchronisation event, not signalled.
@@ -120,7 +126,38 @@ pub fn init() -> Result<(), &'static str> {
         mutex::KeInitializeMutex(ENGINE.mutex.get().cast(), 0);
         wait::KeInitializeEvent(ENGINE.wake.get().cast(), 1, 0);
     }
+    seed_system_claims();
     crate::ke::thread::create(thread, 0, PRIORITY, crate::ke::thread::ANYWHERE).map(|_| ())
+}
+
+/// Seed `ENGINE.claims` with UEFI RAM (hard-claimed) and platform firmware/ECAM/
+/// interrupt-controller MMIO (kept reservations) so PnP BAR relocation never
+/// overlaps host memory or fixed platform hardware.
+fn seed_system_claims() {
+    let reserved = crate::hal::platform::reserved_physical_ranges();
+    let to_ranges = |src: Vec<(u64, u64)>| -> Vec<assign::Range> {
+        src.into_iter()
+            .filter_map(|(start, len)| {
+                let end = start.checked_add(len.checked_sub(1)?)?;
+                Some(assign::Range {
+                    space: assign::Space::Memory,
+                    start,
+                    end,
+                    shared: false,
+                })
+            })
+            .collect()
+    };
+    let ram_ranges = to_ranges(reserved.ram);
+    let mmio_ranges = to_ranges(reserved.mmio);
+    with_claims(|claims| {
+        if !ram_ranges.is_empty() {
+            let _ = claims.claim(SYSTEM_CLAIMS_HOLDER, &ram_ranges);
+        }
+        if !mmio_ranges.is_empty() {
+            let _ = claims.keep(SYSTEM_CLAIMS_HOLDER, &mmio_ranges);
+        }
+    });
 }
 
 /// The engine's thread: whenever a request has been queued, do
@@ -651,7 +688,11 @@ fn add_drivers(pdo: usize) -> bool {
                 return true;
             }
             None => match service::image(&name) {
-                Ok(file) if crate::ldr::boot_file(&file).is_some() => {
+                Ok(file)
+                    if crate::ldr::boot_file(&file).is_some()
+                        || (BOOT_DRIVERS_LOADED.load(Ordering::Acquire)
+                            && crate::ldr::read_driver_image_bytes(&file).is_some()) =>
+                {
                     if !BOOT_DRIVERS_LOADED.load(Ordering::Acquire) {
                         // Its turn among the boot-start drivers has
                         // not come: the device waits.
@@ -850,19 +891,27 @@ fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
         nk_pnp::prt::apply_routed_gsi(&mut boot, irq.gsi);
     }
     // Its ancestors do not stand in its way, nor what was kept for it.
-    // When the immediate parent is a PCI-to-PCI bridge (`PCI\...`), constrain
-    // child Memory/Port/BusNumber allocations to lie inside the parent bridge's
+    // When the immediate parent is a PCIe/PCI root bridge (`ACPI\PNP0A08` /
+    // `ACPI\PNP0A03`) or a PCI-to-PCI bridge (`PCI\...`), constrain child
+    // Memory/Port/BusNumber allocations to lie inside the parent bridge's
     // assigned forwarding windows.
     let pdo = found.pdo;
     let exempt = |holder: usize| node::is_at_or_above(holder, pdo);
     let is_pci_bridge_parent = found.parent != 0
         && node::get(found.parent).is_some_and(|p| {
-            p.instance
+            let is_pci_svc = p
+                .service
+                .as_deref()
+                .is_some_and(|svc| svc.eq_ignore_ascii_case("pci"));
+            let is_pci_node = p
+                .instance
                 .get(..4)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PCI\\"))
-                && p.service
-                    .as_deref()
-                    .is_some_and(|svc| svc.eq_ignore_ascii_case("pci"))
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PCI\\"));
+            let is_root_bridge = p.instance.get(..12).is_some_and(|prefix| {
+                prefix.eq_ignore_ascii_case("ACPI\\PNP0A08")
+                    || prefix.eq_ignore_ascii_case("ACPI\\PNP0A03")
+            });
+            is_pci_svc && (is_pci_node || is_root_bridge)
         });
     let assignment = with_claims(|claims| {
         let parent_windows = if is_pci_bridge_parent {
@@ -1373,6 +1422,9 @@ fn surprise_remove_subtree(pdo: usize) {
     let already_pending = found.state == State::RemovePending;
     let device = pdo as *mut DEVICE_OBJECT;
     if !already_pending {
+        // SAFETY: `device` is a live PDO in the PnP tree; block new opens and
+        // attaches immediately upon surprise removal.
+        unsafe { device::mark_remove_pending(device) };
         super::interface::device_stopped(pdo, true);
         super::depend::forget(pdo);
     }
@@ -1380,6 +1432,11 @@ fn surprise_remove_subtree(pdo: usize) {
         // SAFETY: the tree's device; the engine's mutex is held, at
         // `PASSIVE_LEVEL`.
         unsafe { query::pnp(device, IRP_MN_SURPRISE_REMOVAL, [0; 4]) };
+        // Release assigned BARs, ports, and interrupt vectors immediately after
+        // the stack handles `IRP_MN_SURPRISE_REMOVAL` (matching Windows
+        // `IopReleaseDeviceResources`) so a re-plugged device can reclaim them
+        // even while old file handles defer `IRP_MN_REMOVE_DEVICE`.
+        take_back(pdo);
     }
     node::with(pdo, |node| node.state = State::SurpriseRemoved);
     if !already_pending {
@@ -1479,6 +1536,7 @@ pub fn remove_now(pdo: usize, surprise: bool) {
     serialised(|| remove(pdo, surprise));
 }
 
+#[cfg(feature = "selftest")]
 /// Remove a reported device and delete its PDO once removal completes
 /// (immediately when no descendant is deferred, or from
 /// `finish_remove_subtree` once deferred children finish draining).
@@ -1497,6 +1555,7 @@ pub unsafe fn remove_reported_now(pdo: *mut DEVICE_OBJECT) {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// The last device a driver's `AddDevice` attached on the way up from
 /// `pdo`: the top of its stack.
 ///

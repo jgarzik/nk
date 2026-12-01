@@ -614,3 +614,22 @@ fn subpage_section_alignment_unions_overlapping_page_flags() {
         Some(SCN_MEM_READ | SCN_MEM_WRITE | SCN_MEM_EXECUTE)
     );
 }
+
+#[test]
+fn security_cookie_rva_rejects_near_max_va_without_overflow() {
+    let mut file = Builder::new().build();
+    let pe_off = u32_at(&file, 0x3C).unwrap() as usize;
+    let opt = pe_off + 24;
+    // Point DIR_LOAD_CONFIG (index 10) at RVA 0x1000 inside `.text`.
+    let lc_dir = opt + 112 + 8 * DIR_LOAD_CONFIG;
+    file[lc_dir..lc_dir + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+    file[lc_dir + 4..lc_dir + 8].copy_from_slice(&0x80u32.to_le_bytes());
+    let pe = Pe::parse(&file).unwrap();
+    let h = pe.headers();
+    let mut image = vec![0u8; h.size_of_image as usize];
+    // Write a load config struct at 0x1000 with Size = 0x80 and SecurityCookie = u64::MAX - 2.
+    image[0x1000..0x1004].copy_from_slice(&0x80u32.to_le_bytes());
+    image[0x1000 + LOAD_CONFIG_COOKIE..0x1000 + LOAD_CONFIG_COOKIE + 8]
+        .copy_from_slice(&(u64::MAX - 2).to_le_bytes());
+    assert_eq!(security_cookie_rva(&image, &h, 0), None);
+}

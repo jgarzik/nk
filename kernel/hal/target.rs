@@ -89,6 +89,7 @@ pub unsafe extern "C" fn HalGetInterruptTargetInformation(
     status
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests.
 pub fn test() -> Result<(), &'static str> {
     let mut information = INTERRUPT_TARGET_INFORMATION {

@@ -227,9 +227,15 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
         }
     }
     // For user-mode callers, stage into a kernel copy so no internal helper
-    // ever dereferences a user pointer directly.
+    // ever dereferences a user pointer directly. Cap staging length so an
+    // unprivileged caller cannot request a multi-gigabyte non-paged pool
+    // allocation.
+    const MAX_USER_SYSINFO_LEN: u32 = 16 * 1024 * 1024;
     let mut staged = Vec::new();
     let target = if crate::svc::capture::is_user(mode) && length > 0 {
+        if length > MAX_USER_SYSINFO_LEN {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         if staged.try_reserve_exact(length as usize).is_err() {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -315,16 +321,13 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
         // `SystemProcessorBrandString` (105): NUL-terminated ASCII processor
         // brand string queried by `acpi.sys` once `CentralProcessor\0` exists.
         105 => {
-            #[cfg(target_arch = "x86_64")]
-            const BRAND: &[u8] = b"QEMU Virtual CPU\0";
-            #[cfg(target_arch = "aarch64")]
-            const BRAND: &[u8] = b"ARMv8 Virtual CPU\0";
-            let needed = BRAND.len() as u32;
+            let brand = crate::arch::PROCESSOR_BRAND;
+            let needed = brand.len() as u32;
             if length < needed {
                 (STATUS_INFO_LENGTH_MISMATCH, needed)
             } else {
-                // SAFETY: `buffer` has at least `BRAND.len()` writable bytes.
-                unsafe { core::ptr::copy_nonoverlapping(BRAND.as_ptr(), buffer, BRAND.len()) };
+                // SAFETY: `buffer` has at least `brand.len()` writable bytes.
+                unsafe { core::ptr::copy_nonoverlapping(brand.as_ptr(), buffer, brand.len()) };
                 (STATUS_SUCCESS, needed)
             }
         }
@@ -400,11 +403,13 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             Some(answer) => answer,
             None => return STATUS_INSUFFICIENT_RESOURCES,
         },
-        // `SystemProcessorInformation` (1) & `SystemEmulationProcessorInformation` (63): 12 bytes (AMD64 = 9).
+        // `SystemProcessorInformation` (1) & `SystemEmulationProcessorInformation` (63): 12 bytes.
         1 | 63 => fixed(Fixed::Exactly(12), &|| {
             // SAFETY: per the contract; length is 12 bytes.
             unsafe {
-                buffer.cast::<u16>().write_unaligned(9); // PROCESSOR_ARCHITECTURE_AMD64
+                buffer
+                    .cast::<u16>()
+                    .write_unaligned(crate::arch::PROCESSOR_ARCHITECTURE);
                 buffer.add(2).cast::<u16>().write_unaligned(6); // ProcessorLevel
                 buffer.add(4).cast::<u16>().write_unaligned(0); // ProcessorRevision
                 buffer
@@ -507,8 +512,64 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             // SAFETY: per the contract; length is 4 bytes.
             unsafe { buffer.write_bytes(0, 4) };
         }),
-        // `SystemPageFileInformation` (18): no paging files active.
-        18 => (STATUS_SUCCESS, 0),
+        // `SystemPageFileInformation` (18): linked list of active paging files.
+        SYSTEM_PAGEFILE_INFORMATION_CLASS => {
+            let files = crate::mm::pagefile::query_info();
+            if files.is_empty() {
+                (STATUS_SUCCESS, 0)
+            } else {
+                let hdr_size = size_of::<SYSTEM_PAGEFILE_INFORMATION>();
+                let mut total_needed = 0usize;
+                for pf in &files {
+                    let name_max_bytes = (pf.name.len() + 1).saturating_mul(2);
+                    let entry_size = (hdr_size + name_max_bytes).next_multiple_of(8);
+                    total_needed = total_needed.saturating_add(entry_size);
+                }
+                let Ok(needed_u32) = u32::try_from(total_needed) else {
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                };
+                if length < needed_u32 {
+                    (STATUS_INFO_LENGTH_MISMATCH, needed_u32)
+                } else {
+                    // SAFETY: `buffer` has at least `total_needed` writable bytes
+                    // (staged kernel buffer for `UserMode`, caller buffer for `KernelMode`).
+                    unsafe {
+                        buffer.write_bytes(0, total_needed);
+                        let mut offset = 0usize;
+                        for (idx, pf) in files.iter().enumerate() {
+                            let name_bytes = pf.name.len().saturating_mul(2);
+                            let name_max_bytes = name_bytes.saturating_add(2);
+                            let entry_size = (hdr_size + name_max_bytes).next_multiple_of(8);
+                            let next_off = if idx + 1 < files.len() {
+                                entry_size as u32
+                            } else {
+                                0
+                            };
+                            let entry = buffer.add(offset).cast::<SYSTEM_PAGEFILE_INFORMATION>();
+                            (&raw mut (*entry).NextEntryOffset).write_unaligned(next_off);
+                            (&raw mut (*entry).TotalSize).write_unaligned(pf.total_pages);
+                            (&raw mut (*entry).TotalInUse).write_unaligned(pf.used_pages);
+                            (&raw mut (*entry).PeakUsage).write_unaligned(pf.peak_used_pages);
+                            let dst_name_local = buffer.add(offset + hdr_size).cast::<u16>();
+                            if !pf.name.is_empty() {
+                                dst_name_local
+                                    .copy_from_nonoverlapping(pf.name.as_ptr(), pf.name.len());
+                            }
+                            dst_name_local.add(pf.name.len()).write_unaligned(0);
+                            let caller_name_ptr =
+                                buffer_orig.wrapping_add(offset + hdr_size).cast::<u16>();
+                            (&raw mut (*entry).PageFileName).write_unaligned(UNICODE_STRING {
+                                Length: name_bytes.min(usize::from(u16::MAX)) as u16,
+                                MaximumLength: name_max_bytes.min(usize::from(u16::MAX)) as u16,
+                                Buffer: caller_name_ptr,
+                            });
+                            offset += entry_size;
+                        }
+                    }
+                    (STATUS_SUCCESS, needed_u32)
+                }
+            }
+        }
         // `SystemMemoryListInformation` (80): 176-byte page-list counts.
         80 => fixed(Fixed::Exactly(176), &|| {
             let free = crate::mm::free_frame_count();
@@ -880,6 +941,7 @@ pub extern "C" fn MmIsAddressValid(virtual_address: *const c_void) -> u8 {
     u8::from(canonical && crate::mm::map::physical(address).is_some())
 }
 
+#[cfg(feature = "selftest")]
 /// The answers of a system with no driver verifier, started by
 /// firmware; and which addresses are valid.
 pub fn answers_test() -> Result<(), &'static str> {

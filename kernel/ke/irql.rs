@@ -65,6 +65,7 @@ pub fn expect_passive(what: &str) {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// Raising and lowering move the level and report where it was; taking
 /// locks moves it too, nests in rank order, and leaves nothing held.
 pub fn self_test() -> Result<(), &'static str> {

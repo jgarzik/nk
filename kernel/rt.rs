@@ -11,6 +11,7 @@
 
 use crate::mm::pool;
 use core::alloc::{GlobalAlloc, Layout};
+#[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 const TAG: u32 = u32::from_le_bytes(*b"NkRs");
@@ -18,8 +19,11 @@ const TAG: u32 = u32::from_le_bytes(*b"NkRs");
 /// The thread whose allocations are watched, or null; how many it has
 /// asked for since the watch began; and the number of the one to
 /// refuse, 0 for none.
+#[cfg(feature = "selftest")]
 static WATCHED: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+#[cfg(feature = "selftest")]
 static MADE: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "selftest")]
 static REFUSED: AtomicU32 = AtomicU32::new(0);
 
 /// Watch the calling thread's allocations from the kernel's own heap
@@ -27,6 +31,7 @@ static REFUSED: AtomicU32 = AtomicU32::new(0);
 /// counting from 1 (0 refuses none). What a DPC routine allocates on
 /// top of the thread counts as the thread's. One watch at a time: the
 /// tests run one after another.
+#[cfg(feature = "selftest")]
 pub fn watch(refuse: u32) {
     MADE.store(0, Ordering::Relaxed);
     REFUSED.store(refuse, Ordering::Relaxed);
@@ -35,18 +40,26 @@ pub fn watch(refuse: u32) {
 
 /// End the watch. Returns the allocations the thread asked for
 /// meanwhile, the refused one included.
+#[cfg(feature = "selftest")]
 pub fn unwatch() -> u32 {
     WATCHED.store(core::ptr::null_mut(), Ordering::Release);
     MADE.load(Ordering::Relaxed)
 }
 
 /// Whether this allocation is the one a watch says to refuse.
+#[cfg(feature = "selftest")]
 fn refused() -> bool {
     let watched = WATCHED.load(Ordering::Acquire);
     if watched.is_null() || watched != crate::ke::pcr::current_thread() {
         return false;
     }
     MADE.fetch_add(1, Ordering::Relaxed) + 1 == REFUSED.load(Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "selftest"))]
+#[inline]
+fn refused() -> bool {
+    false
 }
 
 struct PoolAllocator;

@@ -702,6 +702,7 @@ pub extern "C" fn FsRtlSendModernAppTermination(
 /// Registered MUP callback table (`FsRtlRegisterMupCalls`, `mup.sys`).
 static MUP_CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(feature = "selftest")]
 /// Returns whether `mup.sys` has registered its UNC callback table.
 pub fn mup_calls_registered() -> bool {
     MUP_CALLS.load(core::sync::atomic::Ordering::Acquire) != 0

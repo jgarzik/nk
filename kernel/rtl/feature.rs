@@ -92,6 +92,7 @@ pub extern "C" fn RtlNotifyFeatureUsage(_report: *const c_void) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
+#[cfg(feature = "selftest")]
 /// For the self-tests.
 pub fn test() -> Result<(), &'static str> {
     let mut stamp = 7u64;

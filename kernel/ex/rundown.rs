@@ -421,18 +421,39 @@ pub unsafe extern "C" fn ExWaitForRundownProtectionReleaseCacheAware(
 ) {
     let mut storage = MaybeUninit::uninit();
     let mine = self::block(&mut storage);
-    // Each word in turn is closed and its holders taken over. A hold
-    // given back meanwhile counts the block down below nothing, and the
-    // sum added at the end makes that good.
+    // Each word in turn is closed via CAS (so a second concurrent waiter never
+    // clobbers the first waiter's stack block pointer). A hold released on a
+    // closed word counts `mine.count` down below zero; adding the signed sum
+    // `holders` at the end brings it to the exact remaining count.
     let mut holders = 0isize;
-    // SAFETY: per the contract; the block is this frame's.
+    let mut claimed_any = false;
+    // SAFETY: per the contract; `mine` stays pinned on this frame until every
+    // holder has released and every word is overwritten with `rundown::ACTIVE`.
     unsafe {
-        for index in 0..(&raw const (*block).Number).read() {
-            let old =
-                word_at(block, index).swap(rundown::waited_for(mine.addr()), Ordering::AcqRel);
-            if old & rundown::ACTIVE == 0 {
-                holders += rundown::holders(old);
+        let count = (&raw const (*block).Number).read();
+        let wait_val = rundown::waited_for(mine.addr());
+        for index in 0..count {
+            let slot = word_at(block, index);
+            let mut old = slot.load(Ordering::Acquire);
+            loop {
+                if old & rundown::ACTIVE != 0 {
+                    // Already running down by another thread; do not clobber
+                    // its waiter block pointer.
+                    break;
+                }
+                match slot.compare_exchange_weak(old, wait_val, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => {
+                        claimed_any = true;
+                        holders = holders.wrapping_add(rundown::holders(old));
+                        break;
+                    }
+                    Err(now) => old = now,
+                }
             }
+        }
+        if !claimed_any {
+            return;
         }
         if holders != 0 {
             let before = (*mine).count.fetch_add(holders as usize, Ordering::AcqRel);
@@ -440,16 +461,30 @@ pub unsafe extern "C" fn ExWaitForRundownProtectionReleaseCacheAware(
                 sleep(mine);
             }
         }
+        // Clear the stack block pointer from every per-CPU word before `storage`
+        // is destroyed so no subsequent call can dereference our stack frame.
+        for index in 0..count {
+            let _ = word_at(block, index).compare_exchange(
+                wait_val,
+                rundown::ACTIVE,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
     }
 }
 
+#[cfg(feature = "selftest")]
 /// The reference the test's two threads share.
 static SHARED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "selftest")]
 /// The cache-aware block they share.
 static SHARED_BLOCK: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "selftest")]
 /// How many waits for run-down have returned.
 static RUN_DOWN: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "selftest")]
 fn waiter(cache_aware: usize) {
     // SAFETY: the static reference, or the block the test allocated and
     // keeps until this thread has ended.
@@ -465,6 +500,7 @@ fn waiter(cache_aware: usize) {
     RUN_DOWN.fetch_add(1, Ordering::AcqRel);
 }
 
+#[cfg(feature = "selftest")]
 /// Start a thread that runs the shared object down, and wait until it
 /// has closed the door: `closed` says so.
 fn run_down(cache_aware: bool, closed: impl Fn() -> bool) -> Result<(), &'static str> {
@@ -481,6 +517,7 @@ fn run_down(cache_aware: bool, closed: impl Fn() -> bool) -> Result<(), &'static
     Ok(())
 }
 
+#[cfg(feature = "selftest")]
 /// Holders are counted, nobody gets in once run-down has begun, and the
 /// thread that runs an object down sleeps until the last holder lets
 /// go; for the plain kind and the cache-aware one, allocated and in a

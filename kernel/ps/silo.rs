@@ -106,7 +106,9 @@ pub extern "C" fn PsGetCurrentSilo() -> *mut c_void {
     if silo.addr() != THREAD_NOT_ATTACHED {
         return silo;
     }
-    of_process("PsGetCurrentSilo", process_layout::JOB)
+    // NK implements regular job objects (`EPROCESS.Job`), not container silos;
+    // processes in a regular job belong to the host silo (null).
+    core::ptr::null_mut()
 }
 
 /// [`PsGetCurrentServerSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentserversilo):
@@ -154,10 +156,14 @@ pub extern "C" fn PsGetJobSilo(job: *mut c_void, _silo: *mut *mut c_void) -> NTS
     ))
 }
 
-/// `PsGetJobSessionId`: session ID of a job object (0 on NK's single-session
-/// kernel, `u32::MAX` for null).
-pub extern "C" fn PsGetJobSessionId(job: *mut c_void) -> u32 {
-    if job.is_null() { u32::MAX } else { 0 }
+/// `PsGetJobSessionId`: return the session ID associated with `job`
+/// (`u32::MAX` for null).
+///
+/// # Safety
+/// `job` is null or a live `Job` (`EJOB`).
+pub unsafe extern "C" fn PsGetJobSessionId(job: *mut c_void) -> u32 {
+    // SAFETY: per the contract.
+    unsafe { super::job::PsGetJobSessionId(job) }
 }
 
 /// `PsGetJobServerSilo`: the server silo a job belongs to (always null = host
@@ -769,470 +775,6 @@ pub unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
     debug_assert!(freed.is_ok());
 }
 
-// ---- tests --------------------------------------------------------------
-
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-
-/// What the tests' callbacks saw: calls of each kind, the context the
-/// last cleanup was for, and whether a callback ran as it should.
-static CREATED: AtomicU32 = AtomicU32::new(0);
-static TERMINATED: AtomicU32 = AtomicU32::new(0);
-static CLEANED: AtomicU32 = AtomicU32::new(0);
-static LAST_CLEANED: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-static WRONG: AtomicU32 = AtomicU32::new(0);
-/// The thread that starts and ends the monitor under test, and the
-/// status its create callback is to return.
-static STARTER: AtomicPtr<thread::Thread> = AtomicPtr::new(core::ptr::null_mut());
-static CREATE_STATUS: AtomicU32 = AtomicU32::new(0);
-
-/// A callback for the host silo runs on the thread that started or
-/// ended the monitor, at `PASSIVE_LEVEL`, with kernel APCs off.
-fn seen(silo: *mut c_void) {
-    let starter = STARTER.load(Ordering::Acquire);
-    if !silo.is_null()
-        || crate::ke::irql::current() != crate::ke::irql::PASSIVE_LEVEL
-        || (!starter.is_null() && thread::current() != starter)
-        || mutex::KeAreApcsDisabled() == 0
-        || PsGetCurrentSilo() != silo
-    {
-        WRONG.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-extern "C" fn on_create(silo: *mut c_void) -> NTSTATUS {
-    seen(silo);
-    CREATED.fetch_add(1, Ordering::AcqRel);
-    CREATE_STATUS.load(Ordering::Acquire) as NTSTATUS
-}
-
-extern "C" fn on_terminate(silo: *mut c_void) {
-    seen(silo);
-    TERMINATED.fetch_add(1, Ordering::AcqRel);
-}
-
-extern "C" fn on_cleanup(context: *mut c_void) {
-    LAST_CLEANED.store(context, Ordering::Release);
-    CLEANED.fetch_add(1, Ordering::AcqRel);
-}
-
-fn counts() -> [u32; 3] {
-    [
-        CREATED.load(Ordering::Acquire),
-        TERMINATED.load(Ordering::Acquire),
-        CLEANED.load(Ordering::Acquire),
-    ]
-}
-
-/// A context as a driver makes one; the status and the context.
-fn new_context(silo: *mut c_void, pool_type: u32, cleanup: bool) -> (NTSTATUS, *mut c_void) {
-    let mut context = core::ptr::dangling_mut::<c_void>();
-    let routine = if cleanup {
-        on_cleanup as *mut c_void
-    } else {
-        core::ptr::null_mut()
-    };
-    // SAFETY: the result is a local; the routine takes a context.
-    let status = unsafe { PsCreateSiloContext(silo, 64, pool_type, routine, &raw mut context) };
-    (status, context)
-}
-
-fn permanent(slot: u32) -> (NTSTATUS, *mut c_void) {
-    let mut found = core::ptr::dangling_mut::<c_void>();
-    // SAFETY: the result is a local.
-    let status = unsafe { PsGetPermanentSiloContext(core::ptr::null_mut(), slot, &raw mut found) };
-    (status, found)
-}
-
-/// What the silo routines say where there is no container: one silo,
-/// the host, spelled null; threads attach to it and detach; contexts
-/// are objects that are cleaned up with their last reference; slots
-/// are handed out and taken back. Returns the calls made.
-pub fn self_test() -> Result<u32, &'static str> {
-    static PEER_STARTED_WITH: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-    fn peer(_: usize) {
-        let previous = PsAttachSiloToCurrentThread(core::ptr::null_mut());
-        PEER_STARTED_WITH.store(previous, Ordering::Release);
-        PsDetachSiloFromCurrentThread(previous);
-    }
-    let host = core::ptr::null_mut::<c_void>();
-    let mark = core::ptr::without_provenance_mut::<c_void>(THREAD_NOT_ATTACHED);
-    if !PsGetCurrentSilo().is_null() || !PsGetCurrentServerSilo().is_null() {
-        return Err("a system thread is not in the host silo, in no server silo");
-    }
-    if PsIsHostSilo(host) != 1 || PsIsHostSilo(core::ptr::dangling_mut()) != 0 {
-        return Err("the host silo is not the null one");
-    }
-    let mut silo = core::ptr::dangling_mut::<c_void>();
-    if PsGetJobSilo(host, &raw mut silo) != STATUS_INVALID_PARAMETER
-        || silo != core::ptr::dangling_mut()
-    {
-        return Err("no job was taken for a job, or the caller's pointer was written");
-    }
-
-    // Attaching: what comes back is what to put back.
-    let previous = PsAttachSiloToCurrentThread(host);
-    let attached_to = (PsGetCurrentSilo(), PsGetCurrentServerSilo());
-    let inner = PsAttachSiloToCurrentThread(host);
-    PsDetachSiloFromCurrentThread(inner);
-    PsDetachSiloFromCurrentThread(previous);
-    let again = PsAttachSiloToCurrentThread(host);
-    PsDetachSiloFromCurrentThread(again);
-    if previous != mark || again != mark || !inner.is_null() {
-        return Err("attaching did not return what the thread was attached to before");
-    }
-    if attached_to != (host, host) || !PsGetCurrentSilo().is_null() {
-        return Err("a thread attached to the host silo is not in the host silo");
-    }
-    // Every thread starts attached to nothing.
-    PEER_STARTED_WITH.store(host, Ordering::Release);
-    let other = thread::create_referenced(peer, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
-    // SAFETY: a thread this test holds a reference to, which it gives
-    // up here; the wait is for that thread's end.
-    unsafe {
-        wait::wait(Some(other.cast()), None);
-        object::dereference(other.cast());
-    }
-    if PEER_STARTED_WITH.load(Ordering::Acquire) != mark {
-        return Err("a new thread does not start attached to no silo");
-    }
-
-    // Contexts.
-    let before = counts();
-    let (status, untouched) = new_context(host, 0, true);
-    if status != STATUS_INVALID_PARAMETER || untouched != core::ptr::dangling_mut() {
-        return Err("a context was made from a pool it is not made from");
-    }
-    for (pool_type, ty) in [
-        (
-            NON_PAGED_POOL_NX,
-            &raw const object::SILO_CONTEXT_NONPAGED_TYPE,
-        ),
-        (PAGED_POOL, &raw const object::SILO_CONTEXT_PAGED_TYPE),
-    ] {
-        let cleaned = CLEANED.load(Ordering::Acquire);
-        let (status, context) = new_context(host, pool_type, true);
-        if status != STATUS_SUCCESS {
-            return Err("no memory for a silo context");
-        }
-        // SAFETY: a context this test holds the references to: its 64
-        // bytes are zero and its own; a second reference keeps it past
-        // the first release.
-        unsafe {
-            let body = context.cast::<[u8; 64]>();
-            let zeroed = body.read() == [0; 64];
-            body.write([0x5A; 64]);
-            let its_type = core::ptr::eq(object::type_of(context.cast()), ty);
-            object::ObfReferenceObject(context);
-            PsDereferenceSiloContext(context);
-            let kept = CLEANED.load(Ordering::Acquire) == cleaned;
-            PsDereferenceSiloContext(context);
-            if !zeroed || !its_type {
-                return Err("a silo context is not a zeroed object of its pool's type");
-            }
-            if !kept {
-                return Err("a silo context was cleaned up while it was referenced");
-            }
-        }
-        if CLEANED.load(Ordering::Acquire) != cleaned + 1
-            || LAST_CLEANED.load(Ordering::Acquire) != context
-        {
-            return Err("a silo context was not cleaned up once, by its routine, with itself");
-        }
-    }
-    // One made without a routine just goes.
-    let (status, context) = new_context(host, PAGED_POOL, false);
-    if status != STATUS_SUCCESS {
-        return Err("no memory for a silo context");
-    }
-    // SAFETY: the creating reference.
-    unsafe { PsDereferenceSiloContext(context) };
-    if counts() != [before[0], before[1], before[2] + 2] {
-        return Err("a callback ran that should not have");
-    }
-
-    // Slots.
-    let (mut first, mut second) = (u32::MAX, u32::MAX);
-    // SAFETY: the results are locals.
-    let allocated = unsafe {
-        [
-            PsAllocSiloContextSlot(0, &raw mut first),
-            PsAllocSiloContextSlot(0, &raw mut second),
-        ]
-    };
-    if allocated != [STATUS_SUCCESS; 2] || first == second || !Slots::exists(first) {
-        return Err("two slots could not be allocated");
-    }
-    let looked = [permanent(first), permanent(0xFFFF)];
-    let freed = [
-        PsFreeSiloContextSlot(second),
-        PsFreeSiloContextSlot(first),
-        PsFreeSiloContextSlot(first),
-        PsFreeSiloContextSlot(0xFFFF),
-    ];
-    if looked != [(STATUS_NOT_FOUND, host), (STATUS_INVALID_PARAMETER, host)] {
-        return Err("an empty slot, or a slot there is not, was not reported as such");
-    }
-    let invalid = STATUS_INVALID_PARAMETER;
-    if freed != [STATUS_SUCCESS, STATUS_SUCCESS, invalid, invalid] {
-        return Err("a slot was not freed exactly once");
-    }
-    Ok(27)
-}
-
-fn registration(
-    monitor_host: bool,
-    name: *const nk_ntabi::io::UNICODE_STRING,
-    create: bool,
-    terminate: bool,
-) -> SILO_MONITOR_REGISTRATION {
-    SILO_MONITOR_REGISTRATION {
-        Version: nk_ntabi::silo::SILO_MONITOR_REGISTRATION_VERSION,
-        MonitorHost: u8::from(monitor_host),
-        MonitorExistingSilos: 1,
-        Reserved: [0; 5],
-        ComponentName: name,
-        CreateCallback: if create {
-            on_create as *mut c_void
-        } else {
-            core::ptr::null_mut()
-        },
-        TerminateCallback: if terminate {
-            on_terminate as *mut c_void
-        } else {
-            core::ptr::null_mut()
-        },
-    }
-}
-
-fn register(registration: &SILO_MONITOR_REGISTRATION) -> (NTSTATUS, *mut c_void) {
-    let mut monitor = core::ptr::dangling_mut::<c_void>();
-    // SAFETY: locals that outlive the call.
-    let status = unsafe { PsRegisterSiloMonitor(registration, &raw mut monitor) };
-    (status, monitor)
-}
-
-/// A monitor's whole life as a driver lives it: registered, started
-/// (the host silo is announced then and there), a context kept in its
-/// slot, unregistered (the host silo's end is announced and the
-/// context cleaned up). Returns the calls made.
-pub fn monitor_test() -> Result<u32, &'static str> {
-    let host = core::ptr::null_mut::<c_void>();
-    let component: [u16; 2] = [0x4E, 0x4B];
-    let name = nk_ntabi::io::UNICODE_STRING {
-        Length: 4,
-        MaximumLength: 4,
-        Buffer: component.as_ptr().cast_mut(),
-    };
-    let empty = nk_ntabi::io::UNICODE_STRING { Length: 0, ..name };
-    WRONG.store(0, Ordering::Relaxed);
-    CREATE_STATUS.store(0, Ordering::Release);
-    STARTER.store(thread::current(), Ordering::Release);
-    let before = counts();
-    let since = || {
-        let now = counts();
-        [now[0] - before[0], now[1] - before[1], now[2] - before[2]]
-    };
-
-    // Registrations that are refused.
-    let untouched = core::ptr::dangling_mut::<c_void>();
-    let refused = [
-        register(&SILO_MONITOR_REGISTRATION {
-            Version: 0,
-            ..registration(true, &raw const name, true, true)
-        }),
-        register(&registration(true, &raw const name, false, false)),
-        register(&registration(true, core::ptr::null(), true, true)),
-        register(&registration(true, &raw const empty, true, true)),
-    ];
-    if refused != [(STATUS_INVALID_PARAMETER, untouched); 4] {
-        return Err("a registration that says too little was accepted");
-    }
-    // A thread attached to something that is not the host silo.
-    let previous = PsAttachSiloToCurrentThread(core::ptr::dangling_mut());
-    let elsewhere = register(&registration(true, &raw const name, true, true));
-    PsDetachSiloFromCurrentThread(previous);
-    if elsewhere != (STATUS_PRIVILEGE_NOT_HELD, untouched) {
-        return Err("a monitor was registered from outside the host silo");
-    }
-
-    // Registered: nothing is called, and the monitor has a slot.
-    let (status, monitor) = register(&registration(true, &raw const name, true, true));
-    if status != STATUS_SUCCESS || since() != [0, 0, 0] {
-        return Err("a monitor could not be registered, or registering called something");
-    }
-    // SAFETY: the monitor just registered, until it is unregistered.
-    let verdict = unsafe {
-        (|| {
-            let slot = PsGetSiloMonitorContextSlot(monitor);
-            if !Slots::exists(slot) || permanent(slot) != (STATUS_NOT_FOUND, host) {
-                return Err("a monitor's slot is not an empty slot of its own");
-            }
-            // Started: the host silo is announced, once.
-            if PsStartSiloMonitor(monitor) != STATUS_SUCCESS || since() != [1, 0, 0] {
-                return Err("starting a monitor of the host did not call its create callback once");
-            }
-            if PsStartSiloMonitor(monitor) != STATUS_SUCCESS || since() != [1, 0, 0] {
-                return Err("starting a started monitor did something");
-            }
-            // A context in the monitor's slot, to stay.
-            let (made, context) = new_context(host, NON_PAGED_POOL_NX, true);
-            let (made_too, second) = new_context(host, NON_PAGED_POOL_NX, true);
-            let (for_other, stranger) =
-                new_context(core::ptr::dangling_mut(), NON_PAGED_POOL_NX, false);
-            if (made, made_too, for_other) != (STATUS_SUCCESS, STATUS_SUCCESS, STATUS_SUCCESS) {
-                return Err("no memory for a silo context");
-            }
-            let inserted = [
-                PsInsertPermanentSiloContext(host, slot, stranger),
-                PsInsertPermanentSiloContext(host, 0xFFFF, context),
-                PsInsertPermanentSiloContext(host, slot, context),
-                PsInsertPermanentSiloContext(host, slot, second),
-            ];
-            PsDereferenceSiloContext(stranger);
-            PsDereferenceSiloContext(second);
-            let second_gone =
-                since() == [1, 0, 1] && LAST_CLEANED.load(Ordering::Acquire) == second;
-            let found = permanent(slot);
-            // The maker lets go: the slot holds the context.
-            PsDereferenceSiloContext(context);
-            let held = since() == [1, 0, 1] && permanent(slot) == (STATUS_SUCCESS, context);
-            let invalid = STATUS_INVALID_PARAMETER;
-            if inserted != [invalid, invalid, STATUS_SUCCESS, STATUS_NOT_SUPPORTED] {
-                return Err("a context was not put in a slot exactly when it may be");
-            }
-            if !second_gone {
-                return Err("a context that was refused a slot was not cleaned up when let go");
-            }
-            if found != (STATUS_SUCCESS, context) || !held {
-                return Err("a slot does not hold the context put there");
-            }
-            Ok((slot, context))
-        })()
-    };
-    // Unregistered: the host silo's end is announced, the context in
-    // the slot is cleaned up, and the slot is free again.
-    // SAFETY: the monitor registered above, not used again.
-    unsafe { PsUnregisterSiloMonitor(monitor) };
-    let (slot, context) = verdict?;
-    if since() != [1, 1, 2] || LAST_CLEANED.load(Ordering::Acquire) != context {
-        return Err("unregistering did not announce the end once and clean up the slot's context");
-    }
-    if permanent(slot) != (STATUS_NOT_FOUND, host)
-        || PsFreeSiloContextSlot(slot) != STATUS_INVALID_PARAMETER
-    {
-        return Err("an unregistered monitor's slot was not emptied and freed");
-    }
-
-    // A monitor that does not watch the host: nothing is ever called.
-    // One with only a terminate callback is never started, so that is
-    // not called either.
-    for quiet in [
-        registration(false, &raw const name, true, true),
-        registration(true, &raw const name, false, true),
-    ] {
-        let (status, monitor) = register(&quiet);
-        if status != STATUS_SUCCESS {
-            return Err("a monitor could not be registered");
-        }
-        // SAFETY: the monitor just registered, not used after.
-        let started = unsafe {
-            let started = PsStartSiloMonitor(monitor);
-            PsUnregisterSiloMonitor(monitor);
-            started
-        };
-        if started != STATUS_SUCCESS || since() != [1, 1, 2] {
-            return Err("a monitor with nothing to be told of was told something");
-        }
-    }
-
-    // A create callback that fails: its status comes back, the
-    // terminate callback undoes it, and the monitor is not started.
-    let (status, monitor) = register(&registration(true, &raw const name, true, true));
-    if status != STATUS_SUCCESS {
-        return Err("a monitor could not be registered");
-    }
-    CREATE_STATUS.store(STATUS_UNSUCCESSFUL as u32, Ordering::Release);
-    // SAFETY: the monitor just registered, not used after.
-    let failed = unsafe {
-        let failed = PsStartSiloMonitor(monitor);
-        let after_start = since();
-        PsUnregisterSiloMonitor(monitor);
-        (failed, after_start)
-    };
-    CREATE_STATUS.store(0, Ordering::Release);
-    STARTER.store(core::ptr::null_mut(), Ordering::Release);
-    if failed != (STATUS_UNSUCCESSFUL, [2, 2, 2]) || since() != [2, 2, 2] {
-        return Err("a failing create callback did not fail the start and get undone once");
-    }
-    if WRONG.load(Ordering::Relaxed) != 0 {
-        return Err(
-            "a callback was not called for the host silo, on the caller's thread, at PASSIVE_LEVEL with APCs off",
-        );
-    }
-    Ok(34)
-}
-
-/// Monitors, slots and contexts from threads on every processor at
-/// once: every start is announced once and every context cleaned up
-/// once, and nothing is left. Returns the monitors that lived.
-pub fn smp_test() -> Result<u32, &'static str> {
-    const ROUNDS: u32 = 200;
-    static FAILED: AtomicU32 = AtomicU32::new(0);
-    fn body(_: usize) {
-        let host = core::ptr::null_mut::<c_void>();
-        let component: [u16; 2] = [0x4E, 0x4B];
-        let name = nk_ntabi::io::UNICODE_STRING {
-            Length: 4,
-            MaximumLength: 4,
-            Buffer: component.as_ptr().cast_mut(),
-        };
-        for _ in 0..ROUNDS {
-            let (status, monitor) = register(&registration(true, &raw const name, true, true));
-            let (made, context) = new_context(host, NON_PAGED_POOL_NX, true);
-            if status != STATUS_SUCCESS || made != STATUS_SUCCESS {
-                FAILED.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            // SAFETY: a monitor and a context of this thread's own.
-            unsafe {
-                let slot = PsGetSiloMonitorContextSlot(monitor);
-                let previous = PsAttachSiloToCurrentThread(host);
-                let ok = PsStartSiloMonitor(monitor) == STATUS_SUCCESS
-                    && PsInsertPermanentSiloContext(host, slot, context) == STATUS_SUCCESS
-                    && permanent(slot) == (STATUS_SUCCESS, context)
-                    && PsGetCurrentSilo().is_null();
-                PsDetachSiloFromCurrentThread(previous);
-                PsDereferenceSiloContext(context);
-                PsUnregisterSiloMonitor(monitor);
-                if !ok || previous.addr() != THREAD_NOT_ATTACHED {
-                    FAILED.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-    }
-    let before = counts();
-    let threads_before = thread::count();
-    FAILED.store(0, Ordering::Relaxed);
-    WRONG.store(0, Ordering::Relaxed);
-    STARTER.store(core::ptr::null_mut(), Ordering::Release);
-    CREATE_STATUS.store(0, Ordering::Release);
-    let processors = crate::ke::smp::online_count();
-    let threads = processors.max(2) as u32;
-    for n in 0..threads as usize {
-        thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors))?;
-    }
-    thread::settle(threads_before);
-    let lived = threads * ROUNDS;
-    if FAILED.load(Ordering::Relaxed) != 0 || WRONG.load(Ordering::Relaxed) != 0 {
-        return Err("a monitor's life went wrong on some processor");
-    }
-    let now = counts();
-    if [now[0] - before[0], now[1] - before[1], now[2] - before[2]] != [lived; 3] {
-        return Err("starts, ends and cleanups do not number the monitors that lived");
-    }
-    Ok(lived)
-}
-
 /// [`IoGetSiloParameters`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iogetsiloparameters):
 /// return the `IO_DRIVER_CREATE_CONTEXT` silo parameters attached to
 /// `file_object` (`mup.sys`). In NK's host silo, no server-silo override is
@@ -1242,3 +784,479 @@ pub extern "C" fn IoGetSiloParameters(
 ) -> *mut core::ffi::c_void {
     core::ptr::null_mut()
 }
+
+// ---- tests --------------------------------------------------------------
+
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
+
+    use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+    /// What the tests' callbacks saw: calls of each kind, the context the
+    /// last cleanup was for, and whether a callback ran as it should.
+    static CREATED: AtomicU32 = AtomicU32::new(0);
+    static TERMINATED: AtomicU32 = AtomicU32::new(0);
+    static CLEANED: AtomicU32 = AtomicU32::new(0);
+    static LAST_CLEANED: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    static WRONG: AtomicU32 = AtomicU32::new(0);
+    /// The thread that starts and ends the monitor under test, and the
+    /// status its create callback is to return.
+    static STARTER: AtomicPtr<thread::Thread> = AtomicPtr::new(core::ptr::null_mut());
+    static CREATE_STATUS: AtomicU32 = AtomicU32::new(0);
+
+    /// A callback for the host silo runs on the thread that started or
+    /// ended the monitor, at `PASSIVE_LEVEL`, with kernel APCs off.
+    fn seen(silo: *mut c_void) {
+        let starter = STARTER.load(Ordering::Acquire);
+        if !silo.is_null()
+            || crate::ke::irql::current() != crate::ke::irql::PASSIVE_LEVEL
+            || (!starter.is_null() && thread::current() != starter)
+            || mutex::KeAreApcsDisabled() == 0
+            || PsGetCurrentSilo() != silo
+        {
+            WRONG.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    extern "C" fn on_create(silo: *mut c_void) -> NTSTATUS {
+        seen(silo);
+        CREATED.fetch_add(1, Ordering::AcqRel);
+        CREATE_STATUS.load(Ordering::Acquire) as NTSTATUS
+    }
+
+    extern "C" fn on_terminate(silo: *mut c_void) {
+        seen(silo);
+        TERMINATED.fetch_add(1, Ordering::AcqRel);
+    }
+
+    extern "C" fn on_cleanup(context: *mut c_void) {
+        LAST_CLEANED.store(context, Ordering::Release);
+        CLEANED.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn counts() -> [u32; 3] {
+        [
+            CREATED.load(Ordering::Acquire),
+            TERMINATED.load(Ordering::Acquire),
+            CLEANED.load(Ordering::Acquire),
+        ]
+    }
+
+    /// A context as a driver makes one; the status and the context.
+    fn new_context(silo: *mut c_void, pool_type: u32, cleanup: bool) -> (NTSTATUS, *mut c_void) {
+        let mut context = core::ptr::dangling_mut::<c_void>();
+        let routine = if cleanup {
+            on_cleanup as *mut c_void
+        } else {
+            core::ptr::null_mut()
+        };
+        // SAFETY: the result is a local; the routine takes a context.
+        let status = unsafe { PsCreateSiloContext(silo, 64, pool_type, routine, &raw mut context) };
+        (status, context)
+    }
+
+    fn permanent(slot: u32) -> (NTSTATUS, *mut c_void) {
+        let mut found = core::ptr::dangling_mut::<c_void>();
+        // SAFETY: the result is a local.
+        let status =
+            unsafe { PsGetPermanentSiloContext(core::ptr::null_mut(), slot, &raw mut found) };
+        (status, found)
+    }
+
+    /// What the silo routines say where there is no container: one silo,
+    /// the host, spelled null; threads attach to it and detach; contexts
+    /// are objects that are cleaned up with their last reference; slots
+    /// are handed out and taken back. Returns the calls made.
+    pub fn self_test() -> Result<u32, &'static str> {
+        static PEER_STARTED_WITH: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+        fn peer(_: usize) {
+            let previous = PsAttachSiloToCurrentThread(core::ptr::null_mut());
+            PEER_STARTED_WITH.store(previous, Ordering::Release);
+            PsDetachSiloFromCurrentThread(previous);
+        }
+        let host = core::ptr::null_mut::<c_void>();
+        let mark = core::ptr::without_provenance_mut::<c_void>(THREAD_NOT_ATTACHED);
+        if !PsGetCurrentSilo().is_null() || !PsGetCurrentServerSilo().is_null() {
+            return Err("a system thread is not in the host silo, in no server silo");
+        }
+        if PsIsHostSilo(host) != 1 || PsIsHostSilo(core::ptr::dangling_mut()) != 0 {
+            return Err("the host silo is not the null one");
+        }
+        let mut silo = core::ptr::dangling_mut::<c_void>();
+        if PsGetJobSilo(host, &raw mut silo) != STATUS_INVALID_PARAMETER
+            || silo != core::ptr::dangling_mut()
+        {
+            return Err("no job was taken for a job, or the caller's pointer was written");
+        }
+
+        // Attaching: what comes back is what to put back.
+        let previous = PsAttachSiloToCurrentThread(host);
+        let attached_to = (PsGetCurrentSilo(), PsGetCurrentServerSilo());
+        let inner = PsAttachSiloToCurrentThread(host);
+        PsDetachSiloFromCurrentThread(inner);
+        PsDetachSiloFromCurrentThread(previous);
+        let again = PsAttachSiloToCurrentThread(host);
+        PsDetachSiloFromCurrentThread(again);
+        if previous != mark || again != mark || !inner.is_null() {
+            return Err("attaching did not return what the thread was attached to before");
+        }
+        if attached_to != (host, host) || !PsGetCurrentSilo().is_null() {
+            return Err("a thread attached to the host silo is not in the host silo");
+        }
+        // Every thread starts attached to nothing.
+        PEER_STARTED_WITH.store(host, Ordering::Release);
+        let other = thread::create_referenced(peer, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)?;
+        // SAFETY: a thread this test holds a reference to, which it gives
+        // up here; the wait is for that thread's end.
+        unsafe {
+            wait::wait(Some(other.cast()), None);
+            object::dereference(other.cast());
+        }
+        if PEER_STARTED_WITH.load(Ordering::Acquire) != mark {
+            return Err("a new thread does not start attached to no silo");
+        }
+
+        // Contexts.
+        let before = counts();
+        let (status, untouched) = new_context(host, 0, true);
+        if status != STATUS_INVALID_PARAMETER || untouched != core::ptr::dangling_mut() {
+            return Err("a context was made from a pool it is not made from");
+        }
+        for (pool_type, ty) in [
+            (
+                NON_PAGED_POOL_NX,
+                &raw const object::SILO_CONTEXT_NONPAGED_TYPE,
+            ),
+            (PAGED_POOL, &raw const object::SILO_CONTEXT_PAGED_TYPE),
+        ] {
+            let cleaned = CLEANED.load(Ordering::Acquire);
+            let (status, context) = new_context(host, pool_type, true);
+            if status != STATUS_SUCCESS {
+                return Err("no memory for a silo context");
+            }
+            // SAFETY: a context this test holds the references to: its 64
+            // bytes are zero and its own; a second reference keeps it past
+            // the first release.
+            unsafe {
+                let body = context.cast::<[u8; 64]>();
+                let zeroed = body.read() == [0; 64];
+                body.write([0x5A; 64]);
+                let its_type = core::ptr::eq(object::type_of(context.cast()), ty);
+                object::ObfReferenceObject(context);
+                PsDereferenceSiloContext(context);
+                let kept = CLEANED.load(Ordering::Acquire) == cleaned;
+                PsDereferenceSiloContext(context);
+                if !zeroed || !its_type {
+                    return Err("a silo context is not a zeroed object of its pool's type");
+                }
+                if !kept {
+                    return Err("a silo context was cleaned up while it was referenced");
+                }
+            }
+            if CLEANED.load(Ordering::Acquire) != cleaned + 1
+                || LAST_CLEANED.load(Ordering::Acquire) != context
+            {
+                return Err("a silo context was not cleaned up once, by its routine, with itself");
+            }
+        }
+        // One made without a routine just goes.
+        let (status, context) = new_context(host, PAGED_POOL, false);
+        if status != STATUS_SUCCESS {
+            return Err("no memory for a silo context");
+        }
+        // SAFETY: the creating reference.
+        unsafe { PsDereferenceSiloContext(context) };
+        if counts() != [before[0], before[1], before[2] + 2] {
+            return Err("a callback ran that should not have");
+        }
+
+        // Slots.
+        let (mut first, mut second) = (u32::MAX, u32::MAX);
+        // SAFETY: the results are locals.
+        let allocated = unsafe {
+            [
+                PsAllocSiloContextSlot(0, &raw mut first),
+                PsAllocSiloContextSlot(0, &raw mut second),
+            ]
+        };
+        if allocated != [STATUS_SUCCESS; 2] || first == second || !Slots::exists(first) {
+            return Err("two slots could not be allocated");
+        }
+        let looked = [permanent(first), permanent(0xFFFF)];
+        let freed = [
+            PsFreeSiloContextSlot(second),
+            PsFreeSiloContextSlot(first),
+            PsFreeSiloContextSlot(first),
+            PsFreeSiloContextSlot(0xFFFF),
+        ];
+        if looked != [(STATUS_NOT_FOUND, host), (STATUS_INVALID_PARAMETER, host)] {
+            return Err("an empty slot, or a slot there is not, was not reported as such");
+        }
+        let invalid = STATUS_INVALID_PARAMETER;
+        if freed != [STATUS_SUCCESS, STATUS_SUCCESS, invalid, invalid] {
+            return Err("a slot was not freed exactly once");
+        }
+        Ok(27)
+    }
+
+    fn registration(
+        monitor_host: bool,
+        name: *const nk_ntabi::io::UNICODE_STRING,
+        create: bool,
+        terminate: bool,
+    ) -> SILO_MONITOR_REGISTRATION {
+        SILO_MONITOR_REGISTRATION {
+            Version: nk_ntabi::silo::SILO_MONITOR_REGISTRATION_VERSION,
+            MonitorHost: u8::from(monitor_host),
+            MonitorExistingSilos: 1,
+            Reserved: [0; 5],
+            ComponentName: name,
+            CreateCallback: if create {
+                on_create as *mut c_void
+            } else {
+                core::ptr::null_mut()
+            },
+            TerminateCallback: if terminate {
+                on_terminate as *mut c_void
+            } else {
+                core::ptr::null_mut()
+            },
+        }
+    }
+
+    fn register(registration: &SILO_MONITOR_REGISTRATION) -> (NTSTATUS, *mut c_void) {
+        let mut monitor = core::ptr::dangling_mut::<c_void>();
+        // SAFETY: locals that outlive the call.
+        let status = unsafe { PsRegisterSiloMonitor(registration, &raw mut monitor) };
+        (status, monitor)
+    }
+
+    /// A monitor's whole life as a driver lives it: registered, started
+    /// (the host silo is announced then and there), a context kept in its
+    /// slot, unregistered (the host silo's end is announced and the
+    /// context cleaned up). Returns the calls made.
+    pub fn monitor_test() -> Result<u32, &'static str> {
+        let host = core::ptr::null_mut::<c_void>();
+        let component: [u16; 2] = [0x4E, 0x4B];
+        let name = nk_ntabi::io::UNICODE_STRING {
+            Length: 4,
+            MaximumLength: 4,
+            Buffer: component.as_ptr().cast_mut(),
+        };
+        let empty = nk_ntabi::io::UNICODE_STRING { Length: 0, ..name };
+        WRONG.store(0, Ordering::Relaxed);
+        CREATE_STATUS.store(0, Ordering::Release);
+        STARTER.store(thread::current(), Ordering::Release);
+        let before = counts();
+        let since = || {
+            let now = counts();
+            [now[0] - before[0], now[1] - before[1], now[2] - before[2]]
+        };
+
+        // Registrations that are refused.
+        let untouched = core::ptr::dangling_mut::<c_void>();
+        let refused = [
+            register(&SILO_MONITOR_REGISTRATION {
+                Version: 0,
+                ..registration(true, &raw const name, true, true)
+            }),
+            register(&registration(true, &raw const name, false, false)),
+            register(&registration(true, core::ptr::null(), true, true)),
+            register(&registration(true, &raw const empty, true, true)),
+        ];
+        if refused != [(STATUS_INVALID_PARAMETER, untouched); 4] {
+            return Err("a registration that says too little was accepted");
+        }
+        // A thread attached to something that is not the host silo.
+        let previous = PsAttachSiloToCurrentThread(core::ptr::dangling_mut());
+        let elsewhere = register(&registration(true, &raw const name, true, true));
+        PsDetachSiloFromCurrentThread(previous);
+        if elsewhere != (STATUS_PRIVILEGE_NOT_HELD, untouched) {
+            return Err("a monitor was registered from outside the host silo");
+        }
+
+        // Registered: nothing is called, and the monitor has a slot.
+        let (status, monitor) = register(&registration(true, &raw const name, true, true));
+        if status != STATUS_SUCCESS || since() != [0, 0, 0] {
+            return Err("a monitor could not be registered, or registering called something");
+        }
+        // SAFETY: the monitor just registered, until it is unregistered.
+        let verdict = unsafe {
+            (|| {
+                let slot = PsGetSiloMonitorContextSlot(monitor);
+                if !Slots::exists(slot) || permanent(slot) != (STATUS_NOT_FOUND, host) {
+                    return Err("a monitor's slot is not an empty slot of its own");
+                }
+                // Started: the host silo is announced, once.
+                if PsStartSiloMonitor(monitor) != STATUS_SUCCESS || since() != [1, 0, 0] {
+                    return Err(
+                        "starting a monitor of the host did not call its create callback once",
+                    );
+                }
+                if PsStartSiloMonitor(monitor) != STATUS_SUCCESS || since() != [1, 0, 0] {
+                    return Err("starting a started monitor did something");
+                }
+                // A context in the monitor's slot, to stay.
+                let (made, context) = new_context(host, NON_PAGED_POOL_NX, true);
+                let (made_too, second) = new_context(host, NON_PAGED_POOL_NX, true);
+                let (for_other, stranger) =
+                    new_context(core::ptr::dangling_mut(), NON_PAGED_POOL_NX, false);
+                if (made, made_too, for_other) != (STATUS_SUCCESS, STATUS_SUCCESS, STATUS_SUCCESS) {
+                    return Err("no memory for a silo context");
+                }
+                let inserted = [
+                    PsInsertPermanentSiloContext(host, slot, stranger),
+                    PsInsertPermanentSiloContext(host, 0xFFFF, context),
+                    PsInsertPermanentSiloContext(host, slot, context),
+                    PsInsertPermanentSiloContext(host, slot, second),
+                ];
+                PsDereferenceSiloContext(stranger);
+                PsDereferenceSiloContext(second);
+                let second_gone =
+                    since() == [1, 0, 1] && LAST_CLEANED.load(Ordering::Acquire) == second;
+                let found = permanent(slot);
+                // The maker lets go: the slot holds the context.
+                PsDereferenceSiloContext(context);
+                let held = since() == [1, 0, 1] && permanent(slot) == (STATUS_SUCCESS, context);
+                let invalid = STATUS_INVALID_PARAMETER;
+                if inserted != [invalid, invalid, STATUS_SUCCESS, STATUS_NOT_SUPPORTED] {
+                    return Err("a context was not put in a slot exactly when it may be");
+                }
+                if !second_gone {
+                    return Err("a context that was refused a slot was not cleaned up when let go");
+                }
+                if found != (STATUS_SUCCESS, context) || !held {
+                    return Err("a slot does not hold the context put there");
+                }
+                Ok((slot, context))
+            })()
+        };
+        // Unregistered: the host silo's end is announced, the context in
+        // the slot is cleaned up, and the slot is free again.
+        // SAFETY: the monitor registered above, not used again.
+        unsafe { PsUnregisterSiloMonitor(monitor) };
+        let (slot, context) = verdict?;
+        if since() != [1, 1, 2] || LAST_CLEANED.load(Ordering::Acquire) != context {
+            return Err(
+                "unregistering did not announce the end once and clean up the slot's context",
+            );
+        }
+        if permanent(slot) != (STATUS_NOT_FOUND, host)
+            || PsFreeSiloContextSlot(slot) != STATUS_INVALID_PARAMETER
+        {
+            return Err("an unregistered monitor's slot was not emptied and freed");
+        }
+
+        // A monitor that does not watch the host: nothing is ever called.
+        // One with only a terminate callback is never started, so that is
+        // not called either.
+        for quiet in [
+            registration(false, &raw const name, true, true),
+            registration(true, &raw const name, false, true),
+        ] {
+            let (status, monitor) = register(&quiet);
+            if status != STATUS_SUCCESS {
+                return Err("a monitor could not be registered");
+            }
+            // SAFETY: the monitor just registered, not used after.
+            let started = unsafe {
+                let started = PsStartSiloMonitor(monitor);
+                PsUnregisterSiloMonitor(monitor);
+                started
+            };
+            if started != STATUS_SUCCESS || since() != [1, 1, 2] {
+                return Err("a monitor with nothing to be told of was told something");
+            }
+        }
+
+        // A create callback that fails: its status comes back, the
+        // terminate callback undoes it, and the monitor is not started.
+        let (status, monitor) = register(&registration(true, &raw const name, true, true));
+        if status != STATUS_SUCCESS {
+            return Err("a monitor could not be registered");
+        }
+        CREATE_STATUS.store(STATUS_UNSUCCESSFUL as u32, Ordering::Release);
+        // SAFETY: the monitor just registered, not used after.
+        let failed = unsafe {
+            let failed = PsStartSiloMonitor(monitor);
+            let after_start = since();
+            PsUnregisterSiloMonitor(monitor);
+            (failed, after_start)
+        };
+        CREATE_STATUS.store(0, Ordering::Release);
+        STARTER.store(core::ptr::null_mut(), Ordering::Release);
+        if failed != (STATUS_UNSUCCESSFUL, [2, 2, 2]) || since() != [2, 2, 2] {
+            return Err("a failing create callback did not fail the start and get undone once");
+        }
+        if WRONG.load(Ordering::Relaxed) != 0 {
+            return Err(
+                "a callback was not called for the host silo, on the caller's thread, at PASSIVE_LEVEL with APCs off",
+            );
+        }
+        Ok(34)
+    }
+
+    /// Monitors, slots and contexts from threads on every processor at
+    /// once: every start is announced once and every context cleaned up
+    /// once, and nothing is left. Returns the monitors that lived.
+    pub fn smp_test() -> Result<u32, &'static str> {
+        const ROUNDS: u32 = 200;
+        static FAILED: AtomicU32 = AtomicU32::new(0);
+        fn body(_: usize) {
+            let host = core::ptr::null_mut::<c_void>();
+            let component: [u16; 2] = [0x4E, 0x4B];
+            let name = nk_ntabi::io::UNICODE_STRING {
+                Length: 4,
+                MaximumLength: 4,
+                Buffer: component.as_ptr().cast_mut(),
+            };
+            for _ in 0..ROUNDS {
+                let (status, monitor) = register(&registration(true, &raw const name, true, true));
+                let (made, context) = new_context(host, NON_PAGED_POOL_NX, true);
+                if status != STATUS_SUCCESS || made != STATUS_SUCCESS {
+                    FAILED.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                // SAFETY: a monitor and a context of this thread's own.
+                unsafe {
+                    let slot = PsGetSiloMonitorContextSlot(monitor);
+                    let previous = PsAttachSiloToCurrentThread(host);
+                    let ok = PsStartSiloMonitor(monitor) == STATUS_SUCCESS
+                        && PsInsertPermanentSiloContext(host, slot, context) == STATUS_SUCCESS
+                        && permanent(slot) == (STATUS_SUCCESS, context)
+                        && PsGetCurrentSilo().is_null();
+                    PsDetachSiloFromCurrentThread(previous);
+                    PsDereferenceSiloContext(context);
+                    PsUnregisterSiloMonitor(monitor);
+                    if !ok || previous.addr() != THREAD_NOT_ATTACHED {
+                        FAILED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        let before = counts();
+        let threads_before = thread::count();
+        FAILED.store(0, Ordering::Relaxed);
+        WRONG.store(0, Ordering::Relaxed);
+        STARTER.store(core::ptr::null_mut(), Ordering::Release);
+        CREATE_STATUS.store(0, Ordering::Release);
+        let processors = crate::ke::smp::online_count();
+        let threads = processors.max(2) as u32;
+        for n in 0..threads as usize {
+            thread::create(body, 0, thread::NORMAL_PRIORITY, 1 << (n % processors))?;
+        }
+        thread::settle(threads_before);
+        let lived = threads * ROUNDS;
+        if FAILED.load(Ordering::Relaxed) != 0 || WRONG.load(Ordering::Relaxed) != 0 {
+            return Err("a monitor's life went wrong on some processor");
+        }
+        let now = counts();
+        if [now[0] - before[0], now[1] - before[1], now[2] - before[2]] != [lived; 3] {
+            return Err("starts, ends and cleanups do not number the monitors that lived");
+        }
+        Ok(lived)
+    }
+}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

@@ -14,7 +14,10 @@
 
 extern crate alloc;
 
+#[cfg(any(test, feature = "selftest"))]
 pub mod answer;
+#[cfg(any(test, feature = "selftest"))]
 pub mod model;
 pub mod partition;
+#[cfg(any(test, feature = "selftest"))]
 pub mod pattern;

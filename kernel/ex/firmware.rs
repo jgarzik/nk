@@ -18,39 +18,53 @@ use nk_ntabi::sysinfo::{
 /// The firmware table providers drivers have registered.
 static PROVIDERS: SpinLock<Providers> = SpinLock::new(Rank::FirmwareTables, Providers::new());
 
+/// Require `privilege` when the caller is in `UserMode`.
+fn require_privilege(luid: u64, mode: i8) -> Result<(), NTSTATUS> {
+    if !crate::svc::capture::is_user(mode) {
+        return Ok(());
+    }
+    let ok = crate::se::access::SeSinglePrivilegeCheck(
+        nk_ntabi::se::LUID {
+            LowPart: luid as u32,
+            HighPart: (luid >> 32) as i32,
+        },
+        mode,
+    );
+    if ok == 0 {
+        return Err(STATUS_PRIVILEGE_NOT_HELD);
+    }
+    Ok(())
+}
+
 /// `ZwSetSystemInformation` (exported, not documented for drivers):
 /// set system information of one class.
 ///
-/// `SystemRegisterFirmwareTableInformationHandler` is implemented, as
-/// the pinned kernel's `ExpRegisterFirmwareTableInformationHandler`:
-/// `acpi.sys` registers the routine that serves the `'ACPI'` tables,
-/// and takes it back when it unloads. The provider and a reference to
-/// its driver object are kept (`nk_ex::firmware`). Nothing on NK asks a
-/// provider for a table yet: `ZwQuerySystemInformation` does not answer
-/// the class that would.
-///
-/// `SystemEntropyInterruptTimingInformation` (0x83), from `cng.sys`,
-/// registers its routine for the times of interrupts
-/// (`ke::entropy::register`); a length other than the request's is
-/// `STATUS_INFO_LENGTH_MISMATCH`, as the pinned kernel answers.
-///
-/// Any other class stops the system naming it.
+/// Kernel-pointer classes (`0x83`, `26`, `27`, `54`, and firmware table
+/// handler registration `0x4B`) are restricted to `KernelMode`. Privileged
+/// user-mode classes (`38`, `39`, `47`, `48`, `82`) check the corresponding
+/// Windows privilege and capture user buffers via `svc::capture`.
 ///
 /// # Safety
-/// `information` is null or readable for `length` bytes; for the
-/// class above it names a routine and a live driver object.
+/// `information` is null or readable/writable for `length` bytes matching
+/// `PreviousMode`; for kernel-pointer classes it holds valid kernel pointers.
 pub unsafe extern "C" fn NtSetSystemInformation(
     class: u32,
     information: *mut c_void,
     length: u32,
 ) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    let is_user = crate::svc::capture::is_user(mode);
+
     if class == SYSTEM_ENTROPY_INTERRUPT_TIMING_INFORMATION_CLASS {
+        if is_user {
+            return STATUS_ACCESS_DENIED;
+        }
         if information.is_null()
             || length as usize != size_of::<SYSTEM_ENTROPY_TIMING_INFORMATION>()
         {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        // SAFETY: per the contract: the caller's buffer, of the length.
+        // SAFETY: kernel-mode buffer of the exact structure length.
         let request = unsafe {
             information
                 .cast::<SYSTEM_ENTROPY_TIMING_INFORMATION>()
@@ -68,10 +82,12 @@ pub unsafe extern "C" fn NtSetSystemInformation(
     // `SystemExtendServiceTableInformation` (38 / `0x26`): `smss.exe` loads
     // `\SystemRoot\System32\win32k.sys` (and initializes it per session).
     if class == 38 {
+        if let Err(st) = require_privilege(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE, mode) {
+            return st;
+        }
         if information.is_null() || length as usize != size_of::<nk_ntabi::io::UNICODE_STRING>() {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        let mode = crate::svc::capture::mode();
         // SAFETY: per the contract; `capture_unicode_string` probes user pointers.
         let wide = match unsafe {
             crate::svc::capture::capture_unicode_string(information.cast(), mode)
@@ -89,14 +105,17 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         return STATUS_NOT_SUPPORTED;
     }
     // `SystemLoadGdiDriverInformation` (26 / `0x1A`) and
-    // `SystemLoadGdiDriverInSystemSpace` (54 / `0x36`): load a GDI / Win32k
-    // helper image (`hidparse.sys`, `cdd.dll`, etc.) and fill in its base,
-    // section handle, entry point, export directory, and image size.
+    // `SystemLoadGdiDriverInSystemSpace` (54 / `0x36`): kernel-only GDI / Win32k
+    // helper image loader (`hidparse.sys`, `cdd.dll`, etc.); writes raw kernel
+    // image pointers back into `SYSTEM_GDI_DRIVER_INFORMATION`.
     if class == 26 || class == 54 {
+        if is_user {
+            return STATUS_ACCESS_DENIED;
+        }
         if information.is_null() || length as usize != size_of::<SYSTEM_GDI_DRIVER_INFORMATION>() {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        // SAFETY: per the contract; `information` points to `SYSTEM_GDI_DRIVER_INFORMATION`.
+        // SAFETY: kernel-mode buffer of `SYSTEM_GDI_DRIVER_INFORMATION`.
         let info = unsafe { &mut *information.cast::<SYSTEM_GDI_DRIVER_INFORMATION>() };
         let mut section: *mut c_void = core::ptr::null_mut();
         let mut base: *mut c_void = core::ptr::null_mut();
@@ -148,31 +167,41 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         }
         return st;
     }
-    // `SystemUnloadGdiDriverInformation` (27 / `0x1B`): unload an image loaded
-    // via class 26 / 54.
+    // `SystemUnloadGdiDriverInformation` (27 / `0x1B`): kernel-only unload of
+    // an image loaded via class 26 / 54.
     if class == 27 {
+        if is_user {
+            return STATUS_ACCESS_DENIED;
+        }
         if information.is_null() || length as usize != size_of::<*mut c_void>() {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        // SAFETY: per the contract; `information` holds a `SectionPointer`.
+        // SAFETY: kernel-mode buffer holds a `SectionPointer`.
         let section = unsafe { information.cast::<*mut c_void>().read_unaligned() };
         // SAFETY: `section` came from class 26 / 54 (or is null).
         return unsafe { crate::mm::MmUnloadSystemImage(section) };
     }
     // `SystemThreadPriorityClientIdInformation` (82 / `0x52`): set a thread's
-    // base priority by `CLIENT_ID` (used by `win32kbase`/`win32kfull` for
-    // RIT/DWM threads).
+    // base priority by `CLIENT_ID` (used by `win32kbase`/`win32kfull` and
+    // privileged services).
     if class == 82 {
+        if let Err(st) = require_privilege(nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE, mode) {
+            return st;
+        }
         if information.is_null()
             || length as usize != size_of::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>()
         {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        // SAFETY: per the contract.
-        let req = unsafe {
-            information
-                .cast::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>()
-                .read_unaligned()
+        // SAFETY: fault-protected read of `SYSTEM_THREAD_CID_PRIORITY_INFORMATION`.
+        let req = match unsafe {
+            crate::svc::capture::read(
+                information.cast::<SYSTEM_THREAD_CID_PRIORITY_INFORMATION>(),
+                mode,
+            )
+        } {
+            Ok(r) => r,
+            Err(st) => return st,
         };
         let mut thread_ptr: *mut c_void = core::ptr::null_mut();
         // SAFETY: local output pointer.
@@ -196,33 +225,27 @@ pub unsafe extern "C" fn NtSetSystemInformation(
             "\\SystemRoot\\System32\\drivers\\condrv.sys",
         );
     }
-    // `SystemUnloadGdiDriverInformation` (27 / `0x1B`): `win32kbase.sys` and
-    // `cdd.dll` unload a previously loaded GDI driver handle.
-    if class == 27 {
-        if information.is_null() || length != 8 {
-            return STATUS_INFO_LENGTH_MISMATCH;
-        }
-        return STATUS_SUCCESS;
-    }
     // `SystemPrioritySeperation` (39 / `0x27`): `winsrvext.dll` sets the
     // foreground quantum boost separation.
     if class == 39 {
+        if let Err(st) = require_privilege(nk_se::token::SE_TCB_PRIVILEGE, mode) {
+            return st;
+        }
         if information.is_null() || length != 4 {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        return STATUS_SUCCESS;
-    }
-    // `SystemThreadPriorityClientIdInformation` (82 / `0x52`): `win32kbase.sys`
-    // and `win32kfull.sys` adjust a thread's priority by `CLIENT_ID`.
-    if class == 82 {
-        if information.is_null() || length != 24 {
-            return STATUS_INFO_LENGTH_MISMATCH;
+        // SAFETY: probe caller's 4-byte input buffer.
+        if let Err(st) = unsafe { crate::svc::capture::read(information.cast::<u32>(), mode) } {
+            return st;
         }
         return STATUS_SUCCESS;
     }
     // `SystemSessionCreate` (47 / `0x2F`): `smss.exe` creates a new session,
     // attaches itself to it, and receives the assigned `SessionId`.
     if class == 47 {
+        if let Err(st) = require_privilege(nk_se::token::SE_TCB_PRIVILEGE, mode) {
+            return st;
+        }
         if information.is_null() || length != 4 {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
@@ -230,7 +253,6 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         let proc_body = crate::ps::process::PsGetCurrentProcess();
         // SAFETY: `proc_body` is live.
         unsafe { crate::ps::session::set_process_session(proc_body.cast(), sid) };
-        let mode = crate::svc::capture::mode();
         let st = {
             // SAFETY: per the contract; fault-protected for `UserMode`.
             unsafe { crate::svc::capture::write(information.cast::<u32>(), sid, mode) }
@@ -243,6 +265,9 @@ pub unsafe extern "C" fn NtSetSystemInformation(
     // `SystemSessionDetach` (48 / `0x30`): `smss.exe` detaches from a session
     // after starting its initial processes.
     if class == 48 {
+        if let Err(st) = require_privilege(nk_se::token::SE_TCB_PRIVILEGE, mode) {
+            return st;
+        }
         return STATUS_SUCCESS;
     }
     // `SystemSuperfetchInformation` (79 / `0x4F`): Superfetch/ReadyBoost is
@@ -251,14 +276,25 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         return STATUS_NOT_SUPPORTED;
     }
     if class != SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS {
+        if is_user {
+            if crate::kd::trace_miss() {
+                crate::kd::print(format_args!(
+                    "ex: NtSetSystemInformation(class={class}) unimplemented for user\n"
+                ));
+            }
+            return STATUS_INVALID_INFO_CLASS;
+        }
         crate::kd::bugcheck(format_args!(
             "ZwSetSystemInformation: NK does not implement information class {class}"
         ));
     }
+    if is_user {
+        return STATUS_ACCESS_DENIED;
+    }
     if information.is_null() || (length as usize) < size_of::<SYSTEM_FIRMWARE_TABLE_HANDLER>() {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    // SAFETY: per the contract: the caller's buffer, long enough.
+    // SAFETY: kernel-mode buffer, long enough.
     let request = unsafe {
         information
             .cast::<SYSTEM_FIRMWARE_TABLE_HANDLER>()
@@ -291,6 +327,17 @@ pub unsafe extern "C" fn NtSetSystemInformation(
     }
 }
 
+/// SEH unwind cleanup for [`query_table`]: drop the driver reference held across
+/// the firmware-table callback if the provider raises an exception.
+///
+/// # Safety
+/// `context` is the `driver` `OBJECT` body pointer referenced before `seh::call`.
+unsafe fn query_table_unwind(context: *mut c_void) {
+    // SAFETY: releases the driver reference taken in `query_table`.
+    unsafe { object::dereference(context.cast()) };
+}
+
+#[cfg(feature = "selftest")]
 /// For the self-tests: the routine and the driver object registered
 /// for `signature`.
 pub fn test_provider(signature: u32) -> Option<(usize, usize)> {
@@ -334,7 +381,10 @@ pub unsafe fn query_table(buffer: *mut u8, length: u32) -> (NTSTATUS, Option<u32
         crate::ke::seh::call(
             handler,
             [buffer.addr(), 0, 0, 0],
-            &crate::ke::seh::Guard::Nothing,
+            &crate::ke::seh::Guard::Undo {
+                undo: query_table_unwind,
+                context: core::ptr::with_exposed_provenance_mut(driver),
+            },
         ) as u32 as NTSTATUS
     };
     // SAFETY: releases the reference taken above.

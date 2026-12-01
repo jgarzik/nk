@@ -10,7 +10,13 @@ publish.workspace = true
 [lib]
 path = "lib.rs"
 
+[features]
+selftest = ["dep:nk-ntabi"]
+
 [dependencies]
+nk-ntabi = { path = "../ntabi", optional = true }
+
+[dev-dependencies]
 nk-ntabi = { path = "../ntabi" }
 
 [lints]

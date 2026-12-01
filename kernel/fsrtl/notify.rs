@@ -114,7 +114,7 @@ impl NotifyIrpTable {
 /// pending queues, coordinating `cancel_notify_irp` (at `DISPATCH_LEVEL`) with
 /// report completion and cleanup (at `PASSIVE_LEVEL`/`APC_LEVEL`).
 static ACTIVE_NOTIFY_IRPS: SpinLock<NotifyIrpTable> =
-    SpinLock::new(Rank::FsContexts, NotifyIrpTable::new());
+    SpinLock::new(Rank::FsNotify, NotifyIrpTable::new());
 
 struct NotifyCompletion {
     irp: *mut IRP,

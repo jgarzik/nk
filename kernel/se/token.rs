@@ -33,6 +33,14 @@ use nk_se::token::{
     SE_GROUP_USE_FOR_DENY_ONLY, SE_PRIVILEGE_ENABLED, SidAndAttributes, Token, TokenType,
 };
 
+/// Register `TOKEN_TYPE`'s delete procedure with the object manager.
+pub fn register_object_types() {
+    object::TOKEN_TYPE.register_procedures(object::TypeProcedures {
+        delete: Some(deleted),
+        ..Default::default()
+    });
+}
+
 /// Magic tag identifying a real kernel `TOKEN_TYPE` object body.
 const MAGIC_REAL: u64 = 0x4E4B_544F_4B4E_5245;
 /// Magic tag identifying a caller-buffered pseudo-token built by
@@ -58,23 +66,6 @@ struct TokenBody {
 struct AccessInfoToken {
     magic: u64,
     info: TOKEN_ACCESS_INFORMATION,
-}
-
-/// Either a borrowed real token or a temporary token reconstructed from
-/// `TOKEN_ACCESS_INFORMATION`.
-pub enum TokenRef<'a> {
-    Borrowed(&'a Token),
-    Owned(Token),
-}
-
-impl core::ops::Deref for TokenRef<'_> {
-    type Target = Token;
-    fn deref(&self) -> &Token {
-        match self {
-            Self::Borrowed(t) => t,
-            Self::Owned(t) => t,
-        }
-    }
 }
 
 /// The next locally unique identifier. Windows keeps the values below
@@ -132,17 +123,50 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn SeFilterToken(
     existing_token: *mut c_void,
-    _flags: u32,
+    flags: u32,
     sids_to_disable: *const c_void,
-    _privileges_to_delete: *const c_void,
-    _restricted_sids: *const c_void,
+    privileges_to_delete: *const c_void,
+    restricted_sids: *const c_void,
     new_token: *mut *mut c_void,
 ) -> NTSTATUS {
-    if existing_token.is_null() || new_token.is_null() {
+    const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
+    const SANDBOX_INERT: u32 = 0x2;
+    const LUA_TOKEN: u32 = 0x4;
+    const WRITE_RESTRICTED: u32 = 0x8;
+    const SE_GROUP_OWNER: u32 = 0x0000_0008;
+
+    if existing_token.is_null()
+        || new_token.is_null()
+        || (flags & !(DISABLE_MAX_PRIVILEGE | SANDBOX_INERT | LUA_TOKEN | WRITE_RESTRICTED)) != 0
+    {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; `existing_token` is a live `Token` object.
-    let mut copy = unsafe { of(existing_token.cast()).clone() };
+    if (flags & WRITE_RESTRICTED) != 0 {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    if !restricted_sids.is_null() {
+        // SAFETY: `restricted_sids` is a kernel `TOKEN_GROUPS` supplied by the caller.
+        let count = unsafe { restricted_sids.cast::<u32>().read_unaligned() };
+        if count > 0 {
+            return STATUS_NOT_IMPLEMENTED;
+        }
+    }
+    // SAFETY: per the contract; `existing_token` is a live `TOKEN_TYPE` object.
+    let mut copy = unsafe { snapshot(existing_token.cast()) };
+    if (flags & DISABLE_MAX_PRIVILEGE) != 0 {
+        copy.privileges
+            .retain(|p| p.luid == SE_CHANGE_NOTIFY_PRIVILEGE);
+    }
+    if (flags & LUA_TOKEN) != 0 {
+        for g in &mut copy.groups {
+            if g.sid.as_slice() == ADMINISTRATORS || (g.attributes & SE_GROUP_OWNER) != 0 {
+                g.attributes &= !(SE_GROUP_ENABLED | SE_GROUP_OWNER);
+                g.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
+            }
+        }
+        copy.privileges
+            .retain(|p| matches!(p.luid, 19 | 23 | 25 | 33 | 34));
+    }
     if !sids_to_disable.is_null() {
         // `TOKEN_GROUPS`: `GroupCount: u32`, `_pad: u32`, `Groups: [SID_AND_ATTRIBUTES; GroupCount]`
         // where each `SID_AND_ATTRIBUTES` is `(Sid: *const u8, Attributes: u32, _pad: u32)` (16 bytes).
@@ -166,6 +190,22 @@ pub unsafe extern "C" fn SeFilterToken(
                         g.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
                     }
                 }
+            }
+        }
+    }
+    if !privileges_to_delete.is_null() {
+        // `TOKEN_PRIVILEGES`: `PrivilegeCount: u32`, `Privileges: [LUID_AND_ATTRIBUTES; PrivilegeCount]`.
+        // SAFETY: `privileges_to_delete` is a kernel `TOKEN_PRIVILEGES` supplied by the caller.
+        unsafe {
+            let count = privileges_to_delete.cast::<u32>().read_unaligned() as usize;
+            let base = privileges_to_delete
+                .cast::<u8>()
+                .add(4)
+                .cast::<LUID_AND_ATTRIBUTES>();
+            for i in 0..count {
+                let la = base.add(i).read_unaligned();
+                let luid = u64::from(la.Luid.LowPart) | (u64::from(la.Luid.HighPart as u32) << 32);
+                copy.privileges.retain(|p| p.luid != luid);
             }
         }
     }
@@ -451,23 +491,24 @@ pub unsafe fn from_access_info(
     }
 }
 
-/// Resolve either a real `TOKEN_TYPE` object or a pseudo-token buffer filled
-/// by [`SeTokenFromAccessInformation`]. Returns `None` if an access-info
+/// Resolve either a real `TOKEN_TYPE` object (as a live snapshot reflecting
+/// atomic privilege/session updates) or a pseudo-token buffer filled by
+/// [`SeTokenFromAccessInformation`]. Returns `None` if an access-info
 /// pseudo-token has no valid SIDs (fail-closed).
 ///
 /// # Safety
 /// `ptr` is a live `TOKEN_TYPE` body or a buffer initialized by
 /// `SeTokenFromAccessInformation`.
-pub unsafe fn resolve<'a>(ptr: *mut u8) -> Option<(TokenRef<'a>, Option<Token>)> {
+pub unsafe fn resolve(ptr: *mut u8) -> Option<(Token, Option<Token>)> {
     // SAFETY: both `TokenBody` and `AccessInfoToken` start with `magic: u64`.
     unsafe {
         let magic = ptr.cast::<u64>().read_unaligned();
         if magic == MAGIC_ACCESS_INFO {
             let info_ptr = &raw const (*ptr.cast::<AccessInfoToken>()).info;
             let (tok, restricted) = from_access_info(info_ptr)?;
-            Some((TokenRef::Owned(tok), restricted))
+            Some((tok, restricted))
         } else {
-            Some((TokenRef::Borrowed(&(*ptr.cast::<TokenBody>()).token), None))
+            Some((snapshot(ptr), None))
         }
     }
 }
@@ -717,7 +758,7 @@ pub unsafe extern "C" fn SeCreateAccessState(
         (&raw mut (*state).AuxData).write(aux.cast());
         let subject = &raw mut (*state).SubjectSecurityContext;
         SeCaptureSubjectContext(subject);
-        if effective(subject).privilege_enabled(SE_CHANGE_NOTIFY_PRIVILEGE) {
+        if privilege_enabled(effective_body(subject), SE_CHANGE_NOTIFY_PRIVILEGE) {
             (&raw mut (*state).Flags).write(TOKEN_HAS_TRAVERSE_PRIVILEGE);
         }
         (&raw mut (*state).RemainingDesiredAccess).write(desired);
@@ -1032,51 +1073,58 @@ pub unsafe extern "C" fn SeLocateProcessImageName(
 
 // ---- tests --------------------------------------------------------------
 
-/// How many references an object has, the caller's own included.
-///
-/// # Safety
-/// `body` is an object the caller holds a reference to.
-pub unsafe fn references(body: *mut u8) -> i64 {
-    // SAFETY: per the contract.
-    unsafe {
-        let count = object::reference(body) - 1;
-        object::dereference(body);
-        count
-    }
-}
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-/// The System process's token, found the way a binary finds it.
-pub fn token_test() -> Result<(), &'static str> {
-    use nk_ntabi::process::{FAST_REF_COUNT_MASK, TOKEN};
-    // SAFETY: the System process lives for ever, and holds its token.
-    unsafe {
-        let field = process::system().add(TOKEN).cast::<usize>().read();
-        if field == 0 || field & FAST_REF_COUNT_MASK != 0 {
-            return Err("the System process's token field is not a pointer with a zero count");
+    /// How many references an object has, the caller's own included.
+    ///
+    /// # Safety
+    /// `body` is an object the caller holds a reference to.
+    pub unsafe fn references(body: *mut u8) -> i64 {
+        // SAFETY: per the contract.
+        unsafe {
+            let count = object::reference(body) - 1;
+            object::dereference(body);
+            count
         }
-        let body = field as *mut u8;
-        if !core::ptr::eq(object::type_of(body), &raw const object::TOKEN_TYPE) {
-            return Err("the System process's token is not a token object");
-        }
-        let token = of(body);
-        if token.user.sid != nk_se::token::LOCAL_SYSTEM || token.user.attributes != 0 {
-            return Err("the System token's user is not S-1-5-18");
-        }
-        if token.token_type != nk_se::token::TokenType::Primary
-            || token.authentication_id != nk_se::token::SYSTEM_LUID
-            || token.session_id != 0
-        {
-            return Err("the System token is not the system logon's primary token");
-        }
-        if token.token_id < 1000 || token.modified_id <= token.token_id {
-            return Err("the System token was not given ids of its own");
-        }
-        let before = references(body);
-        let referenced = process::reference_primary_token();
-        if referenced != body || references(body) != before + 1 {
-            return Err("referencing the primary token did not reference the System token");
-        }
-        object::dereference(referenced);
     }
-    Ok(())
+
+    /// The System process's token, found the way a binary finds it.
+    pub fn token_test() -> Result<(), &'static str> {
+        use nk_ntabi::process::{FAST_REF_COUNT_MASK, TOKEN};
+        // SAFETY: the System process lives for ever, and holds its token.
+        unsafe {
+            let field = process::system().add(TOKEN).cast::<usize>().read();
+            if field == 0 || field & FAST_REF_COUNT_MASK != 0 {
+                return Err("the System process's token field is not a pointer with a zero count");
+            }
+            let body = field as *mut u8;
+            if !core::ptr::eq(object::type_of(body), &raw const object::TOKEN_TYPE) {
+                return Err("the System process's token is not a token object");
+            }
+            let token = of(body);
+            if token.user.sid != nk_se::token::LOCAL_SYSTEM || token.user.attributes != 0 {
+                return Err("the System token's user is not S-1-5-18");
+            }
+            if token.token_type != nk_se::token::TokenType::Primary
+                || token.authentication_id != nk_se::token::SYSTEM_LUID
+                || token.session_id != 0
+            {
+                return Err("the System token is not the system logon's primary token");
+            }
+            if token.token_id < 1000 || token.modified_id <= token.token_id {
+                return Err("the System token was not given ids of its own");
+            }
+            let before = references(body);
+            let referenced = process::reference_primary_token();
+            if referenced != body || references(body) != before + 1 {
+                return Err("referencing the primary token did not reference the System token");
+            }
+            object::dereference(referenced);
+        }
+        Ok(())
+    }
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

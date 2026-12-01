@@ -167,11 +167,11 @@ pub unsafe fn copy_read(
     // SAFETY: per the contract.
     let scm = unsafe { cached(file, "CcCopyReadEx") };
     let end = offset + u64::from(length);
-    if end > scm.file_size.get() as u64 {
+    let file_size = scm.file_size.load(core::sync::atomic::Ordering::Acquire);
+    if end > file_size as u64 {
         cache_manager_bugcheck(format_args!(
             "CcCopyReadEx of {length:#x} bytes at {offset:#x} passes the end of the file \
-             ({:#x}) (0x273)",
-            scm.file_size.get()
+             ({file_size:#x}) (0x273)"
         ));
     }
     if buffer.is_null() {

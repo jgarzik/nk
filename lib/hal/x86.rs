@@ -277,7 +277,25 @@ impl VectorMap {
         Some(first)
     }
 
-    /// Give back `count` vectors from [`take`](Self::take).
+    /// Take `count` consecutive device vectors without power-of-two or
+    /// single-IRQL-class restrictions (for MSI-X tables where each entry has
+    /// its own vector and message address). Returns the first vector.
+    pub fn take_contiguous(&mut self, count: u32) -> Option<u32> {
+        let total = DEVICE_VECTORS.end - DEVICE_VECTORS.start;
+        if count == 0 || count > total {
+            return None;
+        }
+        let limit = DEVICE_VECTORS.end - count;
+        let first = (DEVICE_VECTORS.start..=limit)
+            .find(|&start| (start..start + count).all(|v| !self.is_used(v)))?;
+        for vector in first..first + count {
+            self.set(vector, true);
+        }
+        Some(first)
+    }
+
+    /// Give back `count` vectors from [`take`](Self::take) or
+    /// [`take_contiguous`](Self::take_contiguous).
     pub fn give_back(&mut self, first: u32, count: u32) {
         for vector in first..first.saturating_add(count) {
             if DEVICE_VECTORS.contains(&vector) {
@@ -713,6 +731,22 @@ mod tests {
         map.give_back(0xFE, 8);
         assert_eq!(map.take(2), Some(0x30));
         assert_eq!(VectorMap::default(), VectorMap::new());
+    }
+
+    #[test]
+    fn take_contiguous_allocates_arbitrary_msix_counts() {
+        let mut map = VectorMap::new();
+        assert_eq!(map.take_contiguous(0), None);
+        assert_eq!(map.take_contiguous(145), None);
+        // Non-power-of-two counts (e.g. 3, 24) and >16 counts cross IRQL classes.
+        let a = map.take_contiguous(3).unwrap();
+        let b = map.take_contiguous(24).unwrap();
+        assert_eq!(a, 0x30);
+        assert_eq!(b, 0x33);
+        let c = map.take_contiguous(33).unwrap();
+        assert_eq!(c, 0x33 + 24);
+        map.give_back(b, 24);
+        assert_eq!(map.take_contiguous(24), Some(b));
     }
 
     /// What the reference Windows recorded for the device: 406

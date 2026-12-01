@@ -7,17 +7,15 @@
 use super::handle::{self, OBJ_KERNEL_HANDLE};
 use super::object::{self, ObRef};
 use core::ffi::c_void;
+use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
 
 /// Object attributes (`wdm.h`).
-const OBJ_INHERIT: u32 = 0x2;
-const OBJ_PERMANENT: u32 = 0x10;
-const OBJ_EXCLUSIVE: u32 = 0x20;
-const OBJ_OPENIF: u32 = 0x80;
-const OBJ_OPENLINK: u32 = 0x100;
-const OBJ_FORCE_ACCESS_CHECK: u32 = 0x400;
+use nk_ntabi::ob::{
+    OBJ_EXCLUSIVE, OBJ_FORCE_ACCESS_CHECK, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT,
+};
 
 /// Whether the object `body` is of the type `ty`.
 ///
@@ -244,6 +242,15 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
     }
 }
 
+/// Write a 64-bit `UNICODE_STRING` header (`Length`, `MaximumLength`, 4-byte
+/// zero pad, `Buffer`) into `dst[..16]` with no uninitialized padding bytes.
+fn write_unicode_header(dst: &mut [u8], len: u16, max_len: u16, buf_va: usize) {
+    dst[0..2].copy_from_slice(&len.to_le_bytes());
+    dst[2..4].copy_from_slice(&max_len.to_le_bytes());
+    dst[4..8].fill(0);
+    dst[8..16].copy_from_slice(&(buf_va as u64).to_le_bytes());
+}
+
 /// [`ZwMakeTemporaryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwmaketemporaryobject):
 /// the object the handle names is no longer permanent, so its name
 /// goes when its last handle closes. Kernel mode's handle is asked
@@ -276,6 +283,9 @@ pub extern "C" fn NtMakeTemporaryObject(handle: *mut c_void) -> NTSTATUS {
         {
             super::make_temporary(body);
         } else if object::has_name(body) {
+            if crate::svc::capture::is_user(crate::svc::capture::mode()) {
+                return STATUS_NOT_IMPLEMENTED;
+            }
             let name: alloc::string::String = char::decode_utf16(ty.name().iter().copied())
                 .map(|c| c.unwrap_or('?'))
                 .collect();
@@ -641,6 +651,9 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
     let mut out = alloc::vec![0u8; total];
     let mut str_off = (chosen + 1) * rec_size;
     let base_va = buffer.addr();
+    if base_va.checked_add(total).is_none() {
+        return STATUS_ACCESS_VIOLATION;
+    }
     for (i, entry) in entries.iter().skip(start_idx).take(chosen).enumerate() {
         let name = &entry.name;
         let ty = &entry.type_name;
@@ -656,22 +669,19 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
             out[str_off + j * 2..str_off + j * 2 + 2].copy_from_slice(&u.to_le_bytes());
         }
         str_off += ty_bytes + 2;
-        let rec = ObjectDirectoryInformation {
-            name: nk_ntabi::io::UNICODE_STRING {
-                Length: name_bytes as u16,
-                MaximumLength: (name_bytes + 2) as u16,
-                Buffer: core::ptr::with_exposed_provenance_mut(name_va),
-            },
-            type_name: nk_ntabi::io::UNICODE_STRING {
-                Length: ty_bytes as u16,
-                MaximumLength: (ty_bytes + 2) as u16,
-                Buffer: core::ptr::with_exposed_provenance_mut(ty_va),
-            },
-        };
-        // SAFETY: `ObjectDirectoryInformation` is plain `#[repr(C)]` data.
-        let rec_bytes =
-            unsafe { core::slice::from_raw_parts((&raw const rec).cast::<u8>(), rec_size) };
-        out[i * rec_size..(i + 1) * rec_size].copy_from_slice(rec_bytes);
+        let rec_off = i * rec_size;
+        write_unicode_header(
+            &mut out[rec_off..rec_off + 16],
+            name_bytes as u16,
+            (name_bytes + 2) as u16,
+            name_va,
+        );
+        write_unicode_header(
+            &mut out[rec_off + 16..rec_off + 32],
+            ty_bytes as u16,
+            (ty_bytes + 2) as u16,
+            ty_va,
+        );
     }
     // Note: slot `chosen` is already zeroed as the null terminator entry.
     // SAFETY: per the contract; `copy_to_caller` probes user pointers.
@@ -767,6 +777,146 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
 
 /// [`NtDuplicateObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwduplicateobject).
 ///
+/// Core handle duplication shared by `NtDuplicateObject` and `ObDuplicateObject`.
+///
+/// # Safety
+/// `src_proc` is a live `EPROCESS`; `dst_proc` is null or a live `EPROCESS`;
+/// `target_handle` is null or satisfies `mode`.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn duplicate_object_in(
+    src_proc: *mut u8,
+    source_handle: *mut c_void,
+    dst_proc: *mut u8,
+    target_handle: *mut *mut c_void,
+    desired_access: u32,
+    handle_attributes: u32,
+    options: u32,
+    mode: i8,
+) -> NTSTATUS {
+    const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
+    const DUPLICATE_SAME_ACCESS: u32 = 0x2;
+    const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
+    let hmode = crate::svc::capture::handle_mode(mode);
+
+    // SAFETY: `src_proc` is a live `EPROCESS`.
+    let (obj, info) =
+        match unsafe { handle::reference_in(src_proc, source_handle as u64, None, 0, hmode) } {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
+
+    let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
+    if dst_proc.is_null() {
+        if close_source {
+            // SAFETY: `src_proc` is a live `EPROCESS`.
+            let _ = unsafe { handle::close_in(src_proc, source_handle as u64, hmode) };
+        }
+        return STATUS_SUCCESS;
+    }
+
+    // SAFETY: `obj` is a live referenced object.
+    let ty = unsafe { object::type_of(obj.body()) };
+    let access = if (options & DUPLICATE_SAME_ACCESS) != 0 {
+        info.granted
+    } else if !crate::svc::capture::is_user(mode) {
+        if desired_access == nk_se::access::MAXIMUM_ALLOWED {
+            info.granted
+        } else {
+            ty.map_generic(desired_access)
+        }
+    } else {
+        // Check whether the object has an attached security descriptor and
+        // evaluate `requested` against it via `SeAccessCheck`. File handles
+        // never expand access via `NtDuplicateObject`, and objects with no
+        // attached SD cannot authorize access beyond `info.granted`.
+        let check_object_sd = |requested: u32| -> Result<u32, NTSTATUS> {
+            if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            let mapping = ty.generic_mapping();
+            if core::ptr::eq(ty, &raw const object::DEVICE_TYPE) {
+                // SAFETY: `obj` is a live referenced `DEVICE_OBJECT`.
+                let copy = unsafe { crate::io::device::copy_security(obj.body().cast()) };
+                let Some(bytes) = copy else {
+                    return Err(STATUS_ACCESS_DENIED);
+                };
+                // SAFETY: `bytes` is a valid self-relative SD; `mapping` is static.
+                return unsafe {
+                    crate::se::access::check_current_subject(
+                        bytes.as_ptr(),
+                        mapping,
+                        requested,
+                        mode,
+                        false,
+                    )
+                };
+            }
+            // SAFETY: `obj` is a live referenced object.
+            let sd = unsafe { super::security::reference(obj.body()) };
+            if sd.is_null() {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            // SAFETY: `sd` is a referenced stored self-relative SD.
+            let res = unsafe {
+                crate::se::access::check_current_subject(sd, mapping, requested, mode, false)
+            };
+            // SAFETY: balances `security::reference` above.
+            unsafe { super::security::release(sd) };
+            res
+        };
+        if desired_access == nk_se::access::MAXIMUM_ALLOWED {
+            match check_object_sd(nk_se::access::MAXIMUM_ALLOWED) {
+                Ok(sd_max) => info.granted | sd_max,
+                Err(_) => info.granted,
+            }
+        } else {
+            let mapped = ty.map_generic(desired_access);
+            let extra = mapped & !info.granted;
+            if extra != 0 {
+                let granted_extra = match check_object_sd(extra) {
+                    Ok(g) => g,
+                    Err(st) => return st,
+                };
+                if (granted_extra & extra) != extra {
+                    return STATUS_ACCESS_DENIED;
+                }
+            }
+            mapped
+        }
+    };
+    let attrs = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
+        info.attributes
+    } else {
+        Attributes {
+            inherit: (handle_attributes & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        }
+    };
+    let kernel_handle = !crate::svc::capture::is_user(mode)
+        && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
+            || dst_proc == crate::ps::process::system());
+    // SAFETY: `dst_proc` and `obj` are live references.
+    let new_h = match unsafe { handle::open_in(dst_proc, obj.body(), access, attrs, kernel_handle) }
+    {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    if !target_handle.is_null() {
+        // SAFETY: per the contract.
+        let wr = unsafe { crate::svc::capture::write(target_handle, new_h as *mut c_void, mode) };
+        if let Err(st) = wr {
+            // SAFETY: roll back the newly created handle on copy-out fault.
+            let _ = unsafe { handle::close_in(dst_proc, new_h, hmode) };
+            return st;
+        }
+    }
+    if close_source {
+        // SAFETY: `src_proc` is a live `EPROCESS`.
+        let _ = unsafe { handle::close_in(src_proc, source_handle as u64, hmode) };
+    }
+    STATUS_SUCCESS
+}
+
 /// # Safety
 /// `target_handle` is null or satisfies `PreviousMode`.
 pub unsafe extern "C" fn NtDuplicateObject(
@@ -779,9 +929,6 @@ pub unsafe extern "C" fn NtDuplicateObject(
     options: u32,
 ) -> NTSTATUS {
     const PROCESS_DUP_HANDLE: u32 = 0x0040;
-    const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
-    const DUPLICATE_SAME_ACCESS: u32 = 0x2;
-    const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
     let mode = crate::svc::capture::mode();
     let hmode = crate::svc::capture::handle_mode(mode);
 
@@ -794,65 +941,34 @@ pub unsafe extern "C" fn NtDuplicateObject(
         Ok(found) => found,
         Err(st) => return st,
     };
-    // SAFETY: `src_proc` is a live `EPROCESS`.
-    let (obj, info) = match unsafe {
-        handle::reference_in(src_proc.body(), source_handle as u64, None, 0, hmode)
-    } {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
-
-    let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
-    if target_process_handle.is_null() {
-        if close_source {
-            let _ = handle::close_for(source_handle as u64, hmode);
-        }
-        return STATUS_SUCCESS;
-    }
-
-    let (dst_proc, _) = match handle::reference_for(
-        target_process_handle as u64,
-        Some(&raw const object::PROCESS_TYPE),
-        PROCESS_DUP_HANDLE,
-        hmode,
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
-    let access = if (options & DUPLICATE_SAME_ACCESS) != 0 {
-        info.granted
+    let dst_proc = if target_process_handle.is_null() {
+        None
     } else {
-        desired_access
-    };
-    let attrs = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
-        info.attributes
-    } else {
-        Attributes {
-            inherit: (handle_attributes & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        }
-    };
-    let kernel_handle = !crate::svc::capture::is_user(mode)
-        && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
-            || dst_proc.body() == crate::ps::process::system());
-    // SAFETY: `dst_proc` and `obj` are live references.
-    let new_h =
-        match unsafe { handle::open_in(dst_proc.body(), obj.body(), access, attrs, kernel_handle) }
-        {
-            Ok(h) => h,
+        match handle::reference_for(
+            target_process_handle as u64,
+            Some(&raw const object::PROCESS_TYPE),
+            PROCESS_DUP_HANDLE,
+            hmode,
+        ) {
+            Ok((found, _)) => Some(found),
             Err(st) => return st,
-        };
-    if close_source {
-        let _ = handle::close_for(source_handle as u64, hmode);
-    }
-    if !target_handle.is_null() {
-        // SAFETY: per the contract.
-        let wr = unsafe { crate::svc::capture::write(target_handle, new_h as *mut c_void, mode) };
-        if let Err(st) = wr {
-            return st;
         }
+    };
+    // SAFETY: `src_proc` and `dst_proc` are pinned by `ObRef` for this call.
+    unsafe {
+        duplicate_object_in(
+            src_proc.body(),
+            source_handle,
+            dst_proc
+                .as_ref()
+                .map_or(core::ptr::null_mut(), object::ObRef::body),
+            target_handle,
+            desired_access,
+            handle_attributes,
+            options,
+            mode,
+        )
     }
-    STATUS_SUCCESS
 }
 
 /// [`NtQueryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryobject).
@@ -908,35 +1024,26 @@ pub unsafe extern "C" fn NtQueryObject(
             let (needed, out) = match name {
                 None => {
                     let needed = hdr_size as u32 + 2;
-                    let mut buf = alloc::vec![0u8; needed as usize];
-                    let us = UNICODE_STRING {
-                        Length: 0,
-                        MaximumLength: 2,
-                        Buffer: core::ptr::with_exposed_provenance_mut(
-                            information.addr() + hdr_size,
-                        ),
+                    let Some(str_va) = information.addr().checked_add(hdr_size) else {
+                        return STATUS_ACCESS_VIOLATION;
                     };
-                    // SAFETY: `UNICODE_STRING` is plain data.
-                    buf[..hdr_size].copy_from_slice(unsafe {
-                        core::slice::from_raw_parts((&raw const us).cast::<u8>(), hdr_size)
-                    });
+                    let mut buf = alloc::vec![0u8; needed as usize];
+                    write_unicode_header(&mut buf[..hdr_size], 0, 2, str_va);
                     (needed, buf)
                 }
                 Some(units) => {
                     let byte_len = units.len() * 2;
                     let needed = (hdr_size + byte_len + 2) as u32;
-                    let mut buf = alloc::vec![0u8; needed as usize];
-                    let us = UNICODE_STRING {
-                        Length: byte_len as u16,
-                        MaximumLength: (byte_len + 2) as u16,
-                        Buffer: core::ptr::with_exposed_provenance_mut(
-                            information.addr() + hdr_size,
-                        ),
+                    let Some(str_va) = information.addr().checked_add(hdr_size) else {
+                        return STATUS_ACCESS_VIOLATION;
                     };
-                    // SAFETY: `UNICODE_STRING` is plain data.
-                    buf[..hdr_size].copy_from_slice(unsafe {
-                        core::slice::from_raw_parts((&raw const us).cast::<u8>(), hdr_size)
-                    });
+                    let mut buf = alloc::vec![0u8; needed as usize];
+                    write_unicode_header(
+                        &mut buf[..hdr_size],
+                        byte_len as u16,
+                        (byte_len + 2) as u16,
+                        str_va,
+                    );
                     for (i, &u) in units.iter().enumerate() {
                         buf[hdr_size + i * 2..hdr_size + i * 2 + 2]
                             .copy_from_slice(&u.to_le_bytes());
@@ -977,19 +1084,16 @@ pub unsafe extern "C" fn NtQueryObject(
             if (length as usize) < total {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let mut out = alloc::vec![0u8; total];
-            let us = UNICODE_STRING {
-                Length: name_bytes as u16,
-                MaximumLength: (name_bytes + 2) as u16,
-                Buffer: core::ptr::with_exposed_provenance_mut(information.addr() + hdr_size),
+            let Some(str_va) = information.addr().checked_add(hdr_size) else {
+                return STATUS_ACCESS_VIOLATION;
             };
-            // SAFETY: `UNICODE_STRING` is plain data.
-            out[..size_of::<UNICODE_STRING>()].copy_from_slice(unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const us).cast::<u8>(),
-                    size_of::<UNICODE_STRING>(),
-                )
-            });
+            let mut out = alloc::vec![0u8; total];
+            write_unicode_header(
+                &mut out[..size_of::<UNICODE_STRING>()],
+                name_bytes as u16,
+                (name_bytes + 2) as u16,
+                str_va,
+            );
             for (i, &unit) in name.iter().enumerate() {
                 out[hdr_size + i * 2..hdr_size + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
             }
@@ -1001,38 +1105,6 @@ pub unsafe extern "C" fn NtQueryObject(
         }
         _ => STATUS_INVALID_INFO_CLASS,
     }
-}
-
-// ---- tests --------------------------------------------------------------
-
-use nk_ntabi::io::UNICODE_STRING;
-
-/// `ZwCreateDirectoryObject` for `name` (none if empty), relative to
-/// `root`, with `flags`: the status and the handle written.
-fn create(name: &str, root: u64, flags: u32) -> (NTSTATUS, u64) {
-    let mut text: alloc::vec::Vec<u16> = name.encode_utf16().collect();
-    let string = UNICODE_STRING {
-        Length: (text.len() * 2) as u16,
-        MaximumLength: (text.len() * 2) as u16,
-        Buffer: text.as_mut_ptr(),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: root as *mut c_void,
-        ObjectName: if name.is_empty() {
-            core::ptr::null()
-        } else {
-            &raw const string
-        },
-        Attributes: flags,
-        SecurityDescriptor: core::ptr::null_mut(),
-        SecurityQualityOfService: core::ptr::null_mut(),
-    };
-    let mut handle = 0x5A5A as *mut c_void;
-    // SAFETY: locals that outlive the call.
-    let status =
-        unsafe { ZwCreateDirectoryObject(&raw mut handle, 0xF000F, &raw const attributes) };
-    (status, handle as u64)
 }
 
 /// [`ObIsDosDeviceLocallyMapped`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obisdosdevicelocallymapped):
@@ -1057,207 +1129,254 @@ pub unsafe extern "C" fn ObIsDosDeviceLocallyMapped(
     STATUS_SUCCESS
 }
 
-/// Whether `path` leads to something.
-fn there(path: &str) -> Result<(), NTSTATUS> {
-    let path: alloc::vec::Vec<u16> = path.encode_utf16().collect();
-    super::lookup(None, &path)?;
-    Ok(())
-}
-
-/// Directories made and unmade by handle, as `disk.sys` makes
-/// `\Device\HarddiskN`: permanent and temporary names, what is in a
-/// directory, and what is refused. Returns the directories asked for.
-pub fn directory_test() -> Result<u32, &'static str> {
-    use crate::mm::pool;
-    const KERNEL: u32 = 0x240;
-    const PERMANENT: u32 = KERNEL | OBJ_PERMANENT;
-    const DISK: &str = "\\Device\\NkHarddisk7";
-    let before = (super::count(), pool::usage().blocks, handle::count());
-    let close = |handle: u64| handle::close(handle);
-
-    // A temporary directory: its name goes with its last handle.
-    let mut local = 1u8;
-    // SAFETY: local stack boolean.
-    let dos_bad = unsafe { ObIsDosDeviceLocallyMapped(0, &raw mut local) };
-    // SAFETY: local stack boolean.
-    let dos_bad2 = unsafe { ObIsDosDeviceLocallyMapped(27, &raw mut local) };
-    // SAFETY: local stack boolean.
-    let dos_ok = unsafe { ObIsDosDeviceLocallyMapped(3, &raw mut local) };
-    if dos_bad != STATUS_INVALID_PARAMETER
-        || dos_bad2 != STATUS_INVALID_PARAMETER
-        || dos_ok != STATUS_SUCCESS
-        || local != 0
-    {
-        return Err("ObIsDosDeviceLocallyMapped did not validate index or report global mapping");
-    }
-    let (status, temporary) = create("\\Device\\NkTemporary", 0, KERNEL);
-    if status != STATUS_SUCCESS || there("\\Device\\NkTemporary").is_err() {
-        return Err("a directory was not made by name");
-    }
-    close(temporary);
-    if there("\\Device\\NkTemporary") != Err(STATUS_OBJECT_NAME_NOT_FOUND) {
-        return Err("a temporary directory kept its name after its last handle closed");
-    }
-
-    // A permanent one, as disk.sys asks: it outlives its handle.
-    let (status, disk) = create(DISK, 0, PERMANENT);
-    if status != STATUS_SUCCESS || nk_ntabi::ob::handle_index(disk, false).is_some() {
-        return Err("a permanent directory was not made, or its handle is no kernel handle");
-    }
-    close(disk);
-    if there(DISK).is_err() {
-        return Err("a permanent directory lost its name with its handle");
-    }
-    let verdict = (|| {
-        // The name is taken; OBJ_OPENIF opens what has it.
-        let taken = [
-            create(DISK, 0, PERMANENT),
-            create("\\DEVICE\\nkharddisk7", 0, KERNEL),
-        ];
-        if taken != [(STATUS_OBJECT_NAME_COLLISION, 0); 2] {
-            return Err("a directory's name was given out again, or a handle written");
-        }
-        let (status, disk) = create(DISK, 0, KERNEL | OBJ_OPENIF);
-        if status != STATUS_OBJECT_NAME_EXISTS {
-            return Err("OBJ_OPENIF did not open the directory that has the name");
-        }
-        // Below it, by path and relative to its handle; a device-like
-        // object in it, as `\Device\HarddiskN\DR0` is.
-        let (status, part) = create("Partitions", disk, KERNEL);
-        let wide: alloc::vec::Vec<u16> = "\\Device\\NkHarddisk7\\DR0".encode_utf16().collect();
-        let Some(event) = object::create_named(
-            &object::EVENT_TYPE,
-            size_of::<nk_ntabi::ke::KEVENT>(),
-            super::leaf(&wide),
-        ) else {
-            close(disk);
-            close(part);
-            return Err("no memory");
-        };
-        // SAFETY: a named object this test holds until it has taken
-        // the name away again.
-        let inserted = unsafe { super::insert(&wide, event) };
-        let found = (
-            there("\\Device\\NkHarddisk7\\Partitions"),
-            there("\\Device\\NkHarddisk7\\DR0"),
-        );
-        // SAFETY: the event's header says where it is.
-        let in_disk = unsafe { (*object::name_info(event)).Directory.cast::<u8>() };
-        // The handle keeps the directory once the reference goes.
-        let disk_body =
-            handle::reference(disk, None).map_or(core::ptr::null_mut(), |held| held.body());
-        // SAFETY: the running thread, an object nothing is below.
-        let thread = unsafe { handle::open(crate::ke::thread::current().cast(), 0) }.unwrap_or(0);
-        let refused = [
-            create("\\Device\\NkHarddisk7\\DR0\\x", 0, KERNEL).0,
-            create("\\Device\\NkHarddisk7\\DR0", 0, KERNEL | OBJ_OPENIF).0,
-            create("\\NkNoDirectory\\x", 0, KERNEL).0,
-            create("x", thread, KERNEL).0,
-            create(DISK, 0, KERNEL | OBJ_OPENLINK).0,
-            create(DISK, 0, KERNEL | OBJ_EXCLUSIVE).0,
-            create(DISK, 0, 0x8000).0,
-            create("NkRelative", 0, KERNEL).0,
-        ];
-        close(thread);
-        close(part);
-        // Made temporary with a handle open: the name stays until the
-        // handle closes, and then goes though the directory is not
-        // empty. What is in it is still in it, and it is still there.
-        let temporary = ZwMakeTemporaryObject(disk as *mut c_void);
-        let still = there(DISK);
-        close(disk);
-        let gone = (there(DISK), there("\\Device\\NkHarddisk7\\DR0"));
-        // SAFETY: as above.
-        let (after, name_left) = unsafe {
-            let info = object::name_info(event);
-            ((*info).Directory.cast::<u8>(), (*info).Name.Length)
-        };
-        // The name is free again while the old directory lives on.
-        let (again_status, again) = create(DISK, 0, KERNEL);
-        close(again);
-        // SAFETY: the event made above: its name, then its reference.
-        unsafe {
-            super::remove(event);
-            object::dereference(event);
-        }
-        if status != STATUS_SUCCESS || inserted != STATUS_SUCCESS || found != (Ok(()), Ok(())) {
-            return Err("a directory made at run time does not hold directories and objects");
-        }
-        if in_disk.is_null() || in_disk != disk_body {
-            return Err("an object in a directory made at run time does not say so");
-        }
-        if refused
-            != [
-                STATUS_OBJECT_TYPE_MISMATCH,
-                STATUS_OBJECT_TYPE_MISMATCH,
-                STATUS_OBJECT_PATH_NOT_FOUND,
-                STATUS_INVALID_HANDLE,
-                STATUS_INVALID_PARAMETER,
-                STATUS_NOT_IMPLEMENTED,
-                STATUS_INVALID_PARAMETER,
-                STATUS_OBJECT_PATH_SYNTAX_BAD,
-            ]
-        {
-            return Err("a directory that cannot be made was not refused with its own status");
-        }
-        if temporary != STATUS_SUCCESS || still.is_err() {
-            return Err("a directory made temporary lost its name while a handle was open");
-        }
-        if gone
-            != (
-                Err(STATUS_OBJECT_NAME_NOT_FOUND),
-                Err(STATUS_OBJECT_PATH_NOT_FOUND),
-            )
-        {
-            return Err("a directory made temporary kept its name after its last handle closed");
-        }
-        if after != in_disk || name_left == 0 {
-            return Err("an object left its directory when the directory lost its name");
-        }
-        if again_status != STATUS_SUCCESS {
-            return Err("the name of a directory that lost it could not be used again");
-        }
-        Ok(())
-    })();
-    if verdict.is_err() {
-        // Whatever is left of the permanent directory.
-        let (status, disk) = create(DISK, 0, KERNEL | OBJ_OPENIF);
-        if nt_success(status) {
-            ZwMakeTemporaryObject(disk as *mut c_void);
-            close(disk);
-        }
-    }
-    verdict?;
-
-    // Without a name: reached by handle alone, and gone with it.
-    let (status, unnamed) = create("", 0, PERMANENT);
-    let (below_status, below) = create("Below", unnamed, KERNEL);
-    let (again_status, again) = create("below", unnamed, KERNEL | OBJ_OPENIF);
-    let made_temporary = ZwMakeTemporaryObject(unnamed as *mut c_void);
-    let no_handle = ZwMakeTemporaryObject(0x7FFC as *mut c_void);
-    for handle in [again, below, unnamed] {
-        close(handle);
-    }
-    if status != STATUS_SUCCESS
-        || below_status != STATUS_SUCCESS
-        || again_status != STATUS_OBJECT_NAME_EXISTS
-    {
-        return Err("a directory without a name does not hold a directory");
-    }
-    if made_temporary != STATUS_SUCCESS || no_handle != STATUS_INVALID_HANDLE {
-        return Err("ZwMakeTemporaryObject did not answer for an unnamed directory or no handle");
-    }
-    let mut handle = core::ptr::null_mut();
-    // SAFETY: no attributes at all, and a local for the handle.
-    let status = unsafe { ZwCreateDirectoryObject(&raw mut handle, 0xF000F, core::ptr::null()) };
-    close(handle as u64);
-    if status != STATUS_SUCCESS {
-        return Err("a directory was not made without object attributes");
-    }
-    if (super::count(), pool::usage().blocks, handle::count()) != before {
-        return Err("directories, memory or handles were left behind");
-    }
-    Ok(17)
-}
-
 pub use crate::svc::zw::{ZwCreateDirectoryObject, ZwMakeTemporaryObject};
+
+// ---- tests --------------------------------------------------------------
+
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
+
+    use nk_ntabi::io::UNICODE_STRING;
+
+    /// `ZwCreateDirectoryObject` for `name` (none if empty), relative to
+    /// `root`, with `flags`: the status and the handle written.
+    fn create(name: &str, root: u64, flags: u32) -> (NTSTATUS, u64) {
+        let mut text: alloc::vec::Vec<u16> = name.encode_utf16().collect();
+        let string = UNICODE_STRING {
+            Length: (text.len() * 2) as u16,
+            MaximumLength: (text.len() * 2) as u16,
+            Buffer: text.as_mut_ptr(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: root as *mut c_void,
+            ObjectName: if name.is_empty() {
+                core::ptr::null()
+            } else {
+                &raw const string
+            },
+            Attributes: flags,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut handle = 0x5A5A as *mut c_void;
+        // SAFETY: locals that outlive the call.
+        let status =
+            unsafe { ZwCreateDirectoryObject(&raw mut handle, 0xF000F, &raw const attributes) };
+        (status, handle as u64)
+    }
+
+    /// Whether `path` leads to something.
+    fn there(path: &str) -> Result<(), NTSTATUS> {
+        let path: alloc::vec::Vec<u16> = path.encode_utf16().collect();
+        super::super::lookup(None, &path)?;
+        Ok(())
+    }
+
+    /// Directories made and unmade by handle, as `disk.sys` makes
+    /// `\Device\HarddiskN`: permanent and temporary names, what is in a
+    /// directory, and what is refused. Returns the directories asked for.
+    pub fn directory_test() -> Result<u32, &'static str> {
+        use crate::mm::pool;
+        const KERNEL: u32 = 0x240;
+        const PERMANENT: u32 = KERNEL | OBJ_PERMANENT;
+        const DISK: &str = "\\Device\\NkHarddisk7";
+        let before = (super::super::count(), pool::usage().blocks, handle::count());
+        let close = |handle: u64| handle::close(handle);
+
+        // A temporary directory: its name goes with its last handle.
+        let mut local = 1u8;
+        // SAFETY: local stack boolean.
+        let dos_bad = unsafe { ObIsDosDeviceLocallyMapped(0, &raw mut local) };
+        // SAFETY: local stack boolean.
+        let dos_bad2 = unsafe { ObIsDosDeviceLocallyMapped(27, &raw mut local) };
+        // SAFETY: local stack boolean.
+        let dos_ok = unsafe { ObIsDosDeviceLocallyMapped(3, &raw mut local) };
+        if dos_bad != STATUS_INVALID_PARAMETER
+            || dos_bad2 != STATUS_INVALID_PARAMETER
+            || dos_ok != STATUS_SUCCESS
+            || local != 0
+        {
+            return Err(
+                "ObIsDosDeviceLocallyMapped did not validate index or report global mapping",
+            );
+        }
+        let (status, temporary) = create("\\Device\\NkTemporary", 0, KERNEL);
+        if status != STATUS_SUCCESS || there("\\Device\\NkTemporary").is_err() {
+            return Err("a directory was not made by name");
+        }
+        close(temporary);
+        if there("\\Device\\NkTemporary") != Err(STATUS_OBJECT_NAME_NOT_FOUND) {
+            return Err("a temporary directory kept its name after its last handle closed");
+        }
+
+        // A permanent one, as disk.sys asks: it outlives its handle.
+        let (status, disk) = create(DISK, 0, PERMANENT);
+        if status != STATUS_SUCCESS || nk_ntabi::ob::handle_index(disk, false).is_some() {
+            return Err("a permanent directory was not made, or its handle is no kernel handle");
+        }
+        close(disk);
+        if there(DISK).is_err() {
+            return Err("a permanent directory lost its name with its handle");
+        }
+        let verdict = (|| {
+            // The name is taken; OBJ_OPENIF opens what has it.
+            let taken = [
+                create(DISK, 0, PERMANENT),
+                create("\\DEVICE\\nkharddisk7", 0, KERNEL),
+            ];
+            if taken != [(STATUS_OBJECT_NAME_COLLISION, 0); 2] {
+                return Err("a directory's name was given out again, or a handle written");
+            }
+            let (status, disk) = create(DISK, 0, KERNEL | OBJ_OPENIF);
+            if status != STATUS_OBJECT_NAME_EXISTS {
+                return Err("OBJ_OPENIF did not open the directory that has the name");
+            }
+            // Below it, by path and relative to its handle; a device-like
+            // object in it, as `\Device\HarddiskN\DR0` is.
+            let (status, part) = create("Partitions", disk, KERNEL);
+            let wide: alloc::vec::Vec<u16> = "\\Device\\NkHarddisk7\\DR0".encode_utf16().collect();
+            let Some(event) = object::create_named(
+                &object::EVENT_TYPE,
+                size_of::<nk_ntabi::ke::KEVENT>(),
+                super::super::leaf(&wide),
+            ) else {
+                close(disk);
+                close(part);
+                return Err("no memory");
+            };
+            // SAFETY: a named object this test holds until it has taken
+            // the name away again.
+            let inserted = unsafe { super::super::insert(&wide, event) };
+            let found = (
+                there("\\Device\\NkHarddisk7\\Partitions"),
+                there("\\Device\\NkHarddisk7\\DR0"),
+            );
+            // SAFETY: the event's header says where it is.
+            let in_disk = unsafe { (*object::name_info(event)).Directory.cast::<u8>() };
+            // The handle keeps the directory once the reference goes.
+            let disk_body =
+                handle::reference(disk, None).map_or(core::ptr::null_mut(), |held| held.body());
+            // SAFETY: the running thread, an object nothing is below.
+            let thread =
+                unsafe { handle::open(crate::ke::thread::current().cast(), 0) }.unwrap_or(0);
+            let refused = [
+                create("\\Device\\NkHarddisk7\\DR0\\x", 0, KERNEL).0,
+                create("\\Device\\NkHarddisk7\\DR0", 0, KERNEL | OBJ_OPENIF).0,
+                create("\\NkNoDirectory\\x", 0, KERNEL).0,
+                create("x", thread, KERNEL).0,
+                create(DISK, 0, KERNEL | OBJ_OPENLINK).0,
+                create(DISK, 0, KERNEL | OBJ_EXCLUSIVE).0,
+                create(DISK, 0, 0x8000).0,
+                create("NkRelative", 0, KERNEL).0,
+            ];
+            close(thread);
+            close(part);
+            // Made temporary with a handle open: the name stays until the
+            // handle closes, and then goes though the directory is not
+            // empty. What is in it is still in it, and it is still there.
+            let temporary = ZwMakeTemporaryObject(disk as *mut c_void);
+            let still = there(DISK);
+            close(disk);
+            let gone = (there(DISK), there("\\Device\\NkHarddisk7\\DR0"));
+            // SAFETY: as above.
+            let (after, name_left) = unsafe {
+                let info = object::name_info(event);
+                ((*info).Directory.cast::<u8>(), (*info).Name.Length)
+            };
+            // The name is free again while the old directory lives on.
+            let (again_status, again) = create(DISK, 0, KERNEL);
+            close(again);
+            // SAFETY: the event made above: its name, then its reference.
+            unsafe {
+                super::super::remove(event);
+                object::dereference(event);
+            }
+            if status != STATUS_SUCCESS || inserted != STATUS_SUCCESS || found != (Ok(()), Ok(())) {
+                return Err("a directory made at run time does not hold directories and objects");
+            }
+            if in_disk.is_null() || in_disk != disk_body {
+                return Err("an object in a directory made at run time does not say so");
+            }
+            if refused
+                != [
+                    STATUS_OBJECT_TYPE_MISMATCH,
+                    STATUS_OBJECT_TYPE_MISMATCH,
+                    STATUS_OBJECT_PATH_NOT_FOUND,
+                    STATUS_INVALID_HANDLE,
+                    STATUS_INVALID_PARAMETER,
+                    STATUS_NOT_IMPLEMENTED,
+                    STATUS_INVALID_PARAMETER,
+                    STATUS_OBJECT_PATH_SYNTAX_BAD,
+                ]
+            {
+                return Err("a directory that cannot be made was not refused with its own status");
+            }
+            if temporary != STATUS_SUCCESS || still.is_err() {
+                return Err("a directory made temporary lost its name while a handle was open");
+            }
+            if gone
+                != (
+                    Err(STATUS_OBJECT_NAME_NOT_FOUND),
+                    Err(STATUS_OBJECT_PATH_NOT_FOUND),
+                )
+            {
+                return Err(
+                    "a directory made temporary kept its name after its last handle closed",
+                );
+            }
+            if after != in_disk || name_left == 0 {
+                return Err("an object left its directory when the directory lost its name");
+            }
+            if again_status != STATUS_SUCCESS {
+                return Err("the name of a directory that lost it could not be used again");
+            }
+            Ok(())
+        })();
+        if verdict.is_err() {
+            // Whatever is left of the permanent directory.
+            let (status, disk) = create(DISK, 0, KERNEL | OBJ_OPENIF);
+            if nt_success(status) {
+                ZwMakeTemporaryObject(disk as *mut c_void);
+                close(disk);
+            }
+        }
+        verdict?;
+
+        // Without a name: reached by handle alone, and gone with it.
+        let (status, unnamed) = create("", 0, PERMANENT);
+        let (below_status, below) = create("Below", unnamed, KERNEL);
+        let (again_status, again) = create("below", unnamed, KERNEL | OBJ_OPENIF);
+        let made_temporary = ZwMakeTemporaryObject(unnamed as *mut c_void);
+        let no_handle = ZwMakeTemporaryObject(0x7FFC as *mut c_void);
+        for handle in [again, below, unnamed] {
+            close(handle);
+        }
+        if status != STATUS_SUCCESS
+            || below_status != STATUS_SUCCESS
+            || again_status != STATUS_OBJECT_NAME_EXISTS
+        {
+            return Err("a directory without a name does not hold a directory");
+        }
+        if made_temporary != STATUS_SUCCESS || no_handle != STATUS_INVALID_HANDLE {
+            return Err(
+                "ZwMakeTemporaryObject did not answer for an unnamed directory or no handle",
+            );
+        }
+        let mut handle = core::ptr::null_mut();
+        // SAFETY: no attributes at all, and a local for the handle.
+        let status =
+            unsafe { ZwCreateDirectoryObject(&raw mut handle, 0xF000F, core::ptr::null()) };
+        close(handle as u64);
+        if status != STATUS_SUCCESS {
+            return Err("a directory was not made without object attributes");
+        }
+        if (super::super::count(), pool::usage().blocks, handle::count()) != before {
+            return Err("directories, memory or handles were left behind");
+        }
+        Ok(17)
+    }
+}
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;

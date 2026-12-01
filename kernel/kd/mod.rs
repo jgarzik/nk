@@ -101,6 +101,7 @@ pub fn debugger_attached() -> bool {
     DEBUGGER.load(Ordering::Relaxed)
 }
 
+#[cfg(feature = "selftest")]
 /// Say that the breakpoint about to be executed is the kernel's own.
 pub fn expect_breakpoint(expected: bool) {
     EXPECTED_BREAKPOINT.store(expected, Ordering::Relaxed);
@@ -312,7 +313,7 @@ pub fn stopping() -> bool {
 /// The driver carries on, as it would on Windows; the test harness fails
 /// any boot that prints one of these.
 pub fn verify(what: fmt::Arguments<'_>) {
-    print(format_args!("NK-VERIFY {what}\n"));
+    print(format_args!("\nNK-VERIFY {what}\n"));
 }
 
 /// A Rust panic is a kernel bug, reported like any other fatal error.

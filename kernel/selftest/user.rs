@@ -313,6 +313,25 @@ nk_user_stub_cli:
 nk_user_stub_cli_end:
 
     .balign 16
+    .globl nk_user_stub_read_ptr
+nk_user_stub_read_ptr:
+    mov rax, qword ptr [rcx]
+    mov eax, dword ptr [rax]
+    ud2
+    .globl nk_user_stub_read_ptr_end
+nk_user_stub_read_ptr_end:
+
+    .balign 16
+    .globl nk_user_stub_spin
+nk_user_stub_spin:
+    mov dword ptr [rcx], 1
+1:
+    pause
+    jmp 1b
+    .globl nk_user_stub_spin_end
+nk_user_stub_spin_end:
+
+    .balign 16
     .globl nk_user_stub_cb_main
 // Ring 3 test program exercising shadow SSDT (0x1000 / 0x1001), nested
 // KeUserModeCallback (depth 1 -> depth 2), nested NT syscall, and NtCallbackReturn.
@@ -598,6 +617,26 @@ nk_user_stub_cli:
 nk_user_stub_cli_end:
 
     .balign 16
+    .globl nk_user_stub_read_ptr
+nk_user_stub_read_ptr:
+    ldr x1, [x0]
+    ldr w2, [x1]
+    brk #0
+    .globl nk_user_stub_read_ptr_end
+nk_user_stub_read_ptr_end:
+
+    .balign 16
+    .globl nk_user_stub_spin
+nk_user_stub_spin:
+    mov w1, #1
+    str w1, [x0]
+1:
+    yield
+    b 1b
+    .globl nk_user_stub_spin_end
+nk_user_stub_spin_end:
+
+    .balign 16
     .globl nk_user_stub_cb_main
 // EL0 test program exercising shadow SSDT (0x1000 / 0x1001), nested
 // KeUserModeCallback (depth 1 -> depth 2), nested NT syscall, and NtCallbackReturn.
@@ -748,6 +787,10 @@ nk_user_stub_cb_end:
         static nk_user_stub_read_kernel_end: u8;
         static nk_user_stub_cli: u8;
         static nk_user_stub_cli_end: u8;
+        static nk_user_stub_read_ptr: u8;
+        static nk_user_stub_read_ptr_end: u8;
+        static nk_user_stub_spin: u8;
+        static nk_user_stub_spin_end: u8;
         static nk_user_stub_cb_main: u8;
         static nk_user_stub_cb_dispatch: u8;
         static nk_user_stub_cb_end: u8;
@@ -953,6 +996,130 @@ nk_user_stub_cb_end:
             let (code, _, _, _) = arch::user::observed_exception();
             if code != STATUS_PRIVILEGED_INSTRUCTION as u32 {
                 return Err("Ring 3 `cli` did not raise STATUS_PRIVILEGED_INSTRUCTION");
+            }
+
+            // Arch check: `SystemProcessorInformation` must report native
+            // `ProcessorArchitecture` (9 on x86-64, 12 on arm64).
+            let mut proc_info = [0u8; 12];
+            let mut ret_len = 0u32;
+            // SAFETY: local 12-byte buffer in kernel mode.
+            let st_info = unsafe {
+                crate::ex::sysinfo::NtQuerySystemInformation(
+                    1,
+                    proc_info.as_mut_ptr().cast(),
+                    12,
+                    &raw mut ret_len,
+                )
+            };
+            let reported_arch = u16::from_le_bytes([proc_info[0], proc_info[1]]);
+            if st_info != STATUS_SUCCESS || reported_arch != arch::PROCESSOR_ARCHITECTURE {
+                return Err("SystemProcessorInformation reported wrong ProcessorArchitecture");
+            }
+
+            // Guard-page EL0 exception check + `NtFlushInstructionCache` check:
+            // allocate a `PAGE_READWRITE | PAGE_GUARD` page in `proc` and verify
+            // EL0 fault delivers `STATUS_GUARD_PAGE_VIOLATION` (not `IN_PAGE_ERROR`).
+            {
+                let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
+                // SAFETY: attaching to our live `proc` and detaching before leaving scope.
+                unsafe {
+                    process::KeStackAttachProcess(proc.cast(), apc_state.as_mut_ptr());
+                }
+                let mut guard_base: *mut core::ffi::c_void = core::ptr::null_mut();
+                let mut guard_size: usize = mm::PAGE_SIZE;
+                // SAFETY: local pointers in kernel mode while attached to `proc`.
+                let st_alloc = unsafe {
+                    crate::svc::zw::ZwAllocateVirtualMemory(
+                        (-1isize) as *mut core::ffi::c_void,
+                        &raw mut guard_base,
+                        0,
+                        &raw mut guard_size,
+                        nk_mm::protect::MEM_COMMIT | nk_mm::protect::MEM_RESERVE,
+                        nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_GUARD,
+                    )
+                };
+                let st_flush = crate::ps::info::NtFlushInstructionCache(
+                    (-1isize) as *mut core::ffi::c_void,
+                    core::ptr::with_exposed_provenance(CODE_VA as usize),
+                    64,
+                );
+                // SAFETY: detaching from `proc`.
+                unsafe {
+                    process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
+                }
+                if st_alloc != STATUS_SUCCESS || guard_base.is_null() {
+                    return Err("failed to allocate PAGE_GUARD user page");
+                }
+                if st_flush != STATUS_SUCCESS {
+                    return Err("NtFlushInstructionCache failed on user code page");
+                }
+                // SAFETY: `data_pa` is our owned page mapped at `DATA_VA`.
+                unsafe {
+                    mm::phys_to_virt(data_pa)
+                        .cast::<u64>()
+                        .write(guard_base.addr() as u64);
+                }
+                arch::user::set_exception_observer(true);
+                run_user_snippet(
+                    proc,
+                    code_pa,
+                    &raw const nk_user_stub_read_ptr,
+                    &raw const nk_user_stub_read_ptr_end,
+                    0,
+                )?;
+                arch::user::set_exception_observer(false);
+                let (code, _, _, info1) = arch::user::observed_exception();
+                if code != nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION as u32
+                    || info1 != guard_base.addr() as u64
+                {
+                    return Err("Ring 3 guard-page read did not raise STATUS_GUARD_PAGE_VIOLATION");
+                }
+            }
+
+            // EL0 termination check: start a spinning user thread, request
+            // termination, and confirm IRQ exit terminates it promptly.
+            {
+                // SAFETY: `code_pa` and `data_pa` are our owned frames.
+                unsafe {
+                    let len = (&raw const nk_user_stub_spin_end)
+                        .offset_from(&raw const nk_user_stub_spin)
+                        as usize;
+                    let dst = mm::phys_to_virt(code_pa);
+                    core::ptr::copy_nonoverlapping(&raw const nk_user_stub_spin, dst, len);
+                    arch::sync_icache(dst, mm::PAGE_SIZE);
+                    mm::phys_to_virt(data_pa).cast::<u32>().write_volatile(0);
+                }
+                fn spin_trampoline(_: usize) {
+                    // SAFETY: `CODE_VA` and `DATA_VA` are mapped in `proc`.
+                    unsafe { arch::user::enter_user_mode(CODE_VA, STACK_RSP, DATA_VA, 0) }
+                }
+                let t = thread::create_unstarted(
+                    spin_trampoline,
+                    0,
+                    thread::NORMAL_PRIORITY,
+                    thread::ANYWHERE,
+                )?;
+                // SAFETY: `t` is unstarted and `proc` is live.
+                let exited = unsafe {
+                    thread::assign_process(t, proc);
+                    thread::begin(t);
+                    // Wait up to 200 ms for EL0 to enter the spin loop.
+                    for _ in 0..200 {
+                        if mm::phys_to_virt(data_pa).cast::<u32>().read_volatile() != 0 {
+                            break;
+                        }
+                        let mut delay = -10_000i64;
+                        let _ = wait::KeDelayExecutionThread(0, 0, &raw mut delay);
+                    }
+                    thread::request_terminate(t, nk_ntabi::status::STATUS_SUCCESS);
+                    let timeout: i64 = -20_000_000; // 2 s
+                    let wst = wait::KeWaitForSingleObject(t.cast(), 0, 0, 0, &raw const timeout);
+                    object::dereference(t.cast());
+                    wst == STATUS_SUCCESS
+                };
+                if !exited {
+                    return Err("EL0 spinning thread did not exit on termination request");
+                }
             }
             Ok(())
         })();
@@ -2494,7 +2661,7 @@ nk_user_stub_cb_end:
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run(r: &mut Report, _info: &BootInfo) {
-    match x64::run() {
+    match crate::ps::cid::verify_tombstone_rehash().and_then(|()| x64::run()) {
         Ok(()) => r.ok_with(
             "user.stub",
             format_args!("user-mode entry, KUSD RO, TEB, syscall (0..5 args), isolation"),

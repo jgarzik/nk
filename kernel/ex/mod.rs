@@ -16,6 +16,7 @@ pub mod rundown;
 pub mod shim;
 pub mod slist;
 pub mod spinlock;
+#[cfg(feature = "selftest")]
 mod stress;
 pub mod sysinfo;
 pub mod sysinfo_ex;

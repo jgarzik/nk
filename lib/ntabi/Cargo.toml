@@ -10,12 +10,10 @@ publish.workspace = true
 [lib]
 path = "lib.rs"
 
-[dependencies]
-nk-se = { path = "../se" }
-
 [dev-dependencies]
 nk-ex = { path = "../ex" }
 nk-pdb = { path = "../pdb" }
+nk-se = { path = "../se" }
 
 [lints]
 workspace = true

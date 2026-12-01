@@ -20,6 +20,7 @@ use nk_se::token::TokenType;
 pub(super) fn referenced(
     handle: *mut c_void,
     ty: &'static object::ObjectType,
+    desired: u32,
 ) -> Result<(ObRef, u32), NTSTATUS> {
     if core::ptr::eq(ty, &raw const object::TOKEN_TYPE) {
         let raw = handle as isize;
@@ -69,7 +70,7 @@ pub(super) fn referenced(
         }
     }
     let hmode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
-    handle::reference_for(handle as u64, Some(core::ptr::from_ref(ty)), 0, hmode)
+    handle::reference_for(handle as u64, Some(core::ptr::from_ref(ty)), desired, hmode)
         .map(|(body, information)| (body, information.granted))
 }
 
@@ -122,10 +123,18 @@ pub unsafe extern "C" fn NtOpenProcessTokenEx(
     handle_attributes: u32,
     token_handle: *mut *mut c_void,
 ) -> NTSTATUS {
-    let process = match referenced(process_handle, &object::PROCESS_TYPE) {
-        Ok((process, _)) => process,
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let mode = crate::svc::capture::mode();
+    let (process, granted) = match referenced(process_handle, &object::PROCESS_TYPE, 0) {
+        Ok(found) => found,
         Err(status) => return status,
     };
+    if crate::svc::capture::is_user(mode)
+        && (granted & (PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)) == 0
+    {
+        return STATUS_ACCESS_DENIED;
+    }
     // SAFETY: per the contract; the process and its token are
     // referenced from the look-ups to the last lines.
     unsafe {
@@ -174,7 +183,9 @@ pub unsafe extern "C" fn NtDuplicateToken(
             Ok(None) => (0, None),
             Err(status) => return status,
         };
-    let (source, granted) = match referenced(existing_handle, &object::TOKEN_TYPE) {
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    let (source, granted) = match referenced(existing_handle, &object::TOKEN_TYPE, TOKEN_DUPLICATE)
+    {
         Ok(found) => found,
         Err(status) => return status,
     };
@@ -218,11 +229,18 @@ pub unsafe extern "C" fn NtQueryInformationToken(
     length: u32,
     return_length: *mut u32,
 ) -> NTSTATUS {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_QUERY_SOURCE: u32 = 0x0010;
     let mode = crate::svc::capture::mode();
     if !class_known(class) {
         return STATUS_INVALID_INFO_CLASS;
     }
-    let source = match referenced(token_handle, &object::TOKEN_TYPE) {
+    let req_access = if class == 7 {
+        TOKEN_QUERY_SOURCE
+    } else {
+        TOKEN_QUERY
+    };
+    let source = match referenced(token_handle, &object::TOKEN_TYPE, req_access) {
         Ok((source, _)) => source,
         Err(status) => return status,
     };
@@ -280,8 +298,9 @@ pub unsafe extern "C" fn NtQuerySecurityAttributesToken(
     _length: u32,
     return_length: *mut u32,
 ) -> NTSTATUS {
+    const TOKEN_QUERY: u32 = 0x0008;
     let mode = crate::svc::capture::mode();
-    if let Err(st) = referenced(token_handle, &object::TOKEN_TYPE) {
+    if let Err(st) = referenced(token_handle, &object::TOKEN_TYPE, TOKEN_QUERY) {
         return st;
     }
     if !return_length.is_null() {
@@ -346,7 +365,7 @@ pub unsafe extern "C" fn NtAdjustPrivilegesToken(
     const MAX_PRIVS: usize = 64;
 
     let mode = crate::svc::capture::mode();
-    let (source, granted) = match referenced(token_handle, &object::TOKEN_TYPE) {
+    let (source, granted) = match referenced(token_handle, &object::TOKEN_TYPE, 0) {
         Ok(s) => s,
         Err(st) => return st,
     };
@@ -455,7 +474,7 @@ pub unsafe extern "C" fn NtSetInformationToken(
     const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
 
     let mode = crate::svc::capture::mode();
-    let (source, granted) = match referenced(token_handle, &object::TOKEN_TYPE) {
+    let (source, granted) = match referenced(token_handle, &object::TOKEN_TYPE, 0) {
         Ok(s) => s,
         Err(st) => return st,
     };
@@ -508,22 +527,23 @@ pub unsafe extern "C" fn NtCompareTokens(
     second_token_handle: *mut c_void,
     equal: *mut u8,
 ) -> NTSTATUS {
+    const TOKEN_QUERY: u32 = 0x0008;
     let mode = crate::svc::capture::mode();
     if equal.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let (a, _) = match referenced(first_token_handle, &object::TOKEN_TYPE) {
+    let (a, _) = match referenced(first_token_handle, &object::TOKEN_TYPE, TOKEN_QUERY) {
         Ok(s) => s,
         Err(st) => return st,
     };
-    let (b, _) = match referenced(second_token_handle, &object::TOKEN_TYPE) {
+    let (b, _) = match referenced(second_token_handle, &object::TOKEN_TYPE, TOKEN_QUERY) {
         Ok(s) => s,
         Err(st) => return st,
     };
     // SAFETY: `a` and `b` keep both `TOKEN_TYPE` objects alive.
     let same = unsafe {
-        let ta = token::of(a.body());
-        let tb = token::of(b.body());
+        let ta = token::snapshot(a.body());
+        let tb = token::snapshot(b.body());
         ta.user == tb.user
             && ta.session_id == tb.session_id
             && ta.groups == tb.groups
@@ -546,11 +566,12 @@ pub unsafe extern "C" fn NtPrivilegeCheck(
     required_privileges: *mut nk_ntabi::se::PRIVILEGE_SET,
     result: *mut u8,
 ) -> NTSTATUS {
+    const TOKEN_QUERY: u32 = 0x0008;
     let mode = crate::svc::capture::mode();
     if required_privileges.is_null() || result.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let (tok_ref, _) = match referenced(client_token, &object::TOKEN_TYPE) {
+    let (tok_ref, _) = match referenced(client_token, &object::TOKEN_TYPE, TOKEN_QUERY) {
         Ok(s) => s,
         Err(st) => return st,
     };
@@ -571,8 +592,6 @@ pub unsafe extern "C" fn NtPrivilegeCheck(
     let count = (priv_count as usize).min(64);
     let any_mode = (control & 1) == 0; // PRIVILEGE_SET_ALL_NECESSARY = 1
     let mut matched = 0usize;
-    // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive.
-    let tok = unsafe { token::of(tok_ref.body()) };
     for i in 0..count {
         // SAFETY: computing the address of `Privilege[i]` without dereferencing.
         let entry_ptr = unsafe {
@@ -586,10 +605,8 @@ pub unsafe extern "C" fn NtPrivilegeCheck(
             Err(st) => return st,
         };
         let luid = (u64::from(entry.Luid.HighPart as u32) << 32) | u64::from(entry.Luid.LowPart);
-        let has = tok
-            .privileges
-            .iter()
-            .any(|p| p.luid == luid && (p.attributes & 2) != 0);
+        // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive; checks live adjusted privileges.
+        let has = unsafe { token::privilege_enabled(tok_ref.body(), luid) };
         if has {
             matched += 1;
             entry.Attributes |= 0x8000_0000; // SE_PRIVILEGE_USED_FOR_ACCESS
@@ -647,10 +664,11 @@ pub unsafe extern "C" fn NtFilterToken(
         return STATUS_INVALID_PARAMETER;
     }
     let mode = crate::svc::capture::mode();
-    let (tok_ref, granted) = match referenced(existing_token_handle, &object::TOKEN_TYPE) {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
+    let (tok_ref, granted) =
+        match referenced(existing_token_handle, &object::TOKEN_TYPE, TOKEN_DUPLICATE) {
+            Ok(s) => s,
+            Err(st) => return st,
+        };
     if crate::svc::capture::is_user(mode) && (granted & TOKEN_DUPLICATE) == 0 {
         return STATUS_ACCESS_DENIED;
     }

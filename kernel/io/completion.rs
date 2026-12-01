@@ -13,13 +13,9 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use nk_ntabi::io::IO_STATUS_BLOCK;
 use nk_ntabi::ke::KEVENT;
-use nk_ntabi::ob::OBJECT_ATTRIBUTES;
+use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OBJECT_ATTRIBUTES};
 use nk_ntabi::status::*;
 use nk_ob::handles::Attributes;
-
-const OBJ_INHERIT: u32 = 0x2;
-const OBJ_PERMANENT: u32 = 0x10;
-const OBJ_OPENIF: u32 = 0x80;
 
 pub const IO_COMPLETION_QUERY_STATE: u32 = 0x0001;
 pub const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;

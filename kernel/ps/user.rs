@@ -376,7 +376,11 @@ pub unsafe fn create_process_with_params(
         .unwrap_or(short_name.len());
     // SAFETY: `parent` is a live `EPROCESS` per the contract.
     let proc_ref = unsafe {
-        super::process::create_minimal(&short_name[..short_len], parent, inherit_handles)
+        super::process::create_minimal_unpublished(
+            &short_name[..short_len],
+            parent,
+            inherit_handles,
+        )
     }?;
     let proc_body = proc_ref.body();
 
@@ -494,6 +498,9 @@ pub unsafe fn create_process_with_params(
             .cast::<*mut u8>()
             .write(sec_ptr);
         super::process::set_user_state(proc_body, state);
+        // Publish into `PspCidTable` only after all process fields (`Session`,
+        // `PEB`, `SectionObject`, `UserProcessState`) are initialized.
+        super::process::publish_cid(proc_body);
     }
 
     // Dispatch process-creation notify routines (`cng.sys`, etc.).
@@ -626,7 +633,7 @@ pub unsafe fn create_thread(
         ctx_va: 0,
         ntdll_base: sysdll.ntdll_base,
     }));
-    let Ok(th) = thread::create_unstarted(
+    let Ok(th) = thread::create_unstarted_unpublished(
         user_thread_trampoline,
         start_box.addr(),
         thread::NORMAL_PRIORITY,
@@ -803,6 +810,9 @@ pub unsafe fn create_thread(
         (*start_box).init_rsp = init_rsp;
         thread::set_teb(th, teb_va);
         thread::object_field::<u64>(th, thread_layout::START_ADDRESS).write(start_address);
+        // Publish into `PspCidTable` only after owning PID, TEB, and start
+        // address are populated.
+        thread::publish_cid(th);
     }
 
     // Increment active thread count on `EPROCESS`.

@@ -163,7 +163,7 @@ pub fn get_va(scm: &Scm, offset: u64) -> Result<View, NTSTATUS> {
 /// being mapped or evicted on another processor: returns `Ok(None)` when
 /// `!wait` rather than sleeping.
 pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<View>, NTSTATUS> {
-    let section_size = scm.section_size.get();
+    let section_size = scm.section_size.load(core::sync::atomic::Ordering::Acquire);
     if offset >= section_size {
         cache_manager_bugcheck(format_args!(
             "offset {offset:#x} is beyond the section ({section_size:#x}) of the map at {:p}",
@@ -539,159 +539,166 @@ pub fn drop_index(scm: &Scm) {
 
 // ---- tests --------------------------------------------------------------
 
-/// Exercise concurrent VACB eviction (both `get_va` recycling and
-/// `unmap_views`) against waiting and no-wait lookups of the evicted view
-/// from another processor.
-pub fn evict_race_test(scm: &Scm) -> Result<(), &'static str> {
-    use crate::ke::thread;
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(feature = "selftest")]
+mod embedded_tests {
+    use super::*;
 
-    struct Shared {
-        scm: *const Scm,
-        stop: AtomicBool,
-        acquired: AtomicU32,
-        declined: AtomicU32,
-        bad: AtomicBool,
-    }
+    /// Exercise concurrent VACB eviction (both `get_va` recycling and
+    /// `unmap_views`) against waiting and no-wait lookups of the evicted view
+    /// from another processor.
+    pub fn evict_race_test(scm: &Scm) -> Result<(), &'static str> {
+        use crate::ke::thread;
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    fn reader(arg: usize) {
-        // SAFETY: `arg` points to `Shared` on the test's stack until this
-        // thread exits.
-        let s = unsafe { &*(arg as *const Shared) };
-        // SAFETY: `scm` stays cached for the whole test.
-        let scm = unsafe { &*s.scm };
-        while !s.stop.load(Ordering::Acquire) {
-            match get_va_wait(scm, 0, false) {
-                Ok(Some(v)) => {
-                    s.acquired.fetch_add(1, Ordering::Relaxed);
-                    free_va(v.vacb);
+        struct Shared {
+            scm: *const Scm,
+            stop: AtomicBool,
+            acquired: AtomicU32,
+            declined: AtomicU32,
+            bad: AtomicBool,
+        }
+
+        fn reader(arg: usize) {
+            // SAFETY: `arg` points to `Shared` on the test's stack until this
+            // thread exits.
+            let s = unsafe { &*(arg as *const Shared) };
+            // SAFETY: `scm` stays cached for the whole test.
+            let scm = unsafe { &*s.scm };
+            while !s.stop.load(Ordering::Acquire) {
+                match get_va_wait(scm, 0, false) {
+                    Ok(Some(v)) => {
+                        s.acquired.fetch_add(1, Ordering::Relaxed);
+                        free_va(v.vacb);
+                    }
+                    Ok(None) => {
+                        s.declined.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(STATUS_INSUFFICIENT_RESOURCES) => {}
+                    Err(_) => s.bad.store(true, Ordering::Release),
                 }
-                Ok(None) => {
-                    s.declined.fetch_add(1, Ordering::Relaxed);
+                match get_va_wait(scm, 0, true) {
+                    Ok(Some(v)) => {
+                        s.acquired.fetch_add(1, Ordering::Relaxed);
+                        free_va(v.vacb);
+                    }
+                    Ok(None) | Err(STATUS_INSUFFICIENT_RESOURCES) => {}
+                    Err(_) => s.bad.store(true, Ordering::Release),
                 }
-                Err(STATUS_INSUFFICIENT_RESOURCES) => {}
-                Err(_) => s.bad.store(true, Ordering::Release),
+                thread::yield_now();
             }
-            match get_va_wait(scm, 0, true) {
-                Ok(Some(v)) => {
-                    s.acquired.fetch_add(1, Ordering::Relaxed);
-                    free_va(v.vacb);
+        }
+
+        // Start clean, then map view 0 and keep only its VACB unpinned so every
+        // `get_va(scm, VIEW_BYTES)` must evict view 0.
+        unmap_views(scm, 0, Busy::Wait);
+        let v0 = get_va(scm, 0).map_err(|_| "could not map view 0")?;
+        let keep_vacb = v0.vacb;
+        free_va(keep_vacb);
+
+        let room = VACBS.lock().as_ref().map_or(0, |v| v.vacbs.len());
+        let mut pinned = Vec::with_capacity(room);
+        {
+            let mut g = VACBS.lock();
+            let v = g.as_mut().expect("started");
+            for (i, e) in v.vacbs.iter_mut().enumerate() {
+                if i != keep_vacb {
+                    e.active += 1;
+                    pinned.push(i);
                 }
-                Ok(None) | Err(STATUS_INSUFFICIENT_RESOURCES) => {}
-                Err(_) => s.bad.store(true, Ordering::Release),
+            }
+        }
+        let shared = Shared {
+            scm: core::ptr::from_ref(scm),
+            stop: AtomicBool::new(false),
+            acquired: AtomicU32::new(0),
+            declined: AtomicU32::new(0),
+            bad: AtomicBool::new(false),
+        };
+        let before = thread::count();
+        let worker = thread::create_referenced(
+            reader,
+            core::ptr::from_ref(&shared).addr(),
+            thread::NORMAL_PRIORITY,
+            thread::ANYWHERE,
+        );
+        let worker = match worker {
+            Ok(w) => w,
+            Err(why) => {
+                let mut g = VACBS.lock();
+                let v = g.as_mut().expect("started");
+                for &i in &pinned {
+                    v.vacbs[i].active -= 1;
+                }
+                drop(g);
+                return Err(why);
+            }
+        };
+
+        // Phase 1: recycle the single unpinned VACB between view 0 and view 1
+        // while another CPU concurrently looks up view 0 (wait and no-wait).
+        for _ in 0..32 {
+            if let Ok(v1) = get_va(scm, VIEW_BYTES) {
+                free_va(v1.vacb);
             }
             thread::yield_now();
         }
-    }
 
-    // Start clean, then map view 0 and keep only its VACB unpinned so every
-    // `get_va(scm, VIEW_BYTES)` must evict view 0.
-    unmap_views(scm, 0, Busy::Wait);
-    let v0 = get_va(scm, 0).map_err(|_| "could not map view 0")?;
-    let keep_vacb = v0.vacb;
-    free_va(keep_vacb);
-
-    let room = VACBS.lock().as_ref().map_or(0, |v| v.vacbs.len());
-    let mut pinned = Vec::with_capacity(room);
-    {
-        let mut g = VACBS.lock();
-        let v = g.as_mut().expect("started");
-        for (i, e) in v.vacbs.iter_mut().enumerate() {
-            if i != keep_vacb {
-                e.active += 1;
-                pinned.push(i);
+        // Phase 2: release one extra slot so a racing lookup could claim a
+        // second slot if eviction hid the index entry before MM unmapped, and
+        // stress `unmap_views` against concurrent lookups.
+        let unpin_extra = pinned.last().copied();
+        if let Some(extra) = unpin_extra {
+            let waiters = {
+                let mut g = VACBS.lock();
+                let v = g.as_mut().expect("started");
+                v.vacbs[extra].active -= 1;
+                v.take_waiters()
+            };
+            wake_waiters(waiters);
+        }
+        for _ in 0..32 {
+            if let Ok(v0) = get_va(scm, 0) {
+                free_va(v0.vacb);
             }
+            let _ = unmap_views(scm, 0, Busy::Wait);
+            thread::yield_now();
         }
-    }
-    let shared = Shared {
-        scm: core::ptr::from_ref(scm),
-        stop: AtomicBool::new(false),
-        acquired: AtomicU32::new(0),
-        declined: AtomicU32::new(0),
-        bad: AtomicBool::new(false),
-    };
-    let before = thread::count();
-    let worker = thread::create_referenced(
-        reader,
-        core::ptr::from_ref(&shared).addr(),
-        thread::NORMAL_PRIORITY,
-        thread::ANYWHERE,
-    );
-    let worker = match worker {
-        Ok(w) => w,
-        Err(why) => {
-            let mut g = VACBS.lock();
-            let v = g.as_mut().expect("started");
-            for &i in &pinned {
-                v.vacbs[i].active -= 1;
-            }
-            drop(g);
-            return Err(why);
+        // Under heavy SMP soak load, ensure the reader thread has completed at
+        // least one acquisition (two VACB slots are free here) before stopping.
+        while shared.acquired.load(Ordering::Acquire) == 0 && !shared.bad.load(Ordering::Acquire) {
+            thread::yield_now();
         }
-    };
 
-    // Phase 1: recycle the single unpinned VACB between view 0 and view 1
-    // while another CPU concurrently looks up view 0 (wait and no-wait).
-    for _ in 0..32 {
-        if let Ok(v1) = get_va(scm, VIEW_BYTES) {
-            free_va(v1.vacb);
+        shared.stop.store(true, Ordering::Release);
+        // SAFETY: referenced thread object.
+        unsafe {
+            wait::wait(Some(worker.cast()), None);
+            crate::ob::object::dereference(worker.cast());
         }
-        thread::yield_now();
-    }
+        thread::settle(before);
 
-    // Phase 2: release one extra slot so a racing lookup could claim a
-    // second slot if eviction hid the index entry before MM unmapped, and
-    // stress `unmap_views` against concurrent lookups.
-    let unpin_extra = pinned.last().copied();
-    if let Some(extra) = unpin_extra {
+        // Restore all temporarily pinned VACBs and unmap test views cleanly.
         let waiters = {
             let mut g = VACBS.lock();
             let v = g.as_mut().expect("started");
-            v.vacbs[extra].active -= 1;
+            for &i in &pinned {
+                if Some(i) != unpin_extra {
+                    v.vacbs[i].active -= 1;
+                }
+            }
             v.take_waiters()
         };
         wake_waiters(waiters);
-    }
-    for _ in 0..32 {
-        if let Ok(v0) = get_va(scm, 0) {
-            free_va(v0.vacb);
+        unmap_views(scm, 0, Busy::Wait);
+
+        if shared.bad.load(Ordering::Acquire) {
+            return Err("concurrent lookup during VACB eviction failed unexpectedly");
         }
-        let _ = unmap_views(scm, 0, Busy::Wait);
-        thread::yield_now();
-    }
-    // Under heavy SMP soak load, ensure the reader thread has completed at
-    // least one acquisition (two VACB slots are free here) before stopping.
-    while shared.acquired.load(Ordering::Acquire) == 0 && !shared.bad.load(Ordering::Acquire) {
-        thread::yield_now();
-    }
-
-    shared.stop.store(true, Ordering::Release);
-    // SAFETY: referenced thread object.
-    unsafe {
-        wait::wait(Some(worker.cast()), None);
-        crate::ob::object::dereference(worker.cast());
-    }
-    thread::settle(before);
-
-    // Restore all temporarily pinned VACBs and unmap test views cleanly.
-    let waiters = {
-        let mut g = VACBS.lock();
-        let v = g.as_mut().expect("started");
-        for &i in &pinned {
-            if Some(i) != unpin_extra {
-                v.vacbs[i].active -= 1;
-            }
+        if shared.acquired.load(Ordering::Relaxed) == 0 {
+            return Err("concurrent reader never acquired view 0 during eviction test");
         }
-        v.take_waiters()
-    };
-    wake_waiters(waiters);
-    unmap_views(scm, 0, Busy::Wait);
-
-    if shared.bad.load(Ordering::Acquire) {
-        return Err("concurrent lookup during VACB eviction failed unexpectedly");
+        Ok(())
     }
-    if shared.acquired.load(Ordering::Relaxed) == 0 {
-        return Err("concurrent reader never acquired view 0 during eviction test");
-    }
-    Ok(())
 }
+#[cfg(feature = "selftest")]
+pub use embedded_tests::*;
