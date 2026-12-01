@@ -155,6 +155,9 @@ fn build_tables(
             BlockRam::AllRam => {
                 pt::map(&mut t, arch, root, HHDM_BASE + block, block, 1, Prot::RW).map_err(fail)?;
             }
+            BlockRam::AllFirmwareMem => {
+                pt::map(&mut t, arch, root, HHDM_BASE + block, block, 1, Prot::WC).map_err(fail)?;
+            }
             BlockRam::NoRam => {
                 pt::map(
                     &mut t,

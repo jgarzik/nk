@@ -589,6 +589,10 @@ pub fn ram_top(map: &[u8], desc_size: usize) -> u64 {
 pub enum BlockRam {
     /// Every byte of `[start, start + len)` is covered by cacheable RAM regions.
     AllRam,
+    /// Every byte of `[start, start + len)` is covered by firmware-reserved
+    /// memory (`EFI_RESERVED`, `EFI_ACPI_NVS`, `EFI_PAL_CODE`), with no
+    /// cacheable RAM or MMIO/holes.
+    AllFirmwareMem,
     /// Neither cacheable RAM nor firmware-reserved memory overlaps `[start, start + len)`.
     NoRam,
     /// Mixed cacheable RAM, firmware-reserved memory, or non-RAM bytes lie in
@@ -607,18 +611,25 @@ pub fn has_firmware_mem(map: &[u8], desc_size: usize, start: u64, len: u64) -> b
     regions(map, desc_size).any(|r| r.is_firmware_mem() && r.overlaps(start, len))
 }
 
-/// Classify `[start, start + len)` as all cacheable RAM, pure non-memory
-/// (MMIO/holes), or mixed (requiring 4 KiB page splitting in the direct map).
+/// Classify `[start, start + len)` as all cacheable RAM, all firmware-reserved
+/// memory, pure non-memory (MMIO/holes), or mixed (requiring 4 KiB page
+/// splitting in the direct map).
 pub fn block_ram_kind(map: &[u8], desc_size: usize, start: u64, len: u64) -> BlockRam {
     let Some(end) = start.checked_add(len) else {
         return BlockRam::NoRam;
     };
     if !has_ram(map, desc_size, start, len) {
-        return if has_firmware_mem(map, desc_size, start, len) {
-            BlockRam::Mixed
-        } else {
-            BlockRam::NoRam
-        };
+        if !has_firmware_mem(map, desc_size, start, len) {
+            return BlockRam::NoRam;
+        }
+        let mut at = start;
+        while at < end {
+            match regions(map, desc_size).find(|r| r.is_firmware_mem() && r.contains(at, 1)) {
+                Some(r) => at = r.end().min(end),
+                None => return BlockRam::Mixed,
+            }
+        }
+        return BlockRam::AllFirmwareMem;
     }
     let mut at = start;
     while at < end {
@@ -780,11 +791,21 @@ mod tests {
         assert!(has_firmware_mem(&mixed, 48, 0x10_0000, 4096));
         assert!(!has_ram(&mixed, 48, 0x18_0000, 4096));
         assert!(has_firmware_mem(&mixed, 48, 0x18_0000, 4096));
-        // A 2 MiB block containing only ACPI NVS above RAM is Mixed (not NoRam/DEVICE)
-        // and is covered by `ram_top`.
-        let nvs_only = desc(EFI_ACPI_NVS, BLOCK, 16, 0, 48);
-        assert_eq!(block_ram_kind(&nvs_only, 48, BLOCK, BLOCK), BlockRam::Mixed);
-        assert_eq!(ram_top(&nvs_only, 48), BLOCK + 16 * 4096);
+        // A 2 MiB block partially covered by ACPI NVS above RAM is Mixed, while
+        // a full 2 MiB block of EFI_RESERVED/EFI_ACPI_NVS classifies as
+        // AllFirmwareMem so nkload maps it with a single 2 MiB WC entry without
+        // allocating 4 KiB page tables.
+        let nvs_partial = desc(EFI_ACPI_NVS, BLOCK, 16, 0, 48);
+        assert_eq!(
+            block_ram_kind(&nvs_partial, 48, BLOCK, BLOCK),
+            BlockRam::Mixed
+        );
+        assert_eq!(ram_top(&nvs_partial, 48), BLOCK + 16 * 4096);
+        let nvs_full = desc(EFI_RESERVED, BLOCK, 512, 0, 48);
+        assert_eq!(
+            block_ram_kind(&nvs_full, 48, BLOCK, BLOCK),
+            BlockRam::AllFirmwareMem
+        );
         let full = desc(EFI_CONVENTIONAL, 0, 512, 0xF, 48);
         assert_eq!(block_ram_kind(&full, 48, 0, BLOCK), BlockRam::AllRam);
         assert_eq!(block_ram_kind(&full, 48, BLOCK, BLOCK), BlockRam::NoRam);
