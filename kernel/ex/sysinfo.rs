@@ -227,9 +227,15 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
         }
     }
     // For user-mode callers, stage into a kernel copy so no internal helper
-    // ever dereferences a user pointer directly.
+    // ever dereferences a user pointer directly. Cap staging length so an
+    // unprivileged caller cannot request a multi-gigabyte non-paged pool
+    // allocation.
+    const MAX_USER_SYSINFO_LEN: u32 = 16 * 1024 * 1024;
     let mut staged = Vec::new();
     let target = if crate::svc::capture::is_user(mode) && length > 0 {
+        if length > MAX_USER_SYSINFO_LEN {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         if staged.try_reserve_exact(length as usize).is_err() {
             return STATUS_INSUFFICIENT_RESOURCES;
         }

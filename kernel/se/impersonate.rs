@@ -32,7 +32,6 @@ use nk_ntabi::status::*;
 use nk_ntabi::thread::{
     ACTIVE_IMPERSONATION_INFO, CLIENT_SECURITY, COPY_TOKEN_ON_OPEN, CROSS_THREAD_FLAGS,
 };
-use nk_ob::handles::Mode;
 use nk_se::token::{SECURITY_ANONYMOUS, SECURITY_DELEGATION, SECURITY_IMPERSONATION, TokenType};
 
 /// Guards every thread's `ClientSecurity` and its two flags.
@@ -236,8 +235,7 @@ pub unsafe extern "C" fn PsImpersonateClient(
     let imp = if token.is_null() {
         None
     } else {
-        // SAFETY: `token` is a live token object; `set` takes ownership of the ref.
-        unsafe { object::reference(token.cast()) };
+        // `set` takes its own reference on `new.token`; do not double-reference here.
         Some(Impersonation {
             token: token.cast(),
             level: impersonation_level,
@@ -299,8 +297,14 @@ pub unsafe extern "C" fn SeCreateClientSecurity(
                 }
                 (worn.token, worn.effective_only)
             }
-            // Every thread belongs to the System process.
-            None => (crate::ps::process::reference_primary_token(), false),
+            None => {
+                let proc = crate::ps::process::IoThreadToProcess(thread);
+                let prim = crate::ps::process::PsReferencePrimaryToken(proc);
+                if prim.is_null() {
+                    return STATUS_NO_TOKEN;
+                }
+                (prim.cast::<u8>(), false)
+            }
         };
         effective_only |= asked.EffectiveOnly != 0;
         let dynamic = asked.ContextTrackingMode != 0;
@@ -445,11 +449,14 @@ pub unsafe extern "C" fn SeImpersonateClientEx(
 /// its token copies it: so the pinned kernel. Windows refuses a
 /// process whose own token is restricted; the System process's is not.
 pub extern "C" fn NtImpersonateAnonymousToken(thread_handle: *mut c_void) -> NTSTATUS {
+    const THREAD_IMPERSONATE: u32 = 0x0100;
+    let mode = crate::svc::capture::mode();
+    let hmode = crate::svc::capture::handle_mode(mode);
     let found = handle::reference_for(
         thread_handle as u64,
         Some(&raw const object::THREAD_TYPE),
-        0,
-        Mode::Kernel,
+        THREAD_IMPERSONATE,
+        hmode,
     );
     let thread = match found {
         Ok((thread, _)) => thread,
@@ -540,16 +547,25 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
     handle_attributes: u32,
     token_handle: *mut *mut c_void,
 ) -> NTSTATUS {
+    const THREAD_QUERY_INFORMATION: u32 = 0x0040;
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+    let mode = crate::svc::capture::mode();
+    let hmode = crate::svc::capture::handle_mode(mode);
     let found = handle::reference_for(
         thread_handle as u64,
         Some(&raw const object::THREAD_TYPE),
         0,
-        Mode::Kernel,
+        hmode,
     );
-    let thread = match found {
-        Ok((thread, _)) => thread,
+    let (thread, info) = match found {
+        Ok(found) => found,
         Err(status) => return status,
     };
+    if crate::svc::capture::is_user(mode)
+        && (info.granted & (THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION)) == 0
+    {
+        return STATUS_ACCESS_DENIED;
+    }
     // SAFETY: per the contract; the thread is referenced until the
     // last line, the token by `reference` until it is given up here.
     unsafe {

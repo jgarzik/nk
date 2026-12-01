@@ -11,8 +11,8 @@ use crate::ke::smp;
 use core::ffi::c_void;
 use nk_ex::sysinfo_ex::{self as rules, Answer, Relationship};
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_PARAMETER,
-    STATUS_SUCCESS,
+    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_INFO_CLASS,
+    STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS,
 };
 use nk_ntabi::sysinfo::{
     GROUP_RELATIONSHIP_ENTRY, NUMA_NODE_RELATIONSHIP_ENTRY,
@@ -99,6 +99,9 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
                         return status;
                     }
                     STATUS_SUCCESS
+                }
+                Answer::NotImplemented if crate::svc::capture::is_user(mode) => {
+                    STATUS_NOT_IMPLEMENTED
                 }
                 Answer::NotImplemented => crate::kd::bugcheck(format_args!(
                     "NtQuerySystemInformationEx: NK does not implement processor relationship {}",
@@ -200,12 +203,16 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
                     }
                     STATUS_SUCCESS
                 }
+                Answer::NotImplemented if crate::svc::capture::is_user(mode) => {
+                    STATUS_NOT_IMPLEMENTED
+                }
                 Answer::NotImplemented => crate::kd::bugcheck(format_args!(
                     "NtQuerySystemInformationEx: NK does not implement the steering mode of one interrupt (GSIV {:#x})",
                     question.map_or(0, |q| q.Gsiv)
                 )),
             }
         }
+        _ if crate::svc::capture::is_user(mode) => STATUS_INVALID_INFO_CLASS,
         _ => crate::kd::bugcheck(format_args!(
             "NtQuerySystemInformationEx: NK does not implement information class {class}"
         )),

@@ -106,7 +106,9 @@ pub extern "C" fn PsGetCurrentSilo() -> *mut c_void {
     if silo.addr() != THREAD_NOT_ATTACHED {
         return silo;
     }
-    of_process("PsGetCurrentSilo", process_layout::JOB)
+    // NK implements regular job objects (`EPROCESS.Job`), not container silos;
+    // processes in a regular job belong to the host silo (null).
+    core::ptr::null_mut()
 }
 
 /// [`PsGetCurrentServerSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetcurrentserversilo):

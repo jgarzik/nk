@@ -144,12 +144,13 @@ pub unsafe extern "C" fn SeAccessCheck(
                 }
             }
         };
+        let snap = token::snapshot(token::effective_body(subject));
         let Outcome {
             granted: rights,
             status: outcome,
             privileges: used,
         } = access_check(&Request {
-            token: token::effective(subject),
+            token: &snap,
             impersonation_level: impersonation_level(subject),
             descriptor: &copies.parts(),
             desired,
@@ -381,7 +382,7 @@ pub unsafe extern "C" fn SeAccessCheckFromStateEx(
         };
         access_check_with_token(
             sd,
-            tok.as_deref(),
+            tok.as_ref(),
             restricted.as_ref(),
             imp,
             desired,
@@ -638,7 +639,8 @@ pub unsafe extern "C" fn NtAccessCheck(
     }
     let is_pseudo_token = matches!(client_token as isize, -6..=-4);
     let (tok_ref, granted_tok) =
-        match super::zwtoken::referenced(client_token, &crate::ob::object::TOKEN_TYPE) {
+        match super::zwtoken::referenced(client_token, &crate::ob::object::TOKEN_TYPE, TOKEN_QUERY)
+        {
             Ok(found) => found,
             Err(st) => return st,
         };
@@ -646,7 +648,7 @@ pub unsafe extern "C" fn NtAccessCheck(
         return STATUS_ACCESS_DENIED;
     }
     // SAFETY: `tok_ref` holds a live `TOKEN_TYPE` object.
-    let tok = unsafe { token::of(tok_ref.body()) };
+    let tok = unsafe { token::snapshot(tok_ref.body()) };
     if tok.token_type != nk_se::token::TokenType::Impersonation && !is_pseudo_token {
         return STATUS_NO_IMPERSONATION_TOKEN;
     }
@@ -823,7 +825,7 @@ pub unsafe extern "C" fn NtAccessCheck(
     // SAFETY: `mapping` is a local `GENERIC_MAPPING` on the stack.
     let gen_map = unsafe { mapping_of(&raw const mapping) };
     let outcome = access_check(&Request {
-        token: tok,
+        token: &tok,
         impersonation_level: imp_level,
         descriptor: &desc,
         desired: desired_access,

@@ -244,6 +244,15 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
     }
 }
 
+/// Write a 64-bit `UNICODE_STRING` header (`Length`, `MaximumLength`, 4-byte
+/// zero pad, `Buffer`) into `dst[..16]` with no uninitialized padding bytes.
+fn write_unicode_header(dst: &mut [u8], len: u16, max_len: u16, buf_va: usize) {
+    dst[0..2].copy_from_slice(&len.to_le_bytes());
+    dst[2..4].copy_from_slice(&max_len.to_le_bytes());
+    dst[4..8].fill(0);
+    dst[8..16].copy_from_slice(&(buf_va as u64).to_le_bytes());
+}
+
 /// [`ZwMakeTemporaryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwmaketemporaryobject):
 /// the object the handle names is no longer permanent, so its name
 /// goes when its last handle closes. Kernel mode's handle is asked
@@ -276,6 +285,9 @@ pub extern "C" fn NtMakeTemporaryObject(handle: *mut c_void) -> NTSTATUS {
         {
             super::make_temporary(body);
         } else if object::has_name(body) {
+            if crate::svc::capture::is_user(crate::svc::capture::mode()) {
+                return STATUS_NOT_IMPLEMENTED;
+            }
             let name: alloc::string::String = char::decode_utf16(ty.name().iter().copied())
                 .map(|c| c.unwrap_or('?'))
                 .collect();
@@ -641,6 +653,9 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
     let mut out = alloc::vec![0u8; total];
     let mut str_off = (chosen + 1) * rec_size;
     let base_va = buffer.addr();
+    if base_va.checked_add(total).is_none() {
+        return STATUS_ACCESS_VIOLATION;
+    }
     for (i, entry) in entries.iter().skip(start_idx).take(chosen).enumerate() {
         let name = &entry.name;
         let ty = &entry.type_name;
@@ -656,22 +671,19 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
             out[str_off + j * 2..str_off + j * 2 + 2].copy_from_slice(&u.to_le_bytes());
         }
         str_off += ty_bytes + 2;
-        let rec = ObjectDirectoryInformation {
-            name: nk_ntabi::io::UNICODE_STRING {
-                Length: name_bytes as u16,
-                MaximumLength: (name_bytes + 2) as u16,
-                Buffer: core::ptr::with_exposed_provenance_mut(name_va),
-            },
-            type_name: nk_ntabi::io::UNICODE_STRING {
-                Length: ty_bytes as u16,
-                MaximumLength: (ty_bytes + 2) as u16,
-                Buffer: core::ptr::with_exposed_provenance_mut(ty_va),
-            },
-        };
-        // SAFETY: `ObjectDirectoryInformation` is plain `#[repr(C)]` data.
-        let rec_bytes =
-            unsafe { core::slice::from_raw_parts((&raw const rec).cast::<u8>(), rec_size) };
-        out[i * rec_size..(i + 1) * rec_size].copy_from_slice(rec_bytes);
+        let rec_off = i * rec_size;
+        write_unicode_header(
+            &mut out[rec_off..rec_off + 16],
+            name_bytes as u16,
+            (name_bytes + 2) as u16,
+            name_va,
+        );
+        write_unicode_header(
+            &mut out[rec_off + 16..rec_off + 32],
+            ty_bytes as u16,
+            (ty_bytes + 2) as u16,
+            ty_va,
+        );
     }
     // Note: slot `chosen` is already zeroed as the null terminator entry.
     // SAFETY: per the contract; `copy_to_caller` probes user pointers.
@@ -767,6 +779,92 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
 
 /// [`NtDuplicateObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwduplicateobject).
 ///
+/// Core handle duplication shared by `NtDuplicateObject` and `ObDuplicateObject`.
+///
+/// # Safety
+/// `src_proc` is a live `EPROCESS`; `dst_proc` is null or a live `EPROCESS`;
+/// `target_handle` is null or satisfies `mode`.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn duplicate_object_in(
+    src_proc: *mut u8,
+    source_handle: *mut c_void,
+    dst_proc: *mut u8,
+    target_handle: *mut *mut c_void,
+    desired_access: u32,
+    handle_attributes: u32,
+    options: u32,
+    mode: i8,
+) -> NTSTATUS {
+    const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
+    const DUPLICATE_SAME_ACCESS: u32 = 0x2;
+    const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
+    let hmode = crate::svc::capture::handle_mode(mode);
+
+    // SAFETY: `src_proc` is a live `EPROCESS`.
+    let (obj, info) =
+        match unsafe { handle::reference_in(src_proc, source_handle as u64, None, 0, hmode) } {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
+
+    let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
+    if dst_proc.is_null() {
+        if close_source {
+            // SAFETY: `src_proc` is a live `EPROCESS`.
+            let _ = unsafe { handle::close_in(src_proc, source_handle as u64, hmode) };
+        }
+        return STATUS_SUCCESS;
+    }
+
+    // SAFETY: `obj` is a live referenced object.
+    let ty = unsafe { object::type_of(obj.body()) };
+    let access = if (options & DUPLICATE_SAME_ACCESS) != 0
+        || desired_access == nk_se::access::MAXIMUM_ALLOWED
+    {
+        info.granted
+    } else {
+        let mapped = ty.map_generic(desired_access);
+        // For `UserMode`, prevent handle privilege escalation: a duplicated
+        // handle may not acquire access rights beyond what the source handle
+        // already held unless the caller passes an access check on the object.
+        if crate::svc::capture::is_user(mode) && (mapped & !info.granted) != 0 {
+            return STATUS_ACCESS_DENIED;
+        }
+        mapped
+    };
+    let attrs = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
+        info.attributes
+    } else {
+        Attributes {
+            inherit: (handle_attributes & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        }
+    };
+    let kernel_handle = !crate::svc::capture::is_user(mode)
+        && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
+            || dst_proc == crate::ps::process::system());
+    // SAFETY: `dst_proc` and `obj` are live references.
+    let new_h = match unsafe { handle::open_in(dst_proc, obj.body(), access, attrs, kernel_handle) }
+    {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    if !target_handle.is_null() {
+        // SAFETY: per the contract.
+        let wr = unsafe { crate::svc::capture::write(target_handle, new_h as *mut c_void, mode) };
+        if let Err(st) = wr {
+            // SAFETY: roll back the newly created handle on copy-out fault.
+            let _ = unsafe { handle::close_in(dst_proc, new_h, hmode) };
+            return st;
+        }
+    }
+    if close_source {
+        // SAFETY: `src_proc` is a live `EPROCESS`.
+        let _ = unsafe { handle::close_in(src_proc, source_handle as u64, hmode) };
+    }
+    STATUS_SUCCESS
+}
+
 /// # Safety
 /// `target_handle` is null or satisfies `PreviousMode`.
 pub unsafe extern "C" fn NtDuplicateObject(
@@ -779,9 +877,6 @@ pub unsafe extern "C" fn NtDuplicateObject(
     options: u32,
 ) -> NTSTATUS {
     const PROCESS_DUP_HANDLE: u32 = 0x0040;
-    const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
-    const DUPLICATE_SAME_ACCESS: u32 = 0x2;
-    const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x4;
     let mode = crate::svc::capture::mode();
     let hmode = crate::svc::capture::handle_mode(mode);
 
@@ -794,65 +889,34 @@ pub unsafe extern "C" fn NtDuplicateObject(
         Ok(found) => found,
         Err(st) => return st,
     };
-    // SAFETY: `src_proc` is a live `EPROCESS`.
-    let (obj, info) = match unsafe {
-        handle::reference_in(src_proc.body(), source_handle as u64, None, 0, hmode)
-    } {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
-
-    let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
-    if target_process_handle.is_null() {
-        if close_source {
-            let _ = handle::close_for(source_handle as u64, hmode);
-        }
-        return STATUS_SUCCESS;
-    }
-
-    let (dst_proc, _) = match handle::reference_for(
-        target_process_handle as u64,
-        Some(&raw const object::PROCESS_TYPE),
-        PROCESS_DUP_HANDLE,
-        hmode,
-    ) {
-        Ok(found) => found,
-        Err(st) => return st,
-    };
-    let access = if (options & DUPLICATE_SAME_ACCESS) != 0 {
-        info.granted
+    let dst_proc = if target_process_handle.is_null() {
+        None
     } else {
-        desired_access
-    };
-    let attrs = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
-        info.attributes
-    } else {
-        Attributes {
-            inherit: (handle_attributes & OBJ_INHERIT) != 0,
-            protect_from_close: false,
-        }
-    };
-    let kernel_handle = !crate::svc::capture::is_user(mode)
-        && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
-            || dst_proc.body() == crate::ps::process::system());
-    // SAFETY: `dst_proc` and `obj` are live references.
-    let new_h =
-        match unsafe { handle::open_in(dst_proc.body(), obj.body(), access, attrs, kernel_handle) }
-        {
-            Ok(h) => h,
+        match handle::reference_for(
+            target_process_handle as u64,
+            Some(&raw const object::PROCESS_TYPE),
+            PROCESS_DUP_HANDLE,
+            hmode,
+        ) {
+            Ok((found, _)) => Some(found),
             Err(st) => return st,
-        };
-    if close_source {
-        let _ = handle::close_for(source_handle as u64, hmode);
-    }
-    if !target_handle.is_null() {
-        // SAFETY: per the contract.
-        let wr = unsafe { crate::svc::capture::write(target_handle, new_h as *mut c_void, mode) };
-        if let Err(st) = wr {
-            return st;
         }
+    };
+    // SAFETY: `src_proc` and `dst_proc` are pinned by `ObRef` for this call.
+    unsafe {
+        duplicate_object_in(
+            src_proc.body(),
+            source_handle,
+            dst_proc
+                .as_ref()
+                .map_or(core::ptr::null_mut(), object::ObRef::body),
+            target_handle,
+            desired_access,
+            handle_attributes,
+            options,
+            mode,
+        )
     }
-    STATUS_SUCCESS
 }
 
 /// [`NtQueryObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryobject).
@@ -908,35 +972,26 @@ pub unsafe extern "C" fn NtQueryObject(
             let (needed, out) = match name {
                 None => {
                     let needed = hdr_size as u32 + 2;
-                    let mut buf = alloc::vec![0u8; needed as usize];
-                    let us = UNICODE_STRING {
-                        Length: 0,
-                        MaximumLength: 2,
-                        Buffer: core::ptr::with_exposed_provenance_mut(
-                            information.addr() + hdr_size,
-                        ),
+                    let Some(str_va) = information.addr().checked_add(hdr_size) else {
+                        return STATUS_ACCESS_VIOLATION;
                     };
-                    // SAFETY: `UNICODE_STRING` is plain data.
-                    buf[..hdr_size].copy_from_slice(unsafe {
-                        core::slice::from_raw_parts((&raw const us).cast::<u8>(), hdr_size)
-                    });
+                    let mut buf = alloc::vec![0u8; needed as usize];
+                    write_unicode_header(&mut buf[..hdr_size], 0, 2, str_va);
                     (needed, buf)
                 }
                 Some(units) => {
                     let byte_len = units.len() * 2;
                     let needed = (hdr_size + byte_len + 2) as u32;
-                    let mut buf = alloc::vec![0u8; needed as usize];
-                    let us = UNICODE_STRING {
-                        Length: byte_len as u16,
-                        MaximumLength: (byte_len + 2) as u16,
-                        Buffer: core::ptr::with_exposed_provenance_mut(
-                            information.addr() + hdr_size,
-                        ),
+                    let Some(str_va) = information.addr().checked_add(hdr_size) else {
+                        return STATUS_ACCESS_VIOLATION;
                     };
-                    // SAFETY: `UNICODE_STRING` is plain data.
-                    buf[..hdr_size].copy_from_slice(unsafe {
-                        core::slice::from_raw_parts((&raw const us).cast::<u8>(), hdr_size)
-                    });
+                    let mut buf = alloc::vec![0u8; needed as usize];
+                    write_unicode_header(
+                        &mut buf[..hdr_size],
+                        byte_len as u16,
+                        (byte_len + 2) as u16,
+                        str_va,
+                    );
                     for (i, &u) in units.iter().enumerate() {
                         buf[hdr_size + i * 2..hdr_size + i * 2 + 2]
                             .copy_from_slice(&u.to_le_bytes());
@@ -977,19 +1032,16 @@ pub unsafe extern "C" fn NtQueryObject(
             if (length as usize) < total {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let mut out = alloc::vec![0u8; total];
-            let us = UNICODE_STRING {
-                Length: name_bytes as u16,
-                MaximumLength: (name_bytes + 2) as u16,
-                Buffer: core::ptr::with_exposed_provenance_mut(information.addr() + hdr_size),
+            let Some(str_va) = information.addr().checked_add(hdr_size) else {
+                return STATUS_ACCESS_VIOLATION;
             };
-            // SAFETY: `UNICODE_STRING` is plain data.
-            out[..size_of::<UNICODE_STRING>()].copy_from_slice(unsafe {
-                core::slice::from_raw_parts(
-                    (&raw const us).cast::<u8>(),
-                    size_of::<UNICODE_STRING>(),
-                )
-            });
+            let mut out = alloc::vec![0u8; total];
+            write_unicode_header(
+                &mut out[..size_of::<UNICODE_STRING>()],
+                name_bytes as u16,
+                (name_bytes + 2) as u16,
+                str_va,
+            );
             for (i, &unit) in name.iter().enumerate() {
                 out[hdr_size + i * 2..hdr_size + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
             }

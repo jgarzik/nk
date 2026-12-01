@@ -349,13 +349,7 @@ pub unsafe extern "C" fn NtWaitForSingleObject(
     unsafe {
         let ty = object::type_of(body);
         let Some(disp) = waitable_dispatcher(body, ty) else {
-            let name: alloc::string::String = char::decode_utf16(ty.name().iter().copied())
-                .map(|c| c.unwrap_or('?'))
-                .collect();
-            crate::kd::bugcheck(format_args!(
-                "ZwWaitForSingleObject: waiting on a handle to an object of type {name} is not \
-                 implemented"
-            ));
+            return STATUS_INVALID_HANDLE;
         };
         wait::wait_as(Some(disp.cast()), timeout_val, mode, alertable != 0) as NTSTATUS
     }

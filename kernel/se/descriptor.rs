@@ -85,13 +85,14 @@ pub unsafe extern "C" fn SeAssignSecurity(
             (Ok(parent), Ok(explicit)) => (parent, explicit),
             (Err(status), _) | (_, Err(status)) => return status,
         };
+        let snap = token::snapshot(token::effective_body(subject));
         let assigned = assign_security(&Creation {
             parent: parent.as_ref().map(Copies::parts).as_ref(),
             explicit: explicit.as_ref().map(Copies::parts).as_ref(),
-            token: token::effective(subject),
+            token: &snap,
             is_directory: is_directory != 0,
             mapping: mapping_of(mapping),
-            kernel_mode: true,
+            kernel_mode: !crate::svc::capture::is_user(crate::svc::capture::mode()),
         });
         match assigned {
             Ok(descriptor) => {
@@ -223,7 +224,7 @@ pub unsafe extern "C" fn SeSetSecurityDescriptorInfo(
             let mut subject: SECURITY_SUBJECT_CONTEXT = core::mem::zeroed();
             let subject = &raw mut subject;
             token::SeCaptureSubjectContext(subject);
-            let valid = token::effective(subject).valid_owner(owner);
+            let valid = token::snapshot(token::effective_body(subject)).valid_owner(owner);
             token::SeReleaseSubjectContext(subject);
             if !valid {
                 return STATUS_INVALID_OWNER;

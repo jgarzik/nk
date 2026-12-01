@@ -1605,9 +1605,8 @@ pub extern "C" fn NtSerializeBoot() -> NTSTATUS {
 /// # Safety
 /// `luid` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtAllocateLocallyUniqueId(luid: *mut u64) -> NTSTATUS {
-    static NEXT_LUID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x1000);
     let mode = capture::mode();
-    let id = NEXT_LUID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let id = crate::se::token::allocate_luid();
     // SAFETY: per the contract.
     match unsafe { capture::write(luid, id, mode) } {
         Ok(()) => STATUS_SUCCESS,

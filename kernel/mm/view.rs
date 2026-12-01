@@ -2778,6 +2778,12 @@ pub fn init_physical_memory_section() {
         return;
     };
     let body = sec_ref.body();
+    // Restrict `\Device\PhysicalMemory` to `LOCAL_SYSTEM` only (matches
+    // Windows' default kernel-only SD; denies unprivileged Ring 3 opens).
+    if let Ok(sd) = nk_se::sddl::parse("O:SYG:SYD:P(A;;0x000F001F;;;SY)") {
+        // SAFETY: `sec_ref` holds a live reference to `body`.
+        let _ = unsafe { ob::security::set(body, &sd) };
+    }
     // SAFETY: `sec_ref` was created with leaf name `PhysicalMemory`; we keep a
     // permanent reference alive for the lifetime of the kernel.
     if unsafe { crate::ob::insert(&full, body) } == STATUS_SUCCESS {

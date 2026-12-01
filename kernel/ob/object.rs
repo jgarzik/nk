@@ -1542,20 +1542,40 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
     timeout: *const i64,
 ) -> NTSTATUS {
     const MAX_WAIT: usize = 64;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
     let n = count as usize;
     if n == 0 || n > MAX_WAIT || wait_type > 1 || handles.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    let hmode = crate::svc::capture::handle_mode(wait_mode);
+    let captured_timeout = if timeout.is_null() {
+        None
+    } else {
+        // SAFETY: per the contract; fault-protected for `UserMode`.
+        match unsafe { crate::svc::capture::read(timeout, wait_mode) } {
+            Ok(t) => Some(t),
+            Err(st) => return st,
+        }
+    };
     let mut held: alloc::vec::Vec<ObRef> = alloc::vec::Vec::with_capacity(n);
     let mut ptrs: alloc::vec::Vec<*mut c_void> = alloc::vec::Vec::with_capacity(n);
     for i in 0..n {
-        // SAFETY: per the contract.
-        let h = unsafe { handles.add(i).read_unaligned() };
-        let (obj, _) =
-            match super::handle::reference_for(h as u64, None, 0, nk_ob::handles::Mode::Kernel) {
-                Ok(found) => found,
-                Err(st) => return st,
-            };
+        let Some(entry_addr) = handles
+            .addr()
+            .checked_add(i.saturating_mul(size_of::<*mut c_void>()))
+        else {
+            return STATUS_ACCESS_VIOLATION;
+        };
+        let entry_ptr = core::ptr::with_exposed_provenance::<*mut c_void>(entry_addr);
+        // SAFETY: per the contract; fault-protected for `UserMode`.
+        let h = match unsafe { crate::svc::capture::read(entry_ptr, wait_mode) } {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        let (obj, _) = match super::handle::reference_for(h as u64, None, SYNCHRONIZE, hmode) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
         // SAFETY: `obj` is a live referenced object.
         let ty = unsafe { type_of(obj.body()) };
         // SAFETY: `obj` is live of type `ty`.
@@ -1570,8 +1590,11 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
     }
     // SAFETY: `KWAIT_BLOCK` is all-zero valid.
     let mut blocks: [nk_ntabi::ke::KWAIT_BLOCK; MAX_WAIT] = unsafe { core::mem::zeroed() };
+    let timeout_ptr = captured_timeout
+        .as_ref()
+        .map_or(core::ptr::null(), core::ptr::from_ref);
     // SAFETY: `ptrs[..n]` are live dispatcher headers pinned by `held`;
-    // `timeout` is null or readable per the contract.
+    // `timeout_ptr` is null or points to the captured stack local.
     let st = unsafe {
         crate::ke::wait::KeWaitForMultipleObjects(
             count,
@@ -1580,7 +1603,7 @@ pub unsafe extern "C" fn ObWaitForMultipleObjects(
             0,
             wait_mode,
             alertable,
-            timeout,
+            timeout_ptr,
             blocks.as_mut_ptr(),
         )
     };
@@ -1625,54 +1648,25 @@ pub unsafe extern "C" fn ObDuplicateObject(
     desired_access: u32,
     handle_attributes: u32,
     options: u32,
-    _previous_mode: i8,
+    previous_mode: i8,
 ) -> NTSTATUS {
-    use nk_ob::handles::{Attributes, Mode};
     if source_process.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let _mode = crate::ke::thread::PreviousModeGuard::kernel();
-    let attrs = Attributes {
-        inherit: false,
-        protect_from_close: false,
-    };
-    // SAFETY: `source_process` is a live `EPROCESS`.
-    let Ok(src_proc_h) =
-        (unsafe { super::handle::open_with(source_process.cast(), 0x0040, attrs, true) })
-    else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    let dst_proc_h = if target_process.is_null() {
-        0u64
-    } else if target_process == source_process {
-        src_proc_h
-    } else {
-        // SAFETY: `target_process` is a live `EPROCESS`.
-        match unsafe { super::handle::open_with(target_process.cast(), 0x0040, attrs, true) } {
-            Ok(h) => h,
-            Err(st) => {
-                let _ = super::handle::close_for(src_proc_h, Mode::Kernel);
-                return st;
-            }
-        }
-    };
-    // SAFETY: kernel-mode call with valid handles and pointer.
-    let st = unsafe {
-        super::directory::NtDuplicateObject(
-            src_proc_h as *mut c_void,
+    // SAFETY: `source_process` and `target_process` are live `EPROCESS` pointers
+    // (or `target_process` is null); `target_handle` satisfies `previous_mode`.
+    unsafe {
+        super::directory::duplicate_object_in(
+            source_process.cast(),
             source_handle,
-            dst_proc_h as *mut c_void,
+            target_process.cast(),
             target_handle,
             desired_access,
             handle_attributes,
             options,
+            previous_mode,
         )
-    };
-    if dst_proc_h != 0 && dst_proc_h != src_proc_h {
-        let _ = super::handle::close_for(dst_proc_h, Mode::Kernel);
     }
-    let _ = super::handle::close_for(src_proc_h, Mode::Kernel);
-    st
 }
 
 /// `NtCompareObjects`: return `STATUS_SUCCESS` if two handles refer to the
@@ -1716,7 +1710,7 @@ pub(super) fn header(body: *mut u8) -> *mut OBJECT_HEADER {
 
 /// # Safety
 /// `body` is a live object from [`create`].
-unsafe fn pointer_count<'a>(body: *mut u8) -> &'a AtomicI64 {
+pub unsafe fn pointer_count<'a>(body: *mut u8) -> &'a AtomicI64 {
     // SAFETY: per the contract.
     unsafe { AtomicI64::from_ptr(&raw mut (*header(body)).PointerCount) }
 }

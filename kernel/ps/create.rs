@@ -198,8 +198,13 @@ unsafe fn capture_process_params(
             // Scan until double-NUL (up to 64 KiB).
             let mut prev_nul = false;
             for i in 0..32768usize {
+                let Some(ch_addr) = env_addr.checked_add(i * size_of::<u16>()) else {
+                    return Err(STATUS_ACCESS_VIOLATION);
+                };
                 // SAFETY: `capture::read` probes user addresses.
-                let ch = unsafe { capture::read(env_ptr.add(i), mode) }?;
+                let ch = unsafe {
+                    capture::read(core::ptr::with_exposed_provenance::<u16>(ch_addr), mode)
+                }?;
                 environment.push(ch);
                 if ch == 0 {
                     if prev_nul || i == 0 {
@@ -444,11 +449,17 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             return STATUS_INVALID_PARAMETER;
         }
         let count = (total_len - size_of::<usize>()) / size_of::<PsAttribute>();
-        let arr_base = attribute_list.addr() + size_of::<usize>();
+        let Some(arr_base) = attribute_list.addr().checked_add(size_of::<usize>()) else {
+            return STATUS_ACCESS_VIOLATION;
+        };
         for i in 0..count {
-            let entry_ptr = core::ptr::with_exposed_provenance::<PsAttribute>(
-                arr_base + i * size_of::<PsAttribute>(),
-            );
+            let Some(entry_addr) = i
+                .checked_mul(size_of::<PsAttribute>())
+                .and_then(|off| arr_base.checked_add(off))
+            else {
+                return STATUS_ACCESS_VIOLATION;
+            };
+            let entry_ptr = core::ptr::with_exposed_provenance::<PsAttribute>(entry_addr);
             // SAFETY: per the contract.
             let attr = match unsafe { capture::read(entry_ptr, mode) } {
                 Ok(a) => a,
@@ -493,9 +504,13 @@ pub unsafe extern "C" fn NtCreateUserProcess(
                     let n_jobs = attr.size / size_of::<usize>();
                     if n_jobs > 0 && n_jobs <= 64 && attr.value != 0 {
                         for j in 0..n_jobs {
-                            let hptr = core::ptr::with_exposed_provenance::<usize>(
-                                attr.value + j * size_of::<usize>(),
-                            );
+                            let Some(haddr) = j
+                                .checked_mul(size_of::<usize>())
+                                .and_then(|off| attr.value.checked_add(off))
+                            else {
+                                return STATUS_ACCESS_VIOLATION;
+                            };
+                            let hptr = core::ptr::with_exposed_provenance::<usize>(haddr);
                             // SAFETY: per the contract.
                             let h = match unsafe { capture::read(hptr, mode) } {
                                 Ok(v) => v,

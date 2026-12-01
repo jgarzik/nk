@@ -260,6 +260,29 @@ pub unsafe extern "C" fn NtOpenSession(
     let (held, granted) = match found {
         Ok(ok) => ok,
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => {
+            // Only `KernelMode` or a caller with `SeCreatePermanentPrivilege`
+            // may lazily publish a permanent `\KernelObjects\Session<N>` object.
+            if crate::svc::capture::is_user(mode) {
+                let ok = crate::se::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                );
+                if ok == 0 {
+                    return STATUS_OBJECT_NAME_NOT_FOUND;
+                }
+            }
+            const KERNEL_OBJECTS_PREFIX: &str = "\\KernelObjects\\";
+            let prefix: Vec<u16> = KERNEL_OBJECTS_PREFIX.encode_utf16().collect();
+            let under_kernel_objects = oa.root.is_null()
+                && wide
+                    .get(..prefix.len())
+                    .is_some_and(|head| nk_rtl::names_equal(head, &prefix));
+            if !under_kernel_objects {
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+            }
             let Some(sid) = parse_session_id_from_name(&wide) else {
                 return STATUS_OBJECT_NAME_NOT_FOUND;
             };

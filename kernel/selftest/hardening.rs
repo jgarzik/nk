@@ -61,6 +61,10 @@ fn run(r: &mut Report, _info: &BootInfo) {
             "process-job-session-hardening",
             x64::check_process_job_session_hardening,
         ),
+        (
+            "ring3-security-boundary",
+            x64::check_ring3_security_boundary,
+        ),
     ];
     for &(name, check) in checks {
         if let Err(why) = check() {
@@ -3216,6 +3220,356 @@ nk_harden_ss_end:
                 || st_cup_job != STATUS_ACCESS_DENIED
             {
                 return Err("NtCreateUserProcess accepted restricted parent/token/job handle");
+            }
+            Ok(())
+        })?
+    }
+
+    /// 14. Ring 3 security boundary regressions: `NtDuplicateObject` escalation,
+    ///     `\Device\PhysicalMemory` SD, `NtPowerInformation`/`NtSetSystemInformation`/
+    ///     `NtQuerySystemInformation{,Ex}`/`NtLoadDriver` user-mode isolation,
+    ///     `NtWaitForSingleObject` non-waitable handle, live `NtAdjustPrivilegesToken`
+    ///     visibility in `NtPrivilegeCheck`, `PsImpersonateClient` zero ref leak,
+    ///     `NtAllocateLocallyUniqueId` unified LUID space, and `PsGetCurrentSilo` in
+    ///     a regular job.
+    pub fn check_ring3_security_boundary() -> Result<(), &'static str> {
+        use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES, PRIVILEGE_SET};
+        with_attached_proc(b"h-secb.exe", |proc| -> Result<(), &'static str> {
+            let ubuf = alloc_user_buf(mm::PAGE_SIZE)?;
+
+            // 1. `NtDuplicateObject` must deny access escalation in UserMode.
+            let ev_slot = ubuf.cast::<*mut c_void>();
+            let st = as_user_mode(|| {
+                // SAFETY: `ev_slot` is writable mapped user memory.
+                unsafe {
+                    crate::ob::event::NtCreateEvent(ev_slot, 0x0010_0000, core::ptr::null(), 0, 0)
+                }
+            });
+            if st != STATUS_SUCCESS {
+                return Err("NtCreateEvent failed");
+            }
+            // SAFETY: readable user memory.
+            let ev_h = unsafe { ev_slot.read() };
+            let dup_slot = ubuf.wrapping_add(8).cast::<*mut c_void>();
+            let st_esc = as_user_mode(|| {
+                // SAFETY: valid user pointer.
+                unsafe {
+                    crate::ob::directory::NtDuplicateObject(
+                        (-1isize) as *mut c_void,
+                        ev_h,
+                        (-1isize) as *mut c_void,
+                        dup_slot,
+                        0x001F_0003, // EVENT_ALL_ACCESS > SYNCHRONIZE
+                        0,
+                        0,
+                    )
+                }
+            });
+            let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
+            if st_esc != STATUS_ACCESS_DENIED {
+                return Err("NtDuplicateObject allowed UserMode access escalation");
+            }
+
+            // 2. `NtWaitForSingleObject` on a non-waitable handle (directory) returns
+            //    `STATUS_INVALID_HANDLE` instead of bugchecking.
+            let dir_slot = ubuf.wrapping_add(16).cast::<*mut c_void>();
+            let st = as_user_mode(|| {
+                // SAFETY: `dir_slot` is writable user memory.
+                unsafe {
+                    crate::ob::directory::NtCreateDirectoryObject(
+                        dir_slot,
+                        0x001F_000F,
+                        core::ptr::null(),
+                    )
+                }
+            });
+            if st != STATUS_SUCCESS {
+                return Err("NtCreateDirectoryObject failed");
+            }
+            // SAFETY: readable user memory.
+            let dir_h = unsafe { dir_slot.read() };
+            let st_wait = as_user_mode(|| {
+                // SAFETY: null timeout.
+                unsafe { crate::ob::event::NtWaitForSingleObject(dir_h, 0, core::ptr::null()) }
+            });
+            let _ = as_user_mode(|| crate::ps::NtClose(dir_h));
+            if st_wait != STATUS_INVALID_HANDLE {
+                return Err(
+                    "NtWaitForSingleObject on directory did not return STATUS_INVALID_HANDLE",
+                );
+            }
+
+            // 3. `NtPowerInformation`: level 41 & DRIPS denied in UserMode;
+            //    unknown level returns `STATUS_NOT_IMPLEMENTED`; bad output fails safely.
+            let st_po41 = as_user_mode(|| {
+                // SAFETY: mapped user buffer.
+                unsafe {
+                    crate::po::NtPowerInformation(41, core::ptr::null_mut(), 0, ubuf.cast(), 0x40)
+                }
+            });
+            let st_po_unk = as_user_mode(|| {
+                // SAFETY: null buffers.
+                unsafe {
+                    crate::po::NtPowerInformation(
+                        9999,
+                        core::ptr::null_mut(),
+                        0,
+                        core::ptr::null_mut(),
+                        0,
+                    )
+                }
+            });
+            let st_po_bad = as_user_mode(|| {
+                // SAFETY: intentionally invalid user output pointer.
+                unsafe {
+                    crate::po::NtPowerInformation(
+                        5, // SYSTEM_POWER_CAPABILITIES
+                        core::ptr::null_mut(),
+                        0,
+                        core::ptr::with_exposed_provenance_mut(0x1000),
+                        76,
+                    )
+                }
+            });
+            if st_po41 != STATUS_ACCESS_DENIED
+                || st_po_unk != STATUS_NOT_IMPLEMENTED
+                || st_po_bad != STATUS_ACCESS_VIOLATION
+            {
+                return Err("NtPowerInformation UserMode hardening check failed");
+            }
+
+            // 4. `NtSetSystemInformation`: kernel-pointer classes denied; unknown class returns error.
+            let st_ssi_26 = as_user_mode(|| {
+                // SAFETY: mapped user buffer.
+                unsafe { crate::ex::firmware::NtSetSystemInformation(26, ubuf.cast(), 64) }
+            });
+            let st_ssi_unk = as_user_mode(|| {
+                // SAFETY: null buffer.
+                unsafe {
+                    crate::ex::firmware::NtSetSystemInformation(9999, core::ptr::null_mut(), 0)
+                }
+            });
+            if st_ssi_26 != STATUS_ACCESS_DENIED || st_ssi_unk != STATUS_INVALID_INFO_CLASS {
+                return Err("NtSetSystemInformation UserMode hardening check failed");
+            }
+
+            // 5. `NtQuerySystemInformation` with huge length & `NtQuerySystemInformationEx` unknown class.
+            let st_qsi_huge = as_user_mode(|| {
+                // SAFETY: `length = u32::MAX` must be rejected before allocation.
+                unsafe {
+                    crate::ex::sysinfo::NtQuerySystemInformation(
+                        0,
+                        ubuf.cast(),
+                        u32::MAX,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            let st_qsie_unk = as_user_mode(|| {
+                // SAFETY: non-null 4-byte user input so we reach the unknown-class arm.
+                unsafe {
+                    crate::ex::sysinfo_ex::NtQuerySystemInformationEx(
+                        9999,
+                        ubuf.cast(),
+                        4,
+                        core::ptr::null_mut(),
+                        0,
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            if st_qsi_huge == STATUS_SUCCESS || st_qsie_unk != STATUS_INVALID_INFO_CLASS {
+                return Err("NtQuerySystemInformation{,Ex} UserMode hardening check failed");
+            }
+
+            // 6. `NtLoadDriver` without `SeLoadDriverPrivilege` enabled -> `STATUS_PRIVILEGE_NOT_HELD`.
+            let st_ld = as_user_mode(|| {
+                // SAFETY: privilege check runs before dereferencing pointer.
+                unsafe { crate::io::service::NtLoadDriver(core::ptr::null()) }
+            });
+            if st_ld != STATUS_PRIVILEGE_NOT_HELD {
+                return Err("NtLoadDriver in UserMode did not enforce SeLoadDriverPrivilege");
+            }
+
+            // 7. `\Device\PhysicalMemory` denied to non-SYSTEM (anonymous impersonation),
+            //    and `PsImpersonateClient` does not leak token pointer references.
+            let anon = crate::se::token::anonymous();
+            // SAFETY: `anon` is the live eternal anonymous token.
+            let refs_before = unsafe { object::pointer_count(anon).load(Ordering::Acquire) };
+            // SAFETY: current thread and `anon` are live.
+            let st_imp = unsafe {
+                crate::se::impersonate::PsImpersonateClient(
+                    thread::current().cast(),
+                    anon.cast(),
+                    0,
+                    0,
+                    2, // SecurityImpersonation
+                )
+            };
+            if st_imp != STATUS_SUCCESS {
+                return Err("PsImpersonateClient failed");
+            }
+            let pm_path: Vec<u16> = "\\Device\\PhysicalMemory".encode_utf16().collect();
+            let pm_dst = ubuf.wrapping_add(0x200).cast::<u16>();
+            let pm_us = ubuf.wrapping_add(0x300).cast::<UNICODE_STRING>();
+            let pm_oa = ubuf.wrapping_add(0x320).cast::<OBJECT_ATTRIBUTES>();
+            let pm_h = ubuf.wrapping_add(0x360).cast::<*mut c_void>();
+            // SAFETY: mapped user memory.
+            unsafe {
+                pm_dst.copy_from_nonoverlapping(pm_path.as_ptr(), pm_path.len());
+                pm_us.write(UNICODE_STRING {
+                    Length: (pm_path.len() * 2) as u16,
+                    MaximumLength: (pm_path.len() * 2) as u16,
+                    Buffer: pm_dst,
+                });
+                pm_oa.write(OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: pm_us,
+                    Attributes: 0x40,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                });
+            }
+            let st_pm = as_user_mode(|| {
+                // SAFETY: mapped user pointers.
+                unsafe {
+                    mm::view::NtOpenSection(pm_h, 0x0004 /* SECTION_MAP_READ */, pm_oa)
+                }
+            });
+            crate::se::impersonate::PsRevertToSelf();
+            // SAFETY: `anon` is live.
+            let refs_after = unsafe { object::pointer_count(anon).load(Ordering::Acquire) };
+            if st_pm != STATUS_ACCESS_DENIED {
+                return Err("\\Device\\PhysicalMemory was not denied to non-SYSTEM caller");
+            }
+            if refs_after != refs_before {
+                return Err("PsImpersonateClient + PsRevertToSelf leaked a token reference");
+            }
+
+            // 8. `NtAdjustPrivilegesToken` live propagation into `NtPrivilegeCheck`.
+            let tok_slot = ubuf.wrapping_add(0x400).cast::<*mut c_void>();
+            let dup_tok_slot = ubuf.wrapping_add(0x408).cast::<*mut c_void>();
+            let st_opt = as_user_mode(|| {
+                // SAFETY: mapped user pointer.
+                unsafe {
+                    crate::se::zwtoken::NtOpenProcessTokenEx(
+                        (-1isize) as *mut c_void,
+                        0x0002 | 0x0008 | 0x0020, // DUPLICATE | QUERY | ADJUST_PRIVILEGES
+                        0,
+                        tok_slot,
+                    )
+                }
+            });
+            if st_opt != STATUS_SUCCESS {
+                return Err("NtOpenProcessTokenEx failed");
+            }
+            // SAFETY: readable user slot.
+            let tok_h = unsafe { tok_slot.read() };
+            let st_dt = as_user_mode(|| {
+                // SAFETY: mapped user pointer.
+                unsafe {
+                    crate::se::zwtoken::NtDuplicateToken(
+                        tok_h,
+                        0x0008 | 0x0020,
+                        core::ptr::null(),
+                        0,
+                        2, // TokenImpersonation
+                        dup_tok_slot,
+                    )
+                }
+            });
+            let _ = as_user_mode(|| crate::ps::NtClose(tok_h));
+            if st_dt != STATUS_SUCCESS {
+                return Err("NtDuplicateToken failed");
+            }
+            // SAFETY: readable user slot.
+            let dup_tok_h = unsafe { dup_tok_slot.read() };
+            let ps_ptr = ubuf.wrapping_add(0x420).cast::<PRIVILEGE_SET>();
+            let res_ptr = ubuf.wrapping_add(0x460);
+            // SAFETY: mapped user memory.
+            unsafe {
+                ps_ptr.write(PRIVILEGE_SET {
+                    PrivilegeCount: 1,
+                    Control: 1, // PRIVILEGE_SET_ALL_NECESSARY
+                    Privilege: [LUID_AND_ATTRIBUTES {
+                        Luid: LUID {
+                            LowPart: nk_se::token::SE_CHANGE_NOTIFY_PRIVILEGE as u32,
+                            HighPart: 0,
+                        },
+                        Attributes: 0,
+                    }],
+                });
+            }
+            let st_pc1 = as_user_mode(|| {
+                // SAFETY: mapped user pointers.
+                unsafe { crate::se::zwtoken::NtPrivilegeCheck(dup_tok_h, ps_ptr, res_ptr) }
+            });
+            // SAFETY: mapped user memory.
+            let held_before = unsafe { res_ptr.read() };
+            let st_adj = as_user_mode(|| {
+                // SAFETY: disable all privileges on the duplicate token.
+                unsafe {
+                    crate::se::zwtoken::NtAdjustPrivilegesToken(
+                        dup_tok_h,
+                        1, // disable_all_privileges
+                        core::ptr::null(),
+                        0,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                }
+            });
+            let st_pc2 = as_user_mode(|| {
+                // SAFETY: mapped user pointers.
+                unsafe { crate::se::zwtoken::NtPrivilegeCheck(dup_tok_h, ps_ptr, res_ptr) }
+            });
+            // SAFETY: mapped user memory.
+            let held_after = unsafe { res_ptr.read() };
+            let _ = as_user_mode(|| crate::ps::NtClose(dup_tok_h));
+            if st_pc1 != STATUS_SUCCESS
+                || held_before != 1
+                || st_adj != STATUS_SUCCESS
+                || st_pc2 != STATUS_SUCCESS
+                || held_after != 0
+            {
+                return Err("NtAdjustPrivilegesToken did not take effect in NtPrivilegeCheck");
+            }
+
+            // 9. `NtAllocateLocallyUniqueId` shares `se::token::allocate_luid`.
+            let luid_ptr = ubuf.wrapping_add(0x480).cast::<u64>();
+            let k_luid = crate::se::token::allocate_luid();
+            let st_luid = as_user_mode(|| {
+                // SAFETY: mapped user slot.
+                unsafe { ps_info::NtAllocateLocallyUniqueId(luid_ptr) }
+            });
+            // SAFETY: mapped user slot.
+            let u_luid = unsafe { luid_ptr.read() };
+            if st_luid != STATUS_SUCCESS || u_luid <= k_luid {
+                return Err("NtAllocateLocallyUniqueId did not use shared LUID counter");
+            }
+
+            // 10. `PsGetCurrentSilo` returns host silo (null) when attached process is in a regular job.
+            let job_slot = ubuf.wrapping_add(0x4A0).cast::<*mut c_void>();
+            let st_job = as_user_mode(|| {
+                // SAFETY: mapped user slot.
+                unsafe {
+                    crate::ps::job::NtCreateJobObject(job_slot, 0x001F_001F, core::ptr::null())
+                }
+            });
+            if st_job != STATUS_SUCCESS {
+                return Err("NtCreateJobObject failed");
+            }
+            // SAFETY: mapped user slot.
+            let job_h = unsafe { job_slot.read() };
+            let st_assign = as_user_mode(|| {
+                crate::ps::job::NtAssignProcessToJobObject(job_h, (-1isize) as *mut c_void)
+            });
+            let silo = crate::ps::silo::PsGetCurrentSilo();
+            let _ = as_user_mode(|| crate::ps::NtClose(job_h));
+            let _ = proc;
+            if st_assign != STATUS_SUCCESS || !silo.is_null() {
+                return Err("PsGetCurrentSilo failed or returned non-null in a regular job");
             }
             Ok(())
         })?
