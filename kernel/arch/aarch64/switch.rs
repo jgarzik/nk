@@ -813,10 +813,12 @@ pub unsafe fn call_on_stack(top: u64, call: extern "C" fn(usize), argument: usiz
 /// Wait for an interrupt, with no gap in which one could be missed.
 /// Called with interrupts disabled; returns with them enabled.
 pub fn wait_for_interrupt() {
-    // SAFETY: `wfi` returns when an interrupt is pending even while
-    // interrupts are masked, so none is missed; then they are unmasked.
-    // Not `nomem`: prevents reordering state checks past the halt boundary.
-    unsafe { core::arch::asm!("wfi", "msr daifclr, #2", options(nostack)) };
+    // SAFETY: `dsb sy` ensures prior GIC priority-mask / state writes are
+    // visible to the Redistributor before halting; `wfi` returns when an
+    // interrupt is pending even while interrupts are masked, so none is
+    // missed; then they are unmasked. Not `nomem`: prevents reordering state
+    // checks past the halt boundary.
+    unsafe { core::arch::asm!("dsb sy", "wfi", "msr daifclr, #2", options(nostack)) };
 }
 
 #[cfg(feature = "selftest")]

@@ -90,8 +90,8 @@ class LockHierarchyFitnessTests(unittest.TestCase):
             )
             self.assertLessEqual(
                 val,
-                63,
-                f"PassiveRank::{name} = {val} exceeds 64-bit held_passive_ranks mask",
+                255,
+                f"PassiveRank::{name} = {val} exceeds u8 passive rank",
             )
             prev_val = val
 

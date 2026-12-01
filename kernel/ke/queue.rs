@@ -87,6 +87,9 @@ unsafe fn release_active_slot_locked(queue: *mut KQUEUE) -> object::Woken {
 /// Called from `ke::thread::exit`: release this thread's active `KQUEUE`
 /// concurrency slot (if any) so another blocked worker can run.
 pub(super) fn thread_exit() {
+    if thread::active_queue().is_null() {
+        return;
+    }
     let woken = {
         let _attach = QUEUE_ATTACH_LOCK.lock();
         let q = thread::active_queue();
@@ -266,20 +269,23 @@ pub unsafe extern "C" fn KeRemoveQueue(
         Some(_) => None, // absolute system time passed straight through
     };
 
-    // If this thread was previously active on a different queue, release its
-    // concurrency slot there first under `QUEUE_ATTACH_LOCK`.
-    let prev_woken = {
-        let _attach = QUEUE_ATTACH_LOCK.lock();
-        let prev_q = thread::active_queue();
-        if !prev_q.is_null() && prev_q != queue {
-            thread::set_active_queue(core::ptr::null_mut());
-            // SAFETY: `QUEUE_ATTACH_LOCK` keeps `prev_q` live until released.
-            unsafe { release_active_slot_locked(prev_q) }
-        } else {
-            object::Woken::none()
-        }
-    };
-    prev_woken.ready();
+    // Fast path (KE-5): only take `QUEUE_ATTACH_LOCK` on entry if this thread
+    // was previously active on a *different* queue.
+    let initial_q = thread::active_queue();
+    if !initial_q.is_null() && initial_q != queue {
+        let prev_woken = {
+            let _attach = QUEUE_ATTACH_LOCK.lock();
+            let prev_q = thread::active_queue();
+            if !prev_q.is_null() && prev_q != queue {
+                thread::set_active_queue(core::ptr::null_mut());
+                // SAFETY: `QUEUE_ATTACH_LOCK` keeps `prev_q` live until released.
+                unsafe { release_active_slot_locked(prev_q) }
+            } else {
+                object::Woken::none()
+            }
+        };
+        prev_woken.ready();
+    }
 
     loop {
         enum Step {

@@ -2274,9 +2274,14 @@ pub unsafe fn dereference(body: *mut u8) -> i64 {
     // SAFETY: per the contract.
     let left = unsafe { pointer_count(body) }.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
-        // SAFETY: nothing refers to the object any more.
+        // SAFETY: nothing refers to the object any more. Defer deletion when
+        // holding any ranked NK spin lock (KE-6: delete() takes Pool,
+        // ObjectHeader, Descriptors, and type-specific locks) or when a
+        // passive-delete type drops above PASSIVE_LEVEL.
         unsafe {
-            if type_of(body).deletes_at_passive() && irql::current() != irql::PASSIVE_LEVEL {
+            if crate::ke::spinlock::held_depth() > 0
+                || (type_of(body).deletes_at_passive() && irql::current() != irql::PASSIVE_LEVEL)
+            {
                 defer(body);
             } else {
                 delete(body);

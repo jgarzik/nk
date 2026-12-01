@@ -172,6 +172,10 @@ pub enum Rank {
 }
 
 impl Rank {
+    /// Boundary separating `DISPATCH_LEVEL` bands (< 237) from `HIGH_LEVEL`
+    /// Band 4 (>= 237).
+    const HIGH_BAND_MIN: u8 = 237;
+
     /// The IRQL at which locks of this rank are held.
     const fn level(self) -> u8 {
         match self {
@@ -184,6 +188,112 @@ impl Rank {
             _ => irql::DISPATCH_LEVEL,
         }
     }
+}
+
+// Compile-time rank-band invariant (KE-8): every HIGH_LEVEL rank sits at or
+// above `HIGH_BAND_MIN` and strictly above every DISPATCH_LEVEL rank.
+const _: () = {
+    const ALL: &[Rank] = &[
+        Rank::Drivers,
+        Rank::Shutdown,
+        Rank::FileSystems,
+        Rank::AsyncIrps,
+        Rank::QueueAttach,
+        Rank::IoDeviceHints,
+        Rank::IoTxnParameters,
+        Rank::PnpDependencies,
+        Rank::PnpInterfaces,
+        Rank::PnpNotifyRegistrations,
+        Rank::PnpNotifyQueue,
+        Rank::DeviceTree,
+        Rank::PnpRequests,
+        Rank::ObjectTypes,
+        Rank::ObjectProperties,
+        Rank::FsContexts,
+        Rank::FsOverflow,
+        Rank::FsOplock,
+        Rank::FsFileLock,
+        Rank::FsNotify,
+        Rank::TmRegistry,
+        Rank::TmFreeze,
+        Rank::TmObject,
+        Rank::KernelStackExpand,
+        Rank::Vpb,
+        Rank::IoDatabase,
+        Rank::Errata,
+        Rank::IoWmi,
+        Rank::Whea,
+        Rank::DeviceInterrupts,
+        Rank::WaitCompletion,
+        Rank::KdPower,
+        Rank::ProcessNotify,
+        Rank::CidTable,
+        Rank::RegistryWatches,
+        Rank::IoCompletion,
+        Rank::Mappings,
+        Rank::Power,
+        Rank::FirmwareTables,
+        Rank::ProcessJobLink,
+        Rank::Pool,
+        Rank::CcMaster,
+        Rank::CcVacbs,
+        Rank::CcDirty,
+        Rank::AddressSpace,
+        Rank::Pfn,
+        Rank::Ipi,
+        Rank::WorkQueue,
+        Rank::InterruptConnect,
+        Rank::PushLock,
+        Rank::Apc,
+        Rank::Uuid,
+        Rank::InterruptRouting,
+        Rank::Callbacks,
+        Rank::Ready,
+        Rank::TimerTable,
+        Rank::Descriptors,
+        Rank::Silo,
+        Rank::Impersonation,
+        Rank::ObjectHeader,
+        Rank::PciConfig,
+        Rank::DpcQueue,
+        Rank::BugCheckCallbacks,
+        Rank::Modules,
+        Rank::Console,
+    ];
+    let mut i = 0;
+    let mut max_dispatch: u8 = 0;
+    let mut min_high: u8 = u8::MAX;
+    while i < ALL.len() {
+        let r = ALL[i];
+        let v = r as u8;
+        if i > 0 {
+            assert!(
+                v > ALL[i - 1] as u8,
+                "Rank values must be strictly ascending"
+            );
+        }
+        if r.level() == irql::HIGH_LEVEL {
+            assert!(v >= Rank::HIGH_BAND_MIN, "HIGH_LEVEL rank below Band 4");
+            if v < min_high {
+                min_high = v;
+            }
+        } else {
+            assert!(v < Rank::HIGH_BAND_MIN, "DISPATCH_LEVEL rank in Band 4");
+            if v > max_dispatch {
+                max_dispatch = v;
+            }
+        }
+        i += 1;
+    }
+    assert!(
+        min_high > max_dispatch,
+        "HIGH_LEVEL ranks must exceed all DISPATCH ranks"
+    );
+};
+
+/// Number of ranked NK spin locks currently held on this processor.
+pub fn held_depth() -> usize {
+    held(|h| h.depth())
 }
 
 /// Update this processor's record of the locks it holds. The caller is

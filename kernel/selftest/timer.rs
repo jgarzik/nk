@@ -12,6 +12,7 @@ pub static GROUP: Group = Group {
         "timer.periodic",
         "timer.chain",
         "timer.other-cpu",
+        "timer.cancel-race",
     ],
     run,
     manual: false,
@@ -45,6 +46,12 @@ fn run(r: &mut Report, _: &BootInfo) {
         "timer.other-cpu",
         "on processor",
         timer::other_cpu_test(),
+    );
+    counted(
+        r,
+        "timer.cancel-race",
+        "rounds clean:",
+        timer::cancel_race_test(),
     );
 }
 

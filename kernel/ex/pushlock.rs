@@ -114,36 +114,24 @@ impl<T> PushLock<T> {
 
     #[inline]
     fn enter_rank(&self) {
-        #[cfg(any(debug_assertions, feature = "selftest"))]
-        {
-            let r = self.rank as u8;
-            if r != 0
-                && let Some(mask) = crate::ke::thread::current_passive_ranks()
-            {
-                let held = mask.load(Ordering::Relaxed);
-                let bit = 1u32 << r;
-                if held >= bit {
-                    crate::kd::bugcheck(format_args!(
-                        "passive lock rank inversion: acquiring {:?} (rank {r}) while holding mask {held:#x}",
-                        self.rank
-                    ));
-                }
-                mask.store(held | bit, Ordering::Relaxed);
+        let r = self.rank as u8;
+        if r != 0 {
+            let id = self.lock.get().addr();
+            if let Some(Err(v)) = crate::ke::thread::with_passive_ranks(|h| h.acquire(id, r)) {
+                crate::kd::bugcheck(format_args!(
+                    "passive lock rank violation acquiring {:?} (rank {r}, lock {id:#x}): {v:?}",
+                    self.rank
+                ));
             }
         }
     }
 
     #[inline]
     fn leave_rank(&self) {
-        #[cfg(any(debug_assertions, feature = "selftest"))]
-        {
-            let r = self.rank as u8;
-            if r != 0
-                && let Some(mask) = crate::ke::thread::current_passive_ranks()
-            {
-                let bit = 1u32 << r;
-                mask.fetch_and(!bit, Ordering::Relaxed);
-            }
+        let r = self.rank as u8;
+        if r != 0 {
+            let id = self.lock.get().addr();
+            let _ = crate::ke::thread::with_passive_ranks(|h| h.release(id));
         }
     }
 
