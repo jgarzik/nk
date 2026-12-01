@@ -410,6 +410,52 @@ pub fn set_session_pdpt(_root: u64, _pdpt: u64) {}
 /// `PROCESSOR_ARCHITECTURE_ARM64` (12) for `SystemProcessorInformation`.
 pub const PROCESSOR_ARCHITECTURE: u16 = 12;
 
+/// Read the current stack pointer for diagnostic stack scans.
+pub fn stack_pointer() -> usize {
+    let sp: usize;
+    // SAFETY: reading SP has no side effects.
+    unsafe {
+        core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack));
+    }
+    sp
+}
+
+/// Port I/O is absent on aarch64 (ACPI PM1 uses MMIO or PSCI/UEFI).
+///
+/// # Safety
+/// No-op on aarch64.
+pub unsafe fn io_in16(_port: u16) -> u16 {
+    0
+}
+
+/// Port I/O is absent on aarch64 (ACPI PM1 uses MMIO or PSCI/UEFI).
+///
+/// # Safety
+/// No-op on aarch64.
+pub unsafe fn io_out16(_port: u16, _value: u16) {}
+
+/// Query real CPU identification `(Identifier, VendorIdentifier, ~MHz)` from
+/// `MIDR_EL1` and the architectural counter frequency.
+pub fn cpu_description() -> (alloc::string::String, alloc::string::String, u32) {
+    let midr: u64;
+    // SAFETY: `MIDR_EL1` is a read-only EL1 identification register.
+    unsafe { core::arch::asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack)) };
+    let implementer = ((midr >> 24) & 0xFF) as u8;
+    let variant = (midr >> 20) & 0xF;
+    let part = (midr >> 4) & 0xFFF;
+    let rev = midr & 0xF;
+    let vendor = match implementer {
+        0x41 => "ARM",
+        0x51 => "Qualcomm",
+        0x61 => "Apple",
+        0xC0 => "Ampere",
+        _ => "ARM",
+    };
+    let ident = alloc::format!("ARMv8 (64-bit) Family {variant} Model {part:x} Revision {rev}");
+    let mhz = (crate::ke::time::frequency() / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
+    (ident, alloc::string::String::from(vendor), mhz)
+}
+
 /// NUL-terminated ASCII processor brand string for `SystemProcessorBrandString`.
 pub const PROCESSOR_BRAND: &[u8] = b"ARMv8 Virtual CPU\0";
 

@@ -987,14 +987,45 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
     };
     verdicts.push(("cc.purge", purge));
 
-    // Shrinking the file takes back what lies beyond; growing the
-    // allocation extends the section to a whole mebibyte.
+    // Shrinking the file refuses when a tail page cannot be purged (IO-5),
+    // preserving dirty accounting and file size; once unlocked, shrinking takes
+    // back what lies beyond, and growing extends the section to a whole mebibyte.
     let sizes = {
         copy_write(file, 0x2F0000, &[2; 0x10]);
         let small = CC_FILE_SIZES {
             AllocationSize: nkfs::FILE_BYTES as i64,
             FileSize: 0x200000,
             ValidDataLength: 0x200000,
+        };
+        // Lock the dirty tail page via CcMapData + mm::cache::lock_page, unpin
+        // the BCB so VACB unmap succeeds and purge hits the locked page, then
+        // verify CcSetFileSizesEx fails without losing dirty state.
+        let (mapped, pinned_bcb, pinned_va) = map(file, 0x2F0000, 0x10, 1);
+        let locked_frame = if mapped != 0 {
+            let f = crate::mm::cache::lock_page(pinned_va as u64).ok();
+            // SAFETY: unpin the BCB returned by `map`.
+            unsafe { cc::pin::CcUnpinData(pinned_bcb as *mut core::ffi::c_void) };
+            f
+        } else {
+            None
+        };
+        let shrink_blocked = if let Some(frame) = locked_frame {
+            // SAFETY: cached nkfs file; sizes on stack.
+            let st = unsafe { cc::size::CcSetFileSizesEx(file, &raw const small) };
+            let dirty_still = dirty_pages(file);
+            // SAFETY: nkfs's map is live.
+            let size_still = unsafe {
+                (*cc::scm_of(file))
+                    .file_size
+                    .load(core::sync::atomic::Ordering::Acquire)
+            };
+            let unlocked = crate::mm::cache::unlock_page(frame);
+            st == STATUS_USER_MAPPED_FILE
+                && dirty_still > 0
+                && size_still == nkfs::FILE_BYTES as i64
+                && unlocked
+        } else {
+            false
         };
         // SAFETY: a cached nkfs file; sizes on this stack.
         unsafe { entry::nk_entry_CcSetFileSizes(file.cast(), (&raw const small).cast()) };
@@ -1014,7 +1045,9 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
                 scm.file_size.load(core::sync::atomic::Ordering::Acquire),
             )
         };
-        if dirty != 0 {
+        if !shrink_blocked {
+            Err("CcSetFileSizesEx did not fail or discarded dirty state while tail page was locked")
+        } else if dirty != 0 {
             Err("shrinking the file left dirty data beyond its end")
         } else if status != STATUS_SUCCESS || section != 5 << 20 || size != 0x200000 {
             Err("growing the allocation did not extend the section to a whole mebibyte")

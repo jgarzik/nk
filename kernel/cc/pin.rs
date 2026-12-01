@@ -1219,8 +1219,11 @@ pub fn take_dirty_run(
         if start >= end {
             return None;
         }
-        let mut taken: alloc::vec::Vec<(*mut Bcb, bool, i64, i64)> =
-            alloc::vec::Vec::with_capacity(members.len());
+        let Ok(mut taken) =
+            crate::rt::try_vec_with_capacity::<(*mut Bcb, bool, i64, i64)>(members.len())
+        else {
+            return None;
+        };
         for &i in &members {
             let ptr = bcbs[i];
             // SAFETY: as above.

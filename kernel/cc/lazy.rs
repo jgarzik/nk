@@ -480,6 +480,10 @@ fn lazy_write_scan() {
         low_memory: available < pages::LOW_AVAILABLE_PAGES,
         everything,
     });
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixed-size SCAN_ROOM scratch buffer on lazy-writer worker thread"
+    )]
     let mut chosen: alloc::vec::Vec<(*const Scm, u64, u64)> =
         alloc::vec::Vec::with_capacity(SCAN_ROOM);
     let mut more = false;

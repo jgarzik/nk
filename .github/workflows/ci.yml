@@ -1,62 +1,142 @@
 name: CI
 
-# Runs two parallel gate jobs on every push and pull request:
-#   - `gate` (ubuntu-24.04): format, lint (both arches), x86-64 host tests,
-#     all x86-64 gate scenarios, and x86-64 unwind coverage.
-#   - `gate-arm` (ubuntu-24.04-arm): clippy-arm, native arm64 host tests,
-#     all aarch64 gate scenarios, and arm64 unwind coverage.
+# Fast parallel CI (target wall clock ~5-6 minutes):
+#   - `check-x64` (ubuntu-24.04): fmt, clippy, host tests, x86-64 builds
+#     (default + OS + peinfo), unwind coverage; warms the fixture cache and
+#     uploads the compiled x86-64 binaries for the boot shards.
+#   - `boot-x64` (4 parallel ubuntu-24.04 shards): no Rust toolchain needed;
+#     restores cached fixtures + compiled binaries, boots 1/4 of x86-64 gate
+#     scenarios at JOBS=2; shard 1 runs canonical `x86_64` + `ledger-check-x86`.
+#   - `gate-arm` (ubuntu-24.04-arm, in parallel from t=0): cached arm64
+#     fixtures, clippy-arm, native arm64 host tests, all aarch64 gate boots
+#     at JOBS=2, ledger-check-arm, and arm64 unwind coverage.
 # See doc/TESTING.md.
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
-  gate:
+  check-x64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     env:
-      # Hosted runners have no usable KVM, so x86-64 is emulated; give
-      # the boots more room than the local default.
-      BOOT_TEST_TIMEOUT: 600
-      # A fixture that cannot be downloaded fails the run instead of
-      # turning its tests into skips.
       NK_REQUIRE_FIXTURES: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install packages
+      - name: Install host disk tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mtools dosfstools ntfs-3g sleuthkit fdisk
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache fixtures
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/fixtures
+          key: fixtures-x64-${{ hashFiles('fixtures/manifest.toml') }}
+          restore-keys: |
+            fixtures-x64-
+
+      - name: Fetch fixtures
+        run: make fixtures
+
+      - name: Format, lint, host tests, build, and unwind check
+        run: |
+          make fmt-check
+          make clippy
+          make test
+          make build build-os
+          cargo build -q -p peinfo
+          make unwind-check
+
+      - name: Upload x86-64 binaries for boot shards
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: x64-bins
+          retention-days: 1
+          path: |
+            target/x86_64-unknown-uefi/release/nkload.efi
+            target/x86_64-unknown-uefi/release/nkkrnl.efi
+            target/x86_64-unknown-uefi/release/nkt.efi
+            target/x86_64-unknown-uefi/release/nkwin.efi
+            target/x86_64-unknown-uefi/release/nkws.efi
+            target/x86_64-unknown-uefi/release/nkgui.efi
+            target/x86_64-unknown-uefi/release/nkcon.efi
+            target/os/x86_64-unknown-uefi/release/nkkrnl.efi
+            target/debug/peinfo
+
+  boot-x64:
+    needs: check-x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      BOOT_TEST_TIMEOUT: 300
+      JOBS: 2
+      NK_REQUIRE_FIXTURES: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install QEMU and disk tools
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 ovmf mtools dosfstools ntfs-3g sleuthkit fdisk
 
-      # Installs the toolchain, components and targets from rust-toolchain.toml
-      - name: Install Rust toolchain
-        run: rustup toolchain install
+      - name: Restore cached fixtures
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/fixtures
+          key: fixtures-x64-${{ hashFiles('fixtures/manifest.toml') }}
+          restore-keys: |
+            fixtures-x64-
 
-      # Fetches the driver fixtures by URL and SHA-256 as part of the run.
-      - name: Gate
-        run: make gate
+      - name: Verify fixtures
+        run: make fixtures
 
-      - name: Upload serial and gate logs
+      - name: Download x86-64 binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: x64-bins
+          path: target
+
+      - name: Run x86-64 gate boot shard ${{ matrix.shard }}/4
+        run: |
+          chmod +x target/debug/peinfo
+          python3 tools/boot_test.py --gate batch --shard ${{ matrix.shard }}/4
+
+      - name: Verify x86-64 compatibility ledger
+        if: matrix.shard == 1
+        run: python3 tools/ledger.py --check --arch x86_64 --no-build
+
+      - name: Upload serial logs on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: logs-x86_64
+          name: logs-x86_64-shard-${{ matrix.shard }}
           path: |
             target/qemu/*.log
             target/qemu/*/
-            target/gate/*.out
 
   gate-arm:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 20
     env:
-      # GitHub-hosted arm64 runners do not expose /dev/kvm, so QEMU runs
-      # under TCG; allow generous per-boot headroom.
-      BOOT_TEST_TIMEOUT: 600
+      BOOT_TEST_TIMEOUT: 300
+      JOBS: 2
       NK_REQUIRE_FIXTURES: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,6 +148,14 @@ jobs:
 
       - name: Install Rust toolchain
         run: rustup toolchain install
+
+      - name: Cache arm64 fixtures
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/fixtures
+          key: fixtures-arm-${{ hashFiles('fixtures/manifest.toml') }}
+          restore-keys: |
+            fixtures-arm-
 
       - name: ARM64 Gate
         run: make gate-arm

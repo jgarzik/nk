@@ -16,4 +16,5 @@ thread.affinity ok
 thread.system-affinity ok
 thread.steal-behind ok
 thread.identity ok
+thread.starvation ok
 thread.wake-at-dispatch ok

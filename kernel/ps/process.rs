@@ -85,6 +85,23 @@ pub struct Process {
     /// `win32kfull!NtUserNotifyProcessCreate` may pre-populate with a skeleton
     /// `W32PROCESS` before `CALLOUT_PROCESS(initialize = 1)` runs in-process.
     win32_callout_state: core::sync::atomic::AtomicU8,
+    /// Monotonic, never-reused process creation sequence number (used by
+    /// `OBJ_EXCLUSIVE` ownership checks so PID reuse cannot spoof ownership, OB-5).
+    seq: u64,
+}
+
+/// Monotonic generator for `Process::seq` (1 = System process).
+static NEXT_PROCESS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic sequence number of the current thread's owning process (never
+/// reused even if a PID is recycled).
+pub fn current_process_seq() -> u64 {
+    let proc = PsGetCurrentProcess();
+    if proc.is_null() {
+        return 0;
+    }
+    // SAFETY: `PsGetCurrentProcess()` returns a live `Process`.
+    unsafe { (*proc.cast::<Process>()).seq }
 }
 
 /// `PsGetProcessSecurityPort`: return `process`'s security port pointer
@@ -175,6 +192,8 @@ pub fn init(time: u64) -> Result<(), &'static str> {
             .write(arch::kernel_address_space());
         (&raw mut (*process.cast::<Process>()).space).write(None);
         (&raw mut (*process.cast::<Process>()).user).write(None);
+        (&raw mut (*process.cast::<Process>()).seq)
+            .write(NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed));
         // An `EX_FAST_REF`. Its count bits stay zero: NK hands out no
         // references in advance, every one is taken from the object.
         process.add(layout::TOKEN).cast::<*mut u8>().write(token);
@@ -213,6 +232,12 @@ pub fn init(time: u64) -> Result<(), &'static str> {
             .copy_from_nonoverlapping(b"System".as_ptr(), 6);
     }
     PsInitialSystemProcess.0.store(process, Ordering::Release);
+    // SAFETY: `PsInitialSystemProcess` is live with the System token; assign
+    // default security descriptors to both (`ARCH-4`).
+    unsafe {
+        let _ = crate::se::assign_default_sd(process, false);
+        let _ = crate::se::assign_default_sd(token, false);
+    }
     super::cid::insert_process(layout::SYSTEM_PROCESS_ID, process);
     super::silo::init();
     Ok(())
@@ -264,6 +289,11 @@ pub unsafe fn create_minimal_unpublished(
 ) -> Result<object::ObRef, NTSTATUS> {
     let process = object::create(&object::PROCESS_TYPE, size_of::<Process>())
         .ok_or(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+    // SAFETY: fresh `Process` block; assign unique never-reused sequence ID.
+    unsafe {
+        (&raw mut (*process.cast::<Process>()).seq)
+            .write(NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed));
+    }
     let Some(table) = crate::ob::handle::create_table() else {
         // SAFETY: newly created process with no resources attached yet.
         unsafe {
@@ -309,6 +339,11 @@ pub unsafe fn create_minimal_unpublished(
     let parent_pid = unsafe { PsGetProcessId(parent.cast()).addr() as u64 };
     let pid = new_id();
     let now = crate::ke::time::system_time();
+    // SAFETY: `process` is a newly created `PROCESS_TYPE` object; assign
+    // default SD from the creator's effective token (`ARCH-4`).
+    unsafe {
+        let _ = crate::se::assign_default_sd(process, false);
+    }
     // SAFETY: `process` is a fresh zeroed `Process` block owned exclusively
     // until returned.
     unsafe {
@@ -394,9 +429,8 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         if !token.is_null() {
             object::dereference(token);
         }
-        let sec_slot = process.add(layout::SECTION_OBJECT).cast::<*mut u8>();
-        let sec = sec_slot.read();
-        sec_slot.write(core::ptr::null_mut());
+        let sec_slot = process.add(layout::SECTION_OBJECT).cast::<AtomicPtr<u8>>();
+        let sec = (*sec_slot).swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !sec.is_null() {
             object::dereference(sec);
         }

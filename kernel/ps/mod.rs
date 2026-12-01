@@ -562,9 +562,9 @@ fn with_thread(
 ///
 /// A class Windows never sets is `STATUS_INVALID_INFO_CLASS`
 /// (`nk_ps::info::can_be_set`). The classes Windows sets and NK does
-/// not are `STATUS_NOT_IMPLEMENTED`: the ledger's "partial". The
-/// caller is kernel mode, so no privilege is asked for a real-time
-/// priority and the handle's access is not checked.
+/// not are `STATUS_NOT_IMPLEMENTED`: the ledger's "partial". Both
+/// kernel-mode callers and user-mode syscalls enter here; `PreviousMode`
+/// drives parameter capture and handle access checks.
 ///
 /// # Safety
 /// `information` points to `length` readable bytes.
@@ -594,6 +594,18 @@ pub unsafe extern "C" fn NtSetInformationThread(
             };
             if !info::priority_allowed(priority) {
                 return STATUS_INVALID_PARAMETER;
+            }
+            if priority >= 16 && crate::svc::capture::is_user(mode) {
+                let ok = crate::se::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                );
+                if ok == 0 {
+                    return STATUS_PRIVILEGE_NOT_HELD;
+                }
             }
             with_thread(thread_handle, THREAD_SET_LIMITED_INFORMATION, |thread| {
                 // SAFETY: a thread, referenced by the look-up.

@@ -8,7 +8,7 @@
 //! buffered `FILE_NOTIFY_INFORMATION` records, and pending notify IRPs.
 //!
 //! Pending IRPs carry an IRP cancel routine coordinated via
-//! [`ACTIVE_NOTIFY_IRPS`] (`Rank::FsContexts`, 23) so `cancel_notify_irp` runs
+//! [`ACTIVE_NOTIFY_IRPS`] (`Rank::FsNotify`, 29) so `cancel_notify_irp` runs
 //! safely at `DISPATCH_LEVEL` without touching the passive `FAST_MUTEX`.
 
 #![allow(non_snake_case)]
@@ -172,7 +172,9 @@ unsafe fn read_unicode(ustr: *const UNICODE_STRING) -> Vec<u16> {
             return Vec::new();
         }
         let n = len_bytes / 2;
-        let mut out = Vec::with_capacity(n);
+        let Ok(mut out) = crate::rt::try_vec_with_capacity(n) else {
+            return Vec::new();
+        };
         for i in 0..n {
             out.push(buf.add(i).read_unaligned());
         }

@@ -79,12 +79,18 @@ static PAGEFILES: PushLock<PagefileState> = PushLock::ranked(
 );
 
 static HAS_PAGEFILE: AtomicBool = AtomicBool::new(false);
+static TOTAL_PAGEFILE_PAGES: AtomicU64 = AtomicU64::new(0);
 static PAGES_SWAPPED_OUT: AtomicU64 = AtomicU64::new(0);
 static PAGES_SWAPPED_IN: AtomicU64 = AtomicU64::new(0);
 
 /// Fast lock-free check whether at least one paging file is active.
 pub fn has_pagefile() -> bool {
     HAS_PAGEFILE.load(Ordering::Acquire)
+}
+
+/// Lock-free total page capacity across all active OS paging files (in 4 KiB pages).
+pub fn total_pages() -> u64 {
+    TOTAL_PAGEFILE_PAGES.load(Ordering::Acquire)
 }
 
 /// Swap counters for tests and diagnostics: `(pages_swapped_out, pages_swapped_in)`.
@@ -247,6 +253,7 @@ pub fn create_paging_file(name: &[u16], min_bytes: u64, max_bytes: u64, priority
         file: file_ptr,
         name: name.to_vec(),
     });
+    TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
     HAS_PAGEFILE.store(true, Ordering::Release);
     STATUS_SUCCESS
 }
@@ -428,6 +435,7 @@ pub fn close_idle_pagefiles() {
                 to_close.push(pf);
             }
         }
+        TOTAL_PAGEFILE_PAGES.store(state.pool.stats().total_pages, Ordering::Release);
         HAS_PAGEFILE.store(state.pool.has_pagefile(), Ordering::Release);
     }
     for pf in to_close {

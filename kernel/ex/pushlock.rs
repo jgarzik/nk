@@ -38,9 +38,9 @@ use nk_ntabi::ke::KEVENT;
 
 /// Optional passive-lock acquisition rank for [`PushLock`] (`doc/LOCKING.md`).
 ///
-/// Under debug/selftest builds, acquiring a ranked `PushLock` verifies that no
-/// passive lock of equal or higher rank is already held on the current thread,
-/// catching passive-lock inversions immediately.
+/// Acquiring a ranked `PushLock` unconditionally verifies that no passive lock
+/// of higher rank (or equal rank with address `>=` this lock) is already held
+/// on the current thread, catching passive-lock inversions immediately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PassiveRank {
@@ -114,44 +114,32 @@ impl<T> PushLock<T> {
 
     #[inline]
     fn enter_rank(&self) {
-        #[cfg(any(debug_assertions, feature = "selftest"))]
-        {
-            let r = self.rank as u8;
-            if r != 0
-                && let Some(mask) = crate::ke::thread::current_passive_ranks()
-            {
-                let held = mask.load(Ordering::Relaxed);
-                let bit = 1u32 << r;
-                if held >= bit {
-                    crate::kd::bugcheck(format_args!(
-                        "passive lock rank inversion: acquiring {:?} (rank {r}) while holding mask {held:#x}",
-                        self.rank
-                    ));
-                }
-                mask.store(held | bit, Ordering::Relaxed);
+        let r = self.rank as u8;
+        if r != 0 {
+            let id = self.lock.get().addr();
+            if let Some(Err(v)) = crate::ke::thread::with_passive_ranks(|h| h.acquire(id, r)) {
+                crate::kd::bugcheck(format_args!(
+                    "passive lock rank violation acquiring {:?} (rank {r}, lock {id:#x}): {v:?}",
+                    self.rank
+                ));
             }
         }
     }
 
     #[inline]
     fn leave_rank(&self) {
-        #[cfg(any(debug_assertions, feature = "selftest"))]
-        {
-            let r = self.rank as u8;
-            if r != 0
-                && let Some(mask) = crate::ke::thread::current_passive_ranks()
-            {
-                let bit = 1u32 << r;
-                mask.fetch_and(!bit, Ordering::Relaxed);
-            }
+        let r = self.rank as u8;
+        if r != 0 {
+            let id = self.lock.get().addr();
+            let _ = crate::ke::thread::with_passive_ranks(|h| h.release(id));
         }
     }
 
     /// Acquire exclusive access (writer), entering a critical region.
     pub fn lock(&self) -> WriteGuard<'_, T> {
         self.check_irql();
-        self.enter_rank();
         crate::ke::mutex::KeEnterCriticalRegion();
+        self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Exclusive) };
         WriteGuard { lock: self }
@@ -163,8 +151,8 @@ impl<T> PushLock<T> {
         T: Sync,
     {
         self.check_irql();
-        self.enter_rank();
         crate::ke::mutex::KeEnterCriticalRegion();
+        self.enter_rank();
         // SAFETY: `self.lock` is a live `EX_PUSH_LOCK` and IRQL <= APC_LEVEL.
         unsafe { acquire(self.lock.get(), Access::Shared) };
         ReadGuard { lock: self }
@@ -172,6 +160,7 @@ impl<T> PushLock<T> {
 
     /// Exclusive mutable access when the caller owns `&mut Self` (no lock needed;
     /// safe at any IRQL, e.g., inside `Drop`).
+    #[allow(dead_code)]
     pub fn get_mut(&mut self) -> &mut T {
         self.value.get_mut()
     }
@@ -185,8 +174,8 @@ impl<T> PushLock<T> {
     pub unsafe fn unlock_for_unwind(&self) {
         // SAFETY: per the contract.
         unsafe { release(self.lock.get(), pushlock::release_exclusive) };
-        crate::ke::mutex::KeLeaveCriticalRegion();
         self.leave_rank();
+        crate::ke::mutex::KeLeaveCriticalRegion();
     }
 }
 
@@ -202,8 +191,8 @@ impl<T> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
         // SAFETY: matching shared acquire in `PushLock::read`.
         unsafe { release(self.lock.lock.get(), pushlock::release_shared) };
-        crate::ke::mutex::KeLeaveCriticalRegion();
         self.lock.leave_rank();
+        crate::ke::mutex::KeLeaveCriticalRegion();
     }
 }
 
@@ -226,8 +215,8 @@ impl<T> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
         // SAFETY: matching exclusive acquire in `PushLock::lock`.
         unsafe { release(self.lock.lock.get(), pushlock::release_exclusive) };
-        crate::ke::mutex::KeLeaveCriticalRegion();
         self.lock.leave_rank();
+        crate::ke::mutex::KeLeaveCriticalRegion();
     }
 }
 
@@ -737,7 +726,7 @@ pub unsafe extern "C" fn ExReleaseAutoExpandPushLockShared(token: usize, _flags:
 /// Linked intrusively under `ADDR_WAITERS` keyed by the `EX_PUSH_LOCK` address
 /// (matching Windows `ExBlockPushLock` / `ExUnblockOnAddressPushLockEx(PushLock, Flags)`),
 /// so no heap allocation or free ever happens while holding `Rank::PushLock`
-/// (rank 215 > `Rank::Pool` 40).
+/// (rank 215 > `Rank::Pool` 100).
 struct AddrWaitSlot {
     lock_addr: usize,
     event: UnsafeCell<KEVENT>,

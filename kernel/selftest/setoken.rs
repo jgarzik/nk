@@ -2691,7 +2691,43 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         revert_system();
         let _ = ZwDeleteKey(key_reused_h);
         ZwClose(key_reused_h);
-        if st_reused_open != STATUS_SUCCESS {
+        // With ARCH-4 default SDs, a key recreated as SYSTEM with a null SD
+        // receives SYSTEM's default DACL (denying non-admin `KEY_SET_VALUE`),
+        // whereas recreating it while impersonating `user_tok` (no default
+        // DACL) succeeds without inheriting the deleted slot's stale DACL.
+        if st_reused_open != STATUS_ACCESS_DENIED {
+            return Err("se.acl: SYSTEM-recreated key with null SD did not enforce default DACL");
+        }
+        impersonate_user();
+        let mut key_user_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_recreate_u = unsafe {
+            ZwCreateKey(
+                &raw mut key_user_h,
+                KEY_ALL_ACCESS,
+                &raw const key_plain_oa,
+                0,
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        let mut kreused_u2 = core::ptr::null_mut();
+        let st_reused_open_u = if st_recreate_u == STATUS_SUCCESS {
+            // SAFETY: valid kernel pointers.
+            unsafe { ZwOpenKey(&raw mut kreused_u2, KEY_SET_VALUE, &raw const key_open_oa) }
+        } else {
+            st_recreate_u
+        };
+        if st_reused_open_u == STATUS_SUCCESS {
+            ZwClose(kreused_u2);
+        }
+        revert_system();
+        if st_recreate_u == STATUS_SUCCESS {
+            let _ = ZwDeleteKey(key_user_h);
+            ZwClose(key_user_h);
+        }
+        if st_reused_open_u != STATUS_SUCCESS {
             return Err("se.acl: recreated key inherited stale DACL from deleted slot");
         }
 
@@ -2849,7 +2885,261 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             }
         };
         let _ = pool::free(drv.cast());
-        dev_res
+        dev_res?;
+
+        // 5. ARCH-4 / SEC-1: Default SD on System process & System token blocks
+        //    non-admin `ObOpenObjectByPointer` and `NtOpenProcessTokenEx`.
+        {
+            const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
+            const TOKEN_ALL_ACCESS: u32 = 0x000F_01FF;
+            let sys_proc = crate::ps::process::system();
+            let mut proc_h = core::ptr::null_mut();
+            let mut tok_h = core::ptr::null_mut();
+            impersonate_user();
+            // SAFETY: `sys_proc` is live forever; `OBJ_FORCE_ACCESS_CHECK` forces `SeAccessCheck`.
+            let st_proc = unsafe {
+                crate::ob::handle::ObOpenObjectByPointer(
+                    sys_proc.cast(),
+                    OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+                    core::ptr::null_mut(),
+                    PROCESS_ALL_ACCESS,
+                    &raw const object::PROCESS_TYPE,
+                    nk_ntabi::io::KERNEL_MODE,
+                    &raw mut proc_h,
+                )
+            };
+            if st_proc == STATUS_SUCCESS {
+                ZwClose(proc_h);
+            }
+            // SAFETY: `sys_proc` is live; open its primary token directly with `OBJ_FORCE_ACCESS_CHECK`.
+            let sys_tok = unsafe { crate::ps::process::PsReferencePrimaryToken(sys_proc.cast()) };
+            // SAFETY: `sys_tok` is referenced above.
+            let st_tok = unsafe {
+                crate::ob::handle::ObOpenObjectByPointer(
+                    sys_tok,
+                    OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+                    core::ptr::null_mut(),
+                    TOKEN_ALL_ACCESS,
+                    &raw const object::TOKEN_TYPE,
+                    nk_ntabi::io::KERNEL_MODE,
+                    &raw mut tok_h,
+                )
+            };
+            // SAFETY: release reference from `PsReferencePrimaryToken`.
+            unsafe { object::dereference(sys_tok.cast()) };
+            if st_tok == STATUS_SUCCESS {
+                ZwClose(tok_h);
+            }
+            revert_system();
+            if st_proc != STATUS_ACCESS_DENIED {
+                return Err("se.acl: non-System user opened System process via default SD");
+            }
+            if st_tok != STATUS_ACCESS_DENIED {
+                return Err("se.acl: non-System user opened System token via default SD");
+            }
+        }
+
+        // 6. SEC-2: ALPC port with Everyone-deny DACL refuses connect with
+        //    `STATUS_ACCESS_DENIED` (`PORT_CONNECT` enforced).
+        {
+            static ALPC_DENY_DACL: [Ace; 2] = [
+                (DENY, 0, 0x001F_0001, &WORLD),
+                (ALLOW, 0, 0x001F_0001, &SYSTEM),
+            ];
+            let port_w: Vec<u16> = "\\BaseNamedObjects\\NkSeAclDenyPort"
+                .encode_utf16()
+                .collect();
+            let port_us = UNICODE_STRING {
+                Length: (port_w.len() * 2) as u16,
+                MaximumLength: (port_w.len() * 2) as u16,
+                Buffer: port_w.as_ptr().cast_mut(),
+            };
+            let mut port_sd =
+                Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(&ALPC_DENY_DACL));
+            let port_oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw const port_us,
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                SecurityDescriptor: port_sd.pointer(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            let mut srv_port = core::ptr::null_mut();
+            // SAFETY: valid kernel pointers.
+            let st_srv = unsafe {
+                crate::alpc::NtAlpcCreatePort(
+                    &raw mut srv_port,
+                    &raw const port_oa,
+                    core::ptr::null(),
+                )
+            };
+            if st_srv != STATUS_SUCCESS {
+                return Err("se.acl: NtAlpcCreatePort with deny DACL failed");
+            }
+            let conn_oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: core::ptr::null(),
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+                SecurityDescriptor: core::ptr::null_mut(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            let mut cli_port = core::ptr::null_mut();
+            let timeout: i64 = -100_000; // 10 ms
+            impersonate_user();
+            // SAFETY: valid kernel pointers; `OBJ_FORCE_ACCESS_CHECK` forces `PORT_CONNECT` check.
+            let st_conn = unsafe {
+                crate::alpc::NtAlpcConnectPort(
+                    &raw mut cli_port,
+                    &raw const port_us,
+                    &raw const conn_oa,
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    &raw const timeout,
+                )
+            };
+            revert_system();
+            if st_conn == STATUS_SUCCESS {
+                ZwClose(cli_port);
+            }
+            ZwClose(srv_port);
+            if st_conn != STATUS_ACCESS_DENIED {
+                return Err("se.acl: Everyone-deny ALPC port did not refuse connect");
+            }
+        }
+
+        // 7. SEC-5: Traverse-denied directory hides both existing and nonexistent
+        //    children from callers without `SeChangeNotifyPrivilege`.
+        {
+            static ALLOW_ALL_DACL: [Ace; 1] = [(ALLOW, 0, GENERIC_ALL, &WORLD)];
+            let dir_w: Vec<u16> = "\\BaseNamedObjects\\NkSeNoTrav".encode_utf16().collect();
+            let dir_us = UNICODE_STRING {
+                Length: (dir_w.len() * 2) as u16,
+                MaximumLength: (dir_w.len() * 2) as u16,
+                Buffer: dir_w.as_ptr().cast_mut(),
+            };
+            let mut dir_sd =
+                Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(&SYSTEM_ONLY_DACL));
+            let dir_oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw const dir_us,
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                SecurityDescriptor: dir_sd.pointer(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            let mut dir_h = core::ptr::null_mut();
+            // SAFETY: valid kernel pointers.
+            let st_dir = unsafe {
+                crate::ob::directory::NtCreateDirectoryObject(
+                    &raw mut dir_h,
+                    0x000F_000F,
+                    &raw const dir_oa,
+                )
+            };
+            if st_dir != STATUS_SUCCESS {
+                return Err("se.acl: failed to create traverse-denied directory");
+            }
+            let child_w: Vec<u16> = "\\BaseNamedObjects\\NkSeNoTrav\\Secret"
+                .encode_utf16()
+                .collect();
+            let child_us = UNICODE_STRING {
+                Length: (child_w.len() * 2) as u16,
+                MaximumLength: (child_w.len() * 2) as u16,
+                Buffer: child_w.as_ptr().cast_mut(),
+            };
+            let mut child_sd =
+                Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(&ALLOW_ALL_DACL));
+            let child_create_oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw const child_us,
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                SecurityDescriptor: child_sd.pointer(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            let mut child_h = core::ptr::null_mut();
+            // SAFETY: valid kernel pointers.
+            let st_child = unsafe {
+                ZwCreateEvent(
+                    &raw mut child_h,
+                    EVENT_ALL_ACCESS,
+                    &raw const child_create_oa,
+                    0,
+                    0,
+                )
+            };
+            if st_child != STATUS_SUCCESS {
+                ZwClose(dir_h);
+                return Err("se.acl: failed to create child event in traverse-denied dir");
+            }
+
+            let open_exist_oa = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: core::ptr::null_mut(),
+                ObjectName: &raw const child_us,
+                Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+                SecurityDescriptor: core::ptr::null_mut(),
+                SecurityQualityOfService: core::ptr::null_mut(),
+            };
+            let missing_w: Vec<u16> = "\\BaseNamedObjects\\NkSeNoTrav\\DoesNotExist"
+                .encode_utf16()
+                .collect();
+            let missing_us = UNICODE_STRING {
+                Length: (missing_w.len() * 2) as u16,
+                MaximumLength: (missing_w.len() * 2) as u16,
+                Buffer: missing_w.as_ptr().cast_mut(),
+            };
+            let open_missing_oa = OBJECT_ATTRIBUTES {
+                ObjectName: &raw const missing_us,
+                ..open_exist_oa
+            };
+
+            impersonate_user();
+            let mut h1 = core::ptr::null_mut();
+            // SAFETY: valid kernel pointers.
+            let st_exist =
+                unsafe { ZwOpenEvent(&raw mut h1, EVENT_QUERY_STATE, &raw const open_exist_oa) };
+            if st_exist == STATUS_SUCCESS {
+                ZwClose(h1);
+            }
+            let mut h2 = core::ptr::null_mut();
+            // SAFETY: valid kernel pointers.
+            let st_missing =
+                unsafe { ZwOpenEvent(&raw mut h2, EVENT_QUERY_STATE, &raw const open_missing_oa) };
+            if st_missing == STATUS_SUCCESS {
+                ZwClose(h2);
+            }
+            revert_system();
+
+            // SYSTEM (with `SeChangeNotifyPrivilege`) still reaches the child.
+            let mut h3 = core::ptr::null_mut();
+            // SAFETY: valid kernel pointers.
+            let st_sys_child =
+                unsafe { ZwOpenEvent(&raw mut h3, EVENT_QUERY_STATE, &raw const open_exist_oa) };
+            if st_sys_child == STATUS_SUCCESS {
+                ZwClose(h3);
+            }
+
+            ZwClose(child_h);
+            ZwClose(dir_h);
+
+            if st_exist != STATUS_ACCESS_DENIED {
+                return Err("se.acl: traverse-denied directory exposed existing child");
+            }
+            if st_missing != STATUS_ACCESS_DENIED {
+                return Err("se.acl: traverse-denied directory leaked nonexistence");
+            }
+            if st_sys_child != STATUS_SUCCESS {
+                return Err("se.acl: SYSTEM could not open child under traverse-denied dir");
+            }
+        }
+        Ok(())
     })();
 
     revert_system();

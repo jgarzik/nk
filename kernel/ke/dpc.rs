@@ -737,11 +737,12 @@ pub fn flush() {
             "0x0000000A IRQL_NOT_LESS_OR_EQUAL: waiting for queued DPCs to run at IRQL {level}"
         ));
     }
+    let mask = super::smp::online();
     let barrier = Barrier {
         dpcs: [const { UnsafeCell::new(MaybeUninit::uninit()) }; MAX_CPUS],
-        left: AtomicU32::new(super::smp::online_count() as u32),
+        left: AtomicU32::new(mask.count_ones()),
     };
-    super::ipi::call_all(plant, core::ptr::from_ref(&barrier) as usize);
+    super::ipi::call(mask, plant, core::ptr::from_ref(&barrier) as usize);
     while barrier.left.load(Ordering::Acquire) != 0 {
         core::hint::spin_loop();
     }

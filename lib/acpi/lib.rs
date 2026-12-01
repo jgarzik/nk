@@ -6,6 +6,7 @@
 //! host tests (a byte vector) share this code.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 /// Read access to physical memory.
 pub trait PhysMem {
@@ -25,44 +26,136 @@ fn u64_at(b: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
 }
 
-/// The whole table at `addr`, header included.
+/// ACPI byte checksum: the unsigned sum of all bytes in `bytes` must be 0 mod 256.
+fn checksum_ok(bytes: &[u8]) -> bool {
+    bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0
+}
+
+/// The whole table at `addr`, header included, with length and checksum verified.
 fn table(mem: &impl PhysMem, addr: u64) -> Option<&[u8]> {
     let len = u32_at(mem.bytes(addr, SDT_HEADER)?, 4)? as usize;
     if !(SDT_HEADER..=MAX_TABLE).contains(&len) {
         return None;
     }
-    mem.bytes(addr, len)
+    let bytes = mem.bytes(addr, len)?;
+    checksum_ok(bytes).then_some(bytes)
+}
+
+/// Validate RSDP signature and checksum(s), returning `(xsdt_addr, rsdt_addr)`.
+fn parse_rsdp(mem: &impl PhysMem, rsdp: u64) -> Option<(u64, u64)> {
+    let r20 = mem.bytes(rsdp, 20)?;
+    if &r20[..8] != b"RSD PTR " || !checksum_ok(r20) {
+        return None;
+    }
+    let rsdt = u64::from(u32_at(r20, 16)?);
+    let xsdt = if r20[15] >= 2 {
+        if let Some(r36) = mem.bytes(rsdp, 36) {
+            let ext_len = u32_at(r36, 20).unwrap_or(0) as usize;
+            let check_len = if (36..=256).contains(&ext_len) {
+                ext_len
+            } else {
+                36
+            };
+            if mem.bytes(rsdp, check_len).is_some_and(checksum_ok) {
+                u64_at(r36, 24).unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    Some((xsdt, rsdt))
 }
 
 /// The root table the RSDP at `rsdp` names, and the width of its
-/// entries: the XSDT when there is one, else the RSDT.
+/// entries: the XSDT when valid, falling back to the RSDT (BOOT-7).
 fn root(mem: &impl PhysMem, rsdp: u64) -> Option<(&[u8], usize)> {
-    let r = mem.bytes(rsdp, 36)?;
-    if &r[..8] != b"RSD PTR " {
-        return None;
+    let (xsdt, rsdt) = parse_rsdp(mem, rsdp)?;
+    if xsdt != 0
+        && let Some(t) = table(mem, xsdt)
+    {
+        return Some((t, 8));
     }
-    let xsdt = if r[15] >= 2 { u64_at(r, 24)? } else { 0 };
-    let (root, width) = if xsdt != 0 {
-        (xsdt, 8)
-    } else {
-        (u64::from(u32_at(r, 16)?), 4)
-    };
-    Some((table(mem, root)?, width))
+    if rsdt != 0 {
+        return Some((table(mem, rsdt)?, 4));
+    }
+    None
 }
 
-/// The physical address of the root table: the XSDT's when there is
-/// one, else the RSDT's. `None` without a usable RSDP.
+/// The physical address of the root table: the XSDT's when valid, else the
+/// RSDT's. `None` without a usable RSDP.
 pub fn root_address(mem: &impl PhysMem, rsdp: u64) -> Option<u64> {
-    let r = mem.bytes(rsdp, 36)?;
-    if &r[..8] != b"RSD PTR " {
+    let (xsdt, rsdt) = parse_rsdp(mem, rsdp)?;
+    if xsdt != 0 && table(mem, xsdt).is_some() {
+        return Some(xsdt);
+    }
+    if rsdt != 0 {
+        return Some(rsdt);
+    }
+    None
+}
+
+/// Parse the `_S5_` sleep-type package `(SLP_TYPa, SLP_TYPb)` from a DSDT/SSDT
+/// AML byte stream per ACPI §20.2.5 (BOOT-7 PM1 power-off fallback).
+///
+/// Looks for `NameOp(0x08) ['\\'] "_S5_" PackageOp(0x12) PkgLength NumElements`
+/// followed by two integer elements (`ZeroOp`, `OneOp`, `BytePrefix`, `WordPrefix`,
+/// or `DWordPrefix`).
+pub fn s5_sleep_type(aml: &[u8]) -> Option<(u8, u8)> {
+    if aml.len() < SDT_HEADER + 8 {
         return None;
     }
-    let xsdt = if r[15] >= 2 { u64_at(r, 24)? } else { 0 };
-    Some(if xsdt != 0 {
-        xsdt
-    } else {
-        u64::from(u32_at(r, 16)?)
-    })
+    let body = &aml[SDT_HEADER..];
+    let mut i = 0;
+    while i + 6 < body.len() {
+        if &body[i..i + 4] == b"_S5_" {
+            // Confirm NameOp (0x08) immediately precedes `_S5_` or `\_S5_`.
+            let valid_prefix = (i >= 1 && body[i - 1] == 0x08)
+                || (i >= 2 && body[i - 1] == b'\\' && body[i - 2] == 0x08);
+            if valid_prefix && body[i + 4] == 0x12 {
+                // Skip PackageOp (0x12) + PkgLength (1..=4 bytes) + NumElements (1 byte).
+                let lead = *body.get(i + 5)?;
+                let pkg_len_bytes = ((lead >> 6) as usize) + 1;
+                let mut pos = i + 5 + pkg_len_bytes;
+                let num_elems = *body.get(pos)?;
+                pos += 1;
+                if num_elems >= 2 {
+                    let read_int = |p: &mut usize| -> Option<u8> {
+                        let op = *body.get(*p)?;
+                        *p += 1;
+                        match op {
+                            0x00 => Some(0), // ZeroOp
+                            0x01 => Some(1), // OneOp
+                            0x0A => {
+                                let v = *body.get(*p)?;
+                                *p += 1;
+                                Some(v)
+                            }
+                            0x0B => {
+                                let v = *body.get(*p)?;
+                                *p += 2;
+                                Some(v)
+                            }
+                            0x0C => {
+                                let v = *body.get(*p)?;
+                                *p += 4;
+                                Some(v)
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let (Some(typa), Some(typb)) = (read_int(&mut pos), read_int(&mut pos)) {
+                        return Some((typa & 0x7, typb & 0x7));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The tables the root table lists, in its order.
@@ -694,11 +787,18 @@ mod tests {
         }
     }
 
+    fn fix_checksum(bytes: &mut [u8], slot: usize) {
+        bytes[slot] = 0;
+        let sum = bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        bytes[slot] = 0u8.wrapping_sub(sum);
+    }
+
     fn sdt(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; SDT_HEADER];
         t[..4].copy_from_slice(sig);
         t[4..8].copy_from_slice(&((SDT_HEADER + body.len()) as u32).to_le_bytes());
         t.extend_from_slice(body);
+        fix_checksum(&mut t, 9);
         t
     }
 
@@ -725,11 +825,58 @@ mod tests {
         m[0x100..][..root.len()].copy_from_slice(&root);
         if xsdt {
             m[15] = 2;
+            m[20..24].copy_from_slice(&36u32.to_le_bytes());
             m[24..32].copy_from_slice(&0x1100u64.to_le_bytes());
+            fix_checksum(&mut m[..20], 8);
+            fix_checksum(&mut m[..36], 32);
         } else {
             m[16..20].copy_from_slice(&0x1100u32.to_le_bytes());
+            fix_checksum(&mut m[..20], 8);
         }
         Fake(m)
+    }
+
+    #[test]
+    fn checksum_validation_and_xsdt_to_rsdt_fallback() {
+        let mut fw = firmware(true, &[sdt(b"SPCR", &spcr_body(3, 0, 0x0900_0000))]);
+        assert!(find_table(&fw, 0x1000, b"SPCR").is_some());
+        // Corrupt SPCR checksum -> table rejected.
+        fw.0[0x209] ^= 1;
+        assert!(find_table(&fw, 0x1000, b"SPCR").is_none());
+        // Restore SPCR, corrupt XSDT checksum, supply valid RSDT -> falls back to RSDT.
+        fw.0[0x209] ^= 1;
+        let rsdt = sdt(b"RSDT", &0x1200u32.to_le_bytes());
+        fw.0[0x300..][..rsdt.len()].copy_from_slice(&rsdt);
+        fw.0[16..20].copy_from_slice(&0x1300u32.to_le_bytes());
+        fix_checksum(&mut fw.0[..20], 8);
+        fix_checksum(&mut fw.0[..36], 32);
+        fw.0[0x109] ^= 1; // corrupt XSDT
+        assert!(find_table(&fw, 0x1000, b"SPCR").is_some());
+        assert_eq!(root_address(&fw, 0x1000), Some(0x1300));
+        // Corrupt RSDP v1 checksum -> rejected.
+        fw.0[8] ^= 1;
+        assert!(find_table(&fw, 0x1000, b"SPCR").is_none());
+    }
+
+    #[test]
+    fn parses_dsdt_s5_sleep_package() {
+        // Name(_S5_, Package(4){ 5, 0, 0, 0 })
+        let aml = sdt(
+            b"DSDT",
+            &[
+                0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x04, 0x0A, 0x05, 0x00, 0x00, 0x00,
+            ],
+        );
+        assert_eq!(s5_sleep_type(&aml), Some((5, 0)));
+        // Name(\_S5_, Package(2){ 7, 1 })
+        let aml2 = sdt(
+            b"DSDT",
+            &[
+                0x08, b'\\', b'_', b'S', b'5', b'_', 0x12, 0x05, 0x02, 0x0A, 0x07, 0x01,
+            ],
+        );
+        assert_eq!(s5_sleep_type(&aml2), Some((7, 1)));
+        assert_eq!(s5_sleep_type(&sdt(b"DSDT", &[0; 16])), None);
     }
 
     #[test]
@@ -762,6 +909,7 @@ mod tests {
                 let mut t = sdt(b"SSDT", &[0; 4]);
                 t[10..16].copy_from_slice(id);
                 t[16..24].copy_from_slice(table);
+                fix_checksum(&mut t, 9);
                 t
             };
             // A revision 1 FADT has only the 32-bit address of the DSDT.
@@ -769,6 +917,7 @@ mod tests {
             body[FADT_DSDT - SDT_HEADER..][..4].copy_from_slice(&0x1800u32.to_le_bytes());
             let mut fadt = sdt(b"FACP", &body);
             fadt[SDT_REVISION] = 1;
+            fix_checksum(&mut fadt, 9);
             let mut fw = firmware(
                 xsdt,
                 &[
@@ -901,6 +1050,7 @@ mod tests {
             body[FADT_X_DSDT - SDT_HEADER..][..8].copy_from_slice(&wide.to_le_bytes());
             let mut fadt = sdt(b"FACP", &body);
             fadt[SDT_REVISION] = 5;
+            fix_checksum(&mut fadt, 9);
             let mut fw = firmware(true, &[fadt]);
             fw.0[0x900..][..dsdt.len()].copy_from_slice(&dsdt);
             assert_eq!(lookup(&fw, 0x1000, b"DSDT", None, None).is_some(), found);
@@ -962,8 +1112,13 @@ mod tests {
     #[test]
     fn a_table_whose_length_is_out_of_bounds_reads_as_absent() {
         // The SPCR is the first table: at 0x1200, its length at 0x1204.
-        let length =
-            |fw: &mut Fake, len: u32| fw.0[0x204..0x208].copy_from_slice(&len.to_le_bytes());
+        let length = |fw: &mut Fake, len: u32| {
+            fw.0[0x204..0x208].copy_from_slice(&len.to_le_bytes());
+            let l = len as usize;
+            if (SDT_HEADER..=MAX_TABLE).contains(&l) && 0x200 + l <= fw.0.len() {
+                fix_checksum(&mut fw.0[0x200..0x200 + l], 9);
+            }
+        };
         let mut fw = firmware(true, &[sdt(b"SPCR", &spcr_body(3, 0, 0x0900_0000))]);
         // Enough memory that a long table is refused for its length, not
         // for running off the end.

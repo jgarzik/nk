@@ -218,6 +218,39 @@ pub fn place(allowed: u64, ideal: usize, idling: impl Fn(usize) -> bool) -> usiz
     processors(allowed).find(|&n| idling(n)).unwrap_or(ideal)
 }
 
+/// Preemptive processor placement for a thread of `priority`:
+/// 1. `ideal` if idle;
+/// 2. lowest idle processor admitted by `allowed`;
+/// 3. `ideal` if it is running a lower-priority thread;
+/// 4. the allowed processor running the lowest-priority thread strictly below
+///    `priority` (so the woken thread preempts it immediately via IPI);
+/// 5. `ideal` as fallback when every allowed CPU runs `>= priority`.
+pub fn place_preemptive(
+    allowed: u64,
+    ideal: usize,
+    priority: u8,
+    idling: impl Fn(usize) -> bool,
+    running_priority: impl Fn(usize) -> u8,
+) -> usize {
+    if idling(ideal) {
+        return ideal;
+    }
+    if let Some(cpu) = processors(allowed).find(|&n| idling(n)) {
+        return cpu;
+    }
+    if running_priority(ideal) < priority {
+        return ideal;
+    }
+    let mut best: Option<(usize, u8)> = None;
+    for n in processors(allowed) {
+        let p = running_priority(n);
+        if p < priority && best.is_none_or(|(_, bp)| p < bp) {
+            best = Some((n, p));
+        }
+    }
+    best.map_or(ideal, |(cpu, _)| cpu)
+}
+
 /// The processor to wake so that it looks for work to take: the lowest
 /// idle one among `allowed`, other than `me`.
 pub fn idle_to_wake(allowed: u64, me: usize, idling: impl Fn(usize) -> bool) -> Option<usize> {
@@ -517,5 +550,19 @@ mod tests {
         assert_eq!(decay_priority(8, 8, 0), None);
         // If current already <= base, clears stale decrement without lowering.
         assert_eq!(decay_priority(10, 10, 2), Some((10, 0)));
+    }
+
+    #[test]
+    fn preemptive_placement_picks_lowest_priority_busy_cpu() {
+        // All 4 CPUs busy: CPU 0 (ideal) runs prio 12, CPU 1 runs 10, CPU 2 runs 3, CPU 3 runs 8.
+        let prios = [12u8, 10, 3, 8];
+        // A prio-8 thread cannot preempt ideal (12), so it preempts CPU 2 (3).
+        assert_eq!(place_preemptive(0b1111, 0, 8, |_| false, |c| prios[c]), 2);
+        // A prio-15 thread can preempt ideal (12) directly for cache affinity.
+        assert_eq!(place_preemptive(0b1111, 0, 15, |_| false, |c| prios[c]), 0);
+        // A prio-2 thread cannot preempt anyone -> falls back to ideal.
+        assert_eq!(place_preemptive(0b1111, 0, 2, |_| false, |c| prios[c]), 0);
+        // Idle CPU still beats busy lower-priority CPUs.
+        assert_eq!(place_preemptive(0b1111, 0, 15, |c| c == 3, |c| prios[c]), 3);
     }
 }

@@ -1597,9 +1597,16 @@ pub unsafe extern "C" fn NtProcessStartup(peb: *mut c_void) -> ! {
         write_transcript_file(arg, log.as_bytes());
     }
 
+    let failed = log.as_bytes().windows(4).any(|w| w == b"FAIL");
+    let exit_status = if failed {
+        0xC000_0001u32 as NtStatus
+    } else {
+        STATUS_SUCCESS
+    };
+
     // SAFETY: terminates this process cleanly.
     unsafe {
-        let _ = NtTerminateProcess(CURRENT_PROCESS, STATUS_SUCCESS);
+        let _ = NtTerminateProcess(CURRENT_PROCESS, exit_status);
     }
     loop {
         core::hint::spin_loop();

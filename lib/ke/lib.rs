@@ -116,6 +116,110 @@ impl Held {
     }
 }
 
+/// Most ranked passive push locks one thread may hold at once.
+pub const MAX_PASSIVE_HELD: usize = 14;
+
+/// A broken passive-lock ordering rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassiveViolation {
+    /// Taking a passive lock already held by this thread.
+    Recursive,
+    /// Taking a lower-ranked passive lock while holding a higher-ranked one.
+    Order { held: u8, wanted: u8 },
+    /// Taking a second same-rank passive lock whose address is not strictly
+    /// greater than the already-held same-rank lock.
+    SameRankOrder {
+        rank: u8,
+        held_id: usize,
+        wanted_id: usize,
+    },
+    /// More than `MAX_PASSIVE_HELD` ranked passive locks held simultaneously.
+    TooDeep,
+}
+
+/// Per-thread stack of ranked passive locks (`ex::pushlock::PushLock`).
+///
+/// Locks must be acquired in non-decreasing rank order; two locks of the same
+/// rank may nest only in strictly ascending address order (e.g., cross-process
+/// `AddressSpace` operations). Release removes by identity so Rust guard drops
+/// outside strict LIFO order remain legal.
+#[derive(Debug)]
+pub struct PassiveHeld {
+    locks: [usize; MAX_PASSIVE_HELD],
+    ranks: [u8; MAX_PASSIVE_HELD],
+    depth: u8,
+}
+
+impl Default for PassiveHeld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PassiveHeld {
+    pub const fn new() -> Self {
+        Self {
+            locks: [0; MAX_PASSIVE_HELD],
+            ranks: [0; MAX_PASSIVE_HELD],
+            depth: 0,
+        }
+    }
+
+    pub fn depth(&self) -> usize {
+        usize::from(self.depth)
+    }
+
+    /// Record acquisition of passive lock `id` at `rank` (non-zero).
+    pub fn acquire(&mut self, id: usize, rank: u8) -> Result<(), PassiveViolation> {
+        let depth = usize::from(self.depth);
+        let held = &self.locks[..depth];
+        if held.contains(&id) {
+            return Err(PassiveViolation::Recursive);
+        }
+        if depth > 0 {
+            let top_id = self.locks[depth - 1];
+            let top_rank = self.ranks[depth - 1];
+            if rank < top_rank {
+                return Err(PassiveViolation::Order {
+                    held: top_rank,
+                    wanted: rank,
+                });
+            }
+            if rank == top_rank && id <= top_id {
+                return Err(PassiveViolation::SameRankOrder {
+                    rank,
+                    held_id: top_id,
+                    wanted_id: id,
+                });
+            }
+        }
+        if depth == MAX_PASSIVE_HELD {
+            return Err(PassiveViolation::TooDeep);
+        }
+        self.locks[depth] = id;
+        self.ranks[depth] = rank;
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// Remove passive lock `id` on release.
+    pub fn release(&mut self, id: usize) {
+        let depth = usize::from(self.depth);
+        if let Some(i) = self.locks[..depth].iter().rposition(|&other| other == id) {
+            let new_depth = depth - 1;
+            let mut j = i;
+            while j < new_depth {
+                self.locks[j] = self.locks[j + 1];
+                self.ranks[j] = self.ranks[j + 1];
+                j += 1;
+            }
+            self.locks[new_depth] = 0;
+            self.ranks[new_depth] = 0;
+            self.depth = new_depth as u8;
+        }
+    }
+}
+
 /// A fair spin lock: waiters are served in the order they arrived.
 ///
 /// Only the mutual exclusion is here. Raising the IRQL around it and
@@ -603,6 +707,22 @@ impl TimerBuckets {
                 (&raw mut (*at).prev).write(entry);
             }
             self.earliest(hand, &due_of)
+        }
+    }
+
+    /// Visit every listed entry across all buckets in order.
+    ///
+    /// # Safety
+    /// Every listed link in the table is valid for the duration of the call.
+    pub unsafe fn for_each(&self, mut f: impl FnMut(*mut ListEntry)) {
+        for &head in &self.heads {
+            let mut at = head;
+            while !at.is_null() {
+                // SAFETY: per the contract.
+                let next = unsafe { (&raw const (*at).next).read() };
+                f(at);
+                at = next;
+            }
         }
     }
 
@@ -1433,5 +1553,36 @@ mod tests {
         // A believed frequency can time one microsecond without the
         // count rounding to nothing.
         assert!(micros_to_counter(1, 1_000_000) >= 1);
+    }
+
+    #[test]
+    fn passive_held_allows_ascending_and_address_ordered_same_rank() {
+        let mut h = PassiveHeld::new();
+        assert_eq!(h.acquire(0x1000, 1), Ok(()));
+        assert_eq!(h.acquire(0x2000, 5), Ok(()));
+        // Same rank with higher address is allowed.
+        assert_eq!(h.acquire(0x3000, 5), Ok(()));
+        // Same rank with lower address is rejected.
+        assert_eq!(
+            h.acquire(0x2500, 5),
+            Err(PassiveViolation::SameRankOrder {
+                rank: 5,
+                held_id: 0x3000,
+                wanted_id: 0x2500,
+            })
+        );
+        // Recursive acquisition of an already-held lock is rejected.
+        assert_eq!(h.acquire(0x2000, 5), Err(PassiveViolation::Recursive));
+        // Lower rank is rejected.
+        assert_eq!(
+            h.acquire(0x4000, 4),
+            Err(PassiveViolation::Order { held: 5, wanted: 4 })
+        );
+        // Release out of LIFO order keeps remaining locks intact and ordered.
+        h.release(0x2000);
+        assert_eq!(h.depth(), 2);
+        h.release(0x3000);
+        h.release(0x1000);
+        assert_eq!(h.depth(), 0);
     }
 }

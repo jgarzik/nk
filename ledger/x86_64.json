@@ -62151,8 +62151,8 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
   "total": 471,
-  "implemented": 245,
-  "partial": 71,
+  "implemented": 246,
+  "partial": 70,
   "traps": 0,
   "missing": 155,
   "registered": [
@@ -62764,7 +62764,7 @@
    {
     "number": 147,
     "name": "NtCancelSynchronousIoFile",
-    "state": "partial"
+    "state": "implemented"
    },
    {
     "number": 148,

@@ -502,6 +502,14 @@ impl<'a> PfnDb<'a> {
         Some((pfn, e.pte, e.original_pte))
     }
 
+    /// Peek the oldest frame on the `ModifiedNoWrite` list without removing it:
+    /// returns `(pfn, pte, original_pte)` for the pagefile-section swap writer.
+    pub fn first_modified_no_write(&self) -> Option<(u64, u64, u64)> {
+        let pfn = self.first(Location::ModifiedNoWrite)?;
+        let e = self.get(pfn);
+        Some((pfn, e.pte, e.original_pte))
+    }
+
     /// Move `pfn` from its current position on `Location::Modified` to the tail
     /// of `Location::Modified` so an unwriteable or busy head frame does not
     /// starve other modified frames. Returns `false` if `pfn` is not currently
@@ -512,6 +520,16 @@ impl<'a> PfnDb<'a> {
         }
         self.unlink(pfn);
         self.insert(Location::Modified, pfn, false);
+        true
+    }
+
+    /// Move `pfn` from `Location::ModifiedNoWrite` to the tail of that list.
+    pub fn rotate_modified_no_write(&mut self, pfn: u64) -> bool {
+        if self.get(pfn).location() != Location::ModifiedNoWrite {
+            return false;
+        }
+        self.unlink(pfn);
+        self.insert(Location::ModifiedNoWrite, pfn, false);
         true
     }
 

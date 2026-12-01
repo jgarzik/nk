@@ -670,7 +670,7 @@ register_services! {
         io_request_to_cancel: *mut IO_STATUS_BLOCK,
         io_status_block: *mut IO_STATUS_BLOCK,
     );
-    unsafe Partial, NtCancelSynchronousIoFile => crate::io::zwfile::NtCancelSynchronousIoFile, ZwCancelSynchronousIoFile(
+    unsafe Implemented, NtCancelSynchronousIoFile => crate::io::zwfile::NtCancelSynchronousIoFile, ZwCancelSynchronousIoFile(
         thread_handle: *mut c_void,
         io_request_to_cancel: *mut IO_STATUS_BLOCK,
         io_status_block: *mut IO_STATUS_BLOCK,
@@ -2232,20 +2232,38 @@ pub fn meta(index: u32) -> Option<&'static ServiceMeta> {
     SERVICE_META.get(index as usize)
 }
 
+/// Whether NT service `index` has a registered handler in `HANDLERS`.
+#[cfg(feature = "selftest")]
+pub fn is_registered(index: u32) -> bool {
+    HANDLERS.get(index as usize).is_some_and(Option::is_some)
+}
+
 /// Dispatch NT service `index` with raw 64-bit argument slots.
 ///
 /// - `index >= SERVICE_COUNT` returns `STATUS_INVALID_SYSTEM_SERVICE`.
-/// - An unimplemented service within range bugchecks naming the service.
+/// - For `PreviousMode == UserMode` (unless `strict-svc=on`), an unimplemented
+///   service within range logs the call and returns `STATUS_NOT_IMPLEMENTED`
+///   (mirroring Windows, `SEC-3`).
+/// - For `PreviousMode == KernelMode` (or `strict-svc=on`), an unimplemented
+///   service bugchecks naming the service.
 ///
 /// # Safety
 /// `args` must satisfy the contract of the invoked service for the current
 /// thread's `PreviousMode`.
-#[allow(dead_code)]
 pub unsafe fn dispatch(index: u32, args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS {
     let Some(entry) = SERVICE_META.get(index as usize) else {
         return STATUS_INVALID_SYSTEM_SERVICE;
     };
     let Some(slot) = HANDLERS[index as usize] else {
+        if capture::is_user(crate::ke::thread::ExGetPreviousMode()) && !kd::strict_svc() {
+            let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+            kprintln!(
+                "svc: pid={pid} unimplemented user service {} (#{:#x}) -> STATUS_NOT_IMPLEMENTED",
+                entry.name,
+                index
+            );
+            return nk_ntabi::status::STATUS_NOT_IMPLEMENTED;
+        }
         kd::bugcheck(format_args!(
             "{}: NK does not implement this service (#{:#x}, args {:#x}, {:#x}, {:#x}, {:#x})",
             entry.name, index, args[0], args[1], args[2], args[3]

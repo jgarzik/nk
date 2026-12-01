@@ -377,7 +377,9 @@ fn update_hivelist(reg_path: &str, file_path: Option<&str>) {
     };
     match file_path {
         Some(path) => {
-            let mut bytes = Vec::with_capacity((path.len() + 1) * 2);
+            let Ok(mut bytes) = crate::rt::try_vec_with_capacity::<u8>((path.len() + 1) * 2) else {
+                return;
+            };
             for u in path.encode_utf16() {
                 bytes.extend_from_slice(&u.to_le_bytes());
             }

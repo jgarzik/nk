@@ -410,6 +410,10 @@ pub fn trim_inactive(max_views: usize) -> usize {
 /// unmapping nothing) or is waited for.
 pub fn unmap_views(scm: &Scm, first: usize, busy: Busy) -> bool {
     let room = VACBS.lock().as_ref().map_or(0, |v| v.vacbs.len());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded VACB teardown scratch vector sized to fixed VACB table"
+    )]
     let mut taken: Vec<(usize, usize, CacheSlot, Option<SectionRef>)> = Vec::with_capacity(room);
     loop {
         let mut g = VACBS.lock();
@@ -596,6 +600,10 @@ mod embedded_tests {
         free_va(keep_vacb);
 
         let room = VACBS.lock().as_ref().map_or(0, |v| v.vacbs.len());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounded VACB selftest/teardown scratch vector sized to fixed VACB table"
+        )]
         let mut pinned = Vec::with_capacity(room);
         {
             let mut g = VACBS.lock();

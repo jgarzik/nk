@@ -61,6 +61,10 @@ impl CidTable {
     /// and re-inserting live inline entries (plus promoting overflow entries
     /// back inline while load remains below 75%).
     fn rehash_inline(&mut self) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounded inline CID table rehash (<= 512 entries)"
+        )]
         let mut live = alloc::vec::Vec::with_capacity(self.count);
         for slot in self.slots.iter_mut() {
             if slot.id != 0 && slot.id != TOMBSTONE {
@@ -309,6 +313,35 @@ pub fn lookup_thread(tid: u64) -> Result<ObRef, NTSTATUS> {
     }
     // SAFETY: `try_reference` just incremented `PointerCount`.
     Ok(unsafe { ObRef::adopt(ptr) })
+}
+
+/// Look up a live `ETHREAD` by its object body address and return a referenced
+/// handle to it (`None` if `body` is not a live thread in `PspCidTable`, e.g.
+/// a synthetic `ERESOURCE` owner tag).
+pub fn try_reference_thread_by_body(body: usize) -> Option<ObRef> {
+    if body == 0 || body & 3 != 0 {
+        return None;
+    }
+    let table = CID_TABLE.lock();
+    let found = table
+        .slots
+        .iter()
+        .any(|s| s.id != 0 && s.id != TOMBSTONE && !s.is_process && s.body == body)
+        || table
+            .overflow
+            .values()
+            .any(|&(b, is_proc)| !is_proc && b == body);
+    if !found {
+        return None;
+    }
+    let ptr = core::ptr::with_exposed_provenance_mut::<u8>(body);
+    // SAFETY: `ptr` remains allocated while `CID_TABLE` is held because
+    // `thread::deleted` acquires `CID_TABLE` before pool free.
+    if !unsafe { object::try_reference(ptr) } {
+        return None;
+    }
+    // SAFETY: `try_reference` just incremented `PointerCount`.
+    Some(unsafe { ObRef::adopt(ptr) })
 }
 
 /// [`PsLookupProcessByProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-pslookupprocessbyprocessid):

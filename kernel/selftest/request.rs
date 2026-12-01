@@ -483,7 +483,25 @@ fn synchronous_call() -> Result<u32, &'static str> {
             Err("IoInitializeIrp did not lay the IRP out")
         };
         let _ = pool::free(own.cast());
-        result
+        result?;
+
+        // Re-initializing an NK-allocated IRP with a smaller `packet_size`
+        // (valid on Windows) must reset NK's private tail and never emit
+        // `NK-VERIFY` during subsequent I/O or free.
+        let nk_irp = irp::alloc(4);
+        if nk_irp.is_null() {
+            return Err("no memory for NK IRP shrink test");
+        }
+        let (_, small_size) = irp_size(3);
+        irp::IoInitializeIrp(nk_irp, small_size as u16, 3);
+        own_control(nk_irp, PEND, &mut buffer);
+        let status = build::IoSynchronousCallDriver(top.device(), nk_irp);
+        let ok_shrink = status == STATUS_SUCCESS && came_back(nk_irp, &buffer);
+        irp::IoFreeIrp(nk_irp);
+        if !ok_shrink {
+            return Err("shrunk NK IRP via IoInitializeIrp did not complete cleanly");
+        }
+        Ok(sent + 1)
     }
 }
 

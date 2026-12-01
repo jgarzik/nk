@@ -24,6 +24,9 @@ io.pend-work ok
 io.pend-inline ok
 io.cancel ok
 io.cancel-race ok
+io.cancel-async-exit ok
+io.cancel-sync-io ok
+io.file-lock-contention ok
 io.open.remainder ok
 io.open.relative ok
 io.open.relative-lifetime ok
@@ -79,6 +82,7 @@ io.service.zw-load ok
 io.service.boot-start ok
 io.remove-lock ok
 io.driver.unload-reentered ok
+io.driver.unload-open-file ok
 io.requestor-process ok
 io.file-generic-mapping ok
 io.open.missing-name skip

@@ -9,6 +9,7 @@
 //! the direct map at [`BootInfo::hhdm_base`].
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 pub mod entropy;
 pub mod sha512;
@@ -99,11 +100,22 @@ pub const fn windows_time(
 }
 
 /// `EFI_MEMORY_TYPE` values the kernel cares about.
+pub const EFI_RESERVED: u32 = 0;
 pub const EFI_LOADER_CODE: u32 = 1;
+pub const EFI_LOADER_DATA: u32 = 2;
+pub const EFI_BOOT_CODE: u32 = 3;
+pub const EFI_BOOT_DATA: u32 = 4;
 pub const EFI_RUNTIME_CODE: u32 = 5;
+pub const EFI_RUNTIME_DATA: u32 = 6;
 pub const EFI_CONVENTIONAL: u32 = 7;
+pub const EFI_UNUSABLE: u32 = 8;
+pub const EFI_ACPI_RECLAIM: u32 = 9;
+pub const EFI_ACPI_NVS: u32 = 10;
 pub const EFI_MMIO: u32 = 11;
 pub const EFI_MMIO_PORT: u32 = 12;
+pub const EFI_PAL_CODE: u32 = 13;
+/// `EFI_MEMORY_WB`: region supports write-back caching.
+pub const EFI_ATTR_WB: u64 = 1 << 3;
 /// `EFI_MEMORY_RUNTIME`: firmware needs this region after boot services.
 pub const EFI_ATTR_RUNTIME: u64 = 1 << 63;
 
@@ -460,7 +472,24 @@ impl BootInfo {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.magic == MAGIC && self.version == VERSION
+        if self.magic != MAGIC || self.version != VERSION {
+            return false;
+        }
+        if (self.nmodules as usize) > MAX_MODULES {
+            return false;
+        }
+        if self.mmap_len != 0 && (self.mmap_desc_size < 40 || (self.mmap_len as usize) > (1 << 20))
+        {
+            return false;
+        }
+        if self.framebuffer.width != 0
+            && (self.framebuffer.phys == 0
+                || self.framebuffer.height == 0
+                || self.framebuffer.stride < self.framebuffer.width)
+        {
+            return false;
+        }
+        true
     }
 
     pub fn modules(&self) -> &[Module] {
@@ -482,9 +511,31 @@ impl MemRegion {
         self.phys + self.pages * 4096
     }
 
-    /// RAM of any kind, as opposed to device registers.
+    /// Cacheable ordinary RAM: excludes device MMIO, reserved, unusable,
+    /// ACPI NVS, and PAL memory so speculative accesses never touch
+    /// chipset/firmware-reserved ranges (BOOT-3).
     pub fn is_ram(&self) -> bool {
-        !matches!(self.kind, EFI_MMIO | EFI_MMIO_PORT)
+        matches!(
+            self.kind,
+            EFI_LOADER_CODE
+                | EFI_LOADER_DATA
+                | EFI_BOOT_CODE
+                | EFI_BOOT_DATA
+                | EFI_RUNTIME_CODE
+                | EFI_RUNTIME_DATA
+                | EFI_CONVENTIONAL
+                | EFI_ACPI_RECLAIM
+        )
+    }
+
+    /// Firmware-reserved memory (`EFI_RESERVED`, `EFI_ACPI_NVS`, `EFI_PAL_CODE`):
+    /// not cacheable ordinary RAM, but not device MMIO either. Firmware may
+    /// place ACPI tables (RSDP/XSDT/DSDT) here, so the direct map covers it
+    /// with Normal Non-Cacheable (`Prot::WC`) rather than `Prot::DEVICE` so
+    /// unaligned table reads never alignment-fault on arm64 while avoiding
+    /// speculative cache-line fills.
+    pub fn is_firmware_mem(&self) -> bool {
+        matches!(self.kind, EFI_RESERVED | EFI_ACPI_NVS | EFI_PAL_CODE)
     }
 
     /// Whether the `len` bytes at `addr` all lie in this region.
@@ -521,19 +572,73 @@ pub enum FirmwareUse {
     RuntimeData,
 }
 
-/// Where RAM ends: the highest address of any region that is not device
-/// registers. Zero for a map with no RAM.
+/// Where direct-mapped memory ends: the highest address of any cacheable RAM
+/// or firmware-reserved memory region (excludes device MMIO). Zero for a map
+/// with no such regions.
 pub fn ram_top(map: &[u8], desc_size: usize) -> u64 {
     regions(map, desc_size)
-        .filter(|r| r.is_ram())
+        .filter(|r| r.is_ram() || r.is_firmware_mem())
         .map(|r| r.end())
         .max()
         .unwrap_or(0)
 }
 
-/// Whether any of the `len` bytes at `start` are RAM.
+/// Classification of a physical address range (e.g., a 2 MiB direct-map block)
+/// against the UEFI memory map (BOOT-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockRam {
+    /// Every byte of `[start, start + len)` is covered by cacheable RAM regions.
+    AllRam,
+    /// Every byte of `[start, start + len)` is covered by firmware-reserved
+    /// memory (`EFI_RESERVED`, `EFI_ACPI_NVS`, `EFI_PAL_CODE`), with no
+    /// cacheable RAM or MMIO/holes.
+    AllFirmwareMem,
+    /// Neither cacheable RAM nor firmware-reserved memory overlaps `[start, start + len)`.
+    NoRam,
+    /// Mixed cacheable RAM, firmware-reserved memory, or non-RAM bytes lie in
+    /// the block; callers must map at 4 KiB granularity.
+    Mixed,
+}
+
+/// Whether any of the `len` bytes at `start` are cacheable RAM.
 pub fn has_ram(map: &[u8], desc_size: usize, start: u64, len: u64) -> bool {
     regions(map, desc_size).any(|r| r.is_ram() && r.overlaps(start, len))
+}
+
+/// Whether any of the `len` bytes at `start` are firmware-reserved memory
+/// (`EFI_RESERVED`, `EFI_ACPI_NVS`, `EFI_PAL_CODE`).
+pub fn has_firmware_mem(map: &[u8], desc_size: usize, start: u64, len: u64) -> bool {
+    regions(map, desc_size).any(|r| r.is_firmware_mem() && r.overlaps(start, len))
+}
+
+/// Classify `[start, start + len)` as all cacheable RAM, all firmware-reserved
+/// memory, pure non-memory (MMIO/holes), or mixed (requiring 4 KiB page
+/// splitting in the direct map).
+pub fn block_ram_kind(map: &[u8], desc_size: usize, start: u64, len: u64) -> BlockRam {
+    let Some(end) = start.checked_add(len) else {
+        return BlockRam::NoRam;
+    };
+    if !has_ram(map, desc_size, start, len) {
+        if !has_firmware_mem(map, desc_size, start, len) {
+            return BlockRam::NoRam;
+        }
+        let mut at = start;
+        while at < end {
+            match regions(map, desc_size).find(|r| r.is_firmware_mem() && r.contains(at, 1)) {
+                Some(r) => at = r.end().min(end),
+                None => return BlockRam::Mixed,
+            }
+        }
+        return BlockRam::AllFirmwareMem;
+    }
+    let mut at = start;
+    while at < end {
+        match regions(map, desc_size).find(|r| r.is_ram() && r.contains(at, 1)) {
+            Some(r) => at = r.end().min(end),
+            None => return BlockRam::Mixed,
+        }
+    }
+    BlockRam::AllRam
 }
 
 /// Whether the `len` bytes at `addr` lie within one region of the map,
@@ -672,6 +777,59 @@ mod tests {
         assert!(has_ram(&map, 48, 0x20_0000, BLOCK));
         assert!(has_ram(&map, 48, 0x60_0000, BLOCK));
         assert!(!has_ram(&map, 48, 0x40_0000, BLOCK));
+
+        // Reserved, Unusable, and ACPI NVS are not cacheable RAM (BOOT-3);
+        // blocks containing ACPI NVS or Reserved classify as Mixed so nkload
+        // splits them to 4 KiB Normal Non-Cacheable (`Prot::WC`) rather than
+        // `Prot::DEVICE` (which would fault unaligned ACPI loads on arm64).
+        let mut mixed = desc(EFI_CONVENTIONAL, 0, 256, 0xF, 48); // 1 MiB
+        mixed.extend(desc(EFI_ACPI_NVS, 0x10_0000, 128, 0, 48));
+        mixed.extend(desc(EFI_RESERVED, 0x18_0000, 128, 0, 48));
+        assert_eq!(block_ram_kind(&mixed, 48, 0, BLOCK), BlockRam::Mixed);
+        assert!(has_ram(&mixed, 48, 0, 4096));
+        assert!(!has_ram(&mixed, 48, 0x10_0000, 4096));
+        assert!(has_firmware_mem(&mixed, 48, 0x10_0000, 4096));
+        assert!(!has_ram(&mixed, 48, 0x18_0000, 4096));
+        assert!(has_firmware_mem(&mixed, 48, 0x18_0000, 4096));
+        // A 2 MiB block partially covered by ACPI NVS above RAM is Mixed, while
+        // a full 2 MiB block of EFI_RESERVED/EFI_ACPI_NVS classifies as
+        // AllFirmwareMem so nkload maps it with a single 2 MiB WC entry without
+        // allocating 4 KiB page tables.
+        let nvs_partial = desc(EFI_ACPI_NVS, BLOCK, 16, 0, 48);
+        assert_eq!(
+            block_ram_kind(&nvs_partial, 48, BLOCK, BLOCK),
+            BlockRam::Mixed
+        );
+        assert_eq!(ram_top(&nvs_partial, 48), BLOCK + 16 * 4096);
+        let nvs_full = desc(EFI_RESERVED, BLOCK, 512, 0, 48);
+        assert_eq!(
+            block_ram_kind(&nvs_full, 48, BLOCK, BLOCK),
+            BlockRam::AllFirmwareMem
+        );
+        let full = desc(EFI_CONVENTIONAL, 0, 512, 0xF, 48);
+        assert_eq!(block_ram_kind(&full, 48, 0, BLOCK), BlockRam::AllRam);
+        assert_eq!(block_ram_kind(&full, 48, BLOCK, BLOCK), BlockRam::NoRam);
+    }
+
+    #[test]
+    fn bootinfo_is_valid_checks_field_bounds() {
+        let mut info = BootInfo::new();
+        assert!(info.is_valid());
+        info.nmodules = (MAX_MODULES + 1) as u32;
+        assert!(!info.is_valid());
+        info.nmodules = 0;
+        info.mmap_len = 48;
+        info.mmap_desc_size = 16;
+        assert!(!info.is_valid());
+        info.mmap_desc_size = 48;
+        assert!(info.is_valid());
+        info.framebuffer.width = 800;
+        info.framebuffer.height = 600;
+        info.framebuffer.stride = 800;
+        info.framebuffer.phys = 0;
+        assert!(!info.is_valid());
+        info.framebuffer.phys = 0xE000_0000;
+        assert!(info.is_valid());
     }
 
     #[test]

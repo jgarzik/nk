@@ -33,12 +33,12 @@ All binary-visible structures — documented WDK structs and private `ntoskrnl` 
 ```mermaid
 flowchart LR
     WDK["WDK ABI Probe<br/>(nk-fixtures compiled sizeof/FIELD_OFFSET)"] -->|"lib/ntabi/probe.rs<br/>(x86-64 + arm64)"| NTABI["lib/ntabi/*.rs<br/>const size & offset asserts"]
-    PDB["Pinned ntkrnlmp.pdb<br/>(Windows 10 10.0.19041.2006)"] -->|"lib/pdb + lib/ntabi/pdb.rs<br/>(x86-64)"| NTABI
+    PDB["Pinned ntkrnlmp.pdb<br/>(Windows 10 10.0.19041.2006 / 22H2 19045.2006)"] -->|"lib/pdb + lib/ntabi/pdb.rs<br/>(x86-64)"| NTABI
     NTABI --> TEST["make test<br/>(fails on any mismatch)"]
 ```
 
 1. **WDK ABI probe (`lib/ntabi/probe.rs`):** `nk-fixtures` compiles a C table of `sizeof` and `FIELD_OFFSET` values with Microsoft's actual WDK for both x86-64 and arm64. `make test` compares every public NK structure against these pinned tables.
-2. **Public kernel PDB (`lib/ntabi/pdb.rs`, `lib/pdb`):** Microsoft's inbox drivers read private kernel fields (`KPCR`/`KPRCB`, `ETHREAD`, `EPROCESS`, `KAPC_STATE`, `DEVOBJ_EXTENSION`, `DRIVER_EXTENSION`, `FSRTL_ADVANCED_FCB_HEADER`, `DMA_OPERATIONS`, `_EX_PUSH_LOCK`, etc.). `make test` parses the pinned Windows 10 19041.2006 `ntkrnlmp.pdb` (fetched from Microsoft's symbol server) and verifies every field NK declares against the PDB's largest type definition (e.g., the full `0xB080`-byte `_KPCR`, requiring the smaller public `0x178`-byte head to agree on all shared fields). Use `tools/pdbinfo` to inspect any struct directly from the PDB.
+2. **Public kernel PDB (`lib/ntabi/pdb.rs`, `lib/pdb`):** Microsoft's inbox drivers read private kernel fields (`KPCR`/`KPRCB`, `ETHREAD`, `EPROCESS`, `KAPC_STATE`, `DEVOBJ_EXTENSION`, `DRIVER_EXTENSION`, `FSRTL_ADVANCED_FCB_HEADER`, `DMA_OPERATIONS`, `_EX_PUSH_LOCK`, etc.). `make test` parses the pinned Windows 10 10.0.19041.2006 `ntkrnlmp.pdb` (the kernel binary family shipped in Windows 10 22H2 19045.2006, fetched from Microsoft's symbol server) and verifies every field NK declares against the PDB's largest type definition (e.g., the full `0xB080`-byte `_KPCR`, requiring the smaller public `0x178`-byte head to agree on all shared fields). Use `tools/pdbinfo` to inspect any struct directly from the PDB.
 3. **Rule of thumb:** Whenever a commit starts touching a new private field, that field is added to `lib/ntabi/pdb.rs` in the same commit.
 
 ### Notable Layout Exceptions & Unverified Surfaces

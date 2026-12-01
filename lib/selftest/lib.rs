@@ -4,6 +4,7 @@
 //! and counts; the decisions are here, where the host can test them.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 use nk_rtl::glob_match;
 

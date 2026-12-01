@@ -1512,23 +1512,20 @@ disk = "ahci"
 disk_image = "fat32-autochk-dirty-gpt"
 disk_expect = "autochk-dirty"
 
-# Negative test: an unimplemented SSDT slot called from Ring 3 must stop the
-# system naming the service instead of returning fake success.
+# Ring 3 unregistered SSDT contract (SEC-3): unimplemented in-range SSDT slots
+# return STATUS_NOT_IMPLEMENTED without bugchecking the kernel, and out-of-range
+# indices return STATUS_INVALID_SYSTEM_SERVICE.
 
 [x86_64-neg-svc-trap]
 arch = "x86_64"
 tier = "gate"
 paths = ["kernel/arch/x86_64/user.rs", "kernel/svc/", "kernel/selftest/user.rs"]
 cmdline = "test=user.svc_trap"
-expect = "bugcheck"
-match = "BUGCHECK: NtAddAtom: NK does not implement this service"
 
 [aarch64-neg-svc-trap]
 arch = "aarch64"
 tier = "gate"
 cmdline = "test=user.svc_trap"
-expect = "bugcheck"
-match = "BUGCHECK: NtAddAtom: NK does not implement this service"
 
 # Phase 6 low-memory proof: 72 MiB RW + RO mapped data-file views backed by
 # \Device\NkFsLarge inside a memory-constrained VM prove working-set trimming,
@@ -1657,6 +1654,31 @@ registry = ["storage", "volumes", "mount", "fat", "smss"]
 disk = "ahci"
 disk_image = "fat32-smss-gpt"
 disk_expect = "smss-hive"
+
+# Self-test-free OS release kernel (`--no-default-features`) exercising driver
+# load, FAT32 mount, unmodified ntdll.dll, VM/sections/sync/threads/VEH/OB/
+# process-spawn directly via nkt.exe (ARCH-7 / TEST-1).
+
+[x86_64-os-nkt]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+expect = "os-boot"
+paths = [
+    "kernel/main.rs",
+    "kernel/ps/",
+    "kernel/mm/",
+    "kernel/ob/",
+    "kernel/io/",
+    "kernel/cm/",
+    "kernel/svc/",
+    "user/nkt/",
+]
+cmdline = "init=\\SystemRoot\\System32\\nkt.exe"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-sys-gpt"
+disk_expect = "sys-clean"
 
 # Phase 9 Win32 base proof: unmodified Windows 10 22H2 smss.exe -> csrss.exe
 # (csrsrv + basesrv, no winsrv) -> wininit.exe -> detached cmd.exe proofs

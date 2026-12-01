@@ -910,7 +910,9 @@ pub unsafe extern "C" fn NtGetNotificationResourceManager(
     }
     // SAFETY: release handle ref now that `n` is committed to output.
     unsafe { object::dereference(body) };
-    let mut out = Vec::with_capacity(total);
+    let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(total) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     out.extend_from_slice(&(n.transaction_key as u64).to_le_bytes());
     out.extend_from_slice(&n.notification.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
@@ -1525,7 +1527,9 @@ pub unsafe extern "C" fn NtEnumerateTransactionObject(
     }
     let max_fit = ((cursor_length as usize) - 20) / 16;
     let emit = guids.len().min(max_fit);
-    let mut out = Vec::with_capacity(20 + emit * 16);
+    let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(20 + emit * 16) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     out.extend_from_slice(&[0u8; 16]);
     out.extend_from_slice(&(emit as u32).to_le_bytes());
     for g in guids.iter().take(emit) {

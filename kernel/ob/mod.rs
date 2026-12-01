@@ -143,9 +143,15 @@ fn record(ns: &mut Namespace, dir: DirId, body: *mut u8) -> bool {
 /// a link to `\??` (which is `\GLOBAL??`: there is one session).
 pub fn init() -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the object namespace";
+    let public_sd = crate::se::public_directory_sd().ok_or(NO_MEMORY)?;
     let root = object::create(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE).ok_or(NO_MEMORY)?;
     // SAFETY: the object just made.
-    unsafe { object::set_permanent(root, true) };
+    unsafe {
+        object::set_permanent(root, true);
+        if !security::set(root, &public_sd) {
+            return Err(NO_MEMORY);
+        }
+    }
     NAMESPACE.lock().root = Entry(root);
     for name in DIRECTORIES {
         let name = wide(name);
@@ -154,6 +160,10 @@ pub fn init() -> Result<(), &'static str> {
             .collect();
         let body = object::create_named(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE, &name)
             .ok_or(NO_MEMORY)?;
+        // SAFETY: `body` is a fresh directory object.
+        if !unsafe { security::set(body, &public_sd) } {
+            return Err(NO_MEMORY);
+        }
         let mut ns = NAMESPACE.lock();
         let dir = ns
             .tree
@@ -176,6 +186,10 @@ pub fn init() -> Result<(), &'static str> {
         let path = wide("\\FileSystem\\Filters");
         let body = object::create_named(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE, &leaf_name)
             .ok_or(NO_MEMORY)?;
+        // SAFETY: `body` is a fresh directory object.
+        if !unsafe { security::set(body, &public_sd) } {
+            return Err(NO_MEMORY);
+        }
         let mut ns = NAMESPACE.lock();
         let parent_dir = ns
             .tree
@@ -517,6 +531,65 @@ pub fn lookup_with(
     Ok((unsafe { ObRef::new(body) }, outcome.remainder))
 }
 
+/// As [`lookup_with`], enforcing `DIRECTORY_TRAVERSE` (`0x0002`) on every
+/// intermediate object directory traversed along `path` when `mode` is
+/// `UserMode` or `force_access_check` is set, unless the caller holds
+/// `SeChangeNotifyPrivilege` (`SEC-5`). Checked before surfacing
+/// `STATUS_OBJECT_NAME_NOT_FOUND` so a traverse-denied directory hides whether
+/// its children exist.
+pub fn lookup_with_access(
+    start: Option<*mut u8>,
+    path: &[u16],
+    open_link: bool,
+    mode: i8,
+    force_access_check: bool,
+) -> Result<(ObRef, Vec<u16>), NTSTATUS> {
+    const DIRECTORY_TRAVERSE: u32 = 0x0002;
+    let need_traverse = (mode != nk_ntabi::io::KERNEL_MODE || force_access_check)
+        && !crate::se::subject_has_traverse_privilege();
+    if !need_traverse {
+        return lookup_with(start, path, open_link);
+    }
+    let options = if open_link { THE_LINK } else { OPTIONS };
+    let (lookup_res, visited_dirs) = {
+        let ns = NAMESPACE.read();
+        let start = match start {
+            None => None,
+            Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+        };
+        let mut visited_ids = Vec::new();
+        let outcome = ns
+            .tree
+            .lookup_with_visited(start, path, options, &mut visited_ids);
+        let mut visited_refs = Vec::new();
+        if visited_refs.try_reserve(visited_ids.len()).is_err() {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        for dir_id in visited_ids {
+            let dir_body = directory(&ns, dir_id);
+            // SAFETY: directory is live in `NAMESPACE` while `ns` read lock is held.
+            visited_refs.push(unsafe { ObRef::new(dir_body) });
+        }
+        let found = match outcome {
+            Ok(out) => {
+                let body = match out.found {
+                    Found::Object(object) | Found::SymbolicLink(_, object) => object.0,
+                    Found::Directory(dir) => directory(&ns, dir),
+                };
+                // SAFETY: object is live while `ns` read lock is held.
+                Ok((unsafe { ObRef::new(body) }, out.remainder))
+            }
+            Err(e) => Err(status(e)),
+        };
+        (found, visited_refs)
+    };
+    for dir_ref in &visited_dirs {
+        // SAFETY: `dir_ref` keeps the intermediate directory alive outside `NAMESPACE`.
+        unsafe { check_access(dir_ref.body(), DIRECTORY_TRAVERSE, mode, force_access_check) }?;
+    }
+    lookup_res
+}
+
 /// Resolve an `OBJECT_ATTRIBUTES.RootDirectory` handle for creating a named
 /// namespace object (directory, event, symbolic link, section). A handle to a
 /// non-directory object fails with `STATUS_OBJECT_TYPE_MISMATCH` if that type
@@ -646,13 +719,19 @@ pub unsafe fn open_by_name_with_state(
     let handle_mode = crate::svc::capture::handle_mode(mode);
 
     let (found, rest) = if root.is_null() {
-        lookup_with(None, path, open_link)?
+        lookup_with_access(None, path, open_link, mode, force_access_check)?
     } else {
         let (root_ref, _) = handle::reference_for(root as u64, None, 0, handle_mode)?;
         // SAFETY: `root_ref` holds a reference.
         let root_ty = unsafe { object::type_of(root_ref.body()) };
         if core::ptr::eq(root_ty, &raw const object::DIRECTORY_TYPE) {
-            lookup_with(Some(root_ref.body()), path, open_link)?
+            lookup_with_access(
+                Some(root_ref.body()),
+                path,
+                open_link,
+                mode,
+                force_access_check,
+            )?
         } else if root_ty.parse_procedure().is_some() {
             // `FILE_TYPE` roots delegate leading-backslash validation to
             // `IopParseFile` (`io::file::parse_file`), matching Windows'
@@ -945,6 +1024,7 @@ pub fn create_event(
         start,
         path,
         permanent,
+        false,
         open_if,
         event_type,
         initial_state,
@@ -953,11 +1033,14 @@ pub fn create_event(
 }
 
 /// Like [`create_event`], attaching an optional self-relative security
-/// descriptor `sd` before inserting the new event into the namespace.
+/// descriptor `sd` and `OBJ_EXCLUSIVE` owner before inserting the new event
+/// into the namespace (OB-5).
+#[allow(clippy::too_many_arguments)]
 pub fn create_event_with_sd(
     start: Option<*mut u8>,
     path: &[u16],
     permanent: bool,
+    exclusive: bool,
     open_if: bool,
     event_type: u32,
     initial_state: u8,
@@ -972,6 +1055,10 @@ pub fn create_event_with_sd(
     // SAFETY: fresh storage of an event's size, initialised before
     // anything else can see it.
     unsafe { crate::ke::wait::KeInitializeEvent(body.cast(), event_type, initial_state) };
+    if exclusive {
+        // SAFETY: `body` is a freshly created event not yet visible in the namespace.
+        unsafe { object::set_exclusive(body, crate::ps::process::current_process_seq()) };
+    }
     if let Some(bytes) = sd {
         // SAFETY: `body` is a freshly created event not yet visible in the
         // namespace; attach its security descriptor before insertion.

@@ -331,9 +331,31 @@ pub unsafe extern "C" fn NtCreateIoCompletion(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (root, name, attrs) = match oa {
-        Some(a) => (a.root, a.name.unwrap_or_default(), a.attributes),
-        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
+    let (root, name, attrs, sd_ptr) = match oa {
+        Some(a) => (
+            a.root,
+            a.name.unwrap_or_default(),
+            a.attributes,
+            a.security_descriptor,
+        ),
+        None => (
+            core::ptr::null_mut(),
+            alloc::vec::Vec::new(),
+            0,
+            core::ptr::null_mut(),
+        ),
+    };
+    // SAFETY: `sd_ptr` satisfies `mode`; `IO_COMPLETION_TYPE.generic_mapping()` is static.
+    let sd = match unsafe {
+        crate::se::assign_created_sd(
+            sd_ptr,
+            false,
+            object::IO_COMPLETION_TYPE.generic_mapping(),
+            mode,
+        )
+    } {
+        Ok(sd) => sd,
+        Err(st) => return st,
     };
     let body = if name.is_empty() {
         object::create(&object::IO_COMPLETION_TYPE, size_of::<IoCompletion>())
@@ -351,6 +373,12 @@ pub unsafe extern "C" fn NtCreateIoCompletion(
     unsafe { init_body(body, number_of_concurrent_threads) };
     // SAFETY: `body` starts with 1 reference.
     let held = unsafe { object::ObRef::adopt(body) };
+    if let Some(ref sd_bytes) = sd
+        // SAFETY: `held` keeps `body` alive.
+        && !unsafe { ob::security::set(held.body(), sd_bytes) }
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     let (target_ref, existed) = if !name.is_empty() {
         let start = match ob::resolve_namespace_root(root, false, mode) {

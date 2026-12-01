@@ -91,3 +91,22 @@ unsafe impl GlobalAlloc for PoolAllocator {
 
 #[global_allocator]
 static ALLOCATOR: PoolAllocator = PoolAllocator;
+
+/// Fallibly allocate an empty `Vec<T>` with capacity for `cap` elements,
+/// returning `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion (`ARCH-3`).
+pub fn try_vec_with_capacity<T>(
+    cap: usize,
+) -> Result<alloc::vec::Vec<T>, nk_ntabi::status::NTSTATUS> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(cap)
+        .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+    Ok(v)
+}
+
+/// Fallibly allocate a zeroed `Vec<u8>` of `len` bytes, returning
+/// `STATUS_INSUFFICIENT_RESOURCES` on pool exhaustion (`ARCH-3`).
+pub fn try_zeroed_bytes(len: usize) -> Result<alloc::vec::Vec<u8>, nk_ntabi::status::NTSTATUS> {
+    let mut v = try_vec_with_capacity::<u8>(len)?;
+    v.resize(len, 0);
+    Ok(v)
+}

@@ -97,6 +97,7 @@ pub unsafe extern "C" fn NtCreateEvent(
                 start.as_ref().map(ObRef::body),
                 &name,
                 attributes & OBJ_PERMANENT != 0,
+                attributes & OBJ_EXCLUSIVE != 0,
                 attributes & OBJ_OPENIF != 0,
                 event_type,
                 initial_state,
@@ -126,15 +127,6 @@ pub unsafe extern "C" fn NtCreateEvent(
                     }
                 }
             } else {
-                if attributes & OBJ_EXCLUSIVE != 0 {
-                    // SAFETY: `body` is a newly created referenced event.
-                    unsafe {
-                        object::set_exclusive(
-                            body,
-                            crate::ps::process::PsGetCurrentProcessId().addr() as u64,
-                        )
-                    };
-                }
                 object::EVENT_TYPE.resolve_access(desired_access)
             };
             (body, existed, granted)
@@ -462,7 +454,7 @@ pub unsafe extern "C" fn NtWaitForMultipleObjects(
             Err(st) => return st,
         }
     };
-    let mut raw_handles = alloc::vec![core::ptr::null_mut::<c_void>(); n];
+    let mut raw_handles = [core::ptr::null_mut::<c_void>(); MAX_WAIT];
     // SAFETY: per the contract; `copy_from_caller` probes user pointers.
     let cp = unsafe {
         crate::svc::capture::copy_from_caller(
@@ -478,9 +470,13 @@ pub unsafe extern "C" fn NtWaitForMultipleObjects(
         return st;
     }
     let hmode = crate::svc::capture::handle_mode(mode);
-    let mut refs: alloc::vec::Vec<ObRef> = alloc::vec::Vec::with_capacity(n);
-    let mut ptrs: alloc::vec::Vec<*mut c_void> = alloc::vec::Vec::with_capacity(n);
-    for &h in &raw_handles {
+    let Ok(mut refs) = crate::rt::try_vec_with_capacity::<ObRef>(n) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let Ok(mut ptrs) = crate::rt::try_vec_with_capacity::<*mut c_void>(n) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    for &h in &raw_handles[..n] {
         let (held, _) = match handle::reference_for(h as u64, None, SYNCHRONIZE, hmode) {
             Ok(found) => found,
             Err(st) => return st,
@@ -640,6 +636,10 @@ pub unsafe extern "C" fn NtCreateMutant(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
+    if attributes & OBJ_EXCLUSIVE != 0 {
+        // SAFETY: `body` is a freshly created mutant not yet visible in the namespace (OB-5).
+        unsafe { object::set_exclusive(body, crate::ps::process::current_process_seq()) };
+    }
     let (final_body, existed) = if name.is_empty() {
         (body, false)
     } else {
@@ -695,15 +695,6 @@ pub unsafe extern "C" fn NtCreateMutant(
             }
         }
     } else {
-        if attributes & OBJ_EXCLUSIVE != 0 {
-            // SAFETY: `final_body` is a newly created referenced mutant.
-            unsafe {
-                object::set_exclusive(
-                    final_body,
-                    crate::ps::process::PsGetCurrentProcessId().addr() as u64,
-                )
-            };
-        }
         object::MUTANT_TYPE.resolve_access(desired_access)
     };
     drop(start);
@@ -961,6 +952,10 @@ pub unsafe extern "C" fn NtCreateSemaphore(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
+    if attributes & OBJ_EXCLUSIVE != 0 {
+        // SAFETY: `body` is a freshly created semaphore not yet visible in the namespace (OB-5).
+        unsafe { object::set_exclusive(body, crate::ps::process::current_process_seq()) };
+    }
     let (final_body, existed) = if name.is_empty() {
         (body, false)
     } else {
@@ -1007,15 +1002,6 @@ pub unsafe extern "C" fn NtCreateSemaphore(
             }
         }
     } else {
-        if attributes & OBJ_EXCLUSIVE != 0 {
-            // SAFETY: `final_body` is a newly created referenced semaphore.
-            unsafe {
-                object::set_exclusive(
-                    final_body,
-                    crate::ps::process::PsGetCurrentProcessId().addr() as u64,
-                )
-            };
-        }
         object::SEMAPHORE_TYPE.resolve_access(desired_access)
     };
     drop(start);

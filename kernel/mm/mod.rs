@@ -35,6 +35,76 @@ pub const PAGE_SIZE: usize = 4096;
 static HHDM: AtomicU64 = AtomicU64::new(0);
 /// Where RAM ends, once `init` has run.
 static RAM_TOP: AtomicU64 = AtomicU64::new(0);
+/// Usable conventional RAM frames tracked by the commit-limit calculation.
+static TOTAL_USABLE_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// System-wide virtual commit charge in 4 KiB pages (private user allocations
+/// and committed pagefile sections).
+static GLOBAL_COMMITTED_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Usable physical RAM frames recorded at boot.
+pub fn total_usable_frames() -> u64 {
+    TOTAL_USABLE_FRAMES.load(Ordering::Relaxed)
+}
+
+/// System-wide commit limit in 4 KiB pages (`usable RAM + active pagefiles`).
+pub fn commit_limit() -> u64 {
+    TOTAL_USABLE_FRAMES
+        .load(Ordering::Relaxed)
+        .saturating_add(pagefile::total_pages())
+}
+
+/// Current system-wide committed page count.
+#[allow(dead_code)]
+pub fn committed_pages() -> u64 {
+    GLOBAL_COMMITTED_PAGES.load(Ordering::Acquire)
+}
+
+/// Atomically charge `pages` against the global commit limit; returns `false`
+/// (leaving the charge unchanged) if the request would exceed [`commit_limit`].
+pub fn try_charge_commit(pages: u64) -> bool {
+    if pages == 0 {
+        return true;
+    }
+    let limit = commit_limit();
+    let mut cur = GLOBAL_COMMITTED_PAGES.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(pages) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match GLOBAL_COMMITTED_PAGES.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Release `pages` previously charged via [`try_charge_commit`].
+pub fn uncharge_commit(pages: u64) {
+    if pages == 0 {
+        return;
+    }
+    let mut cur = GLOBAL_COMMITTED_PAGES.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(pages);
+        match GLOBAL_COMMITTED_PAGES.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// The direct-map address of physical address `pa`.
 pub fn phys_to_virt(pa: u64) -> *mut u8 {
@@ -80,7 +150,10 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
     {
         slot.store(value, Ordering::Relaxed);
     }
-    let ram_top = memory_map().filter(|r| r.is_ram()).map(|r| r.end()).max();
+    let ram_top = memory_map()
+        .filter(|r| r.is_ram() || r.is_firmware_mem())
+        .map(|r| r.end())
+        .max();
     RAM_TOP.store(ram_top.unwrap_or(0), Ordering::Relaxed);
     let usable = || {
         memory_map()
@@ -97,7 +170,9 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
     let bits = unsafe {
         core::slice::from_raw_parts_mut(phys_to_virt(layout.home).cast::<u64>(), layout.words)
     };
-    pfn::init(layout.build(bits, usable()), layout.nframes)
+    let bitmap = layout.build(bits, usable());
+    TOTAL_USABLE_FRAMES.store(bitmap.free_frames(), Ordering::Relaxed);
+    pfn::init(bitmap, layout.nframes)
 }
 
 /// Allocate `count` contiguous, zeroed frames. Returns the physical address.
@@ -190,10 +265,17 @@ pub extern "C" fn MmGetPhysicalMemoryRangesEx(_flags: u32) -> *mut PhysicalMemor
 }
 
 /// `MmIsIoSpaceActive`: return `1` if the physical I/O range `[start, start + count)`
-/// is active/valid (imported by `dxgmms1.sys` / `dxgmms2.sys`).
+/// is actively mapped in system I/O space (imported by `dxgmms1.sys` / `dxgmms2.sys`).
 #[allow(non_snake_case)]
 pub extern "C" fn MmIsIoSpaceActive(start_address: i64, number_of_bytes: usize) -> u8 {
-    u8::from(start_address >= 0 && number_of_bytes > 0)
+    if start_address < 0 || number_of_bytes == 0 {
+        return 0;
+    }
+    let start = start_address as u64;
+    let Some(end) = start.checked_add(number_of_bytes as u64) else {
+        return 0;
+    };
+    u8::from(io::is_io_space_active(start, end))
 }
 
 #[allow(non_snake_case)]

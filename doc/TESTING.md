@@ -26,14 +26,14 @@ flowchart LR
     GFULL["make gate-full<br/>(nightly / milestones)"] -->|"all checks + all x64 & arm64 scenarios<br/>+ unwind-check-arm"| OK3["GATE-FULL-OK"]
 ```
 
-`tools/gate.sh` runs each gate's steps (overlapping host tests with QEMU boots) and stops at the first failure. Changed-file selection compares the working tree against `updates` (override with `GATE_BASE=<commit>`) for `gate-fast`, or `target/gate-passed` for `gate`; in CI (`.github/workflows/ci.yml`), `gate` runs on `ubuntu-24.04` and `gate-arm` runs in parallel on `ubuntu-24.04-arm`, both with `NK_REQUIRE_FIXTURES=1`.
+`tools/gate.sh` runs each gate's steps (overlapping host tests with QEMU boots) and stops at the first failure. Changed-file selection compares the working tree against `updates` (override with `GATE_BASE=<commit>`) for `gate-fast`, or `target/gate-passed` for `gate`; in CI (`.github/workflows/ci.yml`), `check-x64` builds and validates x86-64 once then fans out 4 parallel `boot-x64` shards (`--shard 1/4..4/4` at `JOBS=2`, no Rust toolchain on boot shards) while `gate-arm` runs in parallel on `ubuntu-24.04-arm`, all with cached fixtures and `NK_REQUIRE_FIXTURES=1`.
 
 | Target | Purpose | Gated? |
 | --- | --- | --- |
 | `make test` | Host unit tests for `lib/` (including WDK/PDB layout checks) and `tools/` | All gates |
 | `make check` / `make check-arm` | Boot the canonical scenario on x86-64 / arm64 | `check` in all; `check-arm` in full |
 | `make unwind-check` / `unwind-check-arm` | Verify every kernel code symbol has `.pdata` or an allow-list entry (`unwind-check` checks both default and `--os` x86-64 builds) | x64 in all; arm64 in full |
-| `make ledger-check` | Verify `ledger/` matches the last canonical boot's export list | On demand / milestones |
+| `make ledger-check` | Verify `ledger/` matches the last canonical boot's export list (`ledger-check-x86` / `ledger-check-arm` per arch) | `batch`, `arm`, `full` |
 | `make soak` | Repeat the soak tier on an overloaded host (2× host vCPUs) to expose SMP races | Hardening |
 | `make mutants` | Verify deliberate one-line kernel breaks fail their target test | Hardening |
 | `make coverage` | Measure `lib/` line coverage (`cargo-llvm-cov`, 95% target) | Hardening |

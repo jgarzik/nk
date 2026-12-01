@@ -86,6 +86,8 @@ pub fn call(processors: u64, routine: Routine, argument: usize) {
 }
 
 /// Run `routine(argument)` on every running processor.
+// Called from arch/x86_64 TLB/cache broadcast and selftests; unused on aarch64 OS builds.
+#[allow(dead_code)]
 pub fn call_all(routine: Routine, argument: usize) {
     call(u64::MAX, routine, argument);
 }
@@ -162,16 +164,18 @@ pub unsafe extern "C" fn KeIpiGenericCall(
             "0x0000000A IRQL_NOT_LESS_OR_EQUAL: KeIpiGenericCall at IRQL {old}"
         ));
     }
-    // On one processor from here to the end of the call.
+    // On one processor from here to the end of the call. Snapshot the online
+    // mask once so `waiting` and `call`'s target mask agree (KE-7).
     arch::set_irql(irql::DISPATCH_LEVEL);
+    let mask = smp::online();
     let packet = Broadcast {
         function,
         context,
         caller: pcr::current_processor(),
-        waiting: AtomicU32::new(smp::online_count() as u32),
+        waiting: AtomicU32::new(mask.count_ones()),
         result: AtomicUsize::new(0),
     };
-    call_all(broadcast, core::ptr::from_ref(&packet) as usize);
+    call(mask, broadcast, core::ptr::from_ref(&packet) as usize);
     arch::set_irql(old);
     packet.result.load(Ordering::Acquire)
 }

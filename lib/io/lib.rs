@@ -3,6 +3,7 @@
 //! holds the queues and sends the requests.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 pub mod budget;
 pub mod ea;

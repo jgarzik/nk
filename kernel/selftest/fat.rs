@@ -604,6 +604,146 @@ fn pagefile_proof() -> Result<(), &'static str> {
         if st_f != STATUS_SUCCESS {
             return Err("ZwFreeVirtualMemory after swap proof failed");
         }
+
+        // Round 3 (ARCH-6 / M-10): Pagefile-backed section prototype PTEs trim to
+        // `ModifiedNoWrite`, swap out to the active FAT32 paging file via
+        // `swap_out_pagefile_sections`, reclaim physical frames, and demand-fault
+        // back bit-for-bit on read.
+        {
+            use nk_ntabi::mm::{SEC_COMMIT, SECTION_ALL_ACCESS, VIEW_UNMAP};
+            const SEC_PAGES: usize = 64;
+            const SEC_BYTES: usize = SEC_PAGES * mm::PAGE_SIZE;
+
+            let mut sec_h: *mut c_void = core::ptr::null_mut();
+            let max_sz: i64 = SEC_BYTES as i64;
+            // SAFETY: kernel-mode ZwCreateSection for anonymous pagefile section.
+            let st_s = unsafe {
+                zw::ZwCreateSection(
+                    &raw mut sec_h,
+                    SECTION_ALL_ACCESS,
+                    core::ptr::null(),
+                    &raw const max_sz,
+                    PAGE_READWRITE,
+                    SEC_COMMIT,
+                    core::ptr::null_mut(),
+                )
+            };
+            if st_s != STATUS_SUCCESS || sec_h.is_null() {
+                return Err("ZwCreateSection for pagefile-section swap proof failed");
+            }
+            let mut sec_base: *mut c_void = core::ptr::null_mut();
+            let mut view_sz: usize = SEC_BYTES;
+            // SAFETY: kernel-mode ZwMapViewOfSection into attached `pfswap`.
+            let st_m = unsafe {
+                zw::ZwMapViewOfSection(
+                    sec_h,
+                    cur,
+                    &raw mut sec_base,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut view_sz,
+                    VIEW_UNMAP,
+                    0,
+                    PAGE_READWRITE,
+                )
+            };
+            if st_m != STATUS_SUCCESS || sec_base.is_null() {
+                let _ = zw::ZwClose(sec_h);
+                return Err("ZwMapViewOfSection for pagefile-section swap proof failed");
+            }
+
+            let mut wbuf = vec![0u64; mm::PAGE_SIZE / 8];
+            for p in 0..SEC_PAGES {
+                for (w, slot) in wbuf.iter_mut().enumerate() {
+                    *slot = ((p as u64) << 40) ^ (w as u64) ^ 0x5EED_FACE_0000_0000;
+                }
+                let dst = sec_base.wrapping_byte_add(p * mm::PAGE_SIZE);
+                let mut written = 0usize;
+                // SAFETY: valid kernel buffer and mapped view VA.
+                let st_w = unsafe {
+                    zw::ZwWriteVirtualMemory(
+                        cur,
+                        dst,
+                        wbuf.as_ptr().cast(),
+                        mm::PAGE_SIZE,
+                        &raw mut written,
+                    )
+                };
+                if st_w != STATUS_SUCCESS || written != mm::PAGE_SIZE {
+                    let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                    let _ = zw::ZwClose(sec_h);
+                    return Err("ZwWriteVirtualMemory on pagefile section failed");
+                }
+            }
+
+            let reclaimable_before = mm::free_frame_count() + mm::pool::frames();
+            // Trim the view to `ModifiedNoWrite` and swap its frames to the FAT32 pagefile.
+            let _ = mm::trim::trim_pass(256, true);
+            let mnw_before = mm::pfn::counts()[3];
+            let swapped_sec = mm::trim::swap_out_pagefile_sections(SEC_PAGES);
+            let mnw_after = mm::pfn::counts()[3];
+            let reclaimable_after = mm::free_frame_count() + mm::pool::frames();
+            if swapped_sec != SEC_PAGES
+                || mm::pagefile::stats().used_pages < SEC_PAGES as u64
+                || mnw_before.saturating_sub(mnw_after) < SEC_PAGES as u64
+            {
+                let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                let _ = zw::ZwClose(sec_h);
+                return Err("pagefile-section frames did not swap out to disk pagefile");
+            }
+            if reclaimable_after < reclaimable_before + SEC_PAGES as u64 {
+                let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                let _ = zw::ZwClose(sec_h);
+                return Err("pagefile-section swap-out did not reclaim physical frames");
+            }
+            for p in 0..SEC_PAGES {
+                let va = (sec_base as u64) + (p * mm::PAGE_SIZE) as u64;
+                if space.translate(va).is_some() {
+                    let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                    let _ = zw::ZwClose(sec_h);
+                    return Err("pagefile-section page still hardware-mapped after swap-out");
+                }
+            }
+
+            // Demand-fault all `SEC_PAGES` pages back from disk and verify every word bit-for-bit.
+            for p in 0..SEC_PAGES {
+                let src = sec_base.wrapping_byte_add(p * mm::PAGE_SIZE);
+                let mut nread = 0usize;
+                // SAFETY: valid kernel buffer and mapped view VA.
+                let st_r = unsafe {
+                    zw::ZwReadVirtualMemory(
+                        cur,
+                        src,
+                        read_buf.as_mut_ptr().cast(),
+                        mm::PAGE_SIZE,
+                        &raw mut nread,
+                    )
+                };
+                if st_r != STATUS_SUCCESS || nread != mm::PAGE_SIZE {
+                    let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                    let _ = zw::ZwClose(sec_h);
+                    return Err("ZwReadVirtualMemory pagefile-section swap-in failed");
+                }
+                for (w, &got) in read_buf.iter().enumerate() {
+                    let expect = ((p as u64) << 40) ^ (w as u64) ^ 0x5EED_FACE_0000_0000;
+                    if got != expect {
+                        let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                        let _ = zw::ZwClose(sec_h);
+                        return Err("pagefile-section swapped-in data mismatch");
+                    }
+                }
+            }
+            if mm::pagefile::stats().used_pages != 0 {
+                let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+                let _ = zw::ZwClose(sec_h);
+                return Err("pagefile-section swap-in did not release all swap slots");
+            }
+
+            let _ = zw::ZwUnmapViewOfSection(cur, sec_base);
+            let _ = zw::ZwClose(sec_h);
+            mm::pfn::check()?;
+        }
         Ok(())
     })();
 

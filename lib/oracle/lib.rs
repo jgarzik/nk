@@ -7,6 +7,7 @@
 //! Windows side is `oracle/runner.ps1`.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 use core::fmt;
 

@@ -142,15 +142,26 @@ def firmware_hung(text, timed_out):
     return bool(timed_out) and "nkload:" not in text
 
 
+# Skip reasons that legitimately reflect missing external driver/WinVM fixtures
+# during offline degraded runs (`TEST-5`). An empty or unrelated skip reason is
+# never silently accepted under `degraded=True`.
+_FIXTURE_SKIP_RE = re.compile(
+    r"(?:no\s|missing|absent|not\s+(?:present|found|loaded|available)|fixture|module|driver|winvm|unsupported)",
+    re.I,
+)
+
+
 def _golden_problems(log, golden, degraded):
     """Compare the verdicts with the committed list for this scenario.
 
     `golden` maps each test name to "ok" or "skip". A test that vanishes,
     appears, or silently turns into a skip is a failure. `degraded` (driver
-    fixtures are absent) allows ok -> skip and nothing else.
+    fixtures are absent) allows ok -> skip only when the test reports a
+    fixture/absence skip reason.
     """
     problems = []
     seen = log.verdicts()
+    details = {name: detail for name, _, detail in log.tests}
     for name in sorted(golden.keys() - seen.keys()):
         problems.append(f"{name}: in the golden list but not run")
     for name in sorted(seen.keys() - golden.keys()):
@@ -159,7 +170,12 @@ def _golden_problems(log, golden, degraded):
         want, got = golden[name], seen[name].lower()
         if got == "fail" or got == want:
             continue  # a failure is already reported as one
-        if want == "ok" and got == "skip" and degraded:
+        if (
+            want == "ok"
+            and got == "skip"
+            and degraded
+            and _FIXTURE_SKIP_RE.search(details.get(name, ""))
+        ):
             continue
         problems.append(f"{name}: golden list says {want}, the run says {got}")
     return problems

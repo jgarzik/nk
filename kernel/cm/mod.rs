@@ -1639,8 +1639,12 @@ pub unsafe extern "C" fn NtQueryMultipleValueKey(
         Err(st) => return st,
     };
     let count = (entry_count as usize).min(256);
-    let mut entries = Vec::with_capacity(count);
-    let mut names = Vec::with_capacity(count);
+    let Ok(mut entries) = crate::rt::try_vec_with_capacity(count) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let Ok(mut names) = crate::rt::try_vec_with_capacity(count) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     let entries_ptr = value_entries.cast::<KeyValueEntry>();
     for i in 0..count {
         // SAFETY: per the contract.

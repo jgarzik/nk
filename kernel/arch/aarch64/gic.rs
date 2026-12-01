@@ -115,9 +115,16 @@ fn find_redistributor() -> Option<u64> {
 /// IRQL write is not: memory accesses stay on their side of the change.
 pub fn set_mask(level: u8) {
     // SAFETY: writing the priority mask only changes which interrupts
-    // this processor accepts.
+    // this processor accepts; `dsb sy` guarantees Redistributor visibility
+    // when lowering IRQL (ARM GICv3 §12.1.6).
     unsafe {
-        asm!("msr icc_pmr_el1, {}", "isb", in(reg) u64::from(priority(level)), options(nostack));
+        asm!(
+            "msr icc_pmr_el1, {}",
+            "dsb sy",
+            "isb",
+            in(reg) u64::from(priority(level)),
+            options(nostack)
+        );
     }
 }
 

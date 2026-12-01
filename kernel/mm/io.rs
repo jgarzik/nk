@@ -11,9 +11,74 @@
 #![allow(non_snake_case)]
 
 use super::{PAGE_SIZE, map};
+use crate::ke::{Rank, SpinLock};
 use core::ffi::c_void;
 use nk_mm::protect::{self, Protection};
 use nk_mm::pt::{Cache, Prot};
+
+const MAX_IO_RANGES: usize = 256;
+
+/// Fixed-capacity inline table of active physical I/O space mappings
+/// `(va_start, pa_start, pa_end)` (where `va_start == 0` denotes permanent
+/// `map_device_for_good` mappings). Inline storage avoids any pool traffic
+/// during driver MMIO map/unmap cycles.
+struct IoRangeTable {
+    entries: [(u64, u64, u64); MAX_IO_RANGES],
+    len: usize,
+}
+
+impl IoRangeTable {
+    const fn new() -> Self {
+        Self {
+            entries: [(0, 0, 0); MAX_IO_RANGES],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, va: u64, pa_start: u64, pa_end: u64) {
+        if self.len < MAX_IO_RANGES {
+            self.entries[self.len] = (va, pa_start, pa_end);
+            self.len += 1;
+        }
+    }
+
+    fn remove_va(&mut self, va: u64) {
+        if let Some(pos) = self.entries[..self.len]
+            .iter()
+            .position(|&(v, _, _)| v == va)
+        {
+            self.len -= 1;
+            self.entries[pos] = self.entries[self.len];
+            self.entries[self.len] = (0, 0, 0);
+        }
+    }
+
+    fn contains_range(&self, start: u64, end: u64) -> bool {
+        self.entries[..self.len]
+            .iter()
+            .any(|&(_, lo, hi)| start < hi && lo < end)
+    }
+}
+
+static IO_RANGES: SpinLock<IoRangeTable> = SpinLock::new(Rank::Mappings, IoRangeTable::new());
+
+/// Record a permanent device MMIO mapping (`map_device_for_good`) so
+/// `MmIsIoSpaceActive` recognizes it.
+pub(super) fn record_permanent_io(pa_start: u64, pa_end: u64) {
+    IO_RANGES.lock().insert(0, pa_start, pa_end);
+}
+
+/// True if physical range `[start, end)` overlaps an active system I/O space
+/// mapping (`MmMapIoSpace*`, `map_device_for_good`, or the boot framebuffer).
+pub fn is_io_space_active(start: u64, end: u64) -> bool {
+    if start >= end {
+        return false;
+    }
+    if crate::ex::bootgfx::overlaps_framebuffer(start, end - start) {
+        return true;
+    }
+    IO_RANGES.lock().contains_range(start, end)
+}
 
 /// The page-aligned span of `bytes` bytes at `address`: its first page
 /// and how many pages. `None` for no bytes or a span that wraps.
@@ -52,6 +117,9 @@ pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mu
         }
         return None;
     }
+    IO_RANGES
+        .lock()
+        .insert(va, first, first.saturating_add((pages * PAGE_SIZE) as u64));
     Some((va + (pa - first)) as *mut u8)
 }
 
@@ -63,6 +131,7 @@ pub fn unmap_physical(va: *mut u8, bytes: usize) {
         return;
     };
     map::check_held(first, pages);
+    IO_RANGES.lock().remove_va(first);
     // SAFETY: the pages are a mapping's, which the caller gives up.
     unsafe {
         map::unmap(first, pages);

@@ -295,5 +295,31 @@ class ShadowServices(unittest.TestCase):
         self.assertEqual(meta["last"], "0x1523")
 
 
+class GateAndArchSelection(unittest.TestCase):
+    def test_parse_arches_default_and_filtered(self):
+        self.assertEqual(ledger.parse_arches(["--check"]), ("x86_64", "aarch64"))
+        self.assertEqual(ledger.parse_arches(["--check", "--arch", "x86_64"]), ("x86_64",))
+        self.assertEqual(ledger.parse_arches(["--check", "--arch", "aarch64"]), ("aarch64",))
+        self.assertEqual(ledger.parse_arches(["--arch=x86_64"]), ("x86_64",))
+        with self.assertRaises(ValueError):
+            ledger.parse_arches(["--arch", "mips"])
+
+    def test_gate_runs_ledger_check_after_boot_per_arch(self):
+        gate = (ledger.ROOT / "tools" / "gate.sh").read_text()
+        for line_prefix, boot_step, ledger_step in [
+            ("batch)", "boot-gate", "ledger-check-x86"),
+            ("arm)", "boot-arm", "ledger-check-arm"),
+            ("full)", "boot-full", "ledger-check"),
+        ]:
+            line = next(l for l in gate.splitlines() if l.strip().startswith(line_prefix))
+            boot_idx = line.index(boot_step)
+            ledger_idx = line.index(ledger_step)
+            self.assertGreater(
+                ledger_idx,
+                boot_idx,
+                f"{line_prefix} must run {ledger_step} after {boot_step}: {line}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

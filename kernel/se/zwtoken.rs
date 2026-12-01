@@ -74,8 +74,48 @@ pub(super) fn referenced(
         .map(|(body, information)| (body, information.granted))
 }
 
+/// Open a creation handle for a brand-new token object `token`, granting the
+/// caller's requested access (generic-mapped) without re-checking against any
+/// restrictive explicit SD just placed on the new token, matching Windows
+/// `ObInsertObject` creation-handle semantics.
+///
+/// # Safety
+/// `token` is a newly created referenced token object; `opened` is writable.
+unsafe fn open_created(
+    token: *mut u8,
+    access: u32,
+    attributes: u32,
+    opened: *mut *mut c_void,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    let granted = object::TOKEN_TYPE.resolve_access(access);
+    let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
+    // SAFETY: `token` is live and referenced by the caller.
+    let raw = match unsafe {
+        handle::open_with(
+            token,
+            granted,
+            nk_ob::handles::Attributes {
+                inherit: (attributes & nk_ntabi::ob::OBJ_INHERIT) != 0,
+                protect_from_close: (attributes & nk_ntabi::ob::OBJ_PROTECT_CLOSE) != 0,
+            },
+            kernel_handle,
+        )
+    } {
+        Ok(h) => h,
+        Err(status) => return status,
+    };
+    // SAFETY: per the contract; fault-protected for `UserMode`.
+    if let Err(err) = unsafe { crate::svc::capture::write(opened, raw as *mut c_void, mode) } {
+        let _ = handle::close_for(raw, crate::svc::capture::handle_mode(mode));
+        return err;
+    }
+    STATUS_SUCCESS
+}
+
 /// A handle to `token` with `access` and the attributes given, written
-/// to `*opened`.
+/// to `*opened`. Enforces `SeAccessCheck` for `UserMode` callers via
+/// `ObOpenObjectByPointer`.
 ///
 /// # Safety
 /// `token` is a token object the caller holds a reference to; `opened`
@@ -177,12 +217,23 @@ pub unsafe extern "C" fn NtDuplicateToken(
     };
     let mode = crate::svc::capture::mode();
     // SAFETY: per the contract; fault-protected for `UserMode`.
-    let (attributes, requested) =
+    let (attributes, requested, sd_ptr) =
         match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(Some(oa)) => (oa.attributes, oa.qos.map(|q| q.ImpersonationLevel)),
-            Ok(None) => (0, None),
+            Ok(Some(oa)) => (
+                oa.attributes,
+                oa.qos.map(|q| q.ImpersonationLevel),
+                oa.security_descriptor,
+            ),
+            Ok(None) => (0, None, core::ptr::null_mut()),
             Err(status) => return status,
         };
+    // SAFETY: `sd_ptr` satisfies `mode`; `TOKEN_TYPE.generic_mapping()` is static.
+    let sd = match unsafe {
+        crate::se::assign_created_sd(sd_ptr, false, object::TOKEN_TYPE.generic_mapping(), mode)
+    } {
+        Ok(sd) => sd,
+        Err(status) => return status,
+    };
     const TOKEN_DUPLICATE: u32 = 0x0002;
     let (source, granted) = match referenced(existing_handle, &object::TOKEN_TYPE, TOKEN_DUPLICATE)
     {
@@ -198,12 +249,18 @@ pub unsafe extern "C" fn NtDuplicateToken(
             Ok(level) => match token::duplicate(source, new_type, level, effective_only != 0) {
                 None => STATUS_INSUFFICIENT_RESOURCES,
                 Some(copy) => {
+                    let held = ObRef::adopt(copy);
+                    if let Some(ref sd_bytes) = sd
+                        && !crate::ob::security::set(held.body(), sd_bytes)
+                    {
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    }
                     let access = if desired_access == 0 {
                         granted
                     } else {
                         desired_access
                     };
-                    open(ObRef::adopt(copy).body(), access, attributes, new_handle)
+                    open_created(held.body(), access, attributes, new_handle)
                 }
             },
         }
@@ -803,7 +860,7 @@ pub unsafe extern "C" fn NtFilterToken(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     // SAFETY: `new_body` is a newly created referenced token object.
-    let st = unsafe { open(new_body, granted, 0, new_token_handle) };
+    let st = unsafe { open_created(new_body, granted, 0, new_token_handle) };
     // SAFETY: release creation reference (handle now holds one on success).
     unsafe { object::dereference(new_body) };
     st

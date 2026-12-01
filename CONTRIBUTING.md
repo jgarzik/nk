@@ -11,10 +11,9 @@ NK implements a Windows-compatible driver interface without Windows code.
 - **Allowed:** Microsoft's published documentation, headers and driver
   samples, public symbols, and the observed behaviour of binaries you are
   licensed to run.
-- **Not allowed:** anything derived from leaked Windows source or the
-  Windows Research Kernel; anything translated or adapted from ReactOS,
-  Wine or other GPL-licensed code. Reading about a design is fine;
-  porting its code is not.
+- **Not allowed:** copying, translating, adapting, or consulting leaked
+  Windows source, the Windows Research Kernel (WRK), ReactOS, Wine,
+  other GPL-licensed implementations, or proprietary disassembly.
 - **No Windows binaries in the tree.** Test drivers are referenced by URL
   and SHA-256 in `fixtures/manifest.toml`.
 

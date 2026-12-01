@@ -633,3 +633,73 @@ fn security_cookie_rva_rejects_near_max_va_without_overflow() {
         .copy_from_slice(&(u64::MAX - 2).to_le_bytes());
     assert_eq!(security_cookie_rva(&image, &h, 0), None);
 }
+
+#[test]
+fn malformed_headers_and_relocs_are_rejected() {
+    // 1. Optional header smaller than PE32+ minimum (112 bytes).
+    let mut small_opt = Builder::new().build();
+    let coff = 0x84;
+    small_opt[coff + 16..coff + 18].copy_from_slice(&64u16.to_le_bytes());
+    assert_eq!(Pe::parse(&small_opt).unwrap_err(), PeError::BadHeader);
+
+    // 2. e_lfanew near u32::MAX must not wrap.
+    let mut max_pe = Builder::new().build();
+    max_pe[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(Pe::parse(&max_pe).unwrap_err(), PeError::BadHeader);
+
+    // 3. size_of_headers > size_of_image is rejected.
+    let mut bad_hdrs = Builder::new().build();
+    let opt = coff + 20;
+    bad_hdrs[opt + 60..opt + 64].copy_from_slice(&(IMAGE_SIZE + 0x1000).to_le_bytes());
+    assert_eq!(Pe::parse(&bad_hdrs).unwrap_err(), PeError::BadHeader);
+
+    // 4. Odd relocation block size is rejected.
+    let (h, mut img) = mapped(&Builder::new().build());
+    img[RELOC as usize + 4..RELOC as usize + 8].copy_from_slice(&9u32.to_le_bytes());
+    assert_eq!(
+        relocate(&mut img, &h, BASE + 0x1000),
+        Err(PeError::OutOfBounds)
+    );
+}
+
+#[test]
+fn overlapping_sections_union_page_flags_and_discardable_init_filters() {
+    let mut file = Builder::new().build();
+    let coff = 0x84;
+    let opt = coff + 20;
+    let sec0 = opt + 240;
+    let sec1 = sec0 + SECTION_HEADER_SIZE;
+    // Place .data on the SAME 4 KiB page as .text with page alignment -> union yields W|X.
+    file[sec1 + 12..sec1 + 16].copy_from_slice(&TEXT.to_le_bytes());
+    file[sec1 + 8..sec1 + 12].copy_from_slice(&0x100u32.to_le_bytes());
+    let pe = Pe::parse(&file).unwrap();
+    let flags = pe.page_flags(TEXT).unwrap();
+    assert_eq!(
+        flags & (SCN_MEM_WRITE | SCN_MEM_EXECUTE),
+        SCN_MEM_WRITE | SCN_MEM_EXECUTE
+    );
+
+    // Mark section 1 as discardable INIT (R|W|X|DISCARDABLE) sharing page with RO section 0.
+    file[sec0 + 36..sec0 + 40].copy_from_slice(&SCN_MEM_READ.to_le_bytes());
+    file[sec1..sec1 + 8].copy_from_slice(b"INIT\0\0\0\0");
+    file[sec1 + 36..sec1 + 40].copy_from_slice(
+        &(SCN_MEM_READ | SCN_MEM_WRITE | SCN_MEM_EXECUTE | SCN_MEM_DISCARDABLE).to_le_bytes(),
+    );
+    let pe2 = Pe::parse(&file).unwrap();
+    // During DriverEntry, page has RWX.
+    assert_eq!(
+        pe2.page_flags(TEXT).unwrap() & (SCN_MEM_WRITE | SCN_MEM_EXECUTE),
+        SCN_MEM_WRITE | SCN_MEM_EXECUTE
+    );
+    // Excluding discardable INIT, page drops back to RO.
+    assert_eq!(
+        pe2.page_flags_without_discardable_init(TEXT),
+        Some(SCN_MEM_READ)
+    );
+    let (_, mapped_img) = mapped(&file);
+    assert!(image_page_has_discardable_init(&mapped_img, TEXT));
+    assert_eq!(
+        image_page_flags_without_discardable_init(&mapped_img, TEXT),
+        Some(SCN_MEM_READ)
+    );
+}

@@ -538,6 +538,10 @@ pub unsafe extern "C" fn RtlFormatCurrentUserKeyPath(
 fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let bit_len = (data.len() as u64).wrapping_mul(8);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "internal SHA-1 digest helper over small bounded GUID+input buffers"
+    )]
     let mut msg = alloc::vec::Vec::with_capacity((data.len() + 9).next_multiple_of(64));
     msg.extend_from_slice(data);
     msg.push(0x80);
@@ -608,7 +612,9 @@ pub unsafe extern "C" fn RtlGenerateClass5Guid(
     }
     // SAFETY: per the contract.
     let ns = unsafe { namespace_guid.read_unaligned() };
-    let mut buf = alloc::vec::Vec::with_capacity(16 + input_len as usize);
+    let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(16 + input_len as usize) else {
+        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+    };
     buf.extend_from_slice(&ns.Data1.to_be_bytes());
     buf.extend_from_slice(&ns.Data2.to_be_bytes());
     buf.extend_from_slice(&ns.Data3.to_be_bytes());
@@ -1046,7 +1052,9 @@ pub unsafe extern "C" fn RtlFormatMessage(
             p = p.add(1);
         }
     }
-    let mut out_units = alloc::vec::Vec::with_capacity(src_units.len() + 1);
+    let Ok(mut out_units) = crate::rt::try_vec_with_capacity::<u16>(src_units.len() + 1) else {
+        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+    };
     let mut i = 0usize;
     while i < src_units.len() {
         let ch = src_units[i];

@@ -60,6 +60,8 @@ unsafe fn create_file_inner(
     create_options: u32,
     ea_buffer: *const c_void,
     ea_length: u32,
+    kind: Kind,
+    extra_location_flags: u8,
     ecp_list: usize,
     device_object_hint: usize,
     txn_parameters: usize,
@@ -105,7 +107,7 @@ unsafe fn create_file_inner(
     let root = oa.root;
     let name = oa.name.unwrap_or_default();
     let attributes = oa.attributes;
-    let mut location_flags = 0;
+    let mut location_flags = extra_location_flags;
     if attributes & OBJ_CASE_INSENSITIVE == 0 {
         location_flags |= SL_CASE_SENSITIVE;
     }
@@ -119,7 +121,7 @@ unsafe fn create_file_inner(
         share_access,
         create_options,
         disposition: create_disposition,
-        kind: Kind::File,
+        kind,
         requestor_mode: mode,
     };
     let extra = Extra {
@@ -193,6 +195,8 @@ pub unsafe extern "C" fn NtCreateFile(
             create_options,
             ea_buffer,
             ea_length,
+            Kind::File,
+            0,
             0,
             0,
             0,
@@ -256,58 +260,166 @@ fn prepare_io_event(
     Ok(Some(ev))
 }
 
-/// Helper: whether `file_handle` refers to a `FILE_OBJECT` opened without
-/// `FO_SYNCHRONOUS_IO`.
-fn is_async_file(handle: u64, mode: i8) -> bool {
-    crate::ob::handle::reference_for(
-        handle,
-        Some(&raw const crate::ob::object::FILE_TYPE),
-        0,
-        crate::svc::capture::handle_mode(mode),
-    )
-    .is_ok_and(|(fo, _)| {
-        // SAFETY: `fo` keeps `FILE_OBJECT` alive.
-        unsafe { ((*fo.body().cast::<nk_ntabi::io::FILE_OBJECT>()).Flags & FO_SYNCHRONOUS_IO) == 0 }
-    })
-}
-
 /// RAII guard holding `FO_SYNCHRONOUS_IO` per-file serialization lock across a
-/// synchronous `NtReadFile` / `NtWriteFile` call.
+/// synchronous `NtReadFile` / `NtWriteFile` call, reusing the already-resolved
+/// `FILE_OBJECT` without re-looking up the handle (IO-6).
 struct SyncFileLock {
-    _held: crate::ob::object::ObRef,
     file: *mut nk_ntabi::io::FILE_OBJECT,
 }
 
 impl SyncFileLock {
-    fn acquire(handle: u64, mode: i8) -> Result<Option<Self>, NTSTATUS> {
-        let hmode = crate::svc::capture::handle_mode(mode);
-        let Ok((held, _)) = crate::ob::handle::reference_for(
-            handle,
-            Some(&raw const crate::ob::object::FILE_TYPE),
-            0,
-            hmode,
-        ) else {
-            return Ok(None);
-        };
-        let file = held.body().cast::<nk_ntabi::io::FILE_OBJECT>();
-        // SAFETY: `held` keeps `file` alive.
+    /// Acquire `file`'s synchronous serialization lock if `FO_SYNCHRONOUS_IO`
+    /// is set, taking one OB reference on `file` until drop.
+    ///
+    /// # Safety
+    /// `file` is a live referenced `FILE_OBJECT`.
+    unsafe fn acquire_for(
+        file: *mut nk_ntabi::io::FILE_OBJECT,
+        mode: i8,
+    ) -> Result<Option<Self>, NTSTATUS> {
+        // SAFETY: per the contract.
         let sync = unsafe { (*file).Flags & FO_SYNCHRONOUS_IO != 0 };
         if !sync {
             return Ok(None);
         }
-        // SAFETY: `file` is a live referenced `FILE_OBJECT`.
+        // SAFETY: `file` is a live `FILE_OBJECT`; take a ref held until drop.
+        unsafe { crate::ob::object::reference(file.cast()) };
+        // SAFETY: `file` is referenced above.
         let st = unsafe { file::acquire_file_lock(file, mode) };
-        if !nt_success(st) {
+        if st != STATUS_SUCCESS {
+            // SAFETY: release reference on acquire failure/alert.
+            unsafe { crate::ob::object::dereference(file.cast()) };
             return Err(st);
         }
-        Ok(Some(Self { _held: held, file }))
+        Ok(Some(Self { file }))
     }
 }
 
 impl Drop for SyncFileLock {
     fn drop(&mut self) {
-        // SAFETY: `_held` is dropped after `drop(&mut self)`, so `self.file` is live.
-        unsafe { file::release_file_lock(self.file) };
+        // SAFETY: `self.file` is kept alive by the OB ref taken in `acquire_for`.
+        unsafe {
+            file::release_file_lock(self.file);
+            crate::ob::object::dereference(self.file.cast());
+        }
+    }
+}
+
+/// Shared implementation of [`NtReadFile`] and [`NtWriteFile`] (ARCH-5, IO-6):
+/// resolves `file_handle` exactly once, validates `byte_offset`, and dispatches
+/// through either the async or synchronous unified transfer pipeline.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn nt_transfer_file(
+    major: u8,
+    file_handle: *mut c_void,
+    event: *mut c_void,
+    apc_routine: *const c_void,
+    apc_context: *mut c_void,
+    io_status_block: *mut IO_STATUS_BLOCK,
+    buffer_addr: usize,
+    length: u32,
+    byte_offset: *const i64,
+) -> NTSTATUS {
+    const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
+    const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
+    let mode = crate::svc::capture::mode();
+    if let Err(st) = crate::svc::capture::probe_write(
+        io_status_block.addr(),
+        size_of::<IO_STATUS_BLOCK>(),
+        1,
+        mode,
+    ) {
+        return st;
+    }
+    let off = if byte_offset.is_null() {
+        None
+    } else {
+        // SAFETY: per the contract.
+        match unsafe { crate::svc::capture::read(byte_offset, mode) } {
+            Ok(FILE_USE_FILE_POINTER_POSITION) => None,
+            Ok(FILE_WRITE_TO_END_OF_FILE) if major == IRP_MJ_WRITE => {
+                Some(FILE_WRITE_TO_END_OF_FILE)
+            }
+            Ok(v) if v < 0 => return STATUS_INVALID_PARAMETER,
+            Ok(v) => Some(v),
+            Err(st) => return st,
+        }
+    };
+    let (file_ref, granted) =
+        match file::reference_file_for_io(file_handle as u64, mode, file::transfer_needs(major)) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
+    let fo = file_ref.body().cast::<nk_ntabi::io::FILE_OBJECT>();
+    // SAFETY: `file_ref` keeps `fo` alive.
+    let is_sync = unsafe { (*fo).Flags & FO_SYNCHRONOUS_IO != 0 };
+    let buf = file::Buffer {
+        address: buffer_addr,
+        len: length as usize,
+    };
+    if !is_sync {
+        let ev_opt = (!event.is_null()).then_some(event as u64);
+        // SAFETY: per the contract; consumes `file_ref`.
+        return match unsafe {
+            file::transfer_referenced_async(
+                file_ref,
+                granted,
+                major,
+                buf,
+                off,
+                mode,
+                file::AsyncCompletion {
+                    event_handle: ev_opt,
+                    apc_routine: apc_routine.expose_provenance(),
+                    apc_context: apc_context.expose_provenance(),
+                    iosb: io_status_block,
+                },
+            )
+        } {
+            Ok(st) | Err(st) => st,
+        };
+    }
+    // SAFETY: `file_ref` keeps `fo` alive while acquiring its sync lock.
+    let _sync_lock = match unsafe { SyncFileLock::acquire_for(fo, mode) } {
+        Ok(g) => g,
+        Err(st) => return st,
+    };
+    let ev_ref = match prepare_io_event(event, mode) {
+        Ok(e) => e,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract; consumes `file_ref`.
+    let res = unsafe {
+        file::transfer_referenced_sync(
+            file_ref,
+            granted,
+            major,
+            buf,
+            off,
+            mode,
+            io_status_block.addr(),
+        )
+    };
+    match res {
+        Ok(r) => {
+            let iosb = IO_STATUS_BLOCK {
+                Status: r.status,
+                Information: r.information,
+            };
+            // SAFETY: per the contract.
+            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+                return st;
+            }
+            if let Some(ev) = ev_ref {
+                // SAFETY: `ev` holds a live reference to `KEVENT`.
+                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
+            }
+            r.status
+        }
+        Err(e) => e.status(),
     }
 }
 
@@ -329,80 +441,19 @@ pub unsafe extern "C" fn NtReadFile(
     byte_offset: *const i64,
     _key: *const u32,
 ) -> NTSTATUS {
-    const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
-        return st;
-    }
-    let off = if byte_offset.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { crate::svc::capture::read(byte_offset, mode) } {
-            Ok(FILE_USE_FILE_POINTER_POSITION) => None,
-            Ok(v) if v < 0 => return STATUS_INVALID_PARAMETER,
-            Ok(v) => Some(v),
-            Err(st) => return st,
-        }
-    };
-    let h = file_handle as u64;
-    let buf = file::Buffer {
-        address: buffer.addr(),
-        len: length as usize,
-    };
-    if is_async_file(h, mode) {
-        let ev_opt = (!event.is_null()).then_some(event as u64);
-        // SAFETY: per the contract; `transfer_async` probes user pointers and
-        // validates handle access + event handle before allocating.
-        return match unsafe {
-            file::transfer_async(
-                h,
-                IRP_MJ_READ,
-                ev_opt,
-                apc_routine.expose_provenance(),
-                apc_context.expose_provenance(),
-                io_status_block,
-                buf,
-                off,
-                mode,
-            )
-        } {
-            Ok(st) | Err(st) => st,
-        };
-    }
-    let _sync_lock = match SyncFileLock::acquire(h, mode) {
-        Ok(g) => g,
-        Err(st) => return st,
-    };
-    let ev_ref = match prepare_io_event(event, mode) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
-    // SAFETY: per the contract; `transfer_as` validates handle + access first,
-    // probes user buffers, and runs in `mode` (`DO_DIRECT_IO` / `DO_BUFFERED_IO` / neither).
-    let res = unsafe { file::transfer_as(h, IRP_MJ_READ, buf, off, mode) };
-    match res {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
-                return st;
-            }
-            if let Some(ev) = ev_ref {
-                // SAFETY: `ev` holds a live reference to `KEVENT`.
-                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
+    // SAFETY: per the contract.
+    unsafe {
+        nt_transfer_file(
+            IRP_MJ_READ,
+            file_handle,
+            event,
+            apc_routine,
+            apc_context,
+            io_status_block,
+            buffer.addr(),
+            length,
+            byte_offset,
+        )
     }
 }
 
@@ -466,14 +517,7 @@ pub unsafe extern "C" fn NtQueryAttributesFile(
             }
         }
         Ok(r) => r.status,
-        Err(e) => match e {
-            file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-            file::IoError::Handle(s) | file::IoError::Refused(s) => s,
-            file::IoError::NotCompleted { dispatch_status: s }
-            | file::IoError::StatusMismatch {
-                dispatch_status: s, ..
-            } => s,
-        },
+        Err(e) => e.status(),
     }
 }
 
@@ -495,81 +539,19 @@ pub unsafe extern "C" fn NtWriteFile(
     byte_offset: *const i64,
     _key: *const u32,
 ) -> NTSTATUS {
-    const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
-    const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
-    let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::svc::capture::probe_write(
-        io_status_block.addr(),
-        size_of::<IO_STATUS_BLOCK>(),
-        1,
-        mode,
-    ) {
-        return st;
-    }
-    let off = if byte_offset.is_null() {
-        None
-    } else {
-        // SAFETY: per the contract.
-        match unsafe { crate::svc::capture::read(byte_offset, mode) } {
-            Ok(FILE_USE_FILE_POINTER_POSITION) => None,
-            Ok(FILE_WRITE_TO_END_OF_FILE) => Some(FILE_WRITE_TO_END_OF_FILE),
-            Ok(v) if v < 0 => return STATUS_INVALID_PARAMETER,
-            Ok(v) => Some(v),
-            Err(st) => return st,
-        }
-    };
-    let h = file_handle as u64;
-    let buf = file::Buffer {
-        address: buffer.addr(),
-        len: length as usize,
-    };
-    if is_async_file(h, mode) {
-        let ev_opt = (!event.is_null()).then_some(event as u64);
-        // SAFETY: per the contract.
-        return match unsafe {
-            file::transfer_async(
-                h,
-                IRP_MJ_WRITE,
-                ev_opt,
-                apc_routine.expose_provenance(),
-                apc_context.expose_provenance(),
-                io_status_block,
-                buf,
-                off,
-                mode,
-            )
-        } {
-            Ok(st) | Err(st) => st,
-        };
-    }
-    let _sync_lock = match SyncFileLock::acquire(h, mode) {
-        Ok(g) => g,
-        Err(st) => return st,
-    };
-    let ev_ref = match prepare_io_event(event, mode) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
-    // SAFETY: per the contract; `transfer_as` validates handle + write access first,
-    // probes user buffers, and runs in `mode` (`DO_DIRECT_IO` / `DO_BUFFERED_IO` / neither).
-    let res = unsafe { file::transfer_as(h, IRP_MJ_WRITE, buf, off, mode) };
-    match res {
-        Ok(r) => {
-            let iosb = IO_STATUS_BLOCK {
-                Status: r.status,
-                Information: r.information,
-            };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
-                return st;
-            }
-            if let Some(ev) = ev_ref {
-                // SAFETY: `ev` holds a live reference to `KEVENT`.
-                unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
-            }
-            r.status
-        }
-        Err(e) => io_error_to_status(e),
+    // SAFETY: per the contract.
+    unsafe {
+        nt_transfer_file(
+            IRP_MJ_WRITE,
+            file_handle,
+            event,
+            apc_routine,
+            apc_context,
+            io_status_block,
+            buffer.addr(),
+            length,
+            byte_offset,
+        )
     }
 }
 
@@ -673,15 +655,12 @@ pub unsafe extern "C" fn IoCreateFile(
     ea_buffer: *const u8,
     ea_length: u32,
     create_file_type: u32,
-    _internal_parameters: *mut c_void,
-    _options: u32,
+    internal_parameters: *mut c_void,
+    options: u32,
 ) -> NTSTATUS {
-    if create_file_type != 0 {
-        return STATUS_NOT_SUPPORTED;
-    }
     // SAFETY: per the contract.
     unsafe {
-        create_file_inner(
+        IoCreateFileEx(
             file_handle,
             desired_access,
             object_attributes,
@@ -691,18 +670,19 @@ pub unsafe extern "C" fn IoCreateFile(
             share_access,
             disposition,
             create_options,
-            ea_buffer.cast(),
+            ea_buffer,
             ea_length,
-            0,
-            0,
-            0,
-            KERNEL_MODE,
+            create_file_type,
+            internal_parameters,
+            options,
+            core::ptr::null_mut(),
         )
     }
 }
 
 /// [`IoCreateFileEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefileex):
-/// extended [`IoCreateFile`] accepting an optional `IO_DRIVER_CREATE_CONTEXT`.
+/// extended [`IoCreateFile`] accepting `CreateFileType`, `InternalParameters`,
+/// `Options`, and an optional `IO_DRIVER_CREATE_CONTEXT` (IO-9).
 ///
 /// # Safety
 /// As [`IoCreateFile`].
@@ -720,25 +700,84 @@ pub unsafe extern "C" fn IoCreateFileEx(
     ea_buffer: *const u8,
     ea_length: u32,
     create_file_type: u32,
-    _internal_parameters: *mut c_void,
-    _options: u32,
+    internal_parameters: *mut c_void,
+    options: u32,
     driver_context: *mut c_void,
 ) -> NTSTATUS {
-    if create_file_type != 0 {
-        return STATUS_NOT_SUPPORTED;
+    const CREATE_FILE_TYPE_NONE: u32 = 0;
+    const CREATE_FILE_TYPE_NAMED_PIPE: u32 = 1;
+    const CREATE_FILE_TYPE_MAILSLOT: u32 = 2;
+    const IO_FORCE_ACCESS_CHECK: u32 = 0x0001;
+    const IO_OPEN_PAGING_FILE: u32 = 0x0002;
+    const IO_OPEN_TARGET_DIRECTORY: u32 = 0x0004;
+    const IO_STOP_ON_SYMLINK: u32 = 0x0008;
+    const SL_OPEN_PAGING_FILE: u8 = 0x02;
+    const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
+    const SL_STOP_ON_SYMLINK: u8 = 0x08;
+
+    let kind = match create_file_type {
+        CREATE_FILE_TYPE_NONE => Kind::File,
+        CREATE_FILE_TYPE_NAMED_PIPE => {
+            if internal_parameters.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            // SAFETY: caller supplies a readable `NAMED_PIPE_CREATE_PARAMETERS` (raw read, IO-9).
+            let params = unsafe {
+                internal_parameters
+                    .cast::<NAMED_PIPE_CREATE_PARAMETERS>()
+                    .read_unaligned()
+            };
+            Kind::NamedPipe(params)
+        }
+        CREATE_FILE_TYPE_MAILSLOT => {
+            if internal_parameters.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            // SAFETY: caller supplies a readable `MAILSLOT_CREATE_PARAMETERS` (raw read, IO-9).
+            let params = unsafe {
+                internal_parameters
+                    .cast::<MAILSLOT_CREATE_PARAMETERS>()
+                    .read_unaligned()
+            };
+            Kind::Mailslot(params)
+        }
+        _ => return STATUS_NOT_SUPPORTED,
+    };
+    let mut extra_sl = 0u8;
+    if options & IO_FORCE_ACCESS_CHECK != 0 {
+        extra_sl |= SL_FORCE_ACCESS_CHECK;
+    }
+    if options & IO_OPEN_PAGING_FILE != 0 {
+        extra_sl |= SL_OPEN_PAGING_FILE;
+    }
+    if options & IO_OPEN_TARGET_DIRECTORY != 0 {
+        extra_sl |= SL_OPEN_TARGET_DIRECTORY;
+    }
+    if options & IO_STOP_ON_SYMLINK != 0 {
+        extra_sl |= SL_STOP_ON_SYMLINK;
     }
     let (ecp_list, device_object_hint, txn_parameters) = if driver_context.is_null() {
         (0, 0, 0)
     } else {
-        // SAFETY: caller supplies a live `IO_DRIVER_CREATE_CONTEXT`.
-        let ctx = unsafe { &*driver_context.cast::<IO_DRIVER_CREATE_CONTEXT>() };
-        if (ctx.Size as usize) < size_of::<IO_DRIVER_CREATE_CONTEXT>() {
+        let ctx_ptr = driver_context.cast::<IO_DRIVER_CREATE_CONTEXT>();
+        // SAFETY: driver-writable memory; read each field individually via raw
+        // pointers without creating `&IO_DRIVER_CREATE_CONTEXT` (doc/UNSAFE.md, IO-9).
+        let ctx_size = unsafe { (&raw const (*ctx_ptr).Size).read_unaligned() };
+        if (ctx_size as usize) < size_of::<IO_DRIVER_CREATE_CONTEXT>() {
             return STATUS_INVALID_PARAMETER;
         }
+        // SAFETY: `Size` verified above; read fields via raw pointers.
+        let (ecp, hint, txn) = unsafe {
+            (
+                (&raw const (*ctx_ptr).ExtraCreateParameter).read_unaligned(),
+                (&raw const (*ctx_ptr).DeviceObjectHint).read_unaligned(),
+                (&raw const (*ctx_ptr).TxnParameters).read_unaligned(),
+            )
+        };
         (
-            ctx.ExtraCreateParameter.expose_provenance(),
-            ctx.DeviceObjectHint.expose_provenance(),
-            ctx.TxnParameters.expose_provenance(),
+            ecp.expose_provenance(),
+            hint.expose_provenance(),
+            txn.expose_provenance(),
         )
     };
     // SAFETY: per the contract.
@@ -755,6 +794,8 @@ pub unsafe extern "C" fn IoCreateFileEx(
             create_options,
             ea_buffer.cast(),
             ea_length,
+            kind,
+            extra_sl,
             ecp_list,
             device_object_hint,
             txn_parameters,
@@ -871,20 +912,7 @@ pub unsafe extern "C" fn IoQueryInformationByName(
 }
 
 fn io_error_to_status(e: file::IoError) -> NTSTATUS {
-    match e {
-        file::IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
-        file::IoError::Handle(s) | file::IoError::Refused(s) => s,
-        file::IoError::NotCompleted { dispatch_status: s }
-        | file::IoError::StatusMismatch {
-            dispatch_status: s, ..
-        } => {
-            if nt_error(s) {
-                s
-            } else {
-                STATUS_UNSUCCESSFUL
-            }
-        }
-    }
+    e.status()
 }
 
 /// Common implementation of `NtDeviceIoControlFile` and `NtFsControlFile`.
@@ -960,21 +988,32 @@ unsafe fn nt_control_file(
             Err(st) => return st,
         }
     }
-    if is_async_file(h, mode) {
+    let (file_ref, granted) =
+        match file::reference_file_for_io(h, mode, file::control_needs(control_code)) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
+    let fo = file_ref.body().cast::<nk_ntabi::io::FILE_OBJECT>();
+    // SAFETY: `file_ref` keeps `fo` alive.
+    let is_sync = unsafe { (*fo).Flags & FO_SYNCHRONOUS_IO != 0 };
+    if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event as u64);
-        // SAFETY: per the contract.
+        // SAFETY: per the contract; consumes `file_ref`.
         return match unsafe {
-            file::control_async(
-                h,
+            file::control_referenced_async(
+                file_ref,
+                granted,
                 major,
                 control_code,
-                ev_opt,
-                apc_routine.expose_provenance(),
-                apc_context.expose_provenance(),
-                io_status_block,
                 input,
                 output,
                 mode,
+                file::AsyncCompletion {
+                    event_handle: ev_opt,
+                    apc_routine: apc_routine.expose_provenance(),
+                    apc_context: apc_context.expose_provenance(),
+                    iosb: io_status_block,
+                },
             )
         } {
             Ok(st) | Err(st) => st,
@@ -984,9 +1023,19 @@ unsafe fn nt_control_file(
         Ok(e) => e,
         Err(st) => return st,
     };
-    // SAFETY: per the contract; `control_as` checks handle + `ctl_access(code)`
-    // first, probes user buffers per method, and runs with `RequestorMode = mode`.
-    let res = unsafe { file::control_as(h, major, control_code, input, output, mode) };
+    // SAFETY: per the contract; consumes `file_ref`.
+    let res = unsafe {
+        file::control_referenced_sync(
+            file_ref,
+            granted,
+            major,
+            control_code,
+            input,
+            output,
+            mode,
+            io_status_block.addr(),
+        )
+    };
     match res {
         Ok(r) => {
             let iosb = IO_STATUS_BLOCK {
@@ -1003,7 +1052,7 @@ unsafe fn nt_control_file(
             }
             r.status
         }
-        Err(e) => io_error_to_status(e),
+        Err(e) => e.status(),
     }
 }
 
@@ -1676,7 +1725,14 @@ unsafe fn nt_notify_directory_common(
         len: length as usize,
     };
     let h = file_handle as u64;
-    if is_async_file(h, mode) {
+    let is_async =
+        file::reference_file_for_io(h, mode, file::Needs::All(0)).is_ok_and(|(fo, _)| {
+            // SAFETY: `fo` keeps `FILE_OBJECT` alive.
+            unsafe {
+                ((*fo.body().cast::<nk_ntabi::io::FILE_OBJECT>()).Flags & FO_SYNCHRONOUS_IO) == 0
+            }
+        });
+    if is_async {
         let ev_opt = (!event.is_null()).then_some(event as u64);
         // SAFETY: per caller contract; async path probes user pointers.
         return match unsafe {
@@ -1961,36 +2017,50 @@ pub unsafe extern "C" fn NtCancelIoFileEx(
     status
 }
 
-/// `NtCancelSynchronousIoFile`: cancel a synchronous I/O request pending on
-/// `thread_handle` (returns `STATUS_NOT_FOUND` when no cancellable request is
-/// in flight on the target thread).
+/// `NtCancelSynchronousIoFile`: cancel synchronous I/O requests pending on
+/// `thread_handle` (optionally filtered by `io_request_to_cancel`), returning
+/// `STATUS_SUCCESS` if any request was cancelled or `STATUS_NOT_FOUND` (IO-3).
 ///
 /// # Safety
 /// `io_status_block` must satisfy `PreviousMode`.
 pub unsafe extern "C" fn NtCancelSynchronousIoFile(
     thread_handle: *mut c_void,
-    _io_request_to_cancel: *mut IO_STATUS_BLOCK,
+    io_request_to_cancel: *mut IO_STATUS_BLOCK,
     io_status_block: *mut IO_STATUS_BLOCK,
 ) -> NTSTATUS {
     const THREAD_TERMINATE: u32 = 0x0001;
     let mode = crate::svc::capture::mode();
-    if let Err(st) = crate::ob::handle::reference_for(
+    let (thread_ref, _) = match crate::ob::handle::reference_for(
         thread_handle as u64,
         Some(&raw const crate::ob::object::THREAD_TYPE),
         THREAD_TERMINATE,
         crate::svc::capture::handle_mode(mode),
     ) {
-        return st;
-    }
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    let iosb_filter = (!io_request_to_cancel.is_null()).then_some(io_request_to_cancel.addr());
+    // SAFETY: `thread_ref` keeps the target `Thread` alive across cancellation.
+    let cancelled = unsafe {
+        super::irp::cancel_synchronous_irps(
+            thread_ref.body().cast::<crate::ke::thread::Thread>(),
+            iosb_filter,
+        )
+    };
+    let status = if cancelled > 0 {
+        STATUS_SUCCESS
+    } else {
+        STATUS_NOT_FOUND
+    };
     let iosb = IO_STATUS_BLOCK {
-        Status: STATUS_NOT_FOUND,
+        Status: status,
         Information: 0,
     };
     // SAFETY: per the contract.
     if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
         return st;
     }
-    STATUS_NOT_FOUND
+    status
 }
 
 /// [`NtCreateNamedPipeFile`](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntcreatenamedpipefile):
@@ -2558,7 +2628,9 @@ unsafe fn scatter_gather_io(
     {
         return st;
     }
-    let mut segs = alloc::vec::Vec::with_capacity(n_segs);
+    let Ok(mut segs) = crate::rt::try_vec_with_capacity::<usize>(n_segs) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     for i in 0..n_segs {
         // SAFETY: full `[segment_array .. segment_array + n_segs]` range was
         // checked for wraparound and probed for `mode` above.

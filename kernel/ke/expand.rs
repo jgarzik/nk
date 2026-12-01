@@ -245,7 +245,9 @@ pub unsafe extern "C" fn KeAllocateCalloutStackEx(
     } else {
         KERNEL_STACK_SIZE as usize
     };
-    let mut stacks = Vec::with_capacity(stack_count as usize);
+    let Ok(mut stacks) = crate::rt::try_vec_with_capacity(stack_count as usize) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     for _ in 0..stack_count {
         let Some(seg) = stack::alloc_sized(bytes) else {
             for s in stacks {

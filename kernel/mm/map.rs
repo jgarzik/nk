@@ -29,6 +29,12 @@ pub fn table_frames() -> u64 {
 const REGION_BASE: u64 = 0xFFFF_F880_0000_0000;
 const REGION_END: u64 = 0xFFFF_F900_0000_0000;
 
+/// True if `va` falls within the dynamic kernel mapping region.
+#[inline]
+pub fn is_dynamic_va(va: u64) -> bool {
+    (REGION_BASE..REGION_END).contains(&va)
+}
+
 /// Serialises page-table edits; holds the address-space allocator.
 static NEXT_VA: SpinLock<Space> =
     SpinLock::new(Rank::AddressSpace, Space::new(REGION_BASE, REGION_END));
@@ -237,21 +243,25 @@ pub fn map_device_for_good(pa: u64, bytes: u64) -> Option<u64> {
     const BLOCK: u64 = 2 << 20;
     let large = (pa | bytes).is_multiple_of(BLOCK);
     let align = if large { BLOCK } else { PAGE_SIZE as u64 };
-    let mut space = NEXT_VA.lock();
-    let va = space.take((bytes / PAGE_SIZE as u64) as usize, align)?;
-    let (root, arch_pt) = (arch::pt_root_of(va), arch::pt_arch());
-    pt::map_range(
-        &mut Tables,
-        &arch_pt,
-        root,
-        va,
-        pa,
-        bytes,
-        u8::from(large),
-        Prot::DEVICE,
-    )
-    .ok()?;
-    arch::mapping_sync();
+    let va = {
+        let mut space = NEXT_VA.lock();
+        let va = space.take((bytes / PAGE_SIZE as u64) as usize, align)?;
+        let (root, arch_pt) = (arch::pt_root_of(va), arch::pt_arch());
+        pt::map_range(
+            &mut Tables,
+            &arch_pt,
+            root,
+            va,
+            pa,
+            bytes,
+            u8::from(large),
+            Prot::DEVICE,
+        )
+        .ok()?;
+        arch::mapping_sync();
+        va
+    };
+    super::io::record_permanent_io(pa, pa.saturating_add(bytes));
     Some(va)
 }
 
@@ -263,11 +273,19 @@ pub fn map_device_for_good(pa: u64, bytes: u64) -> Option<u64> {
 pub unsafe fn unmap(va: u64, pages: usize) {
     let _guard = NEXT_VA.lock();
     let (root, arch_pt) = (arch::pt_root_of(va), arch::pt_arch());
+    let mut first_unmapped: Option<usize> = None;
+    let mut last_unmapped: usize = 0;
     for i in 0..pages {
         let page = va + (i * PAGE_SIZE) as u64;
         if pt::unmap(&mut Tables, &arch_pt, root, page).is_some() {
-            arch::flush_tlb_page(page);
+            if first_unmapped.is_none() {
+                first_unmapped = Some(i);
+            }
+            last_unmapped = i;
         }
+    }
+    if let Some(first) = first_unmapped {
+        arch::flush_tlb_range(va + (first * PAGE_SIZE) as u64, last_unmapped - first + 1);
     }
 }
 
@@ -283,16 +301,30 @@ pub fn remap(
 ) -> Result<(), MapError> {
     let _guard = NEXT_VA.lock();
     let (root, arch_pt) = (arch::pt_root_of(va), arch::pt_arch());
+    // Pass 1: unmap all previously mapped pages and batch one TLB shootdown
+    // (satisfying ARMv8 Break-Before-Make before installing new valid entries).
+    let mut first_unmapped: Option<usize> = None;
+    let mut last_unmapped: usize = 0;
     for i in 0..pages {
         let page = va + (i * PAGE_SIZE) as u64;
         if pt::unmap(&mut Tables, &arch_pt, root, page).is_some() {
-            arch::flush_tlb_page(page);
-        }
-        if let Some(prot) = prot {
-            pt::map(&mut Tables, &arch_pt, root, page, frame(i), 0, prot)?;
+            if first_unmapped.is_none() {
+                first_unmapped = Some(i);
+            }
+            last_unmapped = i;
         }
     }
-    arch::mapping_sync();
+    if let Some(first) = first_unmapped {
+        arch::flush_tlb_range(va + (first * PAGE_SIZE) as u64, last_unmapped - first + 1);
+    }
+    // Pass 2: install replacement mappings when requested.
+    if let Some(prot) = prot {
+        for i in 0..pages {
+            let page = va + (i * PAGE_SIZE) as u64;
+            pt::map(&mut Tables, &arch_pt, root, page, frame(i), 0, prot)?;
+        }
+        arch::mapping_sync();
+    }
     Ok(())
 }
 

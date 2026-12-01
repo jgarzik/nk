@@ -297,13 +297,10 @@ pub unsafe fn pending(timer: *mut KTIMER) -> bool {
 /// # Safety
 /// `timer` is a live `KTIMER` with no DPC, which nothing else sets.
 pub unsafe fn cancel_and_settle(timer: *mut KTIMER) {
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; `KeCancelTimer` now waits out any in-flight
+    // expiry (`TIMER_EXPIRED`) before returning.
     unsafe {
-        KeCancelTimer(timer);
-        while misc_flags(timer).load(Ordering::Acquire) & TIMER_EXPIRED != 0 {
-            core::hint::spin_loop();
-        }
-        drop(lock(timer));
+        let _ = KeCancelTimer(timer);
     }
 }
 
@@ -403,6 +400,39 @@ pub unsafe extern "C" fn KeSetTimerEx(
     }
 }
 
+/// Check whether any active timer on any online processor has a DPC routine
+/// pointing into `[base, end)` (ARCH-2 driver-unload sweep).
+pub fn check_range_unused(base: u64, end: u64) -> usize {
+    let mut hits = 0usize;
+    let online = super::smp::online();
+    for cpu in 0..u64::BITS as usize {
+        if online & (1u64 << cpu) == 0 {
+            continue;
+        }
+        let Some(table) = arch::percpu_of(cpu).map(|p| p.timers()) else {
+            continue;
+        };
+        let buckets = table.buckets.lock();
+        // SAFETY: listed timers and their DPCs stay valid while listed and
+        // `buckets` lock prevents concurrent removal/expiry.
+        unsafe {
+            buckets.for_each(|link| {
+                let timer = timer_of(link);
+                let timer_dpc = (&raw const (*timer).Dpc).read();
+                if !timer_dpc.is_null()
+                    && let Some(routine) = (&raw const (*timer_dpc).DeferredRoutine).read()
+                {
+                    let addr = routine as usize as u64;
+                    if addr >= base && addr < end {
+                        hits += 1;
+                    }
+                }
+            });
+        }
+    }
+    hits
+}
+
 /// [`KeSetCoalescableTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kesetcoalescabletimer):
 /// `KeSetTimerEx` for a timer that may expire up to `tolerable_delay`
 /// milliseconds late so that Windows can expire several together. NK
@@ -431,17 +461,36 @@ pub unsafe extern "C" fn KeSetTimer(timer: *mut KTIMER, due_time: i64, timer_dpc
 }
 
 /// [`KeCancelTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kecanceltimer).
-/// Returns whether the timer was pending. Its DPC may still be queued or
-/// running.
+/// Returns whether the timer was pending. Waits out any in-flight expiry on
+/// another processor that already popped the timer from its bucket so a
+/// DPC-less timer's memory can be freed immediately upon return (KE-3). Its
+/// DPC, if queued, may still be queued or running.
 ///
 /// # Safety
 /// `timer` is a live `KTIMER` set up by `KeInitializeTimer`.
 pub unsafe extern "C" fn KeCancelTimer(timer: *mut KTIMER) -> u8 {
-    // SAFETY: per the contract.
-    unsafe {
+    // SAFETY: per the contract. Checking `TIMER_EXPIRED` while holding
+    // `lock(timer)` guarantees we observe any expiry that already cleared
+    // `TIMER_INSERTED` (or re-armed a periodic timer) and has not yet
+    // finished its `lock(timer)` signaling critical section.
+    let (was_pending, expiring) = unsafe {
         let _lock = lock(timer);
-        u8::from(withdraw(timer))
+        let pending = withdraw(timer);
+        let expiring = misc_flags(timer).load(Ordering::Acquire) & TIMER_EXPIRED != 0;
+        (pending, expiring)
+    };
+    if expiring {
+        // SAFETY: per the contract; wait outside `lock(timer)` so the expiry
+        // DPC on the other CPU can acquire `lock(timer)`, clear
+        // `TIMER_EXPIRED`, and finish signaling before we acquire/drop it.
+        unsafe {
+            while misc_flags(timer).load(Ordering::Acquire) & TIMER_EXPIRED != 0 {
+                core::hint::spin_loop();
+            }
+            drop(lock(timer));
+        }
     }
+    u8::from(was_pending)
 }
 
 /// [`KeReadStateTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kereadstatetimer).
@@ -772,6 +821,73 @@ mod embedded_tests {
             return Err("a timer pending on another processor could not be cancelled");
         }
         Ok(target)
+    }
+
+    /// SMP cancel-vs-expiry race test (KE-3): repeatedly arm a DPC-less timer
+    /// on another processor with a short deadline, cancel it via
+    /// `KeCancelTimer`, and immediately poison its storage; verify no late
+    /// expiry write corrupts the poisoned bytes.
+    pub fn cancel_race_test() -> Result<u32, &'static str> {
+        const ROUNDS: u32 = 40;
+        let target = super::super::smp::online_count().saturating_sub(1);
+        static RACE_ARMED: AtomicU32 = AtomicU32::new(0);
+        static RACE_DPC: TestTimer = TestTimer(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+
+        /// # Safety
+        /// Called as a DPC routine with a live `KTIMER` pointer in `arg`.
+        unsafe extern "C" fn arm_dpc(
+            _: *mut KDPC,
+            arg: *mut c_void,
+            _: *mut c_void,
+            _: *mut c_void,
+        ) {
+            // SAFETY: caller keeps the `KTIMER` live until `KeCancelTimer` returns.
+            unsafe {
+                let _ = KeSetTimerEx(arg.cast::<KTIMER>(), -10_000, 0, core::ptr::null_mut());
+            }
+            RACE_ARMED.fetch_add(1, Ordering::Release);
+        }
+
+        fn queue_on_target(ptr: usize) {
+            // SAFETY: `RACE_DPC` is static storage for a `KDPC`, not currently queued.
+            unsafe {
+                let dpc_ptr = RACE_DPC.0.get().cast::<KDPC>();
+                dpc::KeInitializeDpc(dpc_ptr, Some(arm_dpc), ptr as *mut c_void);
+                dpc::KeInsertQueueDpc(dpc_ptr, core::ptr::null_mut(), core::ptr::null_mut());
+            }
+        }
+
+        for round in 0..ROUNDS {
+            let mut kt = core::mem::MaybeUninit::<KTIMER>::uninit();
+            let kt_ptr = kt.as_mut_ptr();
+            // SAFETY: `kt_ptr` is valid aligned storage for `KTIMER`.
+            unsafe { KeInitializeTimerEx(kt_ptr, 0) };
+            let before = RACE_ARMED.load(Ordering::Acquire);
+            super::super::ipi::call_on(target, queue_on_target, kt_ptr as usize);
+            while RACE_ARMED.load(Ordering::Acquire) == before {
+                core::hint::spin_loop();
+            }
+            // Spin briefly to overlap with expiry DPC firing on `target`.
+            if round % 2 == 0 {
+                time::stall(1_000);
+            }
+            // SAFETY: `kt_ptr` is initialized and live.
+            let _ = unsafe { KeCancelTimer(kt_ptr) };
+            // Immediately poison the entire `KTIMER` struct as a driver freeing
+            // pool/stack memory would, then stall and verify zero late writes.
+            // SAFETY: `KeCancelTimer` must have waited out any in-flight expiry.
+            unsafe {
+                let bytes = kt_ptr.cast::<u8>();
+                bytes.write_bytes(0xA5, size_of::<KTIMER>());
+                time::stall(2_000);
+                for i in 0..size_of::<KTIMER>() {
+                    if bytes.add(i).read_volatile() != 0xA5 {
+                        return Err("expiry wrote into KTIMER after KeCancelTimer returned");
+                    }
+                }
+            }
+        }
+        Ok(ROUNDS)
     }
 }
 #[cfg(feature = "selftest")]

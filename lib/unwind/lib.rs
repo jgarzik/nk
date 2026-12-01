@@ -15,6 +15,7 @@
 //! <https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling>.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 pub mod arm64;
 pub mod dispatch;

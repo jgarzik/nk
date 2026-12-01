@@ -517,3 +517,74 @@ pub fn sync_icache(_start: *const u8, _len: usize) {}
 /// device that reads or writes it behind the processor's back. A
 /// device's access on this architecture goes through the caches.
 pub fn sync_dcache(_start: *const u8, _len: usize) {}
+
+/// Read the current stack pointer for diagnostic stack scans.
+pub fn stack_pointer() -> usize {
+    let rsp: usize;
+    // SAFETY: reading RSP has no side effects.
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags));
+    }
+    rsp
+}
+
+/// Read a 16-bit value from an I/O port (used by ACPI PM1a/PM1b read-modify-write).
+///
+/// # Safety
+/// `port` is a valid firmware-described ACPI PM1 control port.
+pub unsafe fn io_in16(port: u16) -> u16 {
+    let value: u16;
+    // SAFETY: per caller contract.
+    unsafe {
+        core::arch::asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack));
+    }
+    value
+}
+
+/// Write a 16-bit value to an I/O port (used by ACPI PM1a/PM1b S5 fallback).
+///
+/// # Safety
+/// `port` is a valid firmware-described ACPI PM1 control port.
+pub unsafe fn io_out16(port: u16, value: u16) {
+    // SAFETY: per caller contract.
+    unsafe {
+        core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack));
+    }
+}
+
+/// Query real CPU identification `(Identifier, VendorIdentifier, ~MHz)` from
+/// CPUID leaves 0 and 1 and the calibrated TSC frequency.
+pub fn cpu_description() -> (alloc::string::String, alloc::string::String, u32) {
+    let l0 = core::arch::x86_64::__cpuid_count(0, 0);
+    let mut vendor_bytes = [0u8; 12];
+    vendor_bytes[0..4].copy_from_slice(&l0.ebx.to_le_bytes());
+    vendor_bytes[4..8].copy_from_slice(&l0.edx.to_le_bytes());
+    vendor_bytes[8..12].copy_from_slice(&l0.ecx.to_le_bytes());
+    let vendor = core::str::from_utf8(&vendor_bytes)
+        .unwrap_or("GenuineIntel")
+        .trim_end_matches('\0');
+    let l1 = core::arch::x86_64::__cpuid_count(1, 0);
+    let stepping = l1.eax & 0xF;
+    let base_model = (l1.eax >> 4) & 0xF;
+    let base_family = (l1.eax >> 8) & 0xF;
+    let ext_model = (l1.eax >> 16) & 0xF;
+    let ext_family = (l1.eax >> 20) & 0xFF;
+    let family = if base_family == 0xF {
+        base_family + ext_family
+    } else {
+        base_family
+    };
+    let model = if base_family == 0x6 || base_family == 0xF {
+        (ext_model << 4) | base_model
+    } else {
+        base_model
+    };
+    let arch_prefix = if vendor == "AuthenticAMD" {
+        "AMD64"
+    } else {
+        "Intel64"
+    };
+    let ident = alloc::format!("{arch_prefix} Family {family} Model {model} Stepping {stepping}");
+    let mhz = (crate::ke::time::frequency() / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
+    (ident, alloc::string::String::from(vendor), mhz)
+}

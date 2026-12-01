@@ -29,6 +29,7 @@ pub static GROUP: Group = Group {
         "ob.security",
         "ob.security-store",
         "ob.security-store-smp",
+        "ob.file-ext",
     ],
     run,
     manual: false,
@@ -130,6 +131,225 @@ fn run(r: &mut Report, _: &BootInfo) {
         "descriptors logged on several processors:",
         crate::ob::security::store_smp_test(),
     );
+    r.check("ob.file-ext", file_ext_test);
+}
+
+/// Regression test for ARCH-1, OB-3, and IO-1:
+/// 1. Per-file-object context (`FsRtlInsertPerFileObjectContext`) and
+///    `IoGetTransactionParameterBlock` remain intact during `IRP_MJ_CLOSE`
+///    and can be removed by the driver in its close handler (OB-3).
+/// 2. `DeviceObjectHint` routes `IRP_MJ_CREATE` directly to the hinted lower
+///    device, bypassing an attached upper filter (IO-1), and rejects a device
+///    not on the target stack with `STATUS_INVALID_DEVICE_OBJECT_PARAMETER`.
+fn file_ext_test() -> Result<(), &'static str> {
+    use crate::fsrtl::context::{FsRtlInsertPerFileObjectContext, FsRtlRemovePerFileObjectContext};
+    use crate::io::{device, file, irp};
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use nk_ntabi::fsrtl::FSRTL_PER_FILEOBJECT_CONTEXT;
+    use nk_ntabi::io::{
+        DEVICE_OBJECT, DO_DEVICE_INITIALIZING, DRIVER_OBJECT, IRP, IRP_MJ_CLEANUP, IRP_MJ_CLOSE,
+        IRP_MJ_CREATE, UNICODE_STRING,
+    };
+    use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_DEVICE_OBJECT_PARAMETER, STATUS_SUCCESS};
+
+    static LOWER_CREATES: AtomicU32 = AtomicU32::new(0);
+    static UPPER_CREATES: AtomicU32 = AtomicU32::new(0);
+    static CLOSE_SAW_CTX: AtomicBool = AtomicBool::new(false);
+    static CLOSE_SAW_TXN: AtomicBool = AtomicBool::new(false);
+    static CTX_OWNER: u8 = 0;
+    const FAKE_TXN: usize = 0xDEAD_BEE0;
+
+    static MUT_CTX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    /// # Safety
+    /// Called as a driver dispatch routine with live `DEVICE_OBJECT` and `IRP`.
+    unsafe extern "C" fn lower_dispatch(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS {
+        // SAFETY: live IRP passed by NK's I/O manager.
+        unsafe {
+            let loc = (*req).CurrentStackLocation;
+            let major = (*loc).MajorFunction;
+            let fo = (*loc).FileObject;
+            if major == IRP_MJ_CREATE {
+                LOWER_CREATES.fetch_add(1, Ordering::AcqRel);
+                let ctx = core::ptr::with_exposed_provenance_mut::<FSRTL_PER_FILEOBJECT_CONTEXT>(
+                    MUT_CTX.load(Ordering::Acquire),
+                );
+                if !ctx.is_null() {
+                    let _ = FsRtlInsertPerFileObjectContext(fo, ctx);
+                }
+            } else if major == IRP_MJ_CLOSE {
+                let owner = (&raw const CTX_OWNER).cast::<c_void>().cast_mut();
+                let removed = FsRtlRemovePerFileObjectContext(fo, owner, core::ptr::null_mut());
+                if !removed.is_null() {
+                    CLOSE_SAW_CTX.store(true, Ordering::Release);
+                }
+                if file::txn_parameter_block(fo).addr() == FAKE_TXN {
+                    CLOSE_SAW_TXN.store(true, Ordering::Release);
+                }
+            }
+            (*req).IoStatus.Status = STATUS_SUCCESS;
+            (*req).IoStatus.Information = 0;
+            irp::IofCompleteRequest(req, 0);
+        }
+        STATUS_SUCCESS
+    }
+
+    /// # Safety
+    /// Called as a driver dispatch routine with live `DEVICE_OBJECT` and `IRP`.
+    unsafe extern "C" fn upper_dispatch(dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS {
+        // SAFETY: live IRP and filter device passed by NK's I/O manager.
+        unsafe {
+            let loc = (*req).CurrentStackLocation;
+            if (*loc).MajorFunction == IRP_MJ_CREATE {
+                UPPER_CREATES.fetch_add(1, Ordering::AcqRel);
+            }
+            let lower = (*dev).DeviceExtension.cast::<*mut DEVICE_OBJECT>().read();
+            (*req).CurrentStackLocation = (*req).CurrentStackLocation.add(1);
+            (*req).CurrentLocation += 1;
+            irp::IofCallDriver(lower, req)
+        }
+    }
+
+    LOWER_CREATES.store(0, Ordering::Relaxed);
+    UPPER_CREATES.store(0, Ordering::Relaxed);
+    CLOSE_SAW_CTX.store(false, Ordering::Relaxed);
+    CLOSE_SAW_TXN.store(false, Ordering::Relaxed);
+
+    let lower_drv = object::create(&object::DRIVER_TYPE, size_of::<DRIVER_OBJECT>())
+        .ok_or("no memory for lower driver")?
+        .cast::<DRIVER_OBJECT>();
+    let upper_drv = object::create(&object::DRIVER_TYPE, size_of::<DRIVER_OBJECT>())
+        .ok_or("no memory for upper driver")?
+        .cast::<DRIVER_OBJECT>();
+    let mut ctx_storage = FSRTL_PER_FILEOBJECT_CONTEXT {
+        Links: nk_ntabi::ke::LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        },
+        OwnerId: (&raw const CTX_OWNER).cast::<c_void>().cast_mut(),
+        InstanceId: core::ptr::null_mut(),
+    };
+    MUT_CTX.store((&raw mut ctx_storage).addr(), Ordering::Release);
+
+    let mut lower_dev = core::ptr::null_mut();
+    let mut upper_dev = core::ptr::null_mut();
+    let mut stray_dev = core::ptr::null_mut();
+    let name_u16: alloc::vec::Vec<u16> = "\\Device\\NkFileExtTest".encode_utf16().collect();
+    let mut name_us = UNICODE_STRING {
+        Length: (name_u16.len() * 2) as u16,
+        MaximumLength: (name_u16.len() * 2) as u16,
+        Buffer: name_u16.as_ptr().cast_mut(),
+    };
+
+    // SAFETY: local driver objects and device pointers live for the entire test.
+    let res = unsafe {
+        (*lower_drv).MajorFunction[IRP_MJ_CREATE as usize] = Some(lower_dispatch);
+        (*lower_drv).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(lower_dispatch);
+        (*lower_drv).MajorFunction[IRP_MJ_CLOSE as usize] = Some(lower_dispatch);
+        (*upper_drv).MajorFunction[IRP_MJ_CREATE as usize] = Some(upper_dispatch);
+        (*upper_drv).MajorFunction[IRP_MJ_CLEANUP as usize] = Some(upper_dispatch);
+        (*upper_drv).MajorFunction[IRP_MJ_CLOSE as usize] = Some(upper_dispatch);
+
+        if device::IoCreateDevice(
+            lower_drv,
+            0,
+            &raw mut name_us,
+            0x22,
+            0,
+            0,
+            &raw mut lower_dev,
+        ) != STATUS_SUCCESS
+        {
+            return Err("IoCreateDevice(lower) failed");
+        }
+        (*lower_dev).Flags &= !DO_DEVICE_INITIALIZING;
+
+        if device::IoCreateDevice(
+            upper_drv,
+            size_of::<*mut DEVICE_OBJECT>() as u32,
+            core::ptr::null_mut(),
+            0x22,
+            0,
+            0,
+            &raw mut upper_dev,
+        ) != STATUS_SUCCESS
+        {
+            device::IoDeleteDevice(lower_dev);
+            return Err("IoCreateDevice(upper) failed");
+        }
+        let attached = device::IoAttachDeviceToDeviceStack(upper_dev, lower_dev);
+        (*upper_dev)
+            .DeviceExtension
+            .cast::<*mut DEVICE_OBJECT>()
+            .write(attached);
+        (*upper_dev).Flags &= !DO_DEVICE_INITIALIZING;
+
+        if device::IoCreateDevice(
+            lower_drv,
+            0,
+            core::ptr::null_mut(),
+            0x22,
+            0,
+            0,
+            &raw mut stray_dev,
+        ) != STATUS_SUCCESS
+        {
+            device::IoDetachDevice(lower_dev);
+            device::IoDeleteDevice(upper_dev);
+            device::IoDeleteDevice(lower_dev);
+            return Err("IoCreateDevice(stray) failed");
+        }
+        (*stray_dev).Flags &= !DO_DEVICE_INITIALIZING;
+
+        let req = file::OpenRequest::new("\\Device\\NkFileExtTest");
+        // 1. Invalid off-stack DeviceObjectHint must be rejected.
+        let bad_extra = file::Extra {
+            device_object_hint: stray_dev.addr(),
+            ..Default::default()
+        };
+        let bad = file::open_as(&req, &name_u16, &bad_extra);
+
+        // 2. Valid lower-device hint bypasses upper filter AND preserves
+        //    per-file context + txn block through IRP_MJ_CLOSE.
+        let good_extra = file::Extra {
+            device_object_hint: lower_dev.addr(),
+            txn_parameters: FAKE_TXN,
+            ..Default::default()
+        };
+        let good = file::open_as(&req, &name_u16, &good_extra);
+        if let Ok((h, _)) = good {
+            let _ = file::close(h);
+        }
+
+        device::IoDetachDevice(lower_dev);
+        device::IoDeleteDevice(upper_dev);
+        device::IoDeleteDevice(stray_dev);
+        device::IoDeleteDevice(lower_dev);
+
+        if bad != Err(STATUS_INVALID_DEVICE_OBJECT_PARAMETER) {
+            Err("off-stack DeviceObjectHint was not rejected")
+        } else if good.is_err() {
+            Err("hinted create on lower device failed")
+        } else if UPPER_CREATES.load(Ordering::Acquire) != 0 {
+            Err("DeviceObjectHint did not bypass upper filter")
+        } else if LOWER_CREATES.load(Ordering::Acquire) != 1 {
+            Err("DeviceObjectHint did not reach lower device")
+        } else if !CLOSE_SAW_CTX.load(Ordering::Acquire) {
+            Err("per-file context was missing during IRP_MJ_CLOSE (OB-3)")
+        } else if !CLOSE_SAW_TXN.load(Ordering::Acquire) {
+            Err("txn parameter block was missing during IRP_MJ_CLOSE (OB-3)")
+        } else {
+            Ok(())
+        }
+    };
+    MUT_CTX.store(0, Ordering::Release);
+    // SAFETY: local driver objects created above with no remaining devices.
+    unsafe {
+        object::dereference(upper_drv.cast());
+        object::dereference(lower_drv.cast());
+    }
+    res
 }
 
 /// This file's test groups, in the order they run.

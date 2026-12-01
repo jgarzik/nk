@@ -291,6 +291,10 @@ fn clone_iocp(inner: &JobInner) -> Option<(ObRef, usize)> {
 /// removes `EPROCESS`) before freeing the object, every raw pointer in
 /// `inner.members` is guaranteed un-freed while `inner` is held.
 fn snapshot_live_members(inner: &JobInner) -> Vec<ObRef> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded job member snapshot used on non-failing teardown path"
+    )]
     let mut out = Vec::with_capacity(inner.members.len());
     for &proc_addr in &inner.members {
         let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(proc_addr);
@@ -432,9 +436,21 @@ pub unsafe extern "C" fn NtCreateJobObject(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (root, name, attrs) = match oa {
-        Some(o) => (o.root, o.name.unwrap_or_default(), o.attributes),
-        None => (core::ptr::null_mut(), Vec::new(), 0),
+    let (root, name, attrs, sd_ptr) = match oa {
+        Some(o) => (
+            o.root,
+            o.name.unwrap_or_default(),
+            o.attributes,
+            o.security_descriptor,
+        ),
+        None => (core::ptr::null_mut(), Vec::new(), 0, core::ptr::null_mut()),
+    };
+    // SAFETY: `sd_ptr` satisfies `mode`; `JOB_TYPE.generic_mapping()` is static.
+    let sd = match unsafe {
+        crate::se::assign_created_sd(sd_ptr, false, object::JOB_TYPE.generic_mapping(), mode)
+    } {
+        Ok(sd) => sd,
+        Err(st) => return st,
     };
     let start = match ob::resolve_namespace_root(root, name.is_empty(), mode) {
         Ok(s) => s,
@@ -448,6 +464,14 @@ pub unsafe extern "C" fn NtCreateJobObject(
     let Some(body) = body else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
+    if let Some(ref sd_bytes) = sd
+        // SAFETY: `body` is a fresh `JOB_TYPE` object.
+        && !unsafe { ob::security::set(body, sd_bytes) }
+    {
+        // SAFETY: release creation reference on failure.
+        unsafe { object::dereference(body) };
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     let job = body.cast::<Job>();
     // SAFETY: current process is live.
     let creator_sid =
@@ -739,7 +763,10 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
             }
             let max_fit = ((length as usize) - 8) / size_of::<usize>();
             let fit = count.min(max_fit);
-            let mut out = Vec::with_capacity(8 + fit * size_of::<usize>());
+            let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(8 + fit * size_of::<usize>())
+            else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
             out.extend_from_slice(&(count as u32).to_le_bytes());
             out.extend_from_slice(&(fit as u32).to_le_bytes());
             for &pid in inner.member_pids.iter().take(fit) {

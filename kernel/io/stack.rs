@@ -121,7 +121,23 @@ pub unsafe fn send_synchronous_from(
             held.into_raw();
             return (returned, 0);
         }
-        ke::wait::wait(Some((&raw mut waiting.done).cast()), None);
+        // Wait for completion without prematurely failing slow devices (matching
+        // Windows PnP semantics). For `IRP_MN_START_DEVICE`, log a diagnostic
+        // heartbeat every 30 seconds while continuing to wait so hangs remain
+        // visible without leaking the IRP or failing slow hardware/TCG boots.
+        if major == IRP_MJ_PNP && minor == nk_ntabi::pnp::IRP_MN_START_DEVICE {
+            let mut waited_secs = 0u64;
+            while ke::wait::wait(Some((&raw mut waiting.done).cast()), Some(-300_000_000))
+                == STATUS_TIMEOUT as u32
+            {
+                waited_secs += 30;
+                kprintln!(
+                    "pnp: START_DEVICE still waiting after {waited_secs}s for device {device:p} (top={top:p})"
+                );
+            }
+        } else {
+            let _ = ke::wait::wait(Some((&raw mut waiting.done).cast()), None);
+        }
         irp::free(request);
         let result = (&raw const waiting.status_block).read();
         (result.Status, result.Information)

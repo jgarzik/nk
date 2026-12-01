@@ -63,6 +63,46 @@ pub struct UserProcessState {
     pub mitigation_policies: [AtomicU64; MAX_MITIGATION_POLICIES],
 }
 
+impl UserProcessState {
+    /// Minimal `UserProcessState` for selftest processes created via
+    /// `process::create_minimal` (dropped automatically in `process::deleted`).
+    #[cfg(feature = "selftest")]
+    pub fn minimal_for_test() -> Box<Self> {
+        Box::new(Self {
+            sysdll: MappedSysDll {
+                ntdll_base: 0,
+                ntdll_size: 0,
+                ldr_initialize_thunk: 0,
+                ki_user_apc_dispatcher: 0,
+                ki_user_exception_dispatcher: 0,
+                ki_user_callback_dispatcher: 0,
+                rtl_user_thread_start: 0,
+                ansi_cp_va: 0,
+                oem_cp_va: 0,
+                unicode_case_va: 0,
+                apiset_va: 0,
+            },
+            peb_va: 0,
+            image_base: 0,
+            entry_va: 0,
+            // SAFETY: POD `#[repr(C)]` struct.
+            image_info: unsafe { core::mem::zeroed() },
+            image_path: Vec::new(),
+            cmd_line: Vec::new(),
+            active_threads: AtomicU32::new(0),
+            terminated: AtomicBool::new(false),
+            cookie: crate::ex::entropy::random_u32() | 1,
+            default_hard_error_mode: AtomicU32::new(0),
+            priority_class: AtomicU16::new(2u16 << 8),
+            break_on_termination: AtomicU32::new(0),
+            execute_flags: AtomicU32::new(0x0A),
+            console_host_process: AtomicU64::new(0),
+            raise_on_invalid_handle_close: AtomicU32::new(0),
+            mitigation_policies: [const { AtomicU64::new(0) }; MAX_MITIGATION_POLICIES],
+        })
+    }
+}
+
 fn wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
 }
@@ -443,7 +483,7 @@ pub unsafe fn create_process_with_params(
     }?;
 
     // Record `EPROCESS` user fields and `UserProcessState`.
-    let cookie = ((arch::counter() ^ 0x55AA_33CC_7788_9911) as u32) | 1;
+    let cookie = crate::ex::entropy::random_u32() | 1;
     let cmd_w: Vec<u16> = match caller_params.filter(|p| !p.command_line.is_empty()) {
         Some(p) => {
             let len = p
@@ -838,13 +878,15 @@ pub unsafe fn create_thread(
 }
 
 /// Terminate all live threads belonging to `proc_ptr` OTHER than the calling
-/// thread and wait for them to exit.
+/// thread and wait for them to exit. Returns `true` if every sibling thread
+/// exited within the wait timeout, or `false` if any sibling is still running
+/// (e.g. blocked inside a kernel driver).
 ///
 /// # Safety
 /// `proc_ptr` is a live non-System `EPROCESS`.
-pub unsafe fn terminate_other_threads(proc_ptr: *mut u8, exit_status: NTSTATUS) {
+pub unsafe fn terminate_other_threads(proc_ptr: *mut u8, exit_status: NTSTATUS) -> bool {
     if proc_ptr.is_null() || proc_ptr == super::process::system() {
-        return;
+        return true;
     }
     // SAFETY: per the contract.
     let pid = unsafe {
@@ -864,15 +906,20 @@ pub unsafe fn terminate_other_threads(proc_ptr: *mut u8, exit_status: NTSTATUS) 
     }
     // Wait for each sibling thread to finish exiting (bounded safety timeout).
     let timeout: i64 = -50_000_000; // 5 seconds relative
+    let mut all_exited = true;
     for th_ref in &threads {
         let th = th_ref.body().cast::<thread::Thread>();
         if th != me {
             // SAFETY: `th_ref` keeps `th` alive and `th` is a dispatcher object.
-            unsafe {
-                crate::ke::wait::KeWaitForSingleObject(th.cast(), 0, 0, 0, &raw const timeout);
+            let st = unsafe {
+                crate::ke::wait::KeWaitForSingleObject(th.cast(), 0, 0, 0, &raw const timeout)
+            };
+            if st != STATUS_SUCCESS {
+                all_exited = false;
             }
         }
     }
+    all_exited
 }
 
 /// Mark `proc_ptr` terminated with `exit_status`, terminate all other threads
@@ -905,11 +952,33 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
     if !first_to_terminate {
         return;
     }
-    // Terminate sibling threads before closing the process handle table.
+    // Terminate sibling threads before closing handles and tearing down user
+    // virtual mappings (`MmCleanProcessAddressSpace`, `M-04`). If any sibling
+    // did not exit within the wait timeout (still executing in the kernel),
+    // defer address-space teardown to `AddressSpace::drop` at final process
+    // deletion so live sibling mappings and page tables are never freed under it.
     // SAFETY: per the contract.
     unsafe {
-        terminate_other_threads(proc_ptr, exit_status);
+        let all_exited = terminate_other_threads(proc_ptr, exit_status);
         crate::ob::handle::close_all_handles(proc_ptr);
+        super::win32::on_process_exit(proc_ptr);
+        if let Some(space) = super::process::address_space(proc_ptr) {
+            if all_exited {
+                space.clean_user_mappings();
+            } else {
+                space.mark_terminating();
+            }
+        }
+        // Release `EPROCESS.SectionObject` at exit time so the executable image
+        // file is unpinned immediately even while a parent still holds a handle
+        // to the terminated process (`M-04`).
+        let sec_slot = proc_ptr
+            .add(proc_layout::SECTION_OBJECT)
+            .cast::<core::sync::atomic::AtomicPtr<u8>>();
+        let sec = (*sec_slot).swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !sec.is_null() {
+            object::dereference(sec);
+        }
         let pid = proc_ptr
             .add(proc_layout::UNIQUE_PROCESS_ID)
             .cast::<u64>()

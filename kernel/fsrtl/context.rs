@@ -6,7 +6,6 @@
 use super::{lock_contexts, unlock_contexts};
 use crate::ex::pushlock;
 use crate::ke::mutex;
-use crate::ke::{Rank, SpinLock};
 use crate::mm::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -354,23 +353,11 @@ pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_
     }
 }
 
-/// Side table of `(file_object_addr, context_addr)` for
-/// `FsRtl{Insert,Lookup,Remove}PerFileObjectContext`, avoiding mutation of
-/// `FILE_OBJECT.FileObjectExtension`.
-static FILEOBJECT_CONTEXTS: SpinLock<Vec<(usize, usize)>> =
-    SpinLock::new(Rank::FsContexts, Vec::new());
-
-/// Drop any leftover per-file-object context table entries when `file_object`
-/// is deleted (after `IRP_MJ_CLOSE`), preventing stale address collisions if a
-/// future `FILE_OBJECT` reuses the same pool address. (`FSRTL_PER_FILEOBJECT_CONTEXT`
-/// has no `FreeCallback` in the Windows DDI; drivers free their context on
-/// `IRP_MJ_CLOSE`.)
-pub fn file_object_deleted(file_addr: usize) {
-    let mut table = FILEOBJECT_CONTEXTS.lock();
-    table.retain(|&(f, _)| f != file_addr);
-}
-
 /// [`FsRtlInsertPerFileObjectContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinsertperfileobjectcontext).
+///
+/// Stored directly in `FILE_OBJECT`'s `own_front` [`NkFileExt`] (ARCH-1, OB-3)
+/// so contexts remain accessible through `IRP_MJ_CLOSE` and die with the file
+/// object block.
 ///
 /// # Safety
 /// `file_object` is a live `FILE_OBJECT`; `ctx` is a caller-allocated
@@ -382,11 +369,19 @@ pub unsafe extern "C" fn FsRtlInsertPerFileObjectContext(
     if file_object.is_null() || ctx.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut table = FILEOBJECT_CONTEXTS.lock();
-    if table.try_reserve(1).is_err() {
+    let Some(ext) = crate::io::file::ext(file_object) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let mut list = ext.contexts.lock();
+    let addr = ctx.addr();
+    // Deduplicate identical context pointers (ARCH-1).
+    if list.contains(&addr) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if list.try_reserve(1).is_err() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    table.push((file_object.addr(), ctx.addr()));
+    list.push(addr);
     STATUS_SUCCESS
 }
 
@@ -399,15 +394,11 @@ pub unsafe extern "C" fn FsRtlLookupPerFileObjectContext(
     owner_id: *mut c_void,
     instance_id: *mut c_void,
 ) -> *mut FSRTL_PER_FILEOBJECT_CONTEXT {
-    if file_object.is_null() {
+    let Some(ext) = crate::io::file::ext(file_object) else {
         return core::ptr::null_mut();
-    }
-    let fo = file_object.addr();
-    let table = FILEOBJECT_CONTEXTS.lock();
-    for &(entry_fo, ctx_addr) in table.iter() {
-        if entry_fo != fo {
-            continue;
-        }
+    };
+    let list = ext.contexts.lock();
+    for &ctx_addr in list.iter() {
         let ctx = core::ptr::with_exposed_provenance_mut::<FSRTL_PER_FILEOBJECT_CONTEXT>(ctx_addr);
         // SAFETY: inserted contexts stay valid until removed.
         if unsafe { matches((*ctx).OwnerId, (*ctx).InstanceId, owner_id, instance_id) } {
@@ -426,20 +417,15 @@ pub unsafe extern "C" fn FsRtlRemovePerFileObjectContext(
     owner_id: *mut c_void,
     instance_id: *mut c_void,
 ) -> *mut FSRTL_PER_FILEOBJECT_CONTEXT {
-    if file_object.is_null() {
+    let Some(ext) = crate::io::file::ext(file_object) else {
         return core::ptr::null_mut();
-    }
-    let fo = file_object.addr();
-    let mut table = FILEOBJECT_CONTEXTS.lock();
-    for i in 0..table.len() {
-        let (entry_fo, ctx_addr) = table[i];
-        if entry_fo != fo {
-            continue;
-        }
-        let ctx = core::ptr::with_exposed_provenance_mut::<FSRTL_PER_FILEOBJECT_CONTEXT>(ctx_addr);
+    };
+    let mut list = ext.contexts.lock();
+    for i in 0..list.len() {
+        let ctx = core::ptr::with_exposed_provenance_mut::<FSRTL_PER_FILEOBJECT_CONTEXT>(list[i]);
         // SAFETY: inserted contexts stay valid until removed.
         if unsafe { matches((*ctx).OwnerId, (*ctx).InstanceId, owner_id, instance_id) } {
-            table.swap_remove(i);
+            list.swap_remove(i);
             return ctx;
         }
     }

@@ -28,15 +28,15 @@ IRQL is the hardware interrupt controller's priority mask and nothing else — N
 
 ## Lock Hierarchy (Rank Bands)
 
-`ke::SpinLock<T>` is a fair ticket lock that raises IRQL to its rank's level and checks strict ascending rank against the per-CPU held-lock bitmap (`ke::percpu::PerCpu`, updated with interrupts masked so an ISR never sees a torn bitmap). **Two locks of the same rank never nest.**
+`ke::SpinLock<T>` is a fair ticket lock that raises IRQL to its rank's level and checks strict ascending rank against the per-CPU held-lock stack (`nk_ke::Held` in `arch::percpu()`, a fixed 8-entry stack updated with interrupts masked so an ISR never sees a torn stack). **Two locks of the same rank never nest.**
 
 ```mermaid
 flowchart TB
-    P["Passive Locks (PASSIVE_LEVEL / APC_LEVEL; debug rank-checked PushLocks)<br/>Mutexes: pnp::ENGINE -> ldr::LOADER · ps::silo::MONITORS · cc::BCB_MUTEX<br/>Ranked PushLocks: CmMounts(1) -> CmHive(2) -> Sessions(3) -> AddressSpaceSwap(4)<br/>-> AddressSpace(5) -> SessionViews(6) -> Pagefiles(7); hal::variables::FIRMWARE"]
+    P["Passive Locks (PASSIVE_LEVEL / APC_LEVEL; rank-checked PushLocks)<br/>Mutexes: pnp::ENGINE -> ldr::LOADER · ps::silo::MONITORS · cc::BCB_MUTEX<br/>Ranked PushLocks: CmMounts(1) -> CmHive(2) -> Sessions(3) -> AddressSpaceSwap(4)<br/>-> AddressSpace(5) -> SessionViews(6) -> Pagefiles(7); hal::variables::FIRMWARE"]
     OBJ["Dispatcher ObjectLock (DISPATCH_LEVEL, unranked bit 7 of Header.Type)<br/>Event · Semaphore · Timer · Mutant · KQUEUE · Thread<br/>(Exception: QueueAttach at Band 1 precedes KQUEUE's ObjectLock)"]
-    B1["Band 1 (Ranks 10–49, DISPATCH_LEVEL)<br/>Distinct per-subsystem tables: Drivers(10) · Shutdown(11) · FileSystems(12) · AsyncIrps(13)<br/>QueueAttach(14) · IoDeviceHints(15) · IoTxnParameters(16) · PnP(17–22)<br/>ObTypes/Props(23–24) · FsRtl(25–29) · KTM(30–32) · StackExpand(33) · Vpb..ProcessJobLink(34–49)"]
-    B2["Band 2 (Ranks 100–120, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool (100) -> CcMaster (101) -> CcVacbs (102) -> CcDirty (103) -> Mm Map (110) -> PFN / Frames (120)"]
-    B3["Band 3 (Ranks 200–235, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>IPI (200) -> WorkQueue (210) -> InterruptConnect (212) -> PushLock (215) -> Apc (216)<br/>-> Uuid/Routing/Callbacks (217–219) -> Ready (220) -> TimerTable (230) -> SD/Silo/Impersonation (232–234) -> ObjectHeader (235)"]
+    B1["Band 1 (Ranks 10–49, DISPATCH_LEVEL)<br/>Distinct per-subsystem tables: Drivers(10) · Shutdown(11) · FileSystems(12) · ThreadIrps(13)<br/>QueueAttach(14) · FileIrps(15) · PnP(17–22) · ObTypes/Props(23–24) · FsRtl(25–29)<br/>KTM(30–32) · StackExpand(33) · Vpb..Mappings(46)..ProcessJobLink(49)"]
+    B2["Band 2 (Ranks 100–120, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool (100) -> CcMaster (101) -> CcVacbs (102) -> CcDirty (103) -> AddressSpace (110) -> PFN / Frames (120)"]
+    B3["Band 3 (Ranks 200–235, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>IPI (200) -> WorkQueue (210) -> Entropy (211) -> InterruptConnect (212) -> PushLock (215) -> Apc (216)<br/>-> Uuid/Routing/Callbacks (217–219) -> Ready (220) -> TimerTable (230) -> SD/Silo/Impersonation (232–234) -> ObjectHeader (235)"]
     B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig (238) -> DpcQueue (240) -> BugCheckCallbacks (242) -> Modules (245) -> Console (250)"]
 
     P --> OBJ --> B1 --> B2 --> B3 --> B4
@@ -44,16 +44,16 @@ flowchart TB
 
 ### Critical Cross-Subsystem Ordering Invariants
 
-1. **Passive locks before spin locks:** Sleeping locks (`PushLock`, `KMUTANT`, guarded mutex) are never acquired while holding any `SpinLock` or above `APC_LEVEL`. Under debug and selftest builds, ranked `PushLock`s enforce strict ascending `PassiveRank` order via per-thread `Thread::held_passive_ranks`.
+1. **Passive locks before spin locks:** Sleeping locks (`PushLock`, `KMUTANT`, guarded mutex) are never acquired while holding any `SpinLock` or above `APC_LEVEL`. Ranked `PushLock`s enforce strict ascending `PassiveRank` order via per-thread `Thread::held_passive_ranks` (active in release builds too because `[profile.release]` enables `debug-assertions = true`).
    - `pnp::engine::ENGINE` may acquire `ldr::LOADER` (loading a driver for a device), never the reverse.
-   - `AddressSpace::swap_lock` (`PassiveRank::AddressSpaceSwap`) serializes multi-phase swap-outs around `AddressSpace::lock` (`PassiveRank::AddressSpace`) and `mm::pagefile::PAGEFILES` (`PassiveRank::Pagefiles`); `AddressSpace::lock` is taken before `PFN` (`Band 2`) and never held across `PagefileBacking::frames` or `PAGEFILES`.
-   - `Session::views` / `SYSTEM_VIEWS` (`PassiveRank::SessionViews`) may take `PagefileBacking::frames`, never `ps::session::SESSIONS` (`PassiveRank::Sessions`).
+   - `AddressSpace::swap_lock` (`PassiveRank::AddressSpaceSwap`) serializes multi-phase swap-outs around `AddressSpace::lock` (`PassiveRank::AddressSpace`) and `mm::pagefile::PAGEFILES` (`PassiveRank::Pagefiles`); `AddressSpace::lock` is taken before `PFN` (`Band 2`) and never held across `PAGEFILES`.
+   - `Session::views` / `SYSTEM_VIEWS` (`PassiveRank::SessionViews`) may take `PFN` (`Band 2`), never `ps::session::SESSIONS` (`PassiveRank::Sessions`).
    - Because delete procedures may take passive locks or call driver/Win32k/RM callbacks, `ObjectType::deletes_at_passive()` is safe-by-default: any type with a `DeleteProcedure` defers final deletion to a `PASSIVE_LEVEL` worker whenever the last reference drops above `PASSIVE_LEVEL`, except the small built-in whitelist of strictly `DISPATCH_LEVEL`-safe destructors (`THREAD_TYPE`, `DEVICE_TYPE`, `TOKEN_TYPE`, `IO_COMPLETION_TYPE`, `WAIT_COMPLETION_PACKET_TYPE`, `CALLBACK_TYPE`).
 2. **Memory & Cache core (`Band 2`):**
-   - `Band 1` tables (`10..=49`) hold heap-allocated `Vec`/`BTreeMap`s, so they may allocate from `Pool` (100) while held — therefore `Pool` ranks *below* all subsystem tables.
-   - `Pool` (100) and `Mm Map` (110) each take `PFN/Frames` (120), never each other.
-   - `CcMaster` (101) -> `CcVacbs` (102) -> `CcDirty` (103) -> `Map` (110) -> `PFN` (120). Cache manager BCB guarded mutexes sit at `APC_LEVEL` *inside* a filesystem's own `ERESOURCE`s so filesystem lock order is never inverted.
-   - `ObjectHeader` (235) sits above `Pool` so security-descriptor replacement frees the old block *after* releasing it.
+   - `Band 1` tables (`10..=49`) hold heap-allocated `Vec`/`BTreeMap`s, so they may allocate from `Pool` (100) while held — therefore `Pool` ranks *inner to* (numerically above) all Band 1 subsystem tables.
+   - `Pool` (100) and `AddressSpace` (`mm::map::NEXT_VA`, 110) each take `PFN/Frames` (120), never each other; `mm::map`'s `LIVE`/`RESERVED` tables sit in Band 1 at `Mappings` (46).
+   - `CcMaster` (101) -> `CcVacbs` (102) -> `CcDirty` (103) -> `AddressSpace` (110) -> `PFN` (120). Cache manager BCB guarded mutexes sit at `APC_LEVEL` *inside* a filesystem's own `ERESOURCE`s so filesystem lock order is never inverted.
+   - `ObjectHeader` (235) sits inner to (numerically above) `Pool` so security-descriptor replacement frees the old block *after* releasing it.
 3. **Never call drivers, complete IRPs, or wake waiters under a spin lock:**
    - Every subsystem (`fsrtl::oplock`, `fsrtl::notify`, `fsrtl::lock`, `tm`, `io::irp`, `pnp::notify`, `ke::object`) collects IRPs to complete, callbacks to invoke, objects to dereference, and threads to ready (`Woken`) into locals, drops the spin lock, and only then invokes `IofCompleteRequest`, `KeSetEvent`, `woken.ready()`, or `object::dereference`.
 4. **IPI & `HIGH_LEVEL` (`Band 3` / `Band 4`):**
@@ -84,7 +84,7 @@ The race between a thread going to sleep and concurrent wakers (object signal, t
 `KeInsertQueueApc` holds the target's APC lock, links the APC, sets `KernelApcPending`, and executes a `SeqCst` fence before inspecting the target's wait register, run state, CPU, and disable counts. Every mirror site on the target (`interrupts_wait`, `switched_in`, leaving a critical/guarded region) executes a `SeqCst` fence between publishing its state and checking `KernelApcPending`, guaranteeing no APC is ever stranded.
 
 ### Lock-Free Interrupt Chain Gate (`kernel/ke/kinterrupt.rs`)
-ISRs cannot run under a ranked lock. Each interrupt vector chain uses a single atomic gate word holding `(active_walkers, writer_bit)`. Walkers increment while `writer_bit == 0`; `IoConnectInterrupt`/`IoDisconnectInterrupt` (serialized by the connect lock at `DISPATCH_LEVEL`) raise to `HIGH_LEVEL` (preventing self-deadlock on the same vector), set `writer_bit`, spin until `active_walkers == 0`, mutate the chain, and clear the word.
+ISR vector-chain walking cannot take the `DISPATCH_LEVEL` `InterruptConnect` spin lock (only `Band 4` `HIGH_LEVEL` locks are legal from an ISR). Each interrupt vector chain uses a single atomic gate word holding `(active_walkers, writer_bit)`. Walkers increment while `writer_bit == 0`; `IoConnectInterrupt`/`IoDisconnectInterrupt` (serialized by the connect lock at `DISPATCH_LEVEL`) raise to `HIGH_LEVEL` (preventing self-deadlock on the same vector), set `writer_bit`, spin until `active_walkers == 0`, mutate the chain, and clear the word.
 
 ### Other Lock-Free Primitives
 - **Tokens (`se`):** Immutable after publication except `luid < 64` privilege bits updated via `AtomicU64` (`NtAdjustPrivilegesToken`).
@@ -99,7 +99,7 @@ x86-64 orders page-table writes and APIC ICR writes in hardware; arm64 inserts e
 
 Drivers use Windows' unranked lock primitives directly in driver memory (`KSPIN_LOCK`, queued spin locks, `EX_SPIN_LOCK`, `KINTERRUPT.ActualLock`, `IoAcquireCancelSpinLock`, `KDEVICE_QUEUE.Lock`, `EX_PUSH_LOCK`, `ERESOURCE`, fast/guarded mutexes).
 
-- NK touches driver lock words strictly via atomic raw-pointer operations and never holds any ranked NK spin lock while calling a driver callback or acquiring a driver's `KSPIN_LOCK` / `ERESOURCE` spinlock.
+- NK touches driver lock words strictly via atomic raw-pointer operations and never holds any ranked NK spin lock while calling a driver callback or acquiring a driver's `KSPIN_LOCK` / `ERESOURCE` spinlock (the sole documented exception is `KeIpiGenericCall`, which holds `Rank::Ipi` on the initiating CPU while broadcasting the driver's IPI worker across all CPUs at `IPI_LEVEL`).
 - Cancel routines (`IoCancelIrp`) enter holding `CANCEL_LOCK` at `DISPATCH_LEVEL` and release it via `IoReleaseCancelSpinLock` before taking any subsystem spin lock.
 - Waiter queues for driver `EX_PUSH_LOCK`s live in NK's ranked waiter-queue table (`Band 3`) rather than chained through the driver's lock word.
 - If a driver violates IRQL rules, NK honors the move (matching Windows retail behavior) and emits an `NK-VERIFY` line that fails test runs.

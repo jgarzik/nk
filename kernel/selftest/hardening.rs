@@ -65,6 +65,10 @@ fn run(r: &mut Report, _info: &BootInfo) {
             "ring3-security-boundary",
             x64::check_ring3_security_boundary,
         ),
+        (
+            "system-view-and-decommit",
+            x64::check_system_view_and_decommit,
+        ),
     ];
     for &(name, check) in checks {
         if let Err(why) = check() {
@@ -956,7 +960,7 @@ mod x64 {
                 return Err("NtCreateSection(i64::MAX) did not return STATUS_SECTION_TOO_BIG");
             }
 
-            // Finding 7: large sparse 4 GiB pagefile section + extend to 8 GiB succeeds in O(1)!
+            // Finding 7: large sparse 4 GiB SEC_RESERVE pagefile section + extend to 8 GiB succeeds in O(1)!
             // SAFETY: valid user slot.
             unsafe { max_sz_ptr.write(4i64 << 30) };
             let st_4g = as_user_mode(|| {
@@ -968,7 +972,7 @@ mod x64 {
                         core::ptr::null(),
                         max_sz_ptr,
                         PAGE_READWRITE,
-                        SEC_COMMIT,
+                        nk_ntabi::mm::SEC_RESERVE,
                         core::ptr::null_mut(),
                     )
                 }
@@ -3237,7 +3241,9 @@ nk_harden_ss_end:
         with_attached_proc(b"h-secb.exe", |proc| -> Result<(), &'static str> {
             let ubuf = alloc_user_buf(mm::PAGE_SIZE)?;
 
-            // 1. `NtDuplicateObject` must deny access escalation in UserMode.
+            // 1. `NtDuplicateObject` must deny access escalation in UserMode when
+            //    the caller's effective token is denied by the object's default SD
+            //    (`ARCH-4`: default SD grants SYSTEM full access, not Everyone).
             let ev_slot = ubuf.cast::<*mut c_void>();
             let st = as_user_mode(|| {
                 // SAFETY: `ev_slot` is writable mapped user memory.
@@ -3250,6 +3256,21 @@ nk_harden_ss_end:
             }
             // SAFETY: readable user memory.
             let ev_h = unsafe { ev_slot.read() };
+            let anon_tok = crate::se::token::create(nk_se::token::Token::anonymous())
+                .ok_or("failed to create anonymous token for duplicate escalation test")?;
+            let cur_thr = crate::ke::thread::current();
+            // SAFETY: `cur_thr` is current thread; `anon_tok` is live & referenced.
+            unsafe {
+                crate::se::impersonate::set(
+                    cur_thr,
+                    Some(crate::se::impersonate::Impersonation {
+                        token: anon_tok,
+                        level: nk_se::token::SECURITY_IMPERSONATION,
+                        effective_only: false,
+                        copy_on_open: false,
+                    }),
+                );
+            }
             let dup_slot = ubuf.wrapping_add(8).cast::<*mut c_void>();
             let st_esc = as_user_mode(|| {
                 // SAFETY: valid user pointer.
@@ -3265,6 +3286,11 @@ nk_harden_ss_end:
                     )
                 }
             });
+            // SAFETY: revert impersonation and release `anon_tok`.
+            unsafe {
+                crate::se::impersonate::set(cur_thr, None);
+                object::dereference(anon_tok);
+            }
             let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
             if st_esc != STATUS_ACCESS_DENIED {
                 return Err("NtDuplicateObject allowed UserMode access escalation");
@@ -3633,6 +3659,293 @@ nk_harden_ss_end:
             test_dup_sd("O:SYG:SYD:P(A;;0x001F0003;;;WD)", true)?;
             test_dup_sd("O:SYG:SYD:P(A;;0x00100000;;;WD)", false)?;
 
+            // 13. `SEC-4` / `SEC-6` / `SEC-10`: unprivileged RT priority & break-on-termination
+            //     denied, sticky mitigation & DEP flags enforced, cross-process `ProcessCookie`
+            //     denied, and `SystemBootEntropyInformation` denied from `UserMode`.
+            {
+                // Attach a minimal `UserProcessState` to `proc` so `mitigation_policies`,
+                // `execute_flags`, and `cookie` are backed by real per-process state.
+                // SAFETY: `proc` is our freshly created minimal process with no user state yet.
+                unsafe {
+                    process::set_user_state(proc, crate::testhooks::minimal_user_process_state());
+                }
+                let cur_thr = crate::ke::thread::current();
+                let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
+                    .ok_or("failed to create anonymous token for SEC-4 test")?;
+                // SAFETY: `cur_thr` is current thread; `unpriv_tok` is live.
+                unsafe {
+                    crate::se::impersonate::set(
+                        cur_thr,
+                        Some(crate::se::impersonate::Impersonation {
+                            token: unpriv_tok,
+                            level: nk_se::token::SECURITY_IMPERSONATION,
+                            effective_only: false,
+                            copy_on_open: false,
+                        }),
+                    );
+                }
+                let prio_ptr = ubuf.wrapping_add(0x700).cast::<i32>();
+                let cls_ptr = ubuf.wrapping_add(0x708).cast::<[u8; 2]>();
+                let brk_ptr = ubuf.wrapping_add(0x710).cast::<u32>();
+                // SAFETY: mapped writable user buffer.
+                unsafe {
+                    prio_ptr.write(20); // Realtime thread priority
+                    cls_ptr.write([0, 4]); // Realtime process priority class
+                    brk_ptr.write(1);
+                }
+                let st_rt_thr = as_user_mode(|| {
+                    // SAFETY: `prio_ptr` is mapped user memory.
+                    unsafe {
+                        crate::ps::NtSetInformationThread(
+                            (-2isize) as *mut c_void,
+                            nk_ps::info::THREAD_PRIORITY,
+                            prio_ptr.cast(),
+                            4,
+                        )
+                    }
+                });
+                let st_rt_proc = as_user_mode(|| {
+                    // SAFETY: `cls_ptr` is mapped user memory.
+                    unsafe {
+                        crate::ps::info::NtSetInformationProcess(
+                            (-1isize) as *mut c_void,
+                            18, // ProcessPriorityClass
+                            cls_ptr.cast(),
+                            2,
+                        )
+                    }
+                });
+                let st_brk = as_user_mode(|| {
+                    // SAFETY: `brk_ptr` is mapped user memory.
+                    unsafe {
+                        crate::ps::info::NtSetInformationProcess(
+                            (-1isize) as *mut c_void,
+                            29, // ProcessBreakOnTermination
+                            brk_ptr.cast(),
+                            4,
+                        )
+                    }
+                });
+                // SAFETY: revert impersonation and release `unpriv_tok`.
+                unsafe {
+                    crate::se::impersonate::set(cur_thr, None);
+                    object::dereference(unpriv_tok);
+                }
+                if st_rt_thr != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err("SEC-4: unprivileged realtime ThreadPriority was not denied");
+                }
+                if st_rt_proc != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err("SEC-4: unprivileged realtime ProcessPriorityClass was not denied");
+                }
+                if st_brk != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err("SEC-4: unprivileged ProcessBreakOnTermination was not denied");
+                }
+
+                // Sticky mitigation policy: setting bit 1 succeeds, clearing it fails.
+                let mit_ptr = ubuf.wrapping_add(0x720).cast::<[u32; 2]>();
+                // SAFETY: mapped writable user buffer.
+                unsafe { mit_ptr.write([1, 1]) };
+                let st_mit_set = as_user_mode(|| {
+                    // SAFETY: `mit_ptr` is mapped user memory.
+                    unsafe {
+                        crate::ps::info::NtSetInformationProcess(
+                            (-1isize) as *mut c_void,
+                            52, // ProcessMitigationPolicy
+                            mit_ptr.cast(),
+                            8,
+                        )
+                    }
+                });
+                // SAFETY: mapped writable user buffer.
+                unsafe { mit_ptr.write([1, 0]) };
+                let st_mit_clr = as_user_mode(|| {
+                    // SAFETY: `mit_ptr` is mapped user memory.
+                    unsafe {
+                        crate::ps::info::NtSetInformationProcess(
+                            (-1isize) as *mut c_void,
+                            52, // ProcessMitigationPolicy
+                            mit_ptr.cast(),
+                            8,
+                        )
+                    }
+                });
+                if st_mit_set != STATUS_SUCCESS || st_mit_clr != STATUS_ACCESS_DENIED {
+                    return Err("SEC-4: ProcessMitigationPolicy was not monotonic/sticky");
+                }
+
+                // `SEC-6`: `ProcessCookie` on current process succeeds, on another process fails.
+                let cookie_ptr = ubuf.wrapping_add(0x730).cast::<u32>();
+                let st_self_cookie = as_user_mode(|| {
+                    // SAFETY: `cookie_ptr` is mapped writable user memory.
+                    unsafe {
+                        crate::ps::info::NtQueryInformationProcess(
+                            (-1isize) as *mut c_void,
+                            36, // ProcessCookie
+                            cookie_ptr.cast(),
+                            4,
+                            core::ptr::null_mut(),
+                        )
+                    }
+                });
+                // SAFETY: `process::system()` is live forever.
+                let other_h = unsafe {
+                    crate::ob::handle::open_with(
+                        process::system(),
+                        0x001F_FFFF,
+                        nk_ob::handles::Attributes::default(),
+                        false,
+                    )
+                }
+                .map_err(|_| "open handle to System process failed")?;
+                let st_other_cookie = as_user_mode(|| {
+                    // SAFETY: `cookie_ptr` is mapped writable user memory.
+                    unsafe {
+                        crate::ps::info::NtQueryInformationProcess(
+                            other_h as *mut c_void,
+                            36, // ProcessCookie
+                            cookie_ptr.cast(),
+                            4,
+                            core::ptr::null_mut(),
+                        )
+                    }
+                });
+                let _ = as_user_mode(|| crate::ps::NtClose(other_h as *mut c_void));
+                if st_self_cookie != STATUS_SUCCESS || st_other_cookie != STATUS_INVALID_PARAMETER {
+                    return Err("SEC-6: ProcessCookie was not restricted to current process");
+                }
+
+                // `SEC-10`: `SystemBootEntropyInformation` denied from `UserMode`.
+                let ent_ptr = ubuf.wrapping_add(0x800);
+                let st_ent = as_user_mode(|| {
+                    // SAFETY: `ent_ptr` is mapped writable user memory.
+                    unsafe {
+                        crate::ex::sysinfo::NtQuerySystemInformation(
+                            nk_ntabi::sysinfo::SYSTEM_BOOT_ENTROPY_INFORMATION_CLASS,
+                            ent_ptr.cast(),
+                            nk_ntabi::sysinfo::SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE as u32,
+                            core::ptr::null_mut(),
+                        )
+                    }
+                });
+                if st_ent != STATUS_ACCESS_DENIED {
+                    return Err(
+                        "SEC-10: SystemBootEntropyInformation was not denied from UserMode",
+                    );
+                }
+
+                // `ARCH-3`: deterministic OOM injection (`testhooks::watch(1)`)
+                // across fallible syscall groups must return an NTSTATUS error
+                // without panicking or leaking.
+                {
+                    // (a) OB: `NtQueryObject(ObjectNameInformation)` under OOM.
+                    let qobj_ev_slot = ubuf.wrapping_add(0x900).cast::<*mut c_void>();
+                    let st_qe = as_user_mode(|| {
+                        // SAFETY: mapped user pointer.
+                        unsafe {
+                            crate::ob::event::NtCreateEvent(
+                                qobj_ev_slot,
+                                0x001F_0003,
+                                core::ptr::null(),
+                                0,
+                                0,
+                            )
+                        }
+                    });
+                    if st_qe != STATUS_SUCCESS {
+                        return Err("ARCH-3 OOM test: NtCreateEvent failed");
+                    }
+                    // SAFETY: mapped user pointer.
+                    let qobj_ev = unsafe { qobj_ev_slot.read() };
+                    let out_buf = ubuf.wrapping_add(0x920);
+                    crate::testhooks::watch(1);
+                    let st_qobj_oom = as_user_mode(|| {
+                        // SAFETY: mapped writable user buffer.
+                        unsafe {
+                            crate::ob::directory::NtQueryObject(
+                                qobj_ev,
+                                1, // ObjectNameInformation
+                                out_buf.cast(),
+                                256,
+                                core::ptr::null_mut(),
+                            )
+                        }
+                    });
+                    let _ = crate::testhooks::unwatch();
+                    let _ = as_user_mode(|| crate::ps::NtClose(qobj_ev));
+                    if st_qobj_oom != STATUS_INSUFFICIENT_RESOURCES {
+                        return Err(
+                            "ARCH-3: NtQueryObject(Name) under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                        );
+                    }
+
+                    // (b) PS: `NtQueryInformationProcess(ProcessImageFileName)` under OOM.
+                    crate::testhooks::watch(1);
+                    let st_pimg_oom = as_user_mode(|| {
+                        // SAFETY: mapped writable user buffer.
+                        unsafe {
+                            crate::ps::info::NtQueryInformationProcess(
+                                (-1isize) as *mut c_void,
+                                27, // ProcessImageFileName
+                                out_buf.cast(),
+                                256,
+                                core::ptr::null_mut(),
+                            )
+                        }
+                    });
+                    let _ = crate::testhooks::unwatch();
+                    if st_pimg_oom != STATUS_INSUFFICIENT_RESOURCES {
+                        return Err(
+                            "ARCH-3: NtQueryInformationProcess(ImageFileName) under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                        );
+                    }
+
+                    // (c) RTL: `NtAddAtomEx` under OOM.
+                    let atom_name = ubuf.wrapping_add(0xA40).cast::<u16>();
+                    let atom_out = ubuf.wrapping_add(0xA60).cast::<u16>();
+                    // SAFETY: mapped writable user memory.
+                    unsafe {
+                        atom_name.write(u16::from(b'A'));
+                        atom_name.add(1).write(u16::from(b'B'));
+                        atom_name.add(2).write(0);
+                    }
+                    crate::testhooks::watch(1);
+                    let st_atom_oom = as_user_mode(|| {
+                        // SAFETY: mapped user pointers.
+                        unsafe { crate::rtl::atom::NtAddAtomEx(atom_name, 4, atom_out, 0) }
+                    });
+                    let _ = crate::testhooks::unwatch();
+                    if st_atom_oom != STATUS_INSUFFICIENT_RESOURCES {
+                        return Err(
+                            "ARCH-3: NtAddAtomEx under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                        );
+                    }
+
+                    // (d) OB wait: `NtWaitForMultipleObjects` under OOM.
+                    let wait_arr = ubuf.wrapping_add(0xA70).cast::<*mut c_void>();
+                    // SAFETY: mapped writable user memory.
+                    unsafe { wait_arr.write((-1isize) as *mut c_void) };
+                    crate::testhooks::watch(1);
+                    let st_wait_oom = as_user_mode(|| {
+                        // SAFETY: mapped user pointers.
+                        unsafe {
+                            crate::ob::event::NtWaitForMultipleObjects(
+                                1,
+                                wait_arr,
+                                1,
+                                0,
+                                core::ptr::null(),
+                            )
+                        }
+                    });
+                    let _ = crate::testhooks::unwatch();
+                    if st_wait_oom != STATUS_INSUFFICIENT_RESOURCES {
+                        return Err(
+                            "ARCH-3: NtWaitForMultipleObjects under OOM did not return STATUS_INSUFFICIENT_RESOURCES",
+                        );
+                    }
+                }
+            }
+
             // 12. `NtGetEnvironmentVariableEx` / `NtQueryEnvironmentVariableInfoEx`
             //     must return `STATUS_PRIVILEGE_NOT_HELD` when `PreviousMode == UserMode`,
             //     even for a SYSTEM token (matching Windows kernel-mode-only contract).
@@ -3893,6 +4206,176 @@ nk_harden_ss_end:
         if owner_thaw != STATUS_SUCCESS {
             return Err("owner process could not thaw its own freeze hold");
         }
+        Ok(())
+    }
+
+    /// Regression checks for system-space demand-fault idempotency, >64-page
+    /// system-view rollback frame accounting, and partial `MEM_DECOMMIT` in a
+    /// lazily committed private VAD.
+    pub fn check_system_view_and_decommit() -> Result<(), &'static str> {
+        use nk_ntabi::mm::SEC_RESERVE;
+
+        // 1. Concurrent/repeat `fault_system_view` on an already-mapped page
+        //    must return `Some(Ok(()))` without `AlreadyMapped` or share leaks.
+        let mut sec_h: *mut c_void = core::ptr::null_mut();
+        let max_sz: i64 = (2 * mm::PAGE_SIZE) as i64;
+        // SAFETY: kernel pointers for `ZwCreateSection`.
+        let st = unsafe {
+            zw::ZwCreateSection(
+                &raw mut sec_h,
+                SECTION_ALL_ACCESS,
+                core::ptr::null(),
+                &raw const max_sz,
+                PAGE_READWRITE,
+                SEC_RESERVE,
+                core::ptr::null_mut(),
+            )
+        };
+        if st != STATUS_SUCCESS {
+            return Err("ZwCreateSection(SEC_RESERVE) failed");
+        }
+        let sec_obj = handle::reference(sec_h as u64, Some(&raw const object::SECTION_TYPE))
+            .map_err(|_| "reference SEC_RESERVE section failed")?;
+        let mut view_base: *mut c_void = core::ptr::null_mut();
+        let mut view_sz: usize = 0;
+        // SAFETY: `sec_obj` pins the section object; kernel out-pointers.
+        let st = unsafe {
+            mm::session::MmMapViewInSystemSpace(
+                sec_obj.body().cast(),
+                &raw mut view_base,
+                &raw mut view_sz,
+            )
+        };
+        if st != STATUS_SUCCESS {
+            let _ = crate::ps::NtClose(sec_h);
+            return Err("MmMapViewInSystemSpace(SEC_RESERVE) failed");
+        }
+        // Commit page 0 via `section_share_frame` then release our temporary share,
+        // leaving page 0 committed in the section's backing table.
+        // SAFETY: `sec_obj` pins the section object.
+        let committed_pa = unsafe { mm::view::section_share_frame(sec_obj.body(), 0) }
+            .map_err(|_| "section_share_frame(0) failed")?;
+        // SAFETY: `sec_obj` pins the section object.
+        unsafe { mm::view::section_unshare_frame(sec_obj.body(), 0, committed_pa) };
+
+        let va0 = view_base.addr() as u64;
+        let f1 = mm::session::fault_system_view(va0, false);
+        let f2 = mm::session::fault_system_view(va0, false);
+        let unmap_st = mm::session::MmUnmapViewInSystemSpace(view_base);
+        drop(sec_obj);
+        let _ = crate::ps::NtClose(sec_h);
+        if !matches!(f1, Some(Ok(()))) || !matches!(f2, Some(Ok(()))) {
+            return Err("repeat fault_system_view on already-mapped page failed");
+        }
+        if unmap_st != STATUS_SUCCESS {
+            return Err("MmUnmapViewInSystemSpace failed");
+        }
+
+        // 2. Rollback of a >64-page system view (130 pages) must unshare every
+        //    mapped page (pages 64..129 must not leak their share counts).
+        const ROLLBACK_PAGES: usize = 130;
+        let frames_before = mm::pfn::free_plus_standby();
+        let mut big_h: *mut c_void = core::ptr::null_mut();
+        let big_sz: i64 = (ROLLBACK_PAGES * mm::PAGE_SIZE) as i64;
+        // SAFETY: kernel pointers for `ZwCreateSection`.
+        let st = unsafe {
+            zw::ZwCreateSection(
+                &raw mut big_h,
+                SECTION_ALL_ACCESS,
+                core::ptr::null(),
+                &raw const big_sz,
+                PAGE_READWRITE,
+                SEC_COMMIT,
+                core::ptr::null_mut(),
+            )
+        };
+        if st != STATUS_SUCCESS {
+            return Err("ZwCreateSection(130 pages) failed");
+        }
+        let big_obj = handle::reference(big_h as u64, Some(&raw const object::SECTION_TYPE))
+            .map_err(|_| "reference 130-page section failed")?;
+        let base = mm::map::alloc_va(ROLLBACK_PAGES).ok_or("alloc_va(130) failed")?;
+        for i in 0..ROLLBACK_PAGES {
+            // SAFETY: `big_obj` pins the section object.
+            let pa = unsafe { mm::view::section_share_frame(big_obj.body(), i as u64) }
+                .map_err(|_| "section_share_frame(rollback) failed")?;
+            mm::map::map(base + (i * mm::PAGE_SIZE) as u64, pa, 1, Prot::RW)
+                .map_err(|_| "map::map(rollback) failed")?;
+        }
+        // SAFETY: we exclusively own the unpublished `base` VA reservation and pin `big_obj`.
+        unsafe {
+            mm::session::unmap_and_unshare_system_range(
+                base,
+                ROLLBACK_PAGES,
+                ROLLBACK_PAGES,
+                big_obj.body(),
+            );
+        }
+        drop(big_obj);
+        let _ = crate::ps::NtClose(big_h);
+        let frames_after = mm::pfn::free_plus_standby();
+        if frames_after + 8 < frames_before {
+            return Err("rollback of >64-page system view leaked physical frames");
+        }
+
+        // 3. Partial `MEM_DECOMMIT` inside a lazily committed private VAD writes
+        //    decommit markers and uncharges commit accurately.
+        with_attached_proc(b"h-decom.exe", |_proc| -> Result<(), &'static str> {
+            let mut base: *mut c_void = core::ptr::null_mut();
+            let mut sz: usize = 8 * mm::PAGE_SIZE;
+            // SAFETY: kernel-mode ZwAllocateVirtualMemory in attached process.
+            let st = unsafe {
+                zw::ZwAllocateVirtualMemory(
+                    (-1isize) as *mut c_void,
+                    &raw mut base,
+                    0,
+                    &raw mut sz,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if st != STATUS_SUCCESS {
+                return Err("ZwAllocateVirtualMemory(8 pages) failed");
+            }
+            // Decommit the middle 4 pages (without touching them first so PT is allocated).
+            let mut d_base = base.wrapping_byte_add(2 * mm::PAGE_SIZE);
+            let mut d_sz: usize = 4 * mm::PAGE_SIZE;
+            // SAFETY: kernel-mode ZwFreeVirtualMemory(MEM_DECOMMIT).
+            let st_decom = unsafe {
+                zw::ZwFreeVirtualMemory(
+                    (-1isize) as *mut c_void,
+                    &raw mut d_base,
+                    &raw mut d_sz,
+                    MEM_DECOMMIT,
+                )
+            };
+            if st_decom != STATUS_SUCCESS {
+                return Err("partial ZwFreeVirtualMemory(MEM_DECOMMIT) failed");
+            }
+            // Querying a decommitted page must report MEM_RESERVE (not MEM_COMMIT).
+            let mut mbi = MaybeUninit::<nk_ntabi::mm::MEMORY_BASIC_INFORMATION>::zeroed();
+            let mut ret_len = 0usize;
+            // SAFETY: kernel pointers for ZwQueryVirtualMemory.
+            let st_q = unsafe {
+                zw::ZwQueryVirtualMemory(
+                    (-1isize) as *mut c_void,
+                    base.wrapping_byte_add(3 * mm::PAGE_SIZE),
+                    0,
+                    mbi.as_mut_ptr().cast(),
+                    size_of::<nk_ntabi::mm::MEMORY_BASIC_INFORMATION>(),
+                    &raw mut ret_len,
+                )
+            };
+            if st_q != STATUS_SUCCESS {
+                return Err("ZwQueryVirtualMemory after partial MEM_DECOMMIT failed");
+            }
+            // SAFETY: `ZwQueryVirtualMemory` succeeded and initialized `mbi`.
+            let state = unsafe { mbi.assume_init().State };
+            if state != MEM_RESERVE {
+                return Err("decommitted middle page did not report MEM_RESERVE");
+            }
+            Ok(())
+        })??;
         Ok(())
     }
 }

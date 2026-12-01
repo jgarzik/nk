@@ -1631,9 +1631,18 @@ pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<C
             }
             ptrs
         } else {
+            // Single-fetch absolute SD header: reuse the already-captured first
+            // 20 bytes (`rel_hdr`) and copy only the remaining 20 bytes (`SEC-9`).
             let mut abs_hdr = [0u8; SD_ABS_HDR];
-            // SAFETY: `copy_from_caller` probes and fault-protects `descriptor`.
-            unsafe { capture::copy_from_caller(&mut abs_hdr, descriptor.cast::<u8>(), mode)? };
+            abs_hdr[..SD_REL_HDR].copy_from_slice(&rel_hdr);
+            // SAFETY: `copy_from_caller` probes and fault-protects `descriptor + 20`.
+            unsafe {
+                capture::copy_from_caller(
+                    &mut abs_hdr[SD_REL_HDR..],
+                    descriptor.cast::<u8>().wrapping_add(SD_REL_HDR),
+                    mode,
+                )?
+            };
             let mut ptrs = [core::ptr::null(); 4];
             for (i, slot) in ptrs.iter_mut().enumerate() {
                 let raw = usize::from_le_bytes(abs_hdr[8 + i * 8..16 + i * 8].try_into().unwrap());
@@ -1814,11 +1823,13 @@ unsafe fn set_object_security(body: *mut u8, new: &Copies, information: u32) -> 
 }
 
 /// Capture an optional `OBJECT_ATTRIBUTES.SecurityDescriptor` for a newly
-/// created object, run `SeAssignSecurity` rules (defaulting owner/group from
-/// the creator's effective token and mapping generic ACE masks against
-/// `mapping`), and return the resulting self-relative descriptor bytes.
+/// created object, run `SeAssignSecurity` rules (defaulting owner, group, and
+/// DACL from the creator's effective token when `explicit` is null, and
+/// mapping generic ACE masks against `mapping`), and return the resulting
+/// self-relative descriptor bytes (`ARCH-4`).
 ///
-/// Returns `Ok(None)` when `explicit` is null.
+/// Returns `Ok(None)` only during early boot before `PsInitialSystemProcess`
+/// exists.
 ///
 /// # Safety
 /// `explicit` must satisfy `mode` (`KernelMode` valid pointer or `UserMode`
@@ -1829,18 +1840,29 @@ pub unsafe fn assign_created_sd(
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
     mode: i8,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
-    if explicit.is_null() {
+    let cur_thread = crate::ke::thread::current();
+    let cur_proc = if !cur_thread.is_null() {
+        crate::ps::process::PsGetCurrentProcess()
+    } else {
+        crate::ps::process::system().cast()
+    };
+    if cur_proc.is_null() {
         return Ok(None);
     }
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let captured = unsafe { capture_sd(explicit, mode) }?;
+    let captured = if explicit.is_null() {
+        None
+    } else {
+        // SAFETY: per the contract; fault-protected for `UserMode`.
+        Some(unsafe { capture_sd(explicit, mode) }?)
+    };
     let mut subject = core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
-    // SAFETY: local subject context and valid `mapping` pointer.
+    // SAFETY: local subject context, live `cur_proc`, and valid `mapping` pointer.
     let assigned = unsafe {
-        token::SeCaptureSubjectContext(subject.as_mut_ptr());
+        token::SeCaptureSubjectContextEx(cur_thread.cast(), cur_proc, subject.as_mut_ptr());
+        let explicit_parts = captured.as_ref().map(Copies::parts);
         let res = nk_se::assign::assign_security(&nk_se::assign::Creation {
             parent: None,
-            explicit: Some(&captured.parts()),
+            explicit: explicit_parts.as_ref(),
             token: token::effective(subject.as_ptr()),
             is_directory,
             mapping: access::mapping_of(mapping),
@@ -1854,6 +1876,62 @@ pub unsafe fn assign_created_sd(
         Err(nk_se::assign::AssignError::InvalidOwner) => Err(STATUS_INVALID_OWNER),
         Err(nk_se::assign::AssignError::PrivilegeNotHeld) => Err(STATUS_PRIVILEGE_NOT_HELD),
         Err(nk_se::assign::AssignError::InvalidAcl) => Err(STATUS_INVALID_ACL),
+    }
+}
+
+/// Assign the creator token's default self-relative security descriptor to
+/// `body` using its `ObjectType::generic_mapping()` (`ARCH-4`). No-op during
+/// early boot before `PsInitialSystemProcess` exists. Returns `false` only on
+/// pool exhaustion.
+///
+/// # Safety
+/// `body` is a live kernel object body whose type has a static `GENERIC_MAPPING`.
+pub unsafe fn assign_default_sd(body: *mut u8, is_directory: bool) -> bool {
+    // SAFETY: `body` is a live object.
+    let ty = unsafe { crate::ob::object::type_of(body) };
+    // SAFETY: `ty.generic_mapping()` is a static `GENERIC_MAPPING`.
+    match unsafe {
+        assign_created_sd(
+            core::ptr::null(),
+            is_directory,
+            ty.generic_mapping(),
+            nk_ntabi::io::KERNEL_MODE,
+        )
+    } {
+        Ok(Some(bytes)) => {
+            // SAFETY: `body` is live.
+            unsafe { crate::ob::security::set(body, &bytes) }
+        }
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// Standard self-relative security descriptor for public boot object-manager
+/// directories (`\`, `\Device`, `\BaseNamedObjects`, etc.): `SYSTEM` and
+/// `Administrators` get `DIRECTORY_ALL_ACCESS` (`0x000F_000F`), while
+/// `Everyone` (`S-1-1-0`) gets `DIRECTORY_QUERY | DIRECTORY_TRAVERSE |
+/// READ_CONTROL` (`0x0002_0003`).
+pub fn public_directory_sd() -> Option<Vec<u8>> {
+    nk_se::sddl::parse("O:BAG:SYD:P(A;;0x000F000F;;;SY)(A;;0x000F000F;;;BA)(A;;0x00020003;;;WD)")
+        .ok()
+}
+
+/// Whether the calling thread's effective token holds `SeChangeNotifyPrivilege`
+/// enabled (Windows bypass-traverse-checking privilege, `SEC-5`).
+pub fn subject_has_traverse_privilege() -> bool {
+    let cur_thread = crate::ke::thread::current();
+    if cur_thread.is_null() {
+        return true;
+    }
+    let mut subject = core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
+    // SAFETY: current thread and process are live.
+    unsafe {
+        token::SeCaptureSubjectContext(subject.as_mut_ptr());
+        let has = token::effective(subject.as_ptr())
+            .privilege_enabled(nk_se::token::SE_CHANGE_NOTIFY_PRIVILEGE);
+        token::SeReleaseSubjectContext(subject.as_mut_ptr());
+        has
     }
 }
 

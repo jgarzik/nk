@@ -766,7 +766,9 @@ pub unsafe extern "C" fn RtlIsNameLegalDOS8Dot3(
     }
     // SAFETY: per the contract.
     let units = unsafe { super::copy_unicode(name) };
-    let mut oem_bytes = alloc::vec::Vec::with_capacity(units.len());
+    let Ok(mut oem_bytes) = crate::rt::try_vec_with_capacity::<u8>(units.len()) else {
+        return 0;
+    };
     for &u in &units {
         if u > 0x7F {
             return 0;

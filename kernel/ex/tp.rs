@@ -106,8 +106,8 @@ pub unsafe fn take_wcp_wake_link(wcp: *mut u8) -> *mut u8 {
 /// `wcp_body` is a live `WaitCompletionPacket` whose `wait_block` was unlinked by `satisfy`.
 pub unsafe fn fire_wcp(wcp_body: *mut u8) {
     let wcp = wcp_body.cast::<WaitCompletionPacket>();
-    // Drop `target` and `iocp` `ObRef`s OUTSIDE `wcp.state` (`Rank::WaitCompletion = 30`)
-    // so final deletion (e.g. `THREAD_TYPE` taking `Rank::ObjectProperties = 22`)
+    // Drop `target` and `iocp` `ObRef`s OUTSIDE `wcp.state` (`Rank::WaitCompletion = 40`)
+    // so final deletion (e.g. `THREAD_TYPE` taking `Rank::ObjectProperties = 24`)
     // never runs while holding a higher-rank spinlock.
     // SAFETY: per the contract.
     let (to_post, _dropped_target) = unsafe {
@@ -320,7 +320,7 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
 
     if signaled_now {
         // Clear `associated` and retrieve `iocp_ref`/`target_ref` to drop
-        // OUTSIDE `wcp.state` (`Rank::WaitCompletion = 30`).
+        // OUTSIDE `wcp.state` (`Rank::WaitCompletion = 40`).
         // SAFETY: `wcp` is live.
         let (iocp_owned, _dropped_target) = unsafe {
             let mut guard = (*wcp).state.lock();
@@ -469,7 +469,17 @@ pub unsafe extern "C" fn NtCreateTimer2(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let oa_attrs = oa.map_or(0, |a| a.attributes);
+    let (oa_attrs, sd_ptr) = match oa {
+        Some(a) => (a.attributes, a.security_descriptor),
+        None => (0, core::ptr::null_mut()),
+    };
+    // SAFETY: `sd_ptr` satisfies `mode`; `TIMER_TYPE.generic_mapping()` is static.
+    let sd = match unsafe {
+        crate::se::assign_created_sd(sd_ptr, false, object::TIMER_TYPE.generic_mapping(), mode)
+    } {
+        Ok(sd) => sd,
+        Err(st) => return st,
+    };
     let Some(body) = object::create(&object::TIMER_TYPE, size_of::<UserTimer2>()) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -484,6 +494,12 @@ pub unsafe extern "C" fn NtCreateTimer2(
     }
     // SAFETY: `body` starts with 1 reference.
     let held = unsafe { ObRef::adopt(body) };
+    if let Some(ref sd_bytes) = sd
+        // SAFETY: `held` keeps `body` alive.
+        && !unsafe { crate::ob::security::set(held.body(), sd_bytes) }
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     // SAFETY: `held` keeps `body` alive.
     let h = match unsafe {
@@ -644,7 +660,7 @@ pub unsafe extern "C" fn NtCreateTimer(
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (root, name, attributes) = match oa {
+    let (root, name, attributes, sd_ptr) = match oa {
         Some(oa) => {
             if oa.attributes & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
@@ -652,9 +668,26 @@ pub unsafe extern "C" fn NtCreateTimer(
             if oa.attributes & OBJ_EXCLUSIVE != 0 {
                 return STATUS_NOT_IMPLEMENTED;
             }
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes)
+            (
+                oa.root,
+                oa.name.unwrap_or_default(),
+                oa.attributes,
+                oa.security_descriptor,
+            )
         }
-        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
+        None => (
+            core::ptr::null_mut(),
+            alloc::vec::Vec::new(),
+            0,
+            core::ptr::null_mut(),
+        ),
+    };
+    // SAFETY: `sd_ptr` satisfies `mode`; `TIMER_TYPE.generic_mapping()` is static.
+    let sd = match unsafe {
+        crate::se::assign_created_sd(sd_ptr, false, object::TIMER_TYPE.generic_mapping(), mode)
+    } {
+        Ok(sd) => sd,
+        Err(st) => return st,
     };
     let start = match crate::ob::resolve_namespace_root(root, name.is_empty(), mode) {
         Ok(s) => s,
@@ -682,6 +715,14 @@ pub unsafe extern "C" fn NtCreateTimer(
             core::ptr::null_mut(),
             t2_attrs,
         );
+    }
+    if let Some(ref sd_bytes) = sd
+        // SAFETY: `body` is a fresh `TIMER_TYPE` object.
+        && !unsafe { crate::ob::security::set(body, sd_bytes) }
+    {
+        // SAFETY: release creation reference on failure.
+        unsafe { object::dereference(body) };
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     let (final_body, existed) = if name.is_empty() {
         (body, false)

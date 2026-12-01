@@ -98,6 +98,14 @@ pub fn page_fault(
         crate::arch::disable_interrupts();
         return outcome;
     }
+    if super::map::is_dynamic_va(va) && super::session::has_system_views() {
+        crate::arch::enable_interrupts();
+        let outcome = super::session::fault_system_view(va, user_mode);
+        crate::arch::disable_interrupts();
+        if outcome.is_some() {
+            return outcome;
+        }
+    }
     if va < super::user::USER_PROBE_ADDRESS {
         crate::arch::enable_interrupts();
         let outcome = match super::vm::handle_fault(va, access, user_mode) {
@@ -156,6 +164,19 @@ impl InPage {
     }
 }
 
+/// What [`resolve_inner`] does with the resident frame while still holding the
+/// PFN lock.
+enum ResolveTarget<'a> {
+    /// Leave the frame resident (on Standby/Active) without taking a new share.
+    None,
+    /// Map the frame into a system-cache view PTE.
+    CacheView(&'a AtomicU64),
+    /// Increment the frame's PFN share count and return its PFN atomically
+    /// before releasing the PFN lock (eliminating the reclaim window for user
+    /// data-file faults).
+    ShareFrame(&'a mut u64),
+}
+
 /// Make page `index` of subsection `ss` resident as `mode` asks and, with
 /// `view` (the page-table entry of a mapped view of it), valid there.
 /// `Err` is the status of a read that failed.
@@ -167,11 +188,40 @@ pub fn resolve(
     view: Option<&AtomicU64>,
     mode: Mode,
 ) -> Result<Got, NTSTATUS> {
+    let target = match view {
+        Some(v) => ResolveTarget::CacheView(v),
+        None => ResolveTarget::None,
+    };
+    resolve_inner(ss, index, target, mode)
+}
+
+/// Make page `index` of subsection `ss` resident (`Mode::FaultIn`) and
+/// atomically take a PFN share count under the PFN lock before returning its
+/// PFN, preventing concurrent standby reclaim between resolution and sharing.
+pub fn resolve_and_share(ss: *mut Subsection, index: usize) -> Result<u64, NTSTATUS> {
+    let mut frame = 0u64;
+    resolve_inner(
+        ss,
+        index,
+        ResolveTarget::ShareFrame(&mut frame),
+        Mode::FaultIn,
+    )?;
+    Ok(frame)
+}
+
+fn resolve_inner(
+    ss: *mut Subsection,
+    index: usize,
+    mut target: ResolveTarget<'_>,
+    mode: Mode,
+) -> Result<Got, NTSTATUS> {
     let mut block: *mut InPage = core::ptr::null_mut();
     let result = loop {
         let mut g = pfn::lock();
         let a = crate::arch::pt_arch();
-        if view.is_some_and(|v| nk_mm::pt::Arch::present(&a, v.load(Ordering::Acquire))) {
+        if let ResolveTarget::CacheView(v) = target
+            && nk_mm::pt::Arch::present(&a, v.load(Ordering::Acquire))
+        {
             break Ok(Got::Resident);
         }
         // SAFETY: kept alive by the caller; the lock guards the PTEs.
@@ -179,8 +229,13 @@ pub fn resolve(
         let proto = &ss_ref.protos[index];
         match Proto::decode(proto.load(Ordering::Relaxed)) {
             Proto::Valid(frame) => {
-                if let Some(v) = view {
-                    map(&mut g, frame, proto, v);
+                match &mut target {
+                    ResolveTarget::CacheView(v) => map(&mut g, frame, proto, v),
+                    ResolveTarget::ShareFrame(out) => {
+                        share_only(&mut g, frame, proto);
+                        **out = frame;
+                    }
+                    ResolveTarget::None => {}
                 }
                 break Ok(Got::Resident);
             }
@@ -199,14 +254,25 @@ pub fn resolve(
                     }
                     continue;
                 }
-                if let Some(v) = view {
-                    map(&mut g, frame, proto, v);
+                match &mut target {
+                    ResolveTarget::CacheView(v) => map(&mut g, frame, proto, v),
+                    ResolveTarget::ShareFrame(out) => {
+                        share_only(&mut g, frame, proto);
+                        **out = frame;
+                    }
+                    ResolveTarget::None => {}
                 }
                 break Ok(Got::Resident);
             }
             Proto::Subsection(_) => match mode {
                 Mode::NoIo => break Ok(Got::NeedsIo),
-                Mode::NoRead => break zero_fill(&mut g, ss_ref, index, view),
+                Mode::NoRead => {
+                    let view = match target {
+                        ResolveTarget::CacheView(v) => Some(v),
+                        _ => None,
+                    };
+                    break zero_fill(&mut g, ss_ref, index, view);
+                }
                 Mode::FaultIn if block.is_null() => {
                     drop(g);
                     block = InPage::new();
@@ -216,11 +282,11 @@ pub fn resolve(
                 }
                 Mode::FaultIn => {
                     let taken = core::mem::replace(&mut block, core::ptr::null_mut());
-                    break hard_fault(g, ss_ref, index, view, taken);
+                    break hard_fault(g, ss_ref, index, target, taken);
                 }
             },
-            Proto::Zero => crate::kd::bugcheck(format_args!(
-                "mm: a prototype PTE of subsection {ss:p} is empty"
+            Proto::Zero | Proto::Pagefile { .. } => crate::kd::bugcheck(format_args!(
+                "mm: a prototype PTE of file subsection {ss:p} is empty or pagefile"
             )),
         }
     };
@@ -235,19 +301,26 @@ pub fn resolve(
     result
 }
 
-/// Map `frame`, which `proto` owns, at the view entry `v`: one more
-/// valid mapping, a soft fault if it was on a list.
-fn map(g: &mut Guard, frame: u64, proto: &AtomicU64, v: &AtomicU64) {
+/// Take a PFN share count on `frame` and mark `proto` valid without writing a
+/// system-cache PTE (used by user data-file faults).
+fn share_only(g: &mut Guard, frame: u64, proto: &AtomicU64) {
     match pfn::frames(g).db.share(frame) {
         Ok(soft) => {
             if soft {
                 section::trace(format_args!("soft fault frame {frame:#x}"));
             }
         }
-        Err(e) => crate::kd::bugcheck(format_args!("mm: mapping a section's page: {}", e.0)),
+        Err(e) => crate::kd::bugcheck(format_args!("mm: sharing a section's page: {}", e.0)),
     }
     proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
+}
+
+/// Map `frame`, which `proto` owns, at the view entry `v`: one more
+/// valid mapping, a soft fault if it was on a list.
+fn map(g: &mut Guard, frame: u64, proto: &AtomicU64, v: &AtomicU64) {
+    share_only(g, frame, proto);
     v.store(valid_entry(frame), Ordering::Release);
+    crate::arch::mapping_sync();
 }
 
 /// Wait for a read in flight; returns its status.
@@ -314,6 +387,7 @@ fn zero_fill(
     );
     proto.store(Proto::Valid(frame).encode(), Ordering::Relaxed);
     view.store(valid_entry(frame), Ordering::Release);
+    crate::arch::mapping_sync();
     page_entered(ss, 1);
     Ok(Got::Resident)
 }
@@ -327,12 +401,12 @@ fn page_entered(ss: &Subsection, pages: u32) {
 }
 
 /// Read page `index` of `ss`, and a cluster after it, with `block`;
-/// map it at `view` if there is one.
+/// map or share it per `target`.
 fn hard_fault(
     mut g: Guard,
     ss: &Subsection,
     index: usize,
-    view: Option<&AtomicU64>,
+    mut target: ResolveTarget<'_>,
     block: *mut InPage,
 ) -> Result<Got, NTSTATUS> {
     // SAFETY: a subsection's control area outlives it.
@@ -441,10 +515,15 @@ fn hard_fault(
             continue;
         }
         db.read_done(frame);
-        if k == 0
-            && let Some(v) = view
-        {
-            map(&mut g, frame, proto, v);
+        if k == 0 {
+            match &mut target {
+                ResolveTarget::CacheView(v) => map(&mut g, frame, proto, v),
+                ResolveTarget::ShareFrame(out) => {
+                    share_only(&mut g, frame, proto);
+                    **out = frame;
+                }
+                ResolveTarget::None => {}
+            }
         }
         if let Err(e) = pfn::frames(&mut g).db.dereference(frame, no_write, false) {
             crate::kd::bugcheck(format_args!("mm: a read finished: {}", e.0));

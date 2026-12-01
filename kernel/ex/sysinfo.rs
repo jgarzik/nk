@@ -385,6 +385,9 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             return status;
         }
         SYSTEM_BOOT_ENTROPY_INFORMATION_CLASS => {
+            if crate::svc::capture::is_user(mode) {
+                return STATUS_ACCESS_DENIED;
+            }
             let size = SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE as u32;
             if length == size {
                 // SAFETY: per the contract; the length is the block's.

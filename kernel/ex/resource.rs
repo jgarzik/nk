@@ -25,8 +25,9 @@
 //!   their events after dropping it.
 //!
 //! A release or conversion by a thread that does not own the resource
-//! stops the system (`RESOURCE_NOT_OWNED`), as on Windows. No priority
-//! is raised for an owner that keeps others waiting.
+//! stops the system (`RESOURCE_NOT_OWNED`), as on Windows. Contended
+//! waiters temporarily boost the primary owner's priority toward their
+//! own (within the dynamic band `1..=15`) to avoid priority inversion.
 
 #![allow(non_snake_case)]
 
@@ -278,8 +279,22 @@ unsafe fn acquire(resource: *mut ERESOURCE, may_wait: bool, how: Option<Shared>)
                         link = &raw mut (**link).next;
                     }
                     link.write(waiter);
+                    let owner_id = state.owner.thread;
                     write(resource, &state);
                     drop(lock);
+                    // Priority-inheritance boost (KE-2): if a real thread owns
+                    // this resource at a lower dynamic priority than the
+                    // waiter, boost it temporarily so it can finish and release.
+                    let my_prio = thread::current_priority();
+                    if owner_id != 0
+                        && owner_id != me
+                        && owner_id & 3 == 0
+                        && let Some(owner_ref) =
+                            crate::ps::cid::try_reference_thread_by_body(owner_id)
+                    {
+                        // SAFETY: `owner_ref` keeps the owner `Thread` live.
+                        thread::boost_to_floor(owner_ref.body().cast(), my_prio);
+                    }
                     // The releaser that sets the event has made this
                     // thread an owner first.
                     wait::wait(Some(event.cast()), None);

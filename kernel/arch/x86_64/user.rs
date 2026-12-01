@@ -188,6 +188,12 @@ nk_syscall_entry:
     xor r8d, r8d
     xor r9d, r9d
     xor r10d, r10d
+    xorps xmm0, xmm0
+    xorps xmm1, xmm1
+    xorps xmm2, xmm2
+    xorps xmm3, xmm3
+    xorps xmm4, xmm4
+    xorps xmm5, xmm5
     mov rsp, [rsp + 0x140 + 0x180]      // user RSP
     swapgs
     .globl nk_syscall_sysret

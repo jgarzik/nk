@@ -90,8 +90,8 @@ class LockHierarchyFitnessTests(unittest.TestCase):
             )
             self.assertLessEqual(
                 val,
-                63,
-                f"PassiveRank::{name} = {val} exceeds 64-bit held_passive_ranks mask",
+                255,
+                f"PassiveRank::{name} = {val} exceeds u8 passive rank",
             )
             prev_val = val
 
@@ -135,6 +135,52 @@ class LockHierarchyFitnessTests(unittest.TestCase):
                 doc_text,
                 f"doc/LOCKING.md missing PassiveRank::{name}({val})",
             )
+
+    def test_passive_rank_checks_are_unconditional(self) -> None:
+        """Passive lock rank checks must run unconditionally in OS builds too (§9.6 / KE-1)."""
+        pushlock = (ROOT / "kernel/ex/pushlock.rs").read_text(encoding="utf-8")
+        self.assertNotRegex(
+            pushlock,
+            r"#\[cfg\([^\]]*(?:debug_assertions|selftest)[^\]]*\)\]\s*\n\s*(?:pub\s+)?(?:fn|struct|enum)\s+(?:PassiveRank|check_passive)",
+            "PassiveRank checks in kernel/ex/pushlock.rs must not be cfg-gated",
+        )
+        thread_rs = (ROOT / "kernel/ke/thread.rs").read_text(encoding="utf-8")
+        self.assertNotRegex(
+            thread_rs,
+            r"#\[cfg\([^\]]*(?:debug_assertions|selftest)[^\]]*\)\]\s*\n\s*held_passive_ranks",
+            "Thread::held_passive_ranks must be unconditional in OS release builds",
+        )
+
+    def test_same_rank_static_spinlocks_allowlisted(self) -> None:
+        """Two static SpinLocks sharing a Rank require an explicit allowlist entry (§9.2)."""
+        allowlisted_ranks = {
+            "Drivers": ("io", "permanent", "non-nesting driver/reinit tables in kernel/io/driver.rs"),
+            "Mappings": ("mm", "permanent", "non-nesting VA/IO range tables in kernel/mm/{map,io}.rs"),
+            # Internal unit-test statics in ke/{spinlock,irql}.rs
+            "Console": ("ke", "permanent", "irql.rs selftest ranked console helper"),
+            "Pool": ("ke", "permanent", "irql.rs selftest lock-order negative test"),
+            "Pfn": ("ke", "permanent", "irql.rs selftest lock-order negative test"),
+        }
+        pat = re.compile(
+            r"static\s+([A-Z0-9_]+)\s*:[^=]+=\s*SpinLock::new\(\s*Rank::([A-Za-z_]\w*)"
+        )
+        by_rank: dict[str, list[tuple[str, str]]] = {}
+        for path in sorted((ROOT / "kernel").rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel.startswith("kernel/selftest/"):
+                continue
+            for m in pat.finditer(path.read_text(encoding="utf-8")):
+                by_rank.setdefault(m.group(2), []).append((rel, m.group(1)))
+        unexpected = {
+            rank: entries
+            for rank, entries in by_rank.items()
+            if len(entries) > 1 and rank not in allowlisted_ranks
+        }
+        self.assertEqual(
+            unexpected,
+            {},
+            f"Unexpected static SpinLocks sharing the same Rank: {unexpected}",
+        )
 
 
 if __name__ == "__main__":

@@ -2,13 +2,14 @@
 //! must know which image an address is in.
 
 use super::resources;
-use crate::io::service;
+use crate::io::{driver, file, service};
 use crate::ldr::{self, LoadError};
 use crate::test::{Group, Report};
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::io::{DRIVER_OBJECT, DRIVER_UNLOAD};
-use nk_pe::PeError;
+use nk_pe::{PeError, SCN_MEM_EXECUTE, SCN_MEM_READ, SCN_MEM_WRITE};
 
 /// Load `file`, expecting a refusal that `expected` recognises, and
 /// expecting the failed load to give back everything it allocated.
@@ -47,10 +48,12 @@ pub static GROUP: Group = Group {
         "ldr.reject.wrong-machine",
         "ldr.reject.unresolved-import",
         "ldr.reject.missing-library",
+        "ldr.reject.hardened-pe",
         "ldr.module.kernel",
         "ldr.import.kernel-names",
         "ldr.module.driver",
         "io.driver.unload-reentered",
+        "io.driver.unload-open-file",
     ],
     run,
     manual: false,
@@ -194,6 +197,211 @@ fn kernel_names() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Build a minimal valid native PE32+ image for the current architecture with
+/// customizable `section_alignment`, `size_of_image`, and `.text` flags.
+fn minimal_native_pe(section_alignment: u32, size_of_image: u32, text_flags: u32) -> Vec<u8> {
+    let mut buf = alloc::vec![0u8; 0x600];
+    buf[..2].copy_from_slice(b"MZ");
+    buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let coff = 0x84;
+    buf[coff..coff + 2].copy_from_slice(&nk_pe::MACHINE_NATIVE.to_le_bytes());
+    buf[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+    buf[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes()); // opt header size
+    let opt = coff + 20;
+    buf[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+    buf[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // EntryPoint
+    buf[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // ImageBase
+    buf[opt + 32..opt + 36].copy_from_slice(&section_alignment.to_le_bytes());
+    buf[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+    buf[opt + 56..opt + 60].copy_from_slice(&size_of_image.to_le_bytes());
+    buf[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+    buf[opt + 68..opt + 70].copy_from_slice(&1u16.to_le_bytes()); // IMAGE_SUBSYSTEM_NATIVE
+    buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+    // Empty valid base-relocation block at RVA 0x1000 (size 8) so `nk_pe::relocate`
+    // can relocate the image to its allocated kernel VA.
+    let dir_reloc = opt + 112 + nk_pe::DIR_BASERELOC * 8;
+    buf[dir_reloc..dir_reloc + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[dir_reloc + 4..dir_reloc + 8].copy_from_slice(&8u32.to_le_bytes());
+    let sec = opt + 240;
+    buf[sec..sec + 5].copy_from_slice(b".text");
+    buf[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes()); // VirtualSize
+    buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+    buf[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+    buf[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes()); // PointerToRawData
+    buf[sec + 36..sec + 40].copy_from_slice(&text_flags.to_le_bytes());
+    // Base relocation block header: PageRVA=0, BlockSize=8 (zero entries).
+    buf[0x404..0x408].copy_from_slice(&8u32.to_le_bytes());
+    buf
+}
+
+/// Build a minimal valid native PE32+ image with `/ALIGN:128` sub-page
+/// alignment where separate RX `.text` and RW `.data` sections share the same
+/// 4 KiB page (like WDK drivers such as `e1g6032e.sys`).
+fn minimal_subpage_pe() -> Vec<u8> {
+    let mut buf = alloc::vec![0u8; 0x500];
+    buf[..2].copy_from_slice(b"MZ");
+    buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let coff = 0x84;
+    buf[coff..coff + 2].copy_from_slice(&nk_pe::MACHINE_NATIVE.to_le_bytes());
+    buf[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes()); // 2 sections
+    buf[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+    let opt = coff + 20;
+    buf[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+    buf[opt + 16..opt + 20].copy_from_slice(&0x300u32.to_le_bytes()); // EntryPoint in .text
+    buf[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+    buf[opt + 32..opt + 36].copy_from_slice(&0x80u32.to_le_bytes()); // SectionAlignment = 128
+    buf[opt + 36..opt + 40].copy_from_slice(&0x80u32.to_le_bytes()); // FileAlignment = 128
+    buf[opt + 56..opt + 60].copy_from_slice(&0x500u32.to_le_bytes()); // SizeOfImage
+    buf[opt + 60..opt + 64].copy_from_slice(&0x300u32.to_le_bytes()); // SizeOfHeaders
+    buf[opt + 68..opt + 70].copy_from_slice(&1u16.to_le_bytes()); // IMAGE_SUBSYSTEM_NATIVE
+    buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+    let dir_reloc = opt + 112 + nk_pe::DIR_BASERELOC * 8;
+    buf[dir_reloc..dir_reloc + 4].copy_from_slice(&0x380u32.to_le_bytes());
+    buf[dir_reloc + 4..dir_reloc + 8].copy_from_slice(&8u32.to_le_bytes());
+    let sec0 = opt + 240;
+    buf[sec0..sec0 + 5].copy_from_slice(b".text");
+    buf[sec0 + 8..sec0 + 12].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[sec0 + 12..sec0 + 16].copy_from_slice(&0x300u32.to_le_bytes());
+    buf[sec0 + 16..sec0 + 20].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[sec0 + 20..sec0 + 24].copy_from_slice(&0x300u32.to_le_bytes());
+    buf[sec0 + 36..sec0 + 40].copy_from_slice(&(SCN_MEM_READ | SCN_MEM_EXECUTE).to_le_bytes());
+    let sec1 = sec0 + 40;
+    buf[sec1..sec1 + 5].copy_from_slice(b".data");
+    buf[sec1 + 8..sec1 + 12].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[sec1 + 12..sec1 + 16].copy_from_slice(&0x380u32.to_le_bytes());
+    buf[sec1 + 16..sec1 + 20].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[sec1 + 20..sec1 + 24].copy_from_slice(&0x380u32.to_le_bytes());
+    buf[sec1 + 36..sec1 + 40].copy_from_slice(&(SCN_MEM_READ | SCN_MEM_WRITE).to_le_bytes());
+    // Empty valid base-relocation block at RVA 0x380 (file offset 0x380).
+    buf[0x384..0x388].copy_from_slice(&8u32.to_le_bytes());
+    buf
+}
+
+/// LDR-4: Loader must reject oversized images (>256 MiB) and non-power-of-two
+/// section alignments cleanly with zero leaks, while continuing to load valid
+/// Windows 10 `/ALIGN:128` sub-page-aligned (RX+RW shared page) and W|X images.
+fn reject_hardened_pe() -> Result<(), &'static str> {
+    let before = resources();
+    let subpage = minimal_subpage_pe();
+    let r_sub = ldr::load("nk-align128-test.sys", &subpage);
+    let ok_sub = match r_sub {
+        Ok(img) => {
+            ldr::unload(&img);
+            true
+        }
+        Err(_) => false,
+    };
+    drop(subpage);
+
+    let wx = minimal_native_pe(
+        0x1000,
+        0x2000,
+        SCN_MEM_READ | SCN_MEM_WRITE | SCN_MEM_EXECUTE,
+    );
+    let r_wx = ldr::load("nk-wx-test.sys", &wx);
+    let ok_wx = match r_wx {
+        Ok(img) => {
+            ldr::unload(&img);
+            true
+        }
+        Err(_) => false,
+    };
+    drop(wx);
+
+    let big = minimal_native_pe(
+        0x1000,
+        (ldr::MAX_IMAGE_SIZE as u32) + 0x1000,
+        SCN_MEM_READ | SCN_MEM_EXECUTE,
+    );
+    let r_big = ldr::load("nk-big-test.sys", &big);
+    let ok_big = matches!(r_big, Err(LoadError::ImageTooLarge));
+    drop(r_big);
+    drop(big);
+
+    let unaligned = minimal_native_pe(0x1001, 0x2000, SCN_MEM_READ | SCN_MEM_EXECUTE);
+    let r_unaligned = ldr::load("nk-unaligned-test.sys", &unaligned);
+    let ok_unaligned = matches!(r_unaligned, Err(LoadError::Unaligned));
+    drop(r_unaligned);
+    drop(unaligned);
+
+    if !ok_sub {
+        return Err("/ALIGN:128 sub-page-aligned PE image failed to load");
+    }
+    if !ok_wx {
+        return Err("W|X PE image failed to load (should mirror Win10 without HVCI)");
+    }
+    if !ok_big {
+        return Err("oversized PE image was not rejected with ImageTooLarge");
+    }
+    if !ok_unaligned {
+        return Err("non-power-of-two SectionAlignment was not rejected with Unaligned");
+    }
+    if resources() != before {
+        return Err("hardened PE check leaked resources");
+    }
+    Ok(())
+}
+
+static STALE_REINIT_CALLED: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn stale_reinit_routine(_driver: *mut DRIVER_OBJECT, _context: usize, _count: u32) {
+    STALE_REINIT_CALLED.fetch_add(1, Ordering::AcqRel);
+}
+
+/// ARCH-2 + LDR-1: Unloading a driver while a `FILE_OBJECT` is open on its
+/// device must keep the PE image mapped (via the pending-delete device's OB
+/// reference on `DRIVER_OBJECT`) until `IRP_MJ_CLOSE` finishes, then unmap it
+/// cleanly; queued reinitialization routines are drained on unload.
+fn unload_with_open_file() -> Result<(), &'static str> {
+    let before = resources();
+    service::create("SIoctl", "sioctl.sys").map_err(|_| "no service key")?;
+    let drv = service::start("SIoctl").map_err(|_| "load failed")?;
+
+    // Queue a reinitialization routine on the driver (LDR-1): unloading must
+    // drain it so `reinitialize_drivers` never invokes it after unload.
+    STALE_REINIT_CALLED.store(0, Ordering::Release);
+    // SAFETY: `drv` is a live loaded `DRIVER_OBJECT`.
+    unsafe {
+        driver::IoRegisterDriverReinitialization(
+            drv,
+            stale_reinit_routine as *const () as usize,
+            0,
+        );
+    }
+
+    let handle = super::open("\\Device\\SIOCTL").map_err(|_| "could not open \\Device\\SIOCTL")?;
+    // Stop the service while `handle` is still open: `DriverUnload` calls
+    // `IoDeleteDevice`, leaving the device pending-delete. Its OB reference on
+    // `DRIVER_OBJECT` must keep `sioctl.sys` mapped.
+    service::stop("SIoctl")?;
+    let still_mapped_while_open = ldr::module_named("sioctl.sys").is_some();
+
+    // Closing the file delivers `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` into the
+    // still-mapped `sioctl.sys`, then destroys the device and unmaps the image.
+    file::close(handle);
+    let unmapped_after_close = ldr::module_named("sioctl.sys").is_none();
+
+    // Running reinitialization now must not invoke the drained routine.
+    driver::reinitialize_drivers();
+    let reinit_calls = STALE_REINIT_CALLED.load(Ordering::Acquire);
+
+    if !still_mapped_while_open {
+        return Err("driver image was unmapped while a FILE_OBJECT was still open on its device");
+    }
+    if !unmapped_after_close {
+        return Err("driver image remained mapped after the last FILE_OBJECT closed");
+    }
+    if reinit_calls != 0 {
+        return Err("queued reinitialization routine ran after driver unload");
+    }
+    if resources() != before {
+        return Err("unload with open file leaked resources");
+    }
+    Ok(())
+}
+
 fn run(r: &mut Report, _: &BootInfo) {
     r.check("ldr.module.kernel", kernel_module);
     r.check("ldr.import.kernel-names", kernel_names);
@@ -207,12 +415,18 @@ fn run(r: &mut Report, _: &BootInfo) {
     }
     if ldr::boot_file("sioctl.sys").is_some() {
         r.check("ldr.module.driver", driver_module);
+        r.check("io.driver.unload-open-file", unload_with_open_file);
     } else {
         r.skip(
             "ldr.module.driver",
             format_args!("module sioctl.sys not provided"),
         );
+        r.skip(
+            "io.driver.unload-open-file",
+            format_args!("module sioctl.sys not provided"),
+        );
     }
+    r.check("ldr.reject.hardened-pe", reject_hardened_pe);
     // A real driver built for the other architecture.
     expect_refusal(
         r,

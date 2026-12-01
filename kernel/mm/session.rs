@@ -63,11 +63,14 @@ pub fn map_session_image_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result
 
 /// Unmap `pages` 4 KiB session-image pages starting at `base` from `pdpt`.
 pub fn unmap_session_image_range(pdpt: u64, base: u64, pages: usize) {
+    let mut any = false;
     for i in 0..pages {
         let va = base + (i * PAGE_SIZE) as u64;
-        unmap_session_page(pdpt, va);
+        if unmap_session_page(pdpt, va).is_some() {
+            any = true;
+        }
     }
-    if pages > 0 {
+    if any {
         arch::flush_tlb_range(base, pages);
     }
 }
@@ -79,19 +82,66 @@ pub fn flush_session_image_range(base: u64, pages: usize) {
     }
 }
 
+/// Unmap all mapped pages of a [`SessionView`], shoot down TLBs across CPUs,
+/// and release their PFN share counts in fixed-size stack batches.
+fn unmap_and_unshare_session_view(pdpt: u64, entry: &SessionView) {
+    let mut batch = [(0u64, 0u64); 64];
+    let mut len = 0usize;
+    let mut flush_lo = u64::MAX;
+    let mut flush_hi = 0u64;
+    let flush_batch = |batch: &[(u64, u64)], len: &mut usize, lo: &mut u64, hi: &mut u64| {
+        if *hi > *lo {
+            arch::flush_tlb_range(*lo, ((*hi - *lo) / PAGE_SIZE as u64) as usize);
+            *lo = u64::MAX;
+            *hi = 0;
+        }
+        for &(sec_page, pa) in &batch[..*len] {
+            // SAFETY: `entry.section` pins the section object; TLBs were shot down above.
+            unsafe { view::section_unshare_frame(entry.section.body(), sec_page, pa) };
+        }
+        *len = 0;
+    };
+    for i in 0..entry.pages {
+        if entry.committed[i] {
+            let va = entry.base + (i * PAGE_SIZE) as u64;
+            if let Some(pa) = unmap_session_page(pdpt, va) {
+                flush_lo = flush_lo.min(va);
+                flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
+                batch[len] = (entry.first_page + i as u64, pa);
+                len += 1;
+                if len == batch.len() {
+                    flush_batch(&batch, &mut len, &mut flush_lo, &mut flush_hi);
+                }
+            }
+        }
+    }
+    flush_batch(&batch, &mut len, &mut flush_lo, &mut flush_hi);
+}
+
 /// Tear down any remaining session-space mapped views on session exit.
 pub fn tear_down_views(pdpt: u64, views: &mut SessionViews) {
     for entry in views.mappings.drain(..) {
-        for i in 0..entry.pages {
-            unmap_session_page(pdpt, entry.base + (i * PAGE_SIZE) as u64);
-        }
+        unmap_and_unshare_session_view(pdpt, &entry);
         views.va.give_back(entry.base, entry.pages);
-        if entry.pages > 0 {
-            arch::flush_tlb_range(entry.base, entry.pages);
-        }
         drop(entry.section);
     }
     views.mappings.shrink_to_fit();
+}
+
+/// Read slot `idx` of a direct-mapped page-table frame.
+#[inline]
+fn pt_read_slot(table: u64, idx: usize) -> u64 {
+    // SAFETY: `table` is a live page-table frame reachable through HHDM; `idx < 512`.
+    unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
+        .load(Ordering::Relaxed)
+}
+
+/// Write slot `idx` of a direct-mapped page-table frame.
+#[inline]
+fn pt_write_slot(table: u64, idx: usize, val: u64) {
+    // SAFETY: `table` is a live page-table frame reachable through HHDM; `idx < 512`.
+    unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
+        .store(val, Ordering::Release);
 }
 
 /// Reclaim a destroyed session's PDPT frame and all child PD/PT page-table
@@ -105,24 +155,18 @@ pub unsafe fn free_session_pdpt(pdpt: u64) {
         return;
     }
     let arch_pt = arch::pt_arch();
-    let read_slot = |table: u64, idx: usize| -> u64 {
-        // SAFETY: `table` is a live page-table frame reachable through HHDM.
-        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
-            .load(Ordering::Relaxed)
-    };
     for pdpt_idx in 0..512usize {
-        let pd_e = read_slot(pdpt, pdpt_idx);
+        let pd_e = pt_read_slot(pdpt, pdpt_idx);
         if !arch_pt.present(pd_e) {
             continue;
         }
         let pd = arch_pt.addr(pd_e);
         for pd_idx in 0..512usize {
-            let pt_e = read_slot(pd, pd_idx);
+            let pt_e = pt_read_slot(pd, pd_idx);
             if !arch_pt.present(pt_e) {
                 continue;
             }
-            let pt = arch_pt.addr(pt_e);
-            crate::mm::free_frames(pt, 1);
+            crate::mm::free_frames(arch_pt.addr(pt_e), 1);
         }
         crate::mm::free_frames(pd, 1);
     }
@@ -172,32 +216,21 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
     let pd_idx = ((va >> 21) & 0x1FF) as usize;
     let pt_idx = ((va >> 12) & 0x1FF) as usize;
 
-    let read_slot = |table: u64, idx: usize| -> u64 {
-        // SAFETY: `table` is a live page-table frame reachable through HHDM.
-        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
-            .load(Ordering::Relaxed)
-    };
-    let write_slot = |table: u64, idx: usize, val: u64| {
-        // SAFETY: `table` is a live page-table frame reachable through HHDM.
-        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
-            .store(val, Ordering::Release);
-    };
-
     let pd = {
-        let e = read_slot(pdpt, pdpt_idx);
+        let e = pt_read_slot(pdpt, pdpt_idx);
         if !arch_pt.present(e) {
             let f = crate::mm::alloc_frames(1).ok_or(MapError::NoMemory)?;
-            write_slot(pdpt, pdpt_idx, arch_pt.table(f));
+            pt_write_slot(pdpt, pdpt_idx, arch_pt.table(f));
             f
         } else {
             arch_pt.addr(e)
         }
     };
     let pt = {
-        let e = read_slot(pd, pd_idx);
+        let e = pt_read_slot(pd, pd_idx);
         if !arch_pt.present(e) {
             let f = crate::mm::alloc_frames(1).ok_or(MapError::NoMemory)?;
-            write_slot(pd, pd_idx, arch_pt.table(f));
+            pt_write_slot(pd, pd_idx, arch_pt.table(f));
             f
         } else {
             arch_pt.addr(e)
@@ -205,31 +238,28 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
     };
     // Clear the global bit so CR3 switches across sessions invalidate TLB.
     let leaf = arch_pt.leaf(pa, 0, prot) & !arch_pt.global_bit();
-    write_slot(pt, pt_idx, leaf);
+    pt_write_slot(pt, pt_idx, leaf);
     Ok(())
 }
 
-/// Clear the leaf PTE for 4 KiB session page `va` in `session_pdpt`.
-fn unmap_session_page(pdpt: u64, va: u64) {
+/// Clear the leaf PTE for 4 KiB session page `va` in `session_pdpt`, returning
+/// its previously mapped physical address if present.
+fn unmap_session_page(pdpt: u64, va: u64) -> Option<u64> {
     let arch_pt = arch::pt_arch();
-    let read_slot = |table: u64, idx: usize| -> u64 {
-        // SAFETY: `table` is a live page-table frame reachable through HHDM.
-        unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(idx)) }
-            .load(Ordering::Relaxed)
-    };
-    let pd_e = read_slot(pdpt, ((va >> 30) & 0x1FF) as usize);
+    let pd_e = pt_read_slot(pdpt, ((va >> 30) & 0x1FF) as usize);
     if !arch_pt.present(pd_e) {
-        return;
+        return None;
     }
-    let pt_e = read_slot(arch_pt.addr(pd_e), ((va >> 21) & 0x1FF) as usize);
+    let pt_e = pt_read_slot(arch_pt.addr(pd_e), ((va >> 21) & 0x1FF) as usize);
     if !arch_pt.present(pt_e) {
-        return;
+        return None;
     }
     let pt = arch_pt.addr(pt_e);
     let pt_idx = ((va >> 12) & 0x1FF) as usize;
     // SAFETY: `pt` is a live leaf page-table frame reachable through HHDM.
-    unsafe { AtomicU64::from_ptr(phys_to_virt(pt).cast::<u64>().add(pt_idx)) }
-        .store(0, Ordering::Release);
+    let old = unsafe { AtomicU64::from_ptr(phys_to_virt(pt).cast::<u64>().add(pt_idx)) }
+        .swap(0, Ordering::AcqRel);
+    arch_pt.present(old).then(|| arch_pt.addr(old))
 }
 
 /// Whether `va` lies inside the per-session mapped-view range.
@@ -266,10 +296,17 @@ pub fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
         .iter_mut()
         .find(|v| page_va >= v.base && page_va < v.base + (v.pages * PAGE_SIZE) as u64)?;
     let page_idx = ((page_va - entry.base) / PAGE_SIZE as u64) as usize;
+    if entry.committed[page_idx] {
+        // Another CPU resolved this page while we waited for the view lock.
+        arch::flush_tlb_page(page_va);
+        return Some(Ok(()));
+    }
     let sec_page = entry.first_page + page_idx as u64;
     // SAFETY: `entry.section` pins the section object.
-    let pa = unsafe { view::section_committed_frame(entry.section.body(), sec_page) }?;
+    let pa = unsafe { view::section_share_if_committed(entry.section.body(), sec_page) }?;
     if map_session_page(pdpt, page_va, pa, Prot::RW).is_err() {
+        // SAFETY: `entry.section` pins the section object; page was never mapped.
+        unsafe { view::section_unshare_frame(entry.section.body(), sec_page, pa) };
         return Some(Err(STATUS_INSUFFICIENT_RESOURCES));
     }
     entry.committed[page_idx] = true;
@@ -355,20 +392,44 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
         for (i, slot) in committed.iter_mut().enumerate() {
             // SAFETY: `held_section` pins the section object.
             let pa = match unsafe {
-                view::section_ensure_frame(held_section.body(), first_page + i as u64)
+                view::section_share_frame(held_section.body(), first_page + i as u64)
             } {
                 Ok(pa) => pa,
                 Err(st) => {
                     for j in 0..i {
-                        unmap_session_page(pdpt, base + (j * PAGE_SIZE) as u64);
+                        if let Some(prev_pa) =
+                            unmap_session_page(pdpt, base + (j * PAGE_SIZE) as u64)
+                        {
+                            // SAFETY: freshly mapped unpublished view.
+                            unsafe {
+                                view::section_unshare_frame(
+                                    held_section.body(),
+                                    first_page + j as u64,
+                                    prev_pa,
+                                );
+                            }
+                        }
                     }
                     views.va.give_back(base, pages);
                     return st;
                 }
             };
             if map_session_page(pdpt, base + (i * PAGE_SIZE) as u64, pa, Prot::RW).is_err() {
+                // SAFETY: `pa` was just shared above and never mapped.
+                unsafe {
+                    view::section_unshare_frame(held_section.body(), first_page + i as u64, pa);
+                }
                 for j in 0..i {
-                    unmap_session_page(pdpt, base + (j * PAGE_SIZE) as u64);
+                    if let Some(prev_pa) = unmap_session_page(pdpt, base + (j * PAGE_SIZE) as u64) {
+                        // SAFETY: freshly mapped unpublished view.
+                        unsafe {
+                            view::section_unshare_frame(
+                                held_section.body(),
+                                first_page + j as u64,
+                                prev_pa,
+                            );
+                        }
+                    }
                 }
                 views.va.give_back(base, pages);
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -426,17 +487,7 @@ pub extern "C" fn MmUnmapViewInSessionSpace(mapped_base: *mut c_void) -> NTSTATU
             return STATUS_NOT_MAPPED_VIEW;
         };
         let entry = views.mappings.swap_remove(pos);
-        let mut any_committed = false;
-        for i in 0..entry.pages {
-            if entry.committed[i] {
-                let va = entry.base + (i * PAGE_SIZE) as u64;
-                unmap_session_page(pdpt, va);
-                any_committed = true;
-            }
-        }
-        if any_committed {
-            arch::flush_tlb_range(entry.base, entry.pages);
-        }
+        unmap_and_unshare_session_view(pdpt, &entry);
         views.va.give_back(entry.base, entry.pages);
         entry
     };
@@ -484,13 +535,21 @@ pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usi
         }
         // SAFETY: `entry.section` pins the section object.
         let pa = match unsafe {
-            view::section_ensure_frame(entry.section.body(), entry.first_page + idx as u64)
+            view::section_share_frame(entry.section.body(), entry.first_page + idx as u64)
         } {
             Ok(pa) => pa,
             Err(st) => return st,
         };
         let va = entry.base + (idx * PAGE_SIZE) as u64;
         if map_session_page(pdpt, va, pa, Prot::RW).is_err() {
+            // SAFETY: `pa` was just shared above and never mapped.
+            unsafe {
+                view::section_unshare_frame(
+                    entry.section.body(),
+                    entry.first_page + idx as u64,
+                    pa,
+                );
+            }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         entry.committed[idx] = true;
@@ -503,7 +562,7 @@ pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usi
 struct SystemView {
     base: u64,
     pages: usize,
-    _section: ObRef,
+    section: ObRef,
 }
 
 // SAFETY: `ObRef` holds a counted reference to a thread-safe kernel section
@@ -512,6 +571,41 @@ unsafe impl Send for SystemView {}
 
 static SYSTEM_VIEWS: PushLock<Vec<SystemView>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::SessionViews, Vec::new());
+static SYSTEM_VIEW_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Fast lock-free check whether any global system-space views are mapped.
+#[inline]
+pub fn has_system_views() -> bool {
+    SYSTEM_VIEW_COUNT.load(Ordering::Acquire) != 0
+}
+
+/// Resolve a kernel-mode demand fault inside a `SEC_RESERVE` system-space view
+/// (`MmMapViewInSystemSpace`) once the backing section page has been committed.
+pub fn fault_system_view(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
+    if user_mode || !has_system_views() {
+        return None;
+    }
+    let page_va = va & !(PAGE_SIZE as u64 - 1);
+    let views = SYSTEM_VIEWS.lock();
+    let entry = views
+        .iter()
+        .find(|v| page_va >= v.base && page_va < v.base + (v.pages * PAGE_SIZE) as u64)?;
+    let page_idx = (page_va - entry.base) / PAGE_SIZE as u64;
+    if map::translate(page_va).is_some() {
+        // Another CPU resolved this page while we waited for `SYSTEM_VIEWS`.
+        arch::flush_tlb_page(page_va);
+        return Some(Ok(()));
+    }
+    // SAFETY: `entry.section` pins the section object.
+    let pa = unsafe { view::section_share_if_committed(entry.section.body(), page_idx) }?;
+    if map::map(page_va, pa, 1, Prot::RW).is_err() {
+        // SAFETY: `pa` was just shared above and never mapped.
+        unsafe { view::section_unshare_frame(entry.section.body(), page_idx, pa) };
+        return Some(Err(STATUS_INSUFFICIENT_RESOURCES));
+    }
+    arch::flush_tlb_page(page_va);
+    Some(Ok(()))
+}
 
 #[cfg(feature = "selftest")]
 /// Pool `(blocks, bytes)` kept by the system-view table itself.
@@ -525,7 +619,9 @@ pub fn system_views_storage() -> (usize, usize) {
 }
 
 /// [`MmMapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapviewinsystemspace):
-/// map a section object into global kernel system space.
+/// map a section object into global kernel system space. Honors `SEC_RESERVE`
+/// sections by mapping only already-committed pages upfront and resolving later
+/// committed pages on demand (`M-16`).
 ///
 /// # Safety
 /// `section` is a live `SECTION_TYPE` object; `mapped_base` and `view_size`
@@ -539,7 +635,7 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
-    let Some((max_size, _)) = (unsafe { view::section_info(section.cast()) }) else {
+    let Some((max_size, initial_commit)) = (unsafe { view::section_info(section.cast()) }) else {
         return STATUS_INVALID_PARAMETER;
     };
     // SAFETY: per the contract.
@@ -568,32 +664,52 @@ pub unsafe extern "C" fn MmMapViewInSystemSpace(
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     for i in 0..pages {
-        // SAFETY: `held_section` pins the section object.
-        let pa = match unsafe { view::section_ensure_frame(held_section.body(), i as u64) } {
-            Ok(pa) => pa,
-            Err(st) => {
-                // SAFETY: freshly allocated VA range not yet published.
-                unsafe {
-                    map::unmap(base, i);
-                    map::free_va(base, pages);
+        let pa_opt = if initial_commit {
+            // SAFETY: `held_section` pins the section object.
+            match unsafe { view::section_share_frame(held_section.body(), i as u64) } {
+                Ok(pa) => Some(pa),
+                Err(st) => {
+                    // SAFETY: unpublished VA range with first `i` pages potentially mapped.
+                    unsafe {
+                        unmap_and_unshare_system_range(base, i, pages, held_section.body());
+                    }
+                    return st;
                 }
-                return st;
             }
+        } else {
+            // `SEC_RESERVE`: map only pages already committed; leave the rest
+            // unmapped for demand resolution (`fault_system_view`).
+            // SAFETY: `held_section` pins the section object.
+            unsafe { view::section_share_if_committed(held_section.body(), i as u64) }
         };
-        if map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err() {
-            // SAFETY: freshly allocated VA range not yet published.
+        if let Some(pa) = pa_opt
+            && map::map(base + (i * PAGE_SIZE) as u64, pa, 1, Prot::RW).is_err()
+        {
+            // SAFETY: `pa` was just shared above and never mapped.
             unsafe {
-                map::unmap(base, i);
-                map::free_va(base, pages);
+                view::section_unshare_frame(held_section.body(), i as u64, pa);
+                unmap_and_unshare_system_range(base, i, pages, held_section.body());
             }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
-    SYSTEM_VIEWS.lock().push(SystemView {
-        base,
-        pages,
-        _section: held_section,
-    });
+    {
+        let mut views = SYSTEM_VIEWS.lock();
+        if views.try_reserve(1).is_err() {
+            drop(views);
+            // SAFETY: unpublished VA range with `pages` pages potentially mapped.
+            unsafe {
+                unmap_and_unshare_system_range(base, pages, pages, held_section.body());
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        views.push(SystemView {
+            base,
+            pages,
+            section: held_section,
+        });
+        SYSTEM_VIEW_COUNT.store(views.len(), Ordering::Release);
+    }
     // SAFETY: per the contract.
     unsafe {
         mapped_base.write(base as *mut c_void);
@@ -625,6 +741,47 @@ pub unsafe extern "C" fn MmMapViewInSystemSpaceEx(
     unsafe { MmMapViewInSystemSpace(section, mapped_base, view_size) }
 }
 
+/// Unmap `mapped_pages` pages starting at `base` in bounded 64-page chunks,
+/// releasing each shared frame's PFN share count only after its chunk's TLB
+/// shootdown completes, then release the `total_pages` VA reservation.
+///
+/// # Safety
+/// The caller exclusively owns the `total_pages`-page system-space VA
+/// reservation at `base` and pins `section` for the duration of the call.
+pub(crate) unsafe fn unmap_and_unshare_system_range(
+    base: u64,
+    mapped_pages: usize,
+    total_pages: usize,
+    section: *const u8,
+) {
+    let mut i = 0usize;
+    while i < mapped_pages {
+        let mut batch = [(0u64, 0u64); 64];
+        let mut len = 0usize;
+        let chunk_start = i;
+        while i < mapped_pages && len < batch.len() {
+            let va = base + (i * PAGE_SIZE) as u64;
+            if let Some(pa) = map::translate(va) {
+                batch[len] = (i as u64, pa);
+                len += 1;
+            }
+            i += 1;
+        }
+        // SAFETY: per contract, caller exclusively owns `[base, base + total_pages * PAGE_SIZE)`.
+        unsafe {
+            map::unmap(base + (chunk_start * PAGE_SIZE) as u64, i - chunk_start);
+        }
+        for &(sec_page, pa) in &batch[..len] {
+            // SAFETY: `section` is pinned by caller; `map::unmap` flushed TLBs above.
+            unsafe { view::section_unshare_frame(section, sec_page, pa) };
+        }
+    }
+    // SAFETY: all pages in `[base, base + total_pages * PAGE_SIZE)` were unmapped above.
+    unsafe {
+        map::free_va(base, total_pages);
+    }
+}
+
 /// [`MmUnmapViewInSystemSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmapviewinsystemspace):
 /// unmap a view mapped by [`MmMapViewInSystemSpace`].
 pub extern "C" fn MmUnmapViewInSystemSpace(mapped_base: *mut c_void) -> NTSTATUS {
@@ -634,12 +791,18 @@ pub extern "C" fn MmUnmapViewInSystemSpace(mapped_base: *mut c_void) -> NTSTATUS
         let Some(pos) = views.iter().position(|v| v.base == base) else {
             return STATUS_NOT_MAPPED_VIEW;
         };
-        views.swap_remove(pos)
+        let entry = views.swap_remove(pos);
+        SYSTEM_VIEW_COUNT.store(views.len(), Ordering::Release);
+        entry
     };
-    // SAFETY: `removed` owned `[base, base + pages * PAGE_SIZE)`.
+    // SAFETY: `removed` exclusively owns `[base, base + pages * PAGE_SIZE)` and pins `section`.
     unsafe {
-        map::unmap(removed.base, removed.pages);
-        map::free_va(removed.base, removed.pages);
+        unmap_and_unshare_system_range(
+            removed.base,
+            removed.pages,
+            removed.pages,
+            removed.section.body(),
+        );
     }
     drop(removed);
     STATUS_SUCCESS

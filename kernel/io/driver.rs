@@ -9,17 +9,75 @@ use crate::ldr::{self, Image, LoadError};
 use crate::mm::pool;
 use crate::ob;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use nk_ntabi::io::*;
 use nk_ntabi::status::*;
 
-/// Kernel-side record of a loaded driver. The strings back the counted
-/// strings in the driver object and the registry path given to its entry.
+/// Magic tag verifying an [`NkDriverExt`] prefix was initialized with an owned
+/// [`Image`] via [`attach_image`].
+const DRIVER_EXT_MAGIC: u64 = 0x4E4B_4452_5645_5854; // "NKDRVEXT"
+
+/// Kernel-owned prefix stored ahead of every NK `DRIVER_OBJECT` via
+/// `DRIVER_TYPE`'s `own_front` (ARCH-2). Owns the driver's mapped PE [`Image`]
+/// so the image stays mapped until the final OB reference on `DRIVER_OBJECT`
+/// drops (e.g. after all pending-delete `DEVICE_OBJECT`s and open `FILE_OBJECT`s
+/// finish `IRP_MJ_CLOSE`).
+pub struct NkDriverExt {
+    magic: u64,
+    image: UnsafeCell<Option<Image>>,
+}
+
+// SAFETY: `image` is attached once before publishing the `DRIVER_OBJECT` and
+// consumed exclusively in `driver::deleted` after the final OB reference drops.
+unsafe impl Sync for NkDriverExt {}
+
+/// Aligned byte size of [`NkDriverExt`] registered as `DRIVER_TYPE`'s `own_front`.
+pub const DRIVER_EXT_FRONT: usize = size_of::<NkDriverExt>().next_multiple_of(16);
+
+/// Attach `image` to `body`'s [`NkDriverExt`] prefix so `driver::deleted` owns
+/// unloading it when the final OB reference drops.
+///
+/// # Safety
+/// `body` is a freshly created `DRIVER_TYPE` object not yet published or shared.
+unsafe fn attach_image(body: *mut u8, image: Image) {
+    // SAFETY: `DRIVER_TYPE` registered `own_front = DRIVER_EXT_FRONT`; caller
+    // has exclusive access to `body`.
+    unsafe {
+        let ext_ptr = ob::object::own_record(body).cast::<NkDriverExt>();
+        ext_ptr.write(NkDriverExt {
+            magic: DRIVER_EXT_MAGIC,
+            image: UnsafeCell::new(Some(image)),
+        });
+    }
+}
+
+/// Borrow the [`Image`] attached to `body`, if any.
+///
+/// # Safety
+/// `body` is a live `DRIVER_TYPE` object whose `NkDriverExt` is not concurrently
+/// being torn down (`driver::deleted` has not started).
+unsafe fn image_ref<'a>(body: *mut u8) -> Option<&'a Image> {
+    // SAFETY: per the contract.
+    unsafe {
+        let ext_ptr = ob::object::own_record(body).cast::<NkDriverExt>();
+        if (&raw const (*ext_ptr).magic).read() != DRIVER_EXT_MAGIC {
+            return None;
+        }
+        (&*(*ext_ptr).image.get()).as_ref()
+    }
+}
+
+/// Kernel-side record of a loaded driver. The strings back the registry path
+/// lookup (`IoOpenDriverRegistryKey`) and service name lookup (`running`);
+/// the mapped PE [`Image`] itself is owned by [`NkDriverExt`] on `DRIVER_OBJECT`.
 struct Record {
     object: *mut DRIVER_OBJECT,
-    /// The image the driver is; `None` for a driver that is part of
-    /// the kernel ([`builtin`]).
-    image: Option<Image>,
+    /// True for a driver backed by a loaded PE image (`false` for [`builtin`]
+    /// or `IoCreateDriver`).
+    has_image: bool,
+    image_base: u64,
+    image_shared: bool,
     _driver_name: Vec<u16>,
     _registry_path: Vec<u16>,
     /// True once `DriverEntry` has succeeded (so `IoOpenDriverRegistryKey` can
@@ -153,12 +211,12 @@ pub fn load_demand_service(service_name: &str, path: &str) -> NTSTATUS {
 /// can register `\Driver\Win32k` itself via `IoCreateDriver`.
 struct ExtendedService {
     leaf: alloc::string::String,
-    image: Image,
+    entry: u64,
     object: *mut DRIVER_OBJECT,
     _reg_path: Vec<u16>,
 }
 
-// SAFETY: pointers are live kernel `DRIVER_OBJECT` + `Image` owned by this table.
+// SAFETY: pointers are live kernel `DRIVER_OBJECT` owned by this table.
 unsafe impl Send for ExtendedService {}
 
 static EXTENDED_SERVICES: SpinLock<Vec<ExtendedService>> = SpinLock::new(Rank::Drivers, Vec::new());
@@ -184,7 +242,7 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         let list = EXTENDED_SERVICES.lock();
         list.iter()
             .find(|e| e.leaf.eq_ignore_ascii_case(leaf))
-            .map(|e| (e.object, e.image.entry))
+            .map(|e| (e.object, e.entry))
     };
     if let Some((obj, entry_addr)) = existing {
         let already_mapped = match ldr::load_session(leaf, &[]) {
@@ -201,10 +259,15 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
             stem,
         );
         let mut reg = counted(&mut reg_path);
-        // SAFETY: `entry_addr` is the loaded PE's `DriverEntry`; `obj` is live.
-        let entry: DRIVER_INITIALIZE = unsafe { core::mem::transmute(entry_addr) };
-        // SAFETY: per `DriverEntry` contract.
-        let status = unsafe { entry(obj, &raw mut reg) };
+        // SAFETY: `entry_addr` is the loaded PE's `DriverEntry`; `obj` and `reg`
+        // live through the SEH-guarded call (LDR-2).
+        let status = unsafe {
+            seh::call(
+                entry_addr as usize,
+                [obj.addr(), (&raw mut reg).addr(), 0, 0],
+                &Guard::Base(Unhandled::SystemThread),
+            ) as u32 as NTSTATUS
+        };
         if !nt_success(status) && !already_mapped {
             let sess = crate::ps::session::current_session();
             if !sess.is_null() {
@@ -224,7 +287,7 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         Ok(img) => img,
         Err(e) => {
             kprintln!("io: SystemExtendServiceTableInformation({path}) load failed: {e:?}");
-            return STATUS_PROCEDURE_NOT_FOUND;
+            return e.status();
         }
     };
 
@@ -251,42 +314,64 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         stem,
     );
     let mut reg = counted(&mut reg_path);
-    // SAFETY: `image.entry` is the PE entry point; `object` is freshly allocated.
-    let entry: DRIVER_INITIALIZE = unsafe { core::mem::transmute(image.entry) };
-    // SAFETY: fresh zeroed `DRIVER_OBJECT` + `DRIVER_EXTENSION`.
+    let entry_addr = image.entry;
+    let image_base = image.base;
+    let image_size = image.size;
+    let image_shared = image.shared;
+    // SAFETY: `object` is a fresh zeroed `DRIVER_OBJECT` + `DRIVER_EXTENSION`.
     unsafe {
+        attach_image(body, image);
+        let entry: DRIVER_INITIALIZE = core::mem::transmute(entry_addr);
         let extension = object.add(1).cast::<DRIVER_EXTENSION>();
         (*extension).DriverObject = object;
         (*object).Type = IO_TYPE_DRIVER;
         (*object).Size = size_of::<DRIVER_OBJECT>() as i16;
         (*object).DriverExtension = extension;
-        (*object).DriverStart = core::ptr::with_exposed_provenance_mut(image.base as usize);
-        (*object).DriverSize = image.size as u32;
+        (*object).DriverStart = core::ptr::with_exposed_provenance_mut(image_base as usize);
+        (*object).DriverSize = image_size as u32;
         (*object).DriverInit = Some(entry);
         (*object).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
     }
 
-    // SAFETY: calling `win32k!DriverEntry(object, &reg)`.
-    let status = unsafe { entry(object, &raw mut reg) };
+    // SAFETY: SEH-guarded `DriverEntry(object, &reg)` call (LDR-2).
+    let status = unsafe {
+        seh::call(
+            entry_addr as usize,
+            [object.addr(), (&raw mut reg).addr(), 0, 0],
+            &Guard::Base(Unhandled::SystemThread),
+        ) as u32 as NTSTATUS
+    };
     if nt_success(status) {
         EXTENDED_SERVICES.lock().push(ExtendedService {
             leaf: alloc::string::String::from(leaf),
-            image,
+            entry: entry_addr,
             object,
             _reg_path: reg_path,
         });
     } else {
-        // SAFETY: creator's reference on failure.
+        // SAFETY: `object` is live; drain any queued reinit entries before
+        // releasing the creator reference (LDR-1/LDR-2).
+        let leftover = unsafe {
+            drain_reinitialize(object);
+            !(*object).DeviceObject.is_null()
+        };
+        if leftover {
+            crate::kd::verify(format_args!(
+                "{leaf}: DriverEntry failed ({:#010x}) and left device objects behind; the \
+                 image stays mapped until they are deleted",
+                status as u32
+            ));
+        }
+        // SAFETY: creator's reference on failure; `driver::deleted` unloads
+        // non-shared images once all device references drop.
         unsafe { ob::object::dereference(body) };
-        if image.shared {
+        if image_shared && !leftover {
             let sess = crate::ps::session::current_session();
             if !sess.is_null() {
                 // SAFETY: `sess` is a live permanent `Session` record.
                 let (sid, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
                 ldr::unmap_session_image(leaf, sid, pdpt);
             }
-        } else {
-            ldr::unload(&image);
         }
     }
     status
@@ -364,6 +449,10 @@ pub(super) fn load(
     let entry_addr = image.entry as usize;
     let image_base = image.base;
     let image_size = image.size;
+    let image_shared = image.shared;
+    // Attach `Image` to `DRIVER_OBJECT`'s `NkDriverExt` prefix BEFORE calling
+    // `DriverEntry` so the image stays mapped for as long as any reference to
+    // `DRIVER_OBJECT` (including live/pending-delete `DEVICE_OBJECT`s) remains.
     // Publish the record with `ready: false` BEFORE calling `DriverEntry` so
     // `IoOpenDriverRegistryKey` can locate the service path during entry
     // without reporting the driver as running yet. `DriverName` and
@@ -372,6 +461,7 @@ pub(super) fn load(
     // SAFETY: `object` is a fresh zeroed block holding a DRIVER_OBJECT
     // followed by its DRIVER_EXTENSION.
     unsafe {
+        attach_image(body, image);
         let extension = object.add(1).cast::<DRIVER_EXTENSION>();
         (*extension).DriverObject = object;
         (*extension).ServiceKeyName = service_us;
@@ -391,7 +481,9 @@ pub(super) fn load(
         drivers.reserve_exact(1);
         drivers.push(Record {
             object,
-            image: Some(image),
+            has_image: true,
+            image_base,
+            image_shared,
             _driver_name: driver_name,
             _registry_path: registry_path,
             ready: false,
@@ -424,36 +516,40 @@ pub(super) fn load(
             drivers.shrink_to_fit();
             record
         };
-        // Windows does not call the unload routine of a driver whose entry
-        // failed; the driver must have cleaned up after itself. One that
-        // left a device behind has its image and object kept, as
-        // `unload` keeps them: the device's dispatch routines and its
-        // `DriverObject` point into them. On Windows the devices keep
-        // the driver object, and so its image, alive.
-        // SAFETY: the object is this module's; its device list was
-        // written by the driver, which has returned.
-        if unsafe { !(*object).DeviceObject.is_null() } {
+        drop(record);
+        // LDR-1: Cancel any reinitialization routines the failing driver
+        // registered so they never run after failure or pin the driver object.
+        // SAFETY: `object` is live (this module still holds its creator ref).
+        let leftover = unsafe {
+            drain_reinitialize(object);
+            !(*object).DeviceObject.is_null()
+        };
+        if leftover {
             crate::kd::verify(format_args!(
-                "{name}: DriverEntry failed ({:#010x}) and left device objects behind; the \
-                 driver is kept loaded",
+                "{name}: DriverEntry failed ({:#010x}) and left device objects behind; \
+                 device references keep the driver image mapped until deleted",
                 status as u32
             ));
-            // Kept whole, as `unload` keeps a record: the object
-            // points into its name and registry path too.
-            core::mem::forget(record);
-            return Err(DriverError::EntryFailed(status));
         }
-        // SAFETY: the object is this module's, out of the records, and has no device.
-        unsafe { free(record.object, record.image.as_ref()) };
+        // Remove the namespace entry and drop the creator reference. If no
+        // devices remain, `driver::deleted` runs immediately and unloads the
+        // image; if devices remain, their OB references on `DRIVER_OBJECT` keep
+        // the object and image alive cleanly until the last device is deleted.
+        // SAFETY: `object` is this module's named driver object, out of `DRIVERS`.
+        unsafe { release_driver_object(object) };
         return Err(DriverError::EntryFailed(status));
     }
     // SAFETY: the driver object and its device list are live; devices made
-    // during entry become usable now.
+    // during entry become usable now. Discard `INIT` pages (LDR-4) right after
+    // `DriverEntry` succeeds so no writable+executable `INIT` pages survive.
     unsafe {
         let mut device = (*object).DeviceObject;
         while !device.is_null() {
             (*device).Flags &= !DO_DEVICE_INITIALIZING;
             device = (*device).NextDevice;
+        }
+        if let Some(img) = image_ref(body) {
+            ldr::discard_init(img);
         }
     }
     {
@@ -522,7 +618,9 @@ pub fn builtin_in(
     drivers.reserve_exact(1);
     drivers.push(Record {
         object,
-        image: None,
+        has_image: false,
+        image_base: 0,
+        image_shared: false,
         _driver_name: driver_name,
         _registry_path: Vec::new(),
         ready: true,
@@ -602,7 +700,9 @@ pub unsafe extern "C" fn IoCreateDriver(
         let mut drivers = DRIVERS.lock();
         drivers.push(Record {
             object,
-            image: None,
+            has_image: false,
+            image_base: 0,
+            image_shared: false,
             _driver_name: wide_name,
             _registry_path: Vec::new(),
             ready: false,
@@ -639,7 +739,7 @@ pub fn remove_builtin(object: *mut DRIVER_OBJECT) {
         let mut drivers = DRIVERS.lock();
         let Some(index) = drivers
             .iter()
-            .position(|r| r.object == object && r.image.is_none())
+            .position(|r| r.object == object && !r.has_image)
         else {
             return;
         };
@@ -648,30 +748,28 @@ pub fn remove_builtin(object: *mut DRIVER_OBJECT) {
         record
     };
     // SAFETY: the object is this module's, out of the records, and has no device.
-    unsafe { free(record.object, None) };
+    unsafe { release_driver_object(record.object) };
 }
 
-/// Free a driver object this module made, and its image.
+/// Remove a driver object from the namespace and drop this module's reference.
+/// The image (if any) stays mapped in [`NkDriverExt`] until the final OB
+/// reference drops and [`deleted`] runs at `PASSIVE_LEVEL`.
 ///
 /// # Safety
-/// `object` is a driver object this module made, out of the records,
-/// with no device left.
-unsafe fn free(object: *mut DRIVER_OBJECT, image: Option<&Image>) {
-    // SAFETY: `object` is a driver object this module made and named;
-    // clearing Type makes a stale pointer recognisable. The name goes
-    // before the reference the object was made with.
+/// `object` is a named driver object this module made, already removed from
+/// `DRIVERS`.
+unsafe fn release_driver_object(object: *mut DRIVER_OBJECT) {
+    // SAFETY: per the contract.
     unsafe {
         ob::remove(object.cast());
-        (*object).Type = 0;
         ob::object::dereference(object.cast());
-    }
-    if let Some(image) = image {
-        ldr::unload(image);
     }
 }
 
-/// Unload a driver: call its unload routine, then free its object and
-/// image. Fails, leaving the driver loaded, if it has no unload routine.
+/// Unload a driver: call its unload routine, then release the driver object so
+/// its image unmaps once the final OB reference (including any pending-delete
+/// device with open `FILE_OBJECT`s) drops. Fails, leaving the driver loaded,
+/// if it has no unload routine.
 ///
 /// The routine runs with no lock held, and other drivers are loaded and
 /// unloaded meanwhile: where the driver's record is in the table is
@@ -684,7 +782,7 @@ pub(super) fn unload(object: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
     let listed = |drivers: &[Record]| {
         drivers
             .iter()
-            .position(|r| r.object == object && r.image.is_some())
+            .position(|r| r.object == object && r.has_image)
     };
     // Atomically claim the unload on the driver record before dropping DRIVERS,
     // so two concurrent ZwUnloadDriver calls cannot both enter DriverUnload,
@@ -706,9 +804,8 @@ pub(super) fn unload(object: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
         let Some(routine) = (unsafe { (*object).DriverUnload }) else {
             return Err("driver has no unload routine");
         };
-        let image = record.image.as_ref().expect("checked is_some above");
         record.unloading = true;
-        (routine, image.base, image.shared)
+        (routine, record.image_base, record.image_shared)
     };
     if !ldr::begin_unload_at(base, shared) {
         let mut drivers = DRIVERS.lock();
@@ -718,19 +815,21 @@ pub(super) fn unload(object: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
         return Err("driver still has active importers");
     }
     // SAFETY: `object` is exclusively claimed for unload; `routine` is its
-    // `DriverUnload`.
+    // `DriverUnload`. Drain any pending reinit registrations so they neither
+    // run after unload nor pin `object`.
     let leftover = unsafe {
         seh::call(
             routine as usize,
             [object.addr(), 0, 0, 0],
             &Guard::Base(Unhandled::SystemThread),
         );
+        drain_reinitialize(object);
         !(*object).DeviceObject.is_null()
     };
     // Wait for any active `IoSetCompletionRoutineEx` trampolines referencing
-    // this driver to finish before unmapping its image. Sleep briefly rather
-    // than yield_now so a higher-priority unloader cannot starve a lower-
-    // priority completion thread on a single-CPU system.
+    // this driver to finish before releasing the driver object. Sleep briefly
+    // rather than yield_now so a higher-priority unloader cannot starve a
+    // lower-priority completion thread on a single-CPU system.
     while DRIVERS
         .lock()
         .iter()
@@ -747,15 +846,20 @@ pub(super) fn unload(object: *mut DRIVER_OBJECT) -> Result<(), &'static str> {
         drivers.shrink_to_fit();
         record
     };
+    drop(record);
+    // Remove from `\Driver\` and release our reference. Any live or pending-
+    // delete `DEVICE_OBJECT` (e.g. one with open `FILE_OBJECT`s) holds an OB
+    // reference on `DRIVER_OBJECT` that keeps the PE image mapped until the
+    // last device is destroyed and `driver::deleted` runs (ARCH-2).
+    // SAFETY: `object` is this module's named driver object, out of `DRIVERS`.
+    unsafe { release_driver_object(object) };
     if leftover {
-        // The image still backs live device objects: keep it mapped (and keep
-        // the module marked unloading so no new imports bind to it).
-        core::mem::forget(record);
+        crate::kd::verify(format_args!(
+            "driver {object:p} unload routine left device objects behind; \
+             device references keep the image mapped until deleted"
+        ));
         return Err("unload routine left device objects behind");
     }
-    // SAFETY: the object is this module's, out of the records, has no device,
-    // and all extended completion trampolines have finished.
-    unsafe { free(record.object, record.image.as_ref()) };
     Ok(())
 }
 
@@ -806,7 +910,9 @@ pub(crate) fn with_initializing_driver<R>(
         drivers.reserve_exact(1);
         drivers.push(Record {
             object,
-            image: None,
+            has_image: false,
+            image_base: 0,
+            image_shared: false,
             _driver_name: driver_name,
             _registry_path: registry_path,
             ready: false,
@@ -826,7 +932,7 @@ pub(crate) fn with_initializing_driver<R>(
         record
     };
     // SAFETY: owned temporary driver object with no devices.
-    unsafe { free(record.object, None) };
+    unsafe { release_driver_object(record.object) };
     Ok(out)
 }
 
@@ -1049,18 +1155,21 @@ pub unsafe extern "C" fn IoGetDriverObjectExtension(
 }
 
 /// The object manager's call when the last pointer to a driver object
-/// has gone: free the extensions the driver allocated for it, and the
-/// copy of its file-system filter callbacks
-/// (`fsrtl::filter::FsRtlRegisterFileSystemFilterCallbacks`).
+/// has gone (guaranteed at `PASSIVE_LEVEL`): free the extensions the driver
+/// allocated for it, its name buffer, its file-system filter callbacks, and
+/// finally sweep callback tables and unload the PE [`Image`] owned by
+/// [`NkDriverExt`] (ARCH-2).
 ///
 /// # Safety
 /// `body` is a driver object nothing refers to any more.
 pub unsafe extern "C" fn deleted(body: *mut c_void) {
     // SAFETY: per the contract; each block came from
-    // `IoAllocateDriverObjectExtension` or `alloc_driver_name_strings`. A
-    // driver object made without an extension has none.
-    unsafe {
+    // `IoAllocateDriverObjectExtension`, `alloc_driver_name_strings`, or
+    // `attach_image`. A driver object made without an extension or image has
+    // zeroed fields and `magic == 0`.
+    let image = unsafe {
         let driver = body.cast::<DRIVER_OBJECT>();
+        (*driver).Type = 0;
         let name_buf = (*driver).DriverName.Buffer;
         (*driver).DriverName.Buffer = core::ptr::null_mut();
         (*driver).DriverName.Length = 0;
@@ -1086,6 +1195,32 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         if !name_buf.is_null() {
             let _ = pool::free(name_buf.cast());
         }
+        let ext_ptr = ob::object::own_record(body.cast()).cast::<NkDriverExt>();
+        if (&raw const (*ext_ptr).magic).read() == DRIVER_EXT_MAGIC {
+            (&raw mut (*ext_ptr).magic).write(0);
+            let img = (*(*ext_ptr).image.get()).take();
+            core::ptr::drop_in_place(ext_ptr);
+            img
+        } else {
+            None
+        }
+    };
+    if let Some(image) = image {
+        if !image.shared && image.size != 0 {
+            let base = image.base;
+            let end = base.saturating_add(image.size as u64);
+            let reinit = check_reinitialize_range(base, end);
+            let timers = crate::ke::timer::check_range_unused(base, end);
+            let notify = crate::ps::notify::check_range_unused(base, end);
+            let callbacks = crate::ex::callback::check_range_unused(base, end);
+            if reinit != 0 || timers != 0 || notify != 0 || callbacks != 0 {
+                crate::kd::verify(format_args!(
+                    "driver image {base:#x}..{end:#x} unloading with lingering pointers \
+                     (reinit={reinit}, timers={timers}, ps_notify={notify}, callbacks={callbacks})"
+                ));
+            }
+        }
+        ldr::unload(&image);
     }
 }
 
@@ -1240,6 +1375,65 @@ unsafe fn call_reinitialize(entry: Reinitialize, flag: u32) {
         );
         ob::object::dereference(entry.driver.cast());
     }
+}
+
+/// Remove and drop all pending reinitialization registrations belonging to
+/// `driver` from both `boot` and `later` queues, balancing their OB references
+/// (LDR-1). Performs no heap allocation.
+///
+/// # Safety
+/// `driver` is a live `DRIVER_OBJECT` that the caller holds a reference to.
+pub(crate) unsafe fn drain_reinitialize(driver: *mut DRIVER_OBJECT) -> usize {
+    let removed = {
+        let mut queues = REINITIALIZE.lock();
+        let mut count = 0usize;
+        queues.boot.retain(|e| {
+            if e.driver == driver {
+                count += 1;
+                false
+            } else {
+                true
+            }
+        });
+        queues.later.retain(|e| {
+            if e.driver == driver {
+                count += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if queues.boot.is_empty() {
+            queues.boot.shrink_to_fit();
+        }
+        if queues.later.is_empty() {
+            queues.later.shrink_to_fit();
+        }
+        count
+    };
+    if removed != 0 {
+        // SAFETY: per the contract; `removed` balances the OB references taken
+        // in `register_reinitialize`.
+        unsafe {
+            (*driver).Flags &= !(DRVO_BOOTREINIT_REGISTERED | DRVO_REINIT_REGISTERED);
+            for _ in 0..removed {
+                ob::object::dereference(driver.cast());
+            }
+        }
+    }
+    removed
+}
+
+/// Count any queued reinitialization routines whose callback address lies in
+/// `[base, end)` (ARCH-2 unload sweep).
+fn check_reinitialize_range(base: u64, end: u64) -> usize {
+    let in_range = |e: &Reinitialize| {
+        let a = e.routine as u64;
+        a >= base && a < end
+    };
+    let queues = REINITIALIZE.lock();
+    queues.boot.iter().filter(|e| in_range(e)).count()
+        + queues.later.iter().filter(|e| in_range(e)).count()
 }
 
 /// Call the routines boot drivers registered for reinitialisation, in

@@ -305,6 +305,11 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             unsafe { write_info_out(information, length, return_length, &val, mode) }
         }
         PROCESS_COOKIE_CLASS => {
+            if capture::is_user(mode)
+                && !core::ptr::eq(proc_body, process::PsGetCurrentProcess().cast())
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
             // SAFETY: `proc_body` is live.
             let cookie =
                 unsafe { process::user_state(proc_body) }.map_or(0x4E4B_0001u32, |s| s.cookie);
@@ -329,10 +334,9 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             unsafe { write_info_out(information, length, return_length, bytes, mode) }
         }
         PROCESS_IMAGE_FILE_NAME_CLASS | PROCESS_IMAGE_FILE_NAME_WIN32_CLASS => {
-            // SAFETY: `proc_body` is live.
-            let path: Vec<u16> = unsafe { process::user_state(proc_body) }
-                .map(|s| s.image_path.clone())
-                .unwrap_or_default();
+            // SAFETY: `proc_body` is live; `image_path` is immutable after creation.
+            let path: &[u16] =
+                unsafe { process::user_state(proc_body) }.map_or(&[], |s| s.image_path.as_slice());
             let str_bytes = path.len() * 2;
             let total = size_of::<UNICODE_STRING>() + str_bytes + 2;
             if !return_length.is_null() {
@@ -350,12 +354,20 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             let Some(buf_va) = information.addr().checked_add(size_of::<UNICODE_STRING>()) else {
                 return STATUS_ACCESS_VIOLATION;
             };
+            let Ok(us_len) = u16::try_from(str_bytes) else {
+                return STATUS_NAME_TOO_LONG;
+            };
+            let Ok(us_max) = u16::try_from(str_bytes + 2) else {
+                return STATUS_NAME_TOO_LONG;
+            };
             let us = UNICODE_STRING {
-                Length: str_bytes as u16,
-                MaximumLength: (str_bytes + 2) as u16,
+                Length: us_len,
+                MaximumLength: us_max,
                 Buffer: core::ptr::with_exposed_provenance_mut(buf_va),
             };
-            let mut out = Vec::with_capacity(total);
+            let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(total) else {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            };
             // SAFETY: `UNICODE_STRING` is plain data.
             out.extend_from_slice(unsafe {
                 core::slice::from_raw_parts(
@@ -363,7 +375,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                     size_of::<UNICODE_STRING>(),
                 )
             });
-            for unit in path {
+            for &unit in path {
                 out.extend_from_slice(&unit.to_le_bytes());
             }
             out.extend_from_slice(&0u16.to_le_bytes());
@@ -464,6 +476,19 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             if bytes[1] == 0 || bytes[1] > 6 {
                 return STATUS_INVALID_PARAMETER;
             }
+            // Realtime priority class (4) requires `SeIncreaseBasePriorityPrivilege` (`SEC-4`).
+            if bytes[1] == 4 && capture::is_user(mode) {
+                let ok = crate::se::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                );
+                if ok == 0 {
+                    return STATUS_PRIVILEGE_NOT_HELD;
+                }
+            }
             if let Some(s) = state {
                 s.priority_class.store(
                     u16::from_le_bytes(bytes),
@@ -473,6 +498,18 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             STATUS_SUCCESS
         }
         PROCESS_BREAK_ON_TERMINATION_CLASS => {
+            if capture::is_user(mode) {
+                let ok = crate::se::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_DEBUG_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                );
+                if ok == 0 {
+                    return STATUS_PRIVILEGE_NOT_HELD;
+                }
+            }
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -512,6 +549,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             unsafe { super::session::set_process_session(proc_body, sid) }
         }
         PROCESS_EXECUTE_FLAGS_CLASS => {
+            const MEM_EXECUTE_OPTION_PERMANENT: u32 = 0x08;
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -521,8 +559,20 @@ pub unsafe extern "C" fn NtSetInformationProcess(
                 Err(st) => return st,
             };
             if let Some(s) = state {
-                s.execute_flags
-                    .store(val, core::sync::atomic::Ordering::Release);
+                let updated = s.execute_flags.try_update(
+                    core::sync::atomic::Ordering::AcqRel,
+                    core::sync::atomic::Ordering::Acquire,
+                    |old| {
+                        if capture::is_user(mode) && (old & MEM_EXECUTE_OPTION_PERMANENT) != 0 {
+                            None
+                        } else {
+                            Some(val)
+                        }
+                    },
+                );
+                if updated.is_err() {
+                    return STATUS_ACCESS_DENIED;
+                }
             }
             STATUS_SUCCESS
         }
@@ -544,11 +594,23 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             let mut payload = [0u8; 8];
             let payload_len = (length as usize - 4).min(8);
             payload[..payload_len].copy_from_slice(&buf[4..4 + payload_len]);
+            let new_val = u64::from_le_bytes(payload);
             if let Some(s) = state {
-                s.mitigation_policies[policy].store(
-                    u64::from_le_bytes(payload),
-                    core::sync::atomic::Ordering::Release,
+                let updated = s.mitigation_policies[policy].try_update(
+                    core::sync::atomic::Ordering::AcqRel,
+                    core::sync::atomic::Ordering::Acquire,
+                    |old| {
+                        // Mitigation policy bits are sticky/monotonic once enabled (`SEC-4`).
+                        if capture::is_user(mode) && (old & !new_val) != 0 {
+                            None
+                        } else {
+                            Some(new_val)
+                        }
+                    },
                 );
+                if updated.is_err() {
+                    return STATUS_ACCESS_DENIED;
+                }
             }
             STATUS_SUCCESS
         }
@@ -1241,7 +1303,27 @@ pub unsafe extern "C" fn NtCreateThreadEx(
         }
     }
 
-    let attrs = oa.map_or(0, |a| a.attributes);
+    let (attrs, sd_ptr) = match oa {
+        Some(a) => (a.attributes, a.security_descriptor),
+        None => (0, core::ptr::null_mut()),
+    };
+    if !sd_ptr.is_null() {
+        // SAFETY: `sd_ptr` satisfies `mode`; `THREAD_TYPE.generic_mapping()` is static.
+        let sd = match unsafe {
+            crate::se::assign_created_sd(sd_ptr, false, object::THREAD_TYPE.generic_mapping(), mode)
+        } {
+            Ok(sd) => sd,
+            Err(st) => {
+                // SAFETY: `th_ref` is a live suspended thread.
+                unsafe { thread::request_terminate(th_ref.body().cast(), STATUS_CANCELLED) };
+                return st;
+            }
+        };
+        if let Some(ref sd_bytes) = sd {
+            // SAFETY: `th_ref` keeps the thread alive.
+            let _ = unsafe { crate::ob::security::set(th_ref.body(), sd_bytes) };
+        }
+    }
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: `th_ref` keeps the thread alive while opening the handle.
     let h = match unsafe {
@@ -1808,7 +1890,10 @@ pub unsafe extern "C" fn NtRaiseHardError(
         // SAFETY: probed via `capture_unicode_string`.
         unsafe { capture::capture_unicode_string(us_ptr, mode) }
             .ok()
-            .map(|u| alloc::string::String::from_utf16_lossy(&u))
+            .map(|u| {
+                let capped = &u[..u.len().min(256)];
+                alloc::string::String::from_utf16_lossy(capped)
+            })
     } else if ps[0] != 0 && error_status as u32 == 0xC000_021A {
         // `STATUS_SYSTEM_PROCESS_TERMINATED` passes an `ANSI_STRING*` in `p0`.
         #[repr(C)]

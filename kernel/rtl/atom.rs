@@ -355,10 +355,10 @@ fn capture_atom_name(atom_name: *const u16, length: u32, mode: i8) -> Result<Vec
         return Err(STATUS_INVALID_PARAMETER);
     }
     let bytes = length as usize;
-    let mut raw = alloc::vec![0u8; bytes];
+    let mut raw = crate::rt::try_zeroed_bytes(bytes)?;
     // SAFETY: `capture::copy_from_caller` probes user pointers when `UserMode`.
     unsafe { crate::svc::capture::copy_from_caller(&mut raw, atom_name.cast(), mode)? };
-    let mut out = Vec::with_capacity(bytes / 2 + 1);
+    let mut out = crate::rt::try_vec_with_capacity::<u16>(bytes / 2 + 1)?;
     for chunk in raw.as_chunks::<2>().0 {
         let u = u16::from_le_bytes([chunk[0], chunk[1]]);
         if u == 0 {
@@ -484,7 +484,9 @@ pub unsafe extern "C" fn NtQueryInformationAtom(
     if info.is_null() || info_len < needed {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    let mut out = Vec::with_capacity(needed as usize);
+    let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(needed as usize) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
     out.extend_from_slice(&(usage as u16).to_le_bytes());
     out.extend_from_slice(&(flags as u16).to_le_bytes());
     out.extend_from_slice(&(name_bytes as u16).to_le_bytes());

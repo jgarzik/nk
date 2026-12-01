@@ -7,6 +7,7 @@
 //! [`silo`] is the slots drivers keep their silo contexts under.
 
 #![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 pub mod info;
 pub mod silo;
