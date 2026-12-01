@@ -93,16 +93,26 @@ pub fn address_wait_unit_test() -> Result<(), &'static str> {
     let before_threads = thread::count();
     thread::create(waiter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)
         .map_err(|_| "failed to spawn address-wait thread")?;
+    // Wait until `waiter` has actually queued itself on `WAIT_LOCK` so
+    // `ExUnblockOnAddressPushLockEx` exercises the real `KeSetEvent` wakeup
+    // path rather than racing before insertion.
     for _ in 0..200 {
-        if WOKEN.load(Ordering::Acquire) != 0 {
+        if WAIT_LOCK.load(Ordering::Acquire) != 0 {
             break;
         }
-        CELL.store(2, Ordering::Release);
-        // SAFETY: `WAIT_LOCK` is a live static `EX_PUSH_LOCK`.
-        unsafe { ExUnblockOnAddressPushLockEx(lock_ptr, 0) };
         thread::yield_now();
         crate::ke::time::stall(2_000);
     }
+    if WAIT_LOCK.load(Ordering::Acquire) == 0 {
+        CELL.store(2, Ordering::Release);
+        // SAFETY: `WAIT_LOCK` is a live static `EX_PUSH_LOCK`.
+        unsafe { ExUnblockOnAddressPushLockEx(lock_ptr, 0) };
+        thread::settle(before_threads);
+        return Err("waiter did not queue on WAIT_LOCK");
+    }
+    CELL.store(2, Ordering::Release);
+    // SAFETY: `WAIT_LOCK` is a live static `EX_PUSH_LOCK`.
+    unsafe { ExUnblockOnAddressPushLockEx(lock_ptr, 0) };
     thread::settle(before_threads);
     if WOKEN.load(Ordering::Acquire) != 1 || WAIT_LOCK.load(Ordering::Acquire) != 0 {
         return Err("ExUnblockOnAddressPushLockEx did not wake blocked waiter cleanly");
