@@ -550,6 +550,7 @@ def main():
     if sys.argv[1:2] == ["--priority"]:
         return print_priority()
     check = "--check" in sys.argv
+    no_build = "--no-build" in sys.argv
     try:
         arches = parse_arches(sys.argv[1:])
     except ValueError as err:
@@ -566,7 +567,12 @@ def main():
             return 1
         print(f"ledger: SKIP, fixtures not downloaded: {', '.join(absent)} (run: make fixtures)")
         return 0 if check else 1
-    subprocess.run(["cargo", "build", "-q", "-p", "peinfo"], check=True, cwd=ROOT)
+    if no_build:
+        if not PEINFO.exists():
+            print(f"ledger: --no-build set but {PEINFO.relative_to(ROOT)} is missing", file=sys.stderr)
+            return 1
+    else:
+        subprocess.run(["cargo", "build", "-q", "-p", "peinfo"], check=True, cwd=ROOT)
     rc = 0
     for arch in arches:
         data = build(arch, [f for f in manifest if f["arch"] == arch])

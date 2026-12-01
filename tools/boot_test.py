@@ -1905,22 +1905,59 @@ def changed_files(base):
     return sorted(set((differing + untracked).split("\n")) - {""})
 
 
-def run_gate(gate, scenarios):
+def parse_shard(spec):
+    """Parse `--shard K/N` (1-indexed) into `(index, count)`."""
+    if "/" not in spec:
+        raise ValueError(f"invalid shard {spec!r}: expected K/N")
+    left, right = spec.split("/", 1)
+    index, count = int(left), int(right)
+    if count < 1 or not (1 <= index <= count):
+        raise ValueError(f"invalid shard {spec!r}: require 1 <= K <= N")
+    return index, count
+
+
+def shard_names(names, index, count, scenarios):
+    """Deterministically partition `names` into `count` balanced shards.
+
+    Canonical scenarios are always assigned to shard 1 so shard 1 writes
+    `exports-<arch>.txt` / `lookups-<arch>.txt` / `svcs-<arch>.txt` for
+    post-boot `ledger-check`. Non-canonical scenarios are distributed
+    round-robin across shards `1..=count`.
+    """
+    if count == 1:
+        return list(names)
+    canonical = [n for n in names if scenarios[n].get("canonical")]
+    rest = [n for n in names if not scenarios[n].get("canonical")]
+    out = list(canonical) if index == 1 else []
+    offset = len(canonical)
+    out.extend(n for i, n in enumerate(rest) if ((i + offset) % count) == (index - 1))
+    return out
+
+
+def run_gate(gate, scenarios, shard=None):
     """Run what `gate` selects of the gate tier, and say what that was."""
     if gate == "full":
-        return run_tier("gate", scenarios)
-    if gate == "arm":
+        names = [n for n, sc in scenarios.items() if sc.get("tier") == "gate"]
+        label = "tier gate (full)"
+    elif gate == "arm":
         names = select(scenarios, "arm", None)
         print(f"arm gate: {len(names)} aarch64 scenarios")
-        return run_tier("gate", scenarios, label="tier gate (arm)", names=names)
-    total = sum(sc.get("tier") == "gate" for sc in scenarios.values())
-    base = gate_base(gate)
-    changed = changed_files(base)
-    names = select(scenarios, gate, changed)
-    since = "every file taken as changed" if changed is None \
-        else f"{len(changed)} files changed since {base[:12]}"
-    print(f"{gate} gate: {len(names)} of the gate tier's {total} scenarios ({since})")
-    return run_tier("gate", scenarios, label=f"tier gate ({gate})", names=names)
+        label = "tier gate (arm)"
+    else:
+        total = sum(sc.get("tier") == "gate" for sc in scenarios.values())
+        base = gate_base(gate)
+        changed = changed_files(base)
+        names = select(scenarios, gate, changed)
+        since = "every file taken as changed" if changed is None \
+            else f"{len(changed)} files changed since {base[:12]}"
+        print(f"{gate} gate: {len(names)} of the gate tier's {total} scenarios ({since})")
+        label = f"tier gate ({gate})"
+    if shard is not None:
+        idx, cnt = shard
+        names = shard_names(names, idx, cnt, scenarios)
+        label = f"{label} shard {idx}/{cnt}"
+        print(f"{label}: {len(names)} scenarios")
+    return run_tier("gate", scenarios, label=label, names=names)
 
 
 def run_tier(tier, scenarios, repeat=1, label=None, names=None):
@@ -1932,14 +1969,18 @@ def run_tier(tier, scenarios, repeat=1, label=None, names=None):
         names = [n for n, sc in scenarios.items() if sc.get("tier") == tier]
     if not names:
         sys.exit(f"boot_test: no scenario in tier {tier!r}")
-    # Each boot runs up to its `smp` guest CPUs flat out. The gate keeps
-    # within the host's processors. A repeated run asks for twice that on
-    # purpose: a host with more to do than it can do at once makes guest
-    # processors stall at arbitrary instants, which is what shakes races
-    # out.
+    # Under KVM each guest can pin `widest` host cores; under software TCG
+    # emulation guests spend substantial wall time in firmware/I/O and rarely
+    # saturate all guest cores, so run `cpus // 2` boots concurrently instead
+    # of serializing to 1 on 4-vCPU runners. A repeated soak run asks for
+    # twice the KVM count on purpose to shake out races.
     widest = max(smp_of(scenarios[n]) for n in names)
     cpus = os.cpu_count() or 1
-    default_jobs = cpus // widest if repeat == 1 else 2 * cpus // widest
+    all_tcg = all(not kvm_usable(scenarios[n].get("arch", "x86_64")) for n in names)
+    if repeat == 1:
+        default_jobs = (cpus // 2) if all_tcg else (cpus // widest)
+    else:
+        default_jobs = 2 * cpus // widest
     jobs = int(os.environ.get("JOBS", max(1, default_jobs)))
     runs = [(n, i) for i in range(repeat) for n in names]
     children, lock = [], threading.Lock()
@@ -2049,6 +2090,13 @@ def main():
         return 0 if lines else 1
     image, tier, gate = option("--image"), option("--tier"), option("--gate")
     repeat, instance = int(option("--repeat") or 1), option("--instance")
+    shard_arg = option("--shard")
+    shard = None
+    if shard_arg is not None:
+        try:
+            shard = parse_shard(shard_arg)
+        except ValueError as err:
+            sys.exit(f"boot_test: {err}")
     flags = {a for a in argv if a.startswith("--")}
     args = [a for a in argv if not a.startswith("--")]
     scenarios = load_scenarios()
@@ -2061,11 +2109,16 @@ def main():
     if gate:
         if args or flags or image or tier or repeat != 1 or gate not in ("fast", "batch", "arm", "full"):
             sys.exit(__doc__)
-        return run_gate(gate, scenarios)
+        return run_gate(gate, scenarios, shard=shard)
     if tier:
         if args or flags or image:
             sys.exit(__doc__)
-        return run_tier(tier, scenarios, repeat)
+        names = [n for n, sc in scenarios.items() if sc.get("tier") == tier]
+        label = None
+        if shard is not None:
+            names = shard_names(names, shard[0], shard[1], scenarios)
+            label = f"tier {tier} shard {shard[0]}/{shard[1]}"
+        return run_tier(tier, scenarios, repeat, label=label, names=names)
     if len(args) != 1 or args[0] not in scenarios:
         sys.exit(f"{__doc__}\nscenarios: {', '.join(scenarios)}")
     return run_scenario(

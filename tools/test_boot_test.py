@@ -324,5 +324,34 @@ class Qmp(unittest.TestCase):
             b.close()
 
 
+class Sharding(unittest.TestCase):
+    def test_parse_shard_valid_and_invalid(self):
+        self.assertEqual(boot_test.parse_shard("1/4"), (1, 4))
+        self.assertEqual(boot_test.parse_shard("4/4"), (4, 4))
+        for bad in ("0/4", "5/4", "1/0", "1", "a/b"):
+            with self.assertRaises(ValueError):
+                boot_test.parse_shard(bad)
+
+    def test_shard_names_partitions_all_and_keeps_canonical_in_shard_1(self):
+        scenarios = {
+            "x86_64": {"canonical": True},
+            "s1": {},
+            "s2": {},
+            "s3": {},
+            "s4": {},
+            "s5": {},
+            "s6": {},
+            "s7": {},
+        }
+        names = list(scenarios.keys())
+        shards = [boot_test.shard_names(names, i, 4, scenarios) for i in range(1, 5)]
+        self.assertIn("x86_64", shards[0])
+        for sh in shards[1:]:
+            self.assertNotIn("x86_64", sh)
+        flat = [n for sh in shards for n in sh]
+        self.assertEqual(len(flat), len(names))
+        self.assertEqual(set(flat), set(names))
+
+
 if __name__ == "__main__":
     unittest.main()
