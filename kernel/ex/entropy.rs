@@ -13,6 +13,7 @@
 //! buffer, which only wipes, so that nothing started later can have the
 //! seed ([`wipe`]).
 
+use crate::ke::{Rank, SpinLock};
 use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_ntabi::status::*;
@@ -21,6 +22,172 @@ use nk_ntabi::sysinfo::{BOOT_ENTROPY_LDR_RESULT, SYSTEM_BOOT_ENTROPY_INFORMATION
 /// The loader's block in the direct map, until its head has been given
 /// out or wiped; then null.
 static BLOCK: AtomicPtr<BOOT_ENTROPY_LDR_RESULT> = AtomicPtr::new(core::ptr::null_mut());
+
+/// RFC 8439 ChaCha20 CSPRNG state seeded early from `BootInfo.entropy`,
+/// boot time, and hardware cycle counters (`SEC-6`).
+struct Csprng {
+    key: [u32; 8],
+    nonce: [u32; 3],
+    counter: u32,
+}
+
+impl Csprng {
+    const fn new() -> Self {
+        Self {
+            key: [
+                0x6170_7865,
+                0x3320_646e,
+                0x7962_2d32,
+                0x6b20_6574,
+                0x9E37_79B9,
+                0x7F4A_7C15,
+                0xBF58_476D,
+                0x1CE4_E5B9,
+            ],
+            nonce: [0x243F_6A88, 0x85A3_08D3, 0x1319_8A2E],
+            counter: 1,
+        }
+    }
+
+    #[inline]
+    fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(12);
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(7);
+    }
+
+    fn block(&mut self) -> [u32; 16] {
+        let initial = [
+            0x6170_7865,
+            0x3320_646e,
+            0x7962_2d32,
+            0x6b20_6574,
+            self.key[0],
+            self.key[1],
+            self.key[2],
+            self.key[3],
+            self.key[4],
+            self.key[5],
+            self.key[6],
+            self.key[7],
+            self.counter,
+            self.nonce[0],
+            self.nonce[1],
+            self.nonce[2],
+        ];
+        self.counter = self.counter.wrapping_add(1);
+        if self.counter == 0 {
+            self.nonce[0] = self.nonce[0].wrapping_add(1);
+            if self.nonce[0] == 0 {
+                self.nonce[1] = self.nonce[1].wrapping_add(1);
+            }
+        }
+        let mut x = initial;
+        for _ in 0..10 {
+            Self::qr(&mut x, 0, 4, 8, 12);
+            Self::qr(&mut x, 1, 5, 9, 13);
+            Self::qr(&mut x, 2, 6, 10, 14);
+            Self::qr(&mut x, 3, 7, 11, 15);
+            Self::qr(&mut x, 0, 5, 10, 15);
+            Self::qr(&mut x, 1, 6, 11, 12);
+            Self::qr(&mut x, 2, 7, 8, 13);
+            Self::qr(&mut x, 3, 4, 9, 14);
+        }
+        for i in 0..16 {
+            x[i] = x[i].wrapping_add(initial[i]);
+        }
+        x
+    }
+
+    fn mix(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(32) {
+            let mut words = [0u32; 8];
+            for (i, word_bytes) in chunk.chunks(4).enumerate() {
+                let mut tmp = [0u8; 4];
+                tmp[..word_bytes.len()].copy_from_slice(word_bytes);
+                words[i] = u32::from_le_bytes(tmp);
+            }
+            for (k, &w) in self.key.iter_mut().zip(&words) {
+                *k ^= w;
+            }
+            let out = self.block();
+            self.key.copy_from_slice(&out[0..8]);
+            self.nonce.copy_from_slice(&out[8..11]);
+        }
+    }
+
+    fn fill(&mut self, dst: &mut [u8]) {
+        // Stir the hardware counter into the nonce before generating output,
+        // then rekey from the final half-block for backtracking resistance.
+        let c = crate::arch::counter();
+        self.nonce[2] ^= (c as u32) ^ ((c >> 32) as u32);
+        let mut off = 0usize;
+        while off < dst.len() {
+            let out = self.block();
+            for word in &out[..8] {
+                if off >= dst.len() {
+                    break;
+                }
+                let bytes = word.to_le_bytes();
+                let take = (dst.len() - off).min(4);
+                dst[off..off + take].copy_from_slice(&bytes[..take]);
+                off += take;
+            }
+            // Fast-key-erasure rekeying on every block.
+            self.key.copy_from_slice(&out[8..16]);
+        }
+    }
+}
+
+static CSPRNG: SpinLock<Csprng> = SpinLock::new(Rank::Entropy, Csprng::new());
+
+/// Seed the kernel CSPRNG early in boot directly from `BootInfo.entropy`
+/// (read-only, without consuming or wiping the loader's `BOOT_ENTROPY_LDR_RESULT`
+/// so `cng.sys` still observes it intact once) plus boot time and CPU counter.
+pub fn seed_csprng(info: &BootInfo) {
+    let mut rng = CSPRNG.lock();
+    let mut header_mix = [0u8; 24];
+    header_mix[0..8].copy_from_slice(&info.boot_time.to_le_bytes());
+    header_mix[8..16].copy_from_slice(&crate::arch::counter().to_le_bytes());
+    header_mix[16..24].copy_from_slice(&info.entropy.to_le_bytes());
+    rng.mix(&header_mix);
+    if info.entropy != 0 {
+        let head = crate::mm::phys_to_virt(info.entropy).cast::<u8>();
+        // SAFETY: `info.entropy` is the loader-allocated `BOOT_ENTROPY_LDR_RESULT`
+        // page in the direct map, read-only here prior to `ex::entropy::query`/`wipe`.
+        let slice =
+            unsafe { core::slice::from_raw_parts(head, SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE) };
+        rng.mix(slice);
+    }
+}
+
+/// Fill `dst` with cryptographically strong pseudo-random bytes from the kernel CSPRNG.
+pub fn random_bytes(dst: &mut [u8]) {
+    CSPRNG.lock().fill(dst);
+}
+
+/// Draw a 32-bit random value from the kernel CSPRNG.
+pub fn random_u32() -> u32 {
+    let mut buf = [0u8; 4];
+    random_bytes(&mut buf);
+    u32::from_le_bytes(buf)
+}
+
+/// Draw a 64-bit random value from the kernel CSPRNG.
+pub fn random_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    random_bytes(&mut buf);
+    u64::from_le_bytes(buf)
+}
 
 /// Take the loader's block. A loader that gathered nothing hands none,
 /// and every query then fails as a second one does.

@@ -3237,7 +3237,9 @@ nk_harden_ss_end:
         with_attached_proc(b"h-secb.exe", |proc| -> Result<(), &'static str> {
             let ubuf = alloc_user_buf(mm::PAGE_SIZE)?;
 
-            // 1. `NtDuplicateObject` must deny access escalation in UserMode.
+            // 1. `NtDuplicateObject` must deny access escalation in UserMode when
+            //    the caller's effective token is denied by the object's default SD
+            //    (`ARCH-4`: default SD grants SYSTEM full access, not Everyone).
             let ev_slot = ubuf.cast::<*mut c_void>();
             let st = as_user_mode(|| {
                 // SAFETY: `ev_slot` is writable mapped user memory.
@@ -3250,6 +3252,21 @@ nk_harden_ss_end:
             }
             // SAFETY: readable user memory.
             let ev_h = unsafe { ev_slot.read() };
+            let anon_tok = crate::se::token::create(nk_se::token::Token::anonymous())
+                .ok_or("failed to create anonymous token for duplicate escalation test")?;
+            let cur_thr = crate::ke::thread::current();
+            // SAFETY: `cur_thr` is current thread; `anon_tok` is live & referenced.
+            unsafe {
+                crate::se::impersonate::set(
+                    cur_thr,
+                    Some(crate::se::impersonate::Impersonation {
+                        token: anon_tok,
+                        level: nk_se::token::SECURITY_IMPERSONATION,
+                        effective_only: false,
+                        copy_on_open: false,
+                    }),
+                );
+            }
             let dup_slot = ubuf.wrapping_add(8).cast::<*mut c_void>();
             let st_esc = as_user_mode(|| {
                 // SAFETY: valid user pointer.
@@ -3265,6 +3282,11 @@ nk_harden_ss_end:
                     )
                 }
             });
+            // SAFETY: revert impersonation and release `anon_tok`.
+            unsafe {
+                crate::se::impersonate::set(cur_thr, None);
+                object::dereference(anon_tok);
+            }
             let _ = as_user_mode(|| crate::ps::NtClose(ev_h));
             if st_esc != STATUS_ACCESS_DENIED {
                 return Err("NtDuplicateObject allowed UserMode access escalation");
@@ -3632,6 +3654,184 @@ nk_harden_ss_end:
             };
             test_dup_sd("O:SYG:SYD:P(A;;0x001F0003;;;WD)", true)?;
             test_dup_sd("O:SYG:SYD:P(A;;0x00100000;;;WD)", false)?;
+
+            // 13. `SEC-4` / `SEC-6` / `SEC-10`: unprivileged RT priority & break-on-termination
+            //     denied, sticky mitigation & DEP flags enforced, cross-process `ProcessCookie`
+            //     denied, and `SystemBootEntropyInformation` denied from `UserMode`.
+            {
+                // Attach a minimal `UserProcessState` to `proc` so `mitigation_policies`,
+                // `execute_flags`, and `cookie` are backed by real per-process state.
+                // SAFETY: `proc` is our freshly created minimal process with no user state yet.
+                unsafe {
+                    process::set_user_state(
+                        proc,
+                        crate::ps::user::UserProcessState::minimal_for_test(),
+                    );
+                }
+                let cur_thr = crate::ke::thread::current();
+                let unpriv_tok = crate::se::token::create(nk_se::token::Token::anonymous())
+                    .ok_or("failed to create anonymous token for SEC-4 test")?;
+                // SAFETY: `cur_thr` is current thread; `unpriv_tok` is live.
+                unsafe {
+                    crate::se::impersonate::set(
+                        cur_thr,
+                        Some(crate::se::impersonate::Impersonation {
+                            token: unpriv_tok,
+                            level: nk_se::token::SECURITY_IMPERSONATION,
+                            effective_only: false,
+                            copy_on_open: false,
+                        }),
+                    );
+                }
+                let prio_ptr = ubuf.wrapping_add(0x700).cast::<i32>();
+                let cls_ptr = ubuf.wrapping_add(0x708).cast::<[u8; 2]>();
+                let brk_ptr = ubuf.wrapping_add(0x710).cast::<u32>();
+                // SAFETY: mapped writable user buffer.
+                unsafe {
+                    prio_ptr.write(20); // Realtime thread priority
+                    cls_ptr.write([0, 4]); // Realtime process priority class
+                    brk_ptr.write(1);
+                }
+                let st_rt_thr = as_user_mode(|| {
+                    // SAFETY: `prio_ptr` is mapped user memory.
+                    unsafe {
+                        crate::ps::NtSetInformationThread(
+                            (-2isize) as *mut c_void,
+                            nk_ps::info::THREAD_PRIORITY,
+                            prio_ptr.cast(),
+                            4,
+                        )
+                    }
+                });
+                let st_rt_proc = as_user_mode(|| {
+                    // SAFETY: `cls_ptr` is mapped user memory.
+                    unsafe {
+                        crate::ps::info::NtSetInformationProcess(
+                            (-1isize) as *mut c_void,
+                            18, // ProcessPriorityClass
+                            cls_ptr.cast(),
+                            2,
+                        )
+                    }
+                });
+                let st_brk = as_user_mode(|| {
+                    // SAFETY: `brk_ptr` is mapped user memory.
+                    unsafe {
+                        crate::ps::info::NtSetInformationProcess(
+                            (-1isize) as *mut c_void,
+                            29, // ProcessBreakOnTermination
+                            brk_ptr.cast(),
+                            4,
+                        )
+                    }
+                });
+                // SAFETY: revert impersonation and release `unpriv_tok`.
+                unsafe {
+                    crate::se::impersonate::set(cur_thr, None);
+                    object::dereference(unpriv_tok);
+                }
+                if st_rt_thr != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err("SEC-4: unprivileged realtime ThreadPriority was not denied");
+                }
+                if st_rt_proc != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err("SEC-4: unprivileged realtime ProcessPriorityClass was not denied");
+                }
+                if st_brk != STATUS_PRIVILEGE_NOT_HELD {
+                    return Err("SEC-4: unprivileged ProcessBreakOnTermination was not denied");
+                }
+
+                // Sticky mitigation policy: setting bit 1 succeeds, clearing it fails.
+                let mit_ptr = ubuf.wrapping_add(0x720).cast::<[u32; 2]>();
+                // SAFETY: mapped writable user buffer.
+                unsafe { mit_ptr.write([1, 1]) };
+                let st_mit_set = as_user_mode(|| {
+                    // SAFETY: `mit_ptr` is mapped user memory.
+                    unsafe {
+                        crate::ps::info::NtSetInformationProcess(
+                            (-1isize) as *mut c_void,
+                            52, // ProcessMitigationPolicy
+                            mit_ptr.cast(),
+                            8,
+                        )
+                    }
+                });
+                // SAFETY: mapped writable user buffer.
+                unsafe { mit_ptr.write([1, 0]) };
+                let st_mit_clr = as_user_mode(|| {
+                    // SAFETY: `mit_ptr` is mapped user memory.
+                    unsafe {
+                        crate::ps::info::NtSetInformationProcess(
+                            (-1isize) as *mut c_void,
+                            52, // ProcessMitigationPolicy
+                            mit_ptr.cast(),
+                            8,
+                        )
+                    }
+                });
+                if st_mit_set != STATUS_SUCCESS || st_mit_clr != STATUS_ACCESS_DENIED {
+                    return Err("SEC-4: ProcessMitigationPolicy was not monotonic/sticky");
+                }
+
+                // `SEC-6`: `ProcessCookie` on current process succeeds, on another process fails.
+                let cookie_ptr = ubuf.wrapping_add(0x730).cast::<u32>();
+                let st_self_cookie = as_user_mode(|| {
+                    // SAFETY: `cookie_ptr` is mapped writable user memory.
+                    unsafe {
+                        crate::ps::info::NtQueryInformationProcess(
+                            (-1isize) as *mut c_void,
+                            36, // ProcessCookie
+                            cookie_ptr.cast(),
+                            4,
+                            core::ptr::null_mut(),
+                        )
+                    }
+                });
+                // SAFETY: `process::system()` is live forever.
+                let other_h = unsafe {
+                    crate::ob::handle::open_with(
+                        process::system(),
+                        0x001F_FFFF,
+                        nk_ob::handles::Attributes::default(),
+                        false,
+                    )
+                }
+                .map_err(|_| "open handle to System process failed")?;
+                let st_other_cookie = as_user_mode(|| {
+                    // SAFETY: `cookie_ptr` is mapped writable user memory.
+                    unsafe {
+                        crate::ps::info::NtQueryInformationProcess(
+                            other_h as *mut c_void,
+                            36, // ProcessCookie
+                            cookie_ptr.cast(),
+                            4,
+                            core::ptr::null_mut(),
+                        )
+                    }
+                });
+                let _ = as_user_mode(|| crate::ps::NtClose(other_h as *mut c_void));
+                if st_self_cookie != STATUS_SUCCESS || st_other_cookie != STATUS_INVALID_PARAMETER {
+                    return Err("SEC-6: ProcessCookie was not restricted to current process");
+                }
+
+                // `SEC-10`: `SystemBootEntropyInformation` denied from `UserMode`.
+                let ent_ptr = ubuf.wrapping_add(0x800);
+                let st_ent = as_user_mode(|| {
+                    // SAFETY: `ent_ptr` is mapped writable user memory.
+                    unsafe {
+                        crate::ex::sysinfo::NtQuerySystemInformation(
+                            nk_ntabi::sysinfo::SYSTEM_BOOT_ENTROPY_INFORMATION_CLASS,
+                            ent_ptr.cast(),
+                            nk_ntabi::sysinfo::SYSTEM_BOOT_ENTROPY_INFORMATION_SIZE as u32,
+                            core::ptr::null_mut(),
+                        )
+                    }
+                });
+                if st_ent != STATUS_ACCESS_DENIED {
+                    return Err(
+                        "SEC-10: SystemBootEntropyInformation was not denied from UserMode",
+                    );
+                }
+            }
 
             // 12. `NtGetEnvironmentVariableEx` / `NtQueryEnvironmentVariableInfoEx`
             //     must return `STATUS_PRIVILEGE_NOT_HELD` when `PreviousMode == UserMode`,

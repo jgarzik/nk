@@ -799,10 +799,8 @@ pub unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
 
 /// [`ObOpenObjectByPointer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obopenobjectbypointer):
 /// a handle to an object the caller has a pointer to, granted the
-/// desired access and given the attributes asked for. It is a kernel
-/// handle with `OBJ_KERNEL_HANDLE` or without, as every handle made in
-/// the System process is on Windows. No access is checked: the access
-/// state and the access mode are not looked at.
+/// desired access and given the attributes asked for. Enforces `SeAccessCheck`
+/// for `UserMode` callers or when `OBJ_FORCE_ACCESS_CHECK` is set (`ARCH-4`).
 ///
 /// # Safety
 /// `object` is an object-manager object the caller holds a reference
@@ -826,8 +824,21 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
             handle.write_unaligned(core::ptr::null_mut());
             return STATUS_OBJECT_TYPE_MISMATCH;
         }
+        let force_access_check = handle_attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0;
+        let granted = match super::check_access(
+            object.cast(),
+            desired_access,
+            access_mode,
+            force_access_check,
+        ) {
+            Ok(g) => g,
+            Err(status) => {
+                handle.write_unaligned(core::ptr::null_mut());
+                return status;
+            }
+        };
         let kernel = is_kernel_handle_open(access_mode, handle_attributes);
-        match open_with(object.cast(), desired_access, attributes, kernel) {
+        match open_with(object.cast(), granted, attributes, kernel) {
             Ok(opened) => {
                 handle.write_unaligned(opened as *mut c_void);
                 STATUS_SUCCESS

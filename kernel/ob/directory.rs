@@ -735,6 +735,18 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
     if name.is_empty() || target.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
+    // SAFETY: `oa.security_descriptor` satisfies `mode`; `SYMBOLIC_LINK_TYPE.generic_mapping()` is static.
+    let sd = match unsafe {
+        crate::se::assign_created_sd(
+            oa.security_descriptor,
+            false,
+            object::SYMBOLIC_LINK_TYPE.generic_mapping(),
+            mode,
+        )
+    } {
+        Ok(sd) => sd,
+        Err(st) => return st,
+    };
     let start = match super::resolve_namespace_root(oa.root, false, mode) {
         Ok(s) => s,
         Err(st) => return st,
@@ -749,6 +761,10 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
         Err(st) => return st,
     };
     drop(start);
+    if let Some(ref sd_bytes) = sd {
+        // SAFETY: `body` is a live symbolic link object.
+        let _ = unsafe { super::security::set(body, sd_bytes) };
+    }
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `body` carries the caller reference from `create_link`.
     unsafe {
@@ -827,42 +843,16 @@ pub(super) unsafe fn duplicate_object_in(
     } else {
         // Check whether the object has an attached security descriptor and
         // evaluate `requested` against it via `SeAccessCheck`. File handles
-        // never expand access via `NtDuplicateObject`, and objects with no
-        // attached SD cannot authorize access beyond `info.granted`.
+        // Evaluate `SeAccessCheck` through the unified `ob::check_access`
+        // choke point so open and duplicate paths share identical SD
+        // semantics (`ARCH-4`); `FILE_TYPE` handles still cannot expand
+        // access via `NtDuplicateObject`.
         let check_object_sd = |requested: u32| -> Result<u32, NTSTATUS> {
             if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
                 return Err(STATUS_ACCESS_DENIED);
             }
-            let mapping = ty.generic_mapping();
-            if core::ptr::eq(ty, &raw const object::DEVICE_TYPE) {
-                // SAFETY: `obj` is a live referenced `DEVICE_OBJECT`.
-                let copy = unsafe { crate::io::device::copy_security(obj.body().cast()) };
-                let Some(bytes) = copy else {
-                    return Err(STATUS_ACCESS_DENIED);
-                };
-                // SAFETY: `bytes` is a valid self-relative SD; `mapping` is static.
-                return unsafe {
-                    crate::se::access::check_current_subject(
-                        bytes.as_ptr(),
-                        mapping,
-                        requested,
-                        mode,
-                        false,
-                    )
-                };
-            }
             // SAFETY: `obj` is a live referenced object.
-            let sd = unsafe { super::security::reference(obj.body()) };
-            if sd.is_null() {
-                return Err(STATUS_ACCESS_DENIED);
-            }
-            // SAFETY: `sd` is a referenced stored self-relative SD.
-            let res = unsafe {
-                crate::se::access::check_current_subject(sd, mapping, requested, mode, false)
-            };
-            // SAFETY: balances `security::reference` above.
-            unsafe { super::security::release(sd) };
-            res
+            unsafe { super::check_access(obj.body(), requested, mode, false) }
         };
         if desired_access == nk_se::access::MAXIMUM_ALLOWED {
             match check_object_sd(nk_se::access::MAXIMUM_ALLOWED) {
@@ -1032,18 +1022,19 @@ pub unsafe extern "C" fn NtQueryObject(
                     (needed, buf)
                 }
                 Some(units) => {
-                    let byte_len = units.len() * 2;
+                    let byte_len = units.len().saturating_mul(2);
+                    let Ok(us_len) = u16::try_from(byte_len) else {
+                        return STATUS_NAME_TOO_LONG;
+                    };
+                    let Ok(us_max) = u16::try_from(byte_len + 2) else {
+                        return STATUS_NAME_TOO_LONG;
+                    };
                     let needed = (hdr_size + byte_len + 2) as u32;
                     let Some(str_va) = information.addr().checked_add(hdr_size) else {
                         return STATUS_ACCESS_VIOLATION;
                     };
                     let mut buf = alloc::vec![0u8; needed as usize];
-                    write_unicode_header(
-                        &mut buf[..hdr_size],
-                        byte_len as u16,
-                        (byte_len + 2) as u16,
-                        str_va,
-                    );
+                    write_unicode_header(&mut buf[..hdr_size], us_len, us_max, str_va);
                     for (i, &u) in units.iter().enumerate() {
                         buf[hdr_size + i * 2..hdr_size + i * 2 + 2]
                             .copy_from_slice(&u.to_le_bytes());

@@ -346,10 +346,10 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// A stack-protector cookie for one image. The entropy is only the CPU's
-/// cycle counter; a real random source is future work.
+/// A stack-protector cookie for one image, drawn from the kernel CSPRNG
+/// seeded from boot entropy (`SEC-6`).
 fn security_cookie() -> u64 {
-    nk_pe::security_cookie(arch::counter())
+    nk_pe::security_cookie(crate::ex::entropy::random_u64())
 }
 
 /// The address of the export `symbol` of the loaded image `module`,

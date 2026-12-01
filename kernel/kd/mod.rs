@@ -16,10 +16,21 @@ static CONSOLE: SpinLock<Option<Uart>> = SpinLock::new(Rank::Console, None);
 /// instead of powering off immediately.
 static BUGCHECK_HALT: AtomicBool = AtomicBool::new(false);
 
+/// When `strict-svc=on` is passed on the kernel command line, an unimplemented
+/// user-mode SSDT call bugchecks for bring-up instead of returning
+/// `STATUS_NOT_IMPLEMENTED` (`SEC-3`).
+static STRICT_SVC: AtomicBool = AtomicBool::new(false);
+
+/// Whether unimplemented user-mode SSDT calls should bugcheck for bring-up.
+pub fn strict_svc() -> bool {
+    STRICT_SVC.load(Ordering::Relaxed)
+}
+
 pub fn console_init(info: &BootInfo) {
     *CONSOLE.lock() = Uart::new(info);
     variables::init(info);
     BUGCHECK_HALT.store(info.option("bugcheck") == Some("halt"), Ordering::Relaxed);
+    STRICT_SVC.store(info.option("strict-svc") == Some("on"), Ordering::Relaxed);
     DEBUGGER.store(info.option("debug") == Some("on"), Ordering::Relaxed);
     let traced = |what| {
         info.option("trace")

@@ -251,8 +251,7 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
             .cast::<u64>()
             .write_volatile(frequency);
         page.add(SHARED_SYSTEM_CALL).cast::<u32>().write_volatile(0);
-        let seed = arch::counter() ^ info.boot_time ^ 0x9E37_79B9_7F4A_7C15;
-        let cookie = ((seed as u32) ^ ((seed >> 32) as u32)) | 1;
+        let cookie = crate::ex::entropy::random_u32() | 1;
         page.add(SHARED_COOKIE).cast::<u32>().write_volatile(cookie);
         page.add(SHARED_UNPARKED_PROCESSOR_COUNT)
             .cast::<u16>()

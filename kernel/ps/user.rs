@@ -63,6 +63,46 @@ pub struct UserProcessState {
     pub mitigation_policies: [AtomicU64; MAX_MITIGATION_POLICIES],
 }
 
+impl UserProcessState {
+    /// Minimal `UserProcessState` for selftest processes created via
+    /// `process::create_minimal` (dropped automatically in `process::deleted`).
+    #[cfg(feature = "selftest")]
+    pub fn minimal_for_test() -> Box<Self> {
+        Box::new(Self {
+            sysdll: MappedSysDll {
+                ntdll_base: 0,
+                ntdll_size: 0,
+                ldr_initialize_thunk: 0,
+                ki_user_apc_dispatcher: 0,
+                ki_user_exception_dispatcher: 0,
+                ki_user_callback_dispatcher: 0,
+                rtl_user_thread_start: 0,
+                ansi_cp_va: 0,
+                oem_cp_va: 0,
+                unicode_case_va: 0,
+                apiset_va: 0,
+            },
+            peb_va: 0,
+            image_base: 0,
+            entry_va: 0,
+            // SAFETY: POD `#[repr(C)]` struct.
+            image_info: unsafe { core::mem::zeroed() },
+            image_path: Vec::new(),
+            cmd_line: Vec::new(),
+            active_threads: AtomicU32::new(0),
+            terminated: AtomicBool::new(false),
+            cookie: crate::ex::entropy::random_u32() | 1,
+            default_hard_error_mode: AtomicU32::new(0),
+            priority_class: AtomicU16::new(2u16 << 8),
+            break_on_termination: AtomicU32::new(0),
+            execute_flags: AtomicU32::new(0x0A),
+            console_host_process: AtomicU64::new(0),
+            raise_on_invalid_handle_close: AtomicU32::new(0),
+            mitigation_policies: [const { AtomicU64::new(0) }; MAX_MITIGATION_POLICIES],
+        })
+    }
+}
+
 fn wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
 }
@@ -443,7 +483,7 @@ pub unsafe fn create_process_with_params(
     }?;
 
     // Record `EPROCESS` user fields and `UserProcessState`.
-    let cookie = ((arch::counter() ^ 0x55AA_33CC_7788_9911) as u32) | 1;
+    let cookie = crate::ex::entropy::random_u32() | 1;
     let cmd_w: Vec<u16> = match caller_params.filter(|p| !p.command_line.is_empty()) {
         Some(p) => {
             let len = p

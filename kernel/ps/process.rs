@@ -232,6 +232,12 @@ pub fn init(time: u64) -> Result<(), &'static str> {
             .copy_from_nonoverlapping(b"System".as_ptr(), 6);
     }
     PsInitialSystemProcess.0.store(process, Ordering::Release);
+    // SAFETY: `PsInitialSystemProcess` is live with the System token; assign
+    // default security descriptors to both (`ARCH-4`).
+    unsafe {
+        let _ = crate::se::assign_default_sd(process, false);
+        let _ = crate::se::assign_default_sd(token, false);
+    }
     super::cid::insert_process(layout::SYSTEM_PROCESS_ID, process);
     super::silo::init();
     Ok(())
@@ -333,6 +339,11 @@ pub unsafe fn create_minimal_unpublished(
     let parent_pid = unsafe { PsGetProcessId(parent.cast()).addr() as u64 };
     let pid = new_id();
     let now = crate::ke::time::system_time();
+    // SAFETY: `process` is a newly created `PROCESS_TYPE` object; assign
+    // default SD from the creator's effective token (`ARCH-4`).
+    unsafe {
+        let _ = crate::se::assign_default_sd(process, false);
+    }
     // SAFETY: `process` is a fresh zeroed `Process` block owned exclusively
     // until returned.
     unsafe {

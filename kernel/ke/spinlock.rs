@@ -129,6 +129,8 @@ pub enum Rank {
     Ipi = 200,
     /// A queue of work items (`ex::work`).
     WorkQueue = 210,
+    /// The kernel ChaCha20 CSPRNG (`ex::entropy`).
+    Entropy = 211,
     /// Connecting and disconnecting interrupt objects (`ke::kinterrupt`).
     InterruptConnect = 212,
     /// A queue of threads waiting for push locks (`ex::pushlock`).

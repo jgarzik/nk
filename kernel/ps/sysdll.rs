@@ -428,7 +428,7 @@ pub unsafe fn map_into_process(process: *mut u8) -> Result<MappedSysDll, NTSTATU
     };
 
     // Patch `ntdll!LdrSystemDllInitBlock` in the target process (triggers CoW on `.mrdata`).
-    let rng = (crate::arch::counter() ^ 0xA5A5_5A5A_1234_5678) as u32 | 1;
+    let rng = crate::ex::entropy::random_u32() | 1;
     let init_block = PS_SYSTEM_DLL_INIT_BLOCK {
         Size: size_of::<PS_SYSTEM_DLL_INIT_BLOCK>() as u32,
         _pad0: 0,

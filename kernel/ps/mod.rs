@@ -595,6 +595,18 @@ pub unsafe extern "C" fn NtSetInformationThread(
             if !info::priority_allowed(priority) {
                 return STATUS_INVALID_PARAMETER;
             }
+            if priority >= 16 && crate::svc::capture::is_user(mode) {
+                let ok = crate::se::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                );
+                if ok == 0 {
+                    return STATUS_PRIVILEGE_NOT_HELD;
+                }
+            }
             with_thread(thread_handle, THREAD_SET_LIMITED_INFORMATION, |thread| {
                 // SAFETY: a thread, referenced by the look-up.
                 unsafe { thread::set_priority(thread, priority as u8) };

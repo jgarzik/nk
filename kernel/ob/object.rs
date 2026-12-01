@@ -2151,6 +2151,15 @@ pub unsafe extern "C" fn ObInsertObject(
             unsafe { dereference(body) };
             return STATUS_INSUFFICIENT_RESOURCES;
         }
+    } else {
+        // SAFETY: `body` is live.
+        let is_dir = core::ptr::eq(unsafe { type_of(body) }, &raw const DIRECTORY_TYPE);
+        // SAFETY: `body` is live; assign default SD from creator token (`ARCH-4`).
+        if !unsafe { crate::se::assign_default_sd(body, is_dir) } {
+            // SAFETY: consume creator's reference on failure.
+            unsafe { dereference(body) };
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
     }
 
     let (target, existed) = if path.is_empty() {

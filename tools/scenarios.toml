@@ -1512,23 +1512,20 @@ disk = "ahci"
 disk_image = "fat32-autochk-dirty-gpt"
 disk_expect = "autochk-dirty"
 
-# Negative test: an unimplemented SSDT slot called from Ring 3 must stop the
-# system naming the service instead of returning fake success.
+# Ring 3 unregistered SSDT contract (SEC-3): unimplemented in-range SSDT slots
+# return STATUS_NOT_IMPLEMENTED without bugchecking the kernel, and out-of-range
+# indices return STATUS_INVALID_SYSTEM_SERVICE.
 
 [x86_64-neg-svc-trap]
 arch = "x86_64"
 tier = "gate"
 paths = ["kernel/arch/x86_64/user.rs", "kernel/svc/", "kernel/selftest/user.rs"]
 cmdline = "test=user.svc_trap"
-expect = "bugcheck"
-match = "BUGCHECK: NtAddAtom: NK does not implement this service"
 
 [aarch64-neg-svc-trap]
 arch = "aarch64"
 tier = "gate"
 cmdline = "test=user.svc_trap"
-expect = "bugcheck"
-match = "BUGCHECK: NtAddAtom: NK does not implement this service"
 
 # Phase 6 low-memory proof: 72 MiB RW + RO mapped data-file views backed by
 # \Device\NkFsLarge inside a memory-constrained VM prove working-set trimming,

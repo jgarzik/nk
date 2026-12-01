@@ -733,6 +733,8 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         (*irp_head).Blink = irp_head;
         // Every thread NK makes is a system thread.
         field::<u32>(thread, layout::MISC_FLAGS).write(layout::MISC_FLAG_SYSTEM_THREAD);
+        // Assign default security descriptor from creator's effective token (`ARCH-4`).
+        let _ = crate::se::assign_default_sd(thread.cast(), false);
         super::apc::init_thread(thread);
         super::wait::init_thread(thread);
         super::mutex::init_thread(thread);

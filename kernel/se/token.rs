@@ -100,6 +100,7 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
             enabled_privileges: AtomicU64::new(enabled_mask),
             token,
         });
+        let _ = crate::se::assign_default_sd(body, false);
     }
     Some(body)
 }

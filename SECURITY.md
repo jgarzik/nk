@@ -11,16 +11,18 @@ NK is a research kernel, not a system to deploy.
 - **Not hardened against untrusted user-mode code.** NK runs unmodified
   Windows 10 Ring 3 binaries (`ntdll.dll`, `smss.exe`, `csrss.exe`,
   `cmd.exe`, etc.) in per-process address spaces and enforces `PreviousMode`
-  probing, privilege checks, and `SeAccessCheck` handle/object access
-  checks for NT compatibility (note: until default security descriptors
-  are assigned at object insertion, process, thread, token, and ALPC
-  objects created without an explicit SD have a null SD), not as a
-  production security boundary (full security hardening is Phase 14).
+  probing, privilege checks, `SeAccessCheck` handle/object access checks,
+  default security descriptors derived from the creator token's default
+  DACL/owner on securable objects (processes, threads, tokens, ALPC ports,
+  sections, events, directories, etc.), and `DIRECTORY_TRAVERSE` checks for
+  NT compatibility, not as a production security boundary (full security
+  hardening is Phase 14).
 - **Known weaknesses** in the memory layout are listed under "Known
   limits" in `doc/BOOT.md`: for example, the direct map is a writable
-  alias of kernel text, and driver stack cookies are seeded from the CPU
-  cycle counter (separate from the loader's `BootInfo::entropy` block
-  supplied to `cng.sys`).
+  alias of kernel text. Security cookies (driver stack cookies, KUSD
+  cookie, per-process cookies, and `ntdll` `RngData`) are drawn from an
+  in-kernel ChaCha20 CSPRNG seeded early from `BootInfo::entropy` without
+  consuming the loader's one-shot block for `cng.sys`.
 
 Checks such as pool guard bytes and bad-free detection exist to catch
 bugs during development. They are not security mitigations.

@@ -314,6 +314,8 @@ impl<T> Tree<T> {
 
     /// Walk `path` once, as far as its end, an object or a link to
     /// follow. `reparsed`: the path came from a symbolic link.
+    /// Every directory whose entries are searched is pushed to `visited`
+    /// (when `Some`) so callers can enforce `DIRECTORY_TRAVERSE` (`SEC-5`).
     fn walk_once(
         &self,
         start: Option<DirId>,
@@ -321,6 +323,7 @@ impl<T> Tree<T> {
         options: Options,
         follow_last: bool,
         reparsed: bool,
+        mut visited: Option<&mut Vec<DirId>>,
     ) -> Result<Step, Error> {
         let absolute = start.is_none();
         let leading = path.first() == Some(&SEPARATOR);
@@ -353,6 +356,10 @@ impl<T> Tree<T> {
             }
             let name = &path[begin..end];
             let last = end == path.len();
+            if let Some(ref mut list) = visited {
+                list.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                list.push(dir);
+            }
             let alias = if absolute && at == 0 && name == DOS_DEVICES {
                 self.dos_devices(options)
             } else {
@@ -404,12 +411,30 @@ impl<T> Tree<T> {
         options: Options,
         follow_last: bool,
     ) -> Result<(Option<Vec<u16>>, Stop), Error> {
+        self.walk_recording(start, path, options, follow_last, None)
+    }
+
+    fn walk_recording(
+        &self,
+        start: Option<DirId>,
+        path: &[u16],
+        options: Options,
+        follow_last: bool,
+        mut visited: Option<&mut Vec<DirId>>,
+    ) -> Result<(Option<Vec<u16>>, Stop), Error> {
         let mut start = start;
         let mut replaced: Option<Vec<u16>> = None;
         for _ in 0..=MAX_LINK_DEPTH {
             let reparsed = replaced.is_some();
             let current = replaced.as_deref().unwrap_or(path);
-            match self.walk_once(start, current, options, follow_last, reparsed)? {
+            match self.walk_once(
+                start,
+                current,
+                options,
+                follow_last,
+                reparsed,
+                visited.as_deref_mut(),
+            )? {
                 Step::Stop(stop) => return Ok((replaced, stop)),
                 Step::Link(to) => {
                     replaced = Some(to);
@@ -429,7 +454,31 @@ impl<T> Tree<T> {
         path: &[u16],
         options: Options,
     ) -> Result<Outcome<'_, T>, Error> {
-        let (replaced, stop) = self.walk(start, path, options, !options.open_link)?;
+        self.lookup_recording(start, path, options, None)
+    }
+
+    /// Like [`lookup`], recording every intermediate directory searched along
+    /// the way in `visited` (even if the final component is not found) so the
+    /// kernel can enforce `DIRECTORY_TRAVERSE` (`SEC-5`).
+    pub fn lookup_with_visited(
+        &self,
+        start: Option<DirId>,
+        path: &[u16],
+        options: Options,
+        visited: &mut Vec<DirId>,
+    ) -> Result<Outcome<'_, T>, Error> {
+        self.lookup_recording(start, path, options, Some(visited))
+    }
+
+    fn lookup_recording(
+        &self,
+        start: Option<DirId>,
+        path: &[u16],
+        options: Options,
+        visited: Option<&mut Vec<DirId>>,
+    ) -> Result<Outcome<'_, T>, Error> {
+        let (replaced, stop) =
+            self.walk_recording(start, path, options, !options.open_link, visited)?;
         let path = replaced.as_deref().unwrap_or(path);
         match stop {
             Stop::Directory(dir) => Ok(Outcome {

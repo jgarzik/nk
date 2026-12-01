@@ -84,6 +84,7 @@ unsafe extern "C" fn nk_entry(info: *const BootInfo) -> ! {
     if let Err(why) = mm::init(info) {
         test::abort("mm.init", format_args!("{why}"));
     }
+    ex::entropy::seed_csprng(info);
     kprintln!("memory: {} MiB free", mm::free_frame_count() * 4 / 1024);
     if let Err(why) = mm::map::init() {
         test::abort("mm.map", format_args!("{why}"));
@@ -119,7 +120,7 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     }
     // Threads are objects: the object manager comes first, followed by
     // subsystem-owned ObjectType procedure registrations.
-    ob::object::init(arch::counter());
+    ob::object::init(ex::entropy::random_u64());
     ke::thread::register_object_types();
     ps::register_object_types();
     se::token::register_object_types();

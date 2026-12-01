@@ -4331,27 +4331,44 @@ fn run_net_winsock_inner(r: &mut Report, info: &BootInfo, stage4: bool) {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     use crate::arch;
-    use crate::ke::{thread, wait};
+    use crate::ke::thread::{self, PreviousModeGuard};
+    use crate::ke::wait;
     use crate::mm;
     use crate::ob::object;
     use crate::ps::process;
+    use crate::svc::{self, MAX_SYSCALL_ARGS, SERVICE_COUNT};
     use nk_mm::pt::Prot;
+    use nk_ntabi::io::USER_MODE;
+    use nk_ntabi::status::{STATUS_INVALID_SYSTEM_SERVICE, STATUS_NOT_IMPLEMENTED};
 
-    // Assemble a minimal user-mode stub that invokes SSDT slot #0x47
-    // (`NtAddAtom`, unimplemented) to verify named bugcheck enforcement.
+    // Assemble a minimal Ring 3 stub that invokes SSDT slot #0x47 (`NtAddAtom`,
+    // unimplemented), stores the returned `NTSTATUS` at `[sp]` (`STACK_VA + 0xF00`),
+    // and exits cleanly via `NtTerminateThread(0, 0)` (slot #0x53), proving
+    // Windows-matching `STATUS_NOT_IMPLEMENTED` without bugchecking (`SEC-3`).
     const CODE_VA: u64 = 0x0040_0000;
     const STACK_VA: u64 = 0x0041_0000;
+    const STACK_OFF: usize = 0xF00;
     #[cfg(target_arch = "x86_64")]
     #[rustfmt::skip]
-    const STUB: [u8; 9] = [
+    const STUB: [u8; 26] = [
         0xB8, 0x47, 0x00, 0x00, 0x00, // mov eax, 0x47 (NtAddAtom)
+        0x0F, 0x05,                   // syscall
+        0x89, 0x04, 0x24,             // mov [rsp], eax
+        0x31, 0xC9,                   // xor ecx, ecx
+        0x31, 0xD2,                   // xor edx, edx
+        0x49, 0x89, 0xCA,             // mov r10, rcx
+        0xB8, 0x53, 0x00, 0x00, 0x00, // mov eax, 0x53 (NtTerminateThread)
         0x0F, 0x05,                   // syscall
         0x0F, 0x0B,                   // ud2
     ];
     #[cfg(target_arch = "aarch64")]
     #[rustfmt::skip]
-    const STUB: [u8; 8] = [
+    const STUB: [u8; 24] = [
         0xE1, 0x08, 0x00, 0xD4, // svc #0x47 (NtAddAtom)
+        0xE0, 0x03, 0x00, 0xB9, // str w0, [sp]
+        0xE0, 0x03, 0x1F, 0xAA, // mov x0, xzr
+        0xE1, 0x03, 0x1F, 0xAA, // mov x1, xzr
+        0x61, 0x0A, 0x00, 0xD4, // svc #0x53 (NtTerminateThread)
         0x00, 0x00, 0x20, 0xD4, // brk #0
     ];
 
@@ -4375,35 +4392,103 @@ fn run_svc_trap(r: &mut Report, _info: &BootInfo) {
     if space.map_page(CODE_VA, code_pa, Prot::USER_RX).is_err()
         || space.map_page(STACK_VA, stack_pa, Prot::USER_RW).is_err()
     {
+        let _ = space.unmap_page(CODE_VA);
+        let _ = space.unmap_page(STACK_VA);
+        mm::free_frames(code_pa, 1);
+        mm::free_frames(stack_pa, 1);
         r.fail("user.svc_trap", format_args!("map_page failed"));
         return;
     }
-    // SAFETY: `code_pa` is our freshly allocated frame.
+    // SAFETY: `code_pa` and `stack_pa` are our freshly allocated frames.
     unsafe {
         let dst = mm::phys_to_virt(code_pa);
         core::ptr::copy_nonoverlapping(STUB.as_ptr(), dst, STUB.len());
         arch::sync_icache(dst, STUB.len());
+        mm::phys_to_virt(stack_pa)
+            .add(STACK_OFF)
+            .cast::<i32>()
+            .write(0);
     }
     fn enter(_: usize) {
         // SAFETY: `CODE_VA` is mapped `USER_RX`, `STACK_VA + 0xF00` is writable.
-        unsafe { arch::user::enter_user_mode(CODE_VA, STACK_VA + 0xF00, 0, 0) }
+        unsafe { arch::user::enter_user_mode(CODE_VA, STACK_VA + STACK_OFF as u64, 0, 0) }
     }
     let Ok(t) = thread::create_unstarted(enter, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)
     else {
+        let _ = space.unmap_page(CODE_VA);
+        let _ = space.unmap_page(STACK_VA);
+        mm::free_frames(code_pa, 1);
+        mm::free_frames(stack_pa, 1);
         r.fail("user.svc_trap", format_args!("create_unstarted failed"));
         return;
     };
     // SAFETY: `t` is unstarted and `proc` is live.
     unsafe {
         thread::assign_process(t, proc);
-        kprintln!("NK-NEG-ARMED user.svc_trap");
         thread::begin(t);
         wait::KeWaitForSingleObject(t.cast(), 0, 0, 0, core::ptr::null());
         object::dereference(t.cast());
     }
-    r.fail(
+    // SAFETY: user thread has exited; `stack_pa` is exclusively ours.
+    let ring3_status = unsafe {
+        mm::phys_to_virt(stack_pa)
+            .add(STACK_OFF)
+            .cast::<i32>()
+            .read()
+    };
+    let _ = space.unmap_page(CODE_VA);
+    let _ = space.unmap_page(STACK_VA);
+    mm::free_frames(code_pa, 1);
+    mm::free_frames(stack_pa, 1);
+    drop(proc_ref);
+
+    if ring3_status != STATUS_NOT_IMPLEMENTED {
+        r.fail(
+            "user.svc_trap",
+            format_args!(
+                "Ring 3 NtAddAtom returned {ring3_status:#010x}, expected STATUS_NOT_IMPLEMENTED"
+            ),
+        );
+        return;
+    }
+
+    // Full-SSDT UserMode sweep: every unregistered in-range slot must return
+    // `STATUS_NOT_IMPLEMENTED` without bugchecking, and out-of-range must
+    // return `STATUS_INVALID_SYSTEM_SERVICE`.
+    let zero_args = [0usize; MAX_SYSCALL_ARGS];
+    let mut swept = 0u32;
+    {
+        let _u = PreviousModeGuard::enter(USER_MODE);
+        for idx in 0..(SERVICE_COUNT as u32) {
+            if svc::is_registered(idx) {
+                continue;
+            }
+            // SAFETY: `PreviousMode == UserMode` and `idx` is unregistered.
+            let st = unsafe { svc::dispatch(idx, &zero_args) };
+            if st != STATUS_NOT_IMPLEMENTED {
+                r.fail(
+                    "user.svc_trap",
+                    format_args!("unregistered SSDT slot #{idx:#x} returned {st:#010x}"),
+                );
+                return;
+            }
+            swept += 1;
+        }
+        // SAFETY: out-of-range SSDT index returns `STATUS_INVALID_SYSTEM_SERVICE`.
+        let st_oor = unsafe { svc::dispatch(SERVICE_COUNT as u32, &zero_args) };
+        if st_oor != STATUS_INVALID_SYSTEM_SERVICE {
+            r.fail(
+                "user.svc_trap",
+                format_args!("out-of-range SSDT slot returned {st_oor:#010x}"),
+            );
+            return;
+        }
+    }
+    r.ok_with(
         "user.svc_trap",
-        format_args!("unimplemented syscall did not bugcheck"),
+        format_args!(
+            "Ring 3 NtAddAtom + {swept} unregistered SSDT slots returned STATUS_NOT_IMPLEMENTED, OOR -> STATUS_INVALID_SYSTEM_SERVICE"
+        ),
     );
 }
 
