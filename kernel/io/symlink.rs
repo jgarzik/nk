@@ -33,3 +33,37 @@ pub unsafe extern "C" fn IoDeleteSymbolicLink(link_name: *const UNICODE_STRING) 
     // SAFETY: per the contract.
     ob::remove_link(&unsafe { rtl::copy_unicode(link_name) })
 }
+
+/// [`IoCreateUnprotectedSymbolicLink`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreateunprotectedsymboliclink):
+/// create a symbolic link from `link_name` to `device_name` without an
+/// administrator-only DACL.
+///
+/// # Safety
+/// Both arguments must point to valid counted strings.
+pub unsafe extern "C" fn IoCreateUnprotectedSymbolicLink(
+    link_name: *const UNICODE_STRING,
+    device_name: *const UNICODE_STRING,
+) -> NTSTATUS {
+    // SAFETY: per caller contract.
+    unsafe { IoCreateSymbolicLink(link_name, device_name) }
+}
+
+/// `IoGetSymlinkSupportInformation`: return the 4-byte symbolic-link evaluation
+/// policy bitmask (`rdbss.sys`, `L2L | L2R | R2R | R2L = 0x0F`).
+///
+/// # Safety
+/// `buffer` is writable for `buffer_length` bytes.
+pub unsafe extern "C" fn IoGetSymlinkSupportInformation(
+    buffer: *mut core::ffi::c_void,
+    buffer_length: u32,
+) -> NTSTATUS {
+    if buffer.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if buffer_length < 4 {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    // SAFETY: validated non-null and >= 4 bytes.
+    unsafe { buffer.cast::<u32>().write_unaligned(0x0000_000F) };
+    STATUS_SUCCESS
+}

@@ -179,3 +179,52 @@ pub unsafe extern "C" fn HviGetHardwareFeatures(features: *mut [u32; 4]) {
 pub extern "C" fn HviIsHypervisorVendorMicrosoft() -> u8 {
     0
 }
+
+/// `HviIsHypervisorMicrosoftCompatible` (undocumented): `1` when running under
+/// a hypervisor exposing Microsoft's `Hv#1` interface (`ataport.sys`, `winhv.sys`),
+/// `0` otherwise.
+pub extern "C" fn HviIsHypervisorMicrosoftCompatible() -> u8 {
+    0
+}
+
+/// `HviGetEnlightenmentInformation` (undocumented): CPUID leaf `0x40000004`
+/// Hyper-V enlightenment hints (`vmbus.sys`, `winhv.sys`); zeros when no
+/// Microsoft hypervisor is active.
+///
+/// # Safety
+/// `info` points to room for four `u32`.
+pub unsafe extern "C" fn HviGetEnlightenmentInformation(info: *mut [u32; 4]) {
+    if !info.is_null() {
+        // SAFETY: per caller contract.
+        unsafe { info.write_unaligned([0; 4]) };
+    }
+}
+
+/// `HvlInvokeHypercall` (undocumented): issue a Hyper-V hypercall (`vmbus.sys`,
+/// `winhv.sys`). Parameters are unused while no Hyper-V hypervisor is active;
+/// returns `HV_STATUS_INVALID_HYPERCALL_CODE` (`2`).
+pub extern "C" fn HvlInvokeHypercall(_input_value: u64, _input_pa: u64, _output_pa: u64) -> u64 {
+    2 // HV_STATUS_INVALID_HYPERCALL_CODE
+}
+
+/// `HvlPerformEndOfInterrupt` (undocumented): Hyper-V enlightened APIC EOI
+/// (`vmbus.sys`). No-op while Hyper-V enlightenments are inactive.
+pub extern "C" fn HvlPerformEndOfInterrupt() {}
+
+/// `HvlRegisterInterruptCallback` (undocumented): register a Hyper-V synthetic
+/// interrupt callback (`vmbus.sys`). Parameters are unused while no Microsoft
+/// hypervisor is active; returns `STATUS_NOT_SUPPORTED`.
+pub extern "C" fn HvlRegisterInterruptCallback(
+    _index: u32,
+    _callback: usize,
+    _context: *mut c_void,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_SUPPORTED
+}
+
+/// `HvlUnregisterInterruptCallback` (undocumented): unregister a Hyper-V
+/// synthetic interrupt callback (`vmbus.sys`). `_index` is unused while no
+/// Microsoft hypervisor is active; returns `STATUS_NOT_SUPPORTED`.
+pub extern "C" fn HvlUnregisterInterruptCallback(_index: u32) -> NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_SUPPORTED
+}

@@ -141,4 +141,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, crate::svc::zw::ZwSetInformationObject),
     export!(Implemented, crate::svc::zw::ZwQueryDirectoryObject),
     export!(Implemented, crate::svc::zw::ZwCreateSymbolicLinkObject),
+    export!(Implemented, ob::event::IoCreateSynchronizationEvent),
 ];

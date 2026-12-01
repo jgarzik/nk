@@ -12,6 +12,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, debugger::KdDisableDebugger),
     export!(Implemented, debugger::KdEnableDebugger),
     export!(Implemented, debugger::KdPowerTransitionEx),
+    export!(Implemented, debugger::KdPollBreakIn),
     export!(Implemented, debugger::KdRefreshDebuggerNotPresent),
     export!(Implemented, debugger::KdRegisterPowerHandler),
     export!(Implemented, debugger::KdReleaseDebuggerLock),

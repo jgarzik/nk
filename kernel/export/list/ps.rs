@@ -192,4 +192,8 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ps::process::PsIsCurrentThreadPrefetching),
     export!(Implemented, ps::process::PsSetCurrentThreadPrefetching),
     export!(Implemented, ps::process::PfFileInfoNotify),
+    export!(Implemented, ps::PsCreateSystemThreadEx),
+    export!(Implemented, ps::silo::PsGetEffectiveServerSilo),
+    export!(Implemented, ps::silo::PsGetThreadServerSilo),
+    export!(Implemented, ps::silo::PsGetSiloContainerId),
 ];

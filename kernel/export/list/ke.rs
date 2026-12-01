@@ -188,4 +188,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ke::KeSweepLocalCaches),
     export!(Implemented, ke::thread::KeQueryEffectivePriorityThread),
     export!(Implemented, ke::smp::KeQueryNodeMaximumProcessorCount),
+    export!(Implemented, crate::svc::zw::ZwSetSystemTime),
 ];

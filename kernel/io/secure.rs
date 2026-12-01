@@ -25,10 +25,9 @@ const DACL_SECURITY_INFORMATION: u32 = 0x4;
 /// understand (`nk_se::sddl`) stops the system naming it.
 ///
 /// With a class GUID, Windows first reads the class's settings
-/// (`Control\Class\{guid}\Properties`), which may override the type,
-/// characteristics, exclusivity and descriptor. A class with no such
-/// key overrides nothing; one that has the key stops the system, as NK
-/// does not apply them.
+/// (`Control\Class\{guid}\Properties`), which may override the type
+/// (`DeviceType`), characteristics (`DeviceCharacteristics`), exclusivity
+/// (`Exclusive`) and self-relative security descriptor (`Security`).
 ///
 /// # Safety
 /// As `IoCreateDevice`; `sddl` and `class` are null or valid.
@@ -36,18 +35,21 @@ pub unsafe extern "C" fn IoCreateDeviceSecure(
     driver: *mut DRIVER_OBJECT,
     extension_size: u32,
     name: *const UNICODE_STRING,
-    device_type: u32,
-    characteristics: u32,
-    exclusive: u8,
+    mut device_type: u32,
+    mut characteristics: u32,
+    mut exclusive: u8,
     sddl_string: *const UNICODE_STRING,
     class: *const nk_ntabi::rtl::GUID,
     device_out: *mut *mut DEVICE_OBJECT,
 ) -> NTSTATUS {
+    const REG_BINARY: u32 = 3;
+    const REG_DWORD: u32 = 4;
     // SAFETY: per the contract.
     unsafe { device_out.write(core::ptr::null_mut()) };
     if sddl_string.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    let mut class_security: Option<alloc::vec::Vec<u8>> = None;
     if !class.is_null() {
         // SAFETY: per the contract.
         let guid = unsafe { class.read_unaligned() };
@@ -57,9 +59,28 @@ pub unsafe extern "C" fn IoCreateDeviceSecure(
             alloc::string::String::from_utf16_lossy(&text)
         );
         if crate::cm::exists(&key) {
-            crate::kd::bugcheck(format_args!(
-                "IoCreateDeviceSecure: NK does not apply the settings of device class {key}"
-            ));
+            if let Ok((REG_DWORD, data)) = crate::cm::read(&key, "DeviceType")
+                && data.len() >= 4
+            {
+                device_type = u32::from_le_bytes(data[..4].try_into().unwrap_or([0; 4]));
+            }
+            if let Ok((REG_DWORD, data)) = crate::cm::read(&key, "DeviceCharacteristics")
+                && data.len() >= 4
+            {
+                let override_chars = u32::from_le_bytes(data[..4].try_into().unwrap_or([0; 4]));
+                characteristics |= override_chars;
+            }
+            if let Ok((REG_DWORD, data)) = crate::cm::read(&key, "Exclusive")
+                && data.len() >= 4
+            {
+                exclusive =
+                    u8::from(u32::from_le_bytes(data[..4].try_into().unwrap_or([0; 4])) != 0);
+            }
+            if let Ok((REG_BINARY, data)) = crate::cm::read(&key, "Security")
+                && nk_se::parse_relative(&data).is_some()
+            {
+                class_security = Some(data);
+            }
         }
     }
     // SAFETY: per the contract.
@@ -67,12 +88,16 @@ pub unsafe extern "C" fn IoCreateDeviceSecure(
     let Ok(text) = alloc::string::String::from_utf16(&wide) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let mut descriptor = match sddl::parse(&text) {
-        Ok(descriptor) => descriptor,
-        Err(SddlError::Invalid) => return STATUS_INVALID_PARAMETER,
-        Err(SddlError::Unsupported(part)) => crate::kd::bugcheck(format_args!(
-            "IoCreateDeviceSecure: NK does not understand `{part}` in the SDDL string {text}"
-        )),
+    let mut descriptor = if let Some(override_sd) = class_security {
+        override_sd
+    } else {
+        match sddl::parse(&text) {
+            Ok(descriptor) => descriptor,
+            Err(SddlError::Invalid) => return STATUS_INVALID_PARAMETER,
+            Err(SddlError::Unsupported(part)) => crate::kd::bugcheck(format_args!(
+                "IoCreateDeviceSecure: NK does not understand `{part}` in the SDDL string {text}"
+            )),
+        }
     };
     // Map generic rights in the SDDL DACL against `FILE_GENERIC_MAPPING`, as
     // Windows' `IopDevObjApplyPostCreationSettings` does via

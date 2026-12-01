@@ -244,6 +244,39 @@ pub unsafe extern "C" fn PsCreateSystemThread(
     }
 }
 
+/// [`PsCreateSystemThreadEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-pscreatesystemthread):
+/// extended variant of [`PsCreateSystemThread`] (`vmbus.sys`). Optional
+/// `_attribute_list`, `_create_flags`, and `_silo` (NK runs only the host silo)
+/// are ignored; delegates directly to [`PsCreateSystemThread`].
+///
+/// # Safety
+/// Same safety contract as [`PsCreateSystemThread`].
+pub unsafe extern "C" fn PsCreateSystemThreadEx(
+    thread_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *mut c_void,
+    process_handle: *mut c_void,
+    client_id: *mut c_void,
+    start_routine: Option<StartRoutine>,
+    start_context: *mut c_void,
+    _attribute_list: *mut c_void,
+    _create_flags: u32,
+    _silo: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: per caller contract.
+    unsafe {
+        PsCreateSystemThread(
+            thread_handle,
+            desired_access,
+            object_attributes,
+            process_handle,
+            client_id,
+            start_routine,
+            start_context,
+        )
+    }
+}
+
 /// Create a system thread that runs `routine(context)`. `announce` is
 /// given the thread object, to make the creator's handle to it and hand
 /// the handle over, and says whether it could. The thread is started

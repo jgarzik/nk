@@ -43,6 +43,14 @@ unsafe extern "C" {
     ) -> i32;
     /// [`swprintf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/sprintf-s-sprintf-s-l-swprintf-s-swprintf-s-l).
     pub fn nk_variadic_swprintf_s(buffer: *mut u16, size: usize, format: *const u16, ...) -> i32;
+    /// [`sprintf`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/sprintf-sprintf-l-swprintf-swprintf-l-swprintf-l).
+    pub fn nk_variadic_sprintf(buffer: *mut u8, format: *const u8, ...) -> i32;
+    /// [`_snprintf`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/snprintf-snprintf-snprintf-l-snwprintf-snwprintf-l).
+    pub fn nk_variadic__snprintf(buffer: *mut u8, count: usize, format: *const u8, ...) -> i32;
+    /// Legacy MSVC `swprintf(wchar_t *buffer, const wchar_t *format, ...)`.
+    pub fn nk_variadic_swprintf(buffer: *mut u16, format: *const u16, ...) -> i32;
+    /// [`sscanf_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/sscanf-s-sscanf-s-l-swscanf-s-swscanf-s-l).
+    pub fn nk_variadic_sscanf_s(buffer: *const u8, format: *const u8, ...) -> i32;
 }
 
 /// The arguments of a variadic call, as the entry stub laid them out.
@@ -671,6 +679,199 @@ pub unsafe extern "C" fn _wcsnicmp(a: *const u16, b: *const u16, count: usize) -
         }
     }
     0
+}
+
+/// [`vsprintf`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/vsprintf-vsprintf-l-vswprintf-vswprintf-l-vswprintf-l):
+/// unbounded formatted narrow output from a `va_list`.
+///
+/// # Safety
+/// `buffer` is writable for the formatted output plus NUL; `format_string` is
+/// NUL-terminated; `arguments` holds the format arguments.
+pub unsafe extern "C" fn vsprintf(
+    buffer: *mut u8,
+    format_string: *const u8,
+    arguments: *const u64,
+) -> i32 {
+    if buffer.is_null() || format_string.is_null() {
+        return -1;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let mut passed = Passed(arguments);
+        let mut produced = 0usize;
+        format(
+            &mut characters(format_string),
+            false,
+            &mut passed,
+            &mut |c| {
+                buffer
+                    .add(produced)
+                    .write(nk_rtl::codepage::ANSI_1252.from_unicode(c));
+                produced += 1;
+            },
+        );
+        buffer.add(produced).write(0);
+        produced as i32
+    }
+}
+
+/// `sprintf`, entered from its variadic stub: buffer, format, then arguments.
+///
+/// # Safety
+/// `args` is the argument array of a `sprintf` call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nk_sprintf(args: *const u64) -> i32 {
+    // SAFETY: per caller contract.
+    unsafe {
+        vsprintf(
+            args.read() as *mut u8,
+            args.add(1).read() as *const u8,
+            args.add(2),
+        )
+    }
+}
+
+/// `_snprintf`, entered from its variadic stub: buffer, count, format, then arguments.
+///
+/// # Safety
+/// `args` is the argument array of an `_snprintf` call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nk_snprintf(args: *const u64) -> i32 {
+    // SAFETY: per caller contract.
+    unsafe {
+        _vsnprintf(
+            args.read() as *mut u8,
+            args.add(1).read() as usize,
+            args.add(2).read() as *const u8,
+            args.add(3),
+        )
+    }
+}
+
+/// Legacy MSVC `swprintf`, entered from its variadic stub: buffer, format, then arguments.
+///
+/// # Safety
+/// `args` is the argument array of a `swprintf` call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nk_swprintf(args: *const u64) -> i32 {
+    /// # Safety
+    /// Same safety contract as `nk_swprintf`.
+    #[inline(never)]
+    unsafe fn inner(buffer: *mut u16, format_string: *const u16, arguments: *const u64) -> i32 {
+        if buffer.is_null() || format_string.is_null() {
+            return -1;
+        }
+        // SAFETY: per caller contract.
+        unsafe {
+            let mut passed = Passed(arguments);
+            let mut produced = 0usize;
+            format(
+                &mut characters(format_string),
+                true,
+                &mut passed,
+                &mut |c| {
+                    buffer.add(produced).write_unaligned(c);
+                    produced += 1;
+                },
+            );
+            buffer.add(produced).write_unaligned(0);
+            produced as i32
+        }
+    }
+    // SAFETY: per caller contract.
+    core::hint::black_box(unsafe {
+        inner(
+            args.read() as *mut u16,
+            args.add(1).read() as *const u16,
+            args.add(2),
+        )
+    })
+}
+
+/// `sscanf_s`, entered from its variadic stub: input string, format string, then output arguments.
+///
+/// # Safety
+/// `args` is the argument array of an `sscanf_s` call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
+    /// # Safety
+    /// Same safety contract as `nk_sscanf_s`.
+    #[inline(never)]
+    unsafe fn inner(input_ptr: *const u8, format_ptr: *const u8, mut out_args: *const u64) -> i32 {
+        if input_ptr.is_null() || format_ptr.is_null() {
+            return -1;
+        }
+        // SAFETY: caller provides NUL-terminated input and format strings.
+        let (input, fmt) = unsafe {
+            let mut ilen = 0usize;
+            while input_ptr.add(ilen).read() != 0 {
+                ilen += 1;
+            }
+            let mut flen = 0usize;
+            while format_ptr.add(flen).read() != 0 {
+                flen += 1;
+            }
+            (
+                core::slice::from_raw_parts(input_ptr, ilen),
+                core::slice::from_raw_parts(format_ptr, flen),
+            )
+        };
+        nk_rtl::crt::scan_s(input, fmt, |write| {
+            // SAFETY: caller passes destination pointers (and buffer sizes for
+            // `%s`/`%c`) matching `format`.
+            unsafe {
+                let dst = out_args.read();
+                out_args = out_args.add(1);
+                match write {
+                    nk_rtl::crt::ScanWrite::Int { bits, value } => {
+                        if dst == 0 {
+                            return false;
+                        }
+                        match bits {
+                            8 => (dst as *mut u8).write_unaligned(value as u8),
+                            16 => (dst as *mut u16).write_unaligned(value as u16),
+                            64 => (dst as *mut u64).write_unaligned(value),
+                            _ => (dst as *mut u32).write_unaligned(value as u32),
+                        }
+                        true
+                    }
+                    nk_rtl::crt::ScanWrite::Bytes(bytes) => {
+                        let cap = out_args.read() as usize;
+                        out_args = out_args.add(1);
+                        let buf = dst as *mut u8;
+                        if buf.is_null() || cap == 0 {
+                            return false;
+                        }
+                        if bytes.len() + 1 > cap {
+                            buf.write(0);
+                            return false;
+                        }
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+                        buf.add(bytes.len()).write(0);
+                        true
+                    }
+                    nk_rtl::crt::ScanWrite::Chars(bytes) => {
+                        let cap = out_args.read() as usize;
+                        out_args = out_args.add(1);
+                        let buf = dst as *mut u8;
+                        if buf.is_null() || cap < bytes.len() {
+                            return false;
+                        }
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+                        true
+                    }
+                }
+            }
+        })
+    }
+    // SAFETY: per caller contract.
+    core::hint::black_box(unsafe {
+        inner(
+            args.read() as *const u8,
+            args.add(1).read() as *const u8,
+            args.add(2),
+        )
+    })
 }
 
 /// [`RtlFreeUnicodeString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlfreeunicodestring):

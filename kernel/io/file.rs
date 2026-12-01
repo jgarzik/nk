@@ -4112,3 +4112,20 @@ pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
     buf.truncate(off);
     Ok(buf)
 }
+
+/// [`IoIsFileObjectIgnoringSharing`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioisfileobjectignoringsharing):
+/// return `1` if `file_object` was marked with `IoSetFileObjectIgnoreSharing`,
+/// `0` otherwise (`rdbss.sys`).
+///
+/// # Safety
+/// `file_object` is null or a live `FILE_OBJECT`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoIsFileObjectIgnoringSharing(file_object: *const FILE_OBJECT) -> u8 {
+    if file_object.is_null() {
+        return 0;
+    }
+    // `FO_IGNORE_SHARING_ACCESS_CHECK` (`0x0080_0000` in `wdm.h` / `ntifs.h`).
+    const FO_IGNORE_SHARING_ACCESS_CHECK: u32 = 0x0080_0000;
+    // SAFETY: per caller contract.
+    u8::from(unsafe { ((*file_object).Flags & FO_IGNORE_SHARING_ACCESS_CHECK) != 0 })
+}

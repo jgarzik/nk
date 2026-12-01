@@ -151,3 +151,10 @@ pub extern "C" fn KdChangeOption(
 ) -> NTSTATUS {
     0xC000_0354u32 as NTSTATUS // STATUS_DEBUGGER_INACTIVE
 }
+
+/// [`KdPollBreakIn`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kdpollbreakin):
+/// check whether the kernel debugger has requested a break-in (`vmbus.sys`).
+/// Always returns `0` (`FALSE`) while no kernel debugger transport is active.
+pub extern "C" fn KdPollBreakIn() -> u8 {
+    0
+}

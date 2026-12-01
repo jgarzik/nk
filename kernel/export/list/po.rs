@@ -60,4 +60,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, po::absent::PoClearPowerRequest),
     export!(Implemented, po::absent::PoDeletePowerRequest),
     export!(Implemented, po::absent::PoRegisterDeviceForIdleDetection),
+    export!(Implemented, po::absent::PoSetDeviceBusyEx),
 ];

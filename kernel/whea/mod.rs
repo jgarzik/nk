@@ -350,6 +350,14 @@ pub extern "C" fn WheaRemoveErrorSource(id: u32) {
     kprintln!("whea: error source {id} removed");
 }
 
+/// [`WheaRemoveErrorSourceDeviceDriver`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-whearemoveerrorsourcedevicedriver):
+/// remove a device-driver hardware error source registered with
+/// `WheaAddErrorSourceDeviceDriver*` (`scmbus.sys`).
+pub extern "C" fn WheaRemoveErrorSourceDeviceDriver(error_source_id: u32) -> NTSTATUS {
+    WheaRemoveErrorSource(error_source_id);
+    STATUS_SUCCESS
+}
+
 /// [`WheaAddErrorSource`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-wheaadderrorsource):
 /// add the source `descriptor` describes and start it: its kind's
 /// `Correct` and `Initialize` are called, where the kind is configured

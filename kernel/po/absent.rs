@@ -266,3 +266,20 @@ pub extern "C" fn PoRegisterDeviceForIdleDetection(
     }
     IDLE_COUNTER.as_ptr()
 }
+
+/// [`PoSetDeviceBusyEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-posetdevicebusyex):
+/// reset the device idle counter pointed to by `idle_pointer` (`ataport.sys`).
+///
+/// # Safety
+/// `idle_pointer` is null or a valid 4-byte-aligned `u32` counter pointer from
+/// [`PoRegisterDeviceForIdleDetection`].
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn PoSetDeviceBusyEx(idle_pointer: *mut u32) {
+    if !idle_pointer.is_null() {
+        // SAFETY: per caller contract.
+        unsafe {
+            core::sync::atomic::AtomicU32::from_ptr(idle_pointer)
+                .store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}

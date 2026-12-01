@@ -1242,6 +1242,10 @@ register_services! {
     unsafe Implemented, NtQuerySystemTime => crate::ke::time::NtQuerySystemTime, ZwQuerySystemTime(
         current_time: *mut i64,
     );
+    unsafe Implemented, NtSetSystemTime => crate::ke::time::NtSetSystemTime, ZwSetSystemTime(
+        system_time: *const i64,
+        previous_time: *mut i64,
+    );
     unsafe Implemented, NtQueryDefaultLocale => crate::ps::info::NtQueryDefaultLocale, ZwQueryDefaultLocale(
         user_profile: u8,
         default_locale_id: *mut u32,

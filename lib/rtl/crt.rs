@@ -395,6 +395,235 @@ pub fn parse_atol(bytes: &[u8]) -> i32 {
     if neg { acc.wrapping_neg() } else { acc }
 }
 
+/// Output target of one scanned conversion in [`scan_s`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanWrite<'a> {
+    Int { bits: u8, value: u64 },
+    Bytes(&'a [u8]),
+    Chars(&'a [u8]),
+}
+
+/// Secure `sscanf_s` parser over byte slices `input` and `format`.
+///
+/// For each assigned conversion, `emit` receives the scanned value (and, for
+/// `%s`/`%c`, inspects/writes into the caller's `(ptr, buf_size)` pair); it
+/// returns `false` on buffer overflow or invalid output pointer so scanning
+/// halts immediately. Returns the number of successfully assigned fields, or
+/// `-1` (`EOF`) when input ends before any assignment or matching failure.
+pub fn scan_s(input: &[u8], format: &[u8], mut emit: impl FnMut(ScanWrite<'_>) -> bool) -> i32 {
+    let mut ip = 0usize;
+    let mut fp = 0usize;
+    let mut assigned = 0i32;
+
+    while fp < format.len() {
+        let f = format[fp];
+        if isspace(i32::from(f)) != 0 {
+            fp += 1;
+            while ip < input.len() && isspace(i32::from(input[ip])) != 0 {
+                ip += 1;
+            }
+            continue;
+        }
+        if f != b'%' {
+            if ip >= input.len() {
+                return if assigned == 0 { -1 } else { assigned };
+            }
+            if input[ip] != f {
+                return assigned;
+            }
+            ip += 1;
+            fp += 1;
+            continue;
+        }
+        fp += 1;
+        if fp >= format.len() {
+            return assigned;
+        }
+        if format[fp] == b'%' {
+            if ip >= input.len() {
+                return if assigned == 0 { -1 } else { assigned };
+            }
+            if input[ip] != b'%' {
+                return assigned;
+            }
+            ip += 1;
+            fp += 1;
+            continue;
+        }
+        let suppress = if format[fp] == b'*' {
+            fp += 1;
+            true
+        } else {
+            false
+        };
+        let mut width: Option<usize> = None;
+        while fp < format.len() && format[fp].is_ascii_digit() {
+            let d = usize::from(format[fp] - b'0');
+            width = Some(width.unwrap_or(0).saturating_mul(10).saturating_add(d));
+            fp += 1;
+        }
+        let mut bits: u8 = 32;
+        if fp < format.len() {
+            if format[fp] == b'h' {
+                fp += 1;
+                if fp < format.len() && format[fp] == b'h' {
+                    fp += 1;
+                    bits = 8;
+                } else {
+                    bits = 16;
+                }
+            } else if format[fp] == b'l' {
+                fp += 1;
+                if fp < format.len() && format[fp] == b'l' {
+                    fp += 1;
+                    bits = 64;
+                } else {
+                    // Windows LLP64: `long` is 32 bits.
+                    bits = 32;
+                }
+            } else if format[fp] == b'I' && fp + 2 < format.len() {
+                if &format[fp..fp + 3] == b"I64" {
+                    fp += 3;
+                    bits = 64;
+                } else if &format[fp..fp + 3] == b"I32" {
+                    fp += 3;
+                    bits = 32;
+                }
+            } else if matches!(format[fp], b'z' | b'j' | b't') {
+                fp += 1;
+                bits = 64;
+            }
+        }
+        if fp >= format.len() {
+            return assigned;
+        }
+        let spec = format[fp];
+        fp += 1;
+        match spec {
+            b'n' => {
+                if !suppress
+                    && !emit(ScanWrite::Int {
+                        bits,
+                        value: ip as u64,
+                    })
+                {
+                    return assigned;
+                }
+            }
+            b'c' => {
+                let count = width.unwrap_or(1);
+                if count == 0 || ip + count > input.len() {
+                    return if assigned == 0 && ip >= input.len() {
+                        -1
+                    } else {
+                        assigned
+                    };
+                }
+                let slice = &input[ip..ip + count];
+                ip += count;
+                if !suppress {
+                    if !emit(ScanWrite::Chars(slice)) {
+                        return assigned;
+                    }
+                    assigned += 1;
+                }
+            }
+            b's' => {
+                while ip < input.len() && isspace(i32::from(input[ip])) != 0 {
+                    ip += 1;
+                }
+                if ip >= input.len() {
+                    return if assigned == 0 { -1 } else { assigned };
+                }
+                let start = ip;
+                let max_end =
+                    width.map_or(input.len(), |w| input.len().min(start.saturating_add(w)));
+                while ip < max_end && isspace(i32::from(input[ip])) == 0 {
+                    ip += 1;
+                }
+                if !suppress {
+                    if !emit(ScanWrite::Bytes(&input[start..ip])) {
+                        return assigned;
+                    }
+                    assigned += 1;
+                }
+            }
+            b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'p' => {
+                while ip < input.len() && isspace(i32::from(input[ip])) != 0 {
+                    ip += 1;
+                }
+                if ip >= input.len() {
+                    return if assigned == 0 { -1 } else { assigned };
+                }
+                let max_end = width.map_or(input.len(), |w| input.len().min(ip.saturating_add(w)));
+                let mut cur = ip;
+                let mut neg = false;
+                if cur < max_end && (input[cur] == b'-' || input[cur] == b'+') {
+                    neg = input[cur] == b'-';
+                    cur += 1;
+                }
+                let base: u32 = match spec {
+                    b'd' | b'u' => 10,
+                    b'o' => 8,
+                    b'x' | b'X' | b'p' => {
+                        if cur + 1 < max_end
+                            && input[cur] == b'0'
+                            && input[cur + 1].eq_ignore_ascii_case(&b'x')
+                        {
+                            cur += 2;
+                        }
+                        16
+                    }
+                    b'i' => {
+                        if cur + 1 < max_end
+                            && input[cur] == b'0'
+                            && input[cur + 1].eq_ignore_ascii_case(&b'x')
+                        {
+                            cur += 2;
+                            16
+                        } else if cur < max_end && input[cur] == b'0' {
+                            8
+                        } else {
+                            10
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let digits_start = cur;
+                let mut value = 0u64;
+                while cur < max_end {
+                    let Some(d) = char::from(input[cur]).to_digit(base) else {
+                        break;
+                    };
+                    value = value
+                        .wrapping_mul(u64::from(base))
+                        .wrapping_add(u64::from(d));
+                    cur += 1;
+                }
+                if cur == digits_start {
+                    return assigned;
+                }
+                ip = cur;
+                if neg {
+                    value = value.wrapping_neg();
+                }
+                let out_bits = if spec == b'p' { 64 } else { bits };
+                if !suppress {
+                    if !emit(ScanWrite::Int {
+                        bits: out_bits,
+                        value,
+                    }) {
+                        return assigned;
+                    }
+                    assigned += 1;
+                }
+            }
+            _ => return assigned,
+        }
+    }
+    assigned
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,5 +1034,28 @@ mod tests {
         assert_eq!(parse_atol(b"2147483647"), i32::MAX);
         assert_eq!(parse_atol(b"-2147483648"), i32::MIN);
         assert_eq!(parse_atol(b"xyz"), 0);
+    }
+
+    #[test]
+    fn scan_s_parses_ints_hex_strings_and_widths() {
+        let mut out = std::vec::Vec::new();
+        let n = scan_s(
+            b"PCI\\VEN_8086&DEV_2922 idx=-42 tag=hello",
+            b"PCI\\VEN_%4x&DEV_%4x idx=%d tag=%s",
+            |w| {
+                match w {
+                    ScanWrite::Int { bits, value } => out.push((bits, value)),
+                    ScanWrite::Bytes(s) => out.push((0, s.len() as u64)),
+                    ScanWrite::Chars(s) => out.push((1, s.len() as u64)),
+                }
+                true
+            },
+        );
+        assert_eq!(n, 4);
+        assert_eq!(
+            out,
+            std::vec![(32, 0x8086), (32, 0x2922), (32, (-42i64) as u64), (0, 5)]
+        );
+        assert_eq!(scan_s(b"", b"%d", |_| true), -1);
     }
 }

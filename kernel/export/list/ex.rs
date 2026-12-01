@@ -293,4 +293,10 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ex::firmware::ExGetSystemFirmwareTable),
     export!(Implemented, ex::firmware::ExVerifySuite),
     export!(Implemented, ex::work::IoTryQueueWorkItem),
+    export!(Implemented, ex::absent::HviIsHypervisorMicrosoftCompatible),
+    export!(Implemented, ex::absent::HviGetEnlightenmentInformation),
+    export!(Implemented, ex::absent::HvlInvokeHypercall),
+    export!(Implemented, ex::absent::HvlPerformEndOfInterrupt),
+    export!(Implemented, ex::absent::HvlRegisterInterruptCallback),
+    export!(Implemented, ex::absent::HvlUnregisterInterruptCallback),
 ];

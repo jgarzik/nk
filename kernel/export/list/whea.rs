@@ -15,4 +15,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, whea::WheaReportHwError),
     export!(Partial, whea::WheaReportHwErrorDeviceDriverEx),
     export!(Implemented, whea::WheaUnconfigureErrorSource),
+    export!(Implemented, whea::WheaRemoveErrorSourceDeviceDriver),
 ];

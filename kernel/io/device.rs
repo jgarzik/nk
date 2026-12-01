@@ -473,6 +473,7 @@ pub unsafe extern "C" fn IoDeleteDevice(device: *mut DEVICE_OBJECT) {
     // SAFETY: `device` is readable per the contract; `check` validates it.
     unsafe {
         check(device, "IoDeleteDevice");
+        destroy_timer(device);
         if (*device).Flags & super::shutdown::DO_SHUTDOWN_REGISTERED != 0 {
             super::shutdown::IoUnregisterShutdownNotification(device);
         }
@@ -995,5 +996,167 @@ pub unsafe fn dereference(device: *mut DEVICE_OBJECT) {
         if became_zero {
             crate::pnp::engine::device_unreferenced();
         }
+    }
+}
+
+/// Pool tag for `IoInitializeTimer` per-device timer blocks.
+const TAG_IO_TIMER: u32 = u32::from_le_bytes(*b"IoTm");
+
+/// Driver callback registered with [`IoInitializeTimer`].
+pub type IoTimerRoutine = unsafe extern "C" fn(*mut DEVICE_OBJECT, *mut core::ffi::c_void);
+
+/// Per-device 1-second periodic timer state stored at `DEVICE_OBJECT.Timer`.
+#[repr(C)]
+struct IoTimerBlock {
+    ktimer: nk_ntabi::ke::KTIMER,
+    dpc: nk_ntabi::ke::KDPC,
+    device: *mut DEVICE_OBJECT,
+    routine: IoTimerRoutine,
+    context: *mut core::ffi::c_void,
+    active: core::sync::atomic::AtomicBool,
+}
+
+/// DPC firing once per second for an active [`IoTimerBlock`].
+///
+/// # Safety
+/// `deferred_context` is a live [`IoTimerBlock`] pointer.
+unsafe extern "C" fn io_timer_dpc(
+    _dpc: *mut nk_ntabi::ke::KDPC,
+    deferred_context: *mut core::ffi::c_void,
+    _sys1: *mut core::ffi::c_void,
+    _sys2: *mut core::ffi::c_void,
+) {
+    let block = deferred_context.cast::<IoTimerBlock>();
+    if block.is_null() {
+        return;
+    }
+    // SAFETY: `block` stays alive until `destroy_timer` cancels its timer.
+    let (active, device, routine, context) = unsafe {
+        (
+            (*block).active.load(core::sync::atomic::Ordering::Acquire),
+            (*block).device,
+            (*block).routine,
+            (*block).context,
+        )
+    };
+    if active {
+        // SAFETY: invoking driver's registered `IO_TIMER_ROUTINE` at DISPATCH_LEVEL.
+        unsafe { routine(device, context) };
+    }
+}
+
+/// Cancel and free any [`IoTimerBlock`] attached to `device`.
+///
+/// # Safety
+/// `device` is a live `DEVICE_OBJECT` being deleted.
+unsafe fn destroy_timer(device: *mut DEVICE_OBJECT) {
+    // SAFETY: caller owns exclusive teardown of `device`.
+    unsafe {
+        let block = (*device).Timer.cast::<IoTimerBlock>();
+        if !block.is_null() {
+            (*block)
+                .active
+                .store(false, core::sync::atomic::Ordering::Release);
+            let _ = crate::ke::timer::KeCancelTimer(&raw mut (*block).ktimer);
+            (*device).Timer = core::ptr::null_mut();
+            let _ = pool::free(block.cast());
+        }
+    }
+}
+
+/// [`IoInitializeTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioinitializetimer):
+/// attach a 1-second periodic timer routine to `device`.
+///
+/// # Safety
+/// `device` is a live `DEVICE_OBJECT`; `timer_routine` is a valid callback.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoInitializeTimer(
+    device: *mut DEVICE_OBJECT,
+    timer_routine: Option<IoTimerRoutine>,
+    context: *mut core::ffi::c_void,
+) -> NTSTATUS {
+    let Some(routine) = timer_routine else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if device.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        check(device, "IoInitializeTimer");
+        let existing = (*device).Timer.cast::<IoTimerBlock>();
+        if !existing.is_null() {
+            (*existing).routine = routine;
+            (*existing).context = context;
+            return STATUS_SUCCESS;
+        }
+    }
+    let raw = pool::alloc_zeroed(size_of::<IoTimerBlock>(), TAG_IO_TIMER).cast::<IoTimerBlock>();
+    if raw.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: freshly allocated `IoTimerBlock`.
+    unsafe {
+        crate::ke::timer::KeInitializeTimer(&raw mut (*raw).ktimer);
+        crate::ke::dpc::KeInitializeDpc(&raw mut (*raw).dpc, Some(io_timer_dpc), raw.cast());
+        (*raw).device = device;
+        (*raw).routine = routine;
+        (*raw).context = context;
+        (*raw).active = core::sync::atomic::AtomicBool::new(false);
+        (*device).Timer = raw.cast();
+    }
+    STATUS_SUCCESS
+}
+
+/// [`IoStartTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iostarttimer):
+/// arm the 1-second periodic timer initialized on `device`.
+///
+/// # Safety
+/// `device` is a live `DEVICE_OBJECT` initialized by [`IoInitializeTimer`].
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoStartTimer(device: *mut DEVICE_OBJECT) {
+    if device.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let block = (*device).Timer.cast::<IoTimerBlock>();
+        if block.is_null() {
+            return;
+        }
+        if !(*block)
+            .active
+            .swap(true, core::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = crate::ke::timer::KeSetTimerEx(
+                &raw mut (*block).ktimer,
+                -10_000_000, // 1 second relative
+                1000,        // 1000 ms period
+                &raw mut (*block).dpc,
+            );
+        }
+    }
+}
+
+/// [`IoStopTimer`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iostoptimer):
+/// disarm the periodic timer on `device`.
+///
+/// # Safety
+/// `device` is a live `DEVICE_OBJECT`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoStopTimer(device: *mut DEVICE_OBJECT) {
+    if device.is_null() {
+        return;
+    }
+    // SAFETY: per caller contract.
+    unsafe {
+        let block = (*device).Timer.cast::<IoTimerBlock>();
+        if block.is_null() {
+            return;
+        }
+        (*block)
+            .active
+            .store(false, core::sync::atomic::Ordering::Release);
+        let _ = crate::ke::timer::KeCancelTimer(&raw mut (*block).ktimer);
     }
 }

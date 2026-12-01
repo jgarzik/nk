@@ -731,6 +731,29 @@ pub unsafe extern "C" fn IoCreateDriver(
     status
 }
 
+/// `IoDeleteDriver` (undocumented WDM counterpart of [`IoCreateDriver`]):
+/// unregister a driver object created without a PE image and drop its reference.
+///
+/// # Safety
+/// `driver_object` is a live `DRIVER_OBJECT` whose devices have been deleted.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoDeleteDriver(driver_object: *mut DRIVER_OBJECT) {
+    if driver_object.is_null() {
+        return;
+    }
+    let removed = {
+        let mut drivers = DRIVERS.lock();
+        drivers
+            .iter()
+            .position(|r| r.object == driver_object && !r.has_image)
+            .map(|i| drivers.swap_remove(i))
+    };
+    if let Some(rec) = removed {
+        // SAFETY: driver record removed; releasing creator's reference.
+        unsafe { release_driver_object(rec.object) };
+    }
+}
+
 #[cfg(feature = "selftest")]
 /// Take a driver made by [`builtin`] away again. Its devices are gone:
 /// the caller deleted them.

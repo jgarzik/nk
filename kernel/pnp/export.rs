@@ -744,3 +744,26 @@ pub unsafe extern "C" fn IoRequestDeviceRemovalForReset(
         )
     }
 }
+
+/// [`IoReportResourceForDetection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioreportresourcefordetection):
+/// legacy non-PnP hardware resource claim (`iaStorV.sys`). NK enumerates all
+/// hardware via ACPI/PCI PnP; legacy list arguments are ignored, `*conflict_detected`
+/// is cleared to `0`, and `STATUS_SUCCESS` is returned.
+///
+/// # Safety
+/// `conflict_detected` is null or writable.
+pub unsafe extern "C" fn IoReportResourceForDetection(
+    _driver_object: *mut c_void,
+    _driver_list: *mut c_void,
+    _driver_list_size: u32,
+    _device_object: *mut DEVICE_OBJECT,
+    _device_list: *mut c_void,
+    _device_list_size: u32,
+    conflict_detected: *mut u8,
+) -> NTSTATUS {
+    if !conflict_detected.is_null() {
+        // SAFETY: per caller contract.
+        unsafe { conflict_detected.write_unaligned(0) };
+    }
+    STATUS_SUCCESS
+}

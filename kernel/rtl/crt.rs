@@ -1031,3 +1031,147 @@ pub unsafe extern "C" fn _i64tow_s(value: i64, buf: *mut u16, size: usize, radix
     }
     0
 }
+
+/// [`strncpy`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncpy-strncpy-l-wcsncpy-wcsncpy-l-mbsncpy-mbsncpy-l):
+/// copy at most `count` bytes from `source` into `destination`, NUL-padding
+/// any remaining bytes up to `count`.
+///
+/// # Safety
+/// `destination` is writable for `count` bytes; `source` is NUL-terminated or
+/// readable for `count` bytes, and does not overlap `destination`.
+pub unsafe extern "C" fn strncpy(destination: *mut u8, source: *const u8, count: usize) -> *mut u8 {
+    let mut i = 0usize;
+    // SAFETY: per caller contract.
+    unsafe {
+        while i < count {
+            let b = source.add(i).read();
+            destination.add(i).write(b);
+            i += 1;
+            if b == 0 {
+                break;
+            }
+        }
+        while i < count {
+            destination.add(i).write(0);
+            i += 1;
+        }
+    }
+    destination
+}
+
+/// [`strncat`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncat-strncat-l-wcsncat-wcsncat-l-mbsncat-mbsncat-l):
+/// append at most `count` bytes from `source` onto NUL-terminated `destination`
+/// and write a trailing NUL byte.
+///
+/// # Safety
+/// `destination` is NUL-terminated with room for `count + 1` appended bytes;
+/// `source` is NUL-terminated or readable for `count` bytes.
+pub unsafe extern "C" fn strncat(destination: *mut u8, source: *const u8, count: usize) -> *mut u8 {
+    // SAFETY: per caller contract.
+    unsafe {
+        let mut end = destination;
+        while end.read() != 0 {
+            end = end.add(1);
+        }
+        let mut i = 0usize;
+        while i < count {
+            let b = source.add(i).read();
+            if b == 0 {
+                break;
+            }
+            end.add(i).write(b);
+            i += 1;
+        }
+        end.add(i).write(0);
+    }
+    destination
+}
+
+/// [`wcsncpy`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncpy-strncpy-l-wcsncpy-wcsncpy-l-mbsncpy-mbsncpy-l):
+/// wide-string counterpart of [`strncpy`].
+///
+/// # Safety
+/// `destination` is writable for `count` `u16` units; `source` is NUL-terminated
+/// or readable for `count` `u16` units.
+pub unsafe extern "C" fn wcsncpy(
+    destination: *mut u16,
+    source: *const u16,
+    count: usize,
+) -> *mut u16 {
+    let mut i = 0usize;
+    // SAFETY: per caller contract.
+    unsafe {
+        while i < count {
+            let c = source.add(i).read_unaligned();
+            destination.add(i).write_unaligned(c);
+            i += 1;
+            if c == 0 {
+                break;
+            }
+        }
+        while i < count {
+            destination.add(i).write_unaligned(0);
+            i += 1;
+        }
+    }
+    destination
+}
+
+/// [`memchr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/memchr-wmemchr):
+/// find the first byte equal to `character as u8` in `buf[..count]`, or null.
+///
+/// # Safety
+/// `buf` is readable for `count` bytes (when `count > 0`).
+pub unsafe extern "C" fn memchr(
+    buf: *const core::ffi::c_void,
+    character: i32,
+    count: usize,
+) -> *mut core::ffi::c_void {
+    if buf.is_null() {
+        return core::ptr::null_mut();
+    }
+    let needle = character as u8;
+    let bytes = buf.cast::<u8>();
+    for i in 0..count {
+        // SAFETY: per caller contract.
+        if unsafe { bytes.add(i).read() } == needle {
+            return bytes.wrapping_add(i).cast_mut().cast();
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// [`memcpy_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/memcpy-s-wmemcpy-s):
+/// bounded memory copy returning `0`, `EINVAL` (`22`), or `ERANGE` (`34`).
+///
+/// # Safety
+/// `dest` is null or writable for `dest_size` bytes; `src` is null or readable
+/// for `count` bytes and does not overlap `dest`.
+pub unsafe extern "C" fn memcpy_s(
+    dest: *mut core::ffi::c_void,
+    dest_size: usize,
+    src: *const core::ffi::c_void,
+    count: usize,
+) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    if dest.is_null() {
+        return crt::EINVAL;
+    }
+    if src.is_null() {
+        // SAFETY: `dest` is non-null with capacity `dest_size`.
+        unsafe { dest.cast::<u8>().write_bytes(0, dest_size) };
+        return crt::EINVAL;
+    }
+    if dest_size < count {
+        // SAFETY: `dest` is non-null with capacity `dest_size`.
+        unsafe { dest.cast::<u8>().write_bytes(0, dest_size) };
+        return crt::ERANGE;
+    }
+    // SAFETY: non-overlapping buffers validated above.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), count);
+    }
+    0
+}

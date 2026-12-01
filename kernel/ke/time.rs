@@ -490,6 +490,45 @@ pub unsafe extern "C" fn NtQuerySystemTime(current_time: *mut i64) -> nk_ntabi::
     }
 }
 
+/// [`NtSetSystemTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetsystemtime):
+/// set the current UTC system wall clock (100 ns since 1601-01-01) and
+/// optionally return the prior wall-clock time in `previous_time`.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn NtSetSystemTime(
+    new_time: *const i64,
+    previous_time: *mut i64,
+) -> nk_ntabi::status::NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if new_time.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `capture::read` probes user pointers when `mode == User`.
+    let requested = match unsafe { crate::svc::capture::read(new_time, mode) } {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    if requested < 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let old = system_time() as i64;
+    if !previous_time.is_null() {
+        // SAFETY: `capture::write` probes user pointers when `mode == User`.
+        if let Err(st) = unsafe { crate::svc::capture::write(previous_time, old, mode) } {
+            return st;
+        }
+    }
+    let elapsed = interrupt_time();
+    BOOT_TIME.store(
+        (requested as u64).saturating_sub(elapsed),
+        Ordering::Release,
+    );
+    publish(SHARED_SYSTEM_TIME, requested as u64);
+    STATUS_SUCCESS
+}
+
 /// [`KeQueryUnbiasedInterruptTimePrecise`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryunbiasedinterrupttimeprecise):
 /// [`KeQueryInterruptTimePrecise`], which on a system that never sleeps
 /// is the same.

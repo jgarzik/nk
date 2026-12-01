@@ -545,6 +545,38 @@ pub unsafe extern "C" fn RtlTimeToTimeFields(time: *const i64, fields: *mut TIME
     }
 }
 
+/// [`RtlTimeToElapsedTimeFields`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtltimetoelapsedtimefields):
+/// split an elapsed 100 ns interval into days, hours, minutes, seconds, and
+/// milliseconds (`Year`, `Month`, and `Weekday` are set to 0).
+///
+/// # Safety
+/// `time` is readable and `fields` is writable.
+pub unsafe extern "C" fn RtlTimeToElapsedTimeFields(time: *const i64, fields: *mut TIME_FIELDS) {
+    // SAFETY: per caller contract.
+    unsafe {
+        let [
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            milliseconds,
+            weekday,
+        ] = convert::elapsed_time_fields(time.read_unaligned() as u64);
+        fields.write_unaligned(TIME_FIELDS {
+            Year: year,
+            Month: month,
+            Day: day,
+            Hour: hour,
+            Minute: minute,
+            Second: second,
+            Milliseconds: milliseconds,
+            Weekday: weekday,
+        });
+    }
+}
+
 /// [`RtlTimeFieldsToTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtltimefieldstotime):
 /// the time the fields name; false, the time left alone, for fields
 /// Windows refuses (`nk_rtl::convert::fields_time`). The weekday is not
