@@ -2149,5 +2149,657 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("se.audit", audit_alarm);
 }
 
+// ---- handle-open DACL enforcement for non-System tokens --------------------
+
+static TEST_USER: Sid = sid(5, &[32, 545]);
+
+/// Event DACL: SYSTEM gets GENERIC_ALL; TEST_USER gets GENERIC_READ
+/// (mapped by `assign_created_sd` to `STANDARD_RIGHTS_READ | EVENT_QUERY_STATE`).
+static EVENT_DACL: [Ace; 2] = [
+    (ALLOW, 0, GENERIC_ALL, &SYSTEM),
+    (ALLOW, 0, GENERIC_READ, &TEST_USER),
+];
+/// Section DACL: SYSTEM gets GENERIC_ALL; TEST_USER gets SECTION_MAP_READ | SECTION_QUERY (0x5).
+static SECTION_DACL: [Ace; 2] = [
+    (ALLOW, 0, GENERIC_ALL, &SYSTEM),
+    (ALLOW, 0, 0x0005, &TEST_USER),
+];
+/// Registry key DACL: SYSTEM gets GENERIC_ALL; TEST_USER gets KEY_READ (0x20019).
+static KEY_DACL: [Ace; 2] = [
+    (ALLOW, 0, GENERIC_ALL, &SYSTEM),
+    (ALLOW, 0, 0x0002_0019, &TEST_USER),
+];
+/// Restrictive DACL granting SYSTEM all and TEST_USER nothing.
+static SYSTEM_ONLY_DACL: [Ace; 1] = [(ALLOW, 0, 0x001F_01FF, &SYSTEM)];
+/// Secure device DACL: SYSTEM gets FILE_ALL; TEST_USER gets FILE_READ_DATA | SYNCHRONIZE.
+static DEVICE_DACL: [Ace; 2] = [
+    (ALLOW, 0, FILE_ALL, &SYSTEM),
+    (ALLOW, 0, 0x0010_0001, &TEST_USER),
+];
+
+fn make_non_system_token() -> Result<*mut u8, &'static str> {
+    use nk_se::token::{
+        DYNAMIC_CHARGE, SE_GROUP_ENABLED, SE_GROUP_ENABLED_BY_DEFAULT, SE_GROUP_MANDATORY,
+        SECURITY_IMPERSONATION, SYSTEM_TOKEN_EXPIRATION, SidAndAttributes, Token, TokenType,
+    };
+    let group_attrs = SE_GROUP_MANDATORY | SE_GROUP_ENABLED | SE_GROUP_ENABLED_BY_DEFAULT;
+    let tok = Token {
+        user: SidAndAttributes {
+            sid: TEST_USER.bytes().to_vec(),
+            attributes: 0,
+        },
+        groups: alloc::vec![
+            SidAndAttributes {
+                sid: WORLD.bytes().to_vec(),
+                attributes: group_attrs,
+            },
+            SidAndAttributes {
+                sid: AUTHENTICATED.bytes().to_vec(),
+                attributes: group_attrs,
+            },
+        ],
+        privileges: Vec::new(),
+        owner: TEST_USER.bytes().to_vec(),
+        primary_group: TEST_USER.bytes().to_vec(),
+        default_dacl: None,
+        token_type: TokenType::Impersonation,
+        impersonation_level: SECURITY_IMPERSONATION,
+        token_id: 0,
+        authentication_id: 0x1001,
+        modified_id: 0,
+        expiration_time: SYSTEM_TOKEN_EXPIRATION,
+        session_id: 1,
+        dynamic_charged: DYNAMIC_CHARGE,
+        dynamic_available: 0,
+    };
+    crate::se::token::create(tok).ok_or("failed to create non-System user token")
+}
+
+/// # Safety
+/// Called by the I/O manager with a valid `IRP` owned by this dispatch routine.
+unsafe extern "C" fn acl_dev_ok(
+    _device: *mut nk_ntabi::io::DEVICE_OBJECT,
+    irp: *mut nk_ntabi::io::IRP,
+) -> nk_ntabi::status::NTSTATUS {
+    // SAFETY: valid IRP owned by this dispatch routine.
+    unsafe {
+        (*irp).IoStatus.Status = 0;
+        (*irp).IoStatus.Information = 0;
+        crate::io::irp::IofCompleteRequest(irp, 0);
+    }
+    0
+}
+
+fn acl_enforcement_on_thread() -> Result<(), &'static str> {
+    use crate::cm::{ZwCreateKey, ZwDeleteKey, ZwOpenKey};
+    use crate::io::{device, irp, zwfile};
+    use crate::ke::thread;
+    use crate::mm::view::{NtCreateSection, NtOpenSection};
+    use crate::ob::event::{ZwCreateEvent, ZwOpenEvent};
+    use crate::ps::ZwClose;
+    use crate::se::{ObSetSecurityObjectByPointer, ZwSetSecurityObject};
+    use nk_ntabi::io::{
+        DO_DEVICE_INITIALIZING, DRIVER_OBJECT, IO_STATUS_BLOCK, IRP_MJ_CLEANUP, IRP_MJ_CLOSE,
+        IRP_MJ_CREATE, IRP_MJ_MAXIMUM_FUNCTION, UNICODE_STRING,
+    };
+    use nk_ntabi::status::*;
+    use nk_se::token::SECURITY_IMPERSONATION;
+
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    const OBJ_OPENIF: u32 = 0x80;
+    const OBJ_KERNEL_HANDLE: u32 = 0x200;
+    const OBJ_FORCE_ACCESS_CHECK: u32 = 0x400;
+    const EVENT_QUERY_STATE: u32 = 0x0001;
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
+    const SECTION_MAP_WRITE: u32 = 0x0002;
+    const SECTION_MAP_READ: u32 = 0x0004;
+    const SECTION_ALL_ACCESS: u32 = 0x000F_001F;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const KEY_ALL_ACCESS: u32 = 0x000F_003F;
+    const FILE_READ_DATA: u32 = 0x0001;
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const FILE_DEVICE_SECURE_OPEN: u32 = 0x0100;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0004;
+    const SEC_COMMIT: u32 = 0x0800_0000;
+    const PAGE_READWRITE: u32 = 0x04;
+
+    let user_tok = make_non_system_token()?;
+    let cur_thread = thread::current();
+    let impersonate_user = || {
+        // SAFETY: `cur_thread` is current thread; `user_tok` is live & referenced.
+        unsafe {
+            crate::se::impersonate::set(
+                cur_thread,
+                Some(crate::se::impersonate::Impersonation {
+                    token: user_tok,
+                    level: SECURITY_IMPERSONATION,
+                    effective_only: false,
+                    copy_on_open: false,
+                }),
+            );
+        }
+    };
+    let revert_system = || {
+        // SAFETY: `cur_thread` is current thread.
+        unsafe { crate::se::impersonate::set(cur_thread, None) };
+    };
+
+    let verdict = (|| -> Result<(), &'static str> {
+        // 1. OB Event: explicit DACL via OBJECT_ATTRIBUTES.SecurityDescriptor,
+        //    proving generic ACE mapping and OBJ_OPENIF access enforcement.
+        let ev_name_w: Vec<u16> = "\\BaseNamedObjects\\NkSeAclEvent".encode_utf16().collect();
+        let ev_us = UNICODE_STRING {
+            Length: (ev_name_w.len() * 2) as u16,
+            MaximumLength: (ev_name_w.len() * 2) as u16,
+            Buffer: ev_name_w.as_ptr().cast_mut(),
+        };
+        let mut ev_sd = Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(&EVENT_DACL));
+        let ev_create_oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const ev_us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: ev_sd.pointer(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut ev_sys_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st = unsafe {
+            ZwCreateEvent(
+                &raw mut ev_sys_h,
+                EVENT_ALL_ACCESS,
+                &raw const ev_create_oa,
+                0,
+                0,
+            )
+        };
+        if st != STATUS_SUCCESS {
+            return Err("se.acl: failed to create protected event");
+        }
+
+        let ev_open_oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const ev_us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let ev_openif_oa = OBJECT_ATTRIBUTES {
+            Attributes: OBJ_CASE_INSENSITIVE
+                | OBJ_OPENIF
+                | OBJ_KERNEL_HANDLE
+                | OBJ_FORCE_ACCESS_CHECK,
+            ..ev_open_oa
+        };
+
+        impersonate_user();
+        let mut h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_read = unsafe { ZwOpenEvent(&raw mut h, EVENT_QUERY_STATE, &raw const ev_open_oa) };
+        if st_read == STATUS_SUCCESS {
+            ZwClose(h);
+        }
+        let mut h_deny = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_write =
+            unsafe { ZwOpenEvent(&raw mut h_deny, EVENT_MODIFY_STATE, &raw const ev_open_oa) };
+        if st_write == STATUS_SUCCESS {
+            ZwClose(h_deny);
+        }
+        let mut h_openif_deny = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_openif_deny = unsafe {
+            ZwCreateEvent(
+                &raw mut h_openif_deny,
+                EVENT_MODIFY_STATE,
+                &raw const ev_openif_oa,
+                0,
+                0,
+            )
+        };
+        if nt_success(st_openif_deny) {
+            ZwClose(h_openif_deny);
+        }
+        let mut h_openif_ok = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_openif_ok = unsafe {
+            ZwCreateEvent(
+                &raw mut h_openif_ok,
+                EVENT_QUERY_STATE,
+                &raw const ev_openif_oa,
+                0,
+                0,
+            )
+        };
+        if nt_success(st_openif_ok) {
+            ZwClose(h_openif_ok);
+        }
+        revert_system();
+
+        // SYSTEM must still succeed with EVENT_MODIFY_STATE under OBJ_FORCE_ACCESS_CHECK.
+        let mut h_sys_check = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_sys_ev = unsafe {
+            ZwOpenEvent(
+                &raw mut h_sys_check,
+                EVENT_MODIFY_STATE,
+                &raw const ev_open_oa,
+            )
+        };
+        if st_sys_ev == STATUS_SUCCESS {
+            ZwClose(h_sys_check);
+        }
+        ZwClose(ev_sys_h);
+
+        if st_read != STATUS_SUCCESS {
+            return Err("se.acl: non-System user denied allowed EVENT_QUERY_STATE");
+        }
+        if st_write != STATUS_ACCESS_DENIED {
+            return Err("se.acl: non-System user not denied EVENT_MODIFY_STATE on ZwOpenEvent");
+        }
+        if st_openif_deny != STATUS_ACCESS_DENIED {
+            return Err("se.acl: non-System user bypassed event DACL via OBJ_OPENIF");
+        }
+        if st_openif_ok != STATUS_OBJECT_NAME_EXISTS {
+            return Err("se.acl: non-System user failed allowed OBJ_OPENIF event open");
+        }
+        if st_sys_ev != STATUS_SUCCESS {
+            return Err("se.acl: SYSTEM token denied EVENT_MODIFY_STATE");
+        }
+
+        // 2. OB Section: explicit DACL enforced on NtOpenSection and NtCreateSection(OBJ_OPENIF).
+        let sec_name_w: Vec<u16> = "\\BaseNamedObjects\\NkSeAclSection"
+            .encode_utf16()
+            .collect();
+        let sec_us = UNICODE_STRING {
+            Length: (sec_name_w.len() * 2) as u16,
+            MaximumLength: (sec_name_w.len() * 2) as u16,
+            Buffer: sec_name_w.as_ptr().cast_mut(),
+        };
+        let mut sec_sd = Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(&SECTION_DACL));
+        let sec_create_oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const sec_us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: sec_sd.pointer(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let max_sz: i64 = 0x1000;
+        let mut sec_sys_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st = unsafe {
+            NtCreateSection(
+                &raw mut sec_sys_h,
+                SECTION_ALL_ACCESS,
+                &raw const sec_create_oa,
+                &raw const max_sz,
+                PAGE_READWRITE,
+                SEC_COMMIT,
+                core::ptr::null_mut(),
+            )
+        };
+        if st != STATUS_SUCCESS {
+            return Err("se.acl: failed to create protected section");
+        }
+        let sec_open_oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const sec_us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let sec_openif_oa = OBJECT_ATTRIBUTES {
+            Attributes: OBJ_CASE_INSENSITIVE
+                | OBJ_OPENIF
+                | OBJ_KERNEL_HANDLE
+                | OBJ_FORCE_ACCESS_CHECK,
+            ..sec_open_oa
+        };
+
+        impersonate_user();
+        let mut sec_r_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_sec_r =
+            unsafe { NtOpenSection(&raw mut sec_r_h, SECTION_MAP_READ, &raw const sec_open_oa) };
+        if st_sec_r == STATUS_SUCCESS {
+            ZwClose(sec_r_h);
+        }
+        let mut sec_w_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_sec_w =
+            unsafe { NtOpenSection(&raw mut sec_w_h, SECTION_MAP_WRITE, &raw const sec_open_oa) };
+        if st_sec_w == STATUS_SUCCESS {
+            ZwClose(sec_w_h);
+        }
+        let mut sec_oi_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_sec_oi = unsafe {
+            NtCreateSection(
+                &raw mut sec_oi_h,
+                SECTION_MAP_WRITE,
+                &raw const sec_openif_oa,
+                &raw const max_sz,
+                PAGE_READWRITE,
+                SEC_COMMIT,
+                core::ptr::null_mut(),
+            )
+        };
+        if nt_success(st_sec_oi) {
+            ZwClose(sec_oi_h);
+        }
+        revert_system();
+
+        let mut sec_sys_check = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_sys_sec = unsafe {
+            NtOpenSection(
+                &raw mut sec_sys_check,
+                SECTION_MAP_WRITE,
+                &raw const sec_open_oa,
+            )
+        };
+        if st_sys_sec == STATUS_SUCCESS {
+            ZwClose(sec_sys_check);
+        }
+        ZwClose(sec_sys_h);
+
+        if st_sec_r != STATUS_SUCCESS {
+            return Err("se.acl: non-System user denied allowed SECTION_MAP_READ");
+        }
+        if st_sec_w != STATUS_ACCESS_DENIED {
+            return Err("se.acl: non-System user not denied SECTION_MAP_WRITE");
+        }
+        if st_sec_oi != STATUS_ACCESS_DENIED {
+            return Err("se.acl: non-System user bypassed section DACL via OBJ_OPENIF");
+        }
+        if st_sys_sec != STATUS_SUCCESS {
+            return Err("se.acl: SYSTEM token denied SECTION_MAP_WRITE");
+        }
+
+        // 3. CM Registry Key: persisted DACL enforced on ZwOpenKey, ZwCreateKey
+        //    (existing), and updated via ZwSetSecurityObject across fresh opens.
+        let key_name_w: Vec<u16> = "\\Registry\\Machine\\Software\\NkSeAclKey"
+            .encode_utf16()
+            .collect();
+        let key_us = UNICODE_STRING {
+            Length: (key_name_w.len() * 2) as u16,
+            MaximumLength: (key_name_w.len() * 2) as u16,
+            Buffer: key_name_w.as_ptr().cast_mut(),
+        };
+        let mut key_sd = Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(&KEY_DACL));
+        let key_create_oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const key_us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: key_sd.pointer(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut key_sys_h = core::ptr::null_mut();
+        let mut disp = 0u32;
+        // SAFETY: valid kernel pointers.
+        let st = unsafe {
+            ZwCreateKey(
+                &raw mut key_sys_h,
+                KEY_ALL_ACCESS,
+                &raw const key_create_oa,
+                0,
+                core::ptr::null(),
+                0,
+                &raw mut disp,
+            )
+        };
+        if st != STATUS_SUCCESS {
+            return Err("se.acl: failed to create protected registry key");
+        }
+        let key_open_oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const key_us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_FORCE_ACCESS_CHECK,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+
+        impersonate_user();
+        let mut kr_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_key_r = unsafe { ZwOpenKey(&raw mut kr_h, KEY_QUERY_VALUE, &raw const key_open_oa) };
+        if st_key_r == STATUS_SUCCESS {
+            ZwClose(kr_h);
+        }
+        let mut kw_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_key_w = unsafe { ZwOpenKey(&raw mut kw_h, KEY_SET_VALUE, &raw const key_open_oa) };
+        if st_key_w == STATUS_SUCCESS {
+            ZwClose(kw_h);
+        }
+        let mut kc_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_key_create_existing = unsafe {
+            ZwCreateKey(
+                &raw mut kc_h,
+                KEY_SET_VALUE,
+                &raw const key_open_oa,
+                0,
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_key_create_existing == STATUS_SUCCESS {
+            ZwClose(kc_h);
+        }
+        revert_system();
+
+        // Tighten the key DACL via ZwSetSecurityObject to SYSTEM-only and verify
+        // the updated DACL persists across a brand-new ZwOpenKey handle.
+        let mut tight_sd =
+            Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(&SYSTEM_ONLY_DACL));
+        // SAFETY: valid handle and absolute SD.
+        let st_set_sd = unsafe {
+            ZwSetSecurityObject(key_sys_h, DACL_SECURITY_INFORMATION, tight_sd.pointer())
+        };
+        impersonate_user();
+        let mut kr2_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_key_r_after =
+            unsafe { ZwOpenKey(&raw mut kr2_h, KEY_QUERY_VALUE, &raw const key_open_oa) };
+        if st_key_r_after == STATUS_SUCCESS {
+            ZwClose(kr2_h);
+        }
+        revert_system();
+
+        let mut key_sys_check = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_sys_key = unsafe {
+            ZwOpenKey(
+                &raw mut key_sys_check,
+                KEY_SET_VALUE,
+                &raw const key_open_oa,
+            )
+        };
+        if st_sys_key == STATUS_SUCCESS {
+            ZwClose(key_sys_check);
+        }
+        let _ = ZwDeleteKey(key_sys_h);
+        ZwClose(key_sys_h);
+
+        if st_key_r != STATUS_SUCCESS {
+            return Err("se.acl: non-System user denied allowed KEY_QUERY_VALUE");
+        }
+        if st_key_w != STATUS_ACCESS_DENIED {
+            return Err("se.acl: non-System user not denied KEY_SET_VALUE on ZwOpenKey");
+        }
+        if st_key_create_existing != STATUS_ACCESS_DENIED {
+            return Err("se.acl: non-System user bypassed key DACL via ZwCreateKey");
+        }
+        if st_set_sd != STATUS_SUCCESS || st_key_r_after != STATUS_ACCESS_DENIED {
+            return Err("se.acl: ZwSetSecurityObject on key did not persist across reopen");
+        }
+        if st_sys_key != STATUS_SUCCESS {
+            return Err("se.acl: SYSTEM token denied KEY_SET_VALUE");
+        }
+
+        // 4. IO FILE_DEVICE_SECURE_OPEN device: enforce DACL on both direct and
+        //    sub-path opens for non-System user tokens.
+        let drv = pool::alloc_zeroed(size_of::<DRIVER_OBJECT>(), TAG).cast::<DRIVER_OBJECT>();
+        if drv.is_null() {
+            return Err("se.acl: failed to allocate test driver object");
+        }
+        let dev_name_w: Vec<u16> = "\\Device\\NkSeAclDev".encode_utf16().collect();
+        let dev_us = UNICODE_STRING {
+            Length: (dev_name_w.len() * 2) as u16,
+            MaximumLength: (dev_name_w.len() * 2) as u16,
+            Buffer: dev_name_w.as_ptr().cast_mut(),
+        };
+        let mut dev_obj = core::ptr::null_mut();
+        // SAFETY: fresh driver object and valid local UNICODE_STRING.
+        let dev_res = unsafe {
+            (*drv).MajorFunction = [Some(irp::invalid_device_request); IRP_MJ_MAXIMUM_FUNCTION + 1];
+            (*drv).MajorFunction[usize::from(IRP_MJ_CREATE)] = Some(acl_dev_ok);
+            (*drv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(acl_dev_ok);
+            (*drv).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(acl_dev_ok);
+            let st_dev = device::IoCreateDevice(
+                drv,
+                0,
+                &raw const dev_us,
+                0x22,
+                FILE_DEVICE_SECURE_OPEN,
+                0,
+                &raw mut dev_obj,
+            );
+            if st_dev != STATUS_SUCCESS {
+                Err("se.acl: IoCreateDevice failed")
+            } else {
+                (*dev_obj).Flags &= !DO_DEVICE_INITIALIZING;
+                let mut dev_sd =
+                    Absolute::new(Some(&SYSTEM), Some(&SYSTEM), Dacl::List(&DEVICE_DACL));
+                let st_sd = ObSetSecurityObjectByPointer(
+                    dev_obj.cast(),
+                    DACL_SECURITY_INFORMATION,
+                    dev_sd.pointer(),
+                );
+                if st_sd != STATUS_SUCCESS {
+                    device::IoDeleteDevice(dev_obj);
+                    Err("se.acl: ObSetSecurityObjectByPointer on device failed")
+                } else {
+                    let sub_w: Vec<u16> = "\\Device\\NkSeAclDev\\sub".encode_utf16().collect();
+                    let sub_us = UNICODE_STRING {
+                        Length: (sub_w.len() * 2) as u16,
+                        MaximumLength: (sub_w.len() * 2) as u16,
+                        Buffer: sub_w.as_ptr().cast_mut(),
+                    };
+                    let dev_oa = OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: &raw const sub_us,
+                        Attributes: OBJ_CASE_INSENSITIVE
+                            | OBJ_KERNEL_HANDLE
+                            | OBJ_FORCE_ACCESS_CHECK,
+                        SecurityDescriptor: core::ptr::null_mut(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    };
+                    let mut iosb = IO_STATUS_BLOCK {
+                        Status: 0,
+                        Information: 0,
+                    };
+                    impersonate_user();
+                    let mut fh_r = core::ptr::null_mut();
+                    let st_dr = zwfile::ZwCreateFile(
+                        &raw mut fh_r,
+                        FILE_READ_DATA,
+                        &raw const dev_oa,
+                        &raw mut iosb,
+                        core::ptr::null(),
+                        0,
+                        7,
+                        1,
+                        0,
+                        core::ptr::null_mut(),
+                        0,
+                    );
+                    if st_dr == STATUS_SUCCESS {
+                        ZwClose(fh_r);
+                    }
+                    let mut fh_w = core::ptr::null_mut();
+                    let st_dw = zwfile::ZwCreateFile(
+                        &raw mut fh_w,
+                        FILE_WRITE_DATA,
+                        &raw const dev_oa,
+                        &raw mut iosb,
+                        core::ptr::null(),
+                        0,
+                        7,
+                        1,
+                        0,
+                        core::ptr::null_mut(),
+                        0,
+                    );
+                    if st_dw == STATUS_SUCCESS {
+                        ZwClose(fh_w);
+                    }
+                    revert_system();
+
+                    let mut fh_sys = core::ptr::null_mut();
+                    let st_dsys = zwfile::ZwCreateFile(
+                        &raw mut fh_sys,
+                        FILE_WRITE_DATA,
+                        &raw const dev_oa,
+                        &raw mut iosb,
+                        core::ptr::null(),
+                        0,
+                        7,
+                        1,
+                        0,
+                        core::ptr::null_mut(),
+                        0,
+                    );
+                    if st_dsys == STATUS_SUCCESS {
+                        ZwClose(fh_sys);
+                    }
+                    device::IoDeleteDevice(dev_obj);
+
+                    if st_dr != STATUS_SUCCESS {
+                        Err(
+                            "se.acl: non-System user denied allowed FILE_READ_DATA on secure device",
+                        )
+                    } else if st_dw != STATUS_ACCESS_DENIED {
+                        Err("se.acl: non-System user not denied FILE_WRITE_DATA on secure device")
+                    } else if st_dsys != STATUS_SUCCESS {
+                        Err("se.acl: SYSTEM token denied FILE_WRITE_DATA on secure device")
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        };
+        let _ = pool::free(drv.cast());
+        dev_res
+    })();
+
+    revert_system();
+    // SAFETY: releasing the reference returned by `token::create`.
+    unsafe { object::dereference(user_tok) };
+    verdict
+}
+
+fn acl_enforcement() -> Result<(), &'static str> {
+    on_a_thread(acl_enforcement_on_thread)
+}
+
+pub static ACL_GROUP: Group = Group {
+    names: &["se.acl"],
+    run: |r, _| {
+        r.check("se.acl", acl_enforcement);
+    },
+    manual: true,
+};
+
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub static GROUPS: &[&Group] = &[&GROUP, &ACL_GROUP];

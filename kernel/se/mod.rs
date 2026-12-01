@@ -1586,7 +1586,7 @@ pub unsafe extern "C" fn NtQuerySecurityObject(
 /// # Safety
 /// For `KernelMode`, `descriptor` must point to a valid security descriptor.
 /// For `UserMode`, every pointer is probed and copied fault-safely.
-unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<Copies, NTSTATUS> {
+pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<Copies, NTSTATUS> {
     use crate::svc::capture;
     if descriptor.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
@@ -1617,7 +1617,7 @@ unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<Copies, NTST
             return Err(STATUS_UNKNOWN_REVISION);
         }
         let control = u16::from_le_bytes([rel_hdr[2], rel_hdr[3]]);
-        let part_ptrs: [*const u8; 4] = if (control & SE_SELF_RELATIVE) != 0 {
+        let mut part_ptrs: [*const u8; 4] = if (control & SE_SELF_RELATIVE) != 0 {
             let base = descriptor.addr();
             let mut ptrs = [core::ptr::null(); 4];
             for (i, slot) in ptrs.iter_mut().enumerate() {
@@ -1641,6 +1641,12 @@ unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<Copies, NTST
             }
             ptrs
         };
+        if control & nk_se::SE_SACL_PRESENT == 0 {
+            part_ptrs[2] = core::ptr::null();
+        }
+        if control & nk_se::SE_DACL_PRESENT == 0 {
+            part_ptrs[3] = core::ptr::null();
+        }
         let mut parts = [const { None }; 4];
         for (i, &ptr) in part_ptrs.iter().enumerate() {
             if ptr.is_null() {
@@ -1773,12 +1779,64 @@ unsafe fn set_object_security(body: *mut u8, new: &Copies, information: u32) -> 
         let len = RtlLengthSecurityDescriptor(block.cast()) as usize;
         let bytes = core::slice::from_raw_parts(block, len);
         let ok = crate::ob::security::set(body, bytes);
+        if ok
+            && core::ptr::eq(
+                crate::ob::object::type_of(body),
+                &raw const crate::ob::object::KEY_TYPE,
+            )
+        {
+            crate::cm::set_key_security(body, bytes);
+        }
         let _ = crate::mm::pool::free(block);
         if ok {
             STATUS_SUCCESS
         } else {
             STATUS_INSUFFICIENT_RESOURCES
         }
+    }
+}
+
+/// Capture an optional `OBJECT_ATTRIBUTES.SecurityDescriptor` for a newly
+/// created object, run `SeAssignSecurity` rules (defaulting owner/group from
+/// the creator's effective token and mapping generic ACE masks against
+/// `mapping`), and return the resulting self-relative descriptor bytes.
+///
+/// Returns `Ok(None)` when `explicit` is null.
+///
+/// # Safety
+/// `explicit` must satisfy `mode` (`KernelMode` valid pointer or `UserMode`
+/// probed pointer); `mapping` must point to a valid `GENERIC_MAPPING`.
+pub unsafe fn assign_created_sd(
+    explicit: *const c_void,
+    is_directory: bool,
+    mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
+    mode: i8,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    if explicit.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: per the contract; fault-protected for `UserMode`.
+    let captured = unsafe { capture_sd(explicit, mode) }?;
+    let mut subject = core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
+    // SAFETY: local subject context and valid `mapping` pointer.
+    let assigned = unsafe {
+        token::SeCaptureSubjectContext(subject.as_mut_ptr());
+        let res = nk_se::assign::assign_security(&nk_se::assign::Creation {
+            parent: None,
+            explicit: Some(&captured.parts()),
+            token: token::effective(subject.as_ptr()),
+            is_directory,
+            mapping: access::mapping_of(mapping),
+            kernel_mode: mode == nk_ntabi::io::KERNEL_MODE,
+        });
+        token::SeReleaseSubjectContext(subject.as_mut_ptr());
+        res
+    };
+    match assigned {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(nk_se::assign::AssignError::InvalidOwner) => Err(STATUS_INVALID_OWNER),
+        Err(nk_se::assign::AssignError::PrivilegeNotHeld) => Err(STATUS_PRIVILEGE_NOT_HELD),
+        Err(nk_se::assign::AssignError::InvalidAcl) => Err(STATUS_INVALID_ACL),
     }
 }
 

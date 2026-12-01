@@ -2011,3 +2011,25 @@ paths = [
 ]
 cmdline = "test=mup.load"
 registry = ["mup"]
+
+# Non-System user-token DACL enforcement across OB (event, section, OBJ_OPENIF),
+# CM (persisted registry key SD + NtSetSecurityObject), and IO (FILE_DEVICE_SECURE_OPEN).
+
+[x86_64-se-acl]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/se/",
+    "kernel/ob/",
+    "kernel/cm/",
+    "kernel/mm/view.rs",
+    "kernel/io/file.rs",
+    "kernel/svc/capture.rs",
+    "kernel/selftest/setoken.rs",
+]
+cmdline = "test=se.acl"
+
+[aarch64-se-acl]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=se.acl"

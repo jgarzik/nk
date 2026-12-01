@@ -1941,9 +1941,22 @@ pub unsafe extern "C" fn NtCreateSection(
         || (allocation_attributes & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
     let is_partition_owner = (allocation_attributes & SEC_PARTITION_OWNER_HANDLE) != 0;
 
-    let (root, name, attrs) = match oa {
-        Some(oa) => (oa.root, oa.name.unwrap_or_default(), oa.attributes),
-        None => (core::ptr::null_mut(), Vec::new(), 0),
+    const OBJ_FORCE_ACCESS_CHECK: u32 = 0x400;
+    let (root, name, attrs, sd_ptr) = match oa {
+        Some(oa) => (
+            oa.root,
+            oa.name.unwrap_or_default(),
+            oa.attributes,
+            oa.security_descriptor,
+        ),
+        None => (core::ptr::null_mut(), Vec::new(), 0, core::ptr::null_mut()),
+    };
+    // SAFETY: per the contract; fault-protected for `UserMode`.
+    let assigned_sd = match unsafe {
+        crate::se::assign_created_sd(sd_ptr, false, object::SECTION_TYPE.generic_mapping(), mode)
+    } {
+        Ok(sd) => sd,
+        Err(st) => return st,
     };
 
     // Resolve optional namespace root directory before allocating the section.
@@ -2045,12 +2058,29 @@ pub unsafe extern "C" fn NtCreateSection(
 
     let granted_access = if existed {
         // SAFETY: `final_ob` holds a live reference to the existing section.
-        match unsafe { ob::check_access(final_ob.body(), desired_access, mode, false) } {
+        match unsafe {
+            ob::check_access(
+                final_ob.body(),
+                desired_access,
+                mode,
+                attrs & OBJ_FORCE_ACCESS_CHECK != 0,
+            )
+        } {
             Ok(g) => g,
             Err(st) => return st,
         }
     } else {
-        desired_access
+        if let Some(ref bytes) = assigned_sd {
+            // SAFETY: `final_ob` is a newly created section object.
+            if !unsafe { ob::security::set(final_ob.body(), bytes) } {
+                if !name.is_empty() {
+                    // SAFETY: remove temporary namespace entry on failure.
+                    unsafe { ob::make_temporary(final_ob.body()) };
+                }
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        object::SECTION_TYPE.resolve_access(desired_access)
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, attrs);
     // SAFETY: `final_ob` keeps the section alive while opening the handle.

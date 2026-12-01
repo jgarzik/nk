@@ -32,6 +32,7 @@ pub use table::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
 use crate::ex::pushlock::PushLock;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -45,6 +46,32 @@ use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
 
 static HIVE: PushLock<Hive> = PushLock::new(Hive::new());
+/// Per-key self-relative security descriptors keyed by `KeyId::index()`.
+/// Because each `NtOpenKey`/`NtCreateKey` allocates a fresh `KEY_TYPE` handle
+/// wrapper, persisting explicit descriptors here ensures `ob::check_access`
+/// and `NtQuerySecurityObject` observe them across fresh opens.
+static KEY_SECURITY: PushLock<BTreeMap<usize, Vec<u8>>> = PushLock::new(BTreeMap::new());
+
+/// Persist a self-relative security descriptor for the registry key
+/// referenced by `body`.
+///
+/// # Safety
+/// `body` must point to a live `KEY_TYPE` object.
+pub(crate) unsafe fn set_key_security(body: *mut u8, bytes: &[u8]) {
+    // SAFETY: per the contract, `body` stores the key's `KeyId` index.
+    let idx = unsafe { body.cast::<usize>().read() };
+    KEY_SECURITY.lock().insert(idx, bytes.to_vec());
+}
+
+/// Remove any persisted security descriptor for `key` and release the empty
+/// tree root node when no descriptors remain.
+fn remove_key_security(idx: usize) {
+    let mut map = KEY_SECURITY.lock();
+    map.remove(&idx);
+    if map.is_empty() {
+        *map = BTreeMap::new();
+    }
+}
 
 /// `REG_CREATED_NEW_KEY`, `REG_OPENED_EXISTING_KEY`.
 const CREATED: u32 = 1;
@@ -537,6 +564,17 @@ pub unsafe extern "C" fn parse_key(
     // handed to the caller via `object`.
     unsafe {
         body.cast::<usize>().write(key.index());
+    }
+    if !ctx.is_new {
+        let persisted = KEY_SECURITY.read().get(&key.index()).cloned();
+        if let Some(sd) = persisted {
+            // SAFETY: `body` is a live `KEY_TYPE` object; attach its persisted
+            // security descriptor before `ob::open_by_name` runs `check_access`.
+            let _ = unsafe { crate::ob::security::set(body, &sd) };
+        }
+    }
+    // SAFETY: per the contract, `object` is writable.
+    unsafe {
         object.write_unaligned(body.cast());
     }
     STATUS_SUCCESS
@@ -751,6 +789,9 @@ pub fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
         .ok()
         .map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
     drop(hive);
+    if deleted.is_ok() {
+        remove_key_security(key.index());
+    }
     if let Some(met) = met {
         met.tell();
     }
@@ -804,6 +845,7 @@ pub extern "C" fn NtDeleteKey(key_handle: *mut c_void) -> NTSTATUS {
         .map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
     drop(hive);
     if let Ok(parent) = deleted {
+        remove_key_security(key.index());
         hive::mark_dirty(parent);
     }
     if let Some(met) = met {
@@ -1035,6 +1077,18 @@ pub unsafe extern "C" fn NtCreateKey(
         Err(status) => return status,
     };
     let path = oa.name.unwrap_or_default();
+    // SAFETY: per the contract; fault-protected for `UserMode`.
+    let assigned_sd = match unsafe {
+        crate::se::assign_created_sd(
+            oa.security_descriptor,
+            true,
+            object::KEY_TYPE.generic_mapping(),
+            mode,
+        )
+    } {
+        Ok(sd) => sd,
+        Err(status) => return status,
+    };
     let mut ctx = KeyParseContext {
         create: true,
         class: &class,
@@ -1060,6 +1114,15 @@ pub unsafe extern "C" fn NtCreateKey(
     };
     let new = ctx.is_new;
     match found.and_then(|(body, granted)| {
+        if new && let Some(ref sd) = assigned_sd {
+            // SAFETY: `body` is a newly created `KEY_TYPE` object.
+            unsafe {
+                if !crate::ob::security::set(body.body(), sd) {
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
+                }
+                set_key_security(body.body(), sd);
+            }
+        }
         // SAFETY: `body` is a live referenced `KEY_TYPE` object.
         unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }
     }) {

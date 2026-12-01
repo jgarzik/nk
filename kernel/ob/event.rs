@@ -22,11 +22,12 @@ use nk_ob::handles::Attributes;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 /// `OBJ_INHERIT`.
 const OBJ_INHERIT: u32 = 0x2;
-/// `OBJ_PERMANENT`, `OBJ_EXCLUSIVE`, `OBJ_OPENIF`, `OBJ_OPENLINK`.
+/// `OBJ_PERMANENT`, `OBJ_EXCLUSIVE`, `OBJ_OPENIF`, `OBJ_OPENLINK`, `OBJ_FORCE_ACCESS_CHECK`.
 const OBJ_PERMANENT: u32 = 0x10;
 const OBJ_EXCLUSIVE: u32 = 0x20;
 const OBJ_OPENIF: u32 = 0x80;
 const OBJ_OPENLINK: u32 = 0x100;
+const OBJ_FORCE_ACCESS_CHECK: u32 = 0x400;
 
 /// [`ZwCreateEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwcreateevent):
 /// a new event (`event_type` 0 for a notification event, 1 for a
@@ -65,14 +66,31 @@ pub unsafe extern "C" fn NtCreateEvent(
             Ok(oa) => oa,
             Err(status) => return status,
         };
-    let (root, name, attributes) = match oa {
+    let (root, name, attributes, sd_ptr) = match oa {
         Some(oa) => {
             if oa.attributes & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes)
+            (
+                oa.root,
+                oa.name.unwrap_or_default(),
+                oa.attributes,
+                oa.security_descriptor,
+            )
         }
-        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
+        None => (
+            core::ptr::null_mut(),
+            alloc::vec::Vec::new(),
+            0,
+            core::ptr::null_mut(),
+        ),
+    };
+    // SAFETY: per the contract; fault-protected for `UserMode`.
+    let assigned_sd = match unsafe {
+        crate::se::assign_created_sd(sd_ptr, false, object::EVENT_TYPE.generic_mapping(), mode)
+    } {
+        Ok(sd) => sd,
+        Err(status) => return status,
     };
     let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
         Ok(start) => start,
@@ -91,29 +109,56 @@ pub unsafe extern "C" fn NtCreateEvent(
         Ok(made) => made,
         Err(status) => return status,
     };
-    if existed {
-        // SAFETY: `body` is a live referenced event.
-        if let Err(st) = unsafe { object::check_exclusive(body, mode) } {
-            // SAFETY: releasing the reference from `create_event`.
-            unsafe { object::dereference(body) };
-            return st;
-        }
-    } else if attributes & OBJ_EXCLUSIVE != 0 {
-        // SAFETY: `body` is a newly created referenced event.
-        unsafe {
-            object::set_exclusive(
+    let granted = if existed {
+        // SAFETY: `body` is a live referenced event; `check_access` enforces
+        // both `OBJ_EXCLUSIVE` and the object's DACL.
+        match unsafe {
+            super::check_access(
                 body,
-                crate::ps::process::PsGetCurrentProcessId().addr() as u64,
+                desired_access,
+                mode,
+                attributes & OBJ_FORCE_ACCESS_CHECK != 0,
             )
-        };
-    }
+        } {
+            Ok(g) => g,
+            Err(st) => {
+                // SAFETY: releasing the reference from `create_event`.
+                unsafe { object::dereference(body) };
+                return st;
+            }
+        }
+    } else {
+        if let Some(ref bytes) = assigned_sd {
+            // SAFETY: `body` is a newly created referenced event.
+            if !unsafe { super::security::set(body, bytes) } {
+                // SAFETY: undo namespace entry and release reference.
+                unsafe {
+                    if !name.is_empty() {
+                        super::make_temporary(body);
+                    }
+                    object::dereference(body);
+                }
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        if attributes & OBJ_EXCLUSIVE != 0 {
+            // SAFETY: `body` is a newly created referenced event.
+            unsafe {
+                object::set_exclusive(
+                    body,
+                    crate::ps::process::PsGetCurrentProcessId().addr() as u64,
+                )
+            };
+        }
+        object::EVENT_TYPE.resolve_access(desired_access)
+    };
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
     // SAFETY: the reference `create_event` returned is given up once
     // the handle, if there is one, holds the event.
     unsafe {
         let opened = handle::open_with(
             body,
-            desired_access,
+            granted,
             Attributes {
                 inherit: attributes & OBJ_INHERIT != 0,
                 protect_from_close: false,
@@ -491,14 +536,31 @@ pub unsafe extern "C" fn NtCreateMutant(
             Ok(oa) => oa,
             Err(st) => return st,
         };
-    let (root, name, attributes) = match oa {
+    let (root, name, attributes, sd_ptr) = match oa {
         Some(oa) => {
             if oa.attributes & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes)
+            (
+                oa.root,
+                oa.name.unwrap_or_default(),
+                oa.attributes,
+                oa.security_descriptor,
+            )
         }
-        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
+        None => (
+            core::ptr::null_mut(),
+            alloc::vec::Vec::new(),
+            0,
+            core::ptr::null_mut(),
+        ),
+    };
+    // SAFETY: per the contract; fault-protected for `UserMode`.
+    let assigned_sd = match unsafe {
+        crate::se::assign_created_sd(sd_ptr, false, object::MUTANT_TYPE.generic_mapping(), mode)
+    } {
+        Ok(sd) => sd,
+        Err(st) => return st,
     };
     let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
         Ok(s) => s,
@@ -556,29 +618,55 @@ pub unsafe extern "C" fn NtCreateMutant(
             }
         }
     };
-    if existed {
+    let granted = if existed {
         // SAFETY: `final_body` is a live referenced mutant.
-        if let Err(st) = unsafe { object::check_exclusive(final_body, mode) } {
-            // SAFETY: releasing our reference.
-            unsafe { object::dereference(final_body) };
-            return st;
-        }
-    } else if attributes & OBJ_EXCLUSIVE != 0 {
-        // SAFETY: `final_body` is a newly created referenced mutant.
-        unsafe {
-            object::set_exclusive(
+        match unsafe {
+            super::check_access(
                 final_body,
-                crate::ps::process::PsGetCurrentProcessId().addr() as u64,
+                desired_access,
+                mode,
+                attributes & OBJ_FORCE_ACCESS_CHECK != 0,
             )
-        };
-    }
+        } {
+            Ok(g) => g,
+            Err(st) => {
+                // SAFETY: releasing our reference.
+                unsafe { object::dereference(final_body) };
+                return st;
+            }
+        }
+    } else {
+        if let Some(ref bytes) = assigned_sd {
+            // SAFETY: `final_body` is a newly created referenced mutant.
+            if !unsafe { super::security::set(final_body, bytes) } {
+                // SAFETY: undo namespace entry and release our reference on failure.
+                unsafe {
+                    if !name.is_empty() {
+                        super::make_temporary(final_body);
+                    }
+                    object::dereference(final_body);
+                }
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        if attributes & OBJ_EXCLUSIVE != 0 {
+            // SAFETY: `final_body` is a newly created referenced mutant.
+            unsafe {
+                object::set_exclusive(
+                    final_body,
+                    crate::ps::process::PsGetCurrentProcessId().addr() as u64,
+                )
+            };
+        }
+        object::MUTANT_TYPE.resolve_access(desired_access)
+    };
     drop(start);
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
     // SAFETY: `final_body` carries one caller reference.
     unsafe {
         let opened = handle::open_with(
             final_body,
-            desired_access,
+            granted,
             Attributes {
                 inherit: attributes & OBJ_INHERIT != 0,
                 protect_from_close: false,
@@ -720,14 +808,36 @@ pub unsafe extern "C" fn NtCreateSemaphore(
             Ok(oa) => oa,
             Err(st) => return st,
         };
-    let (root, name, attributes) = match oa {
+    let (root, name, attributes, sd_ptr) = match oa {
         Some(oa) => {
             if oa.attributes & OBJ_OPENLINK != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
-            (oa.root, oa.name.unwrap_or_default(), oa.attributes)
+            (
+                oa.root,
+                oa.name.unwrap_or_default(),
+                oa.attributes,
+                oa.security_descriptor,
+            )
         }
-        None => (core::ptr::null_mut(), alloc::vec::Vec::new(), 0),
+        None => (
+            core::ptr::null_mut(),
+            alloc::vec::Vec::new(),
+            0,
+            core::ptr::null_mut(),
+        ),
+    };
+    // SAFETY: per the contract; fault-protected for `UserMode`.
+    let assigned_sd = match unsafe {
+        crate::se::assign_created_sd(
+            sd_ptr,
+            false,
+            object::SEMAPHORE_TYPE.generic_mapping(),
+            mode,
+        )
+    } {
+        Ok(sd) => sd,
+        Err(st) => return st,
     };
     let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
         Ok(s) => s,
@@ -779,29 +889,55 @@ pub unsafe extern "C" fn NtCreateSemaphore(
             }
         }
     };
-    if existed {
+    let granted = if existed {
         // SAFETY: `final_body` is a live referenced semaphore.
-        if let Err(st) = unsafe { object::check_exclusive(final_body, mode) } {
-            // SAFETY: releasing our reference.
-            unsafe { object::dereference(final_body) };
-            return st;
-        }
-    } else if attributes & OBJ_EXCLUSIVE != 0 {
-        // SAFETY: `final_body` is a newly created referenced semaphore.
-        unsafe {
-            object::set_exclusive(
+        match unsafe {
+            super::check_access(
                 final_body,
-                crate::ps::process::PsGetCurrentProcessId().addr() as u64,
+                desired_access,
+                mode,
+                attributes & OBJ_FORCE_ACCESS_CHECK != 0,
             )
-        };
-    }
+        } {
+            Ok(g) => g,
+            Err(st) => {
+                // SAFETY: releasing our reference.
+                unsafe { object::dereference(final_body) };
+                return st;
+            }
+        }
+    } else {
+        if let Some(ref bytes) = assigned_sd {
+            // SAFETY: `final_body` is a newly created referenced semaphore.
+            if !unsafe { super::security::set(final_body, bytes) } {
+                // SAFETY: undo namespace entry and release our reference on failure.
+                unsafe {
+                    if !name.is_empty() {
+                        super::make_temporary(final_body);
+                    }
+                    object::dereference(final_body);
+                }
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        if attributes & OBJ_EXCLUSIVE != 0 {
+            // SAFETY: `final_body` is a newly created referenced semaphore.
+            unsafe {
+                object::set_exclusive(
+                    final_body,
+                    crate::ps::process::PsGetCurrentProcessId().addr() as u64,
+                )
+            };
+        }
+        object::SEMAPHORE_TYPE.resolve_access(desired_access)
+    };
     drop(start);
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
     // SAFETY: `final_body` carries one caller reference.
     unsafe {
         let opened = handle::open_with(
             final_body,
-            desired_access,
+            granted,
             Attributes {
                 inherit: attributes & OBJ_INHERIT != 0,
                 protect_from_close: false,
