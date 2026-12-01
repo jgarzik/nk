@@ -74,7 +74,7 @@ def fetch(fx):
         dest.unlink()
     if "--check" in sys.argv:
         return "missing"
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp = dest.with_suffix(f"{dest.suffix}.{os.getpid()}.part")
     attempt, wait = 0, 0
     while True:
         if attempt:

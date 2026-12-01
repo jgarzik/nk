@@ -7,7 +7,7 @@ CARGO ?= cargo
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 DIST := target/dist
 
-.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test clippy clippy-arm fmt fmt-check fixtures fixtures-arm ledger ledger-check unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
+.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test test-arm clippy clippy-arm fmt fmt-check fixtures fixtures-arm ledger ledger-check unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
 
 help:
 	@echo "NK make targets:"
@@ -68,7 +68,7 @@ build-os-arm:
 check: build fixtures
 	@tools/boot_test.py x86_64
 
-check-arm: build-arm fixtures
+check-arm: build-arm fixtures-arm
 	@tools/boot_test.py aarch64
 
 # The boots of the three gates, each a selection of the gate tier
@@ -84,7 +84,7 @@ boot-fast: build build-os fixtures
 boot-gate: build build-os fixtures
 	@tools/boot_test.py --gate batch
 
-boot-arm: build-arm build-os-arm fixtures
+boot-arm: build-arm build-os-arm fixtures-arm
 	@tools/boot_test.py --gate arm
 
 boot-full: build build-arm build-os build-os-arm fixtures
@@ -93,7 +93,7 @@ boot-full: build build-arm build-os build-os-arm fixtures
 run: build fixtures
 	@tools/boot_test.py x86_64 --run
 
-run-arm: build-arm fixtures
+run-arm: build-arm fixtures-arm
 	@tools/boot_test.py aarch64 --run
 
 # The layout test compares against the WDK tables among the fixtures.
@@ -111,6 +111,10 @@ dist: build build-arm
 	@cd $(DIST) && sha256sum *.img.gz > SHA256SUMS && cat SHA256SUMS
 
 test: fixtures
+	$(CARGO) test
+	python3 -m unittest discover -s tools -p 'test_*.py'
+
+test-arm: fixtures-arm
 	$(CARGO) test
 	python3 -m unittest discover -s tools -p 'test_*.py'
 
