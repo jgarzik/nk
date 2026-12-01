@@ -40,7 +40,7 @@ use crate::mm::pool;
 use crate::mm::section::SectionRef;
 use core::cell::{Cell, UnsafeCell};
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use nk_cc::mbcb::Mbcb;
 use nk_cc::vacbidx::VacbIndex;
 use nk_ntabi::cc::CACHE_UNINITIALIZE_EVENT;
@@ -105,13 +105,13 @@ pub struct Scm {
     /// creation or deletion in progress. The map is not deleted while
     /// one is held.
     pub refs: Cell<u32>,
-    /// Written under [`MASTER`]; atomic so pin/read-ahead paths can read
-    /// flags without holding [`MASTER`].
+    /// Written under [`MASTER`]; atomic so pin/read-ahead/copy paths can read
+    /// flags and sizes without holding [`MASTER`].
     pub flags: AtomicU32,
-    pub file_size: Cell<i64>,
-    pub valid_data_length: Cell<i64>,
-    pub valid_data_goal: Cell<i64>,
-    pub section_size: Cell<u64>,
+    pub file_size: AtomicI64,
+    pub valid_data_length: AtomicI64,
+    pub valid_data_goal: AtomicI64,
+    pub section_size: AtomicU64,
     next: Cell<*mut Scm>,
     prev: Cell<*mut Scm>,
     privates: Cell<*mut Pcm>,
@@ -138,13 +138,13 @@ pub struct Scm {
     pub file_object: Cell<*mut FILE_OBJECT>,
     pub callbacks: *const nk_ntabi::cc::CACHE_MANAGER_CALLBACKS,
     pub lazy_write_context: *mut core::ffi::c_void,
-    /// The pages a queued write-behind writes, under [`MASTER`].
-    pub pages_to_write: Cell<u64>,
+    /// The pages a queued write-behind writes, updated under [`MASTER`].
+    pub pages_to_write: AtomicU64,
     section: UnsafeCell<Option<SectionRef>>,
     /// Under `vacb::VACBS`.
     index: UnsafeCell<Option<VacbIndex>>,
-    /// Under [`DIRTY`].
-    pub dirty_pages: Cell<u64>,
+    /// Updated under [`DIRTY`]; atomic so lock-free readers do not race.
+    pub dirty_pages: AtomicU64,
     /// Guards `bcbs` and `mbcb`.
     bcb_lock: UnsafeCell<FAST_MUTEX>,
     bcbs: UnsafeCell<alloc::vec::Vec<*mut pin::Bcb>>,
@@ -466,7 +466,7 @@ pub unsafe extern "C" fn CcIsThereDirtyLoggedPages(
             // SAFETY: live under `MASTER`.
             let scm = unsafe { &*cur };
             if (scm.flags() & flag::BEING_DELETED) == 0 && scm.log_handle.get() == log_handle {
-                sum = sum.saturating_add(scm.dirty_pages.get());
+                sum = sum.saturating_add(scm.dirty_pages.load(Ordering::Acquire));
             }
             cur = scm.next.get();
         }
@@ -512,7 +512,12 @@ pub unsafe extern "C" fn CcGetCachedDirtyPageCountForFile(
     }
     let _d = DIRTY.lock();
     // SAFETY: `SharedCacheMap` is live under `MASTER`.
-    unsafe { (*scm_ptr).dirty_pages.get().min(u64::from(u32::MAX)) as u32 }
+    unsafe {
+        (*scm_ptr)
+            .dirty_pages
+            .load(Ordering::Acquire)
+            .min(u64::from(u32::MAX)) as u32
+    }
 }
 
 /// `CcSetParallelFlushFile`: opt a cached stream in or out of parallel flushing.

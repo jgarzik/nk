@@ -453,11 +453,14 @@ fn hard_fault(
     // SAFETY: the block lives while this holds its reference.
     unsafe {
         (*block).status.store(status, Ordering::Release);
-        wait::KeSetEvent(&raw mut (*block).event, 0, 0);
     }
     drop(g);
-    // SAFETY: this read's reference.
-    unsafe { InPage::release(block) };
+    // SAFETY: the block lives until `InPage::release` below; signal waiters
+    // outside `pfn::lock()` to preserve dispatcher/PFN lock ordering.
+    unsafe {
+        wait::KeSetEvent(&raw mut (*block).event, 0, 0);
+        InPage::release(block);
+    }
     if nt_error(status) {
         section::trace(format_args!(
             "read {file:p} at {offset:#x} failed: {status:#x}"

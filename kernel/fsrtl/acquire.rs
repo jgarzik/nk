@@ -23,7 +23,7 @@ use crate::ke::seh::{self, Guard};
 use crate::mm::flush::FlushAcquire;
 use core::ffi::c_void;
 use nk_ntabi::fsrtl::*;
-use nk_ntabi::io::{DEVICE_OBJECT, FAST_IO_DISPATCH, FILE_OBJECT, VPB};
+use nk_ntabi::io::{DEVICE_OBJECT, FAST_IO_DISPATCH, FILE_OBJECT};
 use nk_ntabi::status::*;
 
 /// Offsets in `FAST_IO_DISPATCH`.
@@ -33,23 +33,6 @@ const FAST_IO_ACQUIRE_FOR_MOD_WRITE: usize = 0x78;
 const FAST_IO_RELEASE_FOR_MOD_WRITE: usize = 0xC8;
 const FAST_IO_ACQUIRE_FOR_CC_FLUSH: usize = 0xD0;
 const FAST_IO_RELEASE_FOR_CC_FLUSH: usize = 0xD8;
-
-/// The file system's own device for `file` (`IoGetBaseFileSystemDeviceObject`).
-///
-/// # Safety
-/// `file` is an open file object.
-unsafe fn base_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
-    // SAFETY: per the contract; an open file holds its device and the
-    // volume block it was opened through.
-    unsafe {
-        let vpb = (*file).Vpb.cast::<VPB>();
-        if !vpb.is_null() && !(*vpb).DeviceObject.is_null() {
-            (*vpb).DeviceObject
-        } else {
-            (*file).DeviceObject
-        }
-    }
-}
 
 /// The routine at `offset` of a table whose first `ULONG` is its size,
 /// if the table is long enough to hold it and it is set.
@@ -83,6 +66,26 @@ struct Operation {
     acquire: bool,
 }
 
+/// SEH unwind cleanup for [`run`]: leave the critical region entered on an
+/// acquire operation if a driver callback raises an exception.
+///
+/// # Safety
+/// Called by `ke::seh::call` only when `op.acquire` entered a critical region.
+unsafe fn leave_critical_region_unwind(_context: *mut c_void) {
+    KeLeaveCriticalRegion();
+}
+
+/// Top of the device stack associated with `file` (`IoGetRelatedDeviceObject`),
+/// honoring any attached filesystem filters above the base volume device.
+///
+/// # Safety
+/// `file` is an open file object.
+unsafe fn target_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
+    // SAFETY: per the contract; `IoGetRelatedDeviceObject` walks `AttachedDevice`
+    // above the mounted volume's `VPB.DeviceObject` (or `file.DeviceObject`).
+    unsafe { crate::io::fs::IoGetRelatedDeviceObject(file) }
+}
+
 /// Run `op` on `file`. Returns the status.
 ///
 /// # Safety
@@ -95,7 +98,15 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
         if op.acquire {
             KeEnterCriticalRegion();
         }
-        let base = base_device(file);
+        let guard = if op.acquire {
+            Guard::Undo {
+                undo: leave_critical_region_unwind,
+                context: core::ptr::null_mut(),
+            }
+        } else {
+            Guard::Nothing
+        };
+        let base = target_device(file);
         let driver = (*base).DriverObject;
         let ext = (*driver).DriverExtension;
         let callbacks = if ext.is_null() {
@@ -124,7 +135,7 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
             status = seh::call(
                 pre,
                 [(&raw mut data).addr(), (&raw mut context).addr(), 0, 0],
-                &Guard::Nothing,
+                &guard,
             ) as i32;
             if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
                 status = STATUS_SUCCESS;
@@ -141,7 +152,7 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
         if !done {
             status = STATUS_INVALID_DEVICE_REQUEST;
             if let Some(fast) = routine(fast_io, op.fast_io) {
-                let returned = seh::call(fast, [file.addr(), base.addr(), 0, 0], &Guard::Nothing);
+                let returned = seh::call(fast, [file.addr(), base.addr(), 0, 0], &guard);
                 if op.fast_io_status {
                     status = returned as i32;
                 } else {
@@ -162,7 +173,7 @@ unsafe fn run(file: *mut FILE_OBJECT, op: &Operation, parameters: [u64; 5]) -> N
                     context.addr(),
                     0,
                 ],
-                &Guard::Nothing,
+                &guard,
             );
         }
         if (op.acquire && nt_error(status)) || !op.acquire {
@@ -282,9 +293,9 @@ pub const CC_FLUSH: FlushAcquire = FlushAcquire {
 };
 
 /// `FsRtlAcquireFileExclusive`: take `file` exclusive, as for a section
-/// of no particular kind (`SyncTypeOther`); the thread stays in a
+/// of no particular kind (`SyncTypeOther`); on success the thread stays in a
 /// critical region until [`release_file`].
-pub fn acquire_file_exclusive(file: *mut FILE_OBJECT) {
+pub fn acquire_file_exclusive(file: *mut FILE_OBJECT) -> NTSTATUS {
     const OP: Operation = Operation {
         code: FS_FILTER_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
         pre: PRE_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
@@ -294,7 +305,7 @@ pub fn acquire_file_exclusive(file: *mut FILE_OBJECT) {
         acquire: true,
     };
     // SAFETY: the lazy writer's file, which a cache map holds open.
-    unsafe { run(file, &OP, [u64::from(SYNC_TYPE_OTHER), 0, 0, 0, 0]) };
+    unsafe { run(file, &OP, [u64::from(SYNC_TYPE_OTHER), 0, 0, 0, 0]) }
 }
 
 /// `FsRtlAcquireFileForNtCreateSection`: synchronize section creation on `file`
@@ -339,7 +350,11 @@ pub fn acquire_for_mod_write(
     // SAFETY: `file` is a live open file object at <= APC_LEVEL.
     unsafe {
         KeEnterCriticalRegion();
-        let base = base_device(file);
+        let guard = Guard::Undo {
+            undo: leave_critical_region_unwind,
+            context: core::ptr::null_mut(),
+        };
+        let base = target_device(file);
         let driver = (*base).DriverObject;
         let ext = (*driver).DriverExtension;
         let callbacks = if ext.is_null() {
@@ -376,7 +391,7 @@ pub fn acquire_for_mod_write(
             status = seh::call(
                 pre_fn,
                 [(&raw mut data).addr(), (&raw mut context).addr(), 0, 0],
-                &Guard::Nothing,
+                &guard,
             ) as i32;
             if status == STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY {
                 status = STATUS_SUCCESS;
@@ -401,7 +416,7 @@ pub fn acquire_for_mod_write(
                         (&raw mut resource).addr(),
                         base.addr(),
                     ],
-                    &Guard::Nothing,
+                    &guard,
                 ) as i32;
             }
             if status == STATUS_INVALID_DEVICE_REQUEST {
@@ -428,7 +443,7 @@ pub fn acquire_for_mod_write(
                     context.addr(),
                     0,
                 ],
-                &Guard::Nothing,
+                &guard,
             );
         }
         if nt_error(status) {
@@ -446,7 +461,7 @@ pub fn release_for_mod_write(file: *mut FILE_OBJECT, resource: *mut nk_ntabi::ex
     use crate::ex::resource::ExReleaseResourceLite;
     // SAFETY: `file` is live and matches the preceding `acquire_for_mod_write`.
     unsafe {
-        let base = base_device(file);
+        let base = target_device(file);
         let driver = (*base).DriverObject;
         let ext = (*driver).DriverExtension;
         let callbacks = if ext.is_null() {

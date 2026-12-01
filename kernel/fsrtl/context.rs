@@ -360,10 +360,14 @@ pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_
 static FILEOBJECT_CONTEXTS: SpinLock<Vec<(usize, usize)>> =
     SpinLock::new(Rank::FsContexts, Vec::new());
 
-/// Drop any per-file-object context entries when `file_object` is deleted.
+/// Drop any leftover per-file-object context table entries when `file_object`
+/// is deleted (after `IRP_MJ_CLOSE`), preventing stale address collisions if a
+/// future `FILE_OBJECT` reuses the same pool address. (`FSRTL_PER_FILEOBJECT_CONTEXT`
+/// has no `FreeCallback` in the Windows DDI; drivers free their context on
+/// `IRP_MJ_CLOSE`.)
 pub fn file_object_deleted(file_addr: usize) {
     let mut table = FILEOBJECT_CONTEXTS.lock();
-    table.retain(|&(fo, _)| fo != file_addr);
+    table.retain(|&(f, _)| f != file_addr);
 }
 
 /// [`FsRtlInsertPerFileObjectContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinsertperfileobjectcontext).

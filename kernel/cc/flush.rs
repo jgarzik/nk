@@ -192,8 +192,11 @@ pub fn set_dirty_in_mask(scm: &Scm, offset: u64, length: u64) -> Result<(), NTST
 pub fn charge(scm: &Scm, pages: i64) {
     let _m = MASTER.lock();
     let mut d = DIRTY.lock();
-    scm.dirty_pages
-        .set(scm.dirty_pages.get().wrapping_add_signed(pages));
+    let cur = scm.dirty_pages.load(core::sync::atomic::Ordering::Acquire);
+    scm.dirty_pages.store(
+        cur.wrapping_add_signed(pages),
+        core::sync::atomic::Ordering::Release,
+    );
     d.pages = d.pages.wrapping_add_signed(pages);
     drop(d);
     if pages > 0 {
@@ -436,7 +439,7 @@ pub unsafe extern "C" fn CcIsThereDirtyData(vpb: *mut core::ffi::c_void) -> u8 {
         // SAFETY: a map's file object lives as long as the map.
         let on_volume = !file.is_null() && unsafe { (*file).Vpb } == vpb;
         let _d = DIRTY.lock();
-        dirty |= on_volume && scm.dirty_pages.get() != 0;
+        dirty |= on_volume && scm.dirty_pages.load(core::sync::atomic::Ordering::Acquire) != 0;
     });
     u8::from(dirty)
 }

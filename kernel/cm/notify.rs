@@ -60,8 +60,11 @@ impl SyncNotify {
 
 /// How a watcher is told: each part may be absent (0 / None).
 struct Telling {
-    /// The caller's `IO_STATUS_BLOCK` (for async watches).
+    /// The caller's `IO_STATUS_BLOCK` (for async user watches).
     status_block: usize,
+    /// Referenced owning `EPROCESS` for `status_block` so `tell` attaches to
+    /// the watcher's address space before writing a user-mode `IO_STATUS_BLOCK`.
+    process: usize,
     /// The caller's event, an object referenced for the watch.
     event: usize,
     /// The caller's `WORK_QUEUE_ITEM`, and the queue it goes on.
@@ -114,7 +117,23 @@ unsafe fn tell(telling: Telling, status: NTSTATUS) {
             };
             let ptr =
                 core::ptr::with_exposed_provenance_mut::<IO_STATUS_BLOCK>(telling.status_block);
-            let _ = crate::svc::capture::write(ptr, iosb, nk_ntabi::io::USER_MODE);
+            if telling.process != 0 {
+                let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(telling.process);
+                if crate::ps::process::PsGetCurrentProcess().cast::<u8>() == proc_ptr {
+                    let _ = crate::svc::capture::write(ptr, iosb, nk_ntabi::io::USER_MODE);
+                } else {
+                    let mut apc = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
+                    crate::ps::process::KeStackAttachProcess(proc_ptr.cast(), apc.as_mut_ptr());
+                    let _ = crate::svc::capture::write(ptr, iosb, nk_ntabi::io::USER_MODE);
+                    crate::ps::process::KeUnstackDetachProcess(apc.as_mut_ptr());
+                }
+                object::dereference(proc_ptr);
+            } else {
+                let _ = crate::svc::capture::write(ptr, iosb, nk_ntabi::io::USER_MODE);
+            }
+        } else if telling.process != 0 {
+            let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(telling.process);
+            object::dereference(proc_ptr);
         }
         if telling.event != 0 {
             let event = core::ptr::with_exposed_provenance_mut::<u8>(telling.event);
@@ -282,6 +301,7 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
             subtree: watch_tree != 0,
             what: Telling {
                 status_block: 0,
+                process: 0,
                 event: event.expose_provenance(),
                 work_item: 0,
                 queue: 0,
@@ -333,6 +353,14 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
     } else {
         work_item.expose_provenance()
     };
+    let async_process = if is_user && !status_block.is_null() {
+        let p = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
+        // SAFETY: `p` is the live calling `EPROCESS`; reference is released by `tell` or error path.
+        unsafe { object::reference(p) };
+        p.expose_provenance()
+    } else {
+        0
+    };
     let watch = Watch {
         key: held.key().index(),
         owner: held.body().addr(),
@@ -340,6 +368,7 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
         subtree: watch_tree != 0,
         what: Telling {
             status_block: async_status_block,
+            process: async_process,
             event: event.expose_provenance(),
             work_item: async_work_item,
             // A `WORK_QUEUE_TYPE`, passed in a pointer's place.
@@ -354,6 +383,12 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
             if !event.is_null() {
                 // SAFETY: the reference taken above.
                 unsafe { object::dereference(event) };
+            }
+            if async_process != 0 {
+                // SAFETY: the process reference taken above.
+                unsafe {
+                    object::dereference(core::ptr::with_exposed_provenance_mut(async_process));
+                }
             }
             STATUS_INSUFFICIENT_RESOURCES
         }

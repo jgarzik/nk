@@ -488,7 +488,7 @@ fn lazy_write_scan() {
         map::scan_fair(&mut m, |scm| {
             let dirty = {
                 let _d = DIRTY.lock();
-                scm.dirty_pages.get()
+                scm.dirty_pages.load(Ordering::Acquire)
             };
             if !wanted(scm, dirty, drain_gen) {
                 if drain_gen == 0 || !scm.drain.get().is_terminal(drain_gen) {
@@ -574,7 +574,7 @@ fn lazy_write_scan() {
 /// runs (Windows' `PagesToWrite`).
 fn set_share(scm: &Scm, share: u64) {
     let _m = MASTER.lock();
-    scm.pages_to_write.set(share);
+    scm.pages_to_write.store(share, Ordering::Release);
 }
 
 /// Take back a write-behind that could not be queued.
@@ -715,7 +715,7 @@ fn advance_shutdown_drain(drain_gen: u32) {
             }
             let dirty = {
                 let _d = DIRTY.lock();
-                scm.dirty_pages.get()
+                scm.dirty_pages.load(Ordering::Acquire)
             };
             if scm.drain.get().is_terminal(drain_gen) {
                 remaining_dirty += dirty;
@@ -774,7 +774,7 @@ fn write_behind(scm: &Scm) {
     let callbacks = unsafe { scm.callbacks.as_ref() };
     let dirty_before = {
         let _d = DIRTY.lock();
-        scm.dirty_pages.get()
+        scm.dirty_pages.load(Ordering::Acquire)
     };
     if dirty_before != 0 {
         let context = scm.lazy_write_context;
@@ -794,7 +794,7 @@ fn write_behind(scm: &Scm) {
             unqueue(scm);
             return;
         }
-        let share = scm.pages_to_write.get();
+        let share = scm.pages_to_write.load(Ordering::Acquire);
         let result = flush_scm(scm, None, Some(share.max(1)));
         release(callbacks.and_then(|c| c.ReleaseFromLazyWrite), context);
         trace(format_args!(
@@ -806,7 +806,7 @@ fn write_behind(scm: &Scm) {
         if drain_gen != 0 {
             let dirty_after = {
                 let _d = DIRTY.lock();
-                scm.dirty_pages.get()
+                scm.dirty_pages.load(Ordering::Acquire)
             };
             let fatal = nt_error(result.Status)
                 && nk_mm::section::is_write_error_fatal(true, false, result.Status);
@@ -838,7 +838,7 @@ fn lazy_close(scm: &Scm) {
         let _d = DIRTY.lock();
         scm.open_count.get() == 0
             && scm.refs.get() == 1
-            && scm.dirty_pages.get() == 0
+            && scm.dirty_pages.load(Ordering::Acquire) == 0
             && scm.flags() & flag::BEING_DELETED == 0
     };
     let file = {
@@ -854,7 +854,16 @@ fn lazy_close(scm: &Scm) {
     // deletion until the file is given back.
     // SAFETY: the map's file object, live while the map is.
     unsafe { crate::ob::object::reference(file.cast()) };
-    crate::fsrtl::acquire::acquire_file_exclusive(file);
+    let acq = crate::fsrtl::acquire::acquire_file_exclusive(file);
+    if nt_error(acq) {
+        {
+            let _m = MASTER.lock();
+            scm.refs.set(scm.refs.get() - 1);
+        }
+        // SAFETY: the reference taken above.
+        unsafe { crate::ob::object::dereference(file.cast()) };
+        return;
+    }
     let delete = {
         let mut m = MASTER.lock();
         let now = closing(scm);
@@ -882,7 +891,7 @@ fn read_ahead(scm: &Scm, offset: u64, length: u32) {
     if !acquire(callbacks.and_then(|c| c.AcquireForReadAhead), context) {
         return;
     }
-    let end = (offset + u64::from(length)).min(scm.file_size.get() as u64);
+    let end = (offset + u64::from(length)).min(scm.file_size.load(Ordering::Acquire) as u64);
     if offset < end
         && let Ok(p) =
             crate::mm::cache::prefetch_for_cc(scm.section(), offset, (end - offset) as u32, 0)
@@ -917,7 +926,7 @@ pub fn schedule_read_ahead(
     let Some((at, len)) = plan(&before, p, offset, u64::from(length), u64::from(mask)) else {
         return;
     };
-    if at >= scm.file_size.get() as u64 {
+    if at >= scm.file_size.load(Ordering::Acquire) as u64 {
         return;
     }
     super::reference(scm);

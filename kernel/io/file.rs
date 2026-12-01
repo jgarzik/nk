@@ -1671,9 +1671,11 @@ pub unsafe fn set_information_as(
 /// Acquire a synchronous file object's per-file serialization lock
 /// (`IopAcquireFileObjectLock`).
 ///
+/// Uses a Dekker-ordered `SeqCst` double-check around `waiters` so a concurrent
+/// `release_file_lock` cannot miss a newly queued waiter.
+///
 /// # Safety
 /// `file` is a live `FILE_OBJECT` the caller holds a reference to.
-#[allow(dead_code)] // Wired into NtReadFile/NtWriteFile in Batch 1C.
 pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
     use core::sync::atomic::{AtomicU32, Ordering};
     // SAFETY: per the contract; `Busy`, `Waiters`, and `Lock` are fields of `FILE_OBJECT`.
@@ -1683,16 +1685,23 @@ pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
         let alertable = (*file).Flags & FO_ALERTABLE_IO != 0;
         loop {
             if busy
-                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
                 return STATUS_SUCCESS;
             }
-            waiters.fetch_add(1, Ordering::AcqRel);
+            waiters.fetch_add(1, Ordering::SeqCst);
+            if busy
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                waiters.fetch_sub(1, Ordering::SeqCst);
+                return STATUS_SUCCESS;
+            }
             let st = ke::wait::wait_as(Some((&raw mut (*file).Lock).cast()), None, mode, alertable)
                 as NTSTATUS;
             if !nt_success(st) {
-                waiters.fetch_sub(1, Ordering::AcqRel);
+                waiters.fetch_sub(1, Ordering::SeqCst);
                 return st;
             }
         }
@@ -1705,16 +1714,15 @@ pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
 /// # Safety
 /// `file` is a live `FILE_OBJECT` whose lock the caller acquired via
 /// [`acquire_file_lock`].
-#[allow(dead_code)] // Wired into NtReadFile/NtWriteFile in Batch 1C.
 pub unsafe fn release_file_lock(file: *mut FILE_OBJECT) {
     use core::sync::atomic::{AtomicU32, Ordering};
     // SAFETY: per the contract.
     unsafe {
         let busy = AtomicU32::from_ptr(&raw mut (*file).Busy);
         let waiters = AtomicU32::from_ptr(&raw mut (*file).Waiters);
-        busy.store(0, Ordering::Release);
+        busy.store(0, Ordering::SeqCst);
         if waiters
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n > 0).then(|| n - 1)
             })
             .is_ok()

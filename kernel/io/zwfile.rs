@@ -277,6 +277,46 @@ fn is_async_file(handle: u64, mode: i8) -> bool {
     })
 }
 
+/// RAII guard holding `FO_SYNCHRONOUS_IO` per-file serialization lock across a
+/// synchronous `NtReadFile` / `NtWriteFile` call.
+struct SyncFileLock {
+    _held: crate::ob::object::ObRef,
+    file: *mut nk_ntabi::io::FILE_OBJECT,
+}
+
+impl SyncFileLock {
+    fn acquire(handle: u64, mode: i8) -> Result<Option<Self>, NTSTATUS> {
+        let hmode = crate::svc::capture::handle_mode(mode);
+        let Ok((held, _)) = crate::ob::handle::reference_for(
+            handle,
+            Some(&raw const crate::ob::object::FILE_TYPE),
+            0,
+            hmode,
+        ) else {
+            return Ok(None);
+        };
+        let file = held.body().cast::<nk_ntabi::io::FILE_OBJECT>();
+        // SAFETY: `held` keeps `file` alive.
+        let sync = unsafe { (*file).Flags & FO_SYNCHRONOUS_IO != 0 };
+        if !sync {
+            return Ok(None);
+        }
+        // SAFETY: `file` is a live referenced `FILE_OBJECT`.
+        let st = unsafe { file::acquire_file_lock(file, mode) };
+        if !nt_success(st) {
+            return Err(st);
+        }
+        Ok(Some(Self { _held: held, file }))
+    }
+}
+
+impl Drop for SyncFileLock {
+    fn drop(&mut self) {
+        // SAFETY: `_held` is dropped after `drop(&mut self)`, so `self.file` is live.
+        unsafe { file::release_file_lock(self.file) };
+    }
+}
+
 /// [`NtReadFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwreadfile):
 /// read up to `length` bytes from `file_handle` at `byte_offset` (or the
 /// file's current byte offset if null or `FILE_USE_FILE_POINTER_POSITION`).
@@ -341,6 +381,10 @@ pub unsafe extern "C" fn NtReadFile(
             Ok(st) | Err(st) => st,
         };
     }
+    let _sync_lock = match SyncFileLock::acquire(h, mode) {
+        Ok(g) => g,
+        Err(st) => return st,
+    };
     let ev_ref = match prepare_io_event(event, mode) {
         Ok(e) => e,
         Err(st) => return st,
@@ -504,6 +548,10 @@ pub unsafe extern "C" fn NtWriteFile(
             Ok(st) | Err(st) => st,
         };
     }
+    let _sync_lock = match SyncFileLock::acquire(h, mode) {
+        Ok(g) => g,
+        Err(st) => return st,
+    };
     let ev_ref = match prepare_io_event(event, mode) {
         Ok(e) => e,
         Err(st) => return st,

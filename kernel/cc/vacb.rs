@@ -163,7 +163,7 @@ pub fn get_va(scm: &Scm, offset: u64) -> Result<View, NTSTATUS> {
 /// being mapped or evicted on another processor: returns `Ok(None)` when
 /// `!wait` rather than sleeping.
 pub fn get_va_wait(scm: &Scm, offset: u64, wait_ok: bool) -> Result<Option<View>, NTSTATUS> {
-    let section_size = scm.section_size.get();
+    let section_size = scm.section_size.load(core::sync::atomic::Ordering::Acquire);
     if offset >= section_size {
         cache_manager_bugcheck(format_args!(
             "offset {offset:#x} is beyond the section ({section_size:#x}) of the map at {:p}",

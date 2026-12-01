@@ -756,11 +756,31 @@ unsafe extern "C" fn iop_complete_rundown(apc: *mut nk_ntabi::ke::KAPC) {
     }
 }
 
+/// Worker trampoline used when `finish` is invoked at `>= DISPATCH_LEVEL` and
+/// no special kernel APC can be queued to the owning thread (threadless or
+/// already-exited thread).
+///
+/// # Safety
+/// `ctx` is a heap-allocated `(WORK_QUEUE_ITEM, *mut IRP)` box created by `finish`.
+unsafe extern "C" fn deferred_complete_worker(ctx: *mut core::ffi::c_void) {
+    // SAFETY: per the contract; reclaims the `Box` and finishes `irp` at `PASSIVE_LEVEL`.
+    unsafe {
+        let boxed =
+            alloc::boxed::Box::from_raw(ctx.cast::<(nk_ntabi::ex::WORK_QUEUE_ITEM, *mut IRP)>());
+        let irp = boxed.1;
+        drop(boxed);
+        complete_request(irp);
+    }
+}
+
 /// Final completion: associated and synchronous paging requests finish inline,
-/// as do threadless or non-pended `IRP_DEFER_IO_COMPLETION` requests. Every
-/// other NK-allocated IRP with an owning thread queues `IopCompleteRequest`
-/// as a special kernel APC to `irp->Thread` so `UserBuffer` / `UserIosb`
-/// copy-out runs in the requesting thread's address space at `APC_LEVEL`.
+/// as do threadless or non-pended `IRP_DEFER_IO_COMPLETION` requests when at
+/// `<= APC_LEVEL`. Every other NK-allocated IRP with an owning thread queues
+/// `IopCompleteRequest` as a special kernel APC to `irp->Thread` so
+/// `UserBuffer` / `UserIosb` copy-out runs in the requesting thread's address
+/// space at `APC_LEVEL`; if called at `>= DISPATCH_LEVEL` without an owning
+/// thread (or after the thread exited), completion is deferred to a worker
+/// thread rather than running `complete_request` at `DISPATCH_LEVEL`.
 ///
 /// # Safety
 /// `irp` must be a live IRP whose stack has fully unwound.
@@ -772,12 +792,15 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
         }
         let thread = (*irp).Thread.cast::<ke::thread::Thread>();
         let flags = (*irp).Flags;
-        let deferred_inline = flags & IRP_DEFER_IO_COMPLETION != 0 && (*irp).PendingReturned == 0;
-        let same_thread_blocked = !thread.is_null()
+        let irql = ke::irql::current();
+        let at_dispatch = irql >= nk_ntabi::pcr::DISPATCH_LEVEL;
+        let deferred_inline =
+            !at_dispatch && flags & IRP_DEFER_IO_COMPLETION != 0 && (*irp).PendingReturned == 0;
+        let same_thread_blocked = !at_dispatch
+            && !thread.is_null()
             && (*irp).PendingReturned == 0
             && thread == ke::thread::current()
-            && (ke::irql::current() >= nk_ntabi::pcr::APC_LEVEL
-                || ke::apc::special_apcs_blocked(thread));
+            && (irql == nk_ntabi::pcr::APC_LEVEL || ke::apc::special_apcs_blocked(thread));
         if let Some(priv_block) = private(irp) {
             (*priv_block).priority_boost = priority_boost;
         }
@@ -806,6 +829,16 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
             {
                 return;
             }
+        }
+        if at_dispatch {
+            // Never run Stage 2 `complete_request` (paged user copy-out, passive
+            // handles/objects) inline at DISPATCH_LEVEL.
+            let item: nk_ntabi::ex::WORK_QUEUE_ITEM = core::mem::zeroed();
+            let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new((item, irp)));
+            (*raw).0.WorkerRoutine = Some(deferred_complete_worker);
+            (*raw).0.Parameter = raw.cast();
+            crate::ex::work::ExQueueWorkItem(&raw mut (*raw).0, 1 /* DelayedWorkQueue */);
+            return;
         }
         complete_request(irp);
     }
@@ -989,7 +1022,9 @@ unsafe fn complete_request(irp: *mut IRP) {
         // thread already exited and `finish` fell back to inline completion in
         // an unrelated process/DPC context, skip user-memory writes rather than
         // corrupting another process's address space.
-        let can_copy_user = if irp_thread.is_null() || irp_thread.cast() == ke::thread::current() {
+        let can_copy_user = if irp_thread.is_null() {
+            false
+        } else if irp_thread.cast() == ke::thread::current() {
             true
         } else {
             let req_proc = crate::ps::process::PsGetThreadProcess(irp_thread.cast());
@@ -1356,10 +1391,13 @@ pub unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16, stack_
         );
         init(irp, packet_size, stack_size);
         if own {
-            irp.cast::<u8>()
+            let priv_block = irp
+                .cast::<u8>()
                 .add(usize::from(packet_size))
-                .cast::<Private>()
-                .write_bytes(0, 1);
+                .cast::<Private>();
+            priv_block.write_bytes(0, 1);
+            // Restore the owner reference so `IoReuseIrp` preserves `live_refs == 1`.
+            (*priv_block).live_refs.store(1, Ordering::Release);
         }
     }
 }
@@ -1584,8 +1622,13 @@ pub unsafe extern "C" fn IoCancelIrp(irp: *mut IRP) -> u8 {
         }
         (*irp).CancelIrql = old;
         // The cancel lock and the IRQL it raised are the routine's to
-        // give back; nothing else is held across it.
-        let device = (*(*irp).CurrentStackLocation).DeviceObject;
+        // give back; nothing else is held across it. Avoid reading past the
+        // stack location array if `CurrentLocation == StackCount + 1`.
+        let device = if (*irp).CurrentLocation <= (*irp).StackCount {
+            (*(*irp).CurrentStackLocation).DeviceObject
+        } else {
+            core::ptr::null_mut()
+        };
         seh::call(
             routine.addr(),
             [device.addr(), irp.addr(), 0, 0],

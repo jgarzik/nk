@@ -112,20 +112,23 @@ fn purge(g: &mut Guard, ca: &ControlArea, range: Option<(u64, u32)>) -> bool {
         for (j, proto) in ss.protos.iter().enumerate().take(hi).skip(lo) {
             let frame = match Proto::decode(proto.load(Ordering::Relaxed)) {
                 Proto::Valid(frame) => {
-                    // Mapped by its view only: out of the view first.
-                    let va = view + (j * PAGE_SIZE) as u64;
-                    let entry = super::cache::entry_of(va);
-                    let old = entry.swap(
-                        pte::prototype_pointer(core::ptr::from_ref(proto).addr() as u64),
-                        Ordering::AcqRel,
-                    );
-                    arch::flush_tlb_page(va);
-                    let db = &mut pfn::frames(g).db;
-                    if a.present(old) && a.dirty(old) {
-                        db.get_mut(frame).flags |= flag::MODIFIED;
-                    }
-                    if let Err(e) = db.unshare(frame, no_write, false) {
-                        crate::kd::bugcheck(format_args!("mm: purging a mapped page: {}", e.0));
+                    // Mapped by its cache view only: clear the view PTE when a
+                    // view VA is still assigned.
+                    if view != 0 {
+                        let va = view + (j * PAGE_SIZE) as u64;
+                        let entry = super::cache::entry_of(va);
+                        let old = entry.swap(
+                            pte::prototype_pointer(core::ptr::from_ref(proto).addr() as u64),
+                            Ordering::AcqRel,
+                        );
+                        arch::flush_tlb_page(va);
+                        let db = &mut pfn::frames(g).db;
+                        if a.present(old) && a.dirty(old) {
+                            db.get_mut(frame).flags |= flag::MODIFIED;
+                        }
+                        if let Err(e) = db.unshare(frame, no_write, false) {
+                            crate::kd::bugcheck(format_args!("mm: purging a mapped page: {}", e.0));
+                        }
                     }
                     frame
                 }

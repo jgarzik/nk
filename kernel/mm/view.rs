@@ -999,6 +999,20 @@ pub unsafe fn map_view_in_space(
     // SAFETY: `section_body` is a live `SECTION_TYPE` object.
     unsafe { object::reference(section_body) };
 
+    // Increment `ControlArea` / `ImageControlArea` view counts BEFORE inserting
+    // the VAD into `inner.vads` so a concurrent `MmPurgeSection` cannot observe
+    // a published user view while `user_refs == 0`.
+    // SAFETY: `section_body` is kept alive by the reference taken above.
+    let ca = unsafe { section::section_ca(section_body) };
+    if !ca.is_null() {
+        adjust_data_view_counts(ca, section_offset, view_size, share_write, true);
+    }
+    // SAFETY: `section_body` is kept alive by the reference taken above.
+    let ica = unsafe { section::section_ica(section_body) };
+    if !ica.is_null() {
+        section::adjust_image_view_counts(ica, true);
+    }
+
     let vad = Vad {
         start: base,
         end,
@@ -1022,22 +1036,18 @@ pub unsafe fn map_view_in_space(
             let _ = space.clear_pte(undo);
             undo += PAGE_SIZE as u64;
         }
+        drop(inner);
+        if !ca.is_null() {
+            adjust_data_view_counts(ca, section_offset, view_size, share_write, false);
+        }
+        if !ica.is_null() {
+            section::adjust_image_view_counts(ica, false);
+        }
         // SAFETY: dropping the reference we just took.
         unsafe { object::dereference(section_body) };
         return Err(STATUS_CONFLICTING_ADDRESSES);
     }
     drop(inner);
-
-    // SAFETY: `section_body` is kept alive by the VAD's reference.
-    let ca = unsafe { section::section_ca(section_body) };
-    if !ca.is_null() {
-        adjust_data_view_counts(ca, section_offset, view_size, share_write, true);
-    }
-    // SAFETY: `section_body` is kept alive by the VAD's reference.
-    let ica = unsafe { section::section_ica(section_body) };
-    if !ica.is_null() {
-        section::adjust_image_view_counts(ica, true);
-    }
 
     Ok((base, view_size, status))
 }
@@ -2656,9 +2666,14 @@ pub unsafe extern "C" fn NtFlushVirtualMemory(
                     va += PAGE_SIZE as u64;
                 }
                 arch::flush_tlb_range(start, ((end - start) / PAGE_SIZE as u64) as usize);
+                // Hold an object reference on the section across the flush so a
+                // concurrent `NtUnmapViewOfSection` cannot tear down `ca`/`sop`
+                // while `flush_section` runs outside `space.lock()`.
+                // SAFETY: `sec_body` is live while `vad` exists under `space.lock()`.
+                unsafe { object::reference(sec_body) };
                 // SAFETY: `ca` is live while `sec_body` is referenced.
                 let sop = unsafe { (*ca).sop };
-                (sop, offset + (start - vad.start))
+                (sec_body, sop, offset + (start - vad.start))
             })
         } else {
             None
@@ -2666,12 +2681,32 @@ pub unsafe extern "C" fn NtFlushVirtualMemory(
         (start, end - start, ca_info)
     };
 
-    let iosb = if let Some((sop, file_off)) = ca_and_off {
-        super::flush::flush_section(
-            sop,
-            Some((file_off, flush_len as u32)),
-            Some(crate::fsrtl::acquire::CC_FLUSH),
-        )
+    let iosb = if let Some((sec_body, sop, file_off)) = ca_and_off {
+        // Chunk lengths > 16 MiB so `flush_section`'s `u32` byte-length
+        // parameter never truncates large views.
+        const FLUSH_CHUNK: u64 = 16 * 1024 * 1024;
+        let mut done = 0u64;
+        let mut last = IO_STATUS_BLOCK {
+            Status: STATUS_SUCCESS,
+            Information: 0,
+        };
+        while done < flush_len {
+            let part = (flush_len - done).min(FLUSH_CHUNK) as u32;
+            let chunk_iosb = super::flush::flush_section(
+                sop,
+                Some((file_off + done, part)),
+                Some(crate::fsrtl::acquire::CC_FLUSH),
+            );
+            last.Information = last.Information.saturating_add(chunk_iosb.Information);
+            if nt_error(chunk_iosb.Status) {
+                last.Status = chunk_iosb.Status;
+                break;
+            }
+            done += u64::from(part);
+        }
+        // SAFETY: balances `object::reference(sec_body)` taken under `space.lock()`.
+        unsafe { object::dereference(sec_body) };
+        last
     } else {
         IO_STATUS_BLOCK {
             Status: STATUS_SUCCESS,

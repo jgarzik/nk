@@ -370,7 +370,8 @@ unsafe fn write_path(
             if grows {
                 if let Some(scm) = cc::scm_of(file).as_ref() {
                     let _m = cc::MASTER.lock();
-                    scm.file_size.set(end);
+                    scm.file_size
+                        .store(end, core::sync::atomic::Ordering::Release);
                 }
                 (*file).Flags |= FO_FILE_SIZE_CHANGED;
             }

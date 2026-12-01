@@ -572,8 +572,8 @@ pub unsafe extern "C" fn parse_key(
         // security descriptor before `ob::open_by_name` runs `check_access`.
         // Fail closed on allocation failure rather than skipping the DACL.
         if !unsafe { crate::ob::security::set(body, &sd) } {
-            HIVE.lock().closed(key);
-            // SAFETY: releasing our only reference to the freshly created body.
+            // SAFETY: releasing our only reference to `body` triggers `KEY_TYPE`'s
+            // delete procedure (`closed`), which calls `HIVE.lock().closed(key)`.
             unsafe { object::dereference(body) };
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -625,6 +625,9 @@ pub fn write(path: &str, values: &[(&str, u32, &[u8])]) -> Result<(), NTSTATUS> 
     }
     let set = (!values.is_empty()).then(|| notify::changed(&hive, key, CHANGE_LAST_SET));
     drop(hive);
+    if new || !values.is_empty() {
+        hive::mark_dirty(key);
+    }
     for met in [made, set].into_iter().flatten() {
         met.tell();
     }
@@ -791,10 +794,12 @@ pub fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
         hive.set_last_write(parent, now)?;
         Ok(parent)
     });
-    let met = deleted
-        .ok()
-        .map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
+    let dirty_parent = deleted.ok();
+    let met = dirty_parent.map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
     drop(hive);
+    if let Some(parent) = dirty_parent {
+        hive::mark_dirty(parent);
+    }
     if let Some(met) = met {
         met.tell();
     }
@@ -809,17 +814,18 @@ pub fn delete_value(path: &str, name: &str) {
     let name = wide(name);
     let now = now();
     let mut hive = HIVE.lock();
-    let met = hive
+    let changed_key = hive
         .root()
         .and_then(|root| hive.open(root, &path))
         .ok()
         .and_then(|key| {
             hive.delete_value(key, &name).ok()?;
             let _ = hive.set_last_write(key, now);
-            Some(notify::changed(&hive, key, CHANGE_LAST_SET))
+            Some((key, notify::changed(&hive, key, CHANGE_LAST_SET)))
         });
     drop(hive);
-    if let Some(met) = met {
+    if let Some((key, met)) = changed_key {
+        hive::mark_dirty(key);
         met.tell();
     }
 }

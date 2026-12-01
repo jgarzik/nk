@@ -242,6 +242,7 @@ pub fn swap_out_space(space: &AddressSpace, target_pages: usize, force_hot: bool
     if target_pages == 0 || !pagefile::has_pagefile() {
         return 0;
     }
+    let _swap_guard = space.lock_swap();
     let arch_pt = arch::pt_arch();
     let mut swapped_total = 0usize;
     let mut cursor_va = 0u64;

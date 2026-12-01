@@ -172,6 +172,9 @@ pub struct AddressSpace {
     /// Serialises VAD and page-table edits within this address space at
     /// `PASSIVE_LEVEL` / `APC_LEVEL` (in a critical region).
     lock: PushLock<AddressSpaceInner>,
+    /// Serialises multi-phase working-set swap-out passes on this address space
+    /// so concurrent trimmers do not race across Phase 1 / Phase 2 / Phase 3.
+    swap_lock: PushLock<()>,
 }
 
 /// Construct a valid user-mode 4 KiB hardware PTE, optionally setting the
@@ -308,6 +311,7 @@ impl AddressSpace {
                 locked_pages: BTreeMap::new(),
                 write_watch: BTreeMap::new(),
             }),
+            swap_lock: PushLock::new(()),
         };
         let kusd_frame = crate::ke::time::shared_data_frame();
         if kusd_frame != 0
@@ -334,6 +338,11 @@ impl AddressSpace {
     /// Acquire the address-space lock shared for read-only queries.
     pub fn read(&self) -> ReadGuard<'_, AddressSpaceInner> {
         self.lock.read()
+    }
+
+    /// Serialize multi-phase swap-out operations on this address space.
+    pub fn lock_swap(&self) -> WriteGuard<'_, ()> {
+        self.swap_lock.lock()
     }
 
     /// Read the raw leaf PTE for low-half `va` while holding the address-space lock.

@@ -453,7 +453,10 @@ unsafe fn ask(
     // SAFETY: per the contract; the event and the status block live on
     // this stack until the request has completed, which is waited for.
     unsafe {
-        let top = device::top(cdo);
+        let top = device::IoGetAttachedDeviceReference(cdo);
+        if top.is_null() {
+            return (STATUS_NO_SUCH_DEVICE, 0);
+        }
         let mut depth = 1u8;
         let mut walk = cdo;
         while !(*walk).AttachedDevice.is_null() {
@@ -468,9 +471,10 @@ unsafe fn ask(
         };
         let request = irp::alloc((*target).StackSize.saturating_add(depth as i8));
         if request.is_null() {
+            object::dereference(top.cast());
             return (STATUS_INSUFFICIENT_RESOURCES, 0);
         }
-        (*request).Flags = IRP_MOUNT_COMPLETION | IRP_SYNCHRONOUS_PAGING_IO;
+        (*request).Flags = IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO;
         (*request).RequestorMode = KERNEL_MODE;
         (*request).UserEvent = &raw mut event;
         (*request).UserIosb = &raw mut iosb;
@@ -480,7 +484,6 @@ unsafe fn ask(
         (*location).MinorFunction = IRP_MN_MOUNT_VOLUME;
         (*location).Flags = if allow_raw { SL_ALLOW_RAW_MOUNT } else { 0 };
         (*location).Parameters = [vpb.addr() as u64, target.addr() as u64, 0, 0];
-        object::reference(top.cast());
         let mut status = irp::IofCallDriver(top, request);
         let mut information = 0;
         if status == STATUS_PENDING {
@@ -502,7 +505,10 @@ unsafe fn ask(
 unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
     // SAFETY: per the contract; event and status block outlive the wait.
     unsafe {
-        let top = device::top(cdo);
+        let top = device::IoGetAttachedDeviceReference(cdo);
+        if top.is_null() {
+            return STATUS_NO_SUCH_DEVICE;
+        }
         let mut event = core::mem::zeroed::<KEVENT>();
         ke::wait::KeInitializeEvent(&raw mut event, 0, 0);
         let mut iosb = IO_STATUS_BLOCK {
@@ -511,9 +517,10 @@ unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
         };
         let request = irp::alloc((*top).StackSize.max(1));
         if request.is_null() {
+            object::dereference(top.cast());
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        (*request).Flags = IRP_MOUNT_COMPLETION | IRP_SYNCHRONOUS_PAGING_IO;
+        (*request).Flags = IRP_MOUNT_COMPLETION | IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO;
         (*request).RequestorMode = KERNEL_MODE;
         (*request).UserEvent = &raw mut event;
         (*request).UserIosb = &raw mut iosb;
@@ -521,7 +528,6 @@ unsafe fn load_file_system(cdo: *mut DEVICE_OBJECT) -> NTSTATUS {
         let location = irp::next_location(request);
         (*location).MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
         (*location).MinorFunction = IRP_MN_LOAD_FILE_SYSTEM;
-        object::reference(top.cast());
         let mut status = irp::IofCallDriver(top, request);
         if status == STATUS_PENDING {
             ke::wait::wait(Some((&raw mut event).cast()), None);

@@ -50,10 +50,10 @@ fn new_scm(
             open_count: Cell::new(0),
             refs: Cell::new(1),
             flags: core::sync::atomic::AtomicU32::new(flag::BEING_CREATED),
-            file_size: Cell::new(0),
-            valid_data_length: Cell::new(0),
-            valid_data_goal: Cell::new(0),
-            section_size: Cell::new(0),
+            file_size: core::sync::atomic::AtomicI64::new(0),
+            valid_data_length: core::sync::atomic::AtomicI64::new(0),
+            valid_data_goal: core::sync::atomic::AtomicI64::new(0),
+            section_size: core::sync::atomic::AtomicU64::new(0),
             next: Cell::new(core::ptr::null_mut()),
             prev: Cell::new(core::ptr::null_mut()),
             privates: Cell::new(core::ptr::null_mut()),
@@ -69,10 +69,10 @@ fn new_scm(
             file_object: Cell::new(core::ptr::null_mut()),
             callbacks,
             lazy_write_context: context,
-            pages_to_write: Cell::new(0),
+            pages_to_write: core::sync::atomic::AtomicU64::new(0),
             section: UnsafeCell::new(None),
             index: UnsafeCell::new(None),
-            dirty_pages: Cell::new(0),
+            dirty_pages: core::sync::atomic::AtomicU64::new(0),
             bcb_lock: UnsafeCell::new(
                 // SAFETY: a FAST_MUTEX is plain data; it is initialised
                 // below before use.
@@ -393,10 +393,14 @@ fn create(scm: &Scm, file: *mut FILE_OBJECT, sizes: &CC_FILE_SIZES) -> Result<()
     }
     let waiters = {
         let mut m = MASTER.lock();
-        scm.section_size.set(size);
-        scm.file_size.set(sizes.FileSize);
-        scm.valid_data_length.set(sizes.ValidDataLength);
-        scm.valid_data_goal.set(sizes.ValidDataLength);
+        scm.section_size
+            .store(size, core::sync::atomic::Ordering::Release);
+        scm.file_size
+            .store(sizes.FileSize, core::sync::atomic::Ordering::Release);
+        scm.valid_data_length
+            .store(sizes.ValidDataLength, core::sync::atomic::Ordering::Release);
+        scm.valid_data_goal
+            .store(sizes.ValidDataLength, core::sync::atomic::Ordering::Release);
         scm.set_flags((scm.flags() | flags) & !flag::BEING_CREATED);
         m.take_waiters_for(scm.sop)
     };
@@ -435,7 +439,7 @@ fn release(scm: &Scm) {
 /// Grow `scm`'s section for an allocation size, as `CcSetFileSizes`
 /// does: to the size rounded up to 1 MiB, when it is larger.
 pub fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
-    if allocation <= scm.section_size.get() {
+    if allocation <= scm.section_size.load(core::sync::atomic::Ordering::Acquire) {
         return Ok(());
     }
     let size = nk_cc::extended_section_size(allocation);
@@ -445,7 +449,9 @@ pub fn extend_for(scm: &Scm, allocation: u64) -> Result<(), NTSTATUS> {
     })?;
     vacb::grow_index(scm, grown)?;
     let _m = MASTER.lock();
-    scm.section_size.set(scm.section_size.get().max(grown));
+    let cur = scm.section_size.load(core::sync::atomic::Ordering::Acquire);
+    scm.section_size
+        .store(cur.max(grown), core::sync::atomic::Ordering::Release);
     Ok(())
 }
 
@@ -504,14 +510,15 @@ pub unsafe extern "C" fn CcUninitializeCacheMap(
                     }
                 }
                 if let Some(t) = truncate
-                    && scm.file_size.get() > t
+                    && scm.file_size.load(core::sync::atomic::Ordering::Acquire) > t
                 {
-                    scm.file_size.set(t);
+                    scm.file_size
+                        .store(t, core::sync::atomic::Ordering::Release);
                     scm.set_flags(scm.flags() | flag::TRUNCATE_REQUIRED);
                 }
                 let dirty_pages = {
                     let _d = super::DIRTY.lock();
-                    scm.dirty_pages.get()
+                    scm.dirty_pages.load(core::sync::atomic::Ordering::Acquire)
                 };
                 let f = scm.flags();
                 let state = uninit::State {
@@ -610,7 +617,14 @@ pub fn begin_delete(m: &mut super::Master, scm: &Scm) {
 pub fn delete(scm: &Scm) {
     vacb::unmap_views(scm, 0, Busy::Wait);
     if scm.flags() & flag::TRUNCATE_REQUIRED != 0 {
-        flush::purge_section(scm.sop, Some((scm.file_size.get() as u64, 0)), false);
+        flush::purge_section(
+            scm.sop,
+            Some((
+                scm.file_size.load(core::sync::atomic::Ordering::Acquire) as u64,
+                0,
+            )),
+            false,
+        );
     }
     super::pin::delete_bcbs(scm);
     vacb::drop_index(scm);

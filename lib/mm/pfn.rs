@@ -366,15 +366,24 @@ impl<'a> PfnDb<'a> {
         if e.has(flag::READ_IN_PROGRESS) {
             return Err(Illegal("a frame being read is mapped"));
         }
+        let next_share = e
+            .share_count
+            .checked_add(1)
+            .ok_or(Illegal("a frame's share count overflows"))?;
+        let next_ref = if e.share_count == 0 {
+            e.ref_count
+                .checked_add(1)
+                .ok_or(Illegal("a frame's reference count overflows"))?
+        } else {
+            e.ref_count
+        };
         let listed = e.location().list().is_some();
         if listed {
             self.unlink(pfn);
         }
         let e = self.get_mut(pfn);
-        if e.share_count == 0 {
-            e.ref_count += 1;
-        }
-        e.share_count += 1;
+        e.ref_count = next_ref;
+        e.share_count = next_share;
         e.location = Location::Active as u8;
         Ok(listed)
     }
@@ -491,6 +500,19 @@ impl<'a> PfnDb<'a> {
         let pfn = self.first(Location::Modified)?;
         let e = self.get(pfn);
         Some((pfn, e.pte, e.original_pte))
+    }
+
+    /// Move `pfn` from its current position on `Location::Modified` to the tail
+    /// of `Location::Modified` so an unwriteable or busy head frame does not
+    /// starve other modified frames. Returns `false` if `pfn` is not currently
+    /// on `Location::Modified`.
+    pub fn rotate_modified(&mut self, pfn: u64) -> bool {
+        if self.get(pfn).location() != Location::Modified {
+            return false;
+        }
+        self.unlink(pfn);
+        self.insert(Location::Modified, pfn, false);
+        true
     }
 
     /// The oldest standby frame, off its list, as [`Self::release`]
@@ -784,6 +806,35 @@ mod tests {
         assert_eq!(d.first_modified(), Some((4, 0x4000, 0x404)));
         d.get_mut(2).flags &= !flag::MODIFIED;
         assert_eq!(d.dereference(2, false, false), Ok(Some(Location::Standby)));
+        d.check().unwrap();
+    }
+
+    #[test]
+    fn share_refuses_u32_max_overflow() {
+        let mut e = [Pfn::FREE; 4];
+        let mut d = db(&mut e);
+        d.allocate(1, 0x1000, 0x400, false);
+        d.get_mut(1).share_count = u32::MAX;
+        assert_eq!(d.share(1), Err(Illegal("a frame's share count overflows")));
+        assert_eq!(d.get(1).share_count, u32::MAX);
+        d.check().unwrap();
+    }
+
+    #[test]
+    fn rotate_modified_moves_head_to_tail() {
+        let mut e = [Pfn::FREE; 6];
+        let mut d = db(&mut e);
+        for pfn in [1u64, 2, 3] {
+            d.allocate(pfn, 0x1000 + pfn * 8, 0x400 + pfn, false);
+            d.get_mut(pfn).flags |= flag::MODIFIED;
+            d.unshare(pfn, false, false).unwrap();
+        }
+        assert_eq!(order(&d, Location::Modified), [1, 2, 3]);
+        assert!(d.rotate_modified(1));
+        assert_eq!(order(&d, Location::Modified), [2, 3, 1]);
+        assert_eq!(d.first_modified(), Some((2, 0x1010, 0x402)));
+        // Rotating a non-modified frame is a no-op returning false.
+        assert!(!d.rotate_modified(0));
         d.check().unwrap();
     }
 }
