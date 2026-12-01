@@ -13,14 +13,26 @@ use nk_bootinfo::BootInfo;
 use nk_ntabi::disk::*;
 use nk_ntabi::status::*;
 
-pub static GROUP: Group = Group {
-    names: &["vol.partmgr", "vol.volume", "vol.mount"],
-    run,
+pub static PARTMGR_GROUP: Group = Group {
+    names: &["vol.partmgr"],
+    run: run_partmgr,
+    manual: true,
+};
+
+pub static VOLUME_GROUP: Group = Group {
+    names: &["vol.volume"],
+    run: run_volume,
+    manual: true,
+};
+
+pub static MOUNT_GROUP: Group = Group {
+    names: &["vol.mount"],
+    run: run_mount,
     manual: true,
 };
 
 /// This file's test groups, in the order they run.
-pub static GROUPS: &[&Group] = &[&GROUP];
+pub static GROUPS: &[&Group] = &[&PARTMGR_GROUP, &VOLUME_GROUP, &MOUNT_GROUP];
 
 /// The disk, as `disk.sys` names it.
 const DISK: &str = "\\Device\\Harddisk0\\DR0";
@@ -380,21 +392,48 @@ fn mount() -> Result<(), &'static str> {
     result
 }
 
-fn run(r: &mut Report, _: &BootInfo) {
+fn check_images(r: &mut Report) -> bool {
     crate::test::keeps_what_it_started();
     if let Some(absent) = IMAGES.iter().find(|file| ldr::boot_file(file).is_none()) {
         r.skip_rest(format_args!("module {absent} not provided"));
+        return false;
+    }
+    true
+}
+
+fn run_partmgr(r: &mut Report, _: &BootInfo) {
+    if !check_images(r) {
         return;
     }
     r.check("vol.partmgr", partmgr);
-    if !crate::io::service::running("volmgr") {
-        r.skip_rest(format_args!("volmgr.sys was not started"));
+}
+
+fn run_volume(r: &mut Report, _: &BootInfo) {
+    if !check_images(r) {
         return;
     }
-    r.check("vol.volume", volume);
-    if !crate::io::service::running("mountmgr") {
-        r.skip_rest(format_args!("mountmgr.sys was not started"));
+    r.check("vol.volume", || {
+        partmgr()?;
+        if !crate::io::service::running("volmgr") {
+            return Err("volmgr.sys was not started");
+        }
+        volume()
+    });
+}
+
+fn run_mount(r: &mut Report, _: &BootInfo) {
+    if !check_images(r) {
         return;
     }
-    r.check("vol.mount", mount);
+    r.check("vol.mount", || {
+        partmgr()?;
+        if !crate::io::service::running("volmgr") {
+            return Err("volmgr.sys was not started");
+        }
+        volume()?;
+        if !crate::io::service::running("mountmgr") {
+            return Err("mountmgr.sys was not started");
+        }
+        mount()
+    });
 }
