@@ -408,6 +408,18 @@ impl TransactionMachine {
         }
     }
 
+    /// Abort the transaction when durable WAL persistence fails before a
+    /// `Prepare` or `Commit` decision wave is delivered to any RM.
+    pub fn fail_durability(&mut self) {
+        self.phase = Phase::RolledBack;
+        self.outcome = Outcome::Aborted;
+        for en in &mut self.enlistments {
+            if en.phase != EnlistmentPhase::ReadOnly {
+                en.phase = EnlistmentPhase::RolledBack;
+            }
+        }
+    }
+
     fn enter_pre_prepare(&mut self) -> Vec<NotifyAction> {
         let mut actions = Vec::new();
         for en in &mut self.enlistments {
@@ -923,5 +935,24 @@ mod tests {
         assert_eq!(tx4.phase(), Phase::RollingBack);
         assert!(tx4.remove_enlistment(r2).is_empty());
         assert_eq!(tx4.phase(), Phase::RolledBack);
+    }
+
+    #[test]
+    fn fail_durability_aborts_prepared_tx_and_preserves_readonly() {
+        let mut tx = TransactionMachine::new();
+        let e1 = tx
+            .enlist(TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT)
+            .unwrap();
+        let e2 = tx
+            .enlist(TRANSACTION_NOTIFY_PREPARE | TRANSACTION_NOTIFY_COMMIT)
+            .unwrap();
+        let _ = tx.begin_commit().unwrap();
+        let _ = tx.read_only(e1).unwrap();
+        let _ = tx.prepare_complete(e2).unwrap();
+        assert_eq!(tx.phase(), Phase::Committing);
+        tx.fail_durability();
+        assert_eq!(tx.phase(), Phase::RolledBack);
+        assert_eq!(tx.outcome(), Outcome::Aborted);
+        assert!(tx.is_finished());
     }
 }

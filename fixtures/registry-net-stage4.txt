@@ -14,6 +14,12 @@ value Start dword 0
 value Tag dword 5
 value Type dword 1
 
+key ControlSet001\Control\ComputerName\ComputerName
+value ComputerName sz NK-HOST
+
+key ControlSet001\Control\ComputerName\ActiveComputerName
+value ComputerName sz NK-HOST
+
 key ControlSet001\Services\Tcpip\Parameters
 value NameServer sz 10.0.2.2
 

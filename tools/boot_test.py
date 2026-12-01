@@ -4,7 +4,7 @@
 Usage:
   boot_test.py <scenario>            run one scenario from tools/scenarios.toml
   boot_test.py --tier <tier>         run every scenario of a tier, in parallel
-  boot_test.py --gate fast|batch|full
+  boot_test.py --gate fast|batch|arm|full
                                      run the gate tier's scenarios that this
                                      gate selects (below), in parallel
   boot_test.py <scenario> --run      serial console on this terminal, no verdict
@@ -61,6 +61,7 @@ import concurrent.futures
 import ctypes
 import json
 import os
+import platform
 import secrets
 import shutil
 import signal
@@ -131,8 +132,20 @@ def load_golden(name):
     return golden
 
 
-def kvm_usable():
-    return os.access("/dev/kvm", os.R_OK | os.W_OK) and not os.environ.get("NO_KVM")
+def host_arch():
+    """Normalize `platform.machine()` to the scenario architecture name."""
+    m = platform.machine().lower()
+    if m in ("x86_64", "amd64"):
+        return "x86_64"
+    if m in ("aarch64", "arm64"):
+        return "aarch64"
+    return m
+
+
+def kvm_usable(arch=None):
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK) or os.environ.get("NO_KVM"):
+        return False
+    return arch is None or host_arch() == arch
 
 
 def smp_of(sc):
@@ -140,10 +153,10 @@ def smp_of(sc):
     return int(sc.get("smp", SMP))
 
 
-def kernel_cmdline(sc):
+def kernel_cmdline(sc, key="cmdline"):
     """The scenario's command line, plus the CPU count the kernel should
     find, so that a processor that fails to show up fails a test."""
-    words = sc.get("cmdline", "").split()
+    words = sc.get(key, "").split()
     extra = os.environ.get("NK_EXTRA_CMDLINE", "").split()
     if extra:
         words.extend(extra)
@@ -169,6 +182,13 @@ def disk_devices(arch, disk):
         if arch != "x86_64":
             raise ValueError("nvme disk is supported on x86_64 only")
         return drive + ["-device", "nvme,drive=nkdata,serial=nk-nvme"]
+    if disk == "nvme-bridge":
+        if arch != "x86_64":
+            raise ValueError("nvme-bridge disk is supported on x86_64 only")
+        return drive + [
+            "-device", "pcie-root-port,id=rp1,slot=1,chassis=1",
+            "-device", "nvme,bus=rp1,drive=nkdata,serial=nk-nvme",
+        ]
     raise ValueError(f"unknown disk {disk!r}")
 
 
@@ -209,13 +229,15 @@ def qemu_command(arch, smp, interactive, disk=None, usb=None, usb_kbd=False, ser
     if arch == "x86_64":
         machine = "q35,i8042=off" if no_i8042 else "q35"
         cmd = ["qemu-system-x86_64", "-machine", machine]
-        cmd += ["-enable-kvm", "-cpu", "host"] if kvm_usable() else ["-cpu", "max"]
+        cmd += ["-enable-kvm", "-cpu", "host"] if kvm_usable("x86_64") else ["-cpu", "max"]
     else:
         if no_i8042:
             raise ValueError("no_i8042 is supported on x86_64 only")
-        # TCG on an x86 host. gic-version=3 and ACPI are what Windows on
-        # arm64 expects of the `virt` machine.
-        cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "neoverse-n1"]
+        # gic-version=3 and ACPI are what Windows on arm64 expects of the
+        # `virt` machine. Use KVM when running natively on a KVM-capable arm64
+        # host; otherwise fall back to TCG neoverse-n1 emulation.
+        cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3"]
+        cmd += ["-enable-kvm", "-cpu", "host"] if kvm_usable("aarch64") else ["-cpu", "neoverse-n1"]
     cmd += [
         "-m", memory or MEM, "-smp", str(smp),
         "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
@@ -1170,12 +1192,22 @@ def run_stage4_peer(directory, stop_event, errors):
                         log_lines.append(f"stage4 udp6 echo ok len={len(upay)}")
                 continue
 
-            # IPv4: DHCPv4(67), DNS(53), TCP echo(7790)
+            # IPv4: ICMP(1), DHCPv4(67), DNS(53), TCP echo(7790)
             v4 = parse_ipv4_frame(frame)
             if v4 is None:
                 continue
             _dmac, smac, proto, sip, dip, pay = v4
-            if proto == 17 and len(pay) >= 8:
+            if proto == 1 and dip == NET_PEER_IP and len(pay) >= 8 and pay[0] == 8:
+                ident, seq = struct.unpack("!HH", pay[4:8])
+                reply_icmp = struct.pack("!BBHHH", 0, 0, 0, ident, seq) + pay[8:]
+                csum = inet_checksum(reply_icmp)
+                reply_icmp = reply_icmp[:2] + struct.pack("!H", csum) + reply_icmp[4:]
+                ip_id += 1
+                send_eth_frame(s, build_ipv4_frame(smac, NET_PEER_MAC, 1, NET_PEER_IP, sip, reply_icmp, ident=ip_id))
+                log_lines.append(
+                    f"stage4 icmp4 echo ok src={'.'.join(str(b) for b in sip)} id={ident:#x} seq={seq}"
+                )
+            elif proto == 17 and len(pay) >= 8:
                 sport, dport, ulen, _ = struct.unpack("!HHHH", pay[:8])
                 upay = pay[8:ulen]
                 if dport == 67 and len(upay) >= 240 and upay[236:240] == DHCP_MAGIC_COOKIE:
@@ -1595,7 +1627,8 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
             missing = ["(prebuilt image)"]
         else:
             missing = mkesp.build(arch, esp, cmdline=kernel_cmdline(sc),
-                                  registry=sc.get("registry", ()))
+                                  registry=sc.get("registry", ()),
+                                  kernel_variant=sc.get("kernel", "default"))
         shutil.copyfile(FIRMWARE[arch][1], directory / "vars.fd")
         if disk:
             make_disk(sc, data)
@@ -1638,6 +1671,53 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
                 no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
             )
             text = (directory / "serial.log").read_text(errors="replace")
+        if "cmdline2" in sc and not image:
+            boot1_log = judge.Log(text)
+            boot1_problems = []
+            if timed_out:
+                boot1_problems.append("boot 1 timed out before abrupt power-off")
+            if boot1_log.fatal:
+                boot1_problems.append(f"boot 1 fatal: {boot1_log.fatal[0][1]}")
+            if "NK-CRASH-SEED-POWEROFF" not in text:
+                boot1_problems.append("boot 1 did not reach NK-CRASH-SEED-POWEROFF")
+            boot1_problems += host_errors
+            if not boot1_problems and sc.get("disk_expect") == "ntfs-crash-replay":
+                boot1_problems += ntfsdisk.verify_logfile_dirty(data)
+            if boot1_problems:
+                print(f"boot test {name}: FAILED (boot 1)")
+                for p in boot1_problems:
+                    print(f"  {p}")
+                print(f"  last serial lines ({directory / 'serial.log'}):")
+                for line in boot1_log.tail():
+                    print(f"    {line}")
+                return 1
+            (directory / "serial.log").rename(directory / "boot1-serial.log")
+            missing = mkesp.build(arch, esp, cmdline=kernel_cmdline(sc, "cmdline2"),
+                                  registry=sc.get("registry", ()),
+                                  kernel_variant=sc.get("kernel", "default"))
+            shutil.copyfile(FIRMWARE[arch][1], directory / "vars.fd")
+            # Keep `data.img` untouched from Boot 1 so Boot 2 mounts the dirty
+            # volume and replays `$LogFile`.
+            timed_out, marks, host_errors = boot(
+                arch, smp_of(sc), directory, interactive, disk=disk,
+                usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
+                nic=nic, net_peer=net_peer, memory=memory,
+                no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
+            )
+            text = (directory / "serial.log").read_text(errors="replace")
+            if judge.firmware_hung(text, timed_out):
+                print(f"boot test {name}: firmware never started the loader on boot 2; booting once more")
+                for kept in ("serial.log", "hang-registers.txt"):
+                    if (directory / kept).exists():
+                        (directory / kept).rename(directory / f"firmware-hang-boot2.{kept}")
+                shutil.copyfile(FIRMWARE[arch][1], directory / "vars.fd")
+                timed_out, marks, host_errors = boot(
+                    arch, smp_of(sc), directory, interactive, disk=disk,
+                    usb=usb, usb_kbd=usb_kbd, serial2=serial2, hotplug=hotplug,
+                    nic=nic, net_peer=net_peer, memory=memory,
+                    no_i8042=no_i8042, vga=vga, console_nonce=console_nonce,
+                )
+                text = (directory / "serial.log").read_text(errors="replace")
         log = judge.Log(text)
         golden = load_golden(sc["golden"]) if "golden" in sc and not bless else None
         problems = judge.judge(
@@ -1676,7 +1756,14 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
         if expect == "ok" and counts[0] > 0 and net_peer == "stage4-peer":
             peer_log_path = directory / "net-peer.log"
             peer_log = peer_log_path.read_text(errors="replace") if peer_log_path.exists() else ""
-            for marker in ("dhcp ack ok", "dns A ok", "dns AAAA ok", "stage4 tcp4 echo ok", "stage4 udp6 echo ok"):
+            for marker in (
+                "dhcp ack ok",
+                "dns A ok",
+                "dns AAAA ok",
+                "stage4 tcp4 echo ok",
+                "stage4 udp6 echo ok",
+                "stage4 icmp4 echo ok",
+            ):
                 if marker not in peer_log:
                     problems.append(f"stage4-peer did not record {marker!r} in net-peer.log")
         if expect == "ok" and counts[0] > 0 and console_nonce is not None:
@@ -1757,8 +1844,8 @@ def matches(paths, changed):
 
 
 def select(scenarios, gate, changed):
-    """The names of the gate tier's scenarios that `gate` ("fast", "batch"
-    or "full") boots, given the changed files (None: all of them)."""
+    """The names of the gate tier's scenarios that `gate` ("fast", "batch",
+    "arm" or "full") boots, given the changed files (None: all of them)."""
     names = []
     for name, sc in scenarios.items():
         if sc.get("tier") != "gate":
@@ -1768,7 +1855,9 @@ def select(scenarios, gate, changed):
             run = sc["arch"] == "x86_64" and (name == "x86_64" or selected)
         elif gate == "batch":
             run = sc["arch"] == "x86_64" and (
-                sc.get("expect", "ok") == "ok" or changed is None or selected)
+                sc.get("expect", "ok") in ("ok", "os-boot") or changed is None or selected)
+        elif gate == "arm":
+            run = sc["arch"] == "aarch64"
         else:
             run = True
         if run:
@@ -1815,6 +1904,10 @@ def run_gate(gate, scenarios):
     """Run what `gate` selects of the gate tier, and say what that was."""
     if gate == "full":
         return run_tier("gate", scenarios)
+    if gate == "arm":
+        names = select(scenarios, "arm", None)
+        print(f"arm gate: {len(names)} aarch64 scenarios")
+        return run_tier("gate", scenarios, label="tier gate (arm)", names=names)
     total = sum(sc.get("tier") == "gate" for sc in scenarios.values())
     base = gate_base(gate)
     changed = changed_files(base)
@@ -1955,7 +2048,7 @@ def main():
         signal.signal(sig, lambda n, _: sys.exit(128 + n))
     OUT.mkdir(parents=True, exist_ok=True)
     if gate:
-        if args or flags or image or tier or repeat != 1 or gate not in ("fast", "batch", "full"):
+        if args or flags or image or tier or repeat != 1 or gate not in ("fast", "batch", "arm", "full"):
             sys.exit(__doc__)
         return run_gate(gate, scenarios)
     if tier:

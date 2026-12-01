@@ -2,7 +2,7 @@
 
 The remaining phases from NK's current state to a full Windows PE rescue disk, bare-metal PC bring-up, and production hardening.
 
-**Rule of this file:** a phase gets a detailed plan when it starts and leaves this file once proven. What already runs (Phases 0–10, Stage 4 networking, plus pulled-forward Phase 12: ACPI/PCI, AHCI/NVMe, FAT32 & NTFS, `mup.sys`, CLFS/KTM, `fs_rec`, `ramdisk`/`wimmount`, KMDF/USB/HID/PS2 `i8042prt`, `kdcom`, NDIS/TCP/IP dual-stack IPv4+IPv6/DHCPv4/DNS/`nsiproxy`/Winsock, `ntdll`/`autochk`/`smss`/`csrss`, writable REGF/`HvLE` hives, ALPC, disk paging files, `dxgkrnl`/`win32k*.sys`, interactive `cmd.exe` + `conhost.exe`, and `aarch64` EL0 user-mode/`svc` parity) is summarized in [README.md](../README.md) and documented in [doc/design/](design/).
+**Rule of this file:** a phase gets a detailed plan when it starts and leaves this file once proven. What already runs (Phases 0–10, Stage 4 networking, plus pulled-forward items from Phases 11–14: ACPI/PCI + PCIe root-port bridge-window arbitration & multi-queue MSI-X CPU affinity, AHCI/NVMe, FAT32 & NTFS including unclean `$LogFile` crash-replay recovery across boots, `mup.sys`, CLFS & persistent disk-backed KTM WAL recovery, `fs_rec`, live `ramdisk.sys` FAT12 mount & `wimmount`, KMDF/USB/HID/PS2 `i8042prt`, `kdcom`, NDIS/TCP/IP dual-stack IPv4+IPv6/DHCPv4/DNS/`nsiproxy`/Winsock + unmodified `ipconfig`/`route`/`nslookup`/ICMPv4, `ntdll`/`autochk`/`smss`/`csrss`, writable REGF/`HvLE` hives, ALPC, disk paging files, `dxgkrnl`/`win32k*.sys`, interactive `cmd.exe` + `conhost.exe`, self-test-free OS boot mode, non-System user-token DACL enforcement across OB/CM/IO, and `aarch64` EL0 user-mode/`svc` parity with parallel arm64 CI) is summarized in [README.md](../README.md) and documented in [doc/design/](design/).
 
 ---
 
@@ -25,9 +25,9 @@ flowchart LR
 
 | Phase | Scope (What NK Gains) | Measurable Proof (Unmodified Binaries) |
 | --- | --- | --- |
-| **11 — Rescue disk** | `winpeshl`, local services, stock `wpeinit.exe` over live Stage 4 networking (IPv6 dual-stack, DHCPv4, DNS, and `nsiproxy.sys` are already proven), Realtek NDIS miniport on OptiPlex, and self-test-free release boot images | Flat-boot WinPE reaches `X:\windows\system32>` (offline first, then full stock `wpeinit.exe` with live networking on QEMU and OptiPlex) |
-| **13 — Full Windows boot & PnP install** | Normal NTFS system-volume boot to interactive logon; persistent log-backed KTM & crash-replay NTFS `$LogFile`; Microsoft's own userspace PnP device installation & Driver Store | Controlled Windows 10 install reaches logon; previously unseen supported hardware installs via Windows PnP |
-| **14 — Production security & hardening** | Full ACL/SD enforcement, Code Integrity, Secure Boot integration, PCI BAR/bridge arbitration, multi-queue MSI-X affinity & processor groups, DMA bounce buffering & IOMMU isolation | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
+| **11 — Rescue disk** | `services.exe`/`svchost`/`nsisvc` (for `ping.exe` & local services), `winpeshl`, stock `wpeinit.exe` over live Stage 4 networking (self-test-free OS boot mode, live `ramdisk.sys` FAT12 mount, IPv6 dual-stack, DHCPv4, DNS, `nsiproxy.sys`, and unmodified `ipconfig`/`route`/`nslookup`/ICMPv4 are already proven), and Realtek NDIS miniport on OptiPlex | Flat-boot WinPE reaches `X:\windows\system32>` (offline first, then full stock `wpeinit.exe` with live networking on QEMU and OptiPlex) |
+| **13 — Full Windows boot & PnP install** | Normal NTFS system-volume boot to interactive logon; Microsoft's own userspace PnP device installation & Driver Store (persistent disk-backed KTM WAL recovery and unclean NTFS `$LogFile` crash replay across boots are already proven) | Controlled Windows 10 install reaches logon; previously unseen supported hardware installs via Windows PnP |
+| **14 — Production security & hardening** | Code Integrity, Secure Boot integration, multi-group (>64 CPU) processor groups, DMA bounce buffering & IOMMU isolation (non-System user-token DACL/SD enforcement across OB/CM/IO and PCIe bridge-window arbitration + multi-queue MSI-X affinity are already proven) | Hardened boot across Intel and AMD PCs (`H2`) without hardware-specific NK patches |
 
 ### Parallel Bare-Metal Track (Decoupled from Phase 11)
 
@@ -58,8 +58,8 @@ Kernel export coverage across Microsoft's pinned Windows 10 19045.2006 corpus (`
 ## Open Risks
 
 - **Private layouts & undocumented HAL contracts:** `acpi.sys`, `pci.sys`, and `win32k*.sys` rely on undocumented structs and dispatch tables where public PDBs and observed binary behavior are the only specification.
-- **Physical PC & multiqueue NIC hardware depth:** Moving from QEMU single-disk AHCI to real hardware stresses PCI bridge-window arbitration, MSI-X affinity, processor groups, DMA bounce buffering, cache coherency, and device power transitions.
-- **NTFS crash recovery beyond clean remount:** Current NTFS scenarios prove live read/write/ADS/EA/hardlink/pagefile and verified clean lock/dismount/remount persistence alongside `clfs.sys` and in-memory KTM 2PC; persistent log-backed KTM recovery and unclean `$LogFile` crash replay remain for Phase 13.
+- **Physical PC & multiqueue NIC hardware depth:** PCIe root-port bridge-window arbitration and multi-queue MSI-X CPU affinity are now proven on QEMU `q35` (`x86_64-pci-bridge-msix`); moving to real hardware still stresses processor groups (>64 CPUs), DMA bounce buffering, cache coherency, and device power transitions.
+- **Userspace services & RPC endpoint mapper:** Unmodified `ipconfig.exe`, `route.exe`, `nslookup.exe`, and Winsock2 `SOCK_RAW` ICMPv4 run over Stage 4 networking, while `ping.exe` (`iphlpapi!IcmpCreateFile` -> `winnsi.dll`) and full `wpeinit.exe` await `services.exe` / `svchost` / `nsisvc` RPC bring-up.
 - **Pinned build coupling:** Syscall numbers shifted inside the 19041 family (471 at release, 473 later), so user mode and NK's tables must stay pinned to 10.0.19045.2006.
 - **No public arm64 Windows 10 binaries:** arm64 continues to be proven via WDK samples, NK conformance drivers, and architecture-independent Windows oracle transcripts.
 - **WinPE licensing & DWM:** WinPE is excluded from test fixtures due to its deployment-kit license (users supply their own licensed WinPE/Windows files). Desktop Window Manager composition (`dwm.exe`) is out of scope for rescue-disk console boot.

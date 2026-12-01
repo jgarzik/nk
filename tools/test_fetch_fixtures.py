@@ -163,6 +163,31 @@ class Fetch(unittest.TestCase):
         last = out.getvalue().splitlines()[-3:]
         self.assertTrue(any("gone.sys" in line for line in last), last)
 
+    def test_arch_filter_selects_matching_and_any_fixtures(self):
+        manifest = [
+            {"file": "x64.sys", "arch": "x86_64", "url": "https://example.invalid/x64.sys", "sha256": SHA},
+            {"file": "arm.sys", "arch": "aarch64", "url": "https://example.invalid/arm.sys", "sha256": SHA},
+            {"file": "common.hiv", "arch": "any", "url": "https://example.invalid/common.hiv", "sha256": SHA},
+        ]
+        requested = []
+
+        def server(request, timeout):
+            requested.append(request.full_url)
+            return Answer(BYTES)
+
+        with mock.patch.object(fetch_fixtures, "load_manifest", lambda: manifest):
+            with mock.patch.object(fetch_fixtures.urllib.request, "urlopen", server):
+                with mock.patch.object(
+                    fetch_fixtures.sys, "argv", ["fetch_fixtures.py", "--arch", "aarch64"]
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        status = fetch_fixtures.main()
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            requested,
+            ["https://example.invalid/arm.sys", "https://example.invalid/common.hiv"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

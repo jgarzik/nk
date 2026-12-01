@@ -1367,12 +1367,12 @@ disk_expect = "fat-unchanged"
 [x86_64-clfs-ktm]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/tm/", "lib/tm/", "kernel/ke/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs"]
+paths = ["kernel/tm/", "lib/tm/", "kernel/ke/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
 cmdline = "test=fat.clfs_ktm"
 registry = ["storage", "volumes", "mount", "fat", "clfs"]
 disk = "ahci"
 disk_image = "fat32-mbr"
-disk_expect = "fat-unchanged"
+disk_expect = "fat-clfs-ktm"
 
 # fastfat.sys started with pcw.sys, cng.sys and ksecdd.sys, as on
 # Windows: its reinitialisation routine runs EFS initialisation and
@@ -1634,6 +1634,30 @@ disk = "ahci"
 disk_image = "fat32-smss-gpt"
 disk_expect = "smss-hive"
 
+# Phase 11 self-test-free OS release boot proof: nkkrnl built with
+# `--no-default-features` (zero selftest code compiled in) boots directly into
+# unmodified Windows 10 smss.exe -> autochk.exe -> nkt.exe --sm-subsys ->
+# NtShutdownSystem(ShutdownPowerOff) with clean ACPI power-off and verified
+# on-disk hive/transcript state.
+
+[x86_64-os-boot]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+expect = "os-boot"
+paths = [
+    "kernel/main.rs",
+    "kernel/Cargo.toml",
+    "kernel/ps/",
+    "user/nkt/",
+    "tools/mkesp.py",
+    "tools/judge.py",
+]
+registry = ["storage", "volumes", "mount", "fat", "smss"]
+disk = "ahci"
+disk_image = "fat32-smss-gpt"
+disk_expect = "smss-hive"
+
 # Phase 9 Win32 base proof: unmodified Windows 10 22H2 smss.exe -> csrss.exe
 # (csrsrv + basesrv, no winsrv) -> wininit.exe -> detached cmd.exe proofs
 # (`ver`, `echo`/`dir`/`type`, `kernel32!CreateProcessW` `cmd /c ver`, `exit 7`).
@@ -1875,6 +1899,31 @@ disk = "ahci"
 disk_image = "ntfs-gpt"
 disk_expect = "ntfs-recovery"
 
+# Two-boot unclean NTFS crash-replay proof: Boot 1 writes/flushes files and
+# abruptly powers off without dismounting (`hal::power_off_or_halt`), leaving
+# the NTFS volume dirty; Boot 2 mounts the same disk under unmodified ntfs.sys
+# so `$LogFile` replays cleanly, verifies seeded files, writes a post-replay
+# file, dismounts cleanly, and host `ntfsfix -n` + `ntfscat` checks the volume.
+[x86_64-ntfs-crash-replay]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cc/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/tm/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+    "tools/boot_test.py",
+]
+cmdline = "test=ntfs.crash_seed"
+cmdline2 = "test=ntfs.crash_replay"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-crash-replay"
+
 [x86_64-ntfs-pagefile]
 arch = "x86_64"
 tier = "gate"
@@ -1962,3 +2011,49 @@ paths = [
 ]
 cmdline = "test=mup.load"
 registry = ["mup"]
+
+# Non-System user-token DACL enforcement across OB (event, section, OBJ_OPENIF),
+# CM (persisted registry key SD + NtSetSecurityObject), and IO (FILE_DEVICE_SECURE_OPEN).
+
+[x86_64-se-acl]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/se/",
+    "kernel/ob/",
+    "kernel/cm/",
+    "kernel/mm/view.rs",
+    "kernel/io/file.rs",
+    "kernel/svc/capture.rs",
+    "kernel/selftest/setoken.rs",
+]
+cmdline = "test=se.acl"
+
+[aarch64-se-acl]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=se.acl"
+
+# PCIe root-port bridge-window arbitration and multi-queue MSI-X CPU affinity
+# with unmodified Microsoft pci.sys + stornvme.sys + fastfat.sys on 4-CPU q35.
+
+[x86_64-pci-bridge-msix]
+arch = "x86_64"
+tier = "gate"
+smp = 4
+paths = [
+    "lib/hal/pci.rs",
+    "lib/pnp/assign.rs",
+    "kernel/hal/interrupt.rs",
+    "kernel/hal/pci.rs",
+    "kernel/ke/kinterrupt.rs",
+    "kernel/io/interrupt.rs",
+    "kernel/pnp/engine.rs",
+    "kernel/selftest/nvme.rs",
+    "fixtures/registry-storage.txt",
+]
+cmdline = "test=pci.bridge_msix"
+registry = ["storage", "nvme", "volumes", "mount", "fat"]
+disk = "nvme-bridge"
+disk_image = "fat32-gpt"
+disk_expect = "fat-written"

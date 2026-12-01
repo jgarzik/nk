@@ -11,7 +11,9 @@ callers can tell "wrong bytes" from "no network". What could not be had
 is named again in the last lines, where a caller that shows only the
 end of the output shows it.
 
-Usage: fetch_fixtures.py [--check]   (--check: verify only, download nothing)
+Usage: fetch_fixtures.py [--check] [--arch <arch>]
+  --check        verify only, download nothing
+  --arch <arch>  only check/fetch fixtures for <arch> (and arch="any")
 
 Set NK_REQUIRE_FIXTURES=1 to make a missing fixture an error too. CI does,
 so a run can never pass by skipping every driver test.
@@ -72,7 +74,7 @@ def fetch(fx):
         dest.unlink()
     if "--check" in sys.argv:
         return "missing"
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp = dest.with_suffix(f"{dest.suffix}.{os.getpid()}.part")
     attempt, wait = 0, 0
     while True:
         if attempt:
@@ -104,10 +106,24 @@ def fetch(fx):
     return "fetched"
 
 
+def parse_arch(argv):
+    """Return the `--arch <name>` argument from `argv`, or None."""
+    for i, arg in enumerate(argv[1:], start=1):
+        if arg == "--arch" and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith("--arch="):
+            return arg.split("=", 1)[1]
+    return None
+
+
 def main():
     CACHE.mkdir(parents=True, exist_ok=True)
+    arch = parse_arch(sys.argv)
+    fixtures = load_manifest()
+    if arch is not None:
+        fixtures = [fx for fx in fixtures if fx.get("arch") in (arch, "any")]
     results = {}
-    for fx in load_manifest():
+    for fx in fixtures:
         results[fx["file"]] = fetch(fx)
         print(f"{results[fx['file']]:8} {fx['file']}")
     for verdict, what in (("bad", "have the wrong bytes"), ("missing", "could not be downloaded")):

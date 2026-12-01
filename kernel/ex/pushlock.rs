@@ -731,18 +731,21 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
         return STATUS_INVALID_PARAMETER;
     }
 
-    // SAFETY: initialize a notification event inside an `Arc` before acquiring
-    // `ADDR_WAITERS` so no allocation happens under `Rank::PushLock`.
-    let mut ev = unsafe { core::mem::zeroed::<KEVENT>() };
-    // SAFETY: local `KEVENT` initialized before moving into `Arc`.
-    unsafe {
-        wait::KeInitializeEvent(&raw mut ev, 0 /* NotificationEvent */, 0)
-    };
+    // Allocate `AddrWaitSlot` on the heap BEFORE calling `KeInitializeEvent`:
+    // `KeInitializeEvent` sets `WaitListHead.{Flink,Blink}` to point at itself,
+    // so moving a `KEVENT` after initialization would leave `WaitListHead`
+    // pointing at stale stack memory.
     let slot = alloc::sync::Arc::new(AddrWaitSlot {
         lock_addr: lock.addr(),
-        event: UnsafeCell::new(ev),
+        // SAFETY: `KEVENT` is POD and initialized in-place below before sharing.
+        event: UnsafeCell::new(unsafe { core::mem::zeroed::<KEVENT>() }),
         next: UnsafeCell::new(core::ptr::null()),
     });
+    // SAFETY: `slot` is at its final heap address inside `Arc` and not yet
+    // published to `ADDR_WAITERS`.
+    unsafe {
+        wait::KeInitializeEvent(slot.event.get(), 0 /* NotificationEvent */, 0)
+    };
     let list_ref = alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&slot));
 
     let inserted = {
@@ -1059,7 +1062,9 @@ pub fn words_test() -> Result<(), &'static str> {
     })();
     KeLeaveCriticalRegion();
     result?;
-    crate::selftest::mup::address_wait_unit_test()
+    #[cfg(feature = "selftest")]
+    crate::selftest::mup::address_wait_unit_test()?;
+    Ok(())
 }
 
 /// This thread holds the lock one way and a helper wants it another.

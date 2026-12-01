@@ -206,10 +206,12 @@ unsafe extern "C" fn file_system_control(
                 } else {
                     state.locked_by = core::ptr::null_mut();
                     let vpb = (*vcb).vpb;
+                    drop(state);
                     if !vpb.is_null() {
-                        (*vpb).Flags &= !VPB_LOCKED;
+                        super::mount::dismount_raw(vpb)
+                    } else {
+                        STATUS_SUCCESS
                     }
-                    STATUS_SUCCESS
                 }
             }
             FSCTL_IS_VOLUME_MOUNTED | FSCTL_ALLOW_EXTENDED_DASD_IO => STATUS_SUCCESS,

@@ -201,6 +201,7 @@ unsafe extern "system" {
         initial_state: u8,
     ) -> NtStatus;
     fn NtSetEvent(handle: Handle, previous_state: *mut i32) -> NtStatus;
+    fn NtShutdownSystem(action: u32) -> NtStatus;
     fn NtResetEvent(handle: Handle, previous_state: *mut i32) -> NtStatus;
     fn NtCreateMutant(
         handle: *mut Handle,
@@ -1533,6 +1534,13 @@ unsafe fn run_smss_subsys(peb: *mut c_void) -> NtStatus {
         unsafe {
             let _ = NtSetEvent(eh, core::ptr::null_mut());
             let _ = NtClose(eh);
+        }
+    } else if env_ok && st_dos == STATUS_SUCCESS && st_sm == STATUS_SUCCESS {
+        // Running under self-test-free OS boot mode (no selftest harness event):
+        // request clean system power-off once SMSS + subsystem init succeeded.
+        // SAFETY: native syscall to `ntdll!NtShutdownSystem(ShutdownPowerOff)`.
+        unsafe {
+            let _ = NtShutdownSystem(2);
         }
     }
     STATUS_SUCCESS

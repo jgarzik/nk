@@ -2557,7 +2557,8 @@ fn run_nkt(r: &mut Report, info: &BootInfo) {
     // so `nkt.exe`'s `ob.dir` test matches a booted Windows system.
     crate::test::keeps_what_it_started();
     let kd_dir: alloc::vec::Vec<u16> = "\\KnownDlls".encode_utf16().collect();
-    if let Ok((dir_body, _)) = crate::ob::create_directory(None, &kd_dir, true, true) {
+    if let Ok((dir_body, _)) = crate::ob::create_directory_with_sd(None, &kd_dir, true, true, None)
+    {
         // SAFETY: release our extra ref; `OBJ_PERMANENT` keeps `\KnownDlls` alive.
         unsafe { crate::ob::object::dereference(dir_body) };
     }

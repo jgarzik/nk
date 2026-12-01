@@ -121,12 +121,16 @@ class Selection(unittest.TestCase):
             "x86_64", "x86_64-smp1", "x86_64-storage", "x86_64-neg-lock",
             "x86_64-neg-other", "x86_64-known-bad"])
 
+    def test_the_arm_gate_boots_every_aarch64_gate_scenario(self):
+        self.assertEqual(self.select("arm", None), ["aarch64", "aarch64-neg-lock"])
+        self.assertEqual(self.select("arm", []), ["aarch64", "aarch64-neg-lock"])
+
     def test_the_full_gate_boots_the_whole_tier(self):
         whole = [name for name in SCENARIOS if name != "x86_64-soak"]
         self.assertEqual(self.select("full", None), whole)
         self.assertEqual(self.select("full", []), whole)
 
-    def test_no_gate_boots_another_tier_or_arm64_but_the_full_one(self):
+    def test_no_gate_boots_another_tier_or_arm64_but_arm_and_full(self):
         for gate in ("fast", "batch"):
             for changed in (None, ["kernel/ke/spinlock.rs"]):
                 names = self.select(gate, changed)

@@ -157,6 +157,16 @@ impl Claims {
     pub fn count(&self, holder: usize) -> usize {
         self.held.iter().filter(|(h, _, _)| *h == holder).count()
     }
+
+    /// Assigned (non-kept) ranges currently held by `holder`: used to constrain
+    /// child allocations behind a PCI-to-PCI bridge to the bridge's decoded
+    /// forwarding windows.
+    pub fn assigned_ranges(&self, holder: usize) -> Vec<Range> {
+        self.held
+            .iter()
+            .filter_map(|&(h, range, kept)| (h == holder && !kept).then_some(range))
+            .collect()
+    }
 }
 
 /// Why a list of requirements could not be satisfied.
@@ -179,6 +189,9 @@ pub struct Assignment {
     pub partials: Vec<Partial>,
     /// What it now holds, to be recorded in the [`Claims`].
     pub ranges: Vec<Range>,
+    /// Indices into `partials` of multi-message MSI-X descriptors whose
+    /// requirement requested `IrqPolicySpreadMessagesAcrossAllProcessors`.
+    pub spread_interrupts: Vec<usize>,
 }
 
 /// The first multiple of `alignment` at or above `value`.
@@ -243,6 +256,19 @@ pub fn assign(
     claims: &Claims,
     exempt: &dyn Fn(usize) -> bool,
 ) -> Result<Assignment, Failure> {
+    assign_in_windows(list, boot, claims, exempt, &[])
+}
+
+/// Like [`assign`], constraining `Memory`, `Port`, and `BusNumber` allocations
+/// to lie inside `parent_windows` whenever `parent_windows` contains at least
+/// one window for that resource space (PCIe bridge-window arbitration).
+pub fn assign_in_windows(
+    list: &IoList,
+    boot: &[Partial],
+    claims: &Claims,
+    exempt: &dyn Fn(usize) -> bool,
+    parent_windows: &[Range],
+) -> Result<Assignment, Failure> {
     let mut result = Assignment::default();
     let descriptors = &list.descriptors;
     let mut at = 0;
@@ -261,13 +287,24 @@ pub fn assign(
                 push(&mut result.partials, partial)?;
             }
             _ => {
-                let placed = descriptors[at..end]
-                    .iter()
-                    .find_map(|descriptor| place(descriptor, boot, claims, exempt, &result.ranges));
+                let placed = descriptors[at..end].iter().find_map(|descriptor| {
+                    place(
+                        descriptor,
+                        boot,
+                        claims,
+                        exempt,
+                        &result.ranges,
+                        parent_windows,
+                    )
+                });
                 match placed {
                     Some(Placed::Unsupported) => return Err(Failure::Unsupported(at)),
-                    Some(Placed::At(partial, range)) => {
+                    Some(Placed::At(partial, range, spread)) => {
+                        let idx = result.partials.len();
                         push(&mut result.partials, partial)?;
+                        if spread {
+                            push(&mut result.spread_interrupts, idx)?;
+                        }
                         if let Some(range) = range {
                             push(&mut result.ranges, range)?;
                         }
@@ -288,9 +325,56 @@ fn push<T>(list: &mut Vec<T>, item: T) -> Result<(), Failure> {
 }
 
 enum Placed {
-    /// The descriptor and, if it claims anything, the claim.
-    At(Partial, Option<Range>),
+    /// The descriptor, its claim (if any), and whether a multi-message
+    /// interrupt requested `IrqPolicySpreadMessagesAcrossAllProcessors`.
+    At(Partial, Option<Range>, bool),
     Unsupported,
+}
+
+/// Return sorted inclusive `[start, end]` parent windows matching `space`.
+fn windows_for(parent_windows: &[Range], space: Space) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = parent_windows
+        .iter()
+        .filter(|w| w.space == space && w.start <= w.end)
+        .map(|w| (w.start, w.end))
+        .collect();
+    out.sort_unstable_by_key(|&(start, _)| start);
+    out
+}
+
+/// Whether `[start, end]` fits within `windows` (or `windows` is empty).
+fn inside_windows(windows: &[(u64, u64)], start: u64, end: u64) -> bool {
+    windows.is_empty() || windows.iter().any(|&(ws, we)| ws <= start && end <= we)
+}
+
+/// Find the lowest aligned non-overlapping range in `[lo, hi]`.
+fn scan_interval(
+    choice: &Choice<'_>,
+    lo: u64,
+    hi: u64,
+    claims: &Claims,
+    exempt: &dyn Fn(usize) -> bool,
+    own: &[Range],
+    fixed: bool,
+) -> Option<(u64, Range)> {
+    if lo > hi {
+        return None;
+    }
+    let mut start = align_up(lo, choice.wanted.alignment)?;
+    loop {
+        let end = start.checked_add(choice.wanted.length - 1)?;
+        if end > hi {
+            return None;
+        }
+        let range = choice.range(start);
+        let obstacle = claims
+            .obstacle(&range, exempt, fixed)
+            .or_else(|| own.iter().find(|held| held.excludes(&range)).copied());
+        match obstacle {
+            None => return Some((start, range)),
+            Some(held) => start = align_up(held.end.checked_add(1)?, choice.wanted.alignment)?,
+        }
+    }
 }
 
 /// Try one choice of a requirement. `None` if it cannot be had.
@@ -300,6 +384,7 @@ fn place(
     claims: &Claims,
     exempt: &dyn Fn(usize) -> bool,
     own: &[Range],
+    parent_windows: &[Range],
 ) -> Option<Placed> {
     let (Some(space), Some(wanted)) = (space_of(descriptor.kind), descriptor.wanted()) else {
         return Some(Placed::Unsupported);
@@ -314,25 +399,28 @@ fn place(
         let count = wanted.maximum.checked_sub(wanted.minimum)? + 1;
         // `IO_RESOURCE_DESCRIPTOR.u.Interrupt`: AffinityPolicy at data[8..12],
         // TargetedProcessors (KAFFINITY) at data[16..24]. Preserve an explicit
-        // target mask (`IrqPolicySpecifiedProcessors` = 4) when specified.
+        // target mask (`IrqPolicySpecifiedProcessors` = 4) and record spread
+        // requests (`IrqPolicySpreadMessagesAcrossAllProcessors` = 5).
         const IRQ_POLICY_SPECIFIED_PROCESSORS: u32 = 4;
+        const IRQ_POLICY_SPREAD_MESSAGES_ACROSS_ALL_PROCESSORS: u32 = 5;
         let policy = u32::from_le_bytes(descriptor.data[8..12].try_into().unwrap());
         let affinity = if policy == IRQ_POLICY_SPECIFIED_PROCESSORS {
             u64::from_le_bytes(descriptor.data[16..24].try_into().unwrap())
         } else {
             0
         };
+        let spread = count > 1 && policy == IRQ_POLICY_SPREAD_MESSAGES_ACROSS_ALL_PROCESSORS;
         let partial = Partial::raw_messages(
             descriptor.share,
             descriptor.flags,
             u16::try_from(count).ok()?,
             affinity,
         );
-        return Some(Placed::At(partial, None));
+        return Some(Placed::At(partial, None, spread));
     }
     if wanted.length == 0 {
         // Nothing is asked for: the descriptor is passed on.
-        return Some(Placed::At(choice.partial(wanted.minimum), None));
+        return Some(Placed::At(choice.partial(wanted.minimum), None, false));
     }
     // A choice that names one place may have it though it is kept for
     // another device.
@@ -340,11 +428,18 @@ fn place(
         .minimum
         .checked_add(wanted.length - 1)
         .is_some_and(|end| end == wanted.maximum);
+    let windows = if space == Space::Interrupt {
+        Vec::new()
+    } else {
+        windows_for(parent_windows, space)
+    };
     let free = |range: &Range| {
-        claims.obstacle(range, exempt, fixed).is_none()
+        inside_windows(&windows, range.start, range.end)
+            && claims.obstacle(range, exempt, fixed).is_none()
             && !own.iter().any(|held| held.excludes(range))
     };
-    // Where firmware left the device, if this choice allows it.
+    // Where firmware left the device, if this choice allows it and it lies
+    // inside the parent bridge's decoded window (when one applies).
     let configured = boot.iter().find_map(|partial| {
         let (start, length) = match (space, partial.as_interrupt()) {
             (Space::Interrupt, Some((_, _, vector, _))) if !partial.is_message() => {
@@ -357,28 +452,43 @@ fn place(
         (choice.allows(start, length) && free(&choice.range(start))).then_some(start)
     });
     if let Some(start) = configured {
-        return Some(Placed::At(choice.partial(start), Some(choice.range(start))));
+        return Some(Placed::At(
+            choice.partial(start),
+            Some(choice.range(start)),
+            false,
+        ));
     }
     if space == Space::Interrupt && wanted.minimum != wanted.maximum {
         // A line of the driver's or the bus's choosing: NK chooses none.
         return None;
     }
-    // The lowest place the choice allows that nobody holds.
-    let mut start = align_up(wanted.minimum, wanted.alignment)?;
-    loop {
-        let end = start.checked_add(wanted.length - 1)?;
-        if end > wanted.maximum {
-            return None;
-        }
-        let range = choice.range(start);
-        let obstacle = claims
-            .obstacle(&range, exempt, fixed)
-            .or_else(|| own.iter().find(|held| held.excludes(&range)).copied());
-        match obstacle {
-            None => return Some(Placed::At(choice.partial(start), Some(range))),
-            Some(held) => start = align_up(held.end.checked_add(1)?, wanted.alignment)?,
-        }
-    }
+    // The lowest place the choice allows that nobody holds (and inside a
+    // parent bridge window when the parent is a bridge with windows for this
+    // space).
+    let found = if windows.is_empty() {
+        scan_interval(
+            &choice,
+            wanted.minimum,
+            wanted.maximum,
+            claims,
+            exempt,
+            own,
+            fixed,
+        )
+    } else {
+        windows.iter().find_map(|&(ws, we)| {
+            scan_interval(
+                &choice,
+                wanted.minimum.max(ws),
+                wanted.maximum.min(we),
+                claims,
+                exempt,
+                own,
+                fixed,
+            )
+        })
+    };
+    found.map(|(start, range)| Placed::At(choice.partial(start), Some(range), false))
 }
 
 #[cfg(test)]
@@ -890,5 +1000,158 @@ mod tests {
             assignment.partials[0].as_interrupt(),
             Some((0, 1, MESSAGE_TOKEN, 0x4))
         );
+    }
+
+    #[test]
+    fn bridge_window_arbitration_constrains_and_relocates_child_bars() {
+        let bridge = 100usize;
+        let sibling = 101usize;
+        let mut claims = Claims::new();
+        let win1 = Range {
+            space: Space::Memory,
+            start: 0xFE80_0000,
+            end: 0xFE8F_FFFF,
+            shared: false,
+        };
+        let win2 = Range {
+            space: Space::Memory,
+            start: 0x0000_0008_0000_0000,
+            end: 0x0000_0008_001F_FFFF,
+            shared: false,
+        };
+        let bus_win = Range {
+            space: Space::BusNumber,
+            start: 1,
+            end: 2,
+            shared: false,
+        };
+        // Kept boot claim should NOT appear in assigned_ranges.
+        assert!(claims.keep(
+            bridge,
+            &[Range {
+                space: Space::Port,
+                start: 0x2000,
+                end: 0x2FFF,
+                shared: false,
+            }]
+        ));
+        assert!(claims.claim(bridge, &[win2, win1, bus_win]));
+        let windows = claims.assigned_ranges(bridge);
+        assert_eq!(windows.len(), 3);
+        let exempt = |h: usize| h == bridge;
+
+        // 1. Relocatable BAR with no boot config allocates at the start of win1,
+        //    NOT at 0x0000_0000 outside the bridge window.
+        let bar_req = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x4000,
+                alignment: 0x4000,
+                minimum: 0,
+                maximum: 0xFFFF_FFFF,
+            },
+        );
+        let a1 = assign_in_windows(
+            &list(vec![bar_req.clone()]),
+            &[],
+            &claims,
+            &exempt,
+            &windows,
+        )
+        .unwrap();
+        assert_eq!(a1.partials[0].as_range(), Some((0xFE80_0000, 0x4000)));
+
+        // 2. Sibling already claims the start of win1; child skips sibling inside win1.
+        assert!(claims.claim(sibling, &a1.ranges));
+        let a2 = assign_in_windows(
+            &list(vec![bar_req.clone()]),
+            &[],
+            &claims,
+            &exempt,
+            &windows,
+        )
+        .unwrap();
+        assert_eq!(a2.partials[0].as_range(), Some((0xFE80_4000, 0x4000)));
+
+        // 3. Boot BAR outside the bridge window is rejected and relocated inside win1.
+        let bad_boot = [Partial::range(TYPE_MEMORY, 1, 0, 0xE000_0000, 0x4000)];
+        let a3 = assign_in_windows(
+            &list(vec![bar_req.clone()]),
+            &bad_boot,
+            &claims,
+            &exempt,
+            &windows,
+        )
+        .unwrap();
+        assert_eq!(a3.partials[0].as_range(), Some((0xFE80_4000, 0x4000)));
+
+        // 4. Boot BAR inside win1 (free slot) is kept.
+        let good_boot = [Partial::range(TYPE_MEMORY, 1, 0, 0xFE81_0000, 0x4000)];
+        let a4 = assign_in_windows(&list(vec![bar_req]), &good_boot, &claims, &exempt, &windows)
+            .unwrap();
+        assert_eq!(a4.partials[0].as_range(), Some((0xFE81_0000, 0x4000)));
+
+        // 5. 64-bit BAR above 4 GiB selects win2 (skipping win1 where lo > hi).
+        let bar64 = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x1_0000,
+                alignment: 0x1_0000,
+                minimum: 0x1_0000_0000,
+                maximum: 0x0000_00FF_FFFF_FFFF,
+            },
+        );
+        let a5 = assign_in_windows(&list(vec![bar64]), &[], &claims, &exempt, &windows).unwrap();
+        assert_eq!(
+            a5.partials[0].as_range(),
+            Some((0x0000_0008_0000_0000, 0x1_0000))
+        );
+
+        // 6. BAR larger than any bridge window returns Conflict rather than escaping.
+        let huge = IoDescriptor::range(
+            0,
+            TYPE_MEMORY,
+            1,
+            0,
+            Wanted {
+                length: 0x40_0000,
+                alignment: 0x10_0000,
+                minimum: 0,
+                maximum: u64::MAX,
+            },
+        );
+        assert_eq!(
+            assign_in_windows(&list(vec![huge]), &[], &claims, &exempt, &windows),
+            Err(Failure::Conflict(0))
+        );
+    }
+
+    #[test]
+    fn message_spread_policy_is_recorded_only_for_multi_message_spread() {
+        let mut spread_req = IoDescriptor::interrupt(0, 1, INTERRUPT_MESSAGE, 0, 3);
+        spread_req.data[8..12].copy_from_slice(&5u32.to_le_bytes()); // IrqPolicySpreadMessagesAcrossAllProcessors
+
+        let mut single_spread = IoDescriptor::interrupt(0, 1, INTERRUPT_MESSAGE, 0, 0);
+        single_spread.data[8..12].copy_from_slice(&5u32.to_le_bytes());
+
+        let mut default_req = IoDescriptor::interrupt(0, 1, INTERRUPT_MESSAGE, 0, 3);
+        default_req.data[8..12].copy_from_slice(&0u32.to_le_bytes());
+
+        let claims = Claims::new();
+        let assigned = assign(
+            &list(vec![default_req, spread_req, single_spread]),
+            &[],
+            &claims,
+            NOBODY,
+        )
+        .unwrap();
+        assert_eq!(assigned.partials.len(), 3);
+        assert_eq!(assigned.spread_interrupts, vec![1]);
     }
 }

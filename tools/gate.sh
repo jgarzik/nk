@@ -1,9 +1,10 @@
 #!/bin/sh
-# The three gates (doc/TESTING.md). Usage: gate.sh fast|batch|full
+# The gates (doc/TESTING.md). Usage: gate.sh fast|batch|arm|full
 #
 #   fast   every commit: x86-64 only, the boots the change selects
-#   batch  the merged tip of `updates`, and CI: all of x86-64, and arm64
+#   batch  the merged tip of `updates`, and x86-64 CI: all of x86-64, and arm64
 #          compiles
+#   arm    arm64 CI: clippy-arm, host tests, all aarch64 gate boots, unwind-check-arm
 #   full   nightly and milestones: everything, on both architectures
 #
 # Runs each step in order (those joined by a comma at once: the host
@@ -16,8 +17,9 @@ cd "$(dirname "$0")/.."
 case "${1:-}" in
 fast)  steps="fmt-check clippy fixtures test,boot-fast unwind-check" ok=GATE-FAST-OK ;;
 batch) steps="fmt-check clippy clippy-arm fixtures test,boot-gate unwind-check" ok=GATE-OK ;;
+arm)   steps="clippy-arm fixtures-arm test-arm,boot-arm unwind-check-arm" ok=GATE-ARM-OK ;;
 full)  steps="fmt-check clippy clippy-arm fixtures test,boot-full unwind-check unwind-check-arm" ok=GATE-FULL-OK ;;
-*)     echo "usage: $0 fast|batch|full" >&2; exit 2 ;;
+*)     echo "usage: $0 fast|batch|arm|full" >&2; exit 2 ;;
 esac
 out=target/gate
 rm -rf "$out"
@@ -56,7 +58,7 @@ for group in $steps; do
 done
 # What the batch gate next compares the tree with: this commit, if the
 # tree is this commit. The full gate proves all the batch gate does.
-if [ "$1" != fast ] && [ -z "$(git status --porcelain)" ]; then
+if { [ "$1" = batch ] || [ "$1" = full ]; } && [ -z "$(git status --porcelain)" ]; then
     git rev-parse HEAD >target/gate-passed
 fi
 grep -h '^tier gate' "$out"/boot-*.out

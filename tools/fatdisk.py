@@ -79,6 +79,7 @@ CHECKS = {
     "fat-lazy",
     "fat-pagefile",
     "fat-fsrtl",
+    "fat-clfs-ktm",
     "sys-clean",
     "autochk-dirty",
     "smss-hive",
@@ -193,6 +194,12 @@ WINSOCK_SYSTEM32_FIXTURES = (
     ("winnsi.dll", "winnsi"),
     ("dnsapi.dll", "dnsapi"),
     ("iphlpapi.dll", "iphlpapi"),
+    ("dhcpcsvc.dll", "dhcpcsvc"),
+    ("dhcpcsvc6.dll", "dhcpcsvc6"),
+    ("sspicli.dll", "sspicli"),
+    ("ipconfig.exe", "ipconfig"),
+    ("route.exe", "route"),
+    ("nslookup.exe", "nslookup"),
 )
 
 WIN32K_SYSTEM32_FIXTURES = (
@@ -365,6 +372,12 @@ def _collect_system32_plan(
         if "en-US/cmd.exe.mui" in extracted:
             dirs.append("::Windows/System32/en-US")
             copies.append((extracted["en-US/cmd.exe.mui"], "::Windows/System32/en-US/cmd.exe.mui"))
+        if include_winsock or gui_like:
+            for mui in ("en-US/ipconfig.exe.mui", "en-US/route.exe.mui", "en-US/nslookup.exe.mui"):
+                if mui in extracted:
+                    if "::Windows/System32/en-US" not in dirs:
+                        dirs.append("::Windows/System32/en-US")
+                    copies.append((extracted[mui], f"::Windows/System32/{mui}"))
         if "locale.nls" in extracted:
             copies.append((extracted["locale.nls"], "::Windows/System32/locale.nls"))
         if "SortDefault.nls" in extracted:
@@ -758,6 +771,18 @@ def verify(path, expect, console_nonce=None):
         want_disk = f"NKDISK_{console_nonce}".encode("ascii") if console_nonce else b"NKDISK_"
         if want_disk not in p10:
             problems.append(f"FAT disk: nk/p10.txt missing {want_disk!r} (got {p10!r})")
+        return problems
+    if expect == "fat-clfs-ktm":
+        volume = _volume(path)
+        try:
+            ktm_log = _mtools("mtype", "-i", volume, "::KTM.BLF")
+        except subprocess.CalledProcessError:
+            problems.append("FAT disk: KTM.BLF persistent log was not written")
+            return problems
+        if len(ktm_log) < 64 or ktm_log[:4] != b"NKTM":
+            problems.append(
+                f"FAT disk: KTM.BLF is truncated or missing NKTM magic ({len(ktm_log)} bytes)"
+            )
         return problems
     if expect == "smss-hive":
         volume = _volume(path)

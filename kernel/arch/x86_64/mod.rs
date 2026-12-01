@@ -9,6 +9,7 @@ mod ioapic;
 mod pci;
 pub mod platform;
 pub mod seh;
+#[cfg(feature = "selftest")]
 pub mod seh_test;
 mod smp;
 mod switch;

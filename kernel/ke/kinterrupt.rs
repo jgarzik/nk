@@ -31,7 +31,7 @@ use crate::arch;
 use crate::hal;
 use crate::mm::pool;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nk_hal::interrupt::{Polarity, Trigger};
 use nk_ntabi::interrupt::{
     GROUP_AFFINITY, INTERRUPT_OBJECT, KINTERRUPT, KMESSAGE_SERVICE_ROUTINE, KSERVICE_ROUTINE,
@@ -57,6 +57,9 @@ struct Chain {
     first: AtomicPtr<KINTERRUPT>,
     /// Interrupts no service routine claimed.
     unclaimed: AtomicU32,
+    /// Bitmask of logical CPUs (bit `1 << cpu`) on which this vector has been
+    /// serviced by hardware interrupt delivery.
+    delivered_cpus: AtomicU64,
 }
 
 static CHAINS: [Chain; VECTORS] = [const {
@@ -64,6 +67,7 @@ static CHAINS: [Chain; VECTORS] = [const {
         gate: AtomicU32::new(0),
         first: AtomicPtr::new(core::ptr::null_mut()),
         unclaimed: AtomicU32::new(0),
+        delivered_cpus: AtomicU64::new(0),
     }
 }; VECTORS];
 
@@ -195,6 +199,12 @@ unsafe fn serve(interrupt: *mut KINTERRUPT) -> bool {
 fn service(vector: u32) {
     super::entropy::record();
     let chain = &CHAINS[vector as usize];
+    let cpu = super::pcr::current_processor();
+    if cpu < 64 {
+        chain
+            .delivered_cpus
+            .fetch_or(1u64 << cpu, Ordering::Relaxed);
+    }
     let claimed = chain.walking(|first| {
         if first.is_null() {
             return false;
@@ -232,6 +242,13 @@ fn service(vector: u32) {
     if !claimed {
         chain.unclaimed.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Bitmask of logical processors (`1 << cpu`) on which `vector` has fired.
+pub fn delivered_cpus(vector: u32) -> u64 {
+    CHAINS
+        .get(vector as usize)
+        .map_or(0, |c| c.delivered_cpus.load(Ordering::Relaxed))
 }
 
 /// How many interrupts on `vector` no service routine claimed.

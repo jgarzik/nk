@@ -65,9 +65,10 @@ use crate::acl::{
     Ace, CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, INHERITED_ACE, NO_PROPAGATE_INHERIT_ACE,
     OBJECT_INHERIT_ACE, aces, applied, build, object_specific, resolved, with_flags,
 };
-use crate::token::{SE_SECURITY_PRIVILEGE, Token};
+use crate::token::{SE_RELABEL_PRIVILEGE, SE_SECURITY_PRIVILEGE, SE_TCB_PRIVILEGE, Token};
 use crate::{
     Parts, SE_DACL_DEFAULTED, SE_DACL_PRESENT, SE_SACL_DEFAULTED, SE_SACL_PRESENT, acl_used,
+    valid_sid,
 };
 use alloc::vec;
 use alloc::vec::Vec;
@@ -110,6 +111,23 @@ type Supplied<'a> = Option<(Option<&'a [u8]>, bool)>;
 /// the object has no such ACL.
 type Assigned = Option<Option<Vec<u8>>>;
 
+/// Extract the integrity level RID from a `SYSTEM_MANDATORY_LABEL_ACE` (type
+/// `0x11`) carrying a valid `S-1-16-<rid>` mandatory-label SID.
+fn mandatory_label_rid(ace: Ace<'_>) -> Option<u32> {
+    const SYSTEM_MANDATORY_LABEL_ACE: u8 = 0x11;
+    if ace.kind != SYSTEM_MANDATORY_LABEL_ACE {
+        return None;
+    }
+    let sid_bytes = ace.bytes.get(8..)?;
+    let sid_len = valid_sid(sid_bytes)?;
+    let sid = &sid_bytes[..sid_len];
+    // Mandatory label SID: revision 1, 1 sub-authority, authority 16 (`[0,0,0,0,0,16]`).
+    if sid.len() != 12 || sid[0] != 1 || sid[1] != 1 || sid[2..8] != [0, 0, 0, 0, 0, 16] {
+        return None;
+    }
+    Some(u32::from_le_bytes(sid[8..12].try_into().ok()?))
+}
+
 /// `SeAssignSecurity`: the new object's descriptor, self-relative.
 pub fn assign_security(creation: &Creation<'_>) -> Result<Vec<u8>, AssignError> {
     let token = creation.token;
@@ -126,7 +144,32 @@ pub fn assign_security(creation: &Creation<'_>) -> Result<Vec<u8>, AssignError> 
         None => &token.owner,
     };
     let has_sacl = explicit.control & SE_SACL_PRESENT != 0;
-    if has_sacl && user_mode && !token.privilege_enabled(SE_SECURITY_PRIVILEGE) {
+    // Windows allows a user-mode caller without `SeSecurityPrivilege` to attach
+    // a SACL containing only:
+    // - `SYSTEM_MANDATORY_LABEL_ACE` (`0x11`) at or below the caller's own
+    //   integrity level (or any level when `SeRelabelPrivilege` is enabled),
+    // - `SYSTEM_PROCESS_TRUST_LABEL_ACE` (`0x14`) when the caller holds
+    //   `SeTcbPrivilege` enabled (e.g. `smss.exe` calling
+    //   `RtlAddProcessTrustLabelAce` on `\KnownDlls`).
+    // Audit, alarm, scoped-policy, elevated mandatory labels, and unprivileged
+    // process-trust labels still require `SeSecurityPrivilege`.
+    let allowed_label_sacl = explicit.sacl.is_some_and(|sacl| {
+        const SYSTEM_PROCESS_TRUST_LABEL_ACE: u8 = 0x14;
+        let caller_il = token.integrity_level();
+        let can_relabel = token.privilege_enabled(SE_RELABEL_PRIVILEGE);
+        let can_trust = token.privilege_enabled(SE_TCB_PRIVILEGE);
+        acl_used(sacl).is_some()
+            && aces(sacl).next().is_some()
+            && aces(sacl).all(|ace| {
+                mandatory_label_rid(ace).is_some_and(|rid| rid <= caller_il || can_relabel)
+                    || (ace.kind == SYSTEM_PROCESS_TRUST_LABEL_ACE && can_trust)
+            })
+    });
+    if has_sacl
+        && !allowed_label_sacl
+        && user_mode
+        && !token.privilege_enabled(SE_SECURITY_PRIVILEGE)
+    {
         return Err(AssignError::PrivilegeNotHeld);
     }
     let object = Object {
@@ -834,6 +877,90 @@ mod tests {
         assert_eq!(
             assign(Some(&with_dacl(&many)), None, &long, true, true),
             Err(AssignError::InvalidAcl)
+        );
+    }
+
+    #[test]
+    fn mandatory_label_sacl_does_not_require_security_privilege() {
+        let token = Token::system();
+        // SYSTEM_MANDATORY_LABEL_ACE (type 0x11, NO_WRITE_UP = 1, S-1-16-16384).
+        const LABEL_SID: ([u8; crate::SID_MAX_SIZE], usize) = crate::sid(16, &[0x4000]);
+        let label = acl(&[(0x11, 0, 1, &LABEL_SID.0[..LABEL_SID.1])]);
+        let explicit = Parts {
+            control: SE_SACL_PRESENT,
+            sacl: Some(&label),
+            ..Parts::default()
+        };
+        let block = assign(None, Some(&explicit), &token, true, false)
+            .expect("mandatory-label-only SACL must not require SeSecurityPrivilege");
+        let made = parse_relative(&block).unwrap();
+        assert_eq!(
+            made.control,
+            SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_SACL_PRESENT
+        );
+        assert_eq!(made.sacl.unwrap(), label);
+
+        // A Medium-IL (0x2000) user token cannot attach a System-IL (0x4000)
+        // mandatory label without SeRelabelPrivilege, nor a Process Trust Label
+        // (0x14) without SeSecurityPrivilege.
+        const MED_SID: ([u8; crate::SID_MAX_SIZE], usize) = crate::sid(16, &[0x2000]);
+        let mut med_token = Token::system();
+        med_token.privileges.clear();
+        med_token.groups.retain(|g| g.attributes & 0x20 == 0);
+        med_token.groups.push(crate::token::SidAndAttributes {
+            sid: MED_SID.0[..MED_SID.1].to_vec(),
+            attributes: 0x60,
+        });
+        assert_eq!(med_token.integrity_level(), 0x2000);
+
+        // Medium label on Medium token -> allowed without privilege.
+        let med_label = acl(&[(0x11, 0, 1, &MED_SID.0[..MED_SID.1])]);
+        let med_explicit = Parts {
+            control: SE_SACL_PRESENT,
+            sacl: Some(&med_label),
+            ..Parts::default()
+        };
+        assert!(assign(None, Some(&med_explicit), &med_token, false, false).is_ok());
+
+        // System label on Medium token without SeRelabelPrivilege -> refused.
+        assert_eq!(
+            assign(None, Some(&explicit), &med_token, false, false),
+            Err(AssignError::PrivilegeNotHeld)
+        );
+
+        // With SeRelabelPrivilege enabled -> allowed.
+        let mut relabel_token = med_token.clone();
+        relabel_token.privileges.push(Privilege {
+            luid: crate::token::SE_RELABEL_PRIVILEGE,
+            attributes: SE_PRIVILEGE_ENABLED,
+        });
+        assert!(assign(None, Some(&explicit), &relabel_token, false, false).is_ok());
+
+        // SYSTEM_PROCESS_TRUST_LABEL_ACE (0x14) without SeTcbPrivilege or
+        // SeSecurityPrivilege -> refused on unprivileged user token, allowed on
+        // SYSTEM (which holds SeTcbPrivilege enabled, as smss.exe does).
+        const TRUST_SID: ([u8; crate::SID_MAX_SIZE], usize) = crate::sid(19, &[1024, 8192]);
+        let trust = acl(&[(0x14, 0, 0, &TRUST_SID.0[..TRUST_SID.1])]);
+        let trust_explicit = Parts {
+            control: SE_SACL_PRESENT,
+            sacl: Some(&trust),
+            ..Parts::default()
+        };
+        assert_eq!(
+            assign(None, Some(&trust_explicit), &med_token, false, false),
+            Err(AssignError::PrivilegeNotHeld)
+        );
+        assert!(assign(None, Some(&trust_explicit), &token, true, false).is_ok());
+        // Non-mandatory-label SID inside ACE type 0x11 -> refused without SeSecurityPrivilege.
+        let bad_sid_label = acl(&[(0x11, 0, 1, &WORLD)]);
+        let bad_explicit = Parts {
+            control: SE_SACL_PRESENT,
+            sacl: Some(&bad_sid_label),
+            ..Parts::default()
+        };
+        assert_eq!(
+            assign(None, Some(&bad_explicit), &token, false, false),
+            Err(AssignError::PrivilegeNotHeld)
         );
     }
 }

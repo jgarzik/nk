@@ -35,9 +35,13 @@ use nk_ntabi::status::{
 pub enum Raw {
     /// An interrupt line.
     Line(Line),
-    /// This many message-signalled interrupts, whose vectors are
-    /// consecutive: a power of two, at most 16.
+    /// This many message-signalled interrupts (legacy MSI), whose vectors are
+    /// consecutive and share one target processor: a power of two, at most 16.
     Messages(u32),
+    /// Multi-queue MSI-X message block whose vectors are spread round-robin
+    /// across all running processors allowed by the requested affinity mask
+    /// (each vector carries its own target processor and LAPIC message address).
+    MessagesSpread(u32),
 }
 
 /// An interrupt source with a vector: what a translated interrupt
@@ -206,6 +210,48 @@ pub fn translate(raw: Raw, affinity: u64) -> Result<Translated, NTSTATUS> {
                 });
             }
             Ok(translated(first, info))
+        }
+        Raw::MessagesSpread(count) => {
+            if !count.is_power_of_two() || count > 16 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let Some(fallback) = nk_hal::interrupt::target(allowed, 0) else {
+                return Err(STATUS_INVALID_PARAMETER);
+            };
+            if arch::interrupt_message(0, usize::from(fallback)).is_none() {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            let (first, level) = state
+                .vectors
+                .messages(count)
+                .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+            let base_seed = spread(first);
+            let mut first_info = Info {
+                level,
+                processor: fallback,
+                line: None,
+            };
+            for i in 0..count {
+                let vector = first + i;
+                let processor = nk_hal::interrupt::target(allowed, base_seed.wrapping_add(i))
+                    .unwrap_or(fallback);
+                let info = Info {
+                    level,
+                    processor,
+                    line: None,
+                };
+                if i == 0 {
+                    first_info = info;
+                }
+                state.entries[vector as usize] = Some(Entry {
+                    info,
+                    first,
+                    count,
+                    users: 1,
+                    enabled: false,
+                });
+            }
+            Ok(translated(first, first_info))
         }
     }
 }

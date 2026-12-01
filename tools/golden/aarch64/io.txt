@@ -72,6 +72,7 @@ io.mount.associated ok
 io.mount.expand-raise ok
 io.mount.close ok
 io.mount.unregister-race ok
+io.mount.raw-dismount ok
 io.service.zw-load-missing ok
 io.service.default-image ok
 io.service.zw-load ok

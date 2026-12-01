@@ -14,10 +14,10 @@ import mkesp
 TOOLS = Path(__file__).resolve().parent
 SCENARIOS = tomllib.loads((TOOLS / "scenarios.toml").read_text())
 KEYS = {
-    "arch", "tier", "smp", "accel", "cmdline", "expect", "match", "then", "must_fail",
+    "arch", "tier", "smp", "accel", "cmdline", "cmdline2", "expect", "match", "then", "must_fail",
     "golden", "canonical", "disk", "disk_size", "disk_image", "disk_expect", "registry",
     "paths", "usb", "usb_kbd", "serial2", "hotplug", "nic", "net_peer", "memory",
-    "no_i8042", "vga",
+    "no_i8042", "vga", "kernel",
 }
 
 
@@ -45,7 +45,9 @@ class Scenarios(unittest.TestCase):
                 self.assertIn(sc["arch"], ("x86_64", "aarch64"))
                 self.assertIn(sc["tier"], ("gate", "soak"))
                 expect = sc.get("expect", "ok")
-                self.assertIn(expect, ("ok", "bugcheck", "fail"))
+                self.assertIn(expect, ("ok", "bugcheck", "fail", "os-boot"))
+                if "kernel" in sc:
+                    self.assertIn(sc["kernel"], ("default", "os"))
                 self.assertEqual("match" in sc, expect == "bugcheck")
                 self.assertEqual("must_fail" in sc, expect == "fail")
                 if "match" in sc:
@@ -56,6 +58,9 @@ class Scenarios(unittest.TestCase):
                 if "golden" in sc:
                     self.assertTrue((TOOLS / "golden" / sc["golden"]).is_dir())
                 self.assertLess(len(sc.get("cmdline", "")), 256)
+                if "cmdline2" in sc:
+                    self.assertLess(len(sc["cmdline2"]), 256)
+                    self.assertIn("disk", sc)
                 if "paths" in sc:
                     # Only the fast and batch gates select by path, and
                     # they boot x86-64 scenarios of the gate tier.
@@ -74,7 +79,7 @@ class Scenarios(unittest.TestCase):
                 for name in sc.get("registry", ()):
                     self.assertTrue(mkesp.registry_file(name).exists(), name)
                 if "disk_image" in sc:
-                    self.assertIn(sc.get("disk"), ("ahci", "nvme"))
+                    self.assertIn(sc.get("disk"), ("ahci", "nvme", "nvme-bridge"))
                     self.assertNotIn("disk_size", sc, "a formatted disk has its own size")
                     if sc["disk_image"] in ntfsdisk.LAYOUTS:
                         self.assertIn(sc["disk_expect"], ntfsdisk.CHECKS)
@@ -82,7 +87,7 @@ class Scenarios(unittest.TestCase):
                         self.assertIn(sc["disk_image"], fatdisk.LAYOUTS)
                         self.assertIn(sc["disk_expect"], fatdisk.CHECKS)
                 elif "disk" in sc:
-                    self.assertIn(sc["disk"], ("ahci", "nvme"))
+                    self.assertIn(sc["disk"], ("ahci", "nvme", "nvme-bridge"))
                     self.assertIn(sc["disk_expect"], datadisk.CHECKS)
                     size = sc.get("disk_size", datadisk.DEFAULT_MIB)
                     self.assertIsInstance(size, int)
@@ -132,13 +137,13 @@ class Scenarios(unittest.TestCase):
         # With nothing changed, the batch gate still boots all that must pass.
         self.assertEqual(boot_test.select(SCENARIOS, "batch", []),
                          [n for n in gate if SCENARIOS[n]["arch"] == "x86_64"
-                          and SCENARIOS[n].get("expect", "ok") == "ok"])
+                          and SCENARIOS[n].get("expect", "ok") in ("ok", "os-boot")])
 
     def test_the_gate_proves_failures_are_seen(self):
         for arch in ("x86_64", "aarch64"):
             kinds = {sc.get("expect", "ok") for sc in SCENARIOS.values()
                      if sc["arch"] == arch and sc["tier"] == "gate"}
-            self.assertEqual(kinds, {"ok", "bugcheck", "fail"}, arch)
+            self.assertTrue(kinds.issuperset({"ok", "bugcheck", "fail"}), arch)
 
     def test_golden_lists_are_used_and_well_formed(self):
         used = {sc["golden"] for sc in SCENARIOS.values() if "golden" in sc}

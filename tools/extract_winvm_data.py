@@ -32,6 +32,21 @@ FILES: list[tuple[str, str, str | None]] = [
         "58362a1f45dcd4a2065b2fe3046e6bbf0aade39c46637301d5dcdff4bd721269",
     ),
     (
+        "en-US/ipconfig.exe.mui",
+        "Windows/System32/en-US/ipconfig.exe.mui",
+        "a4e1479127f0a6412677560fd4d9b82e41b0ea8183a9b47fb0e2ef97406b9ada",
+    ),
+    (
+        "en-US/route.exe.mui",
+        "Windows/System32/en-US/route.exe.mui",
+        "c2a6053319d6a20bc90bee1ddd7ef18e7eaffbb8caccf6757835ce42f132e6a7",
+    ),
+    (
+        "en-US/nslookup.exe.mui",
+        "Windows/System32/en-US/nslookup.exe.mui",
+        "3cbe8d02824b0a6a276c1604cebb8175860c54a55815569eb83b7d9b18b4ed42",
+    ),
+    (
         "locale.nls",
         "Windows/System32/locale.nls",
         "1171025ac4dc2569a63d2a2169dc964073afb4f5cdd4e7bb816bf590a1b1eb40",

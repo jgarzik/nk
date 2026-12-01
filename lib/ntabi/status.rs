@@ -166,6 +166,8 @@ pub const STATUS_ENLISTMENT_NOT_SUPERIOR: NTSTATUS = err(0xC019_0033);
 pub const STATUS_TM_INITIALIZATION_FAILED: NTSTATUS = err(0xC019_0035);
 pub const STATUS_RM_NOT_ACTIVE: NTSTATUS = err(0xC019_003E);
 pub const STATUS_TRANSACTION_INVALID_TYPE: NTSTATUS = err(0xC019_0002);
+pub const STATUS_TRANSACTIONMANAGER_NOT_ONLINE: NTSTATUS = err(0xC019_0010);
+pub const STATUS_LOG_FULL: NTSTATUS = err(0xC01A_001D);
 
 /// `NT_SUCCESS`: success and informational codes are non-negative.
 pub const fn nt_success(status: NTSTATUS) -> bool {

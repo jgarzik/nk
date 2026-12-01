@@ -382,6 +382,11 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
                 Pick::Ask(cdo, len, changes) => (cdo, len, changes),
             };
             let last = at + 1 == len;
+            // A file system that declined the mount (such as `fastfat.sys`) may
+            // replace `real->Vpb` with a fresh block and free the previous one,
+            // so reload `(*real).Vpb` on every iteration rather than reusing the
+            // block pointer captured before the walk.
+            let vpb = (*real).Vpb.cast::<VPB>();
             let (answer, information) = ask(cdo, target, vpb, allow_raw);
             status = answer;
             trace(format_args!(

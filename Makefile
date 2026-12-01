@@ -7,14 +7,14 @@ CARGO ?= cargo
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 DIST := target/dist
 
-.PHONY: help dist build build-arm check check-arm boot-fast boot-gate boot-full run run-arm test clippy clippy-arm fmt fmt-check fixtures ledger ledger-check unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-full clean
+.PHONY: help dist build build-arm build-os build-os-arm check check-arm boot-fast boot-gate boot-arm boot-full run run-arm test test-arm clippy clippy-arm fmt fmt-check fixtures fixtures-arm ledger ledger-check unwind-check unwind-check-arm corpus oracle soak mutants coverage gate-fast gate gate-arm gate-full clean
 
 help:
 	@echo "NK make targets:"
 	@echo "  build      loader + kernel for x86-64      (build-arm: arm64)"
 	@echo "  check      boot test under QEMU, x86-64    (check-arm: arm64)"
 	@echo "  boot-fast  the boots of the fast gate: x86-64, the main scenario and those the change selects"
-	@echo "  boot-gate  the boots of the batch gate: x86-64 (boot-full: every gate scenario, both architectures)"
+	@echo "  boot-gate  the boots of the batch gate: x86-64 (boot-arm: arm64; boot-full: both)"
 	@echo "  run        boot with a serial console      (run-arm: arm64)"
 	@echo "  dist       release boot images for both architectures (target/dist/)"
 	@echo "  test       host unit tests (library crates and the test harness)"
@@ -32,6 +32,7 @@ help:
 	@echo "  coverage   unit-test coverage of lib/, with a floor (needs cargo-llvm-cov)"
 	@echo "  gate-fast  what every commit must pass; prints GATE-FAST-OK"
 	@echo "  gate       what the merged tip of updates must pass; prints GATE-OK"
+	@echo "  gate-arm   arm64 gate (clippy-arm, host test, all arm64 boots, unwind-check-arm); prints GATE-ARM-OK"
 	@echo "  gate-full  both architectures, every scenario (nightly, milestones); prints GATE-FULL-OK"
 	@echo "  clean      remove all build and test output"
 
@@ -54,12 +55,20 @@ build:
 build-arm:
 	$(CARGO) build --release --target $(ARM) $(KERNEL_CRATES)
 
+# Self-test-free OS release kernels (nkkrnl built without the `selftest`
+# feature into a separate target dir so default test builds keep their cache).
+build-os:
+	$(CARGO) build --release --target $(X86) -p nkkrnl --no-default-features --target-dir target/os
+
+build-os-arm:
+	$(CARGO) build --release --target $(ARM) -p nkkrnl --no-default-features --target-dir target/os
+
 # Boot tests pick up whatever fixtures are downloaded; a missing one is
 # reported by the kernel as a SKIP.
 check: build fixtures
 	@tools/boot_test.py x86_64
 
-check-arm: build-arm fixtures
+check-arm: build-arm fixtures-arm
 	@tools/boot_test.py aarch64
 
 # The boots of the three gates, each a selection of the gate tier
@@ -69,19 +78,22 @@ check-arm: build-arm fixtures
 # that must end in a bugcheck or a reported failure whose `paths` changed
 # since this gate last passed. boot-full: all of them, on both
 # architectures.
-boot-fast: build fixtures
+boot-fast: build build-os fixtures
 	@tools/boot_test.py --gate fast
 
-boot-gate: build fixtures
+boot-gate: build build-os fixtures
 	@tools/boot_test.py --gate batch
 
-boot-full: build build-arm fixtures
+boot-arm: build-arm build-os-arm fixtures-arm
+	@tools/boot_test.py --gate arm
+
+boot-full: build build-arm build-os build-os-arm fixtures
 	@tools/boot_test.py --gate full
 
 run: build fixtures
 	@tools/boot_test.py x86_64 --run
 
-run-arm: build-arm fixtures
+run-arm: build-arm fixtures-arm
 	@tools/boot_test.py aarch64 --run
 
 # The layout test compares against the WDK tables among the fixtures.
@@ -102,6 +114,10 @@ test: fixtures
 	$(CARGO) test
 	python3 -m unittest discover -s tools -p 'test_*.py'
 
+test-arm: fixtures-arm
+	$(CARGO) test
+	python3 -m unittest discover -s tools -p 'test_*.py'
+
 clippy:
 	$(CARGO) clippy --all-targets -- -D warnings
 	$(CARGO) clippy --release --target $(X86) $(KERNEL_CRATES) $(USER_CRATES) -- -D warnings
@@ -118,6 +134,9 @@ fmt-check:
 # Offline is not a failure (status 2); wrong bytes are (status 1).
 fixtures:
 	@tools/fetch_fixtures.py; rc=$$?; [ $$rc -ne 1 ]
+
+fixtures-arm:
+	@tools/fetch_fixtures.py --arch aarch64; rc=$$?; [ $$rc -ne 1 ]
 
 ledger: fixtures
 	@tools/ledger.py
@@ -169,6 +188,9 @@ gate-fast:
 
 gate:
 	@tools/gate.sh batch
+
+gate-arm:
+	@tools/gate.sh arm
 
 gate-full:
 	@tools/gate.sh full

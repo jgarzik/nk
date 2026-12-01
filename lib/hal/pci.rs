@@ -149,6 +149,126 @@ pub const fn present(function: u8, vendor: u16, first_header_type: u8) -> bool {
     vendor != INVALID_VENDOR && (function == 0 || first_header_type & MULTI_FUNCTION != 0)
 }
 
+/// Decoded PCI-to-PCI bridge (Type 1 header) bus numbers and address windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeWindows {
+    pub primary_bus: u8,
+    pub secondary_bus: u8,
+    pub subordinate_bus: u8,
+    /// Inclusive I/O port window `[base, limit]`, when enabled (`base <= limit`).
+    pub io: Option<(u32, u32)>,
+    /// Inclusive 32-bit non-prefetchable MMIO window `[base, limit]`, when enabled.
+    pub mem: Option<(u64, u64)>,
+    /// Inclusive 32/64-bit prefetchable MMIO window `[base, limit]`, when enabled.
+    pub pref_mem: Option<(u64, u64)>,
+}
+
+impl BridgeWindows {
+    /// Parse PCI-to-PCI bridge bus numbers and forwarding windows from at least
+    /// the first `0x34` bytes of a Type 1 configuration header. Returns `None`
+    /// if the buffer is too short or the header type (low 7 bits of `0x0E`) is
+    /// not `1`.
+    pub fn parse_type1(config: &[u8]) -> Option<Self> {
+        if config.len() < 0x34 || (config[HEADER_TYPE as usize] & 0x7F) != 1 {
+            return None;
+        }
+        let u16_at = |off: usize| u16::from_le_bytes([config[off], config[off + 1]]);
+        let u32_at = |off: usize| {
+            u32::from_le_bytes([
+                config[off],
+                config[off + 1],
+                config[off + 2],
+                config[off + 3],
+            ])
+        };
+
+        let primary_bus = config[0x18];
+        let secondary_bus = config[0x19];
+        let subordinate_bus = config[0x1A];
+
+        // I/O Base (0x1C) / I/O Limit (0x1D); upper 16 bits at 0x30/0x32 when 32-bit I/O (low nibble == 1).
+        let io_base_lo = config[0x1C];
+        let io_limit_lo = config[0x1D];
+        let io_32 = (io_base_lo & 0x0F) == 1 && (io_limit_lo & 0x0F) == 1;
+        let io_base = (u32::from(io_base_lo & 0xF0) << 8)
+            | if io_32 {
+                u32::from(u16_at(0x30)) << 16
+            } else {
+                0
+            };
+        let io_limit = (u32::from(io_limit_lo & 0xF0) << 8)
+            | 0x0FFF
+            | if io_32 {
+                u32::from(u16_at(0x32)) << 16
+            } else {
+                0
+            };
+        let io = (io_base <= io_limit).then_some((io_base, io_limit));
+
+        // Non-prefetchable Memory Base (0x20) / Limit (0x22), 1 MiB granularity.
+        let mem_base = u64::from(u16_at(0x20) & 0xFFF0) << 16;
+        let mem_limit = (u64::from(u16_at(0x22) & 0xFFF0) << 16) | 0x000F_FFFF;
+        let mem = (mem_base <= mem_limit).then_some((mem_base, mem_limit));
+
+        // Prefetchable Memory Base (0x24) / Limit (0x26), optional upper 32 bits at 0x28 / 0x2C.
+        let pref_base_lo = u16_at(0x24);
+        let pref_limit_lo = u16_at(0x26);
+        let pref_64 = (pref_base_lo & 0x0F) == 1 && (pref_limit_lo & 0x0F) == 1;
+        let pref_base = (u64::from(pref_base_lo & 0xFFF0) << 16)
+            | if pref_64 {
+                u64::from(u32_at(0x28)) << 32
+            } else {
+                0
+            };
+        let pref_limit = (u64::from(pref_limit_lo & 0xFFF0) << 16)
+            | 0x000F_FFFF
+            | if pref_64 {
+                u64::from(u32_at(0x2C)) << 32
+            } else {
+                0
+            };
+        let pref_mem = (pref_base <= pref_limit).then_some((pref_base, pref_limit));
+
+        Some(Self {
+            primary_bus,
+            secondary_bus,
+            subordinate_bus,
+            io,
+            mem,
+            pref_mem,
+        })
+    }
+
+    /// Whether `bus` falls within `[secondary_bus, subordinate_bus]`.
+    pub const fn covers_bus(&self, bus: u8) -> bool {
+        self.secondary_bus != 0 && bus >= self.secondary_bus && bus <= self.subordinate_bus
+    }
+
+    /// Whether the MMIO range `[start, start + len - 1]` lies completely inside
+    /// either the non-prefetchable or prefetchable bridge window.
+    pub const fn contains_mmio(&self, start: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = start.checked_add(len - 1) else {
+            return false;
+        };
+        if let Some((b, l)) = self.mem
+            && start >= b
+            && end <= l
+        {
+            return true;
+        }
+        if let Some((b, l)) = self.pref_mem
+            && start >= b
+            && end <= l
+        {
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +406,68 @@ mod tests {
             (f.first().segment, f.first().bus, f.first().device),
             (1, 2, 3)
         );
+    }
+
+    #[test]
+    fn type1_bridge_windows_decode_bus_io_mem_and_pref64() {
+        let mut cfg = [0u8; 0x34];
+        // Type 0 header or short buffer -> None.
+        assert_eq!(BridgeWindows::parse_type1(&cfg[..0x20]), None);
+        assert_eq!(BridgeWindows::parse_type1(&cfg), None);
+
+        // Type 1 multi-function bridge: primary=0, secondary=1, subordinate=3.
+        cfg[HEADER_TYPE as usize] = MULTI_FUNCTION | 1;
+        cfg[0x18] = 0;
+        cfg[0x19] = 1;
+        cfg[0x1A] = 3;
+        // 32-bit I/O window: 0x0001_2000..=0x0001_3FFF.
+        cfg[0x1C] = 0x21;
+        cfg[0x1D] = 0x31;
+        cfg[0x30..0x32].copy_from_slice(&0x0001u16.to_le_bytes());
+        cfg[0x32..0x34].copy_from_slice(&0x0001u16.to_le_bytes());
+        // 32-bit MMIO window: 0xFE80_0000..=0xFE9F_FFFF.
+        cfg[0x20..0x22].copy_from_slice(&0xFE80u16.to_le_bytes());
+        cfg[0x22..0x24].copy_from_slice(&0xFE90u16.to_le_bytes());
+        // 64-bit prefetchable window: 0x0000_0008_0000_0000..=0x0000_0008_003F_FFFF.
+        cfg[0x24..0x26].copy_from_slice(&0x0001u16.to_le_bytes());
+        cfg[0x26..0x28].copy_from_slice(&0x0031u16.to_le_bytes());
+        cfg[0x28..0x2C].copy_from_slice(&0x0000_0008u32.to_le_bytes());
+        cfg[0x2C..0x30].copy_from_slice(&0x0000_0008u32.to_le_bytes());
+
+        let w = BridgeWindows::parse_type1(&cfg).unwrap();
+        assert_eq!(
+            (w.primary_bus, w.secondary_bus, w.subordinate_bus),
+            (0, 1, 3)
+        );
+        assert_eq!(w.io, Some((0x0001_2000, 0x0001_3FFF)));
+        assert_eq!(w.mem, Some((0xFE80_0000, 0xFE9F_FFFF)));
+        assert_eq!(
+            w.pref_mem,
+            Some((0x0000_0008_0000_0000, 0x0000_0008_003F_FFFF))
+        );
+        assert!(w.covers_bus(1));
+        assert!(w.covers_bus(3));
+        assert!(!w.covers_bus(0));
+        assert!(!w.covers_bus(4));
+        assert!(w.contains_mmio(0xFE80_0000, 0x4000));
+        assert!(w.contains_mmio(0x0000_0008_0010_0000, 0x1_0000));
+        assert!(!w.contains_mmio(0xFE80_0000, 0));
+        assert!(!w.contains_mmio(u64::MAX, 4));
+        assert!(!w.contains_mmio(0xFEA0_0000, 0x1000));
+
+        // Disabled windows (base > limit) and 16-bit I/O + 32-bit prefetchable decode.
+        let mut cfg2 = [0u8; 0x34];
+        cfg2[HEADER_TYPE as usize] = 1;
+        cfg2[0x1C] = 0x40; // 16-bit I/O 0x4000..=0x4FFF
+        cfg2[0x1D] = 0x40;
+        cfg2[0x20..0x22].copy_from_slice(&0xFFF0u16.to_le_bytes()); // disabled mem
+        cfg2[0x22..0x24].copy_from_slice(&0x0000u16.to_le_bytes());
+        cfg2[0x24..0x26].copy_from_slice(&0xF000u16.to_le_bytes()); // 32-bit pref 0xF000_0000..=0xF00F_FFFF
+        cfg2[0x26..0x28].copy_from_slice(&0xF000u16.to_le_bytes());
+        let w2 = BridgeWindows::parse_type1(&cfg2).unwrap();
+        assert_eq!(w2.io, Some((0x4000, 0x4FFF)));
+        assert_eq!(w2.mem, None);
+        assert_eq!(w2.pref_mem, Some((0xF000_0000, 0xF00F_FFFF)));
+        assert!(!w2.covers_bus(0));
     }
 }

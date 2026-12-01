@@ -12,10 +12,10 @@ where the host can unit-test it.
   storage, file-system, framework and window-system drivers are
   Microsoft's binaries; so is all of user mode. Destination: Microsoft's
   WinPE at a `cmd.exe` prompt (`doc/ROADMAP.md`).
-- x86-64 first: arm64 boot gates are deferred until x86-64 completes the
-  Phase 11 WinPE rescue-disk milestone. The code stays portable, every
-  merged batch compiles for arm64 (`make clippy-arm`), and `make gate-full`
-  boots both architectures.
+- x86-64 and arm64 in sync: Windows driver binaries are x86-64, while the
+  kernel stays portable across x86-64 and aarch64. Every push compiles and
+  boots both architectures in CI (`gate` on x86-64 and `gate-arm` on
+  `ubuntu-24.04-arm`), and `make gate-full` runs both locally.
 - Scope follows the import tables of real binaries (`ledger/`), not the
   size of the Windows export list.
 - NK code is written fresh: read hk, ReactOS and Wine; copy none of them.

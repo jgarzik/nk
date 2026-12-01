@@ -1,0 +1,7 @@
+# If Raw::MessagesSpread routes every MSI-X vector to the same CPU instead of
+# spreading across online CPUs, pci.bridge_msix must fail.
+scenario: x86_64-pci-bridge-msix
+fails: pci.bridge_msix
+file: kernel/hal/interrupt.rs
+replace:                 let processor = nk_hal::interrupt::target(allowed, base_seed.wrapping_add(i))
+with:                 let processor = nk_hal::interrupt::target(allowed, base_seed)

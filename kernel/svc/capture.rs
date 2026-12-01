@@ -276,7 +276,6 @@ pub struct CapturedObjectAttributes {
     pub root: *mut c_void,
     pub name: Option<Vec<u16>>,
     pub attributes: u32,
-    #[allow(dead_code)]
     pub security_descriptor: *mut c_void,
     pub qos: Option<SECURITY_QUALITY_OF_SERVICE>,
 }

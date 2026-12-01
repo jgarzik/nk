@@ -1,8 +1,11 @@
 name: CI
 
-# Runs the batch gate (`make gate`): format, lint for both architectures,
-# host unit tests, and every x86-64 boot scenario of the gate tier, with
-# real driver fixtures. arm64 is compiled, not booted. See doc/TESTING.md.
+# Runs two parallel gate jobs on every push and pull request:
+#   - `gate` (ubuntu-24.04): format, lint (both arches), x86-64 host tests,
+#     all x86-64 gate scenarios, and x86-64 unwind coverage.
+#   - `gate-arm` (ubuntu-24.04-arm): clippy-arm, native arm64 host tests,
+#     all aarch64 gate scenarios, and arm64 unwind coverage.
+# See doc/TESTING.md.
 on:
   push:
   pull_request:
@@ -41,7 +44,39 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: logs
+          name: logs-x86_64
+          path: |
+            target/qemu/*.log
+            target/qemu/*/
+            target/gate/*.out
+
+  gate-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      # GitHub-hosted arm64 runners do not expose /dev/kvm, so QEMU runs
+      # under TCG; allow generous per-boot headroom.
+      BOOT_TEST_TIMEOUT: 600
+      NK_REQUIRE_FIXTURES: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools dosfstools ntfs-3g sleuthkit fdisk
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: ARM64 Gate
+        run: make gate-arm
+
+      - name: Upload serial and gate logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-aarch64
           path: |
             target/qemu/*.log
             target/qemu/*/

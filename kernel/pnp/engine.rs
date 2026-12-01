@@ -850,13 +850,29 @@ fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
         nk_pnp::prt::apply_routed_gsi(&mut boot, irq.gsi);
     }
     // Its ancestors do not stand in its way, nor what was kept for it.
+    // When the immediate parent is a PCI-to-PCI bridge (`PCI\...`), constrain
+    // child Memory/Port/BusNumber allocations to lie inside the parent bridge's
+    // assigned forwarding windows.
     let pdo = found.pdo;
     let exempt = |holder: usize| node::is_at_or_above(holder, pdo);
+    let is_pci_bridge_parent = found.parent != 0
+        && node::get(found.parent).is_some_and(|p| {
+            p.instance
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PCI\\"))
+                && p.service
+                    .as_deref()
+                    .is_some_and(|svc| svc.eq_ignore_ascii_case("pci"))
+        });
     let assignment = with_claims(|claims| {
-        requirements
-            .lists
-            .iter()
-            .find_map(|list| assign::assign(list, &boot, claims, &exempt).ok())
+        let parent_windows = if is_pci_bridge_parent {
+            claims.assigned_ranges(found.parent)
+        } else {
+            Vec::new()
+        };
+        requirements.lists.iter().find_map(|list| {
+            assign::assign_in_windows(list, &boot, claims, &exempt, &parent_windows).ok()
+        })
     })
     .ok_or((
         node::CM_PROB_NORMAL_CONFLICT,
@@ -873,7 +889,7 @@ fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
     // are what they are.
     let as_stated = crate::hal::bus::is_hal_device(found.parent);
     let mut translated = Vec::new();
-    for partial in &assignment.partials {
+    for (idx, partial) in assignment.partials.iter().enumerate() {
         if partial.kind != TYPE_INTERRUPT || as_stated {
             translated.push(partial.clone());
             continue;
@@ -887,7 +903,8 @@ fn give(found: &Node, filtered: &[u8]) -> Result<Given, (u32, &'static str)> {
         } else {
             None
         };
-        match translate_interrupt(partial, pci_irq) {
+        let spread = assignment.spread_interrupts.contains(&idx);
+        match translate_interrupt(partial, pci_irq, spread) {
             Ok((resources, partials, vector)) => {
                 given.interrupts.extend(resources);
                 given.vectors.push(vector);
@@ -1041,6 +1058,7 @@ fn route_pci_interrupt(found: &Node) -> Option<nk_pnp::prt::PrtIrq> {
 fn translate_interrupt(
     partial: &Partial,
     pci_irq: Option<nk_pnp::prt::PrtIrq>,
+    spread: bool,
 ) -> Result<(Vec<io::interrupt::Resource>, Vec<Partial>, u32), NTSTATUS> {
     use crate::hal::interrupt::{self as hal, Line, Polarity, Raw, Trigger};
     let (_, count, number, raw_affinity) =
@@ -1048,7 +1066,11 @@ fn translate_interrupt(
     let message = partial.is_message();
     let shared = partial.share == nk_pnp::resources::SHARE_SHARED;
     let raw = if message {
-        Raw::Messages(u32::from(count))
+        if spread {
+            Raw::MessagesSpread(u32::from(count))
+        } else {
+            Raw::Messages(u32::from(count))
+        }
     } else if let Some(irq) = pci_irq {
         Raw::Line(Line {
             gsi: irq.gsi,
@@ -1091,9 +1113,17 @@ fn translate_interrupt(
     let mut resources = Vec::new();
     let mut partials = Vec::new();
     for at in 0..messages {
-        let one = hal::Translated {
-            vector: first.vector + at,
-            ..first
+        let vec = first.vector + at;
+        let one = match hal::info(vec) {
+            Some(info) => hal::Translated {
+                level: info.level,
+                vector: vec,
+                affinity: 1u64 << info.processor,
+            },
+            None => hal::Translated {
+                vector: vec,
+                ..first
+            },
         };
         resources.push(io::interrupt::Resource {
             translated: one,
@@ -1110,6 +1140,13 @@ fn translate_interrupt(
         ));
     }
     Ok((resources, partials, first.vector))
+}
+
+/// Assigned resource ranges currently claimed by `pdo` in the PnP arbiter
+/// (for PCIe bridge-window verification in self-tests).
+#[cfg(feature = "selftest")]
+pub fn assigned_ranges(pdo: usize) -> Vec<assign::Range> {
+    with_claims(|claims| claims.assigned_ranges(pdo))
 }
 
 /// Take from the device everything `start` gave it.

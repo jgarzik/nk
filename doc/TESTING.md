@@ -16,16 +16,17 @@ The authoritative lists of runnable scenarios and pinned binaries live in **`too
 
 ---
 
-## The Three Gates
+## The Gates
 
 ```mermaid
 flowchart LR
     GF["make gate-fast<br/>(every commit)"] -->|"fmt · clippy (x64) · cargo test<br/>unwind-check (x64) · changed x64 boots"| OK1["GATE-FAST-OK"]
-    G["make gate<br/>(merged tip / CI)"] -->|"same + clippy-arm<br/>all x64 ok-scenarios + changed neg-scenarios"| OK2["GATE-OK"]
+    G["make gate<br/>(merged tip / x64 CI)"] -->|"same + clippy-arm<br/>all x64 ok-scenarios + changed neg-scenarios"| OK2["GATE-OK"]
+    GARM["make gate-arm<br/>(arm64 CI)"] -->|"clippy-arm · native arm64 cargo test<br/>all arm64 gate scenarios · unwind-check-arm"| OKA["GATE-ARM-OK"]
     GFULL["make gate-full<br/>(nightly / milestones)"] -->|"all checks + all x64 & arm64 scenarios<br/>+ unwind-check-arm"| OK3["GATE-FULL-OK"]
 ```
 
-`tools/gate.sh` runs each gate's steps (overlapping host tests with QEMU boots) and stops at the first failure. Changed-file selection compares the working tree against `updates` (override with `GATE_BASE=<commit>`) for `gate-fast`, or `target/gate-passed` for `gate`; in CI (neither present), `make gate` boots every x86-64 gate scenario under emulation with `NK_REQUIRE_FIXTURES=1`.
+`tools/gate.sh` runs each gate's steps (overlapping host tests with QEMU boots) and stops at the first failure. Changed-file selection compares the working tree against `updates` (override with `GATE_BASE=<commit>`) for `gate-fast`, or `target/gate-passed` for `gate`; in CI (`.github/workflows/ci.yml`), `gate` runs on `ubuntu-24.04` and `gate-arm` runs in parallel on `ubuntu-24.04-arm`, both with `NK_REQUIRE_FIXTURES=1`.
 
 | Target | Purpose | Gated? |
 | --- | --- | --- |
@@ -46,7 +47,7 @@ flowchart LR
 
 ## Boot Harness & Verifiers
 
-`tools/boot_test.py` builds a fresh EFI system partition (`tools/mkesp.py`) per scenario in `target/qemu/<scenario>/`, boots QEMU (KVM on x86-64 unless `NO_KVM=1`; TCG emulation on arm64), captures serial output, and judges the result (`tools/judge.py`).
+`tools/boot_test.py` builds a fresh EFI system partition (`tools/mkesp.py`) per scenario in `target/qemu/<scenario>/`, boots QEMU (KVM on x86-64 and native arm64 hosts when `/dev/kvm` is accessible unless `NO_KVM=1`; TCG emulation otherwise), captures serial output, and judges the result (`tools/judge.py`). Multi-boot scenarios (`cmdline2`) run a second boot against the same persisted data disk to verify unclean crash-replay recovery.
 
 ### Kernel Verdict Protocol & Resource Leak Checks
 Kernel self-test groups (`kernel/selftest/`) emit structured serial markers:
@@ -66,7 +67,7 @@ Each scenario declaratively configures:
 - **Registry overlays (`registry`):** text overlays from `fixtures/registry-*.txt` layered on top of `\NK\SYSTEM` at boot (e.g., storage, volumes, mount, fat, ntfs, clfs, fsrec, crypto, net, win32, ramdisk).
 - **Expected outcome (`expect`):** `ok` (all verdicts pass, golden list intact, zero `NK-VERIFY`), `bugcheck` (must stop with `match = "..."`), or `fail` (negative test that must fail a specific check).
 - **Attached hardware & host peers:**
-  - **Disks (`tools/datadisk.py`, `tools/fatdisk.py`, `tools/ntfsdisk.py`):** AHCI or NVMe raw/FAT32/NTFS GPT/MBR images built unprivileged (`mtools`, `mkfs.ntfs`, `ntfscp`, `sfdisk`) and independently verified *after* QEMU exits using `fsck.fat`, `ntfsfix -n`, `fls`, `ntfscat`, and REGF hive validators.
+  - **Disks (`tools/datadisk.py`, `tools/fatdisk.py`, `tools/ntfsdisk.py`):** AHCI, NVMe, or PCIe-root-port-bridged NVMe (`nvme-bridge`) raw/FAT32/NTFS GPT/MBR images built unprivileged (`mtools`, `mkfs.ntfs`, `ntfscp`, `sfdisk`) and independently verified *after* QEMU exits using `fsck.fat`, `ntfsfix -n`, `fls`, `ntfscat`, `$LogFile` `RSTR` dirty/clean checks, and REGF hive validators.
   - **Networking (`-netdev stream`):** offline host Python peers (`ndis-echo`, `tcpip-peer`, `winsock-peer`) validating raw Ethernet, ARP/ICMP, and TCP/UDP traffic.
   - **Hotplug, Serial, Display & Input (QMP):** COM2 Unix-socket loopback, QMP xHCI USB keyboard hot-attach/surprise-remove/reattach, and QMP `send-key` + `screendump` calibrated 8×16 glyph verification (`tools/screendump.py`) for interactive `conhost.exe` + `cmd.exe`.
 
