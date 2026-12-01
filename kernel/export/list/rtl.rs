@@ -413,4 +413,23 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::ip::RtlIpv6StringToAddressExW),
     export!(Implemented, rtl::prefix::RtlNextUnicodePrefix),
     export!(Implemented, rtl::RtlUnicodeStringToInt64),
+    export!(Implemented, rtl::counted::RtlxUnicodeStringToAnsiSize),
+    export!(Implemented, rtl::oem::RtlUnicodeStringToOemString),
+    export!(Implemented, rtl::oem::RtlUpcaseUnicodeStringToOemString),
+    export!(Implemented, rtl::crt::atoi),
+    export!(Implemented, rtl::crt::tolower),
+    export!(Implemented, rtl::crt::towupper),
+    export!(Implemented, rtl::crt::_itoa_s),
+    export!(Implemented, rtl::crt::_i64tow_s),
+    export!(
+        Implemented,
+        rtl::generic_table::RtlLookupElementGenericTableFull
+    ),
+    export!(
+        Implemented,
+        rtl::generic_table::RtlInsertElementGenericTableFull
+    ),
+    export!(Implemented, rtl::avl::RtlDeleteElementGenericTableAvlEx),
+    export!(Implemented, rtl::avl::RtlRbInsertNodeEx),
+    export!(Implemented, rtl::avl::RtlRbRemoveNode),
 ];

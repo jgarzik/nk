@@ -92,6 +92,18 @@ pub unsafe extern "C" fn RtlxAnsiStringToUnicodeSize(string: *const ANSI_STRING)
     codepage::ansi_to_unicode_size(unsafe { (&raw const (*string).Length).read_unaligned() })
 }
 
+/// `RtlxUnicodeStringToAnsiSize`, which the WDK's
+/// [`RtlUnicodeStringToAnsiSize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlunicodestringtoansisize)
+/// calls: the bytes the string takes in the ANSI code page (1 byte per UTF-16
+/// unit in SBCS CP1252), NUL terminator included.
+///
+/// # Safety
+/// `string` points to a counted `UNICODE_STRING`.
+pub unsafe extern "C" fn RtlxUnicodeStringToAnsiSize(string: *const UNICODE_STRING) -> u32 {
+    // SAFETY: per the contract.
+    u32::from(unsafe { (&raw const (*string).Length).read_unaligned() } / 2) + 1
+}
+
 /// `RtlAnsiCharToUnicodeChar` (`ntifs.h`): the UTF-16 unit of the
 /// character `*source` points to, and `*source` moved past it. Every
 /// character of the ANSI page is one byte.

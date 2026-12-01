@@ -400,3 +400,14 @@ pub unsafe extern "C" fn SeReportSecurityEventWithSubCategory(
     }
     STATUS_SUCCESS
 }
+
+/// [`SeAuditingFileEventsWithContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seauditingfileeventswithcontext):
+/// whether file-access audit events are being generated (`fbwf.sys`, `wimfsf.sys`).
+/// Auditing is off in NK (`0` = `FALSE`); parameters are unused while no audit policy is active.
+pub extern "C" fn SeAuditingFileEventsWithContext(
+    _access_granted: u8,
+    _security_descriptor: *const c_void,
+    _subject_security_context: *const c_void,
+) -> u8 {
+    0
+}

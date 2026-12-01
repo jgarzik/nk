@@ -187,6 +187,39 @@ unsafe impl Sync for ExportsVariable {}
 /// `SeExports` (`ntifs.h`): the kernel's well-known SIDs and privileges.
 pub static SeExports: ExportsVariable = ExportsVariable(&raw const EXPORTS.0);
 
+/// Static immutable public default DACL (`ACL` revision 2, 2 ACEs):
+/// - `ACCESS_ALLOWED_ACE` granting `GENERIC_ALL` (`0x1000_0000`) to `SYSTEM` (`S-1-5-18`)
+/// - `ACCESS_ALLOWED_ACE` granting `GENERIC_READ | GENERIC_EXECUTE` (`0xA000_0000`) to `Everyone` (`S-1-1-0`)
+///
+/// Total size: 8 (ACL) + 20 (SYSTEM ACE) + 20 (WORLD ACE) = 48 bytes.
+#[repr(C, align(8))]
+struct StaticAcl([u8; 48]);
+
+static PUBLIC_DEFAULT_DACL_BYTES: StaticAcl = StaticAcl([
+    // ACL header: AclRevision=2, Sbz1=0, AclSize=48, AceCount=2, Sbz2=0
+    2, 0, 48, 0, 2, 0, 0, 0,
+    // ACE 0: AccessAllowed(0), flags=0, size=20, mask=GENERIC_ALL (0x10000000), S-1-5-18
+    0, 0, 20, 0, 0x00, 0x00, 0x00, 0x10, 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0,
+    // ACE 1: AccessAllowed(0), flags=0, size=20, mask=GENERIC_READ|GENERIC_EXECUTE (0xA0000000), S-1-1-0
+    0, 0, 20, 0, 0x00, 0x00, 0x00, 0xA0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+]);
+
+/// Exported pointer variable holding the address of an immutable ACL.
+#[repr(transparent)]
+pub struct AclVariable(*const u8);
+
+// SAFETY: points to immutable static `PUBLIC_DEFAULT_DACL_BYTES`.
+unsafe impl Sync for AclVariable {}
+
+impl AclVariable {
+    pub const fn address(&'static self) -> *const () {
+        core::ptr::from_ref(self).cast()
+    }
+}
+
+/// `SePublicDefaultDacl` (`ntifs.h`): pointer to the kernel's public default DACL.
+pub static SePublicDefaultDacl: AclVariable = AclVariable(PUBLIC_DEFAULT_DACL_BYTES.0.as_ptr());
+
 impl ExportsVariable {
     /// The address drivers import.
     pub const fn address(&'static self) -> *const () {

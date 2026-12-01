@@ -35,6 +35,7 @@ pub mod legal;
 pub mod once;
 pub mod prefix;
 pub mod range;
+pub mod rb;
 pub mod resource;
 pub mod splay;
 pub mod string;

@@ -235,6 +235,84 @@ pub unsafe extern "C" fn RtlUpcaseUnicodeStringToCountedOemString(
     unsafe { to_counted_oem(destination, source, allocate != 0, true) }
 }
 
+/// Convert `source` to a NUL-terminated OEM string (`RtlUnicodeStringToOemString`
+/// / `RtlUpcaseUnicodeStringToOemString`).
+///
+/// # Safety
+/// Same as [`RtlUnicodeStringToCountedOemString`].
+unsafe fn to_oem_terminated(
+    destination: *mut STRING,
+    source: *const UNICODE_STRING,
+    allocate: bool,
+    upper: bool,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe {
+        let from = Wide::of(source);
+        let len = from.len();
+        let needed = len + 1;
+        let Ok(len16) = u16::try_from(len) else {
+            return STATUS_INVALID_PARAMETER_2;
+        };
+        let Ok(needed16) = u16::try_from(needed) else {
+            return STATUS_INVALID_PARAMETER_2;
+        };
+        (&raw mut (*destination).Length).write_unaligned(len16);
+        let to = if allocate {
+            (&raw mut (*destination).MaximumLength).write_unaligned(needed16);
+            let p = buffer(needed);
+            (&raw mut (*destination).Buffer).write_unaligned(p);
+            if p.is_null() {
+                return STATUS_NO_MEMORY;
+            }
+            p
+        } else {
+            if needed16 > (&raw const (*destination).MaximumLength).read_unaligned() {
+                return STATUS_BUFFER_OVERFLOW;
+            }
+            (&raw const (*destination).Buffer).read_unaligned()
+        };
+        for (at, unit) in from.units().enumerate() {
+            let byte = OEM_437.from_unicode(if upper {
+                nk_rtl::upcase_char(unit)
+            } else {
+                unit
+            });
+            to.add(at).write(byte);
+        }
+        to.add(len).write(0);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`RtlUnicodeStringToOemString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlunicodestringtooemstring):
+/// convert `source` to a NUL-terminated OEM string.
+///
+/// # Safety
+/// As [`RtlUnicodeStringToCountedOemString`].
+pub unsafe extern "C" fn RtlUnicodeStringToOemString(
+    destination: *mut STRING,
+    source: *const UNICODE_STRING,
+    allocate: u8,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { to_oem_terminated(destination, source, allocate != 0, false) }
+}
+
+/// [`RtlUpcaseUnicodeStringToOemString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlupcaseunicodestringtooemstring):
+/// convert `source` to an upper-cased, NUL-terminated OEM string.
+///
+/// # Safety
+/// As [`RtlUnicodeStringToCountedOemString`].
+pub unsafe extern "C" fn RtlUpcaseUnicodeStringToOemString(
+    destination: *mut STRING,
+    source: *const UNICODE_STRING,
+    allocate: u8,
+) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { to_oem_terminated(destination, source, allocate != 0, true) }
+}
+
 /// [`RtlFreeOemString`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlfreeoemstring):
 /// free a string's buffer, which a conversion routine allocated, and
 /// empty the string.

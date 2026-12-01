@@ -282,4 +282,12 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     ),
     export!(Implemented, ex::pushlock::ExBlockOnAddressPushLock),
     export!(Implemented, ex::pushlock::ExUnblockOnAddressPushLockEx),
+    export!(Implemented, ex::pushlock::ExInitializePushLock),
+    export!(Implemented, ex::pushlock::ExfAcquirePushLockExclusive),
+    export!(Implemented, ex::pushlock::ExfAcquirePushLockShared),
+    export!(Implemented, ex::pushlock::ExfReleasePushLock),
+    export!(
+        Implemented,
+        ex::spinlock::ExTryConvertSharedSpinLockExclusive
+    ),
 ];

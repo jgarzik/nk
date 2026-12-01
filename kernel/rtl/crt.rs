@@ -916,3 +916,118 @@ pub unsafe extern "C" fn atol(s: *const u8) -> i32 {
     let slice = unsafe { core::slice::from_raw_parts(s, len) };
     nk_rtl::crt::parse_atol(slice)
 }
+
+/// `atoi`: parse a NUL-terminated ASCII decimal integer.
+///
+/// # Safety
+/// `s` is null or points to a NUL-terminated ASCII byte string.
+pub unsafe extern "C" fn atoi(s: *const u8) -> i32 {
+    // SAFETY: identical 32-bit signed integer conversion on LLP64 Windows.
+    unsafe { atol(s) }
+}
+
+/// `tolower`: lowercase an ASCII character (`'A'..='Z'`).
+pub extern "C" fn tolower(c: i32) -> i32 {
+    if (i32::from(b'A')..=i32::from(b'Z')).contains(&c) {
+        c + 32
+    } else {
+        c
+    }
+}
+
+/// `_itoa_s`: convert signed 32-bit `value` in `radix` (2..=36) to a
+/// NUL-terminated ASCII string in `buf[..size]`. Returns `0` on success or
+/// `EINVAL` (22) / `ERANGE` (34).
+///
+/// # Safety
+/// `buf` is null or writable for `size` bytes.
+pub unsafe extern "C" fn _itoa_s(value: i32, buf: *mut u8, size: usize, radix: i32) -> i32 {
+    const EINVAL: i32 = 22;
+    const ERANGE: i32 = 34;
+    if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
+        return EINVAL;
+    }
+    let radix_u = radix as u32;
+    let neg = radix == 10 && value < 0;
+    let mut n = if neg {
+        value.unsigned_abs()
+    } else {
+        value as u32
+    };
+    let mut digits = [0u8; 34];
+    let mut len = 0usize;
+    loop {
+        let d = (n % radix_u) as u8;
+        digits[len] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+        len += 1;
+        n /= radix_u;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        digits[len] = b'-';
+        len += 1;
+    }
+    if len + 1 > size {
+        // SAFETY: `size > 0` checked above.
+        unsafe { buf.write(0) };
+        return ERANGE;
+    }
+    // SAFETY: `buf` holds at least `len + 1` bytes.
+    unsafe {
+        for i in 0..len {
+            buf.add(i).write(digits[len - 1 - i]);
+        }
+        buf.add(len).write(0);
+    }
+    0
+}
+
+/// `_i64tow_s`: convert signed 64-bit `value` in `radix` (2..=36) to a
+/// NUL-terminated UTF-16 string in `buf[..size]` (`wof.sys`).
+///
+/// # Safety
+/// `buf` is null or writable for `size` `u16` code units.
+pub unsafe extern "C" fn _i64tow_s(value: i64, buf: *mut u16, size: usize, radix: i32) -> i32 {
+    const EINVAL: i32 = 22;
+    const ERANGE: i32 = 34;
+    if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
+        return EINVAL;
+    }
+    let radix_u = radix as u64;
+    let neg = radix == 10 && value < 0;
+    let mut n = if neg {
+        value.unsigned_abs()
+    } else {
+        value as u64
+    };
+    let mut digits = [0u16; 66];
+    let mut len = 0usize;
+    loop {
+        let d = (n % radix_u) as u8;
+        digits[len] = u16::from(if d < 10 { b'0' + d } else { b'a' + (d - 10) });
+        len += 1;
+        n /= radix_u;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        digits[len] = u16::from(b'-');
+        len += 1;
+    }
+    if len + 1 > size {
+        // SAFETY: `size > 0` checked above.
+        unsafe { buf.write_unaligned(0) };
+        return ERANGE;
+    }
+    // SAFETY: `buf` holds at least `len + 1` code units.
+    unsafe {
+        for i in 0..len {
+            buf.add(i).write_unaligned(digits[len - 1 - i]);
+        }
+        buf.add(len).write_unaligned(0);
+    }
+    0
+}

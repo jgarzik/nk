@@ -111,6 +111,144 @@ pub unsafe extern "C" fn RtlInitializeSid(
     STATUS_SUCCESS
 }
 
+unsafe extern "C" {
+    /// [`RtlInitializeSidEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlinitializesidex):
+    /// variadic entry initializing a SID and `sub_authorities` `u32` sub-authority values.
+    pub fn nk_variadic_RtlInitializeSidEx(
+        sid: *mut u8,
+        authority: *const u8,
+        sub_authorities: u8,
+        ...
+    ) -> NTSTATUS;
+}
+
+/// # Safety
+/// `args` points to the contiguous `u64` argument slots prepared by `nk_variadic`.
+#[inline(never)]
+unsafe fn init_sid_ex_inner(args: *const u64) -> NTSTATUS {
+    // SAFETY: `nk_variadic` lays out all arguments as contiguous `u64` slots.
+    unsafe {
+        let sid = args.read() as *mut u8;
+        let authority = args.add(1).read() as *const u8;
+        let count = args.add(2).read() as u8;
+        if sid.is_null() || authority.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let st = RtlInitializeSid(sid, authority, count);
+        if st != STATUS_SUCCESS {
+            return st;
+        }
+        for i in 0..usize::from(count) {
+            let val = args.add(3 + i).read() as u32;
+            sid.add(8 + i * 4).cast::<u32>().write_unaligned(val);
+        }
+        STATUS_SUCCESS
+    }
+}
+
+/// Rust target for `nk_variadic_RtlInitializeSidEx`.
+///
+/// # Safety
+/// `args` points to `[sid, authority, sub_authorities, sub0, sub1, ...]`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nk_rtl_initialize_sid_ex(args: *const u64) -> NTSTATUS {
+    // SAFETY: per the contract; non-inline helper guarantees a `.pdata` frame.
+    let st = unsafe { init_sid_ex_inner(args) };
+    core::hint::black_box(st)
+}
+
+/// `SeConvertStringSidToSid`: parse a string SID (`S-1-5-...` or SDDL alias)
+/// from `string_sid` into a newly pool-allocated binary SID (`pdc.sys`).
+///
+/// # Safety
+/// `string_sid` points to a NUL-terminated UTF-16 string; `sid` is writable.
+pub unsafe extern "C" fn SeConvertStringSidToSid(
+    string_sid: *const u16,
+    sid: *mut PSID,
+) -> NTSTATUS {
+    if string_sid.is_null() || sid.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut text = alloc::string::String::new();
+    let mut i = 0usize;
+    while i < 512 {
+        // SAFETY: NUL-terminated UTF-16 input per caller contract.
+        let u = unsafe { string_sid.add(i).read_unaligned() };
+        if u == 0 {
+            break;
+        }
+        let Some(ch) = char::from_u32(u32::from(u)) else {
+            return STATUS_INVALID_SID;
+        };
+        text.push(ch);
+        i += 1;
+    }
+    let Ok(bytes) = nk_se::sddl::parse_sid(&text) else {
+        return STATUS_INVALID_SID;
+    };
+    let raw = pool::alloc(bytes.len(), TAG);
+    if raw.is_null() {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: fresh pool allocation of `bytes.len()` bytes; `sid` is writable.
+    unsafe {
+        raw.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        sid.write_unaligned(raw);
+    }
+    STATUS_SUCCESS
+}
+
+/// [`RtlCheckTokenCapability`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlchecktokencapability):
+/// report whether `token_handle` (or the current thread/process effective token
+/// when null) contains `capability_sid`.
+///
+/// # Safety
+/// `capability_sid` points to a valid SID; `has_capability` is writable.
+pub unsafe extern "C" fn RtlCheckTokenCapability(
+    token_handle: *mut c_void,
+    capability_sid: PSID,
+    has_capability: *mut u8,
+) -> NTSTATUS {
+    if capability_sid.is_null() || has_capability.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    let Some((sid_bytes, sid_len)) = (unsafe { copy(capability_sid) }) else {
+        return STATUS_INVALID_SID;
+    };
+    let eff = if token_handle.is_null() {
+        (-6isize) as *mut c_void
+    } else {
+        token_handle
+    };
+    let (tok_ref, _) = match super::zwtoken::referenced(eff, &crate::ob::object::TOKEN_TYPE, 0) {
+        Ok(pair) => pair,
+        Err(st) => return st,
+    };
+    // SAFETY: `tok_ref` keeps the `Token` object alive for the duration of this read.
+    let has = unsafe { super::token::of(tok_ref.body()).has_sid(&sid_bytes[..sid_len], false) };
+    // SAFETY: `has_capability` is writable per caller contract.
+    unsafe { has_capability.write_unaligned(u8::from(has)) };
+    STATUS_SUCCESS
+}
+
+/// `SeGetLinkedToken`: return the UAC split-token linked to `token` (`rdbss.sys`).
+/// NK tokens carry no UAC split link; returns `STATUS_NO_SUCH_LOGON_SESSION`
+/// (matching Windows for unlinked tokens).
+///
+/// # Safety
+/// `linked_token` is writable.
+pub unsafe extern "C" fn SeGetLinkedToken(
+    _token: *mut c_void,
+    linked_token: *mut *mut c_void,
+) -> NTSTATUS {
+    if !linked_token.is_null() {
+        // SAFETY: per caller contract.
+        unsafe { linked_token.write_unaligned(core::ptr::null_mut()) };
+    }
+    STATUS_NO_SUCH_LOGON_SESSION
+}
+
 /// [`RtlSubAuthoritySid`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlsubauthoritysid):
 /// where sub-authority `index` of a SID is.
 pub extern "C" fn RtlSubAuthoritySid(sid: PSID, index: u32) -> *mut u32 {

@@ -118,6 +118,36 @@ pub unsafe extern "C" fn ExReleaseSpinLockExclusiveFromDpcLevel(lock: *mut EX_SP
     unsafe { word(lock) }.store(0, Ordering::Release);
 }
 
+/// [`ExTryConvertSharedSpinLockExclusive`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-extryconvertsharedspinlockexclusive):
+/// atomically upgrade the caller's sole shared hold to exclusive without
+/// dropping the lock (`storufs.sys`). Returns nonzero (`1`) if upgraded, `0`
+/// if other readers or a waiting writer are present.
+///
+/// # Safety
+/// `lock` points to a live `EX_SPIN_LOCK` held shared by the caller.
+pub unsafe extern "C" fn ExTryConvertSharedSpinLockExclusive(lock: *mut EX_SPIN_LOCK) -> u32 {
+    if lock.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    let w = unsafe { word(lock) };
+    let mut cur = w.load(Ordering::Relaxed);
+    loop {
+        if cur & !spinlock::CONTENDED != 1 {
+            return 0;
+        }
+        match w.compare_exchange_weak(
+            cur,
+            spinlock::EXCLUSIVE,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return 1,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// [`ExAcquireSpinLockShared`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirespinlockshared):
 /// raise to `DISPATCH_LEVEL` and take the lock shared. Returns the
 /// previous IRQL.
