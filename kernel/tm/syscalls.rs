@@ -14,7 +14,7 @@ use crate::svc::capture;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use nk_ntabi::etw::GUID;
 use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ke::KEVENT;
@@ -162,12 +162,14 @@ pub unsafe extern "C" fn NtCreateTransactionManager(
             guid,
             volatile: (create_options & TRANSACTION_MANAGER_VOLATILE) != 0 || log_name.is_empty(),
             virtual_clock: AtomicI64::new(0),
+            log_offset: AtomicU64::new(0),
             log_file_name: log_name,
             state: SpinLock::new(
                 Rank::FsContexts,
                 TmInner {
                     recovered: false,
                     rms: Vec::new(),
+                    recovered_enlistments: Vec::new(),
                 },
             ),
         });
@@ -320,7 +322,8 @@ pub unsafe extern "C" fn NtQueryInformationTransactionManager(
             }
             TM_RECOVERY_INFO => {
                 // `TRANSACTIONMANAGER_RECOVERY_INFORMATION`: LastRecoveredLsn(8).
-                payload.extend_from_slice(&0u64.to_le_bytes());
+                let lsn = (*tm).log_offset.load(Ordering::Acquire);
+                payload.extend_from_slice(&lsn.to_le_bytes());
                 STATUS_SUCCESS
             }
             _ => STATUS_INVALID_INFO_CLASS,
@@ -377,9 +380,9 @@ pub unsafe extern "C" fn NtSetInformationTransactionManager(
 
 /// `NtRecoverTransactionManager` (slot 363).
 ///
-/// Volatile transaction managers have no on-disk log to replay and succeed
-/// immediately; persistent log-backed transaction managers return
-/// `STATUS_NOT_IMPLEMENTED` rather than reporting false recovery success.
+/// Volatile transaction managers succeed immediately; persistent disk-backed
+/// transaction managers replay their WAL log file via [`super::recover_log`],
+/// restoring `log_offset`, `virtual_clock`, and pending unforgotten enlistments.
 ///
 /// # Safety
 /// `tm_handle` is a valid TM handle.
@@ -395,15 +398,8 @@ pub unsafe extern "C" fn NtRecoverTransactionManager(tm_handle: *mut c_void) -> 
         Err(st) => return st,
     };
     let tm = body.cast::<TransactionManager>();
-    // SAFETY: `tm` is live.
-    let is_persistent_log = unsafe { !(*tm).volatile && !(*tm).log_file_name.is_empty() };
-    let st = if is_persistent_log {
-        STATUS_NOT_IMPLEMENTED
-    } else {
-        // SAFETY: `tm` is live.
-        unsafe { (*tm).state.lock().recovered = true };
-        STATUS_SUCCESS
-    };
+    // SAFETY: `tm` is live and referenced at `PASSIVE_LEVEL`.
+    let st = unsafe { super::recover_log(tm) };
     // SAFETY: release reference.
     unsafe { object::dereference(body) };
     st
@@ -428,12 +424,12 @@ pub unsafe extern "C" fn NtRollforwardTransactionManager(
         Err(st) => return st,
     };
     let tm = body.cast::<TransactionManager>();
-    // SAFETY: `tm` is live.
-    let is_persistent_log = unsafe { !(*tm).volatile && !(*tm).log_file_name.is_empty() };
-    if is_persistent_log {
+    // SAFETY: `tm` is live and referenced at `PASSIVE_LEVEL`.
+    let st = unsafe { super::recover_log(tm) };
+    if !nt_success(st) {
         // SAFETY: release reference.
         unsafe { object::dereference(body) };
-        return STATUS_NOT_IMPLEMENTED;
+        return st;
     }
     if !tm_virtual_clock.is_null() {
         // SAFETY: per caller contract.
@@ -1839,7 +1835,18 @@ pub unsafe extern "C" fn NtSetInformationEnlistment(
                     Ok(bytes) => {
                         let en = body.cast::<Enlistment>();
                         // SAFETY: `en` is live.
-                        unsafe { *(*en).recovery_info.lock() = bytes };
+                        unsafe {
+                            *(*en).recovery_info.lock() = bytes.clone();
+                            if !(*en).tx.is_null() {
+                                super::persist_record(
+                                    (*(*en).tx).tm,
+                                    &nk_tm::log::Record::RecoveryInfo {
+                                        en_guid: guid_key(&(*en).guid),
+                                        recovery_info: bytes,
+                                    },
+                                );
+                            }
+                        }
                         STATUS_SUCCESS
                     }
                     Err(s) => s,

@@ -79,6 +79,7 @@ CHECKS = {
     "fat-lazy",
     "fat-pagefile",
     "fat-fsrtl",
+    "fat-clfs-ktm",
     "sys-clean",
     "autochk-dirty",
     "smss-hive",
@@ -758,6 +759,18 @@ def verify(path, expect, console_nonce=None):
         want_disk = f"NKDISK_{console_nonce}".encode("ascii") if console_nonce else b"NKDISK_"
         if want_disk not in p10:
             problems.append(f"FAT disk: nk/p10.txt missing {want_disk!r} (got {p10!r})")
+        return problems
+    if expect == "fat-clfs-ktm":
+        volume = _volume(path)
+        try:
+            ktm_log = _mtools("mtype", "-i", volume, "::KTM.BLF")
+        except subprocess.CalledProcessError:
+            problems.append("FAT disk: KTM.BLF persistent log was not written")
+            return problems
+        if len(ktm_log) < 64 or ktm_log[:4] != b"NKTM":
+            problems.append(
+                f"FAT disk: KTM.BLF is truncated or missing NKTM magic ({len(ktm_log)} bytes)"
+            )
         return problems
     if expect == "smss-hive":
         volume = _volume(path)

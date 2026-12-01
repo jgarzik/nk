@@ -1367,12 +1367,12 @@ disk_expect = "fat-unchanged"
 [x86_64-clfs-ktm]
 arch = "x86_64"
 tier = "gate"
-paths = ["kernel/tm/", "lib/tm/", "kernel/ke/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs"]
+paths = ["kernel/tm/", "lib/tm/", "kernel/ke/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
 cmdline = "test=fat.clfs_ktm"
 registry = ["storage", "volumes", "mount", "fat", "clfs"]
 disk = "ahci"
 disk_image = "fat32-mbr"
-disk_expect = "fat-unchanged"
+disk_expect = "fat-clfs-ktm"
 
 # fastfat.sys started with pcw.sys, cng.sys and ksecdd.sys, as on
 # Windows: its reinitialisation routine runs EFS initialisation and

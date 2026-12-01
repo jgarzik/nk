@@ -12,14 +12,15 @@ use crate::ob::{handle, object};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use nk_ntabi::etw::GUID;
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
+use nk_tm::log::{self, Record, RecoveredEnlistment};
 use nk_tm::state::{
     NotifyAction, Outcome, TRANSACTION_NOTIFY_COMMIT, TRANSACTION_NOTIFY_LAST_RECOVER,
-    TRANSACTION_NOTIFY_ROLLBACK, TransactionMachine, TxError,
+    TRANSACTION_NOTIFY_PREPARE, TRANSACTION_NOTIFY_ROLLBACK, TransactionMachine, TxError,
 };
 
 /// `PTM_RM_NOTIFICATION` callback registered by [`TmEnableCallbacks`].
@@ -48,6 +49,7 @@ pub struct TransactionManager {
     pub guid: GUID,
     pub volatile: bool,
     pub virtual_clock: AtomicI64,
+    pub log_offset: AtomicU64,
     pub log_file_name: Vec<u16>,
     pub state: SpinLock<TmInner>,
 }
@@ -55,6 +57,7 @@ pub struct TransactionManager {
 pub struct TmInner {
     pub recovered: bool,
     pub rms: Vec<usize>,
+    pub recovered_enlistments: Vec<RecoveredEnlistment>,
 }
 
 /// Body of an `RM_TYPE` (`\ObjectTypes\TmRm`) object.
@@ -375,6 +378,112 @@ pub unsafe extern "C" fn en_deleted(body: *mut c_void) {
 
 /// Dispatch a wave of 2PC notifications for `tx` outside all locks.
 ///
+/// Append a checksummed KTM write-ahead log record to `tm`'s backing file at
+/// `PASSIVE_LEVEL`. No-op for volatile TMs or calls above `PASSIVE_LEVEL`.
+///
+/// # Safety
+/// `tm` is null or a live `TransactionManager`.
+pub(crate) unsafe fn persist_record(tm: *mut TransactionManager, record: &Record) {
+    if tm.is_null() || ke::irql::current() > ke::irql::PASSIVE_LEVEL {
+        return;
+    }
+    // SAFETY: `tm` is live per caller contract.
+    let path = unsafe {
+        if (*tm).volatile || (*tm).log_file_name.is_empty() {
+            return;
+        }
+        alloc::string::String::from_utf16_lossy(&(*tm).log_file_name)
+    };
+    let frame = log::encode_record(record);
+    let req = crate::io::file::OpenRequest {
+        desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000, // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE
+        share_access: 0x7,
+        disposition: 3,              // FILE_OPEN_IF
+        create_options: 0x40 | 0x20, // FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+        ..crate::io::file::OpenRequest::new(&path)
+    };
+    let Ok((h, _)) = crate::io::file::open(&req) else {
+        return;
+    };
+    // SAFETY: `tm` is live; reserve a non-overlapping append offset.
+    let off = unsafe {
+        (*tm)
+            .log_offset
+            .fetch_add(frame.len() as u64, Ordering::AcqRel)
+    };
+    let _ = crate::io::file::write_at(h, off as i64, &frame);
+    let _ = crate::io::file::flush(h);
+    crate::io::file::close(h);
+}
+
+/// Read and replay `tm`'s persistent disk-backed log file (creating it if
+/// absent), restoring `log_offset`, `virtual_clock`, and pending unforgotten
+/// enlistments for subsequent `TmRecoverResourceManager` delivery.
+///
+/// # Safety
+/// `tm` is a live `TransactionManager`. Called at `PASSIVE_LEVEL`.
+pub(crate) unsafe fn recover_log(tm: *mut TransactionManager) -> NTSTATUS {
+    // SAFETY: `tm` is live per caller contract.
+    let path = unsafe {
+        if (*tm).volatile || (*tm).log_file_name.is_empty() {
+            (*tm).state.lock().recovered = true;
+            return STATUS_SUCCESS;
+        }
+        alloc::string::String::from_utf16_lossy(&(*tm).log_file_name)
+    };
+    let req = crate::io::file::OpenRequest {
+        desired_access: 0x8000_0000 | 0x4000_0000 | 0x0010_0000,
+        share_access: 0x7,
+        disposition: 3, // FILE_OPEN_IF
+        create_options: 0x40 | 0x20,
+        ..crate::io::file::OpenRequest::new(&path)
+    };
+    let (h, _) = match crate::io::file::open(&req) {
+        Ok(pair) => pair,
+        Err(st) => return st,
+    };
+    const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
+    let mut data = Vec::new();
+    let mut chunk = alloc::vec![0u8; 4096];
+    let mut off = 0i64;
+    while data.len() < MAX_LOG_BYTES {
+        match crate::io::file::read_at(h, off, &mut chunk) {
+            Ok(res) if res.status == STATUS_SUCCESS && res.information > 0 => {
+                let n = res.information.min(chunk.len());
+                data.extend_from_slice(&chunk[..n]);
+                off += n as i64;
+                if n < chunk.len() {
+                    break;
+                }
+            }
+            Ok(res) if res.status == STATUS_END_OF_FILE || res.information == 0 => break,
+            Ok(res) => {
+                crate::io::file::close(h);
+                return res.status;
+            }
+            Err(_) => {
+                crate::io::file::close(h);
+                return STATUS_UNSUCCESSFUL;
+            }
+        }
+    }
+    crate::io::file::close(h);
+    let replayed = log::replay(&data);
+    // SAFETY: `tm` is live.
+    unsafe {
+        (*tm)
+            .log_offset
+            .store(replayed.valid_bytes as u64, Ordering::Release);
+        let _ = (*tm)
+            .virtual_clock
+            .fetch_max(replayed.max_virtual_clock, Ordering::AcqRel);
+        let mut st = (*tm).state.lock();
+        st.recovered = true;
+        st.recovered_enlistments = replayed.pending;
+    }
+    STATUS_SUCCESS
+}
+
 /// # Safety
 /// `tx` is a live `Transaction` object (caller holds a reference).
 pub unsafe fn dispatch_actions(tx: *mut Transaction, actions: Vec<NotifyAction>) {
@@ -417,6 +526,41 @@ pub unsafe fn dispatch_actions(tx: *mut Transaction, actions: Vec<NotifyAction>)
             (*(*tx).tm).virtual_clock.fetch_add(1, Ordering::AcqRel) + 1
         }
     };
+    // Write durable WAL record for prepare/commit/rollback waves BEFORE
+    // notifying resource managers so a crash mid-delivery still recovers.
+    let wave_mask = targets.iter().fold(0u32, |acc, &(_, m)| acc | m);
+    // SAFETY: `tx` and `(*tx).tm` are live.
+    unsafe {
+        let tm = (*tx).tm;
+        if !tm.is_null() {
+            let tx_guid = guid_key(&(*tx).guid);
+            if wave_mask & TRANSACTION_NOTIFY_COMMIT != 0 {
+                persist_record(
+                    tm,
+                    &Record::Commit {
+                        tx_guid,
+                        virtual_clock: vclock,
+                    },
+                );
+            } else if wave_mask & TRANSACTION_NOTIFY_ROLLBACK != 0 {
+                persist_record(
+                    tm,
+                    &Record::Rollback {
+                        tx_guid,
+                        virtual_clock: vclock,
+                    },
+                );
+            } else if wave_mask & TRANSACTION_NOTIFY_PREPARE != 0 {
+                persist_record(
+                    tm,
+                    &Record::Prepare {
+                        tx_guid,
+                        virtual_clock: vclock,
+                    },
+                );
+            }
+        }
+    }
     for (en, mask) in targets {
         // SAFETY: we hold a temporary OB reference to `en`, which holds a ref to `rm`.
         let (rm, en_key) = unsafe { ((*en).rm, (*en).enlistment_key.load(Ordering::Acquire)) };
@@ -574,6 +718,20 @@ pub unsafe extern "C" fn TmCreateEnlistment(
         return tx_err_status(e);
     }
     TM_REGISTRY.lock().ens.insert(guid_key(&guid), body.addr());
+    // Persist enlistment creation on non-volatile TMs outside all spinlocks.
+    // SAFETY: `rm` and `tx` are live (held by `en`'s OB references).
+    unsafe {
+        persist_record(
+            (*tx).tm,
+            &Record::Enlist {
+                rm_guid: guid_key(&(*rm).guid),
+                tx_guid: guid_key(&(*tx).guid),
+                en_guid: guid_key(&guid),
+                notification_mask,
+                recovery_info: Vec::new(),
+            },
+        );
+    }
     let attrs = if object_attributes.is_null() {
         0x200u32 // OBJ_KERNEL_HANDLE default for kernel callers
     } else {
@@ -669,11 +827,26 @@ pub unsafe extern "C" fn TmCommitComplete(
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
-    unsafe {
+    let st = unsafe {
         advance_enlistment(enlistment.cast(), tm_virtual_clock, |m, id| {
             m.commit_complete(id)
         })
+    };
+    if st == STATUS_SUCCESS && !enlistment.is_null() {
+        let en = enlistment.cast::<Enlistment>();
+        // SAFETY: `en` is live per caller contract.
+        unsafe {
+            if !(*en).tx.is_null() {
+                persist_record(
+                    (*(*en).tx).tm,
+                    &Record::Forget {
+                        en_guid: guid_key(&(*en).guid),
+                    },
+                );
+            }
+        }
     }
+    st
 }
 
 /// [`TmRollbackComplete`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmrollbackcomplete).
@@ -685,11 +858,26 @@ pub unsafe extern "C" fn TmRollbackComplete(
     tm_virtual_clock: *const i64,
 ) -> NTSTATUS {
     // SAFETY: per caller contract.
-    unsafe {
+    let st = unsafe {
         advance_enlistment(enlistment.cast(), tm_virtual_clock, |m, id| {
             m.rollback_complete(id)
         })
+    };
+    if st == STATUS_SUCCESS && !enlistment.is_null() {
+        let en = enlistment.cast::<Enlistment>();
+        // SAFETY: `en` is live per caller contract.
+        unsafe {
+            if !(*en).tx.is_null() {
+                persist_record(
+                    (*(*en).tx).tm,
+                    &Record::Forget {
+                        en_guid: guid_key(&(*en).guid),
+                    },
+                );
+            }
+        }
     }
+    st
 }
 
 /// [`TmRollbackEnlistment`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-tmrollbackenlistment).
@@ -730,6 +918,29 @@ pub unsafe extern "C" fn TmRecoverResourceManager(resource_manager: *mut c_void)
         return STATUS_INVALID_PARAMETER;
     }
     let rm = resource_manager.cast::<ResourceManager>();
+    // Drain any pending recovered enlistments for this RM from its parent TM's
+    // replayed on-disk log before acquiring `rm.state`.
+    // SAFETY: `rm` is a live `ResourceManager` holding a reference to `(*rm).tm`.
+    let recovered: Vec<RecoveredEnlistment> = unsafe {
+        let tm = (*rm).tm;
+        if tm.is_null() {
+            Vec::new()
+        } else {
+            let my_guid = guid_key(&(*rm).guid);
+            let mut tm_st = (*tm).state.lock();
+            let mut mine = Vec::new();
+            let mut keep = Vec::new();
+            for entry in core::mem::take(&mut tm_st.recovered_enlistments) {
+                if entry.rm_guid == my_guid {
+                    mine.push(entry);
+                } else {
+                    keep.push(entry);
+                }
+            }
+            tm_st.recovered_enlistments = keep;
+            mine
+        }
+    };
     let (cb, rm_key) = {
         // SAFETY: per caller contract.
         let mut st = unsafe { (*rm).state.lock() };
@@ -737,6 +948,18 @@ pub unsafe extern "C" fn TmRecoverResourceManager(resource_manager: *mut c_void)
         if let Some(cb) = st.callback {
             (Some(cb), st.rm_key)
         } else {
+            for entry in &recovered {
+                let mask = match entry.outcome {
+                    Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
+                    Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
+                };
+                st.notifications.push_back(QueuedNotification {
+                    transaction_key: 0,
+                    notification: mask,
+                    virtual_clock: entry.virtual_clock,
+                    argument: entry.recovery_info.clone(),
+                });
+            }
             st.notifications.push_back(QueuedNotification {
                 transaction_key: 0,
                 notification: TRANSACTION_NOTIFY_LAST_RECOVER,
@@ -747,6 +970,31 @@ pub unsafe extern "C" fn TmRecoverResourceManager(resource_manager: *mut c_void)
         }
     };
     if let Some(cb) = cb {
+        for mut entry in recovered {
+            let mask = match entry.outcome {
+                Outcome::Committed => TRANSACTION_NOTIFY_COMMIT,
+                Outcome::Aborted | Outcome::Undetermined => TRANSACTION_NOTIFY_ROLLBACK,
+            };
+            let mut clk = entry.virtual_clock;
+            let arg_len = entry.recovery_info.len() as u32;
+            let arg_ptr = if arg_len == 0 {
+                core::ptr::null_mut()
+            } else {
+                entry.recovery_info.as_mut_ptr().cast()
+            };
+            // SAFETY: invoke registered RM callback outside all locks.
+            let _ = unsafe {
+                cb(
+                    core::ptr::null_mut(),
+                    core::ptr::with_exposed_provenance_mut(rm_key),
+                    core::ptr::null_mut(),
+                    mask,
+                    &raw mut clk,
+                    arg_len,
+                    arg_ptr,
+                )
+            };
+        }
         let mut clk = 0i64;
         // SAFETY: invoke registered RM callback outside all locks.
         let _ = unsafe {

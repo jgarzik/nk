@@ -8,4 +8,5 @@
 
 extern crate alloc;
 
+pub mod log;
 pub mod state;
