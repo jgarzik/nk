@@ -79,7 +79,7 @@ class Scenarios(unittest.TestCase):
                 for name in sc.get("registry", ()):
                     self.assertTrue(mkesp.registry_file(name).exists(), name)
                 if "disk_image" in sc:
-                    self.assertIn(sc.get("disk"), ("ahci", "nvme"))
+                    self.assertIn(sc.get("disk"), ("ahci", "nvme", "nvme-bridge"))
                     self.assertNotIn("disk_size", sc, "a formatted disk has its own size")
                     if sc["disk_image"] in ntfsdisk.LAYOUTS:
                         self.assertIn(sc["disk_expect"], ntfsdisk.CHECKS)
@@ -87,7 +87,7 @@ class Scenarios(unittest.TestCase):
                         self.assertIn(sc["disk_image"], fatdisk.LAYOUTS)
                         self.assertIn(sc["disk_expect"], fatdisk.CHECKS)
                 elif "disk" in sc:
-                    self.assertIn(sc["disk"], ("ahci", "nvme"))
+                    self.assertIn(sc["disk"], ("ahci", "nvme", "nvme-bridge"))
                     self.assertIn(sc["disk_expect"], datadisk.CHECKS)
                     size = sc.get("disk_size", datadisk.DEFAULT_MIB)
                     self.assertIsInstance(size, int)

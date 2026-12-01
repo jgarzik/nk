@@ -182,6 +182,13 @@ def disk_devices(arch, disk):
         if arch != "x86_64":
             raise ValueError("nvme disk is supported on x86_64 only")
         return drive + ["-device", "nvme,drive=nkdata,serial=nk-nvme"]
+    if disk == "nvme-bridge":
+        if arch != "x86_64":
+            raise ValueError("nvme-bridge disk is supported on x86_64 only")
+        return drive + [
+            "-device", "pcie-root-port,id=rp1,slot=1,chassis=1",
+            "-device", "nvme,bus=rp1,drive=nkdata,serial=nk-nvme",
+        ]
     raise ValueError(f"unknown disk {disk!r}")
 
 

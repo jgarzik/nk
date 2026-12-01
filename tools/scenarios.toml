@@ -2033,3 +2033,27 @@ cmdline = "test=se.acl"
 arch = "aarch64"
 tier = "gate"
 cmdline = "test=se.acl"
+
+# PCIe root-port bridge-window arbitration and multi-queue MSI-X CPU affinity
+# with unmodified Microsoft pci.sys + stornvme.sys + fastfat.sys on 4-CPU q35.
+
+[x86_64-pci-bridge-msix]
+arch = "x86_64"
+tier = "gate"
+smp = 4
+paths = [
+    "lib/hal/pci.rs",
+    "lib/pnp/assign.rs",
+    "kernel/hal/interrupt.rs",
+    "kernel/hal/pci.rs",
+    "kernel/ke/kinterrupt.rs",
+    "kernel/io/interrupt.rs",
+    "kernel/pnp/engine.rs",
+    "kernel/selftest/nvme.rs",
+    "fixtures/registry-storage.txt",
+]
+cmdline = "test=pci.bridge_msix"
+registry = ["storage", "nvme", "volumes", "mount", "fat"]
+disk = "nvme-bridge"
+disk_image = "fat32-gpt"
+disk_expect = "fat-written"

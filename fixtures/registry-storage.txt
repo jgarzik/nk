@@ -262,10 +262,12 @@ value Configuration sz ACPI_Inst.NT
 value Manufacturer sz %msft%
 value Description sz %*pnp0c08.devicedesc%
 
-# ACPI\PNP0A08\0 (compatible id *PNP0A03 also maps to pci.inf) -> service pci
+# ACPI\PNP0A08\0 (compatible id *PNP0A03 also maps to pci.inf) and PCI-to-PCI bridges (PCI\CC_0604) -> service pci
 key DriverDatabase\DeviceIds\*PNP0A08
 value pci.inf binary hex:01ff0000
 key DriverDatabase\DeviceIds\*PNP0A03
+value pci.inf binary hex:01ff0000
+key DriverDatabase\DeviceIds\PCI\CC_0604
 value pci.inf binary hex:01ff0000
 key DriverDatabase\DriverInfFiles\pci.inf
 value "" multi_sz pci.inf_amd64_bd47cfa2f19fd5af
@@ -294,6 +296,10 @@ key DriverDatabase\DriverPackages\pci.inf_amd64_bd47cfa2f19fd5af\Configurations\
 key DriverDatabase\DriverPackages\pci.inf_amd64_bd47cfa2f19fd5af\Configurations\PCI_ROOT\Services\pci
 key DriverDatabase\DriverPackages\pci.inf_amd64_bd47cfa2f19fd5af\Configurations\PCI_ROOT\Services\pci\Parameters
 value DmaRemappingCompatible dword 1
+key DriverDatabase\DriverPackages\pci.inf_amd64_bd47cfa2f19fd5af\Configurations\PCI_BRIDGE
+value Service sz pci
+value ConfigScope dword 7
+value ConfigFlags dword 0
 key DriverDatabase\DriverPackages\pci.inf_amd64_bd47cfa2f19fd5af\Descriptors\*PNP0A08
 value Configuration sz PCI_ROOT
 value Manufacturer sz %gendev_mfg%
@@ -302,6 +308,10 @@ key DriverDatabase\DriverPackages\pci.inf_amd64_bd47cfa2f19fd5af\Descriptors\*PN
 value Configuration sz PCI_ROOT
 value Manufacturer sz %gendev_mfg%
 value Description sz %*pnp0a03.devicedesc%
+key DriverDatabase\DriverPackages\pci.inf_amd64_bd47cfa2f19fd5af\Descriptors\PCI\CC_0604
+value Configuration sz PCI_BRIDGE
+value Manufacturer sz %gendev_mfg%
+value Description sz %pci\cc_0604.devicedesc%
 
 # the AHCI controller, by its compatible id PCI\CC_010601 -> service storahci
 key DriverDatabase\DeviceIds\PCI\CC_010601

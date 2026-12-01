@@ -85,6 +85,13 @@ pub fn withdraw(device: *mut DEVICE_OBJECT) {
     }
 }
 
+/// Return the translated message-signalled interrupt resources currently
+/// assigned to `device` by the PnP manager.
+#[allow(dead_code)]
+pub fn device_messages(device: *mut DEVICE_OBJECT) -> Vec<Resource> {
+    of(device, true)
+}
+
 /// The interrupts of `device` that are messages, or that are lines.
 fn of(device: *mut DEVICE_OBJECT, messages: bool) -> Vec<Resource> {
     let devices = DEVICES.lock();
