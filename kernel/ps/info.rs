@@ -1704,13 +1704,33 @@ pub unsafe extern "C" fn NtSetThreadExecutionState(
     STATUS_SUCCESS
 }
 
-/// `NtShutdownSystem`: flush dirty cache pages on shutdown/reboot request.
+/// `NtShutdownSystem`: require `SeShutdownPrivilege` for user-mode callers,
+/// flush dirty cache pages, and in OS-boot mode perform the requested shutdown
+/// action (`0 = ShutdownNoReboot` halt, `1 = ShutdownReboot` reset,
+/// `2 = ShutdownPowerOff` power off).
 pub extern "C" fn NtShutdownSystem(action: u32) -> NTSTATUS {
+    if action > 2 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mode = capture::mode();
+    if capture::is_user(mode) {
+        let priv_luid = nk_ntabi::se::LUID {
+            LowPart: nk_se::token::SE_SHUTDOWN_PRIVILEGE as u32,
+            HighPart: 0,
+        };
+        if crate::se::access::SeSinglePrivilegeCheck(priv_luid, mode) == 0 {
+            return STATUS_PRIVILEGE_NOT_HELD;
+        }
+    }
     crate::cc::lazy::shutdown_flush();
-    if crate::os_boot_active() && matches!(action, 1 | 2) {
+    if crate::os_boot_active() {
         crate::io::shutdown::shutdown_system();
         kprintln!("NK-OS-BOOT shutdown={action}");
-        crate::hal::power_off_or_halt()
+        match action {
+            0 => crate::kd::halt(),
+            1 => crate::hal::reboot_or_halt(),
+            _ => crate::hal::power_off_or_halt(),
+        }
     }
     STATUS_SUCCESS
 }

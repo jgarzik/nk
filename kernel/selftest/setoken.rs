@@ -2392,6 +2392,27 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         if st_sys_ev == STATUS_SUCCESS {
             ZwClose(h_sys_check);
         }
+        // OBJ_OPENIF on an existing event with an invalid creation SD must ignore
+        // the creation SD and still open the existing event (`STATUS_OBJECT_NAME_EXISTS`).
+        let mut bad_sd = [99u8; 40];
+        let ev_bad_sd_openif_oa = OBJECT_ATTRIBUTES {
+            SecurityDescriptor: bad_sd.as_mut_ptr().cast(),
+            ..ev_openif_oa
+        };
+        let mut h_bad_sd = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_bad_sd_openif = unsafe {
+            ZwCreateEvent(
+                &raw mut h_bad_sd,
+                EVENT_QUERY_STATE,
+                &raw const ev_bad_sd_openif_oa,
+                0,
+                0,
+            )
+        };
+        if nt_success(st_bad_sd_openif) {
+            ZwClose(h_bad_sd);
+        }
         ZwClose(ev_sys_h);
 
         if st_read != STATUS_SUCCESS {
@@ -2408,6 +2429,9 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         }
         if st_sys_ev != STATUS_SUCCESS {
             return Err("se.acl: SYSTEM token denied EVENT_MODIFY_STATE");
+        }
+        if st_bad_sd_openif != STATUS_OBJECT_NAME_EXISTS {
+            return Err("se.acl: OBJ_OPENIF on existing event did not ignore creation SD");
         }
 
         // 2. OB Section: explicit DACL enforced on NtOpenSection and NtCreateSection(OBJ_OPENIF).
@@ -2629,6 +2653,51 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
         }
         let _ = ZwDeleteKey(key_sys_h);
         ZwClose(key_sys_h);
+
+        // Recreating a key without a DACL in the freed slot must not inherit
+        // the deleted key's restrictive DACL.
+        let key_plain_oa = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw const key_us,
+            Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut key_reused_h = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_recreate = unsafe {
+            ZwCreateKey(
+                &raw mut key_reused_h,
+                KEY_ALL_ACCESS,
+                &raw const key_plain_oa,
+                0,
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_recreate != STATUS_SUCCESS {
+            return Err("se.acl: failed to recreate key after delete");
+        }
+        impersonate_user();
+        let mut kreused_u = core::ptr::null_mut();
+        // SAFETY: valid kernel pointers.
+        let st_reused_open =
+            unsafe { ZwOpenKey(&raw mut kreused_u, KEY_SET_VALUE, &raw const key_open_oa) };
+        if st_reused_open == STATUS_SUCCESS {
+            ZwClose(kreused_u);
+        }
+        revert_system();
+        let _ = ZwDeleteKey(key_reused_h);
+        ZwClose(key_reused_h);
+        if st_reused_open != STATUS_SUCCESS {
+            return Err("se.acl: recreated key inherited stale DACL from deleted slot");
+        }
+
+        if crate::ps::info::NtShutdownSystem(99) != STATUS_INVALID_PARAMETER {
+            return Err("se.acl: NtShutdownSystem accepted invalid action");
+        }
 
         if st_key_r != STATUS_SUCCESS {
             return Err("se.acl: non-System user denied allowed KEY_QUERY_VALUE");

@@ -1779,19 +1779,20 @@ unsafe fn set_object_security(body: *mut u8, new: &Copies, information: u32) -> 
         let len = RtlLengthSecurityDescriptor(block.cast()) as usize;
         let bytes = core::slice::from_raw_parts(block, len);
         let ok = crate::ob::security::set(body, bytes);
-        if ok
+        let key_status = if ok
             && core::ptr::eq(
                 crate::ob::object::type_of(body),
                 &raw const crate::ob::object::KEY_TYPE,
-            )
-        {
-            crate::cm::set_key_security(body, bytes);
-        }
-        let _ = crate::mm::pool::free(block);
-        if ok {
-            STATUS_SUCCESS
+            ) {
+            crate::cm::set_key_security(body, bytes)
         } else {
+            STATUS_SUCCESS
+        };
+        let _ = crate::mm::pool::free(block);
+        if !ok {
             STATUS_INSUFFICIENT_RESOURCES
+        } else {
+            key_status
         }
     }
 }

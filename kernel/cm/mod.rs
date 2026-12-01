@@ -32,7 +32,6 @@ pub use table::{RtlQueryRegistryValues, RtlQueryRegistryValuesEx};
 use crate::ex::pushlock::PushLock;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -46,30 +45,24 @@ use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
 
 static HIVE: PushLock<Hive> = PushLock::new(Hive::new());
-/// Per-key self-relative security descriptors keyed by `KeyId::index()`.
-/// Because each `NtOpenKey`/`NtCreateKey` allocates a fresh `KEY_TYPE` handle
-/// wrapper, persisting explicit descriptors here ensures `ob::check_access`
-/// and `NtQuerySecurityObject` observe them across fresh opens.
-static KEY_SECURITY: PushLock<BTreeMap<usize, Vec<u8>>> = PushLock::new(BTreeMap::new());
 
-/// Persist a self-relative security descriptor for the registry key
-/// referenced by `body`.
+/// Persist a self-relative security descriptor directly on the registry key
+/// node in [`HIVE`] so subsequent opens observe it, `remove_subtree`/`delete`
+/// clean it up automatically, and hive flush/save persists it to REGF `sk`
+/// records.
 ///
 /// # Safety
 /// `body` must point to a live `KEY_TYPE` object.
-pub(crate) unsafe fn set_key_security(body: *mut u8, bytes: &[u8]) {
+pub(crate) unsafe fn set_key_security(body: *mut u8, bytes: &[u8]) -> NTSTATUS {
     // SAFETY: per the contract, `body` stores the key's `KeyId` index.
-    let idx = unsafe { body.cast::<usize>().read() };
-    KEY_SECURITY.lock().insert(idx, bytes.to_vec());
-}
-
-/// Remove any persisted security descriptor for `key` and release the empty
-/// tree root node when no descriptors remain.
-fn remove_key_security(idx: usize) {
-    let mut map = KEY_SECURITY.lock();
-    map.remove(&idx);
-    if map.is_empty() {
-        *map = BTreeMap::new();
+    let key = KeyId::from_index(unsafe { body.cast::<usize>().read() });
+    let res = HIVE.lock().set_security(key, bytes);
+    match res {
+        Ok(()) => {
+            hive::mark_dirty(key);
+            STATUS_SUCCESS
+        }
+        Err(err) => status(err),
     }
 }
 
@@ -485,6 +478,7 @@ fn absolute(path: &[u16]) -> Result<(Held, Vec<u16>), NTSTATUS> {
 struct KeyParseContext<'a> {
     create: bool,
     class: &'a [u8],
+    sd: Option<&'a [u8]>,
     is_new: bool,
     asked: Option<&'a mut Vec<u16>>,
 }
@@ -539,11 +533,11 @@ pub unsafe extern "C" fn parse_key(
         asked.clear();
         asked.extend_from_slice(remaining);
     }
-    let key = if ctx.create {
-        match create_below_id(start_key, remaining, ctx.class) {
-            Ok((key, is_new)) => {
+    let (key, existing_sd) = if ctx.create {
+        match create_below_id(start_key, remaining, ctx.class, ctx.sd) {
+            Ok((key, is_new, existing_sd)) => {
                 ctx.is_new = is_new;
-                key
+                (key, existing_sd)
             }
             Err(st) => return st,
         }
@@ -553,8 +547,13 @@ pub unsafe extern "C" fn parse_key(
             Ok(key) => key,
             Err(err) => return status(err),
         };
+        let existing_sd = hive
+            .security(key)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(<[u8]>::to_vec);
         hive.opened(key);
-        key
+        (key, existing_sd)
     };
     let Some(body) = object::create(&object::KEY_TYPE, size_of::<usize>()) else {
         HIVE.lock().closed(key);
@@ -565,12 +564,17 @@ pub unsafe extern "C" fn parse_key(
     unsafe {
         body.cast::<usize>().write(key.index());
     }
-    if !ctx.is_new {
-        let persisted = KEY_SECURITY.read().get(&key.index()).cloned();
-        if let Some(sd) = persisted {
-            // SAFETY: `body` is a live `KEY_TYPE` object; attach its persisted
-            // security descriptor before `ob::open_by_name` runs `check_access`.
-            let _ = unsafe { crate::ob::security::set(body, &sd) };
+    if !ctx.is_new
+        && let Some(sd) = existing_sd
+    {
+        // SAFETY: `body` is a live `KEY_TYPE` object; attach its persisted
+        // security descriptor before `ob::open_by_name` runs `check_access`.
+        // Fail closed on allocation failure rather than skipping the DACL.
+        if !unsafe { crate::ob::security::set(body, &sd) } {
+            HIVE.lock().closed(key);
+            // SAFETY: releasing our only reference to the freshly created body.
+            unsafe { object::dereference(body) };
+            return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
     // SAFETY: per the contract, `object` is writable.
@@ -789,9 +793,6 @@ pub fn delete_tree(path: &str) -> Result<(), NTSTATUS> {
         .ok()
         .map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
     drop(hive);
-    if deleted.is_ok() {
-        remove_key_security(key.index());
-    }
     if let Some(met) = met {
         met.tell();
     }
@@ -845,7 +846,6 @@ pub extern "C" fn NtDeleteKey(key_handle: *mut c_void) -> NTSTATUS {
         .map(|parent| notify::changed(&hive, parent, CHANGE_NAME));
     drop(hive);
     if let Ok(parent) = deleted {
-        remove_key_security(key.index());
         hive::mark_dirty(parent);
     }
     if let Some(met) = met {
@@ -895,6 +895,7 @@ pub unsafe extern "C" fn NtOpenKey(
     let mut ctx = KeyParseContext {
         create: false,
         class: &[],
+        sd: None,
         is_new: false,
         asked: (crate::kd::trace_registry() || crate::kd::trace_miss()).then_some(&mut asked),
     };
@@ -971,23 +972,39 @@ unsafe fn class_of(class: *const UNICODE_STRING, mode: i8) -> Result<Vec<u8>, NT
     Ok(bytes)
 }
 
-/// Open the key `path` below `start`, making it, with `class`, if it
-/// is not there: the key, counted as open (`Hive::opened`), and
-/// whether it is new. Whoever watches the key it was made under is
-/// told.
-fn create_below_id(start: KeyId, path: &[u16], class: &[u8]) -> Result<(KeyId, bool), NTSTATUS> {
+/// Open the key `path` below `start`, making it, with `class` and optional
+/// self-relative `sd`, if it is not there: the key, counted as open
+/// (`Hive::opened`), whether it is new, and (when existing) any persisted
+/// security descriptor on that key. Storing `sd` while holding `HIVE` avoids
+/// any window where a concurrent open could observe the new key unprotected.
+fn create_below_id(
+    start: KeyId,
+    path: &[u16],
+    class: &[u8],
+    sd: Option<&[u8]>,
+) -> Result<(KeyId, bool, Option<Vec<u8>>), NTSTATUS> {
     let now = now();
     let mut hive = HIVE.lock();
     let (key, new) = hive.create(start, path).map_err(status)?;
-    if new {
+    let existing_sd = if new {
         let classed = hive.set_class(key, class);
-        if let Err(error) = classed.and_then(|()| stamp_new(&mut hive, key, now)) {
-            // Without its class it is not the key that was asked
-            // for: nothing has seen it yet, and it has no subkeys.
+        let secured = classed.and_then(|()| match sd {
+            Some(bytes) => hive.set_security(key, bytes),
+            None => Ok(()),
+        });
+        if let Err(error) = secured.and_then(|()| stamp_new(&mut hive, key, now)) {
+            // Without its class or security descriptor it is not the key that
+            // was asked for: nothing has seen it yet, and it has no subkeys.
             let _ = hive.delete(key);
             return Err(status(error));
         }
-    }
+        None
+    } else {
+        hive.security(key)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(<[u8]>::to_vec)
+    };
     hive.opened(key);
     let met = new.then(|| new_key_seen(&hive, key));
     drop(hive);
@@ -997,7 +1014,7 @@ fn create_below_id(start: KeyId, path: &[u16], class: &[u8]) -> Result<(KeyId, b
     if let Some(met) = met {
         met.tell();
     }
-    Ok((key, new))
+    Ok((key, new, existing_sd))
 }
 
 /// Set the value `name` of `key`, stamp the key, and tell whoever
@@ -1078,49 +1095,80 @@ pub unsafe extern "C" fn NtCreateKey(
     };
     let path = oa.name.unwrap_or_default();
     // SAFETY: per the contract; fault-protected for `UserMode`.
-    let assigned_sd = match unsafe {
+    let assigned_sd = unsafe {
         crate::se::assign_created_sd(
             oa.security_descriptor,
             true,
             object::KEY_TYPE.generic_mapping(),
             mode,
         )
-    } {
-        Ok(sd) => sd,
-        Err(status) => return status,
     };
-    let mut ctx = KeyParseContext {
-        create: true,
-        class: &class,
-        is_new: false,
-        asked: None,
-    };
-    // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
-    let found = unsafe {
-        crate::ob::open_by_name(
-            oa.root,
-            &path,
-            oa.attributes,
-            Some(&object::KEY_TYPE),
-            desired_access,
-            mode,
-            (&raw mut ctx).cast(),
-        )
+    let (found, new, sd_for_handle) = match assigned_sd {
+        Ok(sd_bytes) => {
+            let mut ctx = KeyParseContext {
+                create: true,
+                class: &class,
+                sd: sd_bytes.as_deref(),
+                is_new: false,
+                asked: None,
+            };
+            // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
+            let found = unsafe {
+                crate::ob::open_by_name(
+                    oa.root,
+                    &path,
+                    oa.attributes,
+                    Some(&object::KEY_TYPE),
+                    desired_access,
+                    mode,
+                    (&raw mut ctx).cast(),
+                )
+            };
+            (found, ctx.is_new, sd_bytes)
+        }
+        Err(sd_err) => {
+            // When opening an existing key, Windows ignores the caller-supplied
+            // creation SecurityDescriptor; only report `sd_err` if the key does
+            // not already exist.
+            let mut ctx = KeyParseContext {
+                create: false,
+                class: &[],
+                sd: None,
+                is_new: false,
+                asked: None,
+            };
+            // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
+            let found = unsafe {
+                crate::ob::open_by_name(
+                    oa.root,
+                    &path,
+                    oa.attributes,
+                    Some(&object::KEY_TYPE),
+                    desired_access,
+                    mode,
+                    (&raw mut ctx).cast(),
+                )
+            };
+            match found {
+                Ok(pair) => (Ok(pair), false, None),
+                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
+                    return sd_err;
+                }
+                Err(other) => return other,
+            }
+        }
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     let attrs = nk_ob::handles::Attributes {
         inherit: oa.attributes & 0x2 != 0,
         protect_from_close: false,
     };
-    let new = ctx.is_new;
     match found.and_then(|(body, granted)| {
-        if new && let Some(ref sd) = assigned_sd {
-            // SAFETY: `body` is a newly created `KEY_TYPE` object.
-            unsafe {
-                if !crate::ob::security::set(body.body(), sd) {
-                    return Err(STATUS_INSUFFICIENT_RESOURCES);
-                }
-                set_key_security(body.body(), sd);
+        if new && let Some(ref sd) = sd_for_handle {
+            // SAFETY: `body` is the newly created handle's `KEY_TYPE` wrapper;
+            // `HIVE` already holds `sd` for all concurrent/future opens.
+            if !unsafe { crate::ob::security::set(body.body(), sd) } {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
             }
         }
         // SAFETY: `body` is a live referenced `KEY_TYPE` object.

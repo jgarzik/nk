@@ -715,13 +715,16 @@ pub unsafe fn open_by_name_with_state(
 /// the directory object `start`), or without a name if `path` is
 /// empty. `permanent` is `OBJ_PERMANENT`. If the name is taken the
 /// creation fails, unless `open_if` (`OBJ_OPENIF`) and a directory
-/// has it: that directory is then the result. Returns the directory
-/// with a reference for the caller, and whether it existed already.
-pub fn create_directory(
+/// has it: that directory is then the result. Attaches an optional
+/// self-relative security descriptor `sd` before inserting into the
+/// namespace. Returns the directory with a reference for the caller,
+/// and whether it existed already.
+pub fn create_directory_with_sd(
     start: Option<*mut u8>,
     path: &[u16],
     permanent: bool,
     open_if: bool,
+    sd: Option<&[u8]>,
 ) -> Result<(*mut u8, bool), NTSTATUS> {
     let body = if path.is_empty() {
         object::create(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE)
@@ -729,6 +732,15 @@ pub fn create_directory(
         object::create_named(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE, leaf(path))
     }
     .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+    if let Some(bytes) = sd {
+        // SAFETY: `body` is a freshly created directory object not yet visible
+        // in the namespace; attach its security descriptor before insertion.
+        if !unsafe { security::set(body, bytes) } {
+            // SAFETY: releasing the only reference to `body`.
+            unsafe { object::dereference(body) };
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+    }
     let made = (|| {
         let mut ns = NAMESPACE.lock();
         if path.is_empty() {
@@ -863,6 +875,28 @@ pub fn create_event(
     event_type: u32,
     initial_state: u8,
 ) -> Result<(*mut u8, bool), NTSTATUS> {
+    create_event_with_sd(
+        start,
+        path,
+        permanent,
+        open_if,
+        event_type,
+        initial_state,
+        None,
+    )
+}
+
+/// Like [`create_event`], attaching an optional self-relative security
+/// descriptor `sd` before inserting the new event into the namespace.
+pub fn create_event_with_sd(
+    start: Option<*mut u8>,
+    path: &[u16],
+    permanent: bool,
+    open_if: bool,
+    event_type: u32,
+    initial_state: u8,
+    sd: Option<&[u8]>,
+) -> Result<(*mut u8, bool), NTSTATUS> {
     let body = if path.is_empty() {
         object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
     } else {
@@ -872,6 +906,15 @@ pub fn create_event(
     // SAFETY: fresh storage of an event's size, initialised before
     // anything else can see it.
     unsafe { crate::ke::wait::KeInitializeEvent(body.cast(), event_type, initial_state) };
+    if let Some(bytes) = sd {
+        // SAFETY: `body` is a freshly created event not yet visible in the
+        // namespace; attach its security descriptor before insertion.
+        if !unsafe { security::set(body, bytes) } {
+            // SAFETY: releasing the only reference to `body`.
+            unsafe { object::dereference(body) };
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+    }
     if path.is_empty() {
         return Ok((body, false));
     }

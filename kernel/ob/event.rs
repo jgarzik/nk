@@ -86,71 +86,80 @@ pub unsafe extern "C" fn NtCreateEvent(
         ),
     };
     // SAFETY: per the contract; fault-protected for `UserMode`.
-    let assigned_sd = match unsafe {
+    let assigned_sd = unsafe {
         crate::se::assign_created_sd(sd_ptr, false, object::EVENT_TYPE.generic_mapping(), mode)
-    } {
-        Ok(sd) => sd,
-        Err(status) => return status,
     };
-    let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
-        Ok(start) => start,
-        Err(status) => return status,
-    };
-    let made = super::create_event(
-        start.as_ref().map(ObRef::body),
-        &name,
-        attributes & OBJ_PERMANENT != 0,
-        attributes & OBJ_OPENIF != 0,
-        event_type,
-        initial_state,
-    );
-    drop(start);
-    let (body, existed) = match made {
-        Ok(made) => made,
-        Err(status) => return status,
-    };
-    let granted = if existed {
-        // SAFETY: `body` is a live referenced event; `check_access` enforces
-        // both `OBJ_EXCLUSIVE` and the object's DACL.
-        match unsafe {
-            super::check_access(
-                body,
-                desired_access,
-                mode,
-                attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-            )
-        } {
-            Ok(g) => g,
-            Err(st) => {
-                // SAFETY: releasing the reference from `create_event`.
-                unsafe { object::dereference(body) };
-                return st;
-            }
-        }
-    } else {
-        if let Some(ref bytes) = assigned_sd {
-            // SAFETY: `body` is a newly created referenced event.
-            if !unsafe { super::security::set(body, bytes) } {
-                // SAFETY: undo namespace entry and release reference.
-                unsafe {
-                    if !name.is_empty() {
-                        super::make_temporary(body);
-                    }
-                    object::dereference(body);
-                }
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-        }
-        if attributes & OBJ_EXCLUSIVE != 0 {
-            // SAFETY: `body` is a newly created referenced event.
-            unsafe {
-                object::set_exclusive(
-                    body,
-                    crate::ps::process::PsGetCurrentProcessId().addr() as u64,
-                )
+    let (body, existed, granted) = match assigned_sd {
+        Ok(sd_bytes) => {
+            let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
+                Ok(start) => start,
+                Err(status) => return status,
             };
+            let made = super::create_event_with_sd(
+                start.as_ref().map(ObRef::body),
+                &name,
+                attributes & OBJ_PERMANENT != 0,
+                attributes & OBJ_OPENIF != 0,
+                event_type,
+                initial_state,
+                sd_bytes.as_deref(),
+            );
+            drop(start);
+            let (body, existed) = match made {
+                Ok(made) => made,
+                Err(status) => return status,
+            };
+            let granted = if existed {
+                // SAFETY: `body` is a live referenced event; `check_access` enforces
+                // both `OBJ_EXCLUSIVE` and the object's DACL.
+                match unsafe {
+                    super::check_access(
+                        body,
+                        desired_access,
+                        mode,
+                        attributes & OBJ_FORCE_ACCESS_CHECK != 0,
+                    )
+                } {
+                    Ok(g) => g,
+                    Err(st) => {
+                        // SAFETY: releasing the reference from `create_event`.
+                        unsafe { object::dereference(body) };
+                        return st;
+                    }
+                }
+            } else {
+                if attributes & OBJ_EXCLUSIVE != 0 {
+                    // SAFETY: `body` is a newly created referenced event.
+                    unsafe {
+                        object::set_exclusive(
+                            body,
+                            crate::ps::process::PsGetCurrentProcessId().addr() as u64,
+                        )
+                    };
+                }
+                object::EVENT_TYPE.resolve_access(desired_access)
+            };
+            (body, existed, granted)
         }
-        object::EVENT_TYPE.resolve_access(desired_access)
+        Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
+            // SAFETY: no parse context needed for opening an existing event.
+            match unsafe {
+                super::open_by_name(
+                    root,
+                    &name,
+                    attributes,
+                    Some(&object::EVENT_TYPE),
+                    desired_access,
+                    mode,
+                    core::ptr::null_mut(),
+                )
+            } {
+                Ok((held, granted)) => (held.into_raw(), true, granted),
+                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => return sd_err,
+                Err(st) => return st,
+            }
+        }
+        Err(status) => return status,
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
     // SAFETY: the reference `create_event` returned is given up once
@@ -560,6 +569,52 @@ pub unsafe extern "C" fn NtCreateMutant(
         crate::se::assign_created_sd(sd_ptr, false, object::MUTANT_TYPE.generic_mapping(), mode)
     } {
         Ok(sd) => sd,
+        Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
+            // SAFETY: no parse context needed for mutant opens.
+            match unsafe {
+                super::open_by_name(
+                    root,
+                    &name,
+                    attributes,
+                    Some(&object::MUTANT_TYPE),
+                    desired_access,
+                    mode,
+                    core::ptr::null_mut(),
+                )
+            } {
+                Ok((held, granted)) => {
+                    let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
+                    // SAFETY: `held` keeps the mutant alive while opening the handle.
+                    let opened = unsafe {
+                        handle::open_with(
+                            held.body(),
+                            granted,
+                            Attributes {
+                                inherit: attributes & OBJ_INHERIT != 0,
+                                protect_from_close: false,
+                            },
+                            kernel_handle,
+                        )
+                    };
+                    return match opened {
+                        Ok(h) => {
+                            // SAFETY: per the contract.
+                            if let Err(st) = unsafe {
+                                crate::svc::capture::write(mutant_handle, h as *mut c_void, mode)
+                            } {
+                                let _ =
+                                    handle::close_for(h, crate::svc::capture::handle_mode(mode));
+                                return st;
+                            }
+                            STATUS_OBJECT_NAME_EXISTS
+                        }
+                        Err(st) => st,
+                    };
+                }
+                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => return sd_err,
+                Err(st) => return st,
+            }
+        }
         Err(st) => return st,
     };
     let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
@@ -581,6 +636,18 @@ pub unsafe extern "C" fn NtCreateMutant(
     };
     // SAFETY: fresh zeroed `KMUTANT` storage.
     unsafe { crate::ke::mutex::init_mutant(body.cast(), initial_owner != 0) };
+    if let Some(ref bytes) = assigned_sd {
+        // SAFETY: `body` is a freshly created mutant not yet in the namespace.
+        if !unsafe { super::security::set(body, bytes) } {
+            if initial_owner != 0 {
+                // SAFETY: `body` was initialized above.
+                let _ = unsafe { crate::ke::mutex::try_release_mutant(body.cast()) };
+            }
+            // SAFETY: releasing our only reference.
+            unsafe { object::dereference(body) };
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
     let (final_body, existed) = if name.is_empty() {
         (body, false)
     } else {
@@ -636,19 +703,6 @@ pub unsafe extern "C" fn NtCreateMutant(
             }
         }
     } else {
-        if let Some(ref bytes) = assigned_sd {
-            // SAFETY: `final_body` is a newly created referenced mutant.
-            if !unsafe { super::security::set(final_body, bytes) } {
-                // SAFETY: undo namespace entry and release our reference on failure.
-                unsafe {
-                    if !name.is_empty() {
-                        super::make_temporary(final_body);
-                    }
-                    object::dereference(final_body);
-                }
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-        }
         if attributes & OBJ_EXCLUSIVE != 0 {
             // SAFETY: `final_body` is a newly created referenced mutant.
             unsafe {
@@ -837,6 +891,52 @@ pub unsafe extern "C" fn NtCreateSemaphore(
         )
     } {
         Ok(sd) => sd,
+        Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
+            // SAFETY: no parse context needed for semaphore opens.
+            match unsafe {
+                super::open_by_name(
+                    root,
+                    &name,
+                    attributes,
+                    Some(&object::SEMAPHORE_TYPE),
+                    desired_access,
+                    mode,
+                    core::ptr::null_mut(),
+                )
+            } {
+                Ok((held, granted)) => {
+                    let kernel_handle = handle::is_kernel_handle_open(mode, attributes);
+                    // SAFETY: `held` keeps the semaphore alive while opening the handle.
+                    let opened = unsafe {
+                        handle::open_with(
+                            held.body(),
+                            granted,
+                            Attributes {
+                                inherit: attributes & OBJ_INHERIT != 0,
+                                protect_from_close: false,
+                            },
+                            kernel_handle,
+                        )
+                    };
+                    return match opened {
+                        Ok(h) => {
+                            // SAFETY: per the contract.
+                            if let Err(st) = unsafe {
+                                crate::svc::capture::write(semaphore_handle, h as *mut c_void, mode)
+                            } {
+                                let _ =
+                                    handle::close_for(h, crate::svc::capture::handle_mode(mode));
+                                return st;
+                            }
+                            STATUS_OBJECT_NAME_EXISTS
+                        }
+                        Err(st) => st,
+                    };
+                }
+                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => return sd_err,
+                Err(st) => return st,
+            }
+        }
         Err(st) => return st,
     };
     let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
@@ -861,6 +961,14 @@ pub unsafe extern "C" fn NtCreateSemaphore(
     };
     // SAFETY: fresh zeroed `KSEMAPHORE` storage.
     unsafe { wait::KeInitializeSemaphore(body.cast(), initial_count, maximum_count) };
+    if let Some(ref bytes) = assigned_sd {
+        // SAFETY: `body` is a freshly created semaphore not yet in the namespace.
+        if !unsafe { super::security::set(body, bytes) } {
+            // SAFETY: releasing our only reference.
+            unsafe { object::dereference(body) };
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
     let (final_body, existed) = if name.is_empty() {
         (body, false)
     } else {
@@ -907,19 +1015,6 @@ pub unsafe extern "C" fn NtCreateSemaphore(
             }
         }
     } else {
-        if let Some(ref bytes) = assigned_sd {
-            // SAFETY: `final_body` is a newly created referenced semaphore.
-            if !unsafe { super::security::set(final_body, bytes) } {
-                // SAFETY: undo namespace entry and release our reference on failure.
-                unsafe {
-                    if !name.is_empty() {
-                        super::make_temporary(final_body);
-                    }
-                    object::dereference(final_body);
-                }
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-        }
         if attributes & OBJ_EXCLUSIVE != 0 {
             // SAFETY: `final_body` is a newly created referenced semaphore.
             unsafe {

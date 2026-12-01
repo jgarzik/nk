@@ -104,71 +104,109 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
         ),
     };
     // SAFETY: per the contract; fault-protected for `UserMode`.
-    let assigned_sd = match unsafe {
+    let assigned_sd = unsafe {
         crate::se::assign_created_sd(sd_ptr, true, object::DIRECTORY_TYPE.generic_mapping(), mode)
-    } {
-        Ok(sd) => sd,
-        Err(status) => {
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            let _ = unsafe {
-                crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
-            };
-            return status;
-        }
     };
-    let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
-        Ok(start) => start,
-        Err(status) => {
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            let _ = unsafe {
-                crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
-            };
-            return status;
-        }
-    };
-    let made = super::create_directory(
-        start.as_ref().map(ObRef::body),
-        &name,
-        attributes & OBJ_PERMANENT != 0,
-        attributes & OBJ_OPENIF != 0,
-    );
-    drop(start);
-    // SAFETY: per the contract for the handle; `body` is the reference
-    // the directory came with, given up once the handle holds it.
-    unsafe {
-        let (body, existed) = match made {
-            Ok(made) => made,
-            Err(status) => {
-                let _ = crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode);
-                return status;
-            }
-        };
-        let granted = if existed {
-            match super::check_access(
-                body,
-                desired_access,
-                mode,
-                attributes & OBJ_FORCE_ACCESS_CHECK != 0,
-            ) {
-                Ok(g) => g,
+    let (body, existed, granted) = match assigned_sd {
+        Ok(sd_bytes) => {
+            let start = match super::resolve_namespace_root(root, name.is_empty(), mode) {
+                Ok(start) => start,
                 Err(status) => {
-                    object::dereference(body);
-                    let _ =
-                        crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode);
+                    // SAFETY: per the contract; fault-protected for `UserMode`.
+                    let _ = unsafe {
+                        crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
+                    };
+                    return status;
+                }
+            };
+            let made = super::create_directory_with_sd(
+                start.as_ref().map(ObRef::body),
+                &name,
+                attributes & OBJ_PERMANENT != 0,
+                attributes & OBJ_OPENIF != 0,
+                sd_bytes.as_deref(),
+            );
+            drop(start);
+            let (body, existed) = match made {
+                Ok(made) => made,
+                Err(status) => {
+                    // SAFETY: per the contract; fault-protected for `UserMode`.
+                    let _ = unsafe {
+                        crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
+                    };
+                    return status;
+                }
+            };
+            let granted = if existed {
+                // SAFETY: `body` is a live referenced directory.
+                match unsafe {
+                    super::check_access(
+                        body,
+                        desired_access,
+                        mode,
+                        attributes & OBJ_FORCE_ACCESS_CHECK != 0,
+                    )
+                } {
+                    Ok(g) => g,
+                    Err(status) => {
+                        // SAFETY: releasing the reference from `create_directory`.
+                        unsafe {
+                            object::dereference(body);
+                            let _ = crate::svc::capture::write(
+                                directory_handle,
+                                core::ptr::null_mut(),
+                                mode,
+                            );
+                        }
+                        return status;
+                    }
+                }
+            } else {
+                object::DIRECTORY_TYPE.resolve_access(desired_access)
+            };
+            (body, existed, granted)
+        }
+        Err(sd_err) if attributes & OBJ_OPENIF != 0 && !name.is_empty() => {
+            // SAFETY: no parse context needed for directory opens.
+            match unsafe {
+                super::open_by_name(
+                    root,
+                    &name,
+                    attributes,
+                    Some(&object::DIRECTORY_TYPE),
+                    desired_access,
+                    mode,
+                    core::ptr::null_mut(),
+                )
+            } {
+                Ok((held, granted)) => (held.into_raw(), true, granted),
+                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
+                    // SAFETY: per the contract; fault-protected for `UserMode`.
+                    let _ = unsafe {
+                        crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
+                    };
+                    return sd_err;
+                }
+                Err(status) => {
+                    // SAFETY: per the contract; fault-protected for `UserMode`.
+                    let _ = unsafe {
+                        crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
+                    };
                     return status;
                 }
             }
-        } else {
-            if let Some(ref bytes) = assigned_sd
-                && !super::security::set(body, bytes)
-            {
-                super::directory_handle_closed(core::ptr::null_mut(), body.cast(), 1, 1);
-                object::dereference(body);
-                let _ = crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode);
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            object::DIRECTORY_TYPE.resolve_access(desired_access)
-        };
+        }
+        Err(status) => {
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            let _ = unsafe {
+                crate::svc::capture::write(directory_handle, core::ptr::null_mut(), mode)
+            };
+            return status;
+        }
+    };
+    // SAFETY: per the contract for the handle; `body` is the reference
+    // the directory came with, given up once the handle holds it.
+    unsafe {
         let opened = handle::open_with(
             body,
             granted,

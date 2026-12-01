@@ -3,4 +3,5 @@
 scenario: x86_64-se-acl
 fails: se.acl
 file: kernel/cm/mod.rs
-remove:             let _ = unsafe { crate::ob::security::set(body, &sd) };
+replace:         if !unsafe { crate::ob::security::set(body, &sd) } {
+with:         if false && !unsafe { crate::ob::security::set(body, &sd) } {
