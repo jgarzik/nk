@@ -1,19 +1,23 @@
 {
  "reference": "Windows 10 22H2, NT 10.0.19045.2006",
  "arch": "aarch64",
- "export_states_from_boot_log": false,
+ "export_states_from_boot_log": true,
  "summary": {
   "note": "distinct imports of the fixtures loaded at boot",
   "total": 281,
-  "implemented": 0,
-  "partial": 0,
+  "implemented": 265,
+  "partial": 11,
   "traps": 0,
-  "missing": 276,
+  "missing": 0,
   "library": 5
  },
  "looked_up_absent": {
   "note": "names MmGetSystemRoutineAddress was asked for during the boot test, by the fixtures and by the kernel's own test of the routine, that the kernel does not export; in no import table",
-  "names": []
+  "names": [
+   "NkcNoSuchRoutine",
+   "NoSuchRoutineInAnyKernel",
+   "kesetevent"
+  ]
  },
  "fixtures": [
   {
@@ -26,67 +30,67 @@
     {
      "module": "ntoskrnl.exe",
      "name": "__C_specific_handler",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "MmUnlockPages",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "MmProbeAndLockPages",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoAllocateMdl",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteSymbolicLink",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoFreeMdl",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "MmMapLockedPagesSpecifyCache",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateSymbolicLink",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ProbeForRead",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -100,22 +104,22 @@
     {
      "module": "ntoskrnl.exe",
      "name": "RtlCopyUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePool2",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExFreePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "DbgPrintEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "WDFLDR.SYS",
@@ -154,87 +158,87 @@
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeSpinLock",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReleaseSpinLock",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeAcquireSpinLockAtDpcLevel",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReleaseSpinLockFromDpcLevel",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExFreePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeAcquireInStackQueuedSpinLock",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeTryToAcquireSpinLockAtDpcLevel",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeAcquireSpinLockRaiseToDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReleaseInStackQueuedSpinLock",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KfLowerIrql",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KfRaiseIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -248,57 +252,57 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeRemoveQueueDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInsertQueueDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeStallExecutionProcessor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KfLowerIrql",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KfRaiseIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -312,62 +316,62 @@
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetTimerEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReadStateTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeCancelTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeStallExecutionProcessor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -381,42 +385,42 @@
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeQueryTimeIncrement",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeStallExecutionProcessor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeQueryPerformanceCounter",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -430,142 +434,142 @@
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoAcquireRemoveLockEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoReleaseRemoveLockEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeAcquireSpinLockRaiseToDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoReleaseRemoveLockAndWaitEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePoolWithQuotaTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeSpinLock",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoInitializeRemoveLockEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteSymbolicLink",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReleaseSpinLock",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandle",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetVersion",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeAcquireSpinLockAtDpcLevel",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeCancelTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "MmGetSystemRoutineAddress",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReleaseSpinLockFromDpcLevel",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExFreePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExEventObjectType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateSymbolicLink",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoReleaseCancelSpinLock",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -579,82 +583,82 @@
     {
      "module": "ntoskrnl.exe",
      "name": "PsCreateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsThreadType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandle",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExEventObjectType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForSingleObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwClose",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsTerminateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeGetCurrentThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -668,117 +672,117 @@
     {
      "module": "ntoskrnl.exe",
      "name": "KeReadStateEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReadStateSemaphore",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsCreateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeSemaphore",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeDelayExecutionThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandle",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReleaseSemaphore",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForSingleObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwClose",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsTerminateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReadStateTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeResetEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsThreadType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -792,122 +796,122 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ExReleaseFastMutex",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeEnterCriticalRegion",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsCreateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExTryToAcquireFastMutex",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReleaseMutex",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeAreApcsDisabled",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsThreadType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAcquireFastMutexUnsafe",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAcquireFastMutex",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReadStateMutex",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForSingleObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwClose",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsTerminateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExReleaseFastMutexUnsafe",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeLeaveCriticalRegion",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandle",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeMutex",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -921,87 +925,87 @@
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForMultipleObjects",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsCreateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReadStateEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandle",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForSingleObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwClose",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsTerminateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsThreadType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeDelayExecutionThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -1015,77 +1019,77 @@
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeGetCurrentThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExQueueWorkItem",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoAllocateWorkItem",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoFreeWorkItem",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoQueueWorkItem",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForSingleObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInsertQueueDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -1099,292 +1103,292 @@
     {
      "module": "ntoskrnl.exe",
      "name": "SeImpersonateClientEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeFreePrivileges",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwOpenThreadTokenEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwOpenProcessTokenEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeAccessCheck",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeCreateAccessState",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlSetDaclSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeGetCurrentThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsDereferencePrimaryToken",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeAssignSecurity",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsCreateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetOwnerSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsInitialSystemProcess",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeQueryInformationToken",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeCreateClientSecurity",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeQuerySecurityDescriptorInfo",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeAreApcsDisabled",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlLengthSid",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlAddAccessAllowedAce",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetCurrentProcessId",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsThreadType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwQueryInformationToken",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwSetInformationThread",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandle",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeAppendPrivileges",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwImpersonateAnonymousToken",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsReferencePrimaryToken",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeReleaseSubjectContext",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeCaptureSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeDeassignSecurity",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeDeleteAccessState",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeOpenObjectAuditAlarm",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeUnlockSubjectContext",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExFreePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsReferenceImpersonationToken",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeSetSecurityDescriptorInfo",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeLockSubjectContext",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SePrivilegeCheck",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeTokenType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeSinglePrivilegeCheck",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlCreateSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForSingleObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsDereferenceImpersonationToken",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwClose",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsTerminateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeExports",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetDaclSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwDuplicateToken",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeCaptureSubjectContext",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlAbsoluteToSelfRelativeSD",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlLengthSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -1398,92 +1402,92 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwEnumerateValueKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwCreateKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlQueryRegistryValues",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwDeleteValueKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwDeleteKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwQueryKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwQueryValueKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExFreePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwClose",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwSetValueKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwOpenKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwEnumerateKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlQueryRegistryValuesEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -1497,82 +1501,82 @@
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ProbeForWrite",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "MmUserProbeAddress",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExRaiseAccessViolation",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExReleaseFastMutex",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExRaiseDatatypeMisalignment",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExRaiseStatus",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ProbeForRead",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAcquireFastMutex",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "__C_specific_handler",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "_local_unwind",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -1586,92 +1590,92 @@
     {
      "module": "ntoskrnl.exe",
      "name": "__C_specific_handler",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInsertQueueDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeDelayExecutionThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoAllocateWorkItem",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsCreateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsThreadType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandle",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoQueueWorkItem",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExRaiseStatus",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForSingleObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwClose",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsTerminateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -1685,87 +1689,87 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoGetDeviceObjectPointer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoFreeIrp",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoAllocateIrp",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCallDriver",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExRaiseStatus",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInsertQueueDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeAreApcsDisabled",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "__C_specific_handler",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KfLowerIrql",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KfRaiseIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -1779,32 +1783,32 @@
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExRaiseStatus",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "__C_specific_handler",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -1818,297 +1822,297 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoAcquireRemoveLockEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeDelayExecutionThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoReleaseRemoveLockEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeAcquireSpinLockRaiseToDpc",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoReleaseRemoveLockAndWaitEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePoolWithQuotaTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeGetCurrentThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeEnterCriticalRegion",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsCreateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeSpinLock",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoInitializeRemoveLockEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteSymbolicLink",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReleaseSpinLock",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeSemaphore",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandle",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetVersion",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeReleaseSemaphore",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCsqInitialize",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCsqRemoveNextIrp",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "MmGetSystemRoutineAddress",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExFreePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCsqInsertIrp",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForSingleObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateSymbolicLink",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "DbgPrint",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetPriorityThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwClose",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsTerminateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeLeaveCriticalRegion",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwCreateKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwSetSecurityObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeviceObjectType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObOpenObjectByPointer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetDaclSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetGroupSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetOwnerSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetSaclSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeCaptureSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "_snwprintf",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlLengthSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeExports",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlCreateSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "_wcsnicmp",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "wcschr",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlAbsoluteToSelfRelativeSD",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlAddAccessAllowedAce",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlLengthSid",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoIsWdmVersionAvailable",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlSetDaclSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwOpenKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwSetValueKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwQueryValueKey",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlFreeUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -2130,27 +2134,27 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "nkc-lib.sys",
@@ -2189,22 +2193,22 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "nkc-lib.sys",
@@ -2228,132 +2232,132 @@
     {
      "module": "ntoskrnl.exe",
      "name": "KeGetCurrentThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfReferenceObjectWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsCreateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandleWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObOpenObjectByPointer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsThreadType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandle",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeDelayExecutionThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObDereferenceSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfReferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObjectWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExEventObjectType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForSingleObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwClose",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsTerminateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObLogSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlLengthSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -2367,122 +2371,122 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ZwQuerySystemInformation",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "EtwSetInformation",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeGetCurrentThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeRegisterBugCheckReasonCallback",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsInitialSystemProcess",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoGetCurrentProcess",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoWMIDeviceObjectToProviderId",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "EtwWriteTransfer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "MmIsDriverVerifying",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "EtwUnregister",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeDeregisterBugCheckReasonCallback",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "MmGetSystemRoutineAddress",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "EtwRegister",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExFreePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoWMIRegistrationControl",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoWMIWriteEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetVersion",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeDelayExecutionThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -2496,247 +2500,247 @@
     {
      "module": "ntoskrnl.exe",
      "name": "RtlSetOwnerSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "_vsnwprintf",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitializeSid",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlIsNameInExpression",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "FsRtlLegalAnsiCharacterArray",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlRemoveUnicodePrefix",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetAppContainerSidType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlSubAuthoritySid",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlSetDaclSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "_wcsicmp",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlUnicodeToMultiByteN",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlUpcaseUnicodeChar",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitializeUnicodePrefix",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlConvertSidToUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlFindUnicodePrefix",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlUpcaseUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlFreeUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetOwnerSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlSubAuthorityCountSid",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlPrefixUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlFreeAnsiString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlLengthRequiredSid",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlUnicodeStringToAnsiString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlValidSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "strncmp",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlAbsoluteToSelfRelativeSD",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlStringFromGUID",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlMultiByteToUnicodeN",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInsertUnicodePrefix",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlCopySid",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "wcsstr",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "_stricmp",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlCreateAcl",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExFreePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlEqualSid",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlSetGroupSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlCreateSecurityDescriptor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetAppContainerParent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "strrchr",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "SeExports",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlCompareMemory",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlLengthSid",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlValidSid",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -2750,302 +2754,302 @@
     {
      "module": "ntoskrnl.exe",
      "name": "ExSetTimer",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExIsResourceAcquiredSharedLite",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAcquireSharedStarveExclusive",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExpInterlockedFlushSList",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExDeleteTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocateTimer",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExpInterlockedPopEntrySList",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePoolWithQuotaTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExDeleteResourceLite",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExCancelTimer",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeGetCurrentThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeEnterCriticalRegion",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExTryAcquirePushLockExclusiveEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExDeleteNPagedLookasideList",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExpInterlockedPushEntrySList",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExInitializePagedLookasideList",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAcquireResourceExclusiveLite",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsCreateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExIsResourceAcquiredExclusiveLite",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeSpinLock",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAcquirePushLockExclusiveEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExGetSharedWaiterCount",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExQueryDepthSList",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAcquireResourceSharedLite",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePoolWithTagPriority",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeDelayExecutionThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeAreApcsDisabled",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExReleasePushLockExclusiveEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExDeletePagedLookasideList",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsThreadType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExGetExclusiveWaiterCount",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandle",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExReleaseResourceLite",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExReleasePushLockSharedEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExInitializeNPagedLookasideList",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAcquirePushLockSharedEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAcquireSharedWaitForExclusive",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExFreePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExUuidCreate",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExReinitializeResourceLite",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForSingleObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "InitializeSListHead",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwClose",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsTerminateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExInitializeResourceLite",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlCompareMemory",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeLeaveCriticalRegion",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExReleasePushLockEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExConvertExclusiveToSharedLite",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExReleaseResourceForThreadLite",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "__C_specific_handler",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   },
@@ -3059,289 +3063,2019 @@
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetJobSilo",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsIsHostSilo",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetPermanentSiloContext",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeGetCurrentThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwAlertThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObfDereferenceObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetCurrentSilo",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetProcessId",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsCreateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlInitUnicodeString",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoDeleteDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsUnregisterSiloMonitor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsInitialSystemProcess",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsAttachSiloToCurrentThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetProcessSessionId",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoGetCurrentProcess",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeStackAttachProcess",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetCurrentProcessId",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsThreadType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwSetInformationThread",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ObReferenceObjectByHandle",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "RtlGetVersion",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetSiloMonitorContextSlot",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetVersion",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsRegisterSiloMonitor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwWaitForSingleObject",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsCreateSiloContext",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsStartSiloMonitor",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsInsertPermanentSiloContext",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetThreadProcessId",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwCreateEvent",
-     "state": "missing"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExAllocatePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsChargeProcessPagedPoolQuota",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IoCreateDevice",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExFreePoolWithTag",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsDetachSiloFromCurrentThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetCurrentServerSilo",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeInitializeEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetThreadSessionId",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetCurrentThreadId",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "IofCompleteRequest",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsReturnProcessPagedPoolQuota",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsFreeSiloContextSlot",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ExEventObjectType",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeWaitForSingleObject",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeSetPriorityThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "ZwClose",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsTerminateSystemThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeQueryActiveProcessorCountEx",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeUnstackDetachProcess",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeResetEvent",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsDereferenceSiloContext",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsAllocSiloContextSlot",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "PsGetCurrentProcess",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "ntoskrnl.exe",
      "name": "KeDelayExecutionThread",
-     "state": "missing"
+     "state": "implemented"
     },
     {
      "module": "HAL.dll",
      "name": "KeGetCurrentIrql",
-     "state": "missing"
+     "state": "implemented"
     }
    ]
   }
- ]
+ ],
+ "services": {
+  "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
+  "total": 471,
+  "implemented": 255,
+  "partial": 89,
+  "traps": 0,
+  "missing": 127,
+  "registered": [
+   {
+    "number": 0,
+    "name": "NtAccessCheck",
+    "state": "implemented"
+   },
+   {
+    "number": 1,
+    "name": "NtWorkerFactoryWorkerReady",
+    "state": "partial"
+   },
+   {
+    "number": 2,
+    "name": "NtAcceptConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 4,
+    "name": "NtWaitForSingleObject",
+    "state": "partial"
+   },
+   {
+    "number": 5,
+    "name": "NtCallbackReturn",
+    "state": "implemented"
+   },
+   {
+    "number": 6,
+    "name": "NtReadFile",
+    "state": "partial"
+   },
+   {
+    "number": 7,
+    "name": "NtDeviceIoControlFile",
+    "state": "implemented"
+   },
+   {
+    "number": 8,
+    "name": "NtWriteFile",
+    "state": "partial"
+   },
+   {
+    "number": 9,
+    "name": "NtRemoveIoCompletion",
+    "state": "implemented"
+   },
+   {
+    "number": 10,
+    "name": "NtReleaseSemaphore",
+    "state": "implemented"
+   },
+   {
+    "number": 11,
+    "name": "NtReplyWaitReceivePort",
+    "state": "implemented"
+   },
+   {
+    "number": 12,
+    "name": "NtReplyPort",
+    "state": "implemented"
+   },
+   {
+    "number": 13,
+    "name": "NtSetInformationThread",
+    "state": "partial"
+   },
+   {
+    "number": 14,
+    "name": "NtSetEvent",
+    "state": "implemented"
+   },
+   {
+    "number": 15,
+    "name": "NtClose",
+    "state": "implemented"
+   },
+   {
+    "number": 16,
+    "name": "NtQueryObject",
+    "state": "partial"
+   },
+   {
+    "number": 17,
+    "name": "NtQueryInformationFile",
+    "state": "implemented"
+   },
+   {
+    "number": 18,
+    "name": "NtOpenKey",
+    "state": "implemented"
+   },
+   {
+    "number": 19,
+    "name": "NtEnumerateValueKey",
+    "state": "implemented"
+   },
+   {
+    "number": 20,
+    "name": "NtFindAtom",
+    "state": "implemented"
+   },
+   {
+    "number": 21,
+    "name": "NtQueryDefaultLocale",
+    "state": "implemented"
+   },
+   {
+    "number": 22,
+    "name": "NtQueryKey",
+    "state": "implemented"
+   },
+   {
+    "number": 23,
+    "name": "NtQueryValueKey",
+    "state": "implemented"
+   },
+   {
+    "number": 24,
+    "name": "NtAllocateVirtualMemory",
+    "state": "implemented"
+   },
+   {
+    "number": 25,
+    "name": "NtQueryInformationProcess",
+    "state": "partial"
+   },
+   {
+    "number": 27,
+    "name": "NtWriteFileGather",
+    "state": "implemented"
+   },
+   {
+    "number": 28,
+    "name": "NtSetInformationProcess",
+    "state": "partial"
+   },
+   {
+    "number": 29,
+    "name": "NtCreateKey",
+    "state": "implemented"
+   },
+   {
+    "number": 30,
+    "name": "NtFreeVirtualMemory",
+    "state": "implemented"
+   },
+   {
+    "number": 32,
+    "name": "NtReleaseMutant",
+    "state": "implemented"
+   },
+   {
+    "number": 33,
+    "name": "NtQueryInformationToken",
+    "state": "implemented"
+   },
+   {
+    "number": 34,
+    "name": "NtRequestWaitReplyPort",
+    "state": "implemented"
+   },
+   {
+    "number": 35,
+    "name": "NtQueryVirtualMemory",
+    "state": "partial"
+   },
+   {
+    "number": 36,
+    "name": "NtOpenThreadToken",
+    "state": "implemented"
+   },
+   {
+    "number": 37,
+    "name": "NtQueryInformationThread",
+    "state": "partial"
+   },
+   {
+    "number": 38,
+    "name": "NtOpenProcess",
+    "state": "implemented"
+   },
+   {
+    "number": 39,
+    "name": "NtSetInformationFile",
+    "state": "implemented"
+   },
+   {
+    "number": 40,
+    "name": "NtMapViewOfSection",
+    "state": "partial"
+   },
+   {
+    "number": 41,
+    "name": "NtAccessCheckAndAuditAlarm",
+    "state": "partial"
+   },
+   {
+    "number": 42,
+    "name": "NtUnmapViewOfSection",
+    "state": "implemented"
+   },
+   {
+    "number": 43,
+    "name": "NtReplyWaitReceivePortEx",
+    "state": "implemented"
+   },
+   {
+    "number": 44,
+    "name": "NtTerminateProcess",
+    "state": "partial"
+   },
+   {
+    "number": 45,
+    "name": "NtSetEventBoostPriority",
+    "state": "implemented"
+   },
+   {
+    "number": 46,
+    "name": "NtReadFileScatter",
+    "state": "implemented"
+   },
+   {
+    "number": 47,
+    "name": "NtOpenThreadTokenEx",
+    "state": "implemented"
+   },
+   {
+    "number": 48,
+    "name": "NtOpenProcessTokenEx",
+    "state": "implemented"
+   },
+   {
+    "number": 49,
+    "name": "NtQueryPerformanceCounter",
+    "state": "implemented"
+   },
+   {
+    "number": 50,
+    "name": "NtEnumerateKey",
+    "state": "implemented"
+   },
+   {
+    "number": 51,
+    "name": "NtOpenFile",
+    "state": "partial"
+   },
+   {
+    "number": 52,
+    "name": "NtDelayExecution",
+    "state": "implemented"
+   },
+   {
+    "number": 53,
+    "name": "NtQueryDirectoryFile",
+    "state": "implemented"
+   },
+   {
+    "number": 54,
+    "name": "NtQuerySystemInformation",
+    "state": "partial"
+   },
+   {
+    "number": 55,
+    "name": "NtOpenSection",
+    "state": "implemented"
+   },
+   {
+    "number": 57,
+    "name": "NtFsControlFile",
+    "state": "implemented"
+   },
+   {
+    "number": 58,
+    "name": "NtWriteVirtualMemory",
+    "state": "implemented"
+   },
+   {
+    "number": 59,
+    "name": "NtCloseObjectAuditAlarm",
+    "state": "partial"
+   },
+   {
+    "number": 60,
+    "name": "NtDuplicateObject",
+    "state": "partial"
+   },
+   {
+    "number": 61,
+    "name": "NtQueryAttributesFile",
+    "state": "partial"
+   },
+   {
+    "number": 62,
+    "name": "NtClearEvent",
+    "state": "implemented"
+   },
+   {
+    "number": 63,
+    "name": "NtReadVirtualMemory",
+    "state": "implemented"
+   },
+   {
+    "number": 64,
+    "name": "NtOpenEvent",
+    "state": "implemented"
+   },
+   {
+    "number": 65,
+    "name": "NtAdjustPrivilegesToken",
+    "state": "partial"
+   },
+   {
+    "number": 66,
+    "name": "NtDuplicateToken",
+    "state": "implemented"
+   },
+   {
+    "number": 67,
+    "name": "NtContinue",
+    "state": "implemented"
+   },
+   {
+    "number": 68,
+    "name": "NtQueryDefaultUILanguage",
+    "state": "implemented"
+   },
+   {
+    "number": 69,
+    "name": "NtQueueApcThread",
+    "state": "implemented"
+   },
+   {
+    "number": 70,
+    "name": "NtYieldExecution",
+    "state": "implemented"
+   },
+   {
+    "number": 72,
+    "name": "NtCreateEvent",
+    "state": "partial"
+   },
+   {
+    "number": 73,
+    "name": "NtQueryVolumeInformationFile",
+    "state": "implemented"
+   },
+   {
+    "number": 74,
+    "name": "NtCreateSection",
+    "state": "partial"
+   },
+   {
+    "number": 75,
+    "name": "NtFlushBuffersFile",
+    "state": "implemented"
+   },
+   {
+    "number": 76,
+    "name": "NtApphelpCacheControl",
+    "state": "partial"
+   },
+   {
+    "number": 79,
+    "name": "NtIsProcessInJob",
+    "state": "implemented"
+   },
+   {
+    "number": 80,
+    "name": "NtProtectVirtualMemory",
+    "state": "implemented"
+   },
+   {
+    "number": 81,
+    "name": "NtQuerySection",
+    "state": "implemented"
+   },
+   {
+    "number": 82,
+    "name": "NtResumeThread",
+    "state": "implemented"
+   },
+   {
+    "number": 83,
+    "name": "NtTerminateThread",
+    "state": "partial"
+   },
+   {
+    "number": 85,
+    "name": "NtCreateFile",
+    "state": "partial"
+   },
+   {
+    "number": 86,
+    "name": "NtQueryEvent",
+    "state": "implemented"
+   },
+   {
+    "number": 88,
+    "name": "NtOpenDirectoryObject",
+    "state": "implemented"
+   },
+   {
+    "number": 89,
+    "name": "NtAccessCheckByTypeAndAuditAlarm",
+    "state": "partial"
+   },
+   {
+    "number": 90,
+    "name": "NtQuerySystemTime",
+    "state": "implemented"
+   },
+   {
+    "number": 91,
+    "name": "NtWaitForMultipleObjects",
+    "state": "implemented"
+   },
+   {
+    "number": 92,
+    "name": "NtSetInformationObject",
+    "state": "implemented"
+   },
+   {
+    "number": 93,
+    "name": "NtCancelIoFile",
+    "state": "implemented"
+   },
+   {
+    "number": 94,
+    "name": "NtTraceEvent",
+    "state": "partial"
+   },
+   {
+    "number": 95,
+    "name": "NtPowerInformation",
+    "state": "partial"
+   },
+   {
+    "number": 96,
+    "name": "NtSetValueKey",
+    "state": "implemented"
+   },
+   {
+    "number": 97,
+    "name": "NtCancelTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 98,
+    "name": "NtSetTimer",
+    "state": "partial"
+   },
+   {
+    "number": 99,
+    "name": "NtAccessCheckByType",
+    "state": "partial"
+   },
+   {
+    "number": 105,
+    "name": "NtAddAtomEx",
+    "state": "implemented"
+   },
+   {
+    "number": 108,
+    "name": "NtAdjustGroupsToken",
+    "state": "partial"
+   },
+   {
+    "number": 111,
+    "name": "NtAlertThread",
+    "state": "implemented"
+   },
+   {
+    "number": 112,
+    "name": "NtAlertThreadByThreadId",
+    "state": "implemented"
+   },
+   {
+    "number": 113,
+    "name": "NtAllocateLocallyUniqueId",
+    "state": "implemented"
+   },
+   {
+    "number": 114,
+    "name": "NtAllocateReserveObject",
+    "state": "implemented"
+   },
+   {
+    "number": 117,
+    "name": "NtAllocateUuids",
+    "state": "implemented"
+   },
+   {
+    "number": 118,
+    "name": "NtAllocateVirtualMemoryEx",
+    "state": "partial"
+   },
+   {
+    "number": 119,
+    "name": "NtAlpcAcceptConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 120,
+    "name": "NtAlpcCancelMessage",
+    "state": "implemented"
+   },
+   {
+    "number": 121,
+    "name": "NtAlpcConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 122,
+    "name": "NtAlpcConnectPortEx",
+    "state": "implemented"
+   },
+   {
+    "number": 123,
+    "name": "NtAlpcCreatePort",
+    "state": "implemented"
+   },
+   {
+    "number": 124,
+    "name": "NtAlpcCreatePortSection",
+    "state": "implemented"
+   },
+   {
+    "number": 125,
+    "name": "NtAlpcCreateResourceReserve",
+    "state": "implemented"
+   },
+   {
+    "number": 126,
+    "name": "NtAlpcCreateSectionView",
+    "state": "implemented"
+   },
+   {
+    "number": 127,
+    "name": "NtAlpcCreateSecurityContext",
+    "state": "implemented"
+   },
+   {
+    "number": 128,
+    "name": "NtAlpcDeletePortSection",
+    "state": "implemented"
+   },
+   {
+    "number": 129,
+    "name": "NtAlpcDeleteResourceReserve",
+    "state": "implemented"
+   },
+   {
+    "number": 130,
+    "name": "NtAlpcDeleteSectionView",
+    "state": "implemented"
+   },
+   {
+    "number": 131,
+    "name": "NtAlpcDeleteSecurityContext",
+    "state": "implemented"
+   },
+   {
+    "number": 132,
+    "name": "NtAlpcDisconnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 133,
+    "name": "NtAlpcImpersonateClientContainerOfPort",
+    "state": "implemented"
+   },
+   {
+    "number": 134,
+    "name": "NtAlpcImpersonateClientOfPort",
+    "state": "implemented"
+   },
+   {
+    "number": 135,
+    "name": "NtAlpcOpenSenderProcess",
+    "state": "implemented"
+   },
+   {
+    "number": 136,
+    "name": "NtAlpcOpenSenderThread",
+    "state": "implemented"
+   },
+   {
+    "number": 137,
+    "name": "NtAlpcQueryInformation",
+    "state": "implemented"
+   },
+   {
+    "number": 138,
+    "name": "NtAlpcQueryInformationMessage",
+    "state": "implemented"
+   },
+   {
+    "number": 139,
+    "name": "NtAlpcRevokeSecurityContext",
+    "state": "implemented"
+   },
+   {
+    "number": 140,
+    "name": "NtAlpcSendWaitReceivePort",
+    "state": "implemented"
+   },
+   {
+    "number": 141,
+    "name": "NtAlpcSetInformation",
+    "state": "implemented"
+   },
+   {
+    "number": 142,
+    "name": "NtAreMappedFilesTheSame",
+    "state": "implemented"
+   },
+   {
+    "number": 143,
+    "name": "NtAssignProcessToJobObject",
+    "state": "implemented"
+   },
+   {
+    "number": 144,
+    "name": "NtAssociateWaitCompletionPacket",
+    "state": "implemented"
+   },
+   {
+    "number": 146,
+    "name": "NtCancelIoFileEx",
+    "state": "implemented"
+   },
+   {
+    "number": 147,
+    "name": "NtCancelSynchronousIoFile",
+    "state": "implemented"
+   },
+   {
+    "number": 148,
+    "name": "NtCancelTimer2",
+    "state": "implemented"
+   },
+   {
+    "number": 149,
+    "name": "NtCancelWaitCompletionPacket",
+    "state": "implemented"
+   },
+   {
+    "number": 150,
+    "name": "NtCommitComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 151,
+    "name": "NtCommitEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 152,
+    "name": "NtCommitRegistryTransaction",
+    "state": "partial"
+   },
+   {
+    "number": 153,
+    "name": "NtCommitTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 155,
+    "name": "NtCompareObjects",
+    "state": "implemented"
+   },
+   {
+    "number": 156,
+    "name": "NtCompareSigningLevels",
+    "state": "implemented"
+   },
+   {
+    "number": 157,
+    "name": "NtCompareTokens",
+    "state": "implemented"
+   },
+   {
+    "number": 158,
+    "name": "NtCompleteConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 160,
+    "name": "NtConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 161,
+    "name": "NtContinueEx",
+    "state": "implemented"
+   },
+   {
+    "number": 166,
+    "name": "NtCreateDirectoryObject",
+    "state": "partial"
+   },
+   {
+    "number": 167,
+    "name": "NtCreateDirectoryObjectEx",
+    "state": "implemented"
+   },
+   {
+    "number": 169,
+    "name": "NtCreateEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 171,
+    "name": "NtCreateIRTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 172,
+    "name": "NtCreateIoCompletion",
+    "state": "implemented"
+   },
+   {
+    "number": 173,
+    "name": "NtCreateJobObject",
+    "state": "implemented"
+   },
+   {
+    "number": 175,
+    "name": "NtCreateKeyTransacted",
+    "state": "partial"
+   },
+   {
+    "number": 177,
+    "name": "NtCreateLowBoxToken",
+    "state": "partial"
+   },
+   {
+    "number": 179,
+    "name": "NtCreateMutant",
+    "state": "implemented"
+   },
+   {
+    "number": 180,
+    "name": "NtCreateNamedPipeFile",
+    "state": "implemented"
+   },
+   {
+    "number": 181,
+    "name": "NtCreatePagingFile",
+    "state": "implemented"
+   },
+   {
+    "number": 183,
+    "name": "NtCreatePort",
+    "state": "implemented"
+   },
+   {
+    "number": 188,
+    "name": "NtCreateRegistryTransaction",
+    "state": "partial"
+   },
+   {
+    "number": 189,
+    "name": "NtCreateResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 190,
+    "name": "NtCreateSectionEx",
+    "state": "partial"
+   },
+   {
+    "number": 191,
+    "name": "NtCreateSemaphore",
+    "state": "implemented"
+   },
+   {
+    "number": 192,
+    "name": "NtCreateSymbolicLinkObject",
+    "state": "implemented"
+   },
+   {
+    "number": 193,
+    "name": "NtCreateThreadEx",
+    "state": "partial"
+   },
+   {
+    "number": 194,
+    "name": "NtCreateTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 195,
+    "name": "NtCreateTimer2",
+    "state": "implemented"
+   },
+   {
+    "number": 196,
+    "name": "NtCreateToken",
+    "state": "partial"
+   },
+   {
+    "number": 197,
+    "name": "NtCreateTokenEx",
+    "state": "partial"
+   },
+   {
+    "number": 198,
+    "name": "NtCreateTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 199,
+    "name": "NtCreateTransactionManager",
+    "state": "implemented"
+   },
+   {
+    "number": 200,
+    "name": "NtCreateUserProcess",
+    "state": "implemented"
+   },
+   {
+    "number": 201,
+    "name": "NtCreateWaitCompletionPacket",
+    "state": "implemented"
+   },
+   {
+    "number": 202,
+    "name": "NtCreateWaitablePort",
+    "state": "implemented"
+   },
+   {
+    "number": 203,
+    "name": "NtCreateWnfStateName",
+    "state": "implemented"
+   },
+   {
+    "number": 204,
+    "name": "NtCreateWorkerFactory",
+    "state": "partial"
+   },
+   {
+    "number": 207,
+    "name": "NtDeleteAtom",
+    "state": "implemented"
+   },
+   {
+    "number": 210,
+    "name": "NtDeleteFile",
+    "state": "implemented"
+   },
+   {
+    "number": 211,
+    "name": "NtDeleteKey",
+    "state": "implemented"
+   },
+   {
+    "number": 212,
+    "name": "NtDeleteObjectAuditAlarm",
+    "state": "partial"
+   },
+   {
+    "number": 214,
+    "name": "NtDeleteValueKey",
+    "state": "implemented"
+   },
+   {
+    "number": 215,
+    "name": "NtDeleteWnfStateData",
+    "state": "implemented"
+   },
+   {
+    "number": 216,
+    "name": "NtDeleteWnfStateName",
+    "state": "implemented"
+   },
+   {
+    "number": 219,
+    "name": "NtDisplayString",
+    "state": "implemented"
+   },
+   {
+    "number": 220,
+    "name": "NtDrawText",
+    "state": "implemented"
+   },
+   {
+    "number": 225,
+    "name": "NtEnumerateTransactionObject",
+    "state": "implemented"
+   },
+   {
+    "number": 226,
+    "name": "NtExtendSection",
+    "state": "implemented"
+   },
+   {
+    "number": 228,
+    "name": "NtFilterToken",
+    "state": "partial"
+   },
+   {
+    "number": 230,
+    "name": "NtFlushBuffersFileEx",
+    "state": "partial"
+   },
+   {
+    "number": 232,
+    "name": "NtFlushInstructionCache",
+    "state": "implemented"
+   },
+   {
+    "number": 233,
+    "name": "NtFlushKey",
+    "state": "implemented"
+   },
+   {
+    "number": 234,
+    "name": "NtFlushProcessWriteBuffers",
+    "state": "implemented"
+   },
+   {
+    "number": 235,
+    "name": "NtFlushVirtualMemory",
+    "state": "implemented"
+   },
+   {
+    "number": 239,
+    "name": "NtFreezeTransactions",
+    "state": "implemented"
+   },
+   {
+    "number": 240,
+    "name": "NtGetCachedSigningLevel",
+    "state": "partial"
+   },
+   {
+    "number": 241,
+    "name": "NtGetCompleteWnfStateSubscription",
+    "state": "partial"
+   },
+   {
+    "number": 246,
+    "name": "NtGetMUIRegistryInfo",
+    "state": "partial"
+   },
+   {
+    "number": 247,
+    "name": "NtGetNextProcess",
+    "state": "implemented"
+   },
+   {
+    "number": 248,
+    "name": "NtGetNextThread",
+    "state": "implemented"
+   },
+   {
+    "number": 249,
+    "name": "NtGetNlsSectionPtr",
+    "state": "implemented"
+   },
+   {
+    "number": 250,
+    "name": "NtGetNotificationResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 251,
+    "name": "NtGetWriteWatch",
+    "state": "implemented"
+   },
+   {
+    "number": 252,
+    "name": "NtImpersonateAnonymousToken",
+    "state": "implemented"
+   },
+   {
+    "number": 253,
+    "name": "NtImpersonateThread",
+    "state": "implemented"
+   },
+   {
+    "number": 255,
+    "name": "NtInitializeNlsFiles",
+    "state": "implemented"
+   },
+   {
+    "number": 256,
+    "name": "NtInitializeRegistry",
+    "state": "implemented"
+   },
+   {
+    "number": 257,
+    "name": "NtInitiatePowerAction",
+    "state": "partial"
+   },
+   {
+    "number": 259,
+    "name": "NtIsUILanguageComitted",
+    "state": "implemented"
+   },
+   {
+    "number": 260,
+    "name": "NtListenPort",
+    "state": "implemented"
+   },
+   {
+    "number": 261,
+    "name": "NtLoadDriver",
+    "state": "partial"
+   },
+   {
+    "number": 263,
+    "name": "NtLoadKey",
+    "state": "implemented"
+   },
+   {
+    "number": 264,
+    "name": "NtLoadKey2",
+    "state": "implemented"
+   },
+   {
+    "number": 265,
+    "name": "NtLoadKeyEx",
+    "state": "implemented"
+   },
+   {
+    "number": 266,
+    "name": "NtLockFile",
+    "state": "implemented"
+   },
+   {
+    "number": 269,
+    "name": "NtLockVirtualMemory",
+    "state": "implemented"
+   },
+   {
+    "number": 270,
+    "name": "NtMakePermanentObject",
+    "state": "implemented"
+   },
+   {
+    "number": 271,
+    "name": "NtMakeTemporaryObject",
+    "state": "partial"
+   },
+   {
+    "number": 273,
+    "name": "NtManagePartition",
+    "state": "partial"
+   },
+   {
+    "number": 276,
+    "name": "NtMapViewOfSectionEx",
+    "state": "partial"
+   },
+   {
+    "number": 279,
+    "name": "NtNotifyChangeDirectoryFile",
+    "state": "implemented"
+   },
+   {
+    "number": 280,
+    "name": "NtNotifyChangeDirectoryFileEx",
+    "state": "implemented"
+   },
+   {
+    "number": 281,
+    "name": "NtNotifyChangeKey",
+    "state": "partial"
+   },
+   {
+    "number": 283,
+    "name": "NtNotifyChangeSession",
+    "state": "implemented"
+   },
+   {
+    "number": 284,
+    "name": "NtOpenEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 286,
+    "name": "NtOpenIoCompletion",
+    "state": "implemented"
+   },
+   {
+    "number": 287,
+    "name": "NtOpenJobObject",
+    "state": "implemented"
+   },
+   {
+    "number": 288,
+    "name": "NtOpenKeyEx",
+    "state": "implemented"
+   },
+   {
+    "number": 289,
+    "name": "NtOpenKeyTransacted",
+    "state": "partial"
+   },
+   {
+    "number": 290,
+    "name": "NtOpenKeyTransactedEx",
+    "state": "partial"
+   },
+   {
+    "number": 292,
+    "name": "NtOpenMutant",
+    "state": "implemented"
+   },
+   {
+    "number": 294,
+    "name": "NtOpenPartition",
+    "state": "partial"
+   },
+   {
+    "number": 296,
+    "name": "NtOpenProcessToken",
+    "state": "implemented"
+   },
+   {
+    "number": 297,
+    "name": "NtOpenRegistryTransaction",
+    "state": "partial"
+   },
+   {
+    "number": 298,
+    "name": "NtOpenResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 299,
+    "name": "NtOpenSemaphore",
+    "state": "implemented"
+   },
+   {
+    "number": 300,
+    "name": "NtOpenSession",
+    "state": "implemented"
+   },
+   {
+    "number": 301,
+    "name": "NtOpenSymbolicLinkObject",
+    "state": "implemented"
+   },
+   {
+    "number": 302,
+    "name": "NtOpenThread",
+    "state": "implemented"
+   },
+   {
+    "number": 303,
+    "name": "NtOpenTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 304,
+    "name": "NtOpenTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 305,
+    "name": "NtOpenTransactionManager",
+    "state": "implemented"
+   },
+   {
+    "number": 306,
+    "name": "NtPlugPlayControl",
+    "state": "partial"
+   },
+   {
+    "number": 307,
+    "name": "NtPrePrepareComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 308,
+    "name": "NtPrePrepareEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 309,
+    "name": "NtPrepareComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 310,
+    "name": "NtPrepareEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 311,
+    "name": "NtPrivilegeCheck",
+    "state": "implemented"
+   },
+   {
+    "number": 312,
+    "name": "NtPrivilegeObjectAuditAlarm",
+    "state": "partial"
+   },
+   {
+    "number": 313,
+    "name": "NtPrivilegedServiceAuditAlarm",
+    "state": "partial"
+   },
+   {
+    "number": 317,
+    "name": "NtPulseEvent",
+    "state": "implemented"
+   },
+   {
+    "number": 321,
+    "name": "NtQueryDebugFilterState",
+    "state": "implemented"
+   },
+   {
+    "number": 322,
+    "name": "NtQueryDirectoryFileEx",
+    "state": "implemented"
+   },
+   {
+    "number": 323,
+    "name": "NtQueryDirectoryObject",
+    "state": "implemented"
+   },
+   {
+    "number": 325,
+    "name": "NtQueryEaFile",
+    "state": "implemented"
+   },
+   {
+    "number": 326,
+    "name": "NtQueryFullAttributesFile",
+    "state": "implemented"
+   },
+   {
+    "number": 327,
+    "name": "NtQueryInformationAtom",
+    "state": "implemented"
+   },
+   {
+    "number": 329,
+    "name": "NtQueryInformationEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 330,
+    "name": "NtQueryInformationJobObject",
+    "state": "implemented"
+   },
+   {
+    "number": 332,
+    "name": "NtQueryInformationResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 333,
+    "name": "NtQueryInformationTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 334,
+    "name": "NtQueryInformationTransactionManager",
+    "state": "implemented"
+   },
+   {
+    "number": 335,
+    "name": "NtQueryInformationWorkerFactory",
+    "state": "partial"
+   },
+   {
+    "number": 336,
+    "name": "NtQueryInstallUILanguage",
+    "state": "implemented"
+   },
+   {
+    "number": 338,
+    "name": "NtQueryIoCompletion",
+    "state": "implemented"
+   },
+   {
+    "number": 339,
+    "name": "NtQueryLicenseValue",
+    "state": "implemented"
+   },
+   {
+    "number": 340,
+    "name": "NtQueryMultipleValueKey",
+    "state": "implemented"
+   },
+   {
+    "number": 341,
+    "name": "NtQueryMutant",
+    "state": "implemented"
+   },
+   {
+    "number": 345,
+    "name": "NtQueryQuotaInformationFile",
+    "state": "implemented"
+   },
+   {
+    "number": 346,
+    "name": "NtQuerySecurityAttributesToken",
+    "state": "partial"
+   },
+   {
+    "number": 347,
+    "name": "NtQuerySecurityObject",
+    "state": "implemented"
+   },
+   {
+    "number": 350,
+    "name": "NtQuerySymbolicLinkObject",
+    "state": "implemented"
+   },
+   {
+    "number": 352,
+    "name": "NtQuerySystemEnvironmentValueEx",
+    "state": "implemented"
+   },
+   {
+    "number": 353,
+    "name": "NtQuerySystemInformationEx",
+    "state": "partial"
+   },
+   {
+    "number": 354,
+    "name": "NtQueryTimerResolution",
+    "state": "implemented"
+   },
+   {
+    "number": 355,
+    "name": "NtQueryWnfStateData",
+    "state": "partial"
+   },
+   {
+    "number": 356,
+    "name": "NtQueryWnfStateNameInformation",
+    "state": "partial"
+   },
+   {
+    "number": 357,
+    "name": "NtQueueApcThreadEx",
+    "state": "partial"
+   },
+   {
+    "number": 358,
+    "name": "NtRaiseException",
+    "state": "implemented"
+   },
+   {
+    "number": 359,
+    "name": "NtRaiseHardError",
+    "state": "partial"
+   },
+   {
+    "number": 360,
+    "name": "NtReadOnlyEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 361,
+    "name": "NtRecoverEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 362,
+    "name": "NtRecoverResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 363,
+    "name": "NtRecoverTransactionManager",
+    "state": "implemented"
+   },
+   {
+    "number": 365,
+    "name": "NtRegisterThreadTerminatePort",
+    "state": "partial"
+   },
+   {
+    "number": 367,
+    "name": "NtReleaseWorkerFactoryWorker",
+    "state": "partial"
+   },
+   {
+    "number": 368,
+    "name": "NtRemoveIoCompletionEx",
+    "state": "implemented"
+   },
+   {
+    "number": 371,
+    "name": "NtRenameTransactionManager",
+    "state": "implemented"
+   },
+   {
+    "number": 376,
+    "name": "NtResetEvent",
+    "state": "implemented"
+   },
+   {
+    "number": 377,
+    "name": "NtResetWriteWatch",
+    "state": "implemented"
+   },
+   {
+    "number": 381,
+    "name": "NtRollbackComplete",
+    "state": "implemented"
+   },
+   {
+    "number": 382,
+    "name": "NtRollbackEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 383,
+    "name": "NtRollbackRegistryTransaction",
+    "state": "partial"
+   },
+   {
+    "number": 384,
+    "name": "NtRollbackTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 385,
+    "name": "NtRollforwardTransactionManager",
+    "state": "implemented"
+   },
+   {
+    "number": 386,
+    "name": "NtSaveKey",
+    "state": "implemented"
+   },
+   {
+    "number": 387,
+    "name": "NtSaveKeyEx",
+    "state": "implemented"
+   },
+   {
+    "number": 389,
+    "name": "NtSecureConnectPort",
+    "state": "implemented"
+   },
+   {
+    "number": 390,
+    "name": "NtSerializeBoot",
+    "state": "implemented"
+   },
+   {
+    "number": 393,
+    "name": "NtSetCachedSigningLevel",
+    "state": "partial"
+   },
+   {
+    "number": 396,
+    "name": "NtSetDebugFilterState",
+    "state": "implemented"
+   },
+   {
+    "number": 397,
+    "name": "NtSetDefaultHardErrorPort",
+    "state": "partial"
+   },
+   {
+    "number": 398,
+    "name": "NtSetDefaultLocale",
+    "state": "implemented"
+   },
+   {
+    "number": 399,
+    "name": "NtSetDefaultUILanguage",
+    "state": "implemented"
+   },
+   {
+    "number": 401,
+    "name": "NtSetEaFile",
+    "state": "implemented"
+   },
+   {
+    "number": 404,
+    "name": "NtSetIRTimer",
+    "state": "implemented"
+   },
+   {
+    "number": 406,
+    "name": "NtSetInformationEnlistment",
+    "state": "implemented"
+   },
+   {
+    "number": 407,
+    "name": "NtSetInformationJobObject",
+    "state": "implemented"
+   },
+   {
+    "number": 408,
+    "name": "NtSetInformationKey",
+    "state": "partial"
+   },
+   {
+    "number": 409,
+    "name": "NtSetInformationResourceManager",
+    "state": "implemented"
+   },
+   {
+    "number": 411,
+    "name": "NtSetInformationToken",
+    "state": "partial"
+   },
+   {
+    "number": 412,
+    "name": "NtSetInformationTransaction",
+    "state": "implemented"
+   },
+   {
+    "number": 413,
+    "name": "NtSetInformationTransactionManager",
+    "state": "implemented"
+   },
+   {
+    "number": 414,
+    "name": "NtSetInformationVirtualMemory",
+    "state": "partial"
+   },
+   {
+    "number": 415,
+    "name": "NtSetInformationWorkerFactory",
+    "state": "partial"
+   },
+   {
+    "number": 417,
+    "name": "NtSetIoCompletion",
+    "state": "implemented"
+   },
+   {
+    "number": 418,
+    "name": "NtSetIoCompletionEx",
+    "state": "partial"
+   },
+   {
+    "number": 422,
+    "name": "NtSetQuotaInformationFile",
+    "state": "implemented"
+   },
+   {
+    "number": 423,
+    "name": "NtSetSecurityObject",
+    "state": "implemented"
+   },
+   {
+    "number": 424,
+    "name": "NtSetSystemEnvironmentValue",
+    "state": "partial"
+   },
+   {
+    "number": 426,
+    "name": "NtSetSystemInformation",
+    "state": "partial"
+   },
+   {
+    "number": 428,
+    "name": "NtSetSystemTime",
+    "state": "implemented"
+   },
+   {
+    "number": 429,
+    "name": "NtSetThreadExecutionState",
+    "state": "implemented"
+   },
+   {
+    "number": 430,
+    "name": "NtSetTimer2",
+    "state": "implemented"
+   },
+   {
+    "number": 431,
+    "name": "NtSetTimerEx",
+    "state": "partial"
+   },
+   {
+    "number": 432,
+    "name": "NtSetTimerResolution",
+    "state": "implemented"
+   },
+   {
+    "number": 433,
+    "name": "NtSetUuidSeed",
+    "state": "implemented"
+   },
+   {
+    "number": 434,
+    "name": "NtSetVolumeInformationFile",
+    "state": "implemented"
+   },
+   {
+    "number": 435,
+    "name": "NtSetWnfProcessNotificationEvent",
+    "state": "partial"
+   },
+   {
+    "number": 436,
+    "name": "NtShutdownSystem",
+    "state": "partial"
+   },
+   {
+    "number": 437,
+    "name": "NtShutdownWorkerFactory",
+    "state": "partial"
+   },
+   {
+    "number": 438,
+    "name": "NtSignalAndWaitForSingleObject",
+    "state": "implemented"
+   },
+   {
+    "number": 439,
+    "name": "NtSinglePhaseReject",
+    "state": "implemented"
+   },
+   {
+    "number": 442,
+    "name": "NtSubscribeWnfStateChange",
+    "state": "partial"
+   },
+   {
+    "number": 444,
+    "name": "NtSuspendThread",
+    "state": "partial"
+   },
+   {
+    "number": 445,
+    "name": "NtSystemDebugControl",
+    "state": "implemented"
+   },
+   {
+    "number": 447,
+    "name": "NtTerminateJobObject",
+    "state": "implemented"
+   },
+   {
+    "number": 448,
+    "name": "NtTestAlert",
+    "state": "implemented"
+   },
+   {
+    "number": 450,
+    "name": "NtThawTransactions",
+    "state": "implemented"
+   },
+   {
+    "number": 451,
+    "name": "NtTraceControl",
+    "state": "partial"
+   },
+   {
+    "number": 454,
+    "name": "NtUnloadDriver",
+    "state": "partial"
+   },
+   {
+    "number": 455,
+    "name": "NtUnloadKey",
+    "state": "implemented"
+   },
+   {
+    "number": 456,
+    "name": "NtUnloadKey2",
+    "state": "implemented"
+   },
+   {
+    "number": 457,
+    "name": "NtUnloadKeyEx",
+    "state": "implemented"
+   },
+   {
+    "number": 458,
+    "name": "NtUnlockFile",
+    "state": "implemented"
+   },
+   {
+    "number": 459,
+    "name": "NtUnlockVirtualMemory",
+    "state": "implemented"
+   },
+   {
+    "number": 460,
+    "name": "NtUnmapViewOfSectionEx",
+    "state": "implemented"
+   },
+   {
+    "number": 461,
+    "name": "NtUnsubscribeWnfStateChange",
+    "state": "partial"
+   },
+   {
+    "number": 462,
+    "name": "NtUpdateWnfStateData",
+    "state": "implemented"
+   },
+   {
+    "number": 463,
+    "name": "NtVdmControl",
+    "state": "implemented"
+   },
+   {
+    "number": 464,
+    "name": "NtWaitForAlertByThreadId",
+    "state": "implemented"
+   },
+   {
+    "number": 467,
+    "name": "NtWaitForWorkViaWorkerFactory",
+    "state": "partial"
+   },
+   {
+    "number": 470,
+    "name": "NtLoadKey3",
+    "state": "implemented"
+   }
+  ]
+ }
 }

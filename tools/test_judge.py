@@ -294,5 +294,44 @@ class OsBoot(unittest.TestCase):
         self.assertNotEqual(judge(ok + "BUGCHECK 0x1\n", expect="os-boot"), [])
 
 
+class WinpeFlat(unittest.TestCase):
+    def test_valid_winpe_flat_boot_passes_and_missing_proofs_fail(self):
+        from judge import judge_winpe_flat
+
+        serial = (
+            "NK 0.10.0 (x86-64)\n"
+            "NK-OS-BOOT started \\SystemRoot\\System32\\smss.exe\n"
+            "pnp: PCI\\VEN_8086&DEV_100E\\3&11583659&0&20 started (E1G60)\n"
+        )
+        net = (
+            "IPv4 Address. . . . . . . . . . . : 10.0.2.15\n"
+            "Default Gateway . . . . . . . . . : 10.0.2.2\n"
+            "Reply from 10.0.2.2: bytes=32 time<1ms TTL=255\n"
+            "Packets: Sent = 2, Received = 2, Lost = 0 (0% loss)\n"
+        )
+        witness = "NK-WINPE-OK-ABCD1234\r\n"
+        frame = bytes([0, 0, 0, 200, 200, 200])
+        self.assertEqual(
+            judge_winpe_flat(serial, net_text=net, witness_text=witness, nonce="ABCD1234", frame_rgb=frame),
+            [],
+        )
+        self.assertNotEqual(
+            judge_winpe_flat(serial, net_text="", witness_text=witness, nonce="ABCD1234", frame_rgb=frame),
+            [],
+        )
+        self.assertNotEqual(
+            judge_winpe_flat(serial, net_text=net, witness_text="", nonce="ABCD1234", frame_rgb=frame),
+            [],
+        )
+        self.assertNotEqual(
+            judge_winpe_flat(serial + "BUGCHECK 0x1\n", net_text=net, witness_text=witness, nonce="ABCD1234", frame_rgb=frame),
+            [],
+        )
+        self.assertNotEqual(
+            judge_winpe_flat(serial, net_text=net, witness_text=witness, nonce="ABCD1234", frame_rgb=bytes(6)),
+            [],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

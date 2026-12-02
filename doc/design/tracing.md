@@ -4,7 +4,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## Purpose & Boundary
 
-Implements Event Tracing for Windows (ETW) provider registration/teardown and kernel-mode WMI provider registration and query dispatch. NK starts no ETW trace sessions (standing in for a Windows machine with all autologgers disabled) and has no user-mode WMI consumers, while supporting live kernel-to-driver WMI data-block queries (such as `win32kbase.sys` querying `kbdclass.sys`).
+Implements kernel-mode ETW provider registration/teardown (`kernel/etw/mod.rs`), user-mode ETW trace sessions and real-time event delivery (`NtTraceControl`, `NtTraceEvent`, `\ObjectTypes\EtwRegistration` in `kernel/etw/trace.rs`), and kernel-mode WMI provider registration and live data-block query dispatch (`kernel/io/wmi.rs`, e.g., `win32kbase.sys` querying `kbdclass.sys`).
 
 - **Pure logic (`lib/etw/`):** lockless generation-tagged handle table rules, WMI registration record validation (`wmi.rs`), session handle queries (`logger.rs`), and activity-ID generation (`activity.rs`).
 - **Kernel glue:** `kernel/etw/`, `kernel/io/wmi.rs`.
@@ -47,7 +47,7 @@ sequenceDiagram
 
 | Area | NK Behavior vs. Windows 10 |
 | --- | --- |
-| ETW sessions & autologgers | No sessions start (`Control\WMI\Autologger` ignored); enable callbacks never fire. |
+| ETW sessions & autologgers | User-mode sessions (`Start`/`Stop`/`Query`/`Update`/`Flush`), provider registration (`ETW_REG_TYPE`), enable notifications, and real-time consumer delivery (`NtTraceControl`/`NtTraceEvent`) run for `EventLog` and WinPE networking services; `Control\WMI\Autologger` boot autologgers and kernel-mode `EtwWriteTransfer` routing into user sessions are not wired yet. |
 | WMI events & methods | Opening a block for notifications (`WMIGUID_NOTIFICATION`) stops by name (`Partial`); `IoWMIExecuteMethod` traps; legacy `WMIREG_FLAG_CALLBACK` returns `STATUS_UNSUCCESSFUL`. |
 | `EtwActivityIdControl` thread IDs | Generates boot-scoped activity IDs (`lib/etw/activity.rs`); system-thread get/set returns `STATUS_NOT_SUPPORTED` (no TEB). |
 

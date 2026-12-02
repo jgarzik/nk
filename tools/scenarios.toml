@@ -2084,3 +2084,33 @@ registry = ["storage", "nvme", "volumes", "mount", "fat"]
 disk = "nvme-bridge"
 disk_image = "fat32-gpt"
 disk_expect = "fat-written"
+
+# Phase 11: flat-boot unmodified Microsoft Windows PE 19041.1 GPT/FAT32 volume
+# (`nkload` + self-test-free `nkkrnl` `build-os`, only `winpeshl.ini` deleted)
+# on QEMU q35 with AHCI + xHCI USB keyboard + e1000 user-mode NAT.
+# Verifies end-to-end WinPE boot (`smss` -> `csrss` -> `wininit` -> `services`
+# -> `winlogon` -> `winpeshl` -> `cmd` -> `wpeinit` -> `DrvInst` -> `NetSetupSvc`
+# -> `E1G6032E.sys`), live DHCP (`ipconfig` -> `10.0.2.15`), live ICMP echo
+# (`ping -n 2 10.0.2.2`), FAT32 witness (`X:\nk-witness.txt`), and GOP output.
+# Skips cleanly when no WinPE WIM is installed unless `NK_REQUIRE_WINPE=1`.
+
+[x86_64-winpe-flat]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+expect = "winpe-flat"
+allow_skip = "winpe"
+cmdline = "winpe=1"
+memory = "1536M"
+vga = "std"
+usb = "xhci"
+usb_kbd = true
+nic = "e1000"
+paths = [
+    "boot/",
+    "kernel/pnp/devapi.rs",
+    "kernel/pnp/devquery.rs",
+    "kernel/etw/trace.rs",
+    "kernel/ps/create.rs",
+    "tools/winpe.py",
+]

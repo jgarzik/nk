@@ -81,6 +81,7 @@ import ntfsdisk  # noqa: E402
 import judge  # noqa: E402
 import mkesp  # noqa: E402
 import screendump  # noqa: E402
+import winpe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
@@ -1602,6 +1603,215 @@ def check_disk(sc, data, console_nonce=None):
     return datadisk.verify(data, sc["disk_expect"], sc.get("disk_size", datadisk.DEFAULT_MIB))
 
 
+def _read_winpe_fat_file(image_path, fat_name):
+    """Read a file from the flat-boot WinPE FAT32 partition via mtype."""
+    env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
+    res = subprocess.run(
+        ["mtype", "-i", f"{image_path}@@{winpe.PART_OFFSET}", f"::{fat_name}"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout if res.returncode == 0 else ""
+
+
+def _winpe_flat_qemu_command(sc, interactive):
+    """Build QEMU q35 command for flat-boot Microsoft WinPE on a single AHCI disk."""
+    code, _ = FIRMWARE["x86_64"]
+    cmd = ["qemu-system-x86_64", "-machine", "q35"]
+    cmd += ["-enable-kvm", "-cpu", "host"] if kvm_usable("x86_64") else ["-cpu", "max"]
+    cmd += [
+        "-m", sc.get("memory", "1536M"),
+        "-smp", str(smp_of(sc)),
+        "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+        "-drive", "if=pflash,format=raw,file=vars.fd",
+        "-drive", "if=none,id=winpe,format=raw,file=winpe.img",
+        "-device", "ide-hd,drive=winpe,bus=ide.0,bootindex=0",
+        "-vga", sc.get("vga", "std"),
+        "-display", "none",
+        "-no-reboot",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-kbd,bus=xhci.0,port=1,id=kbd0",
+        "-netdev", "user,id=net0",
+        "-device", "e1000,netdev=net0,mac=52:54:00:12:34:56",
+    ]
+    if interactive:
+        return cmd + ["-serial", "mon:stdio"]
+    return cmd + [
+        "-monitor", "none", "-serial", "stdio", "-pidfile", "qemu.pid",
+        "-qmp", "unix:qmp.sock,server=on,wait=off",
+    ]
+
+
+def run_winpe_flat_scenario(name, sc, directory, interactive=False):
+    """Run Phase 11 flat-boot Microsoft WinPE scenario with live QMP keyboard
+    input, DHCP/ICMP verification, FAT32 witness check, and GOP screendump."""
+    require = bool(os.environ.get("NK_REQUIRE_WINPE"))
+    wim_path = winpe.find_wim()
+    if wim_path is None:
+        if require:
+            print(f"boot test {name}: FAILED")
+            print("  NK_REQUIRE_WINPE=1 requires WinPE WIM (none found; set NK_WINPE_WIM)")
+            return 1
+        print(f"boot test {name}: SKIPPED (no WinPE WIM available; set NK_WINPE_WIM)")
+        return 0
+
+    winpe_img = directory / "winpe.img"
+    passed = False
+    proc = None
+    try:
+        winpe.build_flat_image(
+            winpe_img,
+            payload="nk",
+            wim=wim_path,
+            kernel_variant=sc.get("kernel", "os"),
+            cmdline=sc.get("cmdline", "winpe=1"),
+        )
+        shutil.copyfile(FIRMWARE["x86_64"][1], directory / "vars.fd")
+        cmd = _winpe_flat_qemu_command(sc, interactive)
+        if interactive:
+            subprocess.run(cmd, cwd=directory)
+            passed = True
+            return 0
+
+        serial_path = directory / "serial.log"
+        e1g_ready = threading.Event()
+        fatal_seen = threading.Event()
+        stop_event = threading.Event()
+        host_errors = []
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=directory,
+            stdout=subprocess.PIPE,
+            stderr=open(directory / "qemu.err", "wb"),
+            start_new_session=True,
+            preexec_fn=die_with_parent,
+        )
+
+        def reader_fn():
+            with open(serial_path, "wb") as sink:
+                while True:
+                    raw = proc.stdout.readline()
+                    if not raw:
+                        break
+                    sink.write(raw)
+                    sink.flush()
+                    line = raw.decode("utf-8", errors="replace")
+                    if "started (E1G60)" in line:
+                        e1g_ready.set()
+                    if "BUGCHECK" in line or "NK-VERIFY" in line or "PANIC" in line:
+                        fatal_seen.set()
+
+        reader = threading.Thread(target=reader_fn, daemon=True)
+        reader.start()
+
+        boot_timeout = max(TIMEOUT, 150)
+        deadline = time.monotonic() + boot_timeout
+        timed_out = 0
+        while not e1g_ready.is_set() and not fatal_seen.is_set():
+            if proc.poll() is not None:
+                break
+            if time.monotonic() >= deadline:
+                timed_out = boot_timeout
+                break
+            time.sleep(0.25)
+
+        nonce = secrets.token_hex(4).upper()
+        frame_ppm = directory / "frame_winpe.ppm"
+        frame_rgb = None
+        if e1g_ready.is_set() and not fatal_seen.is_set() and proc.poll() is None:
+            # Wait for wpeinit DHCP lease acquisition and cmd.exe prompt.
+            time.sleep(10.0)
+            try:
+                session = QmpSession(directory, stop_event=stop_event)
+                try:
+                    _qmp_type_ascii(session, "ipconfig > X:\\nk-net.txt\n")
+                    time.sleep(2.5)
+                    _qmp_type_ascii(session, "ping -n 2 10.0.2.2 >> X:\\nk-net.txt\n")
+                    time.sleep(5.0)
+                    _qmp_type_ascii(
+                        session,
+                        f"echo NK-WINPE-OK-{nonce} > X:\\nk-witness.txt\n",
+                    )
+                    time.sleep(3.0)
+                    session.execute("screendump", {"filename": str(frame_ppm.resolve())})
+                    _qmp_type_ascii(session, "wpeutil shutdown\n")
+                    # Wait for clean shutdown (flushes fastfat), else cleanly quit QEMU.
+                    shut_deadline = time.monotonic() + 15.0
+                    while proc.poll() is None and time.monotonic() < shut_deadline:
+                        time.sleep(0.25)
+                    if proc.poll() is None:
+                        try:
+                            session.execute("quit")
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                finally:
+                    session.close()
+            except Exception as exc:
+                host_errors.append(f"QMP WinPE interaction failed: {exc}")
+
+        stop_event.set()
+        if proc.poll() is None:
+            kill(proc)
+        else:
+            proc.wait()
+        reader.join(timeout=5)
+
+        text = serial_path.read_text(errors="replace") if serial_path.exists() else ""
+        net_text = _read_winpe_fat_file(winpe_img, "nk-net.txt")
+        witness_text = _read_winpe_fat_file(winpe_img, "nk-witness.txt")
+
+        if frame_ppm.exists():
+            try:
+                w, h, frame_rgb = screendump.read_ppm(frame_ppm)
+                shot_dir = ROOT / "target" / "screenshots" / name
+                shot_dir.mkdir(parents=True, exist_ok=True)
+                screendump.write_png(shot_dir / "winpe.png", w, h, frame_rgb)
+            except Exception as exc:
+                host_errors.append(f"screendump decode failed: {exc}")
+        elif not timed_out and not fatal_seen.is_set():
+            host_errors.append("missing WinPE screendump frame_winpe.ppm")
+
+        problems = judge.judge_winpe_flat(
+            text,
+            net_text=net_text,
+            witness_text=witness_text,
+            nonce=nonce,
+            frame_rgb=frame_rgb,
+            timed_out=timed_out,
+        ) + host_errors
+
+        if problems:
+            print(f"boot test {name}: FAILED")
+            for p in problems:
+                print(f"  {p}")
+            if net_text:
+                print("  X:\\nk-net.txt:")
+                for line in net_text.splitlines()[:20]:
+                    print(f"    {line}")
+            print(f"  last serial lines ({serial_path}):")
+            for line in judge.Log(text).tail():
+                print(f"    {line}")
+            return 1
+
+        print(f"boot test {name}: PASSED (WinPE flat-boot + E1G60 + DHCP 10.0.2.15 + ICMP + FAT32 witness)")
+        passed = True
+        return 0
+    finally:
+        if proc is not None and proc.poll() is None:
+            kill(proc)
+        # Always remove the 4 GiB flat-boot copy and transient sockets.
+        for scratch in ("winpe.img", "vars.fd", "qmp.sock", "qemu.pid"):
+            (directory / scratch).unlink(missing_ok=True)
+        if passed and not KEEP:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
 def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=None):
     arch = sc["arch"]
     for f in FIRMWARE[arch]:
@@ -1617,6 +1827,8 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
     kill_stale(directory)
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
+    if sc.get("expect") == "winpe-flat":
+        return run_winpe_flat_scenario(name, sc, directory, interactive=interactive)
     esp = directory / "esp.img"
     disk, data = sc.get("disk"), directory / "data.img"
     passed, disk_wrong = False, False
@@ -1860,7 +2072,7 @@ def select(scenarios, gate, changed):
             run = sc["arch"] == "x86_64" and (name == "x86_64" or selected)
         elif gate == "batch":
             run = sc["arch"] == "x86_64" and (
-                sc.get("expect", "ok") in ("ok", "os-boot") or changed is None or selected)
+                sc.get("expect", "ok") in ("ok", "os-boot", "winpe-flat") or changed is None or selected)
         elif gate == "arm":
             run = sc["arch"] == "aarch64"
         else:
