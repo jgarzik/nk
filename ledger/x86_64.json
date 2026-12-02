@@ -5,8 +5,8 @@
  "summary": {
   "note": "distinct imports of the fixtures loaded at boot",
   "total": 2407,
-  "implemented": 1458,
-  "partial": 108,
+  "implemented": 1456,
+  "partial": 110,
   "traps": 1,
   "missing": 64,
   "library": 776
@@ -28275,7 +28275,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "IoSetIoPriorityHintIntoFileObject",
-     "state": "implemented"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -34326,7 +34326,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "SeSrpAccessCheck",
-     "state": "implemented"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -46025,7 +46025,7 @@
     {
      "module": "ntoskrnl.exe",
      "name": "DbgkLkmdRegisterCallback",
-     "state": "implemented"
+     "state": "partial"
     },
     {
      "module": "ntoskrnl.exe",
@@ -63892,8 +63892,8 @@
   "binaries": 60,
   "kernel_names": {
    "total": 1740,
-   "implemented": 1592,
-   "partial": 122,
+   "implemented": 1589,
+   "partial": 125,
    "traps": 1,
    "missing": 25
   },
@@ -63908,8 +63908,8 @@
    ],
    "kernel_names": {
     "total": 1021,
-    "implemented": 975,
-    "partial": 46,
+    "implemented": 974,
+    "partial": 47,
     "traps": 0,
     "missing": 0
    },
@@ -63958,8 +63958,8 @@
      "version": "10.0.19041.2006",
      "kernel": {
       "total": 329,
-      "implemented": 313,
-      "partial": 16,
+      "implemented": 312,
+      "partial": 17,
       "traps": 0,
       "missing": 0
      },
@@ -63987,6 +63987,7 @@
        "MmMapLockedPagesSpecifyCache",
        "MmProbeAndLockPages",
        "PoRegisterPowerSettingCallback",
+       "SeSrpAccessCheck",
        "ZwCreateEvent",
        "ZwCreateFile",
        "ZwQuerySecurityAttributesToken",
@@ -64393,8 +64394,8 @@
     ],
     "kernel_names": {
      "total": 1197,
-     "implemented": 1142,
-     "partial": 55,
+     "implemented": 1140,
+     "partial": 57,
      "traps": 0,
      "missing": 0
     }
@@ -64587,8 +64588,8 @@
     "version": "10.0.19041.1806",
     "kernel": {
      "total": 325,
-     "implemented": 311,
-     "partial": 14,
+     "implemented": 310,
+     "partial": 15,
      "traps": 0,
      "missing": 0
     },
@@ -65047,8 +65048,8 @@
     "version": "10.0.19041.2006",
     "kernel": {
      "total": 329,
-     "implemented": 313,
-     "partial": 16,
+     "implemented": 312,
+     "partial": 17,
      "traps": 0,
      "missing": 0
     },
@@ -65255,8 +65256,8 @@
     "version": "10.0.19041.1949",
     "kernel": {
      "total": 451,
-     "implemented": 412,
-     "partial": 39,
+     "implemented": 411,
+     "partial": 40,
      "traps": 0,
      "missing": 0
     },
