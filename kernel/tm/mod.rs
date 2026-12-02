@@ -388,6 +388,7 @@ pub fn register_object_types() {
         ..Default::default()
     });
     object::TX_TYPE.register_procedures(TypeProcedures {
+        close: Some(tx_closed),
         delete: Some(tx_deleted),
         ..Default::default()
     });
@@ -485,6 +486,36 @@ pub unsafe extern "C" fn tx_deleted(body: *mut c_void) {
     }
     // SAFETY: exclusive ownership at final reference drop.
     unsafe { core::ptr::drop_in_place(tx) };
+}
+
+/// # Safety
+/// Called by the object manager when a handle to a `Transaction` closes.
+/// When the last handle closes (`system_handle_count == 1`) while the
+/// transaction is still `Phase::Active` (uncommitted), initiates automatic
+/// rollback so enlisted Resource Managers never deadlock waiting forever (TM-1).
+pub unsafe extern "C" fn tx_closed(
+    _process: *mut c_void,
+    body: *mut c_void,
+    _process_handle_count: usize,
+    system_handle_count: usize,
+) {
+    if system_handle_count != 1 {
+        return;
+    }
+    let tx = body.cast::<Transaction>();
+    // SAFETY: `tx` is a live `Transaction` kept alive by the close caller's ref.
+    let actions = unsafe {
+        let mut st = (*tx).state.lock();
+        if st.machine.phase() == nk_tm::state::Phase::Active {
+            st.machine.begin_rollback().ok()
+        } else {
+            None
+        }
+    };
+    if let Some(actions) = actions {
+        // SAFETY: `tx` is live during `tx_closed`.
+        let _ = unsafe { dispatch_actions(tx, actions) };
+    }
 }
 
 /// # Safety
@@ -1263,6 +1294,43 @@ pub unsafe extern "C" fn TmCreateEnlistment(
         // SAFETY: kernel-mode OA pointer.
         unsafe { (*object_attributes).Attributes }
     };
+    // Assign security descriptor to the new enlistment before publishing it (SEC-5).
+    let explicit_sd = if object_attributes.is_null() {
+        core::ptr::null()
+    } else {
+        // SAFETY: `TmCreateEnlistment` receives a kernel `OBJECT_ATTRIBUTES`.
+        unsafe { (&raw const (*object_attributes).SecurityDescriptor).read_unaligned() }
+            .cast_const()
+    };
+    // SAFETY: `body` is a fresh `EN_TYPE` object; `explicit_sd` is kernel-mode.
+    match unsafe {
+        crate::se::assign_created_sd_with_parent(
+            None,
+            explicit_sd,
+            false,
+            object::EN_TYPE.generic_mapping(),
+            nk_ntabi::io::KERNEL_MODE,
+        )
+    } {
+        Ok(Some(sd_bytes)) => {
+            // SAFETY: `body` is live.
+            if !unsafe { crate::ob::security::set(body, &sd_bytes) } {
+                // SAFETY: `en` is live until dereferenced below.
+                let _ = unsafe { forget_enlistment(en) };
+                // SAFETY: release creation reference on failure.
+                unsafe { object::dereference(body) };
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        Ok(None) => {}
+        Err(st) => {
+            // SAFETY: `en` is live until dereferenced below.
+            let _ = unsafe { forget_enlistment(en) };
+            // SAFETY: release creation reference on failure.
+            unsafe { object::dereference(body) };
+            return st;
+        }
+    }
     let kernel_handle = (attrs & 0x200) != 0;
     let h_attrs = nk_ob::handles::Attributes {
         inherit: (attrs & 0x2) != 0,

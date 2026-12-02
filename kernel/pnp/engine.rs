@@ -1567,6 +1567,7 @@ fn surprise_remove_subtree(pdo: usize) {
     node::with(pdo, |node| node.state = State::SurpriseRemoved);
     if !already_pending {
         SURPRISE_PENDING.fetch_add(1, Ordering::AcqRel);
+        super::devquery::notify_device_removed(&found.instance);
     }
     // Deliver GUID_TARGET_DEVICE_REMOVE_COMPLETE once at the surprise-removal
     // transition (as Windows does) so target-device subscribers can close their
@@ -1602,8 +1603,18 @@ fn finish_remove_subtree(pdo: usize) -> bool {
         return progress;
     }
     let device = pdo as *mut DEVICE_OBJECT;
+    // Defer removal whenever open file handles/references still exist on the
+    // device stack — for both surprise AND orderly removal (`PNP-1`).
     // SAFETY: the tree holds a pointer reference to `device`.
-    if found.state == State::SurpriseRemoved && unsafe { device::stack_has_references(device) } {
+    if unsafe { device::stack_has_references(device) } {
+        if !matches!(found.state, State::SurpriseRemoved | State::RemovePending) {
+            super::interface::device_stopped(pdo, true);
+            super::depend::forget(pdo);
+            node::with(pdo, |node| node.state = State::RemovePending);
+            SURPRISE_PENDING.fetch_add(1, Ordering::AcqRel);
+            super::devquery::notify_device_removed(&found.instance);
+            return true;
+        }
         return progress;
     }
     let was_deferred = matches!(found.state, State::SurpriseRemoved | State::RemovePending);
@@ -1613,6 +1624,7 @@ fn finish_remove_subtree(pdo: usize) -> bool {
         if !was_deferred {
             super::interface::device_stopped(pdo, true);
             super::depend::forget(pdo);
+            super::devquery::notify_device_removed(&found.instance);
         }
         // Whatever is on the stack hears of it, be that only the bus
         // driver, which deletes a device its bus no longer has. A

@@ -1067,6 +1067,133 @@ mod x64 {
                 }
             }
 
+            // Commit 7a regressions (SEC-4, SEC-1, SEC-2, TM-1):
+            // (a) Token pseudo-handle `-4` grants ONLY `TOKEN_QUERY | TOKEN_QUERY_SOURCE`
+            // in `UserMode` (`NtFilterToken` requires `TOKEN_DUPLICATE` -> `STATUS_ACCESS_DENIED`).
+            {
+                let out_tok = user_page.wrapping_add(0x280).cast::<*mut c_void>();
+                let st_pseudo_dup = as_user_mode(|| {
+                    // SAFETY: valid user out-pointer; testing pseudo-handle `-4` access cap.
+                    unsafe {
+                        crate::se::zwtoken::NtFilterToken(
+                            (-4isize) as *mut c_void,
+                            0,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            out_tok,
+                        )
+                    }
+                });
+                if st_pseudo_dup != STATUS_ACCESS_DENIED {
+                    return Err(
+                        "token pseudo-handle -4 was not denied TOKEN_DUPLICATE in UserMode",
+                    );
+                }
+            }
+            // (b) Closing the last handle to an active KTM transaction automatically
+            // initiates rollback and notifies enlisted Resource Managers (TM-1).
+            {
+                let mut tm_h = core::ptr::null_mut();
+                let mut rm_h = core::ptr::null_mut();
+                let mut tx_h = core::ptr::null_mut();
+                let mut en_h = core::ptr::null_mut();
+                let mut notif_buf = [0u8; 64];
+                let mut notif_len = 0u32;
+                let timeout_0: i64 = 0;
+                // SAFETY: kernel-mode KTM calls with stack locals.
+                let tm_ok = unsafe {
+                    let s1 = crate::tm::syscalls::NtCreateTransactionManager(
+                        &raw mut tm_h,
+                        0x001F_003F,
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        1, // TRANSACTION_MANAGER_VOLATILE
+                        0,
+                    );
+                    let s2 = if s1 == STATUS_SUCCESS {
+                        crate::tm::syscalls::NtCreateResourceManager(
+                            &raw mut rm_h,
+                            0x001F_007F,
+                            tm_h,
+                            core::ptr::null(),
+                            core::ptr::null(),
+                            1,
+                            core::ptr::null(),
+                        )
+                    } else {
+                        s1
+                    };
+                    let s3 = if s2 == STATUS_SUCCESS {
+                        crate::tm::syscalls::NtCreateTransaction(
+                            &raw mut tx_h,
+                            0x001F_003F,
+                            core::ptr::null(),
+                            core::ptr::null(),
+                            tm_h,
+                            0,
+                            0,
+                            0,
+                            core::ptr::null(),
+                            core::ptr::null(),
+                        )
+                    } else {
+                        s2
+                    };
+                    let s4 = if s3 == STATUS_SUCCESS {
+                        crate::tm::syscalls::NtCreateEnlistment(
+                            &raw mut en_h,
+                            0x001F_001F,
+                            rm_h,
+                            tx_h,
+                            core::ptr::null(),
+                            0,
+                            0x0000_0008, // TRANSACTION_NOTIFY_ROLLBACK
+                            core::ptr::without_provenance_mut(0xBEEF),
+                        )
+                    } else {
+                        s3
+                    };
+                    // Close the sole handle to the active transaction without committing/rolling back.
+                    if !tx_h.is_null() {
+                        let _ = crate::ps::NtClose(tx_h);
+                    }
+                    let got_rb = if s4 == STATUS_SUCCESS {
+                        let st_n = crate::tm::syscalls::NtGetNotificationResourceManager(
+                            rm_h,
+                            notif_buf.as_mut_ptr(),
+                            notif_buf.len() as u32,
+                            &raw const timeout_0,
+                            &raw mut notif_len,
+                            0,
+                            0,
+                        );
+                        let notif_mask = u32::from_le_bytes([
+                            notif_buf[8],
+                            notif_buf[9],
+                            notif_buf[10],
+                            notif_buf[11],
+                        ]);
+                        st_n == STATUS_SUCCESS && (notif_mask & 0x0000_0008) != 0
+                    } else {
+                        false
+                    };
+                    if !en_h.is_null() {
+                        let _ = crate::ps::NtClose(en_h);
+                    }
+                    if !rm_h.is_null() {
+                        let _ = crate::ps::NtClose(rm_h);
+                    }
+                    if !tm_h.is_null() {
+                        let _ = crate::ps::NtClose(tm_h);
+                    }
+                    got_rb
+                };
+                if !tm_ok {
+                    return Err("closing orphaned active KTM transaction did not auto-rollback RM");
+                }
+            }
+
             if irp::system_buffer_bytes_in_flight() != 0 {
                 return Err("system_buffer_bytes_in_flight leaked after file I/O tests");
             }

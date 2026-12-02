@@ -148,28 +148,32 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
 /// create a restricted copy of `existing_token` (disabling requested SIDs when
 /// `sids_to_disable` is provided) and return a referenced pointer in `*new_token`.
 ///
+/// Shared implementation of [`SeFilterToken`] (`KernelMode`) and
+/// `NtFilterToken` (`PreviousMode`), eliminating policy drift and TOCTOU
+/// double-fetches via `se::capture_sid` (ARCH-2, SEC-3).
+///
+/// Returns a newly created referenced `TOKEN_TYPE` object body with parent/origin
+/// metadata propagated from `existing_token`.
+///
 /// # Safety
-/// `existing_token` is a live referenced token object; `new_token` is writable.
-#[allow(non_snake_case)]
-pub unsafe extern "C" fn SeFilterToken(
-    existing_token: *mut c_void,
+/// `existing_token` is a live referenced `TOKEN_TYPE` object; optional list
+/// pointers satisfy `mode`.
+pub(super) unsafe fn filter_token_core(
+    existing_token: *mut u8,
     flags: u32,
     sids_to_disable: *const c_void,
     privileges_to_delete: *const c_void,
     restricted_sids: *const c_void,
-    new_token: *mut *mut c_void,
-) -> NTSTATUS {
+    mode: i8,
+) -> Result<*mut u8, NTSTATUS> {
     const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
     const SANDBOX_INERT: u32 = 0x2;
     const LUA_TOKEN: u32 = 0x4;
     const WRITE_RESTRICTED: u32 = 0x8;
     const SE_GROUP_OWNER: u32 = 0x0000_0008;
 
-    if existing_token.is_null()
-        || new_token.is_null()
-        || (flags & !(DISABLE_MAX_PRIVILEGE | SANDBOX_INERT | LUA_TOKEN | WRITE_RESTRICTED)) != 0
-    {
-        return STATUS_INVALID_PARAMETER;
+    if (flags & !(DISABLE_MAX_PRIVILEGE | SANDBOX_INERT | LUA_TOKEN | WRITE_RESTRICTED)) != 0 {
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let mut new_restricted: alloc::vec::Vec<nk_se::token::SidAndAttributes> =
         alloc::vec::Vec::new();
@@ -177,37 +181,41 @@ pub unsafe extern "C" fn SeFilterToken(
         const RESTRICTED_ATTRS: u32 = nk_se::token::SE_GROUP_MANDATORY
             | nk_se::token::SE_GROUP_ENABLED_BY_DEFAULT
             | SE_GROUP_ENABLED;
-        // SAFETY: `restricted_sids` is a kernel `TOKEN_GROUPS` supplied by the caller.
-        unsafe {
-            let count = restricted_sids.cast::<u32>().read_unaligned() as usize;
-            if count > 1024 {
-                return STATUS_INVALID_PARAMETER;
-            }
-            let base = restricted_sids.cast::<u8>().add(8);
-            for i in 0..count {
-                let sid_ptr = base.add(i * 16).cast::<*const u8>().read_unaligned();
-                if sid_ptr.is_null() {
-                    return STATUS_INVALID_SID;
+        // SAFETY: fault-protected read of `TOKEN_GROUPS.GroupCount`.
+        let count =
+            unsafe { crate::svc::capture::read(restricted_sids.cast::<u32>(), mode) }? as usize;
+        if count > 1024 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        for i in 0..count {
+            let entry_ptr = restricted_sids.cast::<u8>().wrapping_add(8 + i * 16);
+            // SAFETY: fault-protected read of `SID_AND_ATTRIBUTES.Sid`.
+            let sid_raw = unsafe { crate::svc::capture::read(entry_ptr.cast::<usize>(), mode) }?;
+            let sid_ptr = core::ptr::with_exposed_provenance::<u8>(sid_raw);
+            // SAFETY: `se::capture_sid` probes, fallibly copies, and post-validates.
+            let sid = unsafe { super::capture_sid(sid_ptr, mode) }?;
+            if !new_restricted.iter().any(|r| r.sid == sid) {
+                if new_restricted.try_reserve(1).is_err() {
+                    return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
-                let sid_len = super::RtlLengthSid(sid_ptr.cast()) as usize;
-                if sid_len == 0 || sid_len > nk_se::SID_MAX_SIZE {
-                    return STATUS_INVALID_SID;
-                }
-                let sid = core::slice::from_raw_parts(sid_ptr, sid_len).to_vec();
-                if !new_restricted.iter().any(|r| r.sid == sid) {
-                    new_restricted.push(nk_se::token::SidAndAttributes {
-                        sid,
-                        attributes: RESTRICTED_ATTRS,
-                    });
-                }
+                new_restricted.push(nk_se::token::SidAndAttributes {
+                    sid,
+                    attributes: RESTRICTED_ATTRS,
+                });
             }
         }
     }
     if (flags & WRITE_RESTRICTED) != 0 && new_restricted.is_empty() {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     // SAFETY: per the contract; `existing_token` is a live `TOKEN_TYPE` object.
-    let mut copy = unsafe { snapshot(existing_token.cast()) };
+    let (mut copy, parent_id, orig) = unsafe {
+        (
+            snapshot(existing_token),
+            of(existing_token).token_id,
+            get_origin(existing_token),
+        )
+    };
     copy.token_id = allocate_luid();
     copy.modified_id = allocate_luid();
     if !new_restricted.is_empty() {
@@ -224,58 +232,90 @@ pub unsafe extern "C" fn SeFilterToken(
                 g.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
             }
         }
+        // Standard user privileges kept on a split LUA token (Shutdown=19,
+        // ChangeNotify=23, Undock=25, IncreaseWorkingSet=33, TimeZone=34).
         copy.privileges
             .retain(|p| matches!(p.luid, 19 | 23 | 25 | 33 | 34));
     }
     if !sids_to_disable.is_null() {
-        // `TOKEN_GROUPS`: `GroupCount: u32`, `_pad: u32`, `Groups: [SID_AND_ATTRIBUTES; GroupCount]`
-        // where each `SID_AND_ATTRIBUTES` is `(Sid: *const u8, Attributes: u32, _pad: u32)` (16 bytes).
-        // SAFETY: `sids_to_disable` is a kernel `TOKEN_GROUPS` supplied by the caller.
-        unsafe {
-            let count = sids_to_disable.cast::<u32>().read_unaligned() as usize;
-            let base = sids_to_disable.cast::<u8>().add(8);
-            for i in 0..count {
-                let sid_ptr = base.add(i * 16).cast::<*const u8>().read_unaligned();
-                if sid_ptr.is_null() {
-                    continue;
-                }
-                let sid_len = super::RtlLengthSid(sid_ptr.cast()) as usize;
-                if sid_len == 0 || sid_len > nk_se::SID_MAX_SIZE {
-                    continue;
-                }
-                let disable_bytes = core::slice::from_raw_parts(sid_ptr, sid_len);
-                if copy.user.sid.as_slice() == disable_bytes {
-                    copy.user.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
-                }
-                for g in &mut copy.groups {
-                    if g.sid.as_slice() == disable_bytes {
-                        g.attributes &= !SE_GROUP_ENABLED;
-                        g.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
-                    }
+        // SAFETY: fault-protected read of `TOKEN_GROUPS.GroupCount`.
+        let count =
+            unsafe { crate::svc::capture::read(sids_to_disable.cast::<u32>(), mode) }? as usize;
+        if count > 1024 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        for i in 0..count {
+            let entry_ptr = sids_to_disable.cast::<u8>().wrapping_add(8 + i * 16);
+            // SAFETY: fault-protected read of `SID_AND_ATTRIBUTES.Sid`.
+            let sid_raw = unsafe { crate::svc::capture::read(entry_ptr.cast::<usize>(), mode) }?;
+            let sid_ptr = core::ptr::with_exposed_provenance::<u8>(sid_raw);
+            if sid_ptr.is_null() {
+                continue;
+            }
+            // SAFETY: `se::capture_sid` probes, fallibly copies, and post-validates.
+            let sid_bytes = unsafe { super::capture_sid(sid_ptr, mode) }?;
+            if copy.user.sid.as_slice() == sid_bytes.as_slice() {
+                copy.user.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
+            }
+            for g in &mut copy.groups {
+                if g.sid.as_slice() == sid_bytes.as_slice() {
+                    g.attributes &= !SE_GROUP_ENABLED;
+                    g.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
                 }
             }
         }
     }
     if !privileges_to_delete.is_null() {
-        // `TOKEN_PRIVILEGES`: `PrivilegeCount: u32`, `Privileges: [LUID_AND_ATTRIBUTES; PrivilegeCount]`.
-        // SAFETY: `privileges_to_delete` is a kernel `TOKEN_PRIVILEGES` supplied by the caller.
-        unsafe {
-            let count = privileges_to_delete.cast::<u32>().read_unaligned() as usize;
-            let base = privileges_to_delete
-                .cast::<u8>()
-                .add(4)
-                .cast::<LUID_AND_ATTRIBUTES>();
-            for i in 0..count {
-                let la = base.add(i).read_unaligned();
-                let luid = u64::from(la.Luid.LowPart) | (u64::from(la.Luid.HighPart as u32) << 32);
-                copy.privileges.retain(|p| p.luid != luid);
-            }
+        // SAFETY: fault-protected read of `TOKEN_PRIVILEGES.PrivilegeCount`.
+        let count = unsafe { crate::svc::capture::read(privileges_to_delete.cast::<u32>(), mode) }?
+            as usize;
+        if count > 1024 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        for i in 0..count {
+            let entry_ptr = privileges_to_delete.cast::<u8>().wrapping_add(4 + i * 12);
+            // SAFETY: fault-protected read of `LUID` (`LowPart: u32, HighPart: i32`).
+            let luid = unsafe { crate::svc::capture::read(entry_ptr.cast::<u64>(), mode) }?;
+            copy.privileges.retain(|p| p.luid != luid);
         }
     }
     let Some(body) = create(copy) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    // SAFETY: per the contract; `create` returns one caller reference.
+    // SAFETY: `body` is a freshly allocated `TOKEN_TYPE` object.
+    unsafe { set_parent(body, parent_id, orig) };
+    Ok(body)
+}
+
+/// # Safety
+/// `existing_token` is a live referenced token object; `new_token` is writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn SeFilterToken(
+    existing_token: *mut c_void,
+    flags: u32,
+    sids_to_disable: *const c_void,
+    privileges_to_delete: *const c_void,
+    restricted_sids: *const c_void,
+    new_token: *mut *mut c_void,
+) -> NTSTATUS {
+    if existing_token.is_null() || new_token.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract; `SeFilterToken` is a kernel-mode DDI.
+    let body = match unsafe {
+        filter_token_core(
+            existing_token.cast(),
+            flags,
+            sids_to_disable,
+            privileges_to_delete,
+            restricted_sids,
+            nk_ntabi::io::KERNEL_MODE,
+        )
+    } {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract; `filter_token_core` returns one caller reference.
     unsafe { new_token.write(body.cast()) };
     STATUS_SUCCESS
 }

@@ -2526,18 +2526,8 @@ pub unsafe extern "C" fn NtQueryQuotaInformationFile(
         None
     };
     let captured_start = if !start_sid.is_null() {
-        // Capture SID header first to determine length.
-        // SAFETY: per caller contract.
-        let hdr = match unsafe { crate::svc::capture::capture_bytes(start_sid, 8, mode) } {
-            Ok(b) => b,
-            Err(st) => return st,
-        };
-        if hdr[0] != 1 || hdr[1] > 15 {
-            return STATUS_INVALID_SID;
-        }
-        let sid_len = 8 + 4 * usize::from(hdr[1]);
-        // SAFETY: per caller contract.
-        match unsafe { crate::svc::capture::capture_bytes(start_sid, sid_len, mode) } {
+        // SAFETY: `se::capture_sid` probes, copies, and post-validates against TOCTOU (SEC-3).
+        match unsafe { crate::se::capture_sid(start_sid, mode) } {
             Ok(b) => Some(b),
             Err(st) => return st,
         }

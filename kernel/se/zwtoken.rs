@@ -22,54 +22,70 @@ pub(super) fn referenced(
     ty: &'static object::ObjectType,
     desired: u32,
 ) -> Result<(ObRef, u32), NTSTATUS> {
+    let mode = crate::svc::capture::mode();
     if core::ptr::eq(ty, &raw const object::TOKEN_TYPE) {
+        // Windows 10 token pseudo-handles (`-4`/`-5`/`-6`) grant ONLY
+        // `TOKEN_QUERY | TOKEN_QUERY_SOURCE` (`0x0018`), never adjust/duplicate
+        // rights (SEC-4).
+        const PSEUDO_GRANTED: u32 = 0x0018;
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
         let raw = handle as isize;
-        match raw {
-            -4 => {
-                // SAFETY: `PsGetCurrentProcess` returns the live calling `EPROCESS`.
-                let tok = unsafe {
-                    crate::ps::process::PsReferencePrimaryToken(
-                        crate::ps::process::PsGetCurrentProcess(),
-                    )
-                };
-                if tok.is_null() {
-                    return Err(STATUS_NO_TOKEN);
+        if matches!(raw, -6..=-4) {
+            if crate::svc::capture::is_user(mode) {
+                let mapped = object::TOKEN_TYPE.resolve_access(desired & !MAXIMUM_ALLOWED);
+                if (mapped & !PSEUDO_GRANTED) != 0 {
+                    return Err(STATUS_ACCESS_DENIED);
                 }
-                // SAFETY: `PsReferencePrimaryToken` returned a new reference.
-                return Ok((unsafe { ObRef::adopt(tok.cast()) }, 0x000F_01FF));
             }
-            -5 => {
-                // SAFETY: `ke::thread::current` is the live calling thread.
-                let imp = unsafe { super::impersonate::reference(crate::ke::thread::current()) };
-                let Some(imp) = imp else {
-                    return Err(STATUS_NO_TOKEN);
-                };
-                // SAFETY: `impersonate::reference` returned a new reference.
-                return Ok((unsafe { ObRef::adopt(imp.token) }, 0x000F_01FF));
-            }
-            -6 => {
-                // SAFETY: `ke::thread::current` is the live calling thread.
-                let imp = unsafe { super::impersonate::reference(crate::ke::thread::current()) };
-                if let Some(imp) = imp {
+            match raw {
+                -4 => {
+                    // SAFETY: `PsGetCurrentProcess` returns the live calling `EPROCESS`.
+                    let tok = unsafe {
+                        crate::ps::process::PsReferencePrimaryToken(
+                            crate::ps::process::PsGetCurrentProcess(),
+                        )
+                    };
+                    if tok.is_null() {
+                        return Err(STATUS_NO_TOKEN);
+                    }
+                    // SAFETY: `PsReferencePrimaryToken` returned a new reference.
+                    return Ok((unsafe { ObRef::adopt(tok.cast()) }, PSEUDO_GRANTED));
+                }
+                -5 => {
+                    // SAFETY: `ke::thread::current` is the live calling thread.
+                    let imp =
+                        unsafe { super::impersonate::reference(crate::ke::thread::current()) };
+                    let Some(imp) = imp else {
+                        return Err(STATUS_NO_TOKEN);
+                    };
                     // SAFETY: `impersonate::reference` returned a new reference.
-                    return Ok((unsafe { ObRef::adopt(imp.token) }, 0x000F_01FF));
+                    return Ok((unsafe { ObRef::adopt(imp.token) }, PSEUDO_GRANTED));
                 }
-                // SAFETY: `PsGetCurrentProcess` returns the live calling `EPROCESS`.
-                let tok = unsafe {
-                    crate::ps::process::PsReferencePrimaryToken(
-                        crate::ps::process::PsGetCurrentProcess(),
-                    )
-                };
-                if tok.is_null() {
-                    return Err(STATUS_NO_TOKEN);
+                -6 => {
+                    // SAFETY: `ke::thread::current` is the live calling thread.
+                    let imp =
+                        unsafe { super::impersonate::reference(crate::ke::thread::current()) };
+                    if let Some(imp) = imp {
+                        // SAFETY: `impersonate::reference` returned a new reference.
+                        return Ok((unsafe { ObRef::adopt(imp.token) }, PSEUDO_GRANTED));
+                    }
+                    // SAFETY: `PsGetCurrentProcess` returns the live calling `EPROCESS`.
+                    let tok = unsafe {
+                        crate::ps::process::PsReferencePrimaryToken(
+                            crate::ps::process::PsGetCurrentProcess(),
+                        )
+                    };
+                    if tok.is_null() {
+                        return Err(STATUS_NO_TOKEN);
+                    }
+                    // SAFETY: `PsReferencePrimaryToken` returned a new reference.
+                    return Ok((unsafe { ObRef::adopt(tok.cast()) }, PSEUDO_GRANTED));
                 }
-                // SAFETY: `PsReferencePrimaryToken` returned a new reference.
-                return Ok((unsafe { ObRef::adopt(tok.cast()) }, 0x000F_01FF));
+                _ => unreachable!(),
             }
-            _ => {}
         }
     }
-    let hmode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
+    let hmode = crate::svc::capture::handle_mode(mode);
     handle::reference_for(handle as u64, Some(core::ptr::from_ref(ty)), desired, hmode)
         .map(|(body, information)| (body, information.granted))
 }
@@ -626,6 +642,18 @@ pub unsafe extern "C" fn NtSetInformationToken(
             if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_DEFAULT) == 0 {
                 return STATUS_ACCESS_DENIED;
             }
+            // Enabling or modifying UIAccess from user mode requires `SeTcbPrivilege` (SEC-1).
+            if crate::svc::capture::is_user(mode)
+                && super::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                ) == 0
+            {
+                return STATUS_PRIVILEGE_NOT_HELD;
+            }
             if token_information_length < 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -843,19 +871,8 @@ pub unsafe extern "C" fn NtFilterToken(
     restricted_sids: *mut c_void,
     new_token_handle: *mut *mut c_void,
 ) -> NTSTATUS {
-    const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
-    const SANDBOX_INERT: u32 = 0x2;
-    const LUA_TOKEN: u32 = 0x4;
-    const WRITE_RESTRICTED: u32 = 0x8;
     const TOKEN_DUPLICATE: u32 = 0x0002;
-    const SE_GROUP_ENABLED: u32 = 0x0000_0004;
-    const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
-    const SE_GROUP_OWNER: u32 = 0x0000_0008;
-    const SE_CHANGE_NOTIFY_PRIVILEGE: u64 = 23;
-
-    if (flags & !(DISABLE_MAX_PRIVILEGE | SANDBOX_INERT | LUA_TOKEN | WRITE_RESTRICTED)) != 0
-        || new_token_handle.is_null()
-    {
+    if new_token_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     let mode = crate::svc::capture::mode();
@@ -867,169 +884,21 @@ pub unsafe extern "C" fn NtFilterToken(
     if crate::svc::capture::is_user(mode) && (granted & TOKEN_DUPLICATE) == 0 {
         return STATUS_ACCESS_DENIED;
     }
-
-    // Capture optional `restricted_sids` (`TOKEN_GROUPS`). Per Windows
-    // `NtFilterToken`, `WRITE_RESTRICTED` requires restricting SIDs.
-    let mut new_restricted: alloc::vec::Vec<nk_se::token::SidAndAttributes> =
-        alloc::vec::Vec::new();
-    if !restricted_sids.is_null() {
-        // SAFETY: fault-protected read of `TOKEN_GROUPS.GroupCount`.
-        let count = match unsafe { crate::svc::capture::read(restricted_sids.cast::<u32>(), mode) }
-        {
-            Ok(c) => c as usize,
-            Err(st) => return st,
-        };
-        if count > 1024 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        const RESTRICTED_ATTRS: u32 = nk_se::token::SE_GROUP_MANDATORY
-            | nk_se::token::SE_GROUP_ENABLED_BY_DEFAULT
-            | SE_GROUP_ENABLED;
-        for i in 0..count {
-            let entry_ptr = restricted_sids.cast::<u8>().wrapping_add(8 + i * 16);
-            // SAFETY: fault-protected read of `SID_AND_ATTRIBUTES.Sid`.
-            let sid_ptr =
-                match unsafe { crate::svc::capture::read(entry_ptr.cast::<usize>(), mode) } {
-                    Ok(p) => core::ptr::with_exposed_provenance::<u8>(p),
-                    Err(st) => return st,
-                };
-            // SAFETY: fault-protected SID capture.
-            let sid = match unsafe { capture_sid_bytes(sid_ptr, mode) } {
-                Ok(s) => s,
-                Err(st) => return st,
-            };
-            if !new_restricted.iter().any(|r| r.sid == sid) {
-                new_restricted.push(nk_se::token::SidAndAttributes {
-                    sid,
-                    attributes: RESTRICTED_ATTRS,
-                });
-            }
-        }
-    }
-    if (flags & WRITE_RESTRICTED) != 0 && new_restricted.is_empty() {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive; snapshot preserves live
-    // session ID, adjusted privileges, and adjusted group states.
-    let mut copy = unsafe { token::snapshot(tok_ref.body()) };
-    copy.token_id = token::allocate_luid();
-    copy.modified_id = token::allocate_luid();
-
-    if !new_restricted.is_empty() {
-        copy.apply_restricted_sids(new_restricted, (flags & WRITE_RESTRICTED) != 0);
-    }
-
-    // `DISABLE_MAX_PRIVILEGE`: strip all privileges except `SeChangeNotifyPrivilege`.
-    if (flags & DISABLE_MAX_PRIVILEGE) != 0 {
-        copy.privileges
-            .retain(|p| p.luid == SE_CHANGE_NOTIFY_PRIVILEGE);
-    }
-
-    // `LUA_TOKEN`: downgrade Administrators / owner groups to deny-only and
-    // retain only standard non-admin privileges.
-    if (flags & LUA_TOKEN) != 0 {
-        for g in &mut copy.groups {
-            if g.sid.as_slice() == nk_se::token::ADMINISTRATORS
-                || (g.attributes & SE_GROUP_OWNER) != 0
-            {
-                g.attributes &= !(SE_GROUP_ENABLED | SE_GROUP_OWNER);
-                g.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
-            }
-        }
-        // Standard user privileges kept on a split LUA token (ChangeNotify=23,
-        // Shutdown=19, Undock=25, IncreaseWorkingSet=33, TimeZone=34).
-        copy.privileges
-            .retain(|p| matches!(p.luid, 19 | 23 | 25 | 33 | 34));
-    }
-
-    // `sids_to_disable`: mark matching groups as deny-only.
-    if !sids_to_disable.is_null() {
-        // SAFETY: fault-protected read of `TOKEN_GROUPS.GroupCount`.
-        let count = match unsafe { crate::svc::capture::read(sids_to_disable.cast::<u32>(), mode) }
-        {
-            Ok(c) => c as usize,
-            Err(st) => return st,
-        };
-        if count > 1024 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        for i in 0..count {
-            let entry_ptr = sids_to_disable.cast::<u8>().wrapping_add(8 + i * 16);
-            // SAFETY: fault-protected read of `SID_AND_ATTRIBUTES.Sid`.
-            let sid_ptr =
-                match unsafe { crate::svc::capture::read(entry_ptr.cast::<usize>(), mode) } {
-                    Ok(p) => core::ptr::with_exposed_provenance::<u8>(p),
-                    Err(st) => return st,
-                };
-            if sid_ptr.is_null() {
-                continue;
-            }
-            let mut hdr = [0u8; 8];
-            let hdr_res =
-                // SAFETY: fault-protected read of SID header (`Revision`, `SubAuthorityCount`, `IdentifierAuthority`).
-                unsafe { crate::svc::capture::copy_from_caller(&mut hdr, sid_ptr, mode) };
-            if let Err(st) = hdr_res {
-                return st;
-            }
-            let sub_count = usize::from(hdr[1]);
-            let sid_len = 8 + sub_count * 4;
-            if hdr[0] != 1 || sid_len > nk_se::SID_MAX_SIZE {
-                return STATUS_INVALID_SID;
-            }
-            let mut sid_bytes = alloc::vec![0u8; sid_len];
-            let sid_res =
-                // SAFETY: fault-protected read of full SID.
-                unsafe { crate::svc::capture::copy_from_caller(&mut sid_bytes, sid_ptr, mode) };
-            if let Err(st) = sid_res {
-                return st;
-            }
-            if copy.user.sid.as_slice() == sid_bytes.as_slice() {
-                copy.user.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
-            }
-            for g in &mut copy.groups {
-                if g.sid.as_slice() == sid_bytes.as_slice() {
-                    g.attributes &= !SE_GROUP_ENABLED;
-                    g.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
-                }
-            }
-        }
-    }
-
-    // `privileges_to_delete`: remove listed LUIDs from the new token.
-    if !privileges_to_delete.is_null() {
-        // SAFETY: fault-protected read of `TOKEN_PRIVILEGES.PrivilegeCount`.
-        let count =
-            match unsafe { crate::svc::capture::read(privileges_to_delete.cast::<u32>(), mode) } {
-                Ok(c) => c as usize,
-                Err(st) => return st,
-            };
-        if count > 1024 {
-            return STATUS_INVALID_PARAMETER;
-        }
-        for i in 0..count {
-            let entry_ptr = privileges_to_delete.cast::<u8>().wrapping_add(4 + i * 12);
-            // SAFETY: fault-protected read of `LUID` (`LowPart: u32, HighPart: i32`).
-            let luid = match unsafe { crate::svc::capture::read(entry_ptr.cast::<u64>(), mode) } {
-                Ok(v) => v,
-                Err(st) => return st,
-            };
-            copy.privileges.retain(|p| p.luid != luid);
-        }
-    }
-
-    // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive.
-    let (parent_id, orig) = unsafe {
-        (
-            token::of(tok_ref.body()).token_id,
-            token::get_origin(tok_ref.body()),
+    // Delegate to the unified `token::filter_token_core` (ARCH-2, SEC-3).
+    // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive; optional list pointers satisfy `mode`.
+    let new_body = match unsafe {
+        token::filter_token_core(
+            tok_ref.body(),
+            flags,
+            sids_to_disable,
+            privileges_to_delete,
+            restricted_sids,
+            mode,
         )
+    } {
+        Ok(b) => b,
+        Err(st) => return st,
     };
-    let Some(new_body) = token::create(copy) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    // SAFETY: `new_body` is a freshly allocated `TOKEN_TYPE` object.
-    unsafe { token::set_parent(new_body, parent_id, orig) };
     // SAFETY: `new_body` is a newly created referenced token object.
     let st = unsafe { open_created(new_body, granted, 0, new_token_handle) };
     // SAFETY: release creation reference (handle now holds one on success).
@@ -1037,43 +906,22 @@ pub unsafe extern "C" fn NtFilterToken(
     st
 }
 
-/// Capture a binary Windows SID from caller memory (`mode`-aware).
+/// Capture a binary Windows SID from caller memory via canonical `se::capture_sid`.
 ///
 /// # Safety
 /// `sid_ptr` satisfies `mode`.
 unsafe fn capture_sid_bytes(sid_ptr: *const u8, mode: i8) -> Result<alloc::vec::Vec<u8>, NTSTATUS> {
-    if sid_ptr.is_null() {
-        return Err(STATUS_INVALID_SID);
-    }
-    let mut hdr = [0u8; 8];
-    // SAFETY: fault-protected read of SID header.
-    unsafe { crate::svc::capture::copy_from_caller(&mut hdr, sid_ptr, mode) }?;
-    let sub_count = usize::from(hdr[1]);
-    let sid_len = 8 + sub_count * 4;
-    if hdr[0] != 1 || sid_len > nk_se::SID_MAX_SIZE {
-        return Err(STATUS_INVALID_SID);
-    }
-    let mut bytes = alloc::vec![0u8; sid_len];
-    // SAFETY: fault-protected read of full SID.
-    unsafe { crate::svc::capture::copy_from_caller(&mut bytes, sid_ptr, mode) }?;
-    Ok(bytes)
+    // SAFETY: per the contract.
+    unsafe { super::capture_sid(sid_ptr, mode) }
 }
 
-/// Capture an `ACL` from caller memory (`mode`-aware).
+/// Capture an `ACL` from caller memory via canonical `se::capture_acl`.
 ///
 /// # Safety
 /// `acl_ptr` satisfies `mode`.
 unsafe fn capture_acl_bytes(acl_ptr: *const u8, mode: i8) -> Result<alloc::vec::Vec<u8>, NTSTATUS> {
-    let mut hdr = [0u8; 8];
-    // SAFETY: fault-protected read of ACL header.
-    unsafe { crate::svc::capture::copy_from_caller(&mut hdr, acl_ptr, mode) }?;
-    let rev = hdr[0];
-    let sz = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
-    if (rev != 2 && rev != 4) || sz < 8 || (sz & 3) != 0 || sz > 65536 {
-        return Err(STATUS_INVALID_ACL);
-    }
-    // SAFETY: fault-protected copy.
-    unsafe { crate::svc::capture::capture_bytes(acl_ptr, sz, mode) }
+    // SAFETY: per the contract.
+    unsafe { super::capture_acl(acl_ptr, mode) }
 }
 
 /// `NtCreateToken`: create a new primary or impersonation access token
