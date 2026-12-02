@@ -46,6 +46,8 @@ const MAX_PORT_DATAGRAM_SENDERS: usize = 1024;
 /// abandoned or never-replied requests cannot grow memory or leak tokens
 /// without bound.
 const MAX_PORT_REQUEST_SENDERS: usize = 1024;
+/// Maximum outstanding resource reserves allowed per port.
+const MAX_ALPC_RESERVES: usize = 1024;
 
 /// Heap-allocated `KEVENT` owned via [`Arc`] so synchronous reply/connect
 /// waiters can never suffer a use-after-free on timeout races.
@@ -213,7 +215,7 @@ fn capture_current_sender(dest_port: PortId) -> CapturedSender {
 /// cached on [`DeliveredSender`] for `NtAlpcQueryInformationMessage(AlpcMessageHandleInformation)`.
 #[derive(Clone, Copy)]
 struct DeliveredHandle {
-    handle: u32,
+    handle: u64,
     object_type: u32,
     granted_access: u32,
 }
@@ -464,7 +466,19 @@ fn remove_delivered_sender_if_owned(caller_port: PortId, msg_id: u32) {
         .engine
         .same_server_group(caller_port, recv_port)
     {
-        remove_delivered_sender(msg_id);
+        let removed = {
+            let mut tbl = DELIVERED_SENDERS.lock();
+            if tbl
+                .entries
+                .get(&msg_id)
+                .is_some_and(|d| d.receiving_port == recv_port)
+            {
+                tbl.remove_entry(msg_id)
+            } else {
+                None
+            }
+        };
+        drop(removed);
     }
 }
 
@@ -790,7 +804,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         )
     };
 
-    let (ready_wakes, dropped_handles, dropped_pending) = {
+    let (ready_wakes, dropped_handles, dropped_pending, dropped_sections, dropped_sec_ctxs) = {
         let mut st = STATE.lock();
         st.ports.retain(|&(pid, _)| pid != id);
         if st.ports.is_empty() {
@@ -799,7 +813,15 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
             let target = st.ports.len().max(4);
             st.ports.shrink_to(target);
         }
-        st.sections.retain(|s| s.port_id != id);
+        let mut dropped_sections = Vec::new();
+        let mut i = 0;
+        while i < st.sections.len() {
+            if st.sections[i].port_id == id {
+                dropped_sections.push(st.sections.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
         if st.sections.is_empty() {
             st.sections.shrink_to_fit();
         }
@@ -807,7 +829,15 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         if st.reserves.is_empty() {
             st.reserves.shrink_to_fit();
         }
-        st.sec_ctxs.retain(|c| c.port_id != id);
+        let mut dropped_sec_ctxs = Vec::new();
+        let mut j = 0;
+        while j < st.sec_ctxs.len() {
+            if st.sec_ctxs[j].port_id == id {
+                dropped_sec_ctxs.push(st.sec_ctxs.swap_remove(j));
+            } else {
+                j += 1;
+            }
+        }
         if st.sec_ctxs.is_empty() {
             st.sec_ctxs.shrink_to_fit();
         }
@@ -841,8 +871,16 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
             .into_iter()
             .map(|w| ReadyWake::prepare(&mut st, w))
             .collect::<Vec<_>>();
-        (ready, dropped, dropped_pending)
+        (
+            ready,
+            dropped,
+            dropped_pending,
+            dropped_sections,
+            dropped_sec_ctxs,
+        )
     };
+    drop(dropped_sections);
+    drop(dropped_sec_ctxs);
     drop(dropped_pending);
     purge_port_delivered_senders(id);
     for ht in dropped_handles {
@@ -1255,7 +1293,7 @@ unsafe fn write_recv_attrs(
                     release_handle_transfer(ht);
                     if let Ok(h) = opened {
                         opened_handles.push(DeliveredHandle {
-                            handle: h as u32,
+                            handle: h,
                             object_type: ht.object_type,
                             granted_access: access,
                         });
@@ -1286,7 +1324,7 @@ unsafe fn write_recv_attrs(
     release_handle_transfers(pending_handles);
     if res.is_err() {
         for dh in opened_handles {
-            let _ = handle::close_for(u64::from(dh.handle), capture::handle_mode(mode));
+            let _ = handle::close_for(dh.handle, capture::handle_mode(mode));
         }
         if let Some(vbase) = mapped_view {
             let _ = crate::svc::zw::ZwUnmapViewOfSection((-1isize) as *mut c_void, vbase);
@@ -1735,21 +1773,28 @@ unsafe fn connect_port_common(
     let client_obj = match alloc_port_object(client_id, None) {
         Ok(o) => o,
         Err(st) => {
-            let (dropped, dropped_pending) = {
+            let (rb_wakes, dropped, dropped_pending) = {
                 let mut lock = STATE.lock();
                 if tok != 0 {
                     lock.waiters.retain(|(t, _)| *t != tok);
                 }
                 let _ = lock.engine.abandon_pending(msg_id);
                 let dp = lock.take_pending_sender(msg_id.0);
-                let (_, dropped) = lock.engine.remove_port(client_id);
-                (dropped, dp)
+                let (wakes, dropped) = lock.engine.remove_port(client_id);
+                let rb = wakes
+                    .into_iter()
+                    .map(|w| ReadyWake::prepare(&mut lock, w))
+                    .collect::<Vec<_>>();
+                (rb, dropped, dp)
             };
             drop(dropped_pending);
             for ht in dropped {
                 release_handle_transfer(ht);
             }
             remove_delivered_sender(msg_id.0);
+            for rw in rb_wakes {
+                rw.fire();
+            }
             return st;
         }
     };
@@ -1763,18 +1808,25 @@ unsafe fn connect_port_common(
         let h = match open_port_handle(client_obj.body(), PORT_ALL_ACCESS, oa_attrs, mode) {
             Ok(h) => h,
             Err(st) => {
-                let (dropped, dropped_pending) = {
+                let (rb_wakes, dropped, dropped_pending) = {
                     let mut lock = STATE.lock();
                     let _ = lock.engine.abandon_pending(msg_id);
                     let dp = lock.take_pending_sender(msg_id.0);
-                    let (_, dropped) = lock.engine.remove_port(client_id);
-                    (dropped, dp)
+                    let (wakes, dropped) = lock.engine.remove_port(client_id);
+                    let rb = wakes
+                        .into_iter()
+                        .map(|w| ReadyWake::prepare(&mut lock, w))
+                        .collect::<Vec<_>>();
+                    (rb, dropped, dp)
                 };
                 drop(dropped_pending);
                 for ht in dropped {
                     release_handle_transfer(ht);
                 }
                 remove_delivered_sender(msg_id.0);
+                for rw in rb_wakes {
+                    rw.fire();
+                }
                 return st;
             }
         };
@@ -2067,6 +2119,7 @@ pub unsafe extern "C" fn NtAlpcAcceptConnectPort(
     let CapturedSendAttrs {
         view: reply_view,
         handle: reply_handle,
+        extra_handles: reply_extra_handles,
         ..
     } = match unsafe { capture_send_attrs(conn_id, connection_message_attributes, mode) } {
         Ok(a) => a,
@@ -2075,6 +2128,7 @@ pub unsafe extern "C" fn NtAlpcAcceptConnectPort(
     if let Some(ht) = reply_handle {
         release_handle_transfer(ht);
     }
+    release_handle_transfers(reply_extra_handles);
 
     let accept_res = {
         let mut st = STATE.lock();
@@ -2108,7 +2162,19 @@ pub unsafe extern "C" fn NtAlpcAcceptConnectPort(
             Ok(o) => o,
             Err(st) => {
                 ready_wake.fire();
-                let _ = STATE.lock().engine.remove_port(srv_id);
+                let (rb_wakes, dropped) = {
+                    let mut lock = STATE.lock();
+                    let (wakes, dropped) = lock.engine.remove_port(srv_id);
+                    let rb = wakes
+                        .into_iter()
+                        .map(|w| ReadyWake::prepare(&mut lock, w))
+                        .collect::<Vec<_>>();
+                    (rb, dropped)
+                };
+                release_handle_transfers(dropped);
+                for rw in rb_wakes {
+                    rw.fire();
+                }
                 return st;
             }
         };
@@ -2844,7 +2910,7 @@ pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
                 return STATUS_NO_MORE_ENTRIES;
             };
             req.Flags = 0;
-            req.Handle = dh.handle;
+            req.Handle = dh.handle as u32;
             req.ObjectType = dh.object_type;
             req.GrantedAccess = dh.granted_access;
             // SAFETY: per the contract.
@@ -3041,6 +3107,10 @@ pub unsafe extern "C" fn NtAlpcCreateResourceReserve(
     };
     let id = {
         let mut st = STATE.lock();
+        let port_reserves = st.reserves.iter().filter(|r| r.1 == port_id).count();
+        if port_reserves >= MAX_ALPC_RESERVES || st.reserves.try_reserve(1).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         let id = st.next_reserve_id;
         st.next_reserve_id = st.next_reserve_id.wrapping_add(1).max(1);
         st.reserves.push((id, port_id, message_size));
@@ -3520,7 +3590,14 @@ pub unsafe extern "C" fn NtConnectPort(
 
     let cleanup_client_view = |mapped: Option<(PORT_VIEW, u64, u64)>| {
         if let Some((_, sec_id, cbase)) = mapped {
-            STATE.lock().sections.retain(|s| s.id != sec_id);
+            let removed = {
+                let mut st = STATE.lock();
+                st.sections
+                    .iter()
+                    .position(|s| s.id == sec_id)
+                    .map(|pos| st.sections.swap_remove(pos))
+            };
+            drop(removed);
             let _ = crate::svc::zw::ZwUnmapViewOfSection(
                 (-1isize) as *mut c_void,
                 core::ptr::with_exposed_provenance_mut(cbase as usize),
@@ -3567,19 +3644,26 @@ pub unsafe extern "C" fn NtConnectPort(
     let client_obj = match alloc_port_object(client_id, None) {
         Ok(o) => o,
         Err(st) => {
-            let (dropped, dropped_pending) = {
+            let (rb_wakes, dropped, dropped_pending) = {
                 let mut lock = STATE.lock();
                 lock.waiters.retain(|(t, _)| *t != tok);
                 let _ = lock.engine.abandon_pending(msg_id);
                 let dp = lock.take_pending_sender(msg_id.0);
-                let (_, dropped) = lock.engine.remove_port(client_id);
-                (dropped, dp)
+                let (wakes, dropped) = lock.engine.remove_port(client_id);
+                let rb = wakes
+                    .into_iter()
+                    .map(|w| ReadyWake::prepare(&mut lock, w))
+                    .collect::<Vec<_>>();
+                (rb, dropped, dp)
             };
             drop(dropped_pending);
             for ht in dropped {
                 release_handle_transfer(ht);
             }
             remove_delivered_sender(msg_id.0);
+            for rw in rb_wakes {
+                rw.fire();
+            }
             cleanup_client_view(mapped_client_view);
             return st;
         }
@@ -3985,7 +4069,19 @@ pub unsafe extern "C" fn NtAcceptConnectPort(
                 if let Some(rw) = ready_wake {
                     rw.fire();
                 }
-                let _ = STATE.lock().engine.remove_port(srv_id);
+                let (rb_wakes, dropped) = {
+                    let mut lock = STATE.lock();
+                    let (wakes, dropped) = lock.engine.remove_port(srv_id);
+                    let rb = wakes
+                        .into_iter()
+                        .map(|w| ReadyWake::prepare(&mut lock, w))
+                        .collect::<Vec<_>>();
+                    (rb, dropped)
+                };
+                release_handle_transfers(dropped);
+                for rw in rb_wakes {
+                    rw.fire();
+                }
                 return st;
             }
         };

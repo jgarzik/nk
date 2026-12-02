@@ -191,12 +191,77 @@ fn caller_pid() -> u64 {
     crate::ps::process::PsGetCurrentProcessId() as u64
 }
 
+/// Windows WNF write access right (`WNF_STATE_NAME_WRITE_DATA`) checked against
+/// the self-relative `SECURITY_DESCRIPTOR` stored in `Control\Notifications`.
+const WNF_WRITE_ACCESS: u32 = 0x0002;
+const WNF_GENERIC_MAPPING: nk_se::access::GenericMapping = nk_se::access::GenericMapping {
+    read: 0x0002_0001,
+    write: 0x0002_0002,
+    execute: 0x0002_0000,
+    all: 0x001F_0003,
+};
+
+fn caller_is_privileged(kernel: bool) -> bool {
+    if kernel {
+        return true;
+    }
+    crate::se::token::snapshot_current_effective().is_some_and(|tok| {
+        tok.has_sid(&nk_se::token::LOCAL_SYSTEM, false)
+            || tok.has_sid(&nk_se::token::ADMINISTRATORS, false)
+    })
+}
+
+/// Read the registry metadata blob (self-relative `SECURITY_DESCRIPTOR`) for a
+/// well-known/permanent WNF state under `Control\Notifications`, if listed.
+fn read_listed_sd(state_name: u64) -> Option<Vec<u8>> {
+    if !wnf::listed_in_system_hive(wnf::lifetime(state_name)) {
+        return None;
+    }
+    let digits = wnf::value_name(state_name);
+    let digits = core::str::from_utf8(&digits).ok()?;
+    cm::read(LISTED, digits).ok().map(|(_, data)| data)
+}
+
+/// Evaluate whether the current caller may modify a registry-listed
+/// (`owner_pid == 0`) system WNF state using its real `Control\Notifications`
+/// security descriptor when present, falling back to `privileged` otherwise.
+fn can_modify_listed(sd_bytes: Option<&[u8]>, privileged: bool) -> bool {
+    if privileged {
+        return true;
+    }
+    let Some(bytes) = sd_bytes else {
+        return false;
+    };
+    let Some(parts) =
+        nk_se::parse_relative(bytes).or_else(|| bytes.get(4..).and_then(nk_se::parse_relative))
+    else {
+        return false;
+    };
+    let Some(tok) = crate::se::token::snapshot_current_effective() else {
+        return false;
+    };
+    let outcome = nk_se::access::access_check(&nk_se::access::Request {
+        token: &tok,
+        impersonation_level: None,
+        descriptor: &parts,
+        desired: WNF_WRITE_ACCESS,
+        previously_granted: 0,
+        mapping: WNF_GENERIC_MAPPING,
+        kernel_mode: false,
+    });
+    outcome.status == nk_se::access::Status::Success
+}
+
 fn can_read_state(s: &DynWnfState, pid: u64, kernel: bool) -> bool {
     kernel || s.owner_pid == 0 || s.owner_pid == pid || s.data_scope != WNF_DATA_SCOPE_PROCESS
 }
 
-fn can_modify_state(s: &DynWnfState, pid: u64, kernel: bool) -> bool {
-    kernel || s.owner_pid == 0 || s.owner_pid == pid
+fn can_modify_state(s: &DynWnfState, pid: u64, privileged: bool, listed_write_ok: bool) -> bool {
+    if s.owner_pid == 0 {
+        privileged || listed_write_ok
+    } else {
+        privileged || s.owner_pid == pid
+    }
 }
 
 /// Reclaim process-scoped and temporary dynamic WNF states, user subscriptions,
@@ -346,9 +411,11 @@ pub unsafe extern "C" fn NtQueryWnfStateData(
         Ok(None) => {}
     }
     if !is_listed(name) {
-        let digits = wnf::value_name(name);
-        let digits = core::str::from_utf8(&digits).unwrap_or("?");
-        kprintln!("wnf: state {digits} asked for by ZwQueryWnfStateData: NK has no such state");
+        if crate::kd::trace_miss() {
+            let digits = wnf::value_name(name);
+            let digits = core::str::from_utf8(&digits).unwrap_or("?");
+            kprintln!("wnf: state {digits} asked for by ZwQueryWnfStateData: NK has no such state");
+        }
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     // SAFETY: optional output pointers are writable per the contract.
@@ -595,13 +662,13 @@ pub unsafe extern "C" fn NtDeleteWnfStateName(state_name: *const u64) -> NTSTATU
         Err(st) => return st,
     };
     let pid = caller_pid();
-    let is_kernel = !crate::svc::capture::is_user(mode);
+    let privileged = caller_is_privileged(!crate::svc::capture::is_user(mode));
     let wakes = {
         let mut g = WNF_TABLE.lock();
         let Some(pos) = g.states.iter().position(|s| s.name == name) else {
             return STATUS_OBJECT_NAME_NOT_FOUND;
         };
-        if !can_modify_state(&g.states[pos], pid, is_kernel) {
+        if !can_modify_state(&g.states[pos], pid, privileged, false) {
             return STATUS_ACCESS_DENIED;
         }
         g.states.swap_remove(pos);
@@ -644,7 +711,10 @@ pub unsafe extern "C" fn NtUpdateWnfStateData(
     check_stamp: u32,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    if state_name.is_null() || (length as usize) > MAX_WNF_DATA_SIZE {
+    if state_name.is_null()
+        || (length as usize) > MAX_WNF_DATA_SIZE
+        || (length > 0 && buffer.is_null())
+    {
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract.
@@ -652,7 +722,7 @@ pub unsafe extern "C" fn NtUpdateWnfStateData(
         Ok(v) => v,
         Err(st) => return st,
     };
-    let payload = if length == 0 || buffer.is_null() {
+    let payload = if length == 0 {
         Vec::new()
     } else {
         // SAFETY: per the contract.
@@ -671,13 +741,20 @@ pub unsafe extern "C" fn NtUpdateWnfStateData(
         }
     };
     let pid = caller_pid();
-    let is_kernel = !crate::svc::capture::is_user(mode);
-    let listed = is_listed(name);
+    let privileged = caller_is_privileged(!crate::svc::capture::is_user(mode));
+    let listed_sd = read_listed_sd(name);
+    let listed_write_ok = can_modify_listed(listed_sd.as_deref(), privileged);
     let wakes = {
         let mut g = WNF_TABLE.lock();
         let entry_idx = if let Some(idx) = g.states.iter().position(|s| s.name == name) {
+            if !can_modify_state(&g.states[idx], pid, privileged, listed_write_ok) {
+                return STATUS_ACCESS_DENIED;
+            }
             Some(idx)
-        } else if listed {
+        } else if listed_sd.is_some() {
+            if !listed_write_ok {
+                return STATUS_ACCESS_DENIED;
+            }
             if g.states.len() >= MAX_DYN_WNF_STATES {
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
@@ -700,9 +777,6 @@ pub unsafe extern "C" fn NtUpdateWnfStateData(
             return STATUS_OBJECT_NAME_NOT_FOUND;
         };
         let entry = &mut g.states[idx];
-        if !can_modify_state(entry, pid, is_kernel) {
-            return STATUS_ACCESS_DENIED;
-        }
         if check_stamp != 0 && entry.change_stamp != matching_change_stamp {
             return nk_ntabi::status::STATUS_UNSUCCESSFUL;
         }
@@ -755,11 +829,15 @@ pub unsafe extern "C" fn NtDeleteWnfStateData(
         Err(st) => return st,
     };
     let pid = caller_pid();
-    let is_kernel = !crate::svc::capture::is_user(mode);
+    let privileged = caller_is_privileged(!crate::svc::capture::is_user(mode));
+    // Probe the registry outside `WNF_TABLE` so `HIVE` is never acquired while
+    // holding `WNF_TABLE`.
+    let listed_sd = read_listed_sd(name);
+    let listed_write_ok = can_modify_listed(listed_sd.as_deref(), privileged);
     let wakes = {
         let mut g = WNF_TABLE.lock();
         if let Some(entry) = g.states.iter_mut().find(|s| s.name == name) {
-            if !can_modify_state(entry, pid, is_kernel) {
+            if !can_modify_state(entry, pid, privileged, listed_write_ok) {
                 return STATUS_ACCESS_DENIED;
             }
             entry.change_stamp = entry.change_stamp.wrapping_add(1);
@@ -780,7 +858,10 @@ pub unsafe extern "C" fn NtDeleteWnfStateData(
                 }
             }
             wakes
-        } else if is_listed(name) {
+        } else if listed_sd.is_some() {
+            if !listed_write_ok {
+                return STATUS_ACCESS_DENIED;
+            }
             return STATUS_SUCCESS;
         } else {
             return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -959,6 +1040,7 @@ pub unsafe extern "C" fn NtGetCompleteWnfStateSubscription(
             .find(|s| s.name == state_name)
             .map(|s| (s.change_stamp, s.type_id, s.data.clone()))
             .unwrap_or((0, [0; 16], Vec::new()));
+        let prev_stamp = g.subs[sub_idx].last_delivered_stamp;
         let needed = size_of::<WnfDeliveryDescriptor>() + data.len();
         let fits = (descriptor_size as usize) >= needed;
         if fits {
@@ -970,12 +1052,26 @@ pub unsafe extern "C" fn NtGetCompleteWnfStateSubscription(
             state_name,
             event_mask,
             change_stamp,
+            prev_stamp,
             type_id,
             data,
             fits,
         )
     };
-    let (sub_id, state_name, event_mask, change_stamp, type_id, data, fits) = delivery;
+    let (sub_id, state_name, event_mask, change_stamp, prev_stamp, type_id, data, fits) = delivery;
+    let restore_pending = || {
+        if fits {
+            let mut g = WNF_TABLE.lock();
+            if let Some(sub) = g
+                .subs
+                .iter_mut()
+                .find(|s| s.pid == pid && s.subscription_id == sub_id)
+            {
+                sub.pending_mask |= event_mask;
+                sub.last_delivered_stamp = prev_stamp;
+            }
+        }
+    };
     let desc = WnfDeliveryDescriptor {
         subscription_id: sub_id,
         state_name,
@@ -997,6 +1093,7 @@ pub unsafe extern "C" fn NtGetCompleteWnfStateSubscription(
             mode,
         )
     } {
+        restore_pending();
         return st;
     }
     if !fits {
@@ -1011,6 +1108,7 @@ pub unsafe extern "C" fn NtGetCompleteWnfStateSubscription(
         };
         // SAFETY: per the contract.
         if let Err(st) = unsafe { crate::svc::capture::copy_to_caller(data_dst, &data, mode) } {
+            restore_pending();
             return st;
         }
     }

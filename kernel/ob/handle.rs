@@ -214,6 +214,7 @@ pub unsafe fn duplicate_into_child_same_slot(
     parent: *mut u8,
     child: *mut u8,
     raw_handle: u64,
+    require_inherit: bool,
 ) -> Result<(), NTSTATUS> {
     if raw_handle == 0 || (raw_handle as i64) < 0 || (raw_handle & 3) != 0 {
         return Ok(());
@@ -234,10 +235,13 @@ pub unsafe fn duplicate_into_child_same_slot(
     }
     let found = {
         let src_guard = src.0.read();
-        src_guard.get(index).map(|h| {
+        src_guard.get(index).and_then(|h| {
+            if require_inherit && !h.attributes.inherit {
+                return None;
+            }
             // SAFETY: `src` holds a reference while locked.
             let held = unsafe { ObRef::new(h.object.0) };
-            (held, h.granted, h.attributes)
+            Some((held, h.granted, h.attributes))
         })
     };
     let Some((held, granted, attrs)) = found else {

@@ -128,45 +128,52 @@ pub unsafe extern "C" fn NtGetNextProcess(
         }
     };
     let (procs, _) = super::cid::snapshot_all();
-    let mut best: Option<(u64, usize)> = None;
-    for (idx, p) in procs.iter().enumerate() {
-        // SAFETY: `p` holds a live `EPROCESS`.
-        let pid = unsafe {
-            p.body()
-                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
-                .cast::<u64>()
-                .read()
+    let mut candidates: alloc::vec::Vec<(u64, usize)> = procs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            // SAFETY: `p` holds a live `EPROCESS`.
+            let pid = unsafe {
+                p.body()
+                    .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                    .cast::<u64>()
+                    .read()
+            };
+            (pid > after_pid).then_some((pid, idx))
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|&(pid, _)| pid);
+    for (_, idx) in candidates {
+        let next = &procs[idx];
+        let mut h_out = core::ptr::null_mut();
+        // SAFETY: `next` holds a live `EPROCESS`; enforces `SeAccessCheck` for `UserMode`.
+        let st = unsafe {
+            crate::ob::handle::ObOpenObjectByPointer(
+                next.body().cast(),
+                handle_attributes,
+                core::ptr::null_mut(),
+                desired_access,
+                &raw const object::PROCESS_TYPE,
+                mode,
+                &raw mut h_out,
+            )
         };
-        if pid > after_pid && best.is_none_or(|(bpid, _)| pid < bpid) {
-            best = Some((pid, idx));
+        if st == STATUS_ACCESS_DENIED {
+            // Skip inaccessible processes (e.g. System PID 4 for non-admin callers)
+            // instead of aborting enumeration on the first denied entry.
+            continue;
         }
+        if st != STATUS_SUCCESS {
+            return st;
+        }
+        // SAFETY: per the contract.
+        if let Err(err) = unsafe { capture::write(new_process_handle, h_out, mode) } {
+            let _ = handle::close_for(h_out as u64, hmode);
+            return err;
+        }
+        return STATUS_SUCCESS;
     }
-    let Some((_, idx)) = best else {
-        return STATUS_NO_MORE_ENTRIES;
-    };
-    let next = &procs[idx];
-    let mut h_out = core::ptr::null_mut();
-    // SAFETY: `next` holds a live `EPROCESS`; enforces `SeAccessCheck` for `UserMode`.
-    let st = unsafe {
-        crate::ob::handle::ObOpenObjectByPointer(
-            next.body().cast(),
-            handle_attributes,
-            core::ptr::null_mut(),
-            desired_access,
-            &raw const object::PROCESS_TYPE,
-            mode,
-            &raw mut h_out,
-        )
-    };
-    if st != STATUS_SUCCESS {
-        return st;
-    }
-    // SAFETY: per the contract.
-    if let Err(err) = unsafe { capture::write(new_process_handle, h_out, mode) } {
-        let _ = handle::close_for(h_out as u64, hmode);
-        return err;
-    }
-    STATUS_SUCCESS
+    STATUS_NO_MORE_ENTRIES
 }
 
 /// `NtGetNextThread`: enumerate live threads belonging to `process_handle` in
@@ -183,12 +190,18 @@ pub unsafe extern "C" fn NtGetNextThread(
     _flags: u32,
     new_thread_handle: *mut *mut c_void,
 ) -> NTSTATUS {
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
     let mode = capture::mode();
     let hmode = capture::handle_mode(mode);
+    let req_access = if capture::is_user(mode) {
+        PROCESS_QUERY_INFORMATION
+    } else {
+        0
+    };
     let (proc_ref, _) = match handle::reference_for(
         process_handle as u64,
         Some(&raw const object::PROCESS_TYPE),
-        0,
+        req_access,
         hmode,
     ) {
         Ok(found) => found,
@@ -221,6 +234,9 @@ pub unsafe extern "C" fn NtGetNextThread(
                 .cast::<[u64; 2]>()
                 .read_unaligned()
         };
+        if cid[0] != target_pid {
+            return STATUS_INVALID_PARAMETER;
+        }
         cid[1]
     };
     let (_, threads) = super::cid::snapshot_all();

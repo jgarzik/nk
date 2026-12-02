@@ -438,6 +438,9 @@ impl Engine {
         let msg_id = self.alloc_msg_id();
 
         self.ports.try_reserve(1).map_err(|_| AlpcError::NoMemory)?;
+        self.pending
+            .try_reserve(1)
+            .map_err(|_| AlpcError::NoMemory)?;
         self.ports.push(PortState {
             id: client_id,
             role: PortRole::ClientComm {
@@ -457,9 +460,6 @@ impl Engine {
             callback: None,
         });
 
-        self.pending
-            .try_reserve(1)
-            .map_err(|_| AlpcError::NoMemory)?;
         self.pending.push(PendingSlot {
             id: msg_id,
             waiter_port: client_id,
@@ -1150,6 +1150,12 @@ impl Engine {
             dropped_handles.extend(removed.extra_handles);
         }
         if let Some(s_idx) = pending_idx {
+            if self.pending[s_idx].waiter_token == 0 {
+                // Async pending request/connect: no synchronous waiter will
+                // call `take_reply`, so remove the slot now to prevent leaking.
+                self.pending.swap_remove(s_idx);
+                return Ok((Wake::NONE, dropped_handles));
+            }
             let slot = &mut self.pending[s_idx];
             slot.outcome = Some(ReplyOutcome::Canceled);
             return Ok((
@@ -1194,19 +1200,40 @@ impl Engine {
         });
 
         // Wake all waiters waiting on replies from `port_id` (or its peer).
-        for slot in &mut self.pending {
-            if slot.outcome.is_none()
-                && (slot.responder_port == port_id || slot.waiter_port == port_id)
+        // Remove async slots (`waiter_token == 0`) immediately so they cannot
+        // leak, and notify their waiter ports (including any IOCP/callback).
+        let mut async_wake_ports = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].outcome.is_none()
+                && (self.pending[i].responder_port == port_id
+                    || self.pending[i].waiter_port == port_id)
             {
-                slot.outcome = Some(ReplyOutcome::Disconnected);
-                if slot.waiter_token != 0 {
-                    wakes.push(Wake {
-                        port: None,
-                        iocp: None,
-                        callback: None,
-                        waiter_token: Some(slot.waiter_token),
-                    });
+                if self.pending[i].waiter_token == 0 {
+                    let slot = self.pending.swap_remove(i);
+                    if !async_wake_ports.contains(&slot.waiter_port) {
+                        async_wake_ports.push(slot.waiter_port);
+                    }
+                    continue;
                 }
+                self.pending[i].outcome = Some(ReplyOutcome::Disconnected);
+                wakes.push(Wake {
+                    port: None,
+                    iocp: None,
+                    callback: None,
+                    waiter_token: Some(self.pending[i].waiter_token),
+                });
+            }
+            i += 1;
+        }
+        for wp in async_wake_ports {
+            if let Some(p) = self.port(wp) {
+                wakes.push(Wake {
+                    port: Some(wp),
+                    iocp: p.iocp,
+                    callback: p.callback,
+                    waiter_token: None,
+                });
             }
         }
 
@@ -1296,17 +1323,37 @@ impl Engine {
                         _ => {}
                     }
                 }
-                for slot in &mut self.pending {
-                    if slot.outcome.is_none() && child_peers.contains(&slot.waiter_port) {
-                        slot.outcome = Some(ReplyOutcome::Disconnected);
-                        if slot.waiter_token != 0 {
-                            wakes.push(Wake {
-                                port: None,
-                                iocp: None,
-                                callback: None,
-                                waiter_token: Some(slot.waiter_token),
-                            });
+                let mut async_child_wakes = Vec::new();
+                let mut i = 0;
+                while i < self.pending.len() {
+                    if self.pending[i].outcome.is_none()
+                        && child_peers.contains(&self.pending[i].waiter_port)
+                    {
+                        if self.pending[i].waiter_token == 0 {
+                            let slot = self.pending.swap_remove(i);
+                            if !async_child_wakes.contains(&slot.waiter_port) {
+                                async_child_wakes.push(slot.waiter_port);
+                            }
+                            continue;
                         }
+                        self.pending[i].outcome = Some(ReplyOutcome::Disconnected);
+                        wakes.push(Wake {
+                            port: None,
+                            iocp: None,
+                            callback: None,
+                            waiter_token: Some(self.pending[i].waiter_token),
+                        });
+                    }
+                    i += 1;
+                }
+                for wp in async_child_wakes {
+                    if let Some(p) = self.port(wp) {
+                        wakes.push(Wake {
+                            port: Some(wp),
+                            iocp: p.iocp,
+                            callback: p.callback,
+                            waiter_token: None,
+                        });
                     }
                 }
             }
@@ -2127,5 +2174,71 @@ mod tests {
         let (cw, drained) = eng.cancel_message(client, mid).unwrap();
         assert_eq!(cw.waiter_token, Some(0x99));
         assert_eq!(drained, vec![h1, h2]);
+    }
+
+    #[test]
+    fn async_pending_slots_reclaimed_on_cancel_and_disconnect() {
+        let mut eng = Engine::new();
+        let conn = eng.create_connection_port(0, 1024).unwrap();
+        let (client, cmid, _) = eng
+            .begin_connect(conn, 1, 2, vec![], None, 1, 0, 1024)
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap();
+        let (srv, _) = eng
+            .accept_connect(conn, cmid, true, 0, vec![], None, 0, 1024)
+            .unwrap();
+        let srv = srv.unwrap();
+        let _ = eng.take_reply(cmid);
+        eng.associate_iocp(client, Some((0x1111, 0x2222))).unwrap();
+
+        // Async request canceled before reply: pending slot must be reclaimed.
+        let (m1, _) = eng
+            .send_message(
+                client,
+                LPC_REQUEST,
+                0,
+                1,
+                2,
+                0,
+                b"c".to_vec(),
+                None,
+                None,
+                true,
+                0,
+            )
+            .unwrap();
+        assert_eq!(eng.pending.len(), 1);
+        let (w_cancel, _) = eng.cancel_message(client, m1).unwrap();
+        assert_eq!(w_cancel, Wake::NONE);
+        assert!(eng.pending.is_empty());
+
+        // Async request active when server connection disconnects: pending slot
+        // must be reclaimed and the client's IOCP must be woken.
+        let (_m2, _) = eng
+            .send_message(
+                client,
+                LPC_REQUEST,
+                0,
+                1,
+                2,
+                0,
+                b"d".to_vec(),
+                None,
+                None,
+                true,
+                0,
+            )
+            .unwrap();
+        assert_eq!(eng.pending.len(), 1);
+        let wakes = eng.disconnect(conn);
+        assert!(eng.pending.is_empty());
+        assert!(
+            wakes
+                .iter()
+                .any(|w| w.port == Some(client) && w.iocp == Some((0x1111, 0x2222)))
+        );
+        let _ = eng.remove_port(srv);
+        let _ = eng.remove_port(client);
+        let _ = eng.remove_port(conn);
     }
 }

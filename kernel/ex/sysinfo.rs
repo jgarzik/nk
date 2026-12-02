@@ -239,9 +239,12 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig: *mut u8, length: u32) -> (N
 
             if !e.name.is_empty() {
                 let name_off = offset + proc_hdr + thread_bytes;
-                let dst_local = buffer.add(name_off).cast::<u16>();
-                dst_local.copy_from_nonoverlapping(e.name.as_ptr(), e.name.len());
-                dst_local.add(e.name.len()).write_unaligned(0);
+                let dst_bytes = buffer.add(name_off);
+                dst_bytes.copy_from_nonoverlapping(e.name.as_ptr().cast::<u8>(), e.name.len() * 2);
+                dst_bytes
+                    .add(e.name.len() * 2)
+                    .cast::<u16>()
+                    .write_unaligned(0);
                 let byte_len = (e.name.len() * 2).min(usize::from(u16::MAX)) as u16;
                 let max_len = ((e.name.len() + 1) * 2).min(usize::from(u16::MAX)) as u16;
                 (&raw mut (*p_out).ImageName).write_unaligned(UNICODE_STRING {

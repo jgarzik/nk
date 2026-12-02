@@ -435,6 +435,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     let mut token_handle: Option<u64> = None;
     let mut job_handles: Vec<u64> = Vec::new();
     let mut explicit_handles: Vec<u64> = Vec::new();
+    let mut has_handle_list = false;
     let mut out_client_id: Option<(usize, usize, *mut usize)> = None;
     let mut out_teb_addr: Option<(usize, usize, *mut usize)> = None;
     let mut out_image_info: Option<(usize, usize, *mut usize)> = None;
@@ -501,6 +502,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
                     }
                 }
                 PS_ATTR_HANDLE_LIST => {
+                    has_handle_list = true;
                     let n_handles = attr.size / size_of::<usize>();
                     if n_handles > 0 && n_handles <= 256 && attr.value != 0 {
                         for j in 0..n_handles {
@@ -689,13 +691,17 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         unsafe { process::PsGetProcessSessionId(parent_ptr.cast()) }
     };
     let inherit_handles = (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES) != 0;
+    // When `PS_ATTR_HANDLE_LIST` is supplied, suppress bulk handle inheritance
+    // and inherit only the explicitly listed inheritable handles (plus the
+    // caller's own `ConsoleHandle` when `parent == current`).
+    let bulk_inherit = inherit_handles && !has_handle_list;
     // SAFETY: `parent_ptr` is live.
     let (proc_ref, params_va) = match unsafe {
         user::create_process_with_params(
             &image_path,
             captured_params.as_ref(),
             parent_ptr,
-            inherit_handles,
+            bulk_inherit,
             initial_session_id,
         )
     } {
@@ -722,21 +728,45 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             // SAFETY: `proc_ref` and `dup_ref` are live before any thread runs.
             unsafe { process::replace_primary_token(proc_ref.body(), dup_ref) };
         }
-        // Duplicate `ConsoleHandle`, standard I/O handles, and any explicit
-        // `PS_ATTRIBUTE_HANDLE_LIST` handles from parent into child at their
-        // exact parent slot indices (Windows `PspSetupUserProcessAddressSpace`
-        // duplicates `ConsoleHandle` even when not marked `OBJ_INHERIT`).
+        // Duplicate `ConsoleHandle` (only when spawning from the current process,
+        // matching Windows `PspSetupUserProcessAddressSpace` which shares the
+        // console handle even without `OBJ_INHERIT`), inheritable standard I/O
+        // handles (when not constrained by `PS_ATTR_HANDLE_LIST`), and any
+        // inheritable `PS_ATTR_HANDLE_LIST` handles when `INHERIT_HANDLES` is set.
+        let same_parent = core::ptr::eq(parent_ptr, process::PsGetCurrentProcess().cast::<u8>());
         if let Some(ref cp) = captured_params {
-            for h in [cp.console_handle, cp.std_input, cp.std_output, cp.std_error] {
+            if same_parent {
                 // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
                 unsafe {
-                    handle::duplicate_into_child_same_slot(parent_ptr, proc_ref.body(), h as u64)
+                    handle::duplicate_into_child_same_slot(
+                        parent_ptr,
+                        proc_ref.body(),
+                        cp.console_handle as u64,
+                        false,
+                    )
                 }?;
             }
+            if inherit_handles && !has_handle_list {
+                for h in [cp.std_input, cp.std_output, cp.std_error] {
+                    // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
+                    unsafe {
+                        handle::duplicate_into_child_same_slot(
+                            parent_ptr,
+                            proc_ref.body(),
+                            h as u64,
+                            true,
+                        )
+                    }?;
+                }
+            }
         }
-        for &h in &explicit_handles {
-            // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
-            unsafe { handle::duplicate_into_child_same_slot(parent_ptr, proc_ref.body(), h) }?;
+        if inherit_handles {
+            for &h in &explicit_handles {
+                // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
+                unsafe {
+                    handle::duplicate_into_child_same_slot(parent_ptr, proc_ref.body(), h, true)
+                }?;
+            }
         }
 
         // Bind process to its session record.

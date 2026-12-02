@@ -409,7 +409,16 @@ pub unsafe extern "C" fn ExGetSystemFirmwareTable(
     return_length: *mut u32,
 ) -> NTSTATUS {
     use nk_ntabi::sysinfo::SYSTEM_FIRMWARE_TABLE_INFORMATION_HEADER as HEADER;
-    let total = HEADER.saturating_add(buffer_length as usize);
+    const MAX_FIRMWARE_TABLE_BYTES: usize = 64 * 1024 * 1024;
+    let Some(total) = HEADER.checked_add(buffer_length as usize) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Ok(total_u32) = u32::try_from(total) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if total > MAX_FIRMWARE_TABLE_BYTES {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     let mut scratch = alloc::vec::Vec::new();
     if scratch.try_reserve_exact(total).is_err() {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -422,7 +431,7 @@ pub unsafe extern "C" fn ExGetSystemFirmwareTable(
     scratch[12..16].copy_from_slice(&buffer_length.to_le_bytes());
 
     // SAFETY: `scratch` is a valid mutable buffer of `total` bytes.
-    let (status, out_total) = unsafe { query_table(scratch.as_mut_ptr(), total as u32) };
+    let (status, out_total) = unsafe { query_table(scratch.as_mut_ptr(), total_u32) };
     let payload_len = out_total
         .unwrap_or(HEADER as u32)
         .saturating_sub(HEADER as u32);

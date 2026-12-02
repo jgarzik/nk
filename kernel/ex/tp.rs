@@ -7,6 +7,7 @@
 
 #![allow(non_snake_case)]
 
+use crate::ex::pushlock::PushLock;
 use crate::io::completion::{self, FileIoCompletionInformation, IO_COMPLETION_MODIFY_STATE};
 use crate::ke::object::{self as ke_obj, ObjectLock, WAIT_WCP};
 use crate::ke::spinlock::{Rank, SpinLock};
@@ -71,6 +72,11 @@ pub struct WaitCompletionPacket {
     wait_block: KWAIT_BLOCK,
     wake_link: AtomicPtr<u8>,
     wait_gen: AtomicU64,
+    /// Passive-level serializer for `NtAssociateWaitCompletionPacket` and
+    /// `NtCancelWaitCompletionPacket` so concurrent associate/cancel calls
+    /// never race on `wait_block` and never suffer a lost cancel (never
+    /// acquired by `fire_wcp` at `DISPATCH_LEVEL`).
+    op_lock: PushLock<()>,
     state: SpinLock<WcpPayload>,
 }
 
@@ -194,6 +200,7 @@ pub unsafe extern "C" fn NtCreateWaitCompletionPacket(
         (&raw mut (*wcp).wait_block.BlockState).write(WAIT_BLOCK_INACTIVE);
         (&raw mut (*wcp).wake_link).write(AtomicPtr::new(core::ptr::null_mut()));
         (&raw mut (*wcp).wait_gen).write(AtomicU64::new(0));
+        (&raw mut (*wcp).op_lock).write(PushLock::new(()));
         (&raw mut (*wcp).state).write(SpinLock::new(
             Rank::WaitCompletion,
             WcpPayload {
@@ -285,58 +292,72 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
     let target_hdr = target_ref.body().cast::<DISPATCHER_HEADER>();
     let iocp_body = iocp_ref.body();
 
-    // Populate WCP payload BEFORE linking under `ObjectLock` so if `satisfy` fires
-    // immediately on another CPU, `fire_wcp` sees a complete payload.
-    let assoc_gen = {
-        // SAFETY: `wcp_ref` holds a live `WaitCompletionPacket`.
-        let mut guard = unsafe { (*wcp).state.lock() };
-        if guard.associated {
-            return STATUS_INVALID_PARAMETER;
-        }
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.associated = true;
-        guard.iocp = Some(iocp_ref);
-        guard.target = Some(target_ref);
-        guard.key = key_context.addr();
-        guard.apc_context = apc_context.addr();
-        guard.io_status = io_status;
-        guard.io_info = io_status_information;
-        guard.generation
-    };
+    // Serialize associate/cancel on `op_lock` (released before dropping any
+    // `ObRef` or posting to IOCP) so `wait_block` is never mutated concurrently
+    // and cancels never race past an in-flight link.
+    let (signaled_now, iocp_owned, dropped_target) = {
+        // SAFETY: `wcp_ref` holds a live `WaitCompletionPacket` at `PASSIVE_LEVEL`.
+        let _op = unsafe { (*wcp).op_lock.lock() };
 
-    // Check target signal state / link wait block under `ObjectLock` (no ranked lock held!).
-    // SAFETY: `target_hdr` and `wcp` are live objects (`target` is held inside `wcp.state`).
-    let signaled_now = unsafe {
-        let _lock = ObjectLock::take(target_hdr);
-        if ke_obj::signal(target_hdr).load(Ordering::Relaxed) > 0 {
-            ke_obj::take(target_hdr, core::ptr::null_mut());
-            true
+        // Populate WCP payload BEFORE linking under `ObjectLock` so if `satisfy` fires
+        // immediately on another CPU, `fire_wcp` sees a complete payload.
+        let assoc_gen = {
+            // SAFETY: `wcp_ref` holds a live `WaitCompletionPacket`.
+            let mut guard = unsafe { (*wcp).state.lock() };
+            if guard.associated {
+                return STATUS_INVALID_PARAMETER;
+            }
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.associated = true;
+            guard.iocp = Some(iocp_ref);
+            guard.target = Some(target_ref);
+            guard.key = key_context.addr();
+            guard.apc_context = apc_context.addr();
+            guard.io_status = io_status;
+            guard.io_info = io_status_information;
+            guard.generation
+        };
+
+        // Check target signal state / link wait block under `ObjectLock` (no spinlock held!).
+        // SAFETY: `target_hdr` and `wcp` are live objects (`target` is held inside `wcp.state`).
+        let signaled_now = unsafe {
+            let _lock = ObjectLock::take(target_hdr);
+            if ke_obj::signal(target_hdr).load(Ordering::Relaxed) > 0 {
+                ke_obj::take(target_hdr, core::ptr::null_mut());
+                true
+            } else {
+                let block = &raw mut (*wcp).wait_block;
+                (&raw mut (*block).WaitType).write(WAIT_WCP);
+                (&raw mut (*block).WaitKey).write(0);
+                (&raw mut (*block).Thread).write(wcp_ref.body().cast());
+                (&raw mut (*block).Object).write(target_hdr.cast());
+                (*wcp).wait_gen.store(assoc_gen, Ordering::Release);
+                // Self-reference keeps `wcp` alive while linked on `target_hdr`.
+                object::reference(wcp_ref.body());
+                ke_obj::link(target_hdr, block);
+                false
+            }
+        };
+
+        if signaled_now {
+            // Clear `associated` and retrieve `iocp_ref`/`target_ref` to drop
+            // OUTSIDE both `wcp.state` and `wcp.op_lock`.
+            // SAFETY: `wcp` is live.
+            let (iocp_owned, dropped_target) = unsafe {
+                let mut guard = (*wcp).state.lock();
+                guard.associated = false;
+                let target = guard.target.take();
+                let iocp = guard.iocp.take();
+                (iocp, target)
+            };
+            (true, iocp_owned, dropped_target)
         } else {
-            let block = &raw mut (*wcp).wait_block;
-            (&raw mut (*block).WaitType).write(WAIT_WCP);
-            (&raw mut (*block).WaitKey).write(0);
-            (&raw mut (*block).Thread).write(wcp_ref.body().cast());
-            (&raw mut (*block).Object).write(target_hdr.cast());
-            (*wcp).wait_gen.store(assoc_gen, Ordering::Release);
-            // Self-reference keeps `wcp` alive while linked on `target_hdr`.
-            object::reference(wcp_ref.body());
-            ke_obj::link(target_hdr, block);
-            false
+            (false, None, None)
         }
     };
+    drop(dropped_target);
 
     if signaled_now {
-        // Clear `associated` and retrieve `iocp_ref`/`target_ref` to drop
-        // OUTSIDE `wcp.state` (`Rank::WaitCompletion = 40`).
-        // SAFETY: `wcp` is live.
-        let (iocp_owned, _dropped_target) = unsafe {
-            let mut guard = (*wcp).state.lock();
-            guard.associated = false;
-            let target = guard.target.take();
-            let iocp = guard.iocp.take();
-            (iocp, target)
-        };
-        drop(_dropped_target);
         if let Some(iocp_owned) = iocp_owned {
             // SAFETY: `iocp_owned` is live.
             let post_st = unsafe {
@@ -387,50 +408,47 @@ pub extern "C" fn NtCancelWaitCompletionPacket(
         Err(st) => return st,
     };
     let wcp = wcp_ref.body().cast::<WaitCompletionPacket>();
-    // Peek target and generation without clearing `associated` yet so we can
-    // take `ObjectLock` outside `state` and verify the wait block still belongs
-    // to the exact same association under `ObjectLock`.
-    let (target_body, snap_gen): (Option<*mut u8>, u64) = {
-        // SAFETY: `wcp` is live.
-        let guard = unsafe { (*wcp).state.lock() };
-        if !guard.associated {
-            return STATUS_CANCELLED_WCP;
-        }
-        let target = guard.target.as_ref().map(|t| {
-            // SAFETY: `t` is live while `guard` holds it; take a local ref.
-            unsafe { object::reference(t.body()) };
-            t.body()
-        });
-        (target, guard.generation)
-    };
-    let Some(target_ptr) = target_body else {
-        return STATUS_PENDING;
-    };
-    // SAFETY: reference taken above.
-    let target_ref = unsafe { ObRef::adopt(target_ptr) };
-    let target_hdr = target_ref.body().cast::<DISPATCHER_HEADER>();
-    // Try unlinking under `ObjectLock`, verifying both target pointer and
-    // association generation so a concurrent `fire_wcp` + re-associate onto a
-    // different target can never unlink without holding the new target's lock.
-    // SAFETY: `target_hdr` and `wcp` are live.
-    let unlinked = unsafe {
-        let _lock = ObjectLock::take(target_hdr);
-        let block = &raw mut (*wcp).wait_block;
-        if (&raw const (*block).BlockState).read() == WAIT_BLOCK_ACTIVE
-            && (&raw const (*block).Object).read() == target_hdr.cast()
-            && (*wcp).wait_gen.load(Ordering::Acquire) == snap_gen
-        {
-            ke_obj::unlink(block);
-            true
-        } else {
-            false
-        }
-    };
-    if unlinked {
-        // SAFETY: `wcp` is live; clear association and drop `ObRef`s outside
-        // `wcp.state` before releasing the self-reference from the wait link.
-        unsafe {
-            let (dropped_iocp, dropped_target) = {
+    // Hold `op_lock` across peek + unlink + state clear so no concurrent
+    // associate can write `wait_block`, and drop all `ObRef`s AFTER `op_lock`.
+    let (res, target_ref, dropped_iocp, dropped_target) = {
+        // SAFETY: `wcp` is live at `PASSIVE_LEVEL`.
+        let _op = unsafe { (*wcp).op_lock.lock() };
+        let (target_body, snap_gen): (Option<*mut u8>, u64) = {
+            // SAFETY: `wcp` is live.
+            let guard = unsafe { (*wcp).state.lock() };
+            if !guard.associated {
+                return STATUS_CANCELLED_WCP;
+            }
+            let target = guard.target.as_ref().map(|t| {
+                // SAFETY: `t` is live while `guard` holds it; take a local ref.
+                unsafe { object::reference(t.body()) };
+                t.body()
+            });
+            (target, guard.generation)
+        };
+        let Some(target_ptr) = target_body else {
+            return STATUS_PENDING;
+        };
+        // SAFETY: reference taken above.
+        let target_ref = unsafe { ObRef::adopt(target_ptr) };
+        let target_hdr = target_ref.body().cast::<DISPATCHER_HEADER>();
+        // SAFETY: `target_hdr` and `wcp` are live; `op_lock` prevents concurrent associate.
+        let unlinked = unsafe {
+            let _lock = ObjectLock::take(target_hdr);
+            let block = &raw mut (*wcp).wait_block;
+            if (&raw const (*block).BlockState).read() == WAIT_BLOCK_ACTIVE
+                && (&raw const (*block).Object).read() == target_hdr.cast()
+                && (*wcp).wait_gen.load(Ordering::Acquire) == snap_gen
+            {
+                ke_obj::unlink(block);
+                true
+            } else {
+                false
+            }
+        };
+        let (dropped_iocp, dropped_target) = if unlinked {
+            // SAFETY: `wcp` is live.
+            unsafe {
                 let mut guard = (*wcp).state.lock();
                 if guard.generation == snap_gen {
                     guard.associated = false;
@@ -438,11 +456,18 @@ pub extern "C" fn NtCancelWaitCompletionPacket(
                 } else {
                     (None, None)
                 }
-            };
-            drop(dropped_iocp);
-            drop(dropped_target);
-            object::dereference(wcp_ref.body());
-        }
+            }
+        } else {
+            (None, None)
+        };
+        (unlinked, Some(target_ref), dropped_iocp, dropped_target)
+    };
+    drop(dropped_iocp);
+    drop(dropped_target);
+    drop(target_ref);
+    if res {
+        // SAFETY: balances the self-reference taken when `wait_block` was linked.
+        unsafe { object::dereference(wcp_ref.body()) };
         STATUS_SUCCESS
     } else {
         STATUS_PENDING
@@ -1067,9 +1092,15 @@ pub unsafe extern "C" fn wf_deleted(body: *mut c_void) {
     }
 }
 
+/// Maximum worker threads a single `WorkerFactory` may spawn.
+const MAX_WORKER_FACTORY_THREADS: u32 = 128;
+
 /// Ensure at least `target` worker threads have been spawned for `wf`.
 fn ensure_workers(wf: &WorkerFactory, target: u32) {
-    let limit = wf.max_threads.load(Ordering::Acquire).max(1);
+    let limit = wf
+        .max_threads
+        .load(Ordering::Acquire)
+        .clamp(1, MAX_WORKER_FACTORY_THREADS);
     let desired = target.min(limit);
     while wf.total_workers.load(Ordering::Acquire) < desired {
         if wf.shutdown.load(Ordering::Acquire) {
@@ -1114,21 +1145,28 @@ unsafe extern "C" fn wf_deferred_create(param: *mut c_void) {
     let wf_ref = unsafe { ObRef::adopt(param.cast::<u8>()) };
     // SAFETY: `wf_ref` keeps the `WorkerFactory` alive.
     let wf = unsafe { &*wf_ref.body().cast::<WorkerFactory>() };
+    let spawn_if_needed = || {
+        if wf.shutdown.load(Ordering::Acquire) || wf.paused.load(Ordering::Acquire) {
+            return;
+        }
+        if wf.waiting_workers.load(Ordering::Acquire) > 0
+            || wf.starting_workers.load(Ordering::Acquire) > 0
+        {
+            return;
+        }
+        // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
+        if unsafe { completion::depth(wf.iocp.body()) } == 0 {
+            return;
+        }
+        let cur = wf.total_workers.load(Ordering::Acquire);
+        ensure_workers(wf, cur.saturating_add(1));
+    };
+    spawn_if_needed();
+    // Release `create_queued` AFTER `ensure_workers` finishes (closing the
+    // `create_work` reuse / double-spawn race), then re-check once so no
+    // packet posted concurrently is missed.
     wf.create_queued.store(false, Ordering::Release);
-    if wf.shutdown.load(Ordering::Acquire) || wf.paused.load(Ordering::Acquire) {
-        return;
-    }
-    if wf.waiting_workers.load(Ordering::Acquire) > 0
-        || wf.starting_workers.load(Ordering::Acquire) > 0
-    {
-        return;
-    }
-    // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
-    if unsafe { completion::depth(wf.iocp.body()) } == 0 {
-        return;
-    }
-    let cur = wf.total_workers.load(Ordering::Acquire);
-    ensure_workers(wf, cur.saturating_add(1));
+    spawn_if_needed();
 }
 
 /// Called by [`completion::post`] when a packet is posted to an `IoCompletion`
@@ -1233,7 +1271,7 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
             max_threads: AtomicU32::new(if max_thread_count == 0 {
                 64
             } else {
-                max_thread_count
+                max_thread_count.min(MAX_WORKER_FACTORY_THREADS)
             }),
             total_workers: AtomicU32::new(0),
             ready_workers: AtomicU32::new(0),
@@ -1250,10 +1288,6 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
         });
         let wf = &*body.cast::<WorkerFactory>();
         crate::ke::wait::KeInitializeEvent(wf.wake.get(), 1 /* SynchronizationEvent */, 0);
-        completion::bind_worker_factory(wf.iocp.body(), body);
-        if completion::depth(wf.iocp.body()) > 0 {
-            ensure_workers(wf, 1);
-        }
     }
     // SAFETY: `body` starts with 1 reference.
     let held = unsafe { ObRef::adopt(body) };
@@ -1278,6 +1312,16 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
     if let Err(st) = unsafe { capture::write(wf_handle, h as *mut c_void, mode) } {
         let _ = handle::close_for(h, hmode);
         return st;
+    }
+    // Bind to IOCP and spawn an initial worker only after handle write-back succeeds
+    // so a faulting `wf_handle` never leaves a bound factory or orphan threads.
+    // SAFETY: `held` keeps `body` alive.
+    unsafe {
+        let wf = &*held.body().cast::<WorkerFactory>();
+        completion::bind_worker_factory(wf.iocp.body(), held.body());
+        if completion::depth(wf.iocp.body()) > 0 {
+            ensure_workers(wf, 1);
+        }
     }
     STATUS_SUCCESS
 }
@@ -1425,7 +1469,10 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
     // SAFETY: `held` is a live `WorkerFactory`.
     let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
     match class {
-        WF_TIMEOUT | WF_IDLE_TIMEOUT if length >= 8 => {
+        WF_TIMEOUT | WF_IDLE_TIMEOUT => {
+            if length < 8 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
             // SAFETY: per the contract.
             let v = match unsafe { capture::read(information.cast::<i64>(), mode) } {
                 Ok(v) => v,
@@ -1434,26 +1481,37 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
             wf.timeout.store(v, Ordering::Release);
             STATUS_SUCCESS
         }
-        WF_THREAD_MINIMUM if length >= 4 => {
+        WF_THREAD_MINIMUM => {
+            if length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
             // SAFETY: per the contract.
             let v = match unsafe { capture::read(information.cast::<u32>(), mode) } {
                 Ok(v) => v,
                 Err(st) => return st,
             };
-            wf.min_threads.store(v, Ordering::Release);
+            wf.min_threads
+                .store(v.min(MAX_WORKER_FACTORY_THREADS), Ordering::Release);
             ensure_workers(wf, v);
             STATUS_SUCCESS
         }
-        WF_THREAD_MAXIMUM if length >= 4 => {
+        WF_THREAD_MAXIMUM => {
+            if length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
             // SAFETY: per the contract.
             let v = match unsafe { capture::read(information.cast::<u32>(), mode) } {
                 Ok(v) => v,
                 Err(st) => return st,
             };
-            wf.max_threads.store(v, Ordering::Release);
+            wf.max_threads
+                .store(v.clamp(1, MAX_WORKER_FACTORY_THREADS), Ordering::Release);
             STATUS_SUCCESS
         }
-        WF_PAUSED if length >= 1 => {
+        WF_PAUSED => {
+            if length < 1 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
             // SAFETY: per the contract.
             let v = match unsafe { capture::read(information.cast::<u8>(), mode) } {
                 Ok(v) => v,
@@ -1462,7 +1520,10 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
             wf.paused.store(v != 0, Ordering::Release);
             STATUS_SUCCESS
         }
-        WF_BINDING_COUNT if length >= 4 => {
+        WF_BINDING_COUNT => {
+            if length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
             // SAFETY: per the contract.
             let v = match unsafe { capture::read(information.cast::<u32>(), mode) } {
                 Ok(v) => v,
@@ -1474,7 +1535,10 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
             }
             STATUS_SUCCESS
         }
-        WF_ADJUST_THREAD_GOAL if length >= 4 => {
+        WF_ADJUST_THREAD_GOAL => {
+            if length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
             // SAFETY: per the contract.
             let v = match unsafe { capture::read(information.cast::<u32>(), mode) } {
                 Ok(v) => v,
@@ -1485,7 +1549,11 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
             }
             STATUS_SUCCESS
         }
-        _ => STATUS_SUCCESS,
+        // Known Windows 10 classes that are informational/soft hints (`RetryTimeout = 1`,
+        // `ThreadSoftMaximum = 9`, `ThreadCpuSets = 10`, `LongRunning = 11`,
+        // `SendFirstMessage = 12`, `Node = 13`, `AllowShutdown = 14`).
+        1 | 9..=14 => STATUS_SUCCESS,
+        _ => STATUS_INVALID_INFO_CLASS,
     }
 }
 

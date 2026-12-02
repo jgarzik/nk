@@ -479,16 +479,28 @@ pub unsafe extern "C" fn NtNotifyChangeSession(
     payload_size: u32,
 ) -> NTSTATUS {
     const IO_SESSION_EVENT_CONNECTED: u32 = 3;
+    const SESSION_MODIFY_ACCESS: u32 = 0x0002;
 
     let mode = crate::svc::capture::mode();
+    if crate::svc::capture::is_user(mode)
+        && crate::se::access::SeSinglePrivilegeCheck(
+            nk_ntabi::se::LUID {
+                LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            mode,
+        ) == 0
+    {
+        return STATUS_PRIVILEGE_NOT_HELD;
+    }
     if !change_time_stamp.is_null() {
         // SAFETY: fault-protected read of caller's timestamp.
         if let Err(st) = unsafe { crate::svc::capture::read(change_time_stamp, mode) } {
             return st;
         }
     }
-    if payload_size > 0 && !payload.is_null() {
-        if payload_size > 65536 {
+    if payload_size > 0 {
+        if payload.is_null() || payload_size > 65536 {
             return STATUS_INVALID_PARAMETER;
         }
         if crate::svc::capture::is_user(mode)
@@ -498,10 +510,15 @@ pub unsafe extern "C" fn NtNotifyChangeSession(
             return st;
         }
     }
+    let req_access = if crate::svc::capture::is_user(mode) {
+        SESSION_MODIFY_ACCESS
+    } else {
+        0
+    };
     let (held, _) = match crate::ob::handle::reference_for(
         session_handle as u64,
         Some(&raw const crate::ob::object::SESSION_TYPE),
-        0,
+        req_access,
         crate::svc::capture::handle_mode(mode),
     ) {
         Ok(ok) => ok,
