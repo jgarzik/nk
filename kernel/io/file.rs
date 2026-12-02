@@ -634,6 +634,9 @@ pub struct NkFileExt {
     pub txn_parameters: core::sync::atomic::AtomicUsize,
     /// Per-file-object filter contexts (`FsRtl{Insert,Lookup,Remove}PerFileObjectContext`).
     pub contexts: ke::SpinLock<Vec<usize>>,
+    /// Per-file-object SFIO stream identifiers (`Io{Allocate,Get,Free}SfioStreamIdentifier`),
+    /// storing `(signature_addr, pool_block_addr)` pairs freed in [`deleted`].
+    pub sfio: ke::SpinLock<Vec<(usize, usize)>>,
     /// Target oplock key extracted from `IRP_MJ_CREATE` ECPs; synchronized by
     /// `fsrtl::oplock::OPLOCK_LOCK` and torn down in [`deleted`].
     pub oplock_key: core::cell::UnsafeCell<Option<[u8; 16]>>,
@@ -642,9 +645,9 @@ pub struct NkFileExt {
     pub irp_lock: ke::SpinLock<()>,
 }
 
-// SAFETY: `device_hint` and `txn_parameters` are atomic, `contexts` is guarded
-// by its `SpinLock`, and `oplock_key` is only accessed under `fsrtl::oplock`'s
-// `OPLOCK_LOCK` or during final `deleted` teardown.
+// SAFETY: `device_hint` and `txn_parameters` are atomic, `contexts` and `sfio`
+// are guarded by their `SpinLock`s, and `oplock_key` is only accessed under
+// `fsrtl::oplock`'s `OPLOCK_LOCK` or during final `deleted` teardown.
 unsafe impl Sync for NkFileExt {}
 
 /// Pool-aligned prefix size reserved in front of `FILE_OBJECT`'s `OBJECT_HEADER`.
@@ -656,7 +659,8 @@ impl NkFileExt {
             magic: NK_FILE_EXT_MAGIC,
             device_hint: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             txn_parameters: core::sync::atomic::AtomicUsize::new(0),
-            contexts: ke::SpinLock::new(ke::Rank::FsContexts, Vec::new()),
+            contexts: ke::SpinLock::new(ke::Rank::TableLeaf, Vec::new()),
+            sfio: ke::SpinLock::new(ke::Rank::TableLeaf, Vec::new()),
             oplock_key: core::cell::UnsafeCell::new(None),
             irp_lock: ke::SpinLock::new(ke::Rank::FileIrps, ()),
         }
@@ -1144,13 +1148,16 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
             }
             device::dereference(device);
         }
-        // Tear down any SFIO stream identifiers attached to this `FILE_OBJECT`
-        // so closed files never leak SFIO pool blocks or cause pointer ABA.
-        super::priority::cleanup_sfio(file);
         // Tear down `NkFileExt` now that the driver's final `IRP_MJ_CLOSE`
         // callback has returned (ARCH-1, OB-2, OB-3).
         let ext_ptr = object::own_record(object.cast()).cast::<NkFileExt>();
         if (*ext_ptr).magic == NK_FILE_EXT_MAGIC {
+            // Free any SFIO stream identifier pool blocks owned by this file
+            // without allocating (no other references remain).
+            let sfio_entries = core::mem::take(&mut *(*ext_ptr).sfio.lock());
+            for (_, data) in sfio_entries {
+                let _ = pool::free(core::ptr::with_exposed_provenance_mut(data));
+            }
             let hint = (*ext_ptr)
                 .device_hint
                 .swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);

@@ -911,7 +911,7 @@ pub unsafe fn set_session_ptr(process: *mut u8, session: *mut c_void) {
 /// concurrent readers can take an `ObRef` on a process's job without racing
 /// with `on_process_exit` dereferencing and freeing it.
 static JOB_LINK_LOCK: crate::ke::spinlock::SpinLock<()> =
-    crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::ProcessJobLink, ());
+    crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, ());
 
 /// Safely take a live [`object::ObRef`] on `process`'s assigned `Job` object,
 /// if any, synchronized against concurrent `take_job_ptr` during process exit.

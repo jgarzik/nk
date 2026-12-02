@@ -1181,7 +1181,7 @@ pub unsafe extern "C" fn TmCreateEnlistment(
             enlistment_key: AtomicUsize::new(enlistment_key.expose_provenance()),
             key_refs: AtomicU32::new(1),
             persisted: AtomicBool::new(false),
-            recovery_info: SpinLock::new(Rank::TmObject, Vec::new()),
+            recovery_info: SpinLock::new(Rank::TmEnlistment, Vec::new()),
         });
     }
     // Persist `Record::Enlist` on non-volatile TMs BEFORE enrolling/publishing
@@ -1503,7 +1503,7 @@ pub unsafe extern "C" fn TmRecoverResourceManager(resource_manager: *mut c_void)
                 enlistment_key: AtomicUsize::new(0),
                 key_refs: AtomicU32::new(1),
                 persisted: AtomicBool::new(true),
-                recovery_info: SpinLock::new(Rank::TmObject, entry.recovery_info.clone()),
+                recovery_info: SpinLock::new(Rank::TmEnlistment, entry.recovery_info.clone()),
             });
             TM_REGISTRY.lock().ens.insert(entry.en_guid, body.addr());
             (*rm).state.lock().recovery_enlistments.push(body.addr());

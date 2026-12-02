@@ -865,20 +865,26 @@ unsafe extern "C" fn nk_cc_prepare_pin_write(
 fn set_dirty(b: &Bcb, lsn: *const i64) {
     // SAFETY: a BCB names its live map.
     let scm = unsafe { &*b.scm };
-    let _m = MASTER.lock();
-    let mut d = DIRTY.lock();
-    // SAFETY: the caller's number, if any.
-    if let Some(&lsn) = unsafe { lsn.as_ref() } {
-        if b.oldest_lsn.get() == 0 {
-            b.oldest_lsn.set(lsn);
+    let became_dirty = {
+        let _m = MASTER.lock();
+        let mut d = DIRTY.lock();
+        // SAFETY: the caller's number, if any.
+        if let Some(&lsn) = unsafe { lsn.as_ref() } {
+            if b.oldest_lsn.get() == 0 {
+                b.oldest_lsn.set(lsn);
+            }
+            b.newest_lsn.set(lsn);
         }
-        b.newest_lsn.set(lsn);
-    }
-    if !b.dirty.swap(true, Ordering::AcqRel) {
-        let pages = b.pages();
-        scm.dirty_pages.fetch_add(pages, Ordering::AcqRel);
-        d.pages += pages;
-        drop(d);
+        if !b.dirty.swap(true, Ordering::AcqRel) {
+            let pages = b.pages();
+            scm.dirty_pages.fetch_add(pages, Ordering::AcqRel);
+            d.pages += pages;
+            true
+        } else {
+            false
+        }
+    };
+    if became_dirty {
         super::lazy::schedule_scan();
     }
 }
@@ -888,19 +894,25 @@ fn set_dirty(b: &Bcb, lsn: *const i64) {
 fn restore_dirty_lsns(b: &Bcb, oldest_lsn: i64, newest_lsn: i64) {
     // SAFETY: a BCB names its live map.
     let scm = unsafe { &*b.scm };
-    let _m = MASTER.lock();
-    let mut d = DIRTY.lock();
-    if oldest_lsn != 0 && (b.oldest_lsn.get() == 0 || oldest_lsn < b.oldest_lsn.get()) {
-        b.oldest_lsn.set(oldest_lsn);
-    }
-    if newest_lsn != 0 && newest_lsn > b.newest_lsn.get() {
-        b.newest_lsn.set(newest_lsn);
-    }
-    if !b.dirty.swap(true, Ordering::AcqRel) {
-        let pages = b.pages();
-        scm.dirty_pages.fetch_add(pages, Ordering::AcqRel);
-        d.pages += pages;
-        drop(d);
+    let became_dirty = {
+        let _m = MASTER.lock();
+        let mut d = DIRTY.lock();
+        if oldest_lsn != 0 && (b.oldest_lsn.get() == 0 || oldest_lsn < b.oldest_lsn.get()) {
+            b.oldest_lsn.set(oldest_lsn);
+        }
+        if newest_lsn != 0 && newest_lsn > b.newest_lsn.get() {
+            b.newest_lsn.set(newest_lsn);
+        }
+        if !b.dirty.swap(true, Ordering::AcqRel) {
+            let pages = b.pages();
+            scm.dirty_pages.fetch_add(pages, Ordering::AcqRel);
+            d.pages += pages;
+            true
+        } else {
+            false
+        }
+    };
+    if became_dirty {
         super::lazy::schedule_scan();
     }
 }

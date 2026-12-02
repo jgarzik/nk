@@ -94,7 +94,7 @@ struct Record {
 // SAFETY: the pointer is an identity for a pool object the record owns.
 unsafe impl Send for Record {}
 
-static DRIVERS: SpinLock<Vec<Record>> = SpinLock::new(Rank::Drivers, Vec::new());
+static DRIVERS: SpinLock<Vec<Record>> = SpinLock::new(Rank::TableLeaf, Vec::new());
 
 #[derive(Debug)]
 pub enum DriverError {
@@ -219,7 +219,8 @@ struct ExtendedService {
 // SAFETY: pointers are live kernel `DRIVER_OBJECT` owned by this table.
 unsafe impl Send for ExtendedService {}
 
-static EXTENDED_SERVICES: SpinLock<Vec<ExtendedService>> = SpinLock::new(Rank::Drivers, Vec::new());
+static EXTENDED_SERVICES: SpinLock<Vec<ExtendedService>> =
+    SpinLock::new(Rank::TableLeaf, Vec::new());
 
 /// Load a kernel subsystem driver for `NtSetSystemInformation(38 /* SystemExtendServiceTableInformation */)`,
 /// or re-invoke its `DriverEntry` in the caller's session context if it is
@@ -1296,7 +1297,7 @@ struct Queues {
 }
 
 static REINITIALIZE: SpinLock<Queues> = SpinLock::new(
-    Rank::Drivers,
+    Rank::TableLeaf,
     Queues {
         boot: Vec::new(),
         boot_run: false,

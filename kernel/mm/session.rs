@@ -37,8 +37,10 @@ pub const SESSION_IMAGE_END: u64 = 0xFFFF_F980_0000_0000;
 
 /// Global VA allocator for per-session driver images (every session maps the
 /// same driver at the same VA inside its own `Session::pdpt`).
-static SESSION_IMAGE_VA: PushLock<Space> =
-    PushLock::new(Space::new(SESSION_IMAGE_BASE, SESSION_IMAGE_END));
+static SESSION_IMAGE_VA: PushLock<Space> = PushLock::ranked(
+    crate::ex::pushlock::PassiveRank::SessionImageVa,
+    Space::new(SESSION_IMAGE_BASE, SESSION_IMAGE_END),
+);
 
 /// Reserve `pages` contiguous 4 KiB pages of session-image VA space.
 pub fn alloc_session_image_va(pages: usize) -> Option<u64> {

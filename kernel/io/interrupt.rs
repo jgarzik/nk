@@ -54,8 +54,7 @@ pub struct Resource {
 
 /// The interrupts of each device that has been given any, by the
 /// address of its physical device object.
-static DEVICES: SpinLock<Vec<(usize, Vec<Resource>)>> =
-    SpinLock::new(Rank::DeviceInterrupts, Vec::new());
+static DEVICES: SpinLock<Vec<(usize, Vec<Resource>)>> = SpinLock::new(Rank::TableLeaf, Vec::new());
 
 /// Record the translated interrupts of the device `device`, replacing
 /// any recorded before. Called by the Plug and Play manager when it

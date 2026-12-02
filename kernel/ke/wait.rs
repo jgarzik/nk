@@ -369,7 +369,7 @@ pub unsafe fn wait_objects_as(
                 let mut locks: [Option<ObjectLock>; MAXIMUM_WAIT_OBJECTS] =
                     [const { None }; MAXIMUM_WAIT_OBJECTS];
                 for (lock, &index) in locks.iter_mut().zip(by_address.iter()) {
-                    *lock = Some(ObjectLock::take(objects[index]));
+                    *lock = Some(ObjectLock::take_sorted(objects[index]));
                 }
                 if objects.iter().all(|&object| object::available(object, me)) {
                     for &object in objects {

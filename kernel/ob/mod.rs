@@ -53,11 +53,14 @@ struct Namespace {
     directories: Vec<(DirId, Entry)>,
 }
 
-static NAMESPACE: PushLock<Namespace> = PushLock::new(Namespace {
-    tree: Tree::new(),
-    root: Entry(core::ptr::null_mut()),
-    directories: Vec::new(),
-});
+static NAMESPACE: PushLock<Namespace> = PushLock::ranked(
+    crate::ex::pushlock::PassiveRank::Namespace,
+    Namespace {
+        tree: Tree::new(),
+        root: Entry(core::ptr::null_mut()),
+        directories: Vec::new(),
+    },
+);
 
 /// How every path is read: any case, links followed.
 const OPTIONS: Options = Options::new(true);

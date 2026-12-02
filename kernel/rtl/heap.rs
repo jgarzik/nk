@@ -85,7 +85,8 @@ struct KernelHeap {
 /// their out-of-band [`KernelHeap`] metadata. Heaps inside session space are
 /// keyed by the current session ID so distinct sessions sharing identical
 /// session virtual bases never collide.
-static REGION_HEAPS: PushLock<Vec<(Option<u32>, usize, usize)>> = PushLock::new(Vec::new());
+static REGION_HEAPS: PushLock<Vec<(Option<u32>, usize, usize)>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::RegionHeaps, Vec::new());
 
 fn heap_session_key(addr: usize) -> Option<u32> {
     if crate::mm::session::is_session_address(addr as u64) {
@@ -178,7 +179,7 @@ pub unsafe extern "C" fn RtlCreateHeap(
 
     let heap = Box::new(KernelHeap {
         flags,
-        backing: PushLock::new(backing),
+        backing: PushLock::ranked(crate::ex::pushlock::PassiveRank::HeapBacking, backing),
     });
     let raw = Box::into_raw(heap);
     if !heap_base.is_null() {

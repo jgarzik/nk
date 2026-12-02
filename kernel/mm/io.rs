@@ -60,7 +60,7 @@ impl IoRangeTable {
     }
 }
 
-static IO_RANGES: SpinLock<IoRangeTable> = SpinLock::new(Rank::Mappings, IoRangeTable::new());
+static IO_RANGES: SpinLock<IoRangeTable> = SpinLock::new(Rank::IoRanges, IoRangeTable::new());
 
 /// Record a permanent device MMIO mapping (`map_device_for_good`) so
 /// `MmIsIoSpaceActive` recognizes it.

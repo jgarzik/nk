@@ -36,31 +36,174 @@ use nk_ex::pushlock::{self, Access, Acquire, NotHeld, Release, Wake};
 use nk_ntabi::ex::EX_PUSH_LOCK;
 use nk_ntabi::ke::KEVENT;
 
-/// Optional passive-lock acquisition rank for [`PushLock`] (`doc/LOCKING.md`).
+/// Mandatory passive-lock acquisition rank for [`PushLock`] (`doc/LOCKING.md`).
 ///
-/// Acquiring a ranked `PushLock` unconditionally verifies that no passive lock
-/// of higher rank (or equal rank with address `>=` this lock) is already held
-/// on the current thread, catching passive-lock inversions immediately.
+/// Every kernel [`PushLock`] carries an explicit non-zero rank. Acquiring a
+/// `PushLock` unconditionally verifies that no passive lock of higher rank
+/// (or equal rank with address `>=` this lock) is already held on the current
+/// thread, catching passive-lock inversions immediately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PassiveRank {
-    /// Unranked (no ordering check).
-    Unranked = 0,
+    /// Registry flush serializer (`cm::hive::FLUSH_LOCK`).
+    CmFlush = 1,
     /// Registry mounted-hive table (`cm::hive::MOUNTS`).
-    CmMounts = 1,
+    CmMounts = 2,
     /// In-memory registry hive tree (`cm::HIVE`).
-    CmHive = 2,
+    CmHive = 3,
+    /// KTM persistent log-file serializer (`tm::TransactionManager::log_lock`).
+    TmLog = 4,
+    /// RAW filesystem volume state (`io::raw::Vcb::state`).
+    RawVcb = 5,
+    /// Wait completion packet associate/cancel serializer (`ex::tp::WaitCompletionPacket::op_lock`).
+    WcpOp = 6,
+    /// ETW real-time event delivery barrier (`etw::trace::DELIVERY_LOCK`).
+    EtwDelivery = 7,
+    /// ETW session/provider/consumer registry (`etw::trace::TRACE_STATE`).
+    EtwState = 8,
+    /// Security Reference Monitor callback serializer (`se::rm::RM_CALLBACK_LOCK`).
+    RmCallback = 9,
+    /// Object manager directory namespace (`ob::NAMESPACE`).
+    Namespace = 10,
+    /// ALPC engine state (`alpc::STATE`).
+    AlpcState = 11,
+    /// ALPC delivered-sender table (`alpc::DELIVERED_SENDERS`).
+    AlpcDelivered = 12,
+    /// Windows Notification Facility state table (`ex::wnf::WNF_TABLE`).
+    WnfTable = 13,
+    /// Per-job object state (`ps::job::Job::inner`).
+    Job = 14,
     /// Active session directory (`ps::session::SESSIONS`).
-    Sessions = 3,
+    Sessions = 15,
+    /// Session-loaded driver image table (`ldr::SESSION_IMAGES`).
+    SessionImages = 16,
+    /// Session image VA allocator (`mm::session::SESSION_IMAGE_VA`).
+    SessionImageVa = 17,
+    /// Cached system DLL / NLS sections (`ps::sysdll::{SYSDLL, LOCALE_NLS, SORT_DEFAULT_NLS}`).
+    SysDll = 18,
+    /// Session region-heap registry (`rtl::heap::REGION_HEAPS`).
+    RegionHeaps = 19,
+    /// Per-heap backing allocator (`rtl::heap::KernelHeap::backing`).
+    HeapBacking = 20,
     /// Per-`AddressSpace` multi-phase swap serializer (`mm::space::AddressSpace::swap_lock`).
-    AddressSpaceSwap = 4,
+    AddressSpaceSwap = 21,
     /// Per-`AddressSpace` VAD + PTE lock (`mm::space::AddressSpace::lock`).
-    AddressSpace = 5,
+    AddressSpace = 22,
     /// Per-session and system view tables (`ps::session::Session::views`, `mm::session::SYSTEM_VIEWS`).
-    SessionViews = 6,
+    SessionViews = 23,
     /// Active paging-file registry (`mm::pagefile::PAGEFILES`).
-    Pagefiles = 7,
+    Pagefiles = 24,
+    /// Per-process and kernel handle tables (`ob::handle::HandleTable`).
+    HandleTable = 25,
+    /// Win32k shadow SSDT registration tables (`svc::shadow::{PRIMARY_TABLES, FILTER_TABLES}`).
+    ShadowTables = 26,
+    /// Active shadow-syscall table pins (`svc::shadow::ACTIVE_SHADOW_CALLS`).
+    ShadowCalls = 27,
+    /// Per-session Win32k callout registrations (`ps::win32::WIN32_CALLOUTS`).
+    Win32Callouts = 28,
+    /// Kernel/global atom tables (`rtl::atom::AtomTable::inner`).
+    AtomTable = 29,
+    /// PnP DeviceApi notification table (`pnp::devapi::NOTIFICATIONS`).
+    DevApiNotify = 30,
+    /// Per-thread UTF-16 name buffer (`ke::thread::Thread::thread_name`).
+    ThreadName = 31,
+    /// Broadcast DPC serializer (`ke::dpc::GENERIC_CALL_LOCK`).
+    GenericCallDpc = 32,
+    /// UEFI firmware runtime call serializer (`hal::variables::FIRMWARE`).
+    Firmware = 33,
 }
+
+impl PassiveRank {
+    const fn ordinal(self) -> usize {
+        match self {
+            PassiveRank::CmFlush => 0,
+            PassiveRank::CmMounts => 1,
+            PassiveRank::CmHive => 2,
+            PassiveRank::TmLog => 3,
+            PassiveRank::RawVcb => 4,
+            PassiveRank::WcpOp => 5,
+            PassiveRank::EtwDelivery => 6,
+            PassiveRank::EtwState => 7,
+            PassiveRank::RmCallback => 8,
+            PassiveRank::Namespace => 9,
+            PassiveRank::AlpcState => 10,
+            PassiveRank::AlpcDelivered => 11,
+            PassiveRank::WnfTable => 12,
+            PassiveRank::Job => 13,
+            PassiveRank::Sessions => 14,
+            PassiveRank::SessionImages => 15,
+            PassiveRank::SessionImageVa => 16,
+            PassiveRank::SysDll => 17,
+            PassiveRank::RegionHeaps => 18,
+            PassiveRank::HeapBacking => 19,
+            PassiveRank::AddressSpaceSwap => 20,
+            PassiveRank::AddressSpace => 21,
+            PassiveRank::SessionViews => 22,
+            PassiveRank::Pagefiles => 23,
+            PassiveRank::HandleTable => 24,
+            PassiveRank::ShadowTables => 25,
+            PassiveRank::ShadowCalls => 26,
+            PassiveRank::Win32Callouts => 27,
+            PassiveRank::AtomTable => 28,
+            PassiveRank::DevApiNotify => 29,
+            PassiveRank::ThreadName => 30,
+            PassiveRank::GenericCallDpc => 31,
+            PassiveRank::Firmware => 32,
+        }
+    }
+}
+
+const _: () = {
+    const ALL: &[PassiveRank] = &[
+        PassiveRank::CmFlush,
+        PassiveRank::CmMounts,
+        PassiveRank::CmHive,
+        PassiveRank::TmLog,
+        PassiveRank::RawVcb,
+        PassiveRank::WcpOp,
+        PassiveRank::EtwDelivery,
+        PassiveRank::EtwState,
+        PassiveRank::RmCallback,
+        PassiveRank::Namespace,
+        PassiveRank::AlpcState,
+        PassiveRank::AlpcDelivered,
+        PassiveRank::WnfTable,
+        PassiveRank::Job,
+        PassiveRank::Sessions,
+        PassiveRank::SessionImages,
+        PassiveRank::SessionImageVa,
+        PassiveRank::SysDll,
+        PassiveRank::RegionHeaps,
+        PassiveRank::HeapBacking,
+        PassiveRank::AddressSpaceSwap,
+        PassiveRank::AddressSpace,
+        PassiveRank::SessionViews,
+        PassiveRank::Pagefiles,
+        PassiveRank::HandleTable,
+        PassiveRank::ShadowTables,
+        PassiveRank::ShadowCalls,
+        PassiveRank::Win32Callouts,
+        PassiveRank::AtomTable,
+        PassiveRank::DevApiNotify,
+        PassiveRank::ThreadName,
+        PassiveRank::GenericCallDpc,
+        PassiveRank::Firmware,
+    ];
+    assert!(ALL.len() == 33, "ALL must cover every PassiveRank variant");
+    let mut i = 0;
+    while i < ALL.len() {
+        assert!(ALL[i].ordinal() == i, "PassiveRank::ALL out of sync");
+        let v = ALL[i] as u8;
+        assert!(v > 0, "PassiveRank values must be non-zero");
+        if i > 0 {
+            assert!(
+                v > ALL[i - 1] as u8,
+                "PassiveRank must be strictly ascending"
+            );
+        }
+        i += 1;
+    }
+};
 
 /// A passive reader/writer lock built on [`EX_PUSH_LOCK`].
 ///
@@ -88,12 +231,7 @@ pub struct WriteGuard<'a, T> {
 }
 
 impl<T> PushLock<T> {
-    /// A new unlocked push lock protecting `value`.
-    pub const fn new(value: T) -> Self {
-        Self::ranked(PassiveRank::Unranked, value)
-    }
-
-    /// A new unlocked push lock with an explicit passive-lock ordering rank.
+    /// A new unlocked push lock with a mandatory passive-lock ordering rank.
     pub const fn ranked(rank: PassiveRank, value: T) -> Self {
         Self {
             lock: UnsafeCell::new(0),
@@ -115,24 +253,19 @@ impl<T> PushLock<T> {
     #[inline]
     fn enter_rank(&self) {
         let r = self.rank as u8;
-        if r != 0 {
-            let id = self.lock.get().addr();
-            if let Some(Err(v)) = crate::ke::thread::with_passive_ranks(|h| h.acquire(id, r)) {
-                crate::kd::bugcheck(format_args!(
-                    "passive lock rank violation acquiring {:?} (rank {r}, lock {id:#x}): {v:?}",
-                    self.rank
-                ));
-            }
+        let id = self.lock.get().addr();
+        if let Some(Err(v)) = crate::ke::thread::with_passive_ranks(|h| h.acquire(id, r)) {
+            crate::kd::bugcheck(format_args!(
+                "passive lock rank violation acquiring {:?} (rank {r}, lock {id:#x}): {v:?}",
+                self.rank
+            ));
         }
     }
 
     #[inline]
     fn leave_rank(&self) {
-        let r = self.rank as u8;
-        if r != 0 {
-            let id = self.lock.get().addr();
-            let _ = crate::ke::thread::with_passive_ranks(|h| h.release(id));
-        }
+        let id = self.lock.get().addr();
+        let _ = crate::ke::thread::with_passive_ranks(|h| h.release(id));
     }
 
     /// Acquire exclusive access (writer), entering a critical region.
@@ -809,7 +942,7 @@ struct AddrWaitList {
 unsafe impl Send for AddrWaitList {}
 
 static ADDR_WAITERS: SpinLock<AddrWaitList> = SpinLock::new(
-    Rank::PushLock,
+    Rank::PushLockAddr,
     AddrWaitList {
         head: core::ptr::null(),
     },

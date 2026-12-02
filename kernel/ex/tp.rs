@@ -200,7 +200,10 @@ pub unsafe extern "C" fn NtCreateWaitCompletionPacket(
         (&raw mut (*wcp).wait_block.BlockState).write(WAIT_BLOCK_INACTIVE);
         (&raw mut (*wcp).wake_link).write(AtomicPtr::new(core::ptr::null_mut()));
         (&raw mut (*wcp).wait_gen).write(AtomicU64::new(0));
-        (&raw mut (*wcp).op_lock).write(PushLock::new(()));
+        (&raw mut (*wcp).op_lock).write(PushLock::ranked(
+            crate::ex::pushlock::PassiveRank::WcpOp,
+            (),
+        ));
         (&raw mut (*wcp).state).write(SpinLock::new(
             Rank::WaitCompletion,
             WcpPayload {

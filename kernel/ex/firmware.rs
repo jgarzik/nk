@@ -16,7 +16,7 @@ use nk_ntabi::sysinfo::{
 };
 
 /// The firmware table providers drivers have registered.
-static PROVIDERS: SpinLock<Providers> = SpinLock::new(Rank::FirmwareTables, Providers::new());
+static PROVIDERS: SpinLock<Providers> = SpinLock::new(Rank::TableLeaf, Providers::new());
 
 /// Require `privilege` when the caller is in `UserMode`.
 fn require_privilege(luid: u64, mode: i8) -> Result<(), NTSTATUS> {

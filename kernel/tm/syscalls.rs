@@ -165,9 +165,12 @@ pub unsafe extern "C" fn NtCreateTransactionManager(
             log_offset: AtomicU64::new(0),
             persisted_pins: AtomicUsize::new(0),
             log_file_name: log_name,
-            log_lock: crate::ex::pushlock::PushLock::new(()),
+            log_lock: crate::ex::pushlock::PushLock::ranked(
+                crate::ex::pushlock::PassiveRank::TmLog,
+                (),
+            ),
             state: SpinLock::new(
-                Rank::TmObject,
+                Rank::TmManager,
                 TmInner {
                     recovered: false,
                     rms: Vec::new(),
@@ -544,7 +547,7 @@ pub unsafe extern "C" fn NtCreateResourceManager(
             description: desc,
             notify_event: core::mem::zeroed::<KEVENT>(),
             state: SpinLock::new(
-                Rank::TmObject,
+                Rank::TmResourceManager,
                 RmInner {
                     callback: None,
                     rm_key: 0,
@@ -1044,7 +1047,7 @@ pub unsafe extern "C" fn NtCreateTransaction(
             isolation_flags,
             done_event: core::mem::zeroed::<KEVENT>(),
             state: SpinLock::new(
-                Rank::TmObject,
+                Rank::TmTransaction,
                 TxInner {
                     timeout: to_val,
                     description: desc,

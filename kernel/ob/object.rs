@@ -850,7 +850,7 @@ static MADE: [AtomicPtr<ObjectType>; DRIVER_TYPES] =
 
 /// Held while a type is made: no two types get one name or one index.
 static MAKING: crate::ke::spinlock::SpinLock<()> =
-    crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::ObjectTypes, ());
+    crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, ());
 
 /// The type a slot of [`MADE`] holds, if it holds one.
 fn type_at_ptr(slot: &AtomicPtr<ObjectType>) -> Option<&'static ObjectType> {
@@ -1871,7 +1871,7 @@ pub unsafe fn permanent(body: *mut u8) -> bool {
 /// number (`OBJ_EXCLUSIVE`, OB-5: immune to PID reuse).
 /// Stored as `Option<BTreeMap<..>>` so the root node is released when empty.
 static EXCLUSIVE_OWNERS: crate::ke::SpinLock<Option<alloc::collections::BTreeMap<usize, u64>>> =
-    crate::ke::SpinLock::new(crate::ke::spinlock::Rank::ObjectTypes, None);
+    crate::ke::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, None);
 
 /// Mark an object exclusive (`OBJ_EXCLUSIVE`) to `owner_seq` (from
 /// `ps::process::current_process_seq`). Call before namespace insertion.

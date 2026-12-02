@@ -1065,27 +1065,33 @@ pub fn drain_dirty_for_shutdown() -> DrainSummary {
         summary: Cell::new(DrainSummary::default()),
     };
     let w = &raw mut waiter;
-    let should_wake = {
+    let (should_wake, need_sync) = {
         let mut d = DIRTY.lock();
         let q = &mut d.queue;
         let starting = !q.drain_active;
-        if starting {
+        let need_sync = if starting {
             q.drain_gen = q.drain_gen.wrapping_add(1).max(1);
             q.drain_active = true;
             q.drain_summary = DrainSummary::default();
             q.everything = true;
             q.scan_active = true;
             q.scan_pending = true;
-            // Cancel any pending periodic timer; shutdown batches run
-            // immediately until completion.
-            // SAFETY: the static timer, initialised at start.
-            unsafe { crate::ke::timer::KeCancelTimer(STATICS.timer.get().cast()) };
-        }
+            // Cancel any pending periodic timer outside `DIRTY`; shutdown
+            // batches run immediately until completion.
+            q.timer_desired = None;
+            q.timer_gen = q.timer_gen.wrapping_add(1);
+            !core::mem::replace(&mut q.timer_sync_busy, true)
+        } else {
+            false
+        };
         // SAFETY: the fresh waiter, the list's until signalled.
         unsafe { (*w).next = q.drain_waiters };
         q.drain_waiters = w;
-        starting
+        (starting, need_sync)
     };
+    if need_sync {
+        sync_timer();
+    }
     if should_wake {
         wake();
     }

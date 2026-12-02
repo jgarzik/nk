@@ -48,15 +48,18 @@ type SessionShadowList = PushLock<Vec<(Option<u32>, Arc<ShadowTable>)>>;
 /// Registered per-session shadow tables: table 1 (primary Win32k) and table 2
 /// (filtered Win32k), keyed by `Option<u32>` (`Some(session_id)` for session
 /// processes, `None` for non-session/System callers).
-static PRIMARY_TABLES: SessionShadowList = PushLock::new(Vec::new());
-static FILTER_TABLES: SessionShadowList = PushLock::new(Vec::new());
+static PRIMARY_TABLES: SessionShadowList =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::ShadowTables, Vec::new());
+static FILTER_TABLES: SessionShadowList =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::ShadowTables, Vec::new());
 
 /// Active in-flight shadow syscall pins keyed by calling `ETHREAD` address.
 /// Storing the `Arc<ShadowTable>` here (instead of only on the Rust stack)
 /// lets [`on_thread_exit`] release the pin if a Win32k handler terminates the
 /// thread (`NtTerminateThread` / `thread::exit`) without returning, preventing
 /// [`KeRemoveSystemServiceTable`] from spinning forever on `Arc::strong_count`.
-static ACTIVE_SHADOW_CALLS: PushLock<Vec<(usize, Arc<ShadowTable>)>> = PushLock::new(Vec::new());
+static ACTIVE_SHADOW_CALLS: PushLock<Vec<(usize, Arc<ShadowTable>)>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::ShadowCalls, Vec::new());
 
 fn slot_for(index: u32) -> Option<&'static SessionShadowList> {
     match index {

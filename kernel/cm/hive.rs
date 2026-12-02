@@ -60,7 +60,7 @@ struct MountedHive {
 /// Serializes hive flushes and unloads so concurrent flushers cannot race on
 /// sequence numbers, `.LOG1`/`.LOG2` slots, or primary hive I/O. Always ordered
 /// strictly before [`MOUNTS`] and [`super::HIVE`] (see `doc/LOCKING.md`).
-static FLUSH_LOCK: PushLock<()> = PushLock::new(());
+static FLUSH_LOCK: PushLock<()> = PushLock::ranked(crate::ex::pushlock::PassiveRank::CmFlush, ());
 
 /// Mounted disk-backed hives. Always acquired outside [`super::HIVE`] and never
 /// held across filesystem I/O or hive serialization (see `doc/LOCKING.md`).

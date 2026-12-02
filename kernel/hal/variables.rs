@@ -31,7 +31,7 @@ use nk_ntabi::status::*;
 /// Held across each call into the firmware's variable services at
 /// `PASSIVE_LEVEL` (never a `DISPATCH_LEVEL` spinlock, since UEFI runtime
 /// flash/NVRAM calls can take milliseconds and expect BSP passive execution).
-static FIRMWARE: PushLock<()> = PushLock::new(());
+static FIRMWARE: PushLock<()> = PushLock::ranked(crate::ex::pushlock::PassiveRank::Firmware, ());
 
 /// Offsets in `EFI_RUNTIME_SERVICES`: its header's revision and size,
 /// and the four services.

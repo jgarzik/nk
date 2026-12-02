@@ -64,7 +64,10 @@ pub struct HandleTable(PushLock<Handles<Entry>>);
 impl HandleTable {
     /// An empty handle table.
     pub const fn new() -> Self {
-        Self(PushLock::new(Handles::new()))
+        Self(PushLock::ranked(
+            crate::ex::pushlock::PassiveRank::HandleTable,
+            Handles::new(),
+        ))
     }
 
     /// Number of open handles in this table.

@@ -217,10 +217,14 @@ impl TraceState {
     }
 }
 
-static TRACE_STATE: PushLock<TraceState> = PushLock::new(TraceState::new());
+static TRACE_STATE: PushLock<TraceState> = PushLock::ranked(
+    crate::ex::pushlock::PassiveRank::EtwState,
+    TraceState::new(),
+);
 /// Serializes cross-process real-time buffer allocation and delivery.
 /// Never acquired while holding `TRACE_STATE`.
-static DELIVERY_LOCK: PushLock<()> = PushLock::new(());
+static DELIVERY_LOCK: PushLock<()> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::EtwDelivery, ());
 static NEXT_CONNECT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
 

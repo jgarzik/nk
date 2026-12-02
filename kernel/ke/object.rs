@@ -12,8 +12,7 @@
 //! collects the threads it has claimed and readies them after letting
 //! go (`doc/LOCKING.md`).
 
-use super::{irql, mutex, thread};
-use crate::arch;
+use super::{mutex, spinlock, thread};
 use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use nk_ke::Claimed;
 use nk_ntabi::ke::{
@@ -43,10 +42,15 @@ const WAIT_ALL: u8 = 0;
 /// `KWAIT_BLOCK.WaitType`: the block belongs to a `WaitCompletionPacket` (`ex::tp`).
 pub const WAIT_WCP: u8 = 2;
 
-/// An object's lock, held at `DISPATCH_LEVEL` until dropped.
+/// An object's lock, held at `DISPATCH_LEVEL` and tracked in the processor's
+/// held-lock stack at [`Rank::DispatcherObject`](super::Rank::DispatcherObject)
+/// until dropped.
 pub struct ObjectLock {
     object: *mut DISPATCHER_HEADER,
     old_irql: u8,
+    /// When `Some(prev_id)`, acquired as part of a strictly ascending
+    /// address-ordered `WaitAll` set (`prev_id` is `0` for the first lock).
+    sorted_prev: Option<usize>,
 }
 
 impl ObjectLock {
@@ -54,16 +58,37 @@ impl ObjectLock {
     /// `object` points to a dispatcher object that stays valid for as
     /// long as the lock is held.
     pub unsafe fn take(object: *mut DISPATCHER_HEADER) -> Self {
-        let old_irql = irql::current();
-        if old_irql < irql::DISPATCH_LEVEL {
-            arch::set_irql(irql::DISPATCH_LEVEL);
-        }
+        let old_irql = spinlock::enter_object_lock(object.addr());
         // SAFETY: per the contract.
         let byte = unsafe { type_byte(object) };
         while byte.fetch_or(OBJECT_LOCK, Ordering::Acquire) & OBJECT_LOCK != 0 {
             core::hint::spin_loop();
         }
-        Self { object, old_irql }
+        Self {
+            object,
+            old_irql,
+            sorted_prev: None,
+        }
+    }
+
+    /// Take a dispatcher object lock as part of a strictly ascending
+    /// address-ordered `WaitAll` set.
+    ///
+    /// # Safety
+    /// Same as [`take`](Self::take); the caller must acquire all objects in
+    /// strictly ascending address order and release them in strict LIFO order.
+    pub unsafe fn take_sorted(object: *mut DISPATCHER_HEADER) -> Self {
+        let (old_irql, prev_id) = spinlock::enter_object_lock_sorted(object.addr());
+        // SAFETY: per the contract.
+        let byte = unsafe { type_byte(object) };
+        while byte.fetch_or(OBJECT_LOCK, Ordering::Acquire) & OBJECT_LOCK != 0 {
+            core::hint::spin_loop();
+        }
+        Self {
+            object,
+            old_irql,
+            sorted_prev: Some(prev_id),
+        }
     }
 }
 
@@ -72,7 +97,12 @@ impl Drop for ObjectLock {
         // SAFETY: the object was live when the lock was taken and stays
         // so while it is held.
         unsafe { type_byte(self.object) }.fetch_and(!OBJECT_LOCK, Ordering::Release);
-        arch::set_irql(self.old_irql);
+        match self.sorted_prev {
+            Some(prev_id) => {
+                spinlock::leave_object_lock_sorted(self.object.addr(), prev_id, self.old_irql)
+            }
+            None => spinlock::leave_object_lock(self.object.addr(), self.old_irql),
+        }
     }
 }
 

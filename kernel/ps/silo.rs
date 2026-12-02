@@ -201,7 +201,7 @@ pub extern "C" fn PsGetJobServerSilo(_job: *mut c_void) -> *mut c_void {
 
 /// Per-object key/value property store backing `Ps{Get,Set}{Thread,Job}Property`.
 static PROPERTIES: SpinLock<alloc::vec::Vec<(usize, usize, usize)>> =
-    SpinLock::new(Rank::ObjectProperties, alloc::vec::Vec::new());
+    SpinLock::new(Rank::TableLeaf, alloc::vec::Vec::new());
 
 /// Remove all properties attached to `object_addr` when the object is deleted,
 /// releasing the OB reference held on each stored property value.

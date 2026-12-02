@@ -52,7 +52,8 @@ pub struct Win32ThreadCalloutParams {
 /// Fast-path flag indicating at least one Win32k callout is registered.
 static HAS_WIN32_CALLOUT: AtomicBool = AtomicBool::new(false);
 /// Per-session registered Win32k callout dispatchers (`(session_id, fn_addr)`).
-static WIN32_CALLOUTS: PushLock<Vec<(Option<u32>, usize)>> = PushLock::new(Vec::new());
+static WIN32_CALLOUTS: PushLock<Vec<(Option<u32>, usize)>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::Win32Callouts, Vec::new());
 
 /// Look up the Win32k callout dispatcher for the current session (falling back
 /// to a global/Session-0 registration when no session-specific entry exists).

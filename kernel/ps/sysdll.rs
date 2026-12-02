@@ -69,7 +69,8 @@ unsafe impl Send for CachedSysDll {}
 // SAFETY: as above; `SYSDLL` is guarded by a `PushLock`.
 unsafe impl Sync for CachedSysDll {}
 
-static SYSDLL: PushLock<Option<CachedSysDll>> = PushLock::new(None);
+static SYSDLL: PushLock<Option<CachedSysDll>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::SysDll, None);
 
 struct CachedNlsBlob {
     section: ObRef,
@@ -81,8 +82,10 @@ unsafe impl Send for CachedNlsBlob {}
 // SAFETY: guarded by `PushLock`.
 unsafe impl Sync for CachedNlsBlob {}
 
-static LOCALE_NLS: PushLock<Option<CachedNlsBlob>> = PushLock::new(None);
-static SORT_DEFAULT_NLS: PushLock<Option<CachedNlsBlob>> = PushLock::new(None);
+static LOCALE_NLS: PushLock<Option<CachedNlsBlob>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::SysDll, None);
+static SORT_DEFAULT_NLS: PushLock<Option<CachedNlsBlob>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::SysDll, None);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()

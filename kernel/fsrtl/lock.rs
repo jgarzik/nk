@@ -190,7 +190,7 @@ impl FileLockGlobal {
 /// queues, and armed cancel-routine IRPs. Never held across IRP completion or
 /// driver callbacks.
 static FILE_LOCK_SPIN: SpinLock<FileLockGlobal> =
-    SpinLock::new(Rank::FsFileLock, FileLockGlobal::new());
+    SpinLock::new(Rank::TableLeaf, FileLockGlobal::new());
 
 /// Read `FILE_LOCK.LockInformation` as `*mut LockRecord` (may be null).
 ///

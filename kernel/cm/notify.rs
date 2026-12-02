@@ -75,7 +75,7 @@ struct Telling {
     sync: Option<Arc<SyncNotify>>,
 }
 
-static WATCHES: SpinLock<Watches<Telling>> = SpinLock::new(Rank::RegistryWatches, Watches::new());
+static WATCHES: SpinLock<Watches<Telling>> = SpinLock::new(Rank::TableLeaf, Watches::new());
 
 /// The watches a change has met, taken out of the table, to be told
 /// once the registry's lock is released.

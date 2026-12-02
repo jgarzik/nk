@@ -154,16 +154,21 @@ fn part(fx: &mut Fx, handle: *mut c_void, index: u32) -> &mut Part {
     }
 }
 
-/// Make a component's event say whether it is at rest. Under the lock.
-fn mark(part: &mut Part) {
-    // SAFETY: the component's own event, initialised when the device
-    // was registered.
-    unsafe {
-        if part.state.at_rest() {
-            ke::wait::KeSetEvent(&raw mut part.rest, 0, 0);
-        } else {
-            ke::wait::KeClearEvent(&raw mut part.rest);
-        }
+/// Return `&raw mut part.rest` when `part` is at rest so the caller can signal
+/// it **after** releasing [`POWER`] (`DispatcherObject` precedes `TableLeaf`).
+fn rest_event_if_ready(part: &mut Part) -> Option<*mut KEVENT> {
+    part.state.at_rest().then_some(&raw mut part.rest)
+}
+
+/// Signal a component's rest event outside [`POWER`].
+///
+/// # Safety
+/// `event` is `None`, or points to a live `Part::rest` event whose device stays
+/// registered for this call.
+unsafe fn signal_rest(event: Option<*mut KEVENT>) {
+    if let Some(ev) = event {
+        // SAFETY: per the contract.
+        unsafe { ke::wait::KeSetEvent(ev, 0, 0) };
     }
 }
 
@@ -207,15 +212,17 @@ unsafe fn lower(context: *mut c_void) {
 unsafe fn drive(handle: *mut c_void, index: u32) {
     loop {
         // SAFETY: per the contract.
-        let (tell, context, callbacks) = unsafe {
+        let (tell, context, callbacks, rest_ev) = unsafe {
             locked(handle, |_, fx| {
                 let (context, callbacks) = (fx.context, fx.callbacks);
                 let part = &mut fx.parts[index as usize];
                 let tell = part.state.owed();
-                mark(part);
-                (tell, context, callbacks)
+                let rest_ev = rest_event_if_ready(part);
+                (tell, context, callbacks, rest_ev)
             })
         };
+        // SAFETY: device stays live while caller holds `serving` or registration.
+        unsafe { signal_rest(rest_ev) };
         let arguments = [context, index as usize, 0, 0];
         match tell {
             None => return,
@@ -228,13 +235,15 @@ unsafe fn drive(handle: *mut c_void, index: u32) {
                     unsafe { seh::call(routine.addr(), arguments, &Guard::Nothing) };
                 }
                 // SAFETY: per the contract.
-                unsafe {
+                let rest_ev = unsafe {
                     locked(handle, |_, fx| {
                         let part = &mut fx.parts[index as usize];
                         part.state.told_active();
-                        mark(part);
-                    });
-                }
+                        rest_event_if_ready(part)
+                    })
+                };
+                // SAFETY: as above.
+                unsafe { signal_rest(rest_ev) };
             }
             Some(Tell::Idle) => {
                 let routine = callbacks.ComponentIdleConditionCallback;
@@ -251,16 +260,18 @@ unsafe fn drive(handle: *mut c_void, index: u32) {
                     irql::lower(old);
                 }
                 // SAFETY: per the contract.
-                unsafe {
+                let rest_ev = unsafe {
                     locked(handle, |_, fx| {
                         let part = &mut fx.parts[index as usize];
                         if routine.is_null() {
                             let _ = part.state.idle_completed();
                         }
                         part.state.told_idle();
-                        mark(part);
-                    });
-                }
+                        rest_event_if_ready(part)
+                    })
+                };
+                // SAFETY: as above.
+                unsafe { signal_rest(rest_ev) };
             }
         }
     }
@@ -281,6 +292,18 @@ unsafe fn await_rest(handle: *mut c_void, index: u32) {
             })
         };
         if at_rest {
+            return;
+        }
+        // Clear `rest` outside `POWER` (`DispatcherObject` precedes `TableLeaf`),
+        // then re-check `at_rest` under `POWER` so a concurrent signal is never lost.
+        // SAFETY: the component's event stays live while registered.
+        unsafe { ke::wait::KeClearEvent(rest) };
+        // SAFETY: per the contract.
+        let now_at_rest =
+            unsafe { locked(handle, |_, fx| fx.parts[index as usize].state.at_rest()) };
+        if now_at_rest {
+            // SAFETY: re-signal in case another waiter is sleeping on `rest`.
+            unsafe { ke::wait::KeSetEvent(rest, 0, 0) };
             return;
         }
         // SAFETY: the component's event, which stays with the device.
@@ -792,11 +815,13 @@ pub unsafe extern "C" fn PoFxActivateComponent(handle: *mut c_void, index: u32, 
         misuse(FX_BAD_ARGUMENT, handle.addr(), index as usize, 0);
     }
     let (blocking, other_thread) = checked_flags(handle, index, flags);
-    with("PoFxActivateComponent", handle, |_, fx| {
+    let rest_ev = with("PoFxActivateComponent", handle, |_, fx| {
         let part = part(fx, handle, index);
         part.state.activate();
-        mark(part);
+        rest_event_if_ready(part)
     });
+    // SAFETY: the device was found registered, with this component.
+    unsafe { signal_rest(rest_ev) };
     // SAFETY: the device was found registered, with this component.
     unsafe { settle(handle, index, blocking, other_thread) };
 }
@@ -819,13 +844,15 @@ pub unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flag
     if blocking {
         irql::expect_passive("idling a component and waiting for it");
     }
-    with("PoFxIdleComponent", handle, |_, fx| {
+    let rest_ev = with("PoFxIdleComponent", handle, |_, fx| {
         let part = part(fx, handle, index);
         if part.state.idle().is_err() {
             misuse(FX_NOT_ACTIVATED, handle.addr(), 0, 0);
         }
-        mark(part);
+        rest_event_if_ready(part)
     });
+    // SAFETY: the device was found registered, with this component.
+    unsafe { signal_rest(rest_ev) };
     // SAFETY: the device was found registered, with this component.
     unsafe { settle(handle, index, blocking, other_thread) };
 }
@@ -839,17 +866,19 @@ pub unsafe extern "C" fn PoFxIdleComponent(handle: *mut c_void, index: u32, flag
 /// # Safety
 /// `handle` came from `PoFxRegisterDevice`.
 pub unsafe extern "C" fn PoFxCompleteIdleCondition(handle: *mut c_void, index: u32) {
-    let start = with("PoFxCompleteIdleCondition", handle, |power, fx| {
+    let (start, rest_ev) = with("PoFxCompleteIdleCondition", handle, |power, fx| {
         let part = part(fx, handle, index);
         if part.state.idle_completed().is_err() {
             misuse(FX_NOTHING_TO_COMPLETE, handle.addr(), index as usize, 2);
         }
-        mark(part);
+        let rest_ev = rest_event_if_ready(part);
         // The transition is over (the callback had returned) and
         // something is owed: not from inside the driver's own call.
         let owed = part.state.settled().is_some() && !part.state.at_rest();
-        owed && enqueue(power, fx, handle)
+        (owed && enqueue(power, fx, handle), rest_ev)
     });
+    // SAFETY: the device was found registered, with this component.
+    unsafe { signal_rest(rest_ev) };
     if start {
         start_worker();
     }

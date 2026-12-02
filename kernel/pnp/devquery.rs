@@ -81,7 +81,7 @@ struct QuerySession {
     wait_irp: usize,
 }
 
-static SESSIONS: SpinLock<Vec<QuerySession>> = SpinLock::new(Rank::PnpDevQuery, Vec::new());
+static SESSIONS: SpinLock<Vec<QuerySession>> = SpinLock::new(Rank::TableLeaf, Vec::new());
 
 fn u32_at(buf: &[u8], off: usize) -> u32 {
     buf.get(off..off + 4)

@@ -42,7 +42,7 @@ struct OverflowQueue {
 impl OverflowQueue {
     const fn new() -> Self {
         Self {
-            items: SpinLock::new(Rank::FsOverflow, VecDeque::new()),
+            items: SpinLock::new(Rank::TableLeaf, VecDeque::new()),
             event: SyncEvent(UnsafeCell::new(MaybeUninit::uninit())),
         }
     }

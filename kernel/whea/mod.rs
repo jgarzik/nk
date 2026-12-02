@@ -47,7 +47,7 @@ struct Sources {
 }
 
 static SOURCES: SpinLock<Sources> = SpinLock::new(
-    Rank::Whea,
+    Rank::TableLeaf,
     Sources {
         table: Table::new(),
         configurations: Configurations::new(),

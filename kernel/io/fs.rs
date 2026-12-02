@@ -42,7 +42,7 @@ struct Database {
 /// Windows keeps this under `IopDatabaseResource`. NK holds its lock
 /// only to look at or change the queues, never across a request.
 static DATABASE: SpinLock<Database> = SpinLock::new(
-    Rank::FileSystems,
+    Rank::TableLeaf,
     Database {
         queues: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         changes: 0,

@@ -302,7 +302,7 @@ pub extern "C" fn KeFlushQueuedDpcs() {
 /// broadcasts so two CPUs cannot both raise to `DISPATCH_LEVEL` and deadlock
 /// waiting for each other's high-importance DPCs to run.
 static GENERIC_CALL_LOCK: crate::ex::pushlock::PushLock<()> =
-    crate::ex::pushlock::PushLock::new(());
+    crate::ex::pushlock::PushLock::ranked(crate::ex::pushlock::PassiveRank::GenericCallDpc, ());
 
 /// Shared synchronization barrier passed as `SystemArgument2` to
 /// [`KeGenericCallDpc`] routines.

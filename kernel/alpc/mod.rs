@@ -293,8 +293,10 @@ impl DeliveredSenderTable {
 
 /// Per-message authenticated sender table, stored outside [`STATE`] so sender
 /// metadata queries and token captures do not contend with message routing.
-static DELIVERED_SENDERS: PushLock<DeliveredSenderTable> =
-    PushLock::new(DeliveredSenderTable::new());
+static DELIVERED_SENDERS: PushLock<DeliveredSenderTable> = PushLock::ranked(
+    crate::ex::pushlock::PassiveRank::AlpcDelivered,
+    DeliveredSenderTable::new(),
+);
 
 /// Record an authenticated delivered message in [`DELIVERED_SENDERS`], using
 /// the sender identity captured at send time (`SEC-8`).
@@ -669,7 +671,10 @@ impl AlpcState {
 /// Global ALPC state lock. Never held across dispatcher waits, `KeSetEvent`,
 /// `io::completion::post`, `ob::insert_named`, or `mm::view` calls
 /// (see `doc/LOCKING.md`).
-static STATE: PushLock<AlpcState> = PushLock::new(AlpcState::new());
+static STATE: PushLock<AlpcState> = PushLock::ranked(
+    crate::ex::pushlock::PassiveRank::AlpcState,
+    AlpcState::new(),
+);
 
 fn alpc_err(e: AlpcError) -> NTSTATUS {
     match e {

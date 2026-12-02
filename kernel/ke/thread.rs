@@ -722,8 +722,10 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         (&raw mut (*thread).exit_status)
             .write(AtomicU32::new(nk_ntabi::status::STATUS_PENDING as u32));
         (&raw mut (*thread).hide_from_debugger).write(AtomicBool::new(false));
-        (&raw mut (*thread).thread_name)
-            .write(crate::ex::pushlock::PushLock::new(alloc::vec::Vec::new()));
+        (&raw mut (*thread).thread_name).write(crate::ex::pushlock::PushLock::ranked(
+            crate::ex::pushlock::PassiveRank::ThreadName,
+            alloc::vec::Vec::new(),
+        ));
         (&raw mut (*thread).ready_since).write(AtomicU64::new(0));
         (&raw mut (*thread).held_passive_ranks)
             .write(core::cell::UnsafeCell::new(nk_ke::PassiveHeld::new()));

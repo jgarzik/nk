@@ -73,7 +73,8 @@ static LIVE: SpinLock<Vec<(u64, usize)>> = SpinLock::new(Rank::Mappings, Vec::ne
 
 /// Ranges reserved by `MmAllocateMappingAddress`: `(va, pages, pool_tag)`.
 /// Never held at the same time as [`LIVE`].
-static RESERVED: SpinLock<Vec<(u64, usize, u32)>> = SpinLock::new(Rank::Mappings, Vec::new());
+static RESERVED: SpinLock<Vec<(u64, usize, u32)>> =
+    SpinLock::new(Rank::MappingsReserved, Vec::new());
 
 /// Reserve `pages` pages of kernel VA for `MmMapLockedPagesWithReservedMapping`.
 pub fn alloc_reserved(pages: usize, tag: u32) -> Option<u64> {

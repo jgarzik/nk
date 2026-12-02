@@ -261,19 +261,22 @@ pub unsafe fn mount(
         (*volume).DeviceExtension.cast::<Vcb>().write(Vcb {
             vpb,
             target,
-            state: PushLock::new(VcbState {
-                share: SHARE_ACCESS {
-                    OpenCount: 0,
-                    Readers: 0,
-                    Writers: 0,
-                    Deleters: 0,
-                    SharedRead: 0,
-                    SharedWrite: 0,
-                    SharedDelete: 0,
+            state: PushLock::ranked(
+                crate::ex::pushlock::PassiveRank::RawVcb,
+                VcbState {
+                    share: SHARE_ACCESS {
+                        OpenCount: 0,
+                        Readers: 0,
+                        Writers: 0,
+                        Deleters: 0,
+                        SharedRead: 0,
+                        SharedWrite: 0,
+                        SharedDelete: 0,
+                    },
+                    open_count: 0,
+                    locked_by: core::ptr::null_mut(),
                 },
-                open_count: 0,
-                locked_by: core::ptr::null_mut(),
-            }),
+            ),
         });
         Ok(volume)
     }

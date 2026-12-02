@@ -89,7 +89,7 @@ struct NotifyTables {
 }
 
 static TABLES: SpinLock<NotifyTables> = SpinLock::new(
-    Rank::ProcessNotify,
+    Rank::TableLeaf,
     NotifyTables {
         process: [const { None }; SLOTS],
         thread: [const { None }; SLOTS],

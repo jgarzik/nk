@@ -1128,7 +1128,10 @@ struct SessionImage {
 
 /// Session-space images loaded into `SESSION_IMAGE_BASE..SESSION_IMAGE_END`.
 static SESSION_IMAGES: crate::ex::pushlock::PushLock<Vec<SessionImage>> =
-    crate::ex::pushlock::PushLock::new(Vec::new());
+    crate::ex::pushlock::PushLock::ranked(
+        crate::ex::pushlock::PassiveRank::SessionImages,
+        Vec::new(),
+    );
 
 /// Whether `name` is already registered as a session-space driver image.
 pub fn is_session_image(name: &str) -> bool {

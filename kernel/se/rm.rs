@@ -72,7 +72,7 @@ struct LogonTable {
 
 /// Kernel logon-session table (`SeCreateLogonSession` / `SeDeleteLogonSession`).
 static LOGON_SESSIONS: SpinLock<LogonTable> = SpinLock::new(
-    Rank::SeLogonSessions,
+    Rank::TableLeaf,
     LogonTable {
         sessions: BTreeMap::new(),
         callbacks: Vec::new(),
@@ -82,7 +82,8 @@ static LOGON_SESSIONS: SpinLock<LogonTable> = SpinLock::new(
 /// Passive-level lock serializing termination-callback execution with
 /// `SeUnregisterLogonSessionTerminatedRoutineEx` so an unregistering driver
 /// cannot unload while a callback is still running on another CPU.
-static RM_CALLBACK_LOCK: crate::ex::pushlock::PushLock<()> = crate::ex::pushlock::PushLock::new(());
+static RM_CALLBACK_LOCK: crate::ex::pushlock::PushLock<()> =
+    crate::ex::pushlock::PushLock::ranked(crate::ex::pushlock::PassiveRank::RmCallback, ());
 
 /// Maximum concurrent `\SeRmCommandPort` client communication handles.
 const MAX_RM_CLIENTS: usize = 64;
