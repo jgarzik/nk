@@ -29,20 +29,24 @@ struct UserTables;
 
 impl TableMem for UserTables {
     fn alloc_table(&mut self) -> Option<u64> {
-        alloc_frames(1)
+        let frame = alloc_frames(1)?;
+        // Ensure zeroing stores to `frame` are visible to hardware page-table
+        // walkers before the caller publishes a parent descriptor (ARCH-1).
+        arch::page_table_publish_barrier();
+        Some(frame)
     }
 
     fn read(&self, table: u64, index: usize) -> u64 {
         // SAFETY: `table` is a live page-table frame reachable through the
         // direct map; `index` is below 512.
         unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(index)) }
-            .load(Ordering::Relaxed)
+            .load(Ordering::Acquire)
     }
 
     fn write(&mut self, table: u64, index: usize, entry: u64) {
         // SAFETY: as in `read`.
         unsafe { AtomicU64::from_ptr(phys_to_virt(table).cast::<u64>().add(index)) }
-            .store(entry, Ordering::Relaxed);
+            .store(entry, Ordering::Release);
     }
 }
 

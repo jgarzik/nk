@@ -618,6 +618,16 @@ pub fn mapping_sync() {
     unsafe { core::arch::asm!("dsb ishst", "isb", options(nostack)) };
 }
 
+/// Order prior zeroing/initialization stores to a newly allocated page-table
+/// frame before writing the parent table descriptor that publishes it so
+/// ARM64 hardware translation-table walkers never observe stale pre-zero bytes
+/// from a recycled frame (ARCH-1).
+#[inline]
+pub fn page_table_publish_barrier() {
+    // SAFETY: data synchronization barrier only orders memory visibility.
+    unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
+}
+
 pub use clock::{CLOCK, calibrate as clock_calibrate, next as clock_next};
 
 /// Start the clock interrupt, every `period` counter ticks.

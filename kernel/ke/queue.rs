@@ -335,7 +335,8 @@ pub unsafe extern "C" fn KeRemoveQueue(
                 if now >= due {
                     return core::ptr::without_provenance_mut(STATUS_TIMEOUT as usize);
                 }
-                Some(-((due - now) as i64))
+                let rem = (due - now).min(i64::MAX as u64) as i64;
+                Some(-rem)
             }
         };
         // SAFETY: `queue.Header` is a live dispatcher object.

@@ -357,34 +357,21 @@ pub fn firmware_leave(saved: u64) {
     }
 }
 
-/// Run a UEFI runtime service call while preserving x87/XMM register state
-/// (the kernel compiles without SSE, while UEFI runtime code freely uses XMM)
-/// and temporarily switching CR3 to the system address space where firmware
-/// regions are identity-mapped.
+/// Run a UEFI runtime service call while preserving full x87/SSE/AVX extended
+/// processor state (the kernel compiles without SSE, while UEFI runtime code
+/// freely uses XMM/YMM) and temporarily switching CR3 to the system address
+/// space where firmware regions are identity-mapped.
 pub fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
-    #[repr(C, align(16))]
-    struct FxSave([u8; 512]);
-    let mut fp = FxSave([0u8; 512]);
-    // SAFETY: `fp` is 16-byte aligned and 512 bytes long; CR0.EM=0 and CR4.OSFXSR=1
-    // are enabled at early boot.
-    unsafe {
-        core::arch::asm!(
-            "fxsave64 [{p}]",
-            p = in(reg) fp.0.as_mut_ptr(),
-            options(nostack),
-        );
-    }
+    #[repr(C, align(64))]
+    struct XSaveArea([u8; xstate::MAX_AREA_SIZE]);
+    let mut fp = XSaveArea([0u8; xstate::MAX_AREA_SIZE]);
+    // SAFETY: `fp` is 64-byte aligned and `MAX_AREA_SIZE >= xstate::area_size()`.
+    unsafe { xstate::save(fp.0.as_mut_ptr()) };
     let saved = firmware_enter();
     let result = call();
     firmware_leave(saved);
     // SAFETY: `fp` holds the exact image saved above on the same CPU.
-    unsafe {
-        core::arch::asm!(
-            "fxrstor64 [{p}]",
-            p = in(reg) fp.0.as_ptr(),
-            options(nostack),
-        );
-    }
+    unsafe { xstate::restore(fp.0.as_mut_ptr()) };
     result
 }
 
@@ -473,6 +460,12 @@ fn flush_local(va: usize) {
 
 /// Make new mappings visible. x86 needs nothing after adding an entry.
 pub fn mapping_sync() {}
+
+/// Order prior zeroing/initialization stores to a newly allocated page-table
+/// frame before writing the parent table descriptor that publishes it (ARCH-1).
+/// x86-64 TSO guarantees store-store ordering in hardware.
+#[inline]
+pub fn page_table_publish_barrier() {}
 
 pub use clock::{CLOCK, calibrate as clock_calibrate, next as clock_next};
 

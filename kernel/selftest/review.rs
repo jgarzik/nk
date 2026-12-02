@@ -51,6 +51,7 @@ pub static GROUP: Group = Group {
         "tm.reg-tx.lifecycle",
         "po.info.capabilities",
         "etw.trace.control",
+        "ke.sync.audit",
     ],
     run,
     manual: false,
@@ -837,6 +838,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("tm.reg-tx.lifecycle", tm_reg_tx_lifecycle);
     r.check("po.info.capabilities", po_info_capabilities);
     r.check("etw.trace.control", etw_trace_control);
+    r.check("ke.sync.audit", ke_sync_audit);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -2787,6 +2789,166 @@ fn etw_trace_control() -> Result<(), &'static str> {
     }
     if st_after_stop != STATUS_WMI_INSTANCE_NOT_FOUND {
         return Err("NtTraceControl(QueryLogger) still found stopped session");
+    }
+    Ok(())
+}
+
+/// Regression tests for Commit 1 (`SYNC-1`, `SYNC-2`, `SYNC-4`, `SYNC-6`):
+/// - `NtAssociateWaitCompletionPacket` must reject `MUTANT_TYPE` (`SYNC-2`);
+/// - `KeGenericCallDpc` at `DISPATCH_LEVEL` must run callbacks at `DISPATCH_LEVEL`
+///   with no `Rank::Ipi` held (`SYNC-4`);
+/// - `KeRemoveQueue` with `i64::MIN` timeout must not overflow (`SYNC-6`);
+/// - Rapid `KeSetTimerEx` + `KeCancelTimer` re-arming settles cleanly (`SYNC-1`).
+fn ke_sync_audit() -> Result<(), &'static str> {
+    use crate::ex::tp::{NtAssociateWaitCompletionPacket, NtCreateWaitCompletionPacket};
+    use crate::io::completion::NtCreateIoCompletion;
+    use crate::ke::dpc::{KeGenericCallDpc, KeSignalCallDpcDone};
+    use crate::ke::queue::{KeInitializeQueue, KeInsertQueue, KeRemoveQueue};
+    use crate::ke::timer::{KeCancelTimer, KeInitializeTimer, KeSetTimerEx};
+    use crate::ob::event::NtCreateMutant;
+    use nk_ntabi::ke::{KDPC, KQUEUE, KTIMER, LIST_ENTRY};
+    use nk_ntabi::status::{STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS};
+
+    // 1. SYNC-2: signaled Mutant must be rejected by NtAssociateWaitCompletionPacket.
+    let mut h_mutant: *mut c_void = core::ptr::null_mut();
+    let mut h_iocp: *mut c_void = core::ptr::null_mut();
+    let mut h_wcp: *mut c_void = core::ptr::null_mut();
+    // SAFETY: local output handles in kernel mode.
+    let st_m = unsafe { NtCreateMutant(&raw mut h_mutant, 0x001F_0001, core::ptr::null(), 0) };
+    // SAFETY: local output handle in kernel mode.
+    let st_i = unsafe { NtCreateIoCompletion(&raw mut h_iocp, 0x001F_0003, core::ptr::null(), 0) };
+    // SAFETY: local output handle in kernel mode.
+    let st_w =
+        unsafe { NtCreateWaitCompletionPacket(&raw mut h_wcp, 0x001F_0001, core::ptr::null()) };
+    if st_m != STATUS_SUCCESS || st_i != STATUS_SUCCESS || st_w != STATUS_SUCCESS {
+        if !h_wcp.is_null() {
+            let _ = handle::close(h_wcp as u64);
+        }
+        if !h_iocp.is_null() {
+            let _ = handle::close(h_iocp as u64);
+        }
+        if !h_mutant.is_null() {
+            let _ = handle::close(h_mutant as u64);
+        }
+        return Err("failed to create handles for WCP mutant regression test");
+    }
+    let mut already: u8 = 0;
+    // SAFETY: valid handles and local output byte.
+    let st_assoc = unsafe {
+        NtAssociateWaitCompletionPacket(
+            h_wcp,
+            h_iocp,
+            h_mutant,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            STATUS_SUCCESS,
+            0,
+            &raw mut already,
+        )
+    };
+    let _ = handle::close(h_wcp as u64);
+    let _ = handle::close(h_iocp as u64);
+    let _ = handle::close(h_mutant as u64);
+    if st_assoc != STATUS_OBJECT_TYPE_MISMATCH {
+        return Err("NtAssociateWaitCompletionPacket did not reject MUTANT_TYPE");
+    }
+
+    // 2. SYNC-4: KeGenericCallDpc at DISPATCH_LEVEL must execute callbacks at DISPATCH_LEVEL.
+    struct GenericDpcCtx {
+        bad_irql: AtomicBool,
+        ev: KEVENT,
+    }
+    /// # Safety
+    /// Called as a `KeGenericCallDpc` routine with `ctx` pointing to a live
+    /// `GenericDpcCtx` and `arg1` pointing to the broadcast `done` counter.
+    unsafe extern "C" fn check_generic_dpc(
+        _dpc: *mut KDPC,
+        ctx: *mut c_void,
+        arg1: *mut c_void,
+        _arg2: *mut c_void,
+    ) {
+        // SAFETY: `ctx` points to `GenericDpcCtx` pinned on caller stack.
+        let c = unsafe { &*ctx.cast::<GenericDpcCtx>() };
+        if irql::current() != irql::DISPATCH_LEVEL {
+            c.bad_irql.store(true, Ordering::Release);
+        }
+        // Signaling a `KEVENT` takes `ObjectLock (Rank 11)` — would bugcheck
+        // under `Rank::Ipi (200)` or at `IPI_LEVEL (14)`.
+        // SAFETY: `c.ev` is an initialized `KEVENT`.
+        unsafe {
+            crate::ke::wait::KeSetEvent((&raw const c.ev).cast_mut(), 0, 0);
+            KeSignalCallDpcDone(arg1);
+        }
+    }
+    let mut ctx = GenericDpcCtx {
+        bad_irql: AtomicBool::new(false),
+        // SAFETY: `KEVENT` is initialized immediately below by `KeInitializeEvent`.
+        ev: unsafe { core::mem::zeroed() },
+    };
+    // SAFETY: local `KEVENT`.
+    unsafe { crate::ke::wait::KeInitializeEvent(&raw mut ctx.ev, 0, 0) };
+    let old = irql::raise(irql::DISPATCH_LEVEL);
+    // SAFETY: valid DPC callback and pinned context.
+    unsafe { KeGenericCallDpc(Some(check_generic_dpc), (&raw mut ctx).cast()) };
+    irql::lower(old);
+    if ctx.bad_irql.load(Ordering::Acquire) {
+        return Err("KeGenericCallDpc at DISPATCH_LEVEL did not run callback at DISPATCH_LEVEL");
+    }
+
+    // 3. SYNC-6: KeRemoveQueue with `i64::MIN` timeout must not overflow.
+    let mut q = core::mem::MaybeUninit::<KQUEUE>::zeroed();
+    let mut item = LIST_ENTRY {
+        Flink: core::ptr::null_mut(),
+        Blink: core::ptr::null_mut(),
+    };
+    // SAFETY: local `KQUEUE` and `LIST_ENTRY`.
+    unsafe { KeInitializeQueue(q.as_mut_ptr(), 1) };
+    struct QueuePush {
+        q: usize,
+        entry: usize,
+    }
+    fn push_later(arg: usize) {
+        // SAFETY: `QueuePush` lives on `ke_sync_audit` stack until joined.
+        let p = unsafe { &*(arg as *const QueuePush) };
+        time::stall(5_000);
+        // SAFETY: valid queue and entry pointers.
+        unsafe {
+            KeInsertQueue(p.q as *mut KQUEUE, p.entry as *mut LIST_ENTRY);
+        }
+    }
+    let push_ctx = QueuePush {
+        q: q.as_mut_ptr().addr(),
+        entry: (&raw mut item).addr(),
+    };
+    let pusher = thread::create_referenced(
+        push_later,
+        (&raw const push_ctx).addr(),
+        thread::NORMAL_PRIORITY,
+        smp::online(),
+    )
+    .map_err(|_| "failed to spawn queue pusher thread")?;
+    let inf_timeout: i64 = i64::MIN;
+    // SAFETY: `q` is initialized and `inf_timeout` is valid.
+    let got = unsafe { KeRemoveQueue(q.as_mut_ptr(), KERNEL_MODE, &raw const inf_timeout) };
+    // SAFETY: `pusher` is a live `Thread`.
+    unsafe {
+        wait::wait(Some(pusher.cast()), None);
+        ObfDereferenceObject(pusher.cast());
+        let _ = crate::ke::queue::KeRundownQueue(q.as_mut_ptr());
+    }
+    if got != &raw mut item {
+        return Err("KeRemoveQueue(i64::MIN) did not return queued item");
+    }
+
+    // 4. SYNC-1: repeated short-due `KeSetTimerEx` + `KeCancelTimer` must settle cleanly.
+    let mut t = core::mem::MaybeUninit::<KTIMER>::zeroed();
+    // SAFETY: local `KTIMER`.
+    unsafe {
+        KeInitializeTimer(t.as_mut_ptr());
+        for _ in 0..32 {
+            let _ = KeSetTimerEx(t.as_mut_ptr(), -10_000, 0, core::ptr::null_mut());
+            let _ = KeCancelTimer(t.as_mut_ptr());
+        }
     }
     Ok(())
 }

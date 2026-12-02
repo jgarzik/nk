@@ -222,6 +222,7 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
         let e = pt_read_slot(pdpt, pdpt_idx);
         if !arch_pt.present(e) {
             let f = crate::mm::alloc_frames(1).ok_or(MapError::NoMemory)?;
+            arch::page_table_publish_barrier();
             pt_write_slot(pdpt, pdpt_idx, arch_pt.table(f));
             f
         } else {
@@ -232,6 +233,7 @@ fn map_session_page(pdpt: u64, va: u64, pa: u64, prot: Prot) -> Result<(), MapEr
         let e = pt_read_slot(pd, pd_idx);
         if !arch_pt.present(e) {
             let f = crate::mm::alloc_frames(1).ok_or(MapError::NoMemory)?;
+            arch::page_table_publish_barrier();
             pt_write_slot(pd, pd_idx, arch_pt.table(f));
             f
         } else {

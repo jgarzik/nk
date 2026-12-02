@@ -272,7 +272,11 @@ fn send(id: u64, vector: u32) {
 
 /// Send software-generated interrupt `vector` to this processor.
 pub fn self_interrupt(vector: u32) {
+    // Mask interrupts so the thread cannot migrate between reading `MPIDR_EL1`
+    // and writing `ICC_SGI1R_EL1` (ARCH-5).
+    let saved = super::interrupts_off();
     send(super::platform::current_cpu_id(), vector);
+    super::interrupts_restore(saved);
 }
 
 /// Send software-generated interrupt `vector` to processor `number`.

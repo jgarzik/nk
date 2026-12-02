@@ -19,3 +19,4 @@ ke.apc.remove ok
 ke.apc.disabled ok
 ke.bugcheck.register ok
 ke.bugcheck.order ok
+ke.sync.audit ok

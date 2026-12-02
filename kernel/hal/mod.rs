@@ -47,9 +47,35 @@ pub fn init(info: &BootInfo) {
 ///
 /// Runtime code runs at its physical addresses, on the caller's stack.
 /// The architecture saves/restores FPU/SIMD state and switches the address
-/// space around the call.
+/// space around the call. When called from a non-System thread below
+/// `DISPATCH_LEVEL`, attaches to the System process via `KeStackAttachProcess`
+/// so preemption during the firmware call cannot restore the caller's user
+/// `CR3`/`TTBR0_EL1` and unmap firmware's identity-mapped low half (ARCH-2).
 fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
-    arch::firmware_call(call)
+    let cur_thread = crate::ke::pcr::current_thread();
+    let system = crate::ps::process::system();
+    let need_attach = crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
+        && !cur_thread.is_null()
+        && !system.is_null()
+        && !core::ptr::eq(
+            crate::ps::process::IoGetCurrentProcess().cast::<u8>(),
+            system,
+        );
+    if need_attach {
+        let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
+        // SAFETY: `system` is the permanent System `EPROCESS` and IRQL < DISPATCH_LEVEL.
+        unsafe {
+            crate::ps::process::KeStackAttachProcess(system.cast(), apc_state.as_mut_ptr());
+        }
+        let result = arch::firmware_call(call);
+        // SAFETY: `apc_state` was populated by `KeStackAttachProcess` above.
+        unsafe {
+            crate::ps::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
+        }
+        result
+    } else {
+        arch::firmware_call(call)
+    }
 }
 
 /// Power the machine off through UEFI runtime services, falling back to ACPI

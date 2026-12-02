@@ -323,6 +323,9 @@ nk_vectors:
 nk_stack_overflow:
     msr tpidrro_el0, x0
     mrs x0, tpidr_el1
+    // Restore kernel `x18` (PCR) in case the overflow happened on EL0->EL1
+    // entry where `x18` still holds user TEB (ARCH-4).
+    mov x18, x0
     ldr x0, [x0, #{overflow_top}]
     mov x1, sp
     mov sp, x0
