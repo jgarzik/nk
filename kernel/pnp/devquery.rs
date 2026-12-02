@@ -18,11 +18,12 @@ use super::{node, registry};
 use crate::io::irp;
 use crate::ke::{Rank, SpinLock};
 use crate::svc::capture;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, Ordering};
-use nk_ntabi::io::{DEVICE_OBJECT, IRP, SL_PENDING_RETURNED, USER_MODE};
+use nk_ntabi::io::{DEVICE_OBJECT, IRP, SL_PENDING_RETURNED};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_CANCELLED, STATUS_INVALID_HANDLE,
     STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
@@ -64,6 +65,11 @@ enum QueryEvent {
     Device { action: u32, instance: String },
 }
 
+/// Maximum queued result events per `\Dev\Query` session.
+const MAX_SESSION_EVENTS: usize = 512;
+/// Maximum active `\Dev\Query` sessions across the system.
+const MAX_SESSIONS: usize = 256;
+
 struct QuerySession {
     file_obj: usize,
     object_type: u32,
@@ -71,7 +77,7 @@ struct QuerySession {
     /// When non-empty, only devices whose `ClassGUID` equals one of these GUIDs match.
     class_guids: Vec<[u8; 16]>,
     seen: Vec<String>,
-    queue: Vec<QueryEvent>,
+    queue: VecDeque<QueryEvent>,
     wait_irp: usize,
 }
 
@@ -83,41 +89,17 @@ fn u32_at(buf: &[u8], off: usize) -> u32 {
         .map_or(0, u32::from_le_bytes)
 }
 
-fn parse_guid_text(text: &str) -> Option<[u8; 16]> {
-    let s = text.trim().trim_start_matches('{').trim_end_matches('}');
-    let mut parts = s.split('-');
-    let d1 = u32::from_str_radix(parts.next()?, 16).ok()?;
-    let d2 = u16::from_str_radix(parts.next()?, 16).ok()?;
-    let d3 = u16::from_str_radix(parts.next()?, 16).ok()?;
-    let p4 = parts.next()?;
-    let p5 = parts.next()?;
-    if p4.len() != 4 || p5.len() != 12 || parts.next().is_some() {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&d1.to_le_bytes());
-    out[4..6].copy_from_slice(&d2.to_le_bytes());
-    out[6..8].copy_from_slice(&d3.to_le_bytes());
-    let hex_byte = |src: &str, i: usize| u8::from_str_radix(&src[i..i + 2], 16).ok();
-    out[8] = hex_byte(p4, 0)?;
-    out[9] = hex_byte(p4, 2)?;
-    for i in 0..6 {
-        out[10 + i] = hex_byte(p5, i * 2)?;
-    }
-    Some(out)
-}
-
 fn device_class_guid(instance: &str) -> Option<[u8; 16]> {
     let key = registry::enum_key(instance);
     if let Some(text) = registry::string(&key, "ClassGUID")
-        && let Some(g) = parse_guid_text(&text)
+        && let Some(g) = nk_pnp::ids::guid_from_text(&text)
     {
         return Some(g);
     }
     node::by_instance(instance)
         .and_then(node::get)
         .and_then(|n| n.class)
-        .and_then(|text| parse_guid_text(&text))
+        .and_then(|text| nk_pnp::ids::guid_from_text(&text))
 }
 
 fn matches_class_filter(class_guids: &[[u8; 16]], dev_class: Option<[u8; 16]>) -> bool {
@@ -148,7 +130,10 @@ fn parse_query_create(buf: &[u8]) -> Result<ParsedQueryCreate, NTSTATUS> {
     let filter_ref = u32_at(buf, 0x4C);
     let mut class_guids = Vec::new();
     let mut has_unhandled_filter = false;
-    if filter_ref != 0 && filter_count > 0 && filter_count <= 64 {
+    if filter_ref != 0 && filter_count > 0 {
+        if filter_count > 64 {
+            return Err(nk_ntabi::status::STATUS_NOT_SUPPORTED);
+        }
         let entries_off = 0x5Cusize;
         let stride = 44usize;
         let Some(entries_end) = entries_off.checked_add(
@@ -158,46 +143,66 @@ fn parse_query_create(buf: &[u8]) -> Result<ParsedQueryCreate, NTSTATUS> {
         ) else {
             return Err(STATUS_INVALID_PARAMETER);
         };
-        if entries_end <= buf.len() {
-            let mut deferred = entries_end;
-            for i in 0..filter_count {
-                let off = entries_off + i * stride;
-                let op = u32_at(buf, off);
-                let mut fmtid = [0u8; 16];
-                fmtid.copy_from_slice(&buf[off + 4..off + 20]);
-                let pid = u32_at(buf, off + 20);
-                let locale_ref = u32_at(buf, off + 28);
-                let prop_type = u32_at(buf, off + 32);
-                let buf_size = u32_at(buf, off + 36) as usize;
-                let buf_ref = u32_at(buf, off + 40);
-                if locale_ref != 0 && deferred + 12 <= buf.len() {
-                    let actual = u32_at(buf, deferred + 8) as usize;
-                    deferred = (deferred + 12 + actual.saturating_mul(2) + 3) & !3;
+        if entries_end > buf.len() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let mut deferred = entries_end;
+        for i in 0..filter_count {
+            let off = entries_off + i * stride;
+            let op = u32_at(buf, off);
+            let mut fmtid = [0u8; 16];
+            fmtid.copy_from_slice(&buf[off + 4..off + 20]);
+            let pid = u32_at(buf, off + 20);
+            let locale_ref = u32_at(buf, off + 28);
+            let prop_type = u32_at(buf, off + 32);
+            let buf_size = u32_at(buf, off + 36) as usize;
+            let buf_ref = u32_at(buf, off + 40);
+            if locale_ref != 0 {
+                if deferred.saturating_add(12) > buf.len() {
+                    return Err(STATUS_INVALID_PARAMETER);
                 }
-                if buf_ref != 0 && deferred + 4 <= buf.len() {
-                    let count = u32_at(buf, deferred) as usize;
-                    let data_off = deferred + 4;
-                    if data_off + count <= buf.len() {
-                        if op == DEVPROP_OPERATOR_EQUALS
-                            && fmtid == DEVICE_CATEGORY
-                            && pid == 10
-                            && prop_type == DEVPROP_TYPE_GUID
-                            && buf_size == 16
-                            && count >= 16
-                        {
-                            let mut g = [0u8; 16];
-                            g.copy_from_slice(&buf[data_off..data_off + 16]);
-                            if !class_guids.contains(&g) {
-                                class_guids.push(g);
-                            }
-                        } else {
-                            has_unhandled_filter = true;
-                        }
-                        deferred = (data_off + count + 3) & !3;
+                let actual = u32_at(buf, deferred + 8) as usize;
+                let step = actual
+                    .checked_mul(2)
+                    .and_then(|b| deferred.checked_add(12)?.checked_add(b))
+                    .and_then(|e| e.checked_add(3))
+                    .map(|e| e & !3)
+                    .ok_or(STATUS_INVALID_PARAMETER)?;
+                if step > buf.len() {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                deferred = step;
+            }
+            if buf_ref != 0 {
+                if deferred.saturating_add(4) > buf.len() {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                let count = u32_at(buf, deferred) as usize;
+                let data_off = deferred + 4;
+                let data_end = data_off
+                    .checked_add(count)
+                    .ok_or(STATUS_INVALID_PARAMETER)?;
+                if data_end > buf.len() {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                if op == DEVPROP_OPERATOR_EQUALS
+                    && fmtid == DEVICE_CATEGORY
+                    && pid == 10
+                    && prop_type == DEVPROP_TYPE_GUID
+                    && buf_size == 16
+                    && count >= 16
+                {
+                    let mut g = [0u8; 16];
+                    g.copy_from_slice(&buf[data_off..data_off + 16]);
+                    if !class_guids.contains(&g) {
+                        class_guids.push(g);
                     }
-                } else if !matches!(op, 0x0030_0000 | 0x0040_0000 | 0x0010_0000 | 0x0020_0000) {
+                } else {
                     has_unhandled_filter = true;
                 }
+                deferred = data_end.checked_add(3).ok_or(STATUS_INVALID_PARAMETER)? & !3;
+            } else if !matches!(op, 0x0030_0000 | 0x0040_0000 | 0x0010_0000 | 0x0020_0000) {
+                has_unhandled_filter = true;
             }
         }
     }
@@ -352,7 +357,7 @@ pub unsafe fn ioctl(
                 return Some((nk_ntabi::status::STATUS_NOT_SUPPORTED, 0));
             }
 
-            let mut queue = Vec::new();
+            let mut queue = VecDeque::new();
             let mut seen = Vec::new();
             if object_type == DEV_OBJECT_TYPE_DEVICE {
                 let mut matches = Vec::new();
@@ -368,14 +373,17 @@ pub unsafe fn ioctl(
                 }
                 matches.sort_by_key(|a| a.to_ascii_uppercase());
                 for inst in matches {
+                    if queue.len() + 1 >= MAX_SESSION_EVENTS {
+                        break;
+                    }
                     seen.push(inst.clone());
-                    queue.push(QueryEvent::Device {
+                    queue.push_back(QueryEvent::Device {
                         action: DEV_QUERY_RESULT_ADD,
                         instance: inst,
                     });
                 }
             }
-            queue.push(QueryEvent::StateChange(DEV_QUERY_STATE_ENUM_COMPLETED));
+            queue.push_back(QueryEvent::StateChange(DEV_QUERY_STATE_ENUM_COMPLETED));
 
             let needed: usize = 16 + 64 + queue.iter().map(event_serialized_len).sum::<usize>();
             let next_len = (needed as u32).max(0x1000);
@@ -395,6 +403,11 @@ pub unsafe fn ioctl(
                             old_wait = old.wait_irp;
                         }
                     }
+                } else if sessions.len() >= MAX_SESSIONS {
+                    return Some((nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0));
+                }
+                if sessions.try_reserve(1).is_err() {
+                    return Some((nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0));
                 }
                 sessions.push(QuerySession {
                     file_obj,
@@ -427,6 +440,8 @@ pub unsafe fn ioctl(
             if user_out.is_null() || out_len < 16 {
                 return Some((STATUS_BUFFER_TOO_SMALL, 0));
             }
+            // SAFETY: `req` is a live IRP.
+            let mode = unsafe { (*req).RequestorMode };
             let max_out = out_len as usize;
             let (batch, more_len, update_results) = {
                 let mut sessions = SESSIONS.lock();
@@ -442,7 +457,7 @@ pub unsafe fn ioctl(
                 } else {
                     let mut taken = Vec::new();
                     let mut used = 16 + 64;
-                    while let Some(front) = s.queue.first() {
+                    while let Some(front) = s.queue.front() {
                         let need = event_serialized_len(front);
                         if used + need > max_out {
                             if taken.is_empty() {
@@ -453,7 +468,9 @@ pub unsafe fn ioctl(
                             break;
                         }
                         used += need;
-                        taken.push(s.queue.remove(0));
+                        if let Some(ev) = s.queue.pop_front() {
+                            taken.push(ev);
+                        }
                     }
                     let rem: usize = s.queue.iter().map(event_serialized_len).sum();
                     let rem_len = if rem > 0 {
@@ -485,8 +502,17 @@ pub unsafe fn ioctl(
                 }
             }
             // SAFETY: fault-protected copy to caller `UserBuffer`.
-            if unsafe { capture::copy_to_caller(user_out, &out, USER_MODE) }.is_err() {
-                return Some((STATUS_INVALID_PARAMETER, 0));
+            if unsafe { capture::copy_to_caller(user_out, &out, mode) }.is_err() {
+                // Restore dequeued events on copy-out fault so none are lost.
+                if !batch.is_empty() {
+                    let mut sessions = SESSIONS.lock();
+                    if let Some(s) = sessions.iter_mut().find(|s| s.file_obj == file_obj) {
+                        for ev in batch.into_iter().rev() {
+                            s.queue.push_front(ev);
+                        }
+                    }
+                }
+                return Some((nk_ntabi::status::STATUS_ACCESS_VIOLATION, 0));
             }
             Some((STATUS_SUCCESS, out.len()))
         }
@@ -498,6 +524,9 @@ pub unsafe fn ioctl(
             let Some(s) = sessions.iter_mut().find(|s| s.file_obj == file_obj) else {
                 return Some((STATUS_INVALID_HANDLE, 0));
             };
+            if s.wait_irp != 0 {
+                return Some((nk_ntabi::status::STATUS_INVALID_DEVICE_REQUEST, 0));
+            }
             if !s.queue.is_empty() {
                 let needed: usize =
                     16 + 64 + s.queue.iter().map(event_serialized_len).sum::<usize>();
@@ -519,19 +548,27 @@ pub unsafe fn ioctl(
                 return Some((STATUS_SUCCESS, 16));
             }
             // Pend IRP with cancel routine (`IoMarkIrpPending` + `IoSetCancelRoutine`).
+            // Once `SL_PENDING_RETURNED` is set, WDM requires returning `STATUS_PENDING`
+            // (`None`) even if the IRP is already cancelled and completed immediately.
             // SAFETY: `req` is a live IRP being pended.
-            unsafe {
+            let cancelled_now = unsafe {
                 (*(*req).CurrentStackLocation).Control |= SL_PENDING_RETURNED;
                 AtomicPtr::from_ptr(&raw mut (*req).CancelRoutine)
                     .swap(cancel_wait_irp as *mut c_void, Ordering::SeqCst);
-                if irp::cancel_flag(req).load(Ordering::SeqCst) != 0
+                irp::cancel_flag(req).load(Ordering::SeqCst) != 0
                     && !AtomicPtr::from_ptr(&raw mut (*req).CancelRoutine)
                         .swap(core::ptr::null_mut(), Ordering::SeqCst)
                         .is_null()
-                {
-                    drop(sessions);
-                    return Some((STATUS_CANCELLED, 0));
+            };
+            if cancelled_now {
+                drop(sessions);
+                // SAFETY: `req` was marked pending and its cancel routine was reclaimed.
+                unsafe {
+                    (*req).IoStatus.Status = STATUS_CANCELLED;
+                    (*req).IoStatus.Information = 0;
+                    irp::IofCompleteRequest(req, 0);
                 }
+                return None;
             }
             s.wait_irp = req as usize;
             None
@@ -562,14 +599,18 @@ pub fn notify_device_changed(instance: &str) {
             let already = s.seen.iter().any(|e| e.eq_ignore_ascii_case(instance));
             let action = if already {
                 DEV_QUERY_RESULT_UPDATE
-            } else {
+            } else if s.seen.len() < MAX_SESSION_EVENTS && s.seen.try_reserve(1).is_ok() {
                 s.seen.push(String::from(instance));
                 DEV_QUERY_RESULT_ADD
+            } else {
+                DEV_QUERY_RESULT_UPDATE
             };
-            s.queue.push(QueryEvent::Device {
-                action,
-                instance: String::from(instance),
-            });
+            if s.queue.len() < MAX_SESSION_EVENTS && s.queue.try_reserve(1).is_ok() {
+                s.queue.push_back(QueryEvent::Device {
+                    action,
+                    instance: String::from(instance),
+                });
+            }
             if s.wait_irp != 0 {
                 let req = core::ptr::with_exposed_provenance_mut::<IRP>(s.wait_irp);
                 // SAFETY: `req` is a live pended IRP in `SESSIONS`.
@@ -582,7 +623,9 @@ pub fn notify_device_changed(instance: &str) {
                     s.wait_irp = 0;
                     let needed: usize =
                         16 + 64 + s.queue.iter().map(event_serialized_len).sum::<usize>();
-                    ready.push((irp_addr, (needed as u32).max(0x1000)));
+                    if ready.try_reserve(1).is_ok() {
+                        ready.push((irp_addr, (needed as u32).max(0x1000)));
+                    }
                 }
             }
         }

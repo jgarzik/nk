@@ -102,7 +102,58 @@ const DN_NT_DRIVER: u32 = 0x0100_0000;
 
 static DEVICE: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(1);
-static NOTIFICATIONS: PushLock<Vec<u64>> = PushLock::new(Vec::new());
+/// Maximum concurrent `IOCTL_CM_REGISTER_NOTIFICATION` entries.
+const MAX_NOTIFICATIONS: usize = 256;
+static NOTIFICATIONS: PushLock<Vec<(usize, u64)>> = PushLock::new(Vec::new());
+
+/// Whether the caller may perform mutating PnP DeviceApi operations
+/// (`SET_OBJECT_PROPERTY`, `DELETE_DEVICE_KEY`, `QUERY_REMOVE`, `DEVICE_ACTION`,
+/// or software-key creation): kernel mode, `SYSTEM`, `Administrators`, or
+/// enabled `SeLoadDriverPrivilege`.
+fn caller_can_mutate(mode: i8) -> bool {
+    if !capture::is_user(mode) {
+        return true;
+    }
+    let Some(tok) = crate::se::token::snapshot_current_effective() else {
+        return false;
+    };
+    tok.has_sid(&nk_se::token::LOCAL_SYSTEM, false)
+        || tok.has_sid(&nk_se::token::ADMINISTRATORS, false)
+        || tok.privilege_enabled(nk_se::token::SE_LOAD_DRIVER_PRIVILEGE)
+}
+
+fn valid_object_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('\\') && !id.ends_with('\\') && !id.contains("\\\\")
+}
+
+fn valid_driver_subkey(drv: &str) -> bool {
+    let Some((guid, idx)) = drv.split_once('\\') else {
+        return false;
+    };
+    ids::guid_from_text(guid).is_some() && idx.len() == 4 && idx.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn open_and_write_handle(
+    full_path: &str,
+    desired_access: u32,
+    create: bool,
+    user_out: *mut u8,
+    out_len: u32,
+) -> (NTSTATUS, usize) {
+    if user_out.is_null() || out_len < 16 {
+        return (STATUS_BUFFER_TOO_SMALL, 0);
+    }
+    match crate::cm::open_for_caller(full_path, desired_access, create) {
+        Ok(h) => {
+            let res = write_handle_result(user_out, out_len, STATUS_SUCCESS, h);
+            if !nt_success(res.0) {
+                let _ = crate::ob::handle::close_for(h, capture::handle_mode(capture::mode()));
+            }
+            res
+        }
+        Err(st) => write_handle_result(user_out, out_len, st, 0),
+    }
+}
 
 fn u32_at(buf: &[u8], off: usize) -> u32 {
     buf.get(off..off + 4)
@@ -130,8 +181,8 @@ fn copy_user_wide(ptr: u64, byte_len: u32) -> Result<Option<String>, NTSTATUS> {
     if ptr == 0 || byte_len == 0 {
         return Ok(None);
     }
-    let len = (byte_len as usize).min(4096);
-    if len < 2 || (len & 1) != 0 {
+    let len = byte_len as usize;
+    if !(2..=4096).contains(&len) || (len & 1) != 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let mut raw = crate::rt::try_zeroed_bytes(len)?;
@@ -146,6 +197,9 @@ fn copy_user_wide(ptr: u64, byte_len: u32) -> Result<Option<String>, NTSTATUS> {
         .collect();
     while units.last() == Some(&0) {
         units.pop();
+    }
+    if units.is_empty() {
+        return Ok(None);
     }
     Ok(Some(String::from_utf16_lossy(&units)))
 }
@@ -329,13 +383,18 @@ fn resolve_driver_db_path(section: &str, id: &str) -> Option<String> {
     None
 }
 
-fn find_node(instance: &str) -> Option<Node> {
-    if instance.eq_ignore_ascii_case("HTREE\\ROOT\\0") {
-        let root_pdo = super::root::root().addr();
-        return node::get(root_pdo);
-    }
-    let pdo = node::by_instance(instance)?;
-    node::get(pdo)
+fn find_node(instance: &str) -> Option<(Node, crate::ob::object::ObRef)> {
+    let pdo = if instance.eq_ignore_ascii_case("HTREE\\ROOT\\0") {
+        super::root::root().addr()
+    } else {
+        node::by_instance(instance)?
+    };
+    node::with(pdo, |n| {
+        let ptr = core::ptr::with_exposed_provenance_mut::<u8>(pdo);
+        // SAFETY: `node::TREE` holds a reference to `pdo` while locked.
+        let held = unsafe { crate::ob::object::ObRef::new(ptr) };
+        (n.clone(), held)
+    })
 }
 
 fn node_status_and_problem(found: &Node) -> (u32, u32) {
@@ -518,7 +577,7 @@ fn handle_get_device_status(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (
         Ok(None) => return write_status_result(user_out, out_len, STATUS_NO_SUCH_DEVICE, 0, 0, 0),
         Err(st) => return (st, 0),
     };
-    let Some(found) = find_node(&id) else {
+    let Some((found, _held)) = find_node(&id) else {
         return write_status_result(user_out, out_len, STATUS_NO_SUCH_DEVICE, 0, 0, 0);
     };
     let (dev_status, problem) = node_status_and_problem(&found);
@@ -534,7 +593,7 @@ fn handle_get_device_depth(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (N
         Ok(None) => return write_depth_result(user_out, out_len, STATUS_NO_SUCH_DEVICE, 0),
         Err(st) => return (st, 0),
     };
-    let Some(found) = find_node(&id) else {
+    let Some((found, _held)) = find_node(&id) else {
         return write_depth_result(user_out, out_len, STATUS_NO_SUCH_DEVICE, 0);
     };
     write_depth_result(user_out, out_len, STATUS_SUCCESS, found.level)
@@ -560,16 +619,29 @@ fn write_query_remove_result(
     (STATUS_SUCCESS, 20)
 }
 
-fn handle_query_remove(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NTSTATUS, usize) {
+fn handle_query_remove(
+    in_buf: &[u8],
+    user_out: *mut u8,
+    out_len: u32,
+    mode: i8,
+) -> (NTSTATUS, usize) {
     if in_buf.len() < 36 {
         return (STATUS_INVALID_PARAMETER, 0);
+    }
+    if !caller_can_mutate(mode) {
+        return write_query_remove_result(
+            user_out,
+            out_len,
+            nk_ntabi::status::STATUS_ACCESS_DENIED,
+            0,
+        );
     }
     let id = match copy_user_wide(u64_at(in_buf, 16), u32_at(in_buf, 24)) {
         Ok(Some(s)) => s,
         Ok(None) => return write_query_remove_result(user_out, out_len, STATUS_NO_SUCH_DEVICE, 0),
         Err(st) => return (st, 0),
     };
-    let Some(found) = find_node(&id) else {
+    let Some((found, _held)) = find_node(&id) else {
         return write_query_remove_result(user_out, out_len, STATUS_NO_SUCH_DEVICE, 0);
     };
     let (st, veto) = match engine::query_remove_device(found.pdo) {
@@ -579,16 +651,24 @@ fn handle_query_remove(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NTSTA
     write_query_remove_result(user_out, out_len, st, veto)
 }
 
-fn handle_device_action(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NTSTATUS, usize) {
+fn handle_device_action(
+    in_buf: &[u8],
+    user_out: *mut u8,
+    out_len: u32,
+    mode: i8,
+) -> (NTSTATUS, usize) {
     if in_buf.len() < 36 {
         return (STATUS_INVALID_PARAMETER, 0);
+    }
+    if !caller_can_mutate(mode) {
+        return write_basic_result(user_out, out_len, nk_ntabi::status::STATUS_ACCESS_DENIED);
     }
     let id = match copy_user_wide(u64_at(in_buf, 16), u32_at(in_buf, 24)) {
         Ok(Some(s)) => s,
         Ok(None) => return write_basic_result(user_out, out_len, STATUS_NO_SUCH_DEVICE),
         Err(st) => return (st, 0),
     };
-    let Some(found) = find_node(&id) else {
+    let Some((found, _held)) = find_node(&id) else {
         return write_basic_result(user_out, out_len, STATUS_NO_SUCH_DEVICE);
     };
     engine::restart_device(found.pdo);
@@ -605,7 +685,7 @@ fn handle_get_related(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NTSTAT
         Err(st) => return (st, 0),
     };
     let relation = u32_at(in_buf, 28);
-    let Some(found) = find_node(&id) else {
+    let Some((found, _held)) = find_node(&id) else {
         return write_buffer_result(user_out, out_len, STATUS_NO_SUCH_DEVICE, 0, &[]);
     };
     let target_pdo = match relation {
@@ -647,7 +727,8 @@ fn device_reg_property(found: &Node, prop: u32) -> Option<(u32, Vec<u8>)> {
         12 => read_val("Mfg"),
         13 => read_val("FriendlyName"),
         14 => read_val("LocationInformation"),
-        15 => export::property(found, pdo, 0x100E).map(|b| (registry::REG_SZ, b)),
+        15 => export::property(found, pdo, export::PHYSICAL_DEVICE_OBJECT_NAME)
+            .map(|b| (registry::REG_SZ, b)),
         16 => read_val("Capabilities").or_else(|| {
             Some((
                 registry::REG_DWORD,
@@ -657,13 +738,16 @@ fn device_reg_property(found: &Node, prop: u32) -> Option<(u32, Vec<u8>)> {
         17 => read_val("UINumber"),
         18 => read_val("UpperFilters"),
         19 => read_val("LowerFilters"),
-        20 => export::property(found, pdo, 0x1013).map(|b| (3, b)),
-        21 => export::property(found, pdo, 0x1014).map(|b| (registry::REG_DWORD, b)),
-        22 => export::property(found, pdo, 0x1015).map(|b| (registry::REG_DWORD, b)),
-        23 => export::property(found, pdo, 0x1016).map(|b| (registry::REG_SZ, b)),
-        29 => read_val("Address")
-            .or_else(|| export::property(found, pdo, 0x1018).map(|b| (registry::REG_DWORD, b))),
-        35 => export::property(found, pdo, 0x1012).map(|b| (registry::REG_DWORD, b)),
+        20 => export::property(found, pdo, export::BUS_TYPE_GUID).map(|b| (3, b)),
+        21 => {
+            export::property(found, pdo, export::LEGACY_BUS_TYPE).map(|b| (registry::REG_DWORD, b))
+        }
+        22 => export::property(found, pdo, export::BUS_NUMBER).map(|b| (registry::REG_DWORD, b)),
+        23 => export::property(found, pdo, export::ENUMERATOR_NAME).map(|b| (registry::REG_SZ, b)),
+        29 => read_val("Address").or_else(|| {
+            export::property(found, pdo, export::ADDRESS).map(|b| (registry::REG_DWORD, b))
+        }),
+        35 => export::property(found, pdo, export::INSTALL_STATE).map(|b| (registry::REG_DWORD, b)),
         37 => read_val("ContainerID"),
         _ => None,
     }
@@ -683,7 +767,7 @@ fn handle_get_registry_property(
         Err(st) => return (st, 0),
     };
     let prop = u32_at(in_buf, 28);
-    let Some(found) = find_node(&id) else {
+    let Some((found, _held)) = find_node(&id) else {
         return write_buffer_result(user_out, out_len, STATUS_NO_SUCH_DEVICE, 0, &[]);
     };
     match device_reg_property(&found, prop) {
@@ -710,7 +794,7 @@ fn handle_get_object_property_keys(
     };
     let mut keys: Vec<DEVPROPKEY> = Vec::new();
     if obj_type == CM_OBJECT_DEVICE {
-        let Some(found) = find_node(&id) else {
+        let Some((found, _held)) = find_node(&id) else {
             return write_buffer_result(user_out, out_len, STATUS_NO_SUCH_DEVICE, 0, &[]);
         };
         for pid in [
@@ -939,7 +1023,7 @@ fn handle_get_object_property(in_buf: &[u8], user_out: *mut u8, out_len: u32) ->
 
     let result = match obj_type {
         CM_OBJECT_DEVICE => {
-            let Some(found) = find_node(&id) else {
+            let Some((found, _held)) = find_node(&id) else {
                 return write_buffer_result(user_out, out_len, STATUS_NO_SUCH_DEVICE, 0, &[]);
             };
             device_object_property(&found, &key)
@@ -980,13 +1064,22 @@ fn device_category_enum_value(pid: u32) -> Option<(&'static str, u32)> {
     }
 }
 
-fn handle_set_object_property(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NTSTATUS, usize) {
+fn handle_set_object_property(
+    in_buf: &[u8],
+    user_out: *mut u8,
+    out_len: u32,
+    mode: i8,
+) -> (NTSTATUS, usize) {
     if in_buf.len() < 68 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
+    if !caller_can_mutate(mode) {
+        return write_basic_result(user_out, out_len, nk_ntabi::status::STATUS_ACCESS_DENIED);
+    }
     let obj_type = u32_at(in_buf, 8);
     let id = match copy_user_wide(u64_at(in_buf, 16), u32_at(in_buf, 24)) {
-        Ok(Some(s)) => s,
+        Ok(Some(s)) if valid_object_id(&s) => s,
+        Ok(Some(_)) => return write_basic_result(user_out, out_len, STATUS_INVALID_PARAMETER),
         Ok(None) => return write_basic_result(user_out, out_len, STATUS_NOT_FOUND),
         Err(st) => return (st, 0),
     };
@@ -1013,7 +1106,7 @@ fn handle_set_object_property(in_buf: &[u8], user_out: *mut u8, out_len: u32) ->
 
     let base_key = match obj_type {
         CM_OBJECT_DEVICE => {
-            if let Some(found) = find_node(&id) {
+            if let Some((found, _held)) = find_node(&id) {
                 registry::enum_key(&found.instance)
             } else {
                 let p = registry::enum_key(&id);
@@ -1024,8 +1117,18 @@ fn handle_set_object_property(in_buf: &[u8], user_out: *mut u8, out_len: u32) ->
                 }
             }
         }
-        CM_OBJECT_CLASS => registry::class_key(&id),
-        CM_OBJECT_DRIVER_DATABASE => format!("Machine\\{id}\\DriverDatabase"),
+        CM_OBJECT_CLASS => {
+            if ids::guid_from_text(&id).is_none() {
+                return write_basic_result(user_out, out_len, STATUS_INVALID_PARAMETER);
+            }
+            registry::class_key(&id)
+        }
+        CM_OBJECT_DRIVER_DATABASE => {
+            if !id.eq_ignore_ascii_case("SYSTEM") && !id.eq_ignore_ascii_case("DRIVERS") {
+                return write_basic_result(user_out, out_len, STATUS_INVALID_PARAMETER);
+            }
+            format!("Machine\\{id}\\DriverDatabase")
+        }
         CM_OBJECT_DRIVER_PACKAGE => match resolve_driver_db_path("DriverPackages", &id) {
             Some(p) => p,
             None => return write_basic_result(user_out, out_len, STATUS_NOT_FOUND),
@@ -1094,6 +1197,9 @@ fn handle_set_object_property(in_buf: &[u8], user_out: *mut u8, out_len: u32) ->
 fn allocate_driver_subkey(enum_path: &str) -> Result<String, NTSTATUS> {
     let class_guid = registry::string(enum_path, "ClassGUID")
         .ok_or(nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND)?;
+    if ids::guid_from_text(&class_guid).is_none() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
     let class_root = registry::class_key(&class_guid);
     for idx in 0u32..10000 {
         let sub = format!("{idx:04}");
@@ -1108,13 +1214,19 @@ fn allocate_driver_subkey(enum_path: &str) -> Result<String, NTSTATUS> {
     Err(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)
 }
 
-fn handle_open_device_key(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NTSTATUS, usize) {
+fn handle_open_device_key(
+    in_buf: &[u8],
+    user_out: *mut u8,
+    out_len: u32,
+    mode: i8,
+) -> (NTSTATUS, usize) {
     if in_buf.len() < 44 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
     let flags = u32_at(in_buf, 4);
     let id = match copy_user_wide(u64_at(in_buf, 16), u32_at(in_buf, 24)) {
-        Ok(Some(s)) => s,
+        Ok(Some(s)) if valid_object_id(&s) => s,
+        Ok(Some(_)) => return write_handle_result(user_out, out_len, STATUS_INVALID_PARAMETER, 0),
         Ok(None) => return write_handle_result(user_out, out_len, STATUS_NO_SUCH_DEVICE, 0),
         Err(st) => return (st, 0),
     };
@@ -1128,11 +1240,29 @@ fn handle_open_device_key(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NT
     let is_software = (flags & 0x3) != 0;
     let full_path = if is_software {
         let drv = match registry::string(&enum_path, "Driver") {
-            Some(d) => d,
-            None if create => match allocate_driver_subkey(&enum_path) {
-                Ok(d) => d,
-                Err(st) => return write_handle_result(user_out, out_len, st, 0),
-            },
+            Some(d) if valid_driver_subkey(&d) => d,
+            Some(_) => {
+                return write_handle_result(
+                    user_out,
+                    out_len,
+                    nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND,
+                    0,
+                );
+            }
+            None if create => {
+                if !caller_can_mutate(mode) {
+                    return write_handle_result(
+                        user_out,
+                        out_len,
+                        nk_ntabi::status::STATUS_ACCESS_DENIED,
+                        0,
+                    );
+                }
+                match allocate_driver_subkey(&enum_path) {
+                    Ok(d) => d,
+                    Err(st) => return write_handle_result(user_out, out_len, st, 0),
+                }
+            }
             None => {
                 return write_handle_result(
                     user_out,
@@ -1146,19 +1276,25 @@ fn handle_open_device_key(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NT
     } else {
         format!("\\Registry\\{enum_path}\\Device Parameters")
     };
-    match crate::cm::open_for_caller(&full_path, desired_access, create) {
-        Ok(h) => write_handle_result(user_out, out_len, STATUS_SUCCESS, h),
-        Err(st) => write_handle_result(user_out, out_len, st, 0),
-    }
+    open_and_write_handle(&full_path, desired_access, create, user_out, out_len)
 }
 
-fn handle_delete_device_key(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NTSTATUS, usize) {
+fn handle_delete_device_key(
+    in_buf: &[u8],
+    user_out: *mut u8,
+    out_len: u32,
+    mode: i8,
+) -> (NTSTATUS, usize) {
     if in_buf.len() < 36 {
         return (STATUS_INVALID_PARAMETER, 0);
     }
+    if !caller_can_mutate(mode) {
+        return write_basic_result(user_out, out_len, nk_ntabi::status::STATUS_ACCESS_DENIED);
+    }
     let flags = u32_at(in_buf, 4);
     let id = match copy_user_wide(u64_at(in_buf, 16), u32_at(in_buf, 24)) {
-        Ok(Some(s)) => s,
+        Ok(Some(s)) if valid_object_id(&s) => s,
+        Ok(Some(_)) => return write_basic_result(user_out, out_len, STATUS_INVALID_PARAMETER),
         Ok(None) => return write_basic_result(user_out, out_len, STATUS_NO_SUCH_DEVICE),
         Err(st) => return (st, 0),
     };
@@ -1172,6 +1308,13 @@ fn handle_delete_device_key(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (
     let enum_path = registry::enum_key(&id);
     if (flags & 0x3) != 0 {
         if let Some(drv) = registry::string(&enum_path, "Driver") {
+            if !valid_driver_subkey(&drv) {
+                return write_basic_result(
+                    user_out,
+                    out_len,
+                    nk_ntabi::status::STATUS_OBJECT_NAME_NOT_FOUND,
+                );
+            }
             let class_drv = format!("Machine\\System\\CurrentControlSet\\Control\\Class\\{drv}");
             let _ = crate::cm::delete_tree(&class_drv);
             crate::cm::delete_value(&enum_path, "Driver");
@@ -1198,7 +1341,8 @@ fn handle_open_class_key(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NTS
         return (STATUS_INVALID_PARAMETER, 0);
     }
     let id = match copy_user_wide(u64_at(in_buf, 16), u32_at(in_buf, 24)) {
-        Ok(Some(s)) => s,
+        Ok(Some(s)) if ids::guid_from_text(&s).is_some() => s,
+        Ok(Some(_)) => return write_handle_result(user_out, out_len, STATUS_INVALID_PARAMETER, 0),
         Ok(None) => return write_handle_result(user_out, out_len, STATUS_NOT_FOUND, 0),
         Err(st) => return (st, 0),
     };
@@ -1206,10 +1350,7 @@ fn handle_open_class_key(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NTS
     let disposition = u32_at(in_buf, 32);
     let create = disposition == 0;
     let full_path = format!("\\Registry\\{}", registry::class_key(&id));
-    match crate::cm::open_for_caller(&full_path, desired_access, create) {
-        Ok(h) => write_handle_result(user_out, out_len, STATUS_SUCCESS, h),
-        Err(st) => write_handle_result(user_out, out_len, st, 0),
-    }
+    open_and_write_handle(&full_path, desired_access, create, user_out, out_len)
 }
 
 fn handle_open_object_key(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NTSTATUS, usize) {
@@ -1218,7 +1359,8 @@ fn handle_open_object_key(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NT
     }
     let obj_type = u32_at(in_buf, 8);
     let id = match copy_user_wide(u64_at(in_buf, 16), u32_at(in_buf, 24)) {
-        Ok(Some(s)) => s,
+        Ok(Some(s)) if valid_object_id(&s) => s,
+        Ok(Some(_)) => return write_handle_result(user_out, out_len, STATUS_INVALID_PARAMETER, 0),
         Ok(None) => return write_handle_result(user_out, out_len, STATUS_NOT_FOUND, 0),
         Err(st) => return (st, 0),
     };
@@ -1227,8 +1369,10 @@ fn handle_open_object_key(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NT
     let create = disposition == 0 || disposition == 1;
     let rel_path = match obj_type {
         CM_OBJECT_DEVICE => Some(registry::enum_key(&id)),
-        CM_OBJECT_CLASS => Some(registry::class_key(&id)),
-        CM_OBJECT_DRIVER_DATABASE => Some(format!("Machine\\{id}\\DriverDatabase")),
+        CM_OBJECT_CLASS => ids::guid_from_text(&id).map(|_| registry::class_key(&id)),
+        CM_OBJECT_DRIVER_DATABASE => (id.eq_ignore_ascii_case("SYSTEM")
+            || id.eq_ignore_ascii_case("DRIVERS"))
+        .then(|| format!("Machine\\{id}\\DriverDatabase")),
         CM_OBJECT_DRIVER_PACKAGE => resolve_driver_db_path("DriverPackages", &id),
         CM_OBJECT_DRIVER_INF_FILE => resolve_driver_db_path("DriverInfFiles", &id),
         CM_OBJECT_DRIVER_DEVICE_ID => resolve_driver_db_path("DeviceIds", &id),
@@ -1243,14 +1387,11 @@ fn handle_open_object_key(in_buf: &[u8], user_out: *mut u8, out_len: u32) -> (NT
         );
     };
     let full_path = format!("\\Registry\\{rel}");
-    match crate::cm::open_for_caller(&full_path, desired_access, create) {
-        Ok(h) => write_handle_result(user_out, out_len, STATUS_SUCCESS, h),
-        Err(st) => write_handle_result(user_out, out_len, st, 0),
-    }
+    open_and_write_handle(&full_path, desired_access, create, user_out, out_len)
 }
 
 /// Complete create/cleanup/close IRPs on `\Device\DeviceApi` with success,
-/// releasing any `\Dev\Query` session on cleanup/close.
+/// releasing any `\Dev\Query` session or notification cookie on cleanup/close.
 ///
 /// # Safety
 /// Called by the I/O manager with a live `DEVICE_OBJECT` and `IRP`.
@@ -1259,7 +1400,13 @@ unsafe extern "C" fn complete_ok(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTS
     unsafe {
         let loc = (*req).CurrentStackLocation;
         if matches!((*loc).MajorFunction, IRP_MJ_CLEANUP | IRP_MJ_CLOSE) {
-            super::devquery::cleanup_file((*loc).FileObject as usize);
+            let file_obj = (*loc).FileObject as usize;
+            super::devquery::cleanup_file(file_obj);
+            let mut g = NOTIFICATIONS.lock();
+            g.retain(|&(fo, _)| fo != file_obj);
+            if g.is_empty() {
+                g.shrink_to_fit();
+            }
         }
         (*req).IoStatus.Status = STATUS_SUCCESS;
         (*req).IoStatus.Information = 0;
@@ -1274,7 +1421,7 @@ unsafe extern "C" fn complete_ok(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTS
 /// Called by the I/O manager with a live `DEVICE_OBJECT` and `IRP`.
 unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS {
     // SAFETY: `req` is a live IRP being dispatched to `\Device\DeviceApi`.
-    let (code, in_len, out_len, sys_buf, type3_in, user_out) = unsafe {
+    let (code, in_len, out_len, sys_buf, type3_in, user_out, file_obj, mode) = unsafe {
         let loc = (*req).CurrentStackLocation;
         let params = (*loc).Parameters;
         let out_len = params[0] as u32;
@@ -1283,7 +1430,11 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
         let type3_in = core::ptr::with_exposed_provenance::<u8>(params[3] as usize);
         let sys_buf = (*req).SystemBuffer;
         let user_out = (*req).UserBuffer.cast::<u8>();
-        (code, in_len, out_len, sys_buf, type3_in, user_out)
+        let file_obj = (*loc).FileObject as usize;
+        let mode = (*req).RequestorMode;
+        (
+            code, in_len, out_len, sys_buf, type3_in, user_out, file_obj, mode,
+        )
     };
     let (st, info) = match code {
         super::devquery::IOCTL_DQ_QUERY_CREATE
@@ -1299,13 +1450,19 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
             if out_len < 8 || sys_buf.is_null() {
                 (STATUS_BUFFER_TOO_SMALL, 0)
             } else {
-                let cookie = NEXT_COOKIE.fetch_add(1, Ordering::Relaxed);
-                NOTIFICATIONS.lock().push(cookie);
-                // SAFETY: `sys_buf` is valid for at least `out_len >= 8` bytes.
-                unsafe {
-                    sys_buf.cast::<u64>().write_unaligned(cookie);
+                let mut g = NOTIFICATIONS.lock();
+                if g.len() >= MAX_NOTIFICATIONS || g.try_reserve(1).is_err() {
+                    (nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0)
+                } else {
+                    let cookie = NEXT_COOKIE.fetch_add(1, Ordering::Relaxed);
+                    g.push((file_obj, cookie));
+                    drop(g);
+                    // SAFETY: `sys_buf` is valid for at least `out_len >= 8` bytes.
+                    unsafe {
+                        sys_buf.cast::<u64>().write_unaligned(cookie);
+                    }
+                    (STATUS_SUCCESS, 8)
                 }
-                (STATUS_SUCCESS, 8)
             }
         }
         IOCTL_CM_UNREGISTER_CLIENT => {
@@ -1313,7 +1470,7 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
                 // SAFETY: `sys_buf` holds at least 8 bytes of input.
                 let cookie = unsafe { sys_buf.cast::<u64>().read_unaligned() };
                 let mut g = NOTIFICATIONS.lock();
-                g.retain(|&c| c != cookie);
+                g.retain(|&(fo, c)| !(fo == file_obj && c == cookie));
                 if g.is_empty() {
                     g.shrink_to_fit();
                 }
@@ -1354,7 +1511,7 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
                     handle_get_object_property(&in_buf, user_out, out_len)
                 }
                 IOCTL_CM_SET_OBJECT_PROPERTY => {
-                    handle_set_object_property(&in_buf, user_out, out_len)
+                    handle_set_object_property(&in_buf, user_out, out_len, mode)
                 }
                 IOCTL_CM_GET_REGISTRY_PROPERTY => {
                     handle_get_registry_property(&in_buf, user_out, out_len)
@@ -1364,13 +1521,17 @@ unsafe extern "C" fn ioctl(_dev: *mut DEVICE_OBJECT, req: *mut IRP) -> NTSTATUS 
                 }
                 IOCTL_CM_GET_DEVICE_STATUS => handle_get_device_status(&in_buf, user_out, out_len),
                 IOCTL_CM_GET_DEVICE_DEPTH => handle_get_device_depth(&in_buf, user_out, out_len),
-                IOCTL_CM_QUERY_REMOVE => handle_query_remove(&in_buf, user_out, out_len),
+                IOCTL_CM_QUERY_REMOVE => handle_query_remove(&in_buf, user_out, out_len, mode),
                 IOCTL_CM_VALIDATE_DEVICE_INSTANCE => {
                     handle_validate_device(&in_buf, user_out, out_len)
                 }
-                IOCTL_CM_DEVICE_ACTION => handle_device_action(&in_buf, user_out, out_len),
-                IOCTL_CM_OPEN_DEVICE_KEY => handle_open_device_key(&in_buf, user_out, out_len),
-                IOCTL_CM_DELETE_DEVICE_KEY => handle_delete_device_key(&in_buf, user_out, out_len),
+                IOCTL_CM_DEVICE_ACTION => handle_device_action(&in_buf, user_out, out_len, mode),
+                IOCTL_CM_OPEN_DEVICE_KEY => {
+                    handle_open_device_key(&in_buf, user_out, out_len, mode)
+                }
+                IOCTL_CM_DELETE_DEVICE_KEY => {
+                    handle_delete_device_key(&in_buf, user_out, out_len, mode)
+                }
                 IOCTL_CM_OPEN_CLASS_KEY => handle_open_class_key(&in_buf, user_out, out_len),
                 IOCTL_CM_OPEN_OBJECT_KEY => handle_open_object_key(&in_buf, user_out, out_len),
                 IOCTL_CM_GET_OBJECT_LIST => handle_get_object_list(&in_buf, user_out, out_len),

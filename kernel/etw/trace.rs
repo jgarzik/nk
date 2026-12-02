@@ -23,6 +23,18 @@ use nk_ntabi::status::{
 
 /// Maximum concurrent ETW trace sessions (Windows default: 64, IDs `1..=63`).
 const MAX_SESSIONS: usize = 64;
+/// Maximum concurrent real-time ETW consumers.
+const MAX_CONSUMERS: usize = 64;
+/// Maximum tracked provider enablement entries.
+const MAX_ENABLES: usize = 512;
+/// Maximum user-mode provider registrations.
+const MAX_REGS: usize = 4096;
+/// Maximum per-process notification queues.
+const MAX_PROCS: usize = 512;
+/// Maximum consumer `ReserveBufferSpace` size (64 MiB).
+const MAX_RESERVE_SIZE: u32 = 64 * 1024 * 1024;
+/// Maximum ETW session buffer size in KiB (16 MiB).
+const MAX_BUFFER_SIZE_KB: u32 = 16 * 1024;
 /// Fixed header size of `WMI_LOGGER_INFORMATION` on x64/arm64.
 const WMI_LOGGER_INFO_SIZE: usize = 0xB0;
 /// Fixed size of `ETW_REALTIME_CONNECT_CONTEXT` on Windows 10 x64/arm64.
@@ -188,9 +200,12 @@ impl TraceState {
         None
     }
 
-    fn proc_entry_mut(&mut self, pid: u64) -> &mut ProcNotifState {
+    fn try_proc_entry_mut(&mut self, pid: u64) -> Option<&mut ProcNotifState> {
         if let Some(pos) = self.procs.iter().position(|p| p.pid == pid) {
-            return &mut self.procs[pos];
+            return Some(&mut self.procs[pos]);
+        }
+        if self.procs.len() >= MAX_PROCS || self.procs.try_reserve(1).is_err() {
+            return None;
         }
         self.procs.push(ProcNotifState {
             pid,
@@ -198,11 +213,14 @@ impl TraceState {
             queue: VecDeque::new(),
         });
         let last = self.procs.len() - 1;
-        &mut self.procs[last]
+        Some(&mut self.procs[last])
     }
 }
 
 static TRACE_STATE: PushLock<TraceState> = PushLock::new(TraceState::new());
+/// Serializes cross-process real-time buffer allocation and delivery.
+/// Never acquired while holding `TRACE_STATE`.
+static DELIVERY_LOCK: PushLock<()> = PushLock::new(());
 static NEXT_CONNECT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -408,16 +426,21 @@ unsafe fn handle_logger_control(
     // SAFETY: `in_bytes` was captured from `in_buf`.
     let log_file_u16 = unsafe { read_logger_string(&in_bytes, in_buf.addr(), 0x80, mode) };
 
-    let mut out_bytes =
-        (!out_buf.is_null() && (out_len as usize) >= WMI_LOGGER_INFO_SIZE).then(|| {
-            let cap_out = (out_len as usize).min(16 * 1024);
-            let mut v = alloc::vec![0u8; cap_out];
-            let copy_n = in_bytes.len().min(cap_out);
-            v[..copy_n].copy_from_slice(&in_bytes[..copy_n]);
-            v
-        });
+    let mut out_bytes = if !out_buf.is_null() && (out_len as usize) >= WMI_LOGGER_INFO_SIZE {
+        let cap_out = (out_len as usize).min(16 * 1024);
+        let Ok(mut v) = crate::rt::try_zeroed_bytes(cap_out) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
+        let copy_n = in_bytes.len().min(cap_out);
+        v[..copy_n].copy_from_slice(&in_bytes[..copy_n]);
+        Some(v)
+    } else {
+        None
+    };
 
     let mut to_signal = Vec::new();
+    let mut dropped_consumers = Vec::new();
+    let mut started_id: Option<u16> = None;
     let (status, ret_len) = {
         let mut g = TRACE_STATE.lock();
         match operation {
@@ -425,34 +448,43 @@ unsafe fn handle_logger_control(
                 if !name_lower.is_empty() && g.sessions.iter().any(|s| s.name_lower == name_lower) {
                     (STATUS_OBJECT_NAME_COLLISION, 0)
                 } else if let Some(id) = g.alloc_logger_id() {
-                    let buf_kb = read_u32_le(&in_bytes, 0x30);
-                    let min_b = read_u32_le(&in_bytes, 0x34);
-                    let max_b = read_u32_le(&in_bytes, 0x38);
-                    let session = TraceSession {
-                        logger_id: id,
-                        name_u16,
-                        name_lower,
-                        log_file_u16,
-                        guid,
-                        client_context: read_u32_le(&in_bytes, 0x28),
-                        buffer_size_kb: if buf_kb == 0 { 64 } else { buf_kb },
-                        min_buffers: if min_b == 0 { 2 } else { min_b },
-                        max_buffers: if max_b == 0 { 24 } else { max_b },
-                        max_file_size: read_u32_le(&in_bytes, 0x3C),
-                        log_file_mode: read_u32_le(&in_bytes, 0x40),
-                        flush_timer: read_u32_le(&in_bytes, 0x44),
-                        enable_flags: read_u32_le(&in_bytes, 0x48),
-                        age_limit: read_u32_le(&in_bytes, 0x4C) as i32,
-                        buffers_written: 0,
-                        events_lost: 0,
-                    };
-                    let n = if let Some(ref mut ob) = out_bytes {
-                        fill_logger_info(&session, ob, out_buf.addr())
+                    if g.sessions.try_reserve(1).is_err() {
+                        (STATUS_INSUFFICIENT_RESOURCES, 0)
                     } else {
-                        0
-                    };
-                    g.sessions.push(session);
-                    (STATUS_SUCCESS, n)
+                        let buf_kb = read_u32_le(&in_bytes, 0x30);
+                        let min_b = read_u32_le(&in_bytes, 0x34);
+                        let max_b = read_u32_le(&in_bytes, 0x38);
+                        let session = TraceSession {
+                            logger_id: id,
+                            name_u16,
+                            name_lower,
+                            log_file_u16,
+                            guid,
+                            client_context: read_u32_le(&in_bytes, 0x28),
+                            buffer_size_kb: if buf_kb == 0 {
+                                64
+                            } else {
+                                buf_kb.clamp(1, MAX_BUFFER_SIZE_KB)
+                            },
+                            min_buffers: if min_b == 0 { 2 } else { min_b },
+                            max_buffers: if max_b == 0 { 24 } else { max_b },
+                            max_file_size: read_u32_le(&in_bytes, 0x3C),
+                            log_file_mode: read_u32_le(&in_bytes, 0x40),
+                            flush_timer: read_u32_le(&in_bytes, 0x44),
+                            enable_flags: read_u32_le(&in_bytes, 0x48),
+                            age_limit: read_u32_le(&in_bytes, 0x4C) as i32,
+                            buffers_written: 0,
+                            events_lost: 0,
+                        };
+                        let n = if let Some(ref mut ob) = out_bytes {
+                            fill_logger_info(&session, ob, out_buf.addr())
+                        } else {
+                            0
+                        };
+                        g.sessions.push(session);
+                        started_id = Some(id);
+                        (STATUS_SUCCESS, n)
+                    }
                 } else {
                     (STATUS_INSUFFICIENT_RESOURCES, 0)
                 }
@@ -477,14 +509,18 @@ unsafe fn handle_logger_control(
                     } else {
                         0
                     };
-                    for c in &g.consumers {
-                        if c.logger_id == removed.logger_id
-                            && let Some(ref ev) = c.disconnect_event
-                        {
-                            to_signal.push(ev.clone_obref());
+                    let mut i = 0;
+                    while i < g.consumers.len() {
+                        if g.consumers[i].logger_id == removed.logger_id {
+                            let c = g.consumers.swap_remove(i);
+                            if let Some(ref ev) = c.disconnect_event {
+                                to_signal.push(ev.clone_obref());
+                            }
+                            dropped_consumers.push(c);
+                        } else {
+                            i += 1;
                         }
                     }
-                    g.consumers.retain(|c| c.logger_id != removed.logger_id);
                     g.enables.retain(|e| e.logger_id != removed.logger_id);
                     if g.sessions.is_empty() {
                         g.sessions.shrink_to_fit();
@@ -535,6 +571,8 @@ unsafe fn handle_logger_control(
         }
     };
 
+    // Drop removed `RealtimeConsumer`s (and their `OwnedObRef`s) outside `TRACE_STATE`.
+    drop(dropped_consumers);
     if !to_signal.is_empty() {
         signal_events(to_signal);
     }
@@ -545,6 +583,10 @@ unsafe fn handle_logger_control(
     {
         // SAFETY: fault-protected copy to caller output buffer.
         if let Err(st) = unsafe { capture::copy_to_caller(out_buf.cast(), &ob[..ret_len], mode) } {
+            if let Some(id) = started_id {
+                let mut g = TRACE_STATE.lock();
+                g.sessions.retain(|s| s.logger_id != id);
+            }
             return st;
         }
     }
@@ -589,6 +631,29 @@ unsafe fn handle_realtime_connect(
     let buf_cnt_ptr = read_u64_le(&ctx, 0x30);
     let ev_lost_ptr = read_u64_le(&ctx, 0x38);
     let buf_lost_ptr = read_u64_le(&ctx, 0x40);
+    let user_limit = crate::mm::user::USER_PROBE_ADDRESS;
+    let valid_user_range = |ptr: u64, len: u64, align: u64| -> bool {
+        ptr != 0
+            && (ptr & (align - 1)) == 0
+            && ptr
+                .checked_add(len)
+                .is_some_and(|end| !capture::is_user(mode) || end <= user_limit)
+    };
+    if reserve_size < 4096
+        || (reserve_size & 0xFFF) != 0
+        || reserve_size > MAX_RESERVE_SIZE
+        || !valid_user_range(reserve_ptr, u64::from(reserve_size), 4096)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let total_pages = u64::from(reserve_size) / 4096;
+    let bm_bytes = total_pages.div_ceil(32).max(1) * 4;
+    if !valid_user_range(bitmap_ptr, bm_bytes, 4)
+        || (list_head_ptr != 0 && !valid_user_range(list_head_ptr, 8, 8))
+        || (buf_cnt_ptr != 0 && !valid_user_range(buf_cnt_ptr, 4, 4))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
     let hmode = capture::handle_mode(mode);
 
     let ref_event = |h: u64| -> Result<Option<OwnedObRef>, NTSTATUS> {
@@ -612,27 +677,45 @@ unsafe fn handle_realtime_connect(
     // SAFETY: current process is live; take a counted `ObRef`.
     let proc_ref = OwnedObRef::from_obref(unsafe { ObRef::new(proc_ptr) });
     let connect_handle = NEXT_CONNECT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    {
+    let insert_res = {
         let mut g = TRACE_STATE.lock();
         if !g.sessions.iter().any(|s| s.logger_id == logger_id) {
-            return STATUS_WMI_INSTANCE_NOT_FOUND;
+            Err((
+                STATUS_WMI_INSTANCE_NOT_FOUND,
+                proc_ref,
+                disconnect_event,
+                data_available_event,
+            ))
+        } else if g.consumers.len() >= MAX_CONSUMERS || g.consumers.try_reserve(1).is_err() {
+            Err((
+                STATUS_INSUFFICIENT_RESOURCES,
+                proc_ref,
+                disconnect_event,
+                data_available_event,
+            ))
+        } else {
+            g.consumers.push(RealtimeConsumer {
+                connect_handle,
+                pid,
+                logger_id,
+                process: proc_ref,
+                reserve_ptr,
+                reserve_size,
+                bitmap_ptr,
+                buffer_list_head_ptr: list_head_ptr,
+                buffer_count_ptr: buf_cnt_ptr,
+                events_lost_ptr: ev_lost_ptr,
+                buffers_lost_ptr: buf_lost_ptr,
+                disconnect_event,
+                data_available_event,
+                seq: 0,
+            });
+            Ok(())
         }
-        g.consumers.push(RealtimeConsumer {
-            connect_handle,
-            pid,
-            logger_id,
-            process: proc_ref,
-            reserve_ptr,
-            reserve_size,
-            bitmap_ptr,
-            buffer_list_head_ptr: list_head_ptr,
-            buffer_count_ptr: buf_cnt_ptr,
-            events_lost_ptr: ev_lost_ptr,
-            buffers_lost_ptr: buf_lost_ptr,
-            disconnect_event,
-            data_available_event,
-            seq: 0,
-        });
+    };
+    if let Err((st, p, d, a)) = insert_res {
+        drop((p, d, a));
+        return st;
     }
     let sys_time = crate::ke::time::system_time();
     // SAFETY: null frequency pointer is permitted by `KeQueryPerformanceCounter`.
@@ -642,6 +725,14 @@ unsafe fn handle_realtime_connect(
     write_u64_le(&mut ctx, 0x58, perf);
     // SAFETY: fault-protected copy of `0x60` bytes to caller output buffer.
     if let Err(st) = unsafe { capture::copy_to_caller(out_buf.cast(), &ctx, mode) } {
+        let rolled = {
+            let mut g = TRACE_STATE.lock();
+            g.consumers
+                .iter()
+                .position(|c| c.connect_handle == connect_handle)
+                .map(|i| g.consumers.swap_remove(i))
+        };
+        drop(rolled);
         return st;
     }
     if !return_length.is_null() {
@@ -661,25 +752,29 @@ unsafe fn handle_realtime_disconnect(
     return_length: *mut u32,
     mode: i8,
 ) -> NTSTATUS {
-    let dropped: Vec<RealtimeConsumer> = if !in_buf.is_null() && in_len >= 8 {
-        // SAFETY: fault-protected read of 8-byte connect handle.
-        if let Ok(ch) = unsafe { capture::read(in_buf.cast::<u64>(), mode) } {
-            let mut g = TRACE_STATE.lock();
-            let mut removed = Vec::new();
-            let mut i = 0;
-            while i < g.consumers.len() {
-                if g.consumers[i].connect_handle == ch {
-                    removed.push(g.consumers.swap_remove(i));
-                } else {
-                    i += 1;
-                }
+    if in_buf.is_null() || in_len < 8 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: fault-protected read of 8-byte connect handle.
+    let ch = match unsafe { capture::read(in_buf.cast::<u64>(), mode) } {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
+    let is_user = capture::is_user(mode);
+    let dropped: Vec<RealtimeConsumer> = {
+        let mut g = TRACE_STATE.lock();
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < g.consumers.len() {
+            if g.consumers[i].connect_handle == ch && (!is_user || g.consumers[i].pid == caller_pid)
+            {
+                removed.push(g.consumers.swap_remove(i));
+            } else {
+                i += 1;
             }
-            removed
-        } else {
-            Vec::new()
         }
-    } else {
-        Vec::new()
+        removed
     };
     drop(dropped);
     if !return_length.is_null() {
@@ -703,10 +798,18 @@ unsafe fn handle_register_proc_event(
     if in_buf.is_null() || in_len < 4 {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: fault-protected read of 4-byte event handle.
-    let ev_h = match unsafe { capture::read(in_buf.cast::<u32>(), mode) } {
-        Ok(h) => u64::from(h),
-        Err(st) => return st,
+    let ev_h = if in_len >= 8 {
+        // SAFETY: fault-protected read of 8-byte event handle.
+        match unsafe { capture::read(in_buf.cast::<u64>(), mode) } {
+            Ok(h) => h,
+            Err(st) => return st,
+        }
+    } else {
+        // SAFETY: fault-protected read of 4-byte event handle.
+        match unsafe { capture::read(in_buf.cast::<u32>(), mode) } {
+            Ok(h) => u64::from(h),
+            Err(st) => return st,
+        }
     };
     let (ev_obj, _) = match handle::reference_for(
         ev_h,
@@ -718,19 +821,30 @@ unsafe fn handle_register_proc_event(
         Err(st) => return st,
     };
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
-    let wake = {
+    let reg_res = {
         let mut g = TRACE_STATE.lock();
-        let pe = g.proc_entry_mut(pid);
-        if pe.event.is_some() {
-            return STATUS_ALREADY_REGISTERED;
+        if let Some(pe) = g.try_proc_entry_mut(pid) {
+            if pe.event.is_some() {
+                Err((STATUS_ALREADY_REGISTERED, ev_obj))
+            } else {
+                let has_pending = !pe.queue.is_empty();
+                let wake = has_pending.then(|| {
+                    // SAFETY: `ev_obj` is live.
+                    unsafe { ObRef::new(ev_obj.body()) }
+                });
+                pe.event = Some(OwnedObRef::from_obref(ev_obj));
+                Ok(wake)
+            }
+        } else {
+            Err((STATUS_INSUFFICIENT_RESOURCES, ev_obj))
         }
-        let has_pending = !pe.queue.is_empty();
-        let wake = has_pending.then(|| {
-            // SAFETY: `ev_obj` is live.
-            unsafe { ObRef::new(ev_obj.body()) }
-        });
-        pe.event = Some(OwnedObRef::from_obref(ev_obj));
-        wake
+    };
+    let wake = match reg_res {
+        Ok(w) => w,
+        Err((st, ev)) => {
+            drop(ev);
+            return st;
+        }
     };
     if let Some(ev) = wake {
         signal_events(alloc::vec![ev]);
@@ -800,6 +914,11 @@ unsafe fn handle_register_um_guid(
 
     let existing_enable = {
         let mut g = TRACE_STATE.lock();
+        if g.regs.len() >= MAX_REGS || g.regs.try_reserve(1).is_err() {
+            drop(g);
+            let _ = handle::close_for(h, capture::handle_mode(mode));
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
         g.regs.push(UserRegEntry {
             reg_id,
             pid,
@@ -852,34 +971,51 @@ unsafe fn handle_receive_notification(
     mode: i8,
 ) -> NTSTATUS {
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
-    let pkt = {
+    enum Dequeue {
+        Empty,
+        TooSmall(u32),
+        Packet(Vec<u8>),
+    }
+    let res = {
         let mut g = TRACE_STATE.lock();
-        let Some(pe) = g.procs.iter_mut().find(|p| p.pid == pid) else {
+        if let Some(pe) = g.procs.iter_mut().find(|p| p.pid == pid) {
+            if let Some(front) = pe.queue.front() {
+                let need = front.len();
+                if out_buf.is_null() || (out_len as usize) < need {
+                    Dequeue::TooSmall(need as u32)
+                } else {
+                    Dequeue::Packet(pe.queue.pop_front().unwrap())
+                }
+            } else {
+                Dequeue::Empty
+            }
+        } else {
+            Dequeue::Empty
+        }
+    };
+    let pkt = match res {
+        Dequeue::Empty => {
             if !return_length.is_null() {
-                // SAFETY: per the contract.
+                // SAFETY: per the contract; `TRACE_STATE` is not held.
                 let _ = unsafe { capture::write(return_length, 0u32, mode) };
             }
             return STATUS_NO_MORE_ENTRIES;
-        };
-        let Some(front) = pe.queue.front() else {
+        }
+        Dequeue::TooSmall(need) => {
             if !return_length.is_null() {
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(return_length, 0u32, mode) };
-            }
-            return STATUS_NO_MORE_ENTRIES;
-        };
-        let need = front.len();
-        if out_buf.is_null() || (out_len as usize) < need {
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(return_length, need as u32, mode) };
+                // SAFETY: per the contract; `TRACE_STATE` is not held.
+                let _ = unsafe { capture::write(return_length, need, mode) };
             }
             return STATUS_BUFFER_TOO_SMALL;
         }
-        pe.queue.pop_front().unwrap()
+        Dequeue::Packet(p) => p,
     };
     // SAFETY: fault-protected copy to caller output buffer.
     if let Err(st) = unsafe { capture::copy_to_caller(out_buf.cast(), &pkt, mode) } {
+        let mut g = TRACE_STATE.lock();
+        if let Some(pe) = g.procs.iter_mut().find(|p| p.pid == pid) {
+            pe.queue.push_front(pkt);
+        }
         return st;
     }
     if !return_length.is_null() {
@@ -937,6 +1073,9 @@ unsafe fn handle_send_notification(
             };
 
             let mut g = TRACE_STATE.lock();
+            if !g.sessions.iter().any(|s| s.logger_id == logger_id) {
+                return STATUS_WMI_INSTANCE_NOT_FOUND;
+            }
             if is_enabled == 0 {
                 g.enables
                     .retain(|e| !(e.guid == dest_guid && e.logger_id == logger_id));
@@ -951,6 +1090,9 @@ unsafe fn handle_send_notification(
                 slot.match_any = match_any;
                 slot.match_all = match_all;
             } else {
+                if g.enables.len() >= MAX_ENABLES || g.enables.try_reserve(1).is_err() {
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
                 g.enables.push(EnableEntry {
                     guid: dest_guid,
                     logger_id,
@@ -971,7 +1113,9 @@ unsafe fn handle_send_notification(
             let pid_caller = crate::ps::process::PsGetCurrentProcessId() as u64;
             let mut wake_pids = Vec::new();
             for (pid, reg_index) in &targets {
-                let mut pkt = alloc::vec![0u8; ENABLE_PACKET_MIN_SIZE];
+                let Ok(mut pkt) = crate::rt::try_zeroed_bytes(ENABLE_PACKET_MIN_SIZE) else {
+                    break;
+                };
                 write_u32_le(&mut pkt, 0x00, ETW_NOTIFICATION_TYPE_ENABLE);
                 write_u32_le(&mut pkt, 0x04, ENABLE_PACKET_MIN_SIZE as u32);
                 write_u32_le(&mut pkt, 0x08, 1);
@@ -993,12 +1137,13 @@ unsafe fn handle_send_notification(
                 pkt[0x6A] = raw_level;
                 write_u32_le(&mut pkt, 0x6C, raw_match_any as u32);
                 write_u32_le(&mut pkt, 0x70, is_enabled);
-                let pe = g.proc_entry_mut(*pid);
-                if pe.queue.len() < 256 {
+                if let Some(pe) = g.try_proc_entry_mut(*pid)
+                    && pe.queue.len() < 256
+                {
                     pe.queue.push_back(pkt);
-                }
-                if !wake_pids.contains(pid) {
-                    wake_pids.push(*pid);
+                    if !wake_pids.contains(pid) {
+                        wake_pids.push(*pid);
+                    }
                 }
             }
             let mut wakes = Vec::new();
@@ -1054,14 +1199,17 @@ struct DeliveryTarget {
 /// Deliver one formatted event record (`EVENT_HEADER` + payload, 8-byte aligned)
 /// into a consumer's `ReserveBufferSpace` and signal `DataAvailableEvent`.
 fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
+    let _delivery_guard = DELIVERY_LOCK.lock();
     let filled = WMI_BUFFER_HEADER_SIZE + event_record.len();
     let n_pages = filled.div_ceil(4096);
     let total_pages = (t.reserve_size as usize) / 4096;
     if n_pages == 0 || n_pages > total_pages || total_pages == 0 {
         return;
     }
-    let bm_bytes_len = total_pages.div_ceil(8).max(4);
-    let mut bm = alloc::vec![0u8; bm_bytes_len];
+    let bm_bytes_len = total_pages.div_ceil(32).max(1) * 4;
+    let Ok(mut bm) = crate::rt::try_zeroed_bytes(bm_bytes_len) else {
+        return;
+    };
     // SAFETY: `t.proc_ref` holds a live `PROCESS_TYPE` reference.
     if unsafe { crate::mm::vm::read_process_bytes(t.proc_ref.body(), t.bitmap_ptr, &mut bm) }
         .is_err()
@@ -1086,10 +1234,12 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     let Some(p0) = start_page else {
         return;
     };
-    for p in p0..(p0 + n_pages) {
-        bm[p / 8] |= 1u8 << (p % 8);
-    }
-    let slot_va = t.reserve_ptr + (p0 as u64) * 4096;
+    let Some(slot_va) = t.reserve_ptr.checked_add((p0 as u64).saturating_mul(4096)) else {
+        return;
+    };
+    let Some(entry_va) = slot_va.checked_add(0x20) else {
+        return;
+    };
     let slot_len = (n_pages as u64) * 4096;
     // SAFETY: `t.proc_ref` is live; commit reserved slot pages as `PAGE_READWRITE`.
     if unsafe { crate::mm::vm::commit_process_range(t.proc_ref.body(), slot_va, slot_len) }.is_err()
@@ -1097,7 +1247,9 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
         return;
     }
 
-    let mut buf = alloc::vec![0u8; filled];
+    let Ok(mut buf) = crate::rt::try_zeroed_bytes(filled) else {
+        return;
+    };
     write_u32_le(&mut buf, 0x00, t.buf_size_bytes);
     write_u32_le(&mut buf, 0x04, filled as u32);
     write_u32_le(&mut buf, 0x08, (filled as u32) | 0x0001_0000);
@@ -1112,20 +1264,38 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     write_u16_le(&mut buf, 0x36, 0); // ETW_BUFFER_TYPE_GENERIC
     buf[WMI_BUFFER_HEADER_SIZE..].copy_from_slice(event_record);
 
-    // SAFETY: `t.proc_ref` is live; write bitmap, buffer, list head, and count.
-    unsafe {
-        if crate::mm::vm::write_process_bytes(t.proc_ref.body(), t.bitmap_ptr, &bm).is_err() {
+    // Claim only the allocated bits atomically per 32-bit word so concurrent
+    // user-mode consumer bit-clears in the same or adjacent words are never lost.
+    let first_word = p0 / 32;
+    let last_word = (p0 + n_pages - 1) / 32;
+    for w in first_word..=last_word {
+        let mut mask = 0u32;
+        let lo = (w * 32).max(p0);
+        let hi = ((w + 1) * 32).min(p0 + n_pages);
+        for p in lo..hi {
+            mask |= 1u32 << (p - w * 32);
+        }
+        let Some(word_va) = t.bitmap_ptr.checked_add((w as u64) * 4) else {
+            return;
+        };
+        // SAFETY: `t.proc_ref` is live and `word_va` was validated 4-byte aligned.
+        if unsafe { crate::mm::vm::atomic_or_u32(t.proc_ref.body(), word_va, mask) }.is_err() {
             return;
         }
+    }
+
+    // SAFETY: `t.proc_ref` is live; write buffer, push onto slist, and increment count.
+    unsafe {
         if crate::mm::vm::write_process_bytes(t.proc_ref.body(), slot_va, &buf).is_err() {
             return;
         }
-        let _ = crate::mm::vm::atomic_push_slist_u64(
-            t.proc_ref.body(),
-            t.list_head_ptr,
-            slot_va + 0x20,
-        );
-        let _ = crate::mm::vm::atomic_inc_u32(t.proc_ref.body(), t.buf_cnt_ptr);
+        if t.list_head_ptr != 0 {
+            let _ =
+                crate::mm::vm::atomic_push_slist_u64(t.proc_ref.body(), t.list_head_ptr, entry_va);
+        }
+        if t.buf_cnt_ptr != 0 {
+            let _ = crate::mm::vm::atomic_inc_u32(t.proc_ref.body(), t.buf_cnt_ptr);
+        }
     }
     if let Some(ref ev) = t.data_ev {
         // SAFETY: `ev` is a live `EVENT_TYPE`.
@@ -1224,17 +1394,22 @@ pub unsafe extern "C" fn NtTraceControl(
             return unsafe { handle_register_proc_event(in_buf, in_len, return_length, mode) };
         }
         ETW_GET_MAX_LOGGERS => {
-            if !out_buf.is_null() && out_len >= 4 {
-                // SAFETY: per the contract.
-                let write_res =
-                    unsafe { capture::write(out_buf.cast::<u32>(), MAX_SESSIONS as u32, mode) };
-                if let Err(st) = write_res {
-                    return st;
-                }
+            if out_buf.is_null() || out_len < 4 {
                 if !return_length.is_null() {
                     // SAFETY: per the contract.
                     let _ = unsafe { capture::write(return_length, 4u32, mode) };
                 }
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            // SAFETY: per the contract.
+            let write_res =
+                unsafe { capture::write(out_buf.cast::<u32>(), MAX_SESSIONS as u32, mode) };
+            if let Err(st) = write_res {
+                return st;
+            }
+            if !return_length.is_null() {
+                // SAFETY: per the contract.
+                let _ = unsafe { capture::write(return_length, 4u32, mode) };
             }
             return STATUS_SUCCESS;
         }
@@ -1257,7 +1432,7 @@ pub extern "C" fn NtTraceEvent(
 ) -> NTSTATUS {
     let mode = capture::mode();
     if fields.is_null() || field_size == 0 || field_size > 65536 {
-        return STATUS_SUCCESS;
+        return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: fault-protected capture of event fields.
     let raw = match unsafe { capture::capture_bytes(fields.cast(), field_size as usize, mode) } {
@@ -1330,7 +1505,9 @@ pub extern "C" fn NtTraceEvent(
         }
         let unaligned = EVENT_HEADER_SIZE + payload.len();
         let aligned = (unaligned + 7) & !7;
-        let mut rec = alloc::vec![0u8; aligned];
+        let Ok(mut rec) = crate::rt::try_zeroed_bytes(aligned) else {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        };
         write_u16_le(&mut rec, 0x00, unaligned as u16);
         rec[0x02] = 0x13;
         rec[0x03] = 0xC0;
@@ -1369,7 +1546,7 @@ pub extern "C" fn NtTraceEvent(
                 .sessions
                 .iter()
                 .find(|s| s.logger_id == lid)
-                .map_or(64 * 1024, |s| s.buffer_size_kb * 1024);
+                .map_or(64 * 1024, |s| s.buffer_size_kb.saturating_mul(1024));
             for c in &mut g.consumers {
                 if c.logger_id == lid {
                     c.seq = c.seq.wrapping_add(1);

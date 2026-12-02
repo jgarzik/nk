@@ -3359,10 +3359,11 @@ pub(crate) unsafe fn atomic_push_slist_u64(
     use core::sync::atomic::{AtomicU64, Ordering};
     if (head_va & 7) != 0
         || (entry_va & 7) != 0
+        || head_va == entry_va
         || head_va < MIN_USER_VA
         || entry_va < MIN_USER_VA
-        || head_va + 8 > USER_PROBE_VA
-        || entry_va + 8 > USER_PROBE_VA
+        || head_va.checked_add(8).is_none_or(|e| e > USER_PROBE_VA)
+        || entry_va.checked_add(8).is_none_or(|e| e > USER_PROBE_VA)
     {
         return Err(STATUS_ACCESS_VIOLATION);
     }
@@ -3375,24 +3376,31 @@ pub(crate) unsafe fn atomic_push_slist_u64(
         super::pfn::unpin_frame(head_pa / PAGE_SIZE as u64);
         return Err(STATUS_ACCESS_VIOLATION);
     };
+    let mut pushed = false;
     // SAFETY: both addresses are 8-byte aligned, writable, and pinned in PFN.
     unsafe {
         let head_atom = &*phys_to_virt(head_pa).cast::<AtomicU64>();
         let entry_atom = &*phys_to_virt(entry_pa).cast::<AtomicU64>();
-        loop {
+        for _ in 0..4096 {
             let old = head_atom.load(Ordering::Acquire);
             entry_atom.store(old, Ordering::Release);
             if head_atom
                 .compare_exchange_weak(old, entry_va, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                pushed = true;
                 break;
             }
+            core::hint::spin_loop();
         }
     }
     super::pfn::unpin_frame(entry_pa / PAGE_SIZE as u64);
     super::pfn::unpin_frame(head_pa / PAGE_SIZE as u64);
-    Ok(())
+    if pushed {
+        Ok(())
+    } else {
+        Err(STATUS_INSUFFICIENT_RESOURCES)
+    }
 }
 
 /// Atomically increment a 4-byte aligned `u32` at `va` in `proc_body`'s address space.
@@ -3401,7 +3409,7 @@ pub(crate) unsafe fn atomic_push_slist_u64(
 /// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
 pub(crate) unsafe fn atomic_inc_u32(proc_body: *mut u8, va: u64) -> Result<u32, NTSTATUS> {
     use core::sync::atomic::{AtomicU32, Ordering};
-    if (va & 3) != 0 || va < MIN_USER_VA || va + 4 > USER_PROBE_VA {
+    if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
         return Err(STATUS_ACCESS_VIOLATION);
     }
     let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
@@ -3410,6 +3418,30 @@ pub(crate) unsafe fn atomic_inc_u32(proc_body: *mut u8, va: u64) -> Result<u32, 
     let pa = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
     // SAFETY: 4-byte aligned, writable, pinned frame.
     let prev = unsafe { (&*phys_to_virt(pa).cast::<AtomicU32>()).fetch_add(1, Ordering::AcqRel) };
+    super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+    Ok(prev)
+}
+
+/// Atomically OR `mask` into a 4-byte aligned `u32` at `va` in `proc_body`'s
+/// address space, returning the previous value.
+///
+/// # Safety
+/// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
+pub(crate) unsafe fn atomic_or_u32(
+    proc_body: *mut u8,
+    va: u64,
+    mask: u32,
+) -> Result<u32, NTSTATUS> {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    // SAFETY: `proc_body` is a live `EPROCESS`.
+    let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
+    let pa = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: 4-byte aligned, writable, pinned frame.
+    let prev = unsafe { (&*phys_to_virt(pa).cast::<AtomicU32>()).fetch_or(mask, Ordering::AcqRel) };
     super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
     Ok(prev)
 }

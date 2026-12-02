@@ -122,7 +122,9 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
     let mut recv = UmpoMessage::zeroed();
     let mut reply = UmpoMessage::zeroed();
     let mut have_reply = false;
-    let mut clients: Vec<usize> = Vec::new();
+    let mut clients: Vec<(usize, usize)> = Vec::new();
+    const MAX_UMPO_CLIENTS: usize = 256;
+    let mut consecutive_errs = 0u32;
 
     loop {
         let mut buf_len = size_of::<UmpoMessage>();
@@ -146,18 +148,25 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
             )
         };
         if st != STATUS_SUCCESS {
+            consecutive_errs = consecutive_errs.saturating_add(1);
+            if consecutive_errs >= 16 {
+                // SAFETY: kernel passive-level delay to avoid spinning on repeated ALPC errors.
+                let _ = unsafe { crate::ke::wait::wait(None, Some(-100_000)) }; // 10 ms backoff
+            } else {
+                crate::ke::thread::yield_now();
+            }
             continue;
         }
+        consecutive_errs = 0;
         let msg_type = recv.header.Type & 0xFF;
         let data_len = (recv.header.DataLength as usize).min(UMPO_BUF_PAYLOAD);
+        let client_pid = recv.header.ClientId.UniqueProcess.addr();
         match msg_type {
             LPC_CONNECTION_REQUEST => {
                 if crate::kd::trace_miss() {
-                    kprintln!(
-                        "po-umpo: connect pid={} len={data_len}",
-                        recv.header.ClientId.UniqueProcess.addr()
-                    );
+                    kprintln!("po-umpo: connect pid={client_pid} len={data_len}");
                 }
+                let accept_flag = u8::from(clients.len() < MAX_UMPO_CLIENTS);
                 let mut comm_h: *mut c_void = core::ptr::null_mut();
                 let mut accept_msg = UmpoMessage::zeroed();
                 accept_msg.header = recv.header;
@@ -173,11 +182,11 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                         core::ptr::null_mut(),
                         &raw mut accept_msg.header,
                         core::ptr::null_mut(),
-                        1,
+                        accept_flag,
                     )
                 };
-                if acc == STATUS_SUCCESS {
-                    clients.push(comm_h.addr());
+                if acc == STATUS_SUCCESS && accept_flag != 0 && !comm_h.is_null() {
+                    clients.push((client_pid, comm_h.addr()));
                 }
             }
             LPC_REQUEST => {
@@ -193,8 +202,7 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                         0
                     };
                     kprintln!(
-                        "po-umpo: request pid={} msg_id={} cmd={cmd:#x} len={data_len}",
-                        recv.header.ClientId.UniqueProcess.addr(),
+                        "po-umpo: request pid={client_pid} msg_id={} cmd={cmd:#x} len={data_len}",
                         recv.header.MessageId
                     );
                 }
@@ -205,7 +213,12 @@ unsafe extern "C" fn umpo_server(_ctx: *mut c_void) {
                 reply.header.TotalLength = (size_of::<PORT_MESSAGE>() + data_len) as u16;
                 have_reply = true;
             }
-            LPC_PORT_CLOSED | 8 => {}
+            LPC_PORT_CLOSED | 8 => {
+                if let Some(pos) = clients.iter().position(|&(pid, _)| pid == client_pid) {
+                    let (_, h) = clients.swap_remove(pos);
+                    let _ = crate::ob::handle::close(h as u64);
+                }
+            }
             _ => {}
         }
     }

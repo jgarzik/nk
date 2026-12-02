@@ -178,8 +178,8 @@ const PLATFORM_INFORMATION: i32 = 66;
 const POWER_SETTING_NOTIFICATION_NAME: i32 = 58;
 
 /// `POWER_INFORMATION_LEVEL` `PdcInvocation`: Power Dependency Coordinator
-/// activation request (Modern Standby / AOAC). NK has no PDC or low-power idle
-/// state, so this returns `STATUS_NOT_SUPPORTED`.
+/// activation request (`pdc.sys` kernel-only registration); user-mode calls
+/// return `STATUS_NOT_SUPPORTED`.
 const PDC_INVOCATION: i32 = 67;
 
 /// `POWER_INFORMATION_LEVEL` `FirmwareTableInformationRegistered`: the
@@ -270,10 +270,14 @@ pub unsafe extern "C" fn NtPowerInformation(
         }
     }
     // Helper to zero `output[..output_length]` safely under `mode` without
-    // allocating unbounded pool memory on large user requests.
+    // allocating unbounded pool memory or looping over multi-GiB user requests.
     let zero_output = |dst: *mut c_void, len: u32| -> NTSTATUS {
+        const MAX_ZERO_LEN: u32 = 64 * 1024;
         if dst.is_null() || len == 0 {
             return STATUS_SUCCESS;
+        }
+        if is_user && len > MAX_ZERO_LEN {
+            return STATUS_INVALID_PARAMETER;
         }
         if !is_user {
             // SAFETY: kernel-mode caller's writable buffer of `len` bytes.
@@ -377,7 +381,7 @@ pub unsafe extern "C" fn NtPowerInformation(
             if let Err(st) = read_res {
                 return st;
             }
-            let name = match crate::ex::wnf::get_or_create_system_state(guid) {
+            let name = match crate::ex::wnf::get_or_create_power_setting_state(guid, is_user) {
                 Ok(n) => n,
                 Err(st) => return st,
             };
@@ -389,7 +393,12 @@ pub unsafe extern "C" fn NtPowerInformation(
         }
         // Level 59 (`GetPowerSettingValue` / power setting query): accept GUID
         // input and zero caller's output buffer (AC/S0 defaults).
-        59 => zero_output(output, output_length),
+        59 => {
+            if input.is_null() || input_length < 16 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            zero_output(output, output_length)
+        }
         FIRMWARE_TABLE_INFORMATION_REGISTERED => {
             if input_length != 0 || output_length != 0 {
                 return STATUS_INVALID_PARAMETER;

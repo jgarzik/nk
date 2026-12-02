@@ -156,13 +156,17 @@ fn signal_events(events: Vec<ObRef>) {
 }
 
 /// Return the system-scoped volatile WNF state name associated with a 16-byte
-/// key (such as a power-setting GUID), creating it on first lookup.
-pub fn get_or_create_system_state(key: [u8; 16]) -> Result<u64, NTSTATUS> {
+/// power-setting GUID (`NtPowerInformation(PowerSettingNotificationName)`),
+/// capping user-mode allocations so unprivileged callers cannot exhaust global WNF.
+pub fn get_or_create_power_setting_state(key: [u8; 16], is_user: bool) -> Result<u64, NTSTATUS> {
+    const MAX_POWER_SETTING_STATES: usize = 128;
     let mut g = WNF_TABLE.lock();
     if let Some(existing) = g.states.iter().find(|s| s.key == Some(key)) {
         return Ok(existing.name);
     }
-    if g.states.len() >= MAX_DYN_WNF_STATES {
+    let keyed_count = g.states.iter().filter(|s| s.key.is_some()).count();
+    if g.states.len() >= MAX_DYN_WNF_STATES || (is_user && keyed_count >= MAX_POWER_SETTING_STATES)
+    {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     }
     let seq = NEXT_WNF_SEQ.fetch_add(1, Ordering::Relaxed);
