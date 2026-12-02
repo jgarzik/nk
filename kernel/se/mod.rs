@@ -16,6 +16,7 @@ pub mod access;
 pub mod audit;
 pub mod descriptor;
 pub mod impersonate;
+pub mod rm;
 pub mod sid;
 pub mod token;
 pub mod zwtoken;
@@ -1986,12 +1987,29 @@ pub unsafe extern "C" fn ObSetSecurityObjectByPointer(
     use crate::ob::object as ob_object;
     // SAFETY: per the contract.
     unsafe {
-        let new = match capture_sd(descriptor, nk_ntabi::io::KERNEL_MODE) {
+        let mut new = match capture_sd(descriptor, nk_ntabi::io::KERNEL_MODE) {
             Ok(c) => c,
             Err(status) => return status,
         };
         let body = object.cast::<u8>();
-        if !core::ptr::eq(ob_object::type_of(body), &raw const ob_object::DEVICE_TYPE) {
+        let ty = ob_object::type_of(body);
+        let mapping = access::mapping_of(ty.generic_mapping());
+        // Map generic rights in newly supplied SACL/DACL entries against the
+        // object type's `GENERIC_MAPPING` (`SeSetSecurityDescriptorInfoEx` ->
+        // `RtlpApplyAclToObject`), keeping `INHERIT_ONLY_ACE` entries untouched.
+        if (information & 0x0000_0008) != 0
+            && let Some(ref sacl) = new.parts[2]
+            && let Some(mapped) = nk_se::acl::applied(sacl, &mapping)
+        {
+            new.parts[2] = Some(mapped);
+        }
+        if (information & 0x0000_0004) != 0
+            && let Some(ref dacl) = new.parts[3]
+            && let Some(mapped) = nk_se::acl::applied(dacl, &mapping)
+        {
+            new.parts[3] = Some(mapped);
+        }
+        if !core::ptr::eq(ty, &raw const ob_object::DEVICE_TYPE) {
             return set_object_security(body, &new, information);
         }
         let replaced = crate::io::device::replace_security(body.cast(), |old| {

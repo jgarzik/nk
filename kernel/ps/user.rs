@@ -1018,6 +1018,30 @@ pub fn terminate_current_process(exit_status: NTSTATUS) -> ! {
         thread::set_exit_status(me, exit_status);
         super::process::PsGetThreadProcess(me.cast()).cast::<u8>()
     };
+    if crate::kd::trace_miss() && !proc_ptr.is_null() {
+        // SAFETY: `proc_ptr` is kept alive by `me`.
+        let pid = unsafe {
+            proc_ptr
+                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                .cast::<u64>()
+                .read()
+        };
+        let mut name_buf = [0u8; 16];
+        // SAFETY: `proc_ptr` is a live `EPROCESS` with `IMAGE_FILE_NAME` (15 bytes).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                proc_ptr.add(nk_ntabi::process::IMAGE_FILE_NAME),
+                name_buf.as_mut_ptr(),
+                15,
+            );
+        }
+        let end = name_buf.iter().position(|&b| b == 0).unwrap_or(15);
+        let img = core::str::from_utf8(&name_buf[..end]).unwrap_or("?");
+        kprintln!(
+            "ps-exit: pid={pid} image=\"{img}\" status={:#x}",
+            exit_status as u32
+        );
+    }
     // SAFETY: `proc_ptr` is kept alive by `me`.
     unsafe { mark_process_terminated(proc_ptr, exit_status) };
     notify_thread_exit(exit_status);

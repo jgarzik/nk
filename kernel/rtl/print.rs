@@ -175,6 +175,12 @@ pub fn debug_filter_passes(component: u32, level: u32) -> bool {
     )
 }
 
+/// Enable every `DbgPrintEx` component/level (boot option `dbgprint=1` /
+/// `trace=dbgprint`).
+pub fn enable_debug_print_all() {
+    WIN2000_MASK.store(u32::MAX, Ordering::Relaxed);
+}
+
 /// `DbgPrintEx`, entered from its stub: component, level, format, then
 /// the format's arguments. A message the filter stops is dropped; one
 /// it lets through goes where `DbgPrint`'s go.

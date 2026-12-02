@@ -574,7 +574,9 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
             Some(worn) => {
                 let status = if worn.level == SECURITY_ANONYMOUS {
                     STATUS_CANT_OPEN_ANONYMOUS
-                } else if worn.copy_on_open {
+                } else if worn.copy_on_open
+                    || token::of(worn.token).token_type != TokenType::Impersonation
+                {
                     let copy = token::duplicate(
                         worn.token,
                         TokenType::Impersonation,

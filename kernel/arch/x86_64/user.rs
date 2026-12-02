@@ -723,6 +723,15 @@ pub unsafe extern "C" fn NtRaiseException(
         Ok(e) => e,
         Err(st) => return st,
     };
+    if crate::kd::trace_miss() {
+        let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+        let tid = crate::ps::process::PsGetCurrentThreadId().addr();
+        kprintln!(
+            "user-raise: pid={pid} tid={tid} code={:#010x} addr={:#x} first_chance={first_chance}",
+            exc.ExceptionCode,
+            exc.ExceptionAddress.addr()
+        );
+    }
     // SAFETY: per the contract; `capture::read` probes user pointers.
     let ctx = match unsafe { capture::read(context_record, mode) } {
         Ok(c) => c,
@@ -1320,6 +1329,17 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
     let Some(sysdll) = current_sysdll() else {
         return false;
     };
+    if crate::kd::trace_miss() {
+        let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+        let tid = crate::ps::process::PsGetCurrentThreadId().addr();
+        let info0 = parameters.first().copied().unwrap_or(0);
+        let info1 = parameters.get(1).copied().unwrap_or(0);
+        kprintln!(
+            "user-exc: pid={pid} tid={tid} code={code:#010x} rip={:#x} rsp={:#x} info0={info0:#x} info1={info1:#x}",
+            frame.rip,
+            frame.rsp
+        );
+    }
     let ctx = trap::context_of(frame);
     let mut exc = EXCEPTION_RECORD {
         ExceptionCode: code,

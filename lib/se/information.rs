@@ -45,6 +45,7 @@ pub const TOKEN_DEFAULT_DACL: u32 = 6;
 pub const TOKEN_TYPE: u32 = 8;
 pub const TOKEN_IMPERSONATION_LEVEL: u32 = 9;
 pub const TOKEN_STATISTICS: u32 = 10;
+pub const TOKEN_RESTRICTED_SIDS: u32 = 11;
 pub const TOKEN_SESSION_ID: u32 = 12;
 pub const TOKEN_SANDBOX_INERT: u32 = 14;
 pub const TOKEN_ORIGIN: u32 = 16;
@@ -133,6 +134,7 @@ pub fn token_information(token: &Token, class: u32, base: u64) -> Result<Informa
             block.extend(token.modified_id.to_le_bytes());
             block
         }
+        TOKEN_RESTRICTED_SIDS => sids(base, &0u64.to_le_bytes(), &[]),
         TOKEN_SESSION_ID => return Ok(Information::Value(token.session_id)),
         TOKEN_ORIGIN => 0u64.to_le_bytes().to_vec(),
         TOKEN_ELEVATION_TYPE => return Ok(Information::Value(2)), // TokenElevationTypeFull
@@ -165,7 +167,7 @@ pub fn class_known(class: u32) -> bool {
     matches!(
         class,
         TOKEN_USER..=TOKEN_DEFAULT_DACL
-            | TOKEN_TYPE..=TOKEN_STATISTICS
+            | TOKEN_TYPE..=TOKEN_RESTRICTED_SIDS
             | TOKEN_SESSION_ID
             | TOKEN_SANDBOX_INERT
             | TOKEN_ORIGIN
@@ -464,9 +466,8 @@ mod tests {
     #[test]
     fn the_classes_not_answered() {
         let token = Token::system();
-        // TokenSource, TokenRestrictedSids, TokenUserClaimAttributes and
-        // numbers that are no class.
-        for class in [0, 7, 11, 13, 28, 30, 33, 34, 1000] {
+        // TokenSource, TokenUserClaimAttributes and numbers that are no class.
+        for class in [0, 7, 13, 28, 30, 33, 34, 1000] {
             assert_eq!(
                 token_information(&token, class, BASE),
                 Err(QueryError::InvalidInfoClass),
@@ -520,10 +521,10 @@ mod tests {
 
     #[test]
     fn the_classes_there_are() {
-        for class in [1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 22, 25, 29] {
+        for class in [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 22, 25, 29] {
             assert!(class_known(class), "{class}");
         }
-        for class in [0, 7, 11, 13, 30, 0x7F] {
+        for class in [0, 7, 13, 30, 0x7F] {
             assert!(!class_known(class), "{class}");
         }
     }

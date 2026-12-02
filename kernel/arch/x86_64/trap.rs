@@ -75,6 +75,9 @@ const SIMD_FP: u64 = 19;
 /// `int 0x29`: `__fastfail`, how MSVC-built code reports fatal corruption
 /// (a failed stack-cookie check, for one). The reason code is in rcx.
 const FAST_FAIL: u64 = 0x29;
+/// `int 0x2d`: Windows `KiDebugServiceTrap`, used by `ntdll!DebugPrint`
+/// (`BREAKPOINT_PRINT = 1`) and symbol notifications.
+const DEBUG_SERVICE: u64 = 0x2d;
 
 static BREAKPOINTS: AtomicU32 = AtomicU32::new(0);
 
@@ -607,6 +610,69 @@ extern "C" fn trap_handler(frame: &mut Frame) {
             return deliver(frame, STATUS_BREAKPOINT, &[0]);
         }
     }
+    if vector == DEBUG_SERVICE {
+        if from_user {
+            super::enable_interrupts();
+        }
+        // Windows `ntdll!DebugService` follows `int 0x2d` with a 1-byte `int3`
+        // (`0xCC`) padding instruction; skip it when present.
+        let mut next = [0u8; 1];
+        let next_ok = if from_user {
+            crate::mm::user::in_range(frame.rip as usize, 1)
+                // SAFETY: range checked above; `mm::user::copy` is fault-protected.
+                && unsafe {
+                    crate::mm::user::copy(next.as_mut_ptr(), frame.rip as *const u8, 1)
+                }
+                .is_ok()
+        } else {
+            // SAFETY: kernel `rip` points to executable code.
+            next[0] = unsafe { (frame.rip as *const u8).read() };
+            true
+        };
+        if next_ok && next[0] == 0xCC {
+            frame.rip = frame.rip.wrapping_add(1);
+        }
+        const BREAKPOINT_PRINT: u64 = 1;
+        if frame.rax == BREAKPOINT_PRINT {
+            let ptr = frame.rcx as usize;
+            let len = (frame.rdx as usize).min(512);
+            let comp = frame.r8 as u32;
+            let level = frame.r9 as u32;
+            let allow = (from_user && crate::kd::dbgprint_user())
+                || crate::rtl::print::debug_filter_passes(comp, level);
+            if len > 0 && allow {
+                let mut buf = [0u8; 512];
+                let copied = if from_user {
+                    crate::mm::user::in_range(ptr, len)
+                        // SAFETY: range checked above; `mm::user::copy` is fault-protected.
+                        && unsafe {
+                            crate::mm::user::copy(buf.as_mut_ptr(), ptr as *const u8, len)
+                        }
+                        .is_ok()
+                } else {
+                    // SAFETY: kernel `BREAKPOINT_PRINT` caller buffer.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), len);
+                    }
+                    true
+                };
+                if copied {
+                    let text = core::str::from_utf8(&buf[..len])
+                        .unwrap_or("?")
+                        .trim_end_matches(['\r', '\n', '\0']);
+                    if !text.is_empty() {
+                        let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+                        crate::kd::print(format_args!("DbgPrint[pid={pid}]: {text}\n"));
+                    }
+                }
+            }
+        }
+        frame.rax = 0;
+        if from_user {
+            super::disable_interrupts();
+        }
+        return;
+    }
     if vector == NMI && crate::kd::stopping() {
         // Another processor is stopping the system and said so.
         super::halt();
@@ -850,7 +916,10 @@ pub fn init(code_selector: u16, fault_ist: u8) {
             } else {
                 0
             },
-            kind: if matches!(vector as u64, BREAKPOINT | OVERFLOW | FAST_FAIL) {
+            kind: if matches!(
+                vector as u64,
+                BREAKPOINT | OVERFLOW | FAST_FAIL | DEBUG_SERVICE
+            ) {
                 USER_INTERRUPT_GATE
             } else {
                 INTERRUPT_GATE

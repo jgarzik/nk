@@ -408,7 +408,16 @@ pub unsafe extern "C" fn NtOpenDirectoryObject(
         )
     } {
         Ok(res) => res,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtOpenDirectoryObject(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&name),
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `found` keeps the directory alive while opening the handle.
@@ -472,7 +481,16 @@ pub unsafe extern "C" fn NtOpenSymbolicLinkObject(
         )
     } {
         Ok(res) => res,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtOpenSymbolicLinkObject(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&name),
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `found` keeps the symbolic link alive while opening the handle.
@@ -1007,6 +1025,7 @@ pub unsafe extern "C" fn NtQueryObject(
     const OBJECT_BASIC_INFORMATION: u32 = 0;
     const OBJECT_NAME_INFORMATION: u32 = 1;
     const OBJECT_TYPE_INFORMATION: u32 = 2;
+    const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
     let mode = crate::svc::capture::mode();
     let (held, info) = match handle::reference_for(
         object_handle as u64,
@@ -1126,6 +1145,27 @@ pub unsafe extern "C" fn NtQueryObject(
             }
             // SAFETY: per the contract.
             match unsafe { crate::svc::capture::copy_to_caller(information, &out, mode) } {
+                Ok(()) => STATUS_SUCCESS,
+                Err(st) => st,
+            }
+        }
+        OBJECT_HANDLE_FLAG_INFORMATION => {
+            // `OBJECT_HANDLE_FLAG_INFORMATION`: `{ Inherit: u8, ProtectFromClose: u8 }` (2 bytes).
+            let buf = [
+                u8::from(info.attributes.inherit),
+                u8::from(info.attributes.protect_from_close),
+            ];
+            if !return_length.is_null() {
+                // SAFETY: per the contract.
+                if let Err(st) = unsafe { crate::svc::capture::write(return_length, 2u32, mode) } {
+                    return st;
+                }
+            }
+            if length < 2 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            match unsafe { crate::svc::capture::copy_to_caller(information, &buf, mode) } {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }

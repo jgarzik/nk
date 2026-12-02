@@ -941,9 +941,74 @@ pub unsafe extern "C" fn NtOpenKeyEx(
     unsafe { NtOpenKey(key_handle, desired_access, attributes) }
 }
 
+/// `NtOpenKeyTransacted`: transacted variant of [`NtOpenKey`] (`lsasrv.dll`).
+/// Validates `transaction_handle` against `TX_TYPE` and delegates to [`NtOpenKey`].
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtOpenKeyTransacted(
+    key_handle: *mut *mut c_void,
+    desired_access: u32,
+    attributes: *const OBJECT_ATTRIBUTES,
+    transaction_handle: *mut c_void,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if let Err(st) = handle::reference_for(
+        transaction_handle.addr() as u64,
+        Some(&raw const object::TX_TYPE),
+        0,
+        crate::svc::capture::handle_mode(mode),
+    ) {
+        return st;
+    }
+    // SAFETY: per the contract.
+    unsafe { NtOpenKey(key_handle, desired_access, attributes) }
+}
+
+/// `NtCreateKeyTransacted`: transacted variant of [`NtCreateKey`] (`lsasrv.dll`).
+/// Validates `transaction_handle` against `TX_TYPE` and delegates to [`NtCreateKey`].
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtCreateKeyTransacted(
+    key_handle: *mut *mut c_void,
+    desired_access: u32,
+    attributes: *const OBJECT_ATTRIBUTES,
+    title_index: u32,
+    class: *const UNICODE_STRING,
+    create_options: u32,
+    transaction_handle: *mut c_void,
+    disposition: *mut u32,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if let Err(st) = handle::reference_for(
+        transaction_handle.addr() as u64,
+        Some(&raw const object::TX_TYPE),
+        0,
+        crate::svc::capture::handle_mode(mode),
+    ) {
+        return st;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        NtCreateKey(
+            key_handle,
+            desired_access,
+            attributes,
+            title_index,
+            class,
+            create_options,
+            disposition,
+        )
+    }
+}
+
+/// Registry view selector flags (`KEY_WOW64_64KEY | KEY_WOW64_32KEY`), stripped
+/// from `DesiredAccess` before object access checks as Windows' `CmOpenKey` does.
+const KEY_WOW64_RES: u32 = 0x0300;
+
 /// [`ZwOpenKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwopenkey).
-/// There are no access checks: the handle is granted the access asked
-/// for.
 ///
 /// # Safety
 /// `key_handle` is writable; `attributes` points to an
@@ -953,6 +1018,7 @@ pub unsafe extern "C" fn NtOpenKey(
     desired_access: u32,
     attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
+    let desired_access = desired_access & !KEY_WOW64_RES;
     let mode = crate::svc::capture::mode();
     let mut asked = Vec::new();
     // SAFETY: per the contract; fault-protected for `UserMode`.
@@ -1151,6 +1217,7 @@ pub unsafe extern "C" fn NtCreateKey(
     _create_options: u32,
     disposition: *mut u32,
 ) -> NTSTATUS {
+    let desired_access = desired_access & !KEY_WOW64_RES;
     let mode = crate::svc::capture::mode();
     // SAFETY: per the contract; captured before taking the registry lock.
     let class = match unsafe { class_of(class, mode) } {

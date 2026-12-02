@@ -236,7 +236,16 @@ pub unsafe extern "C" fn NtOpenEvent(
         )
     } {
         Ok(found) => found,
-        Err(status) => return status,
+        Err(status) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtOpenEvent(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&wide),
+                    status as u32
+                );
+            }
+            return status;
+        }
     };
     let body = held.body();
     let kernel_handle = handle::is_kernel_handle_open(mode, given);
@@ -766,7 +775,16 @@ pub unsafe extern "C" fn NtOpenMutant(
         )
     } {
         Ok(found) => found,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtOpenMutant(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&wide),
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `held` keeps the mutant alive while opening the handle.
@@ -1075,7 +1093,16 @@ pub unsafe extern "C" fn NtOpenSemaphore(
         )
     } {
         Ok(found) => found,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtOpenSemaphore(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&wide),
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `held` keeps the semaphore alive while opening the handle.

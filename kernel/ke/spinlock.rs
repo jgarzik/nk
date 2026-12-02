@@ -38,6 +38,8 @@ pub enum Rank {
     QueueAttach = 14,
     /// Per-file intrusive IRP list (`io::file::NkFileExt.irp_lock`, `FILE_OBJECT.IrpList`).
     FileIrps = 15,
+    /// Security Reference Monitor logon-session table (`se::rm::LOGON_SESSIONS`).
+    SeLogonSessions = 16,
     /// Plug and Play inter-device dependencies (`pnp::depend`).
     PnpDependencies = 17,
     /// Plug and Play device interfaces (`pnp::interface`).

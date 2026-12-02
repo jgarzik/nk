@@ -1376,7 +1376,16 @@ unsafe fn connect_port_common(
         )
     } {
         Ok(found) => found,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "alpc-miss: connect(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(name),
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     // SAFETY: `conn_obj` is a live `AlpcPort`.
     let conn_id = unsafe { (*conn_obj.body().cast::<AlpcPort>()).id };
@@ -2680,12 +2689,14 @@ pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
         return STATUS_NO_TOKEN;
     };
     // SAFETY: current thread and send-time snapshotted `tok_ref` are live;
-    // `PsImpersonateClient` takes its own reference (`SEC-8`).
+    // `PsImpersonateClient` takes its own reference (`SEC-8`). Pass
+    // `copy_on_open = 1` so `NtOpenThreadToken` duplicates a captured primary
+    // token into a `TokenType::Impersonation` token (required by `NtAccessCheck`).
     unsafe {
         crate::se::impersonate::PsImpersonateClient(
             ps::KeGetCurrentThread(),
             tok_ref.body().cast(),
-            0,
+            1,
             0,
             level,
         )
@@ -2899,7 +2910,16 @@ pub unsafe extern "C" fn NtConnectPort(
         )
     } {
         Ok(f) => f,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "alpc-miss: NtConnectPort(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&name),
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     // SAFETY: `conn_obj` is a live `AlpcPort`.
     let conn_id = unsafe { (*conn_obj.body().cast::<AlpcPort>()).id };
@@ -3333,6 +3353,44 @@ pub unsafe extern "C" fn NtReplyWaitReceivePortEx(
         };
     }
     STATUS_SUCCESS
+}
+
+/// `NtListenPort` (2 args): legacy LPC listen — blocks on connection port
+/// `port_handle` until an `LPC_CONNECTION_REQUEST` arrives and copies it into
+/// `connection_request` (used by `lsass.exe` on `\SeLsaCommandPort`).
+///
+/// # Safety
+/// `connection_request` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtListenPort(
+    port_handle: *mut c_void,
+    connection_request: *mut PORT_MESSAGE,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    if connection_request.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (port_obj, port_id) = match ref_port(port_handle, mode) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    loop {
+        let msg = match wait_for_inbox_message(&port_obj, port_id, None, false, mode) {
+            Ok(m) => m,
+            Err(st) => return st,
+        };
+        if let Some(ht) = msg.handle {
+            release_handle_transfer(ht);
+        }
+        if msg.msg_type == nk_ntabi::alpc::LPC_CONNECTION_REQUEST {
+            // SAFETY: per the contract.
+            return match unsafe {
+                write_port_message(connection_request, core::ptr::null_mut(), &msg, mode)
+            } {
+                Ok(()) => STATUS_SUCCESS,
+                Err(st) => st,
+            };
+        }
+    }
 }
 
 /// `NtAcceptConnectPort` (6 args, 2 stack): legacy LPC connection accept.

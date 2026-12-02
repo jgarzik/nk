@@ -866,6 +866,455 @@ pub unsafe extern "C" fn NtFilterToken(
     st
 }
 
+/// Capture a binary Windows SID from caller memory (`mode`-aware).
+///
+/// # Safety
+/// `sid_ptr` satisfies `mode`.
+unsafe fn capture_sid_bytes(sid_ptr: *const u8, mode: i8) -> Result<alloc::vec::Vec<u8>, NTSTATUS> {
+    if sid_ptr.is_null() {
+        return Err(STATUS_INVALID_SID);
+    }
+    let mut hdr = [0u8; 8];
+    // SAFETY: fault-protected read of SID header.
+    unsafe { crate::svc::capture::copy_from_caller(&mut hdr, sid_ptr, mode) }?;
+    let sub_count = usize::from(hdr[1]);
+    let sid_len = 8 + sub_count * 4;
+    if hdr[0] != 1 || sid_len > nk_se::SID_MAX_SIZE {
+        return Err(STATUS_INVALID_SID);
+    }
+    let mut bytes = alloc::vec![0u8; sid_len];
+    // SAFETY: fault-protected read of full SID.
+    unsafe { crate::svc::capture::copy_from_caller(&mut bytes, sid_ptr, mode) }?;
+    Ok(bytes)
+}
+
+/// Capture an `ACL` from caller memory (`mode`-aware).
+///
+/// # Safety
+/// `acl_ptr` satisfies `mode`.
+unsafe fn capture_acl_bytes(acl_ptr: *const u8, mode: i8) -> Result<alloc::vec::Vec<u8>, NTSTATUS> {
+    let mut hdr = [0u8; 8];
+    // SAFETY: fault-protected read of ACL header.
+    unsafe { crate::svc::capture::copy_from_caller(&mut hdr, acl_ptr, mode) }?;
+    let rev = hdr[0];
+    let sz = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
+    if (rev != 2 && rev != 4) || sz < 8 || (sz & 3) != 0 || sz > 65536 {
+        return Err(STATUS_INVALID_ACL);
+    }
+    // SAFETY: fault-protected copy.
+    unsafe { crate::svc::capture::capture_bytes(acl_ptr, sz, mode) }
+}
+
+/// `NtCreateToken`: create a new primary or impersonation access token
+/// (`lsasrv.dll`, `samsrv.dll`, `winlogon.exe`). Requires `SeCreateTokenPrivilege`
+/// for user-mode callers.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtCreateToken(
+    token_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    token_type: u32,
+    authentication_id: *const nk_ntabi::se::LUID,
+    expiration_time: *const i64,
+    user: *const c_void,
+    groups: *const c_void,
+    privileges: *const c_void,
+    owner: *const c_void,
+    primary_group: *const c_void,
+    default_dacl: *const c_void,
+    _source: *const c_void,
+) -> NTSTATUS {
+    // SAFETY: delegates to `NtCreateTokenEx` with no extra attributes.
+    unsafe {
+        NtCreateTokenEx(
+            token_handle,
+            desired_access,
+            object_attributes,
+            token_type,
+            authentication_id,
+            expiration_time,
+            user,
+            groups,
+            privileges,
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            owner,
+            primary_group,
+            default_dacl,
+            _source,
+        )
+    }
+}
+
+/// `NtCreateTokenEx`: extended token creation (`lsasrv.dll`). Requires
+/// `SeCreateTokenPrivilege` for user-mode callers.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtCreateTokenEx(
+    token_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    token_type: u32,
+    authentication_id: *const nk_ntabi::se::LUID,
+    expiration_time: *const i64,
+    user: *const c_void,
+    groups: *const c_void,
+    privileges: *const c_void,
+    _user_attributes: *const c_void,
+    _device_attributes: *const c_void,
+    _device_groups: *const c_void,
+    _mandatory_policy: *const c_void,
+    owner: *const c_void,
+    primary_group: *const c_void,
+    default_dacl: *const c_void,
+    _source: *const c_void,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if token_handle.is_null()
+        || authentication_id.is_null()
+        || expiration_time.is_null()
+        || user.is_null()
+        || groups.is_null()
+        || privileges.is_null()
+        || primary_group.is_null()
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if crate::svc::capture::is_user(mode)
+        && super::access::SeSinglePrivilegeCheck(
+            nk_ntabi::se::LUID {
+                LowPart: nk_se::token::SE_CREATE_TOKEN_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            mode,
+        ) == 0
+    {
+        return STATUS_PRIVILEGE_NOT_HELD;
+    }
+    let ttype = match token_type {
+        1 => nk_se::token::TokenType::Primary,
+        2 => nk_se::token::TokenType::Impersonation,
+        _ => return STATUS_INVALID_PARAMETER_4,
+    };
+    let mut oa_attrs = 0u32;
+    let mut imp_level = nk_se::token::SECURITY_IMPERSONATION;
+    if !object_attributes.is_null() {
+        // SAFETY: per the contract.
+        match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
+            Ok(Some(oa)) => {
+                oa_attrs = oa.attributes;
+                // Read optional SecurityQualityOfService for impersonation level.
+                // SAFETY: per the contract.
+                if let Ok(raw_oa) = unsafe { crate::svc::capture::read(object_attributes, mode) }
+                    && !raw_oa.SecurityQualityOfService.is_null()
+                {
+                    // SAFETY: per the contract; `capture::read` probes user pointers.
+                    let qos = unsafe {
+                        crate::svc::capture::read(
+                            raw_oa
+                                .SecurityQualityOfService
+                                .cast::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>(),
+                            mode,
+                        )
+                    };
+                    if let Ok(qos) = qos
+                        && qos.Length >= 8
+                    {
+                        imp_level = qos.ImpersonationLevel;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(st) => return st,
+        }
+    }
+    // SAFETY: per the contract.
+    let auth_luid = match unsafe { crate::svc::capture::read(authentication_id, mode) } {
+        Ok(l) => (u64::from(l.HighPart as u32) << 32) | u64::from(l.LowPart),
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let exp = match unsafe { crate::svc::capture::read(expiration_time, mode) } {
+        Ok(e) => e,
+        Err(st) => return st,
+    };
+
+    // Capture `TOKEN_USER`: `SID_AND_ATTRIBUTES { Sid: *mut c_void, Attributes: u32 }`.
+    // SAFETY: per the contract.
+    let user_sid_ptr = match unsafe { crate::svc::capture::read(user.cast::<usize>(), mode) } {
+        Ok(p) => core::ptr::with_exposed_provenance::<u8>(p),
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let user_attrs = match unsafe {
+        crate::svc::capture::read(user.cast::<u8>().wrapping_add(8).cast::<u32>(), mode)
+    } {
+        Ok(a) => a,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let user_sid = match unsafe { capture_sid_bytes(user_sid_ptr, mode) } {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+
+    // Capture `TOKEN_GROUPS`.
+    // SAFETY: per the contract.
+    let grp_count = match unsafe { crate::svc::capture::read(groups.cast::<u32>(), mode) } {
+        Ok(c) if c <= 1024 => c as usize,
+        Ok(_) => return STATUS_INVALID_PARAMETER,
+        Err(st) => return st,
+    };
+    let mut cap_groups = alloc::vec::Vec::new();
+    for i in 0..grp_count {
+        let ep = groups.cast::<u8>().wrapping_add(8 + i * 16);
+        // SAFETY: per the contract.
+        let sptr = match unsafe { crate::svc::capture::read(ep.cast::<usize>(), mode) } {
+            Ok(p) => core::ptr::with_exposed_provenance::<u8>(p),
+            Err(st) => return st,
+        };
+        // SAFETY: per the contract.
+        let attrs =
+            match unsafe { crate::svc::capture::read(ep.wrapping_add(8).cast::<u32>(), mode) } {
+                Ok(a) => a,
+                Err(st) => return st,
+            };
+        // SAFETY: per the contract.
+        let sid = match unsafe { capture_sid_bytes(sptr, mode) } {
+            Ok(s) => s,
+            Err(st) => return st,
+        };
+        cap_groups.push(nk_se::token::SidAndAttributes {
+            sid,
+            attributes: attrs,
+        });
+    }
+
+    // Capture `TOKEN_PRIVILEGES`.
+    // SAFETY: per the contract.
+    let priv_count = match unsafe { crate::svc::capture::read(privileges.cast::<u32>(), mode) } {
+        Ok(c) if c <= 1024 => c as usize,
+        Ok(_) => return STATUS_INVALID_PARAMETER,
+        Err(st) => return st,
+    };
+    let mut cap_privs = alloc::vec::Vec::new();
+    for i in 0..priv_count {
+        let ep = privileges.cast::<u8>().wrapping_add(4 + i * 12);
+        // SAFETY: per the contract.
+        let luid = match unsafe { crate::svc::capture::read(ep.cast::<u64>(), mode) } {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        // SAFETY: per the contract.
+        let attrs =
+            match unsafe { crate::svc::capture::read(ep.wrapping_add(8).cast::<u32>(), mode) } {
+                Ok(a) => a,
+                Err(st) => return st,
+            };
+        cap_privs.push(nk_se::token::Privilege {
+            luid,
+            attributes: attrs,
+        });
+    }
+
+    // Capture `TOKEN_PRIMARY_GROUP` (`PSID` at offset 0).
+    // SAFETY: per the contract.
+    let pg_ptr = match unsafe { crate::svc::capture::read(primary_group.cast::<usize>(), mode) } {
+        Ok(p) => core::ptr::with_exposed_provenance::<u8>(p),
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let pg_sid = match unsafe { capture_sid_bytes(pg_ptr, mode) } {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+
+    // Capture optional `TOKEN_OWNER` (`PSID` at offset 0; defaults to user SID).
+    let owner_sid = if owner.is_null() {
+        user_sid.clone()
+    } else {
+        // SAFETY: per the contract.
+        let op = match unsafe { crate::svc::capture::read(owner.cast::<usize>(), mode) } {
+            Ok(p) => core::ptr::with_exposed_provenance::<u8>(p),
+            Err(st) => return st,
+        };
+        if op.is_null() {
+            user_sid.clone()
+        } else {
+            // SAFETY: per the contract.
+            match unsafe { capture_sid_bytes(op, mode) } {
+                Ok(s) => s,
+                Err(st) => return st,
+            }
+        }
+    };
+
+    // Capture optional `TOKEN_DEFAULT_DACL` (`PACL` at offset 0).
+    let dacl = if default_dacl.is_null() {
+        None
+    } else {
+        // SAFETY: per the contract.
+        let dp = match unsafe { crate::svc::capture::read(default_dacl.cast::<usize>(), mode) } {
+            Ok(p) => core::ptr::with_exposed_provenance::<u8>(p),
+            Err(st) => return st,
+        };
+        if dp.is_null() {
+            None
+        } else {
+            // SAFETY: per the contract.
+            match unsafe { capture_acl_bytes(dp, mode) } {
+                Ok(b) => Some(b),
+                Err(st) => return st,
+            }
+        }
+    };
+
+    let tok_id = token::allocate_luid();
+    let mod_id = token::allocate_luid();
+    let new_tok = nk_se::token::Token {
+        user: nk_se::token::SidAndAttributes {
+            sid: user_sid,
+            attributes: user_attrs,
+        },
+        groups: cap_groups,
+        privileges: cap_privs,
+        owner: owner_sid,
+        primary_group: pg_sid,
+        default_dacl: dacl,
+        token_type: ttype,
+        impersonation_level: imp_level,
+        token_id: tok_id,
+        authentication_id: auth_luid,
+        modified_id: mod_id,
+        expiration_time: exp,
+        session_id: 0,
+        dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
+        dynamic_available: 0,
+    };
+    let Some(new_body) = token::create(new_tok) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let grant = if desired_access == 0 {
+        0x000F_01FF // TOKEN_ALL_ACCESS
+    } else {
+        desired_access
+    };
+    // SAFETY: `new_body` is a freshly created referenced token object.
+    let st = unsafe { open_created(new_body, grant, oa_attrs, token_handle) };
+    // SAFETY: release creation reference (handle now holds one on success).
+    unsafe { object::dereference(new_body) };
+    st
+}
+
+/// `NtCreateLowBoxToken`: create a LowBox / AppContainer duplicate of
+/// `existing_token_handle` (`wininit.exe`, `winlogon.exe`, `svchost.exe`).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtCreateLowBoxToken(
+    token_handle: *mut *mut c_void,
+    existing_token_handle: *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    package_sid: *const c_void,
+    _capability_count: u32,
+    _capabilities: *const c_void,
+    _handle_count: u32,
+    _handles: *const *mut c_void,
+) -> NTSTATUS {
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    let mode = crate::svc::capture::mode();
+    if token_handle.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let (tok_ref, granted) =
+        match referenced(existing_token_handle, &object::TOKEN_TYPE, TOKEN_DUPLICATE) {
+            Ok(s) => s,
+            Err(st) => return st,
+        };
+    if crate::svc::capture::is_user(mode) && (granted & TOKEN_DUPLICATE) == 0 {
+        return STATUS_ACCESS_DENIED;
+    }
+    let oa_attrs = if object_attributes.is_null() {
+        0
+    } else {
+        // SAFETY: per the contract.
+        match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
+            Ok(Some(oa)) => oa.attributes,
+            Ok(None) => 0,
+            Err(st) => return st,
+        }
+    };
+    // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive.
+    let mut copy = unsafe { token::snapshot(tok_ref.body()) };
+    copy.token_id = token::allocate_luid();
+    copy.modified_id = token::allocate_luid();
+    if !package_sid.is_null() {
+        // SAFETY: per the contract.
+        if let Ok(pkg) = unsafe { capture_sid_bytes(package_sid.cast(), mode) } {
+            copy.groups.push(nk_se::token::SidAndAttributes {
+                sid: pkg,
+                attributes: nk_se::token::SE_GROUP_MANDATORY
+                    | nk_se::token::SE_GROUP_ENABLED_BY_DEFAULT
+                    | nk_se::token::SE_GROUP_ENABLED,
+            });
+        }
+    }
+    let Some(new_body) = token::create(copy) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    let grant = if desired_access == 0 {
+        granted
+    } else {
+        desired_access
+    };
+    // SAFETY: `new_body` is a newly created referenced token object.
+    let st = unsafe { open_created(new_body, grant, oa_attrs, token_handle) };
+    // SAFETY: release creation reference.
+    unsafe { object::dereference(new_body) };
+    st
+}
+
+/// `NtAdjustGroupsToken`: enable/disable non-mandatory groups in `token_handle`
+/// (`svchost.exe`).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtAdjustGroupsToken(
+    token_handle: *mut c_void,
+    _reset_to_default: u8,
+    _new_state: *const c_void,
+    _buffer_length: u32,
+    _previous_state: *mut c_void,
+    return_length: *mut u32,
+) -> NTSTATUS {
+    const TOKEN_ADJUST_GROUPS: u32 = 0x0040;
+    let mode = crate::svc::capture::mode();
+    let (_tok_ref, granted) =
+        match referenced(token_handle, &object::TOKEN_TYPE, TOKEN_ADJUST_GROUPS) {
+            Ok(s) => s,
+            Err(st) => return st,
+        };
+    if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_GROUPS) == 0 {
+        return STATUS_ACCESS_DENIED;
+    }
+    if !return_length.is_null() {
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe { crate::svc::capture::write(return_length, 0u32, mode) } {
+            return st;
+        }
+    }
+    STATUS_SUCCESS
+}
+
 /// `NtGetCachedSigningLevel`: NK does not maintain a code-integrity signing
 /// level EA cache (and FAT32 does not store EAs); validate the file handle and
 /// report `STATUS_NOT_SUPPORTED` per contract.

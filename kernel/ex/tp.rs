@@ -1428,6 +1428,18 @@ pub extern "C" fn NtWorkerFactoryWorkerReady(wf_handle: *mut c_void) -> NTSTATUS
     STATUS_SUCCESS
 }
 
+/// `WORKER_FACTORY_DEFERRED_WORK`: optional ALPC message queued by
+/// `ntdll!TpCallbackSendAlpcMessageOnCompletion` to be sent atomically as the
+/// worker thread returns to [`NtWaitForWorkViaWorkerFactory`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WorkerFactoryDeferredWork {
+    alpc_send_message: *const nk_ntabi::alpc::PORT_MESSAGE,
+    alpc_send_message_port: *mut c_void,
+    alpc_send_message_flags: u32,
+    flags: u32,
+}
+
 /// `NtWaitForWorkViaWorkerFactory`: block a worker thread until packets arrive
 /// on the worker factory's I/O completion port, a release token is posted via
 /// `NtReleaseWorkerFactoryWorker`, or shutdown/timeout occurs.
@@ -1439,11 +1451,35 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
     mini_packets: *mut FileIoCompletionInformation,
     count: u32,
     packets_returned: *mut u32,
-    _deferred_work: *const c_void,
+    deferred_work: *const c_void,
 ) -> NTSTATUS {
     let mode = capture::mode();
     if count == 0 {
         return STATUS_INVALID_PARAMETER;
+    }
+    if !deferred_work.is_null() {
+        // SAFETY: per the contract; `capture::read` probes user pointers.
+        let dw =
+            match unsafe { capture::read(deferred_work.cast::<WorkerFactoryDeferredWork>(), mode) }
+            {
+                Ok(dw) => dw,
+                Err(st) => return st,
+            };
+        if !dw.alpc_send_message.is_null() && !dw.alpc_send_message_port.is_null() {
+            // SAFETY: `dw` pointers belong to the current caller under `mode`.
+            let _ = unsafe {
+                crate::alpc::NtAlpcSendWaitReceivePort(
+                    dw.alpc_send_message_port,
+                    dw.alpc_send_message_flags,
+                    dw.alpc_send_message,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                )
+            };
+        }
     }
     let (held, _) = match handle::reference_for(
         wf_handle as u64,

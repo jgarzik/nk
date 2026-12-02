@@ -614,6 +614,39 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             }
             STATUS_SUCCESS
         }
+        5 => {
+            // `ProcessBasePriority` (class 5): 4-byte `KPRIORITY` (`i32`).
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let prio = match unsafe { capture::read(information.cast::<i32>(), mode) } {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            // SAFETY: `target` keeps `proc_body` alive.
+            let cur = i32::from(unsafe { proc_body.add(nk_ntabi::process::BASE_PRIORITY).read() });
+            if prio > cur && capture::is_user(mode) {
+                let ok = crate::se::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                );
+                if ok == 0 {
+                    return STATUS_PRIVILEGE_NOT_HELD;
+                }
+            }
+            let clamped = prio.clamp(1, 31) as u8;
+            // SAFETY: `target` keeps `proc_body` alive.
+            unsafe {
+                proc_body
+                    .add(nk_ntabi::process::BASE_PRIORITY)
+                    .write(clamped)
+            };
+            STATUS_SUCCESS
+        }
         8 => {
             // `ProcessExceptionPort` (class 8): accepts either 8-byte `HANDLE`
             // or 16-byte `PROCESS_EXCEPTION_PORT { ExceptionPortHandle, StateFlags }`.
@@ -1739,9 +1772,31 @@ pub unsafe extern "C" fn NtAllocateLocallyUniqueId(luid: *mut u64) -> NTSTATUS {
 }
 
 /// `NtQueryDebugFilterState`: report whether debug output is enabled for
-/// `(component_id, level)` (returns `0` / `FALSE`).
-pub extern "C" fn NtQueryDebugFilterState(_component_id: u32, _level: u32) -> NTSTATUS {
-    0
+/// `(component_id, level)` via the kernel's `DbgPrintEx` filter masks.
+pub extern "C" fn NtQueryDebugFilterState(component_id: u32, level: u32) -> NTSTATUS {
+    if crate::kd::dbgprint_user() && crate::svc::capture::is_user(capture::mode()) {
+        return 1;
+    }
+    i32::from(crate::rtl::print::debug_filter_passes(component_id, level))
+}
+
+/// `NtSetDebugFilterState`: update the kernel's `DbgPrintEx` filter mask for
+/// `(component_id, level)`. User-mode callers require `SeDebugPrivilege`.
+pub extern "C" fn NtSetDebugFilterState(component_id: u32, level: u32, state: u8) -> NTSTATUS {
+    let mode = capture::mode();
+    if capture::is_user(mode) {
+        let ok = crate::se::access::SeSinglePrivilegeCheck(
+            nk_ntabi::se::LUID {
+                LowPart: nk_se::token::SE_DEBUG_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            mode,
+        );
+        if ok == 0 {
+            return STATUS_ACCESS_DENIED;
+        }
+    }
+    crate::rtl::print::DbgSetDebugFilterState(component_id, level, state)
 }
 
 /// `NtManagePartition`: memory partition query/management stub for `csrss.exe`.
