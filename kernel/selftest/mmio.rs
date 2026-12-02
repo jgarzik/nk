@@ -87,7 +87,8 @@ fn map_device() -> Result<u64, &'static str> {
     // SAFETY: the register is mapped, and aligned to its width.
     let seen = unsafe { va.cast::<u32>().read_volatile() };
     let physical = MmGetPhysicalAddress(va);
-    MmUnmapIoSpace(va, 16);
+    // SAFETY: `va` came from `MmMapIoSpaceEx` for 16 bytes.
+    unsafe { MmUnmapIoSpace(va, 16) };
     if seen != u32::from_le_bytes(expected) {
         return Err("the mapped registers do not read as configuration space does");
     }
@@ -127,7 +128,8 @@ fn map_refused() -> Result<(), &'static str> {
             return Err("a valid protection was refused");
         }
         let writable = map::lookup(va as u64).map(|(_, writable)| writable);
-        MmUnmapIoSpace(va, PAGE);
+        // SAFETY: `va` came from `MmMapIoSpaceEx` for `PAGE` bytes.
+        unsafe { MmUnmapIoSpace(va, PAGE) };
         if writable != Some(protect != PAGE_READONLY) {
             return Err("the mapping does not have the protection asked for");
         }
@@ -186,7 +188,8 @@ fn ahci_registers(device: u8, function: u8) -> Result<u32, &'static str> {
         let register = |offset: usize| va.cast::<u32>().byte_add(offset).read_volatile();
         (register(0), register(0xC), register(0x10))
     };
-    MmUnmapIoSpace(va, 0x100);
+    // SAFETY: `va` came from `MmMapIoSpaceEx` for `0x100` bytes.
+    unsafe { MmUnmapIoSpace(va, 0x100) };
     set(command[0]);
     if version >> 16 != 1 {
         return Err("the version register does not say AHCI 1.x");

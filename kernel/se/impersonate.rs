@@ -443,15 +443,102 @@ pub unsafe extern "C" fn SeImpersonateClientEx(
     STATUS_SUCCESS
 }
 
+/// Enforce Windows `SeTokenCanImpersonate` policy (`SEC-1`):
+///
+/// - `Anonymous` and `Identification` levels are always permitted.
+/// - `KernelMode` callers are permitted at the requested level.
+/// - `UserMode` callers requesting `SecurityImpersonation` or
+///   `SecurityDelegation` succeed at `requested_level` iff they hold
+///   `SeImpersonatePrivilege` (or `SeTcbPrivilege`), OR are impersonating the
+///   anonymous token, OR are impersonating a token of the same user SID that
+///   is no less restricted than their process primary token; otherwise the
+///   level is downgraded to `SecurityIdentification`.
+///
+/// # Safety
+/// `target_thread` is a live `ETHREAD`; `imp_token` is a live `TOKEN_TYPE`.
+pub(crate) unsafe fn cap_impersonation_level(
+    target_thread: *mut Thread,
+    imp_token: *mut u8,
+    requested_level: u32,
+    mode: i8,
+) -> u32 {
+    if requested_level < SECURITY_IMPERSONATION || !crate::svc::capture::is_user(mode) {
+        return requested_level;
+    }
+    if super::access::SeSinglePrivilegeCheck(
+        nk_ntabi::se::LUID {
+            LowPart: nk_se::token::SE_IMPERSONATE_PRIVILEGE as u32,
+            HighPart: 0,
+        },
+        mode,
+    ) != 0
+        || super::access::SeSinglePrivilegeCheck(
+            nk_ntabi::se::LUID {
+                LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            mode,
+        ) != 0
+    {
+        return requested_level;
+    }
+    if core::ptr::eq(imp_token, token::anonymous()) {
+        return requested_level;
+    }
+    // SAFETY: `target_thread` is live; `PsReferencePrimaryToken` returns a
+    // referenced `TOKEN_TYPE` (or null during early boot).
+    let allowed = unsafe {
+        let proc = crate::ps::process::IoThreadToProcess(target_thread.cast());
+        let prim = if proc.is_null() {
+            core::ptr::null_mut()
+        } else {
+            crate::ps::process::PsReferencePrimaryToken(proc)
+        };
+        if prim.is_null() {
+            false
+        } else {
+            let p = token::of(prim.cast());
+            let i = token::of(imp_token);
+            let same_user = p.user.sid == i.user.sid;
+            let not_less_restricted = p.restricted_sids.is_empty() || !i.restricted_sids.is_empty();
+            object::dereference(prim.cast());
+            same_user && not_less_restricted
+        }
+    };
+    if allowed {
+        requested_level
+    } else {
+        nk_se::token::SECURITY_IDENTIFICATION
+    }
+}
+
 /// `ZwImpersonateAnonymousToken` (`NtImpersonateAnonymousToken`): make
 /// the thread a handle names impersonate the anonymous logon
 /// (`token::anonymous`), at `SecurityImpersonation`, so that opening
-/// its token copies it: so the pinned kernel. Windows refuses a
-/// process whose own token is restricted; the System process's is not.
+/// its token copies it: so the pinned kernel. Refuses a user-mode
+/// process whose own primary token is restricted (`STATUS_ACCESS_DENIED`, SEC-1).
 pub extern "C" fn NtImpersonateAnonymousToken(thread_handle: *mut c_void) -> NTSTATUS {
     const THREAD_IMPERSONATE: u32 = 0x0100;
     let mode = crate::svc::capture::mode();
     let hmode = crate::svc::capture::handle_mode(mode);
+    if crate::svc::capture::is_user(mode) {
+        // SAFETY: `PsGetCurrentProcess` returns the live calling `EPROCESS`.
+        let restricted = unsafe {
+            let prim = crate::ps::process::PsReferencePrimaryToken(
+                crate::ps::process::PsGetCurrentProcess(),
+            );
+            if prim.is_null() {
+                false
+            } else {
+                let r = !token::of(prim.cast()).restricted_sids.is_empty();
+                object::dereference(prim.cast());
+                r
+            }
+        };
+        if restricted {
+            return STATUS_ACCESS_DENIED;
+        }
+    }
     let found = handle::reference_for(
         thread_handle as u64,
         Some(&raw const object::THREAD_TYPE),
@@ -482,8 +569,8 @@ pub extern "C" fn NtImpersonateAnonymousToken(thread_handle: *mut c_void) -> NTS
 /// `thread` impersonate with the token a handle names, or nobody for a
 /// null handle. The token must be an impersonation token
 /// (`STATUS_BAD_TOKEN_TYPE`); the thread impersonates at the token's
-/// own level, and opening the thread's token then opens that token
-/// itself.
+/// own level (subject to `SeTokenCanImpersonate` downgrade in `UserMode`),
+/// and opening the thread's token then opens that token itself.
 ///
 /// # Safety
 /// `thread` is a thread the caller holds a reference to.
@@ -499,7 +586,8 @@ pub unsafe fn set_thread_impersonation_token(
             return STATUS_SUCCESS;
         }
         const TOKEN_IMPERSONATE: u32 = 0x0004;
-        let mode = crate::svc::capture::handle_mode(crate::svc::capture::mode());
+        let prev_mode = crate::svc::capture::mode();
+        let mode = crate::svc::capture::handle_mode(prev_mode);
         let found = handle::reference_for(
             token_handle as u64,
             Some(&raw const object::TOKEN_TYPE),
@@ -513,9 +601,11 @@ pub unsafe fn set_thread_impersonation_token(
         let body = held.body();
         let its = token::of(body);
         if its.token_type == TokenType::Impersonation {
+            let eff_level =
+                cap_impersonation_level(thread, body, its.impersonation_level, prev_mode);
             let new = Impersonation {
                 token: body,
-                level: its.impersonation_level,
+                level: eff_level,
                 effective_only: false,
                 copy_on_open: false,
             };
@@ -727,6 +817,7 @@ pub unsafe extern "C" fn NtImpersonateThread(
             }
             (prim.cast::<u8>(), qos.ImpersonationLevel)
         };
+        let level = cap_impersonation_level(server.cast(), tok_ptr, level, mode);
         let dup = token::duplicate(
             tok_ptr,
             TokenType::Impersonation,

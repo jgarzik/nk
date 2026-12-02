@@ -88,6 +88,10 @@ pub struct Process {
     /// Monotonic, never-reused process creation sequence number (used by
     /// `OBJ_EXCLUSIVE` ownership checks so PID reuse cannot spoof ownership, OB-5).
     seq: u64,
+    /// Atomic `session_id + 1` (`0` = no session, `1` = Session 0, `2` = Session 1, ...),
+    /// kept in sync with `EPROCESS.Session` so `PsGetProcessSessionId{,Ex}` are
+    /// wait-free, callable at any IRQL, and immune to `Session` reclamation races.
+    session_id_plus_one: core::sync::atomic::AtomicU32,
 }
 
 /// Monotonic generator for `Process::seq` (1 = System process).
@@ -769,42 +773,30 @@ pub unsafe extern "C" fn PsChargeProcessPoolQuota(
 pub unsafe extern "C" fn PsReturnPoolQuota(_process: *mut c_void, _pool_type: u32, _amount: usize) {
 }
 
-/// Stop unless `process` is the System process: quota is asked about
-/// a process, and there is no other.
-fn only_the_system_process(routine: &str, process: *mut c_void) {
-    if process != system().cast() {
-        crate::kd::bugcheck(format_args!(
-            "{routine}: {process:p} is not the System process, and there is no other"
-        ));
-    }
-}
-
 /// `PsChargeProcessPagedPoolQuota` (`ntoskrnl.exe` exports it; the
 /// kit's headers do not declare it): charge `amount` bytes of paged
-/// pool to a process's quota. The System process is charged nothing,
-/// whatever the amount: Windows compares the process with
-/// `PsInitialSystemProcess` and answers success without looking at a
-/// quota block, and so does NK, which has no other process to charge.
+/// pool to `process`'s quota. NK currently enforces no per-process paged
+/// pool quota limit, so any live process succeeds (matching
+/// [`PsChargeProcessPoolQuota`]).
 ///
 /// # Safety
-/// `process` is a process object.
+/// `process` is null or a live `EPROCESS`.
 pub unsafe extern "C" fn PsChargeProcessPagedPoolQuota(
     process: *mut c_void,
     _amount: usize,
 ) -> NTSTATUS {
-    only_the_system_process("PsChargeProcessPagedPoolQuota", process);
+    if process.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
     STATUS_SUCCESS
 }
 
 /// `PsReturnProcessPagedPoolQuota` (exported, not in the kit's
 /// headers): give back quota [`PsChargeProcessPagedPoolQuota`] charged.
-/// Nothing was charged to the System process, and nothing is returned.
 ///
 /// # Safety
-/// `process` is a process object.
-pub unsafe extern "C" fn PsReturnProcessPagedPoolQuota(process: *mut c_void, _amount: usize) {
-    only_the_system_process("PsReturnProcessPagedPoolQuota", process);
-}
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsReturnProcessPagedPoolQuota(_process: *mut c_void, _amount: usize) {}
 
 /// The running thread's client id: its process's id, then its own.
 fn current_client_id() -> [*mut c_void; 2] {
@@ -874,36 +866,77 @@ pub unsafe extern "C" fn PsGetThreadProcessId(thread: *mut c_void) -> *mut c_voi
     }
 }
 
+/// Read `process`'s session ID atomically (`None` when not attached to any
+/// session, e.g. the System process). Safe at any IRQL without dereferencing
+/// `EPROCESS.Session`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn session_id_opt(process: *const u8) -> Option<u32> {
+    // SAFETY: per the contract; `EPROCESS` is at offset 0 of `Process`.
+    let raw = unsafe {
+        (*process.cast::<Process>())
+            .session_id_plus_one
+            .load(Ordering::Acquire)
+    };
+    raw.checked_sub(1)
+}
+
+/// Update `process`'s cached atomic session ID alongside `EPROCESS.Session`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn set_session_id_opt(process: *const u8, sid: Option<u32>) {
+    let encoded = sid.map_or(0, |s| s.wrapping_add(1));
+    // SAFETY: per the contract; `EPROCESS` is at offset 0 of `Process`.
+    unsafe {
+        (*process.cast::<Process>())
+            .session_id_plus_one
+            .store(encoded, Ordering::Release);
+    }
+}
+
 /// `PsGetProcessSessionId`: the id of the session `process` is in (`0` when
 /// `EPROCESS.Session` is null).
 ///
 /// # Safety
 /// `process` is a process object.
 pub unsafe extern "C" fn PsGetProcessSessionId(process: *mut c_void) -> u32 {
-    // SAFETY: per the contract; the field is pointer-aligned.
-    let session = unsafe {
-        process
-            .cast::<u8>()
-            .add(layout::SESSION)
-            .cast::<*mut c_void>()
-            .read()
-    };
-    // SAFETY: `EPROCESS.Session` is null or a permanent `ps::session::Session`.
-    unsafe { super::session::id_of(session) }
+    if process.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe { session_id_opt(process.cast()).unwrap_or(0) }
 }
 
-/// Set `EPROCESS.Session` to `session`.
+/// Atomically load `EPROCESS.Session`.
 ///
 /// # Safety
-/// `process` is a live `EPROCESS`; `session` is null or a permanent
-/// `ps::session::Session`.
-pub unsafe fn set_session_ptr(process: *mut u8, session: *mut c_void) {
-    // SAFETY: per the contract.
+/// `process` is a live `EPROCESS`.
+pub unsafe fn load_session_ptr(process: *const u8) -> *mut c_void {
+    // SAFETY: per the contract; `EPROCESS.Session` is pointer-aligned.
     unsafe {
-        process
-            .add(layout::SESSION)
-            .cast::<*mut c_void>()
-            .write(session);
+        core::sync::atomic::AtomicPtr::from_ptr(
+            process
+                .cast_mut()
+                .add(layout::SESSION)
+                .cast::<*mut c_void>(),
+        )
+        .load(Ordering::Acquire)
+    }
+}
+
+/// Atomically swap `EPROCESS.Session` to `session`, returning the previous
+/// pointer (eliminating double-release races on concurrent session updates).
+///
+/// # Safety
+/// `process` is a live `EPROCESS`; `session` is null or a live
+/// `ps::session::Session` whose `process_refs` includes `process`.
+pub unsafe fn swap_session_ptr(process: *mut u8, session: *mut c_void) -> *mut c_void {
+    // SAFETY: per the contract; `EPROCESS.Session` is pointer-aligned.
+    unsafe {
+        core::sync::atomic::AtomicPtr::from_ptr(process.add(layout::SESSION).cast::<*mut c_void>())
+            .swap(session, Ordering::AcqRel)
     }
 }
 
@@ -911,7 +944,7 @@ pub unsafe fn set_session_ptr(process: *mut u8, session: *mut c_void) {
 /// concurrent readers can take an `ObRef` on a process's job without racing
 /// with `on_process_exit` dereferencing and freeing it.
 static JOB_LINK_LOCK: crate::ke::spinlock::SpinLock<()> =
-    crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::ProcessJobLink, ());
+    crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, ());
 
 /// Safely take a live [`object::ObRef`] on `process`'s assigned `Job` object,
 /// if any, synchronized against concurrent `take_job_ptr` during process exit.
@@ -1040,11 +1073,11 @@ pub extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
 pub unsafe extern "C" fn PsGetProcessSessionIdEx(process: *mut c_void) -> u32 {
-    if process.is_null() || process.cast::<u8>() == system() {
+    if process.is_null() {
         return u32::MAX;
     }
     // SAFETY: per the contract.
-    unsafe { PsGetProcessSessionId(process) }
+    unsafe { session_id_opt(process.cast()).unwrap_or(u32::MAX) }
 }
 
 /// `PsGetProcessWin32Process`: read `EPROCESS.Win32Process`.

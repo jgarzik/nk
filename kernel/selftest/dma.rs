@@ -63,6 +63,7 @@ type AllocateChannel = unsafe extern "C" fn(
     *mut c_void,
 ) -> NTSTATUS;
 type FreeChannel = unsafe extern "C" fn(*mut DMA_ADAPTER);
+type CancelChannel = unsafe extern "C" fn(*mut DMA_ADAPTER, *mut c_void, *mut c_void) -> u8;
 type FreeRegisters = unsafe extern "C" fn(*mut DMA_ADAPTER, *mut c_void, u32);
 type Map =
     unsafe extern "C" fn(*mut DMA_ADAPTER, *mut MDL, *mut c_void, *mut c_void, *mut u32, u8) -> i64;
@@ -847,6 +848,7 @@ fn map_registers(width: Option<u32>) -> Result<u32, &'static str> {
     unsafe {
         let allocate: AllocateChannel = a.op(|o| o.AllocateAdapterChannel);
         let free_channel: FreeChannel = a.op(|o| o.FreeAdapterChannel);
+        let cancel_channel: CancelChannel = a.op(|o| o.CancelAdapterChannel);
         let free_registers: FreeRegisters = a.op(|o| o.FreeMapRegisters);
         let map: Map = a.op(|o| o.MapTransfer);
         let flush: Flush = a.op(|o| o.FlushAdapterBuffers);
@@ -913,19 +915,73 @@ fn map_registers(width: Option<u32>) -> Result<u32, &'static str> {
         {
             return Err("what the device wrote did not reach the driver's memory, or more did");
         }
-        // The routine keeps the adapter: a second allocation waits its
-        // turn, which here means it is refused, until the first is
-        // freed.
+        // Single map-register allocation mapped at page 2 of a 3-page MDL:
+        // verifies PA-keyed register matching (not MDL page-index indexing).
+        {
+            let mut single = Executed::new(DEALLOCATE_OBJECT_KEEP_REGISTERS);
+            if channel(&mut single, 1) != STATUS_SUCCESS || single.base.is_null() {
+                return Err("single-register AllocateAdapterChannel failed");
+            }
+            let off = 2 * PAGE + 0x10;
+            let mut run = 0x40u32;
+            let addr = map(
+                a.adapter,
+                buffer.mdl,
+                single.base,
+                off as *mut c_void,
+                &raw mut run,
+                0,
+            ) as u64;
+            if run != 0x40 || addr + u64::from(run) > limit {
+                free_registers(a.adapter, single.base, 1);
+                return Err("single-register MapTransfer at high MDL offset failed");
+            }
+            for i in 0..run as usize {
+                MmGetVirtualForPhysical((addr + i as u64) as i64)
+                    .cast::<u8>()
+                    .write(0xA5u8 ^ (i as u8));
+            }
+            let flushed = flush(
+                a.adapter,
+                buffer.mdl,
+                single.base,
+                off as *mut c_void,
+                run,
+                0,
+            );
+            free_registers(a.adapter, single.base, 1);
+            if flushed != 1 || !buffer.holds(off, 0x40, |i| 0xA5u8 ^ ((i - off) as u8)) {
+                return Err("single-register FlushAdapterBuffers at high MDL offset failed");
+            }
+        }
+        // The routine keeps the adapter: subsequent allocations queue FIFO
+        // until `FreeAdapterChannel` runs the next waiter, and
+        // `CancelAdapterChannel` dequeues a pending waiter before it runs.
         let mut executed = Executed::new(KEEP_OBJECT);
         if channel(&mut executed, 2) != STATUS_SUCCESS {
             return Err("an adapter channel was not allocated");
         }
         let mut second = Executed::new(DEALLOCATE_OBJECT);
-        let busy = channel(&mut second, 2);
-        free_channel(a.adapter);
-        let free_again = channel(&mut second, 2);
-        if busy != STATUS_INSUFFICIENT_RESOURCES || free_again != STATUS_SUCCESS {
-            return Err("a kept adapter channel was not held until freed");
+        let mut third = Executed::new(DEALLOCATE_OBJECT);
+        let st_second = channel(&mut second, 2);
+        let st_third = channel(&mut third, 2);
+        let queued_before = second.calls == 0 && third.calls == 0;
+        let cancelled = at_dispatch(|| {
+            cancel_channel(
+                a.adapter,
+                core::ptr::null_mut(),
+                (&raw mut third).cast::<c_void>(),
+            )
+        });
+        at_dispatch(|| free_channel(a.adapter));
+        if st_second != STATUS_SUCCESS
+            || st_third != STATUS_SUCCESS
+            || !queued_before
+            || cancelled == 0
+            || second.calls != 1
+            || third.calls != 0
+        {
+            return Err("adapter channel queuing or CancelAdapterChannel failed");
         }
         // DMA v3 (`GetDmaTransferInfo` + `AllocateAdapterChannelEx` +
         // `MapTransferEx` + `FlushAdapterBuffersEx` + `FreeAdapterObject`)

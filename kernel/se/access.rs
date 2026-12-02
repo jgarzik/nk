@@ -627,7 +627,6 @@ unsafe fn nt_access_check_core(
     granted_access: *mut u32,
     access_status: *mut NTSTATUS,
 ) -> NTSTATUS {
-    const SE_SELF_RELATIVE: u16 = 0x8000;
     if security_descriptor.is_null()
         || generic_mapping.is_null()
         || granted_access.is_null()
@@ -660,150 +659,15 @@ unsafe fn nt_access_check_core(
         0
     };
 
-    // Capture the fixed 20-byte header first to check revision and self-relative bit.
-    let mut hdr = [0u8; 20];
+    // Capture and post-validate the caller's security descriptor via the
+    // canonical `se::capture_sd` helper (eliminating inline double-fetch TOCTOU,
+    // SEC-3 / ARCH-2).
     // SAFETY: per the contract.
-    let cap_hdr = unsafe {
-        crate::svc::capture::copy_from_caller(&mut hdr, security_descriptor.cast(), mode)
-    };
-    if let Err(st) = cap_hdr {
-        return st;
-    }
-    if hdr[0] != 1 {
-        return STATUS_UNKNOWN_REVISION;
-    }
-    let control = u16::from_le_bytes([hdr[2], hdr[3]]);
-
-    let (owner_addr, group_addr, dacl_addr) = if (control & SE_SELF_RELATIVE) != 0 {
-        let owner_off = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        let group_off = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
-        let dacl_off = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]) as usize;
-        let rel = |off: usize| -> Result<usize, NTSTATUS> {
-            if off == 0 {
-                Ok(0)
-            } else {
-                security_descriptor
-                    .addr()
-                    .checked_add(off)
-                    .ok_or(STATUS_ACCESS_VIOLATION)
-            }
-        };
-        match (rel(owner_off), rel(group_off), rel(dacl_off)) {
-            (Ok(o), Ok(g), Ok(d)) => (o, g, d),
-            (Err(st), _, _) | (_, Err(st), _) | (_, _, Err(st)) => return st,
-        }
-    } else {
-        let mut abs = [0u8; 40];
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe {
-            crate::svc::capture::copy_from_caller(&mut abs, security_descriptor.cast(), mode)
-        } {
-            return st;
-        }
-        let owner_ptr = usize::from_le_bytes(abs[8..16].try_into().unwrap());
-        let group_ptr = usize::from_le_bytes(abs[16..24].try_into().unwrap());
-        let dacl_ptr = usize::from_le_bytes(abs[32..40].try_into().unwrap());
-        (owner_ptr, group_ptr, dacl_ptr)
-    };
-
-    let cap_sid = |base: usize| -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
-        if base == 0 {
-            return Ok(None);
-        }
-        let mut shdr = [0u8; 8];
-        // SAFETY: fault-protected user/kernel copy.
-        unsafe {
-            crate::svc::capture::copy_from_caller(
-                &mut shdr,
-                core::ptr::with_exposed_provenance::<u8>(base),
-                mode,
-            )
-        }?;
-        let sub_cnt = usize::from(shdr[1]);
-        if shdr[0] != 1 || sub_cnt > 15 {
-            return Err(STATUS_INVALID_SID);
-        }
-        let sz = 8 + sub_cnt * 4;
-        // SAFETY: fault-protected copy.
-        let b = unsafe {
-            crate::svc::capture::capture_bytes(
-                core::ptr::with_exposed_provenance::<u8>(base),
-                sz,
-                mode,
-            )
-        }?;
-        Ok(Some(b))
-    };
-    let cap_acl = |base: usize| -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
-        if base == 0 {
-            return Ok(None);
-        }
-        let mut ahdr = [0u8; 8];
-        // SAFETY: fault-protected copy.
-        unsafe {
-            crate::svc::capture::copy_from_caller(
-                &mut ahdr,
-                core::ptr::with_exposed_provenance::<u8>(base),
-                mode,
-            )
-        }?;
-        let rev = ahdr[0];
-        let sz = usize::from(u16::from_le_bytes([ahdr[2], ahdr[3]]));
-        let ace_count = usize::from(u16::from_le_bytes([ahdr[4], ahdr[5]]));
-        if (rev != 2 && rev != 4) || sz < 8 || (sz & 3) != 0 {
-            return Err(STATUS_INVALID_ACL);
-        }
-        // SAFETY: fault-protected copy.
-        let b = unsafe {
-            crate::svc::capture::capture_bytes(
-                core::ptr::with_exposed_provenance::<u8>(base),
-                sz,
-                mode,
-            )
-        }?;
-        let mut off = 8usize;
-        for _ in 0..ace_count {
-            if off + 4 > b.len() {
-                return Err(STATUS_INVALID_ACL);
-            }
-            let ace_sz = usize::from(u16::from_le_bytes([b[off + 2], b[off + 3]]));
-            if ace_sz < 4 || off + ace_sz > b.len() {
-                return Err(STATUS_INVALID_ACL);
-            }
-            off += ace_sz;
-        }
-        Ok(Some(b))
-    };
-
-    let owner_bytes = match cap_sid(owner_addr) {
-        Ok(v) => v,
+    let captured_sd = match unsafe { super::capture_sd(security_descriptor, mode) } {
+        Ok(c) => c,
         Err(st) => return st,
     };
-    let group_bytes = match cap_sid(group_addr) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let dacl_present = (control & 0x0004) != 0;
-    let dacl_bytes = if dacl_present {
-        match cap_acl(dacl_addr) {
-            Ok(v) => v,
-            Err(st) => return st,
-        }
-    } else {
-        None
-    };
-
-    let desc = nk_se::Parts {
-        control,
-        owner: owner_bytes.as_deref(),
-        group: group_bytes.as_deref(),
-        sacl: None,
-        dacl: if dacl_present {
-            dacl_bytes.as_deref()
-        } else {
-            None
-        },
-    };
+    let desc = captured_sd.parts();
     // `NtAccessCheck` / `AccessCheck` permits `SecurityIdentification` (1) and
     // above so servers (e.g., RPCSS/epmapper) can check an application SD
     // against an identifying client token; only `SecurityAnonymous` (0) fails

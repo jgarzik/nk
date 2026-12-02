@@ -540,7 +540,53 @@ fn run(verdicts: &mut Verdicts) -> Result<(), &'static str> {
                     } else if ef.data()[0x40010] != 0x22 {
                         Err("CcUnpinRepinnedBcb did not flush second child after first child error")
                     } else {
-                        Ok(())
+                        // Cross-view `CcMapData` -> `CcPinMappedData` (in-place Obcb promotion,
+                        // CC-2) + `CcSetDirtyPinnedData` + `CcUnpinData` + `CcFlushCache`
+                        // (dirty write through alias marked modified before unmap, CC-1).
+                        let (mok, mut mbcb, mbuf) = map(ef.file, 0x3F_000, 0x2000, MAP_WAIT);
+                        if mok != 1 || mbcb == 0 || mbuf == 0 {
+                            Err("cross-view CcMapData (Obcb) failed")
+                        } else {
+                            let mut bcb_ptr = mbcb as *mut c_void;
+                            // SAFETY: `ef.file` is cached and `bcb_ptr` came from `CcMapData`.
+                            let pinned = unsafe {
+                                let off = 0x3F_000i64;
+                                entry::nk_entry_CcPinMappedData(
+                                    ef.file.cast(),
+                                    &raw const off,
+                                    0x2000,
+                                    PIN_WAIT,
+                                    (&raw mut bcb_ptr).cast(),
+                                )
+                            };
+                            mbcb = bcb_ptr as usize;
+                            if pinned != 1 || mbcb == 0 {
+                                unpin(mbcb);
+                                Err("CcPinMappedData failed to promote cross-view Obcb")
+                            } else {
+                                // SAFETY: `mbuf` remains valid after in-place Obcb promotion.
+                                unsafe {
+                                    let p = core::ptr::with_exposed_provenance_mut::<u8>(mbuf);
+                                    *p.add(0x0020) = 0x77;
+                                    *p.add(0x1020) = 0x88;
+                                    cc::pin::CcSetDirtyPinnedData(
+                                        mbcb as *mut c_void,
+                                        core::ptr::null(),
+                                    );
+                                    cc::pin::CcUnpinData(mbcb as *mut c_void);
+                                }
+                                // SAFETY: `ef.file` is live for this test block.
+                                let ef_sop = unsafe { (*ef.file).SectionObjectPointer.cast() };
+                                flush_all(ef_sop);
+                                if ef.data()[0x3F020] != 0x77 || ef.data()[0x40020] != 0x88 {
+                                    Err(
+                                        "cross-view Obcb dirty writes via CcPinMappedData were lost on flush",
+                                    )
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                        }
                     }
                 };
                 let td_res = teardown_extras(&[ef]);
@@ -955,7 +1001,38 @@ fn copies(volume: &Volume, verdicts: &mut Verdicts) -> Result<(), &'static str> 
         } else if nkfs::data()[0x90000..0x91000].iter().any(|&b| b != 0) {
             Err("the zeroed page did not reach the file")
         } else {
-            Ok(())
+            // Uncached sub-sector `CcZeroData` (CC-3): zeroing `[0x80, 0x180)`
+            // (single partial sector) and `[0x380, 0x480)` (partial head + tail)
+            // must read-modify-write sectors without clobbering adjacent bytes.
+            match volume.open_extra_file(0x2000) {
+                Err(e) => Err(e),
+                Ok(ef) => {
+                    ef.fill_pattern();
+                    let (s1, e1) = (0x80i64, 0x180i64);
+                    let (s2, e2) = (0x380i64, 0x480i64);
+                    // SAFETY: uncached extra file; offsets on stack.
+                    let uok1 = unsafe {
+                        entry::nk_entry_CcZeroData(ef.file.cast(), &raw const s1, &raw const e1, 1)
+                    };
+                    // SAFETY: uncached extra file; offsets on stack.
+                    let uok2 = unsafe {
+                        entry::nk_entry_CcZeroData(ef.file.cast(), &raw const s2, &raw const e2, 1)
+                    };
+                    let d = ef.data();
+                    let ok1 = (0..0x80).all(|i| d[i] == nkfs::pattern(i))
+                        && d[0x80..0x180].iter().all(|&b| b == 0)
+                        && (0x180..0x200).all(|i| d[i] == nkfs::pattern(i));
+                    let ok2 = (0x200..0x380).all(|i| d[i] == nkfs::pattern(i))
+                        && d[0x380..0x480].iter().all(|&b| b == 0)
+                        && (0x480..0x600).all(|i| d[i] == nkfs::pattern(i));
+                    let td = teardown_extras(&[ef]);
+                    if uok1 != 1 || uok2 != 1 || !ok1 || !ok2 {
+                        Err("uncached sub-sector CcZeroData clobbered adjacent sector bytes")
+                    } else {
+                        td
+                    }
+                }
+            }
         }
     };
     verdicts.push(("cc.zero", zero));

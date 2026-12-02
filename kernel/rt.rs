@@ -110,3 +110,28 @@ pub fn try_zeroed_bytes(len: usize) -> Result<alloc::vec::Vec<u8>, nk_ntabi::sta
     v.resize(len, 0);
     Ok(v)
 }
+
+/// Fallibly push `value` onto `vec`, returning `STATUS_INSUFFICIENT_RESOURCES`
+/// instead of aborting on pool exhaustion (`ARCH-3`).
+pub fn try_push<T>(
+    vec: &mut alloc::vec::Vec<T>,
+    value: T,
+) -> Result<(), nk_ntabi::status::NTSTATUS> {
+    vec.try_reserve(1)
+        .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+    vec.push(value);
+    Ok(())
+}
+
+/// Fallibly append `src` onto `vec`, returning `STATUS_INSUFFICIENT_RESOURCES`
+/// instead of aborting on pool exhaustion (`ARCH-3`).
+#[allow(dead_code)]
+pub fn try_extend_from_slice<T: Copy>(
+    vec: &mut alloc::vec::Vec<T>,
+    src: &[T],
+) -> Result<(), nk_ntabi::status::NTSTATUS> {
+    vec.try_reserve(src.len())
+        .map_err(|_| nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES)?;
+    vec.extend_from_slice(src);
+    Ok(())
+}

@@ -184,7 +184,7 @@ impl Node {
     clippy::vec_box,
     reason = "a node's address is handed out and must not move when the list grows"
 )]
-static TREE: SpinLock<Vec<Box<Node>>> = SpinLock::new(Rank::DeviceTree, Vec::new());
+static TREE: SpinLock<Vec<Box<Node>>> = SpinLock::new(Rank::TableLeaf, Vec::new());
 
 /// Pool tag of the `DEVICE_NODE` blocks.
 const TAG: u32 = u32::from_le_bytes(*b"PpDn");

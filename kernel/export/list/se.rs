@@ -158,7 +158,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, se::audit::SeReportSecurityEventWithSubCategory),
     export!(Implemented, se::audit::SeSetAuditParameter),
     export!(Implemented, se::token::SeSetSessionIdTokenWithLinked),
-    export!(Implemented, se::access::SeSrpAccessCheck),
+    export!(Partial, se::access::SeSrpAccessCheck),
     export!(Implemented, se::sid::SeConvertStringSidToSid),
     export_variable!(Implemented, "SePublicDefaultDacl", se::SePublicDefaultDacl),
     export!(Implemented, se::audit::SeAuditingFileEventsWithContext),

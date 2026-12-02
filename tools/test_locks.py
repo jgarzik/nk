@@ -78,15 +78,19 @@ class LockHierarchyFitnessTests(unittest.TestCase):
     def test_passive_ranks_unique_ascending_and_in_range(self) -> None:
         text = (ROOT / "kernel/ex/pushlock.rs").read_text(encoding="utf-8")
         ranks = parse_enum_variants(text, "PassiveRank")
-        self.assertGreaterEqual(len(ranks), 2)
-        self.assertEqual(ranks[0], ("Unranked", 0))
+        self.assertGreaterEqual(len(ranks), 10)
+        self.assertNotIn(
+            "Unranked",
+            [name for name, _ in ranks],
+            "PassiveRank::Unranked must stay removed; every kernel PushLock must be ranked",
+        )
 
-        prev_val = -1
+        prev_val = 0
         for name, val in ranks:
             self.assertGreater(
                 val,
                 prev_val,
-                f"PassiveRank variants must be strictly ascending: {name}={val} after {prev_val}",
+                f"PassiveRank variants must be strictly ascending and non-zero: {name}={val} after {prev_val}",
             )
             self.assertLessEqual(
                 val,
@@ -94,6 +98,22 @@ class LockHierarchyFitnessTests(unittest.TestCase):
                 f"PassiveRank::{name} = {val} exceeds u8 passive rank",
             )
             prev_val = val
+
+    def test_no_unranked_pushlocks_in_kernel(self) -> None:
+        """Every kernel PushLock must use PushLock::ranked(PassiveRank::..., ...)."""
+        pat = re.compile(r"\bPushLock::new\s*\(")
+        offenders: list[str] = []
+        for path in sorted((ROOT / "kernel").rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if pat.search(code):
+                    offenders.append(f"{rel}:{lineno}: {code.strip()}")
+        self.assertEqual(
+            offenders,
+            [],
+            "Forbidden unranked PushLock::new(...) found:\n" + "\n".join(offenders),
+        )
 
     def test_locking_doc_matches_rank_tables(self) -> None:
         spinlock_text = (ROOT / "kernel/ke/spinlock.rs").read_text(encoding="utf-8")
@@ -125,11 +145,9 @@ class LockHierarchyFitnessTests(unittest.TestCase):
             "stale TmCurrent reference in doc/LOCKING.md",
         )
 
-        # Every non-zero PassiveRank variant must be documented in doc/LOCKING.md.
+        # Every PassiveRank variant must be documented in doc/LOCKING.md.
         passive = parse_enum_variants(pushlock_text, "PassiveRank")
         for name, val in passive:
-            if val == 0:
-                continue
             self.assertIn(
                 f"{name}({val})",
                 doc_text,
@@ -152,17 +170,25 @@ class LockHierarchyFitnessTests(unittest.TestCase):
         )
 
     def test_same_rank_static_spinlocks_allowlisted(self) -> None:
-        """Two static SpinLocks sharing a Rank require an explicit allowlist entry (§9.2)."""
+        """Two static SpinLocks sharing an ordered Rank require an explicit allowlist entry (§9.2).
+
+        `Rank::TableLeaf` is the designated Band 1 non-nesting leaf tier: orthogonal
+        subsystem tables share `TableLeaf` specifically so they cannot nest with
+        each other. Every other `Rank` is an ordered rank and must not be shared
+        across distinct statics unless explicitly allowlisted.
+        """
         allowlisted_ranks = {
-            "Drivers": ("io", "permanent", "non-nesting driver/reinit tables in kernel/io/driver.rs"),
-            "Mappings": ("mm", "permanent", "non-nesting VA/IO range tables in kernel/mm/{map,io}.rs"),
+            "TableLeaf": ("ke", "permanent", "Band 1 non-nesting leaf tier (forbids leaf-to-leaf nesting)"),
             # Internal unit-test statics in ke/{spinlock,irql}.rs
             "Console": ("ke", "permanent", "irql.rs selftest ranked console helper"),
             "Pool": ("ke", "permanent", "irql.rs selftest lock-order negative test"),
             "Pfn": ("ke", "permanent", "irql.rs selftest lock-order negative test"),
+            "DpcQueue": ("ke", "permanent", "spinlock.rs selftest interrupt-flood inner lock"),
         }
         pat = re.compile(
-            r"static\s+([A-Z0-9_]+)\s*:[^=]+=\s*SpinLock::new\(\s*Rank::([A-Za-z_]\w*)"
+            r"static\s+([A-Z0-9_]+)\s*:[^=]+=\s*(?:\[\s*const\s*\{\s*)?"
+            r"(?:[a-z0-9_:]+::)?SpinLock::new\(\s*(?:[a-z0-9_:]+::)?Rank::([A-Za-z_]\w*)",
+            re.S,
         )
         by_rank: dict[str, list[tuple[str, str]]] = {}
         for path in sorted((ROOT / "kernel").rglob("*.rs")):
@@ -179,7 +205,25 @@ class LockHierarchyFitnessTests(unittest.TestCase):
         self.assertEqual(
             unexpected,
             {},
-            f"Unexpected static SpinLocks sharing the same Rank: {unexpected}",
+            f"Unexpected static SpinLocks sharing the same ordered Rank: {unexpected}",
+        )
+
+    def test_no_nomem_on_irq_mask_asm(self) -> None:
+        """IRQ-masking inline asm must act as a compiler memory barrier (no `options(nomem)`)."""
+        pat = re.compile(
+            r'asm!\([^;]*?(?:daifset|daifclr|\bcli\b|\bsti\b)[^;]*?options\([^)]*\bnomem\b',
+            re.S,
+        )
+        hits: list[str] = []
+        for path in sorted((ROOT / "kernel/arch").rglob("*.rs")):
+            text = path.read_text(encoding="utf-8")
+            for m in pat.finditer(text):
+                line = text.count("\n", 0, m.start()) + 1
+                hits.append(f"{path.relative_to(ROOT).as_posix()}:{line}")
+        self.assertEqual(
+            hits,
+            [],
+            f"IRQ-masking asm must not use options(nomem) (compiler may reorder across mask): {hits}",
         )
 
 

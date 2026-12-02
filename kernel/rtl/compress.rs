@@ -6,7 +6,8 @@
 use core::ffi::c_void;
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BAD_COMPRESSION_BUFFER, STATUS_BUFFER_ALL_ZEROS, STATUS_BUFFER_TOO_SMALL,
-    STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_SUCCESS, STATUS_UNSUPPORTED_COMPRESSION,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
+    STATUS_UNSUPPORTED_COMPRESSION,
 };
 use nk_rtl::compress::{self, CompressError};
 
@@ -17,6 +18,7 @@ fn map_err(e: CompressError) -> NTSTATUS {
         CompressError::NotSupported => STATUS_NOT_SUPPORTED,
         CompressError::BufferTooSmall => STATUS_BUFFER_TOO_SMALL,
         CompressError::BadBuffer => STATUS_BAD_COMPRESSION_BUFFER,
+        CompressError::InsufficientResources => STATUS_INSUFFICIENT_RESOURCES,
     }
 }
 

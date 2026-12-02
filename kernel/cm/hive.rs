@@ -60,7 +60,7 @@ struct MountedHive {
 /// Serializes hive flushes and unloads so concurrent flushers cannot race on
 /// sequence numbers, `.LOG1`/`.LOG2` slots, or primary hive I/O. Always ordered
 /// strictly before [`MOUNTS`] and [`super::HIVE`] (see `doc/LOCKING.md`).
-static FLUSH_LOCK: PushLock<()> = PushLock::new(());
+static FLUSH_LOCK: PushLock<()> = PushLock::ranked(crate::ex::pushlock::PassiveRank::CmFlush, ());
 
 /// Mounted disk-backed hives. Always acquired outside [`super::HIVE`] and never
 /// held across filesystem I/O or hive serialization (see `doc/LOCKING.md`).
@@ -118,6 +118,7 @@ fn next_seq(cur: u32) -> u32 {
 /// Read an entire NT file path into memory using `requestor_mode` for access
 /// validation on the open.
 fn read_nt_file_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> {
+    let wide: Vec<u16> = path.encode_utf16().collect();
     let req = OpenRequest {
         desired_access: GENERIC_READ_SYNC,
         share_access: SHARE_RWD,
@@ -125,37 +126,29 @@ fn read_nt_file_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> 
         requestor_mode,
         ..OpenRequest::new(path)
     };
-    let (h, _) = file::open(&req)?;
-    // If opened in `UserMode`, re-wrap as a temporary kernel handle so kernel
-    // buffers passed to `query_information`/`read_at` work cleanly. Open the
-    // kernel handle *before* closing `h` so handle count stays >= 1 and does
-    // not fire `IRP_MJ_CLEANUP` (`FO_CLEANUP_COMPLETE` -> `STATUS_FILE_CLOSED`)
-    // on the underlying filesystem driver.
-    let kh = if requestor_mode != KERNEL_MODE {
-        let mode = capture::handle_mode(requestor_mode);
-        let obj = match handle::reference_for(h, Some(&raw const object::FILE_TYPE), 0, mode) {
-            Ok((o, _)) => o,
-            Err(st) => {
-                let _ = handle::close_for(h, mode);
-                return Err(st);
-            }
-        };
-        // SAFETY: `obj` is a live `FILE_OBJECT`.
-        let kh_res = unsafe {
-            handle::open_with(
-                obj.body(),
-                GENERIC_READ_SYNC,
-                nk_ob::handles::Attributes {
-                    inherit: false,
-                    protect_from_close: false,
-                },
-                true,
-            )
-        };
-        let _ = handle::close_for(h, mode);
+    // Open directly as an `ObRef` (enforcing `requestor_mode` access checks)
+    // and wrap in a private kernel handle so no transient handle ever appears
+    // in the caller's user handle table (ARCH-2, IO-2).
+    let (ob, granted, _) = file::open_object_as(&req, &wide, &file::Extra::default())?;
+    let fo = ob.cast::<nk_ntabi::io::FILE_OBJECT>();
+    // SAFETY: `ob` holds a live `FILE_OBJECT`; mark `FO_HANDLE_CREATED` before
+    // inserting the kernel handle so `handle_closed` sends `IRP_MJ_CLEANUP`.
+    let kh = unsafe {
+        file::set_file_flags(fo, nk_ntabi::io::FO_HANDLE_CREATED);
+        let kh_res = handle::open_with(
+            ob.body(),
+            granted,
+            nk_ob::handles::Attributes {
+                inherit: false,
+                protect_from_close: false,
+            },
+            true,
+        );
+        if kh_res.is_err() {
+            file::clear_file_flags(fo, nk_ntabi::io::FO_HANDLE_CREATED);
+        }
+        drop(ob);
         kh_res?
-    } else {
-        h
     };
     let mut std_info = [0u8; 24];
     if let Err(e) = file::query_information(kh, FILE_STANDARD_INFORMATION, &mut std_info) {

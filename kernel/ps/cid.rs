@@ -205,7 +205,7 @@ pub fn verify_tombstone_rehash() -> Result<(), &'static str> {
     Ok(())
 }
 
-static CID_TABLE: SpinLock<CidTable> = SpinLock::new(Rank::CidTable, CidTable::new());
+static CID_TABLE: SpinLock<CidTable> = SpinLock::new(Rank::TableLeaf, CidTable::new());
 
 /// Register a newly allocated `EPROCESS` under `pid`.
 pub fn insert_process(pid: u64, process: *mut u8) {

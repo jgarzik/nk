@@ -111,6 +111,15 @@ pub struct Queue {
     drain_summary: DrainSummary,
     /// The timer is armed or a scan is under way.
     scan_active: bool,
+    /// Desired scan-timer state (`Some(delay)` = armed, `None` = cancelled),
+    /// applied to `STATICS.timer` outside [`DIRTY`] by [`sync_timer`].
+    timer_desired: Option<i64>,
+    /// Monotonic generation bumped on every `arm`/`disarm` transition so
+    /// [`sync_timer`] never loses a concurrent arm/disarm update.
+    timer_gen: u64,
+    /// True while one thread is driving `KeSetTimer`/`KeCancelTimer` outside
+    /// [`DIRTY`].
+    timer_sync_busy: bool,
     /// A scan is to run.
     scan_pending: bool,
     /// The next scan writes every dirty page.
@@ -143,6 +152,9 @@ impl Queue {
                 remaining_dirty_pages: 0,
             },
             scan_active: false,
+            timer_desired: None,
+            timer_gen: 0,
+            timer_sync_busy: false,
             scan_pending: false,
             everything: false,
             running: 0,
@@ -290,28 +302,80 @@ fn signal_drain_waiters(mut node: *mut DrainWaiter, summary: DrainSummary) {
     }
 }
 
-/// Arm the timer, under the lock, if no scan is active.
-fn arm(q: &mut Queue, delay: i64) {
+/// Request arming the scan timer under [`DIRTY`]. Returns `true` if the caller
+/// must invoke [`sync_timer`] after dropping `DIRTY`.
+fn arm(q: &mut Queue, delay: i64) -> bool {
     q.scan_active = true;
-    // SAFETY: the static timer and DPC, initialised at start.
-    unsafe {
-        crate::ke::timer::KeSetTimer(STATICS.timer.get().cast(), delay, STATICS.dpc.get().cast())
-    };
+    q.timer_desired = Some(delay);
+    q.timer_gen = q.timer_gen.wrapping_add(1);
+    if !q.timer_sync_busy {
+        q.timer_sync_busy = true;
+        true
+    } else {
+        false
+    }
 }
 
-/// Cancel the scan timer and mark scanning idle, under the lock, so no
-/// stale `IDLE_DELAY`/`FIRST_DELAY` timer fires after the cache is clean.
-fn disarm(q: &mut Queue) {
+/// Request cancelling the scan timer under [`DIRTY`] so no stale
+/// `IDLE_DELAY`/`FIRST_DELAY` timer fires after the cache is clean. Returns
+/// `true` if the caller must invoke [`sync_timer`] after dropping `DIRTY`.
+fn disarm(q: &mut Queue) -> bool {
     q.scan_active = false;
-    // SAFETY: the static timer, initialised at start.
-    unsafe { crate::ke::timer::KeCancelTimer(STATICS.timer.get().cast()) };
+    q.timer_desired = None;
+    q.timer_gen = q.timer_gen.wrapping_add(1);
+    if !q.timer_sync_busy {
+        q.timer_sync_busy = true;
+        true
+    } else {
+        false
+    }
+}
+
+/// Drive `STATICS.timer` to match `Queue::timer_desired` **outside** [`DIRTY`],
+/// preserving the global lock invariant that `ObjectLock` is strictly outer to
+/// `Rank::CcDirty`. Loops until no concurrent `arm`/`disarm` bumped `timer_gen`.
+fn sync_timer() {
+    loop {
+        let (target_gen, desired) = {
+            let d = DIRTY.lock();
+            (d.queue.timer_gen, d.queue.timer_desired)
+        };
+        match desired {
+            Some(delay) => {
+                // SAFETY: the static timer and DPC, initialised at start.
+                unsafe {
+                    crate::ke::timer::KeSetTimer(
+                        STATICS.timer.get().cast(),
+                        delay,
+                        STATICS.dpc.get().cast(),
+                    )
+                };
+            }
+            None => {
+                // SAFETY: the static timer, initialised at start.
+                unsafe { crate::ke::timer::KeCancelTimer(STATICS.timer.get().cast()) };
+            }
+        }
+        let mut d = DIRTY.lock();
+        if d.queue.timer_gen == target_gen {
+            d.queue.timer_sync_busy = false;
+            return;
+        }
+    }
 }
 
 /// `CcScheduleLazyWriteScan`: a scan in 3 s, unless one is active.
 pub fn schedule_scan() {
-    let mut d = DIRTY.lock();
-    if !d.queue.scan_active {
-        arm(&mut d.queue, FIRST_DELAY);
+    let need_sync = {
+        let mut d = DIRTY.lock();
+        if !d.queue.scan_active {
+            arm(&mut d.queue, FIRST_DELAY)
+        } else {
+            false
+        }
+    };
+    if need_sync {
+        sync_timer();
     }
 }
 
@@ -562,16 +626,20 @@ fn lazy_write_scan() {
         q.barriers = b;
         b = next;
     }
-    if q.drain_active {
+    let need_sync = if q.drain_active {
         // Successive shutdown drain batches are triggered immediately by
         // `advance_shutdown_drain`, never delayed by `IDLE_DELAY`.
         q.scan_active = true;
+        false
     } else if more || !chosen.is_empty() {
-        arm(q, IDLE_DELAY);
+        arm(q, IDLE_DELAY)
     } else {
-        disarm(q);
-    }
+        disarm(q)
+    };
     drop(d);
+    if need_sync {
+        sync_timer();
+    }
 }
 
 /// The pages a queued write-behind may write, kept in its map until it
@@ -734,28 +802,31 @@ fn advance_shutdown_drain(drain_gen: u32) {
         });
         (more_work, remaining_dirty)
     };
-    let (wake_next, finished) = {
+    let (wake_next, need_sync, finished) = {
         let mut d = DIRTY.lock();
         let q = &mut d.queue;
         q.drain_checking = false;
         if !q.drain_active || q.drain_gen != drain_gen {
-            (false, None)
+            (false, false, None)
         } else if more_work {
             q.everything = true;
             q.scan_active = true;
             q.scan_pending = true;
-            (true, None)
+            (true, false, None)
         } else if q.running == 0 && !q.scan_pending && q.head.is_null() {
             q.drain_active = false;
-            disarm(q);
+            let need_sync = disarm(q);
             q.drain_summary.remaining_dirty_pages = remaining_dirty;
             let summary = q.drain_summary;
             let waiters = core::mem::replace(&mut q.drain_waiters, core::ptr::null_mut());
-            (false, Some((waiters, summary)))
+            (false, need_sync, Some((waiters, summary)))
         } else {
-            (false, None)
+            (false, false, None)
         }
     };
+    if need_sync {
+        sync_timer();
+    }
     if wake_next {
         wake();
     }
@@ -994,27 +1065,33 @@ pub fn drain_dirty_for_shutdown() -> DrainSummary {
         summary: Cell::new(DrainSummary::default()),
     };
     let w = &raw mut waiter;
-    let should_wake = {
+    let (should_wake, need_sync) = {
         let mut d = DIRTY.lock();
         let q = &mut d.queue;
         let starting = !q.drain_active;
-        if starting {
+        let need_sync = if starting {
             q.drain_gen = q.drain_gen.wrapping_add(1).max(1);
             q.drain_active = true;
             q.drain_summary = DrainSummary::default();
             q.everything = true;
             q.scan_active = true;
             q.scan_pending = true;
-            // Cancel any pending periodic timer; shutdown batches run
-            // immediately until completion.
-            // SAFETY: the static timer, initialised at start.
-            unsafe { crate::ke::timer::KeCancelTimer(STATICS.timer.get().cast()) };
-        }
+            // Cancel any pending periodic timer outside `DIRTY`; shutdown
+            // batches run immediately until completion.
+            q.timer_desired = None;
+            q.timer_gen = q.timer_gen.wrapping_add(1);
+            !core::mem::replace(&mut q.timer_sync_busy, true)
+        } else {
+            false
+        };
         // SAFETY: the fresh waiter, the list's until signalled.
         unsafe { (*w).next = q.drain_waiters };
         q.drain_waiters = w;
-        starting
+        (starting, need_sync)
     };
+    if need_sync {
+        sync_timer();
+    }
     if should_wake {
         wake();
     }

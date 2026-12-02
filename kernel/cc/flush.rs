@@ -190,15 +190,16 @@ pub fn set_dirty_in_mask(scm: &Scm, offset: u64, length: u64) -> Result<(), NTST
 /// Add `pages` (negative: take them off) to the dirty counts of `scm`
 /// and the cache.
 pub fn charge(scm: &Scm, pages: i64) {
-    let _m = MASTER.lock();
-    let mut d = DIRTY.lock();
-    let cur = scm.dirty_pages.load(core::sync::atomic::Ordering::Acquire);
-    scm.dirty_pages.store(
-        cur.wrapping_add_signed(pages),
-        core::sync::atomic::Ordering::Release,
-    );
-    d.pages = d.pages.wrapping_add_signed(pages);
-    drop(d);
+    {
+        let _m = MASTER.lock();
+        let mut d = DIRTY.lock();
+        let cur = scm.dirty_pages.load(core::sync::atomic::Ordering::Acquire);
+        scm.dirty_pages.store(
+            cur.wrapping_add_signed(pages),
+            core::sync::atomic::Ordering::Release,
+        );
+        d.pages = d.pages.wrapping_add_signed(pages);
+    }
     if pages > 0 {
         super::lazy::schedule_scan();
     }

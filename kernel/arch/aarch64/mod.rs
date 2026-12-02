@@ -119,8 +119,9 @@ impl Uart {
 /// Stop this CPU for good.
 pub fn halt() -> ! {
     loop {
-        // SAFETY: masking interrupts and waiting touches no memory.
-        unsafe { core::arch::asm!("msr daifset, #0xf", "wfi", options(nomem, nostack)) }
+        // SAFETY: masking interrupts and waiting on a halted CPU; omit `nomem`
+        // so prior diagnostic stores are never reordered past `daifset`.
+        unsafe { core::arch::asm!("msr daifset, #0xf", "wfi", options(nostack)) }
     }
 }
 
@@ -244,22 +245,35 @@ pub fn current_address_space() -> u64 {
     ttbr & 0x0000_FFFF_FFFF_F000
 }
 
-/// Switch this CPU's low half (`TTBR0_EL1`) to the root page table at `root`.
+/// Switch this CPU's low half (`TTBR0_EL1`) to the root page table at `root`
+/// using break-before-make (`TCR_EL1.EPD0 = 1` -> `tlbi vmalle1` -> update
+/// `TTBR0_EL1` -> `TCR_EL1.EPD0 = 0`) so speculative walks under ASID 0 cannot
+/// populate conflicting TLB entries across address spaces.
 pub fn switch_address_space(root: u64) {
     if current_address_space() != root {
+        let saved = interrupts_off();
         // SAFETY: `root` is a valid L0 table in NK's format; the kernel runs
-        // in TTBR1 so switching TTBR0 and invalidating local TLBs is safe.
+        // in TTBR1 and interrupts are masked while `TCR_EL1.EPD0` (bit 7) is set.
         unsafe {
             core::arch::asm!(
-                "msr ttbr0_el1, {root}",
+                "mrs {tcr}, tcr_el1",
+                "orr {tcr_off}, {tcr}, #(1 << 7)",
+                "msr tcr_el1, {tcr_off}",
                 "isb",
                 "tlbi vmalle1",
                 "dsb nsh",
                 "isb",
+                "msr ttbr0_el1, {root}",
+                "isb",
+                "msr tcr_el1, {tcr}",
+                "isb",
                 root = in(reg) root,
+                tcr = out(reg) _,
+                tcr_off = out(reg) _,
                 options(nostack),
             );
         }
+        interrupts_restore(saved);
     }
 }
 
@@ -707,4 +721,33 @@ pub fn sync_dcache(start: *const u8, len: usize) {
     }
     // SAFETY: as above.
     unsafe { core::arch::asm!("dsb ish", options(nostack)) };
+}
+
+/// Whether DMA common buffers allocated with `CacheEnabled == FALSE` require
+/// an explicit non-cached virtual mapping alias (true on non-coherent arm64).
+pub const DMA_NEEDS_UNCACHED_COMMON: bool = true;
+
+/// Architecture cache maintenance for DMA transfers on ARM64: clean (`dc cvac`)
+/// before write-to-device and clean+invalidate (`dc civac`) after
+/// read-from-device, followed by `dsb sy` for non-coherent DMA masters.
+pub fn dma_cache_sync_va(start: *const u8, len: usize, write_to_device: bool) {
+    if len == 0 {
+        return;
+    }
+    let line = dcache_line_size();
+    let end = (start as usize).saturating_add(len);
+    let mut addr = start as usize & !(line - 1);
+    // SAFETY: `start..start+len` is mapped kernel RAM; cache maintenance by VA
+    // to Point of Coherency has no memory-safety effect.
+    unsafe {
+        while addr < end {
+            if write_to_device {
+                core::arch::asm!("dc cvac, {}", in(reg) addr, options(nostack));
+            } else {
+                core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack));
+            }
+            addr = addr.saturating_add(line);
+        }
+        core::arch::asm!("dsb sy", options(nostack));
+    }
 }

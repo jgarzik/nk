@@ -301,6 +301,17 @@ fn unpin_obcb(address: usize, release_resources: bool) {
             return;
         }
         let parent = (*obcb_ptr).parent;
+        // Propagate dirty state into `PfnDb` BEFORE unmapping the contiguous
+        // `Obcb` alias (`va_base`) and releasing child VACBs: writes through
+        // `va_base` set dirty bits on `va_base`'s PTEs (not the cache view
+        // PTEs), so without marking each dirty child's PFNs `MODIFIED` here,
+        // `unpin()` clearing `b.vacb` would lose all multi-view dirty writes.
+        for &(b, _) in &(*obcb_ptr).bcbs {
+            let child = &*b;
+            if child.is_dirty() && child.vacb.get() != NO_VACB {
+                cache::set_range_modified(child.base(), child.byte_length as usize);
+            }
+        }
         if (*obcb_ptr).va_pages > 0 {
             map::unmap((*obcb_ptr).va_base as u64, (*obcb_ptr).va_pages);
             map::free_va((*obcb_ptr).va_base as u64, (*obcb_ptr).va_pages);
@@ -478,7 +489,8 @@ fn pin_file_data(
         return Ok(None);
     };
     within_view(&v, offset, length, routine);
-    let want_resource = how != Use::ReadOnly && uses_resource(scm);
+    let stream_uses_resource = uses_resource(scm);
+    let want_resource = how != Use::ReadOnly && stream_uses_resource;
     // A new BCB of a pinned metadata stream covers whole pages, within
     // the view.
     let whole_pages = how == Use::ReadWrite
@@ -505,7 +517,9 @@ fn pin_file_data(
             oldest_lsn: Cell::new(0),
             newest_lsn: Cell::new(0),
             pin_count: Cell::new(0),
-            uses_resource: AtomicBool::new(want_resource),
+            // Stream-level property (never cleared by a `Use::ReadOnly` `Obcb`
+            // reader, which tracks its own `holds_resource = false` flag).
+            uses_resource: AtomicBool::new(stream_uses_resource),
             vacb: Cell::new(NO_VACB),
             base_address: Cell::new(0),
             scm,
@@ -541,10 +555,6 @@ fn pin_file_data(
         // SAFETY: as above.
         let b = unsafe { &*bcb };
         let prev = b.pin_count.get();
-        if prev == 0 {
-            b.uses_resource.store(want_resource, Ordering::Release);
-        }
-        let takes = b.uses_resource.load(Ordering::Acquire);
         b.pin_count.set(prev + 1);
         let extra = if b.vacb.get() == NO_VACB {
             b.vacb.set(v.vacb);
@@ -553,7 +563,7 @@ fn pin_file_data(
         } else {
             true
         };
-        (bcb, used_fresh, extra, takes)
+        (bcb, used_fresh, extra, want_resource)
     });
     if !used_fresh {
         // SAFETY: never seen by anyone else.
@@ -634,6 +644,11 @@ fn unpin(b: &Bcb, release_resource: bool) {
         b.pin_count.set(count - 1);
         if count > 1 {
             return (NO_VACB, false);
+        }
+        // Mark dirty pages modified in PfnDb before releasing the VACB so a
+        // subsequent flush never loses writes even after `b.vacb` is cleared.
+        if b.is_dirty() && b.vacb.get() != NO_VACB {
+            cache::set_range_modified(b.base(), b.byte_length as usize);
         }
         let view = b.vacb.replace(NO_VACB);
         b.base_address.set(0);
@@ -738,7 +753,47 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
         if matches!(old_kind, Handle::Bcb) {
             return 1;
         }
-        if !matches!(old_kind, Handle::Mapped(_) | Handle::Obcb) {
+        if matches!(old_kind, Handle::Obcb) {
+            // Promote a cross-view `CcMapData` `Obcb` in-place so the caller's
+            // existing contiguous `Buffer` VA stays mapped while acquiring
+            // every child BCB's `ERESOURCE` (CC-2).
+            let ob = &mut *(old_handle as *mut Obcb);
+            if ob.holds_resource {
+                return 1;
+            }
+            if uses_resource(scm) {
+                let wait = flags & PIN_WAIT != 0;
+                let exclusive = flags & PIN_EXCLUSIVE != 0;
+                let n = ob.bcbs.len();
+                for i in 0..n {
+                    let child = ob.bcbs[i].0;
+                    let got = if exclusive {
+                        resource::ExAcquireResourceExclusiveLite(
+                            (*child).resource(),
+                            u8::from(wait),
+                        )
+                    } else {
+                        resource::ExAcquireSharedStarveExclusive(
+                            (*child).resource(),
+                            u8::from(wait),
+                        )
+                    };
+                    if got == 0 {
+                        for j in (0..i).rev() {
+                            if ob.bcbs[j].1 {
+                                resource::ExReleaseResourceLite((*ob.bcbs[j].0).resource());
+                                ob.bcbs[j].1 = false;
+                            }
+                        }
+                        return 0;
+                    }
+                    ob.bcbs[i].1 = true;
+                }
+                ob.holds_resource = true;
+            }
+            return 1;
+        }
+        if !matches!(old_kind, Handle::Mapped(_)) {
             cache_manager_bugcheck(format_args!(
                 "CcPinMappedData was given {old_handle:#x}, which is not a mapping"
             ));
@@ -865,20 +920,26 @@ unsafe extern "C" fn nk_cc_prepare_pin_write(
 fn set_dirty(b: &Bcb, lsn: *const i64) {
     // SAFETY: a BCB names its live map.
     let scm = unsafe { &*b.scm };
-    let _m = MASTER.lock();
-    let mut d = DIRTY.lock();
-    // SAFETY: the caller's number, if any.
-    if let Some(&lsn) = unsafe { lsn.as_ref() } {
-        if b.oldest_lsn.get() == 0 {
-            b.oldest_lsn.set(lsn);
+    let became_dirty = {
+        let _m = MASTER.lock();
+        let mut d = DIRTY.lock();
+        // SAFETY: the caller's number, if any.
+        if let Some(&lsn) = unsafe { lsn.as_ref() } {
+            if b.oldest_lsn.get() == 0 {
+                b.oldest_lsn.set(lsn);
+            }
+            b.newest_lsn.set(lsn);
         }
-        b.newest_lsn.set(lsn);
-    }
-    if !b.dirty.swap(true, Ordering::AcqRel) {
-        let pages = b.pages();
-        scm.dirty_pages.fetch_add(pages, Ordering::AcqRel);
-        d.pages += pages;
-        drop(d);
+        if !b.dirty.swap(true, Ordering::AcqRel) {
+            let pages = b.pages();
+            scm.dirty_pages.fetch_add(pages, Ordering::AcqRel);
+            d.pages += pages;
+            true
+        } else {
+            false
+        }
+    };
+    if became_dirty {
         super::lazy::schedule_scan();
     }
 }
@@ -888,19 +949,25 @@ fn set_dirty(b: &Bcb, lsn: *const i64) {
 fn restore_dirty_lsns(b: &Bcb, oldest_lsn: i64, newest_lsn: i64) {
     // SAFETY: a BCB names its live map.
     let scm = unsafe { &*b.scm };
-    let _m = MASTER.lock();
-    let mut d = DIRTY.lock();
-    if oldest_lsn != 0 && (b.oldest_lsn.get() == 0 || oldest_lsn < b.oldest_lsn.get()) {
-        b.oldest_lsn.set(oldest_lsn);
-    }
-    if newest_lsn != 0 && newest_lsn > b.newest_lsn.get() {
-        b.newest_lsn.set(newest_lsn);
-    }
-    if !b.dirty.swap(true, Ordering::AcqRel) {
-        let pages = b.pages();
-        scm.dirty_pages.fetch_add(pages, Ordering::AcqRel);
-        d.pages += pages;
-        drop(d);
+    let became_dirty = {
+        let _m = MASTER.lock();
+        let mut d = DIRTY.lock();
+        if oldest_lsn != 0 && (b.oldest_lsn.get() == 0 || oldest_lsn < b.oldest_lsn.get()) {
+            b.oldest_lsn.set(oldest_lsn);
+        }
+        if newest_lsn != 0 && newest_lsn > b.newest_lsn.get() {
+            b.newest_lsn.set(newest_lsn);
+        }
+        if !b.dirty.swap(true, Ordering::AcqRel) {
+            let pages = b.pages();
+            scm.dirty_pages.fetch_add(pages, Ordering::AcqRel);
+            d.pages += pages;
+            true
+        } else {
+            false
+        }
+    };
+    if became_dirty {
         super::lazy::schedule_scan();
     }
 }
@@ -1229,12 +1296,8 @@ pub fn take_dirty_run(
             // SAFETY: as above.
             let b = unsafe { &*ptr };
             let prev = b.pin_count.get();
-            if prev == 0 {
-                b.uses_resource.store(want_resource, Ordering::Release);
-            }
-            let takes = b.uses_resource.load(Ordering::Acquire);
             b.pin_count.set(prev + 1);
-            taken.push((ptr, takes, 0, 0));
+            taken.push((ptr, want_resource, 0, 0));
         }
         on_take(start, stop);
         Some(DirtyRun {
@@ -1261,6 +1324,8 @@ pub fn take_dirty_run(
         }
         if b.vacb.get() != NO_VACB {
             cache::set_range_modified(b.base(), b.byte_length as usize);
+        } else {
+            cache::set_section_range_modified(scm.sop, b.file_offset, b.byte_length as usize);
         }
         set_clean(b);
     }

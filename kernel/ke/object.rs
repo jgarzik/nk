@@ -12,8 +12,7 @@
 //! collects the threads it has claimed and readies them after letting
 //! go (`doc/LOCKING.md`).
 
-use super::{irql, mutex, thread};
-use crate::arch;
+use super::{mutex, spinlock, thread};
 use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use nk_ke::Claimed;
 use nk_ntabi::ke::{
@@ -43,10 +42,15 @@ const WAIT_ALL: u8 = 0;
 /// `KWAIT_BLOCK.WaitType`: the block belongs to a `WaitCompletionPacket` (`ex::tp`).
 pub const WAIT_WCP: u8 = 2;
 
-/// An object's lock, held at `DISPATCH_LEVEL` until dropped.
+/// An object's lock, held at `DISPATCH_LEVEL` and tracked in the processor's
+/// held-lock stack at [`Rank::DispatcherObject`](super::Rank::DispatcherObject)
+/// until dropped.
 pub struct ObjectLock {
     object: *mut DISPATCHER_HEADER,
     old_irql: u8,
+    /// When `Some(prev_id)`, acquired as part of a strictly ascending
+    /// address-ordered `WaitAll` set (`prev_id` is `0` for the first lock).
+    sorted_prev: Option<usize>,
 }
 
 impl ObjectLock {
@@ -54,16 +58,37 @@ impl ObjectLock {
     /// `object` points to a dispatcher object that stays valid for as
     /// long as the lock is held.
     pub unsafe fn take(object: *mut DISPATCHER_HEADER) -> Self {
-        let old_irql = irql::current();
-        if old_irql < irql::DISPATCH_LEVEL {
-            arch::set_irql(irql::DISPATCH_LEVEL);
-        }
+        let old_irql = spinlock::enter_object_lock(object.addr());
         // SAFETY: per the contract.
         let byte = unsafe { type_byte(object) };
         while byte.fetch_or(OBJECT_LOCK, Ordering::Acquire) & OBJECT_LOCK != 0 {
             core::hint::spin_loop();
         }
-        Self { object, old_irql }
+        Self {
+            object,
+            old_irql,
+            sorted_prev: None,
+        }
+    }
+
+    /// Take a dispatcher object lock as part of a strictly ascending
+    /// address-ordered `WaitAll` set.
+    ///
+    /// # Safety
+    /// Same as [`take`](Self::take); the caller must acquire all objects in
+    /// strictly ascending address order and release them in strict LIFO order.
+    pub unsafe fn take_sorted(object: *mut DISPATCHER_HEADER) -> Self {
+        let (old_irql, prev_id) = spinlock::enter_object_lock_sorted(object.addr());
+        // SAFETY: per the contract.
+        let byte = unsafe { type_byte(object) };
+        while byte.fetch_or(OBJECT_LOCK, Ordering::Acquire) & OBJECT_LOCK != 0 {
+            core::hint::spin_loop();
+        }
+        Self {
+            object,
+            old_irql,
+            sorted_prev: Some(prev_id),
+        }
     }
 }
 
@@ -72,7 +97,12 @@ impl Drop for ObjectLock {
         // SAFETY: the object was live when the lock was taken and stays
         // so while it is held.
         unsafe { type_byte(self.object) }.fetch_and(!OBJECT_LOCK, Ordering::Release);
-        arch::set_irql(self.old_irql);
+        match self.sorted_prev {
+            Some(prev_id) => {
+                spinlock::leave_object_lock_sorted(self.object.addr(), prev_id, self.old_irql)
+            }
+            None => spinlock::leave_object_lock(self.object.addr(), self.old_irql),
+        }
     }
 }
 
@@ -106,22 +136,33 @@ pub unsafe fn available(object: *mut DISPATCHER_HEADER, thread: *mut thread::Thr
     }
 }
 
+/// True if `object` is an abandoned mutant (`MutantFlags & 1 != 0`).
+///
+/// # Safety
+/// `object` is live and its lock is held.
+pub unsafe fn is_abandoned_mutant(object: *mut DISPATCHER_HEADER) -> bool {
+    // SAFETY: per the contract.
+    unsafe { kind(object) == MUTANT_OBJECT && mutex::is_abandoned(object.cast()) }
+}
+
 /// `thread` takes the object: use up what taking this kind of object
 /// uses up. An event or timer that lets one waiter through and a
-/// semaphore's count go down by one; a mutex gets its owner.
+/// semaphore's count go down by one; a mutex gets its owner. Returns `true`
+/// if an abandoned mutant was acquired (clearing its abandoned bit).
 ///
 /// # Safety
 /// `object` is live, its lock is held, and it is `available` to
 /// `thread`, which is the running thread or one the caller has claimed.
-pub unsafe fn take(object: *mut DISPATCHER_HEADER, thread: *mut thread::Thread) {
+pub unsafe fn take(object: *mut DISPATCHER_HEADER, thread: *mut thread::Thread) -> bool {
     // SAFETY: per the contract.
     unsafe {
         match kind(object) {
             EVENT_SYNCHRONIZATION_OBJECT | SEMAPHORE_OBJECT | TIMER_SYNCHRONIZATION_OBJECT => {
                 signal(object).fetch_sub(1, Ordering::Relaxed);
+                false
             }
             MUTANT_OBJECT => mutex::taken(object.cast(), thread),
-            _ => {}
+            _ => false,
         }
     }
 }
@@ -270,16 +311,21 @@ pub unsafe fn satisfy(object: *mut DISPATCHER_HEADER) -> Woken {
             }
             let waiter = (&raw const (*block).Thread).read().cast::<thread::Thread>();
             let key = u32::from((&raw const (*block).WaitKey).read());
+            let claim_status = if wait_type != WAIT_ALL && is_abandoned_mutant(object) {
+                (nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32).wrapping_add(key)
+            } else {
+                key
+            };
             // A thread already woken by something else keeps its block
             // here until it gets round to unlinking it: pass over it.
-            let Some(found) = thread::wait_register(waiter).claim(key) else {
+            let Some(found) = thread::wait_register(waiter).claim(claim_status) else {
                 continue;
             };
             unlink(block);
             // A thread waiting for all of several objects takes them
             // itself, all or none, when it has looked: it is only woken.
             if (&raw const (*block).WaitType).read() != WAIT_ALL {
-                take(object, waiter);
+                let _ = take(object, waiter);
             }
             if found == Claimed::Asleep {
                 thread::set_wake_link(waiter, woken.threads);

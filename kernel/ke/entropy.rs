@@ -85,13 +85,16 @@ impl Registry {
             // SAFETY: exclusive ownership while `gate == GATE_INITIALIZING`
             // and before `routine` is published (so `deliver` cannot run).
             // The driver's routine runs in the caller's context, as on
-            // Windows.
+            // Windows. `Guard::Undo` clears `GATE_INITIALIZING` on SEH unwind.
             unsafe {
                 super::dpc::KeInitializeDpc(&raw mut (*state).Dpc, Some(deliver), state.cast());
                 seh::call(
                     initialize,
                     [state.addr(), STATE_BYTES, context, 0],
-                    &Guard::Nothing,
+                    &Guard::Undo {
+                        undo: init_gate_unwind,
+                        context: (&raw const timing.gate).cast_mut().cast(),
+                    },
                 );
             }
             timing.gate.store(GATE_IDLE, Ordering::Release);
@@ -99,6 +102,16 @@ impl Registry {
         self.routine.store(routine, Ordering::Release);
         STATUS_SUCCESS
     }
+}
+
+/// SEH unwind cleanup for [`Registry::register_on`]: release `GATE_INITIALIZING`
+/// if the driver's initialization callback raises an exception.
+///
+/// # Safety
+/// `context` points to a `'static` `AtomicU8` gate inside `Timing`.
+unsafe fn init_gate_unwind(context: *mut core::ffi::c_void) {
+    // SAFETY: per the contract.
+    unsafe { (*context.cast::<AtomicU8>()).store(GATE_IDLE, Ordering::Release) };
 }
 
 /// The system's entropy registration.

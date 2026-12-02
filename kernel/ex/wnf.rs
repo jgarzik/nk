@@ -145,7 +145,8 @@ impl WnfTable {
     }
 }
 
-static WNF_TABLE: PushLock<WnfTable> = PushLock::new(WnfTable::new());
+static WNF_TABLE: PushLock<WnfTable> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::WnfTable, WnfTable::new());
 static NEXT_WNF_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn signal_events(events: Vec<ObRef>) {
@@ -265,51 +266,85 @@ fn can_modify_state(s: &DynWnfState, pid: u64, privileged: bool, listed_write_ok
 }
 
 /// Reclaim process-scoped and temporary dynamic WNF states, user subscriptions,
-/// and the process notification event when `pid` exits.
+/// and the process notification event when `pid` exits, without allocating on
+/// the teardown path (`ARCH-3`).
 pub fn on_process_exit(pid: u64) {
-    let (dropped_events, to_signal) = {
+    // 1. Remove exiting process's subscriptions and drop its process events
+    //    one at a time outside `WNF_TABLE.lock()`.
+    {
         let mut g = WNF_TABLE.lock();
-        let mut destroyed_names = Vec::new();
-        g.states.retain(|s| {
-            let remove = s.owner_pid == pid
-                && (s.data_scope == WNF_DATA_SCOPE_PROCESS || s.lifetime == WNF_LIFETIME_TEMPORARY);
-            if remove {
-                destroyed_names.push(s.name);
-            }
-            !remove
-        });
         g.subs.retain(|sub| sub.pid != pid);
-        let mut dropped = Vec::new();
-        let mut i = 0;
-        while i < g.proc_events.len() {
-            if g.proc_events[i].pid == pid {
-                dropped.push(g.proc_events.swap_remove(i));
-            } else {
-                i += 1;
-            }
+    }
+    loop {
+        let removed = {
+            let mut g = WNF_TABLE.lock();
+            g.proc_events
+                .iter()
+                .position(|pe| pe.pid == pid)
+                .map(|idx| g.proc_events.swap_remove(idx))
+        };
+        match removed {
+            Some(ev) => drop(ev),
+            None => break,
         }
-        let mut wakes = Vec::new();
-        for name in destroyed_names {
-            let mut notify_pids = Vec::new();
-            for sub in &mut g.subs {
-                if sub.state_name == name && (sub.event_mask & WNF_EVENT_DESTROYED) != 0 {
-                    sub.pending_mask |= WNF_EVENT_DESTROYED;
-                    if !notify_pids.contains(&sub.pid) {
-                        notify_pids.push(sub.pid);
+    }
+    // 2. Remove process-scoped / temporary dynamic states one at a time and
+    //    signal surviving subscribers outside `WNF_TABLE.lock()`.
+    loop {
+        let destroyed_name = {
+            let mut g = WNF_TABLE.lock();
+            let pos = g.states.iter().position(|s| {
+                s.owner_pid == pid
+                    && (s.data_scope == WNF_DATA_SCOPE_PROCESS
+                        || s.lifetime == WNF_LIFETIME_TEMPORARY)
+            });
+            match pos {
+                Some(idx) => {
+                    let s = g.states.swap_remove(idx);
+                    let name = s.name;
+                    // Mark subscribers' pending mask under the lock; signal below.
+                    for sub in &mut g.subs {
+                        if sub.state_name == name && (sub.event_mask & WNF_EVENT_DESTROYED) != 0 {
+                            sub.pending_mask |= WNF_EVENT_DESTROYED;
+                        }
+                    }
+                    Some(name)
+                }
+                None => {
+                    g.shrink_if_empty();
+                    None
+                }
+            }
+        };
+        let Some(name) = destroyed_name else {
+            break;
+        };
+        // Signal each distinct subscriber process event for `name` without allocating.
+        let mut cursor = 0usize;
+        loop {
+            let next_ev = {
+                let g = WNF_TABLE.read();
+                let mut found = None;
+                while cursor < g.subs.len() {
+                    let sub = &g.subs[cursor];
+                    cursor += 1;
+                    if sub.state_name == name
+                        && (sub.event_mask & WNF_EVENT_DESTROYED) != 0
+                        && let Some(ev) = g.event_for(sub.pid)
+                    {
+                        found = Some(ev);
+                        break;
                     }
                 }
-            }
-            for npid in notify_pids {
-                if let Some(ev) = g.event_for(npid) {
-                    wakes.push(ev);
-                }
-            }
+                found
+            };
+            let Some(ev) = next_ev else {
+                break;
+            };
+            // SAFETY: `ev` is a live referenced `EVENT_TYPE` whose body starts with `KEVENT`.
+            unsafe { wait::KeSetEvent(ev.body().cast::<KEVENT>(), 0, 0) };
         }
-        g.shrink_if_empty();
-        (dropped, wakes)
-    };
-    drop(dropped_events);
-    signal_events(to_signal);
+    }
 }
 
 fn find_dyn(name: u64, pid: u64, kernel: bool) -> Result<Option<(u32, Vec<u8>)>, NTSTATUS> {

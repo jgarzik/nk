@@ -231,8 +231,14 @@ pub unsafe extern "C" fn ExWaitForRundownProtectionRelease(reference: *mut EX_RU
         };
         match word.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Relaxed) {
             Ok(_) if old == 0 => return,
-            // SAFETY: the block is this frame's, and now the word's.
-            Ok(_) => return unsafe { sleep(mine) },
+            Ok(_) => {
+                // SAFETY: the block is this frame's, and now the word's.
+                unsafe { sleep(mine) };
+                // Clear the stack block pointer before `storage` goes out of
+                // scope so the run-down word holds plain `rundown::ACTIVE`.
+                word.store(rundown::ACTIVE, Ordering::Release);
+                return;
+            }
             Err(now) => old = now,
         }
     }
@@ -433,30 +439,32 @@ pub unsafe extern "C" fn ExWaitForRundownProtectionReleaseCacheAware(
 ) {
     let mut storage = MaybeUninit::uninit();
     let mine = self::block(&mut storage);
-    // Each word in turn is closed via CAS (so a second concurrent waiter never
-    // clobbers the first waiter's stack block pointer). A hold released on a
-    // closed word counts `mine.count` down below zero; adding the signed sum
-    // `holders` at the end brings it to the exact remaining count.
+    // Elect a single master waiter by claiming `slot[0]` first; concurrent
+    // waiters observing `ACTIVE` on `slot[0]` return immediately without
+    // splitting per-CPU slots across two separate waiter blocks.
     let mut holders = 0isize;
-    let mut claimed_any = false;
     // SAFETY: per the contract; `mine` stays pinned on this frame until every
     // holder has released and every word is overwritten with `rundown::ACTIVE`.
     unsafe {
         let count = (&raw const (*block).Number).read();
+        if count == 0 {
+            return;
+        }
         let wait_val = rundown::waited_for(mine.addr());
-        for index in 0..count {
-            let slot = word_at(block, index);
-            let mut old = slot.load(Ordering::Acquire);
+        {
+            let slot0 = word_at(block, 0);
+            let mut old = slot0.load(Ordering::Acquire);
             loop {
                 if old & rundown::ACTIVE != 0 {
-                    // Already running down by another thread; do not clobber
-                    // its waiter block pointer.
-                    break;
+                    return;
                 }
-                match slot.compare_exchange_weak(old, wait_val, Ordering::AcqRel, Ordering::Acquire)
-                {
+                match slot0.compare_exchange_weak(
+                    old,
+                    wait_val,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
                     Ok(_) => {
-                        claimed_any = true;
                         holders = holders.wrapping_add(rundown::holders(old));
                         break;
                     }
@@ -464,8 +472,22 @@ pub unsafe extern "C" fn ExWaitForRundownProtectionReleaseCacheAware(
                 }
             }
         }
-        if !claimed_any {
-            return;
+        for index in 1..count {
+            let slot = word_at(block, index);
+            let mut old = slot.load(Ordering::Acquire);
+            loop {
+                if old & rundown::ACTIVE != 0 {
+                    break;
+                }
+                match slot.compare_exchange_weak(old, wait_val, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => {
+                        holders = holders.wrapping_add(rundown::holders(old));
+                        break;
+                    }
+                    Err(now) => old = now,
+                }
+            }
         }
         if holders != 0 {
             let before = (*mine).count.fetch_add(holders as usize, Ordering::AcqRel);
@@ -560,6 +582,14 @@ pub fn self_test() -> Result<u32, &'static str> {
             return Err("the last release did not wake the thread running the object down");
         }
         stress::ended(before);
+        // Regression (SYNC-1): after waiting out holders, the rundown word must
+        // be reset to plain `rundown::ACTIVE` (`1`), never leaving a dangling
+        // stack waiter pointer behind.
+        if SHARED.load(Ordering::Acquire) != 1 {
+            return Err(
+                "ExWaitForRundownProtectionRelease left non-ACTIVE pointer in rundown word",
+            );
+        }
         // With nobody inside there is nothing to wait for.
         ExInitializeRundownProtection(reference);
         ExWaitForRundownProtectionRelease(reference);

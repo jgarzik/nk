@@ -72,7 +72,7 @@ At `nk_entry(boot_info: *const BootInfo)`:
 
 ## Firmware Calls & Power Off
 
-Every UEFI runtime call (including `ResetSystem` for power-off and `GetVariable`/`SetVariable`) passes through a single choke point, `hal::firmware_call`, which temporarily switches to the System address space so identity-mapped runtime regions are reachable regardless of the caller's process, then restores the caller's address space.
+Every UEFI runtime call (including `ResetSystem` for power-off and `GetVariable`/`SetVariable`) passes through `hal::variables::call` / `hal::firmware_call`, serialized by the `FIRMWARE` lock. At `PASSIVE_LEVEL`, it attaches the calling thread to `PsInitialSystemProcess` via `KeStackAttachProcess` so preemption or rescheduling during UEFI runtime execution preserves the System low-half identity mapping; at elevated IRQL (e.g. panic/bugcheck reset), it switches the address space directly with interrupts masked.
 
 ## `\SystemRoot` Volume Discovery
 

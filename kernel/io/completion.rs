@@ -22,12 +22,37 @@ pub const IO_COMPLETION_MODIFY_STATE: u32 = 0x0002;
 
 /// `FILE_IO_COMPLETION_INFORMATION` (32 bytes): one entry returned by
 /// `NtRemoveIoCompletionEx` and `NtWaitForWorkViaWorkerFactory`.
+///
+/// The 4-byte padding after `status` (matching `IO_STATUS_BLOCK`) is an
+/// explicit zeroed field so every byte of the struct is initialized and no
+/// uninitialized padding bytes can ever be read or copied to user mode.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FileIoCompletionInformation {
     pub key_context: *mut c_void,
     pub apc_context: *mut c_void,
-    pub io_status_block: IO_STATUS_BLOCK,
+    pub status: NTSTATUS,
+    pub _pad: u32,
+    pub information: usize,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<FileIoCompletionInformation>() == 32);
+    assert!(core::mem::offset_of!(FileIoCompletionInformation, key_context) == 0);
+    assert!(core::mem::offset_of!(FileIoCompletionInformation, apc_context) == 8);
+    assert!(core::mem::offset_of!(FileIoCompletionInformation, status) == 16);
+    assert!(core::mem::offset_of!(FileIoCompletionInformation, _pad) == 20);
+    assert!(core::mem::offset_of!(FileIoCompletionInformation, information) == 24);
+};
+
+impl FileIoCompletionInformation {
+    pub const ZERO: Self = Self {
+        key_context: core::ptr::null_mut(),
+        apc_context: core::ptr::null_mut(),
+        status: 0,
+        _pad: 0,
+        information: 0,
+    };
 }
 
 const TAG_MINI_PACKET: u32 = u32::from_le_bytes(*b"IoMp");
@@ -256,10 +281,9 @@ pub unsafe fn try_pop(body: *mut u8, out: &mut [FileIoCompletionInformation]) ->
         out[n] = FileIoCompletionInformation {
             key_context: core::ptr::with_exposed_provenance_mut(pkt.key),
             apc_context: core::ptr::with_exposed_provenance_mut(pkt.apc_context),
-            io_status_block: IO_STATUS_BLOCK {
-                Status: pkt.status,
-                Information: pkt.information,
-            },
+            status: pkt.status,
+            _pad: 0,
+            information: pkt.information,
         };
         if pkt.mini_packet != 0 {
             minis.push(pkt.mini_packet);
@@ -322,10 +346,9 @@ pub unsafe fn remove_ex(
                 out[n] = FileIoCompletionInformation {
                     key_context: core::ptr::with_exposed_provenance_mut(pkt.key),
                     apc_context: core::ptr::with_exposed_provenance_mut(pkt.apc_context),
-                    io_status_block: IO_STATUS_BLOCK {
-                        Status: pkt.status,
-                        Information: pkt.information,
-                    },
+                    status: pkt.status,
+                    _pad: 0,
+                    information: pkt.information,
                 };
                 if pkt.mini_packet != 0 {
                     minis.push(pkt.mini_packet);
@@ -675,14 +698,7 @@ pub unsafe extern "C" fn NtRemoveIoCompletion(
         Ok(found) => found,
         Err(st) => return st,
     };
-    let mut entry = [FileIoCompletionInformation {
-        key_context: core::ptr::null_mut(),
-        apc_context: core::ptr::null_mut(),
-        io_status_block: IO_STATUS_BLOCK {
-            Status: 0,
-            Information: 0,
-        },
-    }];
+    let mut entry = [FileIoCompletionInformation::ZERO];
     // SAFETY: `held` is a live `IoCompletion`.
     match unsafe { remove_ex(held.body(), &mut entry, timeout_val, false, mode) } {
         Ok(_) => {
@@ -694,7 +710,14 @@ pub unsafe extern "C" fn NtRemoveIoCompletion(
                 if let Err(st) = capture::write(apc_context, entry[0].apc_context, mode) {
                     return st;
                 }
-                if let Err(st) = capture::write(io_status_block, entry[0].io_status_block, mode) {
+                if let Err(st) = capture::write_iosb(
+                    io_status_block,
+                    IO_STATUS_BLOCK {
+                        Status: entry[0].status,
+                        Information: entry[0].information,
+                    },
+                    mode,
+                ) {
                     return st;
                 }
             }
@@ -739,22 +762,21 @@ pub unsafe extern "C" fn NtRemoveIoCompletionEx(
         Ok(found) => found,
         Err(st) => return st,
     };
-    let mut entries = alloc::vec![
-        FileIoCompletionInformation {
-            key_context: core::ptr::null_mut(),
-            apc_context: core::ptr::null_mut(),
-            io_status_block: IO_STATUS_BLOCK {
-                Status: 0,
-                Information: 0,
-            },
-        };
-        capped
-    ];
+    let mut entries = [FileIoCompletionInformation::ZERO; 64];
     // SAFETY: `held` is a live `IoCompletion`.
-    match unsafe { remove_ex(held.body(), &mut entries, timeout_val, alertable != 0, mode) } {
+    match unsafe {
+        remove_ex(
+            held.body(),
+            &mut entries[..capped],
+            timeout_val,
+            alertable != 0,
+            mode,
+        )
+    } {
         Ok(n) => {
             let bytes_len = n * size_of::<FileIoCompletionInformation>();
-            // SAFETY: `entries` holds `n` initialized `FileIoCompletionInformation` records.
+            // SAFETY: `FileIoCompletionInformation` has explicit `_pad: 0` with no
+            // uninitialized padding bytes anywhere in its 32-byte layout.
             let src =
                 unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), bytes_len) };
             // SAFETY: per the contract; `copy_to_caller` and `write` probe user pointers.

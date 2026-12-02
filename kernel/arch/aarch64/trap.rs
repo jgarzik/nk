@@ -777,7 +777,10 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
             if !me.is_null() {
                 // SAFETY: `me` is the live current `Thread`.
                 if unsafe { crate::ke::thread::is_terminating(me) } {
+                    // SAFETY: as above.
+                    let st = unsafe { crate::ke::thread::exit_status(me) };
                     super::enable_interrupts();
+                    crate::ps::user::notify_thread_exit(st);
                     crate::ke::thread::exit();
                 }
                 if crate::ke::apc::user_pending(me) {
@@ -795,8 +798,10 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
     // not user exceptions, and fall through to the fatal stop below.
     if from_user && vector & 3 == 0 {
         if class == Some(EC_SVC64) {
+            let frame_ptr = core::ptr::from_mut(frame);
             super::enable_interrupts();
-            super::user::syscall_dispatch(frame);
+            // SAFETY: `frame_ptr` points to the live EL0 `Frame` on our stack.
+            unsafe { super::user::syscall_dispatch(frame_ptr) };
             super::disable_interrupts();
             return;
         }
@@ -831,7 +836,9 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
                     Some(Ok(())) => return,
                     Some(Err(status)) => {
                         super::enable_interrupts();
-                        if status == nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION {
+                        if status == nk_ntabi::status::STATUS_GUARD_PAGE_VIOLATION
+                            || status == nk_ntabi::status::STATUS_STACK_OVERFLOW
+                        {
                             super::user::handle_user_exception(
                                 frame,
                                 status as u32,
@@ -893,10 +900,12 @@ extern "C" fn trap_handler(frame: &mut Frame, vector: u64) {
                 return;
             }
             Some(EC_BRK) => {
+                if brk == Some(BRK_FAST_FAIL) {
+                    super::user::handle_user_fast_fail(frame);
+                }
                 super::enable_interrupts();
                 let code = match brk {
                     Some(BRK_DIVIDE_BY_ZERO) => STATUS_INTEGER_DIVIDE_BY_ZERO,
-                    Some(BRK_FAST_FAIL) => 0xC000_0409,
                     _ => STATUS_BREAKPOINT,
                 };
                 super::user::handle_user_exception(frame, code, &[0]);

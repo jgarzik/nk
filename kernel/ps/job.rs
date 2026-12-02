@@ -482,15 +482,18 @@ pub unsafe extern "C" fn NtCreateJobObject(
         (&raw mut (*job).job_lock).write_bytes(0, 1);
         let _ = crate::ex::resource::ExInitializeResourceLite(&raw mut (*job).job_lock);
         (&raw mut (*job).session_id).write(AtomicU32::new(creator_sid));
-        (&raw mut (*job).inner).write(PushLock::new(JobInner {
-            members: Vec::new(),
-            member_pids: Vec::new(),
-            total_processes: 0,
-            terminated_processes: 0,
-            extended_limits: JobExtendedLimits::default(),
-            ui_restrictions: 0,
-            iocp: None,
-        }));
+        (&raw mut (*job).inner).write(PushLock::ranked(
+            crate::ex::pushlock::PassiveRank::Job,
+            JobInner {
+                members: Vec::new(),
+                member_pids: Vec::new(),
+                total_processes: 0,
+                terminated_processes: 0,
+                extended_limits: JobExtendedLimits::default(),
+                ui_restrictions: 0,
+                iocp: None,
+            },
+        ));
     }
     // SAFETY: creator holds 1 reference.
     let held = unsafe { ObRef::adopt(body) };

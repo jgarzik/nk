@@ -249,12 +249,14 @@ fn report() -> Result<(), &'static str> {
     let both_marks = packet(id, 0xC000_0001);
     let informational = packet(id, 3);
     let corrected_from_nowhere = packet(NO_ID, 2);
+    let corrected_known = packet(id, 2);
     // SAFETY: packets in locals.
     unsafe {
         if whea::WheaReportHwError(&raw const both_marks) != STATUS_INVALID_PARAMETER
             || whea::WheaReportHwError(&raw const informational) != STATUS_SUCCESS
             || whea::WheaReportHwError(&raw const corrected_from_nowhere)
                 != STATUS_DEVICE_DOES_NOT_EXIST
+            || whea::WheaReportHwError(&raw const corrected_known) != STATUS_SUCCESS
         {
             return Err("a packet was not judged as Windows judges it");
         }

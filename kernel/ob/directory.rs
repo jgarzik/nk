@@ -579,7 +579,7 @@ pub unsafe extern "C" fn NtQuerySymbolicLinkObject(
     }
     out_us.Length = bytes_len as u16;
     // SAFETY: per the contract.
-    match unsafe { crate::svc::capture::write(link_target, out_us, mode) } {
+    match unsafe { crate::svc::capture::write_unicode_string(link_target, out_us, mode) } {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => st,
     }
@@ -666,7 +666,10 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
     }
 
     let total = (chosen + 1) * rec_size + str_bytes;
-    let mut out = alloc::vec![0u8; total];
+    let mut out = match crate::rt::try_zeroed_bytes(total) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
     let mut str_off = (chosen + 1) * rec_size;
     let base_va = buffer.addr();
     if base_va.checked_add(total).is_none() {
@@ -957,8 +960,9 @@ pub(super) unsafe fn duplicate_object_in(
         // SAFETY: per the contract.
         let wr = unsafe { crate::svc::capture::write(target_handle, new_h as *mut c_void, mode) };
         if let Err(st) = wr {
-            // SAFETY: roll back the newly created handle on copy-out fault.
-            let _ = unsafe { handle::close_in(dst_proc, new_h, hmode) };
+            // SAFETY: roll back the newly created handle (even if
+            // `DUPLICATE_SAME_ATTRIBUTES` copied `OBJ_PROTECT_CLOSE`).
+            unsafe { handle::force_close_in(dst_proc, new_h) };
             return st;
         }
     }
@@ -1174,7 +1178,10 @@ pub unsafe extern "C" fn NtQueryObject(
             let Some(str_va) = information.addr().checked_add(hdr_size) else {
                 return STATUS_ACCESS_VIOLATION;
             };
-            let mut out = alloc::vec![0u8; total];
+            let mut out = match crate::rt::try_zeroed_bytes(total) {
+                Ok(b) => b,
+                Err(st) => return st,
+            };
             write_unicode_header(
                 &mut out[..size_of::<UNICODE_STRING>()],
                 name_bytes as u16,

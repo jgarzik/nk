@@ -104,7 +104,8 @@ static DEVICE: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(core::ptr::null_mut());
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(1);
 /// Maximum concurrent `IOCTL_CM_REGISTER_NOTIFICATION` entries.
 const MAX_NOTIFICATIONS: usize = 256;
-static NOTIFICATIONS: PushLock<Vec<(usize, u64)>> = PushLock::new(Vec::new());
+static NOTIFICATIONS: PushLock<Vec<(usize, u64)>> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::DevApiNotify, Vec::new());
 
 /// Whether the caller may perform mutating PnP DeviceApi operations
 /// (`SET_OBJECT_PROPERTY`, `DELETE_DEVICE_KEY`, `QUERY_REMOVE`, `DEVICE_ACTION`,

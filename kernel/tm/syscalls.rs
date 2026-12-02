@@ -49,6 +49,107 @@ const ENLISTMENT_RECOVER: u32 = 0x0004;
 const ENLISTMENT_SUBORDINATE_RIGHTS: u32 = 0x0008;
 const ENLISTMENT_SUPERIOR_RIGHTS: u32 = 0x0010;
 
+/// Attach the explicit or creator-default security descriptor to a newly created
+/// KTM object `body`, open its creation handle, consume the caller's creation
+/// reference on `body`, and write the handle to `out_handle` (closing in the
+/// caller's handle table on copy fault) (`SEC-5`).
+///
+/// # Safety
+/// `body` is a newly created referenced KTM object; `explicit_sd` and
+/// `out_handle` satisfy `mode`.
+unsafe fn finish_ktm_create(
+    body: *mut u8,
+    ty: &'static object::ObjectType,
+    desired_access: u32,
+    oa_attrs: u32,
+    explicit_sd: *const c_void,
+    mode: i8,
+    out_handle: *mut *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: `body` is owned by `ob` until consumed or dropped on error.
+    let ob = unsafe { object::ObRef::adopt(body) };
+    // SAFETY: `explicit_sd` satisfies `mode`.
+    match unsafe {
+        crate::se::assign_created_sd_with_parent(
+            None,
+            explicit_sd,
+            false,
+            ty.generic_mapping(),
+            mode,
+        )
+    } {
+        Ok(Some(sd_bytes)) => {
+            // SAFETY: `ob` keeps `body` alive.
+            if !unsafe { crate::ob::security::set(ob.body(), &sd_bytes) } {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        Ok(None) => {}
+        Err(st) => return st,
+    }
+    // SAFETY: `ob` keeps `body` alive while opening the handle.
+    let h = match unsafe { open_ktm_handle(ob.body(), ty, desired_access, oa_attrs, mode) } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    drop(ob);
+    // SAFETY: per caller contract.
+    if let Err(st) = unsafe {
+        capture::write(
+            out_handle,
+            core::ptr::with_exposed_provenance_mut(h as usize),
+            mode,
+        )
+    } {
+        let _ = handle::close_for(h, capture::handle_mode(mode));
+        return st;
+    }
+    STATUS_SUCCESS
+}
+
+/// Enforce `ob::check_access` on an existing KTM object `body`, open a handle
+/// with the granted access mask, consume the caller's lookup reference on
+/// `body`, and write the handle to `out_handle` (`SEC-5`).
+///
+/// # Safety
+/// `body` is a live referenced KTM object; `out_handle` satisfies `mode`.
+unsafe fn finish_ktm_open(
+    body: *mut u8,
+    ty: &'static object::ObjectType,
+    desired_access: u32,
+    oa_attrs: u32,
+    mode: i8,
+    out_handle: *mut *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: `ob` owns the lookup reference on `body`.
+    let ob = unsafe { object::ObRef::adopt(body) };
+    let force_check = (oa_attrs & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
+    // SAFETY: `ob` keeps `body` alive.
+    let granted =
+        match unsafe { crate::ob::check_access(ob.body(), desired_access, mode, force_check) } {
+            Ok(g) => g,
+            Err(st) => return st,
+        };
+    // SAFETY: `ob` keeps `body` alive while opening the handle.
+    let h = match unsafe { open_ktm_handle(ob.body(), ty, granted, oa_attrs, mode) } {
+        Ok(h) => h,
+        Err(st) => return st,
+    };
+    drop(ob);
+    // SAFETY: per caller contract.
+    if let Err(st) = unsafe {
+        capture::write(
+            out_handle,
+            core::ptr::with_exposed_provenance_mut(h as usize),
+            mode,
+        )
+    } {
+        let _ = handle::close_for(h, capture::handle_mode(mode));
+        return st;
+    }
+    STATUS_SUCCESS
+}
+
 /// Open a handle for `body` respecting `mode` and `OBJECT_ATTRIBUTES.Attributes`.
 ///
 /// # Safety
@@ -136,13 +237,13 @@ pub unsafe extern "C" fn NtCreateTransactionManager(
     _commit_strength: u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    let oa_attrs = if object_attributes.is_null() {
-        0
+    let (oa_attrs, explicit_sd) = if object_attributes.is_null() {
+        (0, core::ptr::null())
     } else {
         // SAFETY: per caller contract.
         match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(Some(oa)) => oa.attributes,
-            Ok(None) => 0,
+            Ok(Some(oa)) => (oa.attributes, oa.security_descriptor.cast_const()),
+            Ok(None) => (0, core::ptr::null()),
             Err(st) => return st,
         }
     };
@@ -165,9 +266,12 @@ pub unsafe extern "C" fn NtCreateTransactionManager(
             log_offset: AtomicU64::new(0),
             persisted_pins: AtomicUsize::new(0),
             log_file_name: log_name,
-            log_lock: crate::ex::pushlock::PushLock::new(()),
+            log_lock: crate::ex::pushlock::PushLock::ranked(
+                crate::ex::pushlock::PassiveRank::TmLog,
+                (),
+            ),
             state: SpinLock::new(
-                Rank::TmObject,
+                Rank::TmManager,
                 TmInner {
                     recovered: false,
                     rms: Vec::new(),
@@ -177,29 +281,17 @@ pub unsafe extern "C" fn NtCreateTransactionManager(
         });
     }
     TM_REGISTRY.lock().tms.insert(guid_key(&guid), body.addr());
-    // SAFETY: `body` is a live KTM object.
-    match unsafe { open_ktm_handle(body, &object::TM_TYPE, desired_access, oa_attrs, mode) } {
-        Ok(h) => {
-            // SAFETY: handle now owns the reference.
-            unsafe { object::dereference(body) };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe {
-                capture::write(
-                    tm_handle,
-                    core::ptr::with_exposed_provenance_mut(h as usize),
-                    mode,
-                )
-            } {
-                let _ = handle::close(h);
-                return st;
-            }
-            STATUS_SUCCESS
-        }
-        Err(st) => {
-            // SAFETY: release creation reference.
-            unsafe { object::dereference(body) };
-            st
-        }
+    // SAFETY: `body` is a live KTM object; `explicit_sd` and `tm_handle` satisfy `mode`.
+    unsafe {
+        finish_ktm_create(
+            body,
+            &object::TM_TYPE,
+            desired_access,
+            oa_attrs,
+            explicit_sd,
+            mode,
+            tm_handle,
+        )
     }
 }
 
@@ -245,29 +337,16 @@ pub unsafe extern "C" fn NtOpenTransactionManager(
     let Some(body) = found else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
-    // SAFETY: `body` is a live KTM object.
-    match unsafe { open_ktm_handle(body, &object::TM_TYPE, desired_access, oa_attrs, mode) } {
-        Ok(h) => {
-            // SAFETY: drop temporary lookup reference.
-            unsafe { object::dereference(body) };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe {
-                capture::write(
-                    tm_handle,
-                    core::ptr::with_exposed_provenance_mut(h as usize),
-                    mode,
-                )
-            } {
-                let _ = handle::close(h);
-                return st;
-            }
-            STATUS_SUCCESS
-        }
-        Err(st) => {
-            // SAFETY: drop temporary lookup reference.
-            unsafe { object::dereference(body) };
-            st
-        }
+    // SAFETY: `body` is a live referenced KTM object; `tm_handle` satisfies `mode`.
+    unsafe {
+        finish_ktm_open(
+            body,
+            &object::TM_TYPE,
+            desired_access,
+            oa_attrs,
+            mode,
+            tm_handle,
+        )
     }
 }
 
@@ -505,13 +584,13 @@ pub unsafe extern "C" fn NtCreateResourceManager(
             }
         }
     };
-    let oa_attrs = if object_attributes.is_null() {
-        0
+    let (oa_attrs, explicit_sd) = if object_attributes.is_null() {
+        (0, core::ptr::null())
     } else {
         // SAFETY: per caller contract.
         match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(Some(oa)) => oa.attributes,
-            Ok(None) => 0,
+            Ok(Some(oa)) => (oa.attributes, oa.security_descriptor.cast_const()),
+            Ok(None) => (0, core::ptr::null()),
             Err(st) => {
                 // SAFETY: release TM ref on error.
                 unsafe { object::dereference(tm_body) };
@@ -544,7 +623,7 @@ pub unsafe extern "C" fn NtCreateResourceManager(
             description: desc,
             notify_event: core::mem::zeroed::<KEVENT>(),
             state: SpinLock::new(
-                Rank::TmObject,
+                Rank::TmResourceManager,
                 RmInner {
                     callback: None,
                     rm_key: 0,
@@ -558,29 +637,17 @@ pub unsafe extern "C" fn NtCreateResourceManager(
         (*tm).state.lock().rms.push(body.addr());
     }
     TM_REGISTRY.lock().rms.insert(guid_key(&guid), body.addr());
-    // SAFETY: `body` is a live KTM object.
-    match unsafe { open_ktm_handle(body, &object::RM_TYPE, desired_access, oa_attrs, mode) } {
-        Ok(h) => {
-            // SAFETY: handle now owns the reference.
-            unsafe { object::dereference(body) };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe {
-                capture::write(
-                    rm_handle,
-                    core::ptr::with_exposed_provenance_mut(h as usize),
-                    mode,
-                )
-            } {
-                let _ = handle::close(h);
-                return st;
-            }
-            STATUS_SUCCESS
-        }
-        Err(st) => {
-            // SAFETY: release creation reference (triggers `rm_deleted`, dropping `tm` ref).
-            unsafe { object::dereference(body) };
-            st
-        }
+    // SAFETY: `body` is a live KTM object; `explicit_sd` and `rm_handle` satisfy `mode`.
+    unsafe {
+        finish_ktm_create(
+            body,
+            &object::RM_TYPE,
+            desired_access,
+            oa_attrs,
+            explicit_sd,
+            mode,
+            rm_handle,
+        )
     }
 }
 
@@ -646,29 +713,16 @@ pub unsafe extern "C" fn NtOpenResourceManager(
     let Some(body) = found else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
-    // SAFETY: `body` is a live KTM object.
-    match unsafe { open_ktm_handle(body, &object::RM_TYPE, desired_access, oa_attrs, mode) } {
-        Ok(h) => {
-            // SAFETY: release lookup reference.
-            unsafe { object::dereference(body) };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe {
-                capture::write(
-                    rm_handle,
-                    core::ptr::with_exposed_provenance_mut(h as usize),
-                    mode,
-                )
-            } {
-                let _ = handle::close(h);
-                return st;
-            }
-            STATUS_SUCCESS
-        }
-        Err(st) => {
-            // SAFETY: release lookup reference.
-            unsafe { object::dereference(body) };
-            st
-        }
+    // SAFETY: `body` is a live referenced KTM object; `rm_handle` satisfies `mode`.
+    unsafe {
+        finish_ktm_open(
+            body,
+            &object::RM_TYPE,
+            desired_access,
+            oa_attrs,
+            mode,
+            rm_handle,
+        )
     }
 }
 
@@ -908,9 +962,16 @@ pub unsafe extern "C" fn NtGetNotificationResourceManager(
         }
         return STATUS_BUFFER_TOO_SMALL;
     }
-    // SAFETY: release handle ref now that `n` is committed to output.
-    unsafe { object::dereference(body) };
+    // Keep `rm` referenced across serialization and copy-out so an OOM or user
+    // copy fault re-queues `n` at the front instead of silently dropping it (TM-1).
+    // SAFETY: `body` was referenced by `ref_handle`.
+    let rm_ref = unsafe { object::ObRef::adopt(body) };
     let Ok(mut out) = crate::rt::try_vec_with_capacity::<u8>(total) else {
+        // SAFETY: `rm_ref` keeps `rm` alive.
+        unsafe {
+            (*rm).state.lock().notifications.push_front(n);
+            ke::wait::KeSetEvent(&raw mut (*rm).notify_event, 0, 0);
+        }
         return STATUS_INSUFFICIENT_RESOURCES;
     };
     out.extend_from_slice(&(n.transaction_key as u64).to_le_bytes());
@@ -922,8 +983,14 @@ pub unsafe extern "C" fn NtGetNotificationResourceManager(
     out.extend_from_slice(&n.argument);
     // SAFETY: per caller contract.
     if let Err(st) = unsafe { capture::copy_to_caller(transaction_notification, &out, mode) } {
+        // SAFETY: `rm_ref` keeps `rm` alive; re-queue `n` so caller can retry.
+        unsafe {
+            (*rm).state.lock().notifications.push_front(n);
+            ke::wait::KeSetEvent(&raw mut (*rm).notify_event, 0, 0);
+        }
         return st;
     }
+    drop(rm_ref);
     STATUS_SUCCESS
 }
 
@@ -985,13 +1052,13 @@ pub unsafe extern "C" fn NtCreateTransaction(
             }
         }
     };
-    let oa_attrs = if object_attributes.is_null() {
-        0
+    let (oa_attrs, explicit_sd) = if object_attributes.is_null() {
+        (0, core::ptr::null())
     } else {
         // SAFETY: per caller contract.
         match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(Some(oa)) => oa.attributes,
-            Ok(None) => 0,
+            Ok(Some(oa)) => (oa.attributes, oa.security_descriptor.cast_const()),
+            Ok(None) => (0, core::ptr::null()),
             Err(st) => {
                 if !tm_body.is_null() {
                     // SAFETY: release TM ref.
@@ -1044,7 +1111,7 @@ pub unsafe extern "C" fn NtCreateTransaction(
             isolation_flags,
             done_event: core::mem::zeroed::<KEVENT>(),
             state: SpinLock::new(
-                Rank::TmObject,
+                Rank::TmTransaction,
                 TxInner {
                     timeout: to_val,
                     description: desc,
@@ -1056,29 +1123,17 @@ pub unsafe extern "C" fn NtCreateTransaction(
         ke::wait::KeInitializeEvent(&raw mut (*tx).done_event, 0, 0);
     }
     TM_REGISTRY.lock().txs.insert(guid_key(&guid), body.addr());
-    // SAFETY: `body` is a live KTM object.
-    match unsafe { open_ktm_handle(body, &object::TX_TYPE, desired_access, oa_attrs, mode) } {
-        Ok(h) => {
-            // SAFETY: handle now owns ref.
-            unsafe { object::dereference(body) };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe {
-                capture::write(
-                    tx_handle,
-                    core::ptr::with_exposed_provenance_mut(h as usize),
-                    mode,
-                )
-            } {
-                let _ = handle::close(h);
-                return st;
-            }
-            STATUS_SUCCESS
-        }
-        Err(st) => {
-            // SAFETY: release creation ref.
-            unsafe { object::dereference(body) };
-            st
-        }
+    // SAFETY: `body` is a live KTM object; `explicit_sd` and `tx_handle` satisfy `mode`.
+    unsafe {
+        finish_ktm_create(
+            body,
+            &object::TX_TYPE,
+            desired_access,
+            oa_attrs,
+            explicit_sd,
+            mode,
+            tx_handle,
+        )
     }
 }
 
@@ -1123,29 +1178,16 @@ pub unsafe extern "C" fn NtOpenTransaction(
     let Some(body) = found else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
-    // SAFETY: `body` is a live KTM object.
-    match unsafe { open_ktm_handle(body, &object::TX_TYPE, desired_access, oa_attrs, mode) } {
-        Ok(h) => {
-            // SAFETY: drop lookup ref.
-            unsafe { object::dereference(body) };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe {
-                capture::write(
-                    tx_handle,
-                    core::ptr::with_exposed_provenance_mut(h as usize),
-                    mode,
-                )
-            } {
-                let _ = handle::close(h);
-                return st;
-            }
-            STATUS_SUCCESS
-        }
-        Err(st) => {
-            // SAFETY: drop lookup ref.
-            unsafe { object::dereference(body) };
-            st
-        }
+    // SAFETY: `body` is a live referenced KTM object; `tx_handle` satisfies `mode`.
+    unsafe {
+        finish_ktm_open(
+            body,
+            &object::TX_TYPE,
+            desired_access,
+            oa_attrs,
+            mode,
+            tx_handle,
+        )
     }
 }
 
@@ -1757,7 +1799,7 @@ pub unsafe extern "C" fn NtCreateEnlistment(
     }
     // SAFETY: per caller contract.
     if let Err(wst) = unsafe { capture::write(en_handle, k_handle, mode) } {
-        let _ = handle::close(k_handle as u64);
+        let _ = handle::close_for(k_handle as u64, capture::handle_mode(mode));
         return wst;
     }
     STATUS_SUCCESS
@@ -1825,29 +1867,16 @@ pub unsafe extern "C" fn NtOpenEnlistment(
     let Some(body) = found else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
-    // SAFETY: `body` is a live KTM object.
-    match unsafe { open_ktm_handle(body, &object::EN_TYPE, desired_access, oa_attrs, mode) } {
-        Ok(h) => {
-            // SAFETY: release lookup ref.
-            unsafe { object::dereference(body) };
-            // SAFETY: per caller contract.
-            if let Err(st) = unsafe {
-                capture::write(
-                    en_handle,
-                    core::ptr::with_exposed_provenance_mut(h as usize),
-                    mode,
-                )
-            } {
-                let _ = handle::close(h);
-                return st;
-            }
-            STATUS_SUCCESS
-        }
-        Err(st) => {
-            // SAFETY: release lookup ref.
-            unsafe { object::dereference(body) };
-            st
-        }
+    // SAFETY: `body` is a live referenced KTM object; `en_handle` satisfies `mode`.
+    unsafe {
+        finish_ktm_open(
+            body,
+            &object::EN_TYPE,
+            desired_access,
+            oa_attrs,
+            mode,
+            en_handle,
+        )
     }
 }
 

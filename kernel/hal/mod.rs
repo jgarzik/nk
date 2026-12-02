@@ -58,6 +58,9 @@ fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
 pub fn power_off_or_halt() -> ! {
     let table = EFI_RUNTIME.load(Ordering::Relaxed);
     if table != 0 {
+        let _fw_guard = (crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
+            && !crate::ke::pcr::current_thread().is_null())
+        .then(variables::lock_firmware);
         firmware_call(|| {
             // SAFETY: `table` is firmware's runtime services table,
             // identity mapped and valid for the life of the system; the
@@ -122,6 +125,9 @@ pub fn reboot_or_halt() -> ! {
 fn reset_or_halt(kind: u32) -> ! {
     let table = EFI_RUNTIME.load(Ordering::Relaxed);
     if table != 0 {
+        let _fw_guard = (crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
+            && !crate::ke::pcr::current_thread().is_null())
+        .then(variables::lock_firmware);
         firmware_call(|| {
             // SAFETY: `table` is firmware's runtime services table,
             // identity mapped and valid for the life of the system; the

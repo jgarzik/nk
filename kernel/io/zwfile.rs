@@ -145,7 +145,7 @@ unsafe fn create_file_inner(
             // SAFETY: per the contract; written fault-safely when `UserMode`.
             let write = unsafe {
                 crate::svc::capture::write(file_handle, handle as *mut c_void, mode)
-                    .and_then(|()| crate::svc::capture::write(io_status_block, iosb, mode))
+                    .and_then(|()| crate::svc::capture::write_iosb(io_status_block, iosb, mode))
             };
             if let Err(status) = write {
                 let _ = crate::ob::handle::close(handle);
@@ -249,8 +249,9 @@ fn prepare_io_event(
     if event.is_null() {
         return Ok(None);
     }
+    // Strip bit 0 (suppress-IOCP flag) when resolving the event handle (IO-2).
     let (ev, _) = crate::ob::handle::reference_for(
-        event as u64,
+        (event as u64) & !1,
         Some(&raw const crate::ob::object::EVENT_TYPE),
         EVENT_MODIFY_STATE,
         crate::svc::capture::handle_mode(mode),
@@ -410,7 +411,8 @@ unsafe fn nt_transfer_file(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -501,13 +503,16 @@ pub unsafe extern "C" fn NtQueryAttributesFile(
         process_handle: false,
         ..Extra::default()
     };
-    let (h, _) = match file::open_as(&req, &name, &extra) {
+    // Open directly as an `ObRef` without inserting a transient handle into the
+    // caller's user handle table (IO-2).
+    let (ob, _, _) = match file::open_object_as(&req, &name, &extra) {
         Ok(res) => res,
         Err(st) => return st,
     };
     let mut basic = [0u8; 40];
-    let q = file::query_information(h, 4, &mut basic);
-    file::close(h);
+    // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
+    let q = unsafe { file::query_information_object(ob.cast(), 4, &mut basic) };
+    drop(ob);
     match q {
         Ok(r) if nt_success(r.status) => {
             // SAFETY: per the contract.
@@ -586,7 +591,8 @@ pub unsafe extern "C" fn NtQueryVolumeInformationFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -627,7 +633,8 @@ pub unsafe extern "C" fn NtSetVolumeInformationFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -956,12 +963,19 @@ unsafe fn nt_control_file(
     } else {
         IRP_MJ_DEVICE_CONTROL
     };
+    // Resolve `file_handle` ONCE before trying Fast I/O or the IRP path to
+    // eliminate double-lookup TOCTOU (IO-2).
+    let (file_ref, granted) =
+        match file::reference_file_for_io(h, mode, file::control_needs(control_code)) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
     if !is_fsctl {
         let ev_opt = (!event.is_null()).then_some(event as u64);
-        // SAFETY: per the contract.
+        // SAFETY: per the contract; `file_ref` holds a live `FILE_OBJECT`.
         match unsafe {
             file::try_fast_device_control(
-                h,
+                &file_ref,
                 control_code,
                 input,
                 output,
@@ -978,8 +992,8 @@ unsafe fn nt_control_file(
                     Information: r.information,
                 };
                 // SAFETY: per the contract.
-                if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) }
-                {
+                let wr = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) };
+                if let Err(st) = wr {
                     return st;
                 }
                 if crate::kd::trace_miss()
@@ -998,11 +1012,6 @@ unsafe fn nt_control_file(
             Err(st) => return st,
         }
     }
-    let (file_ref, granted) =
-        match file::reference_file_for_io(h, mode, file::control_needs(control_code)) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
     let fo = file_ref.body().cast::<nk_ntabi::io::FILE_OBJECT>();
     // SAFETY: `file_ref` keeps `fo` and its `DeviceObject` alive.
     let (is_sync, dev_ptr) = unsafe { ((*fo).Flags & FO_SYNCHRONOUS_IO != 0, (*fo).DeviceObject) };
@@ -1066,6 +1075,12 @@ unsafe fn nt_control_file(
         Ok(e) => e,
         Err(st) => return st,
     };
+    // Serialize synchronous control I/O on `FileObject->Lock` (IO-2).
+    // SAFETY: `file_ref` keeps `fo` alive while acquiring the lock.
+    let _sync_lock = match unsafe { SyncFileLock::acquire_for(fo, mode) } {
+        Ok(lock) => lock,
+        Err(st) => return st,
+    };
     // SAFETY: per the contract; consumes `file_ref`.
     let res = unsafe {
         file::control_referenced_sync(
@@ -1086,7 +1101,8 @@ unsafe fn nt_control_file(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -1275,7 +1291,7 @@ pub unsafe extern "C" fn NtQueryInformationFile(
             Information: needed,
         };
         // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+        if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
             return st;
         }
         return STATUS_SUCCESS;
@@ -1304,7 +1320,8 @@ pub unsafe extern "C" fn NtQueryInformationFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -1473,9 +1490,10 @@ pub unsafe extern "C" fn NtSetInformationFile(
             } else if (fmode & 0x20) != 0 {
                 new_bits |= nk_ntabi::io::FO_SYNCHRONOUS_IO;
             }
-            // SAFETY: `held` keeps `FILE_OBJECT` alive.
+            // SAFETY: `held` keeps `FILE_OBJECT` alive; atomic update avoids
+            // racing concurrent flag writers (IO-2).
             unsafe {
-                (*fo).Flags = ((*fo).Flags & !mode_mask) | new_bits;
+                file::update_file_flags(fo, mode_mask, new_bits);
             }
         }
         let iosb = IO_STATUS_BLOCK {
@@ -1483,7 +1501,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
             Information: 0,
         };
         // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+        if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
             return st;
         }
         return STATUS_SUCCESS;
@@ -1503,7 +1521,8 @@ pub unsafe extern "C" fn NtSetInformationFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -1657,7 +1676,8 @@ unsafe fn nt_query_directory_common(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -1809,7 +1829,8 @@ unsafe fn nt_notify_directory_common(
                 Information: r.information,
             };
             // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -1846,7 +1867,8 @@ pub unsafe extern "C" fn NtFlushBuffersFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -1915,13 +1937,18 @@ pub unsafe extern "C" fn NtQueryFullAttributesFile(
         process_handle: false,
         ..Extra::default()
     };
-    let (h, _) = match file::open_as(&req, &name, &extra) {
+    // Open directly as an `ObRef` without inserting a transient handle into the
+    // caller's user handle table (IO-2).
+    let (ob, _, _) = match file::open_object_as(&req, &name, &extra) {
         Ok(res) => res,
         Err(st) => return st,
     };
     let mut net_info = [0u8; 56];
-    let q = file::query_information(h, FILE_NETWORK_OPEN_INFORMATION, &mut net_info);
-    file::close(h);
+    // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
+    let q = unsafe {
+        file::query_information_object(ob.cast(), FILE_NETWORK_OPEN_INFORMATION, &mut net_info)
+    };
+    drop(ob);
     match q {
         Ok(r) if nt_success(r.status) => {
             // SAFETY: per the contract.
@@ -1978,11 +2005,14 @@ pub unsafe extern "C" fn NtDeleteFile(object_attributes: *const OBJECT_ATTRIBUTE
         process_handle: false,
         ..Extra::default()
     };
-    let (h, _) = match file::open_as(&req, &name, &extra) {
+    // Open directly as an `ObRef` with `FILE_DELETE_ON_CLOSE` and drop it:
+    // because `FO_HANDLE_CREATED` is never set, `file::deleted` sends
+    // `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` without exposing a user handle (IO-2).
+    let (ob, _, _) = match file::open_object_as(&req, &name, &extra) {
         Ok(res) => res,
         Err(st) => return st,
     };
-    file::close(h);
+    drop(ob);
     STATUS_SUCCESS
 }
 
@@ -2014,7 +2044,7 @@ pub unsafe extern "C" fn NtCancelIoFile(
         Information: 0,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+    if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
         return st;
     }
     STATUS_SUCCESS
@@ -2054,7 +2084,7 @@ pub unsafe extern "C" fn NtCancelIoFileEx(
         Information: 0,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+    if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
         return st;
     }
     status
@@ -2100,7 +2130,7 @@ pub unsafe extern "C" fn NtCancelSynchronousIoFile(
         Information: 0,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+    if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
         return st;
     }
     status
@@ -2196,7 +2226,7 @@ pub unsafe extern "C" fn NtCreateNamedPipeFile(
             // SAFETY: per the contract.
             let write = unsafe {
                 crate::svc::capture::write(file_handle, handle as *mut c_void, mode)
-                    .and_then(|()| crate::svc::capture::write(io_status_block, iosb, mode))
+                    .and_then(|()| crate::svc::capture::write_iosb(io_status_block, iosb, mode))
             };
             if let Err(st) = write {
                 let _ = crate::ob::handle::close(handle);
@@ -2263,7 +2293,8 @@ pub unsafe extern "C" fn NtLockFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -2322,7 +2353,8 @@ pub unsafe extern "C" fn NtUnlockFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -2398,7 +2430,8 @@ pub unsafe extern "C" fn NtQueryEaFile(
                 Information: r.information,
             };
             // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -2445,7 +2478,7 @@ pub unsafe extern "C" fn NtSetEaFile(
             Information: err_off,
         };
         // SAFETY: per caller contract.
-        let _ = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) };
+        let _ = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) };
         return status;
     }
     match file::set_ea_captured(file_handle as u64, &captured, mode) {
@@ -2455,7 +2488,8 @@ pub unsafe extern "C" fn NtSetEaFile(
                 Information: r.information,
             };
             // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -2505,18 +2539,8 @@ pub unsafe extern "C" fn NtQueryQuotaInformationFile(
         None
     };
     let captured_start = if !start_sid.is_null() {
-        // Capture SID header first to determine length.
-        // SAFETY: per caller contract.
-        let hdr = match unsafe { crate::svc::capture::capture_bytes(start_sid, 8, mode) } {
-            Ok(b) => b,
-            Err(st) => return st,
-        };
-        if hdr[0] != 1 || hdr[1] > 15 {
-            return STATUS_INVALID_SID;
-        }
-        let sid_len = 8 + 4 * usize::from(hdr[1]);
-        // SAFETY: per caller contract.
-        match unsafe { crate::svc::capture::capture_bytes(start_sid, sid_len, mode) } {
+        // SAFETY: `se::capture_sid` probes, copies, and post-validates against TOCTOU (SEC-3).
+        match unsafe { crate::se::capture_sid(start_sid, mode) } {
             Ok(b) => Some(b),
             Err(st) => return st,
         }
@@ -2542,7 +2566,8 @@ pub unsafe extern "C" fn NtQueryQuotaInformationFile(
                 Information: r.information,
             };
             // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -2589,7 +2614,7 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
             Information: off,
         };
         // SAFETY: per caller contract.
-        let _ = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) };
+        let _ = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) };
         return status;
     }
     match file::set_quota_captured(file_handle as u64, &captured, mode) {
@@ -2599,7 +2624,8 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
                 Information: r.information,
             };
             // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status

@@ -443,10 +443,17 @@ pub unsafe extern "C" fn IoRegisterPlugPlayNotification(
         self_unregistered: false,
     });
     let own = core::ptr::from_ref::<Registration>(&registration) as usize;
+    // Reference `driver` BEFORE publishing `registration` into `REGISTRATIONS`
+    // so a concurrent callback/unregistration can never dereference `driver`
+    // before the registration's reference is taken (`PNP-1`).
+    // SAFETY: per the contract, `driver` is a live `DRIVER_OBJECT`.
+    unsafe { object::reference(driver.cast()) };
     {
         let mut registrations = REGISTRATIONS.lock();
         if registrations.try_reserve_exact(1).is_err() {
             drop(registrations);
+            // SAFETY: release reference taken above on allocation failure.
+            unsafe { object::dereference(driver.cast()) };
             if target != 0 {
                 // SAFETY: `related_target` returned a referenced PDO.
                 unsafe { object::dereference(target as *mut u8) };
@@ -455,10 +462,8 @@ pub unsafe extern "C" fn IoRegisterPlugPlayNotification(
         }
         registrations.push(registration);
     }
-    // SAFETY: per the contract: the registration's reference, and the
-    // caller's place for the handle.
+    // SAFETY: per the contract: caller's place for the handle.
     unsafe {
-        object::reference(driver.cast());
         handle.write_unaligned(own as *mut c_void);
     }
     if category == EVENT_CATEGORY_DEVICE_INTERFACE_CHANGE

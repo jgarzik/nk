@@ -28,7 +28,7 @@ unsafe impl Sync for DebuggerLock {}
 static DEBUGGER_LOCK: DebuggerLock = DebuggerLock(UnsafeCell::new(0));
 
 /// The routines registered to be called around a power transition.
-static POWER_HANDLERS: SpinLock<Handlers> = SpinLock::new(Rank::KdPower, Handlers::new());
+static POWER_HANDLERS: SpinLock<Handlers> = SpinLock::new(Rank::TableLeaf, Handlers::new());
 
 /// `KdAcquireDebuggerLock` (undocumented): take the debugger's lock,
 /// raising to `DISPATCH_LEVEL`; the IRQL before goes to `old_irql`.

@@ -220,7 +220,7 @@ pub extern "C" fn KeAllocateCalloutStack(large_stack: u8) -> *mut c_void {
         return core::ptr::null_mut();
     };
     let pool = Box::new(CalloutStackPool {
-        stacks: SpinLock::new(Rank::KernelStackExpand, alloc::vec![segment]),
+        stacks: SpinLock::new(Rank::TableLeaf, alloc::vec![segment]),
     });
     Box::into_raw(pool).cast()
 }
@@ -258,7 +258,7 @@ pub unsafe extern "C" fn KeAllocateCalloutStackEx(
         stacks.push(seg);
     }
     let pool = Box::into_raw(Box::new(CalloutStackPool {
-        stacks: SpinLock::new(Rank::KernelStackExpand, stacks),
+        stacks: SpinLock::new(Rank::TableLeaf, stacks),
     }));
     // SAFETY: per caller contract.
     unsafe { stack_context.write_unaligned(pool.cast()) };

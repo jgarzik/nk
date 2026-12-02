@@ -31,7 +31,7 @@ use nk_ntabi::status::*;
 /// Held across each call into the firmware's variable services at
 /// `PASSIVE_LEVEL` (never a `DISPATCH_LEVEL` spinlock, since UEFI runtime
 /// flash/NVRAM calls can take milliseconds and expect BSP passive execution).
-static FIRMWARE: PushLock<()> = PushLock::new(());
+static FIRMWARE: PushLock<()> = PushLock::ranked(crate::ex::pushlock::PassiveRank::Firmware, ());
 
 /// Offsets in `EFI_RUNTIME_SERVICES`: its header's revision and size,
 /// and the four services.
@@ -81,8 +81,17 @@ fn has_firmware() -> bool {
     EFI_RUNTIME.load(Ordering::Relaxed) != 0
 }
 
-/// Call a variable service: one call at a time at `PASSIVE_LEVEL`, pinned to
-/// the boot processor (CPU 0) with FPU/SIMD state preserved across firmware.
+/// Lock `FIRMWARE` (for `hal::power_off_or_halt` / `reset_or_halt` when called
+/// below `DISPATCH_LEVEL` so `ResetSystem` cannot race an in-flight UEFI
+/// variable call on another CPU).
+pub(super) fn lock_firmware() -> crate::ex::pushlock::WriteGuard<'static, ()> {
+    FIRMWARE.lock()
+}
+
+/// Call a variable service: one call at a time at `PASSIVE_LEVEL`, attached to
+/// `PsInitialSystemProcess` (so preemption inside UEFI runtime code always
+/// restores `SYSTEM_CR3` / `LOW_ROOT` instead of a user address space, HAL-1)
+/// and pinned to the boot processor (CPU 0) with FPU/SIMD state preserved.
 fn call<R>(service: impl FnOnce() -> R) -> R {
     crate::ke::irql::expect_passive("UEFI runtime variable service");
     let _one_at_a_time = FIRMWARE.lock();
@@ -103,7 +112,25 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
             crate::ke::thread::KeSetSystemGroupAffinityThread(&raw mut bsp, &raw mut prev);
         }
     }
+    let sys = crate::ps::process::system();
+    let need_attach =
+        pinned && !sys.is_null() && crate::ps::process::PsGetCurrentProcess() != sys.cast();
+    let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
+    if need_attach {
+        // SAFETY: `sys` (`PsInitialSystemProcess`) is live forever; attaching
+        // ensures `KTHREAD.ApcState.Process` has `SYSTEM_CR3`/`LOW_ROOT` across
+        // any timer/IRQ preemption while executing UEFI runtime firmware.
+        unsafe {
+            crate::ps::process::KeStackAttachProcess(sys.cast(), apc_state.as_mut_ptr());
+        }
+    }
     let result = firmware_call(service);
+    if need_attach {
+        // SAFETY: balances `KeStackAttachProcess` above.
+        unsafe {
+            crate::ps::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
+        }
+    }
     if pinned {
         // SAFETY: balances `KeSetSystemGroupAffinityThread` above.
         unsafe {
@@ -310,7 +337,10 @@ pub unsafe extern "C" fn NtQuerySystemEnvironmentValueEx(
     if req_len > 65536 {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut kbuf = alloc::vec![0u8; req_len];
+    let mut kbuf = match crate::rt::try_zeroed_bytes(req_len) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
     let dst = if value.is_null() || req_len == 0 {
         core::ptr::null_mut()
     } else {

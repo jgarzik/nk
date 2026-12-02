@@ -169,8 +169,35 @@ fn valid_user_pte_for_vad(pa: u64, prot: nk_mm::pt::Prot, cow: bool, arm_ww: boo
     }
 }
 
-/// True if `raw` represents a committed page inside `vad` (honoring lazy
-/// VAD-level commit and explicit `UserSwPte::Decommitted` markers).
+/// True if `raw` at `va` represents a committed page inside `vad` (honoring
+/// lazy VAD-level commit, explicit `UserSwPte::Decommitted` markers, and
+/// section-wide prototype-PTE commit state for `SEC_RESERVE` mapped views).
+fn is_page_committed_at(vad: Vad, va: u64, raw: u64) -> bool {
+    if raw == 0 {
+        if vad.default_committed {
+            return true;
+        }
+        if let VadKind::Mapped {
+            section, offset, ..
+        } = vad.kind
+        {
+            let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
+            let sec_page = (offset + (va - vad.start)) / PAGE_SIZE as u64;
+            // SAFETY: `vad` holds a counted reference on `sec_ptr` under `space.lock()`.
+            return unsafe { super::view::section_is_page_committed(sec_ptr, sec_page) };
+        }
+        false
+    } else if arch::pt_arch().present(raw) {
+        true
+    } else {
+        !matches!(
+            UserSwPte::decode(raw),
+            UserSwPte::Zero | UserSwPte::Decommitted
+        )
+    }
+}
+
+/// True if `raw` represents a committed page inside a private `vad`.
 fn is_page_committed(vad: Vad, raw: u64) -> bool {
     if raw == 0 {
         vad.default_committed
@@ -189,6 +216,17 @@ fn pte_state_and_protect(vad: Vad, page: u64, raw: u64) -> (u32, u32) {
     let arch_pt = arch::pt_arch();
     if raw == 0 {
         if !vad.default_committed {
+            if let VadKind::Mapped {
+                section, offset, ..
+            } = vad.kind
+            {
+                let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
+                let sec_page = (offset + (page - vad.start)) / PAGE_SIZE as u64;
+                // SAFETY: `vad` holds a counted reference on `sec_ptr` under `space.lock()`.
+                if unsafe { super::view::section_is_page_committed(sec_ptr, sec_page) } {
+                    return (MEM_COMMIT, super::view::prototype_page_protect(vad, page));
+                }
+            }
             return (MEM_RESERVE, 0);
         }
         return match vad.kind {
@@ -277,7 +315,7 @@ fn protect_one_page(
     let arch_pt = arch::pt_arch();
     let old = space.read_pte(va);
     if old == 0 {
-        if !vad.default_committed {
+        if !is_page_committed_at(vad, va, 0) {
             return Err(STATUS_NOT_COMMITTED);
         }
         return match vad.kind {
@@ -386,7 +424,7 @@ fn protect_one_page(
                 let pa = pfn * PAGE_SIZE as u64;
                 let eff_mm = downgrade_shared_write_prot(vad, va, pa, new_mm_prot);
                 let new_entry = if let Some((hw_prot, cow)) = mm_to_user_hw(eff_mm) {
-                    valid_user_pte(pa, hw_prot, cow)
+                    valid_user_pte_for_vad(pa, hw_prot, cow, vad.write_watch)
                 } else {
                     UserSwPte::Transition {
                         pfn,
@@ -625,18 +663,37 @@ fn allocate_vm(
                 match unsafe { super::view::section_commit_page(sec_ptr, sec_page) } {
                     Ok(()) | Err(STATUS_NOT_SUPPORTED) => {}
                     Err(st) => {
-                        inner.uncharge_commit(to_charge);
+                        inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
+                        if let Some(vad_mut) = inner.vads.find_containing_mut(start) {
+                            vad_mut.committed_pages += newly_committed;
+                        }
+                        if flushed && va > start {
+                            arch::flush_tlb_range(
+                                start,
+                                ((va - start) / PAGE_SIZE as u64) as usize,
+                            );
+                        }
                         return Err(st);
                     }
                 }
             }
             let raw = space.read_pte(va);
             if !is_page_committed(vad, raw) {
-                let dz = UserSwPte::DemandZero { mm_prot }.encode();
-                if space.write_pte(va, dz).is_err() {
+                let sw_pte = match vad.kind {
+                    VadKind::Private => UserSwPte::DemandZero { mm_prot }.encode(),
+                    VadKind::Mapped { .. } => UserSwPte::Prototype {
+                        proto_va: 0,
+                        mm_prot,
+                    }
+                    .encode(),
+                };
+                if space.write_pte(va, sw_pte).is_err() {
                     inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
                     if let Some(vad_mut) = inner.vads.find_containing_mut(start) {
                         vad_mut.committed_pages += newly_committed;
+                    }
+                    if flushed && va > start {
+                        arch::flush_tlb_range(start, ((va - start) / PAGE_SIZE as u64) as usize);
                     }
                     return Err(STATUS_INSUFFICIENT_RESOURCES);
                 }
@@ -649,6 +706,12 @@ fn allocate_vm(
                         inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
                         if let Some(vad_mut) = inner.vads.find_containing_mut(start) {
                             vad_mut.committed_pages += newly_committed;
+                        }
+                        if flushed && va > start {
+                            arch::flush_tlb_range(
+                                start,
+                                ((va - start) / PAGE_SIZE as u64) as usize,
+                            );
                         }
                         return Err(st);
                     }
@@ -1087,6 +1150,11 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
             if inner.is_secured(start, end) {
                 return STATUS_UNABLE_TO_FREE_VM;
             }
+            // Splitting a private VAD in the middle adds one net VAD entry;
+            // verify capacity before mutating PTEs or removing the parent VAD.
+            if start > vad.start && end < vad.end && inner.vads.len() >= MAX_VADS_PER_PROCESS {
+                return STATUS_COMMITMENT_LIMIT;
+            }
             let decommitted = match decommit_private_range(space, vad, start, end, false) {
                 Ok(n) => n,
                 Err(st) => return st,
@@ -1097,7 +1165,7 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
             // Re-insert any surviving prefix and/or suffix of the private VAD
             // (Windows' `ntdll` heap manager trims alignment slack via partial `MEM_RELEASE`).
             if start > vad.start {
-                let _ = inner.vads.insert(Vad {
+                let inserted = inner.vads.insert(Vad {
                     start: vad.start,
                     end: start,
                     protect: vad.protect,
@@ -1106,13 +1174,14 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
                     write_watch: vad.write_watch,
                     default_committed: vad.default_committed,
                 });
+                debug_assert!(inserted.is_ok(), "prefix VAD re-insert after split failed");
                 if let Some(ref set) = old_ww {
                     let kept = set.range(vad.start..start).copied().collect();
                     inner.write_watch.insert(vad.start, kept);
                 }
             }
             if end < vad.end {
-                let _ = inner.vads.insert(Vad {
+                let inserted = inner.vads.insert(Vad {
                     start: end,
                     end: vad.end,
                     protect: vad.protect,
@@ -1121,6 +1190,7 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
                     write_watch: vad.write_watch,
                     default_committed: vad.default_committed,
                 });
+                debug_assert!(inserted.is_ok(), "suffix VAD re-insert after split failed");
                 if let Some(ref set) = old_ww {
                     let kept = set.range(end..vad.end).copied().collect();
                     inner.write_watch.insert(end, kept);
@@ -1263,7 +1333,7 @@ pub unsafe extern "C" fn NtProtectVirtualMemory(
     } else {
         let mut check = start;
         while check < end {
-            if !is_page_committed(vad, space.read_pte(check)) {
+            if !is_page_committed_at(vad, check, space.read_pte(check)) {
                 return STATUS_NOT_COMMITTED;
             }
             check += PAGE_SIZE as u64;
@@ -1276,7 +1346,12 @@ pub unsafe extern "C" fn NtProtectVirtualMemory(
     while va < end {
         let (old_w32, need_flush) = match protect_one_page(space, &mut inner, vad, va, new_mm) {
             Ok(v) => v,
-            Err(st) => return st,
+            Err(st) => {
+                if flushed && va > start {
+                    arch::flush_tlb_range(start, ((va - start) / PAGE_SIZE as u64) as usize);
+                }
+                return st;
+            }
         };
         if va == start {
             first_old = old_w32;
@@ -1284,11 +1359,10 @@ pub unsafe extern "C" fn NtProtectVirtualMemory(
         flushed |= need_flush;
         va += PAGE_SIZE as u64;
     }
-    drop(inner);
-
     if flushed {
         arch::flush_tlb_range(start, ((end - start) / PAGE_SIZE as u64) as usize);
     }
+    drop(inner);
 
     // SAFETY: per the contract; `capture::write` probes and fault-protects user pointers.
     if let Err(st) = unsafe {
@@ -1642,9 +1716,10 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
                 MaximumLength: (byte_len + 2) as u16,
                 Buffer: core::ptr::with_exposed_provenance_mut(buf_va),
             };
-            // SAFETY: per the contract; `capture::write` probes user pointers.
+            // SAFETY: per the contract; `capture::write_unicode_string` probes user pointers
+            // and zeroes the 4-byte inter-field padding.
             if let Err(st) = unsafe {
-                capture::write(
+                capture::write_unicode_string(
                     memory_information.cast::<nk_ntabi::io::UNICODE_STRING>(),
                     hdr,
                     mode,
@@ -2779,23 +2854,26 @@ fn resolve_in_space(
     }
 
     let decoded = match UserSwPte::decode(raw) {
-        UserSwPte::Zero => {
-            if !vad.default_committed {
-                return UserFault::AccessViolation;
-            }
-            match vad.kind {
-                VadKind::Private => {
-                    let Some(mm_prot) = win32_to_mm(vad.protect) else {
-                        return UserFault::AccessViolation;
-                    };
-                    UserSwPte::DemandZero { mm_prot }
+        UserSwPte::Zero => match vad.kind {
+            VadKind::Private => {
+                if !vad.default_committed {
+                    return UserFault::AccessViolation;
                 }
-                VadKind::Mapped { .. } => UserSwPte::Prototype {
-                    proto_va: 0,
-                    mm_prot: 0,
-                },
+                let Some(mm_prot) = win32_to_mm(vad.protect) else {
+                    return UserFault::AccessViolation;
+                };
+                UserSwPte::DemandZero { mm_prot }
             }
-        }
+            // For mapped views (including `SEC_RESERVE` pagefile sections),
+            // commit state lives section-wide in the prototype PTE so a page
+            // committed via `CommitSize`, `MEM_COMMIT`, or another process's
+            // view faults in cleanly while uncommitted pages return
+            // `UserFault::AccessViolation` inside `fault_mapped_vad`.
+            VadKind::Mapped { .. } => UserSwPte::Prototype {
+                proto_va: 0,
+                mm_prot: 0,
+            },
+        },
         other => other,
     };
 

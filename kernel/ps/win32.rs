@@ -14,10 +14,8 @@
 #![allow(non_snake_case)]
 #![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 
-use crate::ex::pushlock::PushLock;
-use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use nk_ntabi::status::*;
 
 /// Unified Win32k callout routine signature (Windows 10 19045).
@@ -49,26 +47,44 @@ pub struct Win32ThreadCalloutParams {
     pub _pad: u32,
 }
 
-/// Fast-path flag indicating at least one Win32k callout is registered.
-static HAS_WIN32_CALLOUT: AtomicBool = AtomicBool::new(false);
-/// Per-session registered Win32k callout dispatchers (`(session_id, fn_addr)`).
-static WIN32_CALLOUTS: PushLock<Vec<(Option<u32>, usize)>> = PushLock::new(Vec::new());
+/// Global (non-session / System process) Win32k callout routine used only by
+/// callers outside any session; session-scoped callouts live directly on
+/// `ps::session::Session::win32_callout`.
+static GLOBAL_WIN32_CALLOUT: AtomicUsize = AtomicUsize::new(0);
 
 /// Look up the Win32k callout dispatcher for the current session (falling back
-/// to a global/Session-0 registration when no session-specific entry exists).
+/// to a non-session global registration or Session 0's `win32k.sys` callout,
+/// since `win32k!DriverEntry` calls `PsEstablishWin32Callouts` once on initial
+/// load and `invoke_callout` verifies `win32k.sys` is mapped in the caller's
+/// session before calling any session-space address).
 fn current_callout_ptr() -> *mut c_void {
-    if !HAS_WIN32_CALLOUT.load(Ordering::Acquire) {
-        return core::ptr::null_mut();
-    }
-    let sid = super::session::current_session_id();
-    let list = WIN32_CALLOUTS.read();
-    let addr = list
-        .iter()
-        .find(|&&(k, _)| k == sid)
-        .or_else(|| list.iter().find(|&&(k, _)| k.is_none()))
-        .or_else(|| list.iter().find(|&&(k, _)| k == Some(0)))
-        .map(|&(_, a)| a)
-        .unwrap_or(0);
+    let cur = super::session::current_session_ref();
+    let addr = if let Some(ref sess) = cur {
+        let a = sess.win32_callout.load(Ordering::Acquire);
+        if a != 0 {
+            a
+        } else {
+            let g = GLOBAL_WIN32_CALLOUT.load(Ordering::Acquire);
+            if g != 0 {
+                g
+            } else if sess.session_id != 0 {
+                super::session::session_ref(0)
+                    .map(|s0| s0.win32_callout.load(Ordering::Acquire))
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        }
+    } else {
+        let g = GLOBAL_WIN32_CALLOUT.load(Ordering::Acquire);
+        if g != 0 {
+            g
+        } else {
+            super::session::session_ref(0)
+                .map(|s0| s0.win32_callout.load(Ordering::Acquire))
+                .unwrap_or(0)
+        }
+    };
     core::ptr::with_exposed_provenance_mut(addr)
 }
 
@@ -79,34 +95,23 @@ fn current_callout_ptr() -> *mut c_void {
 /// `routine` must be null (to clear in tests) or a valid [`Win32CalloutFn`]
 /// code pointer that remains live for as long as it is registered.
 pub unsafe extern "C" fn PsEstablishWin32Callouts(routine: *const c_void) {
-    let sid = super::session::current_session_id();
-    let mut list = WIN32_CALLOUTS.lock();
-    list.retain(|&(k, _)| k != sid);
-    if !routine.is_null() {
-        list.push((sid, routine.expose_provenance()));
-    } else if list.is_empty() {
-        list.shrink_to_fit();
+    let addr = if routine.is_null() {
+        0
+    } else {
+        routine.expose_provenance()
+    };
+    if let Some(sess) = super::session::current_session_ref() {
+        sess.win32_callout.store(addr, Ordering::Release);
+    } else {
+        GLOBAL_WIN32_CALLOUT.store(addr, Ordering::Release);
     }
-    HAS_WIN32_CALLOUT.store(!list.is_empty(), Ordering::Release);
-}
-
-/// Remove any Win32k callout entry registered for `session_id` on session exit.
-pub fn on_session_exit(session_id: u32) {
-    let mut list = WIN32_CALLOUTS.lock();
-    list.retain(|&(k, _)| k != Some(session_id));
-    if list.is_empty() {
-        list.shrink_to_fit();
-    }
-    HAS_WIN32_CALLOUT.store(!list.is_empty(), Ordering::Release);
 }
 
 #[cfg(feature = "selftest")]
 /// Clear any registered Win32 callout (for kernel self-tests only).
 pub fn clear_for_test() {
-    let mut list = WIN32_CALLOUTS.lock();
-    list.clear();
-    list.shrink_to_fit();
-    HAS_WIN32_CALLOUT.store(false, Ordering::Release);
+    GLOBAL_WIN32_CALLOUT.store(0, Ordering::Release);
+    super::session::clear_all_win32_callouts_for_test();
 }
 
 /// Invoke the registered Win32k callout dispatcher if one is established.
@@ -242,7 +247,7 @@ pub unsafe fn on_thread_exit(thread: *mut u8) {
 /// # Safety
 /// `process` must be a live `EPROCESS` undergoing teardown.
 pub unsafe fn on_process_exit(process: *mut u8) {
-    if process.is_null() || !HAS_WIN32_CALLOUT.load(Ordering::Acquire) {
+    if process.is_null() {
         return;
     }
     // SAFETY: per the contract.

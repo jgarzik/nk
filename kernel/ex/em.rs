@@ -26,7 +26,7 @@ use nk_ntabi::status::{
 /// Windows' pool tag for a provider.
 const TAG: u32 = u32::from_le_bytes(*b"EMpr");
 
-static DATABASE: SpinLock<Database> = SpinLock::new(Rank::Errata, Database::new());
+static DATABASE: SpinLock<Database> = SpinLock::new(Rank::TableLeaf, Database::new());
 
 /// A registered provider: what its handle points to. It holds a
 /// reference to the provider's driver object.

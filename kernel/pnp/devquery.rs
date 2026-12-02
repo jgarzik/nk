@@ -41,6 +41,7 @@ const DEV_QUERY_STATE_ENUM_COMPLETED: u32 = 1;
 const DEV_QUERY_RESULT_STATE_CHANGE: u32 = 0;
 const DEV_QUERY_RESULT_ADD: u32 = 1;
 const DEV_QUERY_RESULT_UPDATE: u32 = 2;
+const DEV_QUERY_RESULT_REMOVE: u32 = 3;
 
 const DEVPROP_OPERATOR_EQUALS: u32 = 0x0000_0002;
 const DEVPROP_TYPE_GUID: u32 = 0x000D;
@@ -81,7 +82,7 @@ struct QuerySession {
     wait_irp: usize,
 }
 
-static SESSIONS: SpinLock<Vec<QuerySession>> = SpinLock::new(Rank::PnpDevQuery, Vec::new());
+static SESSIONS: SpinLock<Vec<QuerySession>> = SpinLock::new(Rank::TableLeaf, Vec::new());
 
 fn u32_at(buf: &[u8], off: usize) -> u32 {
     buf.get(off..off + 4)
@@ -388,7 +389,7 @@ pub unsafe fn ioctl(
             let needed: usize = 16 + 64 + queue.iter().map(event_serialized_len).sum::<usize>();
             let next_len = (needed as u32).max(0x1000);
             let mut old_wait = 0usize;
-            {
+            let inserted = {
                 let mut sessions = SESSIONS.lock();
                 if let Some(pos) = sessions.iter().position(|s| s.file_obj == file_obj) {
                     let old = sessions.remove(pos);
@@ -407,18 +408,22 @@ pub unsafe fn ioctl(
                     return Some((nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0));
                 }
                 if sessions.try_reserve(1).is_err() {
-                    return Some((nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0));
+                    false
+                } else {
+                    sessions.push(QuerySession {
+                        file_obj,
+                        object_type,
+                        query_flags,
+                        class_guids,
+                        seen,
+                        queue,
+                        wait_irp: 0,
+                    });
+                    true
                 }
-                sessions.push(QuerySession {
-                    file_obj,
-                    object_type,
-                    query_flags,
-                    class_guids,
-                    seen,
-                    queue,
-                    wait_irp: 0,
-                });
-            }
+            };
+            // Always complete any detached `old_wait` IRP even if `try_reserve`
+            // failed, so a pended waiter can never hang forever (PNP-1).
             if old_wait != 0 {
                 let old_req = core::ptr::with_exposed_provenance_mut::<IRP>(old_wait);
                 // SAFETY: detached pended IRP with cancel routine cleared.
@@ -427,6 +432,9 @@ pub unsafe fn ioctl(
                     (*old_req).IoStatus.Information = 0;
                     irp::IofCompleteRequest(old_req, 0);
                 }
+            }
+            if !inserted {
+                return Some((nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES, 0));
             }
 
             let hdr = next_info_bytes(IOCTL_DQ_QUERY_GET_RESULT, next_len);
@@ -611,7 +619,10 @@ pub fn notify_device_changed(instance: &str) {
                     instance: String::from(instance),
                 });
             }
-            if s.wait_irp != 0 {
+            // Reserve slot in `ready` BEFORE clearing `CancelRoutine` and
+            // detaching `wait_irp`, so an OOM can never drop a detached IRP
+            // and hang the waiter forever (PNP-1).
+            if s.wait_irp != 0 && ready.try_reserve(1).is_ok() {
                 let req = core::ptr::with_exposed_provenance_mut::<IRP>(s.wait_irp);
                 // SAFETY: `req` is a live pended IRP in `SESSIONS`.
                 let took = unsafe {
@@ -623,9 +634,58 @@ pub fn notify_device_changed(instance: &str) {
                     s.wait_irp = 0;
                     let needed: usize =
                         16 + 64 + s.queue.iter().map(event_serialized_len).sum::<usize>();
-                    if ready.try_reserve(1).is_ok() {
-                        ready.push((irp_addr, (needed as u32).max(0x1000)));
-                    }
+                    ready.push((irp_addr, (needed as u32).max(0x1000)));
+                }
+            }
+        }
+    }
+    for (irp_addr, sz) in ready {
+        complete_wait_ready(irp_addr, sz);
+    }
+}
+
+/// Notify all active `\Device\DeviceApi\Dev\Query` update sessions that device
+/// `instance` was removed (`DEV_QUERY_RESULT_REMOVE`, PNP-1).
+pub fn notify_device_removed(instance: &str) {
+    if instance.is_empty() {
+        return;
+    }
+    let dev_class = device_class_guid(instance);
+    let mut ready: Vec<(usize, u32)> = Vec::new();
+    {
+        let mut sessions = SESSIONS.lock();
+        for s in sessions.iter_mut() {
+            if s.object_type != DEV_OBJECT_TYPE_DEVICE
+                || (s.query_flags & DEV_QUERY_FLAG_UPDATE_RESULTS) == 0
+            {
+                continue;
+            }
+            if !matches_class_filter(&s.class_guids, dev_class) {
+                continue;
+            }
+            let Some(pos) = s.seen.iter().position(|e| e.eq_ignore_ascii_case(instance)) else {
+                continue;
+            };
+            s.seen.swap_remove(pos);
+            if s.queue.len() < MAX_SESSION_EVENTS && s.queue.try_reserve(1).is_ok() {
+                s.queue.push_back(QueryEvent::Device {
+                    action: DEV_QUERY_RESULT_REMOVE,
+                    instance: String::from(instance),
+                });
+            }
+            if s.wait_irp != 0 && ready.try_reserve(1).is_ok() {
+                let req = core::ptr::with_exposed_provenance_mut::<IRP>(s.wait_irp);
+                // SAFETY: `req` is a live pended IRP in `SESSIONS`.
+                let took = unsafe {
+                    AtomicPtr::from_ptr(&raw mut (*req).CancelRoutine)
+                        .swap(core::ptr::null_mut(), Ordering::SeqCst)
+                };
+                if !took.is_null() {
+                    let irp_addr = s.wait_irp;
+                    s.wait_irp = 0;
+                    let needed: usize =
+                        16 + 64 + s.queue.iter().map(event_serialized_len).sum::<usize>();
+                    ready.push((irp_addr, (needed as u32).max(0x1000)));
                 }
             }
         }

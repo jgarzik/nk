@@ -92,7 +92,10 @@ pub unsafe extern "C" fn RtlCreateAtomTableEx(
         return STATUS_SUCCESS;
     }
     let table = Box::new(AtomTable {
-        inner: PushLock::new(CoreAtomTable::new()),
+        inner: PushLock::ranked(
+            crate::ex::pushlock::PassiveRank::AtomTable,
+            CoreAtomTable::new(),
+        ),
     });
     let ptr = Box::into_raw(table).cast::<c_void>();
     // SAFETY: per the contract.
@@ -336,7 +339,10 @@ pub unsafe extern "C" fn RtlQueryAtomInAtomTable(
 /// / `NtDeleteAtom` / `NtQueryInformationAtom` when win32k's per-window-station
 /// `GlobalAtomTable` callout returns null.
 static GLOBAL_ATOMS: AtomTable = AtomTable {
-    inner: PushLock::new(CoreAtomTable::new()),
+    inner: PushLock::ranked(
+        crate::ex::pushlock::PassiveRank::AtomTable,
+        CoreAtomTable::new(),
+    ),
 };
 
 fn global_atom_table() -> *mut c_void {

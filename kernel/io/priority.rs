@@ -130,18 +130,9 @@ pub extern "C" fn IoClearAdapterCryptoEngineExtension(_device: *mut core::ffi::c
 /// Pool tag for SFIO stream identifiers (`IoAllocateSfioStreamIdentifier`).
 const TAG_SFIO: u32 = u32::from_le_bytes(*b"SfIo");
 
-struct SfioEntry {
-    file: usize,
-    signature: usize,
-    data: usize,
-}
-
-static SFIO_TABLE: crate::ke::SpinLock<alloc::vec::Vec<SfioEntry>> =
-    crate::ke::SpinLock::new(crate::ke::Rank::IoDatabase, alloc::vec::Vec::new());
-
 /// [`IoAllocateSfioStreamIdentifier`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioallocatesfiostreamidentifier):
 /// allocate and associate a zeroed `length`-byte SFIO stream identifier block
-/// keyed by `(file_object, signature)`.
+/// keyed by `signature` inside `file_object`'s [`super::file::NkFileExt`].
 ///
 /// # Safety
 /// `file_object` is a live `FILE_OBJECT`; `status` is null or writable.
@@ -162,12 +153,16 @@ pub unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
         set_status(STATUS_INVALID_PARAMETER);
         return core::ptr::null_mut();
     }
-    let key = (file_object.addr(), signature.addr());
+    let Some(ext) = super::file::ext(file_object.cast()) else {
+        set_status(STATUS_INVALID_PARAMETER);
+        return core::ptr::null_mut();
+    };
+    let sig = signature.addr();
     {
-        let table = SFIO_TABLE.lock();
-        if let Some(existing) = table.iter().find(|e| (e.file, e.signature) == key) {
+        let table = ext.sfio.lock();
+        if let Some(&(_, data)) = table.iter().find(|&&(s, _)| s == sig) {
             set_status(STATUS_SUCCESS);
-            return core::ptr::with_exposed_provenance_mut(existing.data);
+            return core::ptr::with_exposed_provenance_mut(data);
         }
     }
     let raw = crate::mm::pool::alloc_zeroed(length as usize, TAG_SFIO);
@@ -176,9 +171,9 @@ pub unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
         return core::ptr::null_mut();
     }
     let addr = raw.expose_provenance();
-    let mut table = SFIO_TABLE.lock();
-    if let Some(existing) = table.iter().find(|e| (e.file, e.signature) == key) {
-        let ptr = core::ptr::with_exposed_provenance_mut(existing.data);
+    let mut table = ext.sfio.lock();
+    if let Some(&(_, data)) = table.iter().find(|&&(s, _)| s == sig) {
+        let ptr = core::ptr::with_exposed_provenance_mut(data);
         drop(table);
         let _ = crate::mm::pool::free(raw);
         set_status(STATUS_SUCCESS);
@@ -190,11 +185,7 @@ pub unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
         set_status(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
         return core::ptr::null_mut();
     }
-    table.push(SfioEntry {
-        file: key.0,
-        signature: key.1,
-        data: addr,
-    });
+    table.push((sig, addr));
     drop(table);
     set_status(STATUS_SUCCESS);
     raw.cast()
@@ -210,13 +201,16 @@ pub extern "C" fn IoGetSfioStreamIdentifier(
     if file_object.is_null() || signature.is_null() {
         return core::ptr::null_mut();
     }
-    let key = (file_object.addr(), signature.addr());
-    let table = SFIO_TABLE.lock();
+    let Some(ext) = super::file::ext(file_object.cast()) else {
+        return core::ptr::null_mut();
+    };
+    let sig = signature.addr();
+    let table = ext.sfio.lock();
     table
         .iter()
-        .find(|e| (e.file, e.signature) == key)
-        .map_or(core::ptr::null_mut(), |e| {
-            core::ptr::with_exposed_provenance_mut(e.data)
+        .find(|&&(s, _)| s == sig)
+        .map_or(core::ptr::null_mut(), |&(_, data)| {
+            core::ptr::with_exposed_provenance_mut(data)
         })
 }
 
@@ -230,47 +224,23 @@ pub extern "C" fn IoFreeSfioStreamIdentifier(
     if file_object.is_null() || signature.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let key = (file_object.addr(), signature.addr());
+    let Some(ext) = super::file::ext(file_object.cast()) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let sig = signature.addr();
     let removed = {
-        let mut table = SFIO_TABLE.lock();
+        let mut table = ext.sfio.lock();
         table
             .iter()
-            .position(|e| (e.file, e.signature) == key)
+            .position(|&(s, _)| s == sig)
             .map(|i| table.swap_remove(i))
     };
     match removed {
-        Some(entry) => {
-            let _ = crate::mm::pool::free(core::ptr::with_exposed_provenance_mut(entry.data));
+        Some((_, data)) => {
+            let _ = crate::mm::pool::free(core::ptr::with_exposed_provenance_mut(data));
             STATUS_SUCCESS
         }
         None => nk_ntabi::status::STATUS_NOT_FOUND,
-    }
-}
-
-/// Remove and free all SFIO stream identifier blocks attached to `file_object`
-/// when `FILE_TYPE`'s delete procedure tears the file down.
-pub fn cleanup_sfio(file_object: *mut nk_ntabi::io::FILE_OBJECT) {
-    if file_object.is_null() {
-        return;
-    }
-    let key = file_object.addr();
-    let mut freed = alloc::vec::Vec::new();
-    {
-        let mut table = SFIO_TABLE.lock();
-        let mut i = 0;
-        while i < table.len() {
-            if table[i].file == key {
-                freed.push(table.swap_remove(i).data);
-            } else {
-                i += 1;
-            }
-        }
-        if table.is_empty() {
-            table.shrink_to_fit();
-        }
-    }
-    for data in freed {
-        let _ = crate::mm::pool::free(core::ptr::with_exposed_provenance_mut(data));
     }
 }
 

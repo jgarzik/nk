@@ -157,7 +157,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, ex::sysinfo_ex::NtQuerySystemInformationEx),
     export!(Partial, crate::svc::zw::ZwQuerySystemInformationEx),
     export!(Implemented, ex::license::ZwQueryLicenseValue),
-    export!(Partial, ex::firmware::ZwSetSystemInformation),
+    export!(Partial, ex::sysinfo::ZwSetSystemInformation),
     export!(Implemented, ex::shim::KseQueryDeviceFlags),
     export!(Implemented, ex::shim::KseRegisterShim),
     export!(Implemented, ex::vsl::VslGetSecurePciEnabled),
@@ -253,7 +253,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ex::absent::EtwpDisableStackWalkApc),
     export!(Implemented, ex::absent::EtwpReenableStackWalkApc),
     export!(Implemented, ex::absent::EtwTelemetryCoverageReport),
-    export!(Implemented, ex::absent::DbgkLkmdRegisterCallback),
+    export!(Partial, ex::absent::DbgkLkmdRegisterCallback),
     export!(Partial, ex::absent::ExRaiseHardError),
     export!(
         Implemented,

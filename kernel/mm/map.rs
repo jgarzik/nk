@@ -73,7 +73,8 @@ static LIVE: SpinLock<Vec<(u64, usize)>> = SpinLock::new(Rank::Mappings, Vec::ne
 
 /// Ranges reserved by `MmAllocateMappingAddress`: `(va, pages, pool_tag)`.
 /// Never held at the same time as [`LIVE`].
-static RESERVED: SpinLock<Vec<(u64, usize, u32)>> = SpinLock::new(Rank::Mappings, Vec::new());
+static RESERVED: SpinLock<Vec<(u64, usize, u32)>> =
+    SpinLock::new(Rank::MappingsReserved, Vec::new());
 
 /// Reserve `pages` pages of kernel VA for `MmMapLockedPagesWithReservedMapping`.
 pub fn alloc_reserved(pages: usize, tag: u32) -> Option<u64> {
@@ -101,6 +102,11 @@ pub fn reserved_pages(va: u64, tag: u32) -> Option<usize> {
         .iter()
         .find(|&&(start, _, t)| start == va && t == tag)
         .map(|&(_, pages, _)| pages)
+}
+
+/// True if `va` is the base of a range reserved via [`alloc_reserved`].
+pub fn is_reserved(va: u64) -> bool {
+    RESERVED.lock().iter().any(|&(start, _, _)| start == va)
 }
 
 /// Release a range reserved by [`alloc_reserved`], unmapping any remaining pages.
@@ -293,7 +299,11 @@ pub unsafe fn unmap(va: u64, pages: usize) {
 /// `i` mapped to the frame at physical address `frame(i)`; `None` leaves
 /// them unmapped. Whatever was mapped there before is replaced, and
 /// every processor's translation dropped.
-pub fn remap(
+///
+/// # Safety
+/// `va..va + pages * PAGE_SIZE` must be a valid system mapping owned by the
+/// caller, and no live Rust reference may point into it across the remap.
+pub unsafe fn remap(
     va: u64,
     pages: usize,
     frame: impl Fn(usize) -> u64,

@@ -679,9 +679,21 @@ pub unsafe extern "C" fn NtCreateUserProcess(
 
     // Determine initial session ID:
     // - `PROCESS_CREATE_FLAGS_CREATE_SESSION` (`smss.exe` spawning a session
-    //   leader) allocates a fresh session ID (`0`, `1`, ...).
+    //   leader) requires `SeTcbPrivilege` in `UserMode` (SEC-1) and allocates
+    //   a fresh session ID (`0`, `1`, ...).
     // - Otherwise, explicit token's session, else parent's session.
     let initial_session_id = if (process_flags & PROCESS_CREATE_FLAGS_CREATE_SESSION) != 0 {
+        if capture::is_user(mode)
+            && crate::se::access::SeSinglePrivilegeCheck(
+                nk_ntabi::se::LUID {
+                    LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                    HighPart: 0,
+                },
+                mode,
+            ) == 0
+        {
+            return STATUS_PRIVILEGE_NOT_HELD;
+        }
         session::alloc_session_id()
     } else if let Some(ref tr) = token_ref {
         // SAFETY: `tr` is a live `TOKEN_TYPE` object.

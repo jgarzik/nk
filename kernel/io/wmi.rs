@@ -27,7 +27,7 @@ use nk_ntabi::ke::{KEVENT, LIST_ENTRY};
 use nk_ntabi::status::*;
 
 /// The devices registered, and the requests owed them.
-static WMI: SpinLock<Registry> = SpinLock::new(Rank::IoWmi, Registry::new());
+static WMI: SpinLock<Registry> = SpinLock::new(Rank::TableLeaf, Registry::new());
 
 /// The one work item that sends the requests: queued when a request
 /// comes to wait and no worker is sending (`Registry` says when).

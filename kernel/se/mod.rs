@@ -1,14 +1,12 @@
-//! Security: identifiers, access lists and security descriptors as
-//! drivers build and take them apart.
+//! Security: SIDs, ACLs, security descriptors, tokens, impersonation,
+//! privilege checks, and DACL access enforcement (`SeAccessCheck`).
 //!
-//! The byte layouts and the rules are `nk_se`, tested on the host. Here
-//! are the routines drivers call, which reach the driver's memory
-//! through raw pointers and hand `nk_se` copies, and the kernel's table
-//! of well-known SIDs and privileges (`SeExports`).
-//!
-//! NK checks no access yet: there is no user mode to check. Descriptors
-//! are built, converted and stored faithfully so that they are right
-//! when something reads them.
+//! Pure byte-layout, validation, and access-evaluation rules live in `nk_se`
+//! (host-tested). This module owns the kernel's `TOKEN_TYPE` objects,
+//! thread impersonation and `SeTokenCanImpersonate` enforcement, canonical
+//! user/kernel capture helpers (`capture_sd`, `capture_sid`, `capture_acl`),
+//! well-known SIDs and privileges (`SeExports`), and the `Nt*Token` /
+//! `NtAccessCheck*` system services.
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
@@ -1658,6 +1656,73 @@ pub unsafe extern "C" fn NtQuerySecurityObject(
 /// # Safety
 /// `descriptor` points to a security descriptor whose parts are where
 /// it says.
+/// Capture a binary Windows SID from caller memory safely according to `mode`,
+/// using fallible allocation and post-capture re-validation to eliminate TOCTOU
+/// double-fetch races (SEC-3, ARCH-2).
+///
+/// # Safety
+/// For `KernelMode`, `sid_ptr` must be a valid readable SID. For `UserMode`,
+/// pointers are probed and copied fault-safely.
+pub(crate) unsafe fn capture_sid(sid_ptr: *const u8, mode: i8) -> Result<Vec<u8>, NTSTATUS> {
+    use crate::svc::capture;
+    if sid_ptr.is_null() {
+        return Err(STATUS_INVALID_SID);
+    }
+    let mut hdr = [0u8; 2];
+    // SAFETY: `copy_from_caller` probes and fault-protects `sid_ptr`.
+    unsafe { capture::copy_from_caller(&mut hdr, sid_ptr, mode)? };
+    if hdr[0] != 1 || hdr[1] > 15 {
+        return Err(STATUS_INVALID_SID);
+    }
+    let len = 8 + usize::from(hdr[1]) * 4;
+    let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(len) else {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    buf.resize(len, 0);
+    // SAFETY: `copy_from_caller` probes and copies `len` bytes fault-safely.
+    unsafe { capture::copy_from_caller(&mut buf, sid_ptr, mode)? };
+    // Post-capture re-validation defeats user-mode TOCTOU mutation between
+    // the header peek and full-body copy.
+    if nk_se::valid_sid(&buf) != Some(len) {
+        return Err(STATUS_INVALID_SID);
+    }
+    Ok(buf)
+}
+
+/// Capture an `ACL` from caller memory safely according to `mode`, using
+/// fallible allocation and post-capture re-validation to eliminate TOCTOU
+/// double-fetch races (SEC-3, ARCH-2).
+///
+/// # Safety
+/// For `KernelMode`, `acl_ptr` must be a valid readable ACL. For `UserMode`,
+/// pointers are probed and copied fault-safely.
+pub(crate) unsafe fn capture_acl(acl_ptr: *const u8, mode: i8) -> Result<Vec<u8>, NTSTATUS> {
+    use crate::svc::capture;
+    if acl_ptr.is_null() {
+        return Err(STATUS_INVALID_ACL);
+    }
+    let mut hdr = [0u8; 8];
+    // SAFETY: `copy_from_caller` probes and fault-protects `acl_ptr`.
+    unsafe { capture::copy_from_caller(&mut hdr, acl_ptr, mode)? };
+    let rev = hdr[0];
+    let sz = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
+    if !(2..=4).contains(&rev) || sz < 8 || (sz & 3) != 0 || sz > 65536 {
+        return Err(STATUS_INVALID_ACL);
+    }
+    let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(sz) else {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    buf.resize(sz, 0);
+    // SAFETY: `copy_from_caller` probes and copies `sz` bytes fault-safely.
+    unsafe { capture::copy_from_caller(&mut buf, acl_ptr, mode)? };
+    // Post-capture re-validation defeats user-mode TOCTOU mutation of AclSize/AceCount.
+    let captured_sz = usize::from(u16::from_le_bytes([buf[2], buf[3]]));
+    if captured_sz != sz || nk_se::acl_used(&buf).is_none() {
+        return Err(STATUS_INVALID_ACL);
+    }
+    Ok(buf)
+}
+
 /// Capture a caller-supplied security descriptor safely according to `mode`,
 /// validating its revision, SIDs, and ACLs.
 ///
@@ -1739,33 +1804,13 @@ pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<C
             if ptr.is_null() {
                 continue;
             }
-            let len = if i < 2 {
-                // SID header: `[revision, sub_authority_count]` -> `8 + 4 * sub_count`.
-                let mut hdr = [0u8; 2];
-                // SAFETY: `copy_from_caller` probes user pointer.
-                unsafe { capture::copy_from_caller(&mut hdr, ptr, mode)? };
-                if hdr[1] > 15 {
-                    return Err(STATUS_INVALID_SID);
-                }
-                8 + usize::from(hdr[1]) * 4
+            let buf = if i < 2 {
+                // SAFETY: `capture_sid` probes, fallibly copies, and post-validates.
+                unsafe { capture_sid(ptr, mode)? }
             } else {
-                // ACL header: `AclSize` is u16 at offset 2.
-                let mut hdr = [0u8; 8];
-                // SAFETY: `copy_from_caller` probes user pointer.
-                unsafe { capture::copy_from_caller(&mut hdr, ptr, mode)? };
-                let acl_size = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
-                if acl_size < 8 {
-                    return Err(STATUS_INVALID_ACL);
-                }
-                acl_size
+                // SAFETY: `capture_acl` probes, fallibly copies, and post-validates.
+                unsafe { capture_acl(ptr, mode)? }
             };
-            let mut buf = Vec::new();
-            if buf.try_reserve_exact(len).is_err() {
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
-            }
-            buf.resize(len, 0);
-            // SAFETY: `copy_from_caller` probes user pointer for `len` bytes.
-            unsafe { capture::copy_from_caller(&mut buf, ptr, mode)? };
             parts[i] = Some(buf);
         }
         let copies = Copies { control, parts };

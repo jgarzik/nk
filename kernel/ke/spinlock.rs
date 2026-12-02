@@ -22,98 +22,63 @@ use nk_ke::TicketLock;
 
 /// The order in which locks may nest: a lock may be taken only while every
 /// lock held has a lower rank. See `doc/LOCKING.md`.
+///
+/// Band 1 separates explicit ordered nesting chains (`10..=30`, `50..=55`)
+/// from the non-nesting leaf tier [`Rank::TableLeaf`] (`40`): orthogonal
+/// subsystem tables share `TableLeaf` so they may NEVER nest with each other,
+/// while still legally taking inner Band 1 infrastructure locks (`50..=55`)
+/// and Band 2–4 locks (`100..=250`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Rank {
-    /// The loaded-driver records (`io::driver`).
-    Drivers = 10,
-    /// The devices registered for a shutdown request (`io::shutdown`).
-    Shutdown = 11,
-    /// The registered file systems (`io::fs`).
-    FileSystems = 12,
+    // ---- Band 1: Dispatcher & Subsystem Tables (10..=55, DISPATCH_LEVEL) ----
+    /// `KQUEUE` attach/rundown serialization (`ke::queue::QUEUE_ATTACH_LOCK`);
+    /// strictly outer to `KQUEUE`'s [`Rank::DispatcherObject`] lock.
+    QueueAttach = 10,
+    /// Dispatcher object header lock (`ke::object::ObjectLock`); strictly outer
+    /// to all subsystem tables and Band 2–4 locks (supports sorted `WaitAll`).
+    DispatcherObject = 11,
     /// Per-thread intrusive IRP list (`ke::thread::Thread.irp_lock`, `io::irp`).
-    ThreadIrps = 13,
-    /// `KQUEUE` attach/rundown serialization (`ke::queue::QUEUE_ATTACH_LOCK`,
-    /// precedes `KQUEUE`'s `ObjectLock`).
-    QueueAttach = 14,
+    ThreadIrps = 20,
     /// Per-file intrusive IRP list (`io::file::NkFileExt.irp_lock`, `FILE_OBJECT.IrpList`).
-    FileIrps = 15,
-    /// Security Reference Monitor logon-session table (`se::rm::LOGON_SESSIONS`).
-    SeLogonSessions = 16,
-    /// Plug and Play inter-device dependencies (`pnp::depend`).
-    PnpDependencies = 17,
-    /// Plug and Play device interfaces (`pnp::interface`).
-    PnpInterfaces = 18,
-    /// Plug and Play notification registrations (`pnp::notify::REGISTRATIONS`).
-    PnpNotifyRegistrations = 19,
-    /// Plug and Play serialized notification FIFO (`pnp::notify::DISPATCH_QUEUE`).
-    PnpNotifyQueue = 20,
-    /// The Plug and Play device tree (`pnp::node::TREE`).
-    DeviceTree = 21,
-    /// Asynchronous Plug and Play engine requests (`pnp::engine::REQUESTS`).
-    PnpRequests = 22,
-    /// Making a type of object (`ob::object::MAKING`).
-    ObjectTypes = 23,
-    /// Per-thread and per-job key/value properties (`ps::silo::PROPERTIES`).
-    ObjectProperties = 24,
-    /// Per-file-object filter contexts (`fsrtl::context::FILEOBJECT_CONTEXTS`).
-    FsContexts = 25,
-    /// File-system stack-overflow work queues (`fsrtl::overflow`).
-    FsOverflow = 26,
-    /// Opportunistic lock state and pending IRPs (`fsrtl::oplock`).
-    FsOplock = 27,
-    /// Byte-range file locks and pending IRPs (`fsrtl::lock`).
-    FsFileLock = 28,
-    /// Directory change notification pending IRPs (`fsrtl::notify`).
-    FsNotify = 29,
+    FileIrps = 21,
     /// Kernel Transaction Manager global registry (`tm::TM_REGISTRY`).
-    TmRegistry = 30,
+    TmRegistry = 22,
     /// Kernel Transaction Manager freeze-hold table (`tm::FREEZERS`).
-    TmFreeze = 31,
-    /// Kernel Transaction Manager per-object locks (`tm`).
-    TmObject = 32,
-    /// Expanded kernel-stack segment pool (`ke::expand`).
-    KernelStackExpand = 33,
-    /// Whether a volume parameter block is mounted, on what, and its
-    /// reference count (`io::mount`).
-    Vpb = 34,
-    /// Devices' reference counts, delete-pending marks and attachment
-    /// chains (`io::device`).
-    IoDatabase = 35,
-    /// The errata manager's database (`ex::em`).
-    Errata = 36,
-    /// Devices registered with WMI and the requests owed them
-    /// (`io::wmi`).
-    IoWmi = 37,
-    /// The sources of hardware errors (`whea`).
-    Whea = 38,
-    /// Which interrupts each device has been given (`io::interrupt`).
-    DeviceInterrupts = 39,
-    /// Wait completion packet state (`ex::tp`).
-    WaitCompletion = 40,
-    /// The routines registered with the kernel debugger for power
-    /// transitions (`kd::debugger`).
-    KdPower = 41,
-    /// The process/thread/image notify routines drivers registered
-    /// (`ps::notify`).
-    ProcessNotify = 42,
-    /// The global process/thread client-ID table (`ps::cid::CID_TABLE`).
-    CidTable = 43,
-    /// The watches on registry keys (`cm::notify`).
-    RegistryWatches = 44,
-    /// I/O completion port queues (`io::completion`).
-    IoCompletion = 45,
-    /// The ranges of the dynamic kernel region that are handed out
-    /// (`mm::map`).
-    Mappings = 46,
-    /// The power manager's records (`po`).
-    Power = 47,
-    /// The firmware table providers drivers registered (`ex::firmware`).
-    FirmwareTables = 48,
-    /// `EPROCESS.Job` link/reference synchronization (`ps::process`).
-    ProcessJobLink = 49,
-    /// Plug and Play `\Device\DeviceApi\Dev\Query` sessions (`pnp::devquery`).
-    PnpDevQuery = 50,
+    TmFreeze = 23,
+    /// KTM per-`TransactionManager` state lock (`tm::TransactionManager`).
+    TmManager = 24,
+    /// KTM per-`ResourceManager` state lock (`tm::ResourceManager`).
+    TmResourceManager = 25,
+    /// KTM per-`Transaction` state lock (`tm::Transaction`).
+    TmTransaction = 26,
+    /// KTM per-`Enlistment` recovery-info lock (`tm::Enlistment`).
+    TmEnlistment = 27,
+    /// Plug and Play notification registrations (`pnp::notify::REGISTRATIONS`).
+    PnpNotifyRegistrations = 28,
+    /// Plug and Play serialized notification FIFO (`pnp::notify::DISPATCH_QUEUE`).
+    PnpNotifyQueue = 29,
+    /// Wait completion packet state (`ex::tp::WaitCompletionPacket`).
+    WaitCompletion = 30,
+    /// Non-nesting Band 1 leaf tier: orthogonal subsystem tables that may
+    /// allocate from `Pool` (Band 2) or take inner Band 1/2/3/4 locks, but
+    /// may never nest with another `TableLeaf` lock or with `DispatcherObject`.
+    TableLeaf = 40,
+    /// Volume parameter block mount/refcount lock (`io::mount::VPB_LOCK`).
+    Vpb = 50,
+    /// Device reference counts, delete-pending marks and attachment chains
+    /// (`io::device::DATABASE`).
+    IoDatabase = 51,
+    /// I/O completion port queues (`io::completion::IoCompletion`).
+    IoCompletion = 52,
+    /// Live dynamic kernel VA mappings (`mm::map::LIVE`).
+    Mappings = 53,
+    /// Reserved dynamic kernel VA ranges (`mm::map::RESERVED`).
+    MappingsReserved = 54,
+    /// Physical MMIO range records (`mm::io::IO_RANGES`).
+    IoRanges = 55,
+
+    // ---- Band 2: Memory & Cache Core (100..=120, DISPATCH_LEVEL) ----
     /// The executive pool (`mm::pool`).
     Pool = 100,
     /// The cache manager's shared cache maps, their counts and lists
@@ -124,11 +89,13 @@ pub enum Rank {
     /// The cache manager's dirty-page counts, dirty marks, deferred
     /// writes and work queue (`cc::DIRTY`).
     CcDirty = 103,
-    /// Kernel address space and page tables (`mm::map`).
+    /// Kernel address space and page tables (`mm::map::NEXT_VA`).
     AddressSpace = 110,
     /// The page-frame-number database and the frame allocator
     /// (`mm::pfn`).
     Pfn = 120,
+
+    // ---- Band 3: Scheduler & Low-Level Kernel (200..=236, DISPATCH_LEVEL) ----
     /// The interprocessor call in progress (`ke::ipi`).
     Ipi = 200,
     /// A queue of work items (`ex::work`).
@@ -137,19 +104,21 @@ pub enum Rank {
     Entropy = 211,
     /// Connecting and disconnecting interrupt objects (`ke::kinterrupt`).
     InterruptConnect = 212,
-    /// A queue of threads waiting for push locks (`ex::pushlock`).
+    /// Waiter queues for push locks (`ex::pushlock::WAITERS`).
     PushLock = 215,
+    /// Waiter list for address-wait push locks (`ex::pushlock::ADDR_WAITERS`).
+    PushLockAddr = 216,
     /// A thread's APC queues (`ke::apc`).
-    Apc = 216,
+    Apc = 217,
     /// What a boot's UUIDs share (`ex::uuid`).
-    Uuid = 217,
+    Uuid = 218,
     /// Which vector each device interrupt has, and the interrupt
     /// controllers' routing registers (`hal::interrupt`).
-    InterruptRouting = 218,
+    InterruptRouting = 219,
     /// The registrations of every callback object (`ex::callback`).
-    Callbacks = 219,
+    Callbacks = 220,
     /// A processor's ready queues (`ke::thread`).
-    Ready = 220,
+    Ready = 222,
     /// A processor's table of pending timers (`ke::timer`).
     TimerTable = 230,
     /// The store of security descriptors (`ob::security`).
@@ -158,12 +127,13 @@ pub enum Rank {
     Silo = 233,
     /// What every thread impersonates (`se::impersonate`).
     Impersonation = 234,
-    /// An object's own lock, a word of its header (`ob::security`):
-    /// innermost of the locks held at `DISPATCH_LEVEL`.
+    /// An object's own lock, a word of its header (`ob::security`).
     ObjectHeader = 235,
     /// Per-thread `MutantListHead` list links (`ke::mutex::MUTANT_LIST_LOCK`):
     /// leaf spinlock taken inside `ObjectLock` or alone during thread exit.
     MutantList = 236,
+
+    // ---- Band 4: Innermost / Any-IRQL (238..=250, HIGH_LEVEL) ----
     /// PCI configuration space (`hal::pci`): read and written from any
     /// context.
     PciConfig = 238,
@@ -195,52 +165,88 @@ impl Rank {
             _ => irql::DISPATCH_LEVEL,
         }
     }
+
+    /// Exhaustive ordinal for compile-time completeness checking: adding a
+    /// `Rank` variant without updating `ALL` is a compile error.
+    const fn ordinal(self) -> usize {
+        match self {
+            Rank::QueueAttach => 0,
+            Rank::DispatcherObject => 1,
+            Rank::ThreadIrps => 2,
+            Rank::FileIrps => 3,
+            Rank::TmRegistry => 4,
+            Rank::TmFreeze => 5,
+            Rank::TmManager => 6,
+            Rank::TmResourceManager => 7,
+            Rank::TmTransaction => 8,
+            Rank::TmEnlistment => 9,
+            Rank::PnpNotifyRegistrations => 10,
+            Rank::PnpNotifyQueue => 11,
+            Rank::WaitCompletion => 12,
+            Rank::TableLeaf => 13,
+            Rank::Vpb => 14,
+            Rank::IoDatabase => 15,
+            Rank::IoCompletion => 16,
+            Rank::Mappings => 17,
+            Rank::MappingsReserved => 18,
+            Rank::IoRanges => 19,
+            Rank::Pool => 20,
+            Rank::CcMaster => 21,
+            Rank::CcVacbs => 22,
+            Rank::CcDirty => 23,
+            Rank::AddressSpace => 24,
+            Rank::Pfn => 25,
+            Rank::Ipi => 26,
+            Rank::WorkQueue => 27,
+            Rank::Entropy => 28,
+            Rank::InterruptConnect => 29,
+            Rank::PushLock => 30,
+            Rank::PushLockAddr => 31,
+            Rank::Apc => 32,
+            Rank::Uuid => 33,
+            Rank::InterruptRouting => 34,
+            Rank::Callbacks => 35,
+            Rank::Ready => 36,
+            Rank::TimerTable => 37,
+            Rank::Descriptors => 38,
+            Rank::Silo => 39,
+            Rank::Impersonation => 40,
+            Rank::ObjectHeader => 41,
+            Rank::MutantList => 42,
+            Rank::PciConfig => 43,
+            Rank::DpcQueue => 44,
+            Rank::BugCheckCallbacks => 45,
+            Rank::Modules => 46,
+            Rank::Console => 47,
+        }
+    }
 }
 
-// Compile-time rank-band invariant (KE-8): every HIGH_LEVEL rank sits at or
+// Compile-time rank-band invariant (KE-8): every `Rank` variant appears in
+// `ALL` in strictly ascending order, and every HIGH_LEVEL rank sits at or
 // above `HIGH_BAND_MIN` and strictly above every DISPATCH_LEVEL rank.
 const _: () = {
     const ALL: &[Rank] = &[
-        Rank::Drivers,
-        Rank::Shutdown,
-        Rank::FileSystems,
-        Rank::ThreadIrps,
         Rank::QueueAttach,
+        Rank::DispatcherObject,
+        Rank::ThreadIrps,
         Rank::FileIrps,
-        Rank::PnpDependencies,
-        Rank::PnpInterfaces,
-        Rank::PnpNotifyRegistrations,
-        Rank::PnpNotifyQueue,
-        Rank::DeviceTree,
-        Rank::PnpRequests,
-        Rank::ObjectTypes,
-        Rank::ObjectProperties,
-        Rank::FsContexts,
-        Rank::FsOverflow,
-        Rank::FsOplock,
-        Rank::FsFileLock,
-        Rank::FsNotify,
         Rank::TmRegistry,
         Rank::TmFreeze,
-        Rank::TmObject,
-        Rank::KernelStackExpand,
+        Rank::TmManager,
+        Rank::TmResourceManager,
+        Rank::TmTransaction,
+        Rank::TmEnlistment,
+        Rank::PnpNotifyRegistrations,
+        Rank::PnpNotifyQueue,
+        Rank::WaitCompletion,
+        Rank::TableLeaf,
         Rank::Vpb,
         Rank::IoDatabase,
-        Rank::Errata,
-        Rank::IoWmi,
-        Rank::Whea,
-        Rank::DeviceInterrupts,
-        Rank::WaitCompletion,
-        Rank::KdPower,
-        Rank::ProcessNotify,
-        Rank::CidTable,
-        Rank::RegistryWatches,
         Rank::IoCompletion,
         Rank::Mappings,
-        Rank::Power,
-        Rank::FirmwareTables,
-        Rank::ProcessJobLink,
-        Rank::PnpDevQuery,
+        Rank::MappingsReserved,
+        Rank::IoRanges,
         Rank::Pool,
         Rank::CcMaster,
         Rank::CcVacbs,
@@ -249,8 +255,10 @@ const _: () = {
         Rank::Pfn,
         Rank::Ipi,
         Rank::WorkQueue,
+        Rank::Entropy,
         Rank::InterruptConnect,
         Rank::PushLock,
+        Rank::PushLockAddr,
         Rank::Apc,
         Rank::Uuid,
         Rank::InterruptRouting,
@@ -268,11 +276,13 @@ const _: () = {
         Rank::Modules,
         Rank::Console,
     ];
+    assert!(ALL.len() == 48, "ALL must cover every Rank variant");
     let mut i = 0;
     let mut max_dispatch: u8 = 0;
     let mut min_high: u8 = u8::MAX;
     while i < ALL.len() {
         let r = ALL[i];
+        assert!(r.ordinal() == i, "ALL out of sync with Rank::ordinal()");
         let v = r as u8;
         if i > 0 {
             assert!(
@@ -337,6 +347,36 @@ fn enter(id: usize, rank: Rank) -> u8 {
 /// reverse of [`enter`], once the lock's word is free.
 fn leave(id: usize, old_irql: u8) {
     if let Err(v) = held(|held| held.release(id)) {
+        irql::violation(v);
+    }
+    irql::lower(old_irql);
+}
+
+/// Record entering a single dispatcher [`ObjectLock`](super::object::ObjectLock)
+/// at [`Rank::DispatcherObject`]. Raises IRQL to `DISPATCH_LEVEL` and verifies
+/// no lock at or above `Rank::DispatcherObject` is already held.
+pub(super) fn enter_object_lock(id: usize) -> u8 {
+    enter(id, Rank::DispatcherObject)
+}
+
+/// Undo [`enter_object_lock`].
+pub(super) fn leave_object_lock(id: usize, old_irql: u8) {
+    leave(id, old_irql);
+}
+
+/// Record entering one lock in a strictly ascending address-ordered `WaitAll`
+/// set of dispatcher [`ObjectLock`](super::object::ObjectLock)s.
+pub(super) fn enter_object_lock_sorted(id: usize) -> (u8, usize) {
+    let old_irql = irql::raise(Rank::DispatcherObject.level());
+    match held(|h| h.acquire_same_sorted(id, Rank::DispatcherObject as u8)) {
+        Ok(prev_id) => (old_irql, prev_id),
+        Err(v) => irql::violation(v),
+    }
+}
+
+/// Undo [`enter_object_lock_sorted`].
+pub(super) fn leave_object_lock_sorted(id: usize, prev_id: usize, old_irql: u8) {
+    if let Err(v) = held(|h| h.release_same_sorted(id, prev_id)) {
         irql::violation(v);
     }
     irql::lower(old_irql);
@@ -508,7 +548,7 @@ mod embedded_tests {
     use nk_ntabi::ke::KDPC;
 
     /// A lock ordinary code takes, and one an interrupt handler takes.
-    static OUTER: SpinLock<u64> = SpinLock::new(Rank::Drivers, 0);
+    static OUTER: SpinLock<u64> = SpinLock::new(Rank::TableLeaf, 0);
     static INNER: SpinLock<u64> = SpinLock::new(Rank::DpcQueue, 0);
     static FLOODING: AtomicBool = AtomicBool::new(false);
     /// Interrupts the handler has taken.

@@ -31,10 +31,10 @@
 
 #![allow(non_snake_case)]
 
-use crate::ke::{irql, seh};
+use crate::ke::{Rank, SpinLock, irql, seh};
 use crate::mm::{self, PAGE_SIZE, contig, pool};
+use alloc::collections::VecDeque;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
 use nk_hal::dma::{self, Description, Limits, Runs};
 use nk_mm::frames::Within;
 use nk_ntabi::dma::*;
@@ -53,18 +53,47 @@ const REGISTERS_MAGIC: u32 = u32::from_le_bytes(*b"NKDR");
 const TRANSFER_CTX_MAGIC: u32 = u32::from_le_bytes(*b"NKDC");
 /// Size of a Windows DMA v3 transfer context (`DMA_TRANSFER_CONTEXT_SIZE_V1`).
 const TRANSFER_CTX_BYTES: usize = 128;
-/// Sentinel stored in `Own.channel` while an `AllocateAdapterChannel{,Ex}`
-/// execution routine is running so a concurrent caller cannot race in.
-const CHANNEL_BUSY: *mut Registers = core::ptr::without_provenance_mut(1);
 const PAGE: u64 = PAGE_SIZE as u64;
+
+/// Queued `AllocateAdapterChannel` waiter when the adapter channel is busy.
+struct ChannelWaiter {
+    device: usize,
+    irp: usize,
+    map_registers: u32,
+    routine: DRIVER_CONTROL,
+    context: usize,
+}
+
+/// Synchronized per-adapter channel occupancy and waiter queue (eliminates the
+/// `CHANNEL_BUSY` sentinel ABA race and queues concurrent callers per WDM).
+struct ChannelState {
+    busy: bool,
+    kept: *mut Registers,
+    waiters: VecDeque<ChannelWaiter>,
+}
+
+// SAFETY: `kept` is owned by the adapter under `Own::channel`.
+unsafe impl Send for ChannelState {}
 
 /// NK's state of an adapter.
 struct Own {
     magic: u32,
     limits: Limits,
-    /// The map registers of an adapter channel whose execution routine
-    /// said to keep it, until `FreeAdapterChannel`.
-    channel: AtomicPtr<Registers>,
+    /// Synchronized adapter channel state and pending waiter queue.
+    channel: SpinLock<ChannelState>,
+    /// Non-cached common buffer aliases (`(mapped_va, pool_va, pages)`) owned
+    /// by this adapter on architectures where `CacheEnabled == FALSE` requires
+    /// a non-cached alias (HAL-2).
+    uncached_common: SpinLock<alloc::vec::Vec<(usize, usize, usize)>>,
+}
+
+/// Architecture cache maintenance for DMA transfers (delegated to `kernel/arch`).
+#[inline]
+fn dma_cache_sync(pa: u64, len: u32, write_to_device: bool) {
+    if len == 0 {
+        return;
+    }
+    crate::arch::dma_cache_sync_va(mm::phys_to_virt(pa), len as usize, write_to_device);
 }
 
 /// An adapter: NK's state, then what the driver sees.
@@ -126,7 +155,15 @@ pub fn get_adapter(description: &Description) -> Option<(*mut DMA_ADAPTER, u32)>
             own: Own {
                 magic: ADAPTER_MAGIC,
                 limits,
-                channel: AtomicPtr::new(core::ptr::null_mut()),
+                channel: SpinLock::new(
+                    Rank::TableLeaf,
+                    ChannelState {
+                        busy: false,
+                        kept: core::ptr::null_mut(),
+                        waiters: VecDeque::new(),
+                    },
+                ),
+                uncached_common: SpinLock::new(Rank::TableLeaf, alloc::vec::Vec::new()),
             },
             adapter: DMA_ADAPTER {
                 Version: description.version as u16,
@@ -191,6 +228,7 @@ unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
         FreeAdapterChannel(adapter);
         let block = adapter.byte_sub(core::mem::offset_of!(Block, adapter));
         (*block.cast::<Own>()).magic = 0;
+        core::ptr::drop_in_place(block.cast::<Block>());
         if pool::free(block.cast()).is_err() {
             crate::kd::bugcheck(format_args!(
                 "PutDmaAdapter: {adapter:p} is not a DMA adapter"
@@ -200,7 +238,8 @@ unsafe extern "C" fn PutDmaAdapter(adapter: *mut DMA_ADAPTER) {
 }
 
 /// Contiguous memory the adapter's device reaches, between `lowest` and
-/// `highest` besides; its bus address goes to `logical_address`.
+/// `highest` besides; its bus address goes to `logical_address`. On ARM64,
+/// honors `cache_enabled == false` by returning a non-cached mapping alias.
 ///
 /// # Safety
 /// As [`own`]; `logical_address` is valid for a write.
@@ -210,19 +249,56 @@ unsafe fn common_buffer(
     highest: u64,
     length: u32,
     logical_address: *mut i64,
+    cache_enabled: bool,
 ) -> *mut c_void {
     // SAFETY: per the contract.
-    let limits = unsafe { own(adapter) }.limits;
+    let adapter_own = unsafe { own(adapter) };
+    let limits = adapter_own.limits;
     let buffer = contig::alloc(length as usize, lowest, highest.min(limits.highest()), 0);
-    if !buffer.is_null() {
-        // SAFETY: per the contract.
-        unsafe { logical_address.write(mm::direct_to_phys(buffer) as i64) };
+    if buffer.is_null() {
+        return core::ptr::null_mut();
     }
+    let pa = mm::direct_to_phys(buffer);
+    if crate::arch::DMA_NEEDS_UNCACHED_COMMON && !cache_enabled {
+        let pages = (length as usize).div_ceil(PAGE_SIZE).max(1);
+        dma_cache_sync(pa, (pages * PAGE_SIZE) as u32, false);
+        let prot = nk_mm::pt::Prot {
+            write: true,
+            exec: false,
+            user: false,
+            // On aarch64, `Cache::WriteCombine` maps to MAIR Normal Non-Cacheable (0x44).
+            cache: nk_mm::pt::Cache::WriteCombine,
+        };
+        if let Some(va) = mm::map::alloc_va(pages) {
+            if mm::map::map(va, pa, pages, prot).is_ok() {
+                let recorded = {
+                    let mut list = adapter_own.uncached_common.lock();
+                    let ok = list.try_reserve(1).is_ok();
+                    if ok {
+                        list.push((va as usize, buffer.addr(), pages));
+                    }
+                    ok
+                };
+                if recorded {
+                    // SAFETY: per the contract.
+                    unsafe { logical_address.write(pa as i64) };
+                    return core::ptr::with_exposed_provenance_mut(va as usize);
+                }
+                // SAFETY: mapping was never exposed to any caller.
+                unsafe { mm::map::unmap(va, pages) };
+            }
+            // SAFETY: unmapped private reservation.
+            unsafe { mm::map::free_va(va, pages) };
+        }
+        contig::free(buffer);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe { logical_address.write(pa as i64) };
     buffer.cast()
 }
 
 /// `AllocateCommonBuffer`: memory both the driver and the device use.
-/// Always cached, as all of NK's memory is.
 ///
 /// # Safety
 /// Called by a driver through its adapter's table, with this
@@ -231,10 +307,19 @@ unsafe extern "C" fn AllocateCommonBuffer(
     adapter: *mut DMA_ADAPTER,
     length: u32,
     logical_address: *mut i64,
-    _cache_enabled: u8,
+    cache_enabled: u8,
 ) -> *mut c_void {
     // SAFETY: as the driver's call.
-    unsafe { common_buffer(adapter, 0, u64::MAX, length, logical_address) }
+    unsafe {
+        common_buffer(
+            adapter,
+            0,
+            u64::MAX,
+            length,
+            logical_address,
+            cache_enabled != 0,
+        )
+    }
 }
 
 /// `AllocateCommonBufferEx`: the same, below `maximum_address` too.
@@ -247,18 +332,24 @@ unsafe extern "C" fn AllocateCommonBufferEx(
     maximum_address: *const i64,
     length: u32,
     logical_address: *mut i64,
-    _cache_enabled: u8,
+    cache_enabled: u8,
     _preferred_node: u32,
 ) -> *mut c_void {
     // SAFETY: as the driver's call; the bound is optional.
     unsafe {
         let highest = maximum_address.as_ref().map_or(u64::MAX, |m| *m as u64);
-        common_buffer(adapter, 0, highest, length, logical_address)
+        common_buffer(
+            adapter,
+            0,
+            highest,
+            length,
+            logical_address,
+            cache_enabled != 0,
+        )
     }
 }
 
 /// `AllocateCommonBufferWithBounds`: the same, between two addresses.
-/// No flag changes what NK does: memory is zeroed, and nothing waits.
 ///
 /// # Safety
 /// Called by a driver through its adapter's table, with this
@@ -270,15 +361,24 @@ unsafe extern "C" fn AllocateCommonBufferWithBounds(
     maximum_address: *const i64,
     length: u32,
     _flags: u32,
-    _cache_type: *const u32,
+    cache_type: *const u32,
     _preferred_node: u32,
     logical_address: *mut i64,
 ) -> *mut c_void {
-    // SAFETY: as the driver's call; the bounds are optional.
+    // SAFETY: as the driver's call; the bounds and cache_type are optional.
     unsafe {
         let lowest = minimum_address.as_ref().map_or(0, |m| *m as u64);
         let highest = maximum_address.as_ref().map_or(u64::MAX, |m| *m as u64);
-        common_buffer(adapter, lowest, highest, length, logical_address)
+        // `MmNonCached == 0` disables caching; `None` or `MmCached == 1` caches.
+        let cache_enabled = cache_type.as_ref().is_none_or(|&ct| ct != 0);
+        common_buffer(
+            adapter,
+            lowest,
+            highest,
+            length,
+            logical_address,
+            cache_enabled,
+        )
     }
 }
 
@@ -288,12 +388,31 @@ unsafe extern "C" fn AllocateCommonBufferWithBounds(
 /// Called by a driver through its adapter's table, with this
 /// operation's arguments.
 unsafe extern "C" fn FreeCommonBuffer(
-    _adapter: *mut DMA_ADAPTER,
+    adapter: *mut DMA_ADAPTER,
     _length: u32,
     _logical_address: i64,
     virtual_address: *mut c_void,
     _cache_enabled: u8,
 ) {
+    if crate::arch::DMA_NEEDS_UNCACHED_COMMON && !adapter.is_null() {
+        let addr = virtual_address.addr();
+        let uncached = {
+            // SAFETY: per the contract, `adapter` is a live `DMA_ADAPTER`.
+            let mut list = unsafe { own(adapter) }.uncached_common.lock();
+            list.iter()
+                .position(|&(va, _, _)| va == addr)
+                .map(|pos| list.swap_remove(pos))
+        };
+        if let Some((va, pool_va, pages)) = uncached {
+            // SAFETY: caller is freeing its exclusively owned uncached alias.
+            unsafe {
+                mm::map::unmap(va as u64, pages);
+                mm::map::free_va(va as u64, pages);
+            }
+            contig::free(core::ptr::with_exposed_provenance_mut(pool_va));
+            return;
+        }
+    }
     contig::free(virtual_address.cast());
 }
 
@@ -307,17 +426,28 @@ unsafe extern "C" fn GetDmaAlignment(_adapter: *mut DMA_ADAPTER) -> u32 {
 }
 
 /// `FlushDmaBuffer`: make memory and what the device sees of it agree.
-/// They always do here: no IOMMU, and devices that see the processor's
-/// writes.
 ///
 /// # Safety
 /// Called by a driver through its adapter's table, with this
 /// operation's arguments.
 unsafe extern "C" fn FlushDmaBuffer(
     _adapter: *mut DMA_ADAPTER,
-    _mdl: *mut MDL,
-    _read_operation: u8,
+    mdl: *mut MDL,
+    read_operation: u8,
 ) -> NTSTATUS {
+    if !mdl.is_null() {
+        // SAFETY: `mdl` is a live MDL per driver contract.
+        unsafe {
+            let start = ((*mdl).StartVa as usize).wrapping_add((*mdl).ByteOffset as usize);
+            let total = (*mdl).ByteCount;
+            walk(mdl, start as *mut c_void, total, |pa, len| {
+                // `read_operation != 0` means device-to-memory read -> invalidate;
+                // `read_operation == 0` means memory-to-device write -> clean.
+                dma_cache_sync(pa, len, read_operation == 0);
+                true
+            });
+        }
+    }
     STATUS_SUCCESS
 }
 
@@ -1032,10 +1162,21 @@ unsafe extern "C" fn BuildMdlFromScatterGatherList(
 
 // ---- map registers ---------------------------------------------------------
 
+/// One map register slot: its pre-allocated bounce frame physical address and
+/// the page-aligned original physical address currently bounced in it (for
+/// transfer-relative `MapTransfer`/`FlushAdapterBuffers` on offset or chained
+/// MDLs, HAL-2).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RegSlot {
+    bounce: u64,
+    mapped_pa: u64,
+}
+
 /// The map registers of one adapter-channel allocation: a bounce frame
 /// for each page of a transfer, where the device cannot reach all of
-/// memory, else none. The frames' addresses follow the header.
-#[repr(C)]
+/// memory, else none. The [`RegSlot`] array follows the header (8-byte aligned).
+#[repr(C, align(8))]
 struct Registers {
     magic: u32,
     count: u32,
@@ -1051,7 +1192,7 @@ unsafe fn registers(adapter: *mut DMA_ADAPTER, count: u32) -> *mut Registers {
     // SAFETY: per the contract.
     let limits = unsafe { own(adapter) }.limits;
     let bounce = may_bounce(&limits);
-    let bytes = size_of::<Registers>() + count as usize * size_of::<u64>();
+    let bytes = size_of::<Registers>() + count as usize * size_of::<RegSlot>();
     let block = pool::alloc_zeroed(bytes, TAG_REGISTERS).cast::<Registers>();
     if block.is_null() {
         return block;
@@ -1064,11 +1205,14 @@ unsafe fn registers(adapter: *mut DMA_ADAPTER, count: u32) -> *mut Registers {
             bounce,
         });
         if bounce {
-            let frames = block.add(1).cast::<u64>();
+            let slots = block.add(1).cast::<RegSlot>();
             let within = reach(&limits);
             for i in 0..count as usize {
                 match mm::alloc_frames_within(1, &within) {
-                    Some(frame) => frames.add(i).write(frame),
+                    Some(frame) => slots.add(i).write(RegSlot {
+                        bounce: frame,
+                        mapped_pa: 0,
+                    }),
                     None => {
                         (*block).count = i as u32;
                         free_registers(block);
@@ -1092,9 +1236,9 @@ unsafe fn free_registers(block: *mut Registers) {
             crate::kd::bugcheck(format_args!("{block:p} is not a map register base"));
         }
         if (*block).bounce {
-            let frames = block.add(1).cast::<u64>();
+            let slots = block.add(1).cast::<RegSlot>();
             for i in 0..(*block).count as usize {
-                mm::free_frames(frames.add(i).read(), 1);
+                mm::free_frames((*slots.add(i)).bounce, 1);
             }
         }
         (*block).magic = 0;
@@ -1104,7 +1248,8 @@ unsafe fn free_registers(block: *mut Registers) {
     }
 }
 
-/// The bounce frame for page `page` of a transfer's MDL.
+/// The bounce frame at explicit index `page` (used by DMA v3 `MapTransferEx` /
+/// `FlushAdapterBuffersEx` which already index transfers 0..pages).
 ///
 /// # Safety
 /// `base` came from [`registers`].
@@ -1118,23 +1263,134 @@ unsafe fn register(base: *mut c_void, page: usize) -> u64 {
                 "a transfer needs map register {page}, which {base:p} does not have"
             ));
         }
-        block.add(1).cast::<u64>().add(page).read()
+        (*block.add(1).cast::<RegSlot>().add(page)).bounce
     }
 }
 
-/// Which page of its MDL an address in the MDL's buffer is in.
+/// Assign (or reuse) a bounce frame in `base` for original page `pa_page`
+/// (`MapTransfer` on offset or chained MDLs, HAL-2).
 ///
 /// # Safety
-/// `mdl` is a live MDL.
-unsafe fn page_of(mdl: *mut MDL, va: usize) -> usize {
+/// `base` came from [`registers`].
+unsafe fn register_for_pa(base: *mut c_void, pa_page: u64) -> u64 {
+    let block = base.cast::<Registers>();
     // SAFETY: per the contract.
-    (va >> 12).wrapping_sub(unsafe { (*mdl).StartVa } as usize >> 12)
+    unsafe {
+        if (*block).magic != REGISTERS_MAGIC || !(*block).bounce {
+            crate::kd::bugcheck(format_args!(
+                "MapTransfer: {base:p} has no bounce map registers"
+            ));
+        }
+        let count = (*block).count as usize;
+        let slots = block.add(1).cast::<RegSlot>();
+        let mut free_idx: Option<usize> = None;
+        for i in 0..count {
+            let slot = &*slots.add(i);
+            if slot.mapped_pa == pa_page {
+                return slot.bounce;
+            }
+            if slot.mapped_pa == 0 && free_idx.is_none() {
+                free_idx = Some(i);
+            }
+        }
+        let Some(i) = free_idx else {
+            crate::kd::bugcheck(format_args!(
+                "MapTransfer: exhausted {count} map registers in {base:p}"
+            ));
+        };
+        (*slots.add(i)).mapped_pa = pa_page;
+        (*slots.add(i)).bounce
+    }
 }
 
-/// `AllocateAdapterChannel`: atomically claim the adapter channel, allocate
-/// map registers, and invoke `routine` at `DISPATCH_LEVEL`. Uses a
-/// `CHANNEL_BUSY` CAS sentinel so concurrent callers cannot both pass the
-/// occupancy check or overwrite each other's kept channel.
+/// Look up and release the bounce frame assigned to `pa_page` in `base`
+/// (`FlushAdapterBuffers`, HAL-2).
+///
+/// # Safety
+/// `base` came from [`registers`].
+unsafe fn take_register_for_pa(base: *mut c_void, pa_page: u64) -> Option<u64> {
+    let block = base.cast::<Registers>();
+    // SAFETY: per the contract.
+    unsafe {
+        if (*block).magic != REGISTERS_MAGIC || !(*block).bounce {
+            return None;
+        }
+        let count = (*block).count as usize;
+        let slots = block.add(1).cast::<RegSlot>();
+        for i in 0..count {
+            let slot = &mut *slots.add(i);
+            if slot.mapped_pa == pa_page {
+                let bounce = slot.bounce;
+                slot.mapped_pa = 0;
+                return Some(bounce);
+            }
+        }
+        None
+    }
+}
+
+/// Run an adapter channel execution callback and then settle channel ownership
+/// (including draining any waiters queued while the channel was busy).
+///
+/// # Safety
+/// `adapter` is live and `own(adapter).channel` has `busy == true` owned by us.
+unsafe fn run_channel_waiter(adapter: *mut DMA_ADAPTER, mut current: ChannelWaiter) {
+    // SAFETY: per the contract.
+    unsafe {
+        let own = own(adapter);
+        loop {
+            let base = registers(adapter, current.map_registers);
+            let release_channel = if base.is_null() {
+                true
+            } else {
+                let action = execute(
+                    current.routine as usize,
+                    [current.device, current.irp, base as usize, current.context],
+                ) as u32;
+                match action {
+                    KEEP_OBJECT => {
+                        let mut st = own.channel.lock();
+                        if st.busy && st.kept.is_null() {
+                            st.kept = base;
+                            false
+                        } else {
+                            // Callback already released the channel via `FreeAdapterChannel`.
+                            drop(st);
+                            free_registers(base);
+                            false
+                        }
+                    }
+                    DEALLOCATE_OBJECT_KEEP_REGISTERS => true,
+                    _ => {
+                        free_registers(base);
+                        true
+                    }
+                }
+            };
+            if !release_channel {
+                return;
+            }
+            let next = {
+                let mut st = own.channel.lock();
+                if let Some(w) = st.waiters.pop_front() {
+                    Some(w)
+                } else {
+                    st.busy = false;
+                    st.kept = core::ptr::null_mut();
+                    None
+                }
+            };
+            match next {
+                Some(w) => current = w,
+                None => return,
+            }
+        }
+    }
+}
+
+/// `AllocateAdapterChannel`: claim the adapter channel under `Own::channel`,
+/// queuing concurrent callers when busy, allocate map registers, and invoke
+/// `routine` at `DISPATCH_LEVEL` (HAL-2).
 ///
 /// # Safety
 /// Called by a driver through its adapter's table, with this
@@ -1155,68 +1411,35 @@ unsafe extern "C" fn AllocateAdapterChannel(
         if number_of_map_registers > own.limits.map_registers {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        if own
-            .channel
-            .compare_exchange(
-                core::ptr::null_mut(),
-                CHANNEL_BUSY,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        let base = registers(adapter, number_of_map_registers);
-        if base.is_null() {
-            own.channel.store(core::ptr::null_mut(), Ordering::Release);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        let action = execute(
-            routine as usize,
-            [
-                device as usize,
-                current_irp(device),
-                base as usize,
-                context as usize,
-            ],
-        ) as u32;
-        match action {
-            KEEP_OBJECT => {
-                // Only install `base` if the callback did not already release
-                // the channel via `FreeAdapterChannel`/`FreeAdapterObject`.
-                if own
-                    .channel
-                    .compare_exchange(CHANNEL_BUSY, base, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    free_registers(base);
+        let waiter = ChannelWaiter {
+            device: device.addr(),
+            irp: current_irp(device),
+            map_registers: number_of_map_registers,
+            routine,
+            context: context.addr(),
+        };
+        let run_now = {
+            let mut st = own.channel.lock();
+            if !st.busy {
+                st.busy = true;
+                true
+            } else {
+                if st.waiters.try_reserve(1).is_err() {
+                    return STATUS_INSUFFICIENT_RESOURCES;
                 }
+                st.waiters.push_back(waiter);
+                return STATUS_SUCCESS;
             }
-            DEALLOCATE_OBJECT_KEEP_REGISTERS => {
-                let _ = own.channel.compare_exchange(
-                    CHANNEL_BUSY,
-                    core::ptr::null_mut(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-            }
-            _ => {
-                let _ = own.channel.compare_exchange(
-                    CHANNEL_BUSY,
-                    core::ptr::null_mut(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                free_registers(base);
-            }
+        };
+        if run_now {
+            run_channel_waiter(adapter, waiter);
         }
     }
     STATUS_SUCCESS
 }
 
 /// `FreeAdapterChannel`: free the map registers of an allocation whose
-/// execution routine kept the adapter.
+/// execution routine kept the adapter, and start the next queued waiter if any.
 ///
 /// # Safety
 /// Called by a driver through its adapter's table, with this
@@ -1224,11 +1447,20 @@ unsafe extern "C" fn AllocateAdapterChannel(
 unsafe extern "C" fn FreeAdapterChannel(adapter: *mut DMA_ADAPTER) {
     // SAFETY: as the driver's call.
     unsafe {
-        let kept = own(adapter)
-            .channel
-            .swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !kept.is_null() && kept != CHANNEL_BUSY {
+        let (kept, next) = {
+            let mut st = own(adapter).channel.lock();
+            let kept = core::mem::replace(&mut st.kept, core::ptr::null_mut());
+            let next = st.waiters.pop_front();
+            if next.is_none() {
+                st.busy = false;
+            }
+            (kept, next)
+        };
+        if !kept.is_null() {
             free_registers(kept);
+        }
+        if let Some(waiter) = next {
+            run_channel_waiter(adapter, waiter);
         }
     }
 }
@@ -1287,12 +1519,16 @@ unsafe extern "C" fn MapTransfer(
             return 0;
         };
         if reachable {
+            if write_to_device != 0 {
+                dma_cache_sync(pa, run, true);
+            }
             length.write(run);
             return pa as i64;
         }
-        let bounce = register(base, page_of(mdl, current_va as usize)) + pa % PAGE;
+        let bounce = register_for_pa(base, pa & !(PAGE - 1)) + pa % PAGE;
         if write_to_device != 0 {
             copy(pa, bounce, len, true);
+            dma_cache_sync(bounce, len, true);
         }
         length.write(len);
         bounce as i64
@@ -1316,17 +1552,20 @@ unsafe extern "C" fn FlushAdapterBuffers(
     // SAFETY: as the driver's call.
     unsafe {
         let highest = own(adapter).limits.highest();
-        if write_to_device == 0 {
-            let mut va = current_va as usize;
-            walk(mdl, current_va, length, |pa, len| {
-                if !dma::reachable(pa, len, highest) {
-                    let bounce = register(base, page_of(mdl, va)) + pa % PAGE;
+        walk(mdl, current_va, length, |pa, len| {
+            if !dma::reachable(pa, len, highest) {
+                if let Some(bounce_page) = take_register_for_pa(base, pa & !(PAGE - 1))
+                    && write_to_device == 0
+                {
+                    let bounce = bounce_page + pa % PAGE;
+                    dma_cache_sync(bounce, len, false);
                     copy(pa, bounce, len, false);
                 }
-                va += len as usize;
-                true
-            });
-        }
+            } else if write_to_device == 0 {
+                dma_cache_sync(pa, len, false);
+            }
+            true
+        });
     }
     1
 }
@@ -1440,40 +1679,56 @@ unsafe extern "C" fn AllocateAdapterChannelEx(
         if number_of_map_registers > own.limits.map_registers {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        if own
-            .channel
-            .compare_exchange(
-                core::ptr::null_mut(),
-                CHANNEL_BUSY,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
         {
-            return STATUS_INSUFFICIENT_RESOURCES;
+            let mut st = own.channel.lock();
+            if st.busy {
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            st.busy = true;
         }
         let base = registers(adapter, number_of_map_registers);
         if base.is_null() {
-            own.channel.store(core::ptr::null_mut(), Ordering::Release);
+            let mut st = own.channel.lock();
+            st.busy = false;
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        own.channel.store(base, Ordering::Release);
+        {
+            let mut st = own.channel.lock();
+            st.kept = base;
+        }
         map_register_base.write(base.cast());
     }
     STATUS_SUCCESS
 }
 
-/// `CancelAdapterChannel`: NK executes adapter-channel allocations synchronously,
-/// so no queued request is ever pending to cancel.
+/// `CancelAdapterChannel`: remove a queued `AllocateAdapterChannel` waiter if
+/// it has not yet started executing.
 ///
 /// # Safety
 /// Called by a driver through its adapter's table.
 unsafe extern "C" fn CancelAdapterChannel(
-    _adapter: *mut DMA_ADAPTER,
-    _device: *mut DEVICE_OBJECT,
-    _dma_transfer_context: *mut c_void,
+    adapter: *mut DMA_ADAPTER,
+    device: *mut DEVICE_OBJECT,
+    dma_transfer_context: *mut c_void,
 ) -> u8 {
-    0
+    // SAFETY: as the driver's call.
+    let mut st = unsafe { own(adapter) }.channel.lock();
+    let dev = device.addr();
+    let ctx = dma_transfer_context.addr();
+    let pos = if ctx != 0 {
+        st.waiters
+            .iter()
+            .position(|w| w.device == dev && w.context == ctx)
+            .or_else(|| st.waiters.iter().position(|w| w.device == dev))
+    } else {
+        st.waiters.iter().position(|w| w.device == dev)
+    };
+    if let Some(pos) = pos {
+        st.waiters.remove(pos);
+        1
+    } else {
+        0
+    }
 }
 
 /// `MapTransferEx`: DMA v3 scatter/gather transfer mapping into caller's `sgl`.
@@ -1530,6 +1785,9 @@ unsafe extern "C" fn MapTransferEx(
             let idx = page_idx;
             page_idx += 1;
             if dma::reachable(pa, len, highest) {
+                if write_to_device != 0 {
+                    dma_cache_sync(pa, len, true);
+                }
                 runs.add(pa, len, false).map(&mut emit);
                 return true;
             }
@@ -1540,6 +1798,7 @@ unsafe extern "C" fn MapTransferEx(
             let bounce = register(map_register_base, idx) + pa % PAGE;
             if write_to_device != 0 {
                 copy(pa, bounce, len, true);
+                dma_cache_sync(bounce, len, true);
             }
             runs.add(bounce, len, true).map(&mut emit);
             true
@@ -1704,14 +1963,19 @@ unsafe extern "C" fn FlushAdapterBuffersEx(
     // SAFETY: as the driver's call.
     unsafe {
         let highest = own(adapter).limits.highest();
-        if write_to_device == 0 && !base.is_null() {
+        if write_to_device == 0 {
             let mut page_idx = 0usize;
             walk_offset(mdl, offset, length, |pa, len| {
                 let idx = page_idx;
                 page_idx += 1;
                 if !dma::reachable(pa, len, highest) {
-                    let bounce = register(base, idx) + pa % PAGE;
-                    copy(pa, bounce, len, false);
+                    if !base.is_null() {
+                        let bounce = register(base, idx) + pa % PAGE;
+                        dma_cache_sync(bounce, len, false);
+                        copy(pa, bounce, len, false);
+                    }
+                } else {
+                    dma_cache_sync(pa, len, false);
                 }
                 true
             });
@@ -1730,9 +1994,18 @@ unsafe extern "C" fn FreeAdapterObject(adapter: *mut DMA_ADAPTER, allocation_act
         match allocation_action {
             DEALLOCATE_OBJECT => FreeAdapterChannel(adapter),
             DEALLOCATE_OBJECT_KEEP_REGISTERS => {
-                let _ = own(adapter)
-                    .channel
-                    .swap(core::ptr::null_mut(), Ordering::AcqRel);
+                let next = {
+                    let mut st = own(adapter).channel.lock();
+                    st.kept = core::ptr::null_mut();
+                    let next = st.waiters.pop_front();
+                    if next.is_none() {
+                        st.busy = false;
+                    }
+                    next
+                };
+                if let Some(waiter) = next {
+                    run_channel_waiter(adapter, waiter);
+                }
             }
             _ => {}
         }

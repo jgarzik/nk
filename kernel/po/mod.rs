@@ -82,7 +82,7 @@ struct Power {
 }
 
 static POWER: SpinLock<Power> = SpinLock::new(
-    Rank::Power,
+    Rank::TableLeaf,
     Power {
         requests: Vec::new(),
         settings: Registrations::new(),

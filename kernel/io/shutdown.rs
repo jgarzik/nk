@@ -32,7 +32,7 @@ unsafe impl Send for Device {}
 
 /// The queues: (before the file systems, last chance), oldest first.
 static QUEUES: SpinLock<(Vec<Device>, Vec<Device>)> =
-    SpinLock::new(Rank::Shutdown, (Vec::new(), Vec::new()));
+    SpinLock::new(Rank::TableLeaf, (Vec::new(), Vec::new()));
 
 /// Queue `device`; its driver is sent a shutdown request.
 ///

@@ -2238,6 +2238,9 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         })
         .map_err(|_| "file::open failed")?;
 
+        let (fref, _) =
+            file::reference_file_for_io(fh, USER_MODE, file::control_needs(METHOD_BUFFERED_IOCTL))
+                .map_err(|_| "reference_file_for_io failed")?;
         let before_fast = pool::usage().blocks;
         let mut kbuf = [0u8; 16];
         let k_out = Buffer {
@@ -2248,7 +2251,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         // SAFETY: probing user-mode rejection of a kernel buffer address.
         let user_res = unsafe {
             file::try_fast_device_control(
-                fh,
+                &fref,
                 METHOD_BUFFERED_IOCTL,
                 Buffer::NONE,
                 k_out,
@@ -2265,7 +2268,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
         // SAFETY: kernel-mode call with valid local buffer.
         let kern_res = unsafe {
             file::try_fast_device_control(
-                fh,
+                &fref,
                 METHOD_BUFFERED_IOCTL,
                 Buffer::NONE,
                 k_out,
@@ -2276,6 +2279,7 @@ fn io_fast_ioctl_user_probe() -> Result<(), &'static str> {
                 KERNEL_MODE,
             )
         };
+        drop(fref);
         let called_on_kern = FAST_IOCTL_CALLED.load(Ordering::Acquire);
         let fast_leaked = pool::usage().blocks != before_fast;
         let _ = handle::close_for(fh, nk_ob::handles::Mode::User);

@@ -893,7 +893,8 @@ pub fn discard_init(image: &Image) {
                         user: false,
                         cache: nk_mm::pt::Cache::Cached,
                     };
-                    let _ = map::remap(va, 1, |_| pa, Some(prot));
+                    // SAFETY: `va` is a page of this loaded image being protected before use.
+                    let _ = unsafe { map::remap(va, 1, |_| pa, Some(prot)) };
                 }
                 None => {
                     // SAFETY: `DriverEntry` has completed; pure-`INIT` pages
@@ -1128,7 +1129,10 @@ struct SessionImage {
 
 /// Session-space images loaded into `SESSION_IMAGE_BASE..SESSION_IMAGE_END`.
 static SESSION_IMAGES: crate::ex::pushlock::PushLock<Vec<SessionImage>> =
-    crate::ex::pushlock::PushLock::new(Vec::new());
+    crate::ex::pushlock::PushLock::ranked(
+        crate::ex::pushlock::PassiveRank::SessionImages,
+        Vec::new(),
+    );
 
 /// Whether `name` is already registered as a session-space driver image.
 pub fn is_session_image(name: &str) -> bool {
@@ -1204,12 +1208,10 @@ pub fn on_session_exit(sess_id: u32, pdpt: u64) {
 /// Returns `(image, already_mapped_in_this_session)`. When called outside any
 /// session (e.g. `System` process), falls back to global [`load`].
 pub fn load_session(name: &str, file: &[u8]) -> Result<(Image, bool), LoadError> {
-    let sess = crate::ps::session::current_session();
-    if sess.is_null() {
+    let Some(sess) = crate::ps::session::current_session_ref() else {
         return load(name, file).map(|img| (img, false));
-    }
-    // SAFETY: `sess` is a permanent `Session` record.
-    let (sess_id, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
+    };
+    let (sess_id, pdpt) = (sess.session_id, sess.pdpt);
     serialised(|| load_session_inner(name, file, sess_id, pdpt))
         .inspect_err(|error| refused(name, error))
 }
@@ -1614,6 +1616,11 @@ fn drop_importer(base: u64) {
     let Some(routine) = routine else {
         return;
     };
+    // Claim unload BEFORE invoking `DllUnload` so no concurrent importer can
+    // bind to `base` while `DllUnload` is tearing down library state.
+    if !MODULES.lock().begin_unload(base) {
+        return;
+    }
     // SAFETY: the export called `DllUnload` of a loaded library, which
     // has the signature every library's `DllUnload` has. As for
     // `DllInitialize`, the load mutex is held and the call is a base.
@@ -1625,6 +1632,7 @@ fn drop_importer(base: u64) {
         ) as u32 as NTSTATUS
     };
     if !nt_success(status) {
+        MODULES.lock().cancel_unload(base);
         kprintln!("ldr: a library's DllUnload failed, status {status:#010x}: it stays loaded");
         return;
     }

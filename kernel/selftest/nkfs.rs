@@ -211,6 +211,17 @@ impl ExtraFile {
         unsafe { core::slice::from_raw_parts((*self.fcb).data, (*self.fcb).len) }
     }
 
+    /// Fill the backing buffer with the deterministic `pattern(i)` bytes.
+    pub fn fill_pattern(&self) {
+        // SAFETY: `data` is live for `len` bytes and caller owns `ExtraFile`.
+        unsafe {
+            let slice = core::slice::from_raw_parts_mut((*self.fcb).data, (*self.fcb).len);
+            for (i, b) in slice.iter_mut().enumerate() {
+                *b = pattern(i);
+            }
+        }
+    }
+
     /// Configure paging write failure injection on this file.
     /// `count == u32::MAX` fails persistently; `count == 0` disables.
     pub fn set_write_fail(&self, count: u32, status: NTSTATUS, from_offset: u64) {

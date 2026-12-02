@@ -14,9 +14,9 @@ use crate::ke::thread;
 use crate::mm::user::{self, USER_PROBE_ADDRESS};
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::mem::{MaybeUninit, align_of, size_of};
+use core::mem::{MaybeUninit, align_of, offset_of, size_of};
 use nk_mm::probe::{self, ProbeError};
-use nk_ntabi::io::{KERNEL_MODE, UNICODE_STRING};
+use nk_ntabi::io::{IO_STATUS_BLOCK, KERNEL_MODE, UNICODE_STRING};
 use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJ_VALID_ATTRIBUTES, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE;
 use nk_ntabi::status::*;
@@ -177,6 +177,52 @@ pub unsafe fn write_zeroed<T: Copy>(
     let bytes = unsafe { core::slice::from_raw_parts(slot.as_ptr().cast::<u8>(), size_of::<T>()) };
     // SAFETY: `copy_to_caller` probes and fault-copies for `UserMode`.
     unsafe { copy_to_caller(ptr.cast::<u8>(), bytes, mode) }
+}
+
+/// Write an [`IO_STATUS_BLOCK`] to `ptr` with its 4-byte inter-field padding
+/// deterministically zeroed so kernel stack contents are never read or leaked.
+///
+/// # Safety
+/// For `KernelMode`, `ptr` must be valid for writing `size_of::<IO_STATUS_BLOCK>()` bytes.
+pub unsafe fn write_iosb(
+    ptr: *mut IO_STATUS_BLOCK,
+    iosb: IO_STATUS_BLOCK,
+    mode: i8,
+) -> Result<(), NTSTATUS> {
+    const _: () = {
+        assert!(size_of::<IO_STATUS_BLOCK>() == 16);
+        assert!(offset_of!(IO_STATUS_BLOCK, Status) == 0);
+        assert!(offset_of!(IO_STATUS_BLOCK, Information) == 8);
+    };
+    let mut buf = [0u8; 16];
+    buf[0..4].copy_from_slice(&iosb.Status.to_le_bytes());
+    buf[8..16].copy_from_slice(&iosb.Information.to_le_bytes());
+    // SAFETY: `copy_to_caller` probes and fault-copies for `UserMode`.
+    unsafe { copy_to_caller(ptr.cast::<u8>(), &buf, mode) }
+}
+
+/// Write a [`UNICODE_STRING`] to `ptr` with its 4-byte inter-field padding
+/// deterministically zeroed so kernel stack contents are never read or leaked.
+///
+/// # Safety
+/// For `KernelMode`, `ptr` must be valid for writing `size_of::<UNICODE_STRING>()` bytes.
+pub unsafe fn write_unicode_string(
+    ptr: *mut UNICODE_STRING,
+    us: UNICODE_STRING,
+    mode: i8,
+) -> Result<(), NTSTATUS> {
+    const _: () = {
+        assert!(size_of::<UNICODE_STRING>() == 16);
+        assert!(offset_of!(UNICODE_STRING, Length) == 0);
+        assert!(offset_of!(UNICODE_STRING, MaximumLength) == 2);
+        assert!(offset_of!(UNICODE_STRING, Buffer) == 8);
+    };
+    let mut buf = [0u8; 16];
+    buf[0..2].copy_from_slice(&us.Length.to_le_bytes());
+    buf[2..4].copy_from_slice(&us.MaximumLength.to_le_bytes());
+    buf[8..16].copy_from_slice(&us.Buffer.addr().to_le_bytes());
+    // SAFETY: `copy_to_caller` probes and fault-copies for `UserMode`.
+    unsafe { copy_to_caller(ptr.cast::<u8>(), &buf, mode) }
 }
 
 /// Copy `dst.len()` bytes from caller memory `src` into kernel slice `dst`.
@@ -407,7 +453,10 @@ pub fn self_test() -> Result<(), &'static str> {
         let us_ptr = unsafe { base.add(0x120).cast::<UNICODE_STRING>() };
         // SAFETY: mapped user page.
         unsafe {
-            write(
+            // Poison the user slot first so we verify `write_unicode_string` zeroes padding.
+            copy_to_caller(us_ptr.cast::<u8>(), &[0xAAu8; 16], USER_MODE)
+                .map_err(|_| "poison UNICODE_STRING failed")?;
+            write_unicode_string(
                 us_ptr,
                 UNICODE_STRING {
                     Length: 4,
@@ -417,7 +466,38 @@ pub fn self_test() -> Result<(), &'static str> {
                 USER_MODE,
             )
         }
-        .map_err(|_| "write UNICODE_STRING failed")?;
+        .map_err(|_| "write_unicode_string failed")?;
+        let mut us_raw = [0u8; 16];
+        // SAFETY: mapped user page.
+        unsafe { copy_from_caller(&mut us_raw, us_ptr.cast::<u8>(), USER_MODE) }
+            .map_err(|_| "read back UNICODE_STRING raw bytes failed")?;
+        if us_raw[4..8] != [0, 0, 0, 0] {
+            return Err("write_unicode_string did not zero inter-field padding");
+        }
+        // Verify `write_iosb` zeroes inter-field padding as well.
+        // SAFETY: mapped user page.
+        let iosb_ptr = unsafe { base.add(0x130).cast::<IO_STATUS_BLOCK>() };
+        // SAFETY: mapped user page.
+        unsafe {
+            copy_to_caller(iosb_ptr.cast::<u8>(), &[0xBBu8; 16], USER_MODE)
+                .map_err(|_| "poison IO_STATUS_BLOCK failed")?;
+            write_iosb(
+                iosb_ptr,
+                IO_STATUS_BLOCK {
+                    Status: STATUS_SUCCESS,
+                    Information: 0x1234,
+                },
+                USER_MODE,
+            )
+        }
+        .map_err(|_| "write_iosb failed")?;
+        let mut iosb_raw = [0u8; 16];
+        // SAFETY: mapped user page.
+        unsafe { copy_from_caller(&mut iosb_raw, iosb_ptr.cast::<u8>(), USER_MODE) }
+            .map_err(|_| "read back IO_STATUS_BLOCK raw bytes failed")?;
+        if iosb_raw[4..8] != [0, 0, 0, 0] {
+            return Err("write_iosb did not zero inter-field padding");
+        }
         // SAFETY: mapped user page.
         let oa_ptr = unsafe { base.add(0x140).cast::<OBJECT_ATTRIBUTES>() };
         // SAFETY: mapped user page.

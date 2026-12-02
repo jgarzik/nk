@@ -209,19 +209,35 @@ pub unsafe fn owner(mutant: *mut KMUTANT) -> *mut thread::Thread {
     unsafe { (&raw const (*mutant).OwnerThread).read().cast() }
 }
 
-/// `thread` takes the mutex, for the first time or again.
+/// True if `mutant` is currently marked abandoned (`MutantFlags & 1 != 0`).
+///
+/// # Safety
+/// `mutant` is live and its lock is held.
+pub unsafe fn is_abandoned(mutant: *mut KMUTANT) -> bool {
+    // SAFETY: per the contract.
+    unsafe { ((&raw const (*mutant).MutantFlags).read() & 1) != 0 }
+}
+
+/// `thread` takes the mutex, for the first time or again. Returns `true` if
+/// the mutant was abandoned by a previously exiting owner (and clears the
+/// abandoned flag under the mutant's lock).
 ///
 /// # Safety
 /// `mutant` is live and its lock is held; the mutex is free or `thread`
 /// owns it; `thread` is the running thread or one the caller has
 /// claimed.
-pub unsafe fn taken(mutant: *mut KMUTANT, thread: *mut thread::Thread) {
+pub unsafe fn taken(mutant: *mut KMUTANT, thread: *mut thread::Thread) -> bool {
     // SAFETY: per the contract; `MutantListHead` is serialized by `MUTANT_LIST_LOCK`.
     unsafe {
         let state = object::signal(mutant.cast());
         if state.fetch_sub(1, Ordering::Relaxed) != 1 {
             // Its owner took it again.
-            return;
+            return false;
+        }
+        let flags = (&raw const (*mutant).MutantFlags).read();
+        let abandoned = (flags & 1) != 0;
+        if abandoned {
+            (&raw mut (*mutant).MutantFlags).write(flags & !1);
         }
         (&raw mut (*mutant).OwnerThread).write(thread.cast());
         apc_disable(thread).fetch_sub(
@@ -229,6 +245,7 @@ pub unsafe fn taken(mutant: *mut KMUTANT, thread: *mut thread::Thread) {
             Ordering::Relaxed,
         );
         link_mutant_entry(mutant_list(thread), &raw mut (*mutant).MutantListEntry);
+        abandoned
     }
 }
 
@@ -728,6 +745,28 @@ mod embedded_tests {
         )?;
         if read_mutex() != 1 {
             return Err("the mutex was not left free");
+        }
+        // Regression (SYNC-5): acquiring an abandoned mutant must return
+        // `STATUS_ABANDONED_WAIT_0` and clear `MutantFlags & 1` so subsequent
+        // acquisitions return `STATUS_SUCCESS`.
+        // SAFETY: `MUTEX` is initialized and unowned here.
+        unsafe {
+            let m = MUTEX.ptr();
+            {
+                let _lock = ObjectLock::take(m.cast());
+                (&raw mut (*m).MutantFlags).write(1);
+            }
+            let st1 = wait::wait(Some(m.cast()), None);
+            if st1 != nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32 {
+                let _ = KeReleaseMutex(m, 0);
+                return Err("abandoned mutant did not return STATUS_ABANDONED_WAIT_0");
+            }
+            let _ = KeReleaseMutex(m, 0);
+            let st2 = wait::wait(Some(m.cast()), None);
+            let _ = KeReleaseMutex(m, 0);
+            if st2 != 0 {
+                return Err("abandoned flag was not cleared after first acquisition");
+            }
         }
         Ok(taken)
     }

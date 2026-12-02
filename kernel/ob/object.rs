@@ -850,7 +850,7 @@ static MADE: [AtomicPtr<ObjectType>; DRIVER_TYPES] =
 
 /// Held while a type is made: no two types get one name or one index.
 static MAKING: crate::ke::spinlock::SpinLock<()> =
-    crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::ObjectTypes, ());
+    crate::ke::spinlock::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, ());
 
 /// The type a slot of [`MADE`] holds, if it holds one.
 fn type_at_ptr(slot: &AtomicPtr<ObjectType>) -> Option<&'static ObjectType> {
@@ -943,9 +943,18 @@ pub unsafe extern "C" fn ObCreateObjectType(
 /// first object is made.
 static COOKIE: AtomicU8 = AtomicU8::new(0);
 
-/// Choose the cookie from `seed`. Called once, before any object exists.
+/// Choose the cookie from `seed` and initialize the deferred-deletion DPC.
+/// Called once, before any object exists.
 pub fn init(seed: u64) {
     COOKIE.store((seed ^ seed >> 8 ^ seed >> 16) as u8, Ordering::Relaxed);
+    // SAFETY: static `DEFERRED_DPC` initialized once before any object is created.
+    unsafe {
+        crate::ke::dpc::KeInitializeDpc(
+            DEFERRED_DPC.0.get().cast(),
+            Some(deferred_dpc_cb),
+            core::ptr::null_mut(),
+        );
+    }
 }
 
 /// A variable a driver imports to name a type: it holds the type's
@@ -1862,7 +1871,7 @@ pub unsafe fn permanent(body: *mut u8) -> bool {
 /// number (`OBJ_EXCLUSIVE`, OB-5: immune to PID reuse).
 /// Stored as `Option<BTreeMap<..>>` so the root node is released when empty.
 static EXCLUSIVE_OWNERS: crate::ke::SpinLock<Option<alloc::collections::BTreeMap<usize, u64>>> =
-    crate::ke::SpinLock::new(crate::ke::spinlock::Rank::ObjectTypes, None);
+    crate::ke::SpinLock::new(crate::ke::spinlock::Rank::TableLeaf, None);
 
 /// Mark an object exclusive (`OBJ_EXCLUSIVE`) to `owner_seq` (from
 /// `ps::process::current_process_seq`). Call before namespace insertion.
@@ -2092,14 +2101,22 @@ pub unsafe extern "C" fn ObCreateObject(
             let sd = if oa.security_descriptor.is_null() {
                 None
             } else {
-                // SAFETY: caller's security descriptor in `OBJECT_ATTRIBUTES`.
-                let copies = unsafe { crate::se::Copies::of(oa.security_descriptor.cast()) };
-                let Some(copies) = copies else {
+                // SAFETY: `capture_sd` probes and copies user-mode SDs safely
+                // before validation (SEC-3).
+                let copies =
+                    match unsafe { crate::se::capture_sd(oa.security_descriptor, probe_mode) } {
+                        Ok(c) => c,
+                        Err(st) => return st,
+                    };
+                let parts = copies.parts();
+                let len = parts.relative_length();
+                let Ok(mut rel) = crate::rt::try_vec_with_capacity::<u8>(len) else {
                     return STATUS_INSUFFICIENT_RESOURCES;
                 };
-                let parts = copies.parts();
-                let mut rel = alloc::vec![0u8; parts.relative_length()];
-                let _ = parts.write_relative(&mut rel);
+                rel.resize(len, 0);
+                if parts.write_relative(&mut rel).is_err() {
+                    return STATUS_INVALID_SECURITY_DESCR;
+                }
                 Some(rel)
             };
             (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
@@ -2146,7 +2163,7 @@ pub unsafe extern "C" fn ObInsertObject(
     new_object: *mut *mut c_void,
     handle: *mut *mut c_void,
 ) -> NTSTATUS {
-    use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+    use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
     if object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -2166,28 +2183,10 @@ pub unsafe extern "C" fn ObInsertObject(
             nk_ntabi::io::KERNEL_MODE,
         ),
     };
-    if let Some(ref sd_bytes) = sd {
-        // SAFETY: `body` is live.
-        if !unsafe { super::security::set(body, sd_bytes) } {
-            // SAFETY: consume creator's reference on failure.
-            unsafe { dereference(body) };
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    let start = if path.is_empty() {
+        None
     } else {
-        // SAFETY: `body` is live.
-        let is_dir = core::ptr::eq(unsafe { type_of(body) }, &raw const DIRECTORY_TYPE);
-        // SAFETY: `body` is live; assign default SD from creator token (`ARCH-4`).
-        if !unsafe { crate::se::assign_default_sd(body, is_dir) } {
-            // SAFETY: consume creator's reference on failure.
-            unsafe { dereference(body) };
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    let (target, existed) = if path.is_empty() {
-        (body, false)
-    } else {
-        let start = match super::resolve_namespace_root(root, false, probe_mode) {
+        match super::resolve_namespace_root(root, false, probe_mode) {
             Ok(s) => s,
             Err(st) => {
                 if crate::kd::trace_miss() {
@@ -2200,9 +2199,71 @@ pub unsafe extern "C" fn ObInsertObject(
                 unsafe { dereference(body) };
                 return st;
             }
-        };
+        }
+    };
+    if attributes & OBJ_EXCLUSIVE != 0 {
+        // SAFETY: `body` is a fresh object not yet visible in the namespace.
+        unsafe { set_exclusive(body, crate::ps::process::current_process_seq()) };
+    }
+    // SAFETY: `body` is live.
+    let ty = unsafe { type_of(body) };
+    if let Some(ref sd_bytes) = sd {
         // SAFETY: `body` is live.
-        let ty = unsafe { type_of(body) };
+        if !unsafe { super::security::set(body, sd_bytes) } {
+            drop(start);
+            // SAFETY: consume creator's reference on failure.
+            unsafe { dereference(body) };
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    } else {
+        let is_dir = core::ptr::eq(ty, &raw const DIRECTORY_TYPE);
+        let parent = if path.is_empty() {
+            None
+        } else {
+            // SAFETY: `start` (if `Some`) is a live referenced directory object.
+            unsafe { super::resolve_parent_dir(start.as_ref().map(ObRef::body), &path) }
+        };
+        let assigned = if parent.is_some() {
+            // SAFETY: `parent` is a live referenced directory; `explicit` is null.
+            match unsafe {
+                crate::se::assign_created_sd_with_parent(
+                    parent.as_ref().map(ObRef::body),
+                    core::ptr::null(),
+                    is_dir,
+                    ty.generic_mapping(),
+                    probe_mode,
+                )
+            } {
+                Ok(Some(bytes)) => {
+                    // SAFETY: `body` is live.
+                    unsafe { super::security::set(body, &bytes) }
+                }
+                Ok(None) => true,
+                Err(st) => {
+                    drop(parent);
+                    drop(start);
+                    // SAFETY: consume creator's reference on failure.
+                    unsafe { dereference(body) };
+                    return st;
+                }
+            }
+        } else {
+            // SAFETY: `body` is live; assign default SD from creator token (`ARCH-4`).
+            unsafe { crate::se::assign_default_sd(body, is_dir) }
+        };
+        drop(parent);
+        if !assigned {
+            drop(start);
+            // SAFETY: consume creator's reference on failure.
+            unsafe { dereference(body) };
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+
+    let (target, existed) = if path.is_empty() {
+        drop(start);
+        (body, false)
+    } else {
         // SAFETY: `body` is a live object of type `ty` created via `create_named`.
         let inserted = unsafe {
             super::insert_named(
@@ -2264,9 +2325,22 @@ pub unsafe extern "C" fn ObInsertObject(
                     // SAFETY: undo bias references taken above.
                     unsafe { dereference(target) };
                 }
+                if !new_object.is_null() {
+                    // SAFETY: clear output pointer on failure.
+                    unsafe { new_object.write_unaligned(core::ptr::null_mut()) };
+                }
                 if existed {
                     // SAFETY: drop temporary lookup reference on `existing`.
                     unsafe { dereference(target) };
+                } else if !path.is_empty() {
+                    // Undo namespace publication of the newly inserted object so
+                    // it does not stay stranded (or permanently pinned) after
+                    // handle creation fails.
+                    // SAFETY: `body` is still referenced by the creator until below.
+                    unsafe {
+                        set_permanent(body, false);
+                        super::remove(body);
+                    }
                 }
                 // SAFETY: consume creator's reference on failure.
                 unsafe { dereference(body) };
@@ -2324,13 +2398,48 @@ fn next_to_free(body: *mut u8) -> *mut *mut u8 {
 /// blocking delete never stalls subsequent deferred objects, OB-8).
 static DEFERRED_QUEUED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Static DPC used by [`defer`] when the final reference drops while holding a
+/// ranked NK spin lock or above `DISPATCH_LEVEL`. Queueing a DPC only takes
+/// `Rank::DpcQueue (240)` at `HIGH_LEVEL` — never `Rank::WorkQueue` or
+/// `ObjectLock` — and when the DPC runs at `DISPATCH_LEVEL` with no locks held
+/// it hands `DEFERRED_WORK` to the critical worker pool.
+struct DeferredDpc(UnsafeCell<core::mem::MaybeUninit<nk_ntabi::ke::KDPC>>);
+
+// SAFETY: accessed only through `KeInitializeDpc` (once in `init`) and
+// `KeInsertQueueDpc` (which serializes on `Rank::DpcQueue`).
+unsafe impl Sync for DeferredDpc {}
+
+static DEFERRED_DPC: DeferredDpc = DeferredDpc(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+
+/// DPC trampoline for [`defer`]: runs at `DISPATCH_LEVEL` with `held_depth() == 0`
+/// and queues `DEFERRED_WORK` if any deferred objects remain unclaimed.
+///
+/// # Safety
+/// Called as a DPC routine.
+unsafe extern "C" fn deferred_dpc_cb(
+    _: *mut nk_ntabi::ke::KDPC,
+    _: *mut c_void,
+    _: *mut c_void,
+    _: *mut c_void,
+) {
+    if !DEFERRED.load(Ordering::SeqCst).is_null() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+        // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
+        unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+    }
+}
+
 /// Leave an object's deletion to a worker thread, which runs at
 /// `PASSIVE_LEVEL`. Windows does this for an object whose last
 /// reference goes where its delete procedure cannot run.
 ///
+/// When called with any ranked spin lock held or above `DISPATCH_LEVEL`,
+/// dispatches through [`DEFERRED_DPC`] (`Rank::DpcQueue`) rather than calling
+/// `ExQueueWorkItem` (`Rank::WorkQueue` + `ObjectLock`) directly under the
+/// caller's lock.
+///
 /// # Safety
-/// `body` is an object from [`create`] that nothing refers to any more;
-/// the IRQL is at most `DISPATCH_LEVEL`.
+/// `body` is an object from [`create`] that nothing refers to any more; no
+/// Band 4 (`HIGH_LEVEL`, rank >= `DpcQueue`) lock is held.
 unsafe fn defer(body: *mut u8) {
     let mut head = DEFERRED.load(Ordering::Acquire);
     loop {
@@ -2342,7 +2451,19 @@ unsafe fn defer(body: *mut u8) {
             Err(now) => head = now,
         }
     }
-    if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+    if crate::ke::spinlock::held_depth() > 0 || irql::current() > irql::DISPATCH_LEVEL {
+        if !DEFERRED_QUEUED.load(Ordering::SeqCst) {
+            // SAFETY: `DEFERRED_DPC` was initialized in `init`; queueing an
+            // already-queued DPC is a safe no-op.
+            unsafe {
+                crate::ke::dpc::KeInsertQueueDpc(
+                    DEFERRED_DPC.0.get().cast(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                );
+            }
+        }
+    } else if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`, so the static work
         // item is not currently on any queue.
         unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };

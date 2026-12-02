@@ -16,8 +16,8 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nk_ntabi::ke::KEVENT;
 use nk_ntabi::status::{
-    NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
-    STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS,
+    NTSTATUS, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES,
+    STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS,
     STATUS_WMI_INSTANCE_NOT_FOUND,
 };
 
@@ -120,6 +120,7 @@ struct RealtimeConsumer {
 
 struct TraceSession {
     logger_id: u16,
+    owner_pid: u64,
     name_u16: Vec<u16>,
     name_lower: String,
     log_file_u16: Vec<u16>,
@@ -217,10 +218,14 @@ impl TraceState {
     }
 }
 
-static TRACE_STATE: PushLock<TraceState> = PushLock::new(TraceState::new());
+static TRACE_STATE: PushLock<TraceState> = PushLock::ranked(
+    crate::ex::pushlock::PassiveRank::EtwState,
+    TraceState::new(),
+);
 /// Serializes cross-process real-time buffer allocation and delivery.
 /// Never acquired while holding `TRACE_STATE`.
-static DELIVERY_LOCK: PushLock<()> = PushLock::new(());
+static DELIVERY_LOCK: PushLock<()> =
+    PushLock::ranked(crate::ex::pushlock::PassiveRank::EtwDelivery, ());
 static NEXT_CONNECT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -393,6 +398,47 @@ fn fill_logger_info(session: &TraceSession, out_bytes: &mut [u8], out_base_addr:
     total
 }
 
+/// Verify whether the calling thread is authorized to administer ETW trace
+/// sessions (`SEC-2`): `KernelMode`, `SeSystemProfilePrivilege`, `SeTcbPrivilege`,
+/// `SYSTEM`, or `Administrators` membership.
+fn caller_can_control_etw(mode: i8) -> bool {
+    if !capture::is_user(mode) {
+        return true;
+    }
+    if crate::se::access::SeSinglePrivilegeCheck(
+        nk_ntabi::se::LUID {
+            LowPart: nk_se::token::SE_SYSTEM_PROFILE_PRIVILEGE as u32,
+            HighPart: 0,
+        },
+        mode,
+    ) != 0
+        || crate::se::access::SeSinglePrivilegeCheck(
+            nk_ntabi::se::LUID {
+                LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            mode,
+        ) != 0
+    {
+        return true;
+    }
+    // Check effective token for SYSTEM or enabled Administrators group.
+    let mut subject = core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
+    // SAFETY: local subject context captured for the calling thread.
+    unsafe {
+        crate::se::token::SeCaptureSubjectContext(subject.as_mut_ptr());
+        let tok = crate::se::token::effective(subject.as_ptr());
+        let is_admin = tok.user.sid.as_slice() == nk_se::token::LOCAL_SYSTEM
+            || tok.groups.iter().any(|g| {
+                (g.attributes & nk_se::token::SE_GROUP_ENABLED) != 0
+                    && (g.sid.as_slice() == nk_se::token::ADMINISTRATORS
+                        || g.sid.as_slice() == nk_se::token::LOCAL_SYSTEM)
+            });
+        crate::se::token::SeReleaseSubjectContext(subject.as_mut_ptr());
+        is_admin
+    }
+}
+
 /// Handle `NtTraceControl` operations `1..=5` (`WMI_LOGGER_INFORMATION`).
 ///
 /// # Safety
@@ -438,10 +484,19 @@ unsafe fn handle_logger_control(
         None
     };
 
+    let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
+    let is_admin = caller_can_control_etw(mode);
+    if operation == ETW_START_LOGGER && !is_admin {
+        return STATUS_ACCESS_DENIED;
+    }
     let mut to_signal = Vec::new();
     let mut dropped_consumers = Vec::new();
     let mut started_id: Option<u16> = None;
     let (status, ret_len) = {
+        // Hold `DELIVERY_LOCK` before `TRACE_STATE` on `ETW_STOP_LOGGER` so
+        // any in-flight `deliver_to_consumer` completes before consumer buffers
+        // are torn down (`PassiveRank::EtwDelivery < PassiveRank::EtwState`, SEC-2).
+        let _delivery_guard = (operation == ETW_STOP_LOGGER).then(|| DELIVERY_LOCK.lock());
         let mut g = TRACE_STATE.lock();
         match operation {
             ETW_START_LOGGER => {
@@ -456,6 +511,7 @@ unsafe fn handle_logger_control(
                         let max_b = read_u32_le(&in_bytes, 0x38);
                         let session = TraceSession {
                             logger_id: id,
+                            owner_pid: caller_pid,
                             name_u16,
                             name_lower,
                             log_file_u16,
@@ -491,78 +547,94 @@ unsafe fn handle_logger_control(
             }
             ETW_QUERY_LOGGER => {
                 if let Some(idx) = g.find_session_idx(req_logger_id, &name_lower, &guid) {
-                    let n = if let Some(ref mut ob) = out_bytes {
-                        fill_logger_info(&g.sessions[idx], ob, out_buf.addr())
+                    if !is_admin && g.sessions[idx].owner_pid != caller_pid {
+                        (STATUS_ACCESS_DENIED, 0)
                     } else {
-                        0
-                    };
-                    (STATUS_SUCCESS, n)
+                        let n = if let Some(ref mut ob) = out_bytes {
+                            fill_logger_info(&g.sessions[idx], ob, out_buf.addr())
+                        } else {
+                            0
+                        };
+                        (STATUS_SUCCESS, n)
+                    }
                 } else {
                     (STATUS_WMI_INSTANCE_NOT_FOUND, 0)
                 }
             }
             ETW_STOP_LOGGER => {
                 if let Some(idx) = g.find_session_idx(req_logger_id, &name_lower, &guid) {
-                    let removed = g.sessions.swap_remove(idx);
-                    let n = if let Some(ref mut ob) = out_bytes {
-                        fill_logger_info(&removed, ob, out_buf.addr())
+                    if !is_admin && g.sessions[idx].owner_pid != caller_pid {
+                        (STATUS_ACCESS_DENIED, 0)
                     } else {
-                        0
-                    };
-                    let mut i = 0;
-                    while i < g.consumers.len() {
-                        if g.consumers[i].logger_id == removed.logger_id {
-                            let c = g.consumers.swap_remove(i);
-                            if let Some(ref ev) = c.disconnect_event {
-                                to_signal.push(ev.clone_obref());
-                            }
-                            dropped_consumers.push(c);
+                        let removed = g.sessions.swap_remove(idx);
+                        let n = if let Some(ref mut ob) = out_bytes {
+                            fill_logger_info(&removed, ob, out_buf.addr())
                         } else {
-                            i += 1;
+                            0
+                        };
+                        let mut i = 0;
+                        while i < g.consumers.len() {
+                            if g.consumers[i].logger_id == removed.logger_id {
+                                let c = g.consumers.swap_remove(i);
+                                if let Some(ref ev) = c.disconnect_event {
+                                    to_signal.push(ev.clone_obref());
+                                }
+                                dropped_consumers.push(c);
+                            } else {
+                                i += 1;
+                            }
                         }
+                        g.enables.retain(|e| e.logger_id != removed.logger_id);
+                        if g.sessions.is_empty() {
+                            g.sessions.shrink_to_fit();
+                        }
+                        if g.consumers.is_empty() {
+                            g.consumers.shrink_to_fit();
+                        }
+                        if g.enables.is_empty() {
+                            g.enables.shrink_to_fit();
+                        }
+                        (STATUS_SUCCESS, n)
                     }
-                    g.enables.retain(|e| e.logger_id != removed.logger_id);
-                    if g.sessions.is_empty() {
-                        g.sessions.shrink_to_fit();
-                    }
-                    if g.consumers.is_empty() {
-                        g.consumers.shrink_to_fit();
-                    }
-                    if g.enables.is_empty() {
-                        g.enables.shrink_to_fit();
-                    }
-                    (STATUS_SUCCESS, n)
                 } else {
                     (STATUS_WMI_INSTANCE_NOT_FOUND, 0)
                 }
             }
             ETW_UPDATE_LOGGER => {
                 if let Some(idx) = g.find_session_idx(req_logger_id, &name_lower, &guid) {
-                    let s = &mut g.sessions[idx];
-                    let new_mode = read_u32_le(&in_bytes, 0x40);
-                    if new_mode != 0 {
-                        s.log_file_mode = new_mode;
-                    }
-                    s.flush_timer = read_u32_le(&in_bytes, 0x44);
-                    s.enable_flags = read_u32_le(&in_bytes, 0x48);
-                    let n = if let Some(ref mut ob) = out_bytes {
-                        fill_logger_info(s, ob, out_buf.addr())
+                    if !is_admin && g.sessions[idx].owner_pid != caller_pid {
+                        (STATUS_ACCESS_DENIED, 0)
                     } else {
-                        0
-                    };
-                    (STATUS_SUCCESS, n)
+                        let s = &mut g.sessions[idx];
+                        let new_mode = read_u32_le(&in_bytes, 0x40);
+                        if new_mode != 0 {
+                            s.log_file_mode = new_mode;
+                        }
+                        s.flush_timer = read_u32_le(&in_bytes, 0x44);
+                        s.enable_flags = read_u32_le(&in_bytes, 0x48);
+                        let n = if let Some(ref mut ob) = out_bytes {
+                            fill_logger_info(s, ob, out_buf.addr())
+                        } else {
+                            0
+                        };
+                        (STATUS_SUCCESS, n)
+                    }
                 } else {
                     (STATUS_WMI_INSTANCE_NOT_FOUND, 0)
                 }
             }
             ETW_FLUSH_LOGGER => {
                 if let Some(idx) = g.find_session_idx(req_logger_id, &name_lower, &guid) {
-                    let n = if let Some(ref mut ob) = out_bytes {
-                        fill_logger_info(&g.sessions[idx], ob, out_buf.addr())
+                    if !is_admin && g.sessions[idx].owner_pid != caller_pid {
+                        (STATUS_ACCESS_DENIED, 0)
                     } else {
-                        0
-                    };
-                    (STATUS_SUCCESS, n)
+                        let n = if let Some(ref mut ob) = out_bytes {
+                            fill_logger_info(&g.sessions[idx], ob, out_buf.addr())
+                        } else {
+                            0
+                        };
+                        (STATUS_SUCCESS, n)
+                    }
                 } else {
                     (STATUS_WMI_INSTANCE_NOT_FOUND, 0)
                 }
@@ -673,15 +745,23 @@ unsafe fn handle_realtime_connect(
     };
 
     let pid = crate::ps::process::PsGetCurrentProcessId() as u64;
+    let is_admin = caller_can_control_etw(mode);
     let proc_ptr = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
     // SAFETY: current process is live; take a counted `ObRef`.
     let proc_ref = OwnedObRef::from_obref(unsafe { ObRef::new(proc_ptr) });
     let connect_handle = NEXT_CONNECT_HANDLE.fetch_add(1, Ordering::Relaxed);
     let insert_res = {
         let mut g = TRACE_STATE.lock();
-        if !g.sessions.iter().any(|s| s.logger_id == logger_id) {
+        let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) else {
+            return {
+                drop(g);
+                drop((proc_ref, disconnect_event, data_available_event));
+                STATUS_WMI_INSTANCE_NOT_FOUND
+            };
+        };
+        if !is_admin && sess.owner_pid != pid {
             Err((
-                STATUS_WMI_INSTANCE_NOT_FOUND,
+                STATUS_ACCESS_DENIED,
                 proc_ref,
                 disconnect_event,
                 data_available_event,
@@ -763,6 +843,10 @@ unsafe fn handle_realtime_disconnect(
     let caller_pid = crate::ps::process::PsGetCurrentProcessId() as u64;
     let is_user = capture::is_user(mode);
     let dropped: Vec<RealtimeConsumer> = {
+        // Hold `DELIVERY_LOCK` before `TRACE_STATE` (`EtwDelivery < EtwState`)
+        // so any in-flight `deliver_to_consumer` completes before returning to
+        // user space, preventing cross-process user-VA corruption after unmap (SEC-2).
+        let _delivery_guard = DELIVERY_LOCK.lock();
         let mut g = TRACE_STATE.lock();
         let mut removed = Vec::new();
         let mut i = 0;
@@ -1184,6 +1268,7 @@ unsafe fn handle_send_notification(
 
 /// Snapshot of a real-time consumer target for lock-free delivery.
 struct DeliveryTarget {
+    connect_handle: u64,
     logger_id: u16,
     buf_size_bytes: u32,
     seq: u64,
@@ -1200,6 +1285,17 @@ struct DeliveryTarget {
 /// into a consumer's `ReserveBufferSpace` and signal `DataAvailableEvent`.
 fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     let _delivery_guard = DELIVERY_LOCK.lock();
+    // Re-verify the consumer is still connected while holding `DELIVERY_LOCK`
+    // (`EtwDelivery < EtwState`): if `handle_realtime_disconnect` or
+    // `ETW_STOP_LOGGER` already removed it, do not touch its user VAs (SEC-2).
+    if !TRACE_STATE
+        .lock()
+        .consumers
+        .iter()
+        .any(|c| c.connect_handle == t.connect_handle)
+    {
+        return;
+    }
     let filled = WMI_BUFFER_HEADER_SIZE + event_record.len();
     let n_pages = filled.div_ceil(4096);
     let total_pages = (t.reserve_size as usize) / 4096;
@@ -1304,33 +1400,41 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
 }
 
 /// Reclaim any ETW consumers, provider registrations, and notification state
-/// owned by an exiting process.
+/// owned by an exiting process without allocating on the teardown path (`ARCH-3`).
 pub fn on_process_exit(pid: u64) {
-    let (dropped_consumers, dropped_procs) = {
+    {
+        let _delivery_guard = DELIVERY_LOCK.lock();
         let mut g = TRACE_STATE.lock();
         g.regs.retain(|r| r.pid != pid);
-        let mut rem_c = Vec::new();
-        let mut i = 0;
-        while i < g.consumers.len() {
-            if g.consumers[i].pid == pid {
-                rem_c.push(g.consumers.swap_remove(i));
-            } else {
-                i += 1;
-            }
+    }
+    loop {
+        let rem_c = {
+            let _delivery_guard = DELIVERY_LOCK.lock();
+            let mut g = TRACE_STATE.lock();
+            g.consumers
+                .iter()
+                .position(|c| c.pid == pid)
+                .map(|idx| g.consumers.swap_remove(idx))
+        };
+        match rem_c {
+            Some(c) => drop(c),
+            None => break,
         }
-        let mut rem_p = Vec::new();
-        let mut j = 0;
-        while j < g.procs.len() {
-            if g.procs[j].pid == pid {
-                rem_p.push(g.procs.swap_remove(j));
-            } else {
-                j += 1;
-            }
+    }
+    loop {
+        let rem_p = {
+            let _delivery_guard = DELIVERY_LOCK.lock();
+            let mut g = TRACE_STATE.lock();
+            g.procs
+                .iter()
+                .position(|p| p.pid == pid)
+                .map(|idx| g.procs.swap_remove(idx))
+        };
+        match rem_p {
+            Some(p) => drop(p),
+            None => break,
         }
-        (rem_c, rem_p)
-    };
-    drop(dropped_consumers);
-    drop(dropped_procs);
+    }
 }
 
 /// `NtTraceControl`: user-mode ETW session management, real-time consumer
@@ -1384,6 +1488,9 @@ pub unsafe extern "C" fn NtTraceControl(
             return unsafe { handle_receive_notification(out_buf, out_len, return_length, mode) };
         }
         ETW_SEND_NOTIFICATION => {
+            if !caller_can_control_etw(mode) {
+                return STATUS_ACCESS_DENIED;
+            }
             // SAFETY: per the contract.
             return unsafe {
                 handle_send_notification(in_buf, in_len, out_buf, out_len, return_length, mode)
@@ -1551,6 +1658,7 @@ pub extern "C" fn NtTraceEvent(
                 if c.logger_id == lid {
                     c.seq = c.seq.wrapping_add(1);
                     out.push(DeliveryTarget {
+                        connect_handle: c.connect_handle,
                         logger_id: lid,
                         buf_size_bytes: buf_sz,
                         seq: c.seq,

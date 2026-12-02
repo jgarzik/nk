@@ -302,7 +302,7 @@ pub extern "C" fn KeFlushQueuedDpcs() {
 /// broadcasts so two CPUs cannot both raise to `DISPATCH_LEVEL` and deadlock
 /// waiting for each other's high-importance DPCs to run.
 static GENERIC_CALL_LOCK: crate::ex::pushlock::PushLock<()> =
-    crate::ex::pushlock::PushLock::new(());
+    crate::ex::pushlock::PushLock::ranked(crate::ex::pushlock::PassiveRank::GenericCallDpc, ());
 
 /// Shared synchronization barrier passed as `SystemArgument2` to
 /// [`KeGenericCallDpc`] routines.
@@ -377,6 +377,31 @@ unsafe extern "C" fn generic_call_trampoline(
     state.exited.fetch_sub(1, Ordering::AcqRel);
 }
 
+/// IPI trampoline used when [`KeGenericCallDpc`] is invoked at `>= DISPATCH_LEVEL`,
+/// where queueing remote DPCs and spinning could deadlock two CPUs waiting for
+/// each other's DPCs. IPIs run above `DISPATCH_LEVEL` and are serialized by
+/// `ke::ipi::CALL`, preventing SMP deadlock.
+fn generic_call_ipi_trampoline(arg: usize) {
+    let state_ptr = core::ptr::with_exposed_provenance::<GenericCallState>(arg);
+    // SAFETY: `state_ptr` lives on the initiator's stack until `ipi::call_all` returns.
+    let st = unsafe { &*state_ptr };
+    let mut dpc = MaybeUninit::<KDPC>::uninit();
+    // SAFETY: local uninit `KDPC` initialized for the callback duration.
+    unsafe {
+        KeInitializeDpc(dpc.as_mut_ptr(), Some(st.routine), st.context);
+        seh::call(
+            st.routine as usize,
+            [
+                dpc.as_mut_ptr().addr(),
+                st.context.addr(),
+                (&raw const st.done).addr(),
+                (&raw const st.sync).addr(),
+            ],
+            &Guard::Base(Unhandled::SystemThread),
+        );
+    }
+}
+
 /// [`KeGenericCallDpc`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kegenericcalldpc):
 /// run `routine` concurrently at `DISPATCH_LEVEL` on every active processor
 /// and wait until all processors call [`KeSignalCallDpcDone`].
@@ -391,11 +416,7 @@ pub unsafe extern "C" fn KeGenericCallDpc(
     let Some(routine) = routine else {
         return;
     };
-    let locked = irql::current() < irql::DISPATCH_LEVEL;
-    let _serial = locked.then(|| GENERIC_CALL_LOCK.lock());
-    let old_irql = irql::raise(irql::DISPATCH_LEVEL);
     let active = super::smp::online_count();
-    let me = super::pcr::current_processor() as usize;
     let state = GenericCallState {
         routine,
         context,
@@ -408,6 +429,15 @@ pub unsafe extern "C" fn KeGenericCallDpc(
             aborted: core::sync::atomic::AtomicBool::new(false),
         },
     };
+    if irql::current() >= irql::DISPATCH_LEVEL {
+        // Dispatch via IPI broadcast so concurrent `>= DISPATCH_LEVEL` callers
+        // on distinct CPUs cannot deadlock spinning for each other's DPCs.
+        super::ipi::call_all(generic_call_ipi_trampoline, (&raw const state).addr());
+        return;
+    }
+    let _serial = GENERIC_CALL_LOCK.lock();
+    let old_irql = irql::raise(irql::DISPATCH_LEVEL);
+    let me = super::pcr::current_processor() as usize;
     let mut dpcs = [const { MaybeUninit::<KDPC>::uninit() }; MAX_CPUS];
     for (cpu, slot) in dpcs.iter_mut().enumerate().take(active) {
         let dpc = slot.as_mut_ptr();
@@ -435,7 +465,7 @@ pub unsafe extern "C" fn KeGenericCallDpc(
     let unwind_ctx = GenericCallUnwind {
         state: &raw const state,
         old_irql,
-        locked,
+        locked: true,
     };
     // SAFETY: local `KDPC`, `state`, and `unwind_ctx`; we are at DISPATCH_LEVEL.
     unsafe {
