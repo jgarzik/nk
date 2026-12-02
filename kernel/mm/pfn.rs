@@ -236,12 +236,26 @@ pub fn unpin_frame(pfn: u64) {
     }
 }
 
-/// Mark a prototype frame `MODIFIED` in the PFN database (no-op for private frames).
+/// Mark a prototype frame `MODIFIED` in the PFN database (no-op for private frames),
+/// relisting any `Standby` frame onto `Modified` so `PfnDb` invariants hold (`MEM-2`).
 pub fn mark_modified_if_prototype(pfn: u64) {
-    let mut guard = lock();
-    let db = &mut frames(&mut guard).db;
-    if pfn < db.len() && db.get(pfn).has(nk_mm::pfn::flag::PROTOTYPE) {
-        db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
+    let kick_writer = {
+        let mut guard = lock();
+        let db = &mut frames(&mut guard).db;
+        if pfn < db.len() && db.get(pfn).has(nk_mm::pfn::flag::PROTOTYPE) {
+            db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
+            if db.get(pfn).location() == Location::Standby {
+                db.relist(pfn, false);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if kick_writer {
+        super::writer::kick();
     }
 }
 

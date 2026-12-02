@@ -405,20 +405,21 @@ pub(super) fn purge_backing_control_area(ca_ptr: *mut ControlArea) {
 ///
 /// Called at `PASSIVE_LEVEL` with no spin lock held; the file system
 /// holds the file's resource.
-pub fn create_cache_manager_section(
+/// Attach or create the data [`ControlArea`] on `file`'s
+/// `SECTION_OBJECT_POINTERS`, incrementing `ca.section_refs` by 1 and growing
+/// the subsection directory to at least `max_size` rounded up to pages
+/// (`ARCH-C3`: avoids allocating a redundant inner `SECTION_TYPE` object when
+/// creating a user data-file section).
+pub fn attach_data_section(
     file: *mut FILE_OBJECT,
     max_size: u64,
-) -> Result<SectionRef, NTSTATUS> {
+) -> Result<*mut ControlArea, NTSTATUS> {
     // SAFETY: the caller's file object is live.
     let sop = unsafe { (*file).SectionObjectPointer }.cast::<SECTION_OBJECT_POINTERS>();
     if sop.is_null() || max_size == 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let size = max_size.next_multiple_of(PAGE_SIZE as u64);
-    let body =
-        object::create(&SECTION_TYPE, size_of::<Section>()).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-    // SAFETY: a fresh object body of that size; the reference is ours.
-    let section = unsafe { ObRef::adopt(body) };
     let fresh =
         pool::alloc_zeroed(size_of::<ControlArea>(), TAG_CONTROL_AREA).cast::<ControlArea>();
     let (dir, len) = new_directory(size);
@@ -464,6 +465,32 @@ pub fn create_cache_manager_section(
     for block in unused.into_iter().filter(|b| !b.is_null()) {
         free(block);
     }
+    Ok(ca)
+}
+
+/// `MmCreateSection` for the cache manager (`cc`): attach `file`'s data
+/// [`ControlArea`] and wrap it in a `SECTION_TYPE` object.
+pub fn create_cache_manager_section(
+    file: *mut FILE_OBJECT,
+    max_size: u64,
+) -> Result<SectionRef, NTSTATUS> {
+    let ca = attach_data_section(file, max_size)?;
+    let size = max_size.next_multiple_of(PAGE_SIZE as u64);
+    let Some(body) = object::create(&SECTION_TYPE, size_of::<Section>()) else {
+        {
+            let g = pfn::lock();
+            // SAFETY: `ca.section_refs` was incremented by `attach_data_section`.
+            let ca_ref = unsafe { &*ca };
+            ca_ref
+                .section_refs
+                .set(ca_ref.section_refs.get().saturating_sub(1));
+            let _ = check(&g, ca_ref);
+        }
+        reap();
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    // SAFETY: a fresh object body of that size; the reference is ours.
+    let section = unsafe { ObRef::adopt(body) };
     // SAFETY: the body is ours alone until the reference is handed out.
     unsafe {
         let s = section.cast::<Section>();
@@ -792,28 +819,44 @@ pub(super) unsafe fn grow_section_size(body: *const u8, new_size: u64) -> u64 {
 /// `MmExtendSection` as the cache manager calls it
 /// (`IgnoreFileSizeChecking`): grow the section to `new_size` bytes if
 /// it is smaller. Returns the section's size.
+/// Grow `ca`'s subsection directory and size to at least `new_size` rounded up
+/// to a page boundary (`ARCH-C3`).
+///
+/// # Safety
+/// `ca` must be a live pinned [`ControlArea`].
+pub unsafe fn extend_control_area(ca: *mut ControlArea, new_size: u64) -> Result<u64, NTSTATUS> {
+    let size = new_size.next_multiple_of(PAGE_SIZE as u64);
+    let (dir, len) = new_directory(size);
+    if dir.is_null() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let (final_size, unused) = {
+        let g = pfn::lock();
+        // SAFETY: per the contract.
+        let ca_ref = unsafe { &*ca };
+        let unused = grow(&g, ca_ref, size, dir, len);
+        (ca_ref.size.get(), unused)
+    };
+    free(unused);
+    trace(format_args!(
+        "extend control area {ca:p} to {final_size:#x}"
+    ));
+    Ok(final_size)
+}
+
 pub fn extend_section(s: &SectionRef, new_size: u64) -> Result<u64, NTSTATUS> {
     let size = new_size.next_multiple_of(PAGE_SIZE as u64);
     if size <= s.size() {
         return Ok(s.size());
     }
-    let (dir, len) = new_directory(size);
-    if dir.is_null() {
-        return Err(STATUS_INSUFFICIENT_RESOURCES);
-    }
-    let unused = {
-        let g = pfn::lock();
-        // SAFETY: the section's reference keeps its control area.
-        grow(&g, unsafe { &*s.ca() }, size, dir, len)
-    };
-    free(unused);
+    // SAFETY: `s` pins `s.ca()`.
+    let _ = unsafe { extend_control_area(s.ca(), size)? };
     // SAFETY: the reference keeps the body; the size only grows.
     unsafe {
         (*s.0.cast::<Section>())
             .size
             .fetch_max(size, Ordering::Relaxed)
     };
-    trace(format_args!("extend section {:p} to {size:#x}", s.ca()));
     Ok(s.size())
 }
 

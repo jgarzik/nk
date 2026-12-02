@@ -55,6 +55,7 @@ pub static GROUP: Group = Group {
         "se.hardening.audit",
         "ob.audit",
         "io.audit",
+        "mm.audit",
     ],
     run,
     manual: false,
@@ -845,6 +846,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("se.hardening.audit", se_hardening_audit);
     r.check("ob.audit", ob_audit);
     r.check("io.audit", io_audit);
+    r.check("mm.audit", mm_audit);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -3768,6 +3770,137 @@ fn io_audit() -> Result<(), &'static str> {
         );
     }
     Ok(())
+}
+
+/// Regression tests for Commit 5 (`MEM-1..5`, `SYNC-5`, `CC-1..4`, `FSRTL-1`):
+/// - `NtCreateSection` rejects `PAGE_GUARD` with `STATUS_INVALID_PAGE_PROTECTION` (`MEM-5`);
+/// - `PfnDb::check()` holds cleanly across section/cache state (`MEM-1`, `MEM-2`);
+/// - Cancelling an async oplock waiter after `PostIrpRoutine` invokes
+///   `OplockWaitCompleteRoutine(context, irp)` with `STATUS_CANCELLED` (`FSRTL-1`).
+fn mm_audit() -> Result<(), &'static str> {
+    use crate::fsrtl::oplock::{
+        FsRtlCheckOplock, FsRtlInitializeOplock, FsRtlOplockFsctrl, FsRtlUninitializeOplock,
+    };
+    use crate::io::irp;
+    use crate::mm::view::NtCreateSection;
+    use nk_ntabi::io::{FILE_OBJECT, IRP_MJ_FILE_SYSTEM_CONTROL};
+    use nk_ntabi::status::{STATUS_CANCELLED, STATUS_INVALID_PAGE_PROTECTION, STATUS_PENDING};
+
+    // 1. MEM-5: NtCreateSection must reject PAGE_READWRITE | PAGE_GUARD.
+    let mut h_sec: *mut c_void = core::ptr::null_mut();
+    let mut max_sz: i64 = 0x1000;
+    // SAFETY: valid kernel pointers.
+    let st_guard = unsafe {
+        NtCreateSection(
+            &raw mut h_sec,
+            0x000F_001F,
+            core::ptr::null(),
+            &raw mut max_sz,
+            0x04 | 0x100, // PAGE_READWRITE | PAGE_GUARD
+            0x0800_0000,  // SEC_COMMIT
+            core::ptr::null_mut(),
+        )
+    };
+    if st_guard != STATUS_INVALID_PAGE_PROTECTION {
+        if !h_sec.is_null() {
+            let _ = handle::close(h_sec as u64);
+        }
+        return Err("NtCreateSection accepted PAGE_GUARD");
+    }
+
+    // 2. MEM-1/MEM-2: PFN database invariants remain intact.
+    crate::mm::pfn::check().map_err(|_| "PfnDb::check() failed in mm.audit")?;
+
+    // 3. FSRTL-1: cancelling a pending async oplock waiter invokes its completion callback.
+    let mut oplock: *mut c_void = core::ptr::null_mut();
+    // SAFETY: local oplock slot.
+    unsafe { FsRtlInitializeOplock(&raw mut oplock) };
+    let mut fo_holder = core::mem::MaybeUninit::<FILE_OBJECT>::zeroed();
+    let mut fo_waiter = core::mem::MaybeUninit::<FILE_OBJECT>::zeroed();
+    let req_irp = irp::IoAllocateIrp(1, 0);
+    let wait_irp = irp::IoAllocateIrp(1, 0);
+    if req_irp.is_null() || wait_irp.is_null() {
+        if !req_irp.is_null() {
+            // SAFETY: allocated above.
+            unsafe { irp::IoFreeIrp(req_irp) };
+        }
+        if !wait_irp.is_null() {
+            // SAFETY: allocated above.
+            unsafe { irp::IoFreeIrp(wait_irp) };
+        }
+        // SAFETY: initialized above.
+        unsafe { FsRtlUninitializeOplock(&raw mut oplock) };
+        return Err("IoAllocateIrp failed in mm.audit");
+    }
+
+    static WAIT_COMP_CALLED: AtomicBool = AtomicBool::new(false);
+    static WAIT_COMP_STATUS: AtomicU32 = AtomicU32::new(0);
+    WAIT_COMP_CALLED.store(false, Ordering::SeqCst);
+    WAIT_COMP_STATUS.store(0, Ordering::SeqCst);
+
+    /// # Safety
+    /// Test pre-post callback for `FsRtlCheckOplock`.
+    unsafe extern "C" fn test_post(_ctx: *mut c_void, _irp: *mut nk_ntabi::io::IRP) {}
+    /// # Safety
+    /// Test wait-complete callback verifying cancel routes through completion routine.
+    unsafe extern "C" fn test_comp(_ctx: *mut c_void, irp_ptr: *mut nk_ntabi::io::IRP) {
+        // SAFETY: `irp_ptr` is `wait_irp` allocated above.
+        unsafe {
+            WAIT_COMP_STATUS.store((*irp_ptr).IoStatus.Status as u32, Ordering::SeqCst);
+        }
+        WAIT_COMP_CALLED.store(true, Ordering::SeqCst);
+    }
+
+    let mut req_completed = false;
+    // SAFETY: `req_irp`, `wait_irp`, `fo_holder`, `fo_waiter`, and `oplock` are live.
+    let fsrtl_res: Result<(), &'static str> = (|| unsafe {
+        // Advance both IRPs to stack location 1 so `IoGetCurrentIrpStackLocation` is valid.
+        (*req_irp).CurrentLocation = 1;
+        (*req_irp).CurrentStackLocation = req_irp.add(1).cast();
+        (*(*req_irp).CurrentStackLocation).MajorFunction = IRP_MJ_FILE_SYSTEM_CONTROL;
+        (*(*req_irp).CurrentStackLocation).MinorFunction = 0;
+        (*(*req_irp).CurrentStackLocation).FileObject = fo_holder.as_mut_ptr();
+        // FSCTL_REQUEST_OPLOCK_LEVEL_1 = 0x00090000 (Parameters[2] = FsControlCode).
+        (*(*req_irp).CurrentStackLocation).Parameters[2] = 0x0009_0000;
+        let st_req = FsRtlOplockFsctrl(&raw mut oplock, req_irp, 1);
+        if st_req != STATUS_PENDING {
+            return Err("FsRtlOplockFsctrl(LEVEL_1) did not return STATUS_PENDING");
+        }
+
+        // Trigger oplock break + async wait from a second FILE_OBJECT.
+        (*wait_irp).CurrentLocation = 1;
+        (*wait_irp).CurrentStackLocation = wait_irp.add(1).cast();
+        (*(*wait_irp).CurrentStackLocation).MajorFunction = nk_ntabi::io::IRP_MJ_CREATE;
+        (*(*wait_irp).CurrentStackLocation).FileObject = fo_waiter.as_mut_ptr();
+        let st_chk = FsRtlCheckOplock(
+            &raw mut oplock,
+            wait_irp,
+            core::ptr::null_mut(),
+            test_comp as *const () as *mut c_void,
+            test_post as *const () as *mut c_void,
+        );
+        req_completed = true;
+        if st_chk != STATUS_PENDING {
+            return Err("FsRtlCheckOplock did not pend async waiter");
+        }
+        // Cancel `wait_irp`: must invoke `test_comp` with STATUS_CANCELLED!
+        let _ = irp::IoCancelIrp(wait_irp);
+        if !WAIT_COMP_CALLED.load(Ordering::SeqCst)
+            || WAIT_COMP_STATUS.load(Ordering::SeqCst) != STATUS_CANCELLED as u32
+        {
+            return Err("Cancelled oplock async waiter bypassed completion callback");
+        }
+        Ok(())
+    })();
+    // SAFETY: uninitialize oplock and free uncompleted test IRPs.
+    unsafe {
+        FsRtlUninitializeOplock(&raw mut oplock);
+        if !req_completed {
+            irp::IoFreeIrp(req_irp);
+        }
+        irp::IoFreeIrp(wait_irp);
+    }
+    fsrtl_res
 }
 
 /// This file's test groups, in the order they run.

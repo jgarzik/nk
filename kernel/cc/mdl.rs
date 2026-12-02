@@ -285,11 +285,15 @@ pub unsafe fn prepare_mdl_write(
 }
 
 /// Mark `[offset, offset + length)` of `scm` modified in the memory
-/// manager, through its views; the pages are locked, so resident.
+/// manager, through its views; if VACB allocation fails under pressure,
+/// fall back to marking the section prototype PTEs directly (`CC-4`).
 fn mark_modified(scm: &Scm, offset: u64, length: u32) {
     let (mut at, end) = (offset, offset + u64::from(length));
     while at < end {
-        let Ok(v) = vacb::get_va(scm, at) else { return };
+        let Ok(v) = vacb::get_va(scm, at) else {
+            cache::set_section_range_modified(scm.sop, at, (end - at) as usize);
+            return;
+        };
         let part = u64::from(v.left).min(end - at);
         if cache::make_resident(v.va, part as usize, Resident::NoIo) == Ok(true) {
             cache::set_range_modified(v.va, part as usize);

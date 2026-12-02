@@ -376,6 +376,7 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
 
     let mut waiters_to_wake = Vec::new();
     let mut dropped_procs = Vec::new();
+    let mut cancelled_async: Option<(*mut c_void, WaitCompleteFn)> = None;
     let irp_id = irp_ptr as usize as u64;
 
     {
@@ -397,7 +398,14 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
                 Waiter::Async { irp: p, .. } | Waiter::Notify { irp: p } => *p == irp_ptr,
                 Waiter::Sync { .. } => false,
             }) {
-                obj.waiters.remove(pos);
+                if let Waiter::Async {
+                    context,
+                    completion,
+                    ..
+                } = obj.waiters.remove(pos)
+                {
+                    cancelled_async = Some((context, completion));
+                }
                 break;
             }
         }
@@ -410,7 +418,13 @@ unsafe extern "C" fn cancel_oplock_irp(_device: *mut DEVICE_OBJECT, irp_ptr: *mu
     unsafe {
         (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
         (*irp_ptr).IoStatus.Information = 0;
-        irp::IofCompleteRequest(irp_ptr, 1);
+        if let Some((context, completion)) = cancelled_async {
+            // Invoke the filesystem's `OplockWaitCompleteRoutine` so it cleans
+            // up its `IRP_CONTEXT` allocated in `PostIrpRoutine` (`FSRTL-1`).
+            completion(context, irp_ptr);
+        } else {
+            irp::IofCompleteRequest(irp_ptr, 1);
+        }
     }
     if !waiters_to_wake.is_empty() {
         // SAFETY: drained under `OPLOCK_LOCK`.
@@ -568,7 +582,7 @@ pub unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void) {
     if oplock.is_null() {
         return;
     }
-    let (to_complete, to_wake, to_deref, boxed_ptr) = {
+    let (to_complete, to_wake, to_deref, boxed_ptr, empty_objects) = {
         let mut g = OPLOCK_LOCK.lock();
         // SAFETY: per caller contract.
         let ptr = unsafe { oplock.read_unaligned() };
@@ -579,6 +593,11 @@ pub unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void) {
         unsafe { oplock.write_unaligned(core::ptr::null_mut()) };
         let addr = ptr as usize;
         g.objects.retain(|&a| a != addr);
+        let empty_objects = if g.objects.is_empty() {
+            core::mem::take(&mut g.objects)
+        } else {
+            Vec::new()
+        };
         // SAFETY: `ptr` was allocated by `Box::into_raw` in `get_or_create_object`.
         let obj = unsafe { &mut *ptr.cast::<OplockObject>() };
         let breaks = obj.machine.uninitialize();
@@ -587,8 +606,15 @@ pub unsafe extern "C" fn FsRtlUninitializeOplock(oplock: *mut *mut c_void) {
         // SAFETY: holding `OPLOCK_LOCK`.
         let waiters = unsafe { drain_claimable_waiters(obj) };
         let procs = core::mem::take(&mut obj.holder_procs);
-        (irps, waiters, procs, ptr.cast::<OplockObject>())
+        (
+            irps,
+            waiters,
+            procs,
+            ptr.cast::<OplockObject>(),
+            empty_objects,
+        )
     };
+    drop(empty_objects);
     // SAFETY: `boxed_ptr` is unlinked from `g.objects` and `*oplock`.
     unsafe {
         finish_break_completions(to_complete);
@@ -1004,7 +1030,7 @@ unsafe fn check_or_break_impl(
 
     let mut sync_event = MaybeUninit::<KEVENT>::zeroed();
 
-    let (break_irps, wait_action, waiters_to_wake) = {
+    let (break_irps, wait_action, waiters_to_wake, dropped_procs) = {
         let mut g = OPLOCK_LOCK.lock();
         // SAFETY: holding `OPLOCK_LOCK`.
         let caller_key = unsafe { resolve_oplock_key(&mut g, irp_ptr, file_obj, is_parent) };
@@ -1020,7 +1046,15 @@ unsafe fn check_or_break_impl(
         };
 
         match obj.machine.check(op, file_id, caller_key, flags) {
-            CheckOutcome::Proceed => (Vec::new(), WaitAction::Return(STATUS_SUCCESS), Vec::new()),
+            CheckOutcome::Proceed => {
+                let pruned = prune_holder_procs(obj);
+                (
+                    Vec::new(),
+                    WaitAction::Return(STATUS_SUCCESS),
+                    Vec::new(),
+                    pruned,
+                )
+            }
             CheckOutcome::Broken {
                 breaks,
                 must_wait,
@@ -1028,6 +1062,7 @@ unsafe fn check_or_break_impl(
             } => {
                 // SAFETY: holding `OPLOCK_LOCK`.
                 let irps = unsafe { collect_break_irps(obj, breaks) };
+                let pruned = prune_holder_procs(obj);
                 // If cleanup removed the last breaking holder, wake any waiters.
                 let woken = if !obj.machine.is_breaking() && !obj.waiters.is_empty() {
                     // SAFETY: holding `OPLOCK_LOCK`.
@@ -1040,11 +1075,12 @@ unsafe fn check_or_break_impl(
                         irps,
                         WaitAction::Return(STATUS_OPLOCK_BREAK_IN_PROGRESS),
                         woken,
+                        pruned,
                     )
                 } else if !must_wait {
-                    (irps, WaitAction::Return(STATUS_SUCCESS), woken)
+                    (irps, WaitAction::Return(STATUS_SUCCESS), woken, pruned)
                 } else if !completion_routine.is_null() && !irp_ptr.is_null() {
-                    (irps, WaitAction::WaitAsync, woken)
+                    (irps, WaitAction::WaitAsync, woken, pruned)
                 } else {
                     // Register synchronous waiter BEFORE dropping `OPLOCK_LOCK` so we
                     // cannot miss a concurrent acknowledgement!
@@ -1053,7 +1089,7 @@ unsafe fn check_or_break_impl(
                     obj.waiters.push(Waiter::Sync {
                         event: sync_event.as_mut_ptr(),
                     });
-                    (irps, WaitAction::WaitSync, woken)
+                    (irps, WaitAction::WaitSync, woken, pruned)
                 }
             }
         }
@@ -1066,6 +1102,10 @@ unsafe fn check_or_break_impl(
     if !waiters_to_wake.is_empty() {
         // SAFETY: drained under `OPLOCK_LOCK`.
         unsafe { wake_waiters(waiters_to_wake) };
+    }
+    if !dropped_procs.is_empty() {
+        // SAFETY: pruned under `OPLOCK_LOCK`.
+        unsafe { deref_procs(dropped_procs) };
     }
 
     match wait_action {
@@ -1096,13 +1136,19 @@ unsafe fn check_or_break_impl(
                         });
                         false
                     } else {
-                        // Already cancelled; complete with `STATUS_CANCELLED`.
+                        // Already cancelled after `post_fn` ran; invoke `comp_fn`
+                        // with `STATUS_CANCELLED` so the caller frees its context (`FSRTL-1`).
                         drop(g);
-                        // SAFETY: `irp_ptr` was cancelled before being armed; complete it now.
+                        // SAFETY: `irp_ptr` was cancelled before being armed; mark pending
+                        // and invoke `comp_fn` per WDK `STATUS_PENDING` contract.
                         unsafe {
+                            let loc = (*irp_ptr).CurrentStackLocation;
+                            if !loc.is_null() {
+                                (*loc).Control |= SL_PENDING_RETURNED;
+                            }
                             (*irp_ptr).IoStatus.Status = STATUS_CANCELLED;
                             (*irp_ptr).IoStatus.Information = 0;
-                            irp::IofCompleteRequest(irp_ptr, 1);
+                            comp_fn(context, irp_ptr);
                         }
                         return STATUS_PENDING;
                     }

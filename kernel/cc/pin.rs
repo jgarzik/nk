@@ -32,7 +32,7 @@ use crate::mm::{PAGE_SIZE, flush, map};
 use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use nk_cc::bcblist::{self, BCB_NODE, Entry, Handle, OBCB_NODE};
 use nk_mm::pt::Prot;
 use nk_ntabi::cc::*;
@@ -62,8 +62,10 @@ pub struct Bcb {
     /// `pin_count` transitions `0 -> 1` so an attribute change while
     /// pinned cannot unbalance pin and unpin.
     uses_resource: AtomicBool,
-    vacb: Cell<usize>,
-    base_address: Cell<usize>,
+    /// VACB index (`NO_VACB` when unmapped), paired with `base_address` via
+    /// Acquire/Release ordering so `take_dirty_run` can read them race-free (`CC-3`).
+    vacb: AtomicUsize,
+    base_address: AtomicUsize,
     pub scm: *const Scm,
     resource: UnsafeCell<ERESOURCE>,
 }
@@ -93,7 +95,7 @@ impl Bcb {
 
     /// Its address while pinned: where its first byte is mapped.
     pub fn base(&self) -> usize {
-        self.base_address.get()
+        self.base_address.load(Ordering::Acquire)
     }
 }
 
@@ -290,8 +292,17 @@ fn unpin_obcb(address: usize, release_resources: bool) {
     // `CcUnpinRepinnedBcb(..., write_through=1)` acquires exclusive resources.
     unsafe {
         if release_resources && (*obcb_ptr).holds_resource {
-            for &(b, took_res) in &(*obcb_ptr).bcbs {
-                if took_res {
+            if !(*obcb_ptr).bcbs.is_empty() {
+                for &(b, took_res) in &(*obcb_ptr).bcbs {
+                    if took_res {
+                        resource::ExReleaseResourceLite((*b).resource());
+                    }
+                }
+            } else if !(*obcb_ptr).parent.is_null() {
+                // Remapped `Obcb` promoted via `CcPinMappedData` acquired each
+                // child BCB's resource on the root `Obcb` (`CC-4`).
+                let root = obcb_root(&*obcb_ptr);
+                for &(b, _) in &root.bcbs {
                     resource::ExReleaseResourceLite((*b).resource());
                 }
             }
@@ -308,7 +319,7 @@ fn unpin_obcb(address: usize, release_resources: bool) {
         // `unpin()` clearing `b.vacb` would lose all multi-view dirty writes.
         for &(b, _) in &(*obcb_ptr).bcbs {
             let child = &*b;
-            if child.is_dirty() && child.vacb.get() != NO_VACB {
+            if child.is_dirty() && child.vacb.load(Ordering::Acquire) != NO_VACB {
                 cache::set_range_modified(child.base(), child.byte_length as usize);
             }
         }
@@ -520,8 +531,8 @@ fn pin_file_data(
             // Stream-level property (never cleared by a `Use::ReadOnly` `Obcb`
             // reader, which tracks its own `holds_resource = false` flag).
             uses_resource: AtomicBool::new(stream_uses_resource),
-            vacb: Cell::new(NO_VACB),
-            base_address: Cell::new(0),
+            vacb: AtomicUsize::new(NO_VACB),
+            base_address: AtomicUsize::new(0),
             scm,
             // SAFETY: initialised below, before the BCB is seen.
             resource: UnsafeCell::new(unsafe { core::mem::zeroed() }),
@@ -556,9 +567,15 @@ fn pin_file_data(
         let b = unsafe { &*bcb };
         let prev = b.pin_count.get();
         b.pin_count.set(prev + 1);
-        let extra = if b.vacb.get() == NO_VACB {
-            b.vacb.set(v.vacb);
-            b.base_address.set(v.va - (offset - b.file_offset) as usize);
+        // Latch `uses_resource` when re-pinning an existing BCB after
+        // `CcSetAdditionalCacheAttributes` enabled resources (`CC-2`).
+        if want_resource {
+            b.uses_resource.store(true, Ordering::Release);
+        }
+        let extra = if b.vacb.load(Ordering::Relaxed) == NO_VACB {
+            b.base_address
+                .store(v.va - (offset - b.file_offset) as usize, Ordering::Relaxed);
+            b.vacb.store(v.vacb, Ordering::Release);
             false
         } else {
             true
@@ -647,11 +664,11 @@ fn unpin(b: &Bcb, release_resource: bool) {
         }
         // Mark dirty pages modified in PfnDb before releasing the VACB so a
         // subsequent flush never loses writes even after `b.vacb` is cleared.
-        if b.is_dirty() && b.vacb.get() != NO_VACB {
+        if b.is_dirty() && b.vacb.load(Ordering::Acquire) != NO_VACB {
             cache::set_range_modified(b.base(), b.byte_length as usize);
         }
-        let view = b.vacb.replace(NO_VACB);
-        b.base_address.set(0);
+        let view = b.vacb.swap(NO_VACB, Ordering::AcqRel);
+        b.base_address.store(0, Ordering::Release);
         let free = !b.is_dirty();
         if free {
             bcbs.retain(|&x| !core::ptr::eq(x, b));
@@ -754,9 +771,9 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
             return 1;
         }
         if matches!(old_kind, Handle::Obcb) {
-            // Promote a cross-view `CcMapData` `Obcb` in-place so the caller's
-            // existing contiguous `Buffer` VA stays mapped while acquiring
-            // every child BCB's `ERESOURCE` (CC-2).
+            // Promote a cross-view `CcMapData` (or `CcRemapBcb`) `Obcb`
+            // in-place so the caller's existing contiguous `Buffer` VA stays
+            // mapped while acquiring every child BCB's `ERESOURCE` (CC-2, CC-4).
             let ob = &mut *(old_handle as *mut Obcb);
             if ob.holds_resource {
                 return 1;
@@ -764,9 +781,41 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
             if uses_resource(scm) {
                 let wait = flags & PIN_WAIT != 0;
                 let exclusive = flags & PIN_EXCLUSIVE != 0;
-                let n = ob.bcbs.len();
+                let is_remapped = !ob.parent.is_null() && ob.bcbs.is_empty();
+                let child_bcbs: &mut [(*mut Bcb, bool)] = if is_remapped {
+                    // For a remapped `Obcb`, child BCB pointers live on the
+                    // root `Obcb`; track acquisition on `ob.holds_resource`
+                    // without mutating `root.bcbs[i].1`.
+                    let root = obcb_root(ob);
+                    let n = root.bcbs.len();
+                    for i in 0..n {
+                        let child = root.bcbs[i].0;
+                        let got = if exclusive {
+                            resource::ExAcquireResourceExclusiveLite(
+                                (*child).resource(),
+                                u8::from(wait),
+                            )
+                        } else {
+                            resource::ExAcquireSharedStarveExclusive(
+                                (*child).resource(),
+                                u8::from(wait),
+                            )
+                        };
+                        if got == 0 {
+                            for j in (0..i).rev() {
+                                resource::ExReleaseResourceLite((*root.bcbs[j].0).resource());
+                            }
+                            return 0;
+                        }
+                    }
+                    ob.holds_resource = true;
+                    return 1;
+                } else {
+                    &mut ob.bcbs
+                };
+                let n = child_bcbs.len();
                 for i in 0..n {
-                    let child = ob.bcbs[i].0;
+                    let child = child_bcbs[i].0;
                     let got = if exclusive {
                         resource::ExAcquireResourceExclusiveLite(
                             (*child).resource(),
@@ -780,14 +829,14 @@ unsafe extern "C" fn nk_cc_pin_mapped_data(
                     };
                     if got == 0 {
                         for j in (0..i).rev() {
-                            if ob.bcbs[j].1 {
-                                resource::ExReleaseResourceLite((*ob.bcbs[j].0).resource());
-                                ob.bcbs[j].1 = false;
+                            if child_bcbs[j].1 {
+                                resource::ExReleaseResourceLite((*child_bcbs[j].0).resource());
+                                child_bcbs[j].1 = false;
                             }
                         }
                         return 0;
                     }
-                    ob.bcbs[i].1 = true;
+                    child_bcbs[i].1 = true;
                 }
                 ob.holds_resource = true;
             }
@@ -1054,7 +1103,7 @@ pub unsafe extern "C" fn CcRemapBcb(bcb: *mut c_void) -> *mut c_void {
             let b = bcb_of(bcb.addr(), "CcRemapBcb");
             // SAFETY: a pinned BCB names its live map and holds a live VACB.
             let scm = unsafe { &*b.scm };
-            let v = scm.with_bcbs(|_, _| b.vacb.get());
+            let v = scm.with_bcbs(|_, _| b.vacb.load(Ordering::Acquire));
             if v == NO_VACB {
                 cache_manager_bugcheck(format_args!(
                     "CcRemapBcb was given {bcb:p}, whose BCB has no active VACB"
@@ -1322,7 +1371,7 @@ pub fn take_dirty_run(
         if lsn > run.max_lsn {
             run.max_lsn = lsn;
         }
-        if b.vacb.get() != NO_VACB {
+        if b.vacb.load(Ordering::Acquire) != NO_VACB {
             cache::set_range_modified(b.base(), b.byte_length as usize);
         } else {
             cache::set_section_range_modified(scm.sop, b.file_offset, b.byte_length as usize);
@@ -1349,12 +1398,21 @@ pub fn finish_run(run: DirtyRun, redirty: bool) {
 /// Forget the dirt of the BCBs of `scm` that reach `from` or beyond (a
 /// file cut or purged there): they are clean, and those nobody pins go.
 pub fn discard_from(scm: &Scm, from: u64) {
+    discard_range(scm, from, u64::MAX);
+}
+
+/// Forget the dirt of every BCB of `scm` overlapping `[from, to)`: they are
+/// marked clean, and those nobody currently pins are freed (`CC-4`).
+pub fn discard_range(scm: &Scm, from: u64, to: u64) {
+    if from >= to {
+        return;
+    }
     let gone = scm.with_bcbs(|bcbs, _| {
         let mut gone = alloc::vec::Vec::new();
         bcbs.retain(|&b| {
             // SAFETY: BCBs on the list are live under the mutex.
             let bcb = unsafe { &*b };
-            if bcb.beyond_last_byte <= from {
+            if bcb.beyond_last_byte <= from || bcb.file_offset >= to {
                 return true;
             }
             set_clean(bcb);

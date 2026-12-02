@@ -73,7 +73,10 @@ fn resize(scm: &Scm, sizes: &CC_FILE_SIZES) -> NTSTATUS {
         // Wait for any in-flight flush covering the truncated tail before
         // unmapping views, purging pages, or discarding dirty accounting (CC-4).
         while super::flush::wait_overlapping_inflight(scm, trunc_from, u64::MAX).is_some() {}
-        let first = trunc_from.div_ceil(VIEW_BYTES) as usize;
+        // Use floor division (`trunc_from / VIEW_BYTES`) so the view containing
+        // `trunc_from` (including VACB 0 on any sub-256 KiB truncation) is
+        // drained and unmapped before `purge_section` (`CC-1`).
+        let first = (trunc_from / VIEW_BYTES) as usize;
         vacb::unmap_views(scm, first, Busy::Wait);
         // IO-5: Verify section purge succeeds (e.g. no active user view pinning
         // the truncated tail) BEFORE discarding dirty accounting, pinned BCBs,
@@ -209,9 +212,7 @@ pub fn purge(
                     _ => scm.with_bcbs(|_, mbcb| mbcb.truncate(first)),
                 };
                 charge(scm, -(gone as i64));
-                if range.is_none_or(|(_, len)| len == 0) {
-                    super::pin::discard_from(scm, offset);
-                }
+                super::pin::discard_range(scm, offset, end);
                 return true;
             }
             crate::ke::thread::yield_now();
