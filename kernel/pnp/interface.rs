@@ -473,3 +473,62 @@ pub unsafe extern "C" fn IoGetDeviceInterfaces(
     }
     STATUS_SUCCESS
 }
+
+/// [`IoOpenDeviceInterfaceRegistryKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioopendeviceinterfaceregistrykey):
+/// open (or create) the `Device Parameters` subkey of the registered device
+/// interface named by `symbolic_link_name`.
+///
+/// # Safety
+/// `symbolic_link_name` is a readable `UNICODE_STRING`; `device_interface_key` is writable.
+pub unsafe extern "C" fn IoOpenDeviceInterfaceRegistryKey(
+    symbolic_link_name: *const UNICODE_STRING,
+    desired_access: u32,
+    device_interface_key: *mut *mut core::ffi::c_void,
+) -> NTSTATUS {
+    if symbolic_link_name.is_null() || device_interface_key.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    unsafe { device_interface_key.write_unaligned(core::ptr::null_mut()) };
+    // SAFETY: per caller contract.
+    let link_units = unsafe { crate::rtl::copy_unicode(symbolic_link_name) };
+    let link = String::from_utf16_lossy(&link_units);
+    let found = {
+        let list = INTERFACES.lock();
+        list.iter()
+            .find(|iface| iface.link.eq_ignore_ascii_case(&link))
+            .map(|iface| (iface.class, iface.link.clone()))
+    };
+    let Some((class, canonical_link)) = found else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+    let (_, instance_key) = keys(&class, &canonical_link);
+    let full = format!("\\Registry\\{instance_key}\\Device Parameters");
+    let mut wide: Vec<u16> = full.encode_utf16().collect();
+    let name = UNICODE_STRING {
+        Length: (wide.len() * 2) as u16,
+        MaximumLength: (wide.len() * 2) as u16,
+        Buffer: wide.as_mut_ptr(),
+    };
+    const ATTRIBUTES: u32 = 0x40 | 0x200; // OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE
+    let oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+        Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: &raw const name,
+        Attributes: ATTRIBUTES,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    // SAFETY: local `oa` and `name` outlive `ZwCreateKey`.
+    unsafe {
+        cm::ZwCreateKey(
+            device_interface_key,
+            desired_access,
+            &raw const oa,
+            0,
+            core::ptr::null(),
+            0,
+            core::ptr::null_mut(),
+        )
+    }
+}

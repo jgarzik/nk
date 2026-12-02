@@ -38,5 +38,10 @@ global_asm!(
     nk_variadic nk_variadic__snprintf_s, nk_snprintf_s
     nk_variadic nk_variadic__snwprintf_s, nk_snwprintf_s
     nk_variadic nk_variadic_swprintf_s, nk_swprintf_s
+    nk_variadic nk_variadic_sprintf, nk_sprintf
+    nk_variadic nk_variadic__snprintf, nk_snprintf
+    nk_variadic nk_variadic_swprintf, nk_swprintf
+    nk_variadic nk_variadic_sscanf_s, nk_sscanf_s
+    nk_variadic nk_variadic_RtlInitializeSidEx, nk_rtl_initialize_sid_ex
 "#
 );

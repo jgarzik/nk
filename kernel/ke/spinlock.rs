@@ -38,6 +38,8 @@ pub enum Rank {
     QueueAttach = 14,
     /// Per-file intrusive IRP list (`io::file::NkFileExt.irp_lock`, `FILE_OBJECT.IrpList`).
     FileIrps = 15,
+    /// Security Reference Monitor logon-session table (`se::rm::LOGON_SESSIONS`).
+    SeLogonSessions = 16,
     /// Plug and Play inter-device dependencies (`pnp::depend`).
     PnpDependencies = 17,
     /// Plug and Play device interfaces (`pnp::interface`).
@@ -110,6 +112,8 @@ pub enum Rank {
     FirmwareTables = 48,
     /// `EPROCESS.Job` link/reference synchronization (`ps::process`).
     ProcessJobLink = 49,
+    /// Plug and Play `\Device\DeviceApi\Dev\Query` sessions (`pnp::devquery`).
+    PnpDevQuery = 50,
     /// The executive pool (`mm::pool`).
     Pool = 100,
     /// The cache manager's shared cache maps, their counts and lists
@@ -157,6 +161,9 @@ pub enum Rank {
     /// An object's own lock, a word of its header (`ob::security`):
     /// innermost of the locks held at `DISPATCH_LEVEL`.
     ObjectHeader = 235,
+    /// Per-thread `MutantListHead` list links (`ke::mutex::MUTANT_LIST_LOCK`):
+    /// leaf spinlock taken inside `ObjectLock` or alone during thread exit.
+    MutantList = 236,
     /// PCI configuration space (`hal::pci`): read and written from any
     /// context.
     PciConfig = 238,
@@ -233,6 +240,7 @@ const _: () = {
         Rank::Power,
         Rank::FirmwareTables,
         Rank::ProcessJobLink,
+        Rank::PnpDevQuery,
         Rank::Pool,
         Rank::CcMaster,
         Rank::CcVacbs,
@@ -253,6 +261,7 @@ const _: () = {
         Rank::Silo,
         Rank::Impersonation,
         Rank::ObjectHeader,
+        Rank::MutantList,
         Rank::PciConfig,
         Rank::DpcQueue,
         Rank::BugCheckCallbacks,

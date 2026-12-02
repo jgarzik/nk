@@ -16,6 +16,7 @@ pub mod access;
 pub mod audit;
 pub mod descriptor;
 pub mod impersonate;
+pub mod rm;
 pub mod sid;
 pub mod token;
 pub mod zwtoken;
@@ -186,6 +187,39 @@ unsafe impl Sync for ExportsVariable {}
 
 /// `SeExports` (`ntifs.h`): the kernel's well-known SIDs and privileges.
 pub static SeExports: ExportsVariable = ExportsVariable(&raw const EXPORTS.0);
+
+/// Static immutable public default DACL (`ACL` revision 2, 2 ACEs):
+/// - `ACCESS_ALLOWED_ACE` granting `GENERIC_ALL` (`0x1000_0000`) to `SYSTEM` (`S-1-5-18`)
+/// - `ACCESS_ALLOWED_ACE` granting `GENERIC_READ | GENERIC_EXECUTE` (`0xA000_0000`) to `Everyone` (`S-1-1-0`)
+///
+/// Total size: 8 (ACL) + 20 (SYSTEM ACE) + 20 (WORLD ACE) = 48 bytes.
+#[repr(C, align(8))]
+struct StaticAcl([u8; 48]);
+
+static PUBLIC_DEFAULT_DACL_BYTES: StaticAcl = StaticAcl([
+    // ACL header: AclRevision=2, Sbz1=0, AclSize=48, AceCount=2, Sbz2=0
+    2, 0, 48, 0, 2, 0, 0, 0,
+    // ACE 0: AccessAllowed(0), flags=0, size=20, mask=GENERIC_ALL (0x10000000), S-1-5-18
+    0, 0, 20, 0, 0x00, 0x00, 0x00, 0x10, 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0,
+    // ACE 1: AccessAllowed(0), flags=0, size=20, mask=GENERIC_READ|GENERIC_EXECUTE (0xA0000000), S-1-1-0
+    0, 0, 20, 0, 0x00, 0x00, 0x00, 0xA0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+]);
+
+/// Exported pointer variable holding the address of an immutable ACL.
+#[repr(transparent)]
+pub struct AclVariable(*const u8);
+
+// SAFETY: points to immutable static `PUBLIC_DEFAULT_DACL_BYTES`.
+unsafe impl Sync for AclVariable {}
+
+impl AclVariable {
+    pub const fn address(&'static self) -> *const () {
+        core::ptr::from_ref(self).cast()
+    }
+}
+
+/// `SePublicDefaultDacl` (`ntifs.h`): pointer to the kernel's public default DACL.
+pub static SePublicDefaultDacl: AclVariable = AclVariable(PUBLIC_DEFAULT_DACL_BYTES.0.as_ptr());
 
 impl ExportsVariable {
     /// The address drivers import.
@@ -888,20 +922,64 @@ pub unsafe extern "C" fn RtlAddAce(
 /// [`RtlCheckTokenMembership`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/):
 /// check whether `sid` is enabled in `token_handle` (or the current effective
 /// token when null). NK's SYSTEM token is a member of SYSTEM, Administrators,
-/// Authenticated Users, and Everyone.
+/// `RtlCheckTokenMembership`: check whether the SID `sid` is enabled in
+/// `token_handle` (or the calling thread/process effective token when
+/// `token_handle` is null).
 ///
 /// # Safety
 /// `sid` points to a valid SID; `is_member` is writable.
 pub unsafe extern "C" fn RtlCheckTokenMembership(
-    _token_handle: *mut c_void,
+    token_handle: *mut c_void,
     sid: PSID,
     is_member: *mut u8,
 ) -> NTSTATUS {
     if sid.is_null() || is_member.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; SYSTEM/admin token holds privileged SIDs.
-    unsafe { is_member.write(1) };
+    // SAFETY: per the contract, `sid` points to a valid SID.
+    let sid_len = unsafe { RtlLengthSid(sid) } as usize;
+    if !(8..=68).contains(&sid_len) {
+        return STATUS_INVALID_SID;
+    }
+    // SAFETY: `sid` has `sid_len` readable bytes.
+    let sid_slice = unsafe { core::slice::from_raw_parts(sid.cast::<u8>(), sid_len) };
+    let member = if !token_handle.is_null() {
+        let (tok_ref, _) = match crate::ob::handle::reference_for(
+            token_handle as u64,
+            Some(&raw const crate::ob::object::TOKEN_TYPE),
+            0,
+            nk_ob::handles::Mode::Kernel,
+        ) {
+            Ok(r) => r,
+            Err(st) => return st,
+        };
+        // SAFETY: `tok_ref` holds a reference to a `TOKEN_TYPE` object.
+        let snap = unsafe { token::snapshot(tok_ref.body()) };
+        snap.has_sid(sid_slice, false)
+            && (!snap.is_restricted()
+                || snap.write_restricted
+                || snap.has_restricted_sid(sid_slice, false))
+    } else {
+        let mut subject =
+            core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
+        // SAFETY: capture current thread/process subject context.
+        let snap = unsafe {
+            token::SeCaptureSubjectContext(subject.as_mut_ptr());
+            let body = token::effective_body(subject.as_ptr());
+            let snap = (!body.is_null()).then(|| token::snapshot(body));
+            token::SeReleaseSubjectContext(subject.as_mut_ptr());
+            snap
+        };
+        let Some(snap) = snap else {
+            return STATUS_NO_TOKEN;
+        };
+        snap.has_sid(sid_slice, false)
+            && (!snap.is_restricted()
+                || snap.write_restricted
+                || snap.has_restricted_sid(sid_slice, false))
+    };
+    // SAFETY: per the contract.
+    unsafe { is_member.write(u8::from(member)) };
     STATUS_SUCCESS
 }
 
@@ -1840,6 +1918,24 @@ pub unsafe fn assign_created_sd(
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
     mode: i8,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    // SAFETY: per the contract.
+    unsafe { assign_created_sd_with_parent(None, explicit, is_directory, mapping, mode) }
+}
+
+/// Like [`assign_created_sd`], inheriting inheritable ACEs from `parent_body`'s
+/// security descriptor when present (matching Windows `ObInsertObject` ->
+/// `SeAssignSecurity` on named object-manager directories such as `\RPC Control`).
+///
+/// # Safety
+/// `parent_body` (if `Some`) is a live object body; `explicit` is null or
+/// readable per `mode`; `mapping` is a valid `GENERIC_MAPPING`.
+pub unsafe fn assign_created_sd_with_parent(
+    parent_body: Option<*mut u8>,
+    explicit: *const c_void,
+    is_directory: bool,
+    mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
+    mode: i8,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
     let cur_thread = crate::ke::thread::current();
     let cur_proc = if !cur_thread.is_null() {
         crate::ps::process::PsGetCurrentProcess()
@@ -1849,6 +1945,18 @@ pub unsafe fn assign_created_sd(
     if cur_proc.is_null() {
         return Ok(None);
     }
+    let parent_copies = parent_body.and_then(|p| {
+        // SAFETY: per the contract, `p` is a live object body.
+        let psd = unsafe { crate::ob::security::reference(p) };
+        if psd.is_null() {
+            return None;
+        }
+        // SAFETY: `psd` is a referenced self-relative SD.
+        let copies = unsafe { Copies::of(psd.cast()) };
+        // SAFETY: release reference acquired above.
+        unsafe { crate::ob::security::release(psd) };
+        copies
+    });
     let captured = if explicit.is_null() {
         None
     } else {
@@ -1859,9 +1967,10 @@ pub unsafe fn assign_created_sd(
     // SAFETY: local subject context, live `cur_proc`, and valid `mapping` pointer.
     let assigned = unsafe {
         token::SeCaptureSubjectContextEx(cur_thread.cast(), cur_proc, subject.as_mut_ptr());
+        let parent_parts = parent_copies.as_ref().map(Copies::parts);
         let explicit_parts = captured.as_ref().map(Copies::parts);
         let res = nk_se::assign::assign_security(&nk_se::assign::Creation {
-            parent: None,
+            parent: parent_parts.as_ref(),
             explicit: explicit_parts.as_ref(),
             token: token::effective(subject.as_ptr()),
             is_directory,
@@ -1917,6 +2026,18 @@ pub fn public_directory_sd() -> Option<Vec<u8>> {
         .ok()
 }
 
+/// Security descriptor for `\BaseNamedObjects`, matching Windows' `basesrv`
+/// DACL (`O:BAG:SYD:P(A;;0x000F000F;;;SY)(A;;0x000F000F;;;BA)(A;;0x0002000F;;;WD)(A;;0x00000002;;;RC)`)
+/// so `LocalService`, `NetworkService`, authenticated users, and
+/// `WRITE_RESTRICTED` services (`WD` / `S-1-5-33`) can open and create
+/// synchronization objects.
+pub fn base_named_objects_sd() -> Option<Vec<u8>> {
+    nk_se::sddl::parse(
+        "O:BAG:SYD:P(A;;0x000F000F;;;SY)(A;;0x000F000F;;;BA)(A;;0x0002000F;;;WD)(A;;0x00000002;;;RC)",
+    )
+    .ok()
+}
+
 /// Whether the calling thread's effective token holds `SeChangeNotifyPrivilege`
 /// enabled (Windows bypass-traverse-checking privilege, `SEC-5`).
 pub fn subject_has_traverse_privilege() -> bool {
@@ -1953,12 +2074,29 @@ pub unsafe extern "C" fn ObSetSecurityObjectByPointer(
     use crate::ob::object as ob_object;
     // SAFETY: per the contract.
     unsafe {
-        let new = match capture_sd(descriptor, nk_ntabi::io::KERNEL_MODE) {
+        let mut new = match capture_sd(descriptor, nk_ntabi::io::KERNEL_MODE) {
             Ok(c) => c,
             Err(status) => return status,
         };
         let body = object.cast::<u8>();
-        if !core::ptr::eq(ob_object::type_of(body), &raw const ob_object::DEVICE_TYPE) {
+        let ty = ob_object::type_of(body);
+        let mapping = access::mapping_of(ty.generic_mapping());
+        // Map generic rights in newly supplied SACL/DACL entries against the
+        // object type's `GENERIC_MAPPING` (`SeSetSecurityDescriptorInfoEx` ->
+        // `RtlpApplyAclToObject`), keeping `INHERIT_ONLY_ACE` entries untouched.
+        if (information & 0x0000_0008) != 0
+            && let Some(ref sacl) = new.parts[2]
+            && let Some(mapped) = nk_se::acl::applied(sacl, &mapping)
+        {
+            new.parts[2] = Some(mapped);
+        }
+        if (information & 0x0000_0004) != 0
+            && let Some(ref dacl) = new.parts[3]
+            && let Some(mapped) = nk_se::acl::applied(dacl, &mapping)
+        {
+            new.parts[3] = Some(mapped);
+        }
+        if !core::ptr::eq(ty, &raw const ob_object::DEVICE_TYPE) {
             return set_object_security(body, &new, information);
         }
         let replaced = crate::io::device::replace_security(body.cast(), |old| {
@@ -2191,28 +2329,47 @@ pub extern "C" fn SePrivilegeObjectAuditAlarm(
 ) {
 }
 
-/// `SeTokenIsRestricted`: NK tokens are unrestricted; returns 0.
-pub extern "C" fn SeTokenIsRestricted(_token: *mut c_void) -> u8 {
-    0
-}
-
-/// `SeQueryAuthenticationIdToken`: write the token's authentication LUID
-/// (`SYSTEM_LUID = 0x3E7`).
+/// `SeTokenIsRestricted`: whether `token` carries restricting SIDs.
+/// Handles both real `TOKEN_TYPE` objects and `SeTokenFromAccessInformation`
+/// pseudo-tokens safely.
 ///
 /// # Safety
+/// `token` is null or points to a live `TOKEN_TYPE` body or access-info pseudo-token.
+pub unsafe extern "C" fn SeTokenIsRestricted(token: *mut c_void) -> u8 {
+    if token.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract; `resolve` dispatches by magic tag.
+    let Some((tok, _)) = (unsafe { token::resolve(token.cast()) }) else {
+        return 0;
+    };
+    u8::from(tok.is_restricted())
+}
+
+/// `SeQueryAuthenticationIdToken`: write the token's authentication LUID.
+/// Handles both real `TOKEN_TYPE` objects and `SeTokenFromAccessInformation`
+/// pseudo-tokens without reading an `OBJECT_HEADER` before caller buffers.
+///
+/// # Safety
+/// `token` is null or a live `TOKEN_TYPE` object / access-info pseudo-token;
 /// `authentication_id` is writable.
 pub unsafe extern "C" fn SeQueryAuthenticationIdToken(
-    _token: *mut c_void,
+    token: *mut c_void,
     authentication_id: *mut nk_ntabi::se::LUID,
 ) -> NTSTATUS {
-    if authentication_id.is_null() {
+    if token.is_null() || authentication_id.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: per the contract; `resolve` checks magic before reading fields.
+    let Some((tok, _)) = (unsafe { token::resolve(token.cast()) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let luid = tok.authentication_id;
     // SAFETY: per the contract.
     unsafe {
         authentication_id.write_unaligned(nk_ntabi::se::LUID {
-            LowPart: 0x3E7,
-            HighPart: 0,
+            LowPart: luid as u32,
+            HighPart: (luid >> 32) as i32,
         });
     }
     STATUS_SUCCESS
@@ -2234,4 +2391,16 @@ pub unsafe extern "C" fn SeReleaseSecurityDescriptor(
     {
         let _ = crate::mm::pool::free(captured_sd.cast());
     }
+}
+
+/// [`LsaFreeReturnBuffer`](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsafreereturnbuffer):
+/// free a kernel buffer allocated by LSA (`rdbss.sys`).
+///
+/// # Safety
+/// `buffer` is null or a pool buffer allocated by kernel LSA.
+pub unsafe extern "C" fn LsaFreeReturnBuffer(buffer: *mut c_void) -> NTSTATUS {
+    if !buffer.is_null() {
+        let _ = crate::mm::pool::free(buffer.cast());
+    }
+    STATUS_SUCCESS
 }

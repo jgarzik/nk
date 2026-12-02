@@ -148,6 +148,18 @@ pub unsafe extern "C" fn ExAcquireRundownProtection(reference: *mut EX_RUNDOWN_R
     acquire(unsafe { word(reference) })
 }
 
+/// [`ExAcquireRundownProtectionEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exacquirerundownprotectionex).
+///
+/// # Safety
+/// `reference` points to initialised run-down protection.
+pub unsafe extern "C" fn ExAcquireRundownProtectionEx(
+    reference: *mut EX_RUNDOWN_REF,
+    count: u32,
+) -> u8 {
+    // SAFETY: per the contract.
+    acquire_ex(unsafe { word(reference) }, count)
+}
+
 /// [`ExReleaseRundownProtection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaserundownprotection).
 ///
 /// # Safety

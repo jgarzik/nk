@@ -159,4 +159,27 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, se::audit::SeSetAuditParameter),
     export!(Implemented, se::token::SeSetSessionIdTokenWithLinked),
     export!(Implemented, se::access::SeSrpAccessCheck),
+    export!(Implemented, se::sid::SeConvertStringSidToSid),
+    export_variable!(Implemented, "SePublicDefaultDacl", se::SePublicDefaultDacl),
+    export!(Implemented, se::audit::SeAuditingFileEventsWithContext),
+    export!(Implemented, se::sid::SeGetLinkedToken),
+    export_entry!(
+        Implemented,
+        "RtlInitializeSidEx",
+        se::sid::nk_variadic_RtlInitializeSidEx
+    ),
+    export!(Implemented, se::sid::RtlCheckTokenCapability),
+    export!(Implemented, se::LsaFreeReturnBuffer),
+    export!(
+        Implemented,
+        se::rm::SeMarkLogonSessionForTerminationNotification
+    ),
+    export!(
+        Implemented,
+        se::rm::SeRegisterLogonSessionTerminatedRoutineEx
+    ),
+    export!(
+        Implemented,
+        se::rm::SeUnregisterLogonSessionTerminatedRoutineEx
+    ),
 ];

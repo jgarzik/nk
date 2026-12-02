@@ -247,6 +247,12 @@ pub fn ensure_system_root(info: &BootInfo) -> Result<(), NTSTATUS> {
 
     let boot_dev = wide("\\Device\\BootDevice");
     let _ = ob::insert_link(&boot_dev, &wide(&target));
+    if info.is_winpe() {
+        let x_drive = wide("\\GLOBAL??\\X:");
+        if ob::lookup(None, &x_drive).is_err() {
+            let _ = ob::insert_link(&x_drive, &wide(&target));
+        }
+    }
     let st = ob::insert_link(&sysroot, &wide("\\Device\\BootDevice\\Windows"));
     if st != STATUS_SUCCESS && st != STATUS_OBJECT_NAME_COLLISION {
         return Err(st);

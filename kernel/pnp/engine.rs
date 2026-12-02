@@ -278,6 +278,124 @@ pub fn boot_drivers_loaded() {
     settle();
 }
 
+/// Reset devices that could not install or load their driver before
+/// `\SystemRoot` and the `DRIVERS` hive were mounted (`problem 28`/`39`) back
+/// to `State::Identified`, then mark boot drivers loaded and settle PnP.
+pub fn retry_deferred_after_sysroot() {
+    serialised(|| {
+        for pdo in node::all() {
+            node::with(pdo, |n| {
+                if n.state == State::Failed
+                    && matches!(
+                        n.problem,
+                        node::CM_PROB_FAILED_INSTALL | node::CM_PROB_DRIVER_FAILED_LOAD
+                    )
+                {
+                    n.state = State::Identified;
+                    n.problem = node::PROBLEM_NONE;
+                }
+            });
+        }
+        REQUESTS.lock().failed.clear();
+    });
+    boot_drivers_loaded();
+}
+
+/// Recursively query-remove a device subtree (`PiCMQueryRemove` /
+/// `CM_Query_And_Remove_SubTree`) bottom-up, rolling back with
+/// `IRP_MN_CANCEL_REMOVE_DEVICE` if any device in the subtree vetoes.
+///
+/// # Safety
+/// Caller holds the PnP engine serialization mutex at `PASSIVE_LEVEL`.
+unsafe fn query_remove_subtree_locked(pdo: usize) -> Result<(), (NTSTATUS, u32)> {
+    let Some(found) = node::get(pdo) else {
+        return Err((STATUS_NO_SUCH_DEVICE, 0));
+    };
+    let mut queried_children: Vec<usize> = Vec::new();
+    for child in &found.children {
+        if let Some(cn) = node::get(*child)
+            && cn.state == State::Started
+        {
+            // SAFETY: engine mutex is held; `child` is a live PDO in `node::TREE`.
+            unsafe { query_remove_subtree_locked(*child) }?;
+            queried_children.push(*child);
+        }
+    }
+    let _ = queried_children;
+    if found.state == State::Started {
+        let device = core::ptr::with_exposed_provenance_mut::<DEVICE_OBJECT>(pdo);
+        // SAFETY: `device` is a live PDO in the tree; the engine mutex is held
+        // at `PASSIVE_LEVEL`.
+        unsafe {
+            let (qst, _) = query::pnp(device, IRP_MN_QUERY_REMOVE_DEVICE, [0; 4]);
+            if !nt_success(qst) {
+                query::pnp(device, IRP_MN_CANCEL_REMOVE_DEVICE, [0; 4]);
+                // `PNP_VetoDriver = 3`.
+                return Err((STATUS_UNSUCCESSFUL, 3));
+            }
+            super::interface::device_stopped(pdo, false);
+            super::depend::forget(pdo);
+            if !found.reported {
+                query::pnp(device, IRP_MN_REMOVE_DEVICE, [0; 4]);
+            }
+            crate::po::fx::abandon_device(device);
+            take_back(pdo);
+        }
+        for svc in &found.drivers {
+            registry::service_stopped_serving(svc, &found.instance);
+        }
+        registry::clear_allocation(&found.instance);
+    }
+    node::with(pdo, |n| {
+        n.state = State::Failed;
+        n.problem = node::CM_PROB_WILL_BE_REMOVED;
+        n.enumerated = false;
+        n.drivers.clear();
+    });
+    Ok(())
+}
+
+/// Orderly query-remove and tear down a device stack (`PiCMQueryRemove` /
+/// `CM_Query_And_Remove_SubTree`), leaving the PDO registered with
+/// `CM_PROB_WILL_BE_REMOVED` so a subsequent restart can re-stack and start it.
+pub fn query_remove_device(pdo: usize) -> Result<(), (NTSTATUS, u32)> {
+    serialised(|| {
+        // SAFETY: `serialised` holds the PnP engine mutex at `PASSIVE_LEVEL`.
+        unsafe { query_remove_subtree_locked(pdo) }
+    })
+}
+
+/// Re-evaluate and start (or re-enumerate if already started) a device node
+/// after user-mode installation updates its `Enum` key (`PiCMDeviceAction`).
+pub fn restart_device(pdo: usize) {
+    let was_started = serialised(|| {
+        let state = node::with(pdo, |n| {
+            if n.state == State::Started {
+                true
+            } else {
+                if n.state == State::Failed {
+                    n.state = State::Identified;
+                    n.problem = node::PROBLEM_NONE;
+                    n.service = None;
+                    n.class = None;
+                }
+                false
+            }
+        });
+        if state == Some(true) {
+            // Re-enumerate directly under `serialised` while `pdo` is still
+            // pinned in `node::TREE` (no uncounted `Action::Enumerate` push).
+            enumerate(pdo);
+        } else if state == Some(false) {
+            REQUESTS.lock().failed.clear();
+        }
+        state
+    });
+    if was_started.is_some() {
+        settle();
+    }
+}
+
 /// The boot-start service `name` failed to initialise.
 pub fn driver_failed(name: &str) {
     let mut requests = REQUESTS.lock();
@@ -373,6 +491,7 @@ fn fail(pdo: usize, problem: u32, why: core::fmt::Arguments<'_>) {
     })
     .unwrap_or_default();
     kprintln!("pnp: {instance}: not started, problem {problem}: {why}");
+    super::devquery::notify_device_changed(&instance);
 }
 
 /// Ask a newly reported device who it is, and make its key.
@@ -761,9 +880,15 @@ fn add_drivers(pdo: usize) -> bool {
                 // SAFETY: the tree's device, at `PASSIVE_LEVEL`.
                 unsafe { query::pnp(device, IRP_MN_REMOVE_DEVICE, [0; 4]) };
             }
+            const STATUS_PNP_DEVICE_CONFIGURATION_PENDING: NTSTATUS = 0xC000_0495u32 as i32;
+            let problem = if status == STATUS_PNP_DEVICE_CONFIGURATION_PENDING {
+                node::CM_PROB_NEED_CLASS_CONFIG
+            } else {
+                node::CM_PROB_FAILED_ADD
+            };
             fail(
                 pdo,
-                node::CM_PROB_FAILED_ADD,
+                problem,
                 format_args!("AddDevice of {name} failed ({:#010x})", status as u32),
             );
             return true;
@@ -1318,6 +1443,7 @@ fn start(pdo: usize) {
         found.drivers.join(", ")
     };
     kprintln!("pnp: {}: started ({stack})", found.instance);
+    super::devquery::notify_device_changed(&found.instance);
 }
 
 /// The device's start failed after its drivers were added: tell them

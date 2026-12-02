@@ -1241,6 +1241,45 @@ pub unsafe extern "C" fn FsRtlCheckOplockEx2(
     }
 }
 
+/// [`FsRtlCheckUpperOplock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlcheckupperoplock):
+/// layered/redirector oplock state check (`rdbss.sys`). Delegates to
+/// [`FsRtlCheckOplockEx`] with caller's `flags`; `_new_lower_oplock_state` is
+/// unused while no lower filesystem oplock is stacked beneath `rdbss`.
+///
+/// # Safety
+/// `oplock` points to the FCB's `OPLOCK` field; `irp_ptr` is null or a live IRP.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn FsRtlCheckUpperOplock(
+    oplock: *mut *mut c_void,
+    irp_ptr: *mut IRP,
+    _new_lower_oplock_state: u32,
+    flags: u32,
+    context: *mut c_void,
+    completion: *mut c_void,
+    post: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: per caller contract.
+    unsafe { FsRtlCheckOplockEx(oplock, irp_ptr, flags, context, completion, post) }
+}
+
+/// [`FsRtlUpperOplockFsctrl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlupperoplockfsctrl):
+/// layered/redirector oplock FSCTL handler (`rdbss.sys`). Delegates to
+/// [`FsRtlOplockFsctrlEx`]; `_lower_oplock_state` is unused while no lower
+/// filesystem oplock is stacked beneath `rdbss`.
+///
+/// # Safety
+/// `oplock` points to the FCB's `OPLOCK` field; `irp_ptr` is a live IRP.
+pub unsafe extern "C" fn FsRtlUpperOplockFsctrl(
+    oplock: *mut *mut c_void,
+    irp_ptr: *mut IRP,
+    open_count: u32,
+    _lower_oplock_state: u32,
+    flags: u32,
+) -> NTSTATUS {
+    // SAFETY: per caller contract.
+    unsafe { FsRtlOplockFsctrlEx(oplock, irp_ptr, open_count, flags) }
+}
+
 /// [`FsRtlOplockBreakH`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtloplockbreakh):
 /// break any handle-caching (`Batch`, `Filter`, `RH`, `RWH`) oplocks on the file.
 ///

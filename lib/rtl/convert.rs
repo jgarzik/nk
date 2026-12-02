@@ -335,6 +335,21 @@ pub fn fields_time(fields: [i16; 8]) -> Option<u64> {
     Some(ms_total as u64 * 10_000)
 }
 
+/// `RtlTimeToElapsedTimeFields`: split an elapsed 100 ns interval into
+/// `[Year(0), Month(0), Day, Hour, Minute, Second, Milliseconds, Weekday(0)]`.
+pub fn elapsed_time_fields(elapsed_100ns: u64) -> [i16; 8] {
+    let total_ms = elapsed_100ns / 10_000;
+    let ms = (total_ms % 1000) as i16;
+    let total_secs = total_ms / 1000;
+    let sec = (total_secs % 60) as i16;
+    let total_mins = total_secs / 60;
+    let min = (total_mins % 60) as i16;
+    let total_hours = total_mins / 60;
+    let hour = (total_hours % 24) as i16;
+    let day = (total_hours / 24) as i16;
+    [0, 0, day, hour, min, sec, ms, 0]
+}
+
 /// `RtlComputeCrc32`: the CRC-32 (the reflected polynomial 0xEDB88320)
 /// of `bytes`, carried on from `partial`, the sum of what came before
 /// them.
@@ -681,5 +696,12 @@ mod tests {
         for bad in [1, 3, 7, 9, 36] {
             assert_eq!(int64_text(42, bad), None);
         }
+    }
+
+    #[test]
+    fn elapsed_time_fields_splits_days_hours_minutes_seconds_ms() {
+        let elapsed = ((3u64 * 86400 + 14 * 3600 + 25 * 60 + 36) * 1000 + 789) * 10_000 + 9_999;
+        assert_eq!(elapsed_time_fields(elapsed), [0, 0, 3, 14, 25, 36, 789, 0]);
+        assert_eq!(elapsed_time_fields(0), [0; 8]);
     }
 }

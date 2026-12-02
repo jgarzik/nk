@@ -732,15 +732,13 @@ pub struct Extra {
     pub txn_parameters: usize,
 }
 
-/// As [`open`], with the name as the counted string it was given in
-/// (`request.name` is not looked at) and with `extra`. Returns the
-/// handle and what the create completed with: a success status and
-/// the driver's `IoStatus.Information`.
-pub fn open_as(
+/// Open a `FILE_OBJECT` without inserting a handle into any handle table.
+/// Returns the referenced `ObRef`, granted access mask, and `IoResult`.
+fn open_object_as(
     request: &OpenRequest<'_>,
     name: &[u16],
     extra: &Extra,
-) -> Result<(u64, IoResult), NTSTATUS> {
+) -> Result<(ObRef, u32, IoResult), NTSTATUS> {
     // A pipe or a mailslot is created with few options
     // (`FILE_VALID_PIPE_OPTION_FLAGS`, `FILE_VALID_MAILSLOT_OPTION_FLAGS`
     // in `ntifs.h`): any other is refused before the name is looked at.
@@ -988,33 +986,9 @@ pub fn open_as(
     };
     let status = match result {
         Ok((r, granted)) if nt_success(r.status) => {
-            // SAFETY: `file` is the open file; the handle takes its own
-            // reference and the creating one is given up. Without a
-            // handle that ends the file: its type sends the driver the
-            // cleanup and the close. An open for kernel mode gives the
-            // kernel handle, which user mode has no use of; an open on
-            // behalf of user mode gives the process's own name for the
-            // entry, by which that requestor's later requests are held
-            // to what the handle was granted.
-            unsafe {
-                let kernel = request.requestor_mode == KERNEL_MODE && !extra.process_handle;
-                // Marked as having had a handle before it has one: the
-                // handle's number can be guessed, and from the moment
-                // it is in the table another thread may close it and
-                // write the flags (`cleanup`). Nothing else can reach
-                // the file yet, nor if no handle is made.
-                (*file).Flags |= FO_HANDLE_CREATED;
-                let attributes = nk_ob::handles::Attributes {
-                    inherit: extra.inherit,
-                    protect_from_close: false,
-                };
-                let handle = handle::open_with(body, granted, attributes, kernel);
-                if handle.is_err() {
-                    (*file).Flags &= !FO_HANDLE_CREATED;
-                }
-                object::dereference(body);
-                return handle.map(|handle| (handle, r));
-            }
+            // SAFETY: `body` carries the sole creator reference on the open `FILE_OBJECT`.
+            let ob = unsafe { ObRef::adopt(body) };
+            return Ok((ob, granted, r));
         }
         Ok((r, _)) => r.status,
         Err(IoError::StatusMismatch {
@@ -1050,6 +1024,40 @@ pub fn open_as(
         object::dereference(body);
     }
     Err(status)
+}
+
+/// As [`open`], with the name as the counted string it was given in
+/// (`request.name` is not looked at) and with `extra`. Returns the
+/// handle and what the create completed with: a success status and
+/// the driver's `IoStatus.Information`.
+pub fn open_as(
+    request: &OpenRequest<'_>,
+    name: &[u16],
+    extra: &Extra,
+) -> Result<(u64, IoResult), NTSTATUS> {
+    let (ob, granted, r) = open_object_as(request, name, extra)?;
+    let body = ob.body();
+    let file = body.cast::<FILE_OBJECT>();
+    // SAFETY: `file` is the open file; the handle takes its own reference and
+    // dropping `ob` releases the creator reference. Without a handle that ends
+    // the file: its type sends the driver the cleanup and the close.
+    unsafe {
+        let kernel = request.requestor_mode == KERNEL_MODE && !extra.process_handle;
+        // Marked as having had a handle before it has one: the handle's number
+        // can be guessed, and from the moment it is in the table another thread
+        // may close it and write the flags (`cleanup`).
+        (*file).Flags |= FO_HANDLE_CREATED;
+        let attributes = nk_ob::handles::Attributes {
+            inherit: extra.inherit,
+            protect_from_close: false,
+        };
+        let handle = handle::open_with(body, granted, attributes, kernel);
+        if handle.is_err() {
+            (*file).Flags &= !FO_HANDLE_CREATED;
+        }
+        drop(ob);
+        handle.map(|handle| (handle, r))
+    }
 }
 
 /// Close a handle from [`open`]: what `NtClose` returns. The file
@@ -1136,6 +1144,9 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
             }
             device::dereference(device);
         }
+        // Tear down any SFIO stream identifiers attached to this `FILE_OBJECT`
+        // so closed files never leak SFIO pool blocks or cause pointer ABA.
+        super::priority::cleanup_sfio(file);
         // Tear down `NkFileExt` now that the driver's final `IRP_MJ_CLOSE`
         // callback has returned (ARCH-1, OB-2, OB-3).
         let ext_ptr = object::own_record(object.cast()).cast::<NkFileExt>();
@@ -1733,6 +1744,32 @@ pub unsafe fn query_information_object(
     .wait()
 }
 
+/// Set information `class` directly on a referenced `FILE_OBJECT` without
+/// opening or closing a handle.
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+pub unsafe fn set_information_object(
+    file: *mut FILE_OBJECT,
+    class: u32,
+    input: &[u8],
+) -> Result<IoResult, IoError> {
+    let buf = Buffer::of(input);
+    // SAFETY: take a reference consumed by `send_referenced`; `input` lives until wait.
+    unsafe {
+        object::reference(file.cast());
+        send_referenced(
+            file,
+            0,
+            IRP_MJ_SET_INFORMATION,
+            |_| [u64::from(buf.len as u32), u64::from(class), 0, 0],
+            KERNEL_MODE,
+            |_, irp, _| system_buffer_as(irp, buf, 0, KERNEL_MODE),
+        )
+    }?
+    .wait()
+}
+
 /// What a request the I/O manager refused before any driver saw it
 /// comes back as: its status, as a system service returns it. So does
 /// one made through a handle that names no file or was not granted the
@@ -1975,29 +2012,124 @@ pub unsafe fn set_information_as(
 ) -> Result<IoResult, IoError> {
     const DELETE: u32 = 0x0001_0000;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
     let needed_access = match class {
         4 => FILE_WRITE_ATTRIBUTES,      // FileBasicInformation
-        10 | 13 | 64 => DELETE,          // Rename / Disposition / DispositionEx
+        10 | 13 | 64 | 65 => DELETE,     // Rename / Disposition / DispositionEx / RenameEx
         19 | 20 | 39 => FILE_WRITE_DATA, // Allocation / EndOfFile / ValidDataLength
         _ => 0,
     };
-    // SAFETY: user-mode buffers are probed and copied safely in `system_buffer_as`.
-    unsafe {
+
+    // For `FileRenameInformation` (10) / `FileRenameInformationEx` (65) /
+    // `FileLinkInformation` (11) / `FileLinkInformationEx` (66), Windows' I/O
+    // manager (`IopOpenLinkOrRenameTarget`) opens the target parent directory
+    // with `SL_OPEN_TARGET_DIRECTORY` whenever `RootDirectory != NULL` or
+    // `FileName` contains a path separator, placing the target `FILE_OBJECT`
+    // in `Parameters.SetFile.FileObject` and `ReplaceIfExists` in
+    // `Parameters.SetFile.ReplaceIfExists`.
+    let mut target_guard: Option<ObRef> = None;
+    let mut param2 = 0u64;
+    let mut param3 = 0u64;
+    let mut captured_rename: Option<Vec<u8>> = None;
+
+    if matches!(class, 10 | 11 | 65 | 66) {
+        // Validate the source file handle and required access BEFORE opening
+        // any target directory so unauthorized callers cannot probe paths.
+        let src_hmode = if mode == KERNEL_MODE {
+            Mode::Kernel
+        } else {
+            Mode::User
+        };
+        let _ = handle::reference_for(
+            handle,
+            Some(&raw const object::FILE_TYPE),
+            needed_access,
+            src_hmode,
+        )
+        .map_err(IoError::Refused)?;
+        if input.len < 20 || input.len > 65536 {
+            return Err(IoError::Refused(STATUS_INFO_LENGTH_MISMATCH));
+        }
+        // SAFETY: fault-protected capture of `FILE_RENAME_INFORMATION`.
+        let cap = unsafe { crate::svc::capture::capture_bytes(input.ptr(), input.len, mode) }
+            .map_err(IoError::Refused)?;
+        let replace = if matches!(class, 10 | 11) {
+            cap[0] != 0
+        } else {
+            (u32::from_le_bytes([cap[0], cap[1], cap[2], cap[3]]) & 1) != 0
+        };
+        let root_dir = u64::from_le_bytes([
+            cap[8], cap[9], cap[10], cap[11], cap[12], cap[13], cap[14], cap[15],
+        ]);
+        let fname_bytes = u32::from_le_bytes([cap[16], cap[17], cap[18], cap[19]]) as usize;
+        if (fname_bytes & 1) != 0 || 20usize.saturating_add(fname_bytes) > cap.len() {
+            return Err(IoError::Refused(STATUS_INVALID_PARAMETER));
+        }
+        let fname_u16: Vec<u16> = cap[20..20 + fname_bytes]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        param3 = u64::from(replace);
+        if root_dir != 0 || fname_u16.contains(&u16::from(b'\\')) {
+            // Keep `requestor_mode = mode` so target-directory ACLs and
+            // namespace visibility are enforced against the caller's token,
+            // and open directly as an `ObRef` without exposing a temporary
+            // handle in the user handle table.
+            let req = OpenRequest {
+                name: "",
+                root: (root_dir != 0).then_some(root_dir),
+                desired_access: FILE_WRITE_DATA | 0x0010_0000,
+                share_access: FILE_SHARE_ALL,
+                create_options: 0,
+                disposition: 1, // FILE_OPEN
+                kind: Kind::File,
+                requestor_mode: mode,
+            };
+            let extra = Extra {
+                location_flags: SL_OPEN_TARGET_DIRECTORY,
+                ..Extra::default()
+            };
+            let (ob, _, _) = open_object_as(&req, &fname_u16, &extra).map_err(IoError::Refused)?;
+            param2 = ob.body().addr() as u64;
+            target_guard = Some(ob);
+        }
+        captured_rename = Some(cap);
+    }
+
+    let (eff_buf, eff_mode) = match captured_rename.as_deref() {
+        Some(slice) => (Buffer::of(slice), KERNEL_MODE),
+        None => (input, mode),
+    };
+    // SAFETY: user-mode buffers are probed and copied safely in `system_buffer_as`;
+    // `target_guard` keeps `param2` (`TargetFileObject`) live until `wait()` finishes.
+    let res = unsafe {
         send(
             handle,
             IRP_MJ_SET_INFORMATION,
-            |_| [u64::from(input.len as u32), u64::from(class), 0, 0],
+            |_| {
+                [
+                    u64::from(eff_buf.len as u32),
+                    u64::from(class),
+                    param2,
+                    param3,
+                ]
+            },
             mode,
             Needs::All(needed_access),
             |_, irp, _| {
-                if mode != KERNEL_MODE {
-                    probe_read(input)?;
+                if eff_mode != KERNEL_MODE {
+                    probe_read(eff_buf)?;
                 }
-                system_buffer_as(irp, input, 0, mode)
+                system_buffer_as(irp, eff_buf, 0, eff_mode)
             },
         )
     }?
-    .wait()
+    .wait();
+    drop(target_guard);
+    res
 }
 
 /// Acquire a synchronous file object's per-file serialization lock
@@ -4111,4 +4243,43 @@ pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
     close(handle);
     buf.truncate(off);
     Ok(buf)
+}
+
+/// [`IoIsFileObjectIgnoringSharing`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioisfileobjectignoringsharing):
+/// return `1` if `file_object` was marked with `IoSetFileObjectIgnoreSharing`,
+/// `0` otherwise (`rdbss.sys`).
+///
+/// # Safety
+/// `file_object` is null or a live `FILE_OBJECT`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoIsFileObjectIgnoringSharing(file_object: *const FILE_OBJECT) -> u8 {
+    if file_object.is_null() {
+        return 0;
+    }
+    // `FO_IGNORE_SHARING_ACCESS_CHECK` (`0x0080_0000` in `wdm.h` / `ntifs.h`).
+    const FO_IGNORE_SHARING_ACCESS_CHECK: u32 = 0x0080_0000;
+    // SAFETY: per caller contract.
+    u8::from(unsafe { ((*file_object).Flags & FO_IGNORE_SHARING_ACCESS_CHECK) != 0 })
+}
+
+/// [`IoSetFileOrigin`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosetfileorigin):
+/// mark or clear `FO_REMOTE_ORIGIN` on `file_object` (`mrxsmb20.sys`).
+///
+/// # Safety
+/// `file_object` is null or a live writable `FILE_OBJECT`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoSetFileOrigin(file_object: *mut FILE_OBJECT, remote: u8) -> NTSTATUS {
+    if file_object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const FO_REMOTE_ORIGIN: u32 = 0x0100_0000;
+    // SAFETY: per caller contract.
+    unsafe {
+        if remote != 0 {
+            (*file_object).Flags |= FO_REMOTE_ORIGIN;
+        } else {
+            (*file_object).Flags &= !FO_REMOTE_ORIGIN;
+        }
+    }
+    STATUS_SUCCESS
 }

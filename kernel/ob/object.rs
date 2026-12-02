@@ -346,7 +346,8 @@ impl ObjectType {
             || core::ptr::eq(self, &raw const TOKEN_TYPE)
             || core::ptr::eq(self, &raw const IO_COMPLETION_TYPE)
             || core::ptr::eq(self, &raw const WAIT_COMPLETION_PACKET_TYPE)
-            || core::ptr::eq(self, &raw const CALLBACK_TYPE))
+            || core::ptr::eq(self, &raw const CALLBACK_TYPE)
+            || core::ptr::eq(self, &raw const MUTANT_TYPE))
     }
 
     /// The type's name.
@@ -395,6 +396,7 @@ static TM_NAME: [u16; 4] = wide(b"TmTm");
 static RM_NAME: [u16; 4] = wide(b"TmRm");
 static EN_NAME: [u16; 4] = wide(b"TmEn");
 static TX_NAME: [u16; 4] = wide(b"TmTx");
+static ETW_REG_NAME: [u16; 15] = wide(b"EtwRegistration");
 
 /// Events (`KEVENT`): a temporary named event loses its name when its
 /// last handle closes. The generic rights are Windows'
@@ -523,12 +525,14 @@ pub static DIRECTORY_TYPE: ObjectType = ObjectType::new(
 /// Symbolic links (`OBJECT_SYMBOLIC_LINK`). Generic rights from
 /// `ObpSymbolicLinkMapping`.
 pub static SYMBOLIC_LINK_TYPE: ObjectType =
-    ObjectType::new(FIRST_TYPE_INDEX + 7, &SYMBOLIC_LINK_NAME, None).rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0000,
-        GenericExecute: 0x0002_0001,
-        GenericAll: 0x000F_0001,
-    });
+    ObjectType::new(FIRST_TYPE_INDEX + 7, &SYMBOLIC_LINK_NAME, None)
+        .closing(super::event_handle_closed)
+        .rights(GENERIC_MAPPING {
+            GenericRead: 0x0002_0001,
+            GenericWrite: 0x0002_0000,
+            GenericExecute: 0x0002_0001,
+            GenericAll: 0x000F_0001,
+        });
 /// Drivers (`DRIVER_OBJECT`).
 pub static DRIVER_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 8, &DRIVER_NAME, None);
 
@@ -625,14 +629,18 @@ pub static WORKER_FACTORY_TYPE: ObjectType =
     });
 
 /// Mutants (`KMUTANT`): `ExpMutantMapping` generic rights.
-pub static MUTANT_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 19, &MUTANT_NAME, None)
-    .closing(super::event_handle_closed)
-    .rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0000,
-        GenericExecute: 0x0012_0001,
-        GenericAll: 0x001F_0001,
-    });
+pub static MUTANT_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 19,
+    &MUTANT_NAME,
+    Some(crate::ke::mutex::delete_mutant),
+)
+.closing(super::event_handle_closed)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0001,
+    GenericWrite: 0x0002_0000,
+    GenericExecute: 0x0012_0001,
+    GenericAll: 0x001F_0001,
+});
 
 /// Semaphores (`KSEMAPHORE`): `ExpSemaphoreMapping` generic rights.
 pub static SEMAPHORE_TYPE: ObjectType =
@@ -780,8 +788,17 @@ pub static TX_TYPE: ObjectType =
         GenericAll: 0x001F_003F,
     });
 
+/// User-mode ETW provider registrations (`\ObjectTypes\EtwRegistration`).
+pub static ETW_REG_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 36, &ETW_REG_NAME, None)
+    .rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0002_0000,
+        GenericAll: 0x001F_0003,
+    });
+
 /// Every type, by index from `FIRST_TYPE_INDEX`.
-static TYPES: [&ObjectType; 36] = [
+static TYPES: [&ObjectType; 37] = [
     &EVENT_TYPE,
     &THREAD_TYPE,
     &DEVICE_TYPE,
@@ -818,6 +835,7 @@ static TYPES: [&ObjectType; 36] = [
     &RM_TYPE,
     &EN_TYPE,
     &TX_TYPE,
+    &ETW_REG_TYPE,
 ];
 
 /// How many types drivers may make: Windows' table of types holds 256

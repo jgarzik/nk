@@ -768,7 +768,14 @@ pub unsafe extern "C" fn NtAllocateVirtualMemory(
         ALLOC_GRANULARITY,
     ) {
         Ok(res) => res,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() && !capture::is_user(mode) {
+                kprintln!(
+                    "mm-miss: NtAllocateVirtualMemory(base={req_base:#x} sz={req_size:#x} type={allocation_type:#x} prot={protect:#x}) -> {st:#x}"
+                );
+            }
+            return st;
+        }
     };
     // SAFETY: per the contract; `capture::write` probes and fault-protects user pointers.
     if let Err(st) = unsafe {
@@ -868,7 +875,14 @@ pub unsafe extern "C" fn NtAllocateVirtualMemoryEx(
         align,
     ) {
         Ok(res) => res,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() && !capture::is_user(mode) {
+                kprintln!(
+                    "mm-miss: NtAllocateVirtualMemoryEx(base={req_base:#x} sz={req_size:#x} type={allocation_type:#x} prot={page_protection:#x}) -> {st:#x}"
+                );
+            }
+            return st;
+        }
     };
     // SAFETY: per the contract; `capture::write` probes and fault-protects user pointers.
     if let Err(st) = unsafe {
@@ -3037,6 +3051,19 @@ fn resolve_in_space(
     }
 }
 
+/// True if `va` falls inside a VAD of the current process's [`AddressSpace`].
+pub fn has_vad_at(va: u64) -> bool {
+    let proc = process::PsGetCurrentProcess().cast::<u8>();
+    if proc.is_null() {
+        return false;
+    }
+    // SAFETY: current process is live.
+    let Some(space) = (unsafe { process::address_space(proc) }) else {
+        return false;
+    };
+    space.read().vads.find_containing(va).is_some()
+}
+
 /// Entry point from `mm::fault::page_fault` for any low-half virtual address.
 pub fn handle_fault(va: u64, access: Access, _user_mode: bool) -> UserFault {
     let proc = process::PsGetCurrentProcess().cast::<u8>();
@@ -3204,4 +3231,217 @@ pub extern "C" fn MmRotatePhysicalView(
     _context: *mut c_void,
 ) -> NTSTATUS {
     STATUS_NOT_SUPPORTED
+}
+
+/// Commit a reserved user virtual range `[base_va, base_va + size)` as
+/// `PAGE_READWRITE` in `proc_body`'s address space.
+///
+/// # Safety
+/// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
+pub(crate) unsafe fn commit_process_range(
+    proc_body: *mut u8,
+    base_va: u64,
+    size: u64,
+) -> Result<(), NTSTATUS> {
+    if size == 0
+        || base_va < MIN_USER_VA
+        || base_va.checked_add(size).is_none_or(|e| e > USER_PROBE_VA)
+    {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let target = TargetProcess {
+        proc: proc_body,
+        _owned: None,
+    };
+    let _ = allocate_vm(
+        &target,
+        base_va,
+        size,
+        MEM_COMMIT,
+        protect::PAGE_READWRITE,
+        MIN_USER_VA,
+        USER_PROBE_VA,
+        ALLOC_GRANULARITY,
+    )?;
+    Ok(())
+}
+
+/// Read `dst.len()` bytes from `src_va` in `proc_body`'s address space.
+///
+/// # Safety
+/// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
+pub(crate) unsafe fn read_process_bytes(
+    proc_body: *mut u8,
+    src_va: u64,
+    dst: &mut [u8],
+) -> Result<(), NTSTATUS> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    if src_va < MIN_USER_VA
+        || src_va
+            .checked_add(dst.len() as u64)
+            .is_none_or(|e| e > USER_PROBE_VA)
+    {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    // SAFETY: `proc_body` is a live `EPROCESS`.
+    let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
+    let mut cur = src_va;
+    let mut off_dst = 0usize;
+    while off_dst < dst.len() {
+        let page_off = (cur & PAGE_MASK) as usize;
+        let chunk = (dst.len() - off_dst).min(PAGE_SIZE - page_off);
+        let pa = fault_and_pin(space, cur, false, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+        let src_ptr = phys_to_virt(pa);
+        // SAFETY: `pa` is pinned until `unpin_frame`; `chunk` fits in one page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr().add(off_dst), chunk);
+        }
+        super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+        cur += chunk as u64;
+        off_dst += chunk;
+    }
+    Ok(())
+}
+
+/// Write `src` to `dst_va` in `proc_body`'s address space.
+///
+/// # Safety
+/// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
+pub(crate) unsafe fn write_process_bytes(
+    proc_body: *mut u8,
+    dst_va: u64,
+    src: &[u8],
+) -> Result<(), NTSTATUS> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    if dst_va < MIN_USER_VA
+        || dst_va
+            .checked_add(src.len() as u64)
+            .is_none_or(|e| e > USER_PROBE_VA)
+    {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    // SAFETY: `proc_body` is a live `EPROCESS`.
+    let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
+    let mut cur = dst_va;
+    let mut off_src = 0usize;
+    while off_src < src.len() {
+        let page_off = (cur & PAGE_MASK) as usize;
+        let chunk = (src.len() - off_src).min(PAGE_SIZE - page_off);
+        let pa = fault_and_pin(space, cur, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+        let dst_ptr = phys_to_virt(pa);
+        // SAFETY: `pa` is pinned until `unpin_frame`; `chunk` fits in one page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr().add(off_src), dst_ptr, chunk);
+        }
+        super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+        cur += chunk as u64;
+        off_src += chunk;
+    }
+    Ok(())
+}
+
+/// Atomically push `entry_va` onto a user-mode `SINGLE_LIST_ENTRY` head at
+/// `head_va` in `proc_body`'s address space (`*entry_va = old; *head_va = entry_va`).
+///
+/// # Safety
+/// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
+pub(crate) unsafe fn atomic_push_slist_u64(
+    proc_body: *mut u8,
+    head_va: u64,
+    entry_va: u64,
+) -> Result<(), NTSTATUS> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    if (head_va & 7) != 0
+        || (entry_va & 7) != 0
+        || head_va == entry_va
+        || head_va < MIN_USER_VA
+        || entry_va < MIN_USER_VA
+        || head_va.checked_add(8).is_none_or(|e| e > USER_PROBE_VA)
+        || entry_va.checked_add(8).is_none_or(|e| e > USER_PROBE_VA)
+    {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    // SAFETY: `proc_body` is a live `EPROCESS`.
+    let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
+    let head_pa =
+        fault_and_pin(space, head_va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    let Ok(entry_pa) = fault_and_pin(space, entry_va, true, is_cur) else {
+        super::pfn::unpin_frame(head_pa / PAGE_SIZE as u64);
+        return Err(STATUS_ACCESS_VIOLATION);
+    };
+    let mut pushed = false;
+    // SAFETY: both addresses are 8-byte aligned, writable, and pinned in PFN.
+    unsafe {
+        let head_atom = &*phys_to_virt(head_pa).cast::<AtomicU64>();
+        let entry_atom = &*phys_to_virt(entry_pa).cast::<AtomicU64>();
+        for _ in 0..4096 {
+            let old = head_atom.load(Ordering::Acquire);
+            entry_atom.store(old, Ordering::Release);
+            if head_atom
+                .compare_exchange_weak(old, entry_va, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                pushed = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    super::pfn::unpin_frame(entry_pa / PAGE_SIZE as u64);
+    super::pfn::unpin_frame(head_pa / PAGE_SIZE as u64);
+    if pushed {
+        Ok(())
+    } else {
+        Err(STATUS_INSUFFICIENT_RESOURCES)
+    }
+}
+
+/// Atomically increment a 4-byte aligned `u32` at `va` in `proc_body`'s address space.
+///
+/// # Safety
+/// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
+pub(crate) unsafe fn atomic_inc_u32(proc_body: *mut u8, va: u64) -> Result<u32, NTSTATUS> {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    // SAFETY: `proc_body` is a live `EPROCESS`.
+    let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
+    let pa = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: 4-byte aligned, writable, pinned frame.
+    let prev = unsafe { (&*phys_to_virt(pa).cast::<AtomicU32>()).fetch_add(1, Ordering::AcqRel) };
+    super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+    Ok(prev)
+}
+
+/// Atomically OR `mask` into a 4-byte aligned `u32` at `va` in `proc_body`'s
+/// address space, returning the previous value.
+///
+/// # Safety
+/// `proc_body` must point to a live referenced `PROCESS_TYPE` body.
+pub(crate) unsafe fn atomic_or_u32(
+    proc_body: *mut u8,
+    va: u64,
+    mask: u32,
+) -> Result<u32, NTSTATUS> {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    if (va & 3) != 0 || va < MIN_USER_VA || va.checked_add(4).is_none_or(|e| e > USER_PROBE_VA) {
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+    let is_cur = proc_body == process::PsGetCurrentProcess().cast::<u8>();
+    // SAFETY: `proc_body` is a live `EPROCESS`.
+    let space = unsafe { process::address_space(proc_body) }.ok_or(STATUS_INVALID_HANDLE)?;
+    let pa = fault_and_pin(space, va, true, is_cur).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+    // SAFETY: 4-byte aligned, writable, pinned frame.
+    let prev = unsafe { (&*phys_to_virt(pa).cast::<AtomicU32>()).fetch_or(mask, Ordering::AcqRel) };
+    super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
+    Ok(prev)
 }

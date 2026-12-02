@@ -154,6 +154,34 @@ pub struct ALPC_HANDLE_ATTR {
     pub DesiredAccess: u32,
 }
 
+/// `ALPC_HANDLE_ATTR32` (16 bytes): element of an indirect handle array
+/// (`ALPC_HANDLEFLG_DUPLICATE_INDIRECT`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_HANDLE_ATTR32 {
+    pub Flags: u32,
+    pub Handle: u32,
+    pub ObjectType: u32,
+    pub DesiredAccess: u32,
+}
+
+/// `ALPC_MESSAGE_HANDLE_INFORMATION` (20 bytes): payload of
+/// `NtAlpcQueryInformationMessage(..., AlpcMessageHandleInformation, ...)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_MESSAGE_HANDLE_INFO {
+    pub Index: u32,
+    pub Flags: u32,
+    pub Handle: u32,
+    pub ObjectType: u32,
+    pub GrantedAccess: u32,
+}
+
+pub const ALPC_HANDLEFLG_DUPLICATE_SAME_ACCESS: u32 = 0x0001_0000;
+pub const ALPC_HANDLEFLG_DUPLICATE_SAME_ATTRIBUTES: u32 = 0x0002_0000;
+pub const ALPC_HANDLEFLG_DUPLICATE_INDIRECT: u32 = 0x0004_0000;
+pub const ALPC_HANDLEFLG_DUPLICATE_INHERIT: u32 = 0x0008_0000;
+
 /// `ALPC_TOKEN_ATTR` (24 bytes, bit 27).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -169,6 +197,15 @@ pub struct ALPC_TOKEN_ATTR {
 pub struct ALPC_PORT_ASSOCIATE_COMPLETION_PORT {
     pub CompletionKey: *mut c_void,
     pub CompletionPort: *mut c_void,
+}
+
+/// `ALPC_REGISTER_CALLBACK` (16 bytes, kernel-mode only): payload for
+/// `AlpcRegisterCallbackInformation` (class 9).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ALPC_REGISTER_CALLBACK {
+    pub CallbackObject: *mut c_void,
+    pub CallbackContext: *mut c_void,
 }
 
 /// `ALPC_BASIC_INFORMATION` (16 bytes).
@@ -209,8 +246,11 @@ const _: () = {
     assert!(size_of::<ALPC_DATA_VIEW_ATTR>() == 32);
     assert!(size_of::<ALPC_CONTEXT_ATTR>() == 32);
     assert!(size_of::<ALPC_HANDLE_ATTR>() == 24);
+    assert!(size_of::<ALPC_HANDLE_ATTR32>() == 16);
+    assert!(size_of::<ALPC_MESSAGE_HANDLE_INFO>() == 20);
     assert!(size_of::<ALPC_TOKEN_ATTR>() == 24);
     assert!(size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() == 16);
+    assert!(size_of::<ALPC_REGISTER_CALLBACK>() == 16);
     assert!(size_of::<ALPC_BASIC_INFORMATION>() == 16);
     assert!(size_of::<REMOTE_PORT_VIEW>() == 24);
     assert!(offset_of!(REMOTE_PORT_VIEW, ViewSize) == 8);
@@ -244,9 +284,11 @@ pub const ALPC_MESSAGE_ZONE_INFORMATION: u32 = 5;
 pub const ALPC_REGISTER_COMPLETION_LIST_INFORMATION: u32 = 6;
 pub const ALPC_UNREGISTER_COMPLETION_LIST_INFORMATION: u32 = 7;
 pub const ALPC_ADJUST_COMPLETION_LIST_CONCURRENCY_COUNT: u32 = 8;
-pub const ALPC_REGISTER_COMPLETION_LIST_WORKER_THREAD: u32 = 9;
-pub const ALPC_DISABLE_COMPLETION_LIST_INFORMATION: u32 = 10;
+pub const ALPC_REGISTER_CALLBACK_INFORMATION: u32 = 9;
+pub const ALPC_COMPLETION_LIST_RUNDOWN_INFORMATION: u32 = 10;
+pub const ALPC_WAIT_FOR_PORT_REFERENCES: u32 = 11;
 pub const ALPC_MAX_ALLOWED_MESSAGE_LENGTH_INFORMATION: u32 = 11;
+pub const ALPC_SERVER_SESSION_INFORMATION: u32 = 12;
 
 // `ALPC_MESSAGE_INFORMATION_CLASS`.
 pub const ALPC_MESSAGE_SID_INFORMATION: u32 = 0;

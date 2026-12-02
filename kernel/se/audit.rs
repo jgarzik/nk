@@ -400,3 +400,98 @@ pub unsafe extern "C" fn SeReportSecurityEventWithSubCategory(
     }
     STATUS_SUCCESS
 }
+
+/// [`SeAuditingFileEventsWithContext`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seauditingfileeventswithcontext):
+/// whether file-access audit events are being generated (`fbwf.sys`, `wimfsf.sys`).
+/// Auditing is off in NK (`0` = `FALSE`); parameters are unused while no audit policy is active.
+pub extern "C" fn SeAuditingFileEventsWithContext(
+    _access_granted: u8,
+    _security_descriptor: *const c_void,
+    _subject_security_context: *const c_void,
+) -> u8 {
+    0
+}
+
+/// Check `SeAuditPrivilege` on the calling process's **primary** token for
+/// user-mode audit-alarm system services.
+///
+/// On Windows (`SepAccessCheckAndAuditAlarm` / `Nt*AuditAlarm`), the server
+/// calls these services while impersonating an unprivileged client, so the
+/// kernel checks `SeAuditPrivilege` against the server process's primary token
+/// rather than the client's impersonation token.
+pub(super) fn check_audit_privilege() -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if crate::svc::capture::is_user(mode) {
+        let proc_ptr = crate::ps::process::PsGetCurrentProcess();
+        // SAFETY: current process is live; `PsDereferencePrimaryToken` balances.
+        let held = unsafe {
+            let tok = crate::ps::process::PsReferencePrimaryToken(proc_ptr);
+            let ok = super::token::privilege_enabled(tok.cast(), nk_se::token::SE_AUDIT_PRIVILEGE);
+            crate::ps::process::PsDereferencePrimaryToken(tok);
+            ok
+        };
+        if !held {
+            return nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD;
+        }
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtCloseObjectAuditAlarm`: emit a close-object audit alarm if auditing is
+/// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
+/// auditing is off.
+///
+/// # Safety
+/// `subsystem_name` satisfies `PreviousMode` when non-null.
+pub unsafe extern "C" fn NtCloseObjectAuditAlarm(
+    _subsystem_name: *const UNICODE_STRING,
+    _handle_id: *mut c_void,
+    _generate_on_close: u8,
+) -> NTSTATUS {
+    check_audit_privilege()
+}
+
+/// `NtDeleteObjectAuditAlarm`: emit a delete-object audit alarm if auditing is
+/// active. Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while
+/// auditing is off.
+///
+/// # Safety
+/// `subsystem_name` satisfies `PreviousMode` when non-null.
+pub unsafe extern "C" fn NtDeleteObjectAuditAlarm(
+    _subsystem_name: *const UNICODE_STRING,
+    _handle_id: *mut c_void,
+    _generate_on_close: u8,
+) -> NTSTATUS {
+    check_audit_privilege()
+}
+
+/// `NtPrivilegeObjectAuditAlarm`: emit a privilege-use-on-object audit alarm.
+/// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
+///
+/// # Safety
+/// Pointer parameters satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtPrivilegeObjectAuditAlarm(
+    _subsystem_name: *const UNICODE_STRING,
+    _handle_id: *mut c_void,
+    _client_token: *mut c_void,
+    _desired_access: u32,
+    _privileges: *const nk_ntabi::se::PRIVILEGE_SET,
+    _access_granted: u8,
+) -> NTSTATUS {
+    check_audit_privilege()
+}
+
+/// `NtPrivilegedServiceAuditAlarm`: emit a privileged-service audit alarm.
+/// Checks `SeAuditPrivilege` in user mode; succeeds as a no-op while auditing is off.
+///
+/// # Safety
+/// Pointer parameters satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtPrivilegedServiceAuditAlarm(
+    _subsystem_name: *const UNICODE_STRING,
+    _service_name: *const UNICODE_STRING,
+    _client_token: *mut c_void,
+    _privileges: *const nk_ntabi::se::PRIVILEGE_SET,
+    _access_granted: u8,
+) -> NTSTATUS {
+    check_audit_privilege()
+}

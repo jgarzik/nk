@@ -296,6 +296,34 @@ pub unsafe extern "C" fn RtlGetElementGenericTable(
     }
 }
 
+/// [`RtlEnumerateGenericTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictable):
+/// in-order traversal over the splay tree, splaying each yielded node to the root.
+///
+/// # Safety
+/// `table` is initialized.
+pub unsafe extern "C" fn RtlEnumerateGenericTable(
+    table: *mut RTL_GENERIC_TABLE,
+    restart: u8,
+) -> *mut c_void {
+    if table.is_null() {
+        return null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let root = (*table).TableRoot;
+        if root.is_null() {
+            return null_mut();
+        }
+        let prev = if restart != 0 { null_mut() } else { root };
+        let next = core_gt::next_in_order(&RawSplayLinks, root, prev);
+        if next.is_null() {
+            return null_mut();
+        }
+        (*table).TableRoot = RtlSplay(next);
+        elem_ptr(next.cast::<EntryHeader>())
+    }
+}
+
 /// [`RtlEnumerateGenericTableWithoutSplaying`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictablewithoutsplaying):
 /// in-order traversal over the splay tree without modifying tree links.
 ///
@@ -323,6 +351,143 @@ pub unsafe extern "C" fn RtlEnumerateGenericTableWithoutSplaying(
         } else {
             elem_ptr(next.cast::<EntryHeader>())
         }
+    }
+}
+
+const TABLE_EMPTY_TREE: u32 = 0;
+const TABLE_FOUND_NODE: u32 = 1;
+const TABLE_INSERT_AS_LEFT: u32 = 2;
+const TABLE_INSERT_AS_RIGHT: u32 = 3;
+
+/// [`RtlLookupElementGenericTableFull`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtllookupelementgenerictablefull):
+/// search `table` for `buffer`, returning the matching element (if found) and
+/// recording the node/parent pointer and `TABLE_SEARCH_RESULT` for a subsequent
+/// [`RtlInsertElementGenericTableFull`].
+///
+/// # Safety
+/// `table` is initialized; `node_or_parent` and `search_result` are writable.
+pub unsafe extern "C" fn RtlLookupElementGenericTableFull(
+    table: *mut RTL_GENERIC_TABLE,
+    buffer: *mut c_void,
+    node_or_parent: *mut *mut c_void,
+    search_result: *mut u32,
+) -> *mut c_void {
+    if table.is_null() {
+        return null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        match find_node(table, buffer) {
+            Search::Empty => {
+                if !node_or_parent.is_null() {
+                    node_or_parent.write_unaligned(null_mut());
+                }
+                if !search_result.is_null() {
+                    search_result.write_unaligned(TABLE_EMPTY_TREE);
+                }
+                null_mut()
+            }
+            Search::Found(node) => {
+                (*table).TableRoot = RtlSplay(node);
+                if !node_or_parent.is_null() {
+                    node_or_parent.write_unaligned(node.cast());
+                }
+                if !search_result.is_null() {
+                    search_result.write_unaligned(TABLE_FOUND_NODE);
+                }
+                elem_ptr(node.cast::<EntryHeader>())
+            }
+            Search::InsertLeft(parent) => {
+                if !node_or_parent.is_null() {
+                    node_or_parent.write_unaligned(parent.cast());
+                }
+                if !search_result.is_null() {
+                    search_result.write_unaligned(TABLE_INSERT_AS_LEFT);
+                }
+                null_mut()
+            }
+            Search::InsertRight(parent) => {
+                if !node_or_parent.is_null() {
+                    node_or_parent.write_unaligned(parent.cast());
+                }
+                if !search_result.is_null() {
+                    search_result.write_unaligned(TABLE_INSERT_AS_RIGHT);
+                }
+                null_mut()
+            }
+        }
+    }
+}
+
+/// [`RtlInsertElementGenericTableFull`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlinsertelementgenerictablefull):
+/// insert `buffer` at the position reported by [`RtlLookupElementGenericTableFull`].
+///
+/// # Safety
+/// `table` is initialized; `node_or_parent` and `search_result` came from a
+/// matching `RtlLookupElementGenericTableFull` call.
+pub unsafe extern "C" fn RtlInsertElementGenericTableFull(
+    table: *mut RTL_GENERIC_TABLE,
+    buffer: *mut c_void,
+    buffer_size: u32,
+    new_element: *mut u8,
+    node_or_parent: *mut c_void,
+    search_result: u32,
+) -> *mut c_void {
+    if table.is_null() || (search_result != TABLE_EMPTY_TREE && node_or_parent.is_null()) {
+        return null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        if search_result == TABLE_FOUND_NODE {
+            if !new_element.is_null() {
+                new_element.write(0);
+            }
+            let node = node_or_parent.cast::<RTL_SPLAY_LINKS>();
+            (*table).TableRoot = RtlSplay(node);
+            return elem_ptr(node.cast::<EntryHeader>());
+        }
+        let pos = match search_result {
+            TABLE_EMPTY_TREE => Search::Empty,
+            TABLE_INSERT_AS_LEFT => Search::InsertLeft(node_or_parent.cast::<RTL_SPLAY_LINKS>()),
+            TABLE_INSERT_AS_RIGHT => Search::InsertRight(node_or_parent.cast::<RTL_SPLAY_LINKS>()),
+            _ => return null_mut(),
+        };
+        let alloc_fn = (*table)
+            .AllocateRoutine
+            .expect("RTL_GENERIC_TABLE AllocateRoutine");
+        let Some(total) = buffer_size.checked_add(core::mem::size_of::<EntryHeader>() as u32)
+        else {
+            if !new_element.is_null() {
+                new_element.write(0);
+            }
+            return null_mut();
+        };
+        let raw = alloc_fn(table, total).cast::<EntryHeader>();
+        if raw.is_null() {
+            if !new_element.is_null() {
+                new_element.write(0);
+            }
+            return null_mut();
+        }
+        if buffer_size > 0 && !buffer.is_null() {
+            elem_ptr(raw)
+                .cast::<u8>()
+                .copy_from_nonoverlapping(buffer.cast::<u8>(), buffer_size as usize);
+        }
+        let mut links = RawSplayLinks;
+        (*table).TableRoot = core_gt::link_and_splay(&mut links, pos, &raw mut (*raw).splay);
+        let head = &raw mut (*table).InsertOrderList;
+        let tail = (*head).Blink;
+        let entry = &raw mut (*raw).list;
+        (*entry).Flink = head;
+        (*entry).Blink = tail;
+        (*tail).Flink = entry;
+        (*head).Blink = entry;
+        (*table).NumberGenericTableElements += 1;
+        if !new_element.is_null() {
+            new_element.write(1);
+        }
+        elem_ptr(raw)
     }
 }
 

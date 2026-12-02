@@ -534,6 +534,26 @@ pub unsafe extern "C" fn IoQueueWorkItemEx(
     }
 }
 
+/// [`IoTryQueueWorkItem`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iotryqueueworkitem):
+/// attempt to queue `item` with `routine` (`fvevol.sys`). Returns `1` (`TRUE`)
+/// when queued, `0` if `item` or `routine` is null.
+///
+/// # Safety
+/// Same as [`IoQueueWorkItemEx`].
+pub unsafe extern "C" fn IoTryQueueWorkItem(
+    item: *mut IO_WORKITEM,
+    routine: Option<IoWorkRoutineEx>,
+    queue_type: u32,
+    context: *mut c_void,
+) -> u8 {
+    if item.is_null() || routine.is_none() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe { IoQueueWorkItemEx(item, routine, queue_type, context) };
+    1
+}
+
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]

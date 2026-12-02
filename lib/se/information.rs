@@ -32,7 +32,7 @@
 //! [SeQueryInformationToken]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-sequeryinformationtoken
 //! [TOKEN_INFORMATION_CLASS]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ne-ntifs-_token_information_class
 
-use crate::token::{SE_GROUP_INTEGRITY, Token, TokenType};
+use crate::token::{SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID, Token, TokenType};
 use alloc::vec::Vec;
 
 /// `TOKEN_INFORMATION_CLASS` values answered here.
@@ -45,7 +45,9 @@ pub const TOKEN_DEFAULT_DACL: u32 = 6;
 pub const TOKEN_TYPE: u32 = 8;
 pub const TOKEN_IMPERSONATION_LEVEL: u32 = 9;
 pub const TOKEN_STATISTICS: u32 = 10;
+pub const TOKEN_RESTRICTED_SIDS: u32 = 11;
 pub const TOKEN_SESSION_ID: u32 = 12;
+pub const TOKEN_GROUPS_AND_PRIVILEGES: u32 = 13;
 pub const TOKEN_SANDBOX_INERT: u32 = 14;
 pub const TOKEN_ORIGIN: u32 = 16;
 pub const TOKEN_ELEVATION_TYPE: u32 = 18;
@@ -56,12 +58,22 @@ pub const TOKEN_VIRTUALIZATION_ENABLED: u32 = 24;
 pub const TOKEN_INTEGRITY_LEVEL: u32 = 25;
 pub const TOKEN_UI_ACCESS: u32 = 26;
 pub const TOKEN_MANDATORY_POLICY: u32 = 27;
+pub const TOKEN_LOGON_SID: u32 = 28;
 pub const TOKEN_IS_APP_CONTAINER: u32 = 29;
+pub const TOKEN_CAPABILITIES: u32 = 30;
 pub const TOKEN_APP_CONTAINER_SID: u32 = 31;
 pub const TOKEN_APP_CONTAINER_NUMBER: u32 = 32;
+pub const TOKEN_USER_CLAIM_ATTRIBUTES: u32 = 33;
+pub const TOKEN_DEVICE_CLAIM_ATTRIBUTES: u32 = 34;
+pub const TOKEN_RESTRICTED_USER_CLAIM_ATTRIBUTES: u32 = 35;
+pub const TOKEN_RESTRICTED_DEVICE_CLAIM_ATTRIBUTES: u32 = 36;
+pub const TOKEN_DEVICE_GROUPS: u32 = 37;
+pub const TOKEN_RESTRICTED_DEVICE_GROUPS: u32 = 38;
+pub const TOKEN_SECURITY_ATTRIBUTES: u32 = 39;
 pub const TOKEN_IS_RESTRICTED: u32 = 40;
 pub const TOKEN_PROCESS_TRUST_LEVEL: u32 = 41;
 pub const TOKEN_PRIVATE_NAME_SPACE: u32 = 42;
+pub const TOKEN_SINGLETON_ATTRIBUTES: u32 = 43;
 pub const TOKEN_BNO_ISOLATION: u32 = 44;
 pub const TOKEN_CHILD_PROCESS_FLAGS: u32 = 45;
 pub const TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER: u32 = 46;
@@ -82,6 +94,8 @@ pub enum Information {
 pub enum QueryError {
     /// `STATUS_INVALID_INFO_CLASS`
     InvalidInfoClass,
+    /// `STATUS_NOT_FOUND`
+    NotFound,
 }
 
 /// `SeQueryInformationToken`: what `token` answers for `class`. `base`
@@ -133,27 +147,68 @@ pub fn token_information(token: &Token, class: u32, base: u64) -> Result<Informa
             block.extend(token.modified_id.to_le_bytes());
             block
         }
+        TOKEN_RESTRICTED_SIDS => {
+            let entries: Vec<(&[u8], u32)> = token
+                .restricted_sids
+                .iter()
+                .map(|g| (g.sid.as_slice(), g.attributes))
+                .collect();
+            let count = (entries.len() as u64).to_le_bytes();
+            sids(base, &count, &entries)
+        }
         TOKEN_SESSION_ID => return Ok(Information::Value(token.session_id)),
-        TOKEN_ORIGIN => 0u64.to_le_bytes().to_vec(),
+        TOKEN_GROUPS_AND_PRIVILEGES => groups_and_privileges(token, base),
+        TOKEN_ORIGIN => token.origin.to_le_bytes().to_vec(),
         TOKEN_ELEVATION_TYPE => return Ok(Information::Value(2)), // TokenElevationTypeFull
         TOKEN_ELEVATION => return Ok(Information::Value(1)),      // TokenIsElevated = TRUE
         TOKEN_ACCESS_INFORMATION_CLASS => access_information(token, base),
         TOKEN_INTEGRITY_LEVEL => return Ok(Information::Value(token.integrity_level())),
-        TOKEN_UI_ACCESS => return Ok(Information::Value(1)),
-        TOKEN_MANDATORY_POLICY => return Ok(Information::Value(1)), // NO_WRITE_UP
+        TOKEN_UI_ACCESS => return Ok(Information::Value(token.ui_access)),
+        TOKEN_MANDATORY_POLICY => return Ok(Information::Value(token.mandatory_policy)),
+        TOKEN_VIRTUALIZATION_ENABLED => {
+            return Ok(Information::Value(token.virtualization_enabled));
+        }
+        TOKEN_LOGON_SID => {
+            let Some(logon) = token
+                .groups
+                .iter()
+                .find(|g| (g.attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID)
+            else {
+                return Err(QueryError::NotFound);
+            };
+            sids(
+                base,
+                &1u64.to_le_bytes(),
+                &[(logon.sid.as_slice(), logon.attributes)],
+            )
+        }
+        TOKEN_HAS_RESTRICTIONS | TOKEN_IS_RESTRICTED | TOKEN_IS_SANDBOXED => {
+            return Ok(Information::Value(u32::from(token.is_restricted())));
+        }
         TOKEN_SANDBOX_INERT
-        | TOKEN_HAS_RESTRICTIONS
-        | TOKEN_VIRTUALIZATION_ENABLED
         | TOKEN_IS_APP_CONTAINER
         | TOKEN_APP_CONTAINER_NUMBER
-        | TOKEN_IS_RESTRICTED
         | TOKEN_PRIVATE_NAME_SPACE
         | TOKEN_CHILD_PROCESS_FLAGS
-        | TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER
-        | TOKEN_IS_SANDBOXED => {
+        | TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER => {
             return Ok(Information::Value(0));
         }
         TOKEN_APP_CONTAINER_SID | TOKEN_PROCESS_TRUST_LEVEL => pointed(base, None),
+        // Empty `TOKEN_GROUPS`: `GroupCount = 0` (plus 4-byte 64-bit alignment pad).
+        TOKEN_CAPABILITIES | TOKEN_DEVICE_GROUPS | TOKEN_RESTRICTED_DEVICE_GROUPS => {
+            alloc::vec![0u8; 8]
+        }
+        // Empty `{ Version: 1u16, Reserved: 0u16, AttributeCount: 0u32, pAttributeV1: NULL }`.
+        TOKEN_USER_CLAIM_ATTRIBUTES
+        | TOKEN_DEVICE_CLAIM_ATTRIBUTES
+        | TOKEN_RESTRICTED_USER_CLAIM_ATTRIBUTES
+        | TOKEN_RESTRICTED_DEVICE_CLAIM_ATTRIBUTES
+        | TOKEN_SECURITY_ATTRIBUTES
+        | TOKEN_SINGLETON_ATTRIBUTES => {
+            let mut b = alloc::vec![0u8; 16];
+            b[0..2].copy_from_slice(&1u16.to_le_bytes());
+            b
+        }
         TOKEN_BNO_ISOLATION => alloc::vec![0u8; 16],
         _ => return Err(QueryError::InvalidInfoClass),
     };
@@ -165,8 +220,9 @@ pub fn class_known(class: u32) -> bool {
     matches!(
         class,
         TOKEN_USER..=TOKEN_DEFAULT_DACL
-            | TOKEN_TYPE..=TOKEN_STATISTICS
+            | TOKEN_TYPE..=TOKEN_RESTRICTED_SIDS
             | TOKEN_SESSION_ID
+            | TOKEN_GROUPS_AND_PRIVILEGES
             | TOKEN_SANDBOX_INERT
             | TOKEN_ORIGIN
             | TOKEN_ELEVATION_TYPE
@@ -177,12 +233,22 @@ pub fn class_known(class: u32) -> bool {
             | TOKEN_INTEGRITY_LEVEL
             | TOKEN_UI_ACCESS
             | TOKEN_MANDATORY_POLICY
+            | TOKEN_LOGON_SID
             | TOKEN_IS_APP_CONTAINER
+            | TOKEN_CAPABILITIES
             | TOKEN_APP_CONTAINER_SID
             | TOKEN_APP_CONTAINER_NUMBER
+            | TOKEN_USER_CLAIM_ATTRIBUTES
+            | TOKEN_DEVICE_CLAIM_ATTRIBUTES
+            | TOKEN_RESTRICTED_USER_CLAIM_ATTRIBUTES
+            | TOKEN_RESTRICTED_DEVICE_CLAIM_ATTRIBUTES
+            | TOKEN_DEVICE_GROUPS
+            | TOKEN_RESTRICTED_DEVICE_GROUPS
+            | TOKEN_SECURITY_ATTRIBUTES
             | TOKEN_IS_RESTRICTED
             | TOKEN_PROCESS_TRUST_LEVEL
             | TOKEN_PRIVATE_NAME_SPACE
+            | TOKEN_SINGLETON_ATTRIBUTES
             | TOKEN_BNO_ISOLATION
             | TOKEN_CHILD_PROCESS_FLAGS
             | TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER
@@ -247,15 +313,32 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     const HDR_SIZE: usize = 88;
     const HASH_SIZE: usize = 272;
     let sid_count = 1 + token.groups.len();
+    let restricted_count = token.restricted_sids.len();
     let hash_off = HDR_SIZE;
     let restricted_hash_off = hash_off + HASH_SIZE;
     let caps_hash_off = restricted_hash_off + HASH_SIZE;
     let attrs_off = caps_hash_off + HASH_SIZE;
-    let priv_off = attrs_off + sid_count * 16;
+    let restricted_attrs_off = attrs_off + sid_count * 16;
+    let priv_off = restricted_attrs_off + restricted_count * 16;
     let priv_len = 4 + token.privileges.len() * 12;
     let sids_off = (priv_off + priv_len + 7) & !7;
-    let sids_len: usize =
-        token.user.sid.len() + token.groups.iter().map(|g| g.sid.len()).sum::<usize>();
+    let sids_len: usize = token.user.sid.len()
+        + token.groups.iter().map(|g| g.sid.len()).sum::<usize>()
+        + token
+            .restricted_sids
+            .iter()
+            .map(|g| g.sid.len())
+            .sum::<usize>();
+
+    let token_flags: u32 = (if token.is_restricted() {
+        0x0010 // TOKEN_IS_RESTRICTED
+    } else {
+        0
+    }) | (if token.is_restricted() && token.write_restricted {
+        0x0008 // TOKEN_WRITE_RESTRICTED
+    } else {
+        0
+    });
 
     let mut block = Vec::with_capacity(sids_off + sids_len);
     // TOKEN_ACCESS_INFORMATION (88 bytes)
@@ -265,8 +348,8 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     block.extend(token.authentication_id.to_le_bytes()); // AuthenticationId @ 24
     block.extend((token.token_type as u32).to_le_bytes()); // TokenType @ 32
     block.extend(token.impersonation_level.to_le_bytes()); // ImpersonationLevel @ 36
-    block.extend(0u32.to_le_bytes()); // MandatoryPolicy @ 40
-    block.extend(0u32.to_le_bytes()); // Flags @ 44
+    block.extend(token.mandatory_policy.to_le_bytes()); // MandatoryPolicy @ 40
+    block.extend(token_flags.to_le_bytes()); // Flags @ 44
     block.extend(0u64.to_le_bytes()); // AppContainerNumber @ 48 + pad
     block.extend(0u64.to_le_bytes()); // PackageSid @ 56
     block.extend((base + caps_hash_off as u64).to_le_bytes()); // CapabilitiesHash @ 64
@@ -280,13 +363,19 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     block.extend([0u8; 256]); // Hash
     debug_assert_eq!(block.len(), restricted_hash_off);
 
-    // RestrictedSidHash (empty, 272 bytes) and CapabilitiesHash (empty, 272 bytes)
-    block.extend([0u8; HASH_SIZE]);
+    // RestrictedSidHash (272 bytes) and CapabilitiesHash (empty, 272 bytes)
+    if restricted_count > 0 {
+        block.extend((restricted_count as u64).to_le_bytes());
+        block.extend((base + restricted_attrs_off as u64).to_le_bytes());
+        block.extend([0u8; 256]);
+    } else {
+        block.extend([0u8; HASH_SIZE]);
+    }
     debug_assert_eq!(block.len(), caps_hash_off);
     block.extend([0u8; HASH_SIZE]);
     debug_assert_eq!(block.len(), attrs_off);
 
-    // SID_AND_ATTRIBUTES array: user first, then groups.
+    // SID_AND_ATTRIBUTES array: user first, then groups, then restricted SIDs.
     let mut sid_at = base + sids_off as u64;
     block.extend(sid_at.to_le_bytes());
     block.extend(u64::from(token.user.attributes).to_le_bytes());
@@ -295,6 +384,12 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
         block.extend(sid_at.to_le_bytes());
         block.extend(u64::from(group.attributes).to_le_bytes());
         sid_at += group.sid.len() as u64;
+    }
+    debug_assert_eq!(block.len(), restricted_attrs_off);
+    for rsid in &token.restricted_sids {
+        block.extend(sid_at.to_le_bytes());
+        block.extend(u64::from(rsid.attributes).to_le_bytes());
+        sid_at += rsid.sid.len() as u64;
     }
     debug_assert_eq!(block.len(), priv_off);
 
@@ -310,6 +405,99 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     block.extend(&token.user.sid);
     for group in &token.groups {
         block.extend(&group.sid);
+    }
+    for rsid in &token.restricted_sids {
+        block.extend(&rsid.sid);
+    }
+    block
+}
+
+/// Build a self-contained `TOKEN_GROUPS_AND_PRIVILEGES` block (class 13).
+fn groups_and_privileges(token: &Token, base: u64) -> Vec<u8> {
+    const HDR_SIZE: usize = 56;
+    let sid_count = 1 + token.groups.len();
+    let sid_bytes_len: usize =
+        token.user.sid.len() + token.groups.iter().map(|g| g.sid.len()).sum::<usize>();
+    let sids_attrs_off = HDR_SIZE;
+    let sids_data_off = sids_attrs_off + sid_count * 16;
+    let sid_length = sid_count * 16 + sid_bytes_len;
+
+    let restricted_count = token.restricted_sids.len();
+    let restricted_bytes_len: usize = token.restricted_sids.iter().map(|g| g.sid.len()).sum();
+    let restricted_attrs_off = (sids_data_off + sid_bytes_len + 7) & !7;
+    let restricted_data_off = restricted_attrs_off + restricted_count * 16;
+    let restricted_length = if restricted_count > 0 {
+        restricted_count * 16 + restricted_bytes_len
+    } else {
+        0
+    };
+
+    let priv_count = token.privileges.len();
+    let priv_length = priv_count * 12;
+    let priv_off = (restricted_data_off + restricted_bytes_len + 7) & !7;
+
+    let mut block = Vec::with_capacity(priv_off + priv_length);
+    // TOKEN_GROUPS_AND_PRIVILEGES (56 bytes)
+    block.extend((sid_count as u32).to_le_bytes()); // SidCount @ 0
+    block.extend((sid_length as u32).to_le_bytes()); // SidLength @ 4
+    block.extend((base + sids_attrs_off as u64).to_le_bytes()); // Sids @ 8
+    block.extend((restricted_count as u32).to_le_bytes()); // RestrictedSidCount @ 16
+    block.extend((restricted_length as u32).to_le_bytes()); // RestrictedSidLength @ 20
+    block.extend(
+        (if restricted_count > 0 {
+            base + restricted_attrs_off as u64
+        } else {
+            0
+        })
+        .to_le_bytes(),
+    ); // RestrictedSids @ 24
+    block.extend((priv_count as u32).to_le_bytes()); // PrivilegeCount @ 32
+    block.extend((priv_length as u32).to_le_bytes()); // PrivilegeLength @ 36
+    block.extend(
+        (if priv_count > 0 {
+            base + priv_off as u64
+        } else {
+            0
+        })
+        .to_le_bytes(),
+    ); // Privileges @ 40
+    block.extend(token.authentication_id.to_le_bytes()); // AuthenticationId @ 48
+    debug_assert_eq!(block.len(), sids_attrs_off);
+
+    // User + group SID_AND_ATTRIBUTES, then SID bytes.
+    let mut sid_at = base + sids_data_off as u64;
+    block.extend(sid_at.to_le_bytes());
+    block.extend(u64::from(token.user.attributes).to_le_bytes());
+    sid_at += token.user.sid.len() as u64;
+    for group in &token.groups {
+        block.extend(sid_at.to_le_bytes());
+        block.extend(u64::from(group.attributes).to_le_bytes());
+        sid_at += group.sid.len() as u64;
+    }
+    debug_assert_eq!(block.len(), sids_data_off);
+    block.extend(&token.user.sid);
+    for group in &token.groups {
+        block.extend(&group.sid);
+    }
+
+    // Restricted SID_AND_ATTRIBUTES + SID bytes.
+    block.resize(restricted_attrs_off, 0);
+    let mut rsid_at = base + restricted_data_off as u64;
+    for rsid in &token.restricted_sids {
+        block.extend(rsid_at.to_le_bytes());
+        block.extend(u64::from(rsid.attributes).to_le_bytes());
+        rsid_at += rsid.sid.len() as u64;
+    }
+    debug_assert_eq!(block.len(), restricted_data_off);
+    for rsid in &token.restricted_sids {
+        block.extend(&rsid.sid);
+    }
+
+    // LUID_AND_ATTRIBUTES array.
+    block.resize(priv_off, 0);
+    for privilege in &token.privileges {
+        block.extend(privilege.luid.to_le_bytes());
+        block.extend(privilege.attributes.to_le_bytes());
     }
     block
 }
@@ -464,15 +652,18 @@ mod tests {
     #[test]
     fn the_classes_not_answered() {
         let token = Token::system();
-        // TokenSource, TokenRestrictedSids, TokenUserClaimAttributes and
-        // numbers that are no class.
-        for class in [0, 7, 11, 13, 28, 30, 33, 34, 1000] {
+        // TokenSource, TokenLinkedToken, and numbers that are no class.
+        for class in [0, 7, 19, 1000] {
             assert_eq!(
                 token_information(&token, class, BASE),
                 Err(QueryError::InvalidInfoClass),
                 "class {class}"
             );
         }
+        assert_eq!(
+            token_information(&token, TOKEN_LOGON_SID, BASE),
+            Err(QueryError::NotFound)
+        );
     }
 
     #[test]
@@ -520,12 +711,48 @@ mod tests {
 
     #[test]
     fn the_classes_there_are() {
-        for class in [1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 22, 25, 29] {
+        for class in [
+            1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 21, 22, 24, 25, 26, 27, 28, 29,
+            30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        ] {
             assert!(class_known(class), "{class}");
         }
-        for class in [0, 7, 11, 13, 30, 0x7F] {
+        for class in [0, 7, 15, 17, 19, 23, 0x7F] {
             assert!(!class_known(class), "{class}");
         }
+    }
+
+    #[test]
+    fn restricted_and_claim_classes_answer_expected_shapes() {
+        let mut token = Token::system();
+        assert_eq!(
+            token_information(&token, TOKEN_HAS_RESTRICTIONS, BASE),
+            Ok(Information::Value(0))
+        );
+        assert_eq!(
+            token_information(&token, TOKEN_IS_RESTRICTED, BASE),
+            Ok(Information::Value(0))
+        );
+        token.restricted_sids.push(crate::token::SidAndAttributes {
+            sid: crate::token::WORLD.to_vec(),
+            attributes: crate::token::SE_GROUP_ENABLED,
+        });
+        assert_eq!(
+            token_information(&token, TOKEN_HAS_RESTRICTIONS, BASE),
+            Ok(Information::Value(1))
+        );
+        assert_eq!(
+            token_information(&token, TOKEN_IS_RESTRICTED, BASE),
+            Ok(Information::Value(1))
+        );
+        let rsids = block(&token, TOKEN_RESTRICTED_SIDS);
+        assert_eq!(u32_at(&rsids, 0), 1);
+        let gap = block(&token, TOKEN_GROUPS_AND_PRIVILEGES);
+        assert_eq!(u32_at(&gap, 0), 1 + token.groups.len() as u32);
+        assert_eq!(u32_at(&gap, 16), 1, "RestrictedSidCount");
+        let claims = block(&token, TOKEN_USER_CLAIM_ATTRIBUTES);
+        assert_eq!(claims.len(), 16);
+        assert_eq!(u16::from_le_bytes([claims[0], claims[1]]), 1);
     }
 
     #[test]
@@ -553,6 +780,52 @@ mod tests {
         assert_eq!(u32_at(&data, priv_off), token.privileges.len() as u32);
         let user_off = (u64_at(&data, attrs_off) - BASE) as usize;
         assert_eq!(&data[user_off..user_off + LOCAL_SYSTEM.len()], LOCAL_SYSTEM);
+        assert_eq!(u32_at(&data, 44), 0, "unrestricted token flags");
+
+        // Restricted vs write-restricted flag bits (`0x0010` vs `0x0008`).
+        let mut restr = Token::system();
+        restr.apply_restricted_sids(
+            alloc::vec![crate::token::SidAndAttributes {
+                sid: crate::token::WORLD.to_vec(),
+                attributes: crate::token::SE_GROUP_ENABLED,
+            }],
+            false,
+        );
+        let rdata = block(&restr, TOKEN_ACCESS_INFORMATION_CLASS);
+        assert_eq!(u32_at(&rdata, 44), 0x0010, "TOKEN_IS_RESTRICTED");
+
+        let mut wrestr = Token::system();
+        wrestr.apply_restricted_sids(
+            alloc::vec![crate::token::SidAndAttributes {
+                sid: crate::token::WORLD.to_vec(),
+                attributes: crate::token::SE_GROUP_ENABLED,
+            }],
+            true,
+        );
+        wrestr.mandatory_policy = 3;
+        wrestr.origin = 0x1234;
+        wrestr.ui_access = 1;
+        wrestr.virtualization_enabled = 1;
+        let wdata = block(&wrestr, TOKEN_ACCESS_INFORMATION_CLASS);
+        assert_eq!(
+            u32_at(&wdata, 44),
+            0x0018,
+            "TOKEN_IS_RESTRICTED | TOKEN_WRITE_RESTRICTED"
+        );
+        assert_eq!(u32_at(&wdata, 40), 3, "MandatoryPolicy");
+        assert_eq!(block(&wrestr, TOKEN_ORIGIN), 0x1234u64.to_le_bytes());
+        assert_eq!(
+            token_information(&wrestr, TOKEN_UI_ACCESS, 0),
+            Ok(Information::Value(1))
+        );
+        assert_eq!(
+            token_information(&wrestr, TOKEN_MANDATORY_POLICY, 0),
+            Ok(Information::Value(3))
+        );
+        assert_eq!(
+            token_information(&wrestr, TOKEN_VIRTUALIZATION_ENABLED, 0),
+            Ok(Information::Value(1))
+        );
     }
 
     #[test]

@@ -42,6 +42,19 @@ pub fn console_init(info: &BootInfo) {
     TRACE_CC.store(traced("cc"), Ordering::Relaxed);
     TRACE_SVC.store(traced("svc"), Ordering::Relaxed);
     TRACE_MISS.store(traced("miss"), Ordering::Relaxed);
+    if info.option("dbgprint") == Some("1") || traced("dbgprint") {
+        crate::rtl::print::enable_debug_print_all();
+    }
+    DBGPRINT_USER.store(info.option("dbgprint") == Some("user"), Ordering::Relaxed);
+}
+
+/// Enable user-mode `DbgPrintEx` (`NtQueryDebugFilterState` + `INT 2Dh`)
+/// without enabling noisy kernel driver debug prints (`dbgprint=user`).
+static DBGPRINT_USER: AtomicBool = AtomicBool::new(false);
+
+/// Whether user-mode `DbgPrintEx` is unconditionally enabled.
+pub fn dbgprint_user() -> bool {
+    DBGPRINT_USER.load(Ordering::Relaxed)
 }
 
 /// The command line asked (`trace=miss`) for a line in the log when an open

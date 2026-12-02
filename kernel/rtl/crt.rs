@@ -509,6 +509,107 @@ pub unsafe extern "C" fn bsearch(
     core::ptr::null_mut()
 }
 
+/// [`qsort_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/qsort-s):
+/// heapsort `num` elements of `width` bytes with MSVC comparator `(context, a, b)`
+/// (`mrxsmb20.sys`).
+///
+/// # Safety
+/// `base` points to `num` elements of `width` bytes; `compare` compares any
+/// two elements safely with `context`.
+pub unsafe extern "C" fn qsort_s(
+    base: *mut core::ffi::c_void,
+    num: usize,
+    width: usize,
+    compare: unsafe extern "C" fn(
+        *mut core::ffi::c_void,
+        *const core::ffi::c_void,
+        *const core::ffi::c_void,
+    ) -> i32,
+    context: *mut core::ffi::c_void,
+) {
+    if base.is_null() || num < 2 || width == 0 {
+        return;
+    }
+    let bytes = base.cast::<u8>();
+    let elem = |idx: usize| bytes.wrapping_add(idx * width);
+    let sift_down = |mut root: usize, end: usize| {
+        loop {
+            let child = root * 2 + 1;
+            if child >= end {
+                break;
+            }
+            let mut swap = root;
+            // SAFETY: `swap` and `child` are in `0..end <= num`.
+            if unsafe { compare(context, elem(swap).cast(), elem(child).cast()) } < 0 {
+                swap = child;
+            }
+            if child + 1 < end
+                // SAFETY: `swap` and `child + 1` are in `0..end <= num`.
+                && unsafe { compare(context, elem(swap).cast(), elem(child + 1).cast()) } < 0
+            {
+                swap = child + 1;
+            }
+            if swap == root {
+                break;
+            }
+            // SAFETY: distinct element slices within `base`.
+            unsafe { swap_bytes(elem(root), elem(swap), width) };
+            root = swap;
+        }
+    };
+    let mut start = num / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(start, num);
+    }
+    let mut end = num;
+    while end > 1 {
+        end -= 1;
+        // SAFETY: distinct elements 0 and `end`.
+        unsafe { swap_bytes(elem(0), elem(end), width) };
+        sift_down(0, end);
+    }
+}
+
+/// [`bsearch_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/bsearch-s):
+/// binary search over `num` sorted elements of `width` bytes with MSVC comparator
+/// `(context, key, elem)` (`mrxsmb20.sys`).
+///
+/// # Safety
+/// `key` and `base` are valid for `compare` over `num` elements of `width` bytes.
+pub unsafe extern "C" fn bsearch_s(
+    key: *const core::ffi::c_void,
+    base: *const core::ffi::c_void,
+    num: usize,
+    width: usize,
+    compare: unsafe extern "C" fn(
+        *mut core::ffi::c_void,
+        *const core::ffi::c_void,
+        *const core::ffi::c_void,
+    ) -> i32,
+    context: *mut core::ffi::c_void,
+) -> *mut core::ffi::c_void {
+    if base.is_null() || width == 0 {
+        return core::ptr::null_mut();
+    }
+    let bytes = base.cast::<u8>();
+    let (mut lo, mut hi) = (0usize, num);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let ptr = bytes.wrapping_add(mid * width);
+        // SAFETY: per the contract.
+        let cmp = unsafe { compare(context, key, ptr.cast()) };
+        if cmp < 0 {
+            hi = mid;
+        } else if cmp > 0 {
+            lo = mid + 1;
+        } else {
+            return ptr.cast_mut().cast();
+        }
+    }
+    core::ptr::null_mut()
+}
+
 /// [`strcmp`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strcmp-wcscmp-mbscmp).
 ///
 /// # Safety
@@ -915,4 +1016,272 @@ pub unsafe extern "C" fn atol(s: *const u8) -> i32 {
     // SAFETY: `len` bytes precede the NUL terminator.
     let slice = unsafe { core::slice::from_raw_parts(s, len) };
     nk_rtl::crt::parse_atol(slice)
+}
+
+/// `atoi`: parse a NUL-terminated ASCII decimal integer.
+///
+/// # Safety
+/// `s` is null or points to a NUL-terminated ASCII byte string.
+pub unsafe extern "C" fn atoi(s: *const u8) -> i32 {
+    // SAFETY: identical 32-bit signed integer conversion on LLP64 Windows.
+    unsafe { atol(s) }
+}
+
+/// `tolower`: lowercase an ASCII character (`'A'..='Z'`).
+pub extern "C" fn tolower(c: i32) -> i32 {
+    if (i32::from(b'A')..=i32::from(b'Z')).contains(&c) {
+        c + 32
+    } else {
+        c
+    }
+}
+
+/// `toupper`: uppercase an ASCII character (`'a'..='z'`).
+pub extern "C" fn toupper(c: i32) -> i32 {
+    if (i32::from(b'a')..=i32::from(b'z')).contains(&c) {
+        c - 32
+    } else {
+        c
+    }
+}
+
+/// `_itoa_s`: convert signed 32-bit `value` in `radix` (2..=36) to a
+/// NUL-terminated ASCII string in `buf[..size]`. Returns `0` on success or
+/// `EINVAL` (22) / `ERANGE` (34).
+///
+/// # Safety
+/// `buf` is null or writable for `size` bytes.
+pub unsafe extern "C" fn _itoa_s(value: i32, buf: *mut u8, size: usize, radix: i32) -> i32 {
+    const EINVAL: i32 = 22;
+    const ERANGE: i32 = 34;
+    if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
+        return EINVAL;
+    }
+    let radix_u = radix as u32;
+    let neg = radix == 10 && value < 0;
+    let mut n = if neg {
+        value.unsigned_abs()
+    } else {
+        value as u32
+    };
+    let mut digits = [0u8; 34];
+    let mut len = 0usize;
+    loop {
+        let d = (n % radix_u) as u8;
+        digits[len] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+        len += 1;
+        n /= radix_u;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        digits[len] = b'-';
+        len += 1;
+    }
+    if len + 1 > size {
+        // SAFETY: `size > 0` checked above.
+        unsafe { buf.write(0) };
+        return ERANGE;
+    }
+    // SAFETY: `buf` holds at least `len + 1` bytes.
+    unsafe {
+        for i in 0..len {
+            buf.add(i).write(digits[len - 1 - i]);
+        }
+        buf.add(len).write(0);
+    }
+    0
+}
+
+/// `_i64tow_s`: convert signed 64-bit `value` in `radix` (2..=36) to a
+/// NUL-terminated UTF-16 string in `buf[..size]` (`wof.sys`).
+///
+/// # Safety
+/// `buf` is null or writable for `size` `u16` code units.
+pub unsafe extern "C" fn _i64tow_s(value: i64, buf: *mut u16, size: usize, radix: i32) -> i32 {
+    const EINVAL: i32 = 22;
+    const ERANGE: i32 = 34;
+    if buf.is_null() || size == 0 || !(2..=36).contains(&radix) {
+        return EINVAL;
+    }
+    let radix_u = radix as u64;
+    let neg = radix == 10 && value < 0;
+    let mut n = if neg {
+        value.unsigned_abs()
+    } else {
+        value as u64
+    };
+    let mut digits = [0u16; 66];
+    let mut len = 0usize;
+    loop {
+        let d = (n % radix_u) as u8;
+        digits[len] = u16::from(if d < 10 { b'0' + d } else { b'a' + (d - 10) });
+        len += 1;
+        n /= radix_u;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        digits[len] = u16::from(b'-');
+        len += 1;
+    }
+    if len + 1 > size {
+        // SAFETY: `size > 0` checked above.
+        unsafe { buf.write_unaligned(0) };
+        return ERANGE;
+    }
+    // SAFETY: `buf` holds at least `len + 1` code units.
+    unsafe {
+        for i in 0..len {
+            buf.add(i).write_unaligned(digits[len - 1 - i]);
+        }
+        buf.add(len).write_unaligned(0);
+    }
+    0
+}
+
+/// [`strncpy`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncpy-strncpy-l-wcsncpy-wcsncpy-l-mbsncpy-mbsncpy-l):
+/// copy at most `count` bytes from `source` into `destination`, NUL-padding
+/// any remaining bytes up to `count`.
+///
+/// # Safety
+/// `destination` is writable for `count` bytes; `source` is NUL-terminated or
+/// readable for `count` bytes, and does not overlap `destination`.
+pub unsafe extern "C" fn strncpy(destination: *mut u8, source: *const u8, count: usize) -> *mut u8 {
+    let mut i = 0usize;
+    // SAFETY: per caller contract.
+    unsafe {
+        while i < count {
+            let b = source.add(i).read();
+            destination.add(i).write(b);
+            i += 1;
+            if b == 0 {
+                break;
+            }
+        }
+        while i < count {
+            destination.add(i).write(0);
+            i += 1;
+        }
+    }
+    destination
+}
+
+/// [`strncat`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncat-strncat-l-wcsncat-wcsncat-l-mbsncat-mbsncat-l):
+/// append at most `count` bytes from `source` onto NUL-terminated `destination`
+/// and write a trailing NUL byte.
+///
+/// # Safety
+/// `destination` is NUL-terminated with room for `count + 1` appended bytes;
+/// `source` is NUL-terminated or readable for `count` bytes.
+pub unsafe extern "C" fn strncat(destination: *mut u8, source: *const u8, count: usize) -> *mut u8 {
+    // SAFETY: per caller contract.
+    unsafe {
+        let mut end = destination;
+        while end.read() != 0 {
+            end = end.add(1);
+        }
+        let mut i = 0usize;
+        while i < count {
+            let b = source.add(i).read();
+            if b == 0 {
+                break;
+            }
+            end.add(i).write(b);
+            i += 1;
+        }
+        end.add(i).write(0);
+    }
+    destination
+}
+
+/// [`wcsncpy`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strncpy-strncpy-l-wcsncpy-wcsncpy-l-mbsncpy-mbsncpy-l):
+/// wide-string counterpart of [`strncpy`].
+///
+/// # Safety
+/// `destination` is writable for `count` `u16` units; `source` is NUL-terminated
+/// or readable for `count` `u16` units.
+pub unsafe extern "C" fn wcsncpy(
+    destination: *mut u16,
+    source: *const u16,
+    count: usize,
+) -> *mut u16 {
+    let mut i = 0usize;
+    // SAFETY: per caller contract.
+    unsafe {
+        while i < count {
+            let c = source.add(i).read_unaligned();
+            destination.add(i).write_unaligned(c);
+            i += 1;
+            if c == 0 {
+                break;
+            }
+        }
+        while i < count {
+            destination.add(i).write_unaligned(0);
+            i += 1;
+        }
+    }
+    destination
+}
+
+/// [`memchr`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/memchr-wmemchr):
+/// find the first byte equal to `character as u8` in `buf[..count]`, or null.
+///
+/// # Safety
+/// `buf` is readable for `count` bytes (when `count > 0`).
+pub unsafe extern "C" fn memchr(
+    buf: *const core::ffi::c_void,
+    character: i32,
+    count: usize,
+) -> *mut core::ffi::c_void {
+    if buf.is_null() {
+        return core::ptr::null_mut();
+    }
+    let needle = character as u8;
+    let bytes = buf.cast::<u8>();
+    for i in 0..count {
+        // SAFETY: per caller contract.
+        if unsafe { bytes.add(i).read() } == needle {
+            return bytes.wrapping_add(i).cast_mut().cast();
+        }
+    }
+    core::ptr::null_mut()
+}
+
+/// [`memcpy_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/memcpy-s-wmemcpy-s):
+/// bounded memory copy returning `0`, `EINVAL` (`22`), or `ERANGE` (`34`).
+///
+/// # Safety
+/// `dest` is null or writable for `dest_size` bytes; `src` is null or readable
+/// for `count` bytes and does not overlap `dest`.
+pub unsafe extern "C" fn memcpy_s(
+    dest: *mut core::ffi::c_void,
+    dest_size: usize,
+    src: *const core::ffi::c_void,
+    count: usize,
+) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    if dest.is_null() {
+        return crt::EINVAL;
+    }
+    if src.is_null() {
+        // SAFETY: `dest` is non-null with capacity `dest_size`.
+        unsafe { dest.cast::<u8>().write_bytes(0, dest_size) };
+        return crt::EINVAL;
+    }
+    if dest_size < count {
+        // SAFETY: `dest` is non-null with capacity `dest_size`.
+        unsafe { dest.cast::<u8>().write_bytes(0, dest_size) };
+        return crt::ERANGE;
+    }
+    // SAFETY: non-overlapping buffers validated above.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), count);
+    }
+    0
 }

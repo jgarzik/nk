@@ -521,6 +521,66 @@ pub unsafe extern "C" fn ExReleasePushLockSharedEx(lock: *mut EX_PUSH_LOCK, _fla
     unsafe { release(lock, pushlock::release_shared) }
 }
 
+/// `ExInitializePushLock`: initialize a push lock to the unlocked state (`0`).
+///
+/// # Safety
+/// `lock` points to a writable `EX_PUSH_LOCK`.
+pub unsafe extern "C" fn ExInitializePushLock(lock: *mut EX_PUSH_LOCK) {
+    if !lock.is_null() {
+        // SAFETY: per the contract.
+        unsafe { word(lock) }.store(0, Ordering::Release);
+    }
+}
+
+/// `ExfAcquirePushLockExclusive`: fastcall/register entry for exclusive push-lock
+/// acquisition (`fileinfo.sys`).
+///
+/// # Safety
+/// `lock` points to a live push lock.
+pub unsafe extern "C" fn ExfAcquirePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
+    // SAFETY: per the contract.
+    unsafe { acquire(lock, Access::Exclusive) }
+}
+
+/// `ExfReleasePushLockExclusive`: fastcall/register entry for exclusive push-lock
+/// release (`msquic.sys`).
+///
+/// # Safety
+/// `lock` points to a live push lock the caller holds exclusively.
+pub unsafe extern "C" fn ExfReleasePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
+    // SAFETY: per the contract.
+    unsafe { release(lock, pushlock::release_exclusive) }
+}
+
+/// `ExfReleasePushLockShared`: fastcall/register entry for shared push-lock
+/// release (`msquic.sys`).
+///
+/// # Safety
+/// `lock` points to a live push lock the caller holds shared.
+pub unsafe extern "C" fn ExfReleasePushLockShared(lock: *mut EX_PUSH_LOCK) {
+    // SAFETY: per the contract.
+    unsafe { release(lock, pushlock::release_shared) }
+}
+
+/// `ExfAcquirePushLockShared`: fastcall/register entry for shared push-lock
+/// acquisition (`fileinfo.sys`).
+///
+/// # Safety
+/// `lock` points to a live push lock.
+pub unsafe extern "C" fn ExfAcquirePushLockShared(lock: *mut EX_PUSH_LOCK) {
+    // SAFETY: per the contract.
+    unsafe { acquire(lock, Access::Shared) }
+}
+
+/// `ExfReleasePushLock`: release a push lock held either exclusively or shared.
+///
+/// # Safety
+/// `lock` points to a live push lock held by the caller.
+pub unsafe extern "C" fn ExfReleasePushLock(lock: *mut EX_PUSH_LOCK) {
+    // SAFETY: per the contract.
+    unsafe { release(lock, pushlock::release) }
+}
+
 /// `ExReleasePushLockEx`: give up the caller's hold, whichever kind the
 /// word shows.
 ///

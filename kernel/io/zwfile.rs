@@ -982,6 +982,16 @@ unsafe fn nt_control_file(
                 {
                     return st;
                 }
+                if crate::kd::trace_miss()
+                    && !nk_ntabi::status::nt_success(r.status)
+                    && r.status != STATUS_PENDING
+                {
+                    let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+                    kprintln!(
+                        "ioctl-miss: pid={pid} fast code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {:#x}",
+                        r.status
+                    );
+                }
                 return r.status;
             }
             Ok(None) => {}
@@ -994,30 +1004,63 @@ unsafe fn nt_control_file(
             Err(st) => return st,
         };
     let fo = file_ref.body().cast::<nk_ntabi::io::FILE_OBJECT>();
-    // SAFETY: `file_ref` keeps `fo` alive.
-    let is_sync = unsafe { (*fo).Flags & FO_SYNCHRONOUS_IO != 0 };
+    // SAFETY: `file_ref` keeps `fo` and its `DeviceObject` alive.
+    let (is_sync, dev_ptr) = unsafe { ((*fo).Flags & FO_SYNCHRONOUS_IO != 0, (*fo).DeviceObject) };
+    // Snapshot the driver name while `file_ref` is still held so `log_ioctl_miss`
+    // never dereferences `dev_ptr` after `file_ref` is consumed.
+    let trace_drv = if crate::kd::trace_miss() && !dev_ptr.is_null() {
+        // SAFETY: `file_ref` keeps `dev_ptr` and its `DriverObject` alive.
+        let d = unsafe { (*dev_ptr).DriverObject };
+        if !d.is_null() {
+            // SAFETY: `DriverName` is a valid kernel `UNICODE_STRING`.
+            let us = unsafe { &(*d).DriverName };
+            if !us.Buffer.is_null() && us.Length > 0 {
+                // SAFETY: `Buffer` holds `Length / 2` UTF-16 code units.
+                let units =
+                    unsafe { core::slice::from_raw_parts(us.Buffer, usize::from(us.Length) / 2) };
+                alloc::string::String::from_utf16_lossy(units)
+            } else {
+                alloc::string::String::new()
+            }
+        } else {
+            alloc::string::String::new()
+        }
+    } else {
+        alloc::string::String::new()
+    };
+    let log_ioctl_miss = |st: NTSTATUS| {
+        if crate::kd::trace_miss() && !nk_ntabi::status::nt_success(st) && st != STATUS_PENDING {
+            let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+            kprintln!(
+                "ioctl-miss: pid={pid} drv=\"{trace_drv}\" code={control_code:#x} in={input_buffer_length} out={output_buffer_length} -> {st:#x}"
+            );
+        }
+        st
+    };
     if !is_sync {
         let ev_opt = (!event.is_null()).then_some(event as u64);
         // SAFETY: per the contract; consumes `file_ref`.
-        return match unsafe {
-            file::control_referenced_async(
-                file_ref,
-                granted,
-                major,
-                control_code,
-                input,
-                output,
-                mode,
-                file::AsyncCompletion {
-                    event_handle: ev_opt,
-                    apc_routine: apc_routine.expose_provenance(),
-                    apc_context: apc_context.expose_provenance(),
-                    iosb: io_status_block,
-                },
-            )
-        } {
-            Ok(st) | Err(st) => st,
-        };
+        return log_ioctl_miss(
+            match unsafe {
+                file::control_referenced_async(
+                    file_ref,
+                    granted,
+                    major,
+                    control_code,
+                    input,
+                    output,
+                    mode,
+                    file::AsyncCompletion {
+                        event_handle: ev_opt,
+                        apc_routine: apc_routine.expose_provenance(),
+                        apc_context: apc_context.expose_provenance(),
+                        iosb: io_status_block,
+                    },
+                )
+            } {
+                Ok(st) | Err(st) => st,
+            },
+        );
     }
     let ev_ref = match prepare_io_event(event, mode) {
         Ok(e) => e,
@@ -1050,9 +1093,9 @@ unsafe fn nt_control_file(
                 // SAFETY: `ev` holds a live reference to `KEVENT`.
                 unsafe { crate::ke::wait::KeSetEvent(ev.body().cast(), 0, 0) };
             }
-            r.status
+            log_ioctl_miss(r.status)
         }
-        Err(e) => e.status(),
+        Err(e) => log_ioctl_miss(e.status()),
     }
 }
 

@@ -17,9 +17,12 @@ use alloc::vec::Vec;
 use nk_pnp::{database, ids};
 
 const CONTROL_SET: &str = "Machine\\System\\CurrentControlSet";
-/// The driver database: a hive of its own on Windows, reached as this
-/// key.
-const DATABASE: &str = "Machine\\System\\DriverDatabase";
+/// The driver database roots: boot-critical records live in `SYSTEM`, while
+/// non-boot inbox drivers live in the mounted `DRIVERS` hive.
+const DATABASES: [&str; 2] = [
+    "Machine\\System\\DriverDatabase",
+    "Machine\\DRIVERS\\DriverDatabase",
+];
 
 pub const REG_SZ: u32 = 1;
 pub const REG_DWORD: u32 = 4;
@@ -181,41 +184,50 @@ pub struct Record {
     manufacturer: Option<String>,
 }
 
-/// The record of the identifier `id`, if the database has one that may
-/// be used for a device with these identifiers.
+/// The record of the identifier `id`, if any driver database root has one that
+/// may be used for a device with these identifiers.
 fn record(id: &str, hardware: &[String], compatible: &[String]) -> Option<Record> {
-    // Which INF lists the identifier: the names of the key's values.
-    let inf = cm::values(&format!("{DATABASE}\\DeviceIds\\{id}"))
-        .into_iter()
-        .map(|(name, _, _)| name)
-        .find(|name| !name.is_empty())?;
-    let package_name = string(&format!("{DATABASE}\\DriverInfFiles\\{inf}"), "Active")?;
-    let package = format!("{DATABASE}\\DriverPackages\\{package_name}");
-    let descriptor = format!("{package}\\Descriptors\\{id}");
-    let section = string(&descriptor, "Configuration")?;
-    let configuration = format!("{package}\\Configurations\\{section}");
-    if !cm::exists(&configuration) {
-        return None;
+    for db in DATABASES {
+        let Some(inf) = cm::values(&format!("{db}\\DeviceIds\\{id}"))
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .find(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let Some(package_name) = string(&format!("{db}\\DriverInfFiles\\{inf}"), "Active") else {
+            continue;
+        };
+        let package = format!("{db}\\DriverPackages\\{package_name}");
+        let descriptor = format!("{package}\\Descriptors\\{id}");
+        let Some(section) = string(&descriptor, "Configuration") else {
+            continue;
+        };
+        let configuration = format!("{package}\\Configurations\\{section}");
+        if !cm::exists(&configuration) {
+            continue;
+        }
+        let exclude = strings(&configuration, "ExcludeIds");
+        if database::excluded(&exclude, hardware, compatible) {
+            continue;
+        }
+        let class = cm::read(&package, "Version")
+            .ok()
+            .and_then(|(_, version)| database::package_class(&version))
+            .map(|guid| ids::guid_text(&guid));
+        return Some(Record {
+            id: id.into(),
+            inf,
+            section,
+            service: string(&configuration, "Service"),
+            class,
+            provider: string(&package, "Provider"),
+            description: string(&descriptor, "Description"),
+            manufacturer: string(&descriptor, "Manufacturer"),
+            configuration,
+        });
     }
-    let exclude = strings(&configuration, "ExcludeIds");
-    if database::excluded(&exclude, hardware, compatible) {
-        return None;
-    }
-    let class = cm::read(&package, "Version")
-        .ok()
-        .and_then(|(_, version)| database::package_class(&version))
-        .map(|guid| ids::guid_text(&guid));
-    Some(Record {
-        id: id.into(),
-        inf,
-        section,
-        service: string(&configuration, "Service"),
-        class,
-        provider: string(&package, "Provider"),
-        description: string(&descriptor, "Description"),
-        manufacturer: string(&descriptor, "Manufacturer"),
-        configuration,
-    })
+    None
 }
 
 /// The driver database's record for a device with these identifiers:

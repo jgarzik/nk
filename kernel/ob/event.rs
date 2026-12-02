@@ -236,7 +236,16 @@ pub unsafe extern "C" fn NtOpenEvent(
         )
     } {
         Ok(found) => found,
-        Err(status) => return status,
+        Err(status) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtOpenEvent(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&wide),
+                    status as u32
+                );
+            }
+            return status;
+        }
     };
     let body = held.body();
     let kernel_handle = handle::is_kernel_handle_open(mode, given);
@@ -766,7 +775,16 @@ pub unsafe extern "C" fn NtOpenMutant(
         )
     } {
         Ok(found) => found,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtOpenMutant(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&wide),
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `held` keeps the mutant alive while opening the handle.
@@ -1075,7 +1093,16 @@ pub unsafe extern "C" fn NtOpenSemaphore(
         )
     } {
         Ok(found) => found,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtOpenSemaphore(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&wide),
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `held` keeps the semaphore alive while opening the handle.
@@ -1397,6 +1424,58 @@ pub unsafe extern "C" fn IoCreateNotificationEvent(
     };
     let ptr = obj_ref.body();
     // The returned pointer is kept alive by `*event_handle` until `ZwClose`.
+    drop(obj_ref);
+    // SAFETY: per the contract.
+    unsafe { event_handle.write(h) };
+    ptr.cast()
+}
+
+/// [`IoCreateSynchronizationEvent`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocreatesynchronizationevent):
+/// open or create a named synchronization `KEVENT` (initially signaled),
+/// writing its kernel handle to `*event_handle` and returning the `KEVENT`.
+///
+/// # Safety
+/// `event_name` is null or a readable `UNICODE_STRING`; `event_handle` is writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoCreateSynchronizationEvent(
+    event_name: *const nk_ntabi::io::UNICODE_STRING,
+    event_handle: *mut *mut c_void,
+) -> *mut c_void {
+    if event_handle.is_null() {
+        return core::ptr::null_mut();
+    }
+    let oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: event_name.cast_mut(),
+        Attributes: 0x40 | 0x80 | handle::OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut h: *mut c_void = core::ptr::null_mut();
+    // SAFETY: valid kernel pointers.
+    let st = unsafe {
+        ZwCreateEvent(
+            &raw mut h,
+            0x001F_0003,
+            &raw const oa,
+            1, // SynchronizationEvent
+            1, // Initially signaled per WDM spec
+        )
+    };
+    if !nt_success(st) {
+        return core::ptr::null_mut();
+    }
+    let Ok((obj_ref, _)) = handle::reference_for(
+        h.addr() as u64,
+        Some(&raw const object::EVENT_TYPE),
+        0,
+        nk_ob::handles::Mode::Kernel,
+    ) else {
+        let _ = handle::close_for(h.addr() as u64, nk_ob::handles::Mode::Kernel);
+        return core::ptr::null_mut();
+    };
+    let ptr = obj_ref.body();
     drop(obj_ref);
     // SAFETY: per the contract.
     unsafe { event_handle.write(h) };

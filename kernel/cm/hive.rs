@@ -127,7 +127,10 @@ fn read_nt_file_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> 
     };
     let (h, _) = file::open(&req)?;
     // If opened in `UserMode`, re-wrap as a temporary kernel handle so kernel
-    // buffers passed to `query_information`/`read_at` work cleanly.
+    // buffers passed to `query_information`/`read_at` work cleanly. Open the
+    // kernel handle *before* closing `h` so handle count stays >= 1 and does
+    // not fire `IRP_MJ_CLEANUP` (`FO_CLEANUP_COMPLETE` -> `STATUS_FILE_CLOSED`)
+    // on the underlying filesystem driver.
     let kh = if requestor_mode != KERNEL_MODE {
         let mode = capture::handle_mode(requestor_mode);
         let obj = match handle::reference_for(h, Some(&raw const object::FILE_TYPE), 0, mode) {
@@ -137,9 +140,8 @@ fn read_nt_file_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> 
                 return Err(st);
             }
         };
-        let _ = handle::close_for(h, mode);
         // SAFETY: `obj` is a live `FILE_OBJECT`.
-        unsafe {
+        let kh_res = unsafe {
             handle::open_with(
                 obj.body(),
                 GENERIC_READ_SYNC,
@@ -149,7 +151,9 @@ fn read_nt_file_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> 
                 },
                 true,
             )
-        }?
+        };
+        let _ = handle::close_for(h, mode);
+        kh_res?
     } else {
         h
     };
@@ -633,6 +637,31 @@ fn flush_mount_by_key(key: KeyId) -> NTSTATUS {
     flush_mount_locked(key)
 }
 
+/// True once `\Registry\Machine\DRIVERS` has been loaded from `\SystemRoot`.
+static DRIVERS_HIVE_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Load `\SystemRoot\System32\Config\DRIVERS` onto `\Registry\Machine\DRIVERS`
+/// once `\SystemRoot` is mounted so PnP can match non-boot inbox drivers (VGA,
+/// USB xHCI, e1000) before user mode starts.
+pub fn load_drivers_hive() {
+    if DRIVERS_HIVE_LOADED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if crate::ob::lookup(None, &wide("\\SystemRoot")).is_err() {
+        DRIVERS_HIVE_LOADED.store(false, Ordering::Release);
+        return;
+    }
+    match load_hive_internal(
+        "\\Registry\\Machine\\DRIVERS",
+        "\\SystemRoot\\System32\\Config\\DRIVERS",
+        KERNEL_MODE,
+    ) {
+        Ok(_) => kprintln!("cm: loaded \\SystemRoot\\System32\\Config\\DRIVERS"),
+        Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {}
+        Err(st) => kprintln!("cm: could not load DRIVERS hive: {st:#x}"),
+    }
+}
+
 /// `NtInitializeRegistry`: bind boot-loaded `SYSTEM` hive to disk
 /// (`\SystemRoot\System32\Config\SYSTEM`), import crash-recovered `HvLE` state
 /// if replayed, load extra on-disk machine/default hives if present, and
@@ -643,60 +672,65 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
     }
 
     // Bind `\Registry\Machine\SYSTEM` to `\SystemRoot\System32\Config\SYSTEM`
-    // if `\SystemRoot` is available in the object namespace.
+    // if `\SystemRoot` is available in the object namespace. In WinPE (`MININT`)
+    // mode Windows keeps `SYSTEM` in-memory only (not backed in `hivelist`).
     let has_sysroot = crate::ob::lookup(None, &wide("\\SystemRoot")).is_ok();
     if has_sysroot {
-        let sys_path = "\\SystemRoot\\System32\\Config\\SYSTEM";
-        let sys_key = {
-            let hive = HIVE.read();
-            hive.open(KeyId::from_index(0), &wide("MACHINE\\SYSTEM"))
-                .ok()
-        };
-        if let Some(root) = sys_key {
-            let (seq, last_flushed) = match read_and_recover_hive(sys_path, KERNEL_MODE) {
-                Ok((img, seq, replayed)) => {
-                    if replayed > 0 {
-                        // Crash recovery replayed `.LOG1`/`.LOG2` onto the
-                        // on-disk SYSTEM hive: stage-validate and import the
-                        // recovered state into the live SYSTEM key.
-                        match stage_regf_image(&img) {
-                            Ok((staged, staged_root)) => {
-                                let mut hive = HIVE.lock();
-                                if let Err(e) = hive.graft(root, &staged, staged_root) {
-                                    kprintln!("cm: failed to graft recovered SYSTEM hive: {e:?}");
+        update_hivelist("\\REGISTRY\\MACHINE\\HARDWARE", Some(""));
+        if !super::is_winpe() {
+            let sys_path = "\\SystemRoot\\System32\\Config\\SYSTEM";
+            let sys_key = {
+                let hive = HIVE.read();
+                hive.open(KeyId::from_index(0), &wide("MACHINE\\SYSTEM"))
+                    .ok()
+            };
+            if let Some(root) = sys_key {
+                let (seq, last_flushed) = match read_and_recover_hive(sys_path, KERNEL_MODE) {
+                    Ok((img, seq, replayed)) => {
+                        if replayed > 0 {
+                            // Crash recovery replayed `.LOG1`/`.LOG2` onto the
+                            // on-disk SYSTEM hive: stage-validate and import the
+                            // recovered state into the live SYSTEM key.
+                            match stage_regf_image(&img) {
+                                Ok((staged, staged_root)) => {
+                                    let mut hive = HIVE.lock();
+                                    if let Err(e) = hive.graft(root, &staged, staged_root) {
+                                        kprintln!(
+                                            "cm: failed to graft recovered SYSTEM hive: {e:?}"
+                                        );
+                                    }
+                                }
+                                Err(st) => {
+                                    kprintln!("cm: failed to stage recovered SYSTEM hive: {st:#x}");
                                 }
                             }
-                            Err(st) => {
-                                kprintln!("cm: failed to stage recovered SYSTEM hive: {st:#x}");
-                            }
                         }
+                        (seq, Some(img))
                     }
-                    (seq, Some(img))
+                    Err(_) => (1, None),
+                };
+                {
+                    let mut mounts = MOUNTS.lock();
+                    if !mounts.iter().any(|m| m.root == root) {
+                        mounts.push(MountedHive {
+                            mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
+                            root,
+                            reg_path: String::from("\\REGISTRY\\MACHINE\\SYSTEM"),
+                            file_path: String::from(sys_path),
+                            sequence: seq,
+                            next_log: 0,
+                            // Mark dirty so the first NtFlushKey persists boot/overlay state.
+                            dirty: true,
+                            generation: 1,
+                            last_flushed,
+                        });
+                    }
                 }
-                Err(_) => (1, None),
-            };
-            {
-                let mut mounts = MOUNTS.lock();
-                if !mounts.iter().any(|m| m.root == root) {
-                    mounts.push(MountedHive {
-                        mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
-                        root,
-                        reg_path: String::from("\\REGISTRY\\MACHINE\\SYSTEM"),
-                        file_path: String::from(sys_path),
-                        sequence: seq,
-                        next_log: 0,
-                        // Mark dirty so the first NtFlushKey persists boot/overlay state.
-                        dirty: true,
-                        generation: 1,
-                        last_flushed,
-                    });
-                }
+                update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
+                // Flush SYSTEM immediately once writable so boot/BootExecute
+                // mutations and `hivelist` updates reach disk + `.LOG1`.
+                let _ = flush_mount_by_key(root);
             }
-            update_hivelist("\\REGISTRY\\MACHINE\\HARDWARE", Some(""));
-            update_hivelist("\\REGISTRY\\MACHINE\\SYSTEM", Some(sys_path));
-            // Flush SYSTEM immediately once writable so boot/BootExecute
-            // mutations and `hivelist` updates reach disk + `.LOG1`.
-            let _ = flush_mount_by_key(root);
         }
 
         // Load additional standard hives if present on the boot volume.
@@ -725,6 +759,7 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
                 }
             }
         }
+        load_drivers_hive();
     }
 
     STATUS_SUCCESS

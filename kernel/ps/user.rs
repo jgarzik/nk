@@ -186,13 +186,18 @@ unsafe fn create_peb_in_attached(
         Some(p) => p.command_line.clone(),
         None => wide_nul(cmd_line),
     };
+    let winpe = crate::cm::is_winpe();
     let cur_dir_w = match caller_params.filter(|p| !p.current_dir.is_empty()) {
         Some(p) => p.current_dir.clone(),
-        None => wide_nul("C:\\"),
+        None => wide_nul(if winpe { "X:\\" } else { "C:\\" }),
     };
     let dll_path_w = match caller_params.filter(|p| !p.dll_path.is_empty()) {
         Some(p) => p.dll_path.clone(),
-        None => wide_nul("C:\\Windows\\System32"),
+        None => wide_nul(if winpe {
+            "X:\\Windows\\System32"
+        } else {
+            "C:\\Windows\\System32"
+        }),
     };
     let win_title_w = match caller_params.filter(|p| !p.window_title.is_empty()) {
         Some(p) => p.window_title.clone(),
@@ -209,9 +214,13 @@ unsafe fn create_peb_in_attached(
         .unwrap_or_default();
     let env_w: Vec<u16> = match caller_params.filter(|p| !p.environment.is_empty()) {
         Some(p) => p.environment.clone(),
-        None => "SystemRoot=C:\\Windows\0Path=C:\\Windows\\System32\0\0"
-            .encode_utf16()
-            .collect(),
+        None => (if winpe {
+            "SystemRoot=X:\\Windows\0Path=X:\\Windows\\System32\0\0"
+        } else {
+            "SystemRoot=C:\\Windows\0Path=C:\\Windows\\System32\0\0"
+        })
+        .encode_utf16()
+        .collect(),
     };
 
     let extra_bytes = (img_w.len()
@@ -961,7 +970,17 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
     unsafe {
         let all_exited = terminate_other_threads(proc_ptr, exit_status);
         crate::ob::handle::close_all_handles(proc_ptr);
-        super::win32::on_process_exit(proc_ptr);
+        // Only tear down `W32PROCESS` here if no threads remain in this process
+        // (e.g. a suspended process killed before its first thread ran). When
+        // any thread is still alive (including the caller of `NtTerminateProcess`
+        // or a sibling unwinding `win32k`), `notify_thread_exit` invokes
+        // `win32::on_process_exit` after the last thread finishes `on_thread_exit`.
+        let no_live_threads = all_exited
+            && super::process::user_state(proc_ptr)
+                .is_none_or(|s| s.active_threads.load(Ordering::Acquire) == 0);
+        if no_live_threads {
+            super::win32::on_process_exit(proc_ptr);
+        }
         if let Some(space) = super::process::address_space(proc_ptr) {
             if all_exited {
                 space.clean_user_mappings();
@@ -990,6 +1009,7 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
         super::notify::dispatch_process(proc_ptr.cast(), parent_pid, pid, None);
         super::job::on_process_exit(proc_ptr);
         crate::ex::wnf::on_process_exit(pid);
+        crate::etw::trace::on_process_exit(pid);
         let header = proc_ptr.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         let woken = {
             let _lock = crate::ke::object::ObjectLock::take(header);
@@ -1009,6 +1029,30 @@ pub fn terminate_current_process(exit_status: NTSTATUS) -> ! {
         thread::set_exit_status(me, exit_status);
         super::process::PsGetThreadProcess(me.cast()).cast::<u8>()
     };
+    if crate::kd::trace_miss() && !proc_ptr.is_null() {
+        // SAFETY: `proc_ptr` is kept alive by `me`.
+        let pid = unsafe {
+            proc_ptr
+                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                .cast::<u64>()
+                .read()
+        };
+        let mut name_buf = [0u8; 16];
+        // SAFETY: `proc_ptr` is a live `EPROCESS` with `IMAGE_FILE_NAME` (15 bytes).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                proc_ptr.add(nk_ntabi::process::IMAGE_FILE_NAME),
+                name_buf.as_mut_ptr(),
+                15,
+            );
+        }
+        let end = name_buf.iter().position(|&b| b == 0).unwrap_or(15);
+        let img = core::str::from_utf8(&name_buf[..end]).unwrap_or("?");
+        kprintln!(
+            "ps-exit: pid={pid} image=\"{img}\" status={:#x}",
+            exit_status as u32
+        );
+    }
     // SAFETY: `proc_ptr` is kept alive by `me`.
     unsafe { mark_process_terminated(proc_ptr, exit_status) };
     notify_thread_exit(exit_status);
@@ -1047,12 +1091,19 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     }
     if prev == 1 {
         // Last thread of the process exited: run Win32 process teardown callout
-        // before signalling the process object.
+        // now that every thread has completed `on_thread_exit`, and finish
+        // deferred user-mapping cleanup if `mark_process_terminated` ran earlier
+        // while a sibling thread was still unwinding the kernel.
         // SAFETY: `proc_ptr` is live.
-        unsafe { super::win32::on_process_exit(proc_ptr) };
-        // Record exit status if still pending and signal process.
-        // SAFETY: `proc_ptr` is live.
-        unsafe { mark_process_terminated(proc_ptr, exit_status) };
+        unsafe {
+            super::win32::on_process_exit(proc_ptr);
+            if state.terminated.load(Ordering::Acquire)
+                && let Some(space) = super::process::address_space(proc_ptr)
+            {
+                space.clean_user_mappings();
+            }
+            mark_process_terminated(proc_ptr, exit_status);
+        }
     }
 }
 

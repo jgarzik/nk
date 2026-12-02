@@ -34,9 +34,9 @@ IRQL is the hardware interrupt controller's priority mask and nothing else — N
 flowchart TB
     P["Passive Locks (PASSIVE_LEVEL / APC_LEVEL; rank-checked PushLocks)<br/>Mutexes: pnp::ENGINE -> ldr::LOADER · ps::silo::MONITORS · cc::BCB_MUTEX<br/>Ranked PushLocks: CmMounts(1) -> CmHive(2) -> Sessions(3) -> AddressSpaceSwap(4)<br/>-> AddressSpace(5) -> SessionViews(6) -> Pagefiles(7); hal::variables::FIRMWARE"]
     OBJ["Dispatcher ObjectLock (DISPATCH_LEVEL, unranked bit 7 of Header.Type)<br/>Event · Semaphore · Timer · Mutant · KQUEUE · Thread<br/>(Exception: QueueAttach at Band 1 precedes KQUEUE's ObjectLock)"]
-    B1["Band 1 (Ranks 10–49, DISPATCH_LEVEL)<br/>Distinct per-subsystem tables: Drivers(10) · Shutdown(11) · FileSystems(12) · ThreadIrps(13)<br/>QueueAttach(14) · FileIrps(15) · PnP(17–22) · ObTypes/Props(23–24) · FsRtl(25–29)<br/>KTM(30–32) · StackExpand(33) · Vpb..Mappings(46)..ProcessJobLink(49)"]
+    B1["Band 1 (Ranks 10–50, DISPATCH_LEVEL)<br/>Distinct per-subsystem tables: Drivers(10) · Shutdown(11) · FileSystems(12) · ThreadIrps(13)<br/>QueueAttach(14) · FileIrps(15) · SeLogonSessions(16) · PnP(17–22) · ObTypes/Props(23–24) · FsRtl(25–29)<br/>KTM(30–32) · StackExpand(33) · Vpb..Mappings(46)..ProcessJobLink(49) · PnpDevQuery(50)"]
     B2["Band 2 (Ranks 100–120, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool (100) -> CcMaster (101) -> CcVacbs (102) -> CcDirty (103) -> AddressSpace (110) -> PFN / Frames (120)"]
-    B3["Band 3 (Ranks 200–235, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>IPI (200) -> WorkQueue (210) -> Entropy (211) -> InterruptConnect (212) -> PushLock (215) -> Apc (216)<br/>-> Uuid/Routing/Callbacks (217–219) -> Ready (220) -> TimerTable (230) -> SD/Silo/Impersonation (232–234) -> ObjectHeader (235)"]
+    B3["Band 3 (Ranks 200–236, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>IPI (200) -> WorkQueue (210) -> Entropy (211) -> InterruptConnect (212) -> PushLock (215) -> Apc (216)<br/>-> Uuid/Routing/Callbacks (217–219) -> Ready (220) -> TimerTable (230) -> SD/Silo/Impersonation (232–234) -> ObjectHeader (235) -> MutantList (236)"]
     B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig (238) -> DpcQueue (240) -> BugCheckCallbacks (242) -> Modules (245) -> Console (250)"]
 
     P --> OBJ --> B1 --> B2 --> B3 --> B4
@@ -50,7 +50,7 @@ flowchart TB
    - `Session::views` / `SYSTEM_VIEWS` (`PassiveRank::SessionViews`) may take `PFN` (`Band 2`), never `ps::session::SESSIONS` (`PassiveRank::Sessions`).
    - Because delete procedures may take passive locks or call driver/Win32k/RM callbacks, `ObjectType::deletes_at_passive()` is safe-by-default: any type with a `DeleteProcedure` defers final deletion to a `PASSIVE_LEVEL` worker whenever the last reference drops above `PASSIVE_LEVEL`, except the small built-in whitelist of strictly `DISPATCH_LEVEL`-safe destructors (`THREAD_TYPE`, `DEVICE_TYPE`, `TOKEN_TYPE`, `IO_COMPLETION_TYPE`, `WAIT_COMPLETION_PACKET_TYPE`, `CALLBACK_TYPE`).
 2. **Memory & Cache core (`Band 2`):**
-   - `Band 1` tables (`10..=49`) hold heap-allocated `Vec`/`BTreeMap`s, so they may allocate from `Pool` (100) while held — therefore `Pool` ranks *inner to* (numerically above) all Band 1 subsystem tables.
+   - `Band 1` tables (`10..=50`) hold heap-allocated `Vec`/`BTreeMap`s, so they may allocate from `Pool` (100) while held — therefore `Pool` ranks *inner to* (numerically above) all Band 1 subsystem tables.
    - `Pool` (100) and `AddressSpace` (`mm::map::NEXT_VA`, 110) each take `PFN/Frames` (120), never each other; `mm::map`'s `LIVE`/`RESERVED` tables sit in Band 1 at `Mappings` (46).
    - `CcMaster` (101) -> `CcVacbs` (102) -> `CcDirty` (103) -> `AddressSpace` (110) -> `PFN` (120). Cache manager BCB guarded mutexes sit at `APC_LEVEL` *inside* a filesystem's own `ERESOURCE`s so filesystem lock order is never inverted.
    - `ObjectHeader` (235) sits inner to (numerically above) `Pool` so security-descriptor replacement frees the old block *after* releasing it.

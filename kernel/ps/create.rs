@@ -43,6 +43,7 @@ const PS_ATTR_CLIENT_ID: usize = 3;
 const PS_ATTR_TEB_ADDRESS: usize = 4;
 const PS_ATTR_IMAGE_NAME: usize = 5;
 const PS_ATTR_IMAGE_INFO: usize = 6;
+const PS_ATTR_HANDLE_LIST: usize = 11;
 const PS_ATTR_JOB_LIST: usize = 19;
 
 /// `PS_CREATE_INFO` (88 bytes on 64-bit).
@@ -433,6 +434,8 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     let mut parent_handle: Option<u64> = None;
     let mut token_handle: Option<u64> = None;
     let mut job_handles: Vec<u64> = Vec::new();
+    let mut explicit_handles: Vec<u64> = Vec::new();
+    let mut has_handle_list = false;
     let mut out_client_id: Option<(usize, usize, *mut usize)> = None;
     let mut out_teb_addr: Option<(usize, usize, *mut usize)> = None;
     let mut out_image_info: Option<(usize, usize, *mut usize)> = None;
@@ -498,6 +501,29 @@ pub unsafe extern "C" fn NtCreateUserProcess(
                         token_handle = Some(attr.value as u64);
                     }
                 }
+                PS_ATTR_HANDLE_LIST => {
+                    has_handle_list = true;
+                    let n_handles = attr.size / size_of::<usize>();
+                    if n_handles > 0 && n_handles <= 256 && attr.value != 0 {
+                        for j in 0..n_handles {
+                            let Some(haddr) = j
+                                .checked_mul(size_of::<usize>())
+                                .and_then(|off| attr.value.checked_add(off))
+                            else {
+                                return STATUS_ACCESS_VIOLATION;
+                            };
+                            let hptr = core::ptr::with_exposed_provenance::<usize>(haddr);
+                            // SAFETY: per the contract.
+                            let h = match unsafe { capture::read(hptr, mode) } {
+                                Ok(v) => v,
+                                Err(st) => return st,
+                            };
+                            if h != 0 {
+                                explicit_handles.push(h as u64);
+                            }
+                        }
+                    }
+                }
                 PS_ATTR_JOB_LIST => {
                     let n_jobs = attr.size / size_of::<usize>();
                     if n_jobs > 0 && n_jobs <= 64 && attr.value != 0 {
@@ -555,8 +581,12 @@ pub unsafe extern "C" fn NtCreateUserProcess(
 
     if crate::kd::trace_miss() {
         let caller_pid = process::PsGetCurrentProcessId().addr();
+        let cmd = captured_params
+            .as_ref()
+            .map(|p| alloc::string::String::from_utf16_lossy(&p.command_line))
+            .unwrap_or_default();
         crate::kd::print(format_args!(
-            "ps-spawn: caller={caller_pid} image=\"{image_path}\"\n"
+            "ps-spawn: caller={caller_pid} image=\"{image_path}\" cmd=\"{cmd}\"\n"
         ));
     }
 
@@ -603,7 +633,30 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             mode,
         );
         if priv_ok == 0 {
-            return STATUS_PRIVILEGE_NOT_HELD;
+            // Windows `PspAssignPrimaryToken` / `SeIsChildTokenByPointer`:
+            // allow assigning a child or sibling token without requiring
+            // `SeAssignPrimaryTokenPrivilege`.
+            let mut subj =
+                core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
+            // SAFETY: local `SECURITY_SUBJECT_CONTEXT`, released before return.
+            let assignable = unsafe {
+                crate::se::token::SeCaptureSubjectContext(subj.as_mut_ptr());
+                let eff = crate::se::token::effective_body(subj.as_ptr());
+                let ok = crate::se::token::is_child_or_sibling(eff, r.body());
+                if !ok && crate::kd::trace_miss() {
+                    let c_auth = crate::se::token::of(eff).authentication_id;
+                    let t_auth = crate::se::token::of(r.body()).authentication_id;
+                    let t_orig = crate::se::token::get_origin(r.body());
+                    kprintln!(
+                        "ps-token-deny: caller_auth={c_auth:#x} target_auth={t_auth:#x} target_origin={t_orig:#x}"
+                    );
+                }
+                crate::se::token::SeReleaseSubjectContext(subj.as_mut_ptr());
+                ok
+            };
+            if !assignable {
+                return STATUS_PRIVILEGE_NOT_HELD;
+            }
         }
         Some(r)
     } else {
@@ -638,13 +691,17 @@ pub unsafe extern "C" fn NtCreateUserProcess(
         unsafe { process::PsGetProcessSessionId(parent_ptr.cast()) }
     };
     let inherit_handles = (process_flags & PROCESS_CREATE_FLAGS_INHERIT_HANDLES) != 0;
+    // When `PS_ATTR_HANDLE_LIST` is supplied, suppress bulk handle inheritance
+    // and inherit only the explicitly listed inheritable handles (plus the
+    // caller's own `ConsoleHandle` when `parent == current`).
+    let bulk_inherit = inherit_handles && !has_handle_list;
     // SAFETY: `parent_ptr` is live.
     let (proc_ref, params_va) = match unsafe {
         user::create_process_with_params(
             &image_path,
             captured_params.as_ref(),
             parent_ptr,
-            inherit_handles,
+            bulk_inherit,
             initial_session_id,
         )
     } {
@@ -671,6 +728,47 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             // SAFETY: `proc_ref` and `dup_ref` are live before any thread runs.
             unsafe { process::replace_primary_token(proc_ref.body(), dup_ref) };
         }
+        // Duplicate `ConsoleHandle` (only when spawning from the current process,
+        // matching Windows `PspSetupUserProcessAddressSpace` which shares the
+        // console handle even without `OBJ_INHERIT`), inheritable standard I/O
+        // handles (when not constrained by `PS_ATTR_HANDLE_LIST`), and any
+        // inheritable `PS_ATTR_HANDLE_LIST` handles when `INHERIT_HANDLES` is set.
+        let same_parent = core::ptr::eq(parent_ptr, process::PsGetCurrentProcess().cast::<u8>());
+        if let Some(ref cp) = captured_params {
+            if same_parent {
+                // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
+                unsafe {
+                    handle::duplicate_into_child_same_slot(
+                        parent_ptr,
+                        proc_ref.body(),
+                        cp.console_handle as u64,
+                        false,
+                    )
+                }?;
+            }
+            if inherit_handles && !has_handle_list {
+                for h in [cp.std_input, cp.std_output, cp.std_error] {
+                    // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
+                    unsafe {
+                        handle::duplicate_into_child_same_slot(
+                            parent_ptr,
+                            proc_ref.body(),
+                            h as u64,
+                            true,
+                        )
+                    }?;
+                }
+            }
+        }
+        if inherit_handles {
+            for &h in &explicit_handles {
+                // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
+                unsafe {
+                    handle::duplicate_into_child_same_slot(parent_ptr, proc_ref.body(), h, true)
+                }?;
+            }
+        }
+
         // Bind process to its session record.
         if initial_session_id != 0 {
             // SAFETY: `proc_ref` is live.

@@ -186,7 +186,12 @@ fn refusal(error: ImportError) -> &'static str {
 /// operations `overlay` carried out there, and `CurrentControlSet`, a
 /// symbolic link to the control set `Select\Current` names, as on
 /// Windows. Returns the root.
-fn build(hive: &mut Hive, file: Option<&[u8]>, overlay: &[Op]) -> Result<KeyId, &'static str> {
+fn build(
+    hive: &mut Hive,
+    file: Option<&[u8]>,
+    overlay: &[Op],
+    winpe: bool,
+) -> Result<KeyId, &'static str> {
     const NO_MEMORY: &str = "no memory for the registry";
     let now = now();
     // Make a key if it is not there, stamped as made now.
@@ -275,6 +280,19 @@ fn build(hive: &mut Hive, file: Option<&[u8]>, overlay: &[Op]) -> Result<KeyId, 
     for below in CONTROL_SET {
         make(hive, system, &alloc::format!("{set}{below}")).map_err(|_| NO_MEMORY)?;
     }
+    if winpe {
+        let ctrl = make(hive, system, &alloc::format!("{set}\\Control")).map_err(|_| NO_MEMORY)?;
+        make(hive, ctrl, "MiniNT").map_err(|_| NO_MEMORY)?;
+        if hive.value(ctrl, &wide("SystemStartOptions")).is_err() {
+            hive.set_value(
+                ctrl,
+                &wide("SystemStartOptions"),
+                REG_SZ,
+                &wide_sz(" NOEXECUTE=OPTIN  MININT  NOVGA"),
+            )
+            .map_err(|_| NO_MEMORY)?;
+        }
+    }
     let link = make(hive, system, "CurrentControlSet").map_err(|_| NO_MEMORY)?;
     hive.link_to(
         link,
@@ -343,12 +361,22 @@ fn overlay(text: &[u8]) -> Result<Vec<Op>, &'static str> {
     })
 }
 
+/// True when booted in WinPE (`MININT`) mode: `Control\MiniNT` exists and
+/// `SYSTEM` stays in memory rather than flushing back to disk.
+static WINPE_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn is_winpe() -> bool {
+    WINPE_MODE.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Make the registry, from the SYSTEM hive and the registry overlay
 /// the loader read, where it read one (`doc/BOOT.md`), and name its
 /// root `\Registry`. A hive or an overlay that cannot be used fails
 /// the boot.
-pub fn init() -> Result<(), &'static str> {
+pub fn init(info: &nk_bootinfo::BootInfo) -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the registry";
+    let winpe = info.is_winpe();
+    WINPE_MODE.store(winpe, core::sync::atomic::Ordering::Release);
     let file = crate::ldr::boot_file(nk_bootinfo::HIVE_MODULE);
     let laid = match crate::ldr::boot_file(nk_bootinfo::OVERLAY_MODULE) {
         Some(text) => overlay(text)?,
@@ -356,7 +384,7 @@ pub fn init() -> Result<(), &'static str> {
     };
     let root = {
         let mut hive = HIVE.lock();
-        let root = build(&mut hive, file, &laid)?;
+        let root = build(&mut hive, file, &laid, winpe)?;
         // The key object made below counts as an open of the root.
         hive.opened(root);
         root
@@ -385,7 +413,20 @@ pub fn init() -> Result<(), &'static str> {
         crate::ob::insert(&path, body)
     };
     match named {
-        STATUS_SUCCESS => Ok(()),
+        STATUS_SUCCESS => {
+            if winpe && info.system_partition.sig_type == 2 {
+                // Seed `MountedDevices\DosDevices\X:` with `DMIO:ID:<part_guid>` so
+                // `mountmgr.sys` assigns `X:` (matching WinPE `MININT` ground truth).
+                let mut dmio = [0u8; 24];
+                dmio[..8].copy_from_slice(b"DMIO:ID:");
+                dmio[8..24].copy_from_slice(&info.system_partition.sig);
+                let _ = write_path(
+                    "Machine\\System\\MountedDevices",
+                    &[("\\DosDevices\\X:", 3 /* REG_BINARY */, &dmio)],
+                );
+            }
+            Ok(())
+        }
         _ => Err("the registry's root could not be named"),
     }
 }
@@ -436,6 +477,7 @@ impl Held {
 /// Registry key access rights (`winnt.h`).
 const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_SET_VALUE: u32 = 0x0002;
+const KEY_CREATE_SUB_KEY: u32 = 0x0004;
 const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
 const KEY_NOTIFY: u32 = 0x0010;
 const DELETE: u32 = 0x0001_0000;
@@ -485,13 +527,71 @@ fn absolute(path: &[u16]) -> Result<(Held, Vec<u16>), NTSTATUS> {
     Ok((key_object(body)?, rest))
 }
 
+/// `REG_OPTION_BACKUP_RESTORE` (`winnt.h`): bypass DACL checks for rights
+/// covered by enabled `SeBackupPrivilege` / `SeRestorePrivilege`.
+const REG_OPTION_BACKUP_RESTORE: u32 = 0x0000_0004;
+
 /// Parse context passed through `ob::open_by_name` to [`parse_key`].
 struct KeyParseContext<'a> {
     create: bool,
+    options: u32,
     class: &'a [u8],
-    sd: Option<&'a [u8]>,
+    explicit_sd: Result<Option<&'a crate::se::Copies>, NTSTATUS>,
+    caller_token: Option<&'a nk_se::token::Token>,
+    assigned_sd: Option<Vec<u8>>,
     is_new: bool,
     asked: Option<&'a mut Vec<u16>>,
+}
+
+/// Rights satisfied by `SeBackupPrivilege` / `SeRestorePrivilege` when a key
+/// open/create passes `REG_OPTION_BACKUP_RESTORE`.
+fn backup_restore_rights(
+    options: u32,
+    desired: u32,
+    mode: i8,
+    token: Option<&nk_se::token::Token>,
+) -> u32 {
+    if (options & REG_OPTION_BACKUP_RESTORE) == 0 || !crate::svc::capture::is_user(mode) {
+        return 0;
+    }
+    let owned_tok;
+    let tok = match token {
+        Some(t) => t,
+        None => {
+            let Some(t) = crate::se::token::snapshot_current_effective() else {
+                return 0;
+            };
+            owned_tok = t;
+            &owned_tok
+        }
+    };
+    if tok.token_type == nk_se::token::TokenType::Impersonation
+        && tok.impersonation_level < nk_se::token::SECURITY_IMPERSONATION
+    {
+        return 0;
+    }
+    let mut allowed = 0u32;
+    if tok.privilege_enabled(nk_se::token::SE_BACKUP_PRIVILEGE) {
+        // KEY_READ | ACCESS_SYSTEM_SECURITY
+        allowed |= 0x0002_0019 | nk_se::access::ACCESS_SYSTEM_SECURITY;
+    }
+    if tok.privilege_enabled(nk_se::token::SE_RESTORE_PRIVILEGE) {
+        // KEY_WRITE | DELETE | WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY
+        allowed |= 0x0002_0006
+            | nk_se::access::DELETE
+            | nk_se::access::WRITE_DAC
+            | nk_se::access::WRITE_OWNER
+            | nk_se::access::ACCESS_SYSTEM_SECURITY;
+    }
+    if allowed == 0 {
+        return 0;
+    }
+    let mapped = object::KEY_TYPE.map_generic(desired);
+    if (mapped & nk_se::access::MAXIMUM_ALLOWED) != 0 {
+        ((mapped & !nk_se::access::MAXIMUM_ALLOWED) | object::KEY_TYPE.generic_all()) & allowed
+    } else {
+        mapped & allowed
+    }
 }
 
 /// `KEY_TYPE`'s `OB_PARSE_METHOD` (`CmpParseKey`): resolves or creates a key
@@ -506,8 +606,8 @@ struct KeyParseContext<'a> {
 pub unsafe extern "C" fn parse_key(
     parse_object: *mut c_void,
     object_type: *mut c_void,
-    _access_state: *mut c_void,
-    _access_mode: i8,
+    access_state: *mut c_void,
+    access_mode: i8,
     _attributes: u32,
     _complete_name: *mut UNICODE_STRING,
     remaining_name: *mut UNICODE_STRING,
@@ -545,10 +645,23 @@ pub unsafe extern "C" fn parse_key(
         asked.extend_from_slice(remaining);
     }
     let (key, existing_sd) = if ctx.create {
-        match create_below_id(start_key, remaining, ctx.class, ctx.sd) {
-            Ok((key, is_new, existing_sd)) => {
+        match create_below_id(
+            start_key,
+            remaining,
+            ctx.options,
+            ctx.class,
+            ctx.explicit_sd,
+            ctx.caller_token,
+            access_mode,
+        ) {
+            Ok((key, is_new, sd)) => {
                 ctx.is_new = is_new;
-                (key, existing_sd)
+                if is_new {
+                    ctx.assigned_sd = sd;
+                    (key, None)
+                } else {
+                    (key, sd)
+                }
             }
             Err(st) => return st,
         }
@@ -575,17 +688,33 @@ pub unsafe extern "C" fn parse_key(
     unsafe {
         body.cast::<usize>().write(key.index());
     }
-    if !ctx.is_new
-        && let Some(sd) = existing_sd
-    {
-        // SAFETY: `body` is a live `KEY_TYPE` object; attach its persisted
-        // security descriptor before `ob::open_by_name` runs `check_access`.
-        // Fail closed on allocation failure rather than skipping the DACL.
-        if !unsafe { crate::ob::security::set(body, &sd) } {
-            // SAFETY: releasing our only reference to `body` triggers `KEY_TYPE`'s
-            // delete procedure (`closed`), which calls `HIVE.lock().closed(key)`.
-            unsafe { object::dereference(body) };
-            return STATUS_INSUFFICIENT_RESOURCES;
+    if !ctx.is_new {
+        if let Some(sd) = existing_sd {
+            // SAFETY: `body` is a live `KEY_TYPE` object; attach its persisted
+            // security descriptor before `ob::open_by_name` runs `check_access`.
+            // Fail closed on allocation failure rather than skipping the DACL.
+            if !unsafe { crate::ob::security::set(body, &sd) } {
+                // SAFETY: releasing our only reference to `body` triggers `KEY_TYPE`'s
+                // delete procedure (`closed`), which calls `HIVE.lock().closed(key)`.
+                unsafe { object::dereference(body) };
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        if !access_state.is_null() && (ctx.options & REG_OPTION_BACKUP_RESTORE) != 0 {
+            // SAFETY: `access_state` is a valid `ACCESS_STATE` from `open_by_name`.
+            let as_mut = unsafe { &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>() };
+            let priv_rights = backup_restore_rights(
+                ctx.options,
+                as_mut.RemainingDesiredAccess,
+                access_mode,
+                ctx.caller_token,
+            );
+            if priv_rights != 0 {
+                as_mut.PreviouslyGrantedAccess |= priv_rights;
+                // Keep `MAXIMUM_ALLOWED` in `RemainingDesiredAccess` so the
+                // DACL check can still accumulate additional allowed rights.
+                as_mut.RemainingDesiredAccess &= !priv_rights;
+            }
         }
     }
     // SAFETY: per the contract, `object` is writable.
@@ -669,20 +798,78 @@ pub fn read(path: &str, name: &str) -> Result<(u32, Vec<u8>), NTSTATUS> {
     Ok((kind, copy))
 }
 
+/// Open (or create when `create` is true) a registry key at full NT path
+/// `full_path` (e.g. `\Registry\Machine\...`) and return a handle in the
+/// caller's handle table using the current thread's `PreviousMode`.
+pub fn open_for_caller(
+    full_path: &str,
+    desired_access: u32,
+    create: bool,
+) -> Result<u64, NTSTATUS> {
+    let desired_access = desired_access & !KEY_WOW64_RES;
+    let mode = crate::svc::capture::mode();
+    let path: Vec<u16> = full_path.encode_utf16().collect();
+    let caller_token = if create {
+        crate::se::token::snapshot_current_effective()
+    } else {
+        None
+    };
+    let mut ctx = KeyParseContext {
+        create,
+        options: 0,
+        class: &[],
+        explicit_sd: Ok(None),
+        caller_token: caller_token.as_ref(),
+        assigned_sd: None,
+        is_new: false,
+        asked: None,
+    };
+    // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
+    let (body, granted) = unsafe {
+        crate::ob::open_by_name(
+            core::ptr::null_mut(),
+            &path,
+            0x40, // OBJ_CASE_INSENSITIVE
+            Some(&object::KEY_TYPE),
+            desired_access,
+            mode,
+            (&raw mut ctx).cast(),
+        )
+    }?;
+    let kernel_handle = handle::is_kernel_handle_open(mode, 0);
+    let attrs = nk_ob::handles::Attributes {
+        inherit: false,
+        protect_from_close: false,
+    };
+    // SAFETY: `body` is a live referenced `KEY_TYPE` object.
+    unsafe { handle::open_with(body.body(), granted, attrs, kernel_handle) }
+}
+
 /// The driver services the current control set starts at boot, in the
 /// order they start (`nk_cm::services::boot_start`): each one's name
 /// and its `ErrorControl`. For the kernel's own use.
 pub fn boot_start() -> Result<Vec<(String, u32)>, &'static str> {
+    boot_start_for(&[0, 1])
+}
+
+/// As [`boot_start`], restricted to a single `Start` value (`0` = boot-start,
+/// `1` = system-start).
+pub fn boot_start_phase(start: u32) -> Result<Vec<(String, u32)>, &'static str> {
+    boot_start_for(&[start])
+}
+
+fn boot_start_for(starts: &[u32]) -> Result<Vec<(String, u32)>, &'static str> {
     const NO_MEMORY: &str = "no memory for the list of boot-start services";
     let mut hive = HIVE.lock();
     let root = hive.root().map_err(|_| NO_MEMORY)?;
     let set = hive
         .open(root, &wide("Machine\\System\\CurrentControlSet"))
         .map_err(|_| "there is no current control set")?;
-    let keys = nk_cm::services::boot_start(&hive, set).map_err(|error| match error {
-        OrderError::NoMemory => NO_MEMORY,
-        OrderError::Cycle(_) => "boot-start services depend on each other in a circle",
-    })?;
+    let keys =
+        nk_cm::services::services_for_start(&hive, set, starts).map_err(|error| match error {
+            OrderError::NoMemory => NO_MEMORY,
+            OrderError::Cycle(_) => "boot-start services depend on each other in a circle",
+        })?;
     let mut services = Vec::new();
     services
         .try_reserve_exact(keys.len())
@@ -883,15 +1070,105 @@ pub unsafe extern "C" fn NtOpenKeyEx(
     key_handle: *mut *mut c_void,
     desired_access: u32,
     attributes: *const OBJECT_ATTRIBUTES,
-    _open_options: u32,
+    open_options: u32,
 ) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { open_key_inner(key_handle, desired_access, attributes, open_options) }
+}
+
+/// `NtOpenKeyTransacted`: transacted variant of [`NtOpenKey`] (`lsasrv.dll`).
+/// Validates `transaction_handle` against `TX_TYPE` and delegates to [`NtOpenKey`].
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtOpenKeyTransacted(
+    key_handle: *mut *mut c_void,
+    desired_access: u32,
+    attributes: *const OBJECT_ATTRIBUTES,
+    transaction_handle: *mut c_void,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if let Err(st) = handle::reference_for(
+        transaction_handle.addr() as u64,
+        Some(&raw const object::TX_TYPE),
+        0,
+        crate::svc::capture::handle_mode(mode),
+    ) {
+        return st;
+    }
     // SAFETY: per the contract.
     unsafe { NtOpenKey(key_handle, desired_access, attributes) }
 }
 
+/// `NtOpenKeyTransactedEx`: transacted variant of [`NtOpenKeyEx`] (`bfe.dll`).
+/// Validates `transaction_handle` against `TX_TYPE` and delegates to [`NtOpenKeyEx`].
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtOpenKeyTransactedEx(
+    key_handle: *mut *mut c_void,
+    desired_access: u32,
+    attributes: *const OBJECT_ATTRIBUTES,
+    open_options: u32,
+    transaction_handle: *mut c_void,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if let Err(st) = handle::reference_for(
+        transaction_handle.addr() as u64,
+        Some(&raw const object::TX_TYPE),
+        0,
+        crate::svc::capture::handle_mode(mode),
+    ) {
+        return st;
+    }
+    // SAFETY: per the contract.
+    unsafe { NtOpenKeyEx(key_handle, desired_access, attributes, open_options) }
+}
+
+/// `NtCreateKeyTransacted`: transacted variant of [`NtCreateKey`] (`lsasrv.dll`).
+/// Validates `transaction_handle` against `TX_TYPE` and delegates to [`NtCreateKey`].
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtCreateKeyTransacted(
+    key_handle: *mut *mut c_void,
+    desired_access: u32,
+    attributes: *const OBJECT_ATTRIBUTES,
+    title_index: u32,
+    class: *const UNICODE_STRING,
+    create_options: u32,
+    transaction_handle: *mut c_void,
+    disposition: *mut u32,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if let Err(st) = handle::reference_for(
+        transaction_handle.addr() as u64,
+        Some(&raw const object::TX_TYPE),
+        0,
+        crate::svc::capture::handle_mode(mode),
+    ) {
+        return st;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        NtCreateKey(
+            key_handle,
+            desired_access,
+            attributes,
+            title_index,
+            class,
+            create_options,
+            disposition,
+        )
+    }
+}
+
+/// Registry view selector flags (`KEY_WOW64_64KEY | KEY_WOW64_32KEY`), stripped
+/// from `DesiredAccess` before object access checks as Windows' `CmOpenKey` does.
+const KEY_WOW64_RES: u32 = 0x0300;
+
 /// [`ZwOpenKey`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwopenkey).
-/// There are no access checks: the handle is granted the access asked
-/// for.
 ///
 /// # Safety
 /// `key_handle` is writable; `attributes` points to an
@@ -901,6 +1178,21 @@ pub unsafe extern "C" fn NtOpenKey(
     desired_access: u32,
     attributes: *const OBJECT_ATTRIBUTES,
 ) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { open_key_inner(key_handle, desired_access, attributes, 0) }
+}
+
+/// Shared implementation of [`NtOpenKey`] and [`NtOpenKeyEx`].
+///
+/// # Safety
+/// `key_handle` is writable; `attributes` points to an `OBJECT_ATTRIBUTES`.
+unsafe fn open_key_inner(
+    key_handle: *mut *mut c_void,
+    desired_access: u32,
+    attributes: *const OBJECT_ATTRIBUTES,
+    open_options: u32,
+) -> NTSTATUS {
+    let desired_access = desired_access & !KEY_WOW64_RES;
     let mode = crate::svc::capture::mode();
     let mut asked = Vec::new();
     // SAFETY: per the contract; fault-protected for `UserMode`.
@@ -912,8 +1204,11 @@ pub unsafe extern "C" fn NtOpenKey(
     let path = oa.name.unwrap_or_default();
     let mut ctx = KeyParseContext {
         create: false,
+        options: open_options,
         class: &[],
-        sd: None,
+        explicit_sd: Ok(None),
+        caller_token: None,
+        assigned_sd: None,
         is_new: false,
         asked: (crate::kd::trace_registry() || crate::kd::trace_miss()).then_some(&mut asked),
     };
@@ -957,14 +1252,46 @@ pub unsafe extern "C" fn NtOpenKey(
             status as u32
         );
     } else if crate::kd::trace_miss()
-        && (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND)
+        && (status == STATUS_OBJECT_NAME_NOT_FOUND
+            || status == STATUS_OBJECT_PATH_NOT_FOUND
+            || status == nk_ntabi::status::STATUS_ACCESS_DENIED)
     {
         let p = if asked.is_empty() { &path } else { &asked };
-        crate::kd::print(format_args!(
-            "cm-miss: open \"{}\" ({:#x})\n",
-            alloc::string::String::from_utf16_lossy(p),
-            status as u32
-        ));
+        if status == nk_ntabi::status::STATUS_ACCESS_DENIED {
+            let pid = crate::ps::process::PsGetCurrentProcessId() as usize;
+            let (u_sub, n_grp, n_svc) = crate::se::token::snapshot_current_effective().map_or(
+                (0u32, 0usize, 0usize),
+                |tok| {
+                    let u = if tok.user.sid.len() >= 12 {
+                        u32::from_le_bytes(tok.user.sid[8..12].try_into().unwrap_or([0; 4]))
+                    } else {
+                        0
+                    };
+                    let svc = tok
+                        .groups
+                        .iter()
+                        .filter(|g| {
+                            g.sid.len() >= 12
+                                && g.sid[7] == 5
+                                && u32::from_le_bytes(g.sid[8..12].try_into().unwrap_or([0; 4]))
+                                    == 80
+                        })
+                        .count();
+                    (u, tok.groups.len(), svc)
+                },
+            );
+            crate::kd::print(format_args!(
+                "cm-miss: open \"{}\" pid={pid} desired={desired_access:#x} opt={open_options:#x} u={u_sub} grps={n_grp} svc={n_svc} ({:#x})\n",
+                alloc::string::String::from_utf16_lossy(p),
+                status as u32
+            ));
+        } else {
+            let lossy = alloc::string::String::from_utf16_lossy(p);
+            crate::kd::print(format_args!(
+                "cm-miss: open \"{lossy}\" desired={desired_access:#x} ({:#x})\n",
+                status as u32
+            ));
+        }
     }
     status
 }
@@ -990,23 +1317,117 @@ unsafe fn class_of(class: *const UNICODE_STRING, mode: i8) -> Result<Vec<u8>, NT
     Ok(bytes)
 }
 
-/// Open the key `path` below `start`, making it, with `class` and optional
-/// self-relative `sd`, if it is not there: the key, counted as open
-/// (`Hive::opened`), whether it is new, and (when existing) any persisted
-/// security descriptor on that key. Storing `sd` while holding `HIVE` avoids
-/// any window where a concurrent open could observe the new key unprotected.
+/// Open the key `path` below `start`, making it, with `class` and a security
+/// descriptor inherited from its nearest secured ancestor (via
+/// `nk_se::assign::assign_security`), if it is not there: returns the key
+/// (counted as open via `Hive::opened`), whether it is new, and its persisted
+/// self-relative security descriptor (newly assigned when `new`, or existing
+/// when already present). Computing and storing the SD while holding `HIVE`
+/// avoids any window where a concurrent open could observe the new key
+/// unprotected.
 fn create_below_id(
     start: KeyId,
     path: &[u16],
+    options: u32,
     class: &[u8],
-    sd: Option<&[u8]>,
+    explicit_sd: Result<Option<&crate::se::Copies>, NTSTATUS>,
+    caller_token: Option<&nk_se::token::Token>,
+    mode: i8,
 ) -> Result<(KeyId, bool, Option<Vec<u8>>), NTSTATUS> {
     let now = now();
     let mut hive = HIVE.lock();
     let (key, new) = hive.create(start, path).map_err(status)?;
-    let existing_sd = if new {
+    let sd_out = if new {
+        let explicit = match explicit_sd {
+            Ok(e) => e,
+            Err(sd_err) => {
+                let _ = hive.delete(key);
+                return Err(sd_err);
+            }
+        };
+        let assigned_bytes = if let Some(tok) = caller_token {
+            // Walk up ancestors to inherit the nearest persisted key SD, as
+            // Windows' `CmpAssignSecurityToKcb` does via `SeAssignSecurity`.
+            let mut parent_sd_slice: Option<&[u8]> = None;
+            let mut cur = key;
+            while let Ok(parent) = hive.parent(cur) {
+                if parent == cur {
+                    break;
+                }
+                if let Ok(sec) = hive.security(parent)
+                    && !sec.is_empty()
+                {
+                    parent_sd_slice = Some(sec);
+                    break;
+                }
+                cur = parent;
+            }
+            let parent_parts = parent_sd_slice.and_then(nk_se::parse_relative);
+            // SAFETY: `KEY_TYPE.generic_mapping()` is a static `GENERIC_MAPPING`.
+            let mapping = unsafe {
+                let gm = object::KEY_TYPE.generic_mapping().read();
+                nk_se::access::GenericMapping {
+                    read: gm.GenericRead,
+                    write: gm.GenericWrite,
+                    execute: gm.GenericExecute,
+                    all: gm.GenericAll,
+                }
+            };
+            // User-mode subkey creation requires `KEY_CREATE_SUB_KEY` on the
+            // parent key's SD (unless bypassed by `REG_OPTION_BACKUP_RESTORE`
+            // with `SeRestorePrivilege`).
+            if crate::svc::capture::is_user(mode)
+                && let Some(ref pparts) = parent_parts
+                && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
+                    & KEY_CREATE_SUB_KEY)
+                    == 0
+            {
+                let imp_level = (tok.token_type == nk_se::token::TokenType::Impersonation)
+                    .then_some(tok.impersonation_level);
+                let out = nk_se::access::access_check(&nk_se::access::Request {
+                    token: tok,
+                    impersonation_level: imp_level,
+                    descriptor: pparts,
+                    desired: KEY_CREATE_SUB_KEY,
+                    previously_granted: 0,
+                    mapping,
+                    kernel_mode: false,
+                });
+                if out.status != nk_se::access::Status::Success {
+                    let _ = hive.delete(key);
+                    return Err(match out.status {
+                        nk_se::access::Status::BadImpersonationLevel => {
+                            STATUS_BAD_IMPERSONATION_LEVEL
+                        }
+                        nk_se::access::Status::PrivilegeNotHeld => STATUS_PRIVILEGE_NOT_HELD,
+                        _ => STATUS_ACCESS_DENIED,
+                    });
+                }
+            }
+            let explicit_parts = explicit.map(crate::se::Copies::parts);
+            match nk_se::assign::assign_security(&nk_se::assign::Creation {
+                parent: parent_parts.as_ref(),
+                explicit: explicit_parts.as_ref(),
+                token: tok,
+                is_directory: true,
+                mapping,
+                kernel_mode: !crate::svc::capture::is_user(mode),
+            }) {
+                Ok(bytes) => Some(bytes),
+                Err(assign_err) => {
+                    let _ = hive.delete(key);
+                    return Err(match assign_err {
+                        nk_se::assign::AssignError::InvalidOwner => STATUS_INVALID_OWNER,
+                        nk_se::assign::AssignError::PrivilegeNotHeld => STATUS_PRIVILEGE_NOT_HELD,
+                        nk_se::assign::AssignError::InvalidAcl => STATUS_INVALID_ACL,
+                    });
+                }
+            }
+        } else {
+            None
+        };
         let classed = hive.set_class(key, class);
-        let secured = classed.and_then(|()| match sd {
+        let secured = classed.and_then(|()| match assigned_bytes.as_deref() {
             Some(bytes) => hive.set_security(key, bytes),
             None => Ok(()),
         });
@@ -1016,7 +1437,7 @@ fn create_below_id(
             let _ = hive.delete(key);
             return Err(status(error));
         }
-        None
+        assigned_bytes
     } else {
         hive.security(key)
             .ok()
@@ -1032,7 +1453,7 @@ fn create_below_id(
     if let Some(met) = met {
         met.tell();
     }
-    Ok((key, new, existing_sd))
+    Ok((key, new, sd_out))
 }
 
 /// Set the value `name` of `key`, stamp the key, and tell whoever
@@ -1096,9 +1517,10 @@ pub unsafe extern "C" fn NtCreateKey(
     attributes: *const OBJECT_ATTRIBUTES,
     _title_index: u32,
     class: *const UNICODE_STRING,
-    _create_options: u32,
+    create_options: u32,
     disposition: *mut u32,
 ) -> NTSTATUS {
+    let desired_access = desired_access & !KEY_WOW64_RES;
     let mode = crate::svc::capture::mode();
     // SAFETY: per the contract; captured before taking the registry lock.
     let class = match unsafe { class_of(class, mode) } {
@@ -1112,70 +1534,43 @@ pub unsafe extern "C" fn NtCreateKey(
         Err(status) => return status,
     };
     let path = oa.name.unwrap_or_default();
-    // SAFETY: per the contract; fault-protected for `UserMode`.
-    let assigned_sd = unsafe {
-        crate::se::assign_created_sd(
-            oa.security_descriptor,
-            true,
-            object::KEY_TYPE.generic_mapping(),
+    let caller_token = crate::se::token::snapshot_current_effective();
+    // Capture any explicit SecurityDescriptor before taking `HIVE`. Errors are
+    // held and only reported if a brand-new key is actually created, matching
+    // Windows' rule that `NtCreateKey` ignores creation SDs on existing keys.
+    let captured_explicit = if oa.security_descriptor.is_null() {
+        Ok(None)
+    } else {
+        // SAFETY: per the contract; fault-protected for `UserMode`.
+        unsafe { crate::se::capture_sd(oa.security_descriptor, mode) }.map(Some)
+    };
+    let mut ctx = KeyParseContext {
+        create: true,
+        options: create_options,
+        class: &class,
+        explicit_sd: captured_explicit
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(|&e| e),
+        caller_token: caller_token.as_ref(),
+        assigned_sd: None,
+        is_new: false,
+        asked: None,
+    };
+    // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
+    let found = unsafe {
+        crate::ob::open_by_name(
+            oa.root,
+            &path,
+            oa.attributes,
+            Some(&object::KEY_TYPE),
+            desired_access,
             mode,
+            (&raw mut ctx).cast(),
         )
     };
-    let (found, new, sd_for_handle) = match assigned_sd {
-        Ok(sd_bytes) => {
-            let mut ctx = KeyParseContext {
-                create: true,
-                class: &class,
-                sd: sd_bytes.as_deref(),
-                is_new: false,
-                asked: None,
-            };
-            // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
-            let found = unsafe {
-                crate::ob::open_by_name(
-                    oa.root,
-                    &path,
-                    oa.attributes,
-                    Some(&object::KEY_TYPE),
-                    desired_access,
-                    mode,
-                    (&raw mut ctx).cast(),
-                )
-            };
-            (found, ctx.is_new, sd_bytes)
-        }
-        Err(sd_err) => {
-            // When opening an existing key, Windows ignores the caller-supplied
-            // creation SecurityDescriptor; only report `sd_err` if the key does
-            // not already exist.
-            let mut ctx = KeyParseContext {
-                create: false,
-                class: &[],
-                sd: None,
-                is_new: false,
-                asked: None,
-            };
-            // SAFETY: `ctx` is a valid `KeyParseContext` for the duration of the call.
-            let found = unsafe {
-                crate::ob::open_by_name(
-                    oa.root,
-                    &path,
-                    oa.attributes,
-                    Some(&object::KEY_TYPE),
-                    desired_access,
-                    mode,
-                    (&raw mut ctx).cast(),
-                )
-            };
-            match found {
-                Ok(pair) => (Ok(pair), false, None),
-                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
-                    return sd_err;
-                }
-                Err(other) => return other,
-            }
-        }
-    };
+    let new = ctx.is_new;
+    let sd_for_handle = ctx.assigned_sd;
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     let attrs = nk_ob::handles::Attributes {
         inherit: oa.attributes & 0x2 != 0,
@@ -1438,8 +1833,18 @@ pub unsafe extern "C" fn NtQueryKey(
     if class > KEY_TRUST {
         return STATUS_INVALID_PARAMETER;
     }
+    // On Windows, `KeyNameInformation`, `KeyFlagsInformation`,
+    // `KeyVirtualizationInformation`, `KeyHandleTagsInformation`, and
+    // `KeyTrustInformation` query handle/key metadata without requiring
+    // `KEY_QUERY_VALUE` on the handle (e.g., `KernelBase` queries
+    // `KeyHandleTagsInformation` on handles opened with only
+    // `KEY_CREATE_SUB_KEY` or `KEY_SET_VALUE`).
+    let required_access = match class {
+        KEY_NAME | KEY_FLAGS | KEY_VIRTUALIZATION | KEY_HANDLE_TAGS | KEY_TRUST => 0,
+        _ => KEY_QUERY_VALUE,
+    };
     // Held to the end of the call: longer than the registry's lock.
-    let held = match key_of(key_handle, KEY_QUERY_VALUE) {
+    let held = match key_of(key_handle, required_access) {
         Ok(held) => held,
         Err(status) => return status,
     };
@@ -1730,7 +2135,7 @@ mod embedded_tests {
         copy.try_reserve_exact(file.len())
             .map_err(|_| "no memory")?;
         copy.extend_from_slice(file);
-        let verdict = |file: &[u8]| build(&mut Hive::new(), Some(file), &[]).map(|_| ());
+        let verdict = |file: &[u8]| build(&mut Hive::new(), Some(file), &[], false).map(|_| ());
         if verdict(&copy).is_err() {
             return Err("the hive the kernel booted with was refused the second time");
         }
@@ -1770,7 +2175,7 @@ mod embedded_tests {
         }
         let laid = overlay(b"key Select\nvalue Current dword 2\nkey ControlSet002\\NkOverlay\n")?;
         let mut hive = Hive::new();
-        let root = build(&mut hive, None, &laid)?;
+        let root = build(&mut hive, None, &laid, false)?;
         let path = wide("Machine\\System\\CurrentControlSet\\NkOverlay");
         match hive.open(root, &path) {
             Ok(_) => Ok(()),

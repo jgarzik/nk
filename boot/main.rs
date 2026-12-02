@@ -8,17 +8,23 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 #[cfg_attr(target_arch = "x86_64", path = "arch/x86_64.rs")]
 #[cfg_attr(target_arch = "aarch64", path = "arch/aarch64.rs")]
 mod arch;
 mod efi;
 mod entropy;
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use nk_bootinfo::{
-    BlockRam, BootInfo, FirmwareUse, HHDM_BASE, HIVE_MODULE, KERNEL_BASE, KERNEL_STACK_SIZE,
-    MAX_MODULES, MODULE_NAME_LEN, Module, OVERLAY_MODULE, Serial, block_ram_kind, has_firmware_mem,
-    has_ram, ram_top, regions, stack_top_in, windows_time,
+    BOOT_FLAG_FLAT, BOOT_FLAG_WINPE, BlockRam, BootInfo, FirmwareUse, HHDM_BASE, HIVE_MODULE,
+    KERNEL_BASE, KERNEL_STACK_SIZE, MAX_MODULES, MODULE_NAME_LEN, Module, OVERLAY_MODULE, Serial,
+    block_ram_kind, has_firmware_mem, has_ram, ram_top, regions, stack_top_in, windows_time,
 };
+use nk_cm::regf::Regf;
 use nk_mm::pt::{self, Prot, TableMem};
 use nk_pe::Pe;
 
@@ -30,6 +36,8 @@ const DRIVER_DIR: &str = "\\NK\\drivers";
 /// Optional: the SYSTEM registry hive, handed over as one more module.
 const HIVE_PATH: &str = "\\NK\\SYSTEM";
 const OVERLAY_PATH: &str = "\\NK\\OVERLAY";
+/// Flat-boot Windows/WinPE SYSTEM hive path on the boot volume.
+const FLAT_HIVE_PATH: &str = "\\Windows\\System32\\config\\SYSTEM";
 /// Optional: one line of `key=value` words for the kernel.
 const CMDLINE_PATH: &str = "\\NK\\cmdline.txt";
 /// Room for one kernel stack at the alignment the kernel requires.
@@ -98,10 +106,116 @@ fn add_module(info: &mut BootInfo, name: &str, data: &[u8]) -> Result<(), &'stat
     Ok(())
 }
 
-/// Read every file in the driver directory as a boot module, and the
-/// registry hive and the registry overlay where there is one. Neither
-/// is looked into here: the kernel checks them.
+fn has_module_ci(info: &BootInfo, name: &str) -> bool {
+    info.modules()
+        .iter()
+        .any(|m| m.name().eq_ignore_ascii_case(name.as_bytes()))
+}
+
+fn is_virtual_kernel_import(dll: &str) -> bool {
+    let b = dll.as_bytes();
+    dll.eq_ignore_ascii_case("ntoskrnl.exe")
+        || dll.eq_ignore_ascii_case("hal.dll")
+        || b.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"api-ms-"))
+        || b.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"ext-ms-"))
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Open a Windows-relative image path (`System32\drivers\foo.sys` or a bare
+/// DLL name) on the flat-boot volume.
+fn open_flat_image(root: &efi::File, rel_or_name: &str) -> Option<&'static [u8]> {
+    if rel_or_name.contains('\\') {
+        let full = format!("\\Windows\\{rel_or_name}");
+        if let Some(f) = root.open(&full) {
+            return f.read_all().map(|s| s as &[u8]);
+        }
+    }
+    let leaf = basename(rel_or_name);
+    for dir in ["\\Windows\\System32\\drivers", "\\Windows\\System32"] {
+        let full = format!("{dir}\\{leaf}");
+        if let Some(f) = root.open(&full) {
+            return f.read_all().map(|s| s as &[u8]);
+        }
+    }
+    None
+}
+
+/// Flat-boot module loader: reads `\Windows\System32\config\SYSTEM`, enumerates
+/// `Start=0` boot-start drivers from the active control set, adds `fastfat.sys`
+/// (the boot volume's FS driver, which is `Start=3` in WinPE hives), and loads
+/// the transitive PE import closure from `\Windows\...`.
+fn load_flat_modules(
+    root: &efi::File,
+    hive_file: efi::File,
+    info: &mut BootInfo,
+) -> Result<(), &'static str> {
+    let hive_bytes = hive_file
+        .read_all()
+        .ok_or("cannot read \\Windows\\System32\\config\\SYSTEM")?;
+    add_module(info, HIVE_MODULE, hive_bytes)?;
+    info.flags |= BOOT_FLAG_FLAT;
+    if info.is_winpe() {
+        info.flags |= BOOT_FLAG_WINPE;
+    }
+
+    let regf = Regf::parse(hive_bytes).map_err(|_| "SYSTEM hive is not valid REGF")?;
+    let mut queue: Vec<String> = Vec::new();
+    regf.for_each_boot_start_driver(|_svc, rel_path| {
+        queue.push(String::from(rel_path));
+    })
+    .map_err(|_| "cannot enumerate boot-start drivers from SYSTEM hive")?;
+    // Boot volume FS driver (`Start=3` in WinPE/Windows hives; winload always
+    // preloads the boot volume's filesystem before ExitBootServices).
+    queue.push(String::from("System32\\drivers\\fastfat.sys"));
+
+    let mut idx = 0usize;
+    let mut loaded = 0usize;
+    while idx < queue.len() {
+        let spec = queue[idx].clone();
+        idx += 1;
+        let leaf = basename(&spec);
+        if leaf.is_empty() || is_virtual_kernel_import(leaf) || has_module_ci(info, leaf) {
+            continue;
+        }
+        let Some(bytes) = open_flat_image(root, &spec) else {
+            continue;
+        };
+        add_module(info, leaf, bytes)?;
+        loaded += 1;
+        if let Ok(pe) = Pe::parse(bytes) {
+            let _ = pe.for_each_import_dll(|dll| {
+                if let Ok(name) = core::str::from_utf8(dll)
+                    && !is_virtual_kernel_import(name)
+                    && !has_module_ci(info, name)
+                {
+                    queue.push(String::from(name));
+                }
+            });
+        }
+    }
+    println!(
+        "nkload: flat boot loaded {loaded} boot-start images (flags={:#x})",
+        info.flags
+    );
+    Ok(())
+}
+
+/// Read every file in `\NK\drivers` as a boot module (plus `\NK\SYSTEM` and
+/// `\NK\OVERLAY`), or auto-detect a flat Windows/WinPE boot volume when
+/// `\NK\drivers` is absent and `\Windows\System32\config\SYSTEM` exists.
 fn load_modules(root: &efi::File, info: &mut BootInfo) -> Result<(), &'static str> {
+    let dir = root.open(DRIVER_DIR);
+    if dir.is_none()
+        && root.open(HIVE_PATH).is_none()
+        && let Some(flat_hive) = root.open(FLAT_HIVE_PATH)
+    {
+        return load_flat_modules(root, flat_hive, info);
+    }
     for (path, module, unread) in [
         (HIVE_PATH, HIVE_MODULE, "cannot read \\NK\\SYSTEM"),
         (OVERLAY_PATH, OVERLAY_MODULE, "cannot read \\NK\\OVERLAY"),
@@ -110,7 +224,7 @@ fn load_modules(root: &efi::File, info: &mut BootInfo) -> Result<(), &'static st
             add_module(info, module, file.read_all().ok_or(unread)?)?;
         }
     }
-    let Some(dir) = root.open(DRIVER_DIR) else {
+    let Some(dir) = dir else {
         return Ok(()); // no drivers is a valid configuration
     };
     let mut name = [0u8; MODULE_NAME_LEN];
@@ -277,6 +391,11 @@ fn load(image: efi::Handle) -> Result<core::convert::Infallible, &'static str> {
             fb.width, fb.height, fb.stride, fb.format, fb.phys, fb.size
         );
     }
+    if let Some(file) = root_dir.open(CMDLINE_PATH) {
+        let text = file.read_all().ok_or("cannot read \\NK\\cmdline.txt")?;
+        info.set_cmdline(text.trim_ascii())?;
+        println!("nkload: command line: {}", info.cmdline());
+    }
     load_modules(&root_dir, &mut info)?;
     let hive = info
         .modules()
@@ -285,11 +404,6 @@ fn load(image: efi::Handle) -> Result<core::convert::Infallible, &'static str> {
         .map(|m| efi::page_slice(m.phys, m.size as usize) as &[u8]);
     let oem0 = nk_acpi::find_table(&Identity, info.rsdp, b"OEM0");
     info.entropy = entropy::gather(hive, oem0, started)?;
-    if let Some(file) = root_dir.open(CMDLINE_PATH) {
-        let text = file.read_all().ok_or("cannot read \\NK\\cmdline.txt")?;
-        info.set_cmdline(text.trim_ascii())?;
-        println!("nkload: command line: {}", info.cmdline());
-    }
     drop(root_dir);
 
     let pt_arch = arch::pt_arch(&mut info)?;

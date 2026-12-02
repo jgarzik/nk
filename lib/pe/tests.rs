@@ -703,3 +703,18 @@ fn overlapping_sections_union_page_flags_and_discardable_init_filters() {
         Some(SCN_MEM_READ)
     );
 }
+
+#[test]
+fn for_each_import_dll_reads_raw_pe_without_mapping() {
+    let mut b = Builder::new();
+    b.imports = vec![
+        ("ntoskrnl.exe", vec!["DbgPrint"]),
+        ("STORPORT.SYS", vec!["StorPortInitialize"]),
+    ];
+    let file = b.build();
+    let pe = Pe::parse(&file).unwrap();
+    let mut dlls = Vec::new();
+    pe.for_each_import_dll(|d| dlls.push(String::from_utf8_lossy(d).into_owned()))
+        .unwrap();
+    assert_eq!(dlls, vec!["ntoskrnl.exe", "STORPORT.SYS"]);
+}

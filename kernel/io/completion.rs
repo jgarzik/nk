@@ -69,12 +69,21 @@ unsafe fn finish_mini_packet(mini_packet: usize) {
     }
 }
 
+/// Inner queue and optional bound `WORKER_FACTORY_TYPE` pointer protected by
+/// `IoCompletion.queue` (`Rank::IoCompletion`).
+struct QueueState {
+    packets: VecDeque<Packet>,
+    /// Raw address of a bound `WorkerFactory` body (`0` if unbound). Cleared
+    /// in `wf_deleted` before the `WorkerFactory` drops its `iocp: ObRef`.
+    worker_factory: usize,
+}
+
 /// Body of an `IO_COMPLETION_TYPE` object.
 #[repr(C)]
 pub struct IoCompletion {
     /// Signaled whenever `queue` is non-empty (`NotificationEvent`).
     ready: KEVENT,
-    queue: SpinLock<VecDeque<Packet>>,
+    queue: SpinLock<QueueState>,
     concurrency: u32,
 }
 
@@ -86,7 +95,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     let iocp = body.cast::<IoCompletion>();
     // SAFETY: per the contract; exclusive access during deletion.
     unsafe {
-        let drained: alloc::vec::Vec<Packet> = (*iocp).queue.lock().drain(..).collect();
+        let drained: alloc::vec::Vec<Packet> = (*iocp).queue.lock().packets.drain(..).collect();
         for pkt in drained {
             finish_mini_packet(pkt.mini_packet);
         }
@@ -103,8 +112,45 @@ unsafe fn init_body(body: *mut u8, concurrency: u32) {
     // SAFETY: per the contract.
     unsafe {
         wait::KeInitializeEvent(&raw mut (*iocp).ready, 0 /* NotificationEvent */, 0);
-        (&raw mut (*iocp).queue).write(SpinLock::new(Rank::IoCompletion, VecDeque::new()));
+        (&raw mut (*iocp).queue).write(SpinLock::new(
+            Rank::IoCompletion,
+            QueueState {
+                packets: VecDeque::new(),
+                worker_factory: 0,
+            },
+        ));
         (&raw mut (*iocp).concurrency).write(concurrency);
+    }
+}
+
+/// Bind `wf_body` (`WORKER_FACTORY_TYPE`) to receive packet arrival
+/// notifications whenever a completion packet is posted to `body`.
+///
+/// # Safety
+/// `body` is a live `IO_COMPLETION_TYPE` object and `wf_body` is a live
+/// `WORKER_FACTORY_TYPE` object that calls [`unbind_worker_factory`] in its
+/// delete procedure before dropping its reference to `body`.
+pub unsafe fn bind_worker_factory(body: *mut u8, wf_body: *mut u8) {
+    let iocp = body.cast::<IoCompletion>();
+    // SAFETY: per the contract.
+    unsafe {
+        (*iocp).queue.lock().worker_factory = wf_body.expose_provenance();
+    }
+}
+
+/// Unbind `wf_body` from `body` during `WorkerFactory` teardown.
+///
+/// # Safety
+/// `body` is a live `IO_COMPLETION_TYPE` object.
+pub unsafe fn unbind_worker_factory(body: *mut u8, wf_body: *mut u8) {
+    let iocp = body.cast::<IoCompletion>();
+    let addr = wf_body.addr();
+    // SAFETY: per the contract.
+    unsafe {
+        let mut q = (*iocp).queue.lock();
+        if q.worker_factory == addr {
+            q.worker_factory = 0;
+        }
     }
 }
 
@@ -140,21 +186,32 @@ unsafe fn post_with_mini(
 ) -> NTSTATUS {
     let iocp = body.cast::<IoCompletion>();
     // SAFETY: per the contract.
-    unsafe {
+    let wf_ref = unsafe {
         let mut q = (*iocp).queue.lock();
-        if q.try_reserve(1).is_err() {
+        if q.packets.try_reserve(1).is_err() {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        q.push_back(Packet {
+        q.packets.push_back(Packet {
             key,
             apc_context,
             status,
             information,
             mini_packet,
         });
+        let wf = if q.worker_factory != 0 {
+            crate::ob::object::ObRef::try_new(core::ptr::with_exposed_provenance_mut(
+                q.worker_factory,
+            ))
+        } else {
+            None
+        };
         drop(q);
         // Signal waiters outside `queue` lock (ObjectLock is taken outside ranked locks).
         wait::KeSetEvent(&raw mut (*iocp).ready, 0, 0);
+        wf
+    };
+    if let Some(wf) = wf_ref {
+        crate::ex::tp::on_iocp_packet(wf);
     }
     STATUS_SUCCESS
 }
@@ -166,7 +223,7 @@ unsafe fn post_with_mini(
 pub unsafe fn depth(body: *mut u8) -> u32 {
     let iocp = body.cast::<IoCompletion>();
     // SAFETY: per the contract.
-    unsafe { (*iocp).queue.lock().len() as u32 }
+    unsafe { (*iocp).queue.lock().packets.len() as u32 }
 }
 
 /// Dispatcher header of `body`'s notification event (signaled while non-empty).
@@ -193,7 +250,7 @@ pub unsafe fn try_pop(body: *mut u8, out: &mut [FileIoCompletionInformation]) ->
     let mut n = 0usize;
     let mut minis = alloc::vec::Vec::new();
     while n < out.len() {
-        let Some(pkt) = q.pop_front() else {
+        let Some(pkt) = q.packets.pop_front() else {
             break;
         };
         out[n] = FileIoCompletionInformation {
@@ -209,13 +266,13 @@ pub unsafe fn try_pop(body: *mut u8, out: &mut [FileIoCompletionInformation]) ->
         }
         n += 1;
     }
-    let became_empty = q.is_empty();
+    let became_empty = q.packets.is_empty();
     drop(q);
     if became_empty {
         // SAFETY: per the contract; clear `ready` only if still empty to avoid lost wakeups.
         unsafe {
             wait::KeClearEvent(&raw mut (*iocp).ready);
-            if !(*iocp).queue.lock().is_empty() {
+            if !(*iocp).queue.lock().packets.is_empty() {
                 wait::KeSetEvent(&raw mut (*iocp).ready, 0, 0);
             }
         }
@@ -259,7 +316,7 @@ pub unsafe fn remove_ex(
             let mut n = 0usize;
             let mut minis = alloc::vec::Vec::new();
             while n < out.len() {
-                let Some(pkt) = q.pop_front() else {
+                let Some(pkt) = q.packets.pop_front() else {
                     break;
                 };
                 out[n] = FileIoCompletionInformation {
@@ -275,13 +332,13 @@ pub unsafe fn remove_ex(
                 }
                 n += 1;
             }
-            let became_empty = q.is_empty();
+            let became_empty = q.packets.is_empty();
             drop(q);
             if became_empty {
                 // SAFETY: per the contract; clear `ready` only if still empty to avoid lost wakeups.
                 unsafe {
                     wait::KeClearEvent(&raw mut (*iocp).ready);
-                    if !(*iocp).queue.lock().is_empty() {
+                    if !(*iocp).queue.lock().packets.is_empty() {
                         wait::KeSetEvent(&raw mut (*iocp).ready, 0, 0);
                     }
                 }

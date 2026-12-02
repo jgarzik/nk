@@ -408,7 +408,16 @@ pub unsafe extern "C" fn NtOpenDirectoryObject(
         )
     } {
         Ok(res) => res,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtOpenDirectoryObject(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&name),
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `found` keeps the directory alive while opening the handle.
@@ -472,7 +481,16 @@ pub unsafe extern "C" fn NtOpenSymbolicLinkObject(
         )
     } {
         Ok(res) => res,
-        Err(st) => return st,
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtOpenSymbolicLinkObject(\"{}\") -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&name),
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `found` keeps the symbolic link alive while opening the handle.
@@ -751,26 +769,58 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
         Ok(s) => s,
         Err(st) => return st,
     };
-    let body = match super::create_link(
+    let (body, existed, granted) = match super::create_link(
         start.as_ref().map(ObRef::body),
         &name,
         &target,
         oa.attributes & OBJ_PERMANENT != 0,
     ) {
-        Ok(b) => b,
-        Err(st) => return st,
+        Ok(b) => (
+            b,
+            false,
+            object::SYMBOLIC_LINK_TYPE.resolve_access(desired_access),
+        ),
+        Err(STATUS_OBJECT_NAME_COLLISION) if oa.attributes & OBJ_OPENIF != 0 => {
+            // SAFETY: open the existing symbolic link itself (`OBJ_OPENLINK`).
+            match unsafe {
+                super::open_by_name(
+                    oa.root,
+                    &name,
+                    oa.attributes | OBJ_OPENLINK,
+                    Some(&object::SYMBOLIC_LINK_TYPE),
+                    desired_access,
+                    mode,
+                    core::ptr::null_mut(),
+                )
+            } {
+                Ok((existing, granted)) => (existing.into_raw(), true, granted),
+                Err(st) => return st,
+            }
+        }
+        Err(st) => {
+            if crate::kd::trace_miss() {
+                kprintln!(
+                    "ob-miss: NtCreateSymbolicLinkObject(name={:?}, target={:?}, attrs={:#x}) -> {:#x}",
+                    alloc::string::String::from_utf16_lossy(&name),
+                    alloc::string::String::from_utf16_lossy(&target),
+                    oa.attributes,
+                    st as u32
+                );
+            }
+            return st;
+        }
     };
     drop(start);
-    if let Some(ref sd_bytes) = sd {
+    if !existed && let Some(ref sd_bytes) = sd {
         // SAFETY: `body` is a live symbolic link object.
         let _ = unsafe { super::security::set(body, sd_bytes) };
     }
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
-    // SAFETY: `body` carries the caller reference from `create_link`.
+    // SAFETY: `body` carries the caller reference from `create_link` or `open_by_name`.
     unsafe {
         let opened = handle::open_with(
             body,
-            desired_access,
+            granted,
             Attributes {
                 inherit: oa.attributes & OBJ_INHERIT != 0,
                 protect_from_close: false,
@@ -784,7 +834,11 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
                     let _ = handle::close_for(h, crate::svc::capture::handle_mode(mode));
                     return st;
                 }
-                STATUS_SUCCESS
+                if existed {
+                    STATUS_OBJECT_NAME_EXISTS
+                } else {
+                    STATUS_SUCCESS
+                }
             }
             Err(st) => st,
         }
@@ -886,8 +940,16 @@ pub(super) unsafe fn duplicate_object_in(
         && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
             || dst_proc == crate::ps::process::system());
     // SAFETY: `dst_proc` and `obj` are live references.
-    let new_h = match unsafe { handle::open_in(dst_proc, obj.body(), access, attrs, kernel_handle) }
-    {
+    let new_h = match unsafe {
+        handle::open_in_reason(
+            dst_proc,
+            obj.body(),
+            access,
+            attrs,
+            kernel_handle,
+            2, /* ObDuplicateHandle */
+        )
+    } {
         Ok(h) => h,
         Err(st) => return st,
     };
@@ -975,6 +1037,7 @@ pub unsafe extern "C" fn NtQueryObject(
     const OBJECT_BASIC_INFORMATION: u32 = 0;
     const OBJECT_NAME_INFORMATION: u32 = 1;
     const OBJECT_TYPE_INFORMATION: u32 = 2;
+    const OBJECT_HANDLE_FLAG_INFORMATION: u32 = 4;
     let mode = crate::svc::capture::mode();
     let (held, info) = match handle::reference_for(
         object_handle as u64,
@@ -1053,7 +1116,36 @@ pub unsafe extern "C" fn NtQueryObject(
                     return st;
                 }
             }
+            // SAFETY: `held` is a live object.
+            let is_file = unsafe { is(held.body(), &object::FILE_TYPE) };
             if length < needed {
+                if is_file && length >= hdr_size as u32 {
+                    // `IopQueryName` returns `STATUS_BUFFER_OVERFLOW` when the
+                    // caller's buffer fits `OBJECT_NAME_INFORMATION` but is too
+                    // small for the full device + file path.
+                    let avail = ((length as usize) - hdr_size) & !1usize;
+                    let mut trunc = out;
+                    let Some(str_va) = information.addr().checked_add(hdr_size) else {
+                        return STATUS_ACCESS_VIOLATION;
+                    };
+                    write_unicode_header(
+                        &mut trunc[..hdr_size],
+                        avail as u16,
+                        avail as u16,
+                        str_va,
+                    );
+                    // SAFETY: per the contract; writes at most `length` bytes.
+                    if let Err(st) = unsafe {
+                        crate::svc::capture::copy_to_caller(
+                            information,
+                            &trunc[..hdr_size + avail],
+                            mode,
+                        )
+                    } {
+                        return st;
+                    }
+                    return STATUS_BUFFER_OVERFLOW;
+                }
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             // SAFETY: per the contract.
@@ -1094,6 +1186,27 @@ pub unsafe extern "C" fn NtQueryObject(
             }
             // SAFETY: per the contract.
             match unsafe { crate::svc::capture::copy_to_caller(information, &out, mode) } {
+                Ok(()) => STATUS_SUCCESS,
+                Err(st) => st,
+            }
+        }
+        OBJECT_HANDLE_FLAG_INFORMATION => {
+            // `OBJECT_HANDLE_FLAG_INFORMATION`: `{ Inherit: u8, ProtectFromClose: u8 }` (2 bytes).
+            let buf = [
+                u8::from(info.attributes.inherit),
+                u8::from(info.attributes.protect_from_close),
+            ];
+            if !return_length.is_null() {
+                // SAFETY: per the contract.
+                if let Err(st) = unsafe { crate::svc::capture::write(return_length, 2u32, mode) } {
+                    return st;
+                }
+            }
+            if length < 2 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            match unsafe { crate::svc::capture::copy_to_caller(information, &buf, mode) } {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }

@@ -62151,10 +62151,10 @@
  "services": {
   "note": "NT system service dispatch table (SSDT) entries registered in kernel/svc/mod.rs",
   "total": 471,
-  "implemented": 246,
-  "partial": 70,
+  "implemented": 255,
+  "partial": 89,
   "traps": 0,
-  "missing": 155,
+  "missing": 127,
   "registered": [
    {
     "number": 0,
@@ -62347,6 +62347,11 @@
     "state": "partial"
    },
    {
+    "number": 41,
+    "name": "NtAccessCheckAndAuditAlarm",
+    "state": "partial"
+   },
+   {
     "number": 42,
     "name": "NtUnmapViewOfSection",
     "state": "implemented"
@@ -62425,6 +62430,11 @@
     "number": 58,
     "name": "NtWriteVirtualMemory",
     "state": "implemented"
+   },
+   {
+    "number": 59,
+    "name": "NtCloseObjectAuditAlarm",
+    "state": "partial"
    },
    {
     "number": 60,
@@ -62547,6 +62557,11 @@
     "state": "implemented"
    },
    {
+    "number": 89,
+    "name": "NtAccessCheckByTypeAndAuditAlarm",
+    "state": "partial"
+   },
+   {
     "number": 90,
     "name": "NtQuerySystemTime",
     "state": "implemented"
@@ -62592,9 +62607,19 @@
     "state": "partial"
    },
    {
+    "number": 99,
+    "name": "NtAccessCheckByType",
+    "state": "partial"
+   },
+   {
     "number": 105,
     "name": "NtAddAtomEx",
     "state": "implemented"
+   },
+   {
+    "number": 108,
+    "name": "NtAdjustGroupsToken",
+    "state": "partial"
    },
    {
     "number": 111,
@@ -62787,6 +62812,11 @@
     "state": "implemented"
    },
    {
+    "number": 152,
+    "name": "NtCommitRegistryTransaction",
+    "state": "partial"
+   },
+   {
     "number": 153,
     "name": "NtCommitTransaction",
     "state": "implemented"
@@ -62852,6 +62882,16 @@
     "state": "implemented"
    },
    {
+    "number": 175,
+    "name": "NtCreateKeyTransacted",
+    "state": "partial"
+   },
+   {
+    "number": 177,
+    "name": "NtCreateLowBoxToken",
+    "state": "partial"
+   },
+   {
     "number": 179,
     "name": "NtCreateMutant",
     "state": "implemented"
@@ -62870,6 +62910,11 @@
     "number": 183,
     "name": "NtCreatePort",
     "state": "implemented"
+   },
+   {
+    "number": 188,
+    "name": "NtCreateRegistryTransaction",
+    "state": "partial"
    },
    {
     "number": 189,
@@ -62905,6 +62950,16 @@
     "number": 195,
     "name": "NtCreateTimer2",
     "state": "implemented"
+   },
+   {
+    "number": 196,
+    "name": "NtCreateToken",
+    "state": "partial"
+   },
+   {
+    "number": 197,
+    "name": "NtCreateTokenEx",
+    "state": "partial"
    },
    {
     "number": 198,
@@ -62957,8 +63012,18 @@
     "state": "implemented"
    },
    {
+    "number": 212,
+    "name": "NtDeleteObjectAuditAlarm",
+    "state": "partial"
+   },
+   {
     "number": 214,
     "name": "NtDeleteValueKey",
+    "state": "implemented"
+   },
+   {
+    "number": 215,
+    "name": "NtDeleteWnfStateData",
     "state": "implemented"
    },
    {
@@ -63037,6 +63102,16 @@
     "state": "partial"
    },
    {
+    "number": 247,
+    "name": "NtGetNextProcess",
+    "state": "implemented"
+   },
+   {
+    "number": 248,
+    "name": "NtGetNextThread",
+    "state": "implemented"
+   },
+   {
     "number": 249,
     "name": "NtGetNlsSectionPtr",
     "state": "implemented"
@@ -63079,6 +63154,11 @@
    {
     "number": 259,
     "name": "NtIsUILanguageComitted",
+    "state": "implemented"
+   },
+   {
+    "number": 260,
+    "name": "NtListenPort",
     "state": "implemented"
    },
    {
@@ -63147,6 +63227,11 @@
     "state": "partial"
    },
    {
+    "number": 283,
+    "name": "NtNotifyChangeSession",
+    "state": "implemented"
+   },
+   {
     "number": 284,
     "name": "NtOpenEnlistment",
     "state": "implemented"
@@ -63167,6 +63252,16 @@
     "state": "implemented"
    },
    {
+    "number": 289,
+    "name": "NtOpenKeyTransacted",
+    "state": "partial"
+   },
+   {
+    "number": 290,
+    "name": "NtOpenKeyTransactedEx",
+    "state": "partial"
+   },
+   {
     "number": 292,
     "name": "NtOpenMutant",
     "state": "implemented"
@@ -63180,6 +63275,11 @@
     "number": 296,
     "name": "NtOpenProcessToken",
     "state": "implemented"
+   },
+   {
+    "number": 297,
+    "name": "NtOpenRegistryTransaction",
+    "state": "partial"
    },
    {
     "number": 298,
@@ -63250,6 +63350,16 @@
     "number": 311,
     "name": "NtPrivilegeCheck",
     "state": "implemented"
+   },
+   {
+    "number": 312,
+    "name": "NtPrivilegeObjectAuditAlarm",
+    "state": "partial"
+   },
+   {
+    "number": 313,
+    "name": "NtPrivilegedServiceAuditAlarm",
+    "state": "partial"
    },
    {
     "number": 317,
@@ -63362,6 +63472,11 @@
     "state": "implemented"
    },
    {
+    "number": 352,
+    "name": "NtQuerySystemEnvironmentValueEx",
+    "state": "implemented"
+   },
+   {
     "number": 353,
     "name": "NtQuerySystemInformationEx",
     "state": "partial"
@@ -63457,6 +63572,11 @@
     "state": "implemented"
    },
    {
+    "number": 383,
+    "name": "NtRollbackRegistryTransaction",
+    "state": "partial"
+   },
+   {
     "number": 384,
     "name": "NtRollbackTransaction",
     "state": "implemented"
@@ -63490,6 +63610,11 @@
     "number": 393,
     "name": "NtSetCachedSigningLevel",
     "state": "partial"
+   },
+   {
+    "number": 396,
+    "name": "NtSetDebugFilterState",
+    "state": "implemented"
    },
    {
     "number": 397,
@@ -63582,9 +63707,19 @@
     "state": "implemented"
    },
    {
+    "number": 424,
+    "name": "NtSetSystemEnvironmentValue",
+    "state": "partial"
+   },
+   {
     "number": 426,
     "name": "NtSetSystemInformation",
     "state": "partial"
+   },
+   {
+    "number": 428,
+    "name": "NtSetSystemTime",
+    "state": "implemented"
    },
    {
     "number": 429,
@@ -63604,6 +63739,11 @@
    {
     "number": 432,
     "name": "NtSetTimerResolution",
+    "state": "implemented"
+   },
+   {
+    "number": 433,
+    "name": "NtSetUuidSeed",
     "state": "implemented"
    },
    {
@@ -63752,10 +63892,10 @@
   "binaries": 60,
   "kernel_names": {
    "total": 1740,
-   "implemented": 1584,
-   "partial": 121,
+   "implemented": 1592,
+   "partial": 122,
    "traps": 1,
-   "missing": 34
+   "missing": 25
   },
   "high_priority": {
    "note": "high-priority Microsoft driver subsystems (storport.sys, tcpip.sys, ndis.sys, afd.sys, ntfs.sys): static kernel import gaps, shared cross-subsystem gaps, and transitive in-corpus closure (static import coverage is not functional completion; private ABI layouts, dynamic lookups, and runtime semantics are not captured)",
@@ -64329,10 +64469,10 @@
     "version": "10.0.19041.1865",
     "kernel": {
      "total": 240,
-     "implemented": 189,
-     "partial": 22,
+     "implemented": 196,
+     "partial": 23,
      "traps": 0,
-     "missing": 29
+     "missing": 21
     },
     "by_ordinal": 0,
     "other_modules": {
@@ -64541,10 +64681,10 @@
     "version": "10.0.19041.1266",
     "kernel": {
      "total": 78,
-     "implemented": 62,
+     "implemented": 63,
      "partial": 11,
      "traps": 0,
-     "missing": 5
+     "missing": 4
     },
     "by_ordinal": 0,
     "other_modules": {
@@ -65183,7 +65323,7 @@
    "names": 3064,
    "by_ordinal_only": 23,
    "forwarded": 0,
-   "exported_by_nk": 1778,
+   "exported_by_nk": 1917,
    "nk_names_it_lacks": [
     "ExAllocateTimerInternal2",
     "KeRemoveQueueApc",

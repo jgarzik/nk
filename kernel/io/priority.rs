@@ -90,6 +90,190 @@ pub unsafe extern "C" fn IoUnregisterPriorityCallback(driver: *mut DRIVER_OBJECT
     }
 }
 
+/// `IoBoostThreadIo`: temporarily boost I/O priority for `thread` (`fvevol.sys`).
+/// Parameters are unused while NK schedules all I/O uniformly.
+#[allow(non_snake_case)]
+pub extern "C" fn IoBoostThreadIo(_thread: *mut core::ffi::c_void, _flags: u32) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+/// `IoGetFsTrackOffsetState`: query storage filesystem track-offset state on
+/// `irp` (`spaceport.sys`, `fvevol.sys`). Returns `STATUS_NOT_FOUND` when no
+/// track-offset context is attached; output parameters are unused on absence.
+#[allow(non_snake_case)]
+pub extern "C" fn IoGetFsTrackOffsetState(
+    _irp: *mut core::ffi::c_void,
+    _state: *mut core::ffi::c_void,
+    _length: *mut u32,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_FOUND
+}
+
+/// `IoSetAdapterCryptoEngineExtension`: attach an inline hardware crypto engine
+/// extension to a storage adapter (`fvevol.sys`). NK has no inline adapter
+/// crypto hardware; `_device` and `_extension` are unused and the call returns
+/// `STATUS_NOT_SUPPORTED`.
+#[allow(non_snake_case)]
+pub extern "C" fn IoSetAdapterCryptoEngineExtension(
+    _device: *mut DRIVER_OBJECT,
+    _extension: *mut core::ffi::c_void,
+) -> NTSTATUS {
+    nk_ntabi::status::STATUS_NOT_SUPPORTED
+}
+
+/// `IoClearAdapterCryptoEngineExtension`: detach an inline hardware crypto
+/// engine extension (`fvevol.sys`). `_device` is unused while inline crypto
+/// hardware is absent.
+#[allow(non_snake_case)]
+pub extern "C" fn IoClearAdapterCryptoEngineExtension(_device: *mut core::ffi::c_void) {}
+
+/// Pool tag for SFIO stream identifiers (`IoAllocateSfioStreamIdentifier`).
+const TAG_SFIO: u32 = u32::from_le_bytes(*b"SfIo");
+
+struct SfioEntry {
+    file: usize,
+    signature: usize,
+    data: usize,
+}
+
+static SFIO_TABLE: crate::ke::SpinLock<alloc::vec::Vec<SfioEntry>> =
+    crate::ke::SpinLock::new(crate::ke::Rank::IoDatabase, alloc::vec::Vec::new());
+
+/// [`IoAllocateSfioStreamIdentifier`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioallocatesfiostreamidentifier):
+/// allocate and associate a zeroed `length`-byte SFIO stream identifier block
+/// keyed by `(file_object, signature)`.
+///
+/// # Safety
+/// `file_object` is a live `FILE_OBJECT`; `status` is null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoAllocateSfioStreamIdentifier(
+    file_object: *mut core::ffi::c_void,
+    length: u32,
+    signature: *mut core::ffi::c_void,
+    status: *mut NTSTATUS,
+) -> *mut core::ffi::c_void {
+    let set_status = |st: NTSTATUS| {
+        if !status.is_null() {
+            // SAFETY: per caller contract.
+            unsafe { status.write_unaligned(st) };
+        }
+    };
+    if file_object.is_null() || length == 0 || signature.is_null() {
+        set_status(STATUS_INVALID_PARAMETER);
+        return core::ptr::null_mut();
+    }
+    let key = (file_object.addr(), signature.addr());
+    {
+        let table = SFIO_TABLE.lock();
+        if let Some(existing) = table.iter().find(|e| (e.file, e.signature) == key) {
+            set_status(STATUS_SUCCESS);
+            return core::ptr::with_exposed_provenance_mut(existing.data);
+        }
+    }
+    let raw = crate::mm::pool::alloc_zeroed(length as usize, TAG_SFIO);
+    if raw.is_null() {
+        set_status(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+        return core::ptr::null_mut();
+    }
+    let addr = raw.expose_provenance();
+    let mut table = SFIO_TABLE.lock();
+    if let Some(existing) = table.iter().find(|e| (e.file, e.signature) == key) {
+        let ptr = core::ptr::with_exposed_provenance_mut(existing.data);
+        drop(table);
+        let _ = crate::mm::pool::free(raw);
+        set_status(STATUS_SUCCESS);
+        return ptr;
+    }
+    if table.try_reserve(1).is_err() {
+        drop(table);
+        let _ = crate::mm::pool::free(raw);
+        set_status(nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES);
+        return core::ptr::null_mut();
+    }
+    table.push(SfioEntry {
+        file: key.0,
+        signature: key.1,
+        data: addr,
+    });
+    drop(table);
+    set_status(STATUS_SUCCESS);
+    raw.cast()
+}
+
+/// [`IoGetSfioStreamIdentifier`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetsfiostreamidentifier):
+/// look up the SFIO stream identifier block for `(file_object, signature)`, or null.
+#[allow(non_snake_case)]
+pub extern "C" fn IoGetSfioStreamIdentifier(
+    file_object: *mut core::ffi::c_void,
+    signature: *mut core::ffi::c_void,
+) -> *mut core::ffi::c_void {
+    if file_object.is_null() || signature.is_null() {
+        return core::ptr::null_mut();
+    }
+    let key = (file_object.addr(), signature.addr());
+    let table = SFIO_TABLE.lock();
+    table
+        .iter()
+        .find(|e| (e.file, e.signature) == key)
+        .map_or(core::ptr::null_mut(), |e| {
+            core::ptr::with_exposed_provenance_mut(e.data)
+        })
+}
+
+/// [`IoFreeSfioStreamIdentifier`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iofreesfiostreamidentifier):
+/// remove and free the SFIO stream identifier block for `(file_object, signature)`.
+#[allow(non_snake_case)]
+pub extern "C" fn IoFreeSfioStreamIdentifier(
+    file_object: *mut core::ffi::c_void,
+    signature: *mut core::ffi::c_void,
+) -> NTSTATUS {
+    if file_object.is_null() || signature.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let key = (file_object.addr(), signature.addr());
+    let removed = {
+        let mut table = SFIO_TABLE.lock();
+        table
+            .iter()
+            .position(|e| (e.file, e.signature) == key)
+            .map(|i| table.swap_remove(i))
+    };
+    match removed {
+        Some(entry) => {
+            let _ = crate::mm::pool::free(core::ptr::with_exposed_provenance_mut(entry.data));
+            STATUS_SUCCESS
+        }
+        None => nk_ntabi::status::STATUS_NOT_FOUND,
+    }
+}
+
+/// Remove and free all SFIO stream identifier blocks attached to `file_object`
+/// when `FILE_TYPE`'s delete procedure tears the file down.
+pub fn cleanup_sfio(file_object: *mut nk_ntabi::io::FILE_OBJECT) {
+    if file_object.is_null() {
+        return;
+    }
+    let key = file_object.addr();
+    let mut freed = alloc::vec::Vec::new();
+    {
+        let mut table = SFIO_TABLE.lock();
+        let mut i = 0;
+        while i < table.len() {
+            if table[i].file == key {
+                freed.push(table.swap_remove(i).data);
+            } else {
+                i += 1;
+            }
+        }
+        if table.is_empty() {
+            table.shrink_to_fit();
+        }
+    }
+    for data in freed {
+        let _ = crate::mm::pool::free(core::ptr::with_exposed_provenance_mut(data));
+    }
+}
+
 #[cfg(feature = "selftest")]
 /// For the self-tests, with a driver object of the test's own.
 ///

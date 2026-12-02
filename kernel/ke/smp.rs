@@ -260,6 +260,18 @@ pub extern "C" fn KeQueryMaximumProcessorCountEx(group: u16) -> u32 {
     topology::count_in_group(group, online_count() as u32)
 }
 
+/// [`KeQueryNodeMaximumProcessorCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequerynodemaximumprocessorcount):
+/// maximum processors in NUMA node `node_number` (`rdbss.sys`). NK runs a
+/// single NUMA node (`0`).
+#[allow(non_snake_case)]
+pub extern "C" fn KeQueryNodeMaximumProcessorCount(node_number: u16) -> u16 {
+    if node_number == 0 {
+        online_count() as u16
+    } else {
+        0
+    }
+}
+
 /// [`KeQueryActiveGroupCount`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryactivegroupcount):
 /// one.
 #[allow(non_snake_case)]

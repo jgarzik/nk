@@ -143,6 +143,33 @@ pub extern "C" fn PsGetSiloIdentifier(silo: *mut c_void) -> u32 {
     0
 }
 
+/// `PsGetEffectiveServerSilo`: return the server silo governing `silo`
+/// (`rdbss.sys`). NK has only the host silo (`null`).
+pub extern "C" fn PsGetEffectiveServerSilo(silo: *mut c_void) -> *mut c_void {
+    if !silo.is_null() {
+        no_such_silo("PsGetEffectiveServerSilo", silo);
+    }
+    core::ptr::null_mut()
+}
+
+/// `PsGetThreadServerSilo`: return the server silo of `_thread` (`hvsocket.sys`).
+/// `_thread` is unused because NK has only the host silo (`null`).
+pub extern "C" fn PsGetThreadServerSilo(_thread: *mut c_void) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+/// Zero container GUID for the host silo (`PsGetSiloContainerId`).
+static HOST_CONTAINER_ID: [u8; 16] = [0; 16];
+
+/// `PsGetSiloContainerId`: return the container GUID of `silo` (`hvsocket.sys`;
+/// the host silo's container GUID is all zeros).
+pub extern "C" fn PsGetSiloContainerId(silo: *mut c_void) -> *const [u8; 16] {
+    if !silo.is_null() {
+        no_such_silo("PsGetSiloContainerId", silo);
+    }
+    &raw const HOST_CONTAINER_ID
+}
+
 /// [`PsGetJobSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetjobsilo):
 /// the silo a job is, or is in. It wants a job
 /// (`STATUS_INVALID_PARAMETER` for none, and nothing is written), and

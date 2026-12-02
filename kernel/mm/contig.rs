@@ -49,7 +49,7 @@ pub extern "C" fn MmAllocateContiguousNodeMemory(
     protect: u32,
     _preferred_node: u32,
 ) -> *mut c_void {
-    match protect::protection(protect) {
+    let out: *mut c_void = match protect::protection(protect) {
         Some(p) if p.access && p.write && !p.exec => alloc(
             number_of_bytes,
             lowest_acceptable_address as u64,
@@ -58,7 +58,13 @@ pub extern "C" fn MmAllocateContiguousNodeMemory(
         )
         .cast(),
         _ => core::ptr::null_mut(),
+    };
+    if out.is_null() && crate::kd::trace_miss() {
+        kprintln!(
+            "mm-miss: MmAllocateContiguousNodeMemory(bytes={number_of_bytes:#x} prot={protect:#x}) -> null"
+        );
     }
+    out
 }
 
 /// [`MmAllocateContiguousMemorySpecifyCache`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmallocatecontiguousmemoryspecifycache).

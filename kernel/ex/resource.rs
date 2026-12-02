@@ -661,6 +661,81 @@ pub unsafe extern "C" fn ExGetSharedWaiterCount(resource: *mut ERESOURCE) -> u32
     }
 }
 
+/// `ExInitializeFastResource`: initialize an `ERESOURCE` as a fast executive
+/// resource (`Flag |= 1`).
+///
+/// # Safety
+/// `resource` points to uninitialized or deleted `ERESOURCE` storage.
+pub unsafe extern "C" fn ExInitializeFastResource(resource: *mut ERESOURCE) -> NTSTATUS {
+    // SAFETY: per the contract.
+    let st = unsafe { ExInitializeResourceLite(resource) };
+    if st == STATUS_SUCCESS {
+        // SAFETY: `resource` was just initialized above.
+        unsafe {
+            let f = (&raw const (*resource).Flag).read();
+            (&raw mut (*resource).Flag).write(f | 1);
+        }
+    }
+    st
+}
+
+/// `ExDeleteFastResource`: delete a fast executive resource.
+///
+/// # Safety
+/// `resource` points to an initialized fast `ERESOURCE`.
+pub unsafe extern "C" fn ExDeleteFastResource(resource: *mut ERESOURCE) -> NTSTATUS {
+    // SAFETY: per the contract.
+    unsafe { ExDeleteResourceLite(resource) }
+}
+
+/// `ExInitializeFastOwnerEntry`: initialize a 72-byte `_FAST_OWNER_ENTRY`.
+///
+/// # Safety
+/// `owner_entry` points to 72 writable bytes.
+pub unsafe extern "C" fn ExInitializeFastOwnerEntry(owner_entry: *mut u8) {
+    if !owner_entry.is_null() {
+        // SAFETY: per the contract (`sizeof(_FAST_OWNER_ENTRY) == 72`).
+        unsafe { core::ptr::write_bytes(owner_entry, 0, 72) };
+    }
+}
+
+/// `ExAcquireFastResourceExclusive`: acquire a fast executive resource exclusively.
+///
+/// # Safety
+/// `resource` points to an initialized fast `ERESOURCE`; `owner_entry` points
+/// to a caller-supplied `_FAST_OWNER_ENTRY`.
+pub unsafe extern "C" fn ExAcquireFastResourceExclusive(
+    resource: *mut ERESOURCE,
+    _owner_entry: *mut u8,
+    wait: u8,
+) -> u8 {
+    // SAFETY: per the contract.
+    unsafe { ExAcquireResourceExclusiveLite(resource, wait) }
+}
+
+/// `ExAcquireFastResourceShared`: acquire a fast executive resource shared.
+///
+/// # Safety
+/// `resource` points to an initialized fast `ERESOURCE`; `owner_entry` points
+/// to a caller-supplied `_FAST_OWNER_ENTRY`.
+pub unsafe extern "C" fn ExAcquireFastResourceShared(
+    resource: *mut ERESOURCE,
+    _owner_entry: *mut u8,
+    wait: u8,
+) -> u8 {
+    // SAFETY: per the contract.
+    unsafe { ExAcquireResourceSharedLite(resource, wait) }
+}
+
+/// `ExReleaseFastResource`: release a fast executive resource.
+///
+/// # Safety
+/// `resource` points to an initialized fast `ERESOURCE` held by the caller.
+pub unsafe extern "C" fn ExReleaseFastResource(resource: *mut ERESOURCE, _owner_entry: *mut u8) {
+    // SAFETY: per the contract.
+    unsafe { ExReleaseResourceLite(resource) }
+}
+
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]

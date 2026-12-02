@@ -4,7 +4,7 @@ Part of NK's design ([DESIGN.md](../DESIGN.md)): the principles there apply.
 
 ## Purpose & Boundary
 
-Implements Event Tracing for Windows (ETW) provider registration/teardown and kernel-mode WMI provider registration and query dispatch. NK starts no ETW trace sessions (standing in for a Windows machine with all autologgers disabled) and has no user-mode WMI consumers, while supporting live kernel-to-driver WMI data-block queries (such as `win32kbase.sys` querying `kbdclass.sys`).
+Implements kernel-mode ETW provider registration/teardown (`kernel/etw/mod.rs`), user-mode ETW trace sessions and real-time event delivery (`NtTraceControl`, `NtTraceEvent`, `\ObjectTypes\EtwRegistration` in `kernel/etw/trace.rs`), and kernel-mode WMI provider registration and live data-block query dispatch (`kernel/io/wmi.rs`, e.g., `win32kbase.sys` querying `kbdclass.sys`).
 
 - **Pure logic (`lib/etw/`):** lockless generation-tagged handle table rules, WMI registration record validation (`wmi.rs`), session handle queries (`logger.rs`), and activity-ID generation (`activity.rs`).
 - **Kernel glue:** `kernel/etw/`, `kernel/io/wmi.rs`.
@@ -35,7 +35,7 @@ sequenceDiagram
 ## Key Design Decisions & Invariants
 
 - **Lockless generation-tagged ETW handles (`kernel/etw/`):** `EtwRegister` and `EtwRegisterClassicProvider` allocate from a fixed atomic CAS slot table carrying a monotonic generation number so writes (`EtwWriteTransfer`) work safely at any IRQL and stale handles can never alias a reused slot. A stale handle returns `STATUS_INVALID_HANDLE` on write/set and bugchecks `EVENT_TRACING_FATAL_ERROR` (`0x11D`) on `EtwUnregister` (matching Windows).
-- **Disabled-autologger ETW contract:** Because no trace session ever enables a provider, `EtwEventEnabled` is false, `EtwWriteTransfer` drops events with `STATUS_SUCCESS`, `EtwSetInformation` validates traits in Windows' order without storing payloads, `WmiTraceMessage` returns `STATUS_INVALID_HANDLE` before reading arguments, and `WmiQueryTraceInformation` answers stateless handle-unpacking classes while failing session-lookup classes as Windows does before tracing starts.
+- **Kernel-mode ETW stub contract vs. user-mode trace sessions:** User-mode ETW sessions (`NtTraceControl`, `NtTraceEvent`, `\ObjectTypes\EtwRegistration` in `kernel/etw/trace.rs`) enable user providers and deliver real-time events to consumers (e.g., `EventLog`). Kernel-mode `EtwRegister`/`EtwWriteTransfer` (`kernel/etw/mod.rs`) are not yet wired into user trace sessions, so kernel-mode `EtwEventEnabled` is false, `EtwWriteTransfer` drops events with `STATUS_SUCCESS`, `EtwSetInformation` validates traits in Windows' order without storing payloads, `WmiTraceMessage` returns `STATUS_INVALID_HANDLE` before reading arguments, and `WmiQueryTraceInformation` answers stateless handle-unpacking classes while failing session-lookup classes as Windows does before boot autologgers start.
 - **WMI provider lifecycle & kernel queries (`kernel/io/wmi.rs`):**
   - `IoWMIRegistrationControl` assigns a monotonic provider ID and sends `IRP_MN_REGINFO_EX` (falling back to `IRP_MN_REGINFO`) on a worker thread, retrying once if the driver requests a larger buffer (guarding against non-increasing retry loops where Windows loops forever).
   - `IoWMIOpenBlock` returns `STATUS_WMI_GUID_NOT_FOUND` for unregistered GUIDs and a live `WMI_GUID_TYPE` object for registered data blocks, enabling `IoWMIHandleToInstanceName`, `IoWMIQuerySingleInstance`, and `IoWMIQueryAllData`.
@@ -47,7 +47,7 @@ sequenceDiagram
 
 | Area | NK Behavior vs. Windows 10 |
 | --- | --- |
-| ETW sessions & autologgers | No sessions start (`Control\WMI\Autologger` ignored); enable callbacks never fire. |
+| ETW sessions & autologgers | User-mode sessions (`Start`/`Stop`/`Query`/`Update`/`Flush`), provider registration (`ETW_REG_TYPE`), enable notifications, and real-time consumer delivery (`NtTraceControl`/`NtTraceEvent`) run for `EventLog` and WinPE networking services; `Control\WMI\Autologger` boot autologgers and kernel-mode `EtwWriteTransfer` routing into user sessions are not wired yet. |
 | WMI events & methods | Opening a block for notifications (`WMIGUID_NOTIFICATION`) stops by name (`Partial`); `IoWMIExecuteMethod` traps; legacy `WMIREG_FLAG_CALLBACK` returns `STATUS_UNSUCCESSFUL`. |
 | `EtwActivityIdControl` thread IDs | Generates boot-scoped activity IDs (`lib/etw/activity.rs`); system-thread get/set returns `STATUS_NOT_SUPPORTED` (no TEB). |
 

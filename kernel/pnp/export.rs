@@ -60,14 +60,14 @@ const DRIVER_KEY_NAME: u32 = 7;
 const MANUFACTURER: u32 = 8;
 const FRIENDLY_NAME: u32 = 9;
 const LOCATION_INFORMATION: u32 = 10;
-const PHYSICAL_DEVICE_OBJECT_NAME: u32 = 11;
-const BUS_TYPE_GUID: u32 = 12;
-const LEGACY_BUS_TYPE: u32 = 13;
-const BUS_NUMBER: u32 = 14;
-const ENUMERATOR_NAME: u32 = 15;
-const ADDRESS: u32 = 16;
+pub(super) const PHYSICAL_DEVICE_OBJECT_NAME: u32 = 11;
+pub(super) const BUS_TYPE_GUID: u32 = 12;
+pub(super) const LEGACY_BUS_TYPE: u32 = 13;
+pub(super) const BUS_NUMBER: u32 = 14;
+pub(super) const ENUMERATOR_NAME: u32 = 15;
+pub(super) const ADDRESS: u32 = 16;
 const UI_NUMBER: u32 = 17;
-const INSTALL_STATE: u32 = 18;
+pub(super) const INSTALL_STATE: u32 = 18;
 const REMOVAL_POLICY: u32 = 19;
 const RESOURCE_REQUIREMENTS: u32 = 20;
 const ALLOCATED_RESOURCES: u32 = 21;
@@ -87,7 +87,7 @@ fn wide_bytes(text: &str) -> Vec<u8> {
 /// The value of a property of the device `found`, as the bytes
 /// `IoGetDeviceProperty` hands out. `None`: the device has no such
 /// property.
-fn property(found: &Node, device: *mut DEVICE_OBJECT, which: u32) -> Option<Vec<u8>> {
+pub(super) fn property(found: &Node, device: *mut DEVICE_OBJECT, which: u32) -> Option<Vec<u8>> {
     let key = registry::enum_key(&found.instance);
     // A string of the device's key. Device installation writes a
     // description and a manufacturer as `@inf,%token%;text`.
@@ -519,7 +519,11 @@ const DEVPROP_TYPE_STRING: u32 = 0x12;
 /// `IoGetDeviceProperty` answers; `DEVPKEY_Device_Service`, the
 /// service's name (`partmgr.sys` asks it of the volume manager's
 /// device); and `DEVPKEY_Device_Parent`, the parent's instance path.
-fn computed(found: &Node, device: *mut DEVICE_OBJECT, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>)> {
+pub(super) fn computed(
+    found: &Node,
+    device: *mut DEVICE_OBJECT,
+    key: &DEVPROPKEY,
+) -> Option<(u32, Vec<u8>)> {
     match (key.fmtid, key.pid) {
         (DEVICE_CATEGORY, 10) => {
             let text = registry::string(&registry::enum_key(&found.instance), "ClassGUID")?;
@@ -743,4 +747,27 @@ pub unsafe extern "C" fn IoRequestDeviceRemovalForReset(
             core::ptr::null_mut(),
         )
     }
+}
+
+/// [`IoReportResourceForDetection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioreportresourcefordetection):
+/// legacy non-PnP hardware resource claim (`iaStorV.sys`). NK enumerates all
+/// hardware via ACPI/PCI PnP; legacy list arguments are ignored, `*conflict_detected`
+/// is cleared to `0`, and `STATUS_SUCCESS` is returned.
+///
+/// # Safety
+/// `conflict_detected` is null or writable.
+pub unsafe extern "C" fn IoReportResourceForDetection(
+    _driver_object: *mut c_void,
+    _driver_list: *mut c_void,
+    _driver_list_size: u32,
+    _device_object: *mut DEVICE_OBJECT,
+    _device_list: *mut c_void,
+    _device_list_size: u32,
+    conflict_detected: *mut u8,
+) -> NTSTATUS {
+    if !conflict_detected.is_null() {
+        // SAFETY: per caller contract.
+        unsafe { conflict_detected.write_unaligned(0) };
+    }
+    STATUS_SUCCESS
 }

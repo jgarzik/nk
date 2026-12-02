@@ -331,6 +331,75 @@ impl AddressSpace {
         Some(space)
     }
 
+    /// Build the [`AddressSpace`] for `PsInitialSystemProcess` (`pid=4`),
+    /// wrapping `arch::kernel_address_space()` so kernel drivers such as
+    /// `dxgmms2.sys` can map and unmap section views into the System process's
+    /// lower-half virtual address space (`MmMapViewOfSection` /
+    /// `MmUnmapViewOfSection`).
+    ///
+    /// Every UEFI runtime firmware region mapped in the low half is
+    /// pre-reserved and secured in the VAD tree so dynamic allocations never
+    /// collide with firmware identity mappings.
+    pub fn for_system() -> Self {
+        use nk_mm::protect::PAGE_NOACCESS;
+        use nk_mm::vad::{ALLOC_GRANULARITY, MIN_USER_VA, USER_PROBE_VA, Vad};
+
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for (region, _) in super::firmware_regions() {
+            let raw_start = region.phys;
+            let raw_end = region
+                .phys
+                .saturating_add(region.pages.saturating_mul(PAGE_SIZE as u64));
+            let start = (raw_start & !(ALLOC_GRANULARITY - 1)).max(MIN_USER_VA);
+            let end = raw_end
+                .saturating_add(ALLOC_GRANULARITY - 1)
+                .saturating_sub(raw_end.saturating_add(ALLOC_GRANULARITY - 1) % ALLOC_GRANULARITY)
+                .min(USER_PROBE_VA);
+            if start < end {
+                ranges.push((start, end));
+            }
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        let mut inner = AddressSpaceInner {
+            vads: VadTree::new(),
+            committed_pages: 0,
+            peak_commit: 0,
+            secured: Vec::new(),
+            next_secure_id: 0,
+            locked_pages: BTreeMap::new(),
+            write_watch: BTreeMap::new(),
+            torn_down: false,
+            terminating: false,
+        };
+        for (start, end) in merged {
+            let _ = inner.vads.insert(Vad {
+                start,
+                end,
+                protect: PAGE_NOACCESS,
+                kind: VadKind::Private,
+                committed_pages: 0,
+                write_watch: false,
+                default_committed: false,
+            });
+            let _ = inner.add_secure(start, end, PAGE_NOACCESS);
+        }
+        Self {
+            root: arch::kernel_address_space(),
+            lock: PushLock::ranked(PassiveRank::AddressSpace, inner),
+            swap_lock: PushLock::ranked(PassiveRank::AddressSpaceSwap, ()),
+        }
+    }
+
     /// Physical address of this address space's root page table.
     pub fn root(&self) -> u64 {
         self.root

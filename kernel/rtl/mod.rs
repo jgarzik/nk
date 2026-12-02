@@ -136,7 +136,7 @@ pub unsafe extern "C" fn RtlGetVersion(info: *mut RTL_OSVERSIONINFOEXW) -> NTSTA
         if size as usize == size_of::<RTL_OSVERSIONINFOEXW>() {
             (&raw mut (*info).wServicePackMajor).write(0);
             (&raw mut (*info).wServicePackMinor).write(0);
-            (&raw mut (*info).wSuiteMask).write(0);
+            (&raw mut (*info).wSuiteMask).write(0x0110);
             (&raw mut (*info).wProductType).write(WORKSTATION);
             (&raw mut (*info).wReserved).write(0);
         }
@@ -267,7 +267,7 @@ pub unsafe extern "C" fn RtlVerifyVersionInfo(
     let actual_platform = 2u32;
     let actual_sp_major = 0u32;
     let actual_sp_minor = 0u32;
-    let actual_suite = 0u32;
+    let actual_suite = 0x0110u32;
     let actual_product = 1u32;
 
     if type_mask & VER_PLATFORMID != 0
@@ -403,9 +403,9 @@ pub unsafe extern "C" fn RtlGetNtProductType(product_type: *mut u32) -> u8 {
     1
 }
 
-/// `RtlGetSuiteMask`: suite bitmask (`VER_SUITE_SINGLEUSERTS = 0x100`).
+/// `RtlGetSuiteMask`: suite bitmask (`VER_SUITE_TERMINAL | VER_SUITE_SINGLEUSERTS = 0x110`).
 pub extern "C" fn RtlGetSuiteMask() -> u32 {
-    0x100
+    0x0110
 }
 
 /// `RtlGetProductInfo`: report Windows 10 Pro (`PRODUCT_PROFESSIONAL = 48`).

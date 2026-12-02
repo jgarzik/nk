@@ -138,3 +138,52 @@ pub unsafe extern "system" fn RtlGetPersistedStateLocation(
 
 /// `REG_SZ`.
 const REG_SZ: u32 = 1;
+
+/// [`RtlFlushNonVolatileMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlflushnonvolatilememory):
+/// flush stores to a non-volatile memory region (`bttflt.sys`, `pmem.sys`).
+/// NK has no NVDIMM hardware; `_nv_token`, `_size`, and `_flags` are unused
+/// after validating `nv_buffer` and issuing a full memory fence.
+#[allow(non_snake_case)]
+pub extern "C" fn RtlFlushNonVolatileMemory(
+    _nv_token: *mut core::ffi::c_void,
+    nv_buffer: *mut core::ffi::c_void,
+    _size: usize,
+    _flags: u32,
+) -> NTSTATUS {
+    if nv_buffer.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    STATUS_SUCCESS
+}
+
+/// [`RtlWriteNonVolatileMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlwritenonvolatilememory):
+/// copy `size` bytes from `source` to `nv_destination` and flush unless
+/// `RTL_NV_WRITE_NO_FLUSH` (`0x1`) is set (`bttflt.sys`, `pmem.sys`).
+///
+/// # Safety
+/// `nv_destination` is writable and `source` is readable for `size` bytes.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn RtlWriteNonVolatileMemory(
+    nv_token: *mut core::ffi::c_void,
+    nv_destination: *mut core::ffi::c_void,
+    source: *const core::ffi::c_void,
+    size: usize,
+    flags: u32,
+) -> NTSTATUS {
+    const RTL_NV_WRITE_NO_FLUSH: u32 = 0x1;
+    if nv_destination.is_null() || (size > 0 && source.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if size > 0 {
+        // SAFETY: per caller contract; `ptr::copy` tolerates overlap.
+        unsafe {
+            core::ptr::copy(source.cast::<u8>(), nv_destination.cast::<u8>(), size);
+        }
+    }
+    if flags & RTL_NV_WRITE_NO_FLUSH == 0 {
+        RtlFlushNonVolatileMemory(nv_token, nv_destination, size, 0)
+    } else {
+        STATUS_SUCCESS
+    }
+}

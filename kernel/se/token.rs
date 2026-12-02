@@ -54,9 +54,23 @@ struct TokenBody {
     /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
     /// and `ps::session::set_process_session`.
     session_id: AtomicU32,
+    /// Mutable `TOKEN_MANDATORY_POLICY` flags (default `1` = `NO_WRITE_UP`).
+    mandatory_policy: AtomicU32,
+    /// Mutable `TokenUIAccess` flag (default `1` for system tokens).
+    ui_access: AtomicU32,
+    /// Mutable `TokenVirtualizationEnabled` flag.
+    virtualization_enabled: AtomicU32,
+    /// Mutable `TOKEN_ORIGIN.OriginatingLogonSession` LUID.
+    origin: AtomicU64,
+    /// `TokenId` of the token this token was derived from (via duplicate,
+    /// filter, or LowBox creation), or `0` for root tokens.
+    parent_token_id: AtomicU64,
     /// Bitmask of currently enabled privileges (bit `1u64 << luid` for
     /// `luid < 64`), updated atomically by `NtAdjustPrivilegesToken`.
     enabled_privileges: AtomicU64,
+    /// Per-group live attribute masks (`SE_GROUP_*`), updated atomically by
+    /// `NtAdjustGroupsToken`. Length always equals `token.groups.len()`.
+    group_attrs: alloc::vec::Vec<AtomicU32>,
     token: Token,
 }
 
@@ -84,12 +98,21 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
     token.token_id = allocate_luid();
     token.modified_id = allocate_luid();
     let initial_session = token.session_id;
+    let initial_mandatory = token.mandatory_policy;
+    let initial_ui_access = token.ui_access;
+    let initial_virt = token.virtualization_enabled;
+    let initial_origin = token.origin;
     let mut enabled_mask = 0u64;
     for p in &token.privileges {
         if p.luid < 64 && (p.attributes & SE_PRIVILEGE_ENABLED) != 0 {
             enabled_mask |= 1u64 << p.luid;
         }
     }
+    let group_attrs: alloc::vec::Vec<AtomicU32> = token
+        .groups
+        .iter()
+        .map(|g| AtomicU32::new(g.attributes))
+        .collect();
     let body = object::create(&object::TOKEN_TYPE, size_of::<TokenBody>())?;
     // SAFETY: a fresh object of `TokenBody` size, which the pool aligns
     // to 16 bytes; nothing else has it yet.
@@ -97,7 +120,13 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
         body.cast::<TokenBody>().write(TokenBody {
             magic: MAGIC_REAL,
             session_id: AtomicU32::new(initial_session),
+            mandatory_policy: AtomicU32::new(initial_mandatory),
+            ui_access: AtomicU32::new(initial_ui_access),
+            virtualization_enabled: AtomicU32::new(initial_virt),
+            origin: AtomicU64::new(initial_origin),
+            parent_token_id: AtomicU64::new(0),
             enabled_privileges: AtomicU64::new(enabled_mask),
+            group_attrs,
             token,
         });
         let _ = crate::se::assign_default_sd(body, false);
@@ -142,18 +171,48 @@ pub unsafe extern "C" fn SeFilterToken(
     {
         return STATUS_INVALID_PARAMETER;
     }
-    if (flags & WRITE_RESTRICTED) != 0 {
-        return STATUS_NOT_IMPLEMENTED;
-    }
+    let mut new_restricted: alloc::vec::Vec<nk_se::token::SidAndAttributes> =
+        alloc::vec::Vec::new();
     if !restricted_sids.is_null() {
+        const RESTRICTED_ATTRS: u32 = nk_se::token::SE_GROUP_MANDATORY
+            | nk_se::token::SE_GROUP_ENABLED_BY_DEFAULT
+            | SE_GROUP_ENABLED;
         // SAFETY: `restricted_sids` is a kernel `TOKEN_GROUPS` supplied by the caller.
-        let count = unsafe { restricted_sids.cast::<u32>().read_unaligned() };
-        if count > 0 {
-            return STATUS_NOT_IMPLEMENTED;
+        unsafe {
+            let count = restricted_sids.cast::<u32>().read_unaligned() as usize;
+            if count > 1024 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let base = restricted_sids.cast::<u8>().add(8);
+            for i in 0..count {
+                let sid_ptr = base.add(i * 16).cast::<*const u8>().read_unaligned();
+                if sid_ptr.is_null() {
+                    return STATUS_INVALID_SID;
+                }
+                let sid_len = super::RtlLengthSid(sid_ptr.cast()) as usize;
+                if sid_len == 0 || sid_len > nk_se::SID_MAX_SIZE {
+                    return STATUS_INVALID_SID;
+                }
+                let sid = core::slice::from_raw_parts(sid_ptr, sid_len).to_vec();
+                if !new_restricted.iter().any(|r| r.sid == sid) {
+                    new_restricted.push(nk_se::token::SidAndAttributes {
+                        sid,
+                        attributes: RESTRICTED_ATTRS,
+                    });
+                }
+            }
         }
+    }
+    if (flags & WRITE_RESTRICTED) != 0 && new_restricted.is_empty() {
+        return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: per the contract; `existing_token` is a live `TOKEN_TYPE` object.
     let mut copy = unsafe { snapshot(existing_token.cast()) };
+    copy.token_id = allocate_luid();
+    copy.modified_id = allocate_luid();
+    if !new_restricted.is_empty() {
+        copy.apply_restricted_sids(new_restricted, (flags & WRITE_RESTRICTED) != 0);
+    }
     if (flags & DISABLE_MAX_PRIVILEGE) != 0 {
         copy.privileges
             .retain(|p| p.luid == SE_CHANGE_NOTIFY_PRIVILEGE);
@@ -185,6 +244,9 @@ pub unsafe extern "C" fn SeFilterToken(
                     continue;
                 }
                 let disable_bytes = core::slice::from_raw_parts(sid_ptr, sid_len);
+                if copy.user.sid.as_slice() == disable_bytes {
+                    copy.user.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
+                }
                 for g in &mut copy.groups {
                     if g.sid.as_slice() == disable_bytes {
                         g.attributes &= !SE_GROUP_ENABLED;
@@ -255,6 +317,117 @@ pub unsafe fn set_session_id(body: *mut u8, session_id: u32) {
     }
 }
 
+/// Atomically update a real token object's mandatory policy (`TokenMandatoryPolicy`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_mandatory_policy(body: *mut u8, policy: u32) {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .mandatory_policy
+            .store(policy, Ordering::Release);
+    }
+}
+
+/// Atomically update a real token object's UIAccess flag (`TokenUIAccess`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_ui_access(body: *mut u8, ui_access: u32) {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .ui_access
+            .store(ui_access, Ordering::Release);
+    }
+}
+
+/// Atomically update a real token object's virtualization flag (`TokenVirtualizationEnabled`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_virtualization_enabled(body: *mut u8, enabled: u32) {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .virtualization_enabled
+            .store(enabled, Ordering::Release);
+    }
+}
+
+/// Atomically update a real token object's originating logon session (`TokenOrigin`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_origin(body: *mut u8, origin: u64) {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .origin
+            .store(origin, Ordering::Release);
+    }
+}
+
+/// Atomically read a real token object's originating logon session (`TokenOrigin`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn get_origin(body: *mut u8) -> u64 {
+    // SAFETY: per the contract.
+    unsafe { (*body.cast::<TokenBody>()).origin.load(Ordering::Acquire) }
+}
+
+/// Record the parent `TokenId` and inherited `TokenOrigin` for a derived token
+/// (duplicated, filtered, or LowBox).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_parent(body: *mut u8, parent_token_id: u64, origin: u64) {
+    // SAFETY: per the contract.
+    unsafe {
+        let tb = &*body.cast::<TokenBody>();
+        tb.parent_token_id.store(parent_token_id, Ordering::Release);
+        if origin != 0 {
+            tb.origin.store(origin, Ordering::Release);
+        }
+    }
+}
+
+/// Windows `SeIsChildTokenByPointer` / sibling check: whether `target` may be
+/// assigned as a primary token by a caller holding `caller` without requiring
+/// `SeAssignPrimaryTokenPrivilege` (same logon session, originating logon
+/// session equals caller's logon session, or derived directly from `caller`).
+///
+/// # Safety
+/// `caller` and `target` are live `TOKEN_TYPE` objects.
+pub unsafe fn is_child_or_sibling(caller: *mut u8, target: *mut u8) -> bool {
+    // SAFETY: per the contract.
+    unsafe {
+        let c = &*caller.cast::<TokenBody>();
+        let t = &*target.cast::<TokenBody>();
+        let caller_auth = c.token.authentication_id;
+        if t.token.authentication_id == caller_auth {
+            return true;
+        }
+        let target_origin = t.origin.load(Ordering::Acquire);
+        if target_origin != 0 && target_origin == caller_auth {
+            return true;
+        }
+        let target_parent = t.parent_token_id.load(Ordering::Acquire);
+        target_parent != 0 && target_parent == c.token.token_id
+    }
+}
+
+/// Read the authentication LUID (`AuthenticationId`) of a live `TOKEN_TYPE` object.
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn authentication_id(body: *mut u8) -> u64 {
+    // SAFETY: per the contract.
+    unsafe { (*body.cast::<TokenBody>()).token.authentication_id }
+}
+
 /// Atomically check whether `luid` is currently enabled in a real `TOKEN_TYPE`
 /// object (reflecting live `NtAdjustPrivilegesToken` updates).
 ///
@@ -271,7 +444,7 @@ pub unsafe fn privilege_enabled(body: *mut u8, luid: u64) -> bool {
 }
 
 /// Build a cloned `Token` snapshot from `body` reflecting its live atomic
-/// `session_id` and `enabled_privileges`.
+/// `session_id`, `enabled_privileges`, and `group_attrs`.
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
@@ -280,6 +453,10 @@ pub unsafe fn snapshot(body: *mut u8) -> Token {
     let tb = unsafe { &*body.cast::<TokenBody>() };
     let mut tok = tb.token.clone();
     tok.session_id = tb.session_id.load(Ordering::Acquire);
+    tok.origin = tb.origin.load(Ordering::Acquire);
+    tok.mandatory_policy = tb.mandatory_policy.load(Ordering::Acquire);
+    tok.ui_access = tb.ui_access.load(Ordering::Acquire);
+    tok.virtualization_enabled = tb.virtualization_enabled.load(Ordering::Acquire);
     let mask = tb.enabled_privileges.load(Ordering::Acquire);
     for p in &mut tok.privileges {
         if p.luid < 64 {
@@ -290,7 +467,194 @@ pub unsafe fn snapshot(body: *mut u8) -> Token {
             }
         }
     }
+    for (g, slot) in tok.groups.iter_mut().zip(tb.group_attrs.iter()) {
+        g.attributes = slot.load(Ordering::Acquire);
+    }
     tok
+}
+
+/// Snapshot the current thread's effective token (client impersonation token if
+/// impersonating, else current process's primary token). Returns `None` only
+/// during early boot before `PsInitialSystemProcess` exists.
+pub fn snapshot_current_effective() -> Option<Token> {
+    let cur_thread = crate::ke::thread::current();
+    let cur_proc = if !cur_thread.is_null() {
+        process::PsGetCurrentProcess()
+    } else {
+        process::system().cast()
+    };
+    if cur_proc.is_null() {
+        return None;
+    }
+    let mut subject = core::mem::MaybeUninit::<SECURITY_SUBJECT_CONTEXT>::zeroed();
+    // SAFETY: local subject context and live `cur_proc`.
+    unsafe {
+        SeCaptureSubjectContextEx(cur_thread.cast(), cur_proc, subject.as_mut_ptr());
+        let subj = subject.assume_init_ref();
+        let body = effective_body(subject.as_ptr());
+        let snap = if body.is_null() {
+            None
+        } else {
+            let mut s = snapshot(body);
+            if !subj.ClientToken.is_null() {
+                s.token_type = TokenType::Impersonation;
+                s.impersonation_level = subj.ImpersonationLevel;
+            }
+            Some(s)
+        };
+        SeReleaseSubjectContext(subject.as_mut_ptr());
+        snap
+    }
+}
+
+/// Return value of [`adjust_groups`]: `(changed_previous_states, all_assigned)`.
+pub type AdjustedGroups = (alloc::vec::Vec<(alloc::vec::Vec<u8>, u32)>, bool);
+
+/// Outcome of [`adjust_groups`].
+pub enum AdjustGroupsOutcome {
+    /// Mutation succeeded; contains `(changed_previous_states, all_assigned, needed_bytes)`.
+    Applied(AdjustedGroups, u32),
+    /// Caller's `PreviousState` buffer was smaller than `needed_bytes`; no
+    /// groups were modified.
+    BufferTooSmall(u32),
+    /// Validation error (e.g. `STATUS_CANT_DISABLE_MANDATORY`); no groups were modified.
+    Error(NTSTATUS),
+}
+
+/// Adjust group enablement on a real `TOKEN_TYPE` object (`NtAdjustGroupsToken`).
+/// Validates mandatory-group constraints and optional `prev_buf_cap` before
+/// mutating any group slot.
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn adjust_groups(
+    body: *mut u8,
+    reset_to_default: bool,
+    reqs: &[(alloc::vec::Vec<u8>, u32)],
+    prev_buf_cap: Option<u32>,
+) -> AdjustGroupsOutcome {
+    const SE_GROUP_MANDATORY: u32 = 0x1;
+    const SE_GROUP_ENABLED_BY_DEFAULT: u32 = 0x2;
+    const SE_GROUP_INTEGRITY: u32 = 0x20;
+    const IMMUTABLE: u32 = SE_GROUP_MANDATORY | SE_GROUP_USE_FOR_DENY_ONLY | SE_GROUP_INTEGRITY;
+    const STATUS_CANT_DISABLE_MANDATORY: NTSTATUS = 0xC000_005D_u32 as NTSTATUS;
+
+    // SAFETY: per the contract.
+    let tb = unsafe { &*body.cast::<TokenBody>() };
+    let mut prev = alloc::vec::Vec::new();
+
+    if reset_to_default {
+        if let Some(cap) = prev_buf_cap {
+            let mut changed_count = 0usize;
+            let mut sid_bytes_total = 0usize;
+            for (g, slot) in tb.token.groups.iter().zip(tb.group_attrs.iter()) {
+                if (g.attributes & IMMUTABLE) != 0 {
+                    continue;
+                }
+                let want_enabled = (g.attributes & SE_GROUP_ENABLED_BY_DEFAULT) != 0;
+                let cur = slot.load(Ordering::Acquire);
+                if ((cur & SE_GROUP_ENABLED) != 0) != want_enabled {
+                    changed_count += 1;
+                    sid_bytes_total += (g.sid.len() + 3) & !3;
+                }
+            }
+            let needed = (8 + changed_count * 16 + sid_bytes_total) as u32;
+            if cap < needed {
+                return AdjustGroupsOutcome::BufferTooSmall(needed);
+            }
+        }
+        for (g, slot) in tb.token.groups.iter().zip(tb.group_attrs.iter()) {
+            if (g.attributes & IMMUTABLE) != 0 {
+                continue;
+            }
+            let want_enabled = (g.attributes & SE_GROUP_ENABLED_BY_DEFAULT) != 0;
+            let old = if want_enabled {
+                slot.fetch_or(SE_GROUP_ENABLED, Ordering::AcqRel)
+            } else {
+                slot.fetch_and(!SE_GROUP_ENABLED, Ordering::AcqRel)
+            };
+            if ((old & SE_GROUP_ENABLED) != 0) != want_enabled {
+                prev.push((g.sid.clone(), old));
+            }
+        }
+        let sid_bytes_total: usize = prev.iter().map(|(s, _)| (s.len() + 3) & !3).sum();
+        let needed = (8 + prev.len() * 16 + sid_bytes_total) as u32;
+        return AdjustGroupsOutcome::Applied((prev, true), needed);
+    }
+
+    // Validate before mutating: attempting to disable a mandatory group fails
+    // atomically with `STATUS_CANT_DISABLE_MANDATORY`.
+    for (sid, attrs) in reqs {
+        if (*attrs & SE_GROUP_ENABLED) == 0
+            && let Some(g) = tb
+                .token
+                .groups
+                .iter()
+                .find(|g| g.sid.as_slice() == sid.as_slice())
+            && (g.attributes & SE_GROUP_MANDATORY) != 0
+        {
+            return AdjustGroupsOutcome::Error(STATUS_CANT_DISABLE_MANDATORY);
+        }
+    }
+
+    if let Some(cap) = prev_buf_cap {
+        let mut changed_count = 0usize;
+        let mut sid_bytes_total = 0usize;
+        for (sid, attrs) in reqs {
+            let Some((idx, g)) = tb
+                .token
+                .groups
+                .iter()
+                .enumerate()
+                .find(|(_, g)| g.sid.as_slice() == sid.as_slice())
+            else {
+                continue;
+            };
+            if (g.attributes & IMMUTABLE) != 0 {
+                continue;
+            }
+            let want_enabled = (*attrs & SE_GROUP_ENABLED) != 0;
+            let cur = tb.group_attrs[idx].load(Ordering::Acquire);
+            if ((cur & SE_GROUP_ENABLED) != 0) != want_enabled {
+                changed_count += 1;
+                sid_bytes_total += (g.sid.len() + 3) & !3;
+            }
+        }
+        let needed = (8 + changed_count * 16 + sid_bytes_total) as u32;
+        if cap < needed {
+            return AdjustGroupsOutcome::BufferTooSmall(needed);
+        }
+    }
+
+    let mut all_assigned = true;
+    for (sid, attrs) in reqs {
+        let Some((idx, g)) = tb
+            .token
+            .groups
+            .iter()
+            .enumerate()
+            .find(|(_, g)| g.sid.as_slice() == sid.as_slice())
+        else {
+            all_assigned = false;
+            continue;
+        };
+        if (g.attributes & IMMUTABLE) != 0 {
+            continue;
+        }
+        let want_enabled = (*attrs & SE_GROUP_ENABLED) != 0;
+        let slot = &tb.group_attrs[idx];
+        let old = if want_enabled {
+            slot.fetch_or(SE_GROUP_ENABLED, Ordering::AcqRel)
+        } else {
+            slot.fetch_and(!SE_GROUP_ENABLED, Ordering::AcqRel)
+        };
+        if ((old & SE_GROUP_ENABLED) != 0) != want_enabled {
+            prev.push((g.sid.clone(), old));
+        }
+    }
+    let sid_bytes_total: usize = prev.iter().map(|(s, _)| (s.len() + 3) & !3).sum();
+    let needed = (8 + prev.len() * 16 + sid_bytes_total) as u32;
+    AdjustGroupsOutcome::Applied((prev, all_assigned), needed)
 }
 
 /// Adjust privileges on a real `TOKEN_TYPE` object (`NtAdjustPrivilegesToken`).
@@ -439,34 +803,16 @@ pub unsafe fn from_access_info(
         };
         let auth_id = u64::from(tai.AuthenticationId.LowPart)
             | (u64::from(tai.AuthenticationId.HighPart as u32) << 32);
-        let restricted = if !tai.RestrictedSidHash.is_null()
+        let mut restricted_sids = alloc::vec::Vec::new();
+        if !tai.RestrictedSidHash.is_null()
             && (&raw const (*tai.RestrictedSidHash).SidCount).read_unaligned() > 0
         {
             let (r_user, r_groups) = parse_sid_hash(tai.RestrictedSidHash)?;
-            let r_owner = r_user.sid.clone();
-            let r_primary_group = r_groups
-                .first()
-                .map_or_else(|| r_user.sid.clone(), |g| g.sid.clone());
-            Some(Token {
-                user: r_user,
-                groups: r_groups,
-                privileges: privileges.clone(),
-                owner: r_owner,
-                primary_group: r_primary_group,
-                default_dacl: None,
-                token_type,
-                impersonation_level: tai.ImpersonationLevel,
-                token_id: 0,
-                authentication_id: auth_id,
-                modified_id: 0,
-                expiration_time: nk_se::token::SYSTEM_TOKEN_EXPIRATION,
-                session_id: 0,
-                dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
-                dynamic_available: 0,
-            })
-        } else {
-            None
-        };
+            restricted_sids.push(r_user);
+            restricted_sids.extend(r_groups);
+        }
+        let restricted = !restricted_sids.is_empty() || (tai.Flags & 0x0010) != 0;
+        let write_restricted = restricted && (tai.Flags & 0x0008) != 0;
         let owner = user.sid.clone();
         let primary_group = groups
             .first()
@@ -474,6 +820,13 @@ pub unsafe fn from_access_info(
         let primary = Token {
             user,
             groups,
+            restricted_sids,
+            restricted,
+            write_restricted,
+            origin: 0,
+            mandatory_policy: tai.MandatoryPolicy,
+            ui_access: 0,
+            virtualization_enabled: 0,
             privileges,
             owner,
             primary_group,
@@ -488,7 +841,7 @@ pub unsafe fn from_access_info(
             dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
             dynamic_available: 0,
         };
-        Some((primary, restricted))
+        Some((primary, None))
     }
 }
 
@@ -828,8 +1181,16 @@ pub unsafe fn duplicate(
     effective_only: bool,
 ) -> Option<*mut u8> {
     // SAFETY: per the contract.
-    let snap = unsafe { snapshot(source) };
-    create(snap.duplicate(new_type, level, effective_only))
+    let (snap, parent_id, orig) = unsafe {
+        let s = snapshot(source);
+        let pid = s.token_id;
+        let o = get_origin(source);
+        (s, pid, o)
+    };
+    let created = create(snap.duplicate(new_type, level, effective_only))?;
+    // SAFETY: `created` is a freshly allocated `TOKEN_TYPE` object.
+    unsafe { set_parent(created, parent_id, orig) };
+    Some(created)
 }
 
 /// Pool tag of what a token query hands out, Windows' own (`Se  `).
@@ -880,6 +1241,7 @@ pub unsafe extern "C" fn SeQueryInformationToken(
                 return STATUS_SUCCESS;
             }
             Ok(Information::Block(block)) => block.len(),
+            Err(QueryError::NotFound) => return nk_ntabi::status::STATUS_NOT_FOUND,
             Err(QueryError::InvalidInfoClass) => {
                 if crate::kd::trace_miss() {
                     kprintln!(
@@ -1007,13 +1369,20 @@ pub unsafe extern "C" fn SeTokenImpersonationLevel(token: *mut c_void) -> u32 {
 /// `subject_context` is null or a valid `SECURITY_SUBJECT_CONTEXT`.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn RtlIsSandboxedToken(
-    _subject_context: *const SECURITY_SUBJECT_CONTEXT,
+    subject_context: *const SECURITY_SUBJECT_CONTEXT,
     access_mode: i8,
 ) -> u8 {
-    if access_mode == nk_ntabi::io::KERNEL_MODE {
+    if access_mode == nk_ntabi::io::KERNEL_MODE || subject_context.is_null() {
         return 0;
     }
-    0
+    // SAFETY: per the contract, `subject_context` is a captured subject context.
+    let body = unsafe { effective_body(subject_context) };
+    if body.is_null() {
+        return 0;
+    }
+    // SAFETY: `body` is a live `TOKEN_TYPE` object in the subject context.
+    let tok = unsafe { of(body) };
+    u8::from(tok.is_restricted())
 }
 
 /// [`SeLocateProcessImageName`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-selocateprocessimagename):

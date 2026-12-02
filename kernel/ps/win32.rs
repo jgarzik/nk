@@ -242,20 +242,42 @@ pub unsafe fn on_thread_exit(thread: *mut u8) {
 /// # Safety
 /// `process` must be a live `EPROCESS` undergoing teardown.
 pub unsafe fn on_process_exit(process: *mut u8) {
-    if process.is_null() || current_callout_ptr().is_null() {
+    if process.is_null() || !HAS_WIN32_CALLOUT.load(Ordering::Acquire) {
         return;
     }
     // SAFETY: per the contract.
     if unsafe { super::process::PsGetProcessWin32Process(process.cast()) }.is_null() {
         return;
     }
-    let mut pparams = Win32ProcessCalloutParams {
-        process: process.cast(),
-        initialize: 0,
-        _pad: 0,
+    let need_attach = process.cast::<c_void>() != super::process::PsGetCurrentProcess();
+    let mut apc_state = nk_ntabi::ke::KAPC_STATE {
+        ApcListHead: [nk_ntabi::ke::LIST_ENTRY {
+            Flink: core::ptr::null_mut(),
+            Blink: core::ptr::null_mut(),
+        }; 2],
+        Process: core::ptr::null_mut(),
+        InProgressFlags: 0,
+        KernelApcPending: 0,
+        UserApcPendingAll: 0,
     };
-    // SAFETY: `pparams` matches `CALLOUT_PROCESS`.
-    let _ = unsafe { invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()) };
+    if need_attach {
+        // SAFETY: `process` is a live `EPROCESS`; attaching switches to its
+        // session space before invoking Win32k's per-session process exit callout.
+        unsafe { super::process::KeStackAttachProcess(process.cast(), &raw mut apc_state) };
+    }
+    if !current_callout_ptr().is_null() {
+        let mut pparams = Win32ProcessCalloutParams {
+            process: process.cast(),
+            initialize: 0,
+            _pad: 0,
+        };
+        // SAFETY: `pparams` matches `CALLOUT_PROCESS`.
+        let _ = unsafe { invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()) };
+    }
+    if need_attach {
+        // SAFETY: balances `KeStackAttachProcess` above.
+        unsafe { super::process::KeUnstackDetachProcess(&raw mut apc_state) };
+    }
 }
 
 // ---- Win32k OB object type callout procedures (Windows 10 19045) -----------

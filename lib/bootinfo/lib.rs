@@ -15,7 +15,7 @@ pub mod entropy;
 pub mod sha512;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"NKBOOT\0\0");
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// Where the loader maps things. Fixed, so the kernel can be linked and
 /// debugged against known addresses.
@@ -25,7 +25,12 @@ pub const KERNEL_BASE: u64 = 0xFFFF_F800_0000_0000;
 /// How many boot files the loader can hand over. The table is part of
 /// [`BootInfo`], which the loader allocates by its size: an entry costs
 /// its 48 bytes and nothing else.
-pub const MAX_MODULES: usize = 128;
+pub const MAX_MODULES: usize = 256;
+/// `BootInfo::flags`: booted directly from a flat Windows/WinPE volume
+/// (`\Windows\System32\config\SYSTEM` instead of `\NK\drivers`).
+pub const BOOT_FLAG_FLAT: u32 = 1 << 0;
+/// `BootInfo::flags`: Windows PE (`MININT`) mode requested (`winpe=1` or `MININT`).
+pub const BOOT_FLAG_WINPE: u32 = 1 << 1;
 /// Room for a boot file's name. A longer name is cut short, and the
 /// kernel then finds no file of the full name.
 pub const MODULE_NAME_LEN: usize = 32;
@@ -383,7 +388,9 @@ pub struct BootInfo {
     /// arm64 only: indices into `MAIR_EL1` for normal and device memory.
     pub mair_normal: u8,
     pub mair_device: u8,
-    _pad: [u8; 6],
+    _pad: [u8; 2],
+    /// Loader-discovered boot mode flags (`BOOT_FLAG_*`).
+    pub flags: u32,
     /// Wall-clock time when the loader ran, as Windows counts it: 100 ns
     /// units since 1601-01-01 UTC. 0 if firmware could not say.
     pub boot_time: u64,
@@ -423,7 +430,8 @@ impl BootInfo {
             serial: Serial::new(Serial::NONE, 0),
             mair_normal: 0,
             mair_device: 0,
-            _pad: [0; 6],
+            _pad: [0; 2],
+            flags: 0,
             boot_time: 0,
             entropy: 0,
             system_partition: SystemPartition::NONE,
@@ -494,6 +502,22 @@ impl BootInfo {
 
     pub fn modules(&self) -> &[Module] {
         &self.modules[..(self.nmodules as usize).min(MAX_MODULES)]
+    }
+
+    /// True when `nkload` booted directly from a flat Windows/WinPE volume.
+    pub fn is_flat(&self) -> bool {
+        self.flags & BOOT_FLAG_FLAT != 0
+    }
+
+    /// True when WinPE (`MININT`) semantics are active (`BOOT_FLAG_WINPE`,
+    /// `winpe=1`, or `MININT` in the command line).
+    pub fn is_winpe(&self) -> bool {
+        self.flags & BOOT_FLAG_WINPE != 0
+            || self.option("winpe") == Some("1")
+            || self
+                .cmdline()
+                .split_ascii_whitespace()
+                .any(|w| w.eq_ignore_ascii_case("MININT"))
     }
 }
 
@@ -1058,6 +1082,19 @@ mod tests {
                 + 48 * MAX_MODULES
         );
         assert!(BootInfo::new().is_valid());
+        let mut bi = BootInfo::new();
+        assert!(!bi.is_flat());
+        assert!(!bi.is_winpe());
+        bi.flags |= BOOT_FLAG_FLAT;
+        assert!(bi.is_flat());
+        bi.set_cmdline(b"winpe=1").unwrap();
+        assert!(bi.is_winpe());
+        bi.set_cmdline(b"MININT").unwrap();
+        assert!(bi.is_winpe());
+        bi.set_cmdline(b"boot=os").unwrap();
+        assert!(!bi.is_winpe());
+        bi.flags |= BOOT_FLAG_WINPE;
+        assert!(bi.is_winpe());
     }
 
     #[test]

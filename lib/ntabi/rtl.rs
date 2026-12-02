@@ -359,6 +359,16 @@ pub struct RTL_AVL_TREE {
     pub Root: *mut RTL_BALANCED_NODE,
 }
 
+/// [`RTL_RB_TREE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/):
+/// intrusive Red-Black tree header (`RtlRbInsertNodeEx` / `RtlRbRemoveNode`).
+/// Bit 0 of `Min` is the `Encoded` flag; when set, links are XOR-encoded with
+/// their container address.
+#[repr(C)]
+pub struct RTL_RB_TREE {
+    pub Root: *mut RTL_BALANCED_NODE,
+    pub Min: *mut RTL_BALANCED_NODE,
+}
+
 /// [`RTL_GENERIC_TABLE`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_rtl_generic_table):
 /// splay-tree generic table header (Windows 10 x64 layout, 72 bytes).
 #[repr(C)]
@@ -388,6 +398,9 @@ const _: () = {
     assert!(offset_of!(RTL_BALANCED_NODE, ParentValue) == 16);
     assert!(size_of::<RTL_AVL_TREE>() == 8);
     assert!(offset_of!(RTL_AVL_TREE, Root) == 0);
+    assert!(size_of::<RTL_RB_TREE>() == 16);
+    assert!(offset_of!(RTL_RB_TREE, Root) == 0);
+    assert!(offset_of!(RTL_RB_TREE, Min) == 8);
     assert!(size_of::<RTL_GENERIC_TABLE>() == 0x48);
     assert!(offset_of!(RTL_GENERIC_TABLE, TableRoot) == 0x00);
     assert!(offset_of!(RTL_GENERIC_TABLE, InsertOrderList) == 0x08);

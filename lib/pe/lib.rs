@@ -466,6 +466,54 @@ impl<'a> Pe<'a> {
         }
         Ok(())
     }
+
+    /// Translate an image RVA to a raw file offset within `self.file`.
+    pub fn rva_to_offset(&self, rva: u32) -> Option<usize> {
+        if rva < self.headers.size_of_headers {
+            return Some(rva as usize);
+        }
+        for s in self.sections() {
+            if rva >= s.rva {
+                let delta = rva - s.rva;
+                if delta < s.raw_size {
+                    return s.raw_off.checked_add(delta).map(|o| o as usize);
+                }
+            }
+        }
+        None
+    }
+
+    /// Call `f(dll_name)` for each imported DLL named in the raw PE file's
+    /// import directory without mapping the image into memory.
+    pub fn for_each_import_dll(&self, mut f: impl FnMut(&'a [u8])) -> Result<(), PeError> {
+        let dir = self.headers.dir(DIR_IMPORT);
+        if dir.rva == 0 || dir.size < 20 {
+            return Ok(());
+        }
+        let mut rva = dir.rva;
+        let end = dir.rva.checked_add(dir.size).ok_or(PeError::OutOfBounds)?;
+        while end - rva >= 20 {
+            let Some(off) = self.rva_to_offset(rva) else {
+                break;
+            };
+            let desc = self.file.get(off..off + 20).ok_or(PeError::OutOfBounds)?;
+            let name_rva = u32::from_le_bytes([desc[12], desc[13], desc[14], desc[15]]);
+            let first_thunk = u32::from_le_bytes([desc[16], desc[17], desc[18], desc[19]]);
+            if name_rva == 0 && first_thunk == 0 {
+                break;
+            }
+            if name_rva != 0
+                && let Some(noff) = self.rva_to_offset(name_rva)
+                && let Some(tail) = self.file.get(noff..)
+                && let Some(len) = tail.iter().position(|&b| b == 0)
+                && len > 0
+            {
+                f(&tail[..len]);
+            }
+            rva += 20;
+        }
+        Ok(())
+    }
 }
 
 /// Apply base relocations to a mapped image that will run at `new_base`.

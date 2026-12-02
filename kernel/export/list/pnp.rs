@@ -36,4 +36,10 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, pnp::export::IoSetDevicePropertyData),
     export!(Implemented, pnp::interface::IoGetDeviceInterfaces),
     export!(Partial, pnp::root::IoReportRootDevice),
+    export!(Implemented, pnp::notify::IoReportTargetDeviceChange),
+    export!(
+        Implemented,
+        pnp::interface::IoOpenDeviceInterfaceRegistryKey
+    ),
+    export!(Implemented, pnp::export::IoReportResourceForDetection),
 ];

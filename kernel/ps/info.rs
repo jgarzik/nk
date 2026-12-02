@@ -92,6 +92,196 @@ pub extern "C" fn NtTerminateProcess(
     STATUS_SUCCESS
 }
 
+/// `NtGetNextProcess`: enumerate live processes in PID order, returning an
+/// opened handle to the next process after `process_handle` (or the first
+/// process when `process_handle` is null).
+///
+/// # Safety
+/// `new_process_handle` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtGetNextProcess(
+    process_handle: *mut c_void,
+    desired_access: u32,
+    handle_attributes: u32,
+    _flags: u32,
+    new_process_handle: *mut *mut c_void,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    let hmode = capture::handle_mode(mode);
+    let after_pid: u64 = if process_handle.is_null() {
+        0
+    } else {
+        let (prev, _) = match handle::reference_for(
+            process_handle as u64,
+            Some(&raw const object::PROCESS_TYPE),
+            0,
+            hmode,
+        ) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
+        // SAFETY: `prev` holds a live `EPROCESS`.
+        unsafe {
+            prev.body()
+                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                .cast::<u64>()
+                .read()
+        }
+    };
+    let (procs, _) = super::cid::snapshot_all();
+    let mut candidates: alloc::vec::Vec<(u64, usize)> = procs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            // SAFETY: `p` holds a live `EPROCESS`.
+            let pid = unsafe {
+                p.body()
+                    .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                    .cast::<u64>()
+                    .read()
+            };
+            (pid > after_pid).then_some((pid, idx))
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|&(pid, _)| pid);
+    for (_, idx) in candidates {
+        let next = &procs[idx];
+        let mut h_out = core::ptr::null_mut();
+        // SAFETY: `next` holds a live `EPROCESS`; enforces `SeAccessCheck` for `UserMode`.
+        let st = unsafe {
+            crate::ob::handle::ObOpenObjectByPointer(
+                next.body().cast(),
+                handle_attributes,
+                core::ptr::null_mut(),
+                desired_access,
+                &raw const object::PROCESS_TYPE,
+                mode,
+                &raw mut h_out,
+            )
+        };
+        if st == STATUS_ACCESS_DENIED {
+            // Skip inaccessible processes (e.g. System PID 4 for non-admin callers)
+            // instead of aborting enumeration on the first denied entry.
+            continue;
+        }
+        if st != STATUS_SUCCESS {
+            return st;
+        }
+        // SAFETY: per the contract.
+        if let Err(err) = unsafe { capture::write(new_process_handle, h_out, mode) } {
+            let _ = handle::close_for(h_out as u64, hmode);
+            return err;
+        }
+        return STATUS_SUCCESS;
+    }
+    STATUS_NO_MORE_ENTRIES
+}
+
+/// `NtGetNextThread`: enumerate live threads belonging to `process_handle` in
+/// TID order, returning an opened handle to the next thread after
+/// `thread_handle` (or the first thread when `thread_handle` is null).
+///
+/// # Safety
+/// `new_thread_handle` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtGetNextThread(
+    process_handle: *mut c_void,
+    thread_handle: *mut c_void,
+    desired_access: u32,
+    handle_attributes: u32,
+    _flags: u32,
+    new_thread_handle: *mut *mut c_void,
+) -> NTSTATUS {
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    let mode = capture::mode();
+    let hmode = capture::handle_mode(mode);
+    let req_access = if capture::is_user(mode) {
+        PROCESS_QUERY_INFORMATION
+    } else {
+        0
+    };
+    let (proc_ref, _) = match handle::reference_for(
+        process_handle as u64,
+        Some(&raw const object::PROCESS_TYPE),
+        req_access,
+        hmode,
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    // SAFETY: `proc_ref` holds a live `EPROCESS`.
+    let target_pid = unsafe {
+        proc_ref
+            .body()
+            .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+            .cast::<u64>()
+            .read()
+    };
+    let after_tid: u64 = if thread_handle.is_null() {
+        0
+    } else {
+        let (prev, _) = match handle::reference_for(
+            thread_handle as u64,
+            Some(&raw const object::THREAD_TYPE),
+            0,
+            hmode,
+        ) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
+        // SAFETY: `prev` holds a live `ETHREAD`.
+        let cid = unsafe {
+            prev.body()
+                .add(nk_ntabi::thread::CID)
+                .cast::<[u64; 2]>()
+                .read_unaligned()
+        };
+        if cid[0] != target_pid {
+            return STATUS_INVALID_PARAMETER;
+        }
+        cid[1]
+    };
+    let (_, threads) = super::cid::snapshot_all();
+    let mut best: Option<(u64, usize)> = None;
+    for (idx, t) in threads.iter().enumerate() {
+        // SAFETY: `t` holds a live `ETHREAD`.
+        let cid = unsafe {
+            t.body()
+                .add(nk_ntabi::thread::CID)
+                .cast::<[u64; 2]>()
+                .read_unaligned()
+        };
+        if cid[0] == target_pid && cid[1] > after_tid && best.is_none_or(|(btid, _)| cid[1] < btid)
+        {
+            best = Some((cid[1], idx));
+        }
+    }
+    let Some((_, idx)) = best else {
+        return STATUS_NO_MORE_ENTRIES;
+    };
+    let next = &threads[idx];
+    let mut h_out = core::ptr::null_mut();
+    // SAFETY: `next` holds a live `ETHREAD`; enforces `SeAccessCheck` for `UserMode`.
+    let st = unsafe {
+        crate::ob::handle::ObOpenObjectByPointer(
+            next.body().cast(),
+            handle_attributes,
+            core::ptr::null_mut(),
+            desired_access,
+            &raw const object::THREAD_TYPE,
+            mode,
+            &raw mut h_out,
+        )
+    };
+    if st != STATUS_SUCCESS {
+        return st;
+    }
+    // SAFETY: per the contract.
+    if let Err(err) = unsafe { capture::write(new_thread_handle, h_out, mode) } {
+        let _ = handle::close_for(h_out as u64, hmode);
+        return err;
+    }
+    STATUS_SUCCESS
+}
+
 /// [`NtQueryInformationProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwqueryinformationprocess).
 ///
 /// # Safety
@@ -303,6 +493,67 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             let val = seq.to_le_bytes();
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
+        }
+        1 => {
+            // `ProcessQuotaLimits` (1): `QUOTA_LIMITS` (48 bytes) or `QUOTA_LIMITS_EX` (88 bytes).
+            if length != 48 && length != 88 {
+                if !return_length.is_null() {
+                    // SAFETY: per the contract.
+                    let _ = unsafe { capture::write(return_length, 48u32, mode) };
+                }
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut out = [0u8; 88];
+            let pool_lim: usize = 256 * 1024 * 1024;
+            let ws_min: usize = 200 * 1024;
+            let ws_max: usize = 512 * 1024 * 1024;
+            let pf_lim: usize = usize::MAX;
+            out[0..8].copy_from_slice(&pool_lim.to_le_bytes());
+            out[8..16].copy_from_slice(&pool_lim.to_le_bytes());
+            out[16..24].copy_from_slice(&ws_min.to_le_bytes());
+            out[24..32].copy_from_slice(&ws_max.to_le_bytes());
+            out[32..40].copy_from_slice(&pf_lim.to_le_bytes());
+            // SAFETY: per the contract.
+            unsafe {
+                write_info_out(
+                    information,
+                    length,
+                    return_length,
+                    &out[..length as usize],
+                    mode,
+                )
+            }
+        }
+        3 => {
+            // `ProcessVmCounters` (3): `VM_COUNTERS` (88), `VM_COUNTERS_EX` (96),
+            // or `VM_COUNTERS_EX2` (112).
+            if length != 88 && length != 96 && length != 112 {
+                if !return_length.is_null() {
+                    // SAFETY: per the contract.
+                    let _ = unsafe { capture::write(return_length, 88u32, mode) };
+                }
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut out = [0u8; 112];
+            let ws: usize = 16 * 1024 * 1024;
+            let vs: usize = 64 * 1024 * 1024;
+            out[0..8].copy_from_slice(&vs.to_le_bytes()); // PeakVirtualSize
+            out[8..16].copy_from_slice(&vs.to_le_bytes()); // VirtualSize
+            out[24..32].copy_from_slice(&ws.to_le_bytes()); // PeakWorkingSetSize
+            out[32..40].copy_from_slice(&ws.to_le_bytes()); // WorkingSetSize
+            out[72..80].copy_from_slice(&ws.to_le_bytes()); // PagefileUsage
+            out[80..88].copy_from_slice(&ws.to_le_bytes()); // PeakPagefileUsage
+            out[88..96].copy_from_slice(&ws.to_le_bytes()); // PrivateUsage
+            // SAFETY: per the contract.
+            unsafe {
+                write_info_out(
+                    information,
+                    length,
+                    return_length,
+                    &out[..length as usize],
+                    mode,
+                )
+            }
         }
         PROCESS_COOKIE_CLASS => {
             if capture::is_user(mode)
@@ -612,6 +863,39 @@ pub unsafe extern "C" fn NtSetInformationProcess(
                     return STATUS_ACCESS_DENIED;
                 }
             }
+            STATUS_SUCCESS
+        }
+        5 => {
+            // `ProcessBasePriority` (class 5): 4-byte `KPRIORITY` (`i32`).
+            if length != 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let prio = match unsafe { capture::read(information.cast::<i32>(), mode) } {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
+            // SAFETY: `target` keeps `proc_body` alive.
+            let cur = i32::from(unsafe { proc_body.add(nk_ntabi::process::BASE_PRIORITY).read() });
+            if prio > cur && capture::is_user(mode) {
+                let ok = crate::se::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_INC_BASE_PRIORITY_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                );
+                if ok == 0 {
+                    return STATUS_PRIVILEGE_NOT_HELD;
+                }
+            }
+            let clamped = prio.clamp(1, 31) as u8;
+            // SAFETY: `target` keeps `proc_body` alive.
+            unsafe {
+                proc_body
+                    .add(nk_ntabi::process::BASE_PRIORITY)
+                    .write(clamped)
+            };
             STATUS_SUCCESS
         }
         8 => {
@@ -1683,40 +1967,9 @@ pub extern "C" fn NtFlushInstructionCache(
     STATUS_SUCCESS
 }
 
-/// `NtTraceControl`: user-mode ETW logger registration/control stub returning
-/// success with 0 bytes output (used by `ntdll!EtwEventRegister`).
-///
-/// # Safety
-/// `return_length` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtTraceControl(
-    _operation: u32,
-    _in_buf: *const c_void,
-    _in_len: u32,
-    _out_buf: *mut c_void,
-    _out_len: u32,
-    return_length: *mut u32,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(return_length, 0u32, mode) };
-    }
-    STATUS_SUCCESS
-}
-
 /// `NtApphelpCacheControl`: shim cache query (no shims cached on NK).
 pub extern "C" fn NtApphelpCacheControl(_command: u32, _data: *mut c_void) -> NTSTATUS {
     STATUS_NOT_FOUND
-}
-
-/// `NtTraceEvent`: emit a user-mode ETW event (no active user trace sessions on NK).
-pub extern "C" fn NtTraceEvent(
-    _trace_handle: *mut c_void,
-    _flags: u32,
-    _field_size: u32,
-    _fields: *const c_void,
-) -> NTSTATUS {
-    STATUS_SUCCESS
 }
 
 /// `NtSerializeBoot`: synchronize native boot-time tools (`autochk.exe`).
@@ -1739,9 +1992,31 @@ pub unsafe extern "C" fn NtAllocateLocallyUniqueId(luid: *mut u64) -> NTSTATUS {
 }
 
 /// `NtQueryDebugFilterState`: report whether debug output is enabled for
-/// `(component_id, level)` (returns `0` / `FALSE`).
-pub extern "C" fn NtQueryDebugFilterState(_component_id: u32, _level: u32) -> NTSTATUS {
-    0
+/// `(component_id, level)` via the kernel's `DbgPrintEx` filter masks.
+pub extern "C" fn NtQueryDebugFilterState(component_id: u32, level: u32) -> NTSTATUS {
+    if crate::kd::dbgprint_user() && crate::svc::capture::is_user(capture::mode()) {
+        return 1;
+    }
+    i32::from(crate::rtl::print::debug_filter_passes(component_id, level))
+}
+
+/// `NtSetDebugFilterState`: update the kernel's `DbgPrintEx` filter mask for
+/// `(component_id, level)`. User-mode callers require `SeDebugPrivilege`.
+pub extern "C" fn NtSetDebugFilterState(component_id: u32, level: u32, state: u8) -> NTSTATUS {
+    let mode = capture::mode();
+    if capture::is_user(mode) {
+        let ok = crate::se::access::SeSinglePrivilegeCheck(
+            nk_ntabi::se::LUID {
+                LowPart: nk_se::token::SE_DEBUG_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            mode,
+        );
+        if ok == 0 {
+            return STATUS_ACCESS_DENIED;
+        }
+    }
+    crate::rtl::print::DbgSetDebugFilterState(component_id, level, state)
 }
 
 /// `NtManagePartition`: memory partition query/management stub for `csrss.exe`.

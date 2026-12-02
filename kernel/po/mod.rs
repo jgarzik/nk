@@ -16,6 +16,7 @@ pub mod fx;
 pub mod request;
 pub mod setting;
 pub mod thermal;
+pub mod umpo;
 
 use crate::ke::spinlock::{Rank, SpinLock};
 use crate::mm::pool;
@@ -153,11 +154,14 @@ pub unsafe fn run_down(device: *mut DEVICE_OBJECT) {
     }
 }
 
-/// `POWER_INFORMATION_LEVEL` `SystemPowerLoggingEntry`: the input is
-/// `POWER_INFORMATION_LEVEL` `SystemPowerCapabilities`: a 76-byte
+/// `POWER_INFORMATION_LEVEL` `SystemPowerCapabilities` (4): a 76-byte
 /// `SYSTEM_POWER_CAPABILITIES` structure describing the machine's sleep
 /// and wake capabilities. NK supports S5 (shutdown) and stays working (S0).
-const SYSTEM_POWER_CAPABILITIES: i32 = 5;
+const SYSTEM_POWER_CAPABILITIES: i32 = 4;
+
+/// `POWER_INFORMATION_LEVEL` `SystemBatteryState` (5): a 32-byte
+/// `SYSTEM_BATTERY_STATE` structure (`AcOnLine = TRUE`, `BatteryPresent = FALSE`).
+const SYSTEM_BATTERY_STATE: i32 = 5;
 
 /// `POWER_INFORMATION_LEVEL` `SystemPowerLoggingEntry`: a reason code
 /// and the sleep states it rules out, two `ULONG`s, to be logged.
@@ -168,9 +172,14 @@ const SYSTEM_POWER_LOGGING_ENTRY: i32 = 24;
 /// has an always-on, always-connected low-power idle state.
 const PLATFORM_INFORMATION: i32 = 66;
 
+/// `POWER_INFORMATION_LEVEL` `PowerSettingNotificationName`: returns the
+/// `WNF_STATE_NAME` (8 bytes) used to subscribe to a power setting GUID
+/// (16- or 20-byte input buffer).
+const POWER_SETTING_NOTIFICATION_NAME: i32 = 58;
+
 /// `POWER_INFORMATION_LEVEL` `PdcInvocation`: Power Dependency Coordinator
-/// activation request (Modern Standby / AOAC). NK has no PDC or low-power idle
-/// state, so this returns `STATUS_NOT_SUPPORTED`.
+/// activation request (`pdc.sys` kernel-only registration); user-mode calls
+/// return `STATUS_NOT_SUPPORTED`.
 const PDC_INVOCATION: i32 = 67;
 
 /// `POWER_INFORMATION_LEVEL` `FirmwareTableInformationRegistered`: the
@@ -261,10 +270,14 @@ pub unsafe extern "C" fn NtPowerInformation(
         }
     }
     // Helper to zero `output[..output_length]` safely under `mode` without
-    // allocating unbounded pool memory on large user requests.
+    // allocating unbounded pool memory or looping over multi-GiB user requests.
     let zero_output = |dst: *mut c_void, len: u32| -> NTSTATUS {
+        const MAX_ZERO_LEN: u32 = 64 * 1024;
         if dst.is_null() || len == 0 {
             return STATUS_SUCCESS;
+        }
+        if is_user && len > MAX_ZERO_LEN {
+            return STATUS_INVALID_PARAMETER;
         }
         if !is_user {
             // SAFETY: kernel-mode caller's writable buffer of `len` bytes.
@@ -309,6 +322,19 @@ pub unsafe extern "C" fn NtPowerInformation(
                 Err(st) => st,
             }
         }
+        SYSTEM_BATTERY_STATE => {
+            const BATT_SIZE: u32 = 32;
+            if output_length < BATT_SIZE {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            let mut batt = [0u8; BATT_SIZE as usize];
+            batt[0] = 1; // AcOnLine = TRUE, BatteryPresent = FALSE
+            // SAFETY: fault-protected copy of `BATT_SIZE` bytes to caller's `output`.
+            match unsafe { crate::svc::capture::copy_to_caller(output.cast(), &batt, mode) } {
+                Ok(()) => STATUS_SUCCESS,
+                Err(st) => st,
+            }
+        }
         SYSTEM_POWER_LOGGING_ENTRY => {
             if input_length == 0 || output_length != 0 {
                 return STATUS_INVALID_PARAMETER;
@@ -341,11 +367,71 @@ pub unsafe extern "C" fn NtPowerInformation(
                 Err(st) => st,
             }
         }
+        POWER_SETTING_NOTIFICATION_NAME => {
+            if input_length < 16 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if output_length < 8 {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            let mut guid = [0u8; 16];
+            // SAFETY: fault-protected read of the 16-byte power setting GUID.
+            let read_res =
+                unsafe { crate::svc::capture::copy_from_caller(&mut guid, input.cast(), mode) };
+            if let Err(st) = read_res {
+                return st;
+            }
+            let name = match crate::ex::wnf::get_or_create_power_setting_state(guid, is_user) {
+                Ok(n) => n,
+                Err(st) => return st,
+            };
+            // SAFETY: fault-protected write of the 8-byte `WNF_STATE_NAME`.
+            match unsafe { crate::svc::capture::write(output.cast::<u64>(), name, mode) } {
+                Ok(()) => STATUS_SUCCESS,
+                Err(st) => st,
+            }
+        }
+        // Level 59 (`GetPowerSettingValue` / power setting query): accept GUID
+        // input and zero caller's output buffer (AC/S0 defaults).
+        59 => {
+            if input.is_null() || input_length < 16 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            zero_output(output, output_length)
+        }
         FIRMWARE_TABLE_INFORMATION_REGISTERED => {
             if input_length != 0 || output_length != 0 {
                 return STATUS_INVALID_PARAMETER;
             }
             STATUS_SUCCESS
+        }
+        PDC_INVOCATION if !is_user && input_length >= 16 => {
+            // `pdc.sys` registers with the power manager in two kernel-only calls:
+            // phase 0 (`output_length == 160`) receives the 20-slot kernel PDC
+            // callback table; phase 1 (`output_length == 0`) commits activation.
+            // NK stays in S0/D0 with no Modern Standby / DRIPS transitions, so
+            // kernel PDC callbacks succeed without changing platform power state.
+            extern "C" fn pdc_noop() -> NTSTATUS {
+                STATUS_SUCCESS
+            }
+            if output_length == 160 {
+                if output.is_null() {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                let p = pdc_noop as *const () as usize;
+                // SAFETY: kernel-mode `output` is 160 bytes (`20 * size_of::<usize>()`).
+                unsafe {
+                    let dst = output.cast::<usize>();
+                    for i in 0..20 {
+                        dst.add(i).write_unaligned(p);
+                    }
+                }
+                STATUS_SUCCESS
+            } else if output_length == 0 {
+                STATUS_SUCCESS
+            } else {
+                STATUS_NOT_SUPPORTED
+            }
         }
         PDC_INVOCATION | QUERY_POTENTIAL_DRIPS_CONSTRAINT => STATUS_NOT_SUPPORTED,
         // Level 41 (`SessionPowerInit` / Win32k power init): kernel-only!
@@ -415,10 +501,18 @@ pub unsafe extern "C" fn NtPowerInformation(
                         }
                     }
                 }
-                // Win32k / Winlogon session & display internal power notifications
-                // (reapply brightness 0x2, session power state 0x10..=0x1e):
+                // `PowerInternalAcpiInterfaceRegister` (0x00): `acpiex.sys`
+                // registers its ACPI extension callback table (kernel-only).
+                0x00 => {
+                    if is_user {
+                        return STATUS_ACCESS_DENIED;
+                    }
+                    zero_output(output, output_length)
+                }
+                // Win32k / Winlogon / UMPO session, brightness, and absence-prediction
+                // internal power queries/notifications (0x2, 0x4, 0x10..=0x1e):
                 // NK stays in S0 with display on; accept and zero any output buffer.
-                0x02 | 0x10..=0x1E => zero_output(output, output_length),
+                0x02 | 0x04 | 0x10..=0x1E => zero_output(output, output_length),
                 INTERNAL_SLEEP_STUDY_ROUTINES
                 | 0x1F // PowerInternalBootStatGet
                 | 0x20 // PowerInternalBootStatSet

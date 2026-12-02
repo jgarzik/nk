@@ -174,7 +174,8 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
     };
     let (token, mapping) = (request.token, &request.mapping);
     let maximum = request.desired & MAXIMUM_ALLOWED != 0;
-    let mut wanted = request.desired & !MAXIMUM_ALLOWED;
+    let explicit_wanted = request.desired & !MAXIMUM_ALLOWED;
+    let mut wanted = explicit_wanted;
     // "Everything": what a kernel caller or an unprotected object gets.
     let everything = |wanted: u32| {
         if maximum {
@@ -219,9 +220,78 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
                 })
         };
 
+    // Dual-pass restricted-SID enforcement (`NtFilterToken` / `CreateRestrictedToken`).
+    // For a restricted token against a present DACL, non-privileged rights (all
+    // of them, or only rights outside `read | execute | SYNCHRONIZE` when
+    // `write_restricted` is set) must also be granted by `token.restricted_sids`.
+    let finalize = |dacl_rights: u32, priv_rights: u32, privileges: Vec<Luid>| -> Outcome {
+        if !token.is_restricted() || descriptor.dacl.is_none() {
+            return granted(dacl_rights | priv_rights, privileges);
+        }
+        // For `WRITE_RESTRICTED` tokens, Windows evaluates Pass 2 on write/
+        // modify rights: `GenericWrite` (excluding read/execute/control/sync
+        // bits such as `STANDARD_RIGHTS_WRITE == READ_CONTROL`) plus
+        // `DELETE | WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY` (which
+        // are always restricted even if a mapping includes them in read/exec).
+        // Non-write custom rights outside `GenericWrite` (e.g. LSA
+        // `POLICY_NOTIFICATION = 0x1000`) remain exempt.
+        let write_rights = (mapping.write
+            & !(mapping.read | mapping.execute | READ_CONTROL | SYNCHRONIZE))
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER
+            | ACCESS_SYSTEM_SECURITY;
+        let (need_restrict, exempt) = if token.write_restricted {
+            (dacl_rights & write_rights, dacl_rights & !write_rights)
+        } else {
+            (dacl_rights, 0)
+        };
+        if need_restrict == 0 {
+            return granted(dacl_rights | priv_rights, privileges);
+        }
+        let owner2 = descriptor
+            .owner
+            .is_some_and(|owner| token.has_restricted_sid(owner, false));
+        let mut allowed2 = 0u32;
+        if owner2 && !effective().any(|(_, _, sid)| sid == OWNER_RIGHTS) {
+            allowed2 |= READ_CONTROL | WRITE_DAC;
+        }
+        let (mut collected2, mut denied2) = (0u32, 0u32);
+        for (denies, mask, sid) in effective() {
+            let applies = if sid == OWNER_RIGHTS {
+                owner2
+            } else {
+                token.has_restricted_sid(sid, denies)
+            };
+            if !applies {
+                continue;
+            }
+            let mask = mask & !(ACCESS_SYSTEM_SECURITY | MAXIMUM_ALLOWED);
+            if denies {
+                denied2 |= mask & !collected2;
+            } else {
+                collected2 |= mask & !denied2;
+            }
+        }
+        let pass2_allowed = allowed2 | collected2;
+        if maximum {
+            let final_rights = priv_rights | exempt | (need_restrict & pass2_allowed);
+            if explicit_wanted & !(final_rights | request.previously_granted) != 0 {
+                return refused(Status::AccessDenied);
+            }
+            granted(final_rights, privileges)
+        } else {
+            if need_restrict & !pass2_allowed != 0 {
+                return refused(Status::AccessDenied);
+            }
+            granted(dacl_rights | priv_rights, privileges)
+        }
+    };
+
     // What ownership and privileges give, before any entry is read.
     // Each right given is no longer wanted of the DACL.
-    let mut allowed = 0;
+    let mut owner_allowed = 0;
+    let mut priv_allowed = 0;
     let mut privileges = Vec::new();
     let owner = descriptor
         .owner
@@ -231,32 +301,35 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
         && (maximum || wanted & implicit != 0)
         && !effective().any(|(_, _, sid)| sid == OWNER_RIGHTS)
     {
-        allowed |= if maximum { implicit } else { wanted & implicit };
+        owner_allowed |= if maximum { implicit } else { wanted & implicit };
         wanted &= !implicit;
         if !maximum && wanted == 0 {
-            return granted(allowed, privileges);
+            return finalize(owner_allowed, priv_allowed, privileges);
         }
     }
     if wanted & ACCESS_SYSTEM_SECURITY != 0 {
         if !token.privilege_enabled(SE_SECURITY_PRIVILEGE) {
             return refused(Status::PrivilegeNotHeld);
         }
-        allowed |= ACCESS_SYSTEM_SECURITY;
+        priv_allowed |= ACCESS_SYSTEM_SECURITY;
         wanted &= !ACCESS_SYSTEM_SECURITY;
         privileges.push(SE_SECURITY_PRIVILEGE);
         if !maximum && wanted == 0 {
-            return granted(allowed, privileges);
+            return finalize(owner_allowed, priv_allowed, privileges);
         }
     }
     if descriptor.dacl.is_none() {
-        return granted(allowed | everything(wanted), privileges);
+        return granted(
+            owner_allowed | priv_allowed | everything(wanted),
+            privileges,
+        );
     }
     if wanted & WRITE_OWNER != 0 && token.privilege_enabled(SE_TAKE_OWNERSHIP_PRIVILEGE) {
-        allowed |= WRITE_OWNER;
+        priv_allowed |= WRITE_OWNER;
         wanted &= !WRITE_OWNER;
         privileges.push(SE_TAKE_OWNERSHIP_PRIVILEGE);
         if !maximum && wanted == 0 {
-            return granted(allowed, privileges);
+            return finalize(owner_allowed, priv_allowed, privileges);
         }
     }
 
@@ -291,12 +364,12 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
         if wanted & !collected != 0 {
             return refused(Status::AccessDenied);
         }
-        return granted(allowed | collected, privileges);
+        return finalize(owner_allowed | collected, priv_allowed, privileges);
     }
     if remaining != 0 {
         return refused(Status::AccessDenied);
     }
-    granted(allowed | wanted, privileges)
+    finalize(owner_allowed | wanted, priv_allowed, privileges)
 }
 
 #[cfg(test)]
@@ -1200,5 +1273,115 @@ mod tests {
             MAPPING.read | MAPPING.execute | DELETE
         );
         assert_eq!(map_generic(MAX | 5, &MAPPING), MAX | 5, "nothing generic");
+    }
+
+    #[test]
+    fn restricted_token_dual_pass_and_write_restricted() {
+        let mut restricted = token(PLAIN);
+        restricted.restricted_sids.push(SidAndAttributes {
+            sid: STAFF.to_vec(),
+            attributes: SE_GROUP_ENABLED,
+        });
+        // DACL grants ALICE read(1)|write(2), STAFF read(1) only.
+        let acl = dacl(&[(ALLOW, 0, 1 | 2, ALICE), (ALLOW, 0, 1, STAFF)]);
+        let sd = Parts {
+            control: SE_DACL_PRESENT,
+            owner: Some(BOB),
+            dacl: Some(&acl),
+            ..Parts::default()
+        };
+        let req = |tok: &Token, desired: u32| {
+            let out = access_check(&Request {
+                token: tok,
+                impersonation_level: None,
+                descriptor: &sd,
+                desired,
+                previously_granted: 0,
+                mapping: MAPPING,
+                kernel_mode: false,
+            });
+            (out.granted, out.status)
+        };
+        // Full restricted token: read(1) passes both passes; write(2) fails restricted pass.
+        assert_eq!(req(&restricted, 1), (1, OK));
+        assert_eq!(req(&restricted, 2), (0, NO));
+        assert_eq!(req(&restricted, MAX), (1, OK));
+
+        // Write-restricted token: read(1) skips restricted pass even if STAFF has no ACE;
+        // write(2) still requires the restricted pass.
+        let acl_alice_only = dacl(&[(ALLOW, 0, 1 | 2, ALICE)]);
+        let sd_alice = Parts {
+            control: SE_DACL_PRESENT,
+            owner: Some(BOB),
+            dacl: Some(&acl_alice_only),
+            ..Parts::default()
+        };
+        let mut write_restr = restricted.clone();
+        write_restr.write_restricted = true;
+        let ask_wr = |desired: u32| {
+            let out = access_check(&Request {
+                token: &write_restr,
+                impersonation_level: None,
+                descriptor: &sd_alice,
+                desired,
+                previously_granted: 0,
+                mapping: MAPPING,
+                kernel_mode: false,
+            });
+            (out.granted, out.status)
+        };
+        assert_eq!(ask_wr(1), (1, OK));
+        assert_eq!(ask_wr(2), (0, NO));
+        // Standard destructive rights (`DELETE`, `WRITE_DAC`, `WRITE_OWNER`)
+        // must NOT bypass WRITE_RESTRICTED Pass 2 even if a mapping overlaps
+        // them with read/execute, while non-write custom rights outside
+        // `GenericWrite` (e.g. LSA `POLICY_NOTIFICATION = 0x1000`) stay exempt.
+        let acl_custom = dacl(&[(ALLOW, 0, 1 | 2 | 0x1000 | DELETE | WRITE_DAC, ALICE)]);
+        let sd_custom = Parts {
+            control: SE_DACL_PRESENT,
+            owner: Some(BOB),
+            dacl: Some(&acl_custom),
+            ..Parts::default()
+        };
+        let ask_custom = |desired: u32| {
+            let out = access_check(&Request {
+                token: &write_restr,
+                impersonation_level: None,
+                descriptor: &sd_custom,
+                desired,
+                previously_granted: 0,
+                mapping: GenericMapping {
+                    read: MAPPING.read | DELETE,
+                    ..MAPPING
+                },
+                kernel_mode: false,
+            });
+            (out.granted, out.status)
+        };
+        assert_eq!(ask_custom(1), (1, OK));
+        assert_eq!(ask_custom(0x1000), (0x1000, OK));
+        assert_eq!(ask_custom(DELETE), (0, NO));
+        assert_eq!(ask_custom(WRITE_DAC), (0, NO));
+
+        // Disjoint intersection of restricting SIDs keeps the token restricted
+        // (fail-closed) rather than reverting to unrestricted.
+        let mut disjoint = token(PLAIN);
+        disjoint.apply_restricted_sids(
+            vec![SidAndAttributes {
+                sid: STAFF.to_vec(),
+                attributes: SE_GROUP_ENABLED,
+            }],
+            false,
+        );
+        disjoint.apply_restricted_sids(
+            vec![SidAndAttributes {
+                sid: BOB.to_vec(),
+                attributes: SE_GROUP_ENABLED,
+            }],
+            false,
+        );
+        assert!(disjoint.is_restricted());
+        assert!(disjoint.restricted_sids.is_empty());
+        assert_eq!(req(&disjoint, 1), (0, NO));
     }
 }

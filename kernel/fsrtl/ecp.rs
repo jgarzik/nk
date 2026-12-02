@@ -511,6 +511,19 @@ pub unsafe extern "C" fn FsRtlSetEcpListIntoIrp(
     STATUS_SUCCESS
 }
 
+/// [`IoSetIrpExtraCreateParameter`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosetirpextracreateparameter):
+/// attach `extra_create_parameter` list to create `irp` (`dfsc.sys`).
+///
+/// # Safety
+/// `irp` is a live create IRP; `extra_create_parameter` is null or a live `ECP_LIST`.
+pub unsafe extern "C" fn IoSetIrpExtraCreateParameter(
+    irp: *mut IRP,
+    extra_create_parameter: *mut ECP_LIST,
+) -> NTSTATUS {
+    // SAFETY: per caller contract.
+    unsafe { FsRtlSetEcpListIntoIrp(irp, extra_create_parameter) }
+}
+
 /// [`FsRtlInitExtraCreateParameterLookasideList`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlinitextracreateparameterlookasidelist).
 ///
 /// # Safety

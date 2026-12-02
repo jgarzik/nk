@@ -1241,6 +1241,87 @@ pub unsafe extern "C" fn NtRollbackTransaction(tx_handle: *mut c_void, wait: u8)
     status
 }
 
+/// `NtCreateRegistryTransaction` (slot 188): create a lightweight registry
+/// transaction backed by a KTM `Transaction` object (`NetSetupSvc.dll`).
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtCreateRegistryTransaction(
+    tx_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    create_options: u32,
+) -> NTSTATUS {
+    let eff_access = if desired_access == 0 {
+        TRANSACTION_COMMIT | TRANSACTION_ROLLBACK | TRANSACTION_QUERY_INFORMATION
+    } else {
+        desired_access
+    };
+    // SAFETY: delegates to `NtCreateTransaction` with null TM/UOW/timeout/description.
+    unsafe {
+        NtCreateTransaction(
+            tx_handle,
+            eff_access,
+            object_attributes,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            create_options,
+            0,
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    }
+}
+
+/// `NtOpenRegistryTransaction` (slot 297): open a named lightweight registry
+/// transaction.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtOpenRegistryTransaction(
+    tx_handle: *mut *mut c_void,
+    desired_access: u32,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+) -> NTSTATUS {
+    // SAFETY: delegates to `NtOpenTransaction` with null UOW/TM.
+    unsafe {
+        NtOpenTransaction(
+            tx_handle,
+            desired_access,
+            object_attributes,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        )
+    }
+}
+
+/// `NtCommitRegistryTransaction` (slot 152): commit a lightweight registry
+/// transaction synchronously.
+///
+/// # Safety
+/// Handle must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtCommitRegistryTransaction(
+    tx_handle: *mut c_void,
+    _flags: u32,
+) -> NTSTATUS {
+    // SAFETY: delegates to synchronous `NtCommitTransaction`.
+    unsafe { NtCommitTransaction(tx_handle, 1) }
+}
+
+/// `NtRollbackRegistryTransaction` (slot 383): roll back a lightweight
+/// registry transaction synchronously.
+///
+/// # Safety
+/// Handle must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtRollbackRegistryTransaction(
+    tx_handle: *mut c_void,
+    _flags: u32,
+) -> NTSTATUS {
+    // SAFETY: delegates to synchronous `NtRollbackTransaction`.
+    unsafe { NtRollbackTransaction(tx_handle, 1) }
+}
+
 /// `NtQueryInformationTransaction` (slot 333).
 ///
 /// # Safety

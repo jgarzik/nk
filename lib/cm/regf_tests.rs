@@ -421,3 +421,94 @@ fn a_value_is_read_by_its_path() {
     assert_eq!(regf.read_value(&[], "big", &mut big), Ok(40000));
     assert_eq!(big, big_data());
 }
+
+#[test]
+fn normalize_windows_relative_strips_prefixes() {
+    use super::regf::normalize_windows_relative;
+    assert_eq!(
+        normalize_windows_relative("\\SystemRoot\\System32\\drivers\\acpi.sys"),
+        "System32\\drivers\\acpi.sys"
+    );
+    assert_eq!(
+        normalize_windows_relative("%SystemRoot%\\System32\\DriverStore\\foo.sys"),
+        "System32\\DriverStore\\foo.sys"
+    );
+    assert_eq!(
+        normalize_windows_relative("\\Windows\\System32\\drivers\\disk.sys"),
+        "System32\\drivers\\disk.sys"
+    );
+    assert_eq!(
+        normalize_windows_relative("System32\\drivers\\pci.sys"),
+        "System32\\drivers\\pci.sys"
+    );
+}
+
+#[test]
+fn boot_start_drivers_enumerated_from_regf() {
+    let mut w = Writer::new();
+    let utf16 = |s: &str| -> Vec<u8> {
+        s.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    let root = w.key(u32::MAX, "ROOT", true);
+    let select = w.key(root, "Select", true);
+    let cur = w.value("Current", true, 4, &1u32.to_le_bytes());
+    w.values(select, &[cur]);
+
+    let cs1 = w.key(root, "ControlSet001", true);
+    let svcs = w.key(cs1, "Services", true);
+
+    let acpi = w.key(svcs, "ACPI", true);
+    let a_vals = [
+        w.value("Start", true, 4, &0u32.to_le_bytes()),
+        w.value("Type", true, 4, &1u32.to_le_bytes()),
+        w.value(
+            "ImagePath",
+            true,
+            2,
+            &utf16("\\SystemRoot\\System32\\drivers\\ACPI.sys"),
+        ),
+    ];
+    w.values(acpi, &a_vals);
+
+    let fs_rec = w.key(svcs, "Fs_Rec", true);
+    let f_vals = [
+        w.value("Start", true, 4, &0u32.to_le_bytes()),
+        w.value("Type", true, 4, &8u32.to_le_bytes()),
+    ];
+    w.values(fs_rec, &f_vals);
+
+    let afd = w.key(svcs, "AFD", true);
+    let afd_vals = [
+        w.value("Start", true, 4, &1u32.to_le_bytes()),
+        w.value("Type", true, 4, &1u32.to_le_bytes()),
+    ];
+    w.values(afd, &afd_vals);
+
+    w.subkeys(svcs, b"lh", &[acpi, fs_rec, afd]);
+    w.subkeys(cs1, b"lh", &[svcs]);
+    w.subkeys(root, b"lh", &[select, cs1]);
+
+    let file = w.finish(root);
+    let regf = Regf::parse(&file).unwrap();
+    let mut found = Vec::new();
+    regf.for_each_boot_start_driver(|svc, path| {
+        found.push((svc.to_string(), path.to_string()));
+    })
+    .unwrap();
+    assert_eq!(
+        found,
+        vec![
+            (
+                "ACPI".to_string(),
+                "System32\\drivers\\ACPI.sys".to_string()
+            ),
+            (
+                "Fs_Rec".to_string(),
+                "System32\\drivers\\Fs_Rec.sys".to_string()
+            ),
+        ]
+    );
+}

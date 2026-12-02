@@ -87,3 +87,10 @@ pub extern "C" fn KeInvalidateAllCaches() -> u8 {
     crate::arch::invalidate_all_caches();
     1
 }
+
+/// `KeSweepLocalCaches`: flush/invalidate the current processor's caches
+/// (`ehstortcgdrv.sys`, `fvevol.sys`).
+#[allow(non_snake_case)]
+pub extern "C" fn KeSweepLocalCaches() {
+    crate::arch::invalidate_all_caches();
+}

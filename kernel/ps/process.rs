@@ -114,6 +114,29 @@ pub unsafe extern "C" fn PsGetProcessSecurityPort(_process: *mut c_void) -> *mut
     core::ptr::null_mut()
 }
 
+/// `PsIsCurrentThreadPrefetching`: whether the current thread is performing
+/// Superfetch/prefetch I/O (`fileinfo.sys`). Prefetcher is disabled -> `0`.
+#[allow(non_snake_case)]
+pub extern "C" fn PsIsCurrentThreadPrefetching() -> u8 {
+    0
+}
+
+/// `PsSetCurrentThreadPrefetching`: toggle per-thread prefetching flag
+/// (`fileinfo.sys`), returning the previous value (`0`). Flag is ignored while
+/// prefetcher is absent.
+#[allow(non_snake_case)]
+pub extern "C" fn PsSetCurrentThreadPrefetching(_prefetching: u8) -> u8 {
+    0
+}
+
+/// `PfFileInfoNotify`: notify the prefetcher of `fileinfo.sys` minifilter
+/// registration (`fileinfo.sys`). No-op while prefetcher is absent; parameters
+/// are ignored.
+#[allow(non_snake_case)]
+pub extern "C" fn PfFileInfoNotify(_kind: u32, _info: *mut c_void, _info_len: u32) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
 /// Access the per-process Win32 callout initialization state (`0`/`1`/`2`).
 ///
 /// # Safety
@@ -177,11 +200,16 @@ pub fn new_id() -> u64 {
     NEXT_ID.fetch_add(4, Ordering::Relaxed)
 }
 
-pub fn init(time: u64) -> Result<(), &'static str> {
+pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     let process = object::create(&object::PROCESS_TYPE, size_of::<Process>())
         .ok_or("no memory for the System process")?;
-    let token = crate::se::token::create(nk_se::token::Token::system())
-        .ok_or("no memory for the System process's token")?;
+    let sys_token = if winpe {
+        nk_se::token::Token::system_winpe()
+    } else {
+        nk_se::token::Token::system()
+    };
+    let token =
+        crate::se::token::create(sys_token).ok_or("no memory for the System process's token")?;
     crate::se::token::init()?;
     // SAFETY: a fresh, zeroed object of a process's size, which the pool
     // aligns to 16 bytes; nothing else has it yet.
@@ -190,7 +218,8 @@ pub fn init(time: u64) -> Result<(), &'static str> {
             .add(layout::DIRECTORY_TABLE_BASE)
             .cast::<u64>()
             .write(arch::kernel_address_space());
-        (&raw mut (*process.cast::<Process>()).space).write(None);
+        (&raw mut (*process.cast::<Process>()).space)
+            .write(Some(crate::mm::space::AddressSpace::for_system()));
         (&raw mut (*process.cast::<Process>()).user).write(None);
         (&raw mut (*process.cast::<Process>()).seq)
             .write(NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed));
@@ -413,6 +442,8 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
         super::job::on_process_exit(process);
         let pid = process.add(layout::UNIQUE_PROCESS_ID).cast::<u64>().read();
         crate::tm::on_process_exit(pid as usize);
+        crate::ex::wnf::on_process_exit(pid);
+        crate::etw::trace::on_process_exit(pid);
         super::cid::remove(pid);
         let table_slot = process
             .add(layout::OBJECT_TABLE)
@@ -1972,7 +2003,7 @@ mod embedded_tests {
             // Open one inheritable handle and one non-inheritable handle in P1.
             // SAFETY: `p1`, `ev1`, and `ev2` are live.
             let h_inh = unsafe {
-                handle::open_in(
+                handle::open_in_reason(
                     p1.body(),
                     ev1.body(),
                     0x3,
@@ -1981,12 +2012,13 @@ mod embedded_tests {
                         protect_from_close: false,
                     },
                     false,
+                    0,
                 )
             }
             .map_err(|_| "F4: could not open inheritable handle in P1")?;
             // SAFETY: `p1` and `ev2` are live.
             let h_priv = unsafe {
-                handle::open_in(p1.body(), ev2.body(), 0x3, Attributes::default(), false)
+                handle::open_in_reason(p1.body(), ev2.body(), 0x3, Attributes::default(), false, 0)
             }
             .map_err(|_| "F4: could not open private handle in P1")?;
             // P1's handle must resolve in P1 and must NOT resolve in a fresh empty P3.

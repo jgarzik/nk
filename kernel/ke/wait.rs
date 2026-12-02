@@ -350,7 +350,7 @@ pub unsafe fn wait_objects_as(
                 let _ = register.claim(STATUS_KERNEL_APC);
             }
             if user_interruptible && thread::is_terminating(me) {
-                let _ = register.claim(nk_ntabi::status::STATUS_ALERTED as u32);
+                let _ = register.claim(nk_ntabi::status::STATUS_USER_APC as u32);
             }
             let mut linked = 0;
             // An alert left for the thread comes before everything
@@ -457,7 +457,7 @@ pub unsafe fn wait_objects_as(
                     super::apc::deliver();
                     arch::set_irql(irql::DISPATCH_LEVEL);
                     if user_interruptible && thread::is_terminating(me) {
-                        break nk_ntabi::status::STATUS_ALERTED as u32;
+                        break nk_ntabi::status::STATUS_USER_APC as u32;
                     }
                 }
                 continue;
@@ -826,11 +826,11 @@ pub unsafe extern "C" fn KeDelayExecutionThread(
             alertable != 0,
         )
     };
-    // The time passing is how a delay succeeds.
-    if status == STATUS_ALERTED {
-        STATUS_ALERTED as i32
-    } else {
+    // The time passing is how a delay succeeds; propagate alert/user-APC/error statuses.
+    if status == STATUS_TIMEOUT {
         STATUS_SUCCESS as i32
+    } else {
+        status as i32
     }
 }
 

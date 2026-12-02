@@ -121,6 +121,56 @@ pub unsafe extern "C" fn RtlIpv4StringToAddressW(
     }
 }
 
+/// [`RtlIpv4StringToAddressA`](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlipv4stringtoaddressa):
+/// parse a NUL-terminated ASCII IPv4 address string into 4 network-order bytes.
+///
+/// # Safety
+/// `s` is NUL-terminated; `terminator` and `addr` are writable (if non-null).
+pub unsafe extern "C" fn RtlIpv4StringToAddressA(
+    s: *const u8,
+    strict: u8,
+    terminator: *mut *const u8,
+    addr: *mut [u8; 4],
+) -> NTSTATUS {
+    if s.is_null() || addr.is_null() {
+        if !terminator.is_null() {
+            // SAFETY: non-null per check above.
+            unsafe { terminator.write_unaligned(null()) };
+        }
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut buf = [0u16; MAX_IP_SCAN];
+    let mut len = 0usize;
+    while len < MAX_IP_SCAN {
+        // SAFETY: per caller contract.
+        let ch = unsafe { s.add(len).read() };
+        if ch == 0 {
+            break;
+        }
+        buf[len] = u16::from(ch);
+        len += 1;
+    }
+    match ip::parse_ipv4(&buf[..len], strict != 0) {
+        Ok((bytes, used)) => {
+            // SAFETY: per caller contract.
+            unsafe {
+                addr.write_unaligned(bytes);
+                if !terminator.is_null() {
+                    terminator.write_unaligned(s.add(used));
+                }
+            }
+            STATUS_SUCCESS
+        }
+        Err(stopped) => {
+            if !terminator.is_null() {
+                // SAFETY: per caller contract.
+                unsafe { terminator.write_unaligned(s.add(stopped)) };
+            }
+            STATUS_INVALID_PARAMETER
+        }
+    }
+}
+
 /// [`RtlIpv6AddressToStringW`](https://learn.microsoft.com/en-us/windows/win32/api/ip2string/nf-ip2string-rtlipv6addresstostringw):
 /// format `addr` into `s` and return a pointer to the NUL terminator.
 ///

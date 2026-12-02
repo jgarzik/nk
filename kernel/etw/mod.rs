@@ -8,6 +8,8 @@
 
 #![allow(non_snake_case)]
 
+pub mod trace;
+
 use crate::ke::bugcheck::KeBugCheckEx;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -304,6 +306,12 @@ pub extern "C" fn EtwWrite(
 /// provider enabled: false, which is also Windows' answer for no
 /// handle.
 pub extern "C" fn EtwEventEnabled(_handle: REGHANDLE, _descriptor: *const EVENT_DESCRIPTOR) -> u8 {
+    0
+}
+
+/// [`EtwProviderEnabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-etwproviderenabled):
+/// whether any session has enabled this provider at `level`/`keyword`.
+pub extern "C" fn EtwProviderEnabled(_handle: REGHANDLE, _level: u8, _keyword: u64) -> u8 {
     0
 }
 

@@ -29,8 +29,9 @@ use nk_ntabi::ke::{
     SHARED_NATIVE_PROCESSOR_ARCHITECTURE, SHARED_NT_BUILD_NUMBER, SHARED_NT_MAJOR_VERSION,
     SHARED_NT_MINOR_VERSION, SHARED_NT_PRODUCT_TYPE, SHARED_NT_SYSTEM_ROOT,
     SHARED_NUMBER_OF_PHYSICAL_PAGES, SHARED_PRODUCT_TYPE_IS_VALID, SHARED_QPC_DATA,
-    SHARED_QPC_FREQUENCY, SHARED_SYSTEM_CALL, SHARED_SYSTEM_TIME, SHARED_TEST_RET_INSTRUCTION,
-    SHARED_TICK_COUNT, SHARED_TICK_MULTIPLIER, SHARED_UNPARKED_PROCESSOR_COUNT,
+    SHARED_QPC_FREQUENCY, SHARED_SUITE_MASK, SHARED_SYSTEM_CALL, SHARED_SYSTEM_TIME,
+    SHARED_TEST_RET_INSTRUCTION, SHARED_TICK_COUNT, SHARED_TICK_MULTIPLIER, SHARED_TIME_ZONE_BIAS,
+    SHARED_UNPARKED_PROCESSOR_COUNT,
 };
 use nk_ntabi::seh::x64::{XSTATE_CONTEXT, XSTATE_SAVE};
 use nk_ntabi::status::{
@@ -46,6 +47,11 @@ static SHARED_DATA_FRAME: AtomicU64 = AtomicU64::new(0);
 #[allow(dead_code)]
 pub fn shared_data_frame() -> u64 {
     SHARED_DATA_FRAME.load(Ordering::Acquire)
+}
+
+/// Publish `KUSER_SHARED_DATA.TimeZoneBias` (100 ns units).
+pub fn set_time_zone_bias(bias_100ns: i64) {
+    publish(SHARED_TIME_ZONE_BIAS, bias_100ns as u64);
 }
 
 /// Update `KUSER_SHARED_DATA.ActiveConsoleId` (offset `0x2D8`, verified against
@@ -195,8 +201,9 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
         page.add(SHARED_IMAGE_NUMBER_HIGH)
             .cast::<u16>()
             .write_volatile(image_machine);
+        let drive = if info.is_winpe() { b'X' } else { b'C' };
         let root_utf16: [u16; 11] = [
-            u16::from(b'C'),
+            u16::from(drive),
             u16::from(b':'),
             u16::from(b'\\'),
             u16::from(b'W'),
@@ -233,6 +240,12 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
         page.add(SHARED_NT_MINOR_VERSION)
             .cast::<u32>()
             .write_volatile(0);
+        // `VER_SUITE_TERMINAL (0x10) | VER_SUITE_SINGLEUSERTS (0x100)`:
+        // standard Windows 10 Workstation / WinPE suite mask read by
+        // `ntdll!RtlGetSuiteMask` and `winsta.dll`.
+        page.add(SHARED_SUITE_MASK)
+            .cast::<u32>()
+            .write_volatile(0x0110);
         // NXSupportPolicy = AlwaysOn (2 in bits 0..2).
         page.add(SHARED_MITIGATION_POLICIES).write_volatile(2);
         // Non-zero `CyclesPerYield` (Windows `KiComputeCyclesPerYield`); ntdll
@@ -481,6 +494,45 @@ pub unsafe extern "C" fn NtQuerySystemTime(current_time: *mut i64) -> nk_ntabi::
         Ok(()) => nk_ntabi::status::STATUS_SUCCESS,
         Err(st) => st,
     }
+}
+
+/// [`NtSetSystemTime`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwsetsystemtime):
+/// set the current UTC system wall clock (100 ns since 1601-01-01) and
+/// optionally return the prior wall-clock time in `previous_time`.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn NtSetSystemTime(
+    new_time: *const i64,
+    previous_time: *mut i64,
+) -> nk_ntabi::status::NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if new_time.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: `capture::read` probes user pointers when `mode == User`.
+    let requested = match unsafe { crate::svc::capture::read(new_time, mode) } {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    if requested < 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let old = system_time() as i64;
+    if !previous_time.is_null() {
+        // SAFETY: `capture::write` probes user pointers when `mode == User`.
+        if let Err(st) = unsafe { crate::svc::capture::write(previous_time, old, mode) } {
+            return st;
+        }
+    }
+    let elapsed = interrupt_time();
+    BOOT_TIME.store(
+        (requested as u64).saturating_sub(elapsed),
+        Ordering::Release,
+    );
+    publish(SHARED_SYSTEM_TIME, requested as u64);
+    STATUS_SUCCESS
 }
 
 /// [`KeQueryUnbiasedInterruptTimePrecise`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryunbiasedinterrupttimeprecise):

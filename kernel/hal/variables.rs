@@ -59,16 +59,17 @@ fn service(offset: u64) -> Option<usize> {
     if table == 0 {
         return None;
     }
-    // SAFETY: firmware's runtime services table, identity mapped and
-    // valid for the life of the system; its header says how far it
-    // goes.
+    // SAFETY: firmware's runtime services table, reachable via the HHDM direct
+    // map regardless of the calling thread's active user CR3; its header says
+    // how far it goes.
     unsafe {
-        let size = u64::from(((table + HEADER_SIZE) as *const u32).read());
-        let revision = ((table + REVISION) as *const u32).read();
+        let base = crate::mm::phys_to_virt(table);
+        let size = u64::from(base.add(HEADER_SIZE as usize).cast::<u32>().read());
+        let revision = base.add(REVISION as usize).cast::<u32>().read();
         if offset + 8 > size || (offset == QUERY_VARIABLE_INFO && revision < REVISION_2_0) {
             return None;
         }
-        let address = ((table + offset) as *const usize).read();
+        let address = base.add(offset as usize).cast::<usize>().read();
         (address != 0).then_some(address)
     }
 }
@@ -255,6 +256,114 @@ pub unsafe extern "C" fn NtGetEnvironmentVariableEx(
         }
         rules::nt_status(status)
     }
+}
+
+/// `NtQuerySystemEnvironmentValueEx`: query a UEFI runtime firmware variable
+/// (`wininit.exe`, `lsass.exe`, `svchost.exe`). Requires
+/// `SeSystemEnvironmentPrivilege` for user-mode callers.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtQuerySystemEnvironmentValueEx(
+    variable_name: *const nk_ntabi::io::UNICODE_STRING,
+    vendor_guid: *const Guid,
+    value: *mut c_void,
+    value_length: *mut u32,
+    attributes: *mut u32,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    if capture::is_user(mode)
+        && crate::se::access::SeSinglePrivilegeCheck(
+            nk_ntabi::se::LUID {
+                LowPart: nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            mode,
+        ) == 0
+    {
+        return STATUS_PRIVILEGE_NOT_HELD;
+    }
+    if variable_name.is_null() || vendor_guid.is_null() || value_length.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if !has_firmware() {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    // SAFETY: per the contract.
+    let name_units = match unsafe { capture::capture_unicode_string(variable_name, mode) } {
+        Ok(u) if !u.is_empty() && u.len() < NAME_UNITS => u,
+        Ok(_) => return STATUS_INVALID_PARAMETER,
+        Err(st) => return st,
+    };
+    let mut name = [0u16; NAME_UNITS];
+    name[..name_units.len()].copy_from_slice(&name_units);
+    // SAFETY: per the contract.
+    let guid = match unsafe { capture::read(vendor_guid, mode) } {
+        Ok(g) => g,
+        Err(st) => return st,
+    };
+    // SAFETY: per the contract.
+    let req_len = match unsafe { capture::read(value_length, mode) } {
+        Ok(l) => l as usize,
+        Err(st) => return st,
+    };
+    if req_len > 65536 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut kbuf = alloc::vec![0u8; req_len];
+    let dst = if value.is_null() || req_len == 0 {
+        core::ptr::null_mut()
+    } else {
+        kbuf.as_mut_ptr().cast()
+    };
+    // SAFETY: `kbuf` is writable for `req_len` bytes in kernel memory.
+    let (efi_status, size, found_attrs) = unsafe { get(&name, &guid, dst, req_len) };
+    if efi_status == u64::MAX {
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    let nt = rules::nt_status(efi_status);
+    // SAFETY: per the contract.
+    if let Err(st) = unsafe { capture::write(value_length, size as u32, mode) } {
+        return st;
+    }
+    if !attributes.is_null()
+        && let Some(a) = found_attrs
+    {
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe { capture::write(attributes, a, mode) } {
+            return st;
+        }
+    }
+    if efi_status == 0 && size != 0 && !value.is_null() {
+        let to_copy = size.min(req_len);
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe { capture::copy_to_caller(value.cast(), &kbuf[..to_copy], mode) } {
+            return st;
+        }
+    }
+    nt
+}
+
+/// `NtSetSystemEnvironmentValue`: legacy ARC firmware environment write
+/// (`services.exe`). Requires `SeSystemEnvironmentPrivilege`; returns
+/// `STATUS_NOT_SUPPORTED` on UEFI platforms.
+pub extern "C" fn NtSetSystemEnvironmentValue(
+    _variable_name: *const nk_ntabi::io::UNICODE_STRING,
+    _variable_value: *const nk_ntabi::io::UNICODE_STRING,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    if capture::is_user(mode)
+        && crate::se::access::SeSinglePrivilegeCheck(
+            nk_ntabi::se::LUID {
+                LowPart: nk_se::token::SE_SYSTEM_ENVIRONMENT_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            mode,
+        ) == 0
+    {
+        return STATUS_PRIVILEGE_NOT_HELD;
+    }
+    STATUS_NOT_SUPPORTED
 }
 
 /// `NtQueryEnvironmentVariableInfoEx`: how much room the firmware has

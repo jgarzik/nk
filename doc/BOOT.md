@@ -37,6 +37,15 @@ Built by `tools/mkesp.py`:
 
 `nkload` also scans UEFI `SimpleFileSystem` volumes for `\Windows\System32\ntdll.dll` and records the matching GPT partition GUID (or MBR signature + LBA) in `BootInfo::system_partition` so the kernel can bind `\Device\BootDevice` and `\SystemRoot` once storage mounts.
 
+### Flat-Boot Auto-Detection (Windows / WinPE Volumes)
+
+When `\NK\drivers` and `\NK\SYSTEM` are absent on the boot volume and `\Windows\System32\config\SYSTEM` exists, `nkload` enters flat-boot mode (`BOOT_FLAG_FLAT`, `BootInfo` v10 with `MAX_MODULES = 256`):
+1. Reads `\Windows\System32\config\SYSTEM` as `HIVE_MODULE` (no overlay).
+2. Enumerates `Start=0` boot-start drivers from the active control set (`Select\Current`) in place via `nk_cm::regf::Regf`, adds `System32\drivers\fastfat.sys` (the boot volume's FS driver, which is `Start=3` in WinPE hives), and loads their transitive PE import closure (`nk_pe::Pe::for_each_import_dll`) from `\Windows\...`.
+3. Sets `BOOT_FLAG_WINPE` when `\NK\cmdline.txt` carries `winpe=1` or `MININT`.
+
+Legacy `\NK\drivers` + `\NK\SYSTEM` + `\NK\OVERLAY` staging remains unchanged for targeted test images.
+
 ## Boot Entropy (`BootInfo::entropy`)
 
 `cng.sys` requires a valid `BOOT_ENTROPY_LDR_RESULT` from `ZwQuerySystemInformation(SystemBootEntropyInformation)` (class `0x75`) and bugchecks `0x5F` if it is missing or malformed. `nkload` populates the exact 10-slot winload 10.0.19041 layout (`lib/bootinfo/entropy.rs`, `lib/ntabi/sysinfo.rs`):

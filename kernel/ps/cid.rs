@@ -344,6 +344,40 @@ pub fn try_reference_thread_by_body(body: usize) -> Option<ObRef> {
     Some(unsafe { ObRef::adopt(ptr) })
 }
 
+/// Snapshot referenced handles to all live processes and threads currently
+/// registered in `PspCidTable`.
+pub fn snapshot_all() -> (alloc::vec::Vec<ObRef>, alloc::vec::Vec<ObRef>) {
+    let mut procs = alloc::vec::Vec::new();
+    let mut threads = alloc::vec::Vec::new();
+    let table = CID_TABLE.lock();
+    let mut collect = |body: usize, is_process: bool| {
+        if body == 0 {
+            return;
+        }
+        let ptr = core::ptr::with_exposed_provenance_mut::<u8>(body);
+        // SAFETY: `ptr` remains allocated while `CID_TABLE` is held because
+        // process/thread `DeleteProcedure` acquires `CID_TABLE` before pool free.
+        if unsafe { object::try_reference(ptr) } {
+            // SAFETY: `try_reference` just incremented `PointerCount`.
+            let r = unsafe { ObRef::adopt(ptr) };
+            if is_process {
+                procs.push(r);
+            } else {
+                threads.push(r);
+            }
+        }
+    };
+    for s in &table.slots {
+        if s.id != 0 && s.id != TOMBSTONE {
+            collect(s.body, s.is_process);
+        }
+    }
+    for &(body, is_process) in table.overflow.values() {
+        collect(body, is_process);
+    }
+    (procs, threads)
+}
+
 /// [`PsLookupProcessByProcessId`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-pslookupprocessbyprocessid):
 /// return a referenced `PEPROCESS` for `process_id`, or `STATUS_INVALID_CID`.
 ///

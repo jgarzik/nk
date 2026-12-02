@@ -226,6 +226,54 @@ def _os_boot_problems(log, timed_out):
     return problems
 
 
+def judge_winpe_flat(
+    text,
+    *,
+    net_text="",
+    witness_text="",
+    nonce="",
+    frame_rgb=None,
+    timed_out=0,
+):
+    """Judge a Phase 11 flat-boot Microsoft WinPE run (`expect = "winpe-flat"`)."""
+    log = Log(text)
+    problems = [f"malformed test line: {l}" for l in log.malformed]
+    problems += log.verify
+    problems += [l for _, l in log.fatal]
+    if timed_out:
+        problems.append(f"timeout after {timed_out}s waiting for WinPE boot/NIC start")
+    if log.plans or log.tests or log.completes:
+        problems.append("self-test lines emitted during a self-test-free WinPE OS boot")
+    if not any(l.startswith("NK-OS-BOOT started ") for l in log.lines):
+        problems.append("missing NK-OS-BOOT started line")
+    if "started (E1G60)" not in text:
+        problems.append("E1G6032E.sys did not reach 'started (E1G60)' via wpeinit/DrvInst/NetSetupSvc")
+    for needle, desc in (
+        ("10.0.2.15", "DHCP IPv4 address 10.0.2.15"),
+        ("Reply from 10.0.2.2:", "live ICMP echo reply from 10.0.2.2"),
+        ("Lost = 0", "0% ICMP packet loss"),
+    ):
+        if needle not in net_text:
+            problems.append(f"WinPE network output missing {desc} ({needle!r})")
+    if not re.search(
+        r"Default Gateway[^\n]*:(?:[ \t]*[^\n]*\n[ \t]+)*[ \t]*10\.0\.2\.2\b",
+        net_text,
+    ):
+        problems.append("WinPE network output missing DHCP default gateway 10.0.2.2")
+    expected_witness = f"NK-WINPE-OK-{nonce}" if nonce else "NK-WINPE-OK"
+    if expected_witness not in witness_text:
+        problems.append(f"FAT32 witness X:\\nk-witness.txt missing {expected_witness!r}")
+    if frame_rgb is None:
+        if not timed_out and not log.fatal:
+            problems.append("missing WinPE UEFI GOP framebuffer screendump")
+    else:
+        import screendump
+
+        if screendump.non_black_pixels(frame_rgb) < 16:
+            problems.append("WinPE UEFI GOP framebuffer is blank or near-black")
+    return problems
+
+
 def judge(text, expect="ok", *, golden=None, degraded=False, allow_skip=False,
           match=None, then=None, must_fail=(), timed_out=0, marks=None):
     """Return the list of problems; an empty list means the boot passed.

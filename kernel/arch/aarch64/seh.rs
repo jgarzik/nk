@@ -159,6 +159,8 @@ nk_with_caller_context:
     nk_caller_context nk_entry_CcCopyReadEx, nk_cc_copy_read_ex
     nk_caller_context nk_entry_CcCopyWrite, nk_cc_copy_write_ex
     nk_caller_context nk_entry_CcCopyWriteEx, nk_cc_copy_write_ex
+    nk_caller_context nk_entry_CcFastCopyRead, nk_cc_fast_copy_read
+    nk_caller_context nk_entry_CcFastCopyWrite, nk_cc_fast_copy_write
     nk_caller_context nk_entry_CcSetFileSizes, nk_cc_set_file_sizes
     nk_caller_context nk_entry_CcZeroData, nk_cc_zero_data
     nk_caller_context nk_entry_CcMdlRead, nk_cc_mdl_read
@@ -383,6 +385,20 @@ unsafe extern "C" {
         buffer: *const c_void,
         thread: *mut c_void,
     ) -> u8;
+    pub fn nk_entry_CcFastCopyRead(
+        file: *mut c_void,
+        offset: u32,
+        length: u32,
+        page_count: u32,
+        buffer: *mut c_void,
+        iosb: *mut c_void,
+    );
+    pub fn nk_entry_CcFastCopyWrite(
+        file: *mut c_void,
+        offset: u32,
+        length: u32,
+        buffer: *const c_void,
+    );
     pub fn nk_entry_CcSetFileSizes(file: *mut c_void, sizes: *const c_void);
     pub fn nk_entry_CcZeroData(
         file: *mut c_void,

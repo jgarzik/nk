@@ -15,6 +15,7 @@ use core::mem::size_of;
 use core::ptr::{addr_of_mut, null_mut};
 use nk_ntabi::rtl::*;
 use nk_rtl::avl::{self, Links, Search};
+use nk_rtl::rb::{self, RbTree};
 
 /// Bytes of a node before the driver's element.
 const HEADER: usize = size_of::<RTL_BALANCED_LINKS>();
@@ -379,6 +380,35 @@ pub unsafe extern "system" fn RtlDeleteElementGenericTableAvl(
     }
 }
 
+/// [`RtlDeleteElementGenericTableAvlEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtldeleteelementgenerictableavlex):
+/// delete the node identified by `node_or_parent` (returned by
+/// [`RtlLookupElementGenericTableFullAvl`]) directly without searching again.
+///
+/// # Safety
+/// `table` was initialised and `node_or_parent` is a live node in `table`.
+pub unsafe extern "system" fn RtlDeleteElementGenericTableAvlEx(
+    table: *mut RTL_AVL_TABLE,
+    node_or_parent: *mut c_void,
+) {
+    if table.is_null() || node_or_parent.is_null() {
+        return;
+    }
+    let mut tree = Table(table);
+    let head = tree.head();
+    let node = node_or_parent.expose_provenance();
+    // SAFETY: per the contract.
+    unsafe {
+        avl::remove(&mut tree, head, node);
+        (*table).NumberGenericTableElements = (*table).NumberGenericTableElements.saturating_sub(1);
+        (*table).DeleteCount = (*table).DeleteCount.wrapping_add(1);
+        (*table).RestartKey = null_mut();
+        (*table).WhichOrderedElement = 0;
+        (*table).OrderedPointer = null_mut();
+        let free = (*table).FreeRoutine.expect("an AVL table's free routine");
+        free(table, node_or_parent);
+    }
+}
+
 const TABLE_EMPTY_TREE: u32 = 0;
 const TABLE_FOUND_NODE: u32 = 1;
 const TABLE_INSERT_AS_LEFT: u32 = 2;
@@ -696,4 +726,165 @@ pub unsafe extern "C" fn RtlAvlRemoveNode(tree: *mut RTL_AVL_TREE, node: *mut RT
     }
     let mut t = BalancedTree(tree);
     avl::remove(&mut t, BALANCED_HEAD, node.expose_provenance());
+}
+
+/// Adapter for Windows' intrusive `RTL_RB_TREE` (`RtlRbInsertNodeEx` /
+/// `RtlRbRemoveNode`), supporting both unencoded and XOR-encoded (`Min & 1`)
+/// link pointers.
+struct RawRbTree {
+    tree: *mut RTL_RB_TREE,
+    encoded: bool,
+}
+
+impl RawRbTree {
+    /// # Safety
+    /// `tree` points to an initialized `RTL_RB_TREE`.
+    unsafe fn new(tree: *mut RTL_RB_TREE) -> Self {
+        // SAFETY: per the contract.
+        let encoded = unsafe { (*tree).Min.addr() & 1 != 0 };
+        Self { tree, encoded }
+    }
+
+    fn decode(&self, container: usize, raw: usize) -> usize {
+        if raw == 0 {
+            0
+        } else if self.encoded {
+            raw ^ container
+        } else {
+            raw
+        }
+    }
+
+    fn encode(&self, container: usize, ptr: usize) -> usize {
+        if ptr == 0 {
+            0
+        } else if self.encoded {
+            ptr ^ container
+        } else {
+            ptr
+        }
+    }
+
+    fn node(at: usize) -> *mut RTL_BALANCED_NODE {
+        core::ptr::with_exposed_provenance_mut(at)
+    }
+}
+
+impl RbTree for RawRbTree {
+    fn root(&self) -> usize {
+        // SAFETY: `self.tree` is a live `RTL_RB_TREE`.
+        let raw = unsafe { (*self.tree).Root.addr() };
+        self.decode(self.tree.addr(), raw)
+    }
+
+    fn set_root(&mut self, node: usize) {
+        let enc = self.encode(self.tree.addr(), node);
+        // SAFETY: `self.tree` is a live `RTL_RB_TREE`.
+        unsafe { (*self.tree).Root = Self::node(enc) };
+    }
+
+    fn min(&self) -> usize {
+        // SAFETY: `self.tree` is a live `RTL_RB_TREE`.
+        let raw = unsafe { (*self.tree).Min.addr() & !1 };
+        self.decode(self.tree.addr(), raw)
+    }
+
+    fn set_min(&mut self, node: usize) {
+        let flag = usize::from(self.encoded);
+        let enc = self.encode(self.tree.addr(), node) | flag;
+        // SAFETY: `self.tree` is a live `RTL_RB_TREE`.
+        unsafe { (*self.tree).Min = Self::node(enc) };
+    }
+
+    fn left(&self, node: usize) -> usize {
+        // SAFETY: `node` is a live `RTL_BALANCED_NODE`.
+        let raw = unsafe { (*Self::node(node)).Left.addr() };
+        self.decode(node, raw)
+    }
+
+    fn set_left(&mut self, node: usize, child: usize) {
+        let enc = self.encode(node, child);
+        // SAFETY: `node` is a live `RTL_BALANCED_NODE`.
+        unsafe { (*Self::node(node)).Left = Self::node(enc) };
+    }
+
+    fn right(&self, node: usize) -> usize {
+        // SAFETY: `node` is a live `RTL_BALANCED_NODE`.
+        let raw = unsafe { (*Self::node(node)).Right.addr() };
+        self.decode(node, raw)
+    }
+
+    fn set_right(&mut self, node: usize, child: usize) {
+        let enc = self.encode(node, child);
+        // SAFETY: `node` is a live `RTL_BALANCED_NODE`.
+        unsafe { (*Self::node(node)).Right = Self::node(enc) };
+    }
+
+    fn parent(&self, node: usize) -> usize {
+        // SAFETY: `node` is a live `RTL_BALANCED_NODE`.
+        let raw = unsafe { (*Self::node(node)).ParentValue & !3 };
+        self.decode(node, raw)
+    }
+
+    fn set_parent(&mut self, node: usize, parent: usize) {
+        let enc = self.encode(node, parent) & !3;
+        // SAFETY: `node` is a live `RTL_BALANCED_NODE`.
+        unsafe {
+            let color = (*Self::node(node)).ParentValue & 1;
+            (*Self::node(node)).ParentValue = enc | color;
+        }
+    }
+
+    fn is_red(&self, node: usize) -> bool {
+        // SAFETY: `node` is a live `RTL_BALANCED_NODE`.
+        unsafe { (*Self::node(node)).ParentValue & 1 != 0 }
+    }
+
+    fn set_red(&mut self, node: usize, red: bool) {
+        // SAFETY: `node` is a live `RTL_BALANCED_NODE`.
+        unsafe {
+            let p = (*Self::node(node)).ParentValue & !1;
+            (*Self::node(node)).ParentValue = p | usize::from(red);
+        }
+    }
+}
+
+/// [`RtlRbInsertNodeEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/):
+/// insert `node` as the left (`right == 0`) or right (`right != 0`) child of
+/// `parent` (or as root when `parent` is null) in `tree`, updating `Min` and
+/// rebalancing the Red-Black tree.
+///
+/// # Safety
+/// `tree` and `node` are valid writable pointers; `parent` is null or a node in `tree`.
+pub unsafe extern "C" fn RtlRbInsertNodeEx(
+    tree: *mut RTL_RB_TREE,
+    parent: *mut RTL_BALANCED_NODE,
+    right: u8,
+    node: *mut RTL_BALANCED_NODE,
+) {
+    if tree.is_null() || node.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    let mut t = unsafe { RawRbTree::new(tree) };
+    let parent_addr = if parent.is_null() {
+        0
+    } else {
+        parent.expose_provenance()
+    };
+    rb::insert(&mut t, parent_addr, right != 0, node.expose_provenance());
+}
+
+/// [`RtlRbRemoveNode`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/):
+/// remove `node` from `tree`, updating `Min` and rebalancing the Red-Black tree.
+///
+/// # Safety
+/// `tree` is a live `RTL_RB_TREE` containing `node`.
+pub unsafe extern "C" fn RtlRbRemoveNode(tree: *mut RTL_RB_TREE, node: *mut RTL_BALANCED_NODE) {
+    if tree.is_null() || node.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    let mut t = unsafe { RawRbTree::new(tree) };
+    rb::remove(&mut t, node.expose_provenance());
 }

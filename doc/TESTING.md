@@ -11,7 +11,7 @@ The authoritative lists of runnable scenarios and pinned binaries live in **`too
 - **Unmodified Microsoft binaries are the primary ABI proof:** a routine called by `ntfs.sys`, `fastfat.sys`, `tcpip.sys`, `win32k*.sys`, or `cmd.exe` in a passing boot scenario does not get a redundant synthetic NK self-test.
 - **Pure logic in `lib/` gets host unit tests:** anything independent of hardware (state machines, PE/PDB/REGF/GPT/FAT/compression parsers, lock/wait interleavings, layout probes) runs fast under `cargo test`.
 - **Every bug fix starts with a failing test** that reproduces the bug before the fix lands.
-- **No silent regressions:** golden verdict lists fail a boot if any test disappears or turns into a `SKIP`, non-golden `expect = "ok"` scenarios fail on any `SKIP` unless explicitly annotated `allow_skip = "winvm"` (without `NK_REQUIRE_WINVM=1`), torn protocol markers (`NK-TEST`, `NK-VERIFY`, `NK-CLOCK-MARK`, `NK-OS-BOOT`) always fail the run, and every test group enforces zero pool, frame, and object-namespace leaks.
+- **No silent regressions:** golden verdict lists fail a boot if any test disappears or turns into a `SKIP`, non-golden `expect = "ok"` scenarios fail on any `SKIP` unless explicitly annotated `allow_skip = "winvm"` (without `NK_REQUIRE_WINVM=1`), `expect = "winpe-flat"` scenarios may skip only when annotated `allow_skip = "winpe"` (without `NK_REQUIRE_WINPE=1`), torn protocol markers (`NK-TEST`, `NK-VERIFY`, `NK-CLOCK-MARK`, `NK-OS-BOOT`) always fail the run, and every test group enforces zero pool, frame, and object-namespace leaks.
 - **Hardening is decoupled from bring-up:** soak runs, mutants, failure-path injection, and arm64 mirror runs execute on tagged snapshots and milestones rather than blocking feature bring-up.
 
 ---
@@ -42,6 +42,7 @@ flowchart LR
 **Strict fixture flags:**
 - `NK_REQUIRE_FIXTURES=1` — fail closed instead of skipping if any required symbol-server fixture, WDK ABI probe table (`lib/ntabi/probe.rs`), PDB (`lib/ntabi/pdb.rs`), or syscall-table DLL (`tools/svctable.py`) is missing. `make test-arm` sets `NK_FIXTURES_ARCH=aarch64` so arm64-only CI runs require arm64 fixtures while skipping x64-only PDB/DLL checks; `tools/mkesp.py` scopes missing-fixture detection (`degraded`) strictly to the target architecture's boot files.
 - `NK_REQUIRE_WINVM=1` — fail instead of skipping if locally extracted Windows data files (`~/.cache/nk/extracted/`, produced by `python3 tools/extract_winvm_data.py`) are absent (required for full Win32/GUI/console milestone proof).
+- `NK_REQUIRE_WINPE=1` — fail instead of skipping if no licensed WinPE/WinRE WIM (`NK_WINPE_WIM` or `~/.cache/nk/winpe/Winre.wim`) is available for `x86_64-winpe-flat` (flat-boot WinPE end-to-end DHCP/ICMP/FAT32 proof).
 
 ---
 

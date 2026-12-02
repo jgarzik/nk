@@ -513,13 +513,25 @@ fn device() -> Result<(), &'static str> {
                 RtlLengthSecurityDescriptor(second) as usize,
             );
             let parts = nk_se::parse_relative(copy).ok_or("the device's descriptor is damaged")?;
-            if parts.dacl != Some(&acl[..])
+            let dev_map = *crate::ob::object::DEVICE_TYPE.generic_mapping();
+            let expected_dacl = nk_se::acl::applied(
+                &acl,
+                &nk_se::access::GenericMapping {
+                    read: dev_map.GenericRead,
+                    write: dev_map.GenericWrite,
+                    execute: dev_map.GenericExecute,
+                    all: dev_map.GenericAll,
+                },
+            )
+            .ok_or("device ACL mapping failed")?;
+            if parts.dacl != Some(expected_dacl.as_slice())
                 || parts.owner.map(<[u8]>::len) != Some(16)
                 || parts.group.map(<[u8]>::len) != Some(12)
                 || copy.len() != 112
             {
                 return Err("the device's descriptor lost a part");
             }
+            drop(expected_dacl);
             if blocks() != held {
                 return Err("replacing a descriptor did not free the old one");
             }

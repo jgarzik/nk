@@ -27,4 +27,5 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, crate::alpc::AlpcGetMessageAttribute),
     export!(Implemented, crate::alpc::LpcRequestPort),
     export!(Implemented, crate::alpc::LpcSendWaitReceivePort),
+    export!(Implemented, zw::ZwAlpcOpenSenderProcess),
 ];

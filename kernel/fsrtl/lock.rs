@@ -120,6 +120,8 @@ struct ArmedLockIrp {
 struct LockRecord {
     id: u64,
     locks: Vec<RangeLock>,
+    enum_index: usize,
+    enum_info: FileLockInfo,
 }
 
 impl LockRecord {
@@ -127,6 +129,17 @@ impl LockRecord {
         Self {
             id: NEXT_LOCK_ID.fetch_add(1, Ordering::Relaxed),
             locks: Vec::new(),
+            enum_index: 0,
+            enum_info: FileLockInfo {
+                starting_byte: 0,
+                length: 0,
+                exclusive_lock: 0,
+                _pad: [0; 3],
+                key: 0,
+                file_object: core::ptr::null_mut(),
+                process_id: core::ptr::null_mut(),
+                ending_byte: 0,
+            },
         }
     }
 
@@ -1104,4 +1117,33 @@ pub unsafe extern "C" fn FsRtlFastUnlockAllByKey(
     // SAFETY: outside `FILE_LOCK_SPIN`.
     unsafe { finish_unlock_and_wake(lock, context, unlocked, promoted) };
     STATUS_SUCCESS
+}
+
+/// [`FsRtlGetNextFileLock`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlgetnextfilelock):
+/// enumerate active byte-range locks on `lock` (`rdbss.sys`). When `restart != 0`,
+/// resets enumeration to the first granted lock; returns null when exhausted.
+///
+/// # Safety
+/// `lock` is null or an initialized `FILE_LOCK`.
+pub unsafe extern "C" fn FsRtlGetNextFileLock(lock: *const FILE_LOCK, restart: u8) -> *mut c_void {
+    if lock.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: per caller contract.
+    let rec_ptr = unsafe { record_of(lock.cast_mut()) };
+    if rec_ptr.is_null() {
+        return core::ptr::null_mut();
+    }
+    let _g = FILE_LOCK_SPIN.lock();
+    // SAFETY: `rec_ptr` is live and guarded by `FILE_LOCK_SPIN`.
+    let rec = unsafe { &mut *rec_ptr };
+    if restart != 0 {
+        rec.enum_index = 0;
+    }
+    let Some(&entry) = rec.locks.get(rec.enum_index) else {
+        return core::ptr::null_mut();
+    };
+    rec.enum_index += 1;
+    rec.enum_info = entry.to_info();
+    (&raw mut rec.enum_info).cast()
 }

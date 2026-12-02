@@ -87,7 +87,7 @@ fn sid(authority: u8, subs: &[u32]) -> Vec<u8> {
 }
 
 /// The SID `text` names.
-fn parse_sid(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
+pub fn parse_sid(text: &str) -> Result<Vec<u8>, SddlError<'_>> {
     if let Some(rest) = text.strip_prefix("S-1-") {
         let mut parts = rest.split('-');
         let authority: u64 = parts

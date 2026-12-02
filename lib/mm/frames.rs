@@ -114,32 +114,25 @@ impl<'a> FrameBitmap<'a> {
             }
             return None;
         }
-        // Contiguous multi-frame next-fit: scan `[hint, nframes)` then wrap to `[0, limit)`.
-        let scan = |this: &Self, from: u64, limit: u64| -> Option<u64> {
-            let mut start = from;
-            while start + count <= limit {
-                if start % 64 == 0 && this.bits[(start / 64) as usize] == u64::MAX {
-                    start += 64;
-                    continue;
-                }
-                match (start..start + count).find(|&p| this.used(p)) {
-                    Some(busy) => start = busy + 1,
-                    None => return Some(start),
+        // Contiguous multi-frame allocations scan downward from the top of RAM
+        // so single-frame page-fault churn at the low end never fragments large
+        // contiguous runs (hive loads, pool arenas, large pool allocations).
+        let mut end = self.nframes;
+        while end >= count {
+            let start = end - count;
+            if end % 64 == 0 && self.bits[((end / 64) - 1) as usize] == u64::MAX {
+                end -= 64;
+                continue;
+            }
+            match (start..end).rfind(|&p| self.used(p)) {
+                Some(busy) => end = busy,
+                None => {
+                    self.reserve(start, count);
+                    return Some(start);
                 }
             }
-            None
-        };
-        let found = scan(self, hint, self.nframes).or_else(|| {
-            if hint > 0 {
-                let wrap_limit = hint.saturating_add(count - 1).min(self.nframes);
-                scan(self, 0, wrap_limit)
-            } else {
-                None
-            }
-        })?;
-        self.reserve(found, count);
-        self.next_hint = (found + count) % self.nframes;
-        Some(found)
+        }
+        None
     }
 
     /// Return frames from [`alloc`](Self::alloc). Returns false, changing
@@ -150,6 +143,9 @@ impl<'a> FrameBitmap<'a> {
             return false;
         }
         self.release(pfn, count);
+        if count == 1 && pfn < self.next_hint {
+            self.next_hint = pfn;
+        }
         true
     }
 
@@ -553,10 +549,9 @@ mod tests {
         // The first frame handed out is the first above 1 MiB.
         assert_eq!(frames.alloc(1), Some(256));
         // Nothing below 1 MiB, in the hole, or under the bitmap can be
-        // had: a run too long for the 1 MiB region starts after the
-        // bitmap's frame.
+        // had: a multi-frame run allocates top-down from the high region.
         let bitmap_pfn = 16 * MIB / PAGE_SIZE;
-        assert_eq!(frames.alloc(256), Some(bitmap_pfn + 1));
+        assert_eq!(frames.alloc(256), Some(bitmap_pfn + 2048 - 256));
         // Take everything: no frame handed out is one that must not be.
         let mut taken = 0;
         while let Some(pfn) = frames.alloc(1) {
@@ -599,22 +594,43 @@ mod tests {
     }
 
     #[test]
-    fn contiguous_next_fit() {
+    fn contiguous_top_down_and_single_bottom_up() {
         let mut bits = [0u64; 4];
         let mut f = FrameBitmap::new(&mut bits, 256);
         f.release(8, 4); // a hole too small for 8
         f.release(100, 32);
-        assert_eq!(f.alloc(8), Some(100));
-        // Next-fit continues from cursor 108 rather than rescanning from 0.
-        assert_eq!(f.alloc(4), Some(108));
-        assert_eq!(f.alloc(1), Some(112));
-        // A run too large for the remainder of 113..132 wraps and fails.
+        // Multi-frame runs carve top-down from the high region (`100..132`).
+        assert_eq!(f.alloc(8), Some(124));
+        assert_eq!(f.alloc(4), Some(120));
+        // Single-frame allocs carve bottom-up from the lowest free frame (`8`).
+        assert_eq!(f.alloc(1), Some(8));
         assert_eq!(f.alloc(64), None, "no run that long");
-        // Exhausting the tail wraps back to the earlier hole at 8..12.
-        assert_eq!(f.alloc(19), Some(113));
-        assert_eq!(f.alloc(4), Some(8));
+        // Remaining 20 frames in `100..120` satisfy a 20-frame run; 3 singles
+        // remain in `9..12`.
+        assert_eq!(f.alloc(20), Some(100));
+        assert_eq!(f.alloc(3), Some(9));
         assert_eq!(f.free_frames(), 0);
         assert_eq!(f.alloc(0), None);
+    }
+
+    #[test]
+    fn single_frame_churn_preserves_contiguous_runs() {
+        let mut bits = [0u64; 8];
+        let mut f = FrameBitmap::new(&mut bits, 512);
+        f.release(0, 512);
+        // Simulate heavy single-page allocate/free churn: freeing pulls
+        // `next_hint` back down so high memory stays unfragmented.
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            for _ in 0..100 {
+                held.push(f.alloc(1).unwrap());
+            }
+            for p in held.drain(..) {
+                assert!(f.dealloc(p, 1));
+            }
+        }
+        // A 256-frame contiguous run still succeeds cleanly from high memory.
+        assert_eq!(f.alloc(256), Some(256));
     }
 
     #[test]

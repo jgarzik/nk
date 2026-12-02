@@ -83,4 +83,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Partial, crate::svc::zw::ZwAllocateVirtualMemoryEx),
     export!(Partial, crate::svc::zw::ZwOpenPartition),
     export!(Partial, crate::svc::zw::ZwManagePartition),
+    export!(Implemented, mm::io::MmMapIoSpace),
+    export!(Implemented, mm::io::MmSetPermanentCacheAttribute),
+    export!(Implemented, mm::flush::MmForceSectionClosedEx),
 ];

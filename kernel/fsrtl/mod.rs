@@ -719,3 +719,98 @@ pub extern "C" fn FsRtlRegisterMupCalls(
     MUP_CALLS.store(mup_calls.addr(), core::sync::atomic::Ordering::Release);
     nk_ntabi::status::STATUS_SUCCESS
 }
+
+/// Pool tag for UNC provider handles (`FsRtlRegisterUncProviderEx2`).
+const TAG_UNC_REG: u32 = u32::from_le_bytes(*b"FsUn");
+
+/// [`FsRtlRegisterUncProviderEx2`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlregisteruncproviderex):
+/// register a network redirector (`rdbss.sys` / `mrxsmb.sys`) under
+/// `device_name` (e.g. `\Device\LanmanRedirector`) in the Object Manager
+/// namespace and return the registration handle in `*mup_handle`.
+///
+/// Observed Windows 10 19041 ABI (from `rdbss.sys`):
+/// `(PUNICODE_STRING RedirDevName, PDEVICE_OBJECT DeviceObject, PVOID ProviderInfo, PHANDLE MupHandle, ULONG Flags)`.
+///
+/// # Safety
+/// `device_name`, `device_object`, and `mup_handle` satisfy the kernel-mode contract.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlRegisterUncProviderEx2(
+    device_name: *const nk_ntabi::io::UNICODE_STRING,
+    device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
+    _provider_info: *const core::ffi::c_void,
+    mup_handle: *mut *mut core::ffi::c_void,
+    _flags: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    if mup_handle.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
+    let token = crate::mm::pool::alloc_zeroed(16, TAG_UNC_REG);
+    if token.is_null() {
+        return nk_ntabi::status::STATUS_INSUFFICIENT_RESOURCES;
+    }
+    let mut aliased_dev: usize = 0;
+    if !device_name.is_null() && !device_object.is_null() {
+        // SAFETY: per caller contract.
+        let units = unsafe { crate::rtl::copy_unicode(device_name) };
+        if !units.is_empty() {
+            // SAFETY: `device_object` is a live `DEVICE_OBJECT` (`IO_TYPE_DEVICE`).
+            unsafe { crate::ob::object::reference(device_object.cast()) };
+            // SAFETY: `device_object` stays referenced until `FsRtlDeregisterUncProvider`.
+            let ins = unsafe { crate::ob::insert_alias(&units, device_object.cast()) };
+            if ins == nk_ntabi::status::STATUS_SUCCESS {
+                aliased_dev = device_object.addr();
+            } else {
+                // SAFETY: release reference on collision/failure.
+                unsafe { crate::ob::object::dereference(device_object.cast()) };
+            }
+        }
+    }
+    // SAFETY: `token` is a fresh 16-byte pool allocation; `mup_handle` is writable.
+    unsafe {
+        token.cast::<usize>().write(aliased_dev);
+        mup_handle.write_unaligned(token.cast());
+    }
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
+/// [`FsRtlDeregisterUncProvider`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtlderegisteruncprovider):
+/// release a handle returned by [`FsRtlRegisterUncProviderEx2`] and remove any
+/// namespace alias installed for its device object.
+///
+/// # Safety
+/// `handle` is null or a handle previously returned by `FsRtlRegisterUncProviderEx2`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn FsRtlDeregisterUncProvider(handle: *mut core::ffi::c_void) {
+    if !handle.is_null() {
+        // SAFETY: `handle` came from `FsRtlRegisterUncProviderEx2`'s 16-byte allocation.
+        let dev_addr = unsafe { handle.cast::<usize>().read() };
+        if dev_addr != 0 {
+            let dev = core::ptr::with_exposed_provenance_mut::<u8>(dev_addr);
+            // SAFETY: we hold the reference taken in `FsRtlRegisterUncProviderEx2`.
+            unsafe {
+                crate::ob::remove_alias(dev);
+                crate::ob::object::dereference(dev);
+            }
+        }
+        let _ = crate::mm::pool::free(handle.cast());
+    }
+}
+
+/// [`FsRtlLogCcFlushError`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-fsrtllogccflusherror):
+/// log a delayed-write cache flush error (`rdbss.sys`). `_file_name`,
+/// `_device_object`, `_section_object_pointer`, and `_flags` are unused beyond
+/// reporting `status`.
+#[allow(non_snake_case)]
+pub extern "C" fn FsRtlLogCcFlushError(
+    _file_name: *const nk_ntabi::io::UNICODE_STRING,
+    _device_object: *mut nk_ntabi::io::DEVICE_OBJECT,
+    _section_object_pointer: *const nk_ntabi::io::SECTION_OBJECT_POINTERS,
+    status: nk_ntabi::status::NTSTATUS,
+    _flags: u32,
+) -> nk_ntabi::status::NTSTATUS {
+    kprintln!(
+        "fsrtl: CcFlushCache error logged (status {:#010x})",
+        status as u32
+    );
+    nk_ntabi::status::STATUS_SUCCESS
+}
