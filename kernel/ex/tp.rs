@@ -777,13 +777,14 @@ pub unsafe extern "C" fn NtCreateTimer(
     } else {
         // SAFETY: `body` is a fresh named `TIMER_TYPE` object.
         match unsafe {
-            crate::ob::insert_named(
+            crate::ob::insert_named_as(
                 start.as_ref().map(ObRef::body),
                 &name,
                 body,
                 &object::TIMER_TYPE,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
+                mode,
             )
         } {
             Ok((b, ex)) => {

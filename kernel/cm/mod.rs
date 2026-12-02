@@ -44,13 +44,83 @@ use nk_ntabi::io::UNICODE_STRING;
 use nk_ntabi::ob::OBJECT_ATTRIBUTES;
 use nk_ntabi::status::*;
 
-/// Register `KEY_TYPE`'s delete and parse procedures with the object manager.
+/// Register `KEY_TYPE`'s delete, parse, and security procedures with the object
+/// manager.
 pub fn register_object_types() {
     object::KEY_TYPE.register_procedures(object::TypeProcedures {
         delete: Some(closed),
         parse: Some(parse_key),
+        security: Some(key_security_procedure),
         ..Default::default()
     });
+}
+
+/// `KEY_TYPE`'s `OB_SECURITY_METHOD` (`CmpSecurityMethod`): keeps both the
+/// object-manager descriptor store and the registry hive's persisted `sk`
+/// security descriptor synchronized without requiring `se` to depend on `cm`.
+///
+/// # Safety
+/// Called by the object manager with a live `KEY_TYPE` body and valid pointers
+/// for `operation`.
+unsafe extern "C" fn key_security_procedure(
+    object: *mut c_void,
+    operation: u32,
+    security_information: *mut u32,
+    security_descriptor: *mut c_void,
+    captured_length: *mut u32,
+    _objects_security_descriptor: *mut *mut c_void,
+    _pool_type: u32,
+    generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
+    _access_mode: i8,
+) -> NTSTATUS {
+    use crate::ob::security::{
+        ASSIGN_SECURITY_DESCRIPTOR, DELETE_SECURITY_DESCRIPTOR, QUERY_SECURITY_DESCRIPTOR,
+        SET_SECURITY_DESCRIPTOR,
+    };
+
+    let body = object.cast::<u8>();
+    // SAFETY: per the contract.
+    unsafe {
+        match operation {
+            SET_SECURITY_DESCRIPTOR => {
+                if security_information.is_null() || security_descriptor.is_null() {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                let info = security_information.read_unaligned();
+                let bytes = match crate::se::set_default_object_security(
+                    body,
+                    info,
+                    security_descriptor,
+                    generic_mapping,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(st) => return st,
+                };
+                set_key_security(body, &bytes)
+            }
+            QUERY_SECURITY_DESCRIPTOR => crate::se::query_default_object_security(
+                body,
+                security_information,
+                security_descriptor.cast(),
+                captured_length,
+            ),
+            DELETE_SECURITY_DESCRIPTOR => STATUS_SUCCESS,
+            ASSIGN_SECURITY_DESCRIPTOR => {
+                if security_descriptor.is_null() {
+                    return STATUS_SUCCESS;
+                }
+                let bytes = match crate::se::capture_self_relative_bytes(security_descriptor) {
+                    Ok(bytes) => bytes,
+                    Err(st) => return st,
+                };
+                if !crate::ob::security::set(body, &bytes) {
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+                set_key_security(body, &bytes)
+            }
+            _ => STATUS_INVALID_PARAMETER,
+        }
+    }
 }
 
 static HIVE: PushLock<Hive> =

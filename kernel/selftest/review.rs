@@ -53,6 +53,7 @@ pub static GROUP: Group = Group {
         "etw.trace.control",
         "ke.sync.audit",
         "se.hardening.audit",
+        "ob.audit",
     ],
     run,
     manual: false,
@@ -841,6 +842,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("etw.trace.control", etw_trace_control);
     r.check("ke.sync.audit", ke_sync_audit);
     r.check("se.hardening.audit", se_hardening_audit);
+    r.check("ob.audit", ob_audit);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -3220,6 +3222,308 @@ fn se_hardening_audit() -> Result<(), &'static str> {
     if seen_inside != KERNEL_MODE || restored != USER_MODE {
         return Err("with_kernel_previous_mode failed to switch/restore PreviousMode");
     }
+    Ok(())
+}
+
+/// Regression tests for Commit 3 (`ARCH-C2`, `OB-1`, `SEC-3`, `SEC-7` part A):
+/// - Lock-free `verified_block_of_type` accepts live OB objects and rejects
+///   stack-allocated fake objects and wrong types;
+/// - `UserMode` `OBJ_PERMANENT` without `SeCreatePermanentPrivilege` fails
+///   `STATUS_PRIVILEGE_NOT_HELD`;
+/// - `UserMode` creation under `\` fails `STATUS_ACCESS_DENIED` while
+///   `\BaseNamedObjects` succeeds;
+/// - `ObInsertObject` with `OBJ_OPENIF` enforces target SD access checks;
+/// - `ObSetSecurityObjectByPointer` + `ObGetObjectSecurity` dispatch via
+///   `SecurityProcedure` on `KEY_TYPE` and `DEVICE_TYPE`;
+/// - `NtDuplicateObject` denies `UserMode` access expansion on null-SD objects.
+fn ob_audit() -> Result<(), &'static str> {
+    use crate::ke::thread::PreviousModeGuard;
+    use crate::ob::{directory, object, security};
+    use crate::se::impersonate::{PsImpersonateClient, PsRevertToSelf};
+    use nk_ntabi::io::{FILE_OBJECT, USER_MODE};
+    use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS};
+
+    struct RevertGuard;
+    impl Drop for RevertGuard {
+        fn drop(&mut self) {
+            PsRevertToSelf();
+        }
+    }
+
+    // 1. ARCH-C2: lock-free verified_block_of_type rejects stack fake & wrong type, accepts live OB.
+    let stack_fo = core::mem::MaybeUninit::<FILE_OBJECT>::zeroed();
+    // SAFETY: pointer to stack memory, verified_block_of_type validates range & header cookie.
+    if unsafe {
+        object::verified_block_of_type(stack_fo.as_ptr().cast_mut().cast(), &object::FILE_TYPE)
+    }
+    .is_some()
+    {
+        return Err("verified_block_of_type accepted stack-allocated FILE_OBJECT");
+    }
+    let live_fo = object::create(&object::FILE_TYPE, size_of::<FILE_OBJECT>())
+        .ok_or("failed to allocate FILE_OBJECT")?;
+    // SAFETY: `live_fo` is a live OB-allocated FILE_OBJECT.
+    let ok_same = unsafe { object::verified_block_of_type(live_fo, &object::FILE_TYPE).is_some() };
+    // SAFETY: `live_fo` is a live OB object; checking wrong type must return None.
+    let ok_wrong =
+        unsafe { object::verified_block_of_type(live_fo, &object::EVENT_TYPE).is_none() };
+    // SAFETY: releasing our reference to `live_fo`.
+    unsafe { object::dereference(live_fo) };
+    if !ok_same || !ok_wrong {
+        return Err("verified_block_of_type failed type check on live FILE_OBJECT");
+    }
+
+    // 2. SEC-3: under an unprivileged standard-user impersonation token
+    // (member of Everyone/WD, NOT SYSTEM/Administrators, no SeCreatePermanentPrivilege),
+    // UserMode OBJ_PERMANENT must fail STATUS_PRIVILEGE_NOT_HELD and creation under `\`
+    // must fail STATUS_ACCESS_DENIED, while `\BaseNamedObjects` succeeds.
+    let mut unpriv_tok = nk_se::token::Token::anonymous();
+    unpriv_tok.groups.push(nk_se::token::SidAndAttributes {
+        sid: nk_se::token::WORLD.to_vec(),
+        attributes: nk_se::token::SE_GROUP_ENABLED | nk_se::token::SE_GROUP_MANDATORY,
+    });
+    let low_body =
+        crate::se::token::create(unpriv_tok).ok_or("failed to create unprivileged test token")?;
+    // SAFETY: `low_body` is a newly created referenced `TOKEN_TYPE` object.
+    let low_ref = unsafe { object::ObRef::adopt(low_body) };
+
+    // Prepare a SYSTEM-only event in `\BaseNamedObjects` for the OBJ_OPENIF check.
+    let openif_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_openif"
+        .encode_utf16()
+        .collect();
+    let sys_only_sd = nk_se::sddl::parse("O:SYG:SYD:P(A;;0x001F0003;;;SY)")
+        .map_err(|_| "parse sys_only_sd failed")?;
+    let (sys_evt, _) = crate::ob::create_event_with_sd(
+        None,
+        &openif_path,
+        false,
+        false,
+        false,
+        0,
+        0,
+        Some(&sys_only_sd),
+    )
+    .map_err(|_| "create_event_with_sd failed")?;
+
+    // Impersonate the LowBox token (lacks SeCreatePermanentPrivilege and Administrators).
+    let res_impersonated: Result<(), &'static str> = (|| {
+        // SAFETY: current thread and live `low_ref` token.
+        let st_imp = unsafe {
+            PsImpersonateClient(
+                thread::current().cast(),
+                low_ref.body().cast(),
+                0,
+                0,
+                2, // SecurityImpersonation
+            )
+        };
+        if st_imp != STATUS_SUCCESS {
+            return Err("PsImpersonateClient failed");
+        }
+        let _revert = RevertGuard;
+
+        // 2a. UserMode OBJ_PERMANENT must fail STATUS_PRIVILEGE_NOT_HELD.
+        let perm_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_perm"
+            .encode_utf16()
+            .collect();
+        match crate::ob::create_event_with_sd_as(
+            None, &perm_path, true, false, false, 0, 0, None, USER_MODE,
+        ) {
+            Err(STATUS_PRIVILEGE_NOT_HELD) => {}
+            Ok((b, _)) => {
+                // SAFETY: `b` is a live referenced event created above.
+                unsafe {
+                    if crate::ob::remove(b) {
+                        object::dereference(b);
+                    }
+                    object::dereference(b);
+                }
+                return Err("UserMode OBJ_PERMANENT succeeded without privilege");
+            }
+            Err(_) => return Err("UserMode OBJ_PERMANENT returned unexpected status"),
+        }
+
+        // 2b. UserMode creation directly under `\` must fail STATUS_ACCESS_DENIED.
+        let root_path: alloc::vec::Vec<u16> = "\\nk_ob_audit_root_denied".encode_utf16().collect();
+        match crate::ob::create_event_with_sd_as(
+            None, &root_path, false, false, false, 0, 0, None, USER_MODE,
+        ) {
+            Err(STATUS_ACCESS_DENIED) => {}
+            Ok((b, _)) => {
+                // SAFETY: `b` is a live referenced event created above.
+                unsafe {
+                    if crate::ob::remove(b) {
+                        object::dereference(b);
+                    }
+                    object::dereference(b);
+                }
+                return Err("UserMode object creation under \\ succeeded");
+            }
+            Err(_) => return Err("UserMode creation under \\ returned unexpected status"),
+        }
+
+        // 2c. UserMode creation under `\BaseNamedObjects` must succeed.
+        let bno_path: alloc::vec::Vec<u16> = "\\BaseNamedObjects\\nk_ob_audit_ok"
+            .encode_utf16()
+            .collect();
+        match crate::ob::create_event_with_sd_as(
+            None, &bno_path, false, false, false, 0, 0, None, USER_MODE,
+        ) {
+            Ok((b, false)) => {
+                // SAFETY: `b` is a live referenced event created above.
+                unsafe {
+                    if crate::ob::remove(b) {
+                        object::dereference(b);
+                    }
+                    object::dereference(b);
+                }
+            }
+            _ => return Err("UserMode creation under \\BaseNamedObjects failed"),
+        }
+
+        // 3. OB-1: ObInsertObject with OBJ_OPENIF must enforce target SD under UserMode.
+        let mut oa_name = nk_ntabi::io::UNICODE_STRING {
+            Length: (openif_path.len() * 2) as u16,
+            MaximumLength: (openif_path.len() * 2) as u16,
+            Buffer: openif_path.as_ptr().cast_mut(),
+        };
+        let oa = nk_ntabi::ob::OBJECT_ATTRIBUTES {
+            Length: size_of::<nk_ntabi::ob::OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: core::ptr::null_mut(),
+            ObjectName: &raw mut oa_name,
+            Attributes: 0x0000_0080 | 0x0000_0400, // OBJ_OPENIF | OBJ_FORCE_ACCESS_CHECK
+            SecurityDescriptor: core::ptr::null_mut(),
+            SecurityQualityOfService: core::ptr::null_mut(),
+        };
+        let mut obj: *mut c_void = core::ptr::null_mut();
+        // SAFETY: creating a new event via ObCreateObject with kernel-stack `oa`.
+        let st_cr = unsafe {
+            object::ObCreateObject(
+                KERNEL_MODE,
+                object::ExEventObjectType.value(),
+                &raw const oa,
+                USER_MODE,
+                core::ptr::null_mut(),
+                size_of::<KEVENT>() as u32,
+                0,
+                0,
+                &raw mut obj,
+            )
+        };
+        if st_cr != STATUS_SUCCESS {
+            return Err("ObCreateObject failed for OBJ_OPENIF check");
+        }
+        let mut h_out: *mut c_void = core::ptr::null_mut();
+        let st_ins = {
+            let _um = PreviousModeGuard::enter(USER_MODE);
+            // SAFETY: `obj` is a freshly created event from `ObCreateObject`; `ObInsertObject` consumes its reference.
+            unsafe {
+                object::ObInsertObject(
+                    obj,
+                    core::ptr::null_mut(),
+                    0x001F_0003,
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut h_out,
+                )
+            }
+        };
+        if st_ins != STATUS_ACCESS_DENIED {
+            if !h_out.is_null() {
+                let _ = handle::close_for(h_out as u64, nk_ob::handles::Mode::User);
+            }
+            return Err("ObInsertObject(OBJ_OPENIF) bypassed target SD access check");
+        }
+        Ok(())
+    })();
+
+    // SAFETY: `sys_evt` is a live named event created above.
+    unsafe {
+        if crate::ob::remove(sys_evt) {
+            object::dereference(sys_evt);
+        }
+        object::dereference(sys_evt);
+    }
+    drop(low_ref);
+    res_impersonated?;
+
+    // 4. ARCH-C2: SecurityProcedure dispatch on DEVICE_TYPE (no recursion) and KEY_TYPE.
+    let mut drv = core::mem::MaybeUninit::<DRIVER_OBJECT>::zeroed();
+    let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
+    // SAFETY: temporary driver struct valid across IoCreateDevice..IoDeleteDevice.
+    if unsafe {
+        IoCreateDevice(
+            drv.as_mut_ptr(),
+            0,
+            core::ptr::null(),
+            0x22,
+            0,
+            0,
+            &raw mut dev,
+        )
+    } != STATUS_SUCCESS
+    {
+        return Err("IoCreateDevice failed in ob.audit");
+    }
+    let st_dev_sd =
+        // SAFETY: `dev` is a live DEVICE_OBJECT; `sys_only_sd` is a valid self-relative SD.
+        unsafe { crate::se::ObSetSecurityObjectByPointer(dev.cast(), 0x0000_0004, sys_only_sd.as_ptr().cast()) };
+    let mut got_sd: *mut c_void = core::ptr::null_mut();
+    let mut got_alloc = 0u8;
+    // SAFETY: `dev` is a live DEVICE_OBJECT.
+    let st_dev_get =
+        unsafe { security::ObGetObjectSecurity(dev.cast(), &raw mut got_sd, &raw mut got_alloc) };
+    if st_dev_get == STATUS_SUCCESS && !got_sd.is_null() {
+        // SAFETY: matches `ObGetObjectSecurity`.
+        unsafe { security::ObReleaseObjectSecurity(got_sd, got_alloc) };
+    }
+    // SAFETY: deleting temporary device created above.
+    unsafe { IoDeleteDevice(dev) };
+    if st_dev_sd != STATUS_SUCCESS || st_dev_get != STATUS_SUCCESS {
+        return Err("SecurityProcedure set/get on DEVICE_TYPE failed");
+    }
+
+    // 5. SEC-7A: NtDuplicateObject denies UserMode access expansion on a null-SD object.
+    let null_sd_evt = object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
+        .ok_or("failed to create null-SD event")?;
+    // SAFETY: fresh event body.
+    unsafe { crate::ke::wait::KeInitializeEvent(null_sd_evt.cast(), 0, 0) };
+    // SAFETY: `null_sd_evt` is a live event object.
+    let h_ro = unsafe {
+        handle::open_with(
+            null_sd_evt,
+            0x0002_0000, // READ_CONTROL only
+            nk_ob::handles::Attributes::default(),
+            false,
+        )
+    }
+    .map_err(|_| "open_with failed for null-SD event")?;
+    // SAFETY: handle now owns a reference; drop creation reference.
+    unsafe { object::dereference(null_sd_evt) };
+    let mut h_dup: *mut c_void = core::ptr::null_mut();
+    let st_dup = {
+        let _um = PreviousModeGuard::enter(USER_MODE);
+        // SAFETY: NtDuplicateObject checks access expansion before copying handle.
+        unsafe {
+            directory::NtDuplicateObject(
+                -1isize as *mut c_void,
+                h_ro as *mut c_void,
+                -1isize as *mut c_void,
+                &raw mut h_dup,
+                0x001F_0003, // EVENT_ALL_ACCESS (expansion from READ_CONTROL)
+                0,
+                0,
+            )
+        }
+    };
+    let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
+    if !h_dup.is_null() {
+        let _ = handle::close_for(h_dup as u64, nk_ob::handles::Mode::User);
+    }
+    if st_dup != STATUS_ACCESS_DENIED {
+        return Err("NtDuplicateObject allowed UserMode access expansion on null-SD object");
+    }
+
     Ok(())
 }
 

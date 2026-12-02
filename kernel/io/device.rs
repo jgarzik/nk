@@ -336,15 +336,6 @@ pub unsafe fn copy_security(device: *mut DEVICE_OBJECT) -> Option<alloc::vec::Ve
     }
 }
 
-/// Replace `device`'s security descriptor with a freshly captured copy of `rel`.
-///
-/// # Safety
-/// `device` is a live device object; `rel` is a valid self-relative security descriptor.
-pub unsafe fn set_security(device: *mut DEVICE_OBJECT, rel: &[u8]) -> bool {
-    // SAFETY: per the contract.
-    unsafe { replace_security(device, |_| crate::se::capture(rel.as_ptr())).is_some() }
-}
-
 /// `DEVICE_TYPE`'s `OB_SECURITY_METHOD` (`IopGetSetSecurityObject` subset):
 /// handles set, query, delete, and assign operations on a device's security
 /// descriptor.
@@ -360,35 +351,46 @@ pub unsafe extern "C" fn security_procedure(
     captured_length: *mut u32,
     _objects_security_descriptor: *mut *mut core::ffi::c_void,
     _pool_type: u32,
-    _generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
+    generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
     _access_mode: i8,
 ) -> NTSTATUS {
-    const SET_SECURITY_DESCRIPTOR: u32 = 0;
-    const QUERY_SECURITY_DESCRIPTOR: u32 = 1;
-    const DELETE_SECURITY_DESCRIPTOR: u32 = 2;
-    const ASSIGN_SECURITY_DESCRIPTOR: u32 = 3;
+    use crate::ob::security::{
+        ASSIGN_SECURITY_DESCRIPTOR, DELETE_SECURITY_DESCRIPTOR, QUERY_SECURITY_DESCRIPTOR,
+        SET_SECURITY_DESCRIPTOR,
+    };
 
     // SAFETY: per the contract.
     unsafe {
         match operation {
             SET_SECURITY_DESCRIPTOR => {
-                if security_information.is_null() {
+                if security_information.is_null() || security_descriptor.is_null() {
                     return STATUS_INVALID_PARAMETER;
                 }
-                crate::se::ObSetSecurityObjectByPointer(
-                    object,
-                    security_information.read_unaligned(),
+                let info = security_information.read_unaligned();
+                let new = match crate::se::prepare_security_update(
                     security_descriptor,
-                )
+                    info,
+                    generic_mapping,
+                ) {
+                    Ok(c) => c,
+                    Err(st) => return st,
+                };
+                match replace_security(object.cast::<DEVICE_OBJECT>(), |old| {
+                    crate::se::merge_sd_block(old, &new, info)
+                }) {
+                    Some(()) => STATUS_SUCCESS,
+                    None => STATUS_INSUFFICIENT_RESOURCES,
+                }
             }
             QUERY_SECURITY_DESCRIPTOR => {
                 if security_information.is_null() || captured_length.is_null() {
                     return STATUS_INVALID_PARAMETER;
                 }
-                let copy = copy_security(object.cast::<DEVICE_OBJECT>());
-                let mut sd_ptr = copy.as_ref().map_or(core::ptr::null_mut(), |v| {
-                    v.as_ptr().cast_mut().cast::<core::ffi::c_void>()
-                });
+                let Some(copy) = copy_security(object.cast::<DEVICE_OBJECT>()) else {
+                    captured_length.write_unaligned(0);
+                    return STATUS_SUCCESS;
+                };
+                let mut sd_ptr = copy.as_ptr().cast_mut().cast::<core::ffi::c_void>();
                 crate::se::descriptor::SeQuerySecurityDescriptorInfo(
                     security_information,
                     security_descriptor.cast(),

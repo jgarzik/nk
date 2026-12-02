@@ -2701,13 +2701,14 @@ pub unsafe extern "C" fn NtCreateSection(
         let dir = ns_root.as_ref().map(object::ObRef::body);
         // SAFETY: `sec_ref` is a live `SECTION_TYPE` object created with `leaf_name`.
         match unsafe {
-            ob::insert_named(
+            ob::insert_named_as(
                 dir,
                 &name,
                 sec_ref.body(),
                 &object::SECTION_TYPE,
                 attrs & OBJ_PERMANENT != 0,
                 attrs & OBJ_OPENIF != 0,
+                mode,
             )
         } {
             Ok((existing, true)) => {

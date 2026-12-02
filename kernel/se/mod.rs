@@ -1589,13 +1589,11 @@ pub unsafe extern "C" fn NtQuerySecurityObject(
     let filtered: Vec<u8> = unsafe {
         let body = held.body();
         let ty = ob_object::type_of(body);
-        if core::ptr::eq(ty, &raw const ob_object::DEVICE_TYPE) {
-            if let Some(copy) = crate::io::device::copy_security(body.cast()) {
-                Copies::of(copy.as_ptr().cast())
-                    .and_then(|c| encode_filtered(&c))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
+        if let Some(proc) = ty.security_procedure() {
+            match ob_sec::query_via_procedure(body, proc, security_information) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => Vec::new(),
+                Err(st) => return st,
             }
         } else {
             let sd_ptr = ob_sec::reference(body);
@@ -1894,12 +1892,76 @@ pub unsafe extern "C" fn NtSetSecurityObject(
     st
 }
 
-/// Replace the parts of a non-device object's security descriptor in the
-/// deduplicated object descriptor store (`ob::security`).
+/// Capture a kernel-mode security descriptor update and apply `generic_mapping`
+/// to newly supplied SACL/DACL entries (`SeSetSecurityDescriptorInfoEx` ->
+/// `RtlpApplyAclToObject`), keeping `INHERIT_ONLY_ACE` entries untouched.
 ///
 /// # Safety
-/// `body` is a live referenced non-device object.
-unsafe fn set_object_security(body: *mut u8, new: &Copies, information: u32) -> NTSTATUS {
+/// `descriptor` must point to a valid kernel security descriptor; `generic_mapping`
+/// must point to a valid `GENERIC_MAPPING` (or null to skip generic mapping).
+pub(crate) unsafe fn prepare_security_update(
+    descriptor: *const c_void,
+    information: u32,
+    generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
+) -> Result<Copies, NTSTATUS> {
+    // SAFETY: per the contract.
+    let mut new = unsafe { capture_sd(descriptor, nk_ntabi::io::KERNEL_MODE)? };
+    if !generic_mapping.is_null() {
+        // SAFETY: per the contract.
+        let mapping = unsafe { access::mapping_of(generic_mapping) };
+        if (information & 0x0000_0008) != 0
+            && let Some(ref sacl) = new.parts[2]
+            && let Some(mapped) = nk_se::acl::applied(sacl, &mapping)
+        {
+            new.parts[2] = Some(mapped);
+        }
+        if (information & 0x0000_0004) != 0
+            && let Some(ref dacl) = new.parts[3]
+            && let Some(mapped) = nk_se::acl::applied(dacl, &mapping)
+        {
+            new.parts[3] = Some(mapped);
+        }
+    }
+    Ok(new)
+}
+
+/// Merge `new` into `old` (null means empty) according to `information` and
+/// return a newly allocated self-relative pool block (`Copies::block`).
+///
+/// # Safety
+/// `old` is null or points to a valid self-relative security descriptor.
+pub(crate) unsafe fn merge_sd_block(
+    old: *const u8,
+    new: &Copies,
+    information: u32,
+) -> Option<*mut u8> {
+    // SAFETY: per the contract.
+    unsafe {
+        let old = if old.is_null() {
+            Copies::empty()
+        } else {
+            Copies::of(old)?
+        };
+        Copies::block(&old.parts().replaced(&new.parts(), information))
+    }
+}
+
+/// Default `SET_SECURITY_DESCRIPTOR` implementation for objects backed by the
+/// deduplicated object-manager descriptor store (`ob::security`). Returns the
+/// resulting self-relative descriptor bytes so custom `SecurityProcedure`
+/// implementations (e.g. `KEY_TYPE`) can mirror them to backing storage.
+///
+/// # Safety
+/// `body` is a live referenced object; `descriptor` and `generic_mapping`
+/// satisfy [`prepare_security_update`].
+pub(crate) unsafe fn set_default_object_security(
+    body: *mut u8,
+    information: u32,
+    descriptor: *const c_void,
+    generic_mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
+) -> Result<Vec<u8>, NTSTATUS> {
+    // SAFETY: per the contract.
+    let new = unsafe { prepare_security_update(descriptor, information, generic_mapping)? };
     // SAFETY: per the contract.
     unsafe {
         let old_ref = crate::ob::security::reference(body);
@@ -1911,38 +1973,84 @@ unsafe fn set_object_security(body: *mut u8, new: &Copies, information: u32) -> 
                     Some(c) => c,
                     None => {
                         crate::ob::security::release(old_ref);
-                        return STATUS_INSUFFICIENT_RESOURCES;
+                        return Err(STATUS_INSUFFICIENT_RESOURCES);
                     }
                 }
             };
-            let result = Copies::block(&old.parts().replaced(&new.parts(), information));
+            let parts = old.parts().replaced(&new.parts(), information);
+            let needed = parts.relative_length();
+            let result = match crate::rt::try_vec_with_capacity::<u8>(needed) {
+                Ok(mut buf) => {
+                    buf.resize(needed, 0);
+                    parts.write_relative(&mut buf).ok().map(|_| buf)
+                }
+                Err(_) => None,
+            };
             if !old_ref.is_null() {
                 crate::ob::security::release(old_ref);
             }
             result
         };
-        let Some(block) = merged else {
-            return STATUS_INSUFFICIENT_RESOURCES;
+        let Some(bytes) = merged else {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
-        let len = RtlLengthSecurityDescriptor(block.cast()) as usize;
-        let bytes = core::slice::from_raw_parts(block, len);
-        let ok = crate::ob::security::set(body, bytes);
-        let key_status = if ok
-            && core::ptr::eq(
-                crate::ob::object::type_of(body),
-                &raw const crate::ob::object::KEY_TYPE,
-            ) {
-            crate::cm::set_key_security(body, bytes)
-        } else {
-            STATUS_SUCCESS
-        };
-        let _ = crate::mm::pool::free(block);
-        if !ok {
-            STATUS_INSUFFICIENT_RESOURCES
-        } else {
-            key_status
+        if !crate::ob::security::set(body, &bytes) {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
         }
+        Ok(bytes)
     }
+}
+
+/// Default `QUERY_SECURITY_DESCRIPTOR` implementation for objects backed by
+/// `ob::security`. Writes `*length = 0` and returns `STATUS_SUCCESS` when no
+/// descriptor is attached.
+///
+/// # Safety
+/// `body` is a live referenced object; `information`, `out`, and `length`
+/// satisfy [`descriptor::SeQuerySecurityDescriptorInfo`].
+pub(crate) unsafe fn query_default_object_security(
+    body: *mut u8,
+    information: *const u32,
+    out: *mut u8,
+    length: *mut u32,
+) -> NTSTATUS {
+    if information.is_null() || length.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let sd = crate::ob::security::reference(body);
+        if sd.is_null() {
+            length.write_unaligned(0);
+            return STATUS_SUCCESS;
+        }
+        let mut sd_ptr = sd.cast::<c_void>();
+        let st =
+            descriptor::SeQuerySecurityDescriptorInfo(information, out, length, &raw mut sd_ptr);
+        crate::ob::security::release(sd);
+        st
+    }
+}
+
+/// Capture `descriptor` as self-relative bytes in a `Vec<u8>`.
+///
+/// # Safety
+/// `descriptor` must point to a valid kernel security descriptor.
+pub(crate) unsafe fn capture_self_relative_bytes(
+    descriptor: *const c_void,
+) -> Result<Vec<u8>, NTSTATUS> {
+    // SAFETY: per the contract.
+    let copies = unsafe { capture_sd(descriptor, nk_ntabi::io::KERNEL_MODE)? };
+    let parts = copies.parts();
+    let needed = parts.relative_length();
+    let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(needed) else {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    buf.resize(needed, 0);
+    if parts.write_relative(&mut buf).is_err() {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    Ok(buf)
 }
 
 /// Capture an optional `OBJECT_ATTRIBUTES.SecurityDescriptor` for a newly
@@ -2103,10 +2211,9 @@ pub fn subject_has_traverse_privilege() -> bool {
 
 /// `ObSetSecurityObjectByPointer` (`ntifs.h`): replace the parts of
 /// `object`'s security descriptor that `information` names with those
-/// of `descriptor`. Devices store their descriptor in
-/// `DEVICE_OBJECT.SecurityDescriptor`; all other kernel objects store
-/// theirs in `OBJECT_HEADER.SecurityDescriptor` via the deduplicated
-/// descriptor store (`ob::security`).
+/// of `descriptor`, dispatching through the object type's registered
+/// `SecurityProcedure` when present and falling back to the default
+/// `ob::security` descriptor store otherwise.
 ///
 /// # Safety
 /// `object` is a referenced object; `descriptor` points to a security
@@ -2116,45 +2223,33 @@ pub unsafe extern "C" fn ObSetSecurityObjectByPointer(
     information: u32,
     descriptor: *const c_void,
 ) -> NTSTATUS {
-    use crate::ob::object as ob_object;
+    use crate::ob::{object as ob_object, security as ob_sec};
+    if object.is_null() || descriptor.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
     // SAFETY: per the contract.
     unsafe {
-        let mut new = match capture_sd(descriptor, nk_ntabi::io::KERNEL_MODE) {
-            Ok(c) => c,
-            Err(status) => return status,
-        };
         let body = object.cast::<u8>();
         let ty = ob_object::type_of(body);
-        let mapping = access::mapping_of(ty.generic_mapping());
-        // Map generic rights in newly supplied SACL/DACL entries against the
-        // object type's `GENERIC_MAPPING` (`SeSetSecurityDescriptorInfoEx` ->
-        // `RtlpApplyAclToObject`), keeping `INHERIT_ONLY_ACE` entries untouched.
-        if (information & 0x0000_0008) != 0
-            && let Some(ref sacl) = new.parts[2]
-            && let Some(mapped) = nk_se::acl::applied(sacl, &mapping)
-        {
-            new.parts[2] = Some(mapped);
+        if let Some(proc) = ty.security_procedure() {
+            let mut info = information;
+            let mut len = 0u32;
+            let mut obj_sd = core::ptr::null_mut();
+            return proc(
+                object,
+                ob_sec::SET_SECURITY_DESCRIPTOR,
+                &raw mut info,
+                descriptor.cast_mut(),
+                &raw mut len,
+                &raw mut obj_sd,
+                0,
+                ty.generic_mapping(),
+                nk_ntabi::io::KERNEL_MODE,
+            );
         }
-        if (information & 0x0000_0004) != 0
-            && let Some(ref dacl) = new.parts[3]
-            && let Some(mapped) = nk_se::acl::applied(dacl, &mapping)
-        {
-            new.parts[3] = Some(mapped);
-        }
-        if !core::ptr::eq(ty, &raw const ob_object::DEVICE_TYPE) {
-            return set_object_security(body, &new, information);
-        }
-        let replaced = crate::io::device::replace_security(body.cast(), |old| {
-            let old = if old.is_null() {
-                Copies::empty()
-            } else {
-                Copies::of(old)?
-            };
-            Copies::block(&old.parts().replaced(&new.parts(), information))
-        });
-        match replaced {
-            Some(()) => STATUS_SUCCESS,
-            None => STATUS_INSUFFICIENT_RESOURCES,
+        match set_default_object_security(body, information, descriptor, ty.generic_mapping()) {
+            Ok(_) => STATUS_SUCCESS,
+            Err(status) => status,
         }
     }
 }

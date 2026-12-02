@@ -291,15 +291,17 @@ pub unsafe fn insert(path: &[u16], body: *mut u8) -> NTSTATUS {
 }
 
 /// Take every name of `body` out of the namespace. Links that led to
-/// them stay, and lead nowhere.
+/// them stay, and lead nowhere. Returns `true` if at least one namespace
+/// entry was removed (so the caller can release the namespace's reference
+/// when rolling back `insert_named`).
 ///
 /// # Safety
 /// `body` is an object the caller holds a reference to.
-pub unsafe fn remove(body: *mut u8) {
+pub unsafe fn remove(body: *mut u8) -> bool {
     let directory = {
         let mut ns = NAMESPACE.lock();
         if ns.tree.remove_object(&Entry(body)) == 0 {
-            return;
+            return false;
         }
         // SAFETY: only an object from `create_named` is given a name.
         unsafe { object::left(body) }
@@ -307,6 +309,7 @@ pub unsafe fn remove(body: *mut u8) {
     // SAFETY: the reference the object held on its directory, given
     // up with the lock released.
     unsafe { object::dereference(directory) };
+    true
 }
 
 /// Insert an alias namespace entry for an existing object (including unnamed
@@ -354,46 +357,40 @@ fn new_link(name: &[u16], target: &[u16]) -> Option<*mut u8> {
 }
 
 /// Make the symbolic link `path` (absolute, or relative to `start`), leading to
-/// `target`. Returns the referenced `SYMBOLIC_LINK_TYPE` body on success.
-pub fn create_link(
+/// `target`. Enforces `OBJ_PERMANENT` privilege and parent directory
+/// `DIRECTORY_CREATE_OBJECT` / `DIRECTORY_TRAVERSE` checks for `UserMode`
+/// callers (`SEC-3`). Returns the referenced `SYMBOLIC_LINK_TYPE` body on success.
+pub fn create_link_as(
     start: Option<*mut u8>,
     path: &[u16],
     target: &[u16],
     permanent: bool,
+    mode: i8,
 ) -> Result<*mut u8, NTSTATUS> {
-    let Some(link) = new_link(leaf(path), target) else {
+    check_namespace_create(start, path, false, permanent, false, mode)?;
+    let Some(raw) = new_link(leaf(path), target) else {
         return Err(STATUS_INSUFFICIENT_RESOURCES);
     };
-    let inserted = {
-        let mut ns = NAMESPACE.lock();
-        let start_dir = match start {
-            Some(dir_body) => match dir_of(&ns, dir_body) {
-                Some(id) => Some(id),
-                None => return Err(STATUS_INVALID_HANDLE),
-            },
-            None => None,
-        };
-        let inserted = ns
-            .tree
-            .insert_link(start_dir, path, OPTIONS, target, Entry(link));
-        if let Ok(dir) = inserted {
-            // SAFETY: a named object made above; take an extra reference for the caller.
-            unsafe {
-                object::set_permanent(link, permanent);
-                object::entered(link, directory(&ns, dir));
-                object::reference(link);
-            }
-        }
-        inserted
+    // SAFETY: `raw` starts with 1 reference; RAII `ObRef` prevents leaking on
+    // any early error path (OB-2).
+    let link = unsafe { ObRef::adopt(raw) };
+    let mut ns = NAMESPACE.lock();
+    let start_dir = match start {
+        Some(dir_body) => Some(dir_of(&ns, dir_body).ok_or(STATUS_INVALID_HANDLE)?),
+        None => None,
     };
-    match inserted {
-        Ok(_) => Ok(link),
-        Err(error) => {
-            // SAFETY: the link never got its name: this is its only reference.
-            unsafe { object::dereference(link) };
-            Err(status(error))
-        }
+    let dir = ns
+        .tree
+        .insert_link(start_dir, path, OPTIONS, target, Entry(link.body()))
+        .map_err(status)?;
+    // SAFETY: a named object made above; the namespace holds the creation
+    // reference and we take a second reference to return to the caller.
+    unsafe {
+        object::set_permanent(link.body(), permanent);
+        object::entered(link.body(), directory(&ns, dir));
+        object::reference(link.body());
     }
+    Ok(link.into_raw())
 }
 
 /// One entry returned by [`list_directory`] for `NtQueryDirectoryObject`.
@@ -718,12 +715,9 @@ pub unsafe fn check_access_with_prev(
     if mode == nk_ntabi::io::KERNEL_MODE && !force_access_check {
         return Ok(ty.resolve_access(desired) | previously_granted);
     }
-    if core::ptr::eq(ty, &raw const object::DEVICE_TYPE) {
-        // SAFETY: `body` is a live `DEVICE_OBJECT`.
-        let copy = unsafe { crate::io::device::copy_security(body.cast()) };
-        let sd = copy.as_ref().map_or(core::ptr::null(), Vec::as_ptr);
-        // SAFETY: `sd` is null or points to the copied self-relative SD.
-        return unsafe {
+    // SAFETY: per the contract.
+    unsafe {
+        security::with_object_sd(body, |sd| {
             crate::se::access::check_current_subject_with_prev(
                 sd,
                 mapping,
@@ -732,26 +726,8 @@ pub unsafe fn check_access_with_prev(
                 mode,
                 force_access_check,
             )
-        };
+        })
     }
-    // SAFETY: per the contract.
-    let sd = unsafe { security::reference(body) };
-    // SAFETY: `sd` is null or a referenced stored self-relative SD.
-    let result = unsafe {
-        crate::se::access::check_current_subject_with_prev(
-            sd,
-            mapping,
-            desired,
-            previously_granted,
-            mode,
-            force_access_check,
-        )
-    };
-    if !sd.is_null() {
-        // SAFETY: matching reference taken above.
-        unsafe { security::release(sd) };
-    }
-    result
 }
 
 /// `OBJ_OPENLINK` and `OBJ_FORCE_ACCESS_CHECK` (`ntdef.h`).
@@ -1002,6 +978,86 @@ pub unsafe fn open_by_name_with_state(
 /// self-relative security descriptor `sd` before inserting into the
 /// namespace. Returns the directory with a reference for the caller,
 /// and whether it existed already.
+/// Enforce `OBJ_PERMANENT` (`SeCreatePermanentPrivilege`), intermediate
+/// `DIRECTORY_TRAVERSE`, and parent `DIRECTORY_CREATE_OBJECT` /
+/// `DIRECTORY_CREATE_SUBDIRECTORY` checks for `UserMode` namespace insertions
+/// (`SEC-3`).
+fn check_namespace_create(
+    start: Option<*mut u8>,
+    path: &[u16],
+    is_directory: bool,
+    permanent: bool,
+    open_if: bool,
+    mode: i8,
+) -> Result<(), NTSTATUS> {
+    const DIRECTORY_TRAVERSE: u32 = 0x0002;
+    const DIRECTORY_CREATE_OBJECT: u32 = 0x0004;
+    const DIRECTORY_CREATE_SUBDIRECTORY: u32 = 0x0008;
+    if !crate::svc::capture::is_user(mode) {
+        return Ok(());
+    }
+    if permanent
+        && crate::se::access::SeSinglePrivilegeCheck(
+            nk_ntabi::se::LUID {
+                LowPart: nk_se::token::SE_CREATE_PERMANENT_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            mode,
+        ) == 0
+    {
+        return Err(STATUS_PRIVILEGE_NOT_HELD);
+    }
+    if path.is_empty() {
+        return Ok(());
+    }
+    let need_traverse = !crate::se::subject_has_traverse_privilege();
+    let (visited_refs, parent_ref, already_exists) = {
+        let ns = NAMESPACE.read();
+        let start_id = match start {
+            None => None,
+            Some(object) => Some(dir_of(&ns, object).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?),
+        };
+        let mut visited_ids = Vec::new();
+        let outcome = ns
+            .tree
+            .lookup_with_visited(start_id, path, OPTIONS, &mut visited_ids);
+        let mut visited_refs = Vec::new();
+        if need_traverse {
+            if visited_refs.try_reserve(visited_ids.len()).is_err() {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            }
+            for dir_id in &visited_ids {
+                let dir_body = directory(&ns, *dir_id);
+                // SAFETY: directory is live while `ns` read lock is held.
+                visited_refs.push(unsafe { ObRef::new(dir_body) });
+            }
+        }
+        let exists = matches!(&outcome, Ok(o) if o.remainder.is_empty());
+        let parent_body = visited_ids
+            .last()
+            .map(|&id| directory(&ns, id))
+            .or(start)
+            .unwrap_or(ns.root.0);
+        // SAFETY: `parent_body` is live while `ns` read lock is held.
+        let parent_ref = unsafe { ObRef::new(parent_body) };
+        (visited_refs, parent_ref, exists)
+    };
+    for dir_ref in &visited_refs {
+        // SAFETY: `dir_ref` keeps directory alive outside `NAMESPACE`.
+        unsafe { check_access(dir_ref.body(), DIRECTORY_TRAVERSE, mode, false) }?;
+    }
+    if !(open_if && already_exists) {
+        let create_right = if is_directory {
+            DIRECTORY_CREATE_SUBDIRECTORY
+        } else {
+            DIRECTORY_CREATE_OBJECT
+        };
+        // SAFETY: `parent_ref` keeps parent directory alive outside `NAMESPACE`.
+        unsafe { check_access(parent_ref.body(), create_right, mode, false) }?;
+    }
+    Ok(())
+}
+
 pub fn create_directory_with_sd(
     start: Option<*mut u8>,
     path: &[u16],
@@ -1009,6 +1065,28 @@ pub fn create_directory_with_sd(
     open_if: bool,
     sd: Option<&[u8]>,
 ) -> Result<(*mut u8, bool), NTSTATUS> {
+    create_directory_with_sd_as(
+        start,
+        path,
+        permanent,
+        open_if,
+        sd,
+        nk_ntabi::io::KERNEL_MODE,
+    )
+}
+
+/// Like [`create_directory_with_sd`], enforcing `OBJ_PERMANENT` privilege and
+/// parent `DIRECTORY_CREATE_SUBDIRECTORY` / `DIRECTORY_TRAVERSE` checks for
+/// `UserMode` callers (`SEC-3`).
+pub fn create_directory_with_sd_as(
+    start: Option<*mut u8>,
+    path: &[u16],
+    permanent: bool,
+    open_if: bool,
+    sd: Option<&[u8]>,
+    mode: i8,
+) -> Result<(*mut u8, bool), NTSTATUS> {
+    check_namespace_create(start, path, true, permanent, open_if, mode)?;
     let body = if path.is_empty() {
         object::create(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE)
     } else {
@@ -1109,6 +1187,37 @@ pub unsafe fn insert_named(
     permanent: bool,
     open_if: bool,
 ) -> Result<(*mut u8, bool), NTSTATUS> {
+    // SAFETY: per the contract.
+    unsafe {
+        insert_named_as(
+            start,
+            path,
+            body,
+            ty,
+            permanent,
+            open_if,
+            nk_ntabi::io::KERNEL_MODE,
+        )
+    }
+}
+
+/// Like [`insert_named`], enforcing `OBJ_PERMANENT` privilege and parent
+/// `DIRECTORY_CREATE_OBJECT` / `DIRECTORY_TRAVERSE` checks for `UserMode`
+/// callers (`SEC-3`).
+///
+/// # Safety
+/// `body` is a live object of type `ty` allocated via `object::create` or
+/// `object::create_named`.
+pub unsafe fn insert_named_as(
+    start: Option<*mut u8>,
+    path: &[u16],
+    body: *mut u8,
+    ty: &object::ObjectType,
+    permanent: bool,
+    open_if: bool,
+    mode: i8,
+) -> Result<(*mut u8, bool), NTSTATUS> {
+    check_namespace_create(start, path, false, permanent, open_if, mode)?;
     let mut ns = NAMESPACE.lock();
     let start = match start {
         None => None,
@@ -1184,6 +1293,34 @@ pub fn create_event_with_sd(
     initial_state: u8,
     sd: Option<&[u8]>,
 ) -> Result<(*mut u8, bool), NTSTATUS> {
+    create_event_with_sd_as(
+        start,
+        path,
+        permanent,
+        exclusive,
+        open_if,
+        event_type,
+        initial_state,
+        sd,
+        nk_ntabi::io::KERNEL_MODE,
+    )
+}
+
+/// Like [`create_event_with_sd`], enforcing `SeCreatePermanentPrivilege` and
+/// parent directory DACL checks when `mode == UserMode` (`SEC-3`).
+#[allow(clippy::too_many_arguments)]
+pub fn create_event_with_sd_as(
+    start: Option<*mut u8>,
+    path: &[u16],
+    permanent: bool,
+    exclusive: bool,
+    open_if: bool,
+    event_type: u32,
+    initial_state: u8,
+    sd: Option<&[u8]>,
+    mode: i8,
+) -> Result<(*mut u8, bool), NTSTATUS> {
+    check_namespace_create(start, path, false, permanent, open_if, mode)?;
     let body = if path.is_empty() {
         object::create(&object::EVENT_TYPE, size_of::<KEVENT>())
     } else {

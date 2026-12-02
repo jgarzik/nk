@@ -117,12 +117,13 @@ pub unsafe extern "C" fn NtCreateDirectoryObject(
                     return status;
                 }
             };
-            let made = super::create_directory_with_sd(
+            let made = super::create_directory_with_sd_as(
                 start.as_ref().map(ObRef::body),
                 &name,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
                 sd_bytes.as_deref(),
+                mode,
             );
             drop(start);
             let (body, existed) = match made {
@@ -772,11 +773,12 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
         Ok(s) => s,
         Err(st) => return st,
     };
-    let (body, existed, granted) = match super::create_link(
+    let (body, existed, granted) = match super::create_link_as(
         start.as_ref().map(ObRef::body),
         &name,
         &target,
         oa.attributes & OBJ_PERMANENT != 0,
+        mode,
     ) {
         Ok(b) => (
             b,
@@ -908,6 +910,16 @@ pub(super) unsafe fn duplicate_object_in(
             if core::ptr::eq(ty, &raw const object::FILE_TYPE) {
                 return Err(STATUS_ACCESS_DENIED);
             }
+            // Fail closed on access expansion if the object carries no security
+            // descriptor (SEC-7): `se::access::check_access` grants `GenericAll`
+            // for a null SD, which must not allow expanding a restricted handle.
+            // SAFETY: `obj` is a live referenced object.
+            let sd_ref = unsafe { super::security::reference(obj.body()) };
+            if sd_ref.is_null() {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            // SAFETY: release reference acquired above.
+            unsafe { super::security::release(sd_ref) };
             // SAFETY: `obj` is a live referenced object.
             unsafe { super::check_access(obj.body(), requested, mode, false) }
         };

@@ -280,8 +280,14 @@ pub struct TypeProcedures {
     pub own_front: usize,
 }
 
+/// Number of static built-in `ObjectType` descriptors in [`TYPES`].
+const STATIC_TYPE_COUNT: usize = TYPES.len();
+
 /// Per-static-type `own_front` prefix sizes indexed by `Index - FIRST_TYPE_INDEX`.
-static OWN_FRONT: [AtomicUsize; 36] = [const { AtomicUsize::new(0) }; 36];
+static OWN_FRONT: [AtomicUsize; STATIC_TYPE_COUNT] =
+    [const { AtomicUsize::new(0) }; STATIC_TYPE_COUNT];
+
+const _: () = assert!(OWN_FRONT.len() == TYPES.len());
 
 impl ObjectType {
     /// Register subsystem-owned procedures on this static `ObjectType` during
@@ -917,9 +923,8 @@ pub unsafe extern "C" fn ObCreateObjectType(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     chars.extend_from_slice(&wide);
-    let chars: &'static [u16] = alloc::vec::Vec::leak(chars);
     let making = MAKING.lock();
-    let taken = |ty: &ObjectType| ty.name() == chars;
+    let taken = |ty: &ObjectType| ty.name() == chars.as_slice();
     let made = || MADE.iter().map_while(|ty| type_at_ptr(ty));
     if TYPES.iter().any(|ty| taken(ty)) || made().any(taken) {
         return STATUS_OBJECT_NAME_COLLISION;
@@ -928,6 +933,7 @@ pub unsafe extern "C" fn ObCreateObjectType(
     if slot == DRIVER_TYPES {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    let chars: &'static [u16] = alloc::vec::Vec::leak(chars);
     let index = FIRST_TYPE_INDEX + (TYPES.len() + slot) as u8;
     let mut ty = ObjectType::new(index, chars, None);
     ty.0.get_mut().TypeInfo = info;
@@ -942,10 +948,24 @@ pub unsafe extern "C" fn ObCreateObjectType(
 /// What hides type indices in object headers. Chosen once, before the
 /// first object is made.
 static COOKIE: AtomicU8 = AtomicU8::new(0);
+/// Full 64-bit per-boot CSPRNG cookie used to authenticate live `OBJECT_HEADER`
+/// blocks lock-free in [`verified_block_of_type`] without acquiring `POOL.lock()`.
+static HEADER_COOKIE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Compute the non-zero 32-bit authentication tag stored in
+/// `OBJECT_HEADER.Reserved` for a live OB-allocated object at `header_addr`.
+#[inline]
+fn header_tag(header_addr: u64, type_idx: u8) -> u32 {
+    let mix = HEADER_COOKIE.load(Ordering::Relaxed)
+        ^ header_addr.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (u64::from(type_idx).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    ((mix ^ (mix >> 32)) as u32) | 1
+}
 
 /// Choose the cookie from `seed` and initialize the deferred-deletion DPC.
 /// Called once, before any object exists.
 pub fn init(seed: u64) {
+    HEADER_COOKIE.store(seed, Ordering::Relaxed);
     COOKIE.store((seed ^ seed >> 8 ^ seed >> 16) as u8, Ordering::Relaxed);
     // SAFETY: static `DEFERRED_DPC` initialized once before any object is created.
     unsafe {
@@ -1087,14 +1107,16 @@ pub unsafe extern "C" fn ObCheckObjectAccess(
     let mapping = ty.generic_mapping();
     let mut granted = 0u32;
     let mut status = nk_ntabi::status::STATUS_ACCESS_DENIED;
-    let allowed = if core::ptr::eq(ty, &raw const DEVICE_TYPE) {
-        // SAFETY: `body` is a live `DEVICE_OBJECT`.
-        let copy = unsafe { crate::io::device::copy_security(body.cast()) };
-        if let Some(ref bytes) = copy {
-            // SAFETY: `bytes` is a valid self-relative SD; `subject_ctx` is a live subject context.
-            unsafe {
+    // SAFETY: `body` is a live OB object and `subject_ctx` is a live subject context.
+    let allowed = unsafe {
+        super::security::with_object_sd(body, |sd| {
+            if sd.is_null() {
+                granted = ty.resolve_access(desired);
+                status = STATUS_SUCCESS;
+                1
+            } else {
                 crate::se::access::SeAccessCheck(
-                    bytes.as_ptr().cast_mut().cast(),
+                    sd.cast_mut().cast(),
                     subject_ctx,
                     0,
                     desired,
@@ -1106,40 +1128,7 @@ pub unsafe extern "C" fn ObCheckObjectAccess(
                     &raw mut status,
                 )
             }
-        } else {
-            granted = ty.resolve_access(desired);
-            status = STATUS_SUCCESS;
-            1
-        }
-    } else {
-        // SAFETY: `body` is a live OB object.
-        let sd = unsafe { super::security::reference(body) };
-        let res = if sd.is_null() {
-            granted = ty.resolve_access(desired);
-            status = STATUS_SUCCESS;
-            1
-        } else {
-            // SAFETY: `sd` is a referenced stored self-relative SD.
-            unsafe {
-                crate::se::access::SeAccessCheck(
-                    sd.cast(),
-                    subject_ctx,
-                    0,
-                    desired,
-                    prev_granted,
-                    core::ptr::null_mut(),
-                    mapping,
-                    access_mode,
-                    &raw mut granted,
-                    &raw mut status,
-                )
-            }
-        };
-        if !sd.is_null() {
-            // SAFETY: matches `super::security::reference(body)` above.
-            unsafe { super::security::ObDereferenceSecurityDescriptor(sd.cast(), 1) };
-        }
-        res
+        })
     };
     if allowed != 0 {
         // SAFETY: `as_ptr` and `status_out` are writable per the contract.
@@ -1276,16 +1265,30 @@ pub unsafe extern "C" fn ObAssignSecurity(
     if parts.write_relative(&mut rel).is_err() {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    if core::ptr::eq(object_type, &raw const DEVICE_TYPE) {
-        // SAFETY: `body` is a live `DEVICE_OBJECT`.
-        if !unsafe { crate::io::device::set_security(body.cast(), &rel) } {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    } else {
-        // SAFETY: `body` is a live OB object.
-        if !unsafe { super::security::set(body, &rel) } {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    // SAFETY: `object_type` is a valid static `ObjectType` from `type_of(body)`.
+    let ty = unsafe { &*object_type };
+    if let Some(proc) = ty.security_procedure() {
+        let mut info = 0u32;
+        let mut len = rel.len() as u32;
+        let mut obj_sd = core::ptr::null_mut();
+        // SAFETY: `body` is a live OB object of `ty`; `rel` is a valid self-relative SD.
+        return unsafe {
+            proc(
+                body.cast(),
+                super::security::ASSIGN_SECURITY_DESCRIPTOR,
+                &raw mut info,
+                rel.as_mut_ptr().cast(),
+                &raw mut len,
+                &raw mut obj_sd,
+                0,
+                ty.generic_mapping(),
+                nk_ntabi::io::KERNEL_MODE,
+            )
+        };
+    }
+    // SAFETY: `body` is a live OB object.
+    if !unsafe { super::security::set(body, &rel) } {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     STATUS_SUCCESS
 }
@@ -1692,40 +1695,64 @@ pub unsafe fn own_record(body: *mut u8) -> *mut u8 {
     unsafe { block(body) }
 }
 
-/// Safely verify whether `body` is an OB-allocated pool object (named or
-/// unnamed) of type `expected`, returning the start of its pool block if so.
-/// Returns `None` if `body` is null, not in the kernel pool (e.g. a stack or
-/// raw-pool dummy struct), or has a different object type.
+/// Lock-free verification of whether `body` is a live OB-allocated pool object
+/// (named or unnamed) of type `expected`, returning the start of its pool block
+/// if so (ARCH-C2: avoids taking global `POOL.lock()` on every `FILE_OBJECT`
+/// operation). Returns `None` if `body` is null, unaligned, outside direct-map
+/// RAM (e.g. a stack or driver-image dummy struct), freed, or of a different
+/// object type.
 ///
 /// # Safety
 /// `body` is null or a readable pointer to a struct.
-unsafe fn verified_block_of_type(body: *mut u8, expected: &'static ObjectType) -> Option<*mut u8> {
-    if body.is_null() {
+pub(crate) unsafe fn verified_block_of_type(
+    body: *mut u8,
+    expected: &'static ObjectType,
+) -> Option<*mut u8> {
+    if body.is_null() || body.addr() % 16 != 0 {
         return None;
     }
-    let own = expected.own_front();
-    let named_prefix = size_of::<OBJECT_HEADER_NAME_INFO>();
-    for (extra, want_named) in [(0usize, false), (named_prefix, true)] {
-        let front = own + extra + OBJECT_BODY;
-        let candidate = body.wrapping_sub(front);
-        let Some((block_size, tag)) = pool::info(candidate) else {
-            continue;
-        };
-        if tag != TAG || block_size < front {
-            continue;
-        }
-        // SAFETY: `candidate` is verified to be a live `TAG` OB pool block
-        // large enough to hold `own_front`, optional `NAME_INFO`, and
-        // `OBJECT_HEADER` immediately before `body`.
-        let (has_name_info, ty) = unsafe {
-            let mask = (&raw const (*header(body)).InfoMask).read();
-            (mask & OB_INFOMASK_NAME != 0, type_of(body))
-        };
-        if has_name_info == want_named && core::ptr::eq(ty, expected) {
-            return Some(candidate);
-        }
+    let hdr = body.wrapping_sub(OBJECT_BODY);
+    if !crate::mm::is_direct_ram(hdr.addr(), OBJECT_BODY) {
+        return None;
     }
-    None
+    let hdr_ptr = hdr.cast::<OBJECT_HEADER>();
+    // SAFETY: `hdr` is 16-byte aligned and verified within direct-mapped RAM;
+    // atomic reads avoid data races against concurrent refcount/teardown updates.
+    let (tag, raw_type, info_mask, ptr_count) = unsafe {
+        let tag = core::sync::atomic::AtomicU32::from_ptr(&raw mut (*hdr_ptr).Reserved)
+            .load(Ordering::Acquire);
+        let raw_type = AtomicU8::from_ptr(&raw mut (*hdr_ptr).TypeIndex).load(Ordering::Relaxed);
+        let info_mask = AtomicU8::from_ptr(&raw mut (*hdr_ptr).InfoMask).load(Ordering::Relaxed);
+        let ptr_count =
+            AtomicI64::from_ptr(&raw mut (*hdr_ptr).PointerCount).load(Ordering::Acquire);
+        (tag, raw_type, info_mask, ptr_count)
+    };
+    let expected_idx = expected.index();
+    // Note: `ptr_count == 0` is still live during `delete()` (e.g. `IRP_MJ_CLOSE`
+    // querying per-file-object contexts); `Reserved` is cleared to `0` after
+    // `delete_procedure` returns and before `pool::free()`.
+    if ptr_count < 0
+        || tag != header_tag(hdr.addr() as u64, expected_idx)
+        || raw_type
+            != type_index(
+                expected_idx,
+                COOKIE.load(Ordering::Relaxed),
+                hdr.addr() as u64,
+            )
+    {
+        return None;
+    }
+    let extra = if (info_mask & OB_INFOMASK_NAME) != 0 {
+        size_of::<OBJECT_HEADER_NAME_INFO>()
+    } else {
+        0
+    };
+    let front = expected.own_front() + extra + OBJECT_BODY;
+    let candidate = body.wrapping_sub(front);
+    if !crate::mm::is_direct_ram(candidate.addr(), front) {
+        return None;
+    }
+    Some(candidate)
 }
 
 /// Safely check whether `body` is an OB-allocated pool object (named or
@@ -1797,6 +1824,8 @@ fn allocate(ty: &'static ObjectType, size: usize, name: Option<&[u16]>) -> Optio
             COOKIE.load(Ordering::Relaxed),
             header as u64,
         ));
+        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*header).Reserved)
+            .store(header_tag(header as u64, ty.index()), Ordering::Release);
         if named {
             let info = block.add(own).cast::<OBJECT_HEADER_NAME_INFO>();
             let buffer = block.add(characters).cast::<u16>();
@@ -2048,6 +2077,10 @@ unsafe fn delete(body: *mut u8) {
             }
         }
         super::security::object_freed(body);
+        // Clear the lock-free header authentication tag before returning the
+        // block to the pool so stale/reallocated memory never matches.
+        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*header(body)).Reserved)
+            .store(0, Ordering::Release);
     }
     // SAFETY: still the object's memory; its block is found before it
     // is given back.
@@ -2266,13 +2299,14 @@ pub unsafe extern "C" fn ObInsertObject(
     } else {
         // SAFETY: `body` is a live object of type `ty` created via `create_named`.
         let inserted = unsafe {
-            super::insert_named(
+            super::insert_named_as(
                 start.as_ref().map(ObRef::body),
                 &path,
                 body,
                 ty,
                 attributes & OBJ_PERMANENT != 0,
                 attributes & OBJ_OPENIF != 0,
+                probe_mode,
             )
         };
         drop(start);
@@ -2293,6 +2327,26 @@ pub unsafe extern "C" fn ObInsertObject(
         }
     };
 
+    // Enforce SD / OBJ_EXCLUSIVE access check when `OBJ_OPENIF` opened an
+    // existing object, and resolve generic rights for newly created handles (OB-1).
+    let granted = if existed {
+        let force_check = (attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK) != 0;
+        // SAFETY: `target` is live (referenced by `insert_named_as`).
+        match unsafe { super::check_access(target, desired_access, probe_mode, force_check) } {
+            Ok(g) => g,
+            Err(st) => {
+                // SAFETY: drop temporary lookup reference on `existing` and creator ref on `body`.
+                unsafe {
+                    dereference(target);
+                    dereference(body);
+                }
+                return st;
+            }
+        }
+    } else {
+        ty.resolve_access(desired_access)
+    };
+
     for _ in 0..object_pointer_bias {
         // SAFETY: `target` is live (held by `body` or `insert_named` ref).
         unsafe { reference(target) };
@@ -2307,7 +2361,7 @@ pub unsafe extern "C" fn ObInsertObject(
         let opened = unsafe {
             super::handle::open_with(
                 target,
-                desired_access,
+                granted,
                 nk_ob::handles::Attributes {
                     inherit: attributes & OBJ_INHERIT != 0,
                     protect_from_close: false,
@@ -2333,13 +2387,14 @@ pub unsafe extern "C" fn ObInsertObject(
                     // SAFETY: drop temporary lookup reference on `existing`.
                     unsafe { dereference(target) };
                 } else if !path.is_empty() {
-                    // Undo namespace publication of the newly inserted object so
-                    // it does not stay stranded (or permanently pinned) after
-                    // handle creation fails.
+                    // Undo namespace publication of the newly inserted object and
+                    // release the namespace's reference if it was still linked (OB-1).
                     // SAFETY: `body` is still referenced by the creator until below.
                     unsafe {
                         set_permanent(body, false);
-                        super::remove(body);
+                        if super::remove(body) {
+                            dereference(body);
+                        }
                     }
                 }
                 // SAFETY: consume creator's reference on failure.
@@ -2367,10 +2422,11 @@ pub unsafe extern "C" fn ObInsertObject(
 /// anything.
 static DEFERRED: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 
-/// The work item that deletes them: queued by whoever makes the list
-/// non-empty. A worker takes an item off its queue before running it,
-/// and the routine takes the whole list, so the next object deferred
-/// finds the list empty and the item free to be queued again.
+/// The work item that deletes deferred objects: queued whenever `DEFERRED`
+/// becomes non-empty and `DEFERRED_QUEUED` flips `false -> true`. Each worker
+/// invocation pops one item exclusively while `DEFERRED_QUEUED` remains `true`
+/// (single-popper MPSC), then clears `DEFERRED_QUEUED` and re-queues itself if
+/// more objects remain before invoking `delete(body)` concurrently.
 struct DeferredWork(UnsafeCell<WORK_QUEUE_ITEM>);
 
 // SAFETY: reached only through `ExQueueWorkItem`, which locks.

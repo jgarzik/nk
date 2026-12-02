@@ -259,11 +259,118 @@ pub(super) unsafe fn object_freed(body: *mut u8) {
     }
 }
 
+/// `SECURITY_OPERATION_CODE` values passed to `ObjectType::security_procedure`.
+pub const SET_SECURITY_DESCRIPTOR: u32 = 0;
+pub const QUERY_SECURITY_DESCRIPTOR: u32 = 1;
+pub const DELETE_SECURITY_DESCRIPTOR: u32 = 2;
+pub const ASSIGN_SECURITY_DESCRIPTOR: u32 = 3;
+/// `OWNER | GROUP | DACL | SACL | LABEL` security information bits.
+pub const ALL_SECURITY_INFORMATION: u32 = 0x0000_001F;
+
+/// Query an object's security descriptor via its registered
+/// `OB_SECURITY_METHOD` (`QUERY_SECURITY_DESCRIPTOR`). Returns `Ok(None)` when
+/// the object carries no security descriptor (`length == 0`).
+///
+/// # Safety
+/// `body` must be a live referenced object compatible with `proc`.
+pub unsafe fn query_via_procedure(
+    body: *mut u8,
+    proc: object::OB_SECURITY_METHOD,
+    information: u32,
+) -> Result<Option<alloc::vec::Vec<u8>>, NTSTATUS> {
+    let mut info = information;
+    let mut needed = 0u32;
+    let mut obj_sd = core::ptr::null_mut();
+    // SAFETY: per the contract.
+    let ty = unsafe { object::type_of(body) };
+    // SAFETY: sizing query with null output buffer and zero length.
+    let st = unsafe {
+        proc(
+            body.cast(),
+            QUERY_SECURITY_DESCRIPTOR,
+            &raw mut info,
+            core::ptr::null_mut(),
+            &raw mut needed,
+            &raw mut obj_sd,
+            0,
+            ty.generic_mapping(),
+            nk_ntabi::io::KERNEL_MODE,
+        )
+    };
+    if st == STATUS_SUCCESS && needed == 0 {
+        return Ok(None);
+    }
+    if st != nk_ntabi::status::STATUS_BUFFER_TOO_SMALL {
+        return Err(if st == STATUS_SUCCESS {
+            STATUS_INVALID_PARAMETER
+        } else {
+            st
+        });
+    }
+    let len = needed as usize;
+    let Ok(mut buf) = crate::rt::try_vec_with_capacity::<u8>(len) else {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    };
+    buf.resize(len, 0);
+    let mut cap = needed;
+    // SAFETY: `buf` has `cap` writable bytes.
+    let st2 = unsafe {
+        proc(
+            body.cast(),
+            QUERY_SECURITY_DESCRIPTOR,
+            &raw mut info,
+            buf.as_mut_ptr().cast(),
+            &raw mut cap,
+            &raw mut obj_sd,
+            0,
+            ty.generic_mapping(),
+            nk_ntabi::io::KERNEL_MODE,
+        )
+    };
+    if st2 != STATUS_SUCCESS {
+        return Err(st2);
+    }
+    buf.truncate((cap as usize).min(buf.len()));
+    if buf.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(buf))
+    }
+}
+
+/// Invoke `f` with a pointer to `body`'s self-relative security descriptor
+/// (or null if none), dispatching through `ObjectType::security_procedure`
+/// when registered and using the default `ob::security` store otherwise.
+///
+/// # Safety
+/// `body` must be a live referenced kernel object.
+pub unsafe fn with_object_sd<R>(body: *mut u8, f: impl FnOnce(*const u8) -> R) -> R {
+    // SAFETY: per the contract.
+    let ty = unsafe { object::type_of(body) };
+    if let Some(proc) = ty.security_procedure() {
+        // SAFETY: `body` is a live referenced object of type `ty`.
+        let copy = unsafe { query_via_procedure(body, proc, ALL_SECURITY_INFORMATION) };
+        let sd = match copy {
+            Ok(Some(ref bytes)) => bytes.as_ptr(),
+            _ => core::ptr::null(),
+        };
+        return f(sd);
+    }
+    // SAFETY: per the contract.
+    let sd = unsafe { reference(body) };
+    let result = f(sd);
+    if !sd.is_null() {
+        // SAFETY: matching reference taken above.
+        unsafe { release(sd) };
+    }
+    result
+}
+
 /// [`ObGetObjectSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obgetobjectsecurity):
-/// retrieve the security descriptor of `object`. For device objects whose
-/// descriptor lives in `DEVICE_OBJECT.SecurityDescriptor`, copies it into a
-/// pool block (`*memory_allocated = 1`); for other objects, takes a reference
-/// in the deduplicated descriptor store (`*memory_allocated = 0`).
+/// retrieve the security descriptor of `object`. Objects with a custom
+/// `ObjectType::security_procedure` copy into a pool block
+/// (`*memory_allocated = 1`); other objects take a reference in the
+/// deduplicated descriptor store (`*memory_allocated = 0`).
 ///
 /// # Safety
 /// `object` is a live referenced object; `security_descriptor` and
@@ -279,16 +386,20 @@ pub unsafe extern "C" fn ObGetObjectSecurity(
     // SAFETY: per the contract.
     unsafe {
         let body = object.cast::<u8>();
-        if core::ptr::eq(object::type_of(body), &raw const object::DEVICE_TYPE) {
-            if let Some(copy) = crate::io::device::copy_security(body.cast()) {
-                let block = pool::alloc(copy.len(), TAG);
-                if block.is_null() {
-                    return STATUS_INSUFFICIENT_RESOURCES;
+        if let Some(proc) = object::type_of(body).security_procedure() {
+            match query_via_procedure(body, proc, ALL_SECURITY_INFORMATION) {
+                Ok(Some(copy)) => {
+                    let block = pool::alloc(copy.len(), TAG);
+                    if block.is_null() {
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    }
+                    block.copy_from_nonoverlapping(copy.as_ptr(), copy.len());
+                    security_descriptor.write_unaligned(block.cast());
+                    memory_allocated.write(1);
+                    return STATUS_SUCCESS;
                 }
-                block.copy_from_nonoverlapping(copy.as_ptr(), copy.len());
-                security_descriptor.write_unaligned(block.cast());
-                memory_allocated.write(1);
-                return STATUS_SUCCESS;
+                Ok(None) => {}
+                Err(st) => return st,
             }
         } else {
             let sd = reference(body);

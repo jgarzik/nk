@@ -116,6 +116,26 @@ pub fn direct_to_phys(ptr: *const u8) -> u64 {
     ptr as u64 - HHDM.load(Ordering::Relaxed)
 }
 
+/// Lock-free range check: whether `[addr, addr + len)` lies entirely within
+/// the direct-mapped physical RAM window `[HHDM, HHDM + RAM_TOP)` (excluding
+/// kernel stacks, driver images, user space, and guard pages).
+#[inline]
+pub fn is_direct_ram(addr: usize, len: usize) -> bool {
+    let hhdm = HHDM.load(Ordering::Relaxed);
+    let ram_top = RAM_TOP.load(Ordering::Relaxed);
+    if hhdm == 0 || ram_top == 0 {
+        return false;
+    }
+    let a = addr as u64;
+    let Some(end) = a.checked_add(len as u64) else {
+        return false;
+    };
+    let Some(limit) = hhdm.checked_add(ram_top) else {
+        return false;
+    };
+    a >= hhdm && end <= limit
+}
+
 /// Where the loader left firmware's memory map: physical address, bytes,
 /// and bytes per descriptor.
 static MEMORY_MAP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
