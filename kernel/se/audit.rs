@@ -412,18 +412,25 @@ pub extern "C" fn SeAuditingFileEventsWithContext(
     0
 }
 
-/// Check `SeAuditPrivilege` for user-mode audit-alarm system services.
-fn check_audit_privilege() -> NTSTATUS {
+/// Check `SeAuditPrivilege` on the calling process's **primary** token for
+/// user-mode audit-alarm system services.
+///
+/// On Windows (`SepAccessCheckAndAuditAlarm` / `Nt*AuditAlarm`), the server
+/// calls these services while impersonating an unprivileged client, so the
+/// kernel checks `SeAuditPrivilege` against the server process's primary token
+/// rather than the client's impersonation token.
+pub(super) fn check_audit_privilege() -> NTSTATUS {
     let mode = crate::svc::capture::mode();
     if crate::svc::capture::is_user(mode) {
-        let ok = super::access::SeSinglePrivilegeCheck(
-            nk_ntabi::se::LUID {
-                LowPart: nk_se::token::SE_AUDIT_PRIVILEGE as u32,
-                HighPart: 0,
-            },
-            mode,
-        );
-        if ok == 0 {
+        let proc_ptr = crate::ps::process::PsGetCurrentProcess();
+        // SAFETY: current process is live; `PsDereferencePrimaryToken` balances.
+        let held = unsafe {
+            let tok = crate::ps::process::PsReferencePrimaryToken(proc_ptr);
+            let ok = super::token::privilege_enabled(tok.cast(), nk_se::token::SE_AUDIT_PRIVILEGE);
+            crate::ps::process::PsDereferencePrimaryToken(tok);
+            ok
+        };
+        if !held {
             return nk_ntabi::status::STATUS_PRIVILEGE_NOT_HELD;
         }
     }

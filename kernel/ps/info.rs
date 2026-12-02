@@ -92,6 +92,180 @@ pub extern "C" fn NtTerminateProcess(
     STATUS_SUCCESS
 }
 
+/// `NtGetNextProcess`: enumerate live processes in PID order, returning an
+/// opened handle to the next process after `process_handle` (or the first
+/// process when `process_handle` is null).
+///
+/// # Safety
+/// `new_process_handle` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtGetNextProcess(
+    process_handle: *mut c_void,
+    desired_access: u32,
+    handle_attributes: u32,
+    _flags: u32,
+    new_process_handle: *mut *mut c_void,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    let hmode = capture::handle_mode(mode);
+    let after_pid: u64 = if process_handle.is_null() {
+        0
+    } else {
+        let (prev, _) = match handle::reference_for(
+            process_handle as u64,
+            Some(&raw const object::PROCESS_TYPE),
+            0,
+            hmode,
+        ) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
+        // SAFETY: `prev` holds a live `EPROCESS`.
+        unsafe {
+            prev.body()
+                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                .cast::<u64>()
+                .read()
+        }
+    };
+    let (procs, _) = super::cid::snapshot_all();
+    let mut best: Option<(u64, usize)> = None;
+    for (idx, p) in procs.iter().enumerate() {
+        // SAFETY: `p` holds a live `EPROCESS`.
+        let pid = unsafe {
+            p.body()
+                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                .cast::<u64>()
+                .read()
+        };
+        if pid > after_pid && best.is_none_or(|(bpid, _)| pid < bpid) {
+            best = Some((pid, idx));
+        }
+    }
+    let Some((_, idx)) = best else {
+        return STATUS_NO_MORE_ENTRIES;
+    };
+    let next = &procs[idx];
+    let mut h_out = core::ptr::null_mut();
+    // SAFETY: `next` holds a live `EPROCESS`; enforces `SeAccessCheck` for `UserMode`.
+    let st = unsafe {
+        crate::ob::handle::ObOpenObjectByPointer(
+            next.body().cast(),
+            handle_attributes,
+            core::ptr::null_mut(),
+            desired_access,
+            &raw const object::PROCESS_TYPE,
+            mode,
+            &raw mut h_out,
+        )
+    };
+    if st != STATUS_SUCCESS {
+        return st;
+    }
+    // SAFETY: per the contract.
+    if let Err(err) = unsafe { capture::write(new_process_handle, h_out, mode) } {
+        let _ = handle::close_for(h_out as u64, hmode);
+        return err;
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtGetNextThread`: enumerate live threads belonging to `process_handle` in
+/// TID order, returning an opened handle to the next thread after
+/// `thread_handle` (or the first thread when `thread_handle` is null).
+///
+/// # Safety
+/// `new_thread_handle` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtGetNextThread(
+    process_handle: *mut c_void,
+    thread_handle: *mut c_void,
+    desired_access: u32,
+    handle_attributes: u32,
+    _flags: u32,
+    new_thread_handle: *mut *mut c_void,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    let hmode = capture::handle_mode(mode);
+    let (proc_ref, _) = match handle::reference_for(
+        process_handle as u64,
+        Some(&raw const object::PROCESS_TYPE),
+        0,
+        hmode,
+    ) {
+        Ok(found) => found,
+        Err(st) => return st,
+    };
+    // SAFETY: `proc_ref` holds a live `EPROCESS`.
+    let target_pid = unsafe {
+        proc_ref
+            .body()
+            .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+            .cast::<u64>()
+            .read()
+    };
+    let after_tid: u64 = if thread_handle.is_null() {
+        0
+    } else {
+        let (prev, _) = match handle::reference_for(
+            thread_handle as u64,
+            Some(&raw const object::THREAD_TYPE),
+            0,
+            hmode,
+        ) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
+        // SAFETY: `prev` holds a live `ETHREAD`.
+        let cid = unsafe {
+            prev.body()
+                .add(nk_ntabi::thread::CID)
+                .cast::<[u64; 2]>()
+                .read_unaligned()
+        };
+        cid[1]
+    };
+    let (_, threads) = super::cid::snapshot_all();
+    let mut best: Option<(u64, usize)> = None;
+    for (idx, t) in threads.iter().enumerate() {
+        // SAFETY: `t` holds a live `ETHREAD`.
+        let cid = unsafe {
+            t.body()
+                .add(nk_ntabi::thread::CID)
+                .cast::<[u64; 2]>()
+                .read_unaligned()
+        };
+        if cid[0] == target_pid && cid[1] > after_tid && best.is_none_or(|(btid, _)| cid[1] < btid)
+        {
+            best = Some((cid[1], idx));
+        }
+    }
+    let Some((_, idx)) = best else {
+        return STATUS_NO_MORE_ENTRIES;
+    };
+    let next = &threads[idx];
+    let mut h_out = core::ptr::null_mut();
+    // SAFETY: `next` holds a live `ETHREAD`; enforces `SeAccessCheck` for `UserMode`.
+    let st = unsafe {
+        crate::ob::handle::ObOpenObjectByPointer(
+            next.body().cast(),
+            handle_attributes,
+            core::ptr::null_mut(),
+            desired_access,
+            &raw const object::THREAD_TYPE,
+            mode,
+            &raw mut h_out,
+        )
+    };
+    if st != STATUS_SUCCESS {
+        return st;
+    }
+    // SAFETY: per the contract.
+    if let Err(err) = unsafe { capture::write(new_thread_handle, h_out, mode) } {
+        let _ = handle::close_for(h_out as u64, hmode);
+        return err;
+    }
+    STATUS_SUCCESS
+}
+
 /// [`NtQueryInformationProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-zwqueryinformationprocess).
 ///
 /// # Safety

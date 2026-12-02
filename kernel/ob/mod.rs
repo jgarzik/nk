@@ -145,6 +145,7 @@ fn record(ns: &mut Namespace, dir: DirId, body: *mut u8) -> bool {
 pub fn init() -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory for the object namespace";
     let public_sd = crate::se::public_directory_sd().ok_or(NO_MEMORY)?;
+    let bno_sd = crate::se::base_named_objects_sd().ok_or(NO_MEMORY)?;
     let root = object::create(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE).ok_or(NO_MEMORY)?;
     // SAFETY: the object just made.
     unsafe {
@@ -154,15 +155,20 @@ pub fn init() -> Result<(), &'static str> {
         }
     }
     NAMESPACE.lock().root = Entry(root);
-    for name in DIRECTORIES {
-        let name = wide(name);
+    for dir_name in DIRECTORIES {
+        let name = wide(dir_name);
         let path: Vec<u16> = core::iter::once(u16::from(b'\\'))
             .chain(name.iter().copied())
             .collect();
         let body = object::create_named(&object::DIRECTORY_TYPE, OBJECT_DIRECTORY_SIZE, &name)
             .ok_or(NO_MEMORY)?;
+        let sd = if dir_name == "BaseNamedObjects" {
+            &bno_sd
+        } else {
+            &public_sd
+        };
         // SAFETY: `body` is a fresh directory object.
-        if !unsafe { security::set(body, &public_sd) } {
+        if !unsafe { security::set(body, sd) } {
             return Err(NO_MEMORY);
         }
         let mut ns = NAMESPACE.lock();

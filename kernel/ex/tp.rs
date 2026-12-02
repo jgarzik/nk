@@ -1024,12 +1024,15 @@ pub struct WorkerFactory {
     total_workers: AtomicU32,
     ready_workers: AtomicU32,
     waiting_workers: AtomicU32,
+    starting_workers: AtomicU32,
     release_count: AtomicU32,
     pending_workers: AtomicU32,
     binding_count: AtomicU32,
     shutdown: AtomicBool,
     paused: AtomicBool,
+    create_queued: AtomicBool,
     wake: core::cell::UnsafeCell<nk_ntabi::ke::KEVENT>,
+    create_work: core::cell::UnsafeCell<nk_ntabi::ex::WORK_QUEUE_ITEM>,
 }
 
 /// `WORKER_FACTORY_TYPE`'s delete procedure.
@@ -1037,8 +1040,10 @@ pub struct WorkerFactory {
 /// # Safety
 /// `body` is a `WorkerFactory` with zero remaining references.
 pub unsafe extern "C" fn wf_deleted(body: *mut c_void) {
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; `iocp` is still alive until `drop_in_place`.
     unsafe {
+        let wf = &*body.cast::<WorkerFactory>();
+        completion::unbind_worker_factory(wf.iocp.body(), body.cast());
         core::ptr::drop_in_place(body.cast::<WorkerFactory>());
     }
 }
@@ -1056,6 +1061,7 @@ fn ensure_workers(wf: &WorkerFactory, target: u32) {
             wf.total_workers.fetch_sub(1, Ordering::AcqRel);
             break;
         }
+        wf.starting_workers.fetch_add(1, Ordering::AcqRel);
         // SAFETY: `wf.process` is a live user `EPROCESS`.
         let spawned = unsafe {
             crate::ps::user::create_thread(
@@ -1069,8 +1075,80 @@ fn ensure_workers(wf: &WorkerFactory, target: u32) {
             )
         };
         if spawned.is_err() {
+            let _ = wf
+                .starting_workers
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
             wf.total_workers.fetch_sub(1, Ordering::AcqRel);
             break;
+        }
+    }
+}
+
+/// `PASSIVE_LEVEL` work item that spawns a worker thread for a `WorkerFactory`
+/// when a completion packet arrived on its IOCP at `DISPATCH_LEVEL`.
+///
+/// # Safety
+/// `param` is a live `WORKER_FACTORY_TYPE` body pointer transferred via
+/// [`ObRef::into_raw`] in [`on_iocp_packet`].
+unsafe extern "C" fn wf_deferred_create(param: *mut c_void) {
+    // SAFETY: per the contract; adopts the reference queued by `on_iocp_packet`.
+    let wf_ref = unsafe { ObRef::adopt(param.cast::<u8>()) };
+    // SAFETY: `wf_ref` keeps the `WorkerFactory` alive.
+    let wf = unsafe { &*wf_ref.body().cast::<WorkerFactory>() };
+    wf.create_queued.store(false, Ordering::Release);
+    if wf.shutdown.load(Ordering::Acquire) || wf.paused.load(Ordering::Acquire) {
+        return;
+    }
+    if wf.waiting_workers.load(Ordering::Acquire) > 0
+        || wf.starting_workers.load(Ordering::Acquire) > 0
+    {
+        return;
+    }
+    // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
+    if unsafe { completion::depth(wf.iocp.body()) } == 0 {
+        return;
+    }
+    let cur = wf.total_workers.load(Ordering::Acquire);
+    ensure_workers(wf, cur.saturating_add(1));
+}
+
+/// Called by [`completion::post`] when a packet is posted to an `IoCompletion`
+/// bound to a `WorkerFactory` (`ExpWorkerFactoryCheckCreate`). If no worker is
+/// currently waiting or starting, spawns one (directly at `PASSIVE_LEVEL`, or
+/// via `ExQueueWorkItem` when called at `DISPATCH_LEVEL`).
+pub fn on_iocp_packet(wf_ref: ObRef) {
+    // SAFETY: `wf_ref` keeps the `WorkerFactory` alive.
+    let wf = unsafe { &*wf_ref.body().cast::<WorkerFactory>() };
+    if wf.shutdown.load(Ordering::Acquire) || wf.paused.load(Ordering::Acquire) {
+        return;
+    }
+    if wf.waiting_workers.load(Ordering::Acquire) > 0
+        || wf.starting_workers.load(Ordering::Acquire) > 0
+    {
+        return;
+    }
+    let cur = wf.total_workers.load(Ordering::Acquire);
+    let max = wf.max_threads.load(Ordering::Acquire).max(1);
+    if cur >= max {
+        return;
+    }
+    if wf.create_queued.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if crate::ke::kspin::KeGetCurrentIrql() == 0 {
+        wf.create_queued.store(false, Ordering::Release);
+        ensure_workers(wf, cur.saturating_add(1));
+    } else {
+        let raw = wf_ref.into_raw();
+        // SAFETY: `create_queued` flipped `false -> true`, granting exclusive
+        // access to `wf.create_work`; `wf_deferred_create` adopts `raw`.
+        unsafe {
+            let item = wf.create_work.get();
+            (*item).List.Flink = core::ptr::null_mut();
+            (*item).List.Blink = core::ptr::null_mut();
+            (*item).WorkerRoutine = Some(wf_deferred_create);
+            (*item).Parameter = raw.cast();
+            crate::ex::work::ExQueueWorkItem(item, 0 /* CriticalWorkQueue */);
         }
     }
 }
@@ -1141,15 +1219,22 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
             total_workers: AtomicU32::new(0),
             ready_workers: AtomicU32::new(0),
             waiting_workers: AtomicU32::new(0),
+            starting_workers: AtomicU32::new(0),
             release_count: AtomicU32::new(0),
             pending_workers: AtomicU32::new(0),
             binding_count: AtomicU32::new(0),
             shutdown: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            create_queued: AtomicBool::new(false),
             wake: core::cell::UnsafeCell::new(core::mem::zeroed()),
+            create_work: core::cell::UnsafeCell::new(core::mem::zeroed()),
         });
         let wf = &*body.cast::<WorkerFactory>();
         crate::ke::wait::KeInitializeEvent(wf.wake.get(), 1 /* SynchronizationEvent */, 0);
+        completion::bind_worker_factory(wf.iocp.body(), body);
+        if completion::depth(wf.iocp.body()) > 0 {
+            ensure_workers(wf, 1);
+        }
     }
     // SAFETY: `body` starts with 1 reference.
     let held = unsafe { ObRef::adopt(body) };
@@ -1425,6 +1510,9 @@ pub extern "C" fn NtWorkerFactoryWorkerReady(wf_handle: *mut c_void) -> NTSTATUS
     // SAFETY: `held` is a live `WorkerFactory`.
     let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
     wf.ready_workers.fetch_add(1, Ordering::AcqRel);
+    let _ = wf
+        .starting_workers
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
     STATUS_SUCCESS
 }
 
@@ -1517,6 +1605,9 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
         if wf.shutdown.load(Ordering::Acquire) {
             // SAFETY: chain-wake any other sleeping workers on shutdown.
             unsafe { crate::ke::wait::KeSetEvent(wf.wake.get(), 0, 0) };
+            let _ = wf
+                .total_workers
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
             // `ntdll!TppWorkerThread` exits cleanly on `STATUS_ABANDONED_WAIT_0`
             // (0x80) and `STATUS_TIMEOUT` (0x102), whereas any unrecognized error
             // status causes it to loop and call `NtWaitForWorkViaWorkerFactory` again.
@@ -1594,6 +1685,11 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
             || st == STATUS_ALERTED as u32
             || st == STATUS_USER_APC as u32
         {
+            if st == STATUS_TIMEOUT as u32 {
+                let _ = wf
+                    .total_workers
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+            }
             return st as NTSTATUS;
         }
     }

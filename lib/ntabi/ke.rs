@@ -526,6 +526,8 @@ pub const SHARED_NATIVE_PROCESSOR_ARCHITECTURE: usize = 0x26A;
 /// `NtMajorVersion` (`10`) and `NtMinorVersion` (`0`).
 pub const SHARED_NT_MAJOR_VERSION: usize = 0x26C;
 pub const SHARED_NT_MINOR_VERSION: usize = 0x270;
+/// `SuiteMask`, 32 bits (`VER_SUITE_TERMINAL | VER_SUITE_SINGLEUSERTS = 0x110`).
+pub const SHARED_SUITE_MASK: usize = 0x2D0;
 /// `ProcessorFeatures`: `[u8; 64]`, indexed by `PF_*`.
 pub const SHARED_PROCESSOR_FEATURES: usize = 0x274;
 /// `MitigationPolicies`, 8 bits.

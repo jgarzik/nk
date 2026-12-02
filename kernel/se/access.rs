@@ -1005,16 +1005,9 @@ pub unsafe extern "C" fn NtAccessCheckAndAuditAlarm(
     generate_on_close: *mut u8,
 ) -> NTSTATUS {
     let mode = crate::svc::capture::mode();
-    if crate::svc::capture::is_user(mode)
-        && SeSinglePrivilegeCheck(
-            LUID {
-                LowPart: nk_se::token::SE_AUDIT_PRIVILEGE as u32,
-                HighPart: 0,
-            },
-            mode,
-        ) == 0
-    {
-        return STATUS_PRIVILEGE_NOT_HELD;
+    let priv_st = super::audit::check_audit_privilege();
+    if priv_st != STATUS_SUCCESS {
+        return priv_st;
     }
     let tok = match snapshot_effective_token() {
         Ok(t) => t,

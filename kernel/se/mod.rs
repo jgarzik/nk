@@ -1951,6 +1951,18 @@ pub fn public_directory_sd() -> Option<Vec<u8>> {
         .ok()
 }
 
+/// Security descriptor for `\BaseNamedObjects`, matching Windows' `basesrv`
+/// DACL so `LocalService`, `NetworkService`, and authenticated users can open
+/// and create synchronization objects (`DIRECTORY_ALL_ACCESS` for `SY`/`BA`,
+/// `READ_CONTROL | QUERY | TRAVERSE | CREATE_OBJECT | CREATE_SUBDIRECTORY`
+/// for `AU`/`LS`/`NS`, and `READ_CONTROL | QUERY | TRAVERSE` for `WD`).
+pub fn base_named_objects_sd() -> Option<Vec<u8>> {
+    nk_se::sddl::parse(
+        "O:BAG:SYD:P(A;;0x000F000F;;;SY)(A;;0x000F000F;;;BA)(A;;0x0002000F;;;AU)(A;;0x0002000F;;;LS)(A;;0x0002000F;;;NS)(A;;0x00020003;;;WD)",
+    )
+    .ok()
+}
+
 /// Whether the calling thread's effective token holds `SeChangeNotifyPrivilege`
 /// enabled (Windows bypass-traverse-checking privilege, `SEC-5`).
 pub fn subject_has_traverse_privilege() -> bool {
@@ -2247,23 +2259,32 @@ pub extern "C" fn SeTokenIsRestricted(_token: *mut c_void) -> u8 {
     0
 }
 
-/// `SeQueryAuthenticationIdToken`: write the token's authentication LUID
-/// (`SYSTEM_LUID = 0x3E7`).
+/// `SeQueryAuthenticationIdToken`: write the token's authentication LUID.
 ///
 /// # Safety
-/// `authentication_id` is writable.
+/// `token` is null or a live `TOKEN_TYPE` object; `authentication_id` is writable.
 pub unsafe extern "C" fn SeQueryAuthenticationIdToken(
-    _token: *mut c_void,
+    token: *mut c_void,
     authentication_id: *mut nk_ntabi::se::LUID,
 ) -> NTSTATUS {
     if authentication_id.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    let luid = if !token.is_null() && {
+        // SAFETY: per the contract, `token` is a live OB object pointer.
+        let ty = unsafe { crate::ob::object::type_of(token.cast()) };
+        core::ptr::eq(ty, &raw const crate::ob::object::TOKEN_TYPE)
+    } {
+        // SAFETY: verified live `TOKEN_TYPE` body.
+        unsafe { token::authentication_id(token.cast()) }
+    } else {
+        nk_se::token::SYSTEM_LUID
+    };
     // SAFETY: per the contract.
     unsafe {
         authentication_id.write_unaligned(nk_ntabi::se::LUID {
-            LowPart: 0x3E7,
-            HighPart: 0,
+            LowPart: luid as u32,
+            HighPart: (luid >> 32) as i32,
         });
     }
     STATUS_SUCCESS

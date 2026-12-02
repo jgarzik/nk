@@ -444,10 +444,11 @@ pub unsafe extern "C" fn ExGetSystemFirmwareTable(
 
 /// [`ExVerifySuite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exverifysuite):
 /// check whether the running Windows product suite includes `suite_type`
-/// (`sacdrv.sys`). Reports `SingleUserTS` (`8`) only, matching workstation/WinPE.
+/// (`sacdrv.sys`). Reports `TerminalServer` (`4`) and `SingleUserTS` (`8`),
+/// matching workstation/WinPE (`KUSER_SHARED_DATA.SuiteMask = 0x110`).
 pub extern "C" fn ExVerifySuite(suite_type: u32) -> u8 {
-    // `SingleUserTS` = 8 (`VER_SUITE_SINGLEUSERTS`).
-    u8::from(suite_type == 8)
+    // `TerminalServer` = 4 (`VER_SUITE_TERMINAL`), `SingleUserTS` = 8 (`VER_SUITE_SINGLEUSERTS`).
+    u8::from(suite_type == 4 || suite_type == 8)
 }
 
 pub use crate::svc::zw::ZwSetSystemInformation;

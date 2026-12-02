@@ -82,6 +82,180 @@ unsafe fn write_path(to: *mut u8, path: &[u8; MODULE_PATH_LENGTH]) {
     unsafe { core::ptr::copy_nonoverlapping(path.as_ptr(), to, length + 1) };
 }
 
+/// Class 5 (`SystemProcessInformation`): snapshot of every live process and its
+/// active threads in Windows 10 64-bit `SYSTEM_PROCESS_INFORMATION` +
+/// `SYSTEM_THREAD_INFORMATION` layout.
+///
+/// # Safety
+/// `buffer` is writable for `length` bytes; `buffer_orig` is the caller's base
+/// pointer corresponding to `buffer`.
+unsafe fn process_list(buffer: *mut u8, buffer_orig: *mut u8, length: u32) -> (NTSTATUS, u32) {
+    struct ProcSnap {
+        pid: u64,
+        parent_pid: u64,
+        session_id: u32,
+        base_priority: i32,
+        name: Vec<u16>,
+        threads: Vec<u64>,
+    }
+
+    let (procs, threads) = crate::ps::cid::snapshot_all();
+    let mut entries: Vec<ProcSnap> = Vec::new();
+    if entries.try_reserve_exact(procs.len()).is_err() {
+        return (STATUS_INSUFFICIENT_RESOURCES, 0);
+    }
+    for p in &procs {
+        let ptr = p.body();
+        // SAFETY: `p` holds a live reference to an `EPROCESS`.
+        let (pid, parent_pid, session_id, is_sys) = unsafe {
+            let pid = ptr
+                .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                .cast::<u64>()
+                .read();
+            let ppid = ptr
+                .add(nk_ntabi::process::INHERITED_FROM_UNIQUE_PROCESS_ID)
+                .cast::<u64>()
+                .read();
+            let sid = crate::ps::process::PsGetProcessSessionId(ptr.cast());
+            let is_sys = ptr == crate::ps::process::system();
+            (pid, ppid, sid, is_sys)
+        };
+        let name: Vec<u16> = if is_sys {
+            "System".encode_utf16().collect()
+        } else if let Some(st) =
+            // SAFETY: `p` keeps `ptr` alive.
+            unsafe { crate::ps::process::user_state(ptr) }
+        {
+            let slice = st.image_path.as_slice();
+            let start = slice
+                .iter()
+                .rposition(|&c| c == u16::from(b'\\'))
+                .map_or(0, |i| i + 1);
+            slice[start..].to_vec()
+        } else {
+            let mut raw = [0u8; 16];
+            // SAFETY: `ptr` is a live `EPROCESS`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    ptr.add(nk_ntabi::process::IMAGE_FILE_NAME),
+                    raw.as_mut_ptr(),
+                    15,
+                );
+            }
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(15);
+            raw[..end].iter().map(|&b| u16::from(b)).collect()
+        };
+        entries.push(ProcSnap {
+            pid,
+            parent_pid,
+            session_id,
+            base_priority: 8,
+            name,
+            threads: Vec::new(),
+        });
+    }
+    entries.sort_unstable_by_key(|e| e.pid);
+
+    for t in &threads {
+        let ptr = t.body();
+        // SAFETY: `t` holds a live reference to an `ETHREAD`.
+        let cid = unsafe {
+            ptr.add(nk_ntabi::thread::CID)
+                .cast::<[u64; 2]>()
+                .read_unaligned()
+        };
+        if let Ok(idx) = entries.binary_search_by_key(&cid[0], |e| e.pid) {
+            entries[idx].threads.push(cid[1]);
+        }
+    }
+    drop(threads);
+    drop(procs);
+
+    let proc_hdr = size_of::<SYSTEM_PROCESS_INFORMATION>();
+    let thread_sz = size_of::<SYSTEM_THREAD_INFORMATION>();
+    let mut total_needed = 0usize;
+    for e in &entries {
+        let name_bytes = if e.name.is_empty() {
+            0
+        } else {
+            (e.name.len() + 1) * 2
+        };
+        let sz = (proc_hdr + e.threads.len() * thread_sz + name_bytes).next_multiple_of(8);
+        total_needed = total_needed.saturating_add(sz);
+    }
+    let Ok(needed_u32) = u32::try_from(total_needed) else {
+        return (STATUS_INSUFFICIENT_RESOURCES, 0);
+    };
+    if length < needed_u32 {
+        return (STATUS_INFO_LENGTH_MISMATCH, needed_u32);
+    }
+    if total_needed == 0 {
+        return (STATUS_SUCCESS, 0);
+    }
+    // SAFETY: per the contract, `buffer` has at least `total_needed` writable bytes.
+    unsafe {
+        buffer.write_bytes(0, total_needed);
+        let mut offset = 0usize;
+        for (idx, e) in entries.iter().enumerate() {
+            let name_bytes = if e.name.is_empty() {
+                0
+            } else {
+                (e.name.len() + 1) * 2
+            };
+            let thread_bytes = e.threads.len() * thread_sz;
+            let entry_size = (proc_hdr + thread_bytes + name_bytes).next_multiple_of(8);
+            let next_off = if idx + 1 < entries.len() {
+                entry_size as u32
+            } else {
+                0
+            };
+            let p_out = buffer.add(offset).cast::<SYSTEM_PROCESS_INFORMATION>();
+            (&raw mut (*p_out).NextEntryOffset).write_unaligned(next_off);
+            (&raw mut (*p_out).NumberOfThreads).write_unaligned(e.threads.len() as u32);
+            (&raw mut (*p_out).NumberOfThreadsHighWatermark)
+                .write_unaligned(e.threads.len() as u32);
+            (&raw mut (*p_out).BasePriority).write_unaligned(e.base_priority);
+            (&raw mut (*p_out).UniqueProcessId)
+                .write_unaligned(core::ptr::with_exposed_provenance_mut(e.pid as usize));
+            (&raw mut (*p_out).InheritedFromUniqueProcessId).write_unaligned(
+                core::ptr::with_exposed_provenance_mut(e.parent_pid as usize),
+            );
+            (&raw mut (*p_out).SessionId).write_unaligned(e.session_id);
+            (&raw mut (*p_out).UniqueProcessKey).write_unaligned(e.pid as usize);
+
+            let threads_base = buffer.add(offset + proc_hdr);
+            for (ti, &tid) in e.threads.iter().enumerate() {
+                let t_out = threads_base
+                    .add(ti * thread_sz)
+                    .cast::<SYSTEM_THREAD_INFORMATION>();
+                (&raw mut (*t_out).UniqueProcess)
+                    .write_unaligned(core::ptr::with_exposed_provenance_mut(e.pid as usize));
+                (&raw mut (*t_out).UniqueThread)
+                    .write_unaligned(core::ptr::with_exposed_provenance_mut(tid as usize));
+                (&raw mut (*t_out).Priority).write_unaligned(e.base_priority);
+                (&raw mut (*t_out).BasePriority).write_unaligned(e.base_priority);
+                (&raw mut (*t_out).ThreadState).write_unaligned(5); // Waiting
+            }
+
+            if !e.name.is_empty() {
+                let name_off = offset + proc_hdr + thread_bytes;
+                let dst_local = buffer.add(name_off).cast::<u16>();
+                dst_local.copy_from_nonoverlapping(e.name.as_ptr(), e.name.len());
+                dst_local.add(e.name.len()).write_unaligned(0);
+                let byte_len = (e.name.len() * 2).min(usize::from(u16::MAX)) as u16;
+                let max_len = ((e.name.len() + 1) * 2).min(usize::from(u16::MAX)) as u16;
+                (&raw mut (*p_out).ImageName).write_unaligned(UNICODE_STRING {
+                    Length: byte_len,
+                    MaximumLength: max_len,
+                    Buffer: buffer_orig.wrapping_add(name_off).cast::<u16>(),
+                });
+            }
+            offset += entry_size;
+        }
+    }
+    (STATUS_SUCCESS, needed_u32)
+}
+
 /// Class 11: the count of loaded modules and as many entries as fit.
 /// `Section` and `MappedBase` of an entry are not written, as on
 /// Windows. `Flags` is zero: NK keeps no loader flags. `None` without
@@ -510,6 +684,11 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
             // SAFETY: per the contract; length is 32 bytes.
             unsafe { buffer.write_bytes(0, 32) };
         }),
+        // `SystemProcessInformation` (5): snapshot of all live processes and their threads.
+        SYSTEM_PROCESS_INFORMATION_CLASS => {
+            // SAFETY: `buffer` is staged/probed for `length` bytes.
+            unsafe { process_list(buffer, buffer_orig, length) }
+        }
         // `SystemFlagsInformation` (9): 4-byte `NtGlobalFlag` (0).
         9 => fixed(Fixed::Exactly(4), &|| {
             // SAFETY: per the contract; length is 4 bytes.

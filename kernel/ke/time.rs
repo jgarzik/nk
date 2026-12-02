@@ -29,8 +29,8 @@ use nk_ntabi::ke::{
     SHARED_NATIVE_PROCESSOR_ARCHITECTURE, SHARED_NT_BUILD_NUMBER, SHARED_NT_MAJOR_VERSION,
     SHARED_NT_MINOR_VERSION, SHARED_NT_PRODUCT_TYPE, SHARED_NT_SYSTEM_ROOT,
     SHARED_NUMBER_OF_PHYSICAL_PAGES, SHARED_PRODUCT_TYPE_IS_VALID, SHARED_QPC_DATA,
-    SHARED_QPC_FREQUENCY, SHARED_SYSTEM_CALL, SHARED_SYSTEM_TIME, SHARED_TEST_RET_INSTRUCTION,
-    SHARED_TICK_COUNT, SHARED_TICK_MULTIPLIER, SHARED_TIME_ZONE_BIAS,
+    SHARED_QPC_FREQUENCY, SHARED_SUITE_MASK, SHARED_SYSTEM_CALL, SHARED_SYSTEM_TIME,
+    SHARED_TEST_RET_INSTRUCTION, SHARED_TICK_COUNT, SHARED_TICK_MULTIPLIER, SHARED_TIME_ZONE_BIAS,
     SHARED_UNPARKED_PROCESSOR_COUNT,
 };
 use nk_ntabi::seh::x64::{XSTATE_CONTEXT, XSTATE_SAVE};
@@ -240,6 +240,12 @@ pub fn init(info: &BootInfo) -> Result<(), &'static str> {
         page.add(SHARED_NT_MINOR_VERSION)
             .cast::<u32>()
             .write_volatile(0);
+        // `VER_SUITE_TERMINAL (0x10) | VER_SUITE_SINGLEUSERTS (0x100)`:
+        // standard Windows 10 Workstation / WinPE suite mask read by
+        // `ntdll!RtlGetSuiteMask` and `winsta.dll`.
+        page.add(SHARED_SUITE_MASK)
+            .cast::<u32>()
+            .write_volatile(0x0110);
         // NXSupportPolicy = AlwaysOn (2 in bits 0..2).
         page.add(SHARED_MITIGATION_POLICIES).write_volatile(2);
         // Non-zero `CyclesPerYield` (Windows `KiComputeCyclesPerYield`); ntdll

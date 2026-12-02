@@ -81,7 +81,7 @@ pub(super) fn referenced(
 ///
 /// # Safety
 /// `token` is a newly created referenced token object; `opened` is writable.
-unsafe fn open_created(
+pub(super) unsafe fn open_created(
     token: *mut u8,
     access: u32,
     attributes: u32,
@@ -512,7 +512,9 @@ pub unsafe extern "C" fn NtAdjustPrivilegesToken(
 
 /// `NtSetInformationToken`: update mutable token fields (`TokenSessionId` = 12,
 /// `TokenSessionReference` = 14, `TokenDefaultDacl` = 6, `TokenOwner` = 4,
-/// `TokenPrimaryGroup` = 5).
+/// `TokenPrimaryGroup` = 5, `TokenOrigin` = 17, `TokenLinkedToken` = 19,
+/// `TokenVirtualizationAllowed` = 23, `TokenVirtualizationEnabled` = 24,
+/// `TokenIntegrityLevel` = 25, `TokenUIAccess` = 26, `TokenMandatoryPolicy` = 27).
 ///
 /// # Safety
 /// `token_information` must satisfy `PreviousMode`.
@@ -528,6 +530,14 @@ pub unsafe extern "C" fn NtSetInformationToken(
     const TOKEN_SESSION_ID: u32 = 12;
     const TOKEN_SESSION_REFERENCE: u32 = 14;
     const TOKEN_AUDIT_POLICY: u32 = 16;
+    const TOKEN_ORIGIN: u32 = 17;
+    const TOKEN_LINKED_TOKEN: u32 = 19;
+    const TOKEN_VIRTUALIZATION_ALLOWED: u32 = 23;
+    const TOKEN_VIRTUALIZATION_ENABLED: u32 = 24;
+    const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+    const TOKEN_UI_ACCESS: u32 = 26;
+    const TOKEN_MANDATORY_POLICY: u32 = 27;
+    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
     const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
 
     let mode = crate::svc::capture::mode();
@@ -563,6 +573,92 @@ pub unsafe extern "C" fn NtSetInformationToken(
                 };
             // SAFETY: `source` is a live `TOKEN_TYPE` object.
             unsafe { token::set_session_id(source.body(), sid) };
+            STATUS_SUCCESS
+        }
+        TOKEN_MANDATORY_POLICY => {
+            if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_DEFAULT) == 0 {
+                return STATUS_ACCESS_DENIED;
+            }
+            if token_information_length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let policy =
+                match unsafe { crate::svc::capture::read(token_information.cast::<u32>(), mode) } {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+            if (policy & !0x3) != 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            // SAFETY: `source` is a live `TOKEN_TYPE` object.
+            unsafe { token::set_mandatory_policy(source.body(), policy) };
+            STATUS_SUCCESS
+        }
+        TOKEN_UI_ACCESS => {
+            if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_DEFAULT) == 0 {
+                return STATUS_ACCESS_DENIED;
+            }
+            if token_information_length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let val =
+                match unsafe { crate::svc::capture::read(token_information.cast::<u32>(), mode) } {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+            // SAFETY: `source` is a live `TOKEN_TYPE` object.
+            unsafe { token::set_ui_access(source.body(), u32::from(val != 0)) };
+            STATUS_SUCCESS
+        }
+        TOKEN_VIRTUALIZATION_ENABLED => {
+            if crate::svc::capture::is_user(mode) && (granted & TOKEN_ADJUST_DEFAULT) == 0 {
+                return STATUS_ACCESS_DENIED;
+            }
+            if token_information_length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let val =
+                match unsafe { crate::svc::capture::read(token_information.cast::<u32>(), mode) } {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+            // SAFETY: `source` is a live `TOKEN_TYPE` object.
+            unsafe { token::set_virtualization_enabled(source.body(), u32::from(val != 0)) };
+            STATUS_SUCCESS
+        }
+        TOKEN_ORIGIN => {
+            if token_information_length < 8 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            let origin =
+                match unsafe { crate::svc::capture::read(token_information.cast::<u64>(), mode) } {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+            // SAFETY: `source` is a live `TOKEN_TYPE` object.
+            unsafe { token::set_origin(source.body(), origin) };
+            STATUS_SUCCESS
+        }
+        TOKEN_VIRTUALIZATION_ALLOWED => {
+            if token_information_length < 4 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            STATUS_SUCCESS
+        }
+        TOKEN_LINKED_TOKEN => {
+            if token_information_length < 8 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            STATUS_SUCCESS
+        }
+        TOKEN_INTEGRITY_LEVEL => {
+            if token_information_length < 16 {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
             STATUS_SUCCESS
         }
         TOKEN_SESSION_REFERENCE
@@ -856,9 +952,18 @@ pub unsafe extern "C" fn NtFilterToken(
         }
     }
 
+    // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive.
+    let (parent_id, orig) = unsafe {
+        (
+            token::of(tok_ref.body()).token_id,
+            token::get_origin(tok_ref.body()),
+        )
+    };
     let Some(new_body) = token::create(copy) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
+    // SAFETY: `new_body` is a freshly allocated `TOKEN_TYPE` object.
+    unsafe { token::set_parent(new_body, parent_id, orig) };
     // SAFETY: `new_body` is a newly created referenced token object.
     let st = unsafe { open_created(new_body, granted, 0, new_token_handle) };
     // SAFETY: release creation reference (handle now holds one on success).
@@ -1254,7 +1359,12 @@ pub unsafe extern "C" fn NtCreateLowBoxToken(
         }
     };
     // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive.
-    let mut copy = unsafe { token::snapshot(tok_ref.body()) };
+    let (mut copy, parent_id, orig) = unsafe {
+        let s = token::snapshot(tok_ref.body());
+        let pid = s.token_id;
+        let o = token::get_origin(tok_ref.body());
+        (s, pid, o)
+    };
     copy.token_id = token::allocate_luid();
     copy.modified_id = token::allocate_luid();
     if !package_sid.is_null() {
@@ -1271,6 +1381,8 @@ pub unsafe extern "C" fn NtCreateLowBoxToken(
     let Some(new_body) = token::create(copy) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
+    // SAFETY: `new_body` is a freshly allocated `TOKEN_TYPE` object.
+    unsafe { token::set_parent(new_body, parent_id, orig) };
     let grant = if desired_access == 0 {
         granted
     } else {

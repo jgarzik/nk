@@ -54,6 +54,17 @@ struct TokenBody {
     /// Mutable session ID updated by `NtSetInformationToken(TokenSessionId)`
     /// and `ps::session::set_process_session`.
     session_id: AtomicU32,
+    /// Mutable `TOKEN_MANDATORY_POLICY` flags (default `1` = `NO_WRITE_UP`).
+    mandatory_policy: AtomicU32,
+    /// Mutable `TokenUIAccess` flag (default `1` for system tokens).
+    ui_access: AtomicU32,
+    /// Mutable `TokenVirtualizationEnabled` flag.
+    virtualization_enabled: AtomicU32,
+    /// Mutable `TOKEN_ORIGIN.OriginatingLogonSession` LUID.
+    origin: AtomicU64,
+    /// `TokenId` of the token this token was derived from (via duplicate,
+    /// filter, or LowBox creation), or `0` for root tokens.
+    parent_token_id: AtomicU64,
     /// Bitmask of currently enabled privileges (bit `1u64 << luid` for
     /// `luid < 64`), updated atomically by `NtAdjustPrivilegesToken`.
     enabled_privileges: AtomicU64,
@@ -97,6 +108,11 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
         body.cast::<TokenBody>().write(TokenBody {
             magic: MAGIC_REAL,
             session_id: AtomicU32::new(initial_session),
+            mandatory_policy: AtomicU32::new(1),
+            ui_access: AtomicU32::new(1),
+            virtualization_enabled: AtomicU32::new(0),
+            origin: AtomicU64::new(0),
+            parent_token_id: AtomicU64::new(0),
             enabled_privileges: AtomicU64::new(enabled_mask),
             token,
         });
@@ -253,6 +269,117 @@ pub unsafe fn set_session_id(body: *mut u8, session_id: u32) {
             .session_id
             .store(session_id, Ordering::Release);
     }
+}
+
+/// Atomically update a real token object's mandatory policy (`TokenMandatoryPolicy`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_mandatory_policy(body: *mut u8, policy: u32) {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .mandatory_policy
+            .store(policy, Ordering::Release);
+    }
+}
+
+/// Atomically update a real token object's UIAccess flag (`TokenUIAccess`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_ui_access(body: *mut u8, ui_access: u32) {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .ui_access
+            .store(ui_access, Ordering::Release);
+    }
+}
+
+/// Atomically update a real token object's virtualization flag (`TokenVirtualizationEnabled`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_virtualization_enabled(body: *mut u8, enabled: u32) {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .virtualization_enabled
+            .store(enabled, Ordering::Release);
+    }
+}
+
+/// Atomically update a real token object's originating logon session (`TokenOrigin`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_origin(body: *mut u8, origin: u64) {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .origin
+            .store(origin, Ordering::Release);
+    }
+}
+
+/// Atomically read a real token object's originating logon session (`TokenOrigin`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn get_origin(body: *mut u8) -> u64 {
+    // SAFETY: per the contract.
+    unsafe { (*body.cast::<TokenBody>()).origin.load(Ordering::Acquire) }
+}
+
+/// Record the parent `TokenId` and inherited `TokenOrigin` for a derived token
+/// (duplicated, filtered, or LowBox).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_parent(body: *mut u8, parent_token_id: u64, origin: u64) {
+    // SAFETY: per the contract.
+    unsafe {
+        let tb = &*body.cast::<TokenBody>();
+        tb.parent_token_id.store(parent_token_id, Ordering::Release);
+        if origin != 0 {
+            tb.origin.store(origin, Ordering::Release);
+        }
+    }
+}
+
+/// Windows `SeIsChildTokenByPointer` / sibling check: whether `target` may be
+/// assigned as a primary token by a caller holding `caller` without requiring
+/// `SeAssignPrimaryTokenPrivilege` (same logon session, originating logon
+/// session equals caller's logon session, or derived directly from `caller`).
+///
+/// # Safety
+/// `caller` and `target` are live `TOKEN_TYPE` objects.
+pub unsafe fn is_child_or_sibling(caller: *mut u8, target: *mut u8) -> bool {
+    // SAFETY: per the contract.
+    unsafe {
+        let c = &*caller.cast::<TokenBody>();
+        let t = &*target.cast::<TokenBody>();
+        let caller_auth = c.token.authentication_id;
+        if t.token.authentication_id == caller_auth {
+            return true;
+        }
+        let target_origin = t.origin.load(Ordering::Acquire);
+        if target_origin != 0 && target_origin == caller_auth {
+            return true;
+        }
+        let target_parent = t.parent_token_id.load(Ordering::Acquire);
+        target_parent != 0 && target_parent == c.token.token_id
+    }
+}
+
+/// Read the authentication LUID (`AuthenticationId`) of a live `TOKEN_TYPE` object.
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn authentication_id(body: *mut u8) -> u64 {
+    // SAFETY: per the contract.
+    unsafe { (*body.cast::<TokenBody>()).token.authentication_id }
 }
 
 /// Atomically check whether `luid` is currently enabled in a real `TOKEN_TYPE`
@@ -828,8 +955,16 @@ pub unsafe fn duplicate(
     effective_only: bool,
 ) -> Option<*mut u8> {
     // SAFETY: per the contract.
-    let snap = unsafe { snapshot(source) };
-    create(snap.duplicate(new_type, level, effective_only))
+    let (snap, parent_id, orig) = unsafe {
+        let s = snapshot(source);
+        let pid = s.token_id;
+        let o = get_origin(source);
+        (s, pid, o)
+    };
+    let created = create(snap.duplicate(new_type, level, effective_only))?;
+    // SAFETY: `created` is a freshly allocated `TOKEN_TYPE` object.
+    unsafe { set_parent(created, parent_id, orig) };
+    Some(created)
 }
 
 /// Pool tag of what a token query hands out, Windows' own (`Se  `).

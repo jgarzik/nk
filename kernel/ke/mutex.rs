@@ -84,9 +84,18 @@ pub unsafe fn check_none_held(thread: *mut thread::Thread) {
             let header = mutant.cast::<DISPATCHER_HEADER>();
             let woken = {
                 let _lock = ObjectLock::take(header);
+                if (&raw const (*mutant).OwnerThread).read().cast() != thread {
+                    continue;
+                }
                 let LIST_ENTRY { Flink, Blink } = (&raw const (*mutant).MutantListEntry).read();
-                (&raw mut (*Blink).Flink).write(Flink);
-                (&raw mut (*Flink).Blink).write(Blink);
+                if !Blink.is_null() && !Flink.is_null() {
+                    (&raw mut (*Blink).Flink).write(Flink);
+                    (&raw mut (*Flink).Blink).write(Blink);
+                }
+                (&raw mut (*mutant).MutantListEntry).write(LIST_ENTRY {
+                    Flink: core::ptr::null_mut(),
+                    Blink: core::ptr::null_mut(),
+                });
                 (&raw mut (*mutant).OwnerThread).write(core::ptr::null_mut());
                 (&raw mut (*mutant).MutantFlags).write(1);
                 object::signal(header).store(1, Ordering::Relaxed);
@@ -94,6 +103,40 @@ pub unsafe fn check_none_held(thread: *mut thread::Thread) {
             };
             woken.ready();
         }
+    }
+}
+
+/// `MUTANT_TYPE`'s delete procedure (`ExpDeleteMutant`): if the mutant is still
+/// owned when its last reference drops, unlink it from its owner's
+/// `MutantListHead` and abandon it before the object's memory is freed.
+///
+/// # Safety
+/// `body` is a `KMUTANT` object whose reference count has reached zero.
+pub unsafe extern "C" fn delete_mutant(body: *mut c_void) {
+    let mutant = body.cast::<KMUTANT>();
+    let header = body.cast::<DISPATCHER_HEADER>();
+    // SAFETY: per the contract.
+    unsafe {
+        let woken = {
+            let _lock = ObjectLock::take(header);
+            if (&raw const (*mutant).OwnerThread).read().is_null() {
+                return;
+            }
+            let LIST_ENTRY { Flink, Blink } = (&raw const (*mutant).MutantListEntry).read();
+            if !Blink.is_null() && !Flink.is_null() {
+                (&raw mut (*Blink).Flink).write(Flink);
+                (&raw mut (*Flink).Blink).write(Blink);
+            }
+            (&raw mut (*mutant).MutantListEntry).write(LIST_ENTRY {
+                Flink: core::ptr::null_mut(),
+                Blink: core::ptr::null_mut(),
+            });
+            (&raw mut (*mutant).OwnerThread).write(core::ptr::null_mut());
+            (&raw mut (*mutant).MutantFlags).write(1);
+            object::signal(header).store(1, Ordering::Relaxed);
+            object::satisfy(header)
+        };
+        woken.ready();
     }
 }
 

@@ -16,6 +16,7 @@ pub mod fx;
 pub mod request;
 pub mod setting;
 pub mod thermal;
+pub mod umpo;
 
 use crate::ke::spinlock::{Rank, SpinLock};
 use crate::mm::pool;
@@ -167,6 +168,11 @@ const SYSTEM_POWER_LOGGING_ENTRY: i32 = 24;
 /// `POWER_PLATFORM_INFORMATION`, one `BOOLEAN`, whether the platform
 /// has an always-on, always-connected low-power idle state.
 const PLATFORM_INFORMATION: i32 = 66;
+
+/// `POWER_INFORMATION_LEVEL` `PowerSettingNotificationName`: returns the
+/// `WNF_STATE_NAME` (8 bytes) used to subscribe to a power setting GUID
+/// (16- or 20-byte input buffer).
+const POWER_SETTING_NOTIFICATION_NAME: i32 = 58;
 
 /// `POWER_INFORMATION_LEVEL` `PdcInvocation`: Power Dependency Coordinator
 /// activation request (Modern Standby / AOAC). NK has no PDC or low-power idle
@@ -341,6 +347,33 @@ pub unsafe extern "C" fn NtPowerInformation(
                 Err(st) => st,
             }
         }
+        POWER_SETTING_NOTIFICATION_NAME => {
+            if input_length < 16 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if output_length < 8 {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            let mut guid = [0u8; 16];
+            // SAFETY: fault-protected read of the 16-byte power setting GUID.
+            let read_res =
+                unsafe { crate::svc::capture::copy_from_caller(&mut guid, input.cast(), mode) };
+            if let Err(st) = read_res {
+                return st;
+            }
+            let name = match crate::ex::wnf::get_or_create_system_state(guid) {
+                Ok(n) => n,
+                Err(st) => return st,
+            };
+            // SAFETY: fault-protected write of the 8-byte `WNF_STATE_NAME`.
+            match unsafe { crate::svc::capture::write(output.cast::<u64>(), name, mode) } {
+                Ok(()) => STATUS_SUCCESS,
+                Err(st) => st,
+            }
+        }
+        // Level 59 (`GetPowerSettingValue` / power setting query): accept GUID
+        // input and zero caller's output buffer (AC/S0 defaults).
+        59 => zero_output(output, output_length),
         FIRMWARE_TABLE_INFORMATION_REGISTERED => {
             if input_length != 0 || output_length != 0 {
                 return STATUS_INVALID_PARAMETER;
@@ -451,10 +484,10 @@ pub unsafe extern "C" fn NtPowerInformation(
                     }
                     zero_output(output, output_length)
                 }
-                // Win32k / Winlogon session & display internal power notifications
-                // (reapply brightness 0x2, session power state 0x10..=0x1e):
+                // Win32k / Winlogon / UMPO session, brightness, and absence-prediction
+                // internal power queries/notifications (0x2, 0x4, 0x10..=0x1e):
                 // NK stays in S0 with display on; accept and zero any output buffer.
-                0x02 | 0x10..=0x1E => zero_output(output, output_length),
+                0x02 | 0x04 | 0x10..=0x1E => zero_output(output, output_length),
                 INTERNAL_SLEEP_STUDY_ROUTINES
                 | 0x1F // PowerInternalBootStatGet
                 | 0x20 // PowerInternalBootStatSet

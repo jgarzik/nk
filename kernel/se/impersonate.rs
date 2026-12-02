@@ -543,7 +543,7 @@ pub unsafe fn set_thread_impersonation_token(
 pub unsafe extern "C" fn NtOpenThreadTokenEx(
     thread_handle: *mut c_void,
     desired_access: u32,
-    _open_as_self: u8,
+    open_as_self: u8,
     handle_attributes: u32,
     token_handle: *mut *mut c_void,
 ) -> NTSTATUS {
@@ -551,6 +551,31 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
     const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
     let mode = crate::svc::capture::mode();
     let hmode = crate::svc::capture::handle_mode(mode);
+    let me = thread::current();
+    // When `open_as_self != 0`, Windows suspends the calling thread's
+    // impersonation so access checks evaluate against the process primary token
+    // (allowing a server impersonating at `SecurityIdentification` to open the
+    // thread token).
+    let saved_imp = if open_as_self != 0 {
+        // SAFETY: `me` is the running thread.
+        let s = unsafe { reference(me) };
+        if s.is_some() {
+            // SAFETY: `me` is the running thread.
+            unsafe { set(me, None) };
+        }
+        s
+    } else {
+        None
+    };
+    let restore = |saved: Option<Impersonation>| {
+        if let Some(imp) = saved {
+            // SAFETY: `me` is the running thread; `imp.token` is referenced.
+            unsafe {
+                set(me, Some(imp));
+                object::dereference(imp.token);
+            }
+        }
+    };
     let found = handle::reference_for(
         thread_handle as u64,
         Some(&raw const object::THREAD_TYPE),
@@ -559,17 +584,30 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
     );
     let (thread, info) = match found {
         Ok(found) => found,
-        Err(status) => return status,
+        Err(status) => {
+            restore(saved_imp);
+            return status;
+        }
     };
     if crate::svc::capture::is_user(mode)
         && (info.granted & (THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION)) == 0
     {
+        restore(saved_imp);
         return STATUS_ACCESS_DENIED;
     }
-    // SAFETY: per the contract; the thread is referenced until the
-    // last line, the token by `reference` until it is given up here.
-    unsafe {
-        match reference(thread.cast()) {
+    let target_imp = if open_as_self != 0 && core::ptr::eq(thread.cast::<Thread>(), me) {
+        saved_imp.inspect(|imp| {
+            // SAFETY: `saved_imp` holds a live reference to `imp.token`.
+            unsafe { object::reference(imp.token) };
+        })
+    } else {
+        // SAFETY: `thread` is referenced by `found`.
+        unsafe { reference(thread.cast()) }
+    };
+    // SAFETY: per the contract; `target_imp` owns a live reference to `worn.token`
+    // until `object::dereference` below.
+    let status = unsafe {
+        match target_imp {
             None => STATUS_NO_TOKEN,
             Some(worn) => {
                 let status = if worn.level == SECURITY_ANONYMOUS {
@@ -586,7 +624,13 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
                     match copy {
                         None => STATUS_INSUFFICIENT_RESOURCES,
                         Some(copy) => {
-                            let status = zwtoken::open(
+                            // Mirrors Windows `NtOpenThreadTokenEx` (`CopyOnOpen`):
+                            // a freshly duplicated token is inserted via
+                            // `ObInsertObject` rather than re-checked through
+                            // `ObOpenObjectByPointer`, so a server impersonating
+                            // an ALPC client at `SecurityIdentification` can open
+                            // its own thread token to inspect the client SID.
+                            let status = zwtoken::open_created(
                                 copy,
                                 desired_access,
                                 handle_attributes,
@@ -603,7 +647,9 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
                 status
             }
         }
-    }
+    };
+    restore(saved_imp);
+    status
 }
 
 /// [`NtImpersonateThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):

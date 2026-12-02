@@ -346,7 +346,8 @@ impl ObjectType {
             || core::ptr::eq(self, &raw const TOKEN_TYPE)
             || core::ptr::eq(self, &raw const IO_COMPLETION_TYPE)
             || core::ptr::eq(self, &raw const WAIT_COMPLETION_PACKET_TYPE)
-            || core::ptr::eq(self, &raw const CALLBACK_TYPE))
+            || core::ptr::eq(self, &raw const CALLBACK_TYPE)
+            || core::ptr::eq(self, &raw const MUTANT_TYPE))
     }
 
     /// The type's name.
@@ -627,14 +628,18 @@ pub static WORKER_FACTORY_TYPE: ObjectType =
     });
 
 /// Mutants (`KMUTANT`): `ExpMutantMapping` generic rights.
-pub static MUTANT_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 19, &MUTANT_NAME, None)
-    .closing(super::event_handle_closed)
-    .rights(GENERIC_MAPPING {
-        GenericRead: 0x0002_0001,
-        GenericWrite: 0x0002_0000,
-        GenericExecute: 0x0012_0001,
-        GenericAll: 0x001F_0001,
-    });
+pub static MUTANT_TYPE: ObjectType = ObjectType::new(
+    FIRST_TYPE_INDEX + 19,
+    &MUTANT_NAME,
+    Some(crate::ke::mutex::delete_mutant),
+)
+.closing(super::event_handle_closed)
+.rights(GENERIC_MAPPING {
+    GenericRead: 0x0002_0001,
+    GenericWrite: 0x0002_0000,
+    GenericExecute: 0x0012_0001,
+    GenericAll: 0x001F_0001,
+});
 
 /// Semaphores (`KSEMAPHORE`): `ExpSemaphoreMapping` generic rights.
 pub static SEMAPHORE_TYPE: ObjectType =

@@ -555,8 +555,12 @@ pub unsafe extern "C" fn NtCreateUserProcess(
 
     if crate::kd::trace_miss() {
         let caller_pid = process::PsGetCurrentProcessId().addr();
+        let cmd = captured_params
+            .as_ref()
+            .map(|p| alloc::string::String::from_utf16_lossy(&p.command_line))
+            .unwrap_or_default();
         crate::kd::print(format_args!(
-            "ps-spawn: caller={caller_pid} image=\"{image_path}\"\n"
+            "ps-spawn: caller={caller_pid} image=\"{image_path}\" cmd=\"{cmd}\"\n"
         ));
     }
 
@@ -603,7 +607,30 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             mode,
         );
         if priv_ok == 0 {
-            return STATUS_PRIVILEGE_NOT_HELD;
+            // Windows `PspAssignPrimaryToken` / `SeIsChildTokenByPointer`:
+            // allow assigning a child or sibling token without requiring
+            // `SeAssignPrimaryTokenPrivilege`.
+            let mut subj =
+                core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
+            // SAFETY: local `SECURITY_SUBJECT_CONTEXT`, released before return.
+            let assignable = unsafe {
+                crate::se::token::SeCaptureSubjectContext(subj.as_mut_ptr());
+                let eff = crate::se::token::effective_body(subj.as_ptr());
+                let ok = crate::se::token::is_child_or_sibling(eff, r.body());
+                if !ok && crate::kd::trace_miss() {
+                    let c_auth = crate::se::token::of(eff).authentication_id;
+                    let t_auth = crate::se::token::of(r.body()).authentication_id;
+                    let t_orig = crate::se::token::get_origin(r.body());
+                    kprintln!(
+                        "ps-token-deny: caller_auth={c_auth:#x} target_auth={t_auth:#x} target_origin={t_orig:#x}"
+                    );
+                }
+                crate::se::token::SeReleaseSubjectContext(subj.as_mut_ptr());
+                ok
+            };
+            if !assignable {
+                return STATUS_PRIVILEGE_NOT_HELD;
+            }
         }
         Some(r)
     } else {

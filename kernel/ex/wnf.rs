@@ -40,10 +40,38 @@ struct DynWnfState {
     max_size: usize,
     change_stamp: u32,
     data: Vec<u8>,
+    key: Option<[u8; 16]>,
 }
 
 static DYN_STATES: PushLock<Vec<DynWnfState>> = PushLock::new(Vec::new());
 static NEXT_WNF_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Return the system-scoped volatile WNF state name associated with a 16-byte
+/// key (such as a power-setting GUID), creating it on first lookup.
+pub fn get_or_create_system_state(key: [u8; 16]) -> Result<u64, NTSTATUS> {
+    let mut g = DYN_STATES.lock();
+    if let Some(existing) = g.iter().find(|s| s.key == Some(key)) {
+        return Ok(existing.name);
+    }
+    if g.len() >= MAX_DYN_WNF_STATES {
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    let seq = NEXT_WNF_SEQ.fetch_add(1, Ordering::Relaxed);
+    // Version=1, lifetime=2 (volatile), data_scope=0 (system), XORed with WNF key.
+    let raw = 1u64 | (2u64 << 4) | (seq << 12);
+    let encoded = raw ^ 0x41C6_4E6D_A3BC_0074;
+    g.push(DynWnfState {
+        name: encoded,
+        owner_pid: 4,
+        data_scope: 0,
+        lifetime: 2,
+        max_size: MAX_WNF_DATA_SIZE,
+        change_stamp: 0,
+        data: Vec::new(),
+        key: Some(key),
+    });
+    Ok(encoded)
+}
 
 fn caller_pid() -> u64 {
     crate::ps::process::PsGetCurrentProcessId() as u64
@@ -378,6 +406,7 @@ pub unsafe extern "C" fn NtCreateWnfStateName(
             max_size,
             change_stamp: 0,
             data: Vec::new(),
+            key: None,
         });
     }
     // SAFETY: per the contract.
@@ -473,6 +502,45 @@ pub unsafe extern "C" fn NtUpdateWnfStateData(
             }
             entry.change_stamp = entry.change_stamp.wrapping_add(1);
             entry.data = payload;
+            return STATUS_SUCCESS;
+        }
+    }
+    if is_listed(name) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_OBJECT_NAME_NOT_FOUND
+    }
+}
+
+/// `NtDeleteWnfStateData`: clear the data stored for a dynamic WNF state (or
+/// succeed quietly for a registry-listed quiescent state). Uncreated names
+/// return `STATUS_OBJECT_NAME_NOT_FOUND`.
+///
+/// # Safety
+/// `state_name` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtDeleteWnfStateData(
+    state_name: *const u64,
+    _explicit_scope: *const c_void,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if state_name.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per the contract.
+    let name = match unsafe { crate::svc::capture::read(state_name, mode) } {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    let pid = caller_pid();
+    let is_kernel = !crate::svc::capture::is_user(mode);
+    {
+        let mut g = DYN_STATES.lock();
+        if let Some(entry) = g.iter_mut().find(|s| s.name == name) {
+            if !can_modify_state(entry, pid, is_kernel) {
+                return STATUS_ACCESS_DENIED;
+            }
+            entry.change_stamp = entry.change_stamp.wrapping_add(1);
+            entry.data.clear();
             return STATUS_SUCCESS;
         }
     }

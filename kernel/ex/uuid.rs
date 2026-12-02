@@ -119,6 +119,67 @@ pub unsafe extern "C" fn NtAllocateUuids(
     nk_ntabi::status::STATUS_SUCCESS
 }
 
+/// `NtSetUuidSeed`: set the 6-byte node identifier used for subsequent
+/// version-1 UUID allocations (`ExUuidCreate` / `NtAllocateUuids`).
+/// Restricted to kernel mode, `LocalSystem`, and `NetworkService`
+/// (`RpcEptMapper`).
+///
+/// # Safety
+/// `seed` must satisfy `PreviousMode` and point to 6 readable bytes.
+pub unsafe extern "C" fn NtSetUuidSeed(seed: *const u8) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    if crate::svc::capture::is_user(mode) {
+        let mut ctx = nk_ntabi::se::SECURITY_SUBJECT_CONTEXT {
+            ClientToken: core::ptr::null_mut(),
+            ImpersonationLevel: 0,
+            PrimaryToken: core::ptr::null_mut(),
+            ProcessAuditId: core::ptr::null_mut(),
+        };
+        // SAFETY: valid local `SECURITY_SUBJECT_CONTEXT`.
+        unsafe { crate::se::token::SeCaptureSubjectContext(&raw mut ctx) };
+        let tok = if !ctx.ClientToken.is_null() {
+            ctx.ClientToken
+        } else {
+            ctx.PrimaryToken
+        };
+        let auth_id = if !tok.is_null() && {
+            // SAFETY: `SeCaptureSubjectContext` returned a live OB object pointer.
+            let ty = unsafe { crate::ob::object::type_of(tok.cast()) };
+            core::ptr::eq(ty, &raw const crate::ob::object::TOKEN_TYPE)
+        } {
+            // SAFETY: captured reference to a live `TOKEN_TYPE` body.
+            unsafe { crate::se::token::authentication_id(tok.cast()) }
+        } else {
+            0
+        };
+        // SAFETY: balances `SeCaptureSubjectContext`.
+        unsafe { crate::se::token::SeReleaseSubjectContext(&raw mut ctx) };
+        const NETWORK_SERVICE_LUID: u64 = 0x3E4;
+        if auth_id != nk_se::token::SYSTEM_LUID && auth_id != NETWORK_SERVICE_LUID {
+            return nk_ntabi::status::STATUS_ACCESS_DENIED;
+        }
+    }
+    if seed.is_null() {
+        return nk_ntabi::status::STATUS_ACCESS_VIOLATION;
+    }
+    let mut node = [0u8; 6];
+    // SAFETY: per the contract; fault-protected for `UserMode`.
+    if let Err(st) = unsafe { crate::svc::capture::copy_from_caller(&mut node, seed, mode) } {
+        return st;
+    }
+    let mut identity = IDENTITY.lock();
+    let entry = identity.get_or_insert_with(|| {
+        let (sequence, default_node) =
+            uuid::identity([time::system_time(), arch::counter(), time::interrupt_time()]);
+        Identity {
+            sequencer: Sequencer::new(sequence),
+            node: default_node,
+        }
+    });
+    entry.node = node;
+    nk_ntabi::status::STATUS_SUCCESS
+}
+
 // ---- tests --------------------------------------------------------------
 
 #[cfg(feature = "selftest")]

@@ -197,8 +197,86 @@ pub struct AUX_MODULE_EXTENDED_INFO {
 
 /// `SYSTEM_INFORMATION_CLASS`: the classes of
 /// `NtQuerySystemInformationEx` NK answers.
+pub const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
 pub const SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION_CLASS: u32 = 107;
 pub const SYSTEM_INTERRUPT_STEERING_INFORMATION_CLASS: u32 = 180;
+
+/// [`SYSTEM_PROCESS_INFORMATION`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)
+/// (Windows 10 64-bit layout, `0x100` bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SYSTEM_PROCESS_INFORMATION {
+    pub NextEntryOffset: u32,
+    pub NumberOfThreads: u32,
+    pub WorkingSetPrivateSize: i64,
+    pub HardFaultCount: u32,
+    pub NumberOfThreadsHighWatermark: u32,
+    pub CycleTime: u64,
+    pub CreateTime: i64,
+    pub UserTime: i64,
+    pub KernelTime: i64,
+    pub ImageName: crate::io::UNICODE_STRING,
+    pub BasePriority: i32,
+    pub _pad0: u32,
+    pub UniqueProcessId: *mut c_void,
+    pub InheritedFromUniqueProcessId: *mut c_void,
+    pub HandleCount: u32,
+    pub SessionId: u32,
+    pub UniqueProcessKey: usize,
+    pub PeakVirtualSize: usize,
+    pub VirtualSize: usize,
+    pub PageFaultCount: u32,
+    pub _pad1: u32,
+    pub PeakWorkingSetSize: usize,
+    pub WorkingSetSize: usize,
+    pub QuotaPeakPagedPoolUsage: usize,
+    pub QuotaPagedPoolUsage: usize,
+    pub QuotaPeakNonPagedPoolUsage: usize,
+    pub QuotaNonPagedPoolUsage: usize,
+    pub PagefileUsage: usize,
+    pub PeakPagefileUsage: usize,
+    pub PrivatePageCount: usize,
+    pub ReadOperationCount: i64,
+    pub WriteOperationCount: i64,
+    pub OtherOperationCount: i64,
+    pub ReadTransferCount: i64,
+    pub WriteTransferCount: i64,
+    pub OtherTransferCount: i64,
+}
+
+/// [`SYSTEM_THREAD_INFORMATION`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)
+/// (Windows 10 64-bit layout, `0x50` bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SYSTEM_THREAD_INFORMATION {
+    pub KernelTime: i64,
+    pub UserTime: i64,
+    pub CreateTime: i64,
+    pub WaitTime: u32,
+    pub _pad0: u32,
+    pub StartAddress: *mut c_void,
+    pub UniqueProcess: *mut c_void,
+    pub UniqueThread: *mut c_void,
+    pub Priority: i32,
+    pub BasePriority: i32,
+    pub ContextSwitches: u32,
+    pub ThreadState: u32,
+    pub WaitReason: u32,
+    pub _pad1: u32,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<SYSTEM_PROCESS_INFORMATION>() == 0x100);
+    assert!(offset_of!(SYSTEM_PROCESS_INFORMATION, ImageName) == 0x38);
+    assert!(offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessId) == 0x50);
+    assert!(offset_of!(SYSTEM_PROCESS_INFORMATION, InheritedFromUniqueProcessId) == 0x58);
+    assert!(offset_of!(SYSTEM_PROCESS_INFORMATION, HandleCount) == 0x60);
+    assert!(offset_of!(SYSTEM_PROCESS_INFORMATION, SessionId) == 0x64);
+    assert!(size_of::<SYSTEM_THREAD_INFORMATION>() == 0x50);
+    assert!(offset_of!(SYSTEM_THREAD_INFORMATION, UniqueProcess) == 0x28);
+    assert!(offset_of!(SYSTEM_THREAD_INFORMATION, UniqueThread) == 0x30);
+};
 
 /// `LOGICAL_PROCESSOR_RELATIONSHIP`: the relationships NK states.
 pub const RELATION_PROCESSOR_CORE: u32 = 0;

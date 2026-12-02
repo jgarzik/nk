@@ -297,6 +297,8 @@ pub unsafe fn leave_process_session(proc_body: *mut u8) {
 #[repr(C)]
 struct SessionObject {
     session_id: u32,
+    state: AtomicU32,
+    sequence: AtomicU32,
 }
 
 /// Parse trailing session number from `...\Session<N>` (case-insensitive).
@@ -397,8 +399,11 @@ pub unsafe extern "C" fn NtOpenSession(
             };
             // SAFETY: fresh `SessionObject` storage.
             unsafe {
-                body.cast::<SessionObject>()
-                    .write(SessionObject { session_id: sid })
+                body.cast::<SessionObject>().write(SessionObject {
+                    session_id: sid,
+                    state: AtomicU32::new(1),
+                    sequence: AtomicU32::new(0),
+                })
             };
             // SAFETY: `body` is a fresh named `SESSION_TYPE` object; permanent + OPENIF.
             let final_body = match unsafe {
@@ -453,6 +458,62 @@ pub unsafe extern "C" fn NtOpenSession(
     if let Err(st) = unsafe { crate::svc::capture::write(session_handle, h as *mut c_void, mode) } {
         let _ = crate::ob::handle::close_for(h, crate::svc::capture::handle_mode(mode));
         return st;
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtNotifyChangeSession`: update a session object's state and sequence
+/// number in response to `LSM` (`lsm.dll`) session lifecycle notifications.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(non_snake_case, clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtNotifyChangeSession(
+    session_handle: *mut c_void,
+    change_sequence_number: u32,
+    change_time_stamp: *const i64,
+    event: u32,
+    new_state: u32,
+    _previous_state: u32,
+    payload: *const c_void,
+    payload_size: u32,
+) -> NTSTATUS {
+    const IO_SESSION_EVENT_CONNECTED: u32 = 3;
+
+    let mode = crate::svc::capture::mode();
+    if !change_time_stamp.is_null() {
+        // SAFETY: fault-protected read of caller's timestamp.
+        if let Err(st) = unsafe { crate::svc::capture::read(change_time_stamp, mode) } {
+            return st;
+        }
+    }
+    if payload_size > 0 && !payload.is_null() {
+        if payload_size > 65536 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if crate::svc::capture::is_user(mode)
+            && let Err(st) =
+                crate::svc::capture::probe_read(payload.addr(), payload_size as usize, 1, mode)
+        {
+            return st;
+        }
+    }
+    let (held, _) = match crate::ob::handle::reference_for(
+        session_handle as u64,
+        Some(&raw const crate::ob::object::SESSION_TYPE),
+        0,
+        crate::svc::capture::handle_mode(mode),
+    ) {
+        Ok(ok) => ok,
+        Err(st) => return st,
+    };
+    // SAFETY: `held` keeps the `SessionObject` alive.
+    let obj = unsafe { &*held.body().cast::<SessionObject>() };
+    obj.state.store(new_state, Ordering::Release);
+    obj.sequence
+        .store(change_sequence_number, Ordering::Release);
+    if event == IO_SESSION_EVENT_CONNECTED && obj.session_id != 0 {
+        set_active_console_id(obj.session_id);
     }
     STATUS_SUCCESS
 }

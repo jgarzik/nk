@@ -1639,6 +1639,10 @@ register_services! {
         maximum_state_size: u32,
         security_descriptor: *const c_void,
     );
+    unsafe Implemented, NtDeleteWnfStateData => crate::ex::wnf::NtDeleteWnfStateData, ZwDeleteWnfStateData(
+        state_name: *const u64,
+        explicit_scope: *const c_void,
+    );
     unsafe Implemented, NtDeleteWnfStateName => crate::ex::wnf::NtDeleteWnfStateName, ZwDeleteWnfStateName(
         state_name: *const u64,
     );
@@ -1738,6 +1742,31 @@ register_services! {
         session_handle: *mut *mut c_void,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES,
+    );
+    unsafe Implemented, NtNotifyChangeSession => crate::ps::session::NtNotifyChangeSession, ZwNotifyChangeSession(
+        session_handle: *mut c_void,
+        change_sequence_number: u32,
+        change_time_stamp: *const i64,
+        event: u32,
+        new_state: u32,
+        previous_state: u32,
+        payload: *const c_void,
+        payload_size: u32,
+    );
+    unsafe Implemented, NtGetNextProcess => crate::ps::info::NtGetNextProcess, ZwGetNextProcess(
+        process_handle: *mut c_void,
+        desired_access: u32,
+        handle_attributes: u32,
+        flags: u32,
+        new_process_handle: *mut *mut c_void,
+    );
+    unsafe Implemented, NtGetNextThread => crate::ps::info::NtGetNextThread, ZwGetNextThread(
+        process_handle: *mut c_void,
+        thread_handle: *mut c_void,
+        desired_access: u32,
+        handle_attributes: u32,
+        flags: u32,
+        new_thread_handle: *mut *mut c_void,
     );
     safe Implemented, NtQueryDebugFilterState => crate::ps::info::NtQueryDebugFilterState, ZwQueryDebugFilterState(
         component_id: u32,
@@ -1941,6 +1970,9 @@ register_services! {
         range_out: *mut u32,
         sequence_out: *mut u32,
         seed_out: *mut u8,
+    );
+    unsafe Implemented, NtSetUuidSeed => crate::ex::uuid::NtSetUuidSeed, ZwSetUuidSeed(
+        seed: *const u8,
     );
     unsafe Implemented, NtCreateIRTimer => crate::ex::tp::NtCreateIRTimer, ZwCreateIRTimer(
         timer_handle: *mut *mut c_void,

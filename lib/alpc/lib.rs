@@ -153,8 +153,14 @@ struct PendingSlot {
     responder_port: PortId,
     /// Whether this is a connection request (`NtAlpcConnectPort`).
     is_connect: bool,
-    /// Opaque kernel waiter token (e.g., address of stack `KEVENT` to signal).
+    /// Opaque kernel waiter token (e.g., address of stack `KEVENT` to signal),
+    /// or `0` for an asynchronous ALPC request whose reply is delivered to
+    /// `waiter_port`'s inbox / associated IOCP.
     waiter_token: usize,
+    /// Client's `ALPC_CONTEXT_ATTR.MessageContext` to echo on async replies.
+    message_context: usize,
+    /// Client's `PORT_MESSAGE.ClientViewSizeOrCallbackId` to echo on async replies.
+    callback_id: usize,
     /// Completed outcome once resolved (`None` while still pending).
     outcome: Option<ReplyOutcome>,
 }
@@ -272,6 +278,16 @@ impl Engine {
     pub fn set_impersonation_level(&mut self, port_id: PortId, level: u32) {
         if let Some(p) = self.port_mut(port_id) {
             p.impersonation_level = level.min(3);
+        }
+    }
+
+    /// Override the impersonation level recorded on a queued message (used when
+    /// the sender attached an `ALPC_MESSAGE_SECURITY_ATTRIBUTE` context).
+    pub fn set_message_impersonation(&mut self, port_id: PortId, id: MessageId, level: u32) {
+        if let Some(p) = self.port_mut(port_id)
+            && let Some(m) = p.inbox.iter_mut().rev().find(|m| m.id == id)
+        {
+            m.impersonation_level = level.min(3);
         }
     }
 
@@ -427,6 +443,8 @@ impl Engine {
             responder_port: conn_port,
             is_connect: true,
             waiter_token,
+            message_context: 0,
+            callback_id: 0,
             outcome: None,
         });
 
@@ -606,6 +624,46 @@ impl Engine {
             .ok_or(AlpcError::ReplyMismatch)?;
 
         let waiter_token = self.pending[slot_idx].waiter_token;
+        if waiter_token == 0 {
+            // Asynchronous ALPC request: deliver `LPC_REPLY` directly into
+            // `waiter_port`'s inbox and wake its event / associated IOCP.
+            let slot = self.pending.swap_remove(slot_idx);
+            let waiter_port = slot.waiter_port;
+            let dest_iocp = {
+                let d = self.port(waiter_port).ok_or(AlpcError::Disconnected)?;
+                if d.disconnected {
+                    return Err(AlpcError::Disconnected);
+                }
+                d.iocp
+            };
+            let d = self.port_mut(waiter_port).expect("validated above");
+            d.sequence_no = d.sequence_no.wrapping_add(1);
+            let seq = d.sequence_no;
+            d.queued_bytes = d.queued_bytes.saturating_add(payload.len());
+            d.inbox.push_back(Message {
+                id: msg_id,
+                msg_type: LPC_REPLY,
+                data_info_offset: 0,
+                client_pid,
+                client_tid,
+                callback_id: slot.callback_id,
+                port_context: 0,
+                message_context: slot.message_context,
+                sequence: seq,
+                impersonation_level: sender_imp,
+                source_port: sender_port,
+                expects_reply: false,
+                payload,
+                view,
+                handle,
+            });
+            return Ok(Wake {
+                port: Some(waiter_port),
+                iocp: dest_iocp,
+                waiter_token: None,
+            });
+        }
+
         self.pending[slot_idx].outcome = Some(ReplyOutcome::Replied(Message {
             id: msg_id,
             msg_type: LPC_REPLY,
@@ -648,6 +706,20 @@ impl Engine {
                 && (s.responder_port == sender_port
                     || conn_of_sender.is_some_and(|c| c == s.responder_port))
         })
+    }
+
+    /// Whether `port_id` currently has an associated I/O completion port.
+    pub fn port_has_iocp(&self, port_id: PortId) -> bool {
+        self.port(port_id).is_some_and(|p| p.iocp.is_some())
+    }
+
+    /// Update the `callback_id` recorded on a pending request slot and its
+    /// queued inbox message (used for async ALPC requests carrying a caller
+    /// `CallbackId`).
+    pub fn set_pending_callback_id(&mut self, msg_id: MessageId, callback_id: usize) {
+        if let Some(slot) = self.pending.iter_mut().find(|s| s.id == msg_id) {
+            slot.callback_id = callback_id;
+        }
     }
 
     /// Send a new request or datagram from `sender_port` to its peer (or to the
@@ -784,7 +856,7 @@ impl Engine {
         let eff_type = if (msg_type & 0xFF) != 0 {
             msg_type
         } else if expects_reply {
-            LPC_REQUEST
+            LPC_REQUEST | (msg_type & 0xFF00)
         } else {
             LPC_DATAGRAM
         };
@@ -799,6 +871,8 @@ impl Engine {
                 responder_port: dest_port,
                 is_connect: false,
                 waiter_token,
+                message_context,
+                callback_id: 0,
                 outcome: None,
             });
         }
@@ -951,11 +1025,13 @@ impl Engine {
                 && (slot.responder_port == port_id || slot.waiter_port == port_id)
             {
                 slot.outcome = Some(ReplyOutcome::Disconnected);
-                wakes.push(Wake {
-                    port: None,
-                    iocp: None,
-                    waiter_token: Some(slot.waiter_token),
-                });
+                if slot.waiter_token != 0 {
+                    wakes.push(Wake {
+                        port: None,
+                        iocp: None,
+                        waiter_token: Some(slot.waiter_token),
+                    });
+                }
             }
         }
 
@@ -1042,11 +1118,13 @@ impl Engine {
                 for slot in &mut self.pending {
                     if slot.outcome.is_none() && child_peers.contains(&slot.waiter_port) {
                         slot.outcome = Some(ReplyOutcome::Disconnected);
-                        wakes.push(Wake {
-                            port: None,
-                            iocp: None,
-                            waiter_token: Some(slot.waiter_token),
-                        });
+                        if slot.waiter_token != 0 {
+                            wakes.push(Wake {
+                                port: None,
+                                iocp: None,
+                                waiter_token: Some(slot.waiter_token),
+                            });
+                        }
                     }
                 }
             }
@@ -1072,7 +1150,9 @@ impl Engine {
         // Drain any orphaned resolved pending replies targeting `port_id`.
         let mut i = 0;
         while i < self.pending.len() {
-            if self.pending[i].waiter_port == port_id && self.pending[i].outcome.is_some() {
+            if self.pending[i].waiter_port == port_id
+                && (self.pending[i].outcome.is_some() || self.pending[i].waiter_token == 0)
+            {
                 let slot = self.pending.swap_remove(i);
                 if let Some(ReplyOutcome::Replied(msg)) = slot.outcome
                     && let Some(ht) = msg.handle
@@ -1085,6 +1165,9 @@ impl Engine {
         }
         if self.ports.is_empty() {
             self.ports.shrink_to_fit();
+        } else if self.ports.capacity() > 4 && self.ports.len() * 2 <= self.ports.capacity() {
+            let target = self.ports.len().max(4);
+            self.ports.shrink_to(target);
         }
         if self.pending.is_empty() {
             self.pending.shrink_to_fit();
@@ -1754,5 +1837,60 @@ mod tests {
         assert_eq!(w.waiter_token, Some(0xA1));
         assert_eq!(eng.take_reply(msg_a), Some(ReplyOutcome::Canceled));
         assert!(!eng.has_messages(conn_a));
+    }
+
+    #[test]
+    fn async_request_reply_delivers_to_client_inbox_and_iocp_with_context() {
+        let mut eng = Engine::new();
+        let conn = eng.create_connection_port(0, 1024).unwrap();
+        let (client, cmid, _) = eng
+            .begin_connect(conn, 10, 11, vec![], None, 1, 0, 1024)
+            .unwrap();
+        let _ = eng.try_receive(conn).unwrap();
+        let (srv, _) = eng
+            .accept_connect(conn, cmid, true, 0xCAFE, vec![], None, 0, 1024)
+            .unwrap();
+        let srv = srv.unwrap();
+        let _ = eng.take_reply(cmid);
+        eng.associate_iocp(client, Some((0x5555, 0x6666))).unwrap();
+
+        // Client sends an async request (`expects_reply = true, waiter_token = 0`)
+        // with a per-message `MessageContext` and SecurityIdentification override.
+        let (mid, wake_req) = eng
+            .send_message(
+                client,
+                LPC_REQUEST,
+                0,
+                10,
+                11,
+                0xABCD,
+                b"async-req".to_vec(),
+                None,
+                None,
+                true,
+                0,
+            )
+            .unwrap();
+        assert_eq!(wake_req.port, Some(conn));
+        eng.set_message_impersonation(conn, mid, 1);
+
+        let req = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(req.id, mid);
+        assert_eq!(req.impersonation_level, 1);
+        assert_eq!(req.message_context, 0xABCD);
+
+        // Server replies; client wakes via inbox + IOCP with preserved `MessageContext`.
+        let wake_rep = eng
+            .send_reply(srv, mid, 1, 2, b"async-rep".to_vec(), None, None)
+            .unwrap();
+        assert_eq!(wake_rep.port, Some(client));
+        assert_eq!(wake_rep.iocp, Some((0x5555, 0x6666)));
+        assert_eq!(wake_rep.waiter_token, None);
+
+        let rep = eng.try_receive(client).unwrap().unwrap();
+        assert_eq!(rep.id, mid);
+        assert_eq!(rep.msg_type, LPC_REPLY);
+        assert_eq!(rep.message_context, 0xABCD);
+        assert_eq!(rep.payload, b"async-rep");
     }
 }

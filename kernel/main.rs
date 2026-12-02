@@ -175,6 +175,9 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     if let Err(why) = se::rm::init() {
         test::abort("se.rm", format_args!("{why}"));
     }
+    if let Err(why) = po::umpo::init() {
+        test::abort("po.umpo", format_args!("{why}"));
+    }
     if let Err(why) = cm::init(info) {
         test::abort("cm", format_args!("{why}"));
     }
