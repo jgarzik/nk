@@ -826,11 +826,11 @@ pub unsafe extern "C" fn KeDelayExecutionThread(
             alertable != 0,
         )
     };
-    // The time passing is how a delay succeeds.
-    if status == STATUS_ALERTED {
-        STATUS_ALERTED as i32
-    } else {
+    // The time passing is how a delay succeeds; propagate alert/user-APC/error statuses.
+    if status == STATUS_TIMEOUT {
         STATUS_SUCCESS as i32
+    } else {
+        status as i32
     }
 }
 

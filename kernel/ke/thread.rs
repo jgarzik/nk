@@ -2618,7 +2618,7 @@ pub unsafe extern "C" fn KeSetBasePriorityThread(
     increment: i32,
 ) -> i32 {
     const PROCESS_BASE: i32 = 8;
-    let target = (PROCESS_BASE + increment).clamp(1, 31);
+    let target = PROCESS_BASE.saturating_add(increment).clamp(1, 31);
     // SAFETY: per the contract.
     let old = unsafe { KeSetActualBasePriorityThread(thread, target) };
     old - PROCESS_BASE

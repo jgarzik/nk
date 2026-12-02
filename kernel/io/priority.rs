@@ -247,6 +247,33 @@ pub extern "C" fn IoFreeSfioStreamIdentifier(
     }
 }
 
+/// Remove and free all SFIO stream identifier blocks attached to `file_object`
+/// when `FILE_TYPE`'s delete procedure tears the file down.
+pub fn cleanup_sfio(file_object: *mut nk_ntabi::io::FILE_OBJECT) {
+    if file_object.is_null() {
+        return;
+    }
+    let key = file_object.addr();
+    let mut freed = alloc::vec::Vec::new();
+    {
+        let mut table = SFIO_TABLE.lock();
+        let mut i = 0;
+        while i < table.len() {
+            if table[i].file == key {
+                freed.push(table.swap_remove(i).data);
+            } else {
+                i += 1;
+            }
+        }
+        if table.is_empty() {
+            table.shrink_to_fit();
+        }
+    }
+    for data in freed {
+        let _ = crate::mm::pool::free(core::ptr::with_exposed_provenance_mut(data));
+    }
+}
+
 #[cfg(feature = "selftest")]
 /// For the self-tests, with a driver object of the test's own.
 ///

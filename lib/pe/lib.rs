@@ -492,7 +492,7 @@ impl<'a> Pe<'a> {
         }
         let mut rva = dir.rva;
         let end = dir.rva.checked_add(dir.size).ok_or(PeError::OutOfBounds)?;
-        while rva + 20 <= end {
+        while end - rva >= 20 {
             let Some(off) = self.rva_to_offset(rva) else {
                 break;
             };

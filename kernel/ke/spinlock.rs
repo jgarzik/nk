@@ -161,6 +161,9 @@ pub enum Rank {
     /// An object's own lock, a word of its header (`ob::security`):
     /// innermost of the locks held at `DISPATCH_LEVEL`.
     ObjectHeader = 235,
+    /// Per-thread `MutantListHead` list links (`ke::mutex::MUTANT_LIST_LOCK`):
+    /// leaf spinlock taken inside `ObjectLock` or alone during thread exit.
+    MutantList = 236,
     /// PCI configuration space (`hal::pci`): read and written from any
     /// context.
     PciConfig = 238,
@@ -258,6 +261,7 @@ const _: () = {
         Rank::Silo,
         Rank::Impersonation,
         Rank::ObjectHeader,
+        Rank::MutantList,
         Rank::PciConfig,
         Rank::DpcQueue,
         Rank::BugCheckCallbacks,

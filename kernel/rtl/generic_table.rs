@@ -433,7 +433,7 @@ pub unsafe extern "C" fn RtlInsertElementGenericTableFull(
     node_or_parent: *mut c_void,
     search_result: u32,
 ) -> *mut c_void {
-    if table.is_null() {
+    if table.is_null() || (search_result != TABLE_EMPTY_TREE && node_or_parent.is_null()) {
         return null_mut();
     }
     // SAFETY: per the contract.

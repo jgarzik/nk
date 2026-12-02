@@ -3311,6 +3311,10 @@ pub unsafe extern "C" fn NtExtendSection(
             }
         }
         UserSection::DataFile(df) => {
+            // Only writable data-file sections may extend the backing file EOF.
+            if !matches!(df.protect & 0xFF, PAGE_READWRITE | PAGE_EXECUTE_READWRITE) {
+                return STATUS_ACCESS_DENIED;
+            }
             // SAFETY: `sec_ob` keeps `body` and its `ControlArea` alive.
             let ca = unsafe { section::section_ca(body) };
             if !ca.is_null() {

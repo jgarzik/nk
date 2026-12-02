@@ -512,7 +512,7 @@ pub fn scan_s(input: &[u8], format: &[u8], mut emit: impl FnMut(ScanWrite<'_>) -
             }
             b'c' => {
                 let count = width.unwrap_or(1);
-                if count == 0 || ip + count > input.len() {
+                if count == 0 || count > input.len() - ip {
                     return if assigned == 0 && ip >= input.len() {
                         -1
                     } else {
@@ -1057,5 +1057,7 @@ mod tests {
             std::vec![(32, 0x8086), (32, 0x2922), (32, (-42i64) as u64), (0, 5)]
         );
         assert_eq!(scan_s(b"", b"%d", |_| true), -1);
+        // Huge `%c` width with `ip > 0` must not overflow `usize`.
+        assert_eq!(scan_s(b"xabc", b"x%999999999999999999999999c", |_| true), 0);
     }
 }

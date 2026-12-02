@@ -1057,7 +1057,8 @@ unsafe fn destroy_timer(device: *mut DEVICE_OBJECT) {
             (*block)
                 .active
                 .store(false, core::sync::atomic::Ordering::Release);
-            let _ = crate::ke::timer::KeCancelTimer(&raw mut (*block).ktimer);
+            crate::ke::timer::cancel_and_settle(&raw mut (*block).ktimer);
+            crate::ke::dpc::KeFlushQueuedDpcs();
             (*device).Timer = core::ptr::null_mut();
             let _ = pool::free(block.cast());
         }

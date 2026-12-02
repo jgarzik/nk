@@ -732,15 +732,13 @@ pub struct Extra {
     pub txn_parameters: usize,
 }
 
-/// As [`open`], with the name as the counted string it was given in
-/// (`request.name` is not looked at) and with `extra`. Returns the
-/// handle and what the create completed with: a success status and
-/// the driver's `IoStatus.Information`.
-pub fn open_as(
+/// Open a `FILE_OBJECT` without inserting a handle into any handle table.
+/// Returns the referenced `ObRef`, granted access mask, and `IoResult`.
+fn open_object_as(
     request: &OpenRequest<'_>,
     name: &[u16],
     extra: &Extra,
-) -> Result<(u64, IoResult), NTSTATUS> {
+) -> Result<(ObRef, u32, IoResult), NTSTATUS> {
     // A pipe or a mailslot is created with few options
     // (`FILE_VALID_PIPE_OPTION_FLAGS`, `FILE_VALID_MAILSLOT_OPTION_FLAGS`
     // in `ntifs.h`): any other is refused before the name is looked at.
@@ -988,33 +986,9 @@ pub fn open_as(
     };
     let status = match result {
         Ok((r, granted)) if nt_success(r.status) => {
-            // SAFETY: `file` is the open file; the handle takes its own
-            // reference and the creating one is given up. Without a
-            // handle that ends the file: its type sends the driver the
-            // cleanup and the close. An open for kernel mode gives the
-            // kernel handle, which user mode has no use of; an open on
-            // behalf of user mode gives the process's own name for the
-            // entry, by which that requestor's later requests are held
-            // to what the handle was granted.
-            unsafe {
-                let kernel = request.requestor_mode == KERNEL_MODE && !extra.process_handle;
-                // Marked as having had a handle before it has one: the
-                // handle's number can be guessed, and from the moment
-                // it is in the table another thread may close it and
-                // write the flags (`cleanup`). Nothing else can reach
-                // the file yet, nor if no handle is made.
-                (*file).Flags |= FO_HANDLE_CREATED;
-                let attributes = nk_ob::handles::Attributes {
-                    inherit: extra.inherit,
-                    protect_from_close: false,
-                };
-                let handle = handle::open_with(body, granted, attributes, kernel);
-                if handle.is_err() {
-                    (*file).Flags &= !FO_HANDLE_CREATED;
-                }
-                object::dereference(body);
-                return handle.map(|handle| (handle, r));
-            }
+            // SAFETY: `body` carries the sole creator reference on the open `FILE_OBJECT`.
+            let ob = unsafe { ObRef::adopt(body) };
+            return Ok((ob, granted, r));
         }
         Ok((r, _)) => r.status,
         Err(IoError::StatusMismatch {
@@ -1050,6 +1024,40 @@ pub fn open_as(
         object::dereference(body);
     }
     Err(status)
+}
+
+/// As [`open`], with the name as the counted string it was given in
+/// (`request.name` is not looked at) and with `extra`. Returns the
+/// handle and what the create completed with: a success status and
+/// the driver's `IoStatus.Information`.
+pub fn open_as(
+    request: &OpenRequest<'_>,
+    name: &[u16],
+    extra: &Extra,
+) -> Result<(u64, IoResult), NTSTATUS> {
+    let (ob, granted, r) = open_object_as(request, name, extra)?;
+    let body = ob.body();
+    let file = body.cast::<FILE_OBJECT>();
+    // SAFETY: `file` is the open file; the handle takes its own reference and
+    // dropping `ob` releases the creator reference. Without a handle that ends
+    // the file: its type sends the driver the cleanup and the close.
+    unsafe {
+        let kernel = request.requestor_mode == KERNEL_MODE && !extra.process_handle;
+        // Marked as having had a handle before it has one: the handle's number
+        // can be guessed, and from the moment it is in the table another thread
+        // may close it and write the flags (`cleanup`).
+        (*file).Flags |= FO_HANDLE_CREATED;
+        let attributes = nk_ob::handles::Attributes {
+            inherit: extra.inherit,
+            protect_from_close: false,
+        };
+        let handle = handle::open_with(body, granted, attributes, kernel);
+        if handle.is_err() {
+            (*file).Flags &= !FO_HANDLE_CREATED;
+        }
+        drop(ob);
+        handle.map(|handle| (handle, r))
+    }
 }
 
 /// Close a handle from [`open`]: what `NtClose` returns. The file
@@ -1136,6 +1144,9 @@ pub unsafe extern "C" fn deleted(object: *mut c_void) {
             }
             device::dereference(device);
         }
+        // Tear down any SFIO stream identifiers attached to this `FILE_OBJECT`
+        // so closed files never leak SFIO pool blocks or cause pointer ABA.
+        super::priority::cleanup_sfio(file);
         // Tear down `NkFileExt` now that the driver's final `IRP_MJ_CLOSE`
         // callback has returned (ARCH-1, OB-2, OB-3).
         let ext_ptr = object::own_record(object.cast()).cast::<NkFileExt>();
@@ -2017,23 +2028,26 @@ pub unsafe fn set_information_as(
     // `FileName` contains a path separator, placing the target `FILE_OBJECT`
     // in `Parameters.SetFile.FileObject` and `ReplaceIfExists` in
     // `Parameters.SetFile.ReplaceIfExists`.
-    struct TempTarget {
-        h: u64,
-        hmode: Mode,
-        _ob: ObRef,
-    }
-    impl Drop for TempTarget {
-        fn drop(&mut self) {
-            let _ = handle::close_for(self.h, self.hmode);
-        }
-    }
-
-    let mut target_guard: Option<TempTarget> = None;
+    let mut target_guard: Option<ObRef> = None;
     let mut param2 = 0u64;
     let mut param3 = 0u64;
     let mut captured_rename: Option<Vec<u8>> = None;
 
     if matches!(class, 10 | 11 | 65 | 66) {
+        // Validate the source file handle and required access BEFORE opening
+        // any target directory so unauthorized callers cannot probe paths.
+        let src_hmode = if mode == KERNEL_MODE {
+            Mode::Kernel
+        } else {
+            Mode::User
+        };
+        let _ = handle::reference_for(
+            handle,
+            Some(&raw const object::FILE_TYPE),
+            needed_access,
+            src_hmode,
+        )
+        .map_err(IoError::Refused)?;
         if input.len < 20 || input.len > 65536 {
             return Err(IoError::Refused(STATUS_INFO_LENGTH_MISMATCH));
         }
@@ -2060,12 +2074,10 @@ pub unsafe fn set_information_as(
             .collect();
         param3 = u64::from(replace);
         if root_dir != 0 || fname_u16.contains(&u16::from(b'\\')) {
-            let open_mode = if root_dir != 0 { mode } else { KERNEL_MODE };
-            let hmode = if open_mode == KERNEL_MODE {
-                Mode::Kernel
-            } else {
-                Mode::User
-            };
+            // Keep `requestor_mode = mode` so target-directory ACLs and
+            // namespace visibility are enforced against the caller's token,
+            // and open directly as an `ObRef` without exposing a temporary
+            // handle in the user handle table.
             let req = OpenRequest {
                 name: "",
                 root: (root_dir != 0).then_some(root_dir),
@@ -2074,27 +2086,15 @@ pub unsafe fn set_information_as(
                 create_options: 0,
                 disposition: 1, // FILE_OPEN
                 kind: Kind::File,
-                requestor_mode: open_mode,
+                requestor_mode: mode,
             };
             let extra = Extra {
                 location_flags: SL_OPEN_TARGET_DIRECTORY,
                 ..Extra::default()
             };
-            let (th, _) = open_as(&req, &fname_u16, &extra).map_err(IoError::Refused)?;
-            let (ob, _) =
-                match handle::reference_for(th, Some(&raw const object::FILE_TYPE), 0, hmode) {
-                    Ok(v) => v,
-                    Err(st) => {
-                        let _ = handle::close_for(th, hmode);
-                        return Err(IoError::Refused(st));
-                    }
-                };
+            let (ob, _, _) = open_object_as(&req, &fname_u16, &extra).map_err(IoError::Refused)?;
             param2 = ob.body().addr() as u64;
-            target_guard = Some(TempTarget {
-                h: th,
-                hmode,
-                _ob: ob,
-            });
+            target_guard = Some(ob);
         }
         captured_rename = Some(cap);
     }

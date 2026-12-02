@@ -1063,32 +1063,47 @@ pub unsafe extern "C" fn MmProbeAndLockSelectedPages(
         unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES) };
     }
     for i in 0..count {
-        // SAFETY: `segment_array` has at least `count` entries per caller contract.
-        let va = unsafe { segment_array.add(i).read_unaligned() as usize };
+        // SAFETY: `segment_array` has at least `count` entries; `capture::read`
+        // probes user pointers when `access_mode != KERNEL_MODE`.
+        let va = match unsafe { crate::svc::capture::read(segment_array.add(i), access_mode) } {
+            Ok(v) => v as usize,
+            Err(st) => {
+                drop(segs);
+                // SAFETY: raises SEH status into caller's handler.
+                unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(st) };
+                return;
+            }
+        };
         segs.push(va);
     }
     // SAFETY: per caller contract; delegates to `probe_and_lock_scatter`.
-    if let Err(st) = unsafe { probe_and_lock_scatter(mdl, &segs, access_mode, operation) } {
+    let res = unsafe { probe_and_lock_scatter(mdl, &segs, access_mode, operation) };
+    // Drop `segs` before raising SEH so the `Vec` buffer never leaks on unwind.
+    drop(segs);
+    if let Err(st) = res {
         // SAFETY: raises SEH status into caller's handler.
         unsafe { crate::arch::seh::nk_entry_ExRaiseStatus(st) };
     }
 }
 
 /// [`MmMapMdl`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmmapmdl):
-/// map `mdl` into system space with `protect` and invoke optional `callback`
-/// (`pmem.sys`).
+/// map `mdl` into system space with `protect`, invoke optional
+/// `PMM_MDL_ROUTINE(DriverContext, MappedVa)`, and unmap if this call created
+/// the mapping (`pmem.sys`).
 ///
 /// # Safety
 /// `mdl` is a live locked/built MDL; `callback` is null or a valid `PMM_MDL_ROUTINE`.
 pub unsafe extern "C" fn MmMapMdl(
     mdl: *mut MDL,
     protect: u32,
-    callback: Option<unsafe extern "C" fn(*mut MDL, *mut c_void)>,
+    callback: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
     context: *mut c_void,
 ) -> NTSTATUS {
     if mdl.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    // SAFETY: `mdl` checked non-null.
+    let was_mapped = unsafe { (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 };
     let cache_type = if protect & 0x200 != 0 {
         0 // MmNonCached
     } else if protect & 0x400 != 0 {
@@ -1103,8 +1118,12 @@ pub unsafe extern "C" fn MmMapMdl(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     if let Some(cb) = callback {
-        // SAFETY: per caller contract.
-        unsafe { cb(mdl, context) };
+        // SAFETY: WDM `PMM_MDL_ROUTINE` takes `(DriverContext, MappedVa)`.
+        unsafe { cb(context, va) };
+    }
+    if !was_mapped {
+        // SAFETY: `va` was mapped by this call; unmap on return per MSDN contract.
+        unsafe { MmUnmapLockedPages(va, mdl) };
     }
     STATUS_SUCCESS
 }

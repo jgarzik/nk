@@ -113,10 +113,13 @@ fn has_module_ci(info: &BootInfo, name: &str) -> bool {
 }
 
 fn is_virtual_kernel_import(dll: &str) -> bool {
+    let b = dll.as_bytes();
     dll.eq_ignore_ascii_case("ntoskrnl.exe")
         || dll.eq_ignore_ascii_case("hal.dll")
-        || dll.len() >= 7 && dll[..7].eq_ignore_ascii_case("api-ms-")
-        || dll.len() >= 7 && dll[..7].eq_ignore_ascii_case("ext-ms-")
+        || b.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"api-ms-"))
+        || b.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"ext-ms-"))
 }
 
 fn basename(path: &str) -> &str {

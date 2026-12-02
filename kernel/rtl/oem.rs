@@ -246,6 +246,9 @@ unsafe fn to_oem_terminated(
     allocate: bool,
     upper: bool,
 ) -> NTSTATUS {
+    if destination.is_null() || source.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
     // SAFETY: per the contract.
     unsafe {
         let from = Wide::of(source);
@@ -257,21 +260,28 @@ unsafe fn to_oem_terminated(
         let Ok(needed16) = u16::try_from(needed) else {
             return STATUS_INVALID_PARAMETER_2;
         };
-        (&raw mut (*destination).Length).write_unaligned(len16);
         let to = if allocate {
-            (&raw mut (*destination).MaximumLength).write_unaligned(needed16);
             let p = buffer(needed);
-            (&raw mut (*destination).Buffer).write_unaligned(p);
             if p.is_null() {
+                (&raw mut (*destination).Length).write_unaligned(0);
+                (&raw mut (*destination).MaximumLength).write_unaligned(0);
+                (&raw mut (*destination).Buffer).write_unaligned(core::ptr::null_mut());
                 return STATUS_NO_MEMORY;
             }
+            (&raw mut (*destination).MaximumLength).write_unaligned(needed16);
+            (&raw mut (*destination).Buffer).write_unaligned(p);
             p
         } else {
             if needed16 > (&raw const (*destination).MaximumLength).read_unaligned() {
                 return STATUS_BUFFER_OVERFLOW;
             }
-            (&raw const (*destination).Buffer).read_unaligned()
+            let p = (&raw const (*destination).Buffer).read_unaligned();
+            if p.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            p
         };
+        (&raw mut (*destination).Length).write_unaligned(len16);
         for (at, unit) in from.units().enumerate() {
             let byte = OEM_437.from_unicode(if upper {
                 nk_rtl::upcase_char(unit)
@@ -355,6 +365,9 @@ pub unsafe extern "C" fn RtlUpcaseUnicodeToOemN(
 ) -> NTSTATUS {
     let units = (unicode_bytes / 2) as usize;
     let count = units.min(max_oem_bytes as usize);
+    if count > 0 && (oem_out.is_null() || unicode_in.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
     for i in 0..count {
         // SAFETY: per the contract.
         let u = unsafe { unicode_in.add(i).read_unaligned() };
@@ -397,32 +410,11 @@ pub unsafe extern "C" fn RtlUTF8ToUnicodeN(
     let mut overflow = false;
     let mut some_not_mapped = false;
     let mut i = 0usize;
-    while i < src.len() {
-        let ch = match core::str::from_utf8(&src[i..]) {
-            Ok(valid) => {
-                let c = valid.chars().next().unwrap();
-                i += c.len_utf8();
-                c
-            }
-            Err(err) => {
-                if err.valid_up_to() > 0 {
-                    let valid = &src[i..i + err.valid_up_to()];
-                    // SAFETY: `valid_up_to` guarantees valid UTF-8 prefix.
-                    let s = unsafe { core::str::from_utf8_unchecked(valid) };
-                    let c = s.chars().next().unwrap();
-                    i += c.len_utf8();
-                    c
-                } else {
-                    some_not_mapped = true;
-                    i += err.error_len().unwrap_or(src.len() - i).max(1);
-                    '\u{FFFD}'
-                }
-            }
-        };
+    let mut emit_char = |ch: char| {
         let mut pair = [0u16; 2];
         let enc = ch.encode_utf16(&mut pair);
         needed_units += enc.len();
-        if !unicode_dst.is_null() {
+        if !unicode_dst.is_null() && !overflow {
             if written_units + enc.len() <= max_units {
                 for &u in enc.iter() {
                     // SAFETY: `written_units < max_units` and `unicode_dst` has `unicode_max_bytes`.
@@ -431,6 +423,31 @@ pub unsafe extern "C" fn RtlUTF8ToUnicodeN(
                 }
             } else {
                 overflow = true;
+            }
+        }
+    };
+    while i < src.len() {
+        match core::str::from_utf8(&src[i..]) {
+            Ok(valid) => {
+                for ch in valid.chars() {
+                    emit_char(ch);
+                }
+                break;
+            }
+            Err(err) => {
+                let good = err.valid_up_to();
+                if good > 0 {
+                    // SAFETY: `valid_up_to` guarantees a valid UTF-8 prefix.
+                    let valid = unsafe { core::str::from_utf8_unchecked(&src[i..i + good]) };
+                    for ch in valid.chars() {
+                        emit_char(ch);
+                    }
+                    i += good;
+                }
+                some_not_mapped = true;
+                let bad = err.error_len().unwrap_or(src.len() - i).max(1);
+                i += bad;
+                emit_char('\u{FFFD}');
             }
         }
     }
@@ -493,7 +510,7 @@ pub unsafe extern "C" fn RtlUnicodeToUTF8N(
         let mut buf = [0u8; 4];
         let enc = ch.encode_utf8(&mut buf).as_bytes();
         needed += enc.len();
-        if !utf8_dst.is_null() {
+        if !utf8_dst.is_null() && !overflow {
             if written + enc.len() <= utf8_max_bytes as usize {
                 // SAFETY: `written + enc.len() <= utf8_max_bytes`.
                 unsafe {

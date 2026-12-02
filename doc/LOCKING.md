@@ -36,7 +36,7 @@ flowchart TB
     OBJ["Dispatcher ObjectLock (DISPATCH_LEVEL, unranked bit 7 of Header.Type)<br/>Event · Semaphore · Timer · Mutant · KQUEUE · Thread<br/>(Exception: QueueAttach at Band 1 precedes KQUEUE's ObjectLock)"]
     B1["Band 1 (Ranks 10–50, DISPATCH_LEVEL)<br/>Distinct per-subsystem tables: Drivers(10) · Shutdown(11) · FileSystems(12) · ThreadIrps(13)<br/>QueueAttach(14) · FileIrps(15) · SeLogonSessions(16) · PnP(17–22) · ObTypes/Props(23–24) · FsRtl(25–29)<br/>KTM(30–32) · StackExpand(33) · Vpb..Mappings(46)..ProcessJobLink(49) · PnpDevQuery(50)"]
     B2["Band 2 (Ranks 100–120, DISPATCH_LEVEL)<br/>Memory & Cache core:<br/>Pool (100) -> CcMaster (101) -> CcVacbs (102) -> CcDirty (103) -> AddressSpace (110) -> PFN / Frames (120)"]
-    B3["Band 3 (Ranks 200–235, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>IPI (200) -> WorkQueue (210) -> Entropy (211) -> InterruptConnect (212) -> PushLock (215) -> Apc (216)<br/>-> Uuid/Routing/Callbacks (217–219) -> Ready (220) -> TimerTable (230) -> SD/Silo/Impersonation (232–234) -> ObjectHeader (235)"]
+    B3["Band 3 (Ranks 200–236, DISPATCH_LEVEL)<br/>Scheduler & Low-level Kernel:<br/>IPI (200) -> WorkQueue (210) -> Entropy (211) -> InterruptConnect (212) -> PushLock (215) -> Apc (216)<br/>-> Uuid/Routing/Callbacks (217–219) -> Ready (220) -> TimerTable (230) -> SD/Silo/Impersonation (232–234) -> ObjectHeader (235) -> MutantList (236)"]
     B4["Band 4 (Ranks 238–250, HIGH_LEVEL)<br/>Innermost / Any-IRQL:<br/>PciConfig (238) -> DpcQueue (240) -> BugCheckCallbacks (242) -> Modules (245) -> Console (250)"]
 
     P --> OBJ --> B1 --> B2 --> B3 --> B4

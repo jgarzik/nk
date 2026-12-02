@@ -649,12 +649,14 @@ extern "C" fn trap_handler(frame: &mut Frame) {
                             crate::mm::user::copy(buf.as_mut_ptr(), ptr as *const u8, len)
                         }
                         .is_ok()
-                } else {
-                    // SAFETY: kernel `BREAKPOINT_PRINT` caller buffer.
+                } else if ptr != 0 {
+                    // SAFETY: non-null kernel `BREAKPOINT_PRINT` caller buffer.
                     unsafe {
                         core::ptr::copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), len);
                     }
                     true
+                } else {
+                    false
                 };
                 if copied {
                     let text = core::str::from_utf8(&buf[..len])

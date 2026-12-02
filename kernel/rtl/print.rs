@@ -842,7 +842,9 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
                         true
                     }
                     nk_rtl::crt::ScanWrite::Bytes(bytes) => {
-                        let cap = out_args.read() as usize;
+                        // Per MSVC/WDK ABI on x64/ARM64, `sscanf_s` takes a 32-bit
+                        // `unsigned int` buffer size (upper 32 bits of the slot are undefined).
+                        let cap = (out_args.read() as u32) as usize;
                         out_args = out_args.add(1);
                         let buf = dst as *mut u8;
                         if buf.is_null() || cap == 0 {
@@ -857,7 +859,8 @@ unsafe extern "C" fn nk_sscanf_s(args: *const u64) -> i32 {
                         true
                     }
                     nk_rtl::crt::ScanWrite::Chars(bytes) => {
-                        let cap = out_args.read() as usize;
+                        // 32-bit `unsigned int` capacity per MSVC/WDK `sscanf_s` ABI.
+                        let cap = (out_args.read() as u32) as usize;
                         out_args = out_args.add(1);
                         let buf = dst as *mut u8;
                         if buf.is_null() || cap < bytes.len() {
