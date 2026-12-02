@@ -452,32 +452,34 @@ fn create_path_under_root(rel_path: &str) -> Result<KeyId, NTSTATUS> {
 }
 
 /// Read a hive file from disk (validating access under `requestor_mode`),
-/// replaying `.LOG1`/`.LOG2` if dirty. Returns `(image, sequence, replayed_count)`.
+/// Read and recover a hive from `file_path` (plus optional `.LOG1`/`.LOG2`),
+/// replaying `.LOG1`/`.LOG2` if dirty. Returns `(image, sequence, replayed_count, active_log_slot)`.
 fn read_and_recover_hive(
     file_path: &str,
     requestor_mode: i8,
-) -> Result<(Vec<u8>, u32, usize), NTSTATUS> {
+) -> Result<(Vec<u8>, u32, usize, Option<u8>), NTSTATUS> {
     let mut primary = read_nt_file_as(file_path, requestor_mode)?;
     let log1 = read_nt_file_as(&format!("{file_path}.LOG1"), requestor_mode).ok();
     let log2 = read_nt_file_as(&format!("{file_path}.LOG2"), requestor_mode).ok();
-    let replayed = match log::replay(&mut primary, log1.as_deref(), log2.as_deref()) {
-        Ok(n) => {
-            if n > 0 {
-                kprintln!("cm: replayed {n} HvLE log entry(s) for {file_path}");
+    let (replayed, active_slot) =
+        match log::replay_with_slot(&mut primary, log1.as_deref(), log2.as_deref()) {
+            Ok((n, slot)) => {
+                if n > 0 {
+                    kprintln!("cm: replayed {n} HvLE log entry(s) for {file_path}");
+                }
+                (n, slot)
             }
-            n
-        }
-        Err(LogError::BadPrimary) | Err(LogError::MissingLog) => {
-            return Err(STATUS_REGISTRY_CORRUPT);
-        }
-        Err(LogError::NoMemory) => return Err(STATUS_INSUFFICIENT_RESOURCES),
-    };
+            Err(LogError::BadPrimary) | Err(LogError::MissingLog) => {
+                return Err(STATUS_REGISTRY_CORRUPT);
+            }
+            Err(LogError::NoMemory) => return Err(STATUS_INSUFFICIENT_RESOURCES),
+        };
     let seq = if primary.len() >= 8 {
         u32::from_le_bytes([primary[4], primary[5], primary[6], primary[7]])
     } else {
         1
     };
-    Ok((primary, seq.max(1), replayed as usize))
+    Ok((primary, seq.max(1), replayed as usize, active_slot))
 }
 
 /// Validate and stage a REGF image into a standalone temporary `Hive` so
@@ -492,14 +494,16 @@ fn stage_regf_image(primary: &[u8]) -> Result<(nk_cm::Hive, KeyId), NTSTATUS> {
 
 /// Load a hive from `file_path` onto `reg_path` (relative to `\Registry` or
 /// full `\Registry\...`), stage-validate it before touching live `HIVE`, graft
-/// its contents, and register it in `MOUNTS`.
+/// its contents, and register it in `MOUNTS`. Serialized under `FLUSH_LOCK`
+/// against concurrent `NtFlushKey` (`CM-1`).
 fn load_hive_internal(
     reg_full: &str,
     file_path: &str,
     requestor_mode: i8,
 ) -> Result<KeyId, NTSTATUS> {
     let rel = strip_registry_root(reg_full)?;
-    let (primary, seq, _replayed) = read_and_recover_hive(file_path, requestor_mode)?;
+    let _flush_guard = FLUSH_LOCK.lock();
+    let (primary, seq, replayed, active_slot) = read_and_recover_hive(file_path, requestor_mode)?;
     let (staged, staged_root) = stage_regf_image(&primary)?;
 
     let target = create_path_under_root(&rel)?;
@@ -508,15 +512,29 @@ fn load_hive_internal(
         hive.graft(target, &staged, staged_root).map_err(status)?;
     }
     let canonical_reg = format!("\\REGISTRY\\{}", rel.to_ascii_uppercase());
+    // When crash recovery replayed `.LOG1`/`.LOG2` in memory, the on-disk primary
+    // file is still dirty: leave `last_flushed = None`, mark `dirty = true`, and
+    // select the INACTIVE log slot for the next flush so we never overwrite the
+    // sole valid recovery log before the primary is sealed (`CM-1`).
+    let next_log = match active_slot {
+        Some(0) => 1,
+        _ => 0,
+    };
+    let (dirty, last_flushed) = if replayed > 0 {
+        (true, None)
+    } else {
+        (false, Some(primary))
+    };
     {
         let mut mounts = MOUNTS.lock();
         if let Some(existing) = mounts.iter_mut().find(|m| m.root == target) {
             existing.mount_id = NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
             existing.file_path = String::from(file_path);
             existing.sequence = seq;
-            existing.dirty = false;
-            existing.generation = 0;
-            existing.last_flushed = Some(primary);
+            existing.next_log = next_log;
+            existing.dirty = dirty;
+            existing.generation = u64::from(dirty);
+            existing.last_flushed = last_flushed;
         } else {
             mounts.push(MountedHive {
                 mount_id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
@@ -524,10 +542,10 @@ fn load_hive_internal(
                 reg_path: canonical_reg.clone(),
                 file_path: String::from(file_path),
                 sequence: seq,
-                next_log: 0,
-                dirty: false,
-                generation: 0,
-                last_flushed: Some(primary),
+                next_log,
+                dirty,
+                generation: u64::from(dirty),
+                last_flushed,
             });
         }
     }
@@ -594,14 +612,18 @@ fn flush_mount_locked(key: KeyId) -> NTSTATUS {
         &new_image,
     ) {
         if log_committed {
-            // Step 1 committed `.LOG1`/`.LOG2`: alternate `next_log` now so a
-            // subsequent retry never overwrites the sole valid recovery log.
+            // Step 1 committed `.LOG1`/`.LOG2` and Step 2+ may have dirtied the
+            // on-disk primary: alternate `next_log`, advance `sequence` so the
+            // next retry uses a strictly fresher sequence, and clear
+            // `last_flushed` so the retry writes a full primary image (`CM-1`).
             let mut mounts = MOUNTS.lock();
             if let Some(m) = mounts
                 .iter_mut()
                 .find(|m| m.root == root && m.mount_id == mount_id)
             {
+                m.sequence = new_seq;
                 m.next_log ^= 1;
+                m.last_flushed = None;
             }
         }
         return st;
@@ -678,30 +700,38 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
                     .ok()
             };
             if let Some(root) = sys_key {
-                let (seq, last_flushed) = match read_and_recover_hive(sys_path, KERNEL_MODE) {
-                    Ok((img, seq, replayed)) => {
-                        if replayed > 0 {
-                            // Crash recovery replayed `.LOG1`/`.LOG2` onto the
-                            // on-disk SYSTEM hive: stage-validate and import the
-                            // recovered state into the live SYSTEM key.
-                            match stage_regf_image(&img) {
-                                Ok((staged, staged_root)) => {
-                                    let mut hive = HIVE.lock();
-                                    if let Err(e) = hive.graft(root, &staged, staged_root) {
+                let (seq, next_log, last_flushed) =
+                    match read_and_recover_hive(sys_path, KERNEL_MODE) {
+                        Ok((img, seq, replayed, active_slot)) => {
+                            if replayed > 0 {
+                                // Crash recovery replayed `.LOG1`/`.LOG2` onto the
+                                // on-disk SYSTEM hive: stage-validate and import the
+                                // recovered state into the live SYSTEM key.
+                                match stage_regf_image(&img) {
+                                    Ok((staged, staged_root)) => {
+                                        let mut hive = HIVE.lock();
+                                        if let Err(e) = hive.graft(root, &staged, staged_root) {
+                                            kprintln!(
+                                                "cm: failed to graft recovered SYSTEM hive: {e:?}"
+                                            );
+                                        }
+                                    }
+                                    Err(st) => {
                                         kprintln!(
-                                            "cm: failed to graft recovered SYSTEM hive: {e:?}"
+                                            "cm: failed to stage recovered SYSTEM hive: {st:#x}"
                                         );
                                     }
                                 }
-                                Err(st) => {
-                                    kprintln!("cm: failed to stage recovered SYSTEM hive: {st:#x}");
-                                }
                             }
+                            let nl = match active_slot {
+                                Some(0) => 1,
+                                _ => 0,
+                            };
+                            let lf = if replayed > 0 { None } else { Some(img) };
+                            (seq, nl, lf)
                         }
-                        (seq, Some(img))
-                    }
-                    Err(_) => (1, None),
-                };
+                        Err(_) => (1, 0, None),
+                    };
                 {
                     let mut mounts = MOUNTS.lock();
                     if !mounts.iter().any(|m| m.root == root) {
@@ -711,7 +741,7 @@ pub extern "C" fn NtInitializeRegistry(_boot_condition: u16) -> NTSTATUS {
                             reg_path: String::from("\\REGISTRY\\MACHINE\\SYSTEM"),
                             file_path: String::from(sys_path),
                             sequence: seq,
-                            next_log: 0,
+                            next_log,
                             // Mark dirty so the first NtFlushKey persists boot/overlay state.
                             dirty: true,
                             generation: 1,

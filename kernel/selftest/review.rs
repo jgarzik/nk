@@ -57,6 +57,7 @@ pub static GROUP: Group = Group {
         "io.audit",
         "mm.audit",
         "ps.audit",
+        "tm.audit",
     ],
     run,
     manual: false,
@@ -849,6 +850,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("io.audit", io_audit);
     r.check("mm.audit", mm_audit);
     r.check("ps.audit", ps_audit);
+    r.check("tm.audit", tm_audit);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -4170,6 +4172,257 @@ fn ps_audit() -> Result<(), &'static str> {
         return Err("ThreadZeroTlsCell failed on valid slot 0 (ABI-2)");
     }
     let _ = (KERNEL_MODE, test_proc);
+    Ok(())
+}
+
+/// Regression test for Commit 7 (`ALPC-1..2`, `TM-1`, `TM-3`).
+fn tm_audit() -> Result<(), &'static str> {
+    use crate::alpc;
+    use crate::ob::{handle, object};
+    use core::ffi::c_void;
+    use nk_ntabi::alpc::{
+        ALPC_MESSAGE_SID_INFORMATION, ALPC_PORT_ATTRIBUTES, LPC_DATAGRAM, PORT_MESSAGE,
+    };
+    use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::*;
+
+    // 1. ALPC-1: `NtAcceptConnectPort` rejects a forged/unreceived MessageId.
+    // SAFETY: `PORT_MESSAGE` is plain C data valid when zeroed.
+    let mut forged_req: PORT_MESSAGE = unsafe { core::mem::zeroed() };
+    forged_req.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+    forged_req.MessageId = 0x7FFF_1234;
+    let mut srv_h: *mut c_void = core::ptr::null_mut();
+    // SAFETY: kernel-mode stack buffers.
+    let st_forge = unsafe {
+        alpc::NtAcceptConnectPort(
+            &raw mut srv_h,
+            core::ptr::null_mut(),
+            &raw const forged_req,
+            1,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    if st_forge != STATUS_REPLY_MESSAGE_MISMATCH {
+        return Err("NtAcceptConnectPort accepted an unreceived MessageId (ALPC-1)");
+    }
+
+    // 2. ALPC-2: `ALPC_MESSAGE_SID_INFORMATION` returns actual sender SID
+    //    (anonymous S-1-5-7) rather than hardcoded LocalSystem.
+    let oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: core::ptr::null_mut(),
+        Attributes: OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let pattr = ALPC_PORT_ATTRIBUTES {
+        Flags: 0,
+        SecurityQos: nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE {
+            Length: size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32,
+            ImpersonationLevel: 2,
+            ContextTrackingMode: 0,
+            EffectiveOnly: 0,
+        },
+        MaxMessageLength: 256,
+        MemoryBandwidth: 0,
+        MaxPoolUsage: 0,
+        MaxSectionSize: 0,
+        MaxViewSize: 0,
+        MaxTotalSectionSize: 0,
+        DupObjectTypes: 0,
+        Reserved: 0,
+    };
+    let mut port_h: *mut c_void = core::ptr::null_mut();
+    // SAFETY: stack buffers.
+    let st_cp = unsafe { alpc::NtAlpcCreatePort(&raw mut port_h, &raw const oa, &raw const pattr) };
+    if st_cp != STATUS_SUCCESS {
+        return Err("NtAlpcCreatePort failed in tm.audit");
+    }
+    let anon_raw = crate::se::token::create(nk_se::token::Token::anonymous())
+        .ok_or("anonymous token create failed in tm.audit")?;
+    // SAFETY: creator's ref.
+    let anon_tok = unsafe { object::ObRef::adopt(anon_raw) };
+    let cur_thread = crate::ke::thread::current();
+    let alpc_sid_res: Result<(), &'static str> = (|| {
+        // Impersonate anonymous token so send-time sender snapshot captures S-1-5-7.
+        // SAFETY: live thread and token.
+        let st_imp = unsafe {
+            crate::se::impersonate::PsImpersonateClient(
+                cur_thread.cast(),
+                anon_tok.body().cast(),
+                0,
+                0,
+                2,
+            )
+        };
+        if st_imp != STATUS_SUCCESS {
+            return Err("PsImpersonateClient failed in tm.audit");
+        }
+        // SAFETY: `PORT_MESSAGE` is plain C data valid when zeroed.
+        let mut send_msg: PORT_MESSAGE = unsafe { core::mem::zeroed() };
+        send_msg.DataLength = 0;
+        send_msg.TotalLength = size_of::<PORT_MESSAGE>() as u16;
+        send_msg.Type = LPC_DATAGRAM;
+        // SAFETY: stack buffer.
+        let st_send = unsafe {
+            alpc::NtAlpcSendWaitReceivePort(
+                port_h,
+                0,
+                &raw const send_msg,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+            )
+        };
+        crate::se::impersonate::PsRevertToSelf();
+        if st_send != STATUS_SUCCESS {
+            return Err("NtAlpcSendWaitReceivePort(send) failed in tm.audit");
+        }
+        // SAFETY: `PORT_MESSAGE` is plain C data valid when zeroed.
+        let mut recv_msg: PORT_MESSAGE = unsafe { core::mem::zeroed() };
+        let mut recv_len: usize = size_of::<PORT_MESSAGE>();
+        let zero_timeout: i64 = 0;
+        // SAFETY: stack buffers.
+        let st_recv = unsafe {
+            alpc::NtAlpcSendWaitReceivePort(
+                port_h,
+                0,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                &raw mut recv_msg,
+                &raw mut recv_len,
+                core::ptr::null_mut(),
+                &raw const zero_timeout,
+            )
+        };
+        if st_recv != STATUS_SUCCESS {
+            return Err("NtAlpcSendWaitReceivePort(recv) failed in tm.audit");
+        }
+        let mut sid_buf = [0u8; 32];
+        let mut ret_len = 0u32;
+        // SAFETY: stack buffers.
+        let st_sid = unsafe {
+            alpc::NtAlpcQueryInformationMessage(
+                port_h,
+                &raw const recv_msg,
+                ALPC_MESSAGE_SID_INFORMATION,
+                sid_buf.as_mut_ptr().cast(),
+                sid_buf.len() as u32,
+                &raw mut ret_len,
+            )
+        };
+        if st_sid != STATUS_SUCCESS {
+            return Err("NtAlpcQueryInformationMessage(SID) failed in tm.audit");
+        }
+        let anon_sid = nk_se::token::ANONYMOUS_LOGON;
+        if ret_len as usize != anon_sid.len() || sid_buf[..anon_sid.len()] != anon_sid {
+            return Err("ALPC_MESSAGE_SID_INFORMATION did not return sender's actual SID (ALPC-2)");
+        }
+        Ok(())
+    })();
+    crate::se::impersonate::PsRevertToSelf();
+    handle::close(port_h as u64);
+    alpc_sid_res?;
+
+    // 3. TM-3: `NtCreateEnlistment` attaches explicit SD (and rejects bogus SD pointer).
+    let mut tm_h: *mut c_void = core::ptr::null_mut();
+    let mut rm_h: *mut c_void = core::ptr::null_mut();
+    let mut tx_h: *mut c_void = core::ptr::null_mut();
+    let k_oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: core::ptr::null_mut(),
+        Attributes: OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut rm_guid = crate::tm::new_guid();
+    // SAFETY: stack buffers; create volatile TM + RM + TX.
+    let st_tm = unsafe {
+        crate::tm::syscalls::NtCreateTransactionManager(
+            &raw mut tm_h,
+            0x001F_003F,
+            &raw const k_oa,
+            core::ptr::null(),
+            1, /* VOLATILE */
+            0,
+        )
+    };
+    if st_tm != STATUS_SUCCESS {
+        return Err("NtCreateTransactionManager failed in tm.audit");
+    }
+    // SAFETY: stack buffers.
+    let st_rm = unsafe {
+        crate::tm::syscalls::NtCreateResourceManager(
+            &raw mut rm_h,
+            0x001F_007F,
+            tm_h,
+            &raw mut rm_guid,
+            &raw const k_oa,
+            1, /* VOLATILE */
+            core::ptr::null(),
+        )
+    };
+    if st_rm != STATUS_SUCCESS {
+        handle::close(tm_h as u64);
+        return Err("NtCreateResourceManager failed in tm.audit");
+    }
+    // SAFETY: stack buffers.
+    let st_tx = unsafe {
+        crate::tm::syscalls::NtCreateTransaction(
+            &raw mut tx_h,
+            0x001F_003F,
+            &raw const k_oa,
+            core::ptr::null(),
+            tm_h,
+            0,
+            0,
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+        )
+    };
+    if st_tx != STATUS_SUCCESS {
+        handle::close(rm_h as u64);
+        handle::close(tm_h as u64);
+        return Err("NtCreateTransaction failed in tm.audit");
+    }
+    // Pass an invalid self-relative SD header (revision = 99) -> must fail instead of being discarded!
+    let mut bad_sd = [0u8; 20];
+    bad_sd[0] = 99;
+    let bad_en_oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: core::ptr::null_mut(),
+        Attributes: OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: bad_sd.as_mut_ptr().cast(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut en_h: *mut c_void = core::ptr::null_mut();
+    // SAFETY: stack buffers.
+    let st_bad_en = unsafe {
+        crate::tm::syscalls::NtCreateEnlistment(
+            &raw mut en_h,
+            0x001F_001F,
+            rm_h,
+            tx_h,
+            &raw const bad_en_oa,
+            0,
+            0x0000_000E,
+            core::ptr::null_mut(),
+        )
+    };
+    handle::close(tx_h as u64);
+    handle::close(rm_h as u64);
+    handle::close(tm_h as u64);
+    if st_bad_en == STATUS_SUCCESS {
+        handle::close(en_h as u64);
+        return Err("NtCreateEnlistment silently discarded invalid SecurityDescriptor (TM-3)");
+    }
     Ok(())
 }
 

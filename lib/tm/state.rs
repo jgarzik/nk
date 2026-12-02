@@ -409,13 +409,39 @@ impl TransactionMachine {
     }
 
     /// Abort the transaction when durable WAL persistence fails before a
-    /// `Prepare` or `Commit` decision wave is delivered to any RM.
-    pub fn fail_durability(&mut self) {
-        self.phase = Phase::RolledBack;
+    /// `Prepare` or `Commit` decision wave is delivered to any RM (`TM-2`).
+    ///
+    /// When `notifying_rollback` is `true` (e.g., WAL `Commit` failed after RMs
+    /// already prepared and are now receiving `TRANSACTION_NOTIFY_ROLLBACK`),
+    /// prepared enlistments subscribed to rollback transition into
+    /// `EnlistmentPhase::RollingBack` and the transaction enters
+    /// `Phase::RollingBack` so their subsequent `TmRollbackComplete` calls
+    /// succeed instead of failing with `InvalidState`.
+    pub fn fail_durability(&mut self, notifying_rollback: bool) {
         self.outcome = Outcome::Aborted;
-        for en in &mut self.enlistments {
-            if en.phase != EnlistmentPhase::ReadOnly {
-                en.phase = EnlistmentPhase::RolledBack;
+        if notifying_rollback {
+            let mut any_rolling_back = false;
+            for en in &mut self.enlistments {
+                if en.phase != EnlistmentPhase::ReadOnly {
+                    if (en.mask & TRANSACTION_NOTIFY_ROLLBACK) != 0 {
+                        en.phase = EnlistmentPhase::RollingBack;
+                        any_rolling_back = true;
+                    } else {
+                        en.phase = EnlistmentPhase::RolledBack;
+                    }
+                }
+            }
+            self.phase = if any_rolling_back {
+                Phase::RollingBack
+            } else {
+                Phase::RolledBack
+            };
+        } else {
+            self.phase = Phase::RolledBack;
+            for en in &mut self.enlistments {
+                if en.phase != EnlistmentPhase::ReadOnly {
+                    en.phase = EnlistmentPhase::RolledBack;
+                }
             }
         }
     }
@@ -950,9 +976,32 @@ mod tests {
         let _ = tx.read_only(e1).unwrap();
         let _ = tx.prepare_complete(e2).unwrap();
         assert_eq!(tx.phase(), Phase::Committing);
-        tx.fail_durability();
+        tx.fail_durability(false);
         assert_eq!(tx.phase(), Phase::RolledBack);
         assert_eq!(tx.outcome(), Outcome::Aborted);
+        assert!(tx.is_finished());
+    }
+
+    #[test]
+    fn fail_durability_with_rollback_allows_rollback_complete() {
+        let mut tx = TransactionMachine::new();
+        let e1 = tx
+            .enlist(
+                TRANSACTION_NOTIFY_PREPARE
+                    | TRANSACTION_NOTIFY_COMMIT
+                    | TRANSACTION_NOTIFY_ROLLBACK,
+            )
+            .unwrap();
+        let _ = tx.begin_commit().unwrap();
+        let _ = tx.prepare_complete(e1).unwrap();
+        assert_eq!(tx.phase(), Phase::Committing);
+        tx.fail_durability(true);
+        assert_eq!(tx.phase(), Phase::RollingBack);
+        assert_eq!(tx.outcome(), Outcome::Aborted);
+        assert!(!tx.is_finished());
+        // Prepared RM receiving TRANSACTION_NOTIFY_ROLLBACK can now complete rollback cleanly (`TM-2`).
+        assert!(tx.rollback_complete(e1).is_ok());
+        assert_eq!(tx.phase(), Phase::RolledBack);
         assert!(tx.is_finished());
     }
 }

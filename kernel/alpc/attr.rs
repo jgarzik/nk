@@ -65,7 +65,7 @@ pub(super) unsafe fn capture_send_attrs(
         let found_ctx = if s.ContextHandle != 0 {
             let st = STATE.read();
             st.engine.ports_meta().find_map(|(owner_pid, meta)| {
-                if !st.engine.can_use_section(port_id, owner_pid) {
+                if !st.engine.same_server_group(port_id, owner_pid) {
                     return None;
                 }
                 meta.sec_ctxs
@@ -102,7 +102,7 @@ pub(super) unsafe fn capture_send_attrs(
         let authorized = {
             let st = STATE.read();
             st.engine.ports_meta().any(|(owner_pid, meta)| {
-                st.engine.can_use_section(port_id, owner_pid)
+                st.engine.same_server_group(port_id, owner_pid)
                     && meta.sections.iter().any(|s| s.id == sec_id)
             })
         };
@@ -283,7 +283,7 @@ pub(super) unsafe fn write_recv_attrs(
         if let Some(v) = msg.view
             && let Some(off) = alpc_attr_offset(alloc, ALPC_MESSAGE_VIEW_ATTRIBUTE)
             && let Ok((vbase, vsize)) =
-                map_alpc_section_into_current(receiving_port, v.section_id, v.view_size)
+                map_alpc_section_into_current(receiving_port, v.section_id, v.view_size, true)
         {
             mapped_view = Some(vbase);
             let dv = ALPC_DATA_VIEW_ATTR {
@@ -363,11 +363,15 @@ pub(super) unsafe fn write_recv_attrs(
 }
 
 /// Map an ALPC port section (`section_id`) authorized for `caller_port` into
-/// the current process directly via `mm::view::map_view_in_space`.
+/// the current process directly via `mm::view::map_view_in_space`. When
+/// `allow_peer` is `false` (`NtAlpcCreateSectionView`), the section must belong
+/// to `caller_port` or its server group; when `true` (receiving a sender-transferred
+/// `ViewTransfer`), connected peers are also authorized (`ALPC-2`).
 pub(super) fn map_alpc_section_into_current(
     caller_port: PortId,
     section_id: u64,
     req_size: usize,
+    allow_peer: bool,
 ) -> Result<(*mut c_void, usize), NTSTATUS> {
     let (owner_port, sec_ref, sec_offset, sec_size, writable) = {
         let st = STATE.read();
@@ -389,7 +393,12 @@ pub(super) fn map_alpc_section_into_current(
         let Some((owner_pid, cloned, offset, size, writable)) = found else {
             return Err(STATUS_INVALID_HANDLE);
         };
-        if !st.engine.can_use_section(caller_port, owner_pid) {
+        let authorized = if allow_peer {
+            st.engine.can_use_section(caller_port, owner_pid)
+        } else {
+            st.engine.same_server_group(caller_port, owner_pid)
+        };
+        if !authorized {
             drop(st);
             drop(cloned);
             return Err(STATUS_INVALID_HANDLE);
@@ -585,11 +594,15 @@ pub unsafe extern "C" fn NtAlpcCreateSectionView(
         Ok(a) => a,
         Err(st) => return st,
     };
-    let (base, size) =
-        match map_alpc_section_into_current(port_id, attr.SectionHandle as u64, attr.ViewSize) {
-            Ok(r) => r,
-            Err(st) => return st,
-        };
+    let (base, size) = match map_alpc_section_into_current(
+        port_id,
+        attr.SectionHandle as u64,
+        attr.ViewSize,
+        false,
+    ) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
     attr.ViewBase = base;
     attr.ViewSize = size;
     // SAFETY: per the contract.

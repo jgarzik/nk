@@ -120,20 +120,10 @@ pub(super) fn wait_for_inbox_message(
         {
             let mut st = STATE.lock();
             match st.engine.try_receive(port_id) {
-                Ok(Some(mut msg)) => {
-                    let captured = msg.sender.take();
+                Ok(Some(msg)) => {
                     let keep_signaled =
                         st.engine.has_messages(port_id) || st.engine.is_disconnected(port_id);
                     drop(st);
-                    record_delivered_sender(
-                        port_id,
-                        msg.id.0,
-                        msg.client_pid,
-                        msg.client_tid,
-                        msg.impersonation_level,
-                        msg.expects_reply,
-                        captured,
-                    );
                     if !keep_signaled {
                         // SAFETY: `port_obj` keeps `AlpcPort` alive.
                         unsafe { wait::KeClearEvent(&raw mut (*p).ready) };
@@ -411,7 +401,7 @@ pub(super) unsafe fn send_wait_receive_core(
 
     // Receive path: either wait for our synchronous reply, or dequeue the next
     // message from `port_id`'s inbox.
-    let delivered = if let Some((msg_id, waiter)) = sync_wait {
+    let (mut delivered, from_inbox) = if let Some((msg_id, waiter)) = sync_wait {
         let wst = waiter.wait_until(timeout_val, alertable, mode);
         let (outcome, abandoned, abandoned_waiter) = {
             let mut st = STATE.lock();
@@ -439,19 +429,7 @@ pub(super) unsafe fn send_wait_receive_core(
             };
         }
         match outcome {
-            Some(KernelReplyOutcome::Replied(mut msg)) => {
-                let cap = msg.sender.take();
-                record_delivered_sender(
-                    port_id,
-                    msg.id.0,
-                    msg.client_pid,
-                    msg.client_tid,
-                    msg.impersonation_level,
-                    false,
-                    cap,
-                );
-                msg
-            }
+            Some(KernelReplyOutcome::Replied(msg)) => (msg, false),
             Some(KernelReplyOutcome::Canceled) => return STATUS_CANCELLED,
             Some(KernelReplyOutcome::Disconnected) | Some(_) => return STATUS_PORT_DISCONNECTED,
             None => {
@@ -464,7 +442,7 @@ pub(super) unsafe fn send_wait_receive_core(
         }
     } else {
         match wait_for_inbox_message(port_obj, port_id, timeout_val, alertable, mode) {
-            Ok(msg) => msg,
+            Ok(msg) => (msg, true),
             Err(st) => return st,
         }
     };
@@ -472,12 +450,43 @@ pub(super) unsafe fn send_wait_receive_core(
     // SAFETY: per the contract.
     if let Err(st) = unsafe { write_port_message(receive_message, buffer_length, &delivered, mode) }
     {
+        if st == STATUS_BUFFER_TOO_SMALL && from_inbox {
+            // Preserve the inbox message intact so the caller can retry with
+            // the required `*buffer_length` (`ALPC-3`).
+            let requeued = STATE.lock().engine.requeue_front(port_id, delivered);
+            match requeued {
+                None => {
+                    let p = port_obj.body().cast::<AlpcPort>();
+                    // SAFETY: `port_obj` keeps `AlpcPort.ready` alive.
+                    unsafe { wait::KeSetEvent(&raw mut (*p).ready, 0, 0) };
+                    return st;
+                }
+                Some(returned) => {
+                    delivered = returned;
+                }
+            }
+        }
         if let Some(ht) = delivered.handle {
             release_handle_transfer(ht);
         }
         release_handle_transfers(delivered.extra_handles);
+        drop(delivered.sender);
         return st;
     }
+    let cap = delivered.sender.take();
+    record_delivered_sender(
+        port_id,
+        delivered.id.0,
+        delivered.client_pid,
+        delivered.client_tid,
+        delivered.impersonation_level,
+        if from_inbox {
+            delivered.expects_reply
+        } else {
+            false
+        },
+        cap,
+    );
     // SAFETY: per the contract.
     let attrs_res =
         unsafe { write_recv_attrs(port_id, receive_message_attributes, &delivered, mode) };
@@ -616,8 +625,12 @@ pub unsafe extern "C" fn NtAlpcQueryInformationMessage(
             }
         }
         ALPC_MESSAGE_SID_INFORMATION => {
-            // LocalSystem SID (`S-1-5-18`, 12 bytes).
-            let sid: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+            // Return the authenticated sender's actual user SID (`ALPC-2`).
+            let Some(tok_ref) = sender.sender_token else {
+                return STATUS_NO_TOKEN;
+            };
+            // SAFETY: `tok_ref` holds a live reference to the sender's `TOKEN_TYPE`.
+            let sid = unsafe { crate::se::token::of(tok_ref.body()).user.sid.clone() };
             if !return_length.is_null() {
                 // SAFETY: per the contract.
                 let _ = unsafe { capture::write(return_length, sid.len() as u32, mode) };
@@ -697,9 +710,9 @@ pub unsafe extern "C" fn NtAlpcImpersonateClientOfPort(
         return STATUS_INVALID_PARAMETER;
     };
     if sender.impersonation_level == 0 {
-        // `SecurityAnonymous`: impersonate the anonymous token rather than the
-        // client's real identity.
-        return crate::se::impersonate::ZwImpersonateAnonymousToken((-2isize) as *mut c_void);
+        // `SecurityAnonymous`: impersonate the anonymous token while honoring
+        // caller `PreviousMode` (refusing restricted user-mode processes, `SEC-9`).
+        return crate::se::impersonate::NtImpersonateAnonymousToken((-2isize) as *mut c_void);
     }
     let Some(tok_ref) = sender.sender_token else {
         return STATUS_NO_TOKEN;

@@ -11,7 +11,8 @@ use super::port::{
 };
 use super::{
     AlpcPort, KernelReplyOutcome, MAX_INLINE_MSG, PAGE_READWRITE, PORT_ALL_ACCESS, ReadyWake,
-    SECTION_MAP_READ, SECTION_MAP_WRITE, STATE, alpc_err, open_port_handle, ref_port,
+    SECTION_MAP_READ, SECTION_MAP_WRITE, STATE, alpc_err, current_ids,
+    lookup_delivered_connect_port, open_port_handle, record_delivered_sender, ref_port,
     release_handle_transfer, release_handle_transfers, remove_delivered_sender,
 };
 use crate::mm::view;
@@ -372,7 +373,18 @@ pub unsafe extern "C" fn NtListenPort(
             return match unsafe {
                 write_port_message(connection_request, core::ptr::null_mut(), &msg, mode)
             } {
-                Ok(()) => STATUS_SUCCESS,
+                Ok(()) => {
+                    record_delivered_sender(
+                        port_id,
+                        msg.id.0,
+                        msg.client_pid,
+                        msg.client_tid,
+                        msg.impersonation_level,
+                        msg.expects_reply,
+                        msg.sender.take(),
+                    );
+                    STATUS_SUCCESS
+                }
                 Err(st) => st,
             };
         }
@@ -380,7 +392,8 @@ pub unsafe extern "C" fn NtListenPort(
 }
 
 /// `NtAcceptConnectPort` (6 args, 2 stack): legacy LPC connection accept,
-/// using [`nk_alpc::Engine::accept_connect_any`] and [`finish_accept_server_port`].
+/// bound to the `Connection` port that delivered `connection_request.MessageId`
+/// to the calling process (`ALPC-1`).
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
@@ -401,9 +414,14 @@ pub unsafe extern "C" fn NtAcceptConnectPort(
         Ok(r) => r,
         Err(st) => return st,
     };
+    let (caller_pid, _) = current_ids();
+    let Some(conn_port) = lookup_delivered_connect_port(hdr.MessageId, caller_pid) else {
+        return STATUS_REPLY_MESSAGE_MISMATCH;
+    };
     let accept_res = {
         let mut st = STATE.lock();
-        match st.engine.accept_connect_any(
+        match st.engine.accept_connect(
+            conn_port,
             MessageId(hdr.MessageId),
             accept_connection != 0,
             port_context.addr(),

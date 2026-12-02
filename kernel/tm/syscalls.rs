@@ -57,6 +57,7 @@ const ENLISTMENT_SUPERIOR_RIGHTS: u32 = 0x0010;
 /// # Safety
 /// `body` is a newly created referenced KTM object; `explicit_sd` and
 /// `out_handle` satisfy `mode`.
+#[allow(clippy::too_many_arguments)]
 unsafe fn finish_ktm_create(
     body: *mut u8,
     ty: &'static object::ObjectType,
@@ -65,6 +66,7 @@ unsafe fn finish_ktm_create(
     explicit_sd: *const c_void,
     mode: i8,
     out_handle: *mut *mut c_void,
+    publish: impl FnOnce(),
 ) -> NTSTATUS {
     // SAFETY: `body` is owned by `ob` until consumed or dropped on error.
     let ob = unsafe { object::ObRef::adopt(body) };
@@ -87,6 +89,8 @@ unsafe fn finish_ktm_create(
         Ok(None) => {}
         Err(st) => return st,
     }
+    // Publish into `TM_REGISTRY` only AFTER `ob::security::set` succeeds (`TM-3`).
+    publish();
     // SAFETY: `ob` keeps `body` alive while opening the handle.
     let h = match unsafe { open_ktm_handle(ob.body(), ty, desired_access, oa_attrs, mode) } {
         Ok(h) => h,
@@ -161,9 +165,9 @@ unsafe fn open_ktm_handle(
     oa_attrs: u32,
     mode: i8,
 ) -> Result<u64, NTSTATUS> {
-    let kernel_handle = mode == nk_ntabi::io::KERNEL_MODE && (oa_attrs & 0x200) != 0;
+    let kernel_handle = handle::is_kernel_handle_open(mode, oa_attrs);
     let h_attrs = nk_ob::handles::Attributes {
-        inherit: (oa_attrs & 0x2) != 0,
+        inherit: (oa_attrs & nk_ntabi::ob::OBJ_INHERIT) != 0,
         protect_from_close: false,
     };
     let access = ty.resolve_access(desired_access);
@@ -198,28 +202,14 @@ fn ref_handle(
     Ok(ptr.cast::<u8>())
 }
 
-/// Capture an optional `UNICODE_STRING` into a `Vec<u16>`.
+/// Capture an optional `UNICODE_STRING` into a `Vec<u16>` via the canonical
+/// `svc::capture::capture_unicode_string` helper (`ARCH-C5`).
 ///
 /// # Safety
 /// `us` is null or satisfies `mode`.
 unsafe fn capture_opt_unicode(us: *const UNICODE_STRING, mode: i8) -> Result<Vec<u16>, NTSTATUS> {
-    if us.is_null() {
-        return Ok(Vec::new());
-    }
     // SAFETY: per caller contract.
-    let raw = unsafe { capture::read(us, mode) }?;
-    if raw.Length == 0 || raw.Buffer.is_null() {
-        return Ok(Vec::new());
-    }
-    let bytes = usize::from(raw.Length);
-    // SAFETY: per caller contract.
-    let buf = unsafe { capture::capture_bytes(raw.Buffer.cast(), bytes, mode) }?;
-    Ok(buf
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&b| u16::from_le_bytes(b))
-        .collect())
+    unsafe { capture::capture_unicode_string(us, mode) }
 }
 
 // ---- Transaction Manager syscalls ---------------------------------------
@@ -280,7 +270,6 @@ pub unsafe extern "C" fn NtCreateTransactionManager(
             ),
         });
     }
-    TM_REGISTRY.lock().tms.insert(guid_key(&guid), body.addr());
     // SAFETY: `body` is a live KTM object; `explicit_sd` and `tm_handle` satisfy `mode`.
     unsafe {
         finish_ktm_create(
@@ -291,6 +280,9 @@ pub unsafe extern "C" fn NtCreateTransactionManager(
             explicit_sd,
             mode,
             tm_handle,
+            || {
+                TM_REGISTRY.lock().tms.insert(guid_key(&guid), body.addr());
+            },
         )
     }
 }
@@ -636,7 +628,6 @@ pub unsafe extern "C" fn NtCreateResourceManager(
         ke::wait::KeInitializeEvent(&raw mut (*rm).notify_event, 0, 0);
         (*tm).state.lock().rms.push(body.addr());
     }
-    TM_REGISTRY.lock().rms.insert(guid_key(&guid), body.addr());
     // SAFETY: `body` is a live KTM object; `explicit_sd` and `rm_handle` satisfy `mode`.
     unsafe {
         finish_ktm_create(
@@ -647,6 +638,9 @@ pub unsafe extern "C" fn NtCreateResourceManager(
             explicit_sd,
             mode,
             rm_handle,
+            || {
+                TM_REGISTRY.lock().rms.insert(guid_key(&guid), body.addr());
+            },
         )
     }
 }
@@ -1122,7 +1116,6 @@ pub unsafe extern "C" fn NtCreateTransaction(
         });
         ke::wait::KeInitializeEvent(&raw mut (*tx).done_event, 0, 0);
     }
-    TM_REGISTRY.lock().txs.insert(guid_key(&guid), body.addr());
     // SAFETY: `body` is a live KTM object; `explicit_sd` and `tx_handle` satisfy `mode`.
     unsafe {
         finish_ktm_create(
@@ -1133,6 +1126,9 @@ pub unsafe extern "C" fn NtCreateTransaction(
             explicit_sd,
             mode,
             tx_handle,
+            || {
+                TM_REGISTRY.lock().txs.insert(guid_key(&guid), body.addr());
+            },
         )
     }
 }
@@ -1745,13 +1741,13 @@ pub unsafe extern "C" fn NtCreateEnlistment(
             return st;
         }
     };
-    let oa_attrs = if object_attributes.is_null() {
-        0
+    let (oa_attrs, explicit_sd) = if object_attributes.is_null() {
+        (0, core::ptr::null_mut())
     } else {
         // SAFETY: per caller contract.
         match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(Some(oa)) => oa.attributes,
-            Ok(None) => 0,
+            Ok(Some(oa)) => (oa.attributes, oa.security_descriptor),
+            Ok(None) => (0, core::ptr::null_mut()),
             Err(st) => {
                 // SAFETY: release refs.
                 unsafe {
@@ -1769,9 +1765,9 @@ pub unsafe extern "C" fn NtCreateEnlistment(
         Attributes: if mode == nk_ntabi::io::KERNEL_MODE {
             oa_attrs
         } else {
-            oa_attrs & !0x200
+            oa_attrs & !nk_ntabi::ob::OBJ_KERNEL_HANDLE
         },
-        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityDescriptor: explicit_sd,
         SecurityQualityOfService: core::ptr::null_mut(),
     };
     let mut k_handle = core::ptr::null_mut();
