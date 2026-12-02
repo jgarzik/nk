@@ -252,18 +252,20 @@ unsafe extern "C" fn expire(_: *mut KDPC, _: *mut c_void, _: *mut c_void, _: *mu
             // DPC has run (Windows asks the same of drivers); the DPC
             // pointer was read while the timer was listed.
             unsafe {
-                let woken = {
+                let (woken, still_expired) = {
                     let _lock = lock(expired);
                     let flags = misc_flags(expired);
                     if flags.fetch_and(!TIMER_EXPIRED, Ordering::AcqRel) & TIMER_EXPIRED != 0 {
                         signal(expired).store(1, Ordering::Release);
-                        object::satisfy(&raw mut (*expired).Header)
+                        (object::satisfy(&raw mut (*expired).Header), true)
                     } else {
-                        object::Woken::none()
+                        (object::Woken::none(), false)
                     }
                 };
                 woken.ready();
-                fire(timer_dpc);
+                if still_expired {
+                    fire(timer_dpc);
+                }
             }
         }
     }

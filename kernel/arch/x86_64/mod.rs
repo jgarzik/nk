@@ -115,8 +115,9 @@ impl Uart {
 /// Stop this CPU for good.
 pub fn halt() -> ! {
     loop {
-        // SAFETY: disabling interrupts and halting touches no memory.
-        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
+        // SAFETY: disabling interrupts and halting on a stopped CPU; omit `nomem`
+        // so prior diagnostic stores are never reordered past `cli`.
+        unsafe { core::arch::asm!("cli", "hlt", options(nostack)) }
     }
 }
 

@@ -186,12 +186,20 @@ nk_trap_common:
     mov dword ptr [rsp + 104], 0x1F80
     ldmxcsr dword ptr [rsp + 104]
     .seh_endprologue
+    // Callee-saved `r12d` remembers whether this entry executed `swapgs` so a
+    // Ring 0 return (e.g. NMI on `nk_syscall_entry` or a user-return `iretq`)
+    // restores `GS_BASE` symmetrically.
+    xor r12d, r12d
     test byte ptr [rbp + {cs_off}], 3
     jnz 1f
-    // If a Ring 0 fault (e.g. `#GP` on `iretq`) or NMI landed right on a
-    // user-return `iretq`/`sysretq` after `swapgs`, GS holds the user base
-    // and must be swapped back to the kernel PCR before calling Rust code.
+    // If a Ring 0 fault (e.g. `#GP` on `iretq`) or NMI landed right on
+    // `nk_syscall_entry` (before its `swapgs`) or on a user-return
+    // `iretq`/`sysretq` (after its `swapgs`), GS holds the user base and must
+    // be swapped back to the kernel PCR before calling Rust code.
     mov rax, [rbp + {rip_off}]
+    lea rcx, [rip + nk_syscall_entry]
+    cmp rax, rcx
+    je 1f
     lea rcx, [rip + nk_trap_user_iret]
     cmp rax, rcx
     je 1f
@@ -206,9 +214,25 @@ nk_trap_common:
     je 1f
     lea rcx, [rip + nk_call_user_mode_iret]
     cmp rax, rcx
+    je 1f
+    // For NMI (vector 2) or `#DF` (vector 8), also check `IA32_GS_BASE` bit 63
+    // directly so any Ring 0 `swapgs` window enters with kernel GS.
+    mov rax, [rbp + {stub_off}]
+    lea rcx, [rip + nk_trap_stubs]
+    sub rax, rcx
+    shr rax, 3
+    cmp rax, 2
+    je 6f
+    cmp rax, 8
     jne 2f
+6:
+    mov ecx, 0xC0000101
+    rdmsr
+    test edx, 0x80000000
+    js 2f
 1:
     swapgs
+    mov r12d, 1
 2:
     mov rcx, rsp
     and rsp, -16
@@ -218,27 +242,11 @@ nk_trap_common:
     mov rsp, rbp
     cli
     // Normal Ring 3 returns swap GS immediately before `nk_trap_user_iret`.
-    // Only swap here when returning to a Ring 0 user-return instruction
-    // (e.g. resuming after an NMI that arrived between `swapgs` and `iretq`).
+    // Ring 0 returns undo `swapgs` iff this entry performed it (`r12d != 0`).
     test byte ptr [rbp + {cs_off}], 3
     jnz 3f
-    mov rax, [rbp + {rip_off}]
-    lea rcx, [rip + nk_trap_user_iret]
-    cmp rax, rcx
-    je 5f
-    lea rcx, [rip + nk_syscall_iret]
-    cmp rax, rcx
-    je 5f
-    lea rcx, [rip + nk_syscall_sysret]
-    cmp rax, rcx
-    je 5f
-    lea rcx, [rip + nk_enter_user_iret]
-    cmp rax, rcx
-    je 5f
-    lea rcx, [rip + nk_call_user_mode_iret]
-    cmp rax, rcx
-    jne 3f
-5:
+    test r12d, r12d
+    jz 3f
     swapgs
 3:
     ldmxcsr dword ptr [rsp + 96]
@@ -337,10 +345,12 @@ nk_fp_clobber:
     handler = sym trap_handler,
     cs_off = const core::mem::offset_of!(Frame, cs),
     rip_off = const core::mem::offset_of!(Frame, rip),
+    stub_off = const core::mem::offset_of!(Frame, stub),
 );
 
 /// Bytes from one vector's entry stub to the next.
 const STUB_SIZE: u64 = 8;
+const _: () = assert!(STUB_SIZE == 8);
 
 unsafe extern "C" {
     /// The 256 entry stubs, by vector, `STUB_SIZE` bytes each.

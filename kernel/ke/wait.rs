@@ -354,8 +354,11 @@ pub unsafe fn wait_objects_as(
             }
             let mut linked = 0;
             // An alert left for the thread comes before everything
-            // else: nothing is looked at, nothing taken.
-            if let Some(mode) = alert {
+            // else, unless a kernel APC or termination already claimed the
+            // wait (so a pending alert is never consumed and lost on retry).
+            if let Some(mode) = alert
+                && register.status().is_none()
+            {
                 if alertable_wait_begins(me, mode) {
                     let _ = register.claim(STATUS_ALERTED);
                 } else if mode == nk_ntabi::io::USER_MODE && !super::apc::user_queue_empty(me) {
@@ -372,10 +375,16 @@ pub unsafe fn wait_objects_as(
                     *lock = Some(ObjectLock::take_sorted(objects[index]));
                 }
                 if objects.iter().all(|&object| object::available(object, me)) {
+                    let mut abandoned = false;
                     for &object in objects {
-                        object::take(object, me);
+                        abandoned |= object::take(object, me);
                     }
-                    let _ = register.claim(STATUS_SUCCESS);
+                    let st = if abandoned {
+                        nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32
+                    } else {
+                        STATUS_SUCCESS
+                    };
+                    let _ = register.claim(st);
                 } else if deadline != Some(0) {
                     for (index, &object) in objects.iter().enumerate() {
                         let block = blocks.add(index);
@@ -392,10 +401,16 @@ pub unsafe fn wait_objects_as(
                 for (index, &object) in objects.iter().enumerate() {
                     let _lock = ObjectLock::take(object);
                     if object::available(object, me) {
+                        let st = if object::is_abandoned_mutant(object) {
+                            (nk_ntabi::status::STATUS_ABANDONED_WAIT_0 as u32)
+                                .wrapping_add(index as u32)
+                        } else {
+                            index as u32
+                        };
                         // Unless an object earlier in the list was
                         // signalled meanwhile and got in first.
-                        if register.claim(index as u32).is_some() {
-                            object::take(object, me);
+                        if register.claim(st).is_some() {
+                            let _ = object::take(object, me);
                         }
                         break;
                     }

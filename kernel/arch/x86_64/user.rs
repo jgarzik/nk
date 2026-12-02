@@ -918,10 +918,12 @@ pub unsafe extern "C" fn KeUserModeCallback(
         return STATUS_INVALID_PARAMETER;
     }
 
-    // SAFETY: `tf_ptr` is the active syscall trap frame on this thread's kernel stack.
-    let tf =
-        unsafe { &mut *core::ptr::with_exposed_provenance_mut::<KTRAP_FRAME>(tf_ptr as usize) };
-    let old_user_rsp = tf.Rsp;
+    // Use a raw pointer to the active syscall trap frame (never `&mut KTRAP_FRAME`)
+    // because `syscall_dispatch` remains suspended on this thread's kernel stack
+    // across `KeUserModeCallback` / `NtCallbackReturn`.
+    let tf: *mut KTRAP_FRAME = core::ptr::with_exposed_provenance_mut(tf_ptr as usize);
+    // SAFETY: `tf` points to the live `KTRAP_FRAME` on this thread's kernel stack.
+    let (old_user_rsp, tf_rip, tf_eflags) = unsafe { ((*tf).Rsp, (*tf).Rip, (*tf).EFlags) };
     let aligned_in = (u64::from(input_length) + 15) & !15;
     let frame_bytes = aligned_in + size_of::<UCalloutFrame>() as u64;
     let Some(raw_rsp) = old_user_rsp.checked_sub(frame_bytes) else {
@@ -980,9 +982,9 @@ pub unsafe extern "C" fn KeUserModeCallback(
         buffer: user_buf,
         length: input_length,
         api_number,
-        rip: tf.Rip,
+        rip: tf_rip,
         cs: u64::from(USER_CODE64),
-        eflags: u64::from(tf.EFlags & USER_EFLAGS_MASK) | 0x202,
+        eflags: u64::from(tf_eflags & USER_EFLAGS_MASK) | 0x202,
         rsp: old_user_rsp,
         ss: u64::from(USER_DATA),
     };
@@ -1013,10 +1015,10 @@ pub unsafe extern "C" fn KeUserModeCallback(
     };
 
     // Publish new user RSP on trap frame, increment nesting depth, and link `kframe`.
-    tf.Rsp = new_rsp;
-    // SAFETY: `me` is the running thread; `kframe` stays alive on our stack until
-    // `NtCallbackReturn` restores the link and returns here.
+    // SAFETY: `me` is the running thread; `tf` is live on our stack and `kframe`
+    // stays pinned on our stack until `NtCallbackReturn` restores the link.
     unsafe {
+        (*tf).Rsp = new_rsp;
         thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL).write(nesting + 1);
         thread::set_callback_frame((&raw mut kframe).cast::<u8>());
     }
@@ -1027,9 +1029,9 @@ pub unsafe extern "C" fn KeUserModeCallback(
     let status = unsafe { nk_call_user_mode(&raw mut kframe, dispatcher, new_rsp) };
 
     // Restore original user RSP on the outer syscall trap frame and deliver outputs.
-    tf.Rsp = old_user_rsp;
-    // SAFETY: `output_buffer` and `output_length` are writable kernel pointers per contract.
+    // SAFETY: `tf` is live on our stack; `output_buffer` and `output_length` are writable per contract.
     unsafe {
+        (*tf).Rsp = old_user_rsp;
         output_buffer.write(kframe.out_buffer);
         output_length.write(kframe.out_length);
     }
@@ -1053,18 +1055,17 @@ pub unsafe extern "C" fn NtCallbackReturn(
     }
     let me = thread::current();
     // SAFETY: `frame_ptr` points to the live `CallbackFrame` on this thread's
-    // kernel stack; we restore all thread state and jump back to `saved_rsp`
-    // with interrupts disabled.
+    // kernel stack; use raw-pointer accesses (no aliasing `&mut`) and restore
+    // all thread state with interrupts disabled before jumping to `saved_rsp`.
     unsafe {
-        let frame = &mut *frame_ptr;
-        frame.out_buffer = output_buffer;
-        frame.out_length = output_length;
-        let saved_rsp = frame.saved_rsp;
-        let prev = frame.prev;
-        let prev_rsp0 = frame.prev_rsp0;
-        let saved_tf = frame.saved_tf;
-        let saved_ef = frame.saved_ef;
-        let saved_prev_mode = frame.saved_prev_mode;
+        (*frame_ptr).out_buffer = output_buffer;
+        (*frame_ptr).out_length = output_length;
+        let saved_rsp = (*frame_ptr).saved_rsp;
+        let prev = (*frame_ptr).prev;
+        let prev_rsp0 = (*frame_ptr).prev_rsp0;
+        let saved_tf = (*frame_ptr).saved_tf;
+        let saved_ef = (*frame_ptr).saved_ef;
+        let saved_prev_mode = (*frame_ptr).saved_prev_mode;
 
         core::arch::asm!("cli", options(nostack));
         let nest = thread::object_field::<u8>(me, thread_layout::CALLBACK_NESTING_LEVEL).read();
@@ -1082,18 +1083,32 @@ pub unsafe extern "C" fn NtCallbackReturn(
 
 /// C-ABI system-call dispatcher invoked from `nk_syscall_entry`.
 /// Returns `0` for fast `sysretq`, or `1` to return via full `iretq`.
-extern "C" fn syscall_dispatch(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) -> u8 {
-    let nr = tf.Rax as u32;
+///
+/// Takes raw `*mut KTRAP_FRAME` / `*mut KEXCEPTION_FRAME` (not `&mut`) so
+/// `KeUserModeCallback` / `NtContinue` / `NtRaiseException` can access the
+/// live frame via `KTHREAD.TrapFrame` without violating Rust aliasing rules.
+extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) -> u8 {
+    // SAFETY: `tf` and `ef` point to the live stack frames allocated by `nk_syscall_entry`.
+    let (nr, arg0, arg1, arg2, arg3, user_rsp) = unsafe {
+        (
+            (*tf).Rax as u32,
+            (*tf).Rcx,
+            (*tf).Rdx,
+            (*tf).R8,
+            (*tf).R9,
+            (*tf).Rsp,
+        )
+    };
     let me = thread::current();
     // SAFETY: `me` is the running thread; save and update its syscall metadata
     // and trap/exception frame pointers around service dispatch.
     let (old_tf, old_ef, old_mode) = unsafe {
         let tf_slot = thread::object_field::<u64>(me, thread_layout::TRAP_FRAME);
         let old_tf = tf_slot.read();
-        tf_slot.write(core::ptr::from_mut(tf).addr() as u64);
-        let old_ef = thread::swap_active_ef(core::ptr::from_mut(ef).addr() as u64);
+        tf_slot.write(tf.addr() as u64);
+        let old_ef = thread::swap_active_ef(ef.addr() as u64);
         thread::object_field::<u32>(me, thread_layout::SYSTEM_CALL_NUMBER).write(nr);
-        thread::object_field::<u64>(me, thread_layout::FIRST_ARGUMENT).write(tf.Rcx);
+        thread::object_field::<u64>(me, thread_layout::FIRST_ARGUMENT).write(arg0);
         let old_mode = thread::set_previous_mode(USER_MODE);
         (old_tf, old_ef, old_mode)
     };
@@ -1104,15 +1119,15 @@ extern "C" fn syscall_dispatch(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) 
             None => STATUS_INVALID_SYSTEM_SERVICE,
             Some(meta) => {
                 let mut args = [0usize; MAX_SYSCALL_ARGS];
-                args[0] = tf.Rcx as usize;
-                args[1] = tf.Rdx as usize;
-                args[2] = tf.R8 as usize;
-                args[3] = tf.R9 as usize;
+                args[0] = arg0 as usize;
+                args[1] = arg1 as usize;
+                args[2] = arg2 as usize;
+                args[3] = arg3 as usize;
                 let mut copy_ok = true;
                 if meta.stack_args > 0 {
                     let count = usize::from(meta.stack_args);
                     let bytes = count * 8;
-                    let user_src = tf.Rsp.wrapping_add(0x28);
+                    let user_src = user_rsp.wrapping_add(0x28);
                     if !crate::mm::user::in_range(user_src as usize, bytes) {
                         copy_ok = false;
                     } else {
@@ -1158,15 +1173,15 @@ extern "C" fn syscall_dispatch(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) 
             Some(call) => {
                 let stack_args = call.stack_args();
                 let mut args = [0usize; MAX_SYSCALL_ARGS];
-                args[0] = tf.Rcx as usize;
-                args[1] = tf.Rdx as usize;
-                args[2] = tf.R8 as usize;
-                args[3] = tf.R9 as usize;
+                args[0] = arg0 as usize;
+                args[1] = arg1 as usize;
+                args[2] = arg2 as usize;
+                args[3] = arg3 as usize;
                 let mut copy_ok = true;
                 if stack_args > 0 {
                     let count = usize::from(stack_args);
                     let bytes = count * 8;
-                    let user_src = tf.Rsp.wrapping_add(0x28);
+                    let user_src = user_rsp.wrapping_add(0x28);
                     if !crate::mm::user::in_range(user_src as usize, bytes) {
                         copy_ok = false;
                     } else {
@@ -1210,9 +1225,12 @@ extern "C" fn syscall_dispatch(tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_FRAME) 
 
     let mut force_iret = thread::take_force_iret();
     if !force_iret {
-        tf.Rax = ret_rax;
+        // SAFETY: `tf` is live on `nk_syscall_entry`'s stack and no nested
+        // callback/syscall is active now.
+        unsafe { (*tf).Rax = ret_rax };
     }
-    if crate::ke::apc::user_pending(me) && deliver_user_apc(tf, ef) {
+    // SAFETY: `tf` and `ef` are exclusively ours after service dispatch returned.
+    if crate::ke::apc::user_pending(me) && unsafe { deliver_user_apc(&mut *tf, &mut *ef) } {
         force_iret = true;
     }
 

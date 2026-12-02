@@ -208,6 +208,24 @@ class LockHierarchyFitnessTests(unittest.TestCase):
             f"Unexpected static SpinLocks sharing the same ordered Rank: {unexpected}",
         )
 
+    def test_no_nomem_on_irq_mask_asm(self) -> None:
+        """IRQ-masking inline asm must act as a compiler memory barrier (no `options(nomem)`)."""
+        pat = re.compile(
+            r'asm!\([^;]*?(?:daifset|daifclr|\bcli\b|\bsti\b)[^;]*?options\([^)]*\bnomem\b',
+            re.S,
+        )
+        hits: list[str] = []
+        for path in sorted((ROOT / "kernel/arch").rglob("*.rs")):
+            text = path.read_text(encoding="utf-8")
+            for m in pat.finditer(text):
+                line = text.count("\n", 0, m.start()) + 1
+                hits.append(f"{path.relative_to(ROOT).as_posix()}:{line}")
+        self.assertEqual(
+            hits,
+            [],
+            f"IRQ-masking asm must not use options(nomem) (compiler may reorder across mask): {hits}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
