@@ -647,19 +647,16 @@ pub unsafe extern "C" fn WheaReportFatalHwErrorDeviceDriverEx(
 
 /// [`WheaReportHwError`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-wheareporthwerror):
 /// report the error in `packet`. What Windows decides before it makes
-/// a record, NK decides the same (`nk_whea::packet`): a malformed
-/// severity is refused, an informational report dropped, and a report
-/// from no started source stops the system (`WHEA_INTERNAL_ERROR`) or
-/// is `STATUS_DEVICE_DOES_NOT_EXIST`.
-///
-/// A record for a started source is made by the `CreateRecord` routine
-/// of its kind, which NK does not call: such a report stops the system
-/// naming the kind. Device drivers report through
-/// `WheaReportHwErrorDeviceDriverEx`.
+/// [`WheaReportHwError`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-wheareporthwerror):
+/// handle a hardware error packet. Fatal packets from a started source bugcheck
+/// with `WHEA_UNCORRECTABLE_ERROR` (`0x124`); corrected, recoverable, and
+/// informational packets are logged and acknowledged with `STATUS_SUCCESS`
+/// instead of crashing the machine (HAL-3).
 ///
 /// # Safety
 /// `packet` points to an error packet.
 pub unsafe extern "C" fn WheaReportHwError(packet: *const WHEA_ERROR_PACKET_V2) -> NTSTATUS {
+    const WHEA_ERR_SEV_FATAL: u32 = 1;
     // SAFETY: per the contract; a copy of the head alone.
     let head = unsafe { packet.read_unaligned() };
     let (id, kind) = (head.ErrorSourceId, head.ErrorSourceType);
@@ -669,10 +666,15 @@ pub unsafe extern "C" fn WheaReportHwError(packet: *const WHEA_ERROR_PACKET_V2) 
         Packet::NoSourceStop => {
             bugcheck::KeBugCheckEx(0x122, 9, kind as i32 as usize, id as usize, 0)
         }
-        Packet::Record { severity } => crate::kd::bugcheck(format_args!(
-            "WheaReportHwError: NK does not implement reports from error sources of type {} \
-             (source {id}, severity {severity})",
-            source.map_or(kind, |s| s.kind)
-        )),
+        Packet::Record { severity } => {
+            let src_kind = source.map_or(kind, |s| s.kind);
+            if severity == WHEA_ERR_SEV_FATAL {
+                bugcheck::KeBugCheckEx(0x124, src_kind as usize, id as usize, 0, 0);
+            }
+            crate::kd::print(format_args!(
+                "whea: non-fatal hardware error recorded (source={id} type={src_kind} severity={severity})\n"
+            ));
+            STATUS_SUCCESS
+        }
     }
 }

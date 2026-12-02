@@ -722,3 +722,32 @@ pub fn sync_dcache(start: *const u8, len: usize) {
     // SAFETY: as above.
     unsafe { core::arch::asm!("dsb ish", options(nostack)) };
 }
+
+/// Whether DMA common buffers allocated with `CacheEnabled == FALSE` require
+/// an explicit non-cached virtual mapping alias (true on non-coherent arm64).
+pub const DMA_NEEDS_UNCACHED_COMMON: bool = true;
+
+/// Architecture cache maintenance for DMA transfers on ARM64: clean (`dc cvac`)
+/// before write-to-device and clean+invalidate (`dc civac`) after
+/// read-from-device, followed by `dsb sy` for non-coherent DMA masters.
+pub fn dma_cache_sync_va(start: *const u8, len: usize, write_to_device: bool) {
+    if len == 0 {
+        return;
+    }
+    let line = dcache_line_size();
+    let end = (start as usize).saturating_add(len);
+    let mut addr = start as usize & !(line - 1);
+    // SAFETY: `start..start+len` is mapped kernel RAM; cache maintenance by VA
+    // to Point of Coherency has no memory-safety effect.
+    unsafe {
+        while addr < end {
+            if write_to_device {
+                core::arch::asm!("dc cvac, {}", in(reg) addr, options(nostack));
+            } else {
+                core::arch::asm!("dc civac, {}", in(reg) addr, options(nostack));
+            }
+            addr = addr.saturating_add(line);
+        }
+        core::arch::asm!("dsb sy", options(nostack));
+    }
+}

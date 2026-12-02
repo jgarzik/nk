@@ -590,3 +590,11 @@ pub fn cpu_description() -> (alloc::string::String, alloc::string::String, u32) 
     let mhz = (crate::ke::time::frequency() / 1_000_000).clamp(1, u64::from(u32::MAX)) as u32;
     (ident, alloc::string::String::from(vendor), mhz)
 }
+
+/// Whether DMA common buffers allocated with `CacheEnabled == FALSE` require
+/// an explicit non-cached virtual mapping alias (false on cache-coherent x86-64).
+pub const DMA_NEEDS_UNCACHED_COMMON: bool = false;
+
+/// Architecture cache maintenance for DMA transfers (no-op on cache-coherent x86-64).
+#[inline]
+pub fn dma_cache_sync_va(_start: *const u8, _len: usize, _write_to_device: bool) {}

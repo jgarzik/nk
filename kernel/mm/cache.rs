@@ -491,6 +491,58 @@ pub fn set_range_modified(va: usize, len: usize) -> bool {
     marked
 }
 
+/// Mark every resident/transition PFN in `[offset, offset + len)` of `sop`'s
+/// data section as `MODIFIED` directly via its `ControlArea` prototype PTEs
+/// (fallback when a dirty BCB's VACB has already been unmapped before flush).
+pub fn set_section_range_modified(
+    sop: *mut nk_ntabi::io::SECTION_OBJECT_POINTERS,
+    offset: u64,
+    len: usize,
+) -> bool {
+    if sop.is_null() || len == 0 {
+        return false;
+    }
+    let Some(end) = offset.checked_add(len as u64) else {
+        return false;
+    };
+    let mut marked = false;
+    let mut g = pfn::lock();
+    let Some(ca_ptr) = section::control_area(&g, sop).map(|ca| core::ptr::from_ref(ca).cast_mut())
+    else {
+        return false;
+    };
+    // SAFETY: `ca_ptr` is live under `pfn::lock()`.
+    let size = unsafe { (*ca_ptr).size.get() };
+    let stop = end.min(size);
+    if stop <= offset {
+        return false;
+    }
+    let first_page = offset / PAGE_SIZE as u64;
+    let last_page = stop.div_ceil(PAGE_SIZE as u64);
+    let per = SUBSECTION_PAGES as u64;
+    for ss_idx in (first_page / per)..last_page.div_ceil(per) {
+        // SAFETY: `ca_ptr` is live under `pfn::lock()`, and non-null subsection
+        // pointers remain valid for the duration of the PFN lock hold.
+        let ss_ptr = unsafe { (*ca_ptr).subsection(&g, ss_idx as usize) };
+        // SAFETY: `ss_ptr` is either null or a live `Subsection` under `pfn::lock()`.
+        let Some(ss) = (unsafe { ss_ptr.as_ref() }) else {
+            continue;
+        };
+        let lo = (first_page.max(ss_idx * per) - ss_idx * per) as usize;
+        let hi = (last_page.min((ss_idx + 1) * per) - ss_idx * per) as usize;
+        for proto in &ss.protos[lo..hi] {
+            let (Proto::Valid(frame) | Proto::Transition(frame)) =
+                Proto::decode(proto.load(Ordering::Relaxed))
+            else {
+                continue;
+            };
+            pfn::frames(&mut g).db.get_mut(frame).flags |= nk_mm::pfn::flag::MODIFIED;
+            marked = true;
+        }
+    }
+    marked
+}
+
 /// [`MmSetAddressRangeModified`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmsetaddressrangemodified):
 /// mark currently valid pages in `[address, address + length)` as modified in
 /// the PFN database so the next flush writes them back to disk.
