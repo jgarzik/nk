@@ -2974,14 +2974,226 @@ nk_harden_ss_end:
                     }
                 });
                 let _ = handle::close_for(ro_h, nk_ob::handles::Mode::User);
-                let _ = handle::close_for(uport as u64, nk_ob::handles::Mode::User);
                 if st_deny != STATUS_ACCESS_DENIED {
+                    let _ = handle::close_for(uport as u64, nk_ob::handles::Mode::User);
                     return Err(
                         "NtAlpcCreatePortSection accepted section without SECTION_MAP_READ",
                     );
                 }
+
+                // 7. `ref_port` requires `PORT_CONNECT` (`SEC-5`): a handle to the
+                //    same ALPC port with `granted = 0` must be denied in UserMode.
+                let (uport_ob, _) = handle::reference_for(
+                    uport as u64,
+                    Some(&raw const object::ALPC_PORT_TYPE),
+                    0,
+                    nk_ob::handles::Mode::User,
+                )
+                .map_err(|_| "ref uport failed")?;
+                // SAFETY: `uport_ob` is live.
+                let no_access_port = unsafe {
+                    handle::open_with(
+                        uport_ob.body(),
+                        0,
+                        nk_ob::handles::Attributes {
+                            inherit: false,
+                            protect_from_close: false,
+                        },
+                        false,
+                    )
+                }
+                .map_err(|_| "open zero-access port handle failed")?;
+                let st_no_port =
+                    as_user_mode(|| alpc::NtAlpcDisconnectPort(no_access_port as *mut c_void, 0));
+                let _ = handle::close_for(no_access_port, nk_ob::handles::Mode::User);
+                if st_no_port != STATUS_ACCESS_DENIED {
+                    let _ = handle::close_for(uport as u64, nk_ob::handles::Mode::User);
+                    return Err("NtAlpcDisconnectPort accepted port handle without PORT_CONNECT");
+                }
+
+                // 8. `NtAlpcSetInformation(ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION)`
+                //    requires `IO_COMPLETION_MODIFY_STATE` (`SEC-5`).
+                let mut iocp_k = core::ptr::null_mut();
+                // SAFETY: kernel-mode IOCP creation.
+                let st_iocp = unsafe {
+                    crate::io::completion::NtCreateIoCompletion(
+                        &raw mut iocp_k,
+                        0x001F_0003,
+                        core::ptr::null(),
+                        1,
+                    )
+                };
+                if st_iocp != STATUS_SUCCESS {
+                    let _ = handle::close_for(uport as u64, nk_ob::handles::Mode::User);
+                    return Err("NtCreateIoCompletion failed in ALPC hardening test");
+                }
+                let iocp_ob = handle::reference_for(
+                    iocp_k as u64,
+                    Some(&raw const object::IO_COMPLETION_TYPE),
+                    0,
+                    nk_ob::handles::Mode::Kernel,
+                );
+                let _ = handle::close_for(iocp_k as u64, nk_ob::handles::Mode::Kernel);
+                let (iocp_ob, _) = iocp_ob.map_err(|_| "ref iocp failed")?;
+                // Open user handle with only `IO_COMPLETION_QUERY_STATE` (0x1), no `MODIFY_STATE` (0x2).
+                // SAFETY: `iocp_ob` is live.
+                let ro_iocp = unsafe {
+                    handle::open_with(
+                        iocp_ob.body(),
+                        crate::io::completion::IO_COMPLETION_QUERY_STATE,
+                        nk_ob::handles::Attributes {
+                            inherit: false,
+                            protect_from_close: false,
+                        },
+                        false,
+                    )
+                }
+                .map_err(|_| "open query-only iocp handle failed")?;
+                // SAFETY: mapped user memory within `ubuf`.
+                let assoc_ptr =
+                    unsafe { ubuf.add(128).cast::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() };
+                // SAFETY: mapped user memory.
+                unsafe {
+                    assoc_ptr.write(ALPC_PORT_ASSOCIATE_COMPLETION_PORT {
+                        CompletionKey: core::ptr::without_provenance_mut(0x55),
+                        CompletionPort: ro_iocp as *mut c_void,
+                    });
+                }
+                let st_iocp_deny = as_user_mode(|| {
+                    // SAFETY: `assoc_ptr` is mapped user memory.
+                    unsafe {
+                        alpc::NtAlpcSetInformation(
+                            uport,
+                            ALPC_ASSOCIATE_COMPLETION_PORT_INFORMATION,
+                            assoc_ptr.cast(),
+                            size_of::<ALPC_PORT_ASSOCIATE_COMPLETION_PORT>() as u32,
+                        )
+                    }
+                });
+                let _ = handle::close_for(ro_iocp, nk_ob::handles::Mode::User);
+                let _ = handle::close_for(uport as u64, nk_ob::handles::Mode::User);
+                if st_iocp_deny != STATUS_ACCESS_DENIED {
+                    return Err(
+                        "NtAlpcSetInformation accepted IOCP without IO_COMPLETION_MODIFY_STATE",
+                    );
+                }
                 Ok(())
-            })?
+            })??;
+
+            // 9. ALPC impersonation-level escalation guard (`SEC-1`):
+            //    a thread impersonating at `SecurityIdentification` (1) connecting
+            //    with QoS requesting `SecurityImpersonation` (2) must NOT escalate
+            //    to level 2 when the server calls `NtAlpcImpersonateClientOfPort`.
+            {
+                let pname: Vec<u16> = "\\NkAlpcImpCapTest".encode_utf16().collect();
+                let pus = UNICODE_STRING {
+                    Length: (pname.len() * 2) as u16,
+                    MaximumLength: (pname.len() * 2) as u16,
+                    Buffer: pname.as_ptr().cast_mut(),
+                };
+                let poa = OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: &raw const pus,
+                    Attributes: 0,
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                };
+                let mut srv_port = core::ptr::null_mut();
+                // SAFETY: kernel-mode pointers.
+                let st_sp = unsafe {
+                    alpc::NtAlpcCreatePort(&raw mut srv_port, &raw const poa, core::ptr::null())
+                };
+                if st_sp != STATUS_SUCCESS {
+                    return Err("NtAlpcCreatePort(\\NkAlpcImpCapTest) failed");
+                }
+                // Impersonate at `SecurityIdentification` (1) before async connect.
+                let cur_thr = crate::ps::KeGetCurrentThread();
+                // SAFETY: `cur_thr` and System primary token are live.
+                let st_imp_set = unsafe {
+                    let sys_tok = crate::ps::process::PsReferencePrimaryToken(
+                        crate::ps::process::system().cast(),
+                    );
+                    let st = crate::se::impersonate::PsImpersonateClient(
+                        cur_thr, sys_tok, 0, 0, 1, // SecurityIdentification
+                    );
+                    object::dereference(sys_tok.cast());
+                    st
+                };
+                if st_imp_set != STATUS_SUCCESS {
+                    let _ = zw::ZwClose(srv_port);
+                    return Err("PsImpersonateClient(Identification) failed");
+                }
+                // Request `SecurityImpersonation` (2) in `ALPC_PORT_ATTRIBUTES.SecurityQos`.
+                // SAFETY: POD struct.
+                let mut pa: ALPC_PORT_ATTRIBUTES = unsafe { core::mem::zeroed() };
+                pa.SecurityQos.Length =
+                    size_of::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>() as u32;
+                pa.SecurityQos.ImpersonationLevel = nk_alpc::SECURITY_IMPERSONATION;
+                let mut cli_port = core::ptr::null_mut();
+                // SAFETY: kernel-mode async connect (flags = 0 -> no SYNC_REQUEST).
+                let st_conn = unsafe {
+                    alpc::NtAlpcConnectPort(
+                        &raw mut cli_port,
+                        &raw const pus,
+                        core::ptr::null(),
+                        &raw const pa,
+                        0,
+                        core::ptr::null(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                crate::se::impersonate::PsRevertToSelf();
+                let mut imp_ok = false;
+                if st_conn == STATUS_SUCCESS {
+                    // SAFETY: POD struct.
+                    let mut req_msg: PORT_MESSAGE = unsafe { core::mem::zeroed() };
+                    let mut rlen = size_of::<PORT_MESSAGE>();
+                    let zero_to = 0i64;
+                    // SAFETY: kernel-mode receive + impersonate.
+                    let st_rcv = unsafe {
+                        alpc::NtAlpcSendWaitReceivePort(
+                            srv_port,
+                            0,
+                            core::ptr::null(),
+                            core::ptr::null_mut(),
+                            &raw mut req_msg,
+                            &raw mut rlen,
+                            core::ptr::null_mut(),
+                            &raw const zero_to,
+                        )
+                    };
+                    if st_rcv == STATUS_SUCCESS {
+                        // SAFETY: kernel-mode impersonate.
+                        let st_imp = unsafe {
+                            alpc::NtAlpcImpersonateClientOfPort(srv_port, &raw const req_msg, 0)
+                        };
+                        if st_imp == STATUS_SUCCESS {
+                            // SAFETY: current thread is live.
+                            if let Some(worn) = unsafe {
+                                crate::se::impersonate::reference(crate::ke::thread::current())
+                            } {
+                                imp_ok = worn.level <= 1;
+                                // SAFETY: release reference from `impersonate::reference`.
+                                unsafe { object::dereference(worn.token) };
+                            }
+                            crate::se::impersonate::PsRevertToSelf();
+                        }
+                    }
+                    let _ = zw::ZwClose(cli_port);
+                }
+                let _ = zw::ZwClose(srv_port);
+                if !imp_ok {
+                    return Err(
+                        "NtAlpcImpersonateClientOfPort escalated SecurityIdentification sender",
+                    );
+                }
+            }
+            Ok(())
         })();
 
         let _ = zw::ZwClose(port_a);
