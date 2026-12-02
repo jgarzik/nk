@@ -943,9 +943,18 @@ pub unsafe extern "C" fn ObCreateObjectType(
 /// first object is made.
 static COOKIE: AtomicU8 = AtomicU8::new(0);
 
-/// Choose the cookie from `seed`. Called once, before any object exists.
+/// Choose the cookie from `seed` and initialize the deferred-deletion DPC.
+/// Called once, before any object exists.
 pub fn init(seed: u64) {
     COOKIE.store((seed ^ seed >> 8 ^ seed >> 16) as u8, Ordering::Relaxed);
+    // SAFETY: static `DEFERRED_DPC` initialized once before any object is created.
+    unsafe {
+        crate::ke::dpc::KeInitializeDpc(
+            DEFERRED_DPC.0.get().cast(),
+            Some(deferred_dpc_cb),
+            core::ptr::null_mut(),
+        );
+    }
 }
 
 /// A variable a driver imports to name a type: it holds the type's
@@ -2324,13 +2333,48 @@ fn next_to_free(body: *mut u8) -> *mut *mut u8 {
 /// blocking delete never stalls subsequent deferred objects, OB-8).
 static DEFERRED_QUEUED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Static DPC used by [`defer`] when the final reference drops while holding a
+/// ranked NK spin lock or above `DISPATCH_LEVEL`. Queueing a DPC only takes
+/// `Rank::DpcQueue (240)` at `HIGH_LEVEL` — never `Rank::WorkQueue` or
+/// `ObjectLock` — and when the DPC runs at `DISPATCH_LEVEL` with no locks held
+/// it hands `DEFERRED_WORK` to the critical worker pool.
+struct DeferredDpc(UnsafeCell<core::mem::MaybeUninit<nk_ntabi::ke::KDPC>>);
+
+// SAFETY: accessed only through `KeInitializeDpc` (once in `init`) and
+// `KeInsertQueueDpc` (which serializes on `Rank::DpcQueue`).
+unsafe impl Sync for DeferredDpc {}
+
+static DEFERRED_DPC: DeferredDpc = DeferredDpc(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
+
+/// DPC trampoline for [`defer`]: runs at `DISPATCH_LEVEL` with `held_depth() == 0`
+/// and queues `DEFERRED_WORK` if any deferred objects remain unclaimed.
+///
+/// # Safety
+/// Called as a DPC routine.
+unsafe extern "C" fn deferred_dpc_cb(
+    _: *mut nk_ntabi::ke::KDPC,
+    _: *mut c_void,
+    _: *mut c_void,
+    _: *mut c_void,
+) {
+    if !DEFERRED.load(Ordering::SeqCst).is_null() && !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+        // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`.
+        unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
+    }
+}
+
 /// Leave an object's deletion to a worker thread, which runs at
 /// `PASSIVE_LEVEL`. Windows does this for an object whose last
 /// reference goes where its delete procedure cannot run.
 ///
+/// When called with any ranked spin lock held or above `DISPATCH_LEVEL`,
+/// dispatches through [`DEFERRED_DPC`] (`Rank::DpcQueue`) rather than calling
+/// `ExQueueWorkItem` (`Rank::WorkQueue` + `ObjectLock`) directly under the
+/// caller's lock.
+///
 /// # Safety
-/// `body` is an object from [`create`] that nothing refers to any more;
-/// the IRQL is at most `DISPATCH_LEVEL`.
+/// `body` is an object from [`create`] that nothing refers to any more; no
+/// Band 4 (`HIGH_LEVEL`, rank >= `DpcQueue`) lock is held.
 unsafe fn defer(body: *mut u8) {
     let mut head = DEFERRED.load(Ordering::Acquire);
     loop {
@@ -2342,7 +2386,19 @@ unsafe fn defer(body: *mut u8) {
             Err(now) => head = now,
         }
     }
-    if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
+    if crate::ke::spinlock::held_depth() > 0 || irql::current() > irql::DISPATCH_LEVEL {
+        if !DEFERRED_QUEUED.load(Ordering::SeqCst) {
+            // SAFETY: `DEFERRED_DPC` was initialized in `init`; queueing an
+            // already-queued DPC is a safe no-op.
+            unsafe {
+                crate::ke::dpc::KeInsertQueueDpc(
+                    DEFERRED_DPC.0.get().cast(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                );
+            }
+        }
+    } else if !DEFERRED_QUEUED.swap(true, Ordering::SeqCst) {
         // SAFETY: `DEFERRED_QUEUED` flipped `false -> true`, so the static work
         // item is not currently on any queue.
         unsafe { crate::ex::work::ExQueueWorkItem(DEFERRED_WORK.0.get(), CRITICAL_WORK_QUEUE) };
