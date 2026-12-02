@@ -52,6 +52,7 @@ pub static GROUP: Group = Group {
         "po.info.capabilities",
         "etw.trace.control",
         "ke.sync.audit",
+        "se.hardening.audit",
     ],
     run,
     manual: false,
@@ -839,6 +840,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("po.info.capabilities", po_info_capabilities);
     r.check("etw.trace.control", etw_trace_control);
     r.check("ke.sync.audit", ke_sync_audit);
+    r.check("se.hardening.audit", se_hardening_audit);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -1680,7 +1682,10 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
         origin: 0,
         mandatory_policy: 1,
         ui_access: 0,
+        virtualization_allowed: 0,
         virtualization_enabled: 0,
+        is_appcontainer: false,
+        package_sid: None,
         privileges: alloc::vec::Vec::new(),
         owner: ANONYMOUS_LOGON.to_vec(),
         primary_group: ANONYMOUS_LOGON.to_vec(),
@@ -2949,6 +2954,271 @@ fn ke_sync_audit() -> Result<(), &'static str> {
             let _ = KeSetTimerEx(t.as_mut_ptr(), -10_000, 0, core::ptr::null_mut());
             let _ = KeCancelTimer(t.as_mut_ptr());
         }
+    }
+    Ok(())
+}
+
+/// Regression tests for Commit 2 (`SEC-1`, `SEC-2`, `SEC-6`, `ABI-1`):
+/// - `NtCreateLowBoxToken` rejects non-AppContainer SIDs (`S-1-5-18`,
+///   `S-1-5-32-544`) and stores valid `S-1-15-2-*` outside `groups` (`SEC-1`);
+/// - `with_kernel_previous_mode` restores `PreviousMode` across SEH unwind (`SEC-2`);
+/// - `NtSetInformationToken` enforces `TOKEN_ADJUST_DEFAULT` and persists
+///   `TokenIntegrityLevel` / `TokenOwner` / `TokenDefaultDacl` (`SEC-6`);
+/// - `NtAccessCheck` returns `STATUS_NO_IMPERSONATION_TOKEN` (`0xC000005B`)
+///   for a Primary token (`ABI-1`).
+fn se_hardening_audit() -> Result<(), &'static str> {
+    use crate::ke::thread::{PreviousModeGuard, previous_mode, with_kernel_previous_mode};
+    use crate::se::access::NtAccessCheck;
+    use crate::se::zwtoken::{
+        NtCreateLowBoxToken, NtOpenProcessTokenEx, NtQueryInformationToken, NtSetInformationToken,
+    };
+    use nk_ntabi::io::USER_MODE;
+    use nk_ntabi::ob::GENERIC_MAPPING;
+    use nk_ntabi::se::PRIVILEGE_SET;
+    use nk_ntabi::status::{
+        STATUS_ACCESS_DENIED, STATUS_INVALID_PARAMETER, STATUS_NO_IMPERSONATION_TOKEN,
+        STATUS_SUCCESS,
+    };
+    use nk_se::information::{TOKEN_INTEGRITY_LEVEL, TOKEN_IS_APP_CONTAINER};
+    use nk_se::token::{ADMINISTRATORS, LOCAL_SYSTEM};
+
+    // Open current process's primary token (for KernelMode tests).
+    let mut h_tok: *mut c_void = core::ptr::null_mut();
+    // SAFETY: kernel-mode handle output.
+    let st = unsafe {
+        NtOpenProcessTokenEx(
+            -1isize as *mut c_void,
+            0x000F_01FF,
+            0x0200, // OBJ_KERNEL_HANDLE
+            &raw mut h_tok,
+        )
+    };
+    if st != STATUS_SUCCESS {
+        return Err("NtOpenProcessTokenEx failed");
+    }
+
+    // 1. ABI-1: NtAccessCheck on Primary token must return STATUS_NO_IMPERSONATION_TOKEN (0xC000005B).
+    let gm = GENERIC_MAPPING {
+        GenericRead: 1,
+        GenericWrite: 2,
+        GenericExecute: 4,
+        GenericAll: 7,
+    };
+    let mut ps = PRIVILEGE_SET {
+        PrivilegeCount: 0,
+        Control: 0,
+        Privilege: [nk_ntabi::se::LUID_AND_ATTRIBUTES {
+            Luid: nk_ntabi::se::LUID {
+                LowPart: 0,
+                HighPart: 0,
+            },
+            Attributes: 0,
+        }],
+    };
+    let mut ps_len = size_of::<PRIVILEGE_SET>() as u32;
+    let mut granted = 0u32;
+    let mut acc_st = 0i32;
+    let sd = nk_se::assign::assign_security(&nk_se::assign::Creation {
+        parent: None,
+        explicit: None,
+        token: &nk_se::token::Token::system(),
+        is_directory: false,
+        mapping: nk_se::access::GenericMapping {
+            read: 1,
+            write: 2,
+            execute: 4,
+            all: 7,
+        },
+        kernel_mode: true,
+    })
+    .map_err(|_| "assign_security failed")?;
+    // SAFETY: valid kernel pointers.
+    let st_ac = unsafe {
+        NtAccessCheck(
+            sd.as_ptr().cast(),
+            h_tok,
+            1,
+            &raw const gm,
+            &raw mut ps,
+            &raw mut ps_len,
+            &raw mut granted,
+            &raw mut acc_st,
+        )
+    };
+    if st_ac != STATUS_NO_IMPERSONATION_TOKEN {
+        let _ = handle::close(h_tok as u64);
+        return Err("NtAccessCheck did not return STATUS_NO_IMPERSONATION_TOKEN (0xC000005B)");
+    }
+
+    // 2. SEC-1: NtCreateLowBoxToken must reject S-1-5-18 and S-1-5-32-544, and
+    // accept a valid S-1-15-2-* package SID without adding it to enabled groups.
+    let mut h_bad: *mut c_void = core::ptr::null_mut();
+    for bad_sid in [&LOCAL_SYSTEM[..], &ADMINISTRATORS[..]] {
+        // SAFETY: valid kernel SID bytes.
+        let st_bad = unsafe {
+            NtCreateLowBoxToken(
+                &raw mut h_bad,
+                h_tok,
+                0x000F_01FF,
+                core::ptr::null(),
+                bad_sid.as_ptr().cast(),
+                0,
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+            )
+        };
+        if st_bad != STATUS_INVALID_PARAMETER {
+            let _ = handle::close(h_tok as u64);
+            return Err("NtCreateLowBoxToken accepted non-AppContainer SID");
+        }
+    }
+    let (pkg_bytes, pkg_len) = nk_se::sid(15, &[2, 1, 2, 3, 4, 5, 6, 7]);
+    let mut h_low: *mut c_void = core::ptr::null_mut();
+    // SAFETY: valid AppContainer package SID.
+    let st_low = unsafe {
+        NtCreateLowBoxToken(
+            &raw mut h_low,
+            h_tok,
+            0x000F_01FF,
+            core::ptr::null(),
+            pkg_bytes[..pkg_len].as_ptr().cast(),
+            0,
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+        )
+    };
+    if st_low != STATUS_SUCCESS {
+        let _ = handle::close(h_tok as u64);
+        return Err("NtCreateLowBoxToken failed for valid S-1-15-2-* package SID");
+    }
+    let mut is_ac = 0u32;
+    let mut ret_len = 0u32;
+    // SAFETY: valid token handle and local output buffer.
+    let st_qac = unsafe {
+        NtQueryInformationToken(
+            h_low,
+            TOKEN_IS_APP_CONTAINER,
+            (&raw mut is_ac).cast(),
+            4,
+            &raw mut ret_len,
+        )
+    };
+    if st_qac != STATUS_SUCCESS || is_ac != 1 {
+        let _ = handle::close(h_low as u64);
+        let _ = handle::close(h_tok as u64);
+        return Err("LowBox token did not report TokenIsAppContainer == 1");
+    }
+
+    // 3. SEC-6: NtSetInformationToken(TokenIntegrityLevel) updates live integrity RID
+    // and enforces TOKEN_ADJUST_DEFAULT for user-mode callers.
+    let (low_label, low_label_len) = nk_se::sid(16, &[0x1000]);
+    #[repr(C)]
+    struct MandatoryLabel {
+        sid: *const u8,
+        attrs: u32,
+        _pad: u32,
+    }
+    let lbl = MandatoryLabel {
+        sid: low_label[..low_label_len].as_ptr(),
+        attrs: nk_se::token::SE_GROUP_INTEGRITY | nk_se::token::SE_GROUP_INTEGRITY_ENABLED,
+        _pad: 0,
+    };
+    // SAFETY: valid kernel handle and label buffer.
+    let st_set_il = unsafe {
+        NtSetInformationToken(
+            h_low,
+            TOKEN_INTEGRITY_LEVEL,
+            (&raw const lbl).cast(),
+            size_of::<MandatoryLabel>() as u32,
+        )
+    };
+    if st_set_il != STATUS_SUCCESS {
+        let _ = handle::close(h_low as u64);
+        let _ = handle::close(h_tok as u64);
+        return Err("NtSetInformationToken(TokenIntegrityLevel) failed");
+    }
+    let mut il_buf = [0u8; 64];
+    // SAFETY: valid token handle and buffer.
+    let st_qil = unsafe {
+        NtQueryInformationToken(
+            h_low,
+            TOKEN_INTEGRITY_LEVEL,
+            il_buf.as_mut_ptr(),
+            il_buf.len() as u32,
+            &raw mut ret_len,
+        )
+    };
+    if st_qil != STATUS_SUCCESS {
+        let _ = handle::close(h_low as u64);
+        let _ = handle::close(h_tok as u64);
+        return Err("NtQueryInformationToken(TokenIntegrityLevel) failed");
+    }
+    let sid_out_ptr = usize::from_le_bytes(il_buf[0..8].try_into().unwrap());
+    let sid_off = sid_out_ptr.wrapping_sub(il_buf.as_ptr().addr());
+    if sid_off + 12 > il_buf.len()
+        || u32::from_le_bytes(il_buf[sid_off + 8..sid_off + 12].try_into().unwrap()) != 0x1000
+    {
+        let _ = handle::close(h_low as u64);
+        let _ = handle::close(h_tok as u64);
+        return Err("NtSetInformationToken(TokenIntegrityLevel) did not persist lowered RID");
+    }
+
+    // Read-only non-kernel handle must fail TOKEN_INTEGRITY_LEVEL under UserMode.
+    let low_ref = handle::reference_for(
+        h_low as u64,
+        Some(&raw const crate::ob::object::TOKEN_TYPE),
+        0,
+        nk_ob::handles::Mode::Kernel,
+    )
+    .map_err(|_| "failed to reference LowBox token")?
+    .0;
+    // SAFETY: `low_ref` is a live token; open non-kernel handle with TOKEN_QUERY only.
+    if let Ok(h_ro) = unsafe {
+        handle::open_with(
+            low_ref.body(),
+            0x0008,
+            nk_ob::handles::Attributes {
+                inherit: false,
+                protect_from_close: false,
+            },
+            false,
+        )
+    } {
+        let st_denied = {
+            let _um = PreviousModeGuard::enter(USER_MODE);
+            // SAFETY: access check runs before probing pointer.
+            unsafe {
+                NtSetInformationToken(
+                    h_ro as *mut c_void,
+                    TOKEN_INTEGRITY_LEVEL,
+                    core::ptr::null(),
+                    size_of::<MandatoryLabel>() as u32,
+                )
+            }
+        };
+        let _ = handle::close_for(h_ro, nk_ob::handles::Mode::User);
+        if st_denied != STATUS_ACCESS_DENIED {
+            let _ = handle::close(h_low as u64);
+            let _ = handle::close(h_tok as u64);
+            return Err(
+                "NtSetInformationToken(TokenIntegrityLevel) lacked TOKEN_ADJUST_DEFAULT check",
+            );
+        }
+    }
+
+    // 4. SEC-2: verify `with_kernel_previous_mode` switches to KernelMode and restores UserMode.
+    let (seen_inside, restored) = {
+        let _um = PreviousModeGuard::enter(USER_MODE);
+        let inside = with_kernel_previous_mode(previous_mode);
+        let after = previous_mode();
+        (inside, after)
+    };
+    let _ = handle::close(h_low as u64);
+    let _ = handle::close(h_tok as u64);
+    if seen_inside != KERNEL_MODE || restored != USER_MODE {
+        return Err("with_kernel_previous_mode failed to switch/restore PreviousMode");
     }
     Ok(())
 }

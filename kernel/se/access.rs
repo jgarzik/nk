@@ -771,7 +771,6 @@ pub unsafe extern "C" fn NtAccessCheck(
     access_status: *mut NTSTATUS,
 ) -> NTSTATUS {
     const TOKEN_QUERY: u32 = 0x0008;
-    const STATUS_NO_IMPERSONATION_TOKEN: NTSTATUS = 0xC000_00A5u32 as NTSTATUS;
     let mode = crate::svc::capture::mode();
     let is_pseudo_token = matches!(client_token as isize, -6..=-4);
     let (tok_ref, granted_tok) =

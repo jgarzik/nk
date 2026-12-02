@@ -188,8 +188,16 @@ pub struct Token {
     pub mandatory_policy: u32,
     /// `TokenUIAccess` flag.
     pub ui_access: u32,
+    /// `TokenVirtualizationAllowed` flag.
+    pub virtualization_allowed: u32,
     /// `TokenVirtualizationEnabled` flag.
     pub virtualization_enabled: u32,
+    /// Whether this token is an AppContainer / LowBox token (`NtCreateLowBoxToken`).
+    pub is_appcontainer: bool,
+    /// AppContainer package SID (`S-1-15-2-*`) for LowBox tokens, kept separate
+    /// from regular enabled `groups` so `NtCreateLowBoxToken` can never inject
+    /// arbitrary privileged group SIDs (SEC-1).
+    pub package_sid: Option<Vec<u8>>,
     pub privileges: Vec<Privilege>,
     /// The owner of objects this token creates: the user's SID or a
     /// group's with `SE_GROUP_OWNER`.
@@ -318,7 +326,10 @@ impl Token {
             origin: 0,
             mandatory_policy: 1,
             ui_access: 0,
+            virtualization_allowed: 0,
             virtualization_enabled: 0,
+            is_appcontainer: false,
+            package_sid: None,
             privileges: PRIVILEGES
                 .iter()
                 .map(|&(luid, attributes)| Privilege { luid, attributes })
@@ -388,7 +399,10 @@ impl Token {
             origin: 0,
             mandatory_policy: 1,
             ui_access: 0,
+            virtualization_allowed: 0,
             virtualization_enabled: 0,
+            is_appcontainer: false,
+            package_sid: None,
             privileges: Vec::new(),
             owner: ANONYMOUS_LOGON.to_vec(),
             primary_group: ANONYMOUS_LOGON.to_vec(),

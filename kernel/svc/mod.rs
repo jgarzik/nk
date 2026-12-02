@@ -24,7 +24,7 @@ pub mod shadow;
 
 use crate::export::State;
 use crate::kd;
-use crate::ke::thread::PreviousModeGuard;
+use crate::ke::thread::with_kernel_previous_mode;
 use core::ffi::c_void;
 use nk_ntabi::alpc::{
     ALPC_CONTEXT_ATTR, ALPC_DATA_VIEW_ATTR, ALPC_MESSAGE_ATTRIBUTES, ALPC_PORT_ATTRIBUTES,
@@ -195,22 +195,22 @@ macro_rules! call_from_args {
 }
 
 /// Generate a `Zw*` thunk for a safe or unsafe `Nt*` implementation.
+/// Uses `with_kernel_previous_mode` (`ke::seh::with_undo`) so an SEH unwind
+/// across a `Zw*` call always restores `KTHREAD.PreviousMode` (SEC-2).
 macro_rules! define_zw_fn {
     (safe, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
-        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation, and restores `PreviousMode`.")]
+        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation behind an SEH undo guard, and restores `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
         pub extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
-            let _mode = PreviousModeGuard::kernel();
-            $impl_path($($arg),*)
+            with_kernel_previous_mode(|| $impl_path($($arg),*))
         }
     };
     (unsafe, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
-        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation, and restores `PreviousMode`.\n\n# Safety\nPer the NT system-service contract for `", stringify!($zw), "`.")]
+        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation behind an SEH undo guard, and restores `PreviousMode`.\n\n# Safety\nPer the NT system-service contract for `", stringify!($zw), "`.")]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
-            let _mode = PreviousModeGuard::kernel();
             // SAFETY: caller satisfies the NT service contract; `PreviousMode` is `KernelMode`.
-            unsafe { $impl_path($($arg),*) }
+            with_kernel_previous_mode(|| unsafe { $impl_path($($arg),*) })
         }
     };
 }

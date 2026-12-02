@@ -96,6 +96,39 @@ pub unsafe fn call(routine: usize, args: [usize; 4], guard: &Guard) -> usize {
     unsafe { cpu::guarded_call(routine, args, core::ptr::from_ref(guard).cast()) }
 }
 
+/// Run `work` behind a [`Guard::Undo`] frame so `undo(context)` executes if
+/// an SEH unwind discards this Rust stack frame (where Rust `Drop` destructors
+/// do not run). On normal return, `undo` is NOT called; the caller performs its
+/// normal cleanup directly.
+///
+/// # Safety
+/// `undo` must be safe to call once with `context` during SEH unwind.
+pub unsafe fn with_undo<R, F: FnOnce() -> R>(
+    undo: unsafe fn(*mut c_void),
+    context: *mut c_void,
+    work: F,
+) -> R {
+    extern "C" fn run<R, F: FnOnce() -> R>(slot: *mut (Option<F>, Option<R>)) {
+        // SAFETY: `slot` lives on `with_undo`'s stack frame for the duration of `call`.
+        let slot = unsafe { &mut *slot };
+        slot.1 = slot.0.take().map(|work| work());
+    }
+    let mut slot = (Some(work), None);
+    let guard = Guard::Undo { undo, context };
+    // SAFETY: `run` takes one pointer to `slot`; `guard` outlives `call`.
+    unsafe {
+        call(
+            run::<R, F> as *const () as usize,
+            [(&raw mut slot).addr(), 0, 0, 0],
+            &guard,
+        )
+    };
+    match slot.1 {
+        Some(result) => result,
+        None => kd::bugcheck(format_args!("seh::with_undo closure did not run")),
+    }
+}
+
 /// Run `service` as a system service made on behalf of user mode: an
 /// exception nothing inside it handles stops the system with
 /// `SYSTEM_SERVICE_EXCEPTION`, as on Windows.

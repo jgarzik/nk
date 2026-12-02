@@ -54,6 +54,7 @@ pub const TOKEN_ELEVATION_TYPE: u32 = 18;
 pub const TOKEN_ELEVATION: u32 = 20;
 pub const TOKEN_HAS_RESTRICTIONS: u32 = 21;
 pub const TOKEN_ACCESS_INFORMATION_CLASS: u32 = 22;
+pub const TOKEN_VIRTUALIZATION_ALLOWED: u32 = 23;
 pub const TOKEN_VIRTUALIZATION_ENABLED: u32 = 24;
 pub const TOKEN_INTEGRITY_LEVEL: u32 = 25;
 pub const TOKEN_UI_ACCESS: u32 = 26;
@@ -165,6 +166,9 @@ pub fn token_information(token: &Token, class: u32, base: u64) -> Result<Informa
         TOKEN_INTEGRITY_LEVEL => return Ok(Information::Value(token.integrity_level())),
         TOKEN_UI_ACCESS => return Ok(Information::Value(token.ui_access)),
         TOKEN_MANDATORY_POLICY => return Ok(Information::Value(token.mandatory_policy)),
+        TOKEN_VIRTUALIZATION_ALLOWED => {
+            return Ok(Information::Value(token.virtualization_allowed));
+        }
         TOKEN_VIRTUALIZATION_ENABLED => {
             return Ok(Information::Value(token.virtualization_enabled));
         }
@@ -185,15 +189,18 @@ pub fn token_information(token: &Token, class: u32, base: u64) -> Result<Informa
         TOKEN_HAS_RESTRICTIONS | TOKEN_IS_RESTRICTED | TOKEN_IS_SANDBOXED => {
             return Ok(Information::Value(u32::from(token.is_restricted())));
         }
+        TOKEN_IS_APP_CONTAINER => {
+            return Ok(Information::Value(u32::from(token.is_appcontainer)));
+        }
         TOKEN_SANDBOX_INERT
-        | TOKEN_IS_APP_CONTAINER
         | TOKEN_APP_CONTAINER_NUMBER
         | TOKEN_PRIVATE_NAME_SPACE
         | TOKEN_CHILD_PROCESS_FLAGS
         | TOKEN_IS_LESS_PRIVILEGED_APP_CONTAINER => {
             return Ok(Information::Value(0));
         }
-        TOKEN_APP_CONTAINER_SID | TOKEN_PROCESS_TRUST_LEVEL => pointed(base, None),
+        TOKEN_APP_CONTAINER_SID => pointed(base, token.package_sid.as_deref()),
+        TOKEN_PROCESS_TRUST_LEVEL => pointed(base, None),
         // Empty `TOKEN_GROUPS`: `GroupCount = 0` (plus 4-byte 64-bit alignment pad).
         TOKEN_CAPABILITIES | TOKEN_DEVICE_GROUPS | TOKEN_RESTRICTED_DEVICE_GROUPS => {
             alloc::vec![0u8; 8]

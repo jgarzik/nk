@@ -3728,20 +3728,21 @@ pub unsafe extern "C" fn MmCreateSection(
         unsafe { section_object.write(raw.cast()) };
         return STATUS_SUCCESS;
     }
-    let _mode = crate::ke::thread::PreviousModeGuard::kernel();
     let mut handle_out: *mut c_void = core::ptr::null_mut();
-    // SAFETY: kernel-mode call with valid pointers per contract.
-    let st = unsafe {
-        NtCreateSection(
-            &raw mut handle_out,
-            desired_access,
-            object_attributes,
-            maximum_size,
-            section_page_protection,
-            allocation_attributes,
-            file_handle,
-        )
-    };
+    let st = crate::ke::thread::with_kernel_previous_mode(|| {
+        // SAFETY: kernel-mode call with valid pointers per contract.
+        unsafe {
+            NtCreateSection(
+                &raw mut handle_out,
+                desired_access,
+                object_attributes,
+                maximum_size,
+                section_page_protection,
+                allocation_attributes,
+                file_handle,
+            )
+        }
+    });
     if !nt_success(st) {
         if crate::kd::trace_miss() {
             kprintln!(

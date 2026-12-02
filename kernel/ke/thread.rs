@@ -440,6 +440,33 @@ pub fn set_previous_mode(mode: i8) -> i8 {
     }
 }
 
+/// SEH unwind callback that restores `KTHREAD.PreviousMode` if an exception
+/// unwinds past a [`with_kernel_previous_mode`] frame (SEC-2).
+///
+/// # Safety
+/// `ctx` encodes the saved `KPROCESSOR_MODE` (`i8`) in its low byte.
+unsafe fn restore_previous_mode_unwind(ctx: *mut core::ffi::c_void) {
+    let saved = (ctx.addr() as u8) as i8;
+    set_previous_mode(saved);
+}
+
+/// Switch `KTHREAD.PreviousMode` to `KernelMode`, execute `work` behind an SEH
+/// [`Guard::Undo`](super::seh::Guard::Undo) frame, and restore the previous mode
+/// on both normal return and SEH unwind (SEC-2).
+pub fn with_kernel_previous_mode<R>(work: impl FnOnce() -> R) -> R {
+    let saved = set_previous_mode(nk_ntabi::io::KERNEL_MODE);
+    // SAFETY: `restore_previous_mode_unwind` restores `saved` if SEH unwinds.
+    let result = unsafe {
+        super::seh::with_undo(
+            restore_previous_mode_unwind,
+            core::ptr::without_provenance_mut(usize::from(saved as u8)),
+            work,
+        )
+    };
+    set_previous_mode(saved);
+    result
+}
+
 /// RAII guard that switches `KTHREAD.PreviousMode` for the current
 /// scope and restores the prior value on drop.
 pub struct PreviousModeGuard {
@@ -447,13 +474,6 @@ pub struct PreviousModeGuard {
 }
 
 impl PreviousModeGuard {
-    /// Switch `PreviousMode` to `KERNEL_MODE` (used by `Zw*` thunks).
-    pub fn kernel() -> Self {
-        Self {
-            old: set_previous_mode(nk_ntabi::io::KERNEL_MODE),
-        }
-    }
-
     /// Switch `PreviousMode` to `mode`.
     #[allow(dead_code)]
     pub fn enter(mode: i8) -> Self {

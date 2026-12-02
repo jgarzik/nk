@@ -47,6 +47,16 @@ const MAGIC_REAL: u64 = 0x4E4B_544F_4B4E_5245;
 /// [`SeTokenFromAccessInformation`].
 const MAGIC_ACCESS_INFO: u64 = 0x4E4B_544F_4B4E_4149;
 
+/// Mutable default-SD overrides (`TokenOwner`, `TokenPrimaryGroup`,
+/// `TokenDefaultDacl`) stored behind `Arc<Vec<u8>>` so `snapshot()` clones only
+/// reference counts under `Rank::Descriptors` (zero pool allocation under lock)
+/// and mutators drop replaced `Arc`s outside the lock (SEC-6).
+struct TokenDefaults {
+    owner: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
+    primary_group: Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>,
+    default_dacl: Option<Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>>,
+}
+
 /// Body of a kernel `TOKEN_TYPE` object.
 #[repr(C)]
 struct TokenBody {
@@ -58,8 +68,13 @@ struct TokenBody {
     mandatory_policy: AtomicU32,
     /// Mutable `TokenUIAccess` flag (default `1` for system tokens).
     ui_access: AtomicU32,
+    /// Mutable `TokenVirtualizationAllowed` flag.
+    virtualization_allowed: AtomicU32,
     /// Mutable `TokenVirtualizationEnabled` flag.
     virtualization_enabled: AtomicU32,
+    /// Mutable integrity-level RID (`S-1-16-<rid>`), or `u32::MAX` if no
+    /// mandatory label is present (`TokenIntegrityLevel`).
+    integrity_rid: AtomicU32,
     /// Mutable `TOKEN_ORIGIN.OriginatingLogonSession` LUID.
     origin: AtomicU64,
     /// `TokenId` of the token this token was derived from (via duplicate,
@@ -68,6 +83,8 @@ struct TokenBody {
     /// Bitmask of currently enabled privileges (bit `1u64 << luid` for
     /// `luid < 64`), updated atomically by `NtAdjustPrivilegesToken`.
     enabled_privileges: AtomicU64,
+    /// Mutable default owner/primary-group/DACL overrides (`NtSetInformationToken`).
+    defaults: crate::ke::SpinLock<TokenDefaults>,
     /// Per-group live attribute masks (`SE_GROUP_*`), updated atomically by
     /// `NtAdjustGroupsToken`. Length always equals `token.groups.len()`.
     group_attrs: alloc::vec::Vec<AtomicU32>,
@@ -100,7 +117,17 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
     let initial_session = token.session_id;
     let initial_mandatory = token.mandatory_policy;
     let initial_ui_access = token.ui_access;
+    let initial_virt_allowed = token.virtualization_allowed;
     let initial_virt = token.virtualization_enabled;
+    let initial_integrity = if token
+        .groups
+        .iter()
+        .any(|g| (g.attributes & nk_se::token::SE_GROUP_INTEGRITY) != 0)
+    {
+        token.integrity_level()
+    } else {
+        u32::MAX
+    };
     let initial_origin = token.origin;
     let mut enabled_mask = 0u64;
     for p in &token.privileges {
@@ -122,10 +149,20 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
             session_id: AtomicU32::new(initial_session),
             mandatory_policy: AtomicU32::new(initial_mandatory),
             ui_access: AtomicU32::new(initial_ui_access),
+            virtualization_allowed: AtomicU32::new(initial_virt_allowed),
             virtualization_enabled: AtomicU32::new(initial_virt),
+            integrity_rid: AtomicU32::new(initial_integrity),
             origin: AtomicU64::new(initial_origin),
             parent_token_id: AtomicU64::new(0),
             enabled_privileges: AtomicU64::new(enabled_mask),
+            defaults: crate::ke::SpinLock::new(
+                crate::ke::Rank::Descriptors,
+                TokenDefaults {
+                    owner: None,
+                    primary_group: None,
+                    default_dacl: None,
+                },
+            ),
             group_attrs,
             token,
         });
@@ -483,8 +520,103 @@ pub unsafe fn privilege_enabled(body: *mut u8, luid: u64) -> bool {
     }
 }
 
+/// Update a token's `TokenVirtualizationAllowed` flag (`NtSetInformationToken`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_virtualization_allowed(body: *mut u8, val: u32) {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .virtualization_allowed
+            .store(val, Ordering::Release);
+    }
+}
+
+/// Read the token's live integrity RID (`0` if untrusted / no mandatory label).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn get_integrity_rid(body: *mut u8) -> u32 {
+    // SAFETY: per the contract.
+    let rid = unsafe {
+        (*body.cast::<TokenBody>())
+            .integrity_rid
+            .load(Ordering::Acquire)
+    };
+    if rid == u32::MAX { 0 } else { rid }
+}
+
+/// Update the token's mandatory integrity RID (`S-1-16-<rid>`).
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_integrity_rid(body: *mut u8, rid: u32) {
+    // SAFETY: per the contract.
+    unsafe {
+        (*body.cast::<TokenBody>())
+            .integrity_rid
+            .store(rid, Ordering::Release);
+    }
+}
+
+/// Update the token's default owner SID (`TokenOwner`), dropping any replaced
+/// value outside the spinlock.
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_owner(body: *mut u8, sid: alloc::vec::Vec<u8>) {
+    let next = alloc::sync::Arc::new(sid);
+    // SAFETY: per the contract.
+    let old = unsafe {
+        (*body.cast::<TokenBody>())
+            .defaults
+            .lock()
+            .owner
+            .replace(next)
+    };
+    drop(old);
+}
+
+/// Update the token's default primary group SID (`TokenPrimaryGroup`), dropping
+/// any replaced value outside the spinlock.
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_primary_group(body: *mut u8, sid: alloc::vec::Vec<u8>) {
+    let next = alloc::sync::Arc::new(sid);
+    // SAFETY: per the contract.
+    let old = unsafe {
+        (*body.cast::<TokenBody>())
+            .defaults
+            .lock()
+            .primary_group
+            .replace(next)
+    };
+    drop(old);
+}
+
+/// Update the token's default DACL (`TokenDefaultDacl`), dropping any replaced
+/// value outside the spinlock.
+///
+/// # Safety
+/// `body` is a live `TOKEN_TYPE` object.
+pub unsafe fn set_default_dacl(body: *mut u8, dacl: Option<alloc::vec::Vec<u8>>) {
+    let next = dacl.map(alloc::sync::Arc::new);
+    // SAFETY: per the contract.
+    let old = unsafe {
+        (*body.cast::<TokenBody>())
+            .defaults
+            .lock()
+            .default_dacl
+            .replace(next)
+    };
+    drop(old);
+}
+
 /// Build a cloned `Token` snapshot from `body` reflecting its live atomic
-/// `session_id`, `enabled_privileges`, and `group_attrs`.
+/// `session_id`, `enabled_privileges`, `group_attrs`, `integrity_rid`, and
+/// default SD overrides.
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
@@ -496,6 +628,7 @@ pub unsafe fn snapshot(body: *mut u8) -> Token {
     tok.origin = tb.origin.load(Ordering::Acquire);
     tok.mandatory_policy = tb.mandatory_policy.load(Ordering::Acquire);
     tok.ui_access = tb.ui_access.load(Ordering::Acquire);
+    tok.virtualization_allowed = tb.virtualization_allowed.load(Ordering::Acquire);
     tok.virtualization_enabled = tb.virtualization_enabled.load(Ordering::Acquire);
     let mask = tb.enabled_privileges.load(Ordering::Acquire);
     for p in &mut tok.privileges {
@@ -509,6 +642,42 @@ pub unsafe fn snapshot(body: *mut u8) -> Token {
     }
     for (g, slot) in tok.groups.iter_mut().zip(tb.group_attrs.iter()) {
         g.attributes = slot.load(Ordering::Acquire);
+    }
+    let integrity_rid = tb.integrity_rid.load(Ordering::Acquire);
+    if integrity_rid != u32::MAX {
+        let (bytes, len) = nk_se::sid(16, &[integrity_rid]);
+        if let Some(label) = tok
+            .groups
+            .iter_mut()
+            .find(|g| (g.attributes & nk_se::token::SE_GROUP_INTEGRITY) != 0)
+        {
+            label.sid.clear();
+            label.sid.extend_from_slice(&bytes[..len]);
+        } else {
+            tok.groups.push(SidAndAttributes {
+                sid: bytes[..len].to_vec(),
+                attributes: nk_se::token::SE_GROUP_INTEGRITY
+                    | nk_se::token::SE_GROUP_INTEGRITY_ENABLED,
+            });
+        }
+    }
+    // Clone only `Arc` handles under `Rank::Descriptors` (zero pool allocations).
+    let (ov_owner, ov_pg, ov_dacl) = {
+        let d = tb.defaults.lock();
+        (
+            d.owner.clone(),
+            d.primary_group.clone(),
+            d.default_dacl.clone(),
+        )
+    };
+    if let Some(owner) = ov_owner {
+        tok.owner = (*owner).clone();
+    }
+    if let Some(pg) = ov_pg {
+        tok.primary_group = (*pg).clone();
+    }
+    if let Some(dacl) = ov_dacl {
+        tok.default_dacl = dacl.map(|a| (*a).clone());
     }
     tok
 }
@@ -866,7 +1035,10 @@ pub unsafe fn from_access_info(
             origin: 0,
             mandatory_policy: tai.MandatoryPolicy,
             ui_access: 0,
+            virtualization_allowed: 0,
             virtualization_enabled: 0,
+            is_appcontainer: tai.AppContainerNumber != 0,
+            package_sid: None,
             privileges,
             owner,
             primary_group,
