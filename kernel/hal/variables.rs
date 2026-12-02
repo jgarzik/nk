@@ -337,7 +337,10 @@ pub unsafe extern "C" fn NtQuerySystemEnvironmentValueEx(
     if req_len > 65536 {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut kbuf = alloc::vec![0u8; req_len];
+    let mut kbuf = match crate::rt::try_zeroed_bytes(req_len) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
     let dst = if value.is_null() || req_len == 0 {
         core::ptr::null_mut()
     } else {

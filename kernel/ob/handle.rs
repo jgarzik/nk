@@ -1,25 +1,19 @@
-//! Handles: small numbers that stand for references to objects.
+//! Handles: small numbers that stand for references to kernel objects.
 //!
-//! One table for the whole kernel: the System process's, which is where
-//! Windows keeps kernel handles too. A handle holds a reference to its
-//! object until it is closed, and remembers the access it was opened
-//! with and its attributes (`nk_ob::handles`).
+//! Each user process owns a private [`HandleTable`] (`EPROCESS.ObjectTable`,
+//! marked `closed` during process teardown so concurrent duplications cannot
+//! re-populate a dying table), while the System process owns the global kernel
+//! handle table (handles tagged with `OBJ_KERNEL_HANDLE` / high bit set).
+//! Every handle holds a pointer reference and a handle count on its target
+//! object until closed, and records its granted access mask and attributes
+//! (`nk_ob::handles`).
 //!
-//! An entry has two names (`nk_ntabi::ob`). The kernel handle has its
-//! high bits set, as on Windows, and is a handle for kernel mode only.
-//! The same number without those bits is the System process's own
-//! handle to the entry, good in that process for either mode; every
-//! thread is in that process. A driver's open always gives the kernel
-//! handle, with `OBJ_KERNEL_HANDLE` or without: on Windows a handle
-//! made in the System process is in the kernel's table whatever was
-//! asked. The other name is what NK's own requests on behalf of user
-//! mode go by. There are no other processes and so no other tables.
-//!
-//! The access is checked when a handle is used on behalf of user mode
-//! and never for kernel mode, as
-//! [`ObReferenceObjectByHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obreferenceobjectbyhandle)
-//! documents. Nothing decides what access a subject may have: a handle
-//! is granted what its opener asked for.
+//! `UserMode` references are rejected for kernel handles (`STATUS_INVALID_HANDLE`)
+//! and enforced against the handle's granted access mask (matching Windows'
+//! `ObReferenceObjectByHandle`); `KernelMode` references bypass handle-access
+//! checks unless `OBJ_FORCE_ACCESS_CHECK` is requested. `NtCurrentProcess()`
+//! (`-1`) and `NtCurrentThread()` (`-2`) resolve directly to the calling
+//! thread's process/thread without a table entry.
 
 #![allow(non_snake_case)]
 

@@ -1400,34 +1400,41 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
 }
 
 /// Reclaim any ETW consumers, provider registrations, and notification state
-/// owned by an exiting process.
+/// owned by an exiting process without allocating on the teardown path (`ARCH-3`).
 pub fn on_process_exit(pid: u64) {
-    let (dropped_consumers, dropped_procs) = {
+    {
         let _delivery_guard = DELIVERY_LOCK.lock();
         let mut g = TRACE_STATE.lock();
         g.regs.retain(|r| r.pid != pid);
-        let mut rem_c = Vec::new();
-        let mut i = 0;
-        while i < g.consumers.len() {
-            if g.consumers[i].pid == pid {
-                rem_c.push(g.consumers.swap_remove(i));
-            } else {
-                i += 1;
-            }
+    }
+    loop {
+        let rem_c = {
+            let _delivery_guard = DELIVERY_LOCK.lock();
+            let mut g = TRACE_STATE.lock();
+            g.consumers
+                .iter()
+                .position(|c| c.pid == pid)
+                .map(|idx| g.consumers.swap_remove(idx))
+        };
+        match rem_c {
+            Some(c) => drop(c),
+            None => break,
         }
-        let mut rem_p = Vec::new();
-        let mut j = 0;
-        while j < g.procs.len() {
-            if g.procs[j].pid == pid {
-                rem_p.push(g.procs.swap_remove(j));
-            } else {
-                j += 1;
-            }
+    }
+    loop {
+        let rem_p = {
+            let _delivery_guard = DELIVERY_LOCK.lock();
+            let mut g = TRACE_STATE.lock();
+            g.procs
+                .iter()
+                .position(|p| p.pid == pid)
+                .map(|idx| g.procs.swap_remove(idx))
+        };
+        match rem_p {
+            Some(p) => drop(p),
+            None => break,
         }
-        (rem_c, rem_p)
-    };
-    drop(dropped_consumers);
-    drop(dropped_procs);
+    }
 }
 
 /// `NtTraceControl`: user-mode ETW session management, real-time consumer

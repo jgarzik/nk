@@ -449,9 +449,12 @@ unsafe impl core::alloc::GlobalAlloc for Pool {
 }
 
 /// A byte slice over memory from `alloc_pages`, which is never freed.
-pub fn page_slice(addr: u64, len: usize) -> &'static mut [u8] {
-    // SAFETY: callers pass an address and length from `alloc_pages`; each
-    // allocation is turned into a slice once, so there is no aliasing.
+///
+/// # Safety
+/// `addr` must point to a uniquely owned `alloc_pages` allocation of at least
+/// `len` bytes that has not been aliased by any other slice.
+pub unsafe fn page_slice(addr: u64, len: usize) -> &'static mut [u8] {
+    // SAFETY: per caller contract.
     unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len) }
 }
 
@@ -622,7 +625,9 @@ impl File {
     /// Read the whole file into freshly allocated pages.
     pub fn read_all(&self) -> Option<&'static mut [u8]> {
         let size = self.size()?;
-        let buf = page_slice(alloc_pages(size.div_ceil(4096).max(1))?, size);
+        let phys = alloc_pages(size.div_ceil(4096).max(1))?;
+        // SAFETY: `phys` is a freshly allocated unique buffer of `size` bytes.
+        let buf = unsafe { page_slice(phys, size) };
         (self.read(buf)? == size).then_some(buf)
     }
 

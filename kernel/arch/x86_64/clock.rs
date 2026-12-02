@@ -101,7 +101,8 @@ fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
     let is_64bit = (cap & HPET_CAP_COUNT_SIZE_64) != 0;
     let period_fs = cap >> 32;
     if period_fs == 0 || period_fs > 100_000_000 {
-        mm::io::unmap_physical(base, HPET_PAGE);
+        // SAFETY: `base` came from `map_physical` above and is not used after.
+        unsafe { mm::io::unmap_physical(base, HPET_PAGE) };
         return Err("HPET reports implausible counter period");
     }
     let was_cfg = read64(HPET_CONFIGURATION);
@@ -135,7 +136,8 @@ fn calibrate_via_hpet(hpet_pa: u64) -> Result<u64, &'static str> {
     if was_cfg & HPET_ENABLE == 0 {
         write64(HPET_CONFIGURATION, was_cfg);
     }
-    mm::io::unmap_physical(base, HPET_PAGE);
+    // SAFETY: `base` came from `map_physical` above and is not used after.
+    unsafe { mm::io::unmap_physical(base, HPET_PAGE) };
 
     let scale = 1000 / WINDOW_MS;
     apic::set_timer_rate(median3(apic_samples) * scale);

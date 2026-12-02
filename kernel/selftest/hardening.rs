@@ -4035,12 +4035,12 @@ nk_harden_ss_end:
             // 4. `NtSetSystemInformation`: kernel-pointer classes denied; unknown class returns error.
             let st_ssi_26 = as_user_mode(|| {
                 // SAFETY: mapped user buffer.
-                unsafe { crate::ex::firmware::NtSetSystemInformation(26, ubuf.cast(), 64) }
+                unsafe { crate::ex::sysinfo::NtSetSystemInformation(26, ubuf.cast(), 64) }
             });
             let st_ssi_unk = as_user_mode(|| {
                 // SAFETY: null buffer.
                 unsafe {
-                    crate::ex::firmware::NtSetSystemInformation(9999, core::ptr::null_mut(), 0)
+                    crate::ex::sysinfo::NtSetSystemInformation(9999, core::ptr::null_mut(), 0)
                 }
             });
             if st_ssi_26 != STATUS_ACCESS_DENIED || st_ssi_unk != STATUS_INVALID_INFO_CLASS {

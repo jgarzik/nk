@@ -264,6 +264,7 @@ impl TestSource {
 impl Drop for TestSource {
     fn drop(&mut self) {
         self.put(UART_MASK, self.was);
-        mm::io::unmap_physical(self.registers, UART_PAGE);
+        // SAFETY: `self.registers` came from `map_physical` and is dropped here.
+        unsafe { mm::io::unmap_physical(self.registers, UART_PAGE) };
     }
 }

@@ -126,7 +126,11 @@ pub fn map_physical(pa: u64, bytes: usize, protection: Protection) -> Option<*mu
 /// Undo [`map_physical`] for the `bytes` bytes mapped at `va`. Pages a
 /// mapping does not hold stop the system before anything is unmapped
 /// (`map::check_held`), as Windows stops.
-pub fn unmap_physical(va: *mut u8, bytes: usize) {
+///
+/// # Safety
+/// `va` must have been returned by [`map_physical`] for `bytes` bytes, and no
+/// live pointers or references may access `[va, va + bytes)` after this call.
+pub unsafe fn unmap_physical(va: *mut u8, bytes: usize) {
     let Some((first, pages)) = span(va as u64, bytes) else {
         return;
     };
@@ -191,8 +195,13 @@ pub extern "C" fn MmSetPermanentCacheAttribute(
 /// [`MmUnmapIoSpace`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-mmunmapiospace):
 /// remove a mapping `MmMapIoSpaceEx` made, named by the address and
 /// length it was made with.
-pub extern "C" fn MmUnmapIoSpace(base_address: *mut c_void, number_of_bytes: usize) {
-    unmap_physical(base_address.cast(), number_of_bytes);
+///
+/// # Safety
+/// `base_address` must have come from `MmMapIoSpace`/`MmMapIoSpaceEx` for
+/// `number_of_bytes` and must not be dereferenced afterwards.
+pub unsafe extern "C" fn MmUnmapIoSpace(base_address: *mut c_void, number_of_bytes: usize) {
+    // SAFETY: per caller contract.
+    unsafe { unmap_physical(base_address.cast(), number_of_bytes) };
 }
 
 /// [`MmGetPhysicalAddress`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-mmgetphysicaladdress):

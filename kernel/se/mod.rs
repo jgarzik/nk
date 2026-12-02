@@ -1,14 +1,12 @@
-//! Security: identifiers, access lists and security descriptors as
-//! drivers build and take them apart.
+//! Security: SIDs, ACLs, security descriptors, tokens, impersonation,
+//! privilege checks, and DACL access enforcement (`SeAccessCheck`).
 //!
-//! The byte layouts and the rules are `nk_se`, tested on the host. Here
-//! are the routines drivers call, which reach the driver's memory
-//! through raw pointers and hand `nk_se` copies, and the kernel's table
-//! of well-known SIDs and privileges (`SeExports`).
-//!
-//! NK checks no access yet: there is no user mode to check. Descriptors
-//! are built, converted and stored faithfully so that they are right
-//! when something reads them.
+//! Pure byte-layout, validation, and access-evaluation rules live in `nk_se`
+//! (host-tested). This module owns the kernel's `TOKEN_TYPE` objects,
+//! thread impersonation and `SeTokenCanImpersonate` enforcement, canonical
+//! user/kernel capture helpers (`capture_sd`, `capture_sid`, `capture_acl`),
+//! well-known SIDs and privileges (`SeExports`), and the `Nt*Token` /
+//! `NtAccessCheck*` system services.
 
 #![allow(non_snake_case, non_upper_case_globals)]
 

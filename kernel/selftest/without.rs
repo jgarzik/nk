@@ -476,7 +476,8 @@ fn no_notification_states() -> Result<(), &'static str> {
 /// tables, as `acpi.sys` does, and takes it back: once per signature,
 /// by its own driver object, which is referenced meanwhile.
 fn firmware_provider() -> Result<(), &'static str> {
-    use crate::ex::firmware::{ZwSetSystemInformation, test_provider};
+    use crate::ex::firmware::test_provider;
+    use crate::ex::sysinfo::ZwSetSystemInformation;
     use crate::ob::object;
     use nk_ntabi::sysinfo::{
         SYSTEM_FIRMWARE_TABLE_HANDLER, SYSTEM_REGISTER_FIRMWARE_TABLE_INFORMATION_HANDLER_CLASS,

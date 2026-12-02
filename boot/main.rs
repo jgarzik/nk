@@ -354,7 +354,8 @@ fn load(image: efi::Handle) -> Result<core::convert::Infallible, &'static str> {
 
     let size = h.size_of_image as usize;
     let image_phys = efi::alloc_pages(size.div_ceil(4096)).ok_or("out of memory for the kernel")?;
-    let mapped = efi::page_slice(image_phys, size);
+    // SAFETY: `image_phys` is a freshly allocated unique buffer of `size` bytes.
+    let mapped = unsafe { efi::page_slice(image_phys, size) };
     pe.map_into(mapped)
         .map_err(|_| "cannot map the kernel image")?;
     nk_pe::relocate(mapped, &h, KERNEL_BASE).map_err(|_| "cannot relocate the kernel")?;
@@ -363,10 +364,9 @@ fn load(image: efi::Handle) -> Result<core::convert::Infallible, &'static str> {
     let info_phys =
         efi::alloc_pages(size_of::<BootInfo>().div_ceil(4096)).ok_or("out of memory")?;
     let stack = efi::alloc_pages(STACK_PAGES).ok_or("out of memory")?;
-    let mmap = efi::page_slice(
-        efi::alloc_pages(MMAP_PAGES).ok_or("out of memory")?,
-        MMAP_PAGES * 4096,
-    );
+    let mmap_phys = efi::alloc_pages(MMAP_PAGES).ok_or("out of memory")?;
+    // SAFETY: `mmap_phys` is a freshly allocated unique buffer of `MMAP_PAGES * 4096` bytes.
+    let mmap = unsafe { efi::page_slice(mmap_phys, MMAP_PAGES * 4096) };
 
     let mut info = BootInfo::new();
     info.kernel_phys = image_phys;
@@ -401,7 +401,10 @@ fn load(image: efi::Handle) -> Result<core::convert::Infallible, &'static str> {
         .modules()
         .iter()
         .find(|m| m.name() == HIVE_MODULE.as_bytes())
-        .map(|m| efi::page_slice(m.phys, m.size as usize) as &[u8]);
+        .map(|m| {
+            // SAFETY: module buffer came from `alloc_pages` and is read-only here.
+            unsafe { efi::page_slice(m.phys, m.size as usize) as &[u8] }
+        });
     let oem0 = nk_acpi::find_table(&Identity, info.rsdp, b"OEM0");
     info.entropy = entropy::gather(hive, oem0, started)?;
     drop(root_dir);

@@ -2775,7 +2775,8 @@ nk_user_stub_cb_end:
             return Err("MmMapIoSpaceEx failed");
         }
         let active_while_mapped = mm::MmIsIoSpaceActive(test_pa as i64, mm::PAGE_SIZE);
-        mm::io::MmUnmapIoSpace(mapped_io, mm::PAGE_SIZE);
+        // SAFETY: `mapped_io` came from `MmMapIoSpaceEx` for `PAGE_SIZE` bytes.
+        unsafe { mm::io::MmUnmapIoSpace(mapped_io, mm::PAGE_SIZE) };
         let active_after_unmap = mm::MmIsIoSpaceActive(test_pa as i64, mm::PAGE_SIZE);
         mm::free_frames(test_pa, 1);
         if active_while_mapped != 1 || active_after_unmap != 0 {

@@ -93,9 +93,12 @@ unsafe fn text(name: UNICODE_STRING) -> String {
     if name.Buffer.is_null() {
         return String::new();
     }
-    // SAFETY: per the contract.
-    let units = unsafe { core::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2) };
-    char::decode_utf16(units.iter().copied())
+    let count = usize::from(name.Length) / 2;
+    let iter = (0..count).map(|i| {
+        // SAFETY: per the contract; raw unaligned read avoids aliasing driver memory.
+        unsafe { name.Buffer.add(i).read_unaligned() }
+    });
+    char::decode_utf16(iter)
         .map(|c| c.ok().filter(|c| c.is_ascii_graphic()).unwrap_or('?'))
         .collect()
 }

@@ -299,7 +299,11 @@ pub unsafe fn unmap(va: u64, pages: usize) {
 /// `i` mapped to the frame at physical address `frame(i)`; `None` leaves
 /// them unmapped. Whatever was mapped there before is replaced, and
 /// every processor's translation dropped.
-pub fn remap(
+///
+/// # Safety
+/// `va..va + pages * PAGE_SIZE` must be a valid system mapping owned by the
+/// caller, and no live Rust reference may point into it across the remap.
+pub unsafe fn remap(
     va: u64,
     pages: usize,
     frame: impl Fn(usize) -> u64,

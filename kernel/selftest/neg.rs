@@ -326,7 +326,8 @@ fn unmap_io_space(r: &mut Report, _: &BootInfo) {
         );
     }
     kprintln!("NK-NEG-ARMED neg.unmap-io-space");
-    crate::mm::io::MmUnmapIoSpace(va, 2 * 4096);
+    // SAFETY: negative test intentionally exercising bugcheck on oversized unmap.
+    unsafe { crate::mm::io::MmUnmapIoSpace(va, 2 * 4096) };
     r.fail(
         "neg.unmap-io-space",
         format_args!("an unmapping of pages never mapped returned"),

@@ -666,7 +666,10 @@ pub unsafe extern "C" fn NtQueryDirectoryObject(
     }
 
     let total = (chosen + 1) * rec_size + str_bytes;
-    let mut out = alloc::vec![0u8; total];
+    let mut out = match crate::rt::try_zeroed_bytes(total) {
+        Ok(b) => b,
+        Err(st) => return st,
+    };
     let mut str_off = (chosen + 1) * rec_size;
     let base_va = buffer.addr();
     if base_va.checked_add(total).is_none() {
@@ -1175,7 +1178,10 @@ pub unsafe extern "C" fn NtQueryObject(
             let Some(str_va) = information.addr().checked_add(hdr_size) else {
                 return STATUS_ACCESS_VIOLATION;
             };
-            let mut out = alloc::vec![0u8; total];
+            let mut out = match crate::rt::try_zeroed_bytes(total) {
+                Ok(b) => b,
+                Err(st) => return st,
+            };
             write_unicode_header(
                 &mut out[..size_of::<UNICODE_STRING>()],
                 name_bytes as u16,

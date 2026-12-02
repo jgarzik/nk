@@ -922,12 +922,13 @@ pub unsafe fn open_by_name_with_state(
                 &raw mut out_obj,
             )
         };
-        // SAFETY: `state_ptr` is a live `ACCESS_STATE`.
+        // SAFETY: `state_ptr` is a live `ACCESS_STATE`; read fields via raw
+        // pointers to avoid creating a shared reference over driver memory.
         let (parsed_remaining, parsed_prev) = unsafe {
-            let as_ref = &*state_ptr.cast::<nk_ntabi::se::ACCESS_STATE>();
+            let as_ptr = state_ptr.cast::<nk_ntabi::se::ACCESS_STATE>();
             (
-                as_ref.RemainingDesiredAccess,
-                as_ref.PreviouslyGrantedAccess,
+                (&raw const (*as_ptr).RemainingDesiredAccess).read_unaligned(),
+                (&raw const (*as_ptr).PreviouslyGrantedAccess).read_unaligned(),
             )
         };
         if created_local {

@@ -479,8 +479,12 @@ pub unsafe extern "C" fn FsRtlValidateReparsePointBuffer(
     if reparse_buffer.is_null() || !(8..=0x4000).contains(&buffer_length) {
         return STATUS_IO_REPARSE_DATA_INVALID;
     }
-    // SAFETY: verified `buffer_length >= 8`.
-    let bytes = unsafe { core::slice::from_raw_parts(reparse_buffer, buffer_length as usize) };
+    // Copy at most the 24-byte header into a local stack buffer via raw
+    // pointer copy rather than forming `&[u8]` over driver-writable memory.
+    let head_len = (buffer_length as usize).min(24);
+    let mut bytes = [0u8; 24];
+    // SAFETY: verified `8 <= buffer_length <= 0x4000` and `reparse_buffer` is non-null.
+    unsafe { core::ptr::copy_nonoverlapping(reparse_buffer, bytes.as_mut_ptr(), head_len) };
     let tag = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let data_len = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
     let reserved = u16::from_le_bytes([bytes[6], bytes[7]]);

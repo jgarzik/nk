@@ -893,7 +893,8 @@ pub fn discard_init(image: &Image) {
                         user: false,
                         cache: nk_mm::pt::Cache::Cached,
                     };
-                    let _ = map::remap(va, 1, |_| pa, Some(prot));
+                    // SAFETY: `va` is a page of this loaded image being protected before use.
+                    let _ = unsafe { map::remap(va, 1, |_| pa, Some(prot)) };
                 }
                 None => {
                     // SAFETY: `DriverEntry` has completed; pure-`INIT` pages

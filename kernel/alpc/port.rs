@@ -1159,10 +1159,9 @@ pub extern "C" fn NtRegisterThreadTerminatePort(port_handle: *mut c_void) -> NTS
     };
     let tid = crate::ke::pcr::current_thread().addr();
     let mut st = STATE.lock();
-    if st.terminate_ports.try_reserve(1).is_err() {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    if let Err(st) = crate::rt::try_push(&mut st.terminate_ports, (tid, port_id)) {
+        return st;
     }
-    st.terminate_ports.push((tid, port_id));
     STATUS_SUCCESS
 }
 

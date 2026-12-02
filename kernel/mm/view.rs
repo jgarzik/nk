@@ -1054,15 +1054,9 @@ pub unsafe fn image_info(section_body: *const u8) -> Option<SECTION_IMAGE_INFORM
 /// # Safety
 /// `file` is a live `FILE_OBJECT`.
 unsafe fn read_file_name(file: *const FILE_OBJECT) -> Vec<u16> {
-    // SAFETY: per the contract.
-    unsafe {
-        let us = (*file).FileName;
-        if us.Buffer.is_null() || us.Length == 0 {
-            return Vec::new();
-        }
-        let count = usize::from(us.Length) / 2;
-        core::slice::from_raw_parts(us.Buffer, count).to_vec()
-    }
+    // SAFETY: per the contract; `rtl::copy_unicode` reads driver-owned
+    // `UNICODE_STRING` via raw unaligned loads without forming `&[u16]`.
+    unsafe { crate::rtl::copy_unicode(&raw const (*file).FileName) }
 }
 
 fn io_err_status(e: file::IoError) -> NTSTATUS {

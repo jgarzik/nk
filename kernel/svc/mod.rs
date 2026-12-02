@@ -442,7 +442,7 @@ register_services! {
         data_size: u32,
         result_size: *mut u32,
     );
-    unsafe Partial, NtSetSystemInformation => crate::ex::firmware::NtSetSystemInformation, ZwSetSystemInformation(
+    unsafe Partial, NtSetSystemInformation => crate::ex::sysinfo::NtSetSystemInformation, ZwSetSystemInformation(
         class: u32,
         information: *mut c_void,
         length: u32,

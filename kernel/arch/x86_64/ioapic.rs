@@ -309,7 +309,8 @@ impl TestSource {
         source.timer = timers - 1;
         let routes = (source.get(source.configuration()) >> 32) as u32 & !0xFFFF;
         if routes == 0 {
-            mm::io::unmap_physical(registers, HPET_PAGE);
+            // SAFETY: `registers` came from `map_physical` above and is not used after.
+            unsafe { mm::io::unmap_physical(registers, HPET_PAGE) };
             return None;
         }
         source.gsi = 31 - routes.leading_zeros();
@@ -360,6 +361,7 @@ impl Drop for TestSource {
     fn drop(&mut self) {
         self.quiet();
         self.put(HPET_CONFIGURATION, self.was);
-        mm::io::unmap_physical(self.registers, HPET_PAGE);
+        // SAFETY: `self.registers` came from `map_physical` and is dropped here.
+        unsafe { mm::io::unmap_physical(self.registers, HPET_PAGE) };
     }
 }
