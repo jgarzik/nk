@@ -137,6 +137,9 @@ pub struct Thread {
     suspend_count: AtomicU32,
     /// Recorded thread exit status (`STATUS_PENDING` until termination).
     exit_status: AtomicU32,
+    /// Per-thread display/system execution state (`NtSetThreadExecutionState`),
+    /// initialized to `ES_CONTINUOUS` (`0x8000_0000`).
+    execution_state: AtomicU32,
     /// Still on its stack, though already marked as not running.
     swap_busy: AtomicBool,
     /// A processor's idle thread: never queued.
@@ -742,6 +745,7 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         (&raw mut (*thread).terminating).write(AtomicBool::new(false));
         (&raw mut (*thread).exit_status)
             .write(AtomicU32::new(nk_ntabi::status::STATUS_PENDING as u32));
+        (&raw mut (*thread).execution_state).write(AtomicU32::new(0x8000_0000));
         (&raw mut (*thread).hide_from_debugger).write(AtomicBool::new(false));
         (&raw mut (*thread).thread_name).write(crate::ex::pushlock::PushLock::ranked(
             crate::ex::pushlock::PassiveRank::ThreadName,
@@ -1305,6 +1309,17 @@ pub unsafe fn set_exit_status(thread: *mut Thread, status: nk_ntabi::status::NTS
 pub unsafe fn exit_status(thread: *mut Thread) -> nk_ntabi::status::NTSTATUS {
     // SAFETY: per the contract.
     unsafe { (*thread).exit_status.load(Ordering::Acquire) as nk_ntabi::status::NTSTATUS }
+}
+
+/// Atomically swap the current thread's execution state flags
+/// (`NtSetThreadExecutionState`), returning the previous flags.
+pub fn swap_execution_state(new_flags: u32) -> u32 {
+    // SAFETY: `current()` is the running thread's live `Thread`.
+    unsafe {
+        (*current())
+            .execution_state
+            .swap(new_flags, Ordering::AcqRel)
+    }
 }
 
 /// Set `ThreadHideFromDebugger` on `thread`.

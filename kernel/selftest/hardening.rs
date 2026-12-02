@@ -1194,6 +1194,99 @@ mod x64 {
                 }
             }
 
+            // Commit 7b regressions (PS-2, ABI-1, ARCH-2):
+            // (a) `PsChargeProcessPagedPoolQuota` / `PsReturnProcessPagedPoolQuota`
+            // accept non-System processes without bugchecking and reject null.
+            {
+                // SAFETY: testing null rejection and non-System process pointer.
+                unsafe {
+                    if crate::ps::process::PsChargeProcessPagedPoolQuota(
+                        core::ptr::null_mut(),
+                        4096,
+                    ) != STATUS_INVALID_PARAMETER
+                    {
+                        return Err("PsChargeProcessPagedPoolQuota accepted null process");
+                    }
+                    let fake_non_sys = core::ptr::without_provenance_mut::<c_void>(0x1000);
+                    if crate::ps::process::PsChargeProcessPagedPoolQuota(fake_non_sys, 4096)
+                        != STATUS_SUCCESS
+                    {
+                        return Err("PsChargeProcessPagedPoolQuota failed for non-System process");
+                    }
+                    crate::ps::process::PsReturnProcessPagedPoolQuota(fake_non_sys, 4096);
+                }
+            }
+            // (b) `NtSetThreadExecutionState` is per-thread, not process/system global.
+            {
+                static CHILD_PREV: AtomicU32 = AtomicU32::new(0);
+                fn child_exec_state(_: usize) {
+                    let mut p = 0u32;
+                    // SAFETY: kernel-mode local pointer.
+                    let _ = unsafe {
+                        crate::ps::info::NtSetThreadExecutionState(0x8000_0001, &raw mut p)
+                    };
+                    CHILD_PREV.store(p, Ordering::Release);
+                }
+                let mut parent_prev = 0u32;
+                // SAFETY: kernel-mode local pointer.
+                let st1 = unsafe {
+                    crate::ps::info::NtSetThreadExecutionState(0x8000_0003, &raw mut parent_prev)
+                };
+                CHILD_PREV.store(0, Ordering::Release);
+                let child = crate::ke::thread::create_referenced(
+                    child_exec_state,
+                    0,
+                    crate::ke::thread::NORMAL_PRIORITY,
+                    crate::ke::thread::ANYWHERE,
+                )?;
+                // SAFETY: waiting on live spawned thread object.
+                unsafe {
+                    crate::ke::wait::KeWaitForSingleObject(
+                        child.cast(),
+                        0,
+                        0,
+                        0,
+                        core::ptr::null(),
+                    );
+                    crate::ob::object::dereference(child.cast());
+                }
+                let mut restored_prev = 0u32;
+                // SAFETY: kernel-mode local pointer.
+                let st2 = unsafe {
+                    crate::ps::info::NtSetThreadExecutionState(parent_prev, &raw mut restored_prev)
+                };
+                if st1 != STATUS_SUCCESS
+                    || st2 != STATUS_SUCCESS
+                    || CHILD_PREV.load(Ordering::Acquire) != 0x8000_0000
+                    || restored_prev != 0x8000_0003
+                {
+                    return Err("NtSetThreadExecutionState leaked state across threads");
+                }
+            }
+            // (c) `MmMapViewOfSection` / `MmUnmapViewOfSection` validate object types directly.
+            {
+                let mut base = core::ptr::null_mut();
+                let mut vsz = 0usize;
+                // SAFETY: System process is a live `PROCESS_TYPE` object, not a `SECTION_TYPE`.
+                let st_bad_sec = unsafe {
+                    crate::mm::view::MmMapViewOfSection(
+                        crate::ps::process::system().cast(),
+                        crate::ps::process::system().cast(),
+                        &raw mut base,
+                        0,
+                        0,
+                        core::ptr::null_mut(),
+                        &raw mut vsz,
+                        2,
+                        0,
+                        0x04,
+                    )
+                };
+                if st_bad_sec != STATUS_OBJECT_TYPE_MISMATCH {
+                    return Err("MmMapViewOfSection did not reject non-section object");
+                }
+            }
+
             if irp::system_buffer_bytes_in_flight() != 0 {
                 return Err("system_buffer_bytes_in_flight leaked after file I/O tests");
             }

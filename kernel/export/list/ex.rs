@@ -253,7 +253,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ex::absent::EtwpDisableStackWalkApc),
     export!(Implemented, ex::absent::EtwpReenableStackWalkApc),
     export!(Implemented, ex::absent::EtwTelemetryCoverageReport),
-    export!(Implemented, ex::absent::DbgkLkmdRegisterCallback),
+    export!(Partial, ex::absent::DbgkLkmdRegisterCallback),
     export!(Partial, ex::absent::ExRaiseHardError),
     export!(
         Implemented,

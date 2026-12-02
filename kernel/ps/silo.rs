@@ -171,16 +171,27 @@ pub extern "C" fn PsGetSiloContainerId(silo: *mut c_void) -> *const [u8; 16] {
 }
 
 /// [`PsGetJobSilo`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-psgetjobsilo):
-/// the silo a job is, or is in. It wants a job
-/// (`STATUS_INVALID_PARAMETER` for none, and nothing is written), and
-/// there are no jobs: any other pointer stops the system.
-pub extern "C" fn PsGetJobSilo(job: *mut c_void, _silo: *mut *mut c_void) -> NTSTATUS {
+/// return the silo a job is, or belongs to. `STATUS_INVALID_PARAMETER` for a
+/// null job (nothing written), `STATUS_OBJECT_TYPE_MISMATCH` for a non-job
+/// object. NK implements regular job objects without container silos, so every
+/// live job belongs to the host silo (`null`).
+///
+/// # Safety
+/// `job` is null or a live OB-managed object; `silo` is null or writable.
+pub unsafe extern "C" fn PsGetJobSilo(job: *mut c_void, silo: *mut *mut c_void) -> NTSTATUS {
     if job.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    crate::kd::bugcheck(format_args!(
-        "PsGetJobSilo: {job:p} is not a job: there are none"
-    ))
+    // SAFETY: per the contract, `job` is a live OB-managed object.
+    let ty = unsafe { object::type_of(job.cast()) };
+    if !core::ptr::eq(ty, &raw const object::JOB_TYPE) {
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    if !silo.is_null() {
+        // SAFETY: per the contract; regular jobs live in the host silo (null).
+        unsafe { silo.write_unaligned(core::ptr::null_mut()) };
+    }
+    STATUS_SUCCESS
 }
 
 /// `PsGetJobSessionId`: return the session ID associated with `job`
@@ -911,11 +922,44 @@ mod embedded_tests {
             return Err("the host silo is not the null one");
         }
         let mut silo = core::ptr::dangling_mut::<c_void>();
-        if PsGetJobSilo(host, &raw mut silo) != STATUS_INVALID_PARAMETER
+        // SAFETY: null job is rejected without writing `silo`.
+        if unsafe { PsGetJobSilo(host, &raw mut silo) } != STATUS_INVALID_PARAMETER
             || silo != core::ptr::dangling_mut()
         {
             return Err("no job was taken for a job, or the caller's pointer was written");
         }
+        // Non-job object must fail with STATUS_OBJECT_TYPE_MISMATCH, not bugcheck.
+        // SAFETY: System process is a live OB-managed object (not a job).
+        if unsafe { PsGetJobSilo(crate::ps::process::system().cast(), &raw mut silo) }
+            != STATUS_OBJECT_TYPE_MISMATCH
+            || silo != core::ptr::dangling_mut()
+        {
+            return Err("PsGetJobSilo did not reject a non-job object cleanly");
+        }
+        // Live job object must succeed and report the host silo (null).
+        let mut job_h: *mut c_void = core::ptr::null_mut();
+        // SAFETY: kernel-mode job creation and cleanup.
+        let jst = unsafe {
+            crate::ps::job::NtCreateJobObject(&raw mut job_h, 0x001F_001F, core::ptr::null())
+        };
+        if jst != STATUS_SUCCESS {
+            return Err("NtCreateJobObject failed in PsGetJobSilo test");
+        }
+        let jref = crate::ob::handle::reference_for(
+            job_h as u64,
+            Some(&raw const object::JOB_TYPE),
+            0,
+            nk_ob::handles::Mode::Kernel,
+        );
+        let _ = crate::ob::handle::close_for(job_h as u64, nk_ob::handles::Mode::Kernel);
+        let (job_ob, _) = jref.map_err(|_| "PsGetJobSilo test failed to ref job")?;
+        // SAFETY: `job_ob` keeps the live `JOB_TYPE` object alive.
+        if unsafe { PsGetJobSilo(job_ob.body().cast(), &raw mut silo) } != STATUS_SUCCESS
+            || !silo.is_null()
+        {
+            return Err("PsGetJobSilo did not return host silo (null) for a live job");
+        }
+        drop(job_ob);
 
         // Attaching: what comes back is what to put back.
         let previous = PsAttachSiloToCurrentThread(host);

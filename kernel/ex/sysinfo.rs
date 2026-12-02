@@ -247,11 +247,15 @@ unsafe fn process_list(buffer: *mut u8, buffer_orig: *mut u8, length: u32) -> (N
                     .write_unaligned(0);
                 let byte_len = (e.name.len() * 2).min(usize::from(u16::MAX)) as u16;
                 let max_len = ((e.name.len() + 1) * 2).min(usize::from(u16::MAX)) as u16;
-                (&raw mut (*p_out).ImageName).write_unaligned(UNICODE_STRING {
-                    Length: byte_len,
-                    MaximumLength: max_len,
-                    Buffer: buffer_orig.wrapping_add(name_off).cast::<u16>(),
-                });
+                let _ = crate::svc::capture::write_unicode_string(
+                    &raw mut (*p_out).ImageName,
+                    UNICODE_STRING {
+                        Length: byte_len,
+                        MaximumLength: max_len,
+                        Buffer: buffer_orig.wrapping_add(name_off).cast::<u16>(),
+                    },
+                    nk_ntabi::io::KERNEL_MODE,
+                );
             }
             offset += entry_size;
         }
@@ -756,11 +760,15 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
                             dst_name_local.add(pf.name.len()).write_unaligned(0);
                             let caller_name_ptr =
                                 buffer_orig.wrapping_add(offset + hdr_size).cast::<u16>();
-                            (&raw mut (*entry).PageFileName).write_unaligned(UNICODE_STRING {
-                                Length: name_bytes.min(usize::from(u16::MAX)) as u16,
-                                MaximumLength: name_max_bytes.min(usize::from(u16::MAX)) as u16,
-                                Buffer: caller_name_ptr,
-                            });
+                            let _ = crate::svc::capture::write_unicode_string(
+                                &raw mut (*entry).PageFileName,
+                                UNICODE_STRING {
+                                    Length: name_bytes.min(usize::from(u16::MAX)) as u16,
+                                    MaximumLength: name_max_bytes.min(usize::from(u16::MAX)) as u16,
+                                    Buffer: caller_name_ptr,
+                                },
+                                nk_ntabi::io::KERNEL_MODE,
+                            );
                             offset += entry_size;
                         }
                     }

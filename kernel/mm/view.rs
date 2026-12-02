@@ -2937,10 +2937,17 @@ pub unsafe extern "C" fn NtQuerySection(
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
+/// Shared pointer-level view mapping core used by both [`NtMapViewOfSection`]
+/// (after handle resolution) and [`MmMapViewOfSection`] (directly on live
+/// `SECTION_TYPE` / `PROCESS_TYPE` object bodies without temporary handles).
+///
+/// # Safety
+/// `section_body` is a live `SECTION_TYPE` object; `base_address`, `view_size`,
+/// and (when non-null) `section_offset` satisfy `mode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtMapViewOfSection(
-    section_handle: *mut c_void,
-    process_handle: *mut c_void,
+unsafe fn map_view_objects(
+    section_body: *mut u8,
+    space: &AddressSpace,
     base_address: *mut *mut c_void,
     zero_bits: usize,
     commit_size: usize,
@@ -2949,8 +2956,8 @@ pub unsafe extern "C" fn NtMapViewOfSection(
     inherit_disposition: u32,
     allocation_type: u32,
     win32_protect: u32,
+    mode: i8,
 ) -> NTSTATUS {
-    let mode = capture::mode();
     if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
         return STATUS_INVALID_PARAMETER_8;
     }
@@ -2979,36 +2986,10 @@ pub unsafe extern "C" fn NtMapViewOfSection(
         Err(st) => return st,
     };
 
-    let req_access = match win32_protect & 0xFF {
-        PAGE_READWRITE => SECTION_MAP_READ | SECTION_MAP_WRITE,
-        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY => {
-            SECTION_MAP_READ | SECTION_MAP_EXECUTE
-        }
-        PAGE_EXECUTE_READWRITE => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
-        _ => SECTION_MAP_READ,
-    };
-    let (sec_ob, _) = match handle::reference_for(
-        section_handle.addr() as u64,
-        Some(&raw const object::SECTION_TYPE),
-        req_access,
-        capture::handle_mode(mode),
-    ) {
-        Ok(v) => v,
-        Err(st) => return st,
-    };
-    let target = match resolve_target_process(process_handle, PROCESS_VM_OPERATION, mode) {
-        Ok(t) => t,
-        Err(st) => return st,
-    };
-    let space = match target.space() {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
-
-    // SAFETY: `sec_ob` keeps the section alive.
+    // SAFETY: caller guarantees `section_body` is a live `SECTION_TYPE`.
     let (out_base, out_size, status) = match unsafe {
         map_view_in_space_commit(
-            sec_ob.body(),
+            section_body,
             space,
             req_base,
             req_offset,
@@ -3048,6 +3029,71 @@ pub unsafe extern "C" fn NtMapViewOfSection(
         }
     }
     status
+}
+
+/// [`NtMapViewOfSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwmapviewofsection):
+/// map a view of `section_handle` into `process_handle`.
+///
+/// # Safety
+/// Pointer parameters must satisfy `PreviousMode`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn NtMapViewOfSection(
+    section_handle: *mut c_void,
+    process_handle: *mut c_void,
+    base_address: *mut *mut c_void,
+    zero_bits: usize,
+    commit_size: usize,
+    section_offset: *mut i64,
+    view_size: *mut usize,
+    inherit_disposition: u32,
+    allocation_type: u32,
+    win32_protect: u32,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    if inherit_disposition != VIEW_SHARE && inherit_disposition != VIEW_UNMAP {
+        return STATUS_INVALID_PARAMETER_8;
+    }
+    let req_access = match win32_protect & 0xFF {
+        PAGE_READWRITE => SECTION_MAP_READ | SECTION_MAP_WRITE,
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY => {
+            SECTION_MAP_READ | SECTION_MAP_EXECUTE
+        }
+        PAGE_EXECUTE_READWRITE => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
+        _ => SECTION_MAP_READ,
+    };
+    let (sec_ob, _) = match handle::reference_for(
+        section_handle.addr() as u64,
+        Some(&raw const object::SECTION_TYPE),
+        req_access,
+        capture::handle_mode(mode),
+    ) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    let target = match resolve_target_process(process_handle, PROCESS_VM_OPERATION, mode) {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    let space = match target.space() {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    // SAFETY: `sec_ob` keeps the section alive and `target` keeps `space` alive.
+    unsafe {
+        map_view_objects(
+            sec_ob.body(),
+            space,
+            base_address,
+            zero_bits,
+            commit_size,
+            section_offset,
+            view_size,
+            inherit_disposition,
+            allocation_type,
+            win32_protect,
+            mode,
+        )
+    }
 }
 
 /// Unmap the mapped view containing `base_va` from `space`.
@@ -3348,7 +3394,7 @@ pub unsafe extern "C" fn NtFlushVirtualMemory(
     let _ = unsafe { capture::write(region_size, flush_len as usize, mode) };
     if !io_status.is_null() {
         // SAFETY: as above.
-        let _ = unsafe { capture::write(io_status, iosb, mode) };
+        let _ = unsafe { capture::write_iosb(io_status, iosb, mode) };
     }
     iosb.Status
 }
@@ -3757,45 +3803,27 @@ pub unsafe extern "C" fn MmMapViewOfSection(
     {
         return STATUS_INVALID_PARAMETER;
     }
-    let _mode = crate::ke::thread::PreviousModeGuard::kernel();
-    // SAFETY: `section_object` is a live kernel object per contract.
-    let sec_h = match unsafe {
-        handle::open_with(
-            section_object.cast(),
-            SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_QUERY,
-            Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            true,
+    // SAFETY: `section_object` and `process` are live kernel objects per contract.
+    let (sec_ty, proc_ty) = unsafe {
+        (
+            object::type_of(section_object.cast()),
+            object::type_of(process.cast()),
         )
-    } {
-        Ok(h) => h,
-        Err(st) => return st,
     };
-    // SAFETY: `process` is a live kernel object per contract.
-    let proc_h = match unsafe {
-        handle::open_with(
-            process.cast(),
-            PROCESS_VM_OPERATION,
-            Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            true,
-        )
-    } {
-        Ok(h) => h,
-        Err(st) => {
-            let _ = handle::close_for(sec_h, nk_ob::handles::Mode::Kernel);
-            return st;
-        }
+    if !core::ptr::eq(sec_ty, &raw const object::SECTION_TYPE)
+        || !core::ptr::eq(proc_ty, &raw const object::PROCESS_TYPE)
+    {
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    // SAFETY: `process` is a live `PROCESS_TYPE` object per contract.
+    let Some(space) = (unsafe { crate::ps::process::address_space(process.cast()) }) else {
+        return STATUS_INVALID_HANDLE;
     };
-    // SAFETY: kernel-mode call with valid kernel pointers and handles.
+    // SAFETY: live section & process objects with kernel-mode pointer parameters.
     let st = unsafe {
-        NtMapViewOfSection(
-            sec_h as *mut c_void,
-            proc_h as *mut c_void,
+        map_view_objects(
+            section_object.cast(),
+            space,
             base_address,
             zero_bits,
             commit_size,
@@ -3804,10 +3832,9 @@ pub unsafe extern "C" fn MmMapViewOfSection(
             inherit_disposition,
             allocation_type,
             win32_protect,
+            nk_ntabi::io::KERNEL_MODE,
         )
     };
-    let _ = handle::close_for(proc_h, nk_ob::handles::Mode::Kernel);
-    let _ = handle::close_for(sec_h, nk_ob::handles::Mode::Kernel);
     if !nt_success(st) && crate::kd::trace_miss() {
         let is_sys = process == crate::ps::process::system().cast();
         // SAFETY: `process` is a live `EPROCESS`.
@@ -3836,25 +3863,16 @@ pub unsafe extern "C" fn MmUnmapViewOfSection(
     if process.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let _mode = crate::ke::thread::PreviousModeGuard::kernel();
     // SAFETY: `process` is a live kernel object per contract.
-    let proc_h = match unsafe {
-        handle::open_with(
-            process.cast(),
-            PROCESS_VM_OPERATION,
-            Attributes {
-                inherit: false,
-                protect_from_close: false,
-            },
-            true,
-        )
-    } {
-        Ok(h) => h,
-        Err(st) => return st,
+    let proc_ty = unsafe { object::type_of(process.cast()) };
+    if !core::ptr::eq(proc_ty, &raw const object::PROCESS_TYPE) {
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    // SAFETY: `process` is a live `PROCESS_TYPE` object per contract.
+    let Some(space) = (unsafe { crate::ps::process::address_space(process.cast()) }) else {
+        return STATUS_INVALID_HANDLE;
     };
-    let st = NtUnmapViewOfSection(proc_h as *mut c_void, base_address);
-    let _ = handle::close_for(proc_h, nk_ob::handles::Mode::Kernel);
-    st
+    unmap_view_in_space(space, base_address.addr() as u64)
 }
 
 /// `NtCreateSectionEx`: extended section creation (delegates to [`NtCreateSection`]).

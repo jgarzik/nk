@@ -1671,17 +1671,7 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
     // SAFETY: `held` is a live `WorkerFactory`.
     let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
     let capped = (count as usize).min(64);
-    let mut entries = alloc::vec![
-        FileIoCompletionInformation {
-            key_context: core::ptr::null_mut(),
-            apc_context: core::ptr::null_mut(),
-            io_status_block: nk_ntabi::io::IO_STATUS_BLOCK {
-                Status: 0,
-                Information: 0,
-            },
-        };
-        capped
-    ];
+    let mut entries = [FileIoCompletionInformation::ZERO; 64];
     let timeout = wf.timeout.load(Ordering::Acquire);
     let deadline =
         (timeout != 0).then(|| nk_ke::wait::deadline(timeout, crate::ke::time::system_time()));
@@ -1704,10 +1694,11 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
             return STATUS_ABANDONED_WAIT_0;
         }
         // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
-        let popped = unsafe { completion::try_pop(wf.iocp.body(), &mut entries) };
+        let popped = unsafe { completion::try_pop(wf.iocp.body(), &mut entries[..capped]) };
         if popped > 0 {
             let bytes_len = popped * size_of::<FileIoCompletionInformation>();
-            // SAFETY: `entries[..popped]` is initialized.
+            // SAFETY: `FileIoCompletionInformation` has explicit `_pad: 0` with no
+            // uninitialized padding bytes.
             let src =
                 unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), bytes_len) };
             // SAFETY: per the contract.
@@ -1733,15 +1724,9 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
             // `ntdll!TppWorkerThread` indexes `mini_packets[packets_returned - 1]`
             // unconditionally on `STATUS_SUCCESS` and treats `KeyContext == NULL`
             // as a worker-release wake to drain the user-mode pool queue.
-            let empty = FileIoCompletionInformation {
-                key_context: core::ptr::null_mut(),
-                apc_context: core::ptr::null_mut(),
-                io_status_block: nk_ntabi::io::IO_STATUS_BLOCK {
-                    Status: 0,
-                    Information: 0,
-                },
-            };
-            // SAFETY: `empty` is plain `#[repr(C)]` data; `count >= 1` verified above.
+            let empty = FileIoCompletionInformation::ZERO;
+            // SAFETY: `FileIoCompletionInformation` has explicit `_pad: 0` with no
+            // uninitialized padding bytes; `count >= 1` verified above.
             let src = unsafe {
                 core::slice::from_raw_parts(
                     (&raw const empty).cast::<u8>(),

@@ -1150,8 +1150,10 @@ extern "C" fn syscall_dispatch(tf: *mut KTRAP_FRAME, ef: *mut KEXCEPTION_FRAME) 
                     STATUS_ACCESS_VIOLATION
                 } else {
                     // SAFETY: `PreviousMode` is `UserMode` and all arguments are
-                    // captured/copied per the NT service contract.
-                    let st = unsafe { svc::dispatch(nr, &args) };
+                    // captured/copied per the NT service contract; `system_service`
+                    // installs the SEH boundary so unhandled kernel exceptions
+                    // stop with `SYSTEM_SERVICE_EXCEPTION`.
+                    let st = crate::ke::seh::system_service(|| unsafe { svc::dispatch(nr, &args) });
                     if crate::kd::trace_svc() {
                         kprintln!(
                             "svc: #{nr} {}({:#x}, {:#x}, {:#x}, {:#x}) -> {st:#010x}",

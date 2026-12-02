@@ -120,16 +120,16 @@ unsafe fn tell(telling: Telling, status: NTSTATUS) {
             if telling.process != 0 {
                 let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(telling.process);
                 if crate::ps::process::PsGetCurrentProcess().cast::<u8>() == proc_ptr {
-                    let _ = crate::svc::capture::write(ptr, iosb, nk_ntabi::io::USER_MODE);
+                    let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
                 } else {
                     let mut apc = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
                     crate::ps::process::KeStackAttachProcess(proc_ptr.cast(), apc.as_mut_ptr());
-                    let _ = crate::svc::capture::write(ptr, iosb, nk_ntabi::io::USER_MODE);
+                    let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
                     crate::ps::process::KeUnstackDetachProcess(apc.as_mut_ptr());
                 }
                 object::dereference(proc_ptr);
             } else {
-                let _ = crate::svc::capture::write(ptr, iosb, nk_ntabi::io::USER_MODE);
+                let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
             }
         } else if telling.process != 0 {
             let proc_ptr = core::ptr::with_exposed_provenance_mut::<u8>(telling.process);
@@ -330,7 +330,8 @@ pub unsafe extern "C" fn NtNotifyChangeKey(
                 Information: 0,
             };
             // SAFETY: per the contract; fault-protected for `UserMode`.
-            if let Err(fault) = unsafe { crate::svc::capture::write(status_block, iosb, mode) } {
+            if let Err(fault) = unsafe { crate::svc::capture::write_iosb(status_block, iosb, mode) }
+            {
                 return fault;
             }
         }

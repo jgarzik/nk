@@ -47,6 +47,8 @@ pub enum CompressError {
     BufferTooSmall,
     /// Compressed input is corrupt, truncated, or expands past the output buffer.
     BadBuffer,
+    /// Allocation failed or requested decompression buffer exceeds the safety cap.
+    InsufficientResources,
 }
 
 /// Successful compression outcome.
@@ -172,10 +174,17 @@ pub fn decompress_fragment(
                     _ => unreachable!(),
                 };
             }
+            const MAX_FRAGMENT_DECOMPRESS: usize = 64 * 1024 * 1024;
             let need = frag_off
                 .checked_add(dst.len())
                 .ok_or(CompressError::InvalidParameter)?;
-            let mut full = vec![0u8; need];
+            if need > MAX_FRAGMENT_DECOMPRESS {
+                return Err(CompressError::InsufficientResources);
+            }
+            let mut full = Vec::new();
+            full.try_reserve_exact(need)
+                .map_err(|_| CompressError::InsufficientResources)?;
+            full.resize(need, 0);
             let produced = match fmt {
                 COMPRESSION_FORMAT_XPRESS => xpress_lz_decompress_inner(src, &mut full, true)?,
                 COMPRESSION_FORMAT_XPRESS_HUFF => {
@@ -793,6 +802,10 @@ struct HuffBitReader<'a> {
     pos: usize,
     reg: u32,
     extra: i32,
+    /// Number of real unread input bits currently loaded in `reg` (never
+    /// incremented past the end of `src` so truncated streams fail instead of
+    /// fabricating infinite zero bits).
+    available_bits: i32,
 }
 
 impl<'a> HuffBitReader<'a> {
@@ -807,6 +820,7 @@ impl<'a> HuffBitReader<'a> {
             pos: start + 4,
             reg: (w0 << 16) | w1,
             extra: 16,
+            available_bits: 32,
         })
     }
 
@@ -824,8 +838,12 @@ impl<'a> HuffBitReader<'a> {
         if bits == 0 {
             return Ok(());
         }
+        if bits as i32 > self.available_bits {
+            return Err(CompressError::BadBuffer);
+        }
         self.reg <<= bits;
         self.extra -= bits as i32;
+        self.available_bits -= bits as i32;
         if self.extra < 0 {
             if self.pos + 2 <= self.src.len() {
                 let w = u32::from(u16::from_le_bytes([
@@ -834,10 +852,12 @@ impl<'a> HuffBitReader<'a> {
                 ]));
                 self.pos += 2;
                 self.reg |= w << (-self.extra);
+                self.available_bits += 16;
             } else if self.pos < self.src.len() {
                 let w = u32::from(self.src[self.pos]);
                 self.pos += 1;
                 self.reg |= w << (-self.extra);
+                self.available_bits += 8;
             }
             self.extra += 16;
         }
@@ -2083,5 +2103,53 @@ mod tests {
             Ok(10)
         );
         assert_eq!(&odd_out[..10], &[b'a'; 10]);
+    }
+
+    #[test]
+    fn fragment_huge_offset_fails_gracefully() {
+        let src = [0u8; 32];
+        let mut out = [0u8; 64];
+        assert_eq!(
+            decompress_fragment(
+                COMPRESSION_FORMAT_XPRESS,
+                &src,
+                &mut out,
+                u32::MAX - 16,
+                4096
+            ),
+            Err(CompressError::InsufficientResources)
+        );
+        assert_eq!(
+            decompress_fragment(
+                COMPRESSION_FORMAT_XPRESS_HUFF,
+                &src,
+                &mut out,
+                128 * 1024 * 1024,
+                4096
+            ),
+            Err(CompressError::InsufficientResources)
+        );
+    }
+
+    #[test]
+    fn xpress_huff_truncated_stream_does_not_fabricate_zeros() {
+        // Assign 1-bit code `0` to literal 'A' (0x41) and 1-bit code `1` to
+        // literal 'B' (0x42), with NO EOF symbol. A 4-byte all-zero bitstream
+        // provides only 32 real bits (= 32 'A's); attempting to fill a 64-byte
+        // output buffer MUST fail with `BadBuffer` rather than fabricating 32
+        // more zero bits past EOF.
+        let mut hdr = [0u8; 256];
+        // Symbol 0x41 (odd): high nibble of hdr[0x41 / 2]
+        hdr[0x41 / 2] |= 1 << 4;
+        // Symbol 0x42 (even): low nibble of hdr[0x42 / 2]
+        hdr[0x42 / 2] |= 1;
+        let mut src = Vec::with_capacity(260);
+        src.extend_from_slice(&hdr);
+        src.extend_from_slice(&[0u8; 4]);
+        let mut out = [0u8; 64];
+        assert_eq!(
+            decompress_buffer(COMPRESSION_FORMAT_XPRESS_HUFF, &src, &mut out, 4096),
+            Err(CompressError::BadBuffer)
+        );
     }
 }

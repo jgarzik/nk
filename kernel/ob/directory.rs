@@ -579,7 +579,7 @@ pub unsafe extern "C" fn NtQuerySymbolicLinkObject(
     }
     out_us.Length = bytes_len as u16;
     // SAFETY: per the contract.
-    match unsafe { crate::svc::capture::write(link_target, out_us, mode) } {
+    match unsafe { crate::svc::capture::write_unicode_string(link_target, out_us, mode) } {
         Ok(()) => STATUS_SUCCESS,
         Err(st) => st,
     }

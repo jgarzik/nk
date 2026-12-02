@@ -773,42 +773,30 @@ pub unsafe extern "C" fn PsChargeProcessPoolQuota(
 pub unsafe extern "C" fn PsReturnPoolQuota(_process: *mut c_void, _pool_type: u32, _amount: usize) {
 }
 
-/// Stop unless `process` is the System process: quota is asked about
-/// a process, and there is no other.
-fn only_the_system_process(routine: &str, process: *mut c_void) {
-    if process != system().cast() {
-        crate::kd::bugcheck(format_args!(
-            "{routine}: {process:p} is not the System process, and there is no other"
-        ));
-    }
-}
-
 /// `PsChargeProcessPagedPoolQuota` (`ntoskrnl.exe` exports it; the
 /// kit's headers do not declare it): charge `amount` bytes of paged
-/// pool to a process's quota. The System process is charged nothing,
-/// whatever the amount: Windows compares the process with
-/// `PsInitialSystemProcess` and answers success without looking at a
-/// quota block, and so does NK, which has no other process to charge.
+/// pool to `process`'s quota. NK currently enforces no per-process paged
+/// pool quota limit, so any live process succeeds (matching
+/// [`PsChargeProcessPoolQuota`]).
 ///
 /// # Safety
-/// `process` is a process object.
+/// `process` is null or a live `EPROCESS`.
 pub unsafe extern "C" fn PsChargeProcessPagedPoolQuota(
     process: *mut c_void,
     _amount: usize,
 ) -> NTSTATUS {
-    only_the_system_process("PsChargeProcessPagedPoolQuota", process);
+    if process.is_null() {
+        return nk_ntabi::status::STATUS_INVALID_PARAMETER;
+    }
     STATUS_SUCCESS
 }
 
 /// `PsReturnProcessPagedPoolQuota` (exported, not in the kit's
 /// headers): give back quota [`PsChargeProcessPagedPoolQuota`] charged.
-/// Nothing was charged to the System process, and nothing is returned.
 ///
 /// # Safety
-/// `process` is a process object.
-pub unsafe extern "C" fn PsReturnProcessPagedPoolQuota(process: *mut c_void, _amount: usize) {
-    only_the_system_process("PsReturnProcessPagedPoolQuota", process);
-}
+/// `process` is null or a live `EPROCESS`.
+pub unsafe extern "C" fn PsReturnProcessPagedPoolQuota(_process: *mut c_void, _amount: usize) {}
 
 /// The running thread's client id: its process's id, then its own.
 fn current_client_id() -> [*mut c_void; 2] {

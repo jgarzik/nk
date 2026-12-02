@@ -145,7 +145,7 @@ unsafe fn create_file_inner(
             // SAFETY: per the contract; written fault-safely when `UserMode`.
             let write = unsafe {
                 crate::svc::capture::write(file_handle, handle as *mut c_void, mode)
-                    .and_then(|()| crate::svc::capture::write(io_status_block, iosb, mode))
+                    .and_then(|()| crate::svc::capture::write_iosb(io_status_block, iosb, mode))
             };
             if let Err(status) = write {
                 let _ = crate::ob::handle::close(handle);
@@ -411,7 +411,8 @@ unsafe fn nt_transfer_file(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -590,7 +591,8 @@ pub unsafe extern "C" fn NtQueryVolumeInformationFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -631,7 +633,8 @@ pub unsafe extern "C" fn NtSetVolumeInformationFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -989,8 +992,8 @@ unsafe fn nt_control_file(
                     Information: r.information,
                 };
                 // SAFETY: per the contract.
-                if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) }
-                {
+                let wr = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) };
+                if let Err(st) = wr {
                     return st;
                 }
                 if crate::kd::trace_miss()
@@ -1098,7 +1101,8 @@ unsafe fn nt_control_file(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -1287,7 +1291,7 @@ pub unsafe extern "C" fn NtQueryInformationFile(
             Information: needed,
         };
         // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+        if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
             return st;
         }
         return STATUS_SUCCESS;
@@ -1316,7 +1320,8 @@ pub unsafe extern "C" fn NtQueryInformationFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -1496,7 +1501,7 @@ pub unsafe extern "C" fn NtSetInformationFile(
             Information: 0,
         };
         // SAFETY: per the contract.
-        if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+        if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
             return st;
         }
         return STATUS_SUCCESS;
@@ -1516,7 +1521,8 @@ pub unsafe extern "C" fn NtSetInformationFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -1670,7 +1676,8 @@ unsafe fn nt_query_directory_common(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -1822,7 +1829,8 @@ unsafe fn nt_notify_directory_common(
                 Information: r.information,
             };
             // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -1859,7 +1867,8 @@ pub unsafe extern "C" fn NtFlushBuffersFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -2035,7 +2044,7 @@ pub unsafe extern "C" fn NtCancelIoFile(
         Information: 0,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+    if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
         return st;
     }
     STATUS_SUCCESS
@@ -2075,7 +2084,7 @@ pub unsafe extern "C" fn NtCancelIoFileEx(
         Information: 0,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+    if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
         return st;
     }
     status
@@ -2121,7 +2130,7 @@ pub unsafe extern "C" fn NtCancelSynchronousIoFile(
         Information: 0,
     };
     // SAFETY: per the contract.
-    if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+    if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) } {
         return st;
     }
     status
@@ -2217,7 +2226,7 @@ pub unsafe extern "C" fn NtCreateNamedPipeFile(
             // SAFETY: per the contract.
             let write = unsafe {
                 crate::svc::capture::write(file_handle, handle as *mut c_void, mode)
-                    .and_then(|()| crate::svc::capture::write(io_status_block, iosb, mode))
+                    .and_then(|()| crate::svc::capture::write_iosb(io_status_block, iosb, mode))
             };
             if let Err(st) = write {
                 let _ = crate::ob::handle::close(handle);
@@ -2284,7 +2293,8 @@ pub unsafe extern "C" fn NtLockFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             if let Some(ev) = ev_ref {
@@ -2343,7 +2353,8 @@ pub unsafe extern "C" fn NtUnlockFile(
                 Information: r.information,
             };
             // SAFETY: per the contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -2419,7 +2430,8 @@ pub unsafe extern "C" fn NtQueryEaFile(
                 Information: r.information,
             };
             // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -2466,7 +2478,7 @@ pub unsafe extern "C" fn NtSetEaFile(
             Information: err_off,
         };
         // SAFETY: per caller contract.
-        let _ = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) };
+        let _ = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) };
         return status;
     }
     match file::set_ea_captured(file_handle as u64, &captured, mode) {
@@ -2476,7 +2488,8 @@ pub unsafe extern "C" fn NtSetEaFile(
                 Information: r.information,
             };
             // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -2553,7 +2566,8 @@ pub unsafe extern "C" fn NtQueryQuotaInformationFile(
                 Information: r.information,
             };
             // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status
@@ -2600,7 +2614,7 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
             Information: off,
         };
         // SAFETY: per caller contract.
-        let _ = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) };
+        let _ = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) };
         return status;
     }
     match file::set_quota_captured(file_handle as u64, &captured, mode) {
@@ -2610,7 +2624,8 @@ pub unsafe extern "C" fn NtSetQuotaInformationFile(
                 Information: r.information,
             };
             // SAFETY: per caller contract.
-            if let Err(st) = unsafe { crate::svc::capture::write(io_status_block, iosb, mode) } {
+            if let Err(st) = unsafe { crate::svc::capture::write_iosb(io_status_block, iosb, mode) }
+            {
                 return st;
             }
             r.status

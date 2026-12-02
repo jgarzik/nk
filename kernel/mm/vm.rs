@@ -1716,9 +1716,10 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
                 MaximumLength: (byte_len + 2) as u16,
                 Buffer: core::ptr::with_exposed_provenance_mut(buf_va),
             };
-            // SAFETY: per the contract; `capture::write` probes user pointers.
+            // SAFETY: per the contract; `capture::write_unicode_string` probes user pointers
+            // and zeroes the 4-byte inter-field padding.
             if let Err(st) = unsafe {
-                capture::write(
+                capture::write_unicode_string(
                     memory_information.cast::<nk_ntabi::io::UNICODE_STRING>(),
                     hdr,
                     mode,

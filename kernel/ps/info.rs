@@ -2081,7 +2081,7 @@ pub unsafe extern "C" fn NtDrawText(text: *const UNICODE_STRING) -> NTSTATUS {
     unsafe { NtDisplayString(text) }
 }
 
-/// `NtSetThreadExecutionState`: record display/system stay-awake state.
+/// `NtSetThreadExecutionState`: record per-thread display/system stay-awake state.
 ///
 /// # Safety
 /// `previous_flags` must satisfy `PreviousMode`.
@@ -2089,10 +2089,8 @@ pub unsafe extern "C" fn NtSetThreadExecutionState(
     new_flags: u32,
     previous_flags: *mut u32,
 ) -> NTSTATUS {
-    static EXEC_STATE: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(0x8000_0000);
     let mode = capture::mode();
-    let prev = EXEC_STATE.swap(new_flags, core::sync::atomic::Ordering::AcqRel);
+    let prev = crate::ke::thread::swap_execution_state(new_flags);
     if !previous_flags.is_null() {
         // SAFETY: per the contract.
         if let Err(st) = unsafe { capture::write(previous_flags, prev, mode) } {

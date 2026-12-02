@@ -194,7 +194,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, io::irpext::IoSetActivityIdThread),
     export!(Implemented, io::irpext::IoSetFsZeroingOffsetRequired),
     export!(Implemented, io::irpinfo::IoSetIoPriorityHint),
-    export!(Implemented, io::irpinfo::IoSetIoPriorityHintIntoFileObject),
+    export!(Partial, io::irpinfo::IoSetIoPriorityHintIntoFileObject),
     export!(Implemented, io::irpinfo::IoSetIoPriorityHintIntoThread),
     export!(Implemented, io::irpinfo::IoWithinStackLimits),
     export!(Implemented, crate::svc::zw::ZwQueryVolumeInformationFile),
