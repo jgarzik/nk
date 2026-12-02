@@ -2101,14 +2101,22 @@ pub unsafe extern "C" fn ObCreateObject(
             let sd = if oa.security_descriptor.is_null() {
                 None
             } else {
-                // SAFETY: caller's security descriptor in `OBJECT_ATTRIBUTES`.
-                let copies = unsafe { crate::se::Copies::of(oa.security_descriptor.cast()) };
-                let Some(copies) = copies else {
+                // SAFETY: `capture_sd` probes and copies user-mode SDs safely
+                // before validation (SEC-3).
+                let copies =
+                    match unsafe { crate::se::capture_sd(oa.security_descriptor, probe_mode) } {
+                        Ok(c) => c,
+                        Err(st) => return st,
+                    };
+                let parts = copies.parts();
+                let len = parts.relative_length();
+                let Ok(mut rel) = crate::rt::try_vec_with_capacity::<u8>(len) else {
                     return STATUS_INSUFFICIENT_RESOURCES;
                 };
-                let parts = copies.parts();
-                let mut rel = alloc::vec![0u8; parts.relative_length()];
-                let _ = parts.write_relative(&mut rel);
+                rel.resize(len, 0);
+                if parts.write_relative(&mut rel).is_err() {
+                    return STATUS_INVALID_SECURITY_DESCR;
+                }
                 Some(rel)
             };
             (oa.root, oa.name.unwrap_or_default(), oa.attributes, sd)
@@ -2155,7 +2163,7 @@ pub unsafe extern "C" fn ObInsertObject(
     new_object: *mut *mut c_void,
     handle: *mut *mut c_void,
 ) -> NTSTATUS {
-    use nk_ntabi::ob::{OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
+    use nk_ntabi::ob::{OBJ_EXCLUSIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT};
     if object.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -2175,28 +2183,10 @@ pub unsafe extern "C" fn ObInsertObject(
             nk_ntabi::io::KERNEL_MODE,
         ),
     };
-    if let Some(ref sd_bytes) = sd {
-        // SAFETY: `body` is live.
-        if !unsafe { super::security::set(body, sd_bytes) } {
-            // SAFETY: consume creator's reference on failure.
-            unsafe { dereference(body) };
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    let start = if path.is_empty() {
+        None
     } else {
-        // SAFETY: `body` is live.
-        let is_dir = core::ptr::eq(unsafe { type_of(body) }, &raw const DIRECTORY_TYPE);
-        // SAFETY: `body` is live; assign default SD from creator token (`ARCH-4`).
-        if !unsafe { crate::se::assign_default_sd(body, is_dir) } {
-            // SAFETY: consume creator's reference on failure.
-            unsafe { dereference(body) };
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
-
-    let (target, existed) = if path.is_empty() {
-        (body, false)
-    } else {
-        let start = match super::resolve_namespace_root(root, false, probe_mode) {
+        match super::resolve_namespace_root(root, false, probe_mode) {
             Ok(s) => s,
             Err(st) => {
                 if crate::kd::trace_miss() {
@@ -2209,9 +2199,71 @@ pub unsafe extern "C" fn ObInsertObject(
                 unsafe { dereference(body) };
                 return st;
             }
-        };
+        }
+    };
+    if attributes & OBJ_EXCLUSIVE != 0 {
+        // SAFETY: `body` is a fresh object not yet visible in the namespace.
+        unsafe { set_exclusive(body, crate::ps::process::current_process_seq()) };
+    }
+    // SAFETY: `body` is live.
+    let ty = unsafe { type_of(body) };
+    if let Some(ref sd_bytes) = sd {
         // SAFETY: `body` is live.
-        let ty = unsafe { type_of(body) };
+        if !unsafe { super::security::set(body, sd_bytes) } {
+            drop(start);
+            // SAFETY: consume creator's reference on failure.
+            unsafe { dereference(body) };
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    } else {
+        let is_dir = core::ptr::eq(ty, &raw const DIRECTORY_TYPE);
+        let parent = if path.is_empty() {
+            None
+        } else {
+            // SAFETY: `start` (if `Some`) is a live referenced directory object.
+            unsafe { super::resolve_parent_dir(start.as_ref().map(ObRef::body), &path) }
+        };
+        let assigned = if parent.is_some() {
+            // SAFETY: `parent` is a live referenced directory; `explicit` is null.
+            match unsafe {
+                crate::se::assign_created_sd_with_parent(
+                    parent.as_ref().map(ObRef::body),
+                    core::ptr::null(),
+                    is_dir,
+                    ty.generic_mapping(),
+                    probe_mode,
+                )
+            } {
+                Ok(Some(bytes)) => {
+                    // SAFETY: `body` is live.
+                    unsafe { super::security::set(body, &bytes) }
+                }
+                Ok(None) => true,
+                Err(st) => {
+                    drop(parent);
+                    drop(start);
+                    // SAFETY: consume creator's reference on failure.
+                    unsafe { dereference(body) };
+                    return st;
+                }
+            }
+        } else {
+            // SAFETY: `body` is live; assign default SD from creator token (`ARCH-4`).
+            unsafe { crate::se::assign_default_sd(body, is_dir) }
+        };
+        drop(parent);
+        if !assigned {
+            drop(start);
+            // SAFETY: consume creator's reference on failure.
+            unsafe { dereference(body) };
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+
+    let (target, existed) = if path.is_empty() {
+        drop(start);
+        (body, false)
+    } else {
         // SAFETY: `body` is a live object of type `ty` created via `create_named`.
         let inserted = unsafe {
             super::insert_named(

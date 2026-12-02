@@ -36,6 +36,11 @@ pub fn mount_count() -> u64 {
 /// block's `Flags`, `DeviceObject` and `ReferenceCount` change under it.
 static VPB_LOCK: SpinLock<()> = SpinLock::new(Rank::Vpb, ());
 
+/// Acquire `VPB_LOCK` (`IopVpbSpinLock`) for synchronized `VPB` inspection.
+pub(super) fn lock_vpb() -> crate::ke::spinlock::Guard<'static, ()> {
+    VPB_LOCK.lock()
+}
+
 /// The access that needs no file system: `SYNCHRONIZE`,
 /// `FILE_READ_ATTRIBUTES`, `READ_CONTROL`, `ACCESS_SYSTEM_SECURITY`,
 /// `WRITE_OWNER` and `WRITE_DAC`.
@@ -336,13 +341,19 @@ pub unsafe extern "C" fn IoVerifyVolume(
                 if ((*vpb).Flags & VPB_MOUNTED) == 0 || (*vpb).DeviceObject.is_null() {
                     core::ptr::null_mut()
                 } else {
-                    (*vpb).DeviceObject
+                    let dev = (*vpb).DeviceObject;
+                    // Hold an OB reference across `VPB_LOCK` release so a
+                    // concurrent dismount/delete cannot free `fs_dev` before
+                    // `IoGetAttachedDeviceReference` touches it (IO-3).
+                    object::reference(dev.cast());
+                    dev
                 }
             };
             if fs_dev.is_null() {
                 return (STATUS_SUCCESS, true);
             }
             let target = iodev::IoGetAttachedDeviceReference(fs_dev);
+            object::dereference(fs_dev.cast());
             if target.is_null() {
                 return (STATUS_SUCCESS, true);
             }

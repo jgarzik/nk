@@ -934,6 +934,12 @@ pub unsafe fn open_by_name_with_state(
             // SAFETY: initialized by `SeCreateAccessState` above.
             unsafe { crate::se::token::SeDeleteAccessState(&raw mut local_state) };
         }
+        // `STATUS_REPARSE` (`0x104`) is numerically non-negative (`nt_success`),
+        // so check it before `nt_success(st)` and propagate it to the caller's
+        // reparse loop (IO-1).
+        if st == STATUS_REPARSE {
+            return Err(STATUS_REPARSE);
+        }
         if !nt_success(st) {
             return Err(st);
         }

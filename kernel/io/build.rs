@@ -69,13 +69,16 @@ unsafe fn discard(request: *mut IRP) -> *mut IRP {
 /// `request` is a fresh IRP; `from` is readable for `copy` bytes, which
 /// are no more than `len`.
 unsafe fn buffered(request: *mut IRP, len: usize, from: *const u8, copy: usize) -> bool {
-    let system = pool::alloc(len, TAG_IO_BUFFER);
+    let system = pool::alloc_zeroed(len, TAG_IO_BUFFER);
     if system.is_null() {
         return false;
     }
-    // SAFETY: per the contract; the block has room.
+    // SAFETY: per the contract; guard `copy > 0` so a null `from` with
+    // `copy == 0` never invokes `copy_nonoverlapping` UB (IO-3).
     unsafe {
-        core::ptr::copy_nonoverlapping(from, system, copy);
+        if copy > 0 && !from.is_null() {
+            core::ptr::copy_nonoverlapping(from, system, copy);
+        }
         (*request).SystemBuffer = system.cast();
     }
     true

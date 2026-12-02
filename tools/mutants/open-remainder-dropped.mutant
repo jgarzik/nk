@@ -4,5 +4,5 @@
 scenario: x86_64
 fails: io.open.remainder
 file: kernel/io/file.rs
-replace:         let named = set_name(file, &target.remainder);
+replace:         let named = set_name(file, remainder);
 with:         let named = set_name(file, &[]);

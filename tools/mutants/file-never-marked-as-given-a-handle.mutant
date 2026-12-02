@@ -4,4 +4,4 @@
 scenario: x86_64
 fails: io.open.closed-at-once
 file: kernel/io/file.rs
-remove:         (*file).Flags |= FO_HANDLE_CREATED;
+remove:         set_file_flags(file, FO_HANDLE_CREATED);

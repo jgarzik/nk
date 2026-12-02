@@ -832,6 +832,241 @@ mod x64 {
                 return Err("NtWriteFile append (-1) did not preserve FILE_WRITE_TO_END_OF_FILE");
             }
 
+            // Commit 6 regressions (ARCH-4, IO-1, IO-3, SEC-3):
+            // (a) `ObReferenceObjectByName` with `IoDeviceObjectType` returns `DEVICE_OBJECT`.
+            {
+                let mut dev_name_w: Vec<u16> = "\\Device\\Null".encode_utf16().collect();
+                let dev_us = UNICODE_STRING {
+                    Length: (dev_name_w.len() * 2) as u16,
+                    MaximumLength: (dev_name_w.len() * 2) as u16,
+                    Buffer: dev_name_w.as_mut_ptr(),
+                };
+                let mut obj_out = core::ptr::null_mut();
+                // SAFETY: valid kernel pointers.
+                let st = unsafe {
+                    crate::ob::ObReferenceObjectByName(
+                        &raw const dev_us,
+                        0x40,
+                        core::ptr::null_mut(),
+                        0,
+                        &raw const crate::ob::object::DEVICE_TYPE,
+                        KERNEL_MODE,
+                        core::ptr::null_mut(),
+                        &raw mut obj_out,
+                    )
+                };
+                if st != STATUS_SUCCESS || obj_out.is_null() {
+                    return Err("ObReferenceObjectByName(IoDeviceObjectType) failed");
+                }
+                // SAFETY: release reference returned above.
+                unsafe { crate::ob::object::dereference(obj_out.cast()) };
+            }
+            // (b) `ObOpenObjectByName` with `IoFileObjectType` and null `ParseContext`
+            // opens a real `FILE_OBJECT` handle through `parse_device`.
+            {
+                let mut dev_name_w: Vec<u16> = "\\Device\\Null".encode_utf16().collect();
+                let mut dev_us = UNICODE_STRING {
+                    Length: (dev_name_w.len() * 2) as u16,
+                    MaximumLength: (dev_name_w.len() * 2) as u16,
+                    Buffer: dev_name_w.as_mut_ptr(),
+                };
+                let oa_k = OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: core::ptr::null_mut(),
+                    ObjectName: &raw mut dev_us,
+                    Attributes: 0x240, // OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE
+                    SecurityDescriptor: core::ptr::null_mut(),
+                    SecurityQualityOfService: core::ptr::null_mut(),
+                };
+                let mut h_out = core::ptr::null_mut();
+                // SAFETY: valid kernel pointers.
+                let st = unsafe {
+                    crate::ob::ObOpenObjectByName(
+                        &raw const oa_k,
+                        &raw const crate::ob::object::FILE_TYPE,
+                        KERNEL_MODE,
+                        core::ptr::null_mut(),
+                        0x0010_0000,
+                        core::ptr::null_mut(),
+                        &raw mut h_out,
+                    )
+                };
+                if st != STATUS_SUCCESS || h_out.is_null() {
+                    return Err("ObOpenObjectByName(IoFileObjectType, null ctx) failed");
+                }
+                crate::io::file::close(h_out as u64);
+            }
+            // (c) `ObCreateObject` rejects kernel-address `SecurityDescriptor` in `UserMode`.
+            {
+                let bad_sd_oa = user_page.wrapping_add(0x240).cast::<OBJECT_ATTRIBUTES>();
+                // SAFETY: valid user slot; `SecurityDescriptor` deliberately points at kernel memory.
+                unsafe {
+                    bad_sd_oa.write(OBJECT_ATTRIBUTES {
+                        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                        RootDirectory: core::ptr::null_mut(),
+                        ObjectName: core::ptr::null_mut(),
+                        Attributes: 0,
+                        SecurityDescriptor: (&raw const oa_ptr).cast_mut().cast(),
+                        SecurityQualityOfService: core::ptr::null_mut(),
+                    });
+                }
+                let mut created = core::ptr::null_mut();
+                // SAFETY: testing UserMode probe on `SecurityDescriptor`.
+                let st_sd = unsafe {
+                    crate::ob::object::ObCreateObject(
+                        USER_MODE,
+                        &raw const crate::ob::object::EVENT_TYPE,
+                        bad_sd_oa,
+                        USER_MODE,
+                        core::ptr::null_mut(),
+                        size_of::<nk_ntabi::ke::KEVENT>() as u32,
+                        0,
+                        0,
+                        &raw mut created,
+                    )
+                };
+                if st_sd != STATUS_ACCESS_VIOLATION || !created.is_null() {
+                    return Err("ObCreateObject did not reject kernel-address SD in UserMode");
+                }
+            }
+            // (d) `IoBuildDeviceIoControlRequest` with `input == null, input_len == 0, output_len == 16`
+            // (METHOD_BUFFERED) builds a zeroed system buffer without null copy UB.
+            {
+                let mut out_b = [0xFFu8; 16];
+                let mut ev_k = MaybeUninit::<nk_ntabi::ke::KEVENT>::zeroed();
+                let mut iosb_k = IO_STATUS_BLOCK {
+                    Status: 0,
+                    Information: 0,
+                };
+                // SAFETY: `dev` is live; local event/iosb/buffer.
+                let built = unsafe {
+                    crate::ke::wait::KeInitializeEvent(ev_k.as_mut_ptr(), 0, 0);
+                    crate::io::build::IoBuildDeviceIoControlRequest(
+                        0x0022_2000, // METHOD_BUFFERED
+                        dev,
+                        core::ptr::null_mut(),
+                        0,
+                        out_b.as_mut_ptr().cast(),
+                        out_b.len() as u32,
+                        0,
+                        ev_k.as_mut_ptr(),
+                        &raw mut iosb_k,
+                    )
+                };
+                if built.is_null() {
+                    return Err("IoBuildDeviceIoControlRequest(null input, out=16) returned null");
+                }
+                // SAFETY: `built` is an unsent IRP with a 16-byte system buffer.
+                let sys_zero = unsafe {
+                    let sb = (*built).SystemBuffer.cast::<u8>();
+                    let ok = !sb.is_null()
+                        && core::slice::from_raw_parts(sb, 16).iter().all(|&b| b == 0);
+                    if !sb.is_null() {
+                        let _ = mm::pool::free(sb);
+                    }
+                    irp::free(built);
+                    ok
+                };
+                if !sys_zero {
+                    return Err(
+                        "IoBuildDeviceIoControlRequest did not allocate zeroed system buffer",
+                    );
+                }
+            }
+            // (e) `STATUS_REPARSE` redirection in `parse_device` / `open_object_as` without
+            // sending `IRP_MJ_CLEANUP` / `IRP_MJ_CLOSE` to the reparsing device (IO-1).
+            {
+                static REPARSE_CLEANUP_OR_CLOSE: AtomicUsize = AtomicUsize::new(0);
+                /// # Safety
+                /// Called by the I/O manager with a live device and IRP.
+                unsafe extern "C" fn reparse_dispatch(
+                    _dev: *mut DEVICE_OBJECT,
+                    req: *mut IRP,
+                ) -> NTSTATUS {
+                    // SAFETY: live IRP passed by I/O manager.
+                    unsafe {
+                        let loc = (*req).CurrentStackLocation;
+                        if (*loc).MajorFunction == IRP_MJ_CREATE {
+                            let target: [u16; 12] = [
+                                u16::from(b'\\'),
+                                u16::from(b'D'),
+                                u16::from(b'e'),
+                                u16::from(b'v'),
+                                u16::from(b'i'),
+                                u16::from(b'c'),
+                                u16::from(b'e'),
+                                u16::from(b'\\'),
+                                u16::from(b'N'),
+                                u16::from(b'u'),
+                                u16::from(b'l'),
+                                u16::from(b'l'),
+                            ];
+                            let _ = crate::io::file::IoReplaceFileObjectName(
+                                (*loc).FileObject,
+                                target.as_ptr(),
+                                (target.len() * 2) as u16,
+                            );
+                            (*req).IoStatus.Status = STATUS_REPARSE;
+                            (*req).IoStatus.Information = 0;
+                            irp::IofCompleteRequest(req, 0);
+                            return STATUS_REPARSE;
+                        }
+                        REPARSE_CLEANUP_OR_CLOSE.fetch_add(1, Ordering::AcqRel);
+                        (*req).IoStatus.Status = STATUS_SUCCESS;
+                        (*req).IoStatus.Information = 0;
+                        irp::IofCompleteRequest(req, 0);
+                        STATUS_SUCCESS
+                    }
+                }
+                REPARSE_CLEANUP_OR_CLOSE.store(0, Ordering::Release);
+                let rdrv = mm::pool::alloc_zeroed(size_of::<DRIVER_OBJECT>(), 0x7052_6B4E)
+                    .cast::<DRIVER_OBJECT>();
+                if rdrv.is_null() {
+                    return Err("no pool for reparse test driver");
+                }
+                // SAFETY: freshly allocated driver object.
+                unsafe {
+                    (*rdrv).MajorFunction[usize::from(IRP_MJ_CREATE)] = Some(reparse_dispatch);
+                    (*rdrv).MajorFunction[usize::from(IRP_MJ_CLEANUP)] = Some(reparse_dispatch);
+                    (*rdrv).MajorFunction[usize::from(IRP_MJ_CLOSE)] = Some(reparse_dispatch);
+                }
+                let mut rname: Vec<u16> = "\\Device\\NkReparseSrc".encode_utf16().collect();
+                let rus = UNICODE_STRING {
+                    Length: (rname.len() * 2) as u16,
+                    MaximumLength: (rname.len() * 2) as u16,
+                    Buffer: rname.as_mut_ptr(),
+                };
+                let mut rdev = core::ptr::null_mut();
+                // SAFETY: live driver object and name.
+                let st_rdev = unsafe {
+                    device::IoCreateDevice(rdrv, 0, &raw const rus, 0x22, 0, 0, &raw mut rdev)
+                };
+                if st_rdev != STATUS_SUCCESS || rdev.is_null() {
+                    let _ = mm::pool::free(rdrv.cast());
+                    return Err("IoCreateDevice(\\Device\\NkReparseSrc) failed");
+                }
+                // SAFETY: clear initializing flag on freshly created device.
+                unsafe { (*rdev).Flags &= !DO_DEVICE_INITIALIZING };
+                let opened = crate::io::file::open(&crate::io::file::OpenRequest::new(
+                    "\\Device\\NkReparseSrc",
+                ));
+                let reparse_ok = match opened {
+                    Ok((rh, _)) => {
+                        crate::io::file::close(rh);
+                        REPARSE_CLEANUP_OR_CLOSE.load(Ordering::Acquire) == 0
+                    }
+                    Err(_) => false,
+                };
+                // SAFETY: no handles remain on `rdev`.
+                unsafe { device::IoDeleteDevice(rdev) };
+                let _ = mm::pool::free(rdrv.cast());
+                if !reparse_ok {
+                    return Err(
+                        "STATUS_REPARSE redirection failed or sent cleanup/close to reparsing device",
+                    );
+                }
+            }
+
             if irp::system_buffer_bytes_in_flight() != 0 {
                 return Err("system_buffer_bytes_in_flight leaked after file I/O tests");
             }

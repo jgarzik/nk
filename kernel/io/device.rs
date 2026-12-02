@@ -555,6 +555,10 @@ unsafe fn complete_delete(
             return;
         };
         (*device).ReferenceCount += 1;
+        // Pin `attached` with an OB reference across the `DATABASE` unlock so
+        // a concurrent deletion of `attached` cannot free it before `routine`
+        // runs (IO-3).
+        ob::object::reference(attached.cast());
         drop(database);
         // Nothing is held across the routine but that count, which an
         // unwind leaves: the device then stays.
@@ -563,6 +567,7 @@ unsafe fn complete_delete(
             [attached.addr(), device.addr(), 0, 0],
             &Guard::Nothing,
         );
+        ob::object::dereference(attached.cast());
         let unused = {
             let _database = DATABASE.lock();
             (*device).ReferenceCount -= 1;
@@ -843,15 +848,35 @@ pub unsafe extern "C" fn IoGetDiskDeviceObject(
     if file_system_device.is_null() || disk_device.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
+    // SAFETY: per the contract; synchronize `VPB` lookup under `VPB_LOCK`
+    // and check `DeviceObjectExtension->Vpb` (mounted FS volume device) before
+    // falling back to `DeviceObject->Vpb` (IO-3).
     unsafe {
-        let vpb = (*file_system_device).Vpb.cast::<VPB>();
-        if vpb.is_null() || (*vpb).RealDevice.is_null() {
+        let real = {
+            let _lock = super::mount::lock_vpb();
+            let ext = (*file_system_device).DeviceObjectExtension;
+            let ext_vpb = if !ext.is_null() {
+                (*ext).Vpb.cast::<VPB>()
+            } else {
+                core::ptr::null_mut()
+            };
+            let vpb = if !ext_vpb.is_null() {
+                ext_vpb
+            } else {
+                (*file_system_device).Vpb.cast::<VPB>()
+            };
+            if vpb.is_null() || (*vpb).RealDevice.is_null() {
+                core::ptr::null_mut()
+            } else {
+                let real = (*vpb).RealDevice;
+                ob::object::reference(real.cast());
+                real
+            }
+        };
+        if real.is_null() {
             disk_device.write_unaligned(core::ptr::null_mut());
             return STATUS_INVALID_PARAMETER;
         }
-        let real = (*vpb).RealDevice;
-        ob::object::reference(real.cast());
         disk_device.write_unaligned(real);
     }
     STATUS_SUCCESS

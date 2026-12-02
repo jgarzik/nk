@@ -249,8 +249,9 @@ fn prepare_io_event(
     if event.is_null() {
         return Ok(None);
     }
+    // Strip bit 0 (suppress-IOCP flag) when resolving the event handle (IO-2).
     let (ev, _) = crate::ob::handle::reference_for(
-        event as u64,
+        (event as u64) & !1,
         Some(&raw const crate::ob::object::EVENT_TYPE),
         EVENT_MODIFY_STATE,
         crate::svc::capture::handle_mode(mode),
@@ -501,13 +502,16 @@ pub unsafe extern "C" fn NtQueryAttributesFile(
         process_handle: false,
         ..Extra::default()
     };
-    let (h, _) = match file::open_as(&req, &name, &extra) {
+    // Open directly as an `ObRef` without inserting a transient handle into the
+    // caller's user handle table (IO-2).
+    let (ob, _, _) = match file::open_object_as(&req, &name, &extra) {
         Ok(res) => res,
         Err(st) => return st,
     };
     let mut basic = [0u8; 40];
-    let q = file::query_information(h, 4, &mut basic);
-    file::close(h);
+    // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
+    let q = unsafe { file::query_information_object(ob.cast(), 4, &mut basic) };
+    drop(ob);
     match q {
         Ok(r) if nt_success(r.status) => {
             // SAFETY: per the contract.
@@ -956,12 +960,19 @@ unsafe fn nt_control_file(
     } else {
         IRP_MJ_DEVICE_CONTROL
     };
+    // Resolve `file_handle` ONCE before trying Fast I/O or the IRP path to
+    // eliminate double-lookup TOCTOU (IO-2).
+    let (file_ref, granted) =
+        match file::reference_file_for_io(h, mode, file::control_needs(control_code)) {
+            Ok(found) => found,
+            Err(st) => return st,
+        };
     if !is_fsctl {
         let ev_opt = (!event.is_null()).then_some(event as u64);
-        // SAFETY: per the contract.
+        // SAFETY: per the contract; `file_ref` holds a live `FILE_OBJECT`.
         match unsafe {
             file::try_fast_device_control(
-                h,
+                &file_ref,
                 control_code,
                 input,
                 output,
@@ -998,11 +1009,6 @@ unsafe fn nt_control_file(
             Err(st) => return st,
         }
     }
-    let (file_ref, granted) =
-        match file::reference_file_for_io(h, mode, file::control_needs(control_code)) {
-            Ok(found) => found,
-            Err(st) => return st,
-        };
     let fo = file_ref.body().cast::<nk_ntabi::io::FILE_OBJECT>();
     // SAFETY: `file_ref` keeps `fo` and its `DeviceObject` alive.
     let (is_sync, dev_ptr) = unsafe { ((*fo).Flags & FO_SYNCHRONOUS_IO != 0, (*fo).DeviceObject) };
@@ -1064,6 +1070,12 @@ unsafe fn nt_control_file(
     }
     let ev_ref = match prepare_io_event(event, mode) {
         Ok(e) => e,
+        Err(st) => return st,
+    };
+    // Serialize synchronous control I/O on `FileObject->Lock` (IO-2).
+    // SAFETY: `file_ref` keeps `fo` alive while acquiring the lock.
+    let _sync_lock = match unsafe { SyncFileLock::acquire_for(fo, mode) } {
+        Ok(lock) => lock,
         Err(st) => return st,
     };
     // SAFETY: per the contract; consumes `file_ref`.
@@ -1473,9 +1485,10 @@ pub unsafe extern "C" fn NtSetInformationFile(
             } else if (fmode & 0x20) != 0 {
                 new_bits |= nk_ntabi::io::FO_SYNCHRONOUS_IO;
             }
-            // SAFETY: `held` keeps `FILE_OBJECT` alive.
+            // SAFETY: `held` keeps `FILE_OBJECT` alive; atomic update avoids
+            // racing concurrent flag writers (IO-2).
             unsafe {
-                (*fo).Flags = ((*fo).Flags & !mode_mask) | new_bits;
+                file::update_file_flags(fo, mode_mask, new_bits);
             }
         }
         let iosb = IO_STATUS_BLOCK {
@@ -1915,13 +1928,18 @@ pub unsafe extern "C" fn NtQueryFullAttributesFile(
         process_handle: false,
         ..Extra::default()
     };
-    let (h, _) = match file::open_as(&req, &name, &extra) {
+    // Open directly as an `ObRef` without inserting a transient handle into the
+    // caller's user handle table (IO-2).
+    let (ob, _, _) = match file::open_object_as(&req, &name, &extra) {
         Ok(res) => res,
         Err(st) => return st,
     };
     let mut net_info = [0u8; 56];
-    let q = file::query_information(h, FILE_NETWORK_OPEN_INFORMATION, &mut net_info);
-    file::close(h);
+    // SAFETY: `ob` holds a live reference to the opened `FILE_OBJECT`.
+    let q = unsafe {
+        file::query_information_object(ob.cast(), FILE_NETWORK_OPEN_INFORMATION, &mut net_info)
+    };
+    drop(ob);
     match q {
         Ok(r) if nt_success(r.status) => {
             // SAFETY: per the contract.
@@ -1978,11 +1996,14 @@ pub unsafe extern "C" fn NtDeleteFile(object_attributes: *const OBJECT_ATTRIBUTE
         process_handle: false,
         ..Extra::default()
     };
-    let (h, _) = match file::open_as(&req, &name, &extra) {
+    // Open directly as an `ObRef` with `FILE_DELETE_ON_CLOSE` and drop it:
+    // because `FO_HANDLE_CREATED` is never set, `file::deleted` sends
+    // `IRP_MJ_CLEANUP` + `IRP_MJ_CLOSE` without exposing a user handle (IO-2).
+    let (ob, _, _) = match file::open_object_as(&req, &name, &extra) {
         Ok(res) => res,
         Err(st) => return st,
     };
-    file::close(h);
+    drop(ob);
     STATUS_SUCCESS
 }
 
