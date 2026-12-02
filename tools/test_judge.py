@@ -310,9 +310,33 @@ class WinpeFlat(unittest.TestCase):
             "Packets: Sent = 2, Received = 2, Lost = 0 (0% loss)\n"
         )
         witness = "NK-WINPE-OK-ABCD1234\r\n"
-        frame = bytes([0, 0, 0, 200, 200, 200])
+        frame = bytes([200, 200, 200] * 32)
         self.assertEqual(
             judge_winpe_flat(serial, net_text=net, witness_text=witness, nonce="ABCD1234", frame_rgb=frame),
+            [],
+        )
+        # Real Windows ipconfig prints IPv6 gateway first, then IPv4 gateway on an indented line.
+        net_dual_stack = (
+            "   IPv4 Address. . . . . . . . . . . : 10.0.2.15\n"
+            "   Default Gateway . . . . . . . . . : fe80::2%3\n"
+            "                                       10.0.2.2\n"
+            "\n"
+            "Reply from 10.0.2.2: bytes=32 time<1ms TTL=255\n"
+            "    Packets: Sent = 2, Received = 2, Lost = 0 (0% loss),\n"
+        )
+        self.assertEqual(
+            judge_winpe_flat(serial, net_text=net_dual_stack, witness_text=witness, nonce="ABCD1234", frame_rgb=frame),
+            [],
+        )
+        # Ping reply alone must not satisfy the DHCP Default Gateway check.
+        net_no_gw = (
+            "IPv4 Address. . . . . . . . . . . : 10.0.2.15\n"
+            "Default Gateway . . . . . . . . . :\n"
+            "Reply from 10.0.2.2: bytes=32 time<1ms TTL=255\n"
+            "Packets: Sent = 2, Received = 2, Lost = 0 (0% loss)\n"
+        )
+        self.assertNotEqual(
+            judge_winpe_flat(serial, net_text=net_no_gw, witness_text=witness, nonce="ABCD1234", frame_rgb=frame),
             [],
         )
         self.assertNotEqual(
@@ -327,8 +351,17 @@ class WinpeFlat(unittest.TestCase):
             judge_winpe_flat(serial + "BUGCHECK 0x1\n", net_text=net, witness_text=witness, nonce="ABCD1234", frame_rgb=frame),
             [],
         )
+        # Completely black, single-pixel near-black, and missing frames must all fail.
         self.assertNotEqual(
-            judge_winpe_flat(serial, net_text=net, witness_text=witness, nonce="ABCD1234", frame_rgb=bytes(6)),
+            judge_winpe_flat(serial, net_text=net, witness_text=witness, nonce="ABCD1234", frame_rgb=bytes(96)),
+            [],
+        )
+        self.assertNotEqual(
+            judge_winpe_flat(serial, net_text=net, witness_text=witness, nonce="ABCD1234", frame_rgb=bytes([0, 0, 0, 200, 200, 200])),
+            [],
+        )
+        self.assertNotEqual(
+            judge_winpe_flat(serial, net_text=net, witness_text=witness, nonce="ABCD1234", frame_rgb=None),
             [],
         )
 

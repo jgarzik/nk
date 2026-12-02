@@ -1847,9 +1847,9 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
     res
 }
 
-/// `NtFilterToken` must actually filter privileges (`DISABLE_MAX_PRIVILEGE`)
-/// and fail closed on unsupported flags (`WRITE_RESTRICTED`), and
-/// `NtSetCachedSigningLevel` must not fake success.
+/// `NtFilterToken` must filter privileges (`DISABLE_MAX_PRIVILEGE`), support
+/// `WRITE_RESTRICTED` with restricting SIDs while rejecting it without them,
+/// and `NtSetCachedSigningLevel` must not fake success.
 fn se_filter_token() -> Result<(), &'static str> {
     use crate::se::zwtoken::{NtFilterToken, NtSetCachedSigningLevel};
     use crate::svc::zw::ZwClose;
@@ -2539,15 +2539,18 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
     verdict
 }
 
-/// `NtCreateRegistryTransaction` / `NtCommitRegistryTransaction` /
-/// `NtRollbackRegistryTransaction` lifecycle and leak check.
+/// `NtCreateRegistryTransaction` / `NtOpenRegistryTransaction` /
+/// `NtCommitRegistryTransaction` / `NtRollbackRegistryTransaction` lifecycle
+/// and leak check.
 fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     use crate::tm::syscalls::{
-        NtCommitRegistryTransaction, NtCreateRegistryTransaction, NtRollbackRegistryTransaction,
+        NtCommitRegistryTransaction, NtCreateRegistryTransaction, NtOpenRegistryTransaction,
+        NtRollbackRegistryTransaction,
     };
     use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
     use nk_ntabi::status::STATUS_SUCCESS;
 
+    let before = pool::usage().blocks;
     let oa = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: core::ptr::null_mut(),
@@ -2564,9 +2567,15 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     }
     // SAFETY: `h1` is a live registry transaction handle.
     let commit_st = unsafe { NtCommitRegistryTransaction(h1, 0) };
+    // Double commit on an already-committed transaction must fail.
+    // SAFETY: `h1` is still an open handle.
+    let commit2_st = unsafe { NtCommitRegistryTransaction(h1, 0) };
     let _ = handle::close(h1 as u64);
     if commit_st != STATUS_SUCCESS {
         return Err("NtCommitRegistryTransaction failed");
+    }
+    if commit2_st == STATUS_SUCCESS {
+        return Err("NtCommitRegistryTransaction succeeded twice");
     }
 
     let mut h2: *mut c_void = core::ptr::null_mut();
@@ -2581,10 +2590,22 @@ fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
     if rb_st != STATUS_SUCCESS {
         return Err("NtRollbackRegistryTransaction failed");
     }
+    // Opening an unnamed/non-existent registry transaction must fail cleanly.
+    let mut h_open: *mut c_void = core::ptr::null_mut();
+    // SAFETY: local kernel pointers.
+    if unsafe { NtOpenRegistryTransaction(&raw mut h_open, 0x001F_003F, &raw const oa) }
+        == STATUS_SUCCESS
+    {
+        let _ = handle::close(h_open as u64);
+        return Err("NtOpenRegistryTransaction succeeded on unnamed OA");
+    }
     // Invalid handle must be rejected cleanly.
     // SAFETY: invalid handle value is handled safely.
     if unsafe { NtCommitRegistryTransaction(core::ptr::null_mut(), 0) } == STATUS_SUCCESS {
         return Err("NtCommitRegistryTransaction accepted null handle");
+    }
+    if pool::usage().blocks != before {
+        return Err("tm_reg_tx_lifecycle leaked pool blocks");
     }
     Ok(())
 }
@@ -2602,19 +2623,28 @@ fn po_info_capabilities() -> Result<(), &'static str> {
     if st_small != STATUS_BUFFER_TOO_SMALL {
         return Err("NtPowerInformation(4) accepted undersized buffer");
     }
+    // SAFETY: local kernel buffer.
+    let st_small_batt =
+        unsafe { NtPowerInformation(5, core::ptr::null_mut(), 0, small.as_mut_ptr().cast(), 4) };
+    if st_small_batt != STATUS_BUFFER_TOO_SMALL {
+        return Err("NtPowerInformation(5) accepted undersized buffer");
+    }
     let mut caps = [0u8; 76];
     // SAFETY: local kernel buffer of 76 bytes (`sizeof(SYSTEM_POWER_CAPABILITIES)`).
     let st_caps =
         unsafe { NtPowerInformation(4, core::ptr::null_mut(), 0, caps.as_mut_ptr().cast(), 76) };
-    if st_caps != STATUS_SUCCESS {
-        return Err("NtPowerInformation(SystemPowerCapabilities) failed");
+    if st_caps != STATUS_SUCCESS
+        || caps[7] != 1
+        || u32::from_le_bytes([caps[68], caps[69], caps[70], caps[71]]) != 1
+    {
+        return Err("NtPowerInformation(SystemPowerCapabilities) returned unexpected fields");
     }
     let mut batt = [0u8; 32];
     // SAFETY: local kernel buffer of 32 bytes (`sizeof(SYSTEM_BATTERY_STATE)`).
     let st_batt =
         unsafe { NtPowerInformation(5, core::ptr::null_mut(), 0, batt.as_mut_ptr().cast(), 32) };
-    if st_batt != STATUS_SUCCESS || batt[0] != 1 {
-        return Err("NtPowerInformation(SystemBatteryState) did not report AC online");
+    if st_batt != STATUS_SUCCESS || batt[0] != 1 || batt[1] != 0 {
+        return Err("NtPowerInformation(SystemBatteryState) did not report AC online, no battery");
     }
     Ok(())
 }
@@ -2622,7 +2652,9 @@ fn po_info_capabilities() -> Result<(), &'static str> {
 /// `NtTraceControl` session start, query, max-loggers, and stop lifecycle.
 fn etw_trace_control() -> Result<(), &'static str> {
     use crate::etw::trace::NtTraceControl;
-    use nk_ntabi::status::STATUS_SUCCESS;
+    use nk_ntabi::status::{
+        STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS, STATUS_WMI_INSTANCE_NOT_FOUND,
+    };
 
     let mut max_loggers = 0u32;
     let mut ret_len = 0u32;
@@ -2653,9 +2685,15 @@ fn etw_trace_control() -> Result<(), &'static str> {
     for (i, c) in "NkSelfTrace\0".encode_utf16().enumerate() {
         buf[0xB0 + i * 2..0xB0 + i * 2 + 2].copy_from_slice(&c.to_le_bytes());
     }
-    let mut out = buf;
-    let out_name_ptr = out.as_mut_ptr().wrapping_add(0xB0) as u64;
-    out[0x98..0xA0].copy_from_slice(&out_name_ptr.to_le_bytes());
+    let reset_out = |out: &mut [u8; 0xB0 + 24]| {
+        out.fill(0);
+        out[0..4].copy_from_slice(&total.to_le_bytes());
+        let p = out.as_mut_ptr().wrapping_add(0xB0) as u64;
+        out[0x92..0x94].copy_from_slice(&24u16.to_le_bytes());
+        out[0x98..0xA0].copy_from_slice(&p.to_le_bytes());
+    };
+    let mut out = [0u8; 0xB0 + 24];
+    reset_out(&mut out);
 
     // SAFETY: local kernel buffers.
     let st_start = unsafe {
@@ -2672,11 +2710,24 @@ fn etw_trace_control() -> Result<(), &'static str> {
         return Err("NtTraceControl(StartLogger) failed");
     }
     let logger_id = u16::from_le_bytes([out[8], out[9]]);
-    if logger_id == 0 {
-        return Err("NtTraceControl(StartLogger) returned zero logger ID");
-    }
 
-    // Query and then stop by session name.
+    // Duplicate session name must collide while active.
+    let mut dup_out = [0u8; 0xB0 + 24];
+    reset_out(&mut dup_out);
+    // SAFETY: local kernel buffers.
+    let st_dup = unsafe {
+        NtTraceControl(
+            1,
+            buf.as_ptr().cast(),
+            total,
+            dup_out.as_mut_ptr().cast(),
+            total,
+            &raw mut ret_len,
+        )
+    };
+
+    // Clear `out` before `QueryLogger` so we verify fresh output and matching logger ID.
+    reset_out(&mut out);
     // SAFETY: local kernel buffers.
     let st_query = unsafe {
         NtTraceControl(
@@ -2688,6 +2739,10 @@ fn etw_trace_control() -> Result<(), &'static str> {
             &raw mut ret_len,
         )
     };
+    let queried_id = u16::from_le_bytes([out[8], out[9]]);
+
+    // Always stop the session so no trace session leaks on any assertion failure.
+    reset_out(&mut out);
     // SAFETY: local kernel buffers.
     let st_stop = unsafe {
         NtTraceControl(
@@ -2699,11 +2754,35 @@ fn etw_trace_control() -> Result<(), &'static str> {
             &raw mut ret_len,
         )
     };
-    if st_query != STATUS_SUCCESS {
-        return Err("NtTraceControl(QueryLogger) failed");
+
+    // Post-stop query must report `STATUS_WMI_INSTANCE_NOT_FOUND`.
+    reset_out(&mut out);
+    // SAFETY: local kernel buffers.
+    let st_after_stop = unsafe {
+        NtTraceControl(
+            3,
+            buf.as_ptr().cast(),
+            total,
+            out.as_mut_ptr().cast(),
+            total,
+            &raw mut ret_len,
+        )
+    };
+
+    if logger_id == 0 {
+        return Err("NtTraceControl(StartLogger) returned zero logger ID");
+    }
+    if st_dup != STATUS_OBJECT_NAME_COLLISION {
+        return Err("NtTraceControl(StartLogger) did not reject duplicate session name");
+    }
+    if st_query != STATUS_SUCCESS || queried_id != logger_id {
+        return Err("NtTraceControl(QueryLogger) failed or returned mismatched logger ID");
     }
     if st_stop != STATUS_SUCCESS {
         return Err("NtTraceControl(StopLogger) failed");
+    }
+    if st_after_stop != STATUS_WMI_INSTANCE_NOT_FOUND {
+        return Err("NtTraceControl(QueryLogger) still found stopped session");
     }
     Ok(())
 }

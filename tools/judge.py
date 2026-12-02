@@ -250,17 +250,27 @@ def judge_winpe_flat(
         problems.append("E1G6032E.sys did not reach 'started (E1G60)' via wpeinit/DrvInst/NetSetupSvc")
     for needle, desc in (
         ("10.0.2.15", "DHCP IPv4 address 10.0.2.15"),
-        ("10.0.2.2", "DHCP default gateway 10.0.2.2"),
         ("Reply from 10.0.2.2:", "live ICMP echo reply from 10.0.2.2"),
         ("Lost = 0", "0% ICMP packet loss"),
     ):
         if needle not in net_text:
             problems.append(f"WinPE network output missing {desc} ({needle!r})")
+    if not re.search(
+        r"Default Gateway[^\n]*:(?:[ \t]*[^\n]*\n[ \t]+)*[ \t]*10\.0\.2\.2\b",
+        net_text,
+    ):
+        problems.append("WinPE network output missing DHCP default gateway 10.0.2.2")
     expected_witness = f"NK-WINPE-OK-{nonce}" if nonce else "NK-WINPE-OK"
     if expected_witness not in witness_text:
         problems.append(f"FAT32 witness X:\\nk-witness.txt missing {expected_witness!r}")
-    if frame_rgb is not None and not any(frame_rgb):
-        problems.append("WinPE UEFI GOP framebuffer is completely black")
+    if frame_rgb is None:
+        if not timed_out and not log.fatal:
+            problems.append("missing WinPE UEFI GOP framebuffer screendump")
+    else:
+        import screendump
+
+        if screendump.non_black_pixels(frame_rgb) < 16:
+            problems.append("WinPE UEFI GOP framebuffer is blank or near-black")
     return problems
 
 

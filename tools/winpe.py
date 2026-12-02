@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -27,7 +28,6 @@ import mkesp
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = Path(os.environ.get("NK_CACHE", Path.home() / ".cache" / "nk"))
 WINPE_CACHE = CACHE / "winpe"
-SEED_WIM = Path("/tmp/nk-winpe-seed/winre/Winre.wim")
 
 SECTOR = 512
 IMAGE_MIB = 4096
@@ -76,6 +76,20 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _stop_fuse(proc: subprocess.Popen):
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    finally:
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+
 def _export_fuse(args, mountpoint: Path):
     node = args[-1].split("node-name=")[1].split(",")[0]
     proc = subprocess.Popen(
@@ -85,14 +99,21 @@ def _export_fuse(args, mountpoint: Path):
             "--export",
             f"fuse,id=e,node-name={node},mountpoint={mountpoint},writable=off",
         ],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
     for _ in range(100):
+        rc = proc.poll()
+        if rc is not None:
+            err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            if proc.stderr:
+                proc.stderr.close()
+            raise RuntimeError(f"qemu-storage-daemon FUSE export exited ({rc}): {err.strip()}")
         if mountpoint.stat().st_size > 0:
             return proc
         time.sleep(0.1)
-    proc.terminate()
+    _stop_fuse(proc)
     raise RuntimeError("qemu-storage-daemon FUSE export timed out")
 
 
@@ -101,10 +122,14 @@ def extract_winre_from_vm(dest: Path, qcow: Path | None = None) -> Path | None:
     qcow = qcow or (CACHE / "winvm" / "base.qcow2")
     if not qcow.exists():
         return None
-    if not shutil.which("qemu-storage-daemon") or not shutil.which("ntfscat"):
+    if (
+        not shutil.which("qemu-storage-daemon")
+        or not shutil.which("ntfscat")
+        or not shutil.which("ntfsls")
+    ):
         return None
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(".wim.tmp")
+    tmp = dest.with_name(f"{dest.name}.tmp.{os.getpid()}")
     with tempfile.TemporaryDirectory(prefix="nk-winre-") as td:
         td = Path(td)
         raw = td / "raw"
@@ -122,6 +147,8 @@ def extract_winre_from_vm(dest: Path, qcow: Path | None = None) -> Path | None:
             with open(raw, "rb") as f:
                 f.seek(SECTOR)
                 hdr = f.read(92)
+                if len(hdr) < 92 or hdr[0:8] != b"EFI PART":
+                    return None
                 ent_lba, n, esz = struct.unpack_from("<QII", hdr, 72)
                 f.seek(ent_lba * SECTOR)
                 ents = f.read(n * esz)
@@ -160,20 +187,22 @@ def extract_winre_from_vm(dest: Path, qcow: Path | None = None) -> Path | None:
                             continue
                         for line in r.stdout.splitlines():
                             if line.strip().lower() == "winre.wim":
-                                with open(tmp, "wb") as out:
-                                    subprocess.run(
-                                        ["ntfscat", "-f", str(mnt), f"/{d}/{line.strip()}"],
-                                        stdout=out,
-                                        check=True,
-                                    )
-                                os.replace(tmp, dest)
+                                try:
+                                    with open(tmp, "wb") as out:
+                                        subprocess.run(
+                                            ["ntfscat", "-f", str(mnt), f"/{d}/{line.strip()}"],
+                                            stdout=out,
+                                            check=True,
+                                        )
+                                    os.replace(tmp, dest)
+                                except BaseException:
+                                    tmp.unlink(missing_ok=True)
+                                    raise
                                 return dest
                 finally:
-                    pp.terminate()
-                    pp.wait()
+                    _stop_fuse(pp)
         finally:
-            q.terminate()
-            q.wait()
+            _stop_fuse(q)
     return None
 
 
@@ -185,7 +214,7 @@ def find_wim(explicit: str | Path | None = None, *, allow_extract: bool = True) 
     env = os.environ.get("NK_WINPE_WIM")
     if env:
         candidates.append(Path(env))
-    candidates.extend([WINPE_CACHE / "Winre.wim", SEED_WIM])
+    candidates.append(WINPE_CACHE / "Winre.wim")
     for p in candidates:
         if p.is_file():
             return p
@@ -314,8 +343,16 @@ def _make_short_name(name: str, used: set[bytes]) -> tuple[bytes, bool]:
     raise RuntimeError(f"exhausted 8.3 short names for {name!r}")
 
 
+def _utf16_units(name: str) -> list[int]:
+    raw = name.encode("utf-16-le")
+    units = list(struct.unpack(f"<{len(raw) // 2}H", raw))
+    if not units or len(units) > 255:
+        raise ValueError(f"FAT32 LFN length out of range ({len(units)} UTF-16 units): {name!r}")
+    return units
+
+
 def _encode_lfn(name: str, checksum: int) -> bytes:
-    units = [ord(c) for c in name]
+    units = _utf16_units(name)
     n_entries = (len(units) + 12) // 13
     if len(units) % 13 != 0:
         units.append(0x0000)
@@ -369,12 +406,17 @@ def populate_gpt_fat32(image: Path, tree: Path, size_mib: int = IMAGE_MIB) -> st
     part_sectors = (size_mib * 1024 * 1024 // SECTOR) - (PART_START * 2)
 
     fat_sectors = 1
-    for _ in range(4):
+    while True:
         data_sectors = part_sectors - reserved - num_fats * fat_sectors
         total_clusters = data_sectors // spc
-        fat_sectors = ((total_clusters + 2) * 4 + SECTOR - 1) // SECTOR
-    data_sectors = part_sectors - reserved - num_fats * fat_sectors
-    total_clusters = data_sectors // spc
+        need = ((total_clusters + 2) * 4 + SECTOR - 1) // SECTOR
+        if need <= fat_sectors:
+            break
+        fat_sectors = need
+    if total_clusters < 65525:
+        raise ValueError(
+            f"FAT32 requires >= 65525 clusters (size_mib={size_mib} yields {total_clusters})"
+        )
     data_offset = PART_OFFSET + (reserved + num_fats * fat_sectors) * SECTOR
 
     image.parent.mkdir(parents=True, exist_ok=True)
@@ -424,6 +466,8 @@ def populate_gpt_fat32(image: Path, tree: Path, size_mib: int = IMAGE_MIB) -> st
             rem = memoryview(data)
             c = first
             while rem:
+                if not (2 <= c < total_clusters + 2):
+                    raise RuntimeError(f"FAT32 cluster chain out of bounds: {c:#x}")
                 chunk = rem[:csize]
                 out.seek(data_offset + (c - 2) * csize)
                 out.write(chunk)
@@ -463,15 +507,28 @@ def populate_gpt_fat32(image: Path, tree: Path, size_mib: int = IMAGE_MIB) -> st
             children = sorted(path.iterdir(), key=lambda p: p.name.lower())
             child_specs = []
             for child in children:
+                # Skip symlinks (e.g. extracted Windows junctions/reparse points)
+                # and special files so we never emit orphan LFN entries or recurse.
+                try:
+                    st = child.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                is_dir = stat.S_ISDIR(st.st_mode)
+                is_file = stat.S_ISREG(st.st_mode)
+                if not is_dir and not is_file:
+                    continue
                 short11, needs_lfn = _make_short_name(child.name, used)
-                child_specs.append((child, short11, needs_lfn))
+                child_specs.append((child, is_dir, short11, needs_lfn))
 
             # Assign my_cl before recursing into subdirs so subdirs know their `..` cluster.
             if not is_root:
                 est_bytes = len(entries)
-                for child, _, needs_lfn in child_specs:
+                for child, _, _, needs_lfn in child_specs:
                     if needs_lfn:
-                        est_bytes += ((len(child.name) + 12) // 13) * 32
+                        n_units = len(_utf16_units(child.name))
+                        est_bytes += ((n_units + 12) // 13) * 32
                     est_bytes += 32
                 n_cl = max(1, (est_bytes + csize - 1) // csize)
                 my_cl = alloc_chain(n_cl)
@@ -480,13 +537,13 @@ def populate_gpt_fat32(image: Path, tree: Path, size_mib: int = IMAGE_MIB) -> st
                     b"..         ", 0x10, 0 if parent_cl == 2 else parent_cl, 0
                 )
 
-            for child, short11, needs_lfn in child_specs:
+            for child, is_dir, short11, needs_lfn in child_specs:
                 if needs_lfn:
                     entries.extend(_encode_lfn(child.name, _lfn_checksum(short11)))
-                if child.is_dir():
+                if is_dir:
                     c_cl = emit_dir(child, False, my_cl)
                     entries.extend(_dir_entry(short11, 0x10, c_cl, 0))
-                elif child.is_file():
+                else:
                     f_cl, f_sz = write_file(child)
                     entries.extend(_dir_entry(short11, 0x20, f_cl, f_sz))
 
@@ -545,17 +602,21 @@ def build_base_image(wim_path: Path, cache_dir: Path = WINPE_CACHE) -> Path:
         return cached
     cache_dir.mkdir(parents=True, exist_ok=True)
     tmp_img = cache_dir / f"base-{BASE_VERSION}-{digest}.img.tmp.{os.getpid()}"
-    with tempfile.TemporaryDirectory(prefix="nk-winpe-apply-", dir=cache_dir) as td:
-        tree = Path(td) / "root"
-        tree.mkdir()
-        subprocess.run(
-            ["wimlib-imagex", "apply", str(wim_path), "1", str(tree), "--no-acls"],
-            check=True,
-            capture_output=True,
-        )
-        remove_winpeshl_ini(tree)
-        populate_gpt_fat32(tmp_img, tree)
-    os.replace(tmp_img, cached)
+    try:
+        with tempfile.TemporaryDirectory(prefix="nk-winpe-apply-", dir=cache_dir) as td:
+            tree = Path(td) / "root"
+            tree.mkdir()
+            subprocess.run(
+                ["wimlib-imagex", "apply", str(wim_path), "1", str(tree), "--no-acls"],
+                check=True,
+                capture_output=True,
+            )
+            remove_winpeshl_ini(tree)
+            populate_gpt_fat32(tmp_img, tree)
+        os.replace(tmp_img, cached)
+    except BaseException:
+        tmp_img.unlink(missing_ok=True)
+        raise
     return cached
 
 

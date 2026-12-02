@@ -1649,6 +1649,8 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
     require = bool(os.environ.get("NK_REQUIRE_WINPE"))
     wim_path = winpe.find_wim()
     if wim_path is None:
+        if not KEEP:
+            shutil.rmtree(directory, ignore_errors=True)
         if require:
             print(f"boot test {name}: FAILED")
             print("  NK_REQUIRE_WINPE=1 requires WinPE WIM (none found; set NK_WINPE_WIM)")
@@ -1665,7 +1667,7 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
             payload="nk",
             wim=wim_path,
             kernel_variant=sc.get("kernel", "os"),
-            cmdline=sc.get("cmdline", "winpe=1"),
+            cmdline=kernel_cmdline(sc),
         )
         shutil.copyfile(FIRMWARE["x86_64"][1], directory / "vars.fd")
         cmd = _winpe_flat_qemu_command(sc, interactive)
@@ -1680,33 +1682,46 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
         stop_event = threading.Event()
         host_errors = []
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=directory,
-            stdout=subprocess.PIPE,
-            stderr=open(directory / "qemu.err", "wb"),
-            start_new_session=True,
-            preexec_fn=die_with_parent,
-        )
+        with open(directory / "qemu.err", "wb") as err_file:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=directory,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=err_file,
+                start_new_session=True,
+                preexec_fn=die_with_parent,
+            )
 
         def reader_fn():
+            pending = b""
             with open(serial_path, "wb") as sink:
                 while True:
-                    raw = proc.stdout.readline()
-                    if not raw:
+                    chunk = proc.stdout.read1(4096)
+                    if not chunk:
                         break
-                    sink.write(raw)
+                    sink.write(chunk)
                     sink.flush()
-                    line = raw.decode("utf-8", errors="replace")
+                    pending += chunk
+                    while b"\n" in pending:
+                        raw_line, pending = pending.split(b"\n", 1)
+                        line = raw_line.decode("utf-8", errors="replace")
+                        if "started (E1G60)" in line:
+                            e1g_ready.set()
+                        if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
+                            fatal_seen.set()
+                if pending:
+                    line = pending.decode("utf-8", errors="replace")
                     if "started (E1G60)" in line:
                         e1g_ready.set()
-                    if "BUGCHECK" in line or "NK-VERIFY" in line or "PANIC" in line:
+                    if "BUGCHECK" in line or "NK-VERIFY" in line or "KERNEL PANIC" in line:
                         fatal_seen.set()
 
         reader = threading.Thread(target=reader_fn, daemon=True)
         reader.start()
 
-        boot_timeout = max(TIMEOUT, 150)
+        tcg_scale = 1.0 if kvm_usable("x86_64") else 3.0
+        boot_timeout = int(max(TIMEOUT, 150) * tcg_scale)
         deadline = time.monotonic() + boot_timeout
         timed_out = 0
         while not e1g_ready.is_set() and not fatal_seen.is_set():
@@ -1717,34 +1732,39 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
                 break
             time.sleep(0.25)
 
+        def sleep_while_alive(seconds):
+            end = time.monotonic() + seconds * tcg_scale
+            while time.monotonic() < end and proc.poll() is None and not fatal_seen.is_set():
+                time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+            return proc.poll() is None and not fatal_seen.is_set()
+
         nonce = secrets.token_hex(4).upper()
         frame_ppm = directory / "frame_winpe.ppm"
         frame_rgb = None
-        if e1g_ready.is_set() and not fatal_seen.is_set() and proc.poll() is None:
+        if e1g_ready.is_set() and sleep_while_alive(10.0):
             # Wait for wpeinit DHCP lease acquisition and cmd.exe prompt.
-            time.sleep(10.0)
             try:
                 session = QmpSession(directory, stop_event=stop_event)
                 try:
                     _qmp_type_ascii(session, "ipconfig > X:\\nk-net.txt\n")
-                    time.sleep(2.5)
-                    _qmp_type_ascii(session, "ping -n 2 10.0.2.2 >> X:\\nk-net.txt\n")
-                    time.sleep(5.0)
-                    _qmp_type_ascii(
-                        session,
-                        f"echo NK-WINPE-OK-{nonce} > X:\\nk-witness.txt\n",
-                    )
-                    time.sleep(3.0)
-                    session.execute("screendump", {"filename": str(frame_ppm.resolve())})
-                    _qmp_type_ascii(session, "wpeutil shutdown\n")
-                    # Wait for clean shutdown (flushes fastfat), else cleanly quit QEMU.
-                    shut_deadline = time.monotonic() + 15.0
-                    while proc.poll() is None and time.monotonic() < shut_deadline:
-                        time.sleep(0.25)
+                    if sleep_while_alive(2.5):
+                        _qmp_type_ascii(session, "ping -n 2 10.0.2.2 >> X:\\nk-net.txt\n")
+                    if sleep_while_alive(5.0):
+                        _qmp_type_ascii(
+                            session,
+                            f"echo NK-WINPE-OK-{nonce} > X:\\nk-witness.txt\n",
+                        )
+                    if sleep_while_alive(3.0):
+                        session.execute("screendump", {"filename": str(frame_ppm.resolve())})
+                        _qmp_type_ascii(session, "wpeutil shutdown\n")
+                        # Wait for clean shutdown (flushes fastfat), else cleanly quit QEMU.
+                        shut_deadline = time.monotonic() + 15.0 * tcg_scale
+                        while proc.poll() is None and time.monotonic() < shut_deadline:
+                            time.sleep(0.25)
                     if proc.poll() is None:
                         try:
                             session.execute("quit")
-                        except OSError:
+                        except (OSError, RuntimeError, ValueError):
                             pass
                         try:
                             proc.wait(timeout=5)
@@ -1755,12 +1775,20 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
             except Exception as exc:
                 host_errors.append(f"QMP WinPE interaction failed: {exc}")
 
+        if timed_out and proc.poll() is None:
+            try:
+                hang_evidence("x86_64", directory)
+            except Exception:
+                pass
+
         stop_event.set()
         if proc.poll() is None:
             kill(proc)
         else:
             proc.wait()
         reader.join(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
 
         text = serial_path.read_text(errors="replace") if serial_path.exists() else ""
         net_text = _read_winpe_fat_file(winpe_img, "nk-net.txt")
@@ -1805,6 +1833,8 @@ def run_winpe_flat_scenario(name, sc, directory, interactive=False):
     finally:
         if proc is not None and proc.poll() is None:
             kill(proc)
+        if proc is not None and proc.stdout is not None:
+            proc.stdout.close()
         # Always remove the 4 GiB flat-boot copy and transient sockets.
         for scratch in ("winpe.img", "vars.fd", "qmp.sock", "qemu.pid"):
             (directory / scratch).unlink(missing_ok=True)
@@ -1828,6 +1858,8 @@ def run_scenario(name, sc, image=None, interactive=False, bless=False, instance=
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
     if sc.get("expect") == "winpe-flat":
+        if image is not None:
+            sys.exit("boot_test: --image is not supported for winpe-flat scenarios")
         return run_winpe_flat_scenario(name, sc, directory, interactive=interactive)
     esp = directory / "esp.img"
     disk, data = sc.get("disk"), directory / "data.img"
