@@ -86,3 +86,4 @@ io.driver.unload-open-file ok
 io.requestor-process ok
 io.file-generic-mapping ok
 io.open.missing-name skip
+io.audit ok

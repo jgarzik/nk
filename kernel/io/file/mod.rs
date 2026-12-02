@@ -1,0 +1,747 @@
+//! The requestor side of I/O: open a name, read, write, flush, send
+//! control codes, close. This is what the system services
+//! `NtCreateFile`, `NtCreateNamedPipeFile`, `NtCreateMailslotFile`,
+//! `NtReadFile`, `NtWriteFile`, `NtFlushBuffersFile`,
+//! `NtDeviceIoControlFile`, `NtFsControlFile` and `NtClose` do on
+//! Windows, called both by the `Nt*`/`Zw*` system services (`io/zwfile.rs`)
+//! and by kernel self-tests.
+//!
+//! An open resolves its name in the object namespace. The look-up stops
+//! at a device; what is left of the path is the device's to parse, so
+//! it goes to the driver in a create request as the new file object's
+//! name. The create, and every later request on the file, is sent to
+//! the top of the stack that device is in, in an IRP with a location
+//! for each device of the stack ([`related_device`]). The file object is an object-manager object and the open
+//! returns a handle to it. The handle's closing, when it is the last,
+//! sends the driver a cleanup request; the last reference's going
+//! sends the close request and lets go of the device.
+//!
+//! Each request is a real IRP sent to the driver's dispatch routine.
+//! Buffers are passed the way the device or control code asks for:
+//! buffered, direct, or neither. A request the driver pends is waited
+//! for; it may also be started, cancelled, and waited for later
+//! ([`Pending`]).
+//!
+//! The requestor owns the IRP: completion hands back the results and
+//! signals, and the requestor frees the IRP once it has seen that. So a
+//! request can be cancelled at any time before its requestor lets go,
+//! completed or not.
+
+mod info;
+mod parse;
+mod request;
+
+pub use info::*;
+pub use parse::*;
+pub use request::*;
+
+use super::{device, irp};
+use crate::ke;
+use crate::mm::user;
+use crate::ob::object::ObRef;
+use crate::ob::{handle, object};
+use alloc::vec::Vec;
+use core::ffi::c_void;
+use nk_ntabi::io::*;
+use nk_ntabi::status::*;
+use nk_ob::handles::Mode;
+
+/// What a request came back with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoResult {
+    pub status: NTSTATUS,
+    pub information: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoError {
+    NoMemory,
+    /// The handle does not name an open file, or (for user mode) was
+    /// not granted the access the request needs: the status says which.
+    Handle(NTSTATUS),
+    /// The driver returned something other than `STATUS_PENDING` without
+    /// having completed the request, which the driver contract forbids.
+    NotCompleted {
+        dispatch_status: NTSTATUS,
+    },
+    /// The dispatch routine returned a different status than it completed
+    /// the request with, which the driver contract forbids.
+    StatusMismatch {
+        dispatch_status: NTSTATUS,
+        completed: NTSTATUS,
+    },
+    /// The I/O manager cannot use a buffer of the request: no driver
+    /// saw it, and it fails with this status.
+    Refused(NTSTATUS),
+}
+
+impl IoError {
+    /// Canonical conversion of an I/O manager error to an `NTSTATUS` (ARCH-5).
+    /// Never turns a `StatusMismatch` or `NotCompleted` into a success status.
+    pub fn status(self) -> NTSTATUS {
+        match self {
+            Self::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+            Self::Handle(s) | Self::Refused(s) => s,
+            Self::NotCompleted { dispatch_status: s }
+            | Self::StatusMismatch {
+                dispatch_status: s, ..
+            } => {
+                if nt_error(s) {
+                    s
+                } else {
+                    STATUS_UNSUCCESSFUL
+                }
+            }
+        }
+    }
+}
+
+/// The device a request on `file` is sent to: the top of the stack of
+/// the file system's volume device, for a file opened on a mounted
+/// volume, else of the stack the file's device is in
+/// ([`IoGetRelatedDeviceObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iogetrelateddeviceobject)).
+/// The file stays counted on the device that was named.
+///
+/// # Safety
+/// `file` must be an open file object.
+pub unsafe fn related_device(file: *mut FILE_OBJECT) -> *mut DEVICE_OBJECT {
+    // IO-1: Honor `DeviceObjectHint` recorded in `NkFileExt` so creates and
+    // subsequent requests route directly to the hinted device (bypassing
+    // filters attached above it).
+    if let Some(ext) = ext(file) {
+        let hint = ext.device_hint.load(core::sync::atomic::Ordering::Acquire);
+        if !hint.is_null() {
+            return hint;
+        }
+    }
+    // SAFETY: per the contract: an open file holds its device, and the
+    // block of a mounted volume it holds a reference to.
+    unsafe {
+        let vpb = (*file).Vpb.cast::<VPB>();
+        if !vpb.is_null() && !(*vpb).DeviceObject.is_null() {
+            return device::top((*vpb).DeviceObject);
+        }
+        device::top((*file).DeviceObject)
+    }
+}
+
+/// Atomically set `bits` in `(*file).Flags` (IO-2).
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+#[inline]
+pub unsafe fn set_file_flags(file: *mut FILE_OBJECT, bits: u32) {
+    // SAFETY: per the contract; `Flags` is a 4-byte aligned `u32` field.
+    unsafe {
+        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*file).Flags)
+            .fetch_or(bits, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Atomically clear `bits` in `(*file).Flags` (IO-2).
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+#[inline]
+pub unsafe fn clear_file_flags(file: *mut FILE_OBJECT, bits: u32) {
+    // SAFETY: per the contract; `Flags` is a 4-byte aligned `u32` field.
+    unsafe {
+        core::sync::atomic::AtomicU32::from_ptr(&raw mut (*file).Flags)
+            .fetch_and(!bits, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Atomically replace bits masked by `mask` in `(*file).Flags` with `value` (IO-2).
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+#[inline]
+pub unsafe fn update_file_flags(file: *mut FILE_OBJECT, mask: u32, value: u32) {
+    // SAFETY: per the contract; `Flags` is a 4-byte aligned `u32` field.
+    let flags = unsafe { core::sync::atomic::AtomicU32::from_ptr(&raw mut (*file).Flags) };
+    let _ = flags.try_update(
+        core::sync::atomic::Ordering::AcqRel,
+        core::sync::atomic::Ordering::Acquire,
+        |cur| Some((cur & !mask) | (value & mask)),
+    );
+}
+
+///
+/// Lives in the same pool block as `FILE_OBJECT`, invisible to drivers, and is
+/// torn down in [`deleted`] **after** `IRP_MJ_CLOSE` completes so filters can
+/// look up/remove contexts and read `TxnParameters` during close, and address
+/// reuse can never inherit stale side-table state.
+#[repr(C)]
+pub struct NkFileExt {
+    magic: u64,
+    /// Counted OB reference to `DeviceObjectHint` (`IoCreateFileEx` /
+    /// `IoCreateFileSpecifyDeviceObjectHint` / `IoCopyDeviceObjectHint`).
+    pub device_hint: core::sync::atomic::AtomicPtr<DEVICE_OBJECT>,
+    /// KTM `TXN_PARAMETER_BLOCK` pointer (`IoGetTransactionParameterBlock`).
+    pub txn_parameters: core::sync::atomic::AtomicUsize,
+    /// Per-file-object filter contexts (`FsRtl{Insert,Lookup,Remove}PerFileObjectContext`).
+    pub contexts: ke::SpinLock<Vec<usize>>,
+    /// Per-file-object SFIO stream identifiers (`Io{Allocate,Get,Free}SfioStreamIdentifier`),
+    /// storing `(signature_addr, pool_block_addr)` pairs freed in [`deleted`].
+    pub sfio: ke::SpinLock<Vec<(usize, usize)>>,
+    /// Target oplock key extracted from `IRP_MJ_CREATE` ECPs; synchronized by
+    /// `fsrtl::oplock::OPLOCK_LOCK` and torn down in [`deleted`].
+    pub oplock_key: core::cell::UnsafeCell<Option<[u8; 16]>>,
+    /// Guards `FILE_OBJECT.IrpList` (intrusive list of in-flight async IRPs on
+    /// this file object) at `Rank::FileIrps` (ARCH-5, IO-2).
+    pub irp_lock: ke::SpinLock<()>,
+}
+
+// SAFETY: `device_hint` and `txn_parameters` are atomic, `contexts` and `sfio`
+// are guarded by their `SpinLock`s, and `oplock_key` is only accessed under
+// `fsrtl::oplock`'s `OPLOCK_LOCK` or during final `deleted` teardown.
+unsafe impl Sync for NkFileExt {}
+
+/// Pool-aligned prefix size reserved in front of `FILE_OBJECT`'s `OBJECT_HEADER`.
+pub const FILE_EXT_FRONT: usize = size_of::<NkFileExt>().next_multiple_of(16);
+
+impl NkFileExt {
+    fn new() -> Self {
+        Self {
+            magic: NK_FILE_EXT_MAGIC,
+            device_hint: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            txn_parameters: core::sync::atomic::AtomicUsize::new(0),
+            contexts: ke::SpinLock::new(ke::Rank::TableLeaf, Vec::new()),
+            sfio: ke::SpinLock::new(ke::Rank::TableLeaf, Vec::new()),
+            oplock_key: core::cell::UnsafeCell::new(None),
+            irp_lock: ke::SpinLock::new(ke::Rank::FileIrps, ()),
+        }
+    }
+}
+
+pub(super) const NK_FILE_EXT_MAGIC: u64 = u64::from_le_bytes(*b"NKFEXT01");
+
+/// Allocate a `FILE_OBJECT` via the object manager and initialize its
+/// `own_front` [`NkFileExt`] prefix.
+pub(super) fn alloc_file_object() -> Option<*mut u8> {
+    let body = object::create(&object::FILE_TYPE, size_of::<FILE_OBJECT>())?;
+    // SAFETY: `FILE_TYPE` registered `own_front = FILE_EXT_FRONT`; `body` is a
+    // freshly allocated, exclusively owned `FILE_OBJECT`.
+    unsafe {
+        let ext_ptr = object::own_record(body).cast::<NkFileExt>();
+        ext_ptr.write(NkFileExt::new());
+    }
+    Some(body)
+}
+
+/// Return the [`NkFileExt`] prefix of an NK-allocated `FILE_OBJECT`, or `None`
+/// if `file` is null or not an OB-managed `FILE_OBJECT` (e.g. a driver's
+/// stack-allocated dummy struct).
+pub fn ext(file: *mut FILE_OBJECT) -> Option<&'static NkFileExt> {
+    // SAFETY: `own_record_if_type` verifies via `pool::info` before dereferencing.
+    let ptr =
+        unsafe { object::own_record_if_type(file.cast(), &object::FILE_TYPE)? }.cast::<NkFileExt>();
+    // SAFETY: `ptr` points to the live `NkFileExt` prefix of `file`.
+    let r = unsafe { &*ptr };
+    (r.magic == NK_FILE_EXT_MAGIC).then_some(r)
+}
+
+/// Return the KTM `TXN_PARAMETER_BLOCK` pointer associated with `file`, or null.
+pub fn txn_parameter_block(file: *mut FILE_OBJECT) -> *mut c_void {
+    let Some(ext) = ext(file) else {
+        return core::ptr::null_mut();
+    };
+    let addr = ext
+        .txn_parameters
+        .load(core::sync::atomic::Ordering::Acquire);
+    if addr == 0 {
+        core::ptr::null_mut()
+    } else {
+        core::ptr::with_exposed_provenance_mut(addr)
+    }
+}
+
+/// The open file `handle` names, with a reference for a request to
+/// hold.
+pub(super) fn file_of(handle: u64) -> Result<*mut FILE_OBJECT, IoError> {
+    file_for(handle, KERNEL_MODE, Needs::All(0)).map(|(file, _)| file)
+}
+
+/// What a request made for user mode needs its handle to have been
+/// granted, as the system service that makes the request on Windows
+/// asks. Kernel mode's handle is asked for nothing.
+/// Access rights required on a file handle for a request (`ARCH-5`, `IO-6`, `SEC-5`).
+#[derive(Clone, Copy)]
+pub enum Needs {
+    /// Every right of the mask: `FILE_READ_DATA` to read, and for a
+    /// control request what its code says (`ctl_access`).
+    All(u32),
+    /// At least one bit of the mask must be granted (e.g. `NtLockFile` /
+    /// `NtUnlockFile` requiring `FILE_READ_DATA | FILE_WRITE_DATA`).
+    Any(u32),
+    /// To write (`may_write`).
+    Write,
+}
+
+/// Windows `IopQueryOperationAccess` table for `NtQueryInformationFile` (`SEC-5`).
+pub(super) const fn query_file_info_access(class: u32) -> u32 {
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    match class {
+        // Classes Windows allows on any valid file handle (access mask 0).
+        5   // FileStandardInformation
+        | 6 // FileInternalInformation
+        | 7 // FileEaInformation
+        | 8 // FileAccessInformation
+        | 9 // FileNameInformation
+        | 14 // FilePositionInformation
+        | 16 // FileModeInformation
+        | 17 // FileAlignmentInformation
+        | 22 // FileStreamInformation
+        | 26 // FileMailslotQueryInformation
+        | 28 // FileCompressionInformation
+        | 46 // FileHardLinkInformation
+        | 48 // FileNormalizedNameInformation
+        | 54 // FileStandardLinkInformation
+        | 59 // FileIdInformation
+        | 73 // FileVolumeNameInformation
+        => 0,
+        _ => FILE_READ_ATTRIBUTES,
+    }
+}
+
+/// Windows `IopSetOperationAccess` table for `NtSetInformationFile` (`SEC-5`).
+pub(super) const fn set_file_info_access(class: u32) -> u32 {
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    match class {
+        14 | 16 | 30 | 41 | 61 => 0,
+        10 | 13 | 40 | 64 | 65 => DELETE,
+        19 | 20 | 39 => FILE_WRITE_DATA,
+        _ => FILE_WRITE_ATTRIBUTES,
+    }
+}
+
+/// Windows `IopQueryFsOperationAccess` table for `NtQueryVolumeInformationFile` (`SEC-5`).
+pub(super) const fn query_volume_info_access(class: u32) -> u32 {
+    match class {
+        6 => FILE_READ_DATA, // FileFsControlInformation
+        _ => 0,
+    }
+}
+
+/// Windows `IopSetFsOperationAccess` table for `NtSetVolumeInformationFile` (`SEC-5`).
+pub(super) const fn set_volume_info_access(class: u32) -> u32 {
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    match class {
+        2 | 6 | 8 => FILE_WRITE_DATA, // FileFsLabel / Control / ObjectId
+        _ => FILE_WRITE_ATTRIBUTES,
+    }
+}
+
+/// Access requirements for a read/write transfer.
+pub fn transfer_needs(major: u8) -> Needs {
+    if major == IRP_MJ_READ {
+        Needs::All(FILE_READ_DATA)
+    } else {
+        Needs::Write
+    }
+}
+
+/// Access requirements for a device or file-system control code.
+pub fn control_needs(code: u32) -> Needs {
+    Needs::All(ctl_access(code))
+}
+
+/// Resolve `handle` once into a referenced `FILE_OBJECT` (`ObRef`) and its
+/// granted access mask, checking `needs` for `UserMode` callers (IO-6).
+pub fn reference_file_for_io(
+    handle: u64,
+    mode: i8,
+    needs: Needs,
+) -> Result<(ObRef, u32), NTSTATUS> {
+    let (hmode, all) = match (mode, needs) {
+        (KERNEL_MODE, _) => (Mode::Kernel, 0),
+        (_, Needs::All(mask)) => (Mode::User, mask),
+        (_, Needs::Any(_) | Needs::Write) => (Mode::User, 0),
+    };
+    let (body, information) =
+        handle::reference_for(handle, Some(&raw const object::FILE_TYPE), all, hmode)?;
+    // SAFETY: an open file, referenced just above.
+    let flags = unsafe { (*body.cast::<FILE_OBJECT>()).Flags };
+    if hmode == Mode::User {
+        match needs {
+            Needs::Write if !may_write(information.granted, flags) => {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            Needs::Any(mask) if mask != 0 && (information.granted & mask) == 0 => {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            _ => {}
+        }
+    }
+    Ok((body, information.granted))
+}
+
+/// The open file `handle` names, with a reference and its granted access
+/// mask, for a request made on behalf of `mode` that needs `needs` of the
+/// handle. User mode's handle without it is refused: `STATUS_ACCESS_DENIED`.
+pub(super) fn file_for(
+    handle: u64,
+    mode: i8,
+    needs: Needs,
+) -> Result<(*mut FILE_OBJECT, u32), IoError> {
+    let (body, granted) = reference_file_for_io(handle, mode, needs).map_err(IoError::Handle)?;
+    Ok((body.into_raw().cast(), granted))
+}
+
+/// A requestor's buffer, as a system service is given it: an address
+/// and a length. Kernel mode's is trusted. User mode's is whatever the
+/// requestor chose to say, and is used only through checks and
+/// `mm::user::copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Buffer {
+    pub address: usize,
+    pub len: usize,
+}
+
+impl Buffer {
+    /// No buffer: a null pointer and no length.
+    pub const NONE: Self = Self { address: 0, len: 0 };
+
+    /// The kernel's own memory. An empty slice is no buffer.
+    fn of(bytes: &[u8]) -> Self {
+        if bytes.is_empty() {
+            Self::NONE
+        } else {
+            Self {
+                address: bytes.as_ptr().addr(),
+                len: bytes.len(),
+            }
+        }
+    }
+
+    fn ptr(self) -> *mut u8 {
+        core::ptr::with_exposed_provenance_mut(self.address)
+    }
+
+    /// What Windows makes of a user-mode requestor's buffer that the
+    /// I/O manager copies: a null pointer is no buffer, whatever length
+    /// came with it.
+    fn if_present(self) -> Self {
+        if self.address == 0 { Self::NONE } else { self }
+    }
+}
+
+/// Refuse a user-mode request whose buffer the I/O manager cannot use:
+/// the status of the exception Windows' own probe raises and catches.
+pub(super) const REFUSED: IoError = IoError::Refused(STATUS_ACCESS_VIOLATION);
+
+/// Probe a user-mode requestor's buffer for reading: it lies in the
+/// user range. Nothing is touched (`ProbeForRead`).
+pub(super) fn probe_read(buffer: Buffer) -> Result<(), IoError> {
+    if user::in_range(buffer.address, buffer.len) {
+        Ok(())
+    } else {
+        Err(REFUSED)
+    }
+}
+
+/// Probe a user-mode requestor's buffer for writing: it lies in the
+/// user range and every page of it can be written (`ProbeForWrite`).
+pub(super) fn probe_write(buffer: Buffer) -> Result<(), IoError> {
+    probe_read(buffer)?;
+    user::probe_pages(buffer.address, buffer.len).map_err(|_| REFUSED)
+}
+
+/// Copy a requestor's bytes into a system buffer: plainly from kernel
+/// memory, through the copy that may fail from user memory.
+///
+/// # Safety
+/// `system` has room for the buffer; a kernel-mode buffer is valid.
+pub(super) unsafe fn copy_in(system: *mut u8, buffer: Buffer, mode: i8) -> Result<(), IoError> {
+    // SAFETY: per the contract; a user buffer has been probed.
+    unsafe {
+        if mode == KERNEL_MODE {
+            core::ptr::copy_nonoverlapping(buffer.ptr(), system, buffer.len);
+            Ok(())
+        } else {
+            user::copy(system, buffer.ptr(), buffer.len).map_err(|_| REFUSED)
+        }
+    }
+}
+
+/// Acquire a synchronous file object's per-file serialization lock
+/// (`IopAcquireFileObjectLock`).
+///
+/// Uses a Dekker-ordered `SeqCst` double-check around `Waiters`, where each
+/// waiter exclusively owns its `+1`/`-1` balance (never decremented by
+/// [`release_file_lock`]) so `Waiters` can never underflow under contention or
+/// alerts, and returns `STATUS_ALERTED` / `STATUS_USER_APC` promptly (IO-8).
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT` the caller holds a reference to.
+pub unsafe fn acquire_file_lock(file: *mut FILE_OBJECT, mode: i8) -> NTSTATUS {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    // SAFETY: per the contract; `Busy`, `Waiters`, and `Lock` are fields of `FILE_OBJECT`.
+    unsafe {
+        let busy = AtomicU32::from_ptr(&raw mut (*file).Busy);
+        let waiters = AtomicU32::from_ptr(&raw mut (*file).Waiters);
+        let alertable = (*file).Flags & FO_ALERTABLE_IO != 0;
+        loop {
+            if busy
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return STATUS_SUCCESS;
+            }
+            waiters.fetch_add(1, Ordering::SeqCst);
+            if busy
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                waiters.fetch_sub(1, Ordering::SeqCst);
+                return STATUS_SUCCESS;
+            }
+            let st = ke::wait::wait_as(Some((&raw mut (*file).Lock).cast()), None, mode, alertable)
+                as NTSTATUS;
+            waiters.fetch_sub(1, Ordering::SeqCst);
+            if st != STATUS_SUCCESS {
+                return st;
+            }
+        }
+    }
+}
+
+/// Release a synchronous file object's per-file serialization lock
+/// (`IopReleaseFileObjectLock`).
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT` whose lock the caller acquired via
+/// [`acquire_file_lock`].
+pub unsafe fn release_file_lock(file: *mut FILE_OBJECT) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    // SAFETY: per the contract.
+    unsafe {
+        let busy = AtomicU32::from_ptr(&raw mut (*file).Busy);
+        let waiters = AtomicU32::from_ptr(&raw mut (*file).Waiters);
+        busy.store(0, Ordering::SeqCst);
+        if waiters.load(Ordering::SeqCst) > 0 {
+            ke::wait::KeSetEvent(&raw mut (*file).Lock, 0, 0);
+        }
+    }
+}
+
+/// Shared helper for `IoCreateStreamFileObject`, `IoCreateStreamFileObjectEx`,
+/// and `IoCreateStreamFileObjectLite`.
+///
+/// # Safety
+/// `file`, if not null, is an open file object; else `device` is a live device.
+/// `file_handle`, if not null, is writable. At `PASSIVE_LEVEL`.
+unsafe fn create_stream_file_object(
+    file: *mut FILE_OBJECT,
+    device: *mut DEVICE_OBJECT,
+    lite: bool,
+    file_handle: *mut *mut c_void,
+) -> *mut FILE_OBJECT {
+    // SAFETY: per the contract.
+    unsafe {
+        let device = if file.is_null() {
+            device
+        } else {
+            (*file).DeviceObject
+        };
+        let Some(body) = alloc_file_object() else {
+            crate::arch::seh::nk_entry_ExRaiseStatus(STATUS_INSUFFICIENT_RESOURCES);
+            unreachable!("ExRaiseStatus returned");
+        };
+        let stream = body.cast::<FILE_OBJECT>();
+        let vpb = (*device).Vpb.cast::<VPB>();
+        device::reference(device);
+        if !vpb.is_null() {
+            super::mount::reference(vpb);
+        }
+        (*stream).Type = IO_TYPE_FILE;
+        (*stream).Size = size_of::<FILE_OBJECT>() as i16;
+        (*stream).DeviceObject = device;
+        (*stream).Vpb = vpb.cast();
+        (*stream).Flags = FO_STREAM_FILE | FO_HANDLE_CREATED;
+        ke::wait::KeInitializeEvent(&raw mut (*stream).Lock, 1, 0);
+        ke::wait::KeInitializeEvent(&raw mut (*stream).Event, 0, 0);
+        (*stream).IrpList.Flink = &raw mut (*stream).IrpList;
+        (*stream).IrpList.Blink = &raw mut (*stream).IrpList;
+        if !lite {
+            let attributes = nk_ob::handles::Attributes {
+                inherit: false,
+                protect_from_close: false,
+            };
+            match handle::open_with(body, 0, attributes, true) {
+                Ok(handle) => {
+                    if !file_handle.is_null() {
+                        file_handle.write_unaligned(core::ptr::with_exposed_provenance_mut(
+                            handle as usize,
+                        ));
+                    } else {
+                        close(handle);
+                    }
+                }
+                Err(_) => {
+                    clear_file_flags(stream, FO_HANDLE_CREATED);
+                    if !file_handle.is_null() {
+                        file_handle.write_unaligned(core::ptr::null_mut());
+                    }
+                }
+            }
+        }
+        super::fs::trace(format_args!(
+            "stream file object {stream:p} (lite={lite}) on volume device {:p}",
+            if vpb.is_null() {
+                core::ptr::null_mut()
+            } else {
+                (*vpb).DeviceObject
+            }
+        ));
+        stream
+    }
+}
+
+/// [`IoCreateStreamFileObject`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iocreatestreamfileobject):
+/// a file object a file system uses to cache a stream it keeps for
+/// itself (a volume's metadata), on the device of `file` if one is
+/// given, else on `device`, with that device's volume parameter block.
+///
+/// # Safety
+/// `file`, if not null, is an open file object; else `device` is a live
+/// device. At `PASSIVE_LEVEL`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoCreateStreamFileObject(
+    file: *mut FILE_OBJECT,
+    device: *mut DEVICE_OBJECT,
+) -> *mut FILE_OBJECT {
+    // SAFETY: per the contract.
+    unsafe { create_stream_file_object(file, device, false, core::ptr::null_mut()) }
+}
+
+/// [`IoCreateStreamFileObjectEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iocreatestreamfileobjectex):
+/// like [`IoCreateStreamFileObject`], optionally returning the open handle in
+/// `file_handle` instead of closing it immediately.
+///
+/// # Safety
+/// As [`IoCreateStreamFileObject`]; `file_handle` is null or writable.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoCreateStreamFileObjectEx(
+    file: *mut FILE_OBJECT,
+    device: *mut DEVICE_OBJECT,
+    file_handle: *mut *mut c_void,
+) -> *mut FILE_OBJECT {
+    // SAFETY: per the contract.
+    unsafe { create_stream_file_object(file, device, false, file_handle) }
+}
+
+/// [`IoCreateStreamFileObjectLite`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iocreatestreamfileobjectlite):
+/// create a stream file object without creating a handle or sending
+/// `IRP_MJ_CLEANUP`.
+///
+/// # Safety
+/// As [`IoCreateStreamFileObject`].
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoCreateStreamFileObjectLite(
+    file: *mut FILE_OBJECT,
+    device: *mut DEVICE_OBJECT,
+) -> *mut FILE_OBJECT {
+    // SAFETY: per the contract.
+    unsafe { create_stream_file_object(file, device, true, core::ptr::null_mut()) }
+}
+
+/// Read an entire file from the NT namespace (e.g. `\SystemRoot\System32\ntdll.dll`),
+/// bounded to 64 MiB.
+pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
+    const GENERIC_READ_SYNC: u32 = 0x8010_0000;
+    const SHARE_READ_WRITE: u32 = 0x3;
+    let req = OpenRequest {
+        desired_access: GENERIC_READ_SYNC,
+        share_access: SHARE_READ_WRITE,
+        ..OpenRequest::new(path)
+    };
+    let (handle, _) = open(&req)?;
+    let mut std_info = [0u8; 24];
+    let q = query_information(handle, 5, &mut std_info);
+    if let Err(e) = q {
+        close(handle);
+        return Err(match e {
+            IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+            IoError::Handle(s) | IoError::Refused(s) => s,
+            IoError::NotCompleted { dispatch_status: s }
+            | IoError::StatusMismatch {
+                dispatch_status: s, ..
+            } => s,
+        });
+    }
+    let eof = i64::from_le_bytes(std_info[8..16].try_into().unwrap_or([0; 8]));
+    if eof <= 0 || eof > 64 * 1024 * 1024 {
+        close(handle);
+        return Err(STATUS_INVALID_IMAGE_FORMAT);
+    }
+    let total = eof as usize;
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(total).is_err() {
+        close(handle);
+        return Err(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    buf.resize(total, 0);
+    let mut off = 0usize;
+    while off < total {
+        let chunk = (total - off).min(64 * 1024);
+        match read_at(handle, off as i64, &mut buf[off..off + chunk]) {
+            Ok(r) if r.information > 0 => off += r.information,
+            Ok(_) => break,
+            Err(e) => {
+                close(handle);
+                return Err(match e {
+                    IoError::NoMemory => STATUS_INSUFFICIENT_RESOURCES,
+                    IoError::Handle(s) | IoError::Refused(s) => s,
+                    IoError::NotCompleted { dispatch_status: s }
+                    | IoError::StatusMismatch {
+                        dispatch_status: s, ..
+                    } => s,
+                });
+            }
+        }
+    }
+    close(handle);
+    buf.truncate(off);
+    Ok(buf)
+}
+
+/// [`IoIsFileObjectIgnoringSharing`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-ioisfileobjectignoringsharing):
+/// return `1` if `file_object` was marked with `IoSetFileObjectIgnoreSharing`,
+/// `0` otherwise (`rdbss.sys`).
+///
+/// # Safety
+/// `file_object` is null or a live `FILE_OBJECT`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoIsFileObjectIgnoringSharing(file_object: *const FILE_OBJECT) -> u8 {
+    if file_object.is_null() {
+        return 0;
+    }
+    // `FO_IGNORE_SHARING_ACCESS_CHECK` (`0x0080_0000` in `wdm.h` / `ntifs.h`).
+    const FO_IGNORE_SHARING_ACCESS_CHECK: u32 = 0x0080_0000;
+    // SAFETY: per caller contract.
+    u8::from(unsafe { ((*file_object).Flags & FO_IGNORE_SHARING_ACCESS_CHECK) != 0 })
+}
+
+/// [`IoSetFileOrigin`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosetfileorigin):
+/// mark or clear `FO_REMOTE_ORIGIN` on `file_object` (`mrxsmb20.sys`).
+///
+/// # Safety
+/// `file_object` is null or a live writable `FILE_OBJECT`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoSetFileOrigin(file_object: *mut FILE_OBJECT, remote: u8) -> NTSTATUS {
+    if file_object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const FO_REMOTE_ORIGIN: u32 = 0x0100_0000;
+    // SAFETY: per caller contract.
+    unsafe {
+        if remote != 0 {
+            set_file_flags(file_object, FO_REMOTE_ORIGIN);
+        } else {
+            clear_file_flags(file_object, FO_REMOTE_ORIGIN);
+        }
+    }
+    STATUS_SUCCESS
+}

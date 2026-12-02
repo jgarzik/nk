@@ -3,6 +3,6 @@
 # each open as an open of the device itself.
 scenario: x86_64
 fails: io.open.remainder
-file: kernel/io/file.rs
+file: kernel/io/file/parse.rs
 replace:         let named = set_name(file, remainder);
 with:         let named = set_name(file, &[]);

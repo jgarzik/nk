@@ -262,8 +262,12 @@ unsafe fn init(irp: *mut IRP, packet_size: u16, locations: i8) {
 }
 
 /// Allocate an IRP with `stack_size` stack locations, as `IoAllocateIrp`
-/// does.
+/// does. Rejects `stack_size <= 0` or `>= i8::MAX` (since `CurrentLocation =
+/// stack_size + 1` must fit in `i8`, `IO-4`).
 pub fn alloc(stack_size: i8) -> *mut IRP {
+    if !(1..i8::MAX).contains(&stack_size) {
+        return core::ptr::null_mut();
+    }
     // The IRP and its stack locations, as large as Windows makes them,
     // then NK's own block.
     let (locations, size) = irp_size(stack_size);
@@ -437,11 +441,18 @@ unsafe fn enroll_file_irp(irp: *mut IRP, file: *mut FILE_OBJECT, caller_iosb: us
 ///
 /// # Safety
 /// `irp` is a live IRP.
-unsafe fn untrack_irp(irp: *mut IRP) {
+/// Unlink `irp` from its owning thread's `irp_list` and file's `IrpList`,
+/// dropping the tracked file reference and returning any tracked thread
+/// reference to the caller so [`complete_request`] can keep `(*irp).Thread`
+/// pinned across copy-out and APC delivery (`IO-3`).
+///
+/// # Safety
+/// `irp` must be a live IRP.
+unsafe fn untrack_irp_keep_thread(irp: *mut IRP) -> *mut u8 {
     // SAFETY: per the contract.
     unsafe {
         let Some(priv_block) = private(irp) else {
-            return;
+            return core::ptr::null_mut();
         };
         let thread = (*priv_block)
             .tracked_thread
@@ -450,7 +461,6 @@ unsafe fn untrack_irp(irp: *mut IRP) {
             ke::thread::with_irp_list(thread, |_| {
                 list_remove(&raw mut (*irp).ThreadListEntry);
             });
-            crate::ob::object::dereference(thread.cast());
         }
         let file = (*priv_block)
             .tracked_file
@@ -461,6 +471,22 @@ unsafe fn untrack_irp(irp: *mut IRP) {
                 list_remove(&raw mut (*priv_block).file_link);
             }
             crate::ob::object::dereference(file.cast());
+        }
+        thread.cast()
+    }
+}
+
+/// Unlink `irp` from its owning thread's `irp_list` and file's `IrpList`,
+/// releasing both tracked references.
+///
+/// # Safety
+/// `irp` must be a live IRP.
+unsafe fn untrack_irp(irp: *mut IRP) {
+    // SAFETY: per the contract.
+    unsafe {
+        let thread = untrack_irp_keep_thread(irp);
+        if !thread.is_null() {
+            crate::ob::object::dereference(thread);
         }
     }
 }
@@ -756,7 +782,7 @@ pub unsafe extern "C" fn IoAllocateIrpEx(
     stack_size: i8,
     charge_quota: u8,
 ) -> *mut IRP {
-    if stack_size <= 0 {
+    if !(1..i8::MAX).contains(&stack_size) {
         return core::ptr::null_mut();
     }
     let mut needed = stack_size;
@@ -764,7 +790,10 @@ pub unsafe extern "C" fn IoAllocateIrpEx(
         // SAFETY: `device_object` is non-null and live per caller contract.
         let flags = unsafe { (&raw const (*device_object).Flags).read() };
         if flags & 0x0800_0000 != 0 {
-            needed = needed.saturating_add(1);
+            let Some(inc) = needed.checked_add(1).filter(|&n| n < i8::MAX) else {
+                return core::ptr::null_mut();
+            };
+            needed = inc;
         }
     }
     IoAllocateIrp(needed, charge_quota)
@@ -952,6 +981,12 @@ pub unsafe extern "C" fn IofCompleteRequest(irp: *mut IRP, priority_boost: i8) {
         if (*irp).IoStatus.Status == STATUS_PENDING {
             kd::bugcheck(format_args!(
                 "IoCompleteRequest: IRP {irp:p} completed with STATUS_PENDING"
+            ));
+        }
+        if !(*irp).CancelRoutine.is_null() {
+            kd::bugcheck(format_args!(
+                "CANCEL_STATE_IN_COMPLETED_IRP: IRP {irp:p} still has CancelRoutine {:p}",
+                (*irp).CancelRoutine
             ));
         }
 
@@ -1243,22 +1278,38 @@ unsafe fn complete_request(irp: *mut IRP) {
                 0,
             ),
         };
-        untrack_irp(irp);
+        // Keep any tracked thread reference alive until after user copy-out
+        // and APC delivery so `irp_thread` cannot be freed mid-completion (`IO-3`).
+        let tracked_thread_ref = untrack_irp_keep_thread(irp);
         let irp_thread = (*irp).Thread;
-        // User-mode copy-out (buffered output and UserIosb) is only safe when
-        // executing in the requesting process's address space. If the issuing
-        // thread already exited and `finish` fell back to inline completion in
-        // an unrelated process/DPC context, skip user-memory writes rather than
-        // corrupting another process's address space.
-        let can_copy_user = if irp_thread.is_null() {
-            false
-        } else if irp_thread.cast() == ke::thread::current() {
+        let req_proc = if irp_thread.is_null() {
+            core::ptr::null_mut()
+        } else {
+            crate::ps::process::PsGetThreadProcess(irp_thread.cast())
+        };
+        let cur_proc = crate::ps::process::PsGetCurrentProcess();
+        let same_process = !irp_thread.is_null()
+            && (irp_thread.cast() == ke::thread::current() || req_proc == cur_proc);
+        let needs_user_buf_copy = (flags & IRP_BUFFERED_IO != 0)
+            && (flags & IRP_INPUT_OPERATION != 0)
+            && !nt_error(status)
+            && !(*irp).SystemBuffer.is_null()
+            && (*irp).RequestorMode != KERNEL_MODE;
+        let pending_returned = (*irp).PendingReturned != 0;
+        let sync_error_async_pre = async_completion && nt_error(result.Status) && !pending_returned;
+        let needs_user_iosb = !(*irp).UserIosb.is_null() && !sync_error_async_pre && user_iosb;
+        let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
+        let attached = if !same_process
+            && (needs_user_buf_copy || needs_user_iosb)
+            && !req_proc.is_null()
+            && ke::irql::current() <= nk_ntabi::pcr::APC_LEVEL
+        {
+            crate::ps::process::KeStackAttachProcess(req_proc, apc_state.as_mut_ptr());
             true
         } else {
-            let req_proc = crate::ps::process::PsGetThreadProcess(irp_thread.cast());
-            let cur_proc = crate::ps::process::PsGetCurrentProcess();
-            req_proc == cur_proc
+            false
         };
+        let can_copy_user = same_process || attached;
         if flags & IRP_BUFFERED_IO != 0 {
             let buffer = (*irp).SystemBuffer.cast::<u8>();
             // Results are copied out unless the request failed outright
@@ -1293,8 +1344,12 @@ unsafe fn complete_request(irp: *mut IRP) {
                 }
                 let requestor = (*irp).UserBuffer.cast::<u8>();
                 if (*irp).RequestorMode == KERNEL_MODE {
-                    core::ptr::copy_nonoverlapping(buffer, requestor, count);
-                } else if can_copy_user && crate::mm::user::copy(requestor, buffer, count).is_err()
+                    if count > 0 {
+                        core::ptr::copy_nonoverlapping(buffer, requestor, count);
+                    }
+                } else if can_copy_user
+                    && count > 0
+                    && crate::mm::user::copy(requestor, buffer, count).is_err()
                 {
                     // User mode's buffer was probed when the request was
                     // made and may be gone by now: the request ends
@@ -1311,7 +1366,6 @@ unsafe fn complete_request(irp: *mut IRP) {
             }
         }
         super::mdl::release_chain(irp);
-        let pending_returned = (*irp).PendingReturned != 0;
         // Per Windows `IopCompleteRequest`: an asynchronous request that fails
         // synchronously (`NT_ERROR` with `PendingReturned == 0`) reports the
         // error via the syscall return value alone — skip UserIosb, IOCP
@@ -1330,6 +1384,9 @@ unsafe fn complete_request(irp: *mut IRP) {
             } else {
                 (*irp).UserIosb.write(result);
             }
+        }
+        if attached {
+            crate::ps::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
         }
         let event = (*irp).UserEvent;
         let orig_file = (*irp).OriginalFileObject;
@@ -1414,6 +1471,9 @@ unsafe fn complete_request(irp: *mut IRP) {
             // Last: from here a requestor that keeps its IRP may free
             // it, and one that does not may let go of the event.
             ke::wait::KeSetEvent(event, boost, 0);
+        }
+        if !tracked_thread_ref.is_null() {
+            crate::ob::object::dereference(tracked_thread_ref);
         }
         if !held_thread.is_null() {
             crate::ob::object::dereference(held_thread);
@@ -1582,7 +1642,7 @@ pub unsafe fn free(irp: *mut IRP) {
 /// an IRP of a driver's own, with `stack_size` stack locations, or null.
 /// Nothing is charged to a process: NK keeps no quota.
 pub extern "C" fn IoAllocateIrp(stack_size: i8, _charge_quota: u8) -> *mut IRP {
-    if stack_size <= 0 {
+    if !(1..i8::MAX).contains(&stack_size) {
         return core::ptr::null_mut();
     }
     alloc(stack_size)
@@ -1611,7 +1671,7 @@ pub unsafe extern "C" fn IoFreeIrp(irp: *mut IRP) {
 /// `irp` is writable for `packet_size` bytes, which no request uses.
 pub unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16, stack_size: i8) {
     let (_, needed) = irp_size(stack_size);
-    if stack_size < 1 || usize::from(packet_size) < needed {
+    if !(1..i8::MAX).contains(&stack_size) || usize::from(packet_size) < needed {
         kd::bugcheck(format_args!(
             "IoInitializeIrp: {packet_size:#x} bytes do not hold an IRP with {stack_size} \
              stack locations"
@@ -1630,9 +1690,13 @@ pub unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16, stack_
             }
             _ => None,
         };
-        if own_expected.is_some() {
+        let saved_refs = if let Some(expected) = own_expected {
             untrack_irp(irp);
-        }
+            let priv_block = irp.cast::<u8>().add(expected).cast::<Private>();
+            (*priv_block).live_refs.load(Ordering::Acquire).max(1)
+        } else {
+            1
+        };
         init(irp, packet_size, stack_size);
         if let Some(expected) = own_expected {
             let priv_block = irp.cast::<u8>().add(expected).cast::<Private>();
@@ -1641,8 +1705,8 @@ pub unsafe extern "C" fn IoInitializeIrp(irp: *mut IRP, packet_size: u16, stack_
             let fl = &raw mut (*priv_block).file_link;
             (*fl).Flink = fl;
             (*fl).Blink = fl;
-            // Restore the owner reference so `IoReuseIrp` preserves `live_refs == 1`.
-            (*priv_block).live_refs.store(1, Ordering::Release);
+            // Preserve live reference count across `IoInitializeIrp` / `IoReuseIrp` (`IO-4`).
+            (*priv_block).live_refs.store(saved_refs, Ordering::Release);
         }
     }
 }

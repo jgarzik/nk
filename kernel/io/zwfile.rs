@@ -1021,8 +1021,8 @@ unsafe fn nt_control_file(
         // SAFETY: `file_ref` keeps `dev_ptr` and its `DriverObject` alive.
         let d = unsafe { (*dev_ptr).DriverObject };
         if !d.is_null() {
-            // SAFETY: `DriverName` is a valid kernel `UNICODE_STRING`.
-            let us = unsafe { &(*d).DriverName };
+            // SAFETY: `DriverName` is a valid kernel `UNICODE_STRING` (raw read avoids `&DRIVER_OBJECT` ref).
+            let us = unsafe { (&raw const (*d).DriverName).read() };
             if !us.Buffer.is_null() && us.Length > 0 {
                 // SAFETY: `Buffer` holds `Length / 2` UTF-16 code units.
                 let units =
@@ -1071,14 +1071,16 @@ unsafe fn nt_control_file(
             },
         );
     }
-    let ev_ref = match prepare_io_event(event, mode) {
-        Ok(e) => e,
-        Err(st) => return st,
-    };
-    // Serialize synchronous control I/O on `FileObject->Lock` (IO-2).
+    // Serialize synchronous control I/O on `FileObject->Lock` BEFORE resetting
+    // the caller's event (consistent with `nt_transfer_file` and Windows
+    // `IopAcquireFileObjectLock`, `ARCH-C1`).
     // SAFETY: `file_ref` keeps `fo` alive while acquiring the lock.
     let _sync_lock = match unsafe { SyncFileLock::acquire_for(fo, mode) } {
         Ok(lock) => lock,
+        Err(st) => return st,
+    };
+    let ev_ref = match prepare_io_event(event, mode) {
+        Ok(e) => e,
         Err(st) => return st,
     };
     // SAFETY: per the contract; consumes `file_ref`.

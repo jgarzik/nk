@@ -54,6 +54,7 @@ pub static GROUP: Group = Group {
         "ke.sync.audit",
         "se.hardening.audit",
         "ob.audit",
+        "io.audit",
     ],
     run,
     manual: false,
@@ -843,6 +844,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ke.sync.audit", ke_sync_audit);
     r.check("se.hardening.audit", se_hardening_audit);
     r.check("ob.audit", ob_audit);
+    r.check("io.audit", io_audit);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -3524,6 +3526,247 @@ fn ob_audit() -> Result<(), &'static str> {
         return Err("NtDuplicateObject allowed UserMode access expansion on null-SD object");
     }
 
+    Ok(())
+}
+
+/// Regression tests for Commit 4 (`ARCH-C1`, `IO-1..6`, `SEC-5`):
+/// - `MmAdvanceMdl` with `new_count == 0` unmaps and clears `MDL_PAGES_LOCKED`
+///   and `MDL_MAPPED_TO_SYSTEM_VA` even when `skip_pages < old_pages` (`IO-2`);
+/// - `MmMapMdl` maps via a private temporary VA without mutating `MDL_MAPPED_TO_SYSTEM_VA` (`IO-6`);
+/// - `IoAllocateIrp(127, 0)` rejects `stack_size >= i8::MAX` (`IO-4`);
+/// - `SEC-5` access-mask enforcement on `set_volume_information_as`,
+///   `query_ea_as`, `set_ea_captured`, `query_quota_as`, `set_quota_captured`,
+///   `query_information_as(FileBasicInformation)`, and `lock_control_as`;
+/// - `set_volume_information_as` probes/fault-protects user buffers (`IO-1`).
+fn io_audit() -> Result<(), &'static str> {
+    use crate::io::{file, irp, mdl};
+    use crate::ob::object;
+    use nk_ntabi::io::{FILE_OBJECT, FILE_WRITE_DATA, MDL_MAPPED_TO_SYSTEM_VA, USER_MODE};
+    use nk_ntabi::status::{STATUS_ACCESS_DENIED, STATUS_SUCCESS};
+
+    // 1. IO-4: IoAllocateIrp(i8::MAX, 0) must return null rather than overflowing CurrentLocation.
+    if !irp::IoAllocateIrp(i8::MAX, 0).is_null() {
+        return Err("IoAllocateIrp(127) did not return null");
+    }
+
+    // 2. IO-2 & IO-6: MmMapMdl private mapping + MmAdvanceMdl full-range tail unlock/unmap.
+    let buf = pool::alloc_zeroed(6000, u32::from_le_bytes(*b"IoAu"));
+    if buf.is_null() {
+        return Err("pool alloc failed in io.audit");
+    }
+    // SAFETY: `buf` is a live 6000-byte nonpaged pool buffer.
+    let m = unsafe { IoAllocateMdl(buf.cast(), 6000, 0, 0, core::ptr::null_mut()) };
+    if m.is_null() {
+        let _ = pool::free(buf);
+        return Err("IoAllocateMdl failed in io.audit");
+    }
+    // SAFETY: `m` describes `buf`; lock & map via MmMapMdl then test MmAdvanceMdl(6000).
+    let res_mdl: Result<(), &'static str> = unsafe {
+        mdl::probe_and_lock(m, KERNEL_MODE, IO_MODIFY_ACCESS)
+            .map_err(|_| "probe_and_lock failed in io.audit")?;
+        static SAW_MAGIC: AtomicU32 = AtomicU32::new(0);
+        /// # Safety
+        /// Called by `MmMapMdl` with a valid temporary mapping of `m`.
+        unsafe extern "C" fn map_cb(_ctx: *mut c_void, va: *mut c_void) {
+            if !va.is_null() {
+                // SAFETY: `va` is a writable temporary mapping of 6000 bytes.
+                unsafe {
+                    va.cast::<u32>().write(0xA55A_1234);
+                    SAW_MAGIC.store(va.cast::<u32>().read(), Ordering::Release);
+                }
+            }
+        }
+        let st_map = mdl::MmMapMdl(
+            m,
+            0x04, /* PAGE_READWRITE */
+            Some(map_cb),
+            core::ptr::null_mut(),
+        );
+        if st_map != STATUS_SUCCESS || SAW_MAGIC.load(Ordering::Acquire) != 0xA55A_1234 {
+            MmUnlockPages(m);
+            return Err("MmMapMdl failed to map or invoke callback");
+        }
+        if (*m).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
+            MmUnlockPages(m);
+            return Err("MmMapMdl mutated shared MDL_MAPPED_TO_SYSTEM_VA flag");
+        }
+        // Map `m` dynamically, then advance the entire 6000 bytes (`old_pages == 2`, `skip_pages == 1`).
+        let va = mdl::MmMapLockedPagesSpecifyCache(m, KERNEL_MODE, 1, core::ptr::null_mut(), 0, 0);
+        if va.is_null() {
+            MmUnlockPages(m);
+            return Err("MmMapLockedPagesSpecifyCache failed in io.audit");
+        }
+        let st_adv = mdl::MmAdvanceMdl(m, 6000);
+        if st_adv != STATUS_SUCCESS {
+            return Err("MmAdvanceMdl(6000) failed");
+        }
+        if (*m).ByteCount != 0
+            || (*m).MdlFlags & MDL_PAGES_LOCKED != 0
+            || (*m).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0
+            || !(*m).MappedSystemVa.is_null()
+        {
+            return Err("MmAdvanceMdl(full) left locked/mapped flags or MappedSystemVa stale");
+        }
+        Ok(())
+    };
+    // SAFETY: `m` is unlocked/unmapped above (or on error paths); free MDL and buffer.
+    unsafe { IoFreeMdl(m) };
+    let _ = pool::free(buf);
+    res_mdl?;
+
+    // 3. SEC-5 + IO-1: verify handle access masks and user buffer fault protection.
+    /// # Safety
+    /// Dispatch routine for the temporary test device in `io.audit`.
+    unsafe extern "C" fn audit_dispatch(
+        _dev: *mut DEVICE_OBJECT,
+        req: *mut nk_ntabi::io::IRP,
+    ) -> nk_ntabi::status::NTSTATUS {
+        // SAFETY: `req` is a live IRP owned by this dispatch routine.
+        unsafe {
+            (*req).IoStatus.Status = STATUS_SUCCESS;
+            (*req).IoStatus.Information = 0;
+            irp::IofCompleteRequest(req, 0);
+        }
+        STATUS_SUCCESS
+    }
+    let mut drv = core::mem::MaybeUninit::<DRIVER_OBJECT>::zeroed();
+    // SAFETY: local `DRIVER_OBJECT` initialized before `IoCreateDevice`.
+    unsafe {
+        (*drv.as_mut_ptr()).MajorFunction.fill(Some(audit_dispatch));
+    }
+    let mut dev: *mut DEVICE_OBJECT = core::ptr::null_mut();
+    // SAFETY: `drv` stays live until after `IoDeleteDevice(dev)` below.
+    if unsafe {
+        IoCreateDevice(
+            drv.as_mut_ptr(),
+            0,
+            core::ptr::null(),
+            0x22,
+            0,
+            0,
+            &raw mut dev,
+        )
+    } != STATUS_SUCCESS
+    {
+        return Err("IoCreateDevice failed in io.audit");
+    }
+    let fo = object::create(&object::FILE_TYPE, size_of::<FILE_OBJECT>())
+        .ok_or("failed to create test FILE_OBJECT")?;
+    // SAFETY: `dev` and `fo` are live; `file::deleted` releases one reference on `DeviceObject`.
+    unsafe {
+        crate::io::device::reference(dev);
+        (*fo.cast::<FILE_OBJECT>()).DeviceObject = dev;
+        crate::ke::wait::KeInitializeEvent(&raw mut (*fo.cast::<FILE_OBJECT>()).Event, 0, 0);
+    }
+    let h_sync_only =
+        // SAFETY: `fo` is a live `FILE_OBJECT`.
+        unsafe {
+            handle::open_with(
+                fo,
+                0x0010_0000, // SYNCHRONIZE only
+                nk_ob::handles::Attributes::default(),
+                false,
+            )
+        }
+        .map_err(|_| "open_with(SYNCHRONIZE) failed")?;
+    let h_write =
+        // SAFETY: `fo` is a live `FILE_OBJECT`.
+        unsafe {
+            handle::open_with(
+                fo,
+                FILE_WRITE_DATA,
+                nk_ob::handles::Attributes::default(),
+                false,
+            )
+        }
+        .map_err(|_| "open_with(FILE_WRITE_DATA) failed")?;
+    // SAFETY: handles own references; drop initial creation reference.
+    unsafe { object::dereference(fo) };
+
+    let dummy = [0u8; 16];
+    let dummy_buf = file::Buffer {
+        address: 0x1000,
+        len: 16,
+    };
+    let check_denied = |res: Result<file::IoResult, file::IoError>| -> bool {
+        matches!(
+            res,
+            Ok(file::IoResult {
+                status: STATUS_ACCESS_DENIED,
+                ..
+            }) | Err(file::IoError::Handle(STATUS_ACCESS_DENIED))
+        )
+    };
+    let ok_sec5 = check_denied(file::set_volume_information_as(
+        h_sync_only,
+        2, // FileFsLabelInformation
+        dummy_buf,
+        USER_MODE,
+    )) && check_denied(file::query_ea_as(
+        h_sync_only,
+        dummy_buf,
+        false,
+        None,
+        None,
+        false,
+        USER_MODE,
+    )) && check_denied(file::set_ea_captured(h_sync_only, &dummy, USER_MODE))
+        && check_denied(file::query_quota_as(
+            h_sync_only,
+            dummy_buf,
+            false,
+            None,
+            None,
+            false,
+            USER_MODE,
+        ))
+        && check_denied(file::set_quota_captured(h_sync_only, &dummy, USER_MODE))
+        && check_denied(
+            // SAFETY: user-mode access check runs before probing buffer.
+            unsafe {
+                file::query_information_as(
+                    h_sync_only,
+                    4, // FileBasicInformation (requires FILE_READ_ATTRIBUTES)
+                    dummy_buf,
+                    USER_MODE,
+                )
+            },
+        )
+        && check_denied(file::lock_control_as(
+            h_sync_only,
+            0x01,
+            0,
+            0,
+            16,
+            0,
+            USER_MODE,
+        ));
+
+    // IO-1: set_volume_information_as with FILE_WRITE_DATA + unmapped user address 0x1000
+    // must fault-protect via `system_buffer_as` and return STATUS_ACCESS_VIOLATION (not crash!).
+    let res_probe = file::set_volume_information_as(h_write, 2, dummy_buf, USER_MODE);
+    let ok_probe = matches!(
+        res_probe,
+        Ok(file::IoResult {
+            status: nk_ntabi::status::STATUS_ACCESS_VIOLATION,
+            ..
+        }) | Err(file::IoError::Refused(
+            nk_ntabi::status::STATUS_ACCESS_VIOLATION
+        ))
+    );
+
+    let _ = handle::close_for(h_sync_only, nk_ob::handles::Mode::User);
+    let _ = handle::close_for(h_write, nk_ob::handles::Mode::User);
+    // SAFETY: both handles closed and `fo` deleted; delete temporary device.
+    unsafe { IoDeleteDevice(dev) };
+    if !ok_sec5 {
+        return Err("SEC-5 access mask check failed on SYNCHRONIZE-only handle");
+    }
+    if !ok_probe {
+        return Err(
+            "set_volume_information_as did not return STATUS_ACCESS_VIOLATION on bad user buffer",
+        );
+    }
     Ok(())
 }
 

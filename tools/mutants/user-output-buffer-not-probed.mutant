@@ -3,5 +3,5 @@
 # the request completes.
 scenario: x86_64
 fails: sioctl.user-buffers
-file: kernel/io/file.rs
+file: kernel/io/file/request.rs
 remove:                     probe_write(output)?;

@@ -2050,7 +2050,7 @@ paths = [
     "kernel/ob/",
     "kernel/cm/",
     "kernel/mm/view.rs",
-    "kernel/io/file.rs",
+    "kernel/io/file/",
     "kernel/svc/capture.rs",
     "kernel/selftest/setoken.rs",
 ]
