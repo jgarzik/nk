@@ -98,6 +98,10 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
     token.token_id = allocate_luid();
     token.modified_id = allocate_luid();
     let initial_session = token.session_id;
+    let initial_mandatory = token.mandatory_policy;
+    let initial_ui_access = token.ui_access;
+    let initial_virt = token.virtualization_enabled;
+    let initial_origin = token.origin;
     let mut enabled_mask = 0u64;
     for p in &token.privileges {
         if p.luid < 64 && (p.attributes & SE_PRIVILEGE_ENABLED) != 0 {
@@ -116,10 +120,10 @@ pub fn create(mut token: Token) -> Option<*mut u8> {
         body.cast::<TokenBody>().write(TokenBody {
             magic: MAGIC_REAL,
             session_id: AtomicU32::new(initial_session),
-            mandatory_policy: AtomicU32::new(1),
-            ui_access: AtomicU32::new(0),
-            virtualization_enabled: AtomicU32::new(0),
-            origin: AtomicU64::new(0),
+            mandatory_policy: AtomicU32::new(initial_mandatory),
+            ui_access: AtomicU32::new(initial_ui_access),
+            virtualization_enabled: AtomicU32::new(initial_virt),
+            origin: AtomicU64::new(initial_origin),
             parent_token_id: AtomicU64::new(0),
             enabled_privileges: AtomicU64::new(enabled_mask),
             group_attrs,
@@ -207,15 +211,7 @@ pub unsafe extern "C" fn SeFilterToken(
     copy.token_id = allocate_luid();
     copy.modified_id = allocate_luid();
     if !new_restricted.is_empty() {
-        let was_unrestricted = copy.restricted_sids.is_empty();
-        if was_unrestricted {
-            copy.restricted_sids = new_restricted;
-        } else {
-            copy.restricted_sids
-                .retain(|existing| new_restricted.iter().any(|n| n.sid == existing.sid));
-        }
-        copy.write_restricted =
-            (flags & WRITE_RESTRICTED) != 0 && (was_unrestricted || copy.write_restricted);
+        copy.apply_restricted_sids(new_restricted, (flags & WRITE_RESTRICTED) != 0);
     }
     if (flags & DISABLE_MAX_PRIVILEGE) != 0 {
         copy.privileges
@@ -248,6 +244,9 @@ pub unsafe extern "C" fn SeFilterToken(
                     continue;
                 }
                 let disable_bytes = core::slice::from_raw_parts(sid_ptr, sid_len);
+                if copy.user.sid.as_slice() == disable_bytes {
+                    copy.user.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
+                }
                 for g in &mut copy.groups {
                     if g.sid.as_slice() == disable_bytes {
                         g.attributes &= !SE_GROUP_ENABLED;
@@ -454,6 +453,10 @@ pub unsafe fn snapshot(body: *mut u8) -> Token {
     let tb = unsafe { &*body.cast::<TokenBody>() };
     let mut tok = tb.token.clone();
     tok.session_id = tb.session_id.load(Ordering::Acquire);
+    tok.origin = tb.origin.load(Ordering::Acquire);
+    tok.mandatory_policy = tb.mandatory_policy.load(Ordering::Acquire);
+    tok.ui_access = tb.ui_access.load(Ordering::Acquire);
+    tok.virtualization_enabled = tb.virtualization_enabled.load(Ordering::Acquire);
     let mask = tb.enabled_privileges.load(Ordering::Acquire);
     for p in &mut tok.privileges {
         if p.luid < 64 {
@@ -487,19 +490,40 @@ pub fn snapshot_current_effective() -> Option<Token> {
     // SAFETY: local subject context and live `cur_proc`.
     unsafe {
         SeCaptureSubjectContextEx(cur_thread.cast(), cur_proc, subject.as_mut_ptr());
-        let snap = snapshot(effective_body(subject.as_ptr()));
+        let subj = subject.assume_init_ref();
+        let body = effective_body(subject.as_ptr());
+        let snap = if body.is_null() {
+            None
+        } else {
+            let mut s = snapshot(body);
+            if !subj.ClientToken.is_null() {
+                s.token_type = TokenType::Impersonation;
+                s.impersonation_level = subj.ImpersonationLevel;
+            }
+            Some(s)
+        };
         SeReleaseSubjectContext(subject.as_mut_ptr());
-        Some(snap)
+        snap
     }
 }
 
 /// Return value of [`adjust_groups`]: `(changed_previous_states, all_assigned)`.
 pub type AdjustedGroups = (alloc::vec::Vec<(alloc::vec::Vec<u8>, u32)>, bool);
 
+/// Outcome of [`adjust_groups`].
+pub enum AdjustGroupsOutcome {
+    /// Mutation succeeded; contains `(changed_previous_states, all_assigned, needed_bytes)`.
+    Applied(AdjustedGroups, u32),
+    /// Caller's `PreviousState` buffer was smaller than `needed_bytes`; no
+    /// groups were modified.
+    BufferTooSmall(u32),
+    /// Validation error (e.g. `STATUS_CANT_DISABLE_MANDATORY`); no groups were modified.
+    Error(NTSTATUS),
+}
+
 /// Adjust group enablement on a real `TOKEN_TYPE` object (`NtAdjustGroupsToken`).
-/// Returns `Ok((changed_previous_states, all_requested_were_present))` or
-/// `Err(STATUS_CANT_DISABLE_MANDATORY)` when a caller attempts to disable a
-/// mandatory group.
+/// Validates mandatory-group constraints and optional `prev_buf_cap` before
+/// mutating any group slot.
 ///
 /// # Safety
 /// `body` is a live `TOKEN_TYPE` object.
@@ -507,7 +531,8 @@ pub unsafe fn adjust_groups(
     body: *mut u8,
     reset_to_default: bool,
     reqs: &[(alloc::vec::Vec<u8>, u32)],
-) -> Result<AdjustedGroups, NTSTATUS> {
+    prev_buf_cap: Option<u32>,
+) -> AdjustGroupsOutcome {
     const SE_GROUP_MANDATORY: u32 = 0x1;
     const SE_GROUP_ENABLED_BY_DEFAULT: u32 = 0x2;
     const SE_GROUP_INTEGRITY: u32 = 0x20;
@@ -519,6 +544,25 @@ pub unsafe fn adjust_groups(
     let mut prev = alloc::vec::Vec::new();
 
     if reset_to_default {
+        if let Some(cap) = prev_buf_cap {
+            let mut changed_count = 0usize;
+            let mut sid_bytes_total = 0usize;
+            for (g, slot) in tb.token.groups.iter().zip(tb.group_attrs.iter()) {
+                if (g.attributes & IMMUTABLE) != 0 {
+                    continue;
+                }
+                let want_enabled = (g.attributes & SE_GROUP_ENABLED_BY_DEFAULT) != 0;
+                let cur = slot.load(Ordering::Acquire);
+                if ((cur & SE_GROUP_ENABLED) != 0) != want_enabled {
+                    changed_count += 1;
+                    sid_bytes_total += (g.sid.len() + 3) & !3;
+                }
+            }
+            let needed = (8 + changed_count * 16 + sid_bytes_total) as u32;
+            if cap < needed {
+                return AdjustGroupsOutcome::BufferTooSmall(needed);
+            }
+        }
         for (g, slot) in tb.token.groups.iter().zip(tb.group_attrs.iter()) {
             if (g.attributes & IMMUTABLE) != 0 {
                 continue;
@@ -533,7 +577,9 @@ pub unsafe fn adjust_groups(
                 prev.push((g.sid.clone(), old));
             }
         }
-        return Ok((prev, true));
+        let sid_bytes_total: usize = prev.iter().map(|(s, _)| (s.len() + 3) & !3).sum();
+        let needed = (8 + prev.len() * 16 + sid_bytes_total) as u32;
+        return AdjustGroupsOutcome::Applied((prev, true), needed);
     }
 
     // Validate before mutating: attempting to disable a mandatory group fails
@@ -547,7 +593,36 @@ pub unsafe fn adjust_groups(
                 .find(|g| g.sid.as_slice() == sid.as_slice())
             && (g.attributes & SE_GROUP_MANDATORY) != 0
         {
-            return Err(STATUS_CANT_DISABLE_MANDATORY);
+            return AdjustGroupsOutcome::Error(STATUS_CANT_DISABLE_MANDATORY);
+        }
+    }
+
+    if let Some(cap) = prev_buf_cap {
+        let mut changed_count = 0usize;
+        let mut sid_bytes_total = 0usize;
+        for (sid, attrs) in reqs {
+            let Some((idx, g)) = tb
+                .token
+                .groups
+                .iter()
+                .enumerate()
+                .find(|(_, g)| g.sid.as_slice() == sid.as_slice())
+            else {
+                continue;
+            };
+            if (g.attributes & IMMUTABLE) != 0 {
+                continue;
+            }
+            let want_enabled = (*attrs & SE_GROUP_ENABLED) != 0;
+            let cur = tb.group_attrs[idx].load(Ordering::Acquire);
+            if ((cur & SE_GROUP_ENABLED) != 0) != want_enabled {
+                changed_count += 1;
+                sid_bytes_total += (g.sid.len() + 3) & !3;
+            }
+        }
+        let needed = (8 + changed_count * 16 + sid_bytes_total) as u32;
+        if cap < needed {
+            return AdjustGroupsOutcome::BufferTooSmall(needed);
         }
     }
 
@@ -577,7 +652,9 @@ pub unsafe fn adjust_groups(
             prev.push((g.sid.clone(), old));
         }
     }
-    Ok((prev, all_assigned))
+    let sid_bytes_total: usize = prev.iter().map(|(s, _)| (s.len() + 3) & !3).sum();
+    let needed = (8 + prev.len() * 16 + sid_bytes_total) as u32;
+    AdjustGroupsOutcome::Applied((prev, all_assigned), needed)
 }
 
 /// Adjust privileges on a real `TOKEN_TYPE` object (`NtAdjustPrivilegesToken`).
@@ -734,7 +811,8 @@ pub unsafe fn from_access_info(
             restricted_sids.push(r_user);
             restricted_sids.extend(r_groups);
         }
-        let write_restricted = !restricted_sids.is_empty() && (tai.Flags & 0x0800) != 0;
+        let restricted = !restricted_sids.is_empty() || (tai.Flags & 0x0010) != 0;
+        let write_restricted = restricted && (tai.Flags & 0x0008) != 0;
         let owner = user.sid.clone();
         let primary_group = groups
             .first()
@@ -743,7 +821,12 @@ pub unsafe fn from_access_info(
             user,
             groups,
             restricted_sids,
+            restricted,
             write_restricted,
+            origin: 0,
+            mandatory_policy: tai.MandatoryPolicy,
+            ui_access: 0,
+            virtualization_enabled: 0,
             privileges,
             owner,
             primary_group,

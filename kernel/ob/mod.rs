@@ -773,7 +773,7 @@ pub unsafe fn open_by_name(
 ) -> Result<(ObRef, u32), NTSTATUS> {
     // SAFETY: per the contract; null `access_state` creates a local `ACCESS_STATE`
     // when invoking a `ParseProcedure`.
-    let (obj, granted, _st) = unsafe {
+    let (obj, granted, _st, _parsed) = unsafe {
         open_by_name_with_state(
             root,
             path,
@@ -791,8 +791,9 @@ pub unsafe fn open_by_name(
 /// Like [`open_by_name`], forwarding a caller-provided `ACCESS_STATE` (or
 /// creating a temporary one via `SeCreateAccessState` when null) into any
 /// `ParseProcedure` invoked during namespace traversal, and returning the
-/// informational success status (such as `STATUS_OBJECT_NAME_EXISTS`) alongside
-/// the resolved object and granted access mask.
+/// informational success status (such as `STATUS_OBJECT_NAME_EXISTS`) and
+/// whether a `ParseProcedure` ran alongside the resolved object and granted
+/// access mask.
 ///
 /// # Safety
 /// `access_state` is null or points to a valid `ACCESS_STATE`; `parse_context`
@@ -807,7 +808,7 @@ pub unsafe fn open_by_name_with_state(
     mode: i8,
     access_state: *mut core::ffi::c_void,
     parse_context: *mut core::ffi::c_void,
-) -> Result<(ObRef, u32, NTSTATUS), NTSTATUS> {
+) -> Result<(ObRef, u32, NTSTATUS, bool), NTSTATUS> {
     let open_link = attributes & OBJ_OPENLINK != 0;
     let force_access_check = attributes & OBJ_FORCE_ACCESS_CHECK != 0;
     let handle_mode = crate::svc::capture::handle_mode(mode);
@@ -959,7 +960,7 @@ pub unsafe fn open_by_name_with_state(
         } else {
             0
         };
-        return Ok((parsed, granted, st));
+        return Ok((parsed, granted, st, true));
     }
 
     if let Some(expected) = expected_type
@@ -970,9 +971,17 @@ pub unsafe fn open_by_name_with_state(
     if !rest.is_empty() {
         return Err(STATUS_OBJECT_NAME_NOT_FOUND);
     }
+    let prev = if access_state.is_null() {
+        0
+    } else {
+        // SAFETY: `access_state` is a valid caller-supplied `ACCESS_STATE`.
+        unsafe { (*access_state.cast::<nk_ntabi::se::ACCESS_STATE>()).PreviouslyGrantedAccess }
+    };
     // SAFETY: `found` is live.
-    let granted = unsafe { check_access(found.body(), desired_access, mode, force_access_check) }?;
-    Ok((found, granted, STATUS_SUCCESS))
+    let granted = unsafe {
+        check_access_with_prev(found.body(), desired_access, prev, mode, force_access_check)
+    }?;
+    Ok((found, granted, STATUS_SUCCESS, false))
 }
 
 /// Make a directory object: called `path` (absolute, or relative to
@@ -1462,7 +1471,7 @@ pub unsafe extern "C" fn ObOpenObjectByName(
             parse_context,
         )
     } {
-        Ok((found, granted, parse_st)) => {
+        Ok((found, granted, parse_st, parsed)) => {
             if !access_state.is_null() {
                 // SAFETY: caller supplied a live `ACCESS_STATE`.
                 unsafe {
@@ -1472,14 +1481,18 @@ pub unsafe extern "C" fn ObOpenObjectByName(
                 }
             }
             let kernel_handle = handle::is_kernel_handle_open(access_mode, oa.attributes);
-            // `OB_OPEN_REASON`: `ObCreateHandle (0)` when a `ParseProcedure`
+            // `OB_OPEN_REASON`: `ObCreateHandle (0)` only when a `ParseProcedure`
             // created a brand-new object (zero existing handles and status !=
-            // `STATUS_OBJECT_NAME_EXISTS`); `ObOpenHandle (1)` when opening an
-            // existing object.
+            // `STATUS_OBJECT_NAME_EXISTS`); opening an existing named namespace
+            // object always reports `ObOpenHandle (1)` even if it currently has
+            // zero open handles (e.g. a permanent or kernel-referenced object).
             // SAFETY: `found` holds a reference while inspecting `HandleCount`.
-            let existing = unsafe {
-                object::handle_count(found.body()).load(core::sync::atomic::Ordering::Acquire) > 0
-            } || parse_st == STATUS_OBJECT_NAME_EXISTS;
+            let existing = !parsed
+                || unsafe {
+                    object::handle_count(found.body()).load(core::sync::atomic::Ordering::Acquire)
+                        > 0
+                }
+                || parse_st == STATUS_OBJECT_NAME_EXISTS;
             let open_reason = u32::from(existing);
             // SAFETY: `found` holds a reference while opening the handle.
             match unsafe {

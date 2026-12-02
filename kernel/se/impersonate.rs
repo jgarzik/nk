@@ -615,6 +615,14 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
                 } else if worn.copy_on_open
                     || token::of(worn.token).token_type != TokenType::Impersonation
                 {
+                    // Mirrors Windows `NtOpenThreadTokenEx` (`CopyOnOpen`):
+                    // the caller already passed `THREAD_QUERY_(LIMITED_)INFORMATION`
+                    // on `thread_handle`; duplicate into a new impersonation
+                    // token owned by the caller (`SeCopyClientToken` +
+                    // `ObInsertObject` creation handle), and if `worn.copy_on_open`
+                    // was set, replace the thread's impersonation token with
+                    // `copy` (`copy_on_open = false`) so subsequent opens go
+                    // through `ObOpenObjectByPointer` (`SeAccessCheck`).
                     let copy = token::duplicate(
                         worn.token,
                         TokenType::Impersonation,
@@ -624,18 +632,27 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
                     match copy {
                         None => STATUS_INSUFFICIENT_RESOURCES,
                         Some(copy) => {
-                            // Mirrors Windows `NtOpenThreadTokenEx` (`CopyOnOpen`):
-                            // a freshly duplicated token is inserted via
-                            // `ObInsertObject` rather than re-checked through
-                            // `ObOpenObjectByPointer`, so a server impersonating
-                            // an ALPC client at `SecurityIdentification` can open
-                            // its own thread token to inspect the client SID.
                             let status = zwtoken::open_created(
                                 copy,
                                 desired_access,
                                 handle_attributes,
                                 token_handle,
                             );
+                            if status == STATUS_SUCCESS
+                                && worn.copy_on_open
+                                && !(open_as_self != 0
+                                    && core::ptr::eq(thread.cast::<Thread>(), me))
+                            {
+                                set(
+                                    thread.cast(),
+                                    Some(Impersonation {
+                                        token: copy,
+                                        level: worn.level,
+                                        effective_only: worn.effective_only,
+                                        copy_on_open: false,
+                                    }),
+                                );
+                            }
                             object::dereference(copy);
                             status
                         }

@@ -158,13 +158,16 @@ pub fn token_information(token: &Token, class: u32, base: u64) -> Result<Informa
         }
         TOKEN_SESSION_ID => return Ok(Information::Value(token.session_id)),
         TOKEN_GROUPS_AND_PRIVILEGES => groups_and_privileges(token, base),
-        TOKEN_ORIGIN => 0u64.to_le_bytes().to_vec(),
+        TOKEN_ORIGIN => token.origin.to_le_bytes().to_vec(),
         TOKEN_ELEVATION_TYPE => return Ok(Information::Value(2)), // TokenElevationTypeFull
         TOKEN_ELEVATION => return Ok(Information::Value(1)),      // TokenIsElevated = TRUE
         TOKEN_ACCESS_INFORMATION_CLASS => access_information(token, base),
         TOKEN_INTEGRITY_LEVEL => return Ok(Information::Value(token.integrity_level())),
-        TOKEN_UI_ACCESS => return Ok(Information::Value(0)),
-        TOKEN_MANDATORY_POLICY => return Ok(Information::Value(1)), // NO_WRITE_UP
+        TOKEN_UI_ACCESS => return Ok(Information::Value(token.ui_access)),
+        TOKEN_MANDATORY_POLICY => return Ok(Information::Value(token.mandatory_policy)),
+        TOKEN_VIRTUALIZATION_ENABLED => {
+            return Ok(Information::Value(token.virtualization_enabled));
+        }
         TOKEN_LOGON_SID => {
             let Some(logon) = token
                 .groups
@@ -183,7 +186,6 @@ pub fn token_information(token: &Token, class: u32, base: u64) -> Result<Informa
             return Ok(Information::Value(u32::from(token.is_restricted())));
         }
         TOKEN_SANDBOX_INERT
-        | TOKEN_VIRTUALIZATION_ENABLED
         | TOKEN_IS_APP_CONTAINER
         | TOKEN_APP_CONTAINER_NUMBER
         | TOKEN_PRIVATE_NAME_SPACE
@@ -329,11 +331,11 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
             .sum::<usize>();
 
     let token_flags: u32 = (if token.is_restricted() {
-        0x0008 | 0x0010 // TOKEN_HAS_RESTRICTIONS | TOKEN_IS_RESTRICTED
+        0x0010 // TOKEN_IS_RESTRICTED
     } else {
         0
-    }) | (if token.write_restricted {
-        0x0800 // TOKEN_WRITE_RESTRICTED
+    }) | (if token.is_restricted() && token.write_restricted {
+        0x0008 // TOKEN_WRITE_RESTRICTED
     } else {
         0
     });
@@ -346,7 +348,7 @@ fn access_information(token: &Token, base: u64) -> Vec<u8> {
     block.extend(token.authentication_id.to_le_bytes()); // AuthenticationId @ 24
     block.extend((token.token_type as u32).to_le_bytes()); // TokenType @ 32
     block.extend(token.impersonation_level.to_le_bytes()); // ImpersonationLevel @ 36
-    block.extend(0u32.to_le_bytes()); // MandatoryPolicy @ 40
+    block.extend(token.mandatory_policy.to_le_bytes()); // MandatoryPolicy @ 40
     block.extend(token_flags.to_le_bytes()); // Flags @ 44
     block.extend(0u64.to_le_bytes()); // AppContainerNumber @ 48 + pad
     block.extend(0u64.to_le_bytes()); // PackageSid @ 56
@@ -778,6 +780,52 @@ mod tests {
         assert_eq!(u32_at(&data, priv_off), token.privileges.len() as u32);
         let user_off = (u64_at(&data, attrs_off) - BASE) as usize;
         assert_eq!(&data[user_off..user_off + LOCAL_SYSTEM.len()], LOCAL_SYSTEM);
+        assert_eq!(u32_at(&data, 44), 0, "unrestricted token flags");
+
+        // Restricted vs write-restricted flag bits (`0x0010` vs `0x0008`).
+        let mut restr = Token::system();
+        restr.apply_restricted_sids(
+            alloc::vec![crate::token::SidAndAttributes {
+                sid: crate::token::WORLD.to_vec(),
+                attributes: crate::token::SE_GROUP_ENABLED,
+            }],
+            false,
+        );
+        let rdata = block(&restr, TOKEN_ACCESS_INFORMATION_CLASS);
+        assert_eq!(u32_at(&rdata, 44), 0x0010, "TOKEN_IS_RESTRICTED");
+
+        let mut wrestr = Token::system();
+        wrestr.apply_restricted_sids(
+            alloc::vec![crate::token::SidAndAttributes {
+                sid: crate::token::WORLD.to_vec(),
+                attributes: crate::token::SE_GROUP_ENABLED,
+            }],
+            true,
+        );
+        wrestr.mandatory_policy = 3;
+        wrestr.origin = 0x1234;
+        wrestr.ui_access = 1;
+        wrestr.virtualization_enabled = 1;
+        let wdata = block(&wrestr, TOKEN_ACCESS_INFORMATION_CLASS);
+        assert_eq!(
+            u32_at(&wdata, 44),
+            0x0018,
+            "TOKEN_IS_RESTRICTED | TOKEN_WRITE_RESTRICTED"
+        );
+        assert_eq!(u32_at(&wdata, 40), 3, "MandatoryPolicy");
+        assert_eq!(block(&wrestr, TOKEN_ORIGIN), 0x1234u64.to_le_bytes());
+        assert_eq!(
+            token_information(&wrestr, TOKEN_UI_ACCESS, 0),
+            Ok(Information::Value(1))
+        );
+        assert_eq!(
+            token_information(&wrestr, TOKEN_MANDATORY_POLICY, 0),
+            Ok(Information::Value(3))
+        );
+        assert_eq!(
+            token_information(&wrestr, TOKEN_VIRTUALIZATION_ENABLED, 0),
+            Ok(Information::Value(1))
+        );
     }
 
     #[test]

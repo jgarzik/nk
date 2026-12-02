@@ -769,13 +769,17 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
         Ok(s) => s,
         Err(st) => return st,
     };
-    let (body, existed) = match super::create_link(
+    let (body, existed, granted) = match super::create_link(
         start.as_ref().map(ObRef::body),
         &name,
         &target,
         oa.attributes & OBJ_PERMANENT != 0,
     ) {
-        Ok(b) => (b, false),
+        Ok(b) => (
+            b,
+            false,
+            object::SYMBOLIC_LINK_TYPE.resolve_access(desired_access),
+        ),
         Err(STATUS_OBJECT_NAME_COLLISION) if oa.attributes & OBJ_OPENIF != 0 => {
             // SAFETY: open the existing symbolic link itself (`OBJ_OPENLINK`).
             match unsafe {
@@ -789,7 +793,7 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
                     core::ptr::null_mut(),
                 )
             } {
-                Ok((existing, _granted)) => (existing.into_raw(), true),
+                Ok((existing, granted)) => (existing.into_raw(), true, granted),
                 Err(st) => return st,
             }
         }
@@ -816,7 +820,7 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
     unsafe {
         let opened = handle::open_with(
             body,
-            desired_access,
+            granted,
             Attributes {
                 inherit: oa.attributes & OBJ_INHERIT != 0,
                 protect_from_close: false,

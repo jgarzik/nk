@@ -145,6 +145,7 @@ pub unsafe extern "C" fn SeAccessCheck(
             }
         };
         let snap = token::snapshot(token::effective_body(subject));
+        let map = mapping_of(mapping);
         let Outcome {
             granted: rights,
             status: outcome,
@@ -155,7 +156,7 @@ pub unsafe extern "C" fn SeAccessCheck(
             descriptor: &copies.parts(),
             desired,
             previously_granted,
-            mapping: mapping_of(mapping),
+            mapping: map,
             kernel_mode,
         });
         granted.write_unaligned(rights);
@@ -888,33 +889,6 @@ unsafe fn nt_access_check_core(
     STATUS_SUCCESS
 }
 
-/// Snapshot the calling thread's effective token (impersonation token if
-/// impersonating, else current process primary token).
-fn snapshot_effective_token() -> Result<nk_se::token::Token, NTSTATUS> {
-    let mut ctx = SECURITY_SUBJECT_CONTEXT {
-        ClientToken: core::ptr::null_mut(),
-        ImpersonationLevel: 0,
-        PrimaryToken: core::ptr::null_mut(),
-        ProcessAuditId: core::ptr::null_mut(),
-    };
-    // SAFETY: `ctx` is a valid local `SECURITY_SUBJECT_CONTEXT`.
-    unsafe { super::token::SeCaptureSubjectContext(&raw mut ctx) };
-    let tok_ptr = if !ctx.ClientToken.is_null() {
-        ctx.ClientToken
-    } else {
-        ctx.PrimaryToken
-    };
-    let result = if tok_ptr.is_null() {
-        Err(STATUS_NO_TOKEN)
-    } else {
-        // SAFETY: `ctx` holds live references until `SeReleaseSubjectContext`.
-        Ok(unsafe { token::snapshot(tok_ptr.cast()) })
-    };
-    // SAFETY: balances `SeCaptureSubjectContext`.
-    unsafe { super::token::SeReleaseSubjectContext(&raw mut ctx) };
-    result
-}
-
 /// [`NtAccessCheck`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
 /// check whether `client_token` is granted `desired_access` by
 /// `security_descriptor` under `generic_mapping`.
@@ -1022,9 +996,19 @@ pub unsafe extern "C" fn NtAccessCheckAndAuditAlarm(
     if priv_st != STATUS_SUCCESS {
         return priv_st;
     }
-    let tok = match snapshot_effective_token() {
-        Ok(t) => t,
-        Err(st) => return st,
+    // Windows `NtAccessCheckAndAuditAlarm` requires the calling thread to be
+    // impersonating a client token (`STATUS_NO_IMPERSONATION_TOKEN` otherwise).
+    const STATUS_NO_IMPERSONATION_TOKEN: NTSTATUS = 0xC000_005Bu32 as NTSTATUS;
+    // SAFETY: `ke::thread::current()` is the running thread.
+    let Some(imp) = (unsafe { super::impersonate::reference(crate::ke::thread::current()) }) else {
+        return STATUS_NO_IMPERSONATION_TOKEN;
+    };
+    // SAFETY: `imp.token` is referenced by `impersonate::reference`.
+    let tok = unsafe {
+        let mut t = token::snapshot(imp.token);
+        t.impersonation_level = imp.level;
+        crate::ob::object::dereference(imp.token);
+        t
     };
     // SAFETY: per the contract.
     let st = unsafe {

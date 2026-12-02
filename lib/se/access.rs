@@ -228,12 +228,19 @@ pub fn access_check(request: &Request<'_>) -> Outcome {
         if !token.is_restricted() || descriptor.dacl.is_none() {
             return granted(dacl_rights | priv_rights, privileges);
         }
-        // For `WRITE_RESTRICTED` tokens, Windows evaluates Pass 2 only on
-        // write/modify rights (`GenericWrite | DELETE | WRITE_DAC | WRITE_OWNER`
-        // excluding read/execute/control/synchronize rights). Non-write custom
-        // rights (e.g. LSA `POLICY_NOTIFICATION = 0x1000`) are exempt.
-        let write_rights = (mapping.write | DELETE | WRITE_DAC | WRITE_OWNER)
-            & !(mapping.read | mapping.execute | READ_CONTROL | SYNCHRONIZE);
+        // For `WRITE_RESTRICTED` tokens, Windows evaluates Pass 2 on write/
+        // modify rights: `GenericWrite` (excluding read/execute/control/sync
+        // bits such as `STANDARD_RIGHTS_WRITE == READ_CONTROL`) plus
+        // `DELETE | WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY` (which
+        // are always restricted even if a mapping includes them in read/exec).
+        // Non-write custom rights outside `GenericWrite` (e.g. LSA
+        // `POLICY_NOTIFICATION = 0x1000`) remain exempt.
+        let write_rights = (mapping.write
+            & !(mapping.read | mapping.execute | READ_CONTROL | SYNCHRONIZE))
+            | DELETE
+            | WRITE_DAC
+            | WRITE_OWNER
+            | ACCESS_SYSTEM_SECURITY;
         let (need_restrict, exempt) = if token.write_restricted {
             (dacl_rights & write_rights, dacl_rights & !write_rights)
         } else {
@@ -1325,5 +1332,56 @@ mod tests {
         };
         assert_eq!(ask_wr(1), (1, OK));
         assert_eq!(ask_wr(2), (0, NO));
+        // Standard destructive rights (`DELETE`, `WRITE_DAC`, `WRITE_OWNER`)
+        // must NOT bypass WRITE_RESTRICTED Pass 2 even if a mapping overlaps
+        // them with read/execute, while non-write custom rights outside
+        // `GenericWrite` (e.g. LSA `POLICY_NOTIFICATION = 0x1000`) stay exempt.
+        let acl_custom = dacl(&[(ALLOW, 0, 1 | 2 | 0x1000 | DELETE | WRITE_DAC, ALICE)]);
+        let sd_custom = Parts {
+            control: SE_DACL_PRESENT,
+            owner: Some(BOB),
+            dacl: Some(&acl_custom),
+            ..Parts::default()
+        };
+        let ask_custom = |desired: u32| {
+            let out = access_check(&Request {
+                token: &write_restr,
+                impersonation_level: None,
+                descriptor: &sd_custom,
+                desired,
+                previously_granted: 0,
+                mapping: GenericMapping {
+                    read: MAPPING.read | DELETE,
+                    ..MAPPING
+                },
+                kernel_mode: false,
+            });
+            (out.granted, out.status)
+        };
+        assert_eq!(ask_custom(1), (1, OK));
+        assert_eq!(ask_custom(0x1000), (0x1000, OK));
+        assert_eq!(ask_custom(DELETE), (0, NO));
+        assert_eq!(ask_custom(WRITE_DAC), (0, NO));
+
+        // Disjoint intersection of restricting SIDs keeps the token restricted
+        // (fail-closed) rather than reverting to unrestricted.
+        let mut disjoint = token(PLAIN);
+        disjoint.apply_restricted_sids(
+            vec![SidAndAttributes {
+                sid: STAFF.to_vec(),
+                attributes: SE_GROUP_ENABLED,
+            }],
+            false,
+        );
+        disjoint.apply_restricted_sids(
+            vec![SidAndAttributes {
+                sid: BOB.to_vec(),
+                attributes: SE_GROUP_ENABLED,
+            }],
+            false,
+        );
+        assert!(disjoint.is_restricted());
+        assert!(disjoint.restricted_sids.is_empty());
+        assert_eq!(req(&disjoint, 1), (0, NO));
     }
 }

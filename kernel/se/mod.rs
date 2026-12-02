@@ -963,15 +963,20 @@ pub unsafe extern "C" fn RtlCheckTokenMembership(
         let mut subject =
             core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
         // SAFETY: capture current thread/process subject context.
-        unsafe {
+        let snap = unsafe {
             token::SeCaptureSubjectContext(subject.as_mut_ptr());
-            let snap = token::snapshot(token::effective_body(subject.as_ptr()));
+            let body = token::effective_body(subject.as_ptr());
+            let snap = (!body.is_null()).then(|| token::snapshot(body));
             token::SeReleaseSubjectContext(subject.as_mut_ptr());
-            snap.has_sid(sid_slice, false)
-                && (!snap.is_restricted()
-                    || snap.write_restricted
-                    || snap.has_restricted_sid(sid_slice, false))
-        }
+            snap
+        };
+        let Some(snap) = snap else {
+            return STATUS_NO_TOKEN;
+        };
+        snap.has_sid(sid_slice, false)
+            && (!snap.is_restricted()
+                || snap.write_restricted
+                || snap.has_restricted_sid(sid_slice, false))
     };
     // SAFETY: per the contract.
     unsafe { is_member.write(u8::from(member)) };
@@ -2325,38 +2330,41 @@ pub extern "C" fn SePrivilegeObjectAuditAlarm(
 }
 
 /// `SeTokenIsRestricted`: whether `token` carries restricting SIDs.
+/// Handles both real `TOKEN_TYPE` objects and `SeTokenFromAccessInformation`
+/// pseudo-tokens safely.
 ///
 /// # Safety
-/// `token` is null or points to a live `TOKEN_TYPE` object body.
+/// `token` is null or points to a live `TOKEN_TYPE` body or access-info pseudo-token.
 pub unsafe extern "C" fn SeTokenIsRestricted(token: *mut c_void) -> u8 {
     if token.is_null() {
         return 0;
     }
-    // SAFETY: per the contract.
-    u8::from(unsafe { token::of(token.cast()).is_restricted() })
+    // SAFETY: per the contract; `resolve` dispatches by magic tag.
+    let Some((tok, _)) = (unsafe { token::resolve(token.cast()) }) else {
+        return 0;
+    };
+    u8::from(tok.is_restricted())
 }
 
 /// `SeQueryAuthenticationIdToken`: write the token's authentication LUID.
+/// Handles both real `TOKEN_TYPE` objects and `SeTokenFromAccessInformation`
+/// pseudo-tokens without reading an `OBJECT_HEADER` before caller buffers.
 ///
 /// # Safety
-/// `token` is null or a live `TOKEN_TYPE` object; `authentication_id` is writable.
+/// `token` is null or a live `TOKEN_TYPE` object / access-info pseudo-token;
+/// `authentication_id` is writable.
 pub unsafe extern "C" fn SeQueryAuthenticationIdToken(
     token: *mut c_void,
     authentication_id: *mut nk_ntabi::se::LUID,
 ) -> NTSTATUS {
-    if authentication_id.is_null() {
+    if token.is_null() || authentication_id.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let luid = if !token.is_null() && {
-        // SAFETY: per the contract, `token` is a live OB object pointer.
-        let ty = unsafe { crate::ob::object::type_of(token.cast()) };
-        core::ptr::eq(ty, &raw const crate::ob::object::TOKEN_TYPE)
-    } {
-        // SAFETY: verified live `TOKEN_TYPE` body.
-        unsafe { token::authentication_id(token.cast()) }
-    } else {
-        nk_se::token::SYSTEM_LUID
+    // SAFETY: per the contract; `resolve` checks magic before reading fields.
+    let Some((tok, _)) = (unsafe { token::resolve(token.cast()) }) else {
+        return STATUS_INVALID_PARAMETER;
     };
+    let luid = tok.authentication_id;
     // SAFETY: per the contract.
     unsafe {
         authentication_id.write_unaligned(nk_ntabi::se::LUID {

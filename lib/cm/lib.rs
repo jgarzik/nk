@@ -218,8 +218,10 @@ impl core::ops::IndexMut<usize> for KeySlab {
 pub struct Hive {
     /// Key 0 is the root, once there is one.
     keys: KeySlab,
-    /// Number of deleted entries in `keys` (skip linear reuse scan when 0).
-    deleted: usize,
+    /// Head of intrusive O(1) free list of deleted key slots with `open == 0`
+    /// (threaded through `Key::parent` with `usize::MAX` sentinel; zero extra
+    /// heap allocations).
+    free_head: Option<usize>,
 }
 
 /// The value a symbolic link keeps its target in, `SymbolicLinkValue`,
@@ -279,8 +281,14 @@ impl Hive {
     pub const fn new() -> Self {
         Self {
             keys: KeySlab::new(),
-            deleted: 0,
+            free_head: None,
         }
+    }
+
+    /// Push a deleted slot with `open == 0` onto the intrusive O(1) free list.
+    fn push_free(&mut self, index: usize) {
+        self.keys[index].parent = self.free_head.unwrap_or(usize::MAX);
+        self.free_head = Some(index);
     }
 
     /// The root key, made on first use.
@@ -305,27 +313,20 @@ impl Hive {
             open: 0,
             deleted: false,
         };
-        // The place of a deleted key nobody has open any more, or a
-        // new one.
-        let vacant = if self.deleted > 0 {
-            self.keys
-                .iter()
-                .position(|old| old.deleted && old.open == 0)
+        // Reuse a deleted key slot nobody has open any more in O(1), or
+        // append a new slot to the slab.
+        if let Some(vacant) = self.free_head {
+            let next = self.keys[vacant].parent;
+            self.free_head = (next != usize::MAX).then_some(next);
+            self.keys[vacant] = key;
+            Ok(vacant)
         } else {
-            None
-        };
-        match vacant {
-            Some(vacant) => {
-                self.keys[vacant] = key;
-                self.deleted -= 1;
-                Ok(vacant)
-            }
-            None => self.keys.push(key),
+            self.keys.push(key)
         }
     }
 
     fn live(&self, key: KeyId) -> Result<usize, Error> {
-        if self.keys[key.0].deleted {
+        if key.0 >= self.keys.len || self.keys[key.0].deleted {
             Err(Error::Deleted)
         } else {
             Ok(key.0)
@@ -334,7 +335,9 @@ impl Hive {
 
     /// A handle has been opened to `key`.
     pub fn opened(&mut self, key: KeyId) {
-        self.keys[key.0].open += 1;
+        if key.0 < self.keys.len {
+            self.keys[key.0].open = self.keys[key.0].open.saturating_add(1);
+        }
     }
 
     /// How many handles are open to `key`.
@@ -344,7 +347,17 @@ impl Hive {
 
     /// A handle to `key` has been closed.
     pub fn closed(&mut self, key: KeyId) {
-        self.keys[key.0].open -= 1;
+        if key.0 < self.keys.len {
+            let became_free = {
+                let slot = &mut self.keys[key.0];
+                let was_open = slot.open > 0;
+                slot.open = slot.open.saturating_sub(1);
+                was_open && slot.deleted && slot.open == 0
+            };
+            if became_free {
+                self.push_free(key.0);
+            }
+        }
     }
 
     /// Delete `key`: it leaves its parent and loses its values at once,
@@ -363,13 +376,18 @@ impl Hive {
             above.longest.name = 0;
             above.longest.class = 0;
         }
-        let gone = &mut self.keys[index];
-        gone.deleted = true;
-        gone.name = Vec::new();
-        gone.values = Vec::new();
-        gone.class = Vec::new();
-        gone.security = Vec::new();
-        self.deleted += 1;
+        let free_now = {
+            let gone = &mut self.keys[index];
+            gone.deleted = true;
+            gone.name = Vec::new();
+            gone.values = Vec::new();
+            gone.class = Vec::new();
+            gone.security = Vec::new();
+            gone.open == 0
+        };
+        if free_now {
+            self.push_free(index);
+        }
         Ok(())
     }
 
@@ -441,16 +459,20 @@ impl Hive {
             above.longest.class = 0;
         }
         for idx in all {
-            let gone = &mut self.keys[idx];
-            if !gone.deleted {
-                self.deleted += 1;
+            let free_now = {
+                let gone = &mut self.keys[idx];
+                let newly_deleted = !gone.deleted;
+                gone.deleted = true;
+                gone.children = Vec::new();
+                gone.name = Vec::new();
+                gone.values = Vec::new();
+                gone.class = Vec::new();
+                gone.security = Vec::new();
+                newly_deleted && gone.open == 0
+            };
+            if free_now {
+                self.push_free(idx);
             }
-            gone.deleted = true;
-            gone.children = Vec::new();
-            gone.name = Vec::new();
-            gone.values = Vec::new();
-            gone.class = Vec::new();
-            gone.security = Vec::new();
         }
         Ok(())
     }
@@ -1284,5 +1306,21 @@ mod tests {
         for &k in &keys[16..] {
             assert_eq!(hive.open(k, &[]), Ok(k));
         }
+        // Deferred free: a deleted key with open > 0 is reused once closed.
+        let held = keys[16];
+        hive.opened(held);
+        hive.delete(held).unwrap();
+        assert_eq!(hive.open(held, &[]), Err(Error::Deleted));
+        let (other, _) = hive.create(system, &w("Other")).unwrap();
+        assert_ne!(other, held, "slot with open handle must not be reused");
+        hive.closed(held);
+        let (reused, _) = hive.create(system, &w("Reused")).unwrap();
+        assert_eq!(reused, held, "closed deleted slot reused in O(1)");
+        // Out-of-bounds KeyId fails cleanly instead of panicking.
+        assert_eq!(
+            hive.open(KeyId::from_index(999_999), &[]),
+            Err(Error::Deleted)
+        );
+        hive.closed(KeyId::from_index(999_999));
     }
 }

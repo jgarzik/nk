@@ -1255,7 +1255,7 @@ pub unsafe extern "C" fn NtCreateRegistryTransaction(
     let eff_access = if desired_access == 0 {
         TRANSACTION_COMMIT | TRANSACTION_ROLLBACK | TRANSACTION_QUERY_INFORMATION
     } else {
-        desired_access | TRANSACTION_COMMIT | TRANSACTION_ROLLBACK
+        desired_access
     };
     // SAFETY: delegates to `NtCreateTransaction` with null TM/UOW/timeout/description.
     unsafe {

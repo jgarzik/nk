@@ -225,8 +225,12 @@ pub unsafe extern "C" fn RtlCheckTokenCapability(
         Ok(pair) => pair,
         Err(st) => return st,
     };
-    // SAFETY: `tok_ref` keeps the `Token` object alive for the duration of this read.
-    let has = unsafe { super::token::of(tok_ref.body()).has_sid(&sid_bytes[..sid_len], false) };
+    // SAFETY: `tok_ref` keeps the `Token` object alive; snapshot reflects live group adjustments.
+    let snap = unsafe { super::token::snapshot(tok_ref.body()) };
+    let has = snap.has_sid(&sid_bytes[..sid_len], false)
+        && (!snap.is_restricted()
+            || snap.write_restricted
+            || snap.has_restricted_sid(&sid_bytes[..sid_len], false));
     // SAFETY: `has_capability` is writable per caller contract.
     unsafe { has_capability.write_unaligned(u8::from(has)) };
     STATUS_SUCCESS

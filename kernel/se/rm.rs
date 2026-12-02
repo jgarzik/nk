@@ -79,6 +79,14 @@ static LOGON_SESSIONS: SpinLock<LogonTable> = SpinLock::new(
     },
 );
 
+/// Passive-level lock serializing termination-callback execution with
+/// `SeUnregisterLogonSessionTerminatedRoutineEx` so an unregistering driver
+/// cannot unload while a callback is still running on another CPU.
+static RM_CALLBACK_LOCK: crate::ex::pushlock::PushLock<()> = crate::ex::pushlock::PushLock::new(());
+
+/// Maximum concurrent `\SeRmCommandPort` client communication handles.
+const MAX_RM_CLIENTS: usize = 64;
+
 /// Kernel handle to the permanent `\SeRmCommandPort` connection port.
 static RM_PORT_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
@@ -106,16 +114,26 @@ pub fn create_logon_session(luid: LUID) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
-/// Remove a logon session from the RM table, invoking any registered
-/// termination callbacks if the session was marked for notification.
+/// Remove a logon session from the RM table, decrementing its reference count
+/// and invoking any registered termination callbacks when the last reference
+/// drops and the session was marked for notification.
 pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
     let key = LuidKey(luid_key(luid));
+    let _cb_guard = RM_CALLBACK_LOCK.lock();
     let callbacks = {
         let mut table = LOGON_SESSIONS.lock();
-        let Some(sess) = table.sessions.remove(&key) else {
-            return STATUS_NO_SUCH_LOGON_SESSION;
+        let notify = {
+            let Some(sess) = table.sessions.get_mut(&key) else {
+                return STATUS_NO_SUCH_LOGON_SESSION;
+            };
+            if sess.ref_count > 1 {
+                sess.ref_count -= 1;
+                return STATUS_SUCCESS;
+            }
+            sess.notify_on_terminate
         };
-        if sess.notify_on_terminate {
+        table.sessions.remove(&key);
+        if notify {
             table.callbacks.clone()
         } else {
             Vec::new()
@@ -123,7 +141,7 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
     };
     for (cb_addr, ctx_addr) in callbacks {
         // SAFETY: `cb_addr` was registered via `SeRegisterLogonSessionTerminatedRoutineEx`
-        // as a `PSE_LOGON_SESSION_TERMINATED_ROUTINE_EX`.
+        // and cannot be unregistered until `RM_CALLBACK_LOCK` is released.
         let cb: unsafe extern "C" fn(*mut core::ffi::c_void, *mut LUID) -> NTSTATUS =
             unsafe { core::mem::transmute(cb_addr) };
         let ctx = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(ctx_addr);
@@ -180,6 +198,9 @@ pub extern "C" fn SeUnregisterLogonSessionTerminatedRoutineEx(
     callback: *mut core::ffi::c_void,
     context: *mut core::ffi::c_void,
 ) -> NTSTATUS {
+    // Wait for any in-flight `delete_logon_session` callbacks to drain before
+    // returning so the calling driver can safely unload.
+    let _cb_guard = RM_CALLBACK_LOCK.lock();
     let mut table = LOGON_SESSIONS.lock();
     if let Some(pos) = table
         .callbacks
@@ -336,7 +357,8 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
     let mut recv = RmMessage::zeroed();
     let mut reply = RmMessage::zeroed();
     let mut have_reply = false;
-    let mut active_clients: Vec<usize> = Vec::new();
+    let mut active_clients: Vec<(usize, usize)> = Vec::new();
+    let mut consecutive_errs: u32 = 0;
 
     loop {
         let mut port_ctx: *mut c_void = core::ptr::null_mut();
@@ -355,42 +377,57 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
             if crate::kd::trace_miss() {
                 kprintln!("se-rm: NtReplyWaitReceivePort -> {st:#x}");
             }
+            consecutive_errs = consecutive_errs.saturating_add(1);
+            if consecutive_errs >= 16 {
+                // SAFETY: passive-level delay to avoid spinning on repeated ALPC errors.
+                let _ = unsafe { crate::ke::wait::wait(None, Some(-100_000)) };
+            } else {
+                crate::ke::thread::yield_now();
+            }
             continue;
         }
+        consecutive_errs = 0;
 
         let msg_type = recv.header.Type & 0xFF;
         let data_len = (recv.header.DataLength as usize).min(RM_BUF_PAYLOAD);
+        let client_pid = recv.header.ClientId.UniqueProcess.addr();
 
         match msg_type {
             nk_ntabi::alpc::LPC_CONNECTION_REQUEST => {
                 if crate::kd::trace_miss() {
                     kprintln!(
                         "se-rm: connect pid={} tid={} len={} data={:02x?}",
-                        recv.header.ClientId.UniqueProcess.addr(),
+                        client_pid,
                         recv.header.ClientId.UniqueThread.addr(),
                         data_len,
                         &recv.payload[..data_len.min(32)]
                     );
                 }
+                let accept = u8::from(active_clients.len() < MAX_RM_CLIENTS);
                 let mut comm_h: *mut c_void = core::ptr::null_mut();
-                // SAFETY: kernel-mode accept on valid `LPC_CONNECTION_REQUEST`.
+                // SAFETY: kernel-mode accept/reject on valid `LPC_CONNECTION_REQUEST`.
                 let acc = unsafe {
                     alpc::NtAcceptConnectPort(
                         &raw mut comm_h,
                         core::ptr::null_mut(),
                         &raw const recv.header,
-                        1,
+                        accept,
                         core::ptr::null_mut(),
                         core::ptr::null_mut(),
                     )
                 };
-                if acc == STATUS_SUCCESS {
+                if accept != 0 && acc == STATUS_SUCCESS {
                     let comp = alpc::NtCompleteConnectPort(comm_h);
                     if crate::kd::trace_miss() {
                         kprintln!("se-rm: accepted h={comm_h:p} complete={comp:#x}");
                     }
-                    active_clients.push(comm_h.addr());
-                    try_connect_lsa_port();
+                    if comp == STATUS_SUCCESS {
+                        active_clients.push((client_pid, comm_h.addr()));
+                        try_connect_lsa_port();
+                    } else {
+                        let _ =
+                            handle::close_for(comm_h.addr() as u64, nk_ob::handles::Mode::Kernel);
+                    }
                 } else if crate::kd::trace_miss() {
                     kprintln!("se-rm: NtAcceptConnectPort failed: {acc:#x}");
                 }
@@ -470,10 +507,11 @@ unsafe extern "C" fn rm_command_server(_ctx: *mut c_void) {
             }
             nk_ntabi::alpc::LPC_PORT_CLOSED | 8 => {
                 if crate::kd::trace_miss() {
-                    kprintln!(
-                        "se-rm: client closed (type={msg_type}) pid={}",
-                        recv.header.ClientId.UniqueProcess.addr()
-                    );
+                    kprintln!("se-rm: client closed (type={msg_type}) pid={client_pid}");
+                }
+                if let Some(pos) = active_clients.iter().position(|&(p, _)| p == client_pid) {
+                    let (_, h) = active_clients.swap_remove(pos);
+                    let _ = handle::close_for(h as u64, nk_ob::handles::Mode::Kernel);
                 }
             }
             _ => {

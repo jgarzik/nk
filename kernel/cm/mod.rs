@@ -477,6 +477,7 @@ impl Held {
 /// Registry key access rights (`winnt.h`).
 const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_SET_VALUE: u32 = 0x0002;
+const KEY_CREATE_SUB_KEY: u32 = 0x0004;
 const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
 const KEY_NOTIFY: u32 = 0x0010;
 const DELETE: u32 = 0x0001_0000;
@@ -564,6 +565,11 @@ fn backup_restore_rights(
             &owned_tok
         }
     };
+    if tok.token_type == nk_se::token::TokenType::Impersonation
+        && tok.impersonation_level < nk_se::token::SECURITY_IMPERSONATION
+    {
+        return 0;
+    }
     let mut allowed = 0u32;
     if tok.privilege_enabled(nk_se::token::SE_BACKUP_PRIVILEGE) {
         // KEY_READ | ACCESS_SYSTEM_SECURITY
@@ -642,6 +648,7 @@ pub unsafe extern "C" fn parse_key(
         match create_below_id(
             start_key,
             remaining,
+            ctx.options,
             ctx.class,
             ctx.explicit_sd,
             ctx.caller_token,
@@ -704,7 +711,9 @@ pub unsafe extern "C" fn parse_key(
             );
             if priv_rights != 0 {
                 as_mut.PreviouslyGrantedAccess |= priv_rights;
-                as_mut.RemainingDesiredAccess &= !(priv_rights | nk_se::access::MAXIMUM_ALLOWED);
+                // Keep `MAXIMUM_ALLOWED` in `RemainingDesiredAccess` so the
+                // DACL check can still accumulate additional allowed rights.
+                as_mut.RemainingDesiredAccess &= !priv_rights;
             }
         }
     }
@@ -1319,6 +1328,7 @@ unsafe fn class_of(class: *const UNICODE_STRING, mode: i8) -> Result<Vec<u8>, NT
 fn create_below_id(
     start: KeyId,
     path: &[u16],
+    options: u32,
     class: &[u8],
     explicit_sd: Result<Option<&crate::se::Copies>, NTSTATUS>,
     caller_token: Option<&nk_se::token::Token>,
@@ -1353,7 +1363,6 @@ fn create_below_id(
                 cur = parent;
             }
             let parent_parts = parent_sd_slice.and_then(nk_se::parse_relative);
-            let explicit_parts = explicit.map(crate::se::Copies::parts);
             // SAFETY: `KEY_TYPE.generic_mapping()` is a static `GENERIC_MAPPING`.
             let mapping = unsafe {
                 let gm = object::KEY_TYPE.generic_mapping().read();
@@ -1364,6 +1373,38 @@ fn create_below_id(
                     all: gm.GenericAll,
                 }
             };
+            // User-mode subkey creation requires `KEY_CREATE_SUB_KEY` on the
+            // parent key's SD (unless bypassed by `REG_OPTION_BACKUP_RESTORE`
+            // with `SeRestorePrivilege`).
+            if crate::svc::capture::is_user(mode)
+                && let Some(ref pparts) = parent_parts
+                && (backup_restore_rights(options, KEY_CREATE_SUB_KEY, mode, Some(tok))
+                    & KEY_CREATE_SUB_KEY)
+                    == 0
+            {
+                let imp_level = (tok.token_type == nk_se::token::TokenType::Impersonation)
+                    .then_some(tok.impersonation_level);
+                let out = nk_se::access::access_check(&nk_se::access::Request {
+                    token: tok,
+                    impersonation_level: imp_level,
+                    descriptor: pparts,
+                    desired: KEY_CREATE_SUB_KEY,
+                    previously_granted: 0,
+                    mapping,
+                    kernel_mode: false,
+                });
+                if out.status != nk_se::access::Status::Success {
+                    let _ = hive.delete(key);
+                    return Err(match out.status {
+                        nk_se::access::Status::BadImpersonationLevel => {
+                            STATUS_BAD_IMPERSONATION_LEVEL
+                        }
+                        nk_se::access::Status::PrivilegeNotHeld => STATUS_PRIVILEGE_NOT_HELD,
+                        _ => STATUS_ACCESS_DENIED,
+                    });
+                }
+            }
+            let explicit_parts = explicit.map(crate::se::Copies::parts);
             match nk_se::assign::assign_security(&nk_se::assign::Creation {
                 parent: parent_parts.as_ref(),
                 explicit: explicit_parts.as_ref(),

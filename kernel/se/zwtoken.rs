@@ -657,6 +657,21 @@ pub unsafe extern "C" fn NtSetInformationToken(
             STATUS_SUCCESS
         }
         TOKEN_ORIGIN => {
+            if crate::svc::capture::is_user(mode) {
+                if (granted & TOKEN_ADJUST_DEFAULT) == 0 {
+                    return STATUS_ACCESS_DENIED;
+                }
+                let ok = super::access::SeSinglePrivilegeCheck(
+                    nk_ntabi::se::LUID {
+                        LowPart: nk_se::token::SE_TCB_PRIVILEGE as u32,
+                        HighPart: 0,
+                    },
+                    mode,
+                );
+                if ok == 0 {
+                    return STATUS_PRIVILEGE_NOT_HELD;
+                }
+            }
             if token_information_length < 8 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
@@ -728,6 +743,9 @@ pub unsafe extern "C" fn NtCompareTokens(
             && ta.session_id == tb.session_id
             && ta.groups == tb.groups
             && ta.privileges == tb.privileges
+            && ta.is_restricted() == tb.is_restricted()
+            && ta.restricted_sids == tb.restricted_sids
+            && ta.write_restricted == tb.write_restricted
     };
     // SAFETY: per the contract.
     match unsafe { crate::svc::capture::write(equal, u8::from(same), mode) } {
@@ -812,10 +830,8 @@ pub unsafe extern "C" fn NtPrivilegeCheck(
 /// (imported by `winlogon.exe`, `kernelbase.dll`).
 ///
 /// Supports `DISABLE_MAX_PRIVILEGE`, `SANDBOX_INERT`, `LUA_TOKEN`,
-/// `sids_to_disable`, and `privileges_to_delete`. Returns
-/// `STATUS_NOT_IMPLEMENTED` when non-empty `restricted_sids` or
-/// `WRITE_RESTRICTED` are requested (rather than silently returning an
-/// unrestricted token).
+/// `WRITE_RESTRICTED`, `sids_to_disable`, `privileges_to_delete`, and
+/// `restricted_sids` (dual-pass restricted access checks).
 ///
 /// # Safety
 /// Pointer parameters must satisfy `PreviousMode`.
@@ -901,15 +917,7 @@ pub unsafe extern "C" fn NtFilterToken(
     copy.modified_id = token::allocate_luid();
 
     if !new_restricted.is_empty() {
-        let was_unrestricted = copy.restricted_sids.is_empty();
-        if was_unrestricted {
-            copy.restricted_sids = new_restricted;
-        } else {
-            copy.restricted_sids
-                .retain(|existing| new_restricted.iter().any(|n| n.sid == existing.sid));
-        }
-        copy.write_restricted =
-            (flags & WRITE_RESTRICTED) != 0 && (was_unrestricted || copy.write_restricted);
+        copy.apply_restricted_sids(new_restricted, (flags & WRITE_RESTRICTED) != 0);
     }
 
     // `DISABLE_MAX_PRIVILEGE`: strip all privileges except `SeChangeNotifyPrivilege`.
@@ -975,6 +983,9 @@ pub unsafe extern "C" fn NtFilterToken(
                 unsafe { crate::svc::capture::copy_from_caller(&mut sid_bytes, sid_ptr, mode) };
             if let Err(st) = sid_res {
                 return st;
+            }
+            if copy.user.sid.as_slice() == sid_bytes.as_slice() {
+                copy.user.attributes |= SE_GROUP_USE_FOR_DENY_ONLY;
             }
             for g in &mut copy.groups {
                 if g.sid.as_slice() == sid_bytes.as_slice() {
@@ -1165,36 +1176,30 @@ pub unsafe extern "C" fn NtCreateTokenEx(
     };
     let mut oa_attrs = 0u32;
     let mut imp_level = nk_se::token::SECURITY_IMPERSONATION;
+    let mut sd_ptr = core::ptr::null_mut();
     if !object_attributes.is_null() {
-        // SAFETY: per the contract.
+        // SAFETY: single fault-protected capture of `OBJECT_ATTRIBUTES`, QoS, and SD pointer.
         match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
             Ok(Some(oa)) => {
                 oa_attrs = oa.attributes;
-                // Read optional SecurityQualityOfService for impersonation level.
-                // SAFETY: per the contract.
-                if let Ok(raw_oa) = unsafe { crate::svc::capture::read(object_attributes, mode) }
-                    && !raw_oa.SecurityQualityOfService.is_null()
-                {
-                    // SAFETY: per the contract; `capture::read` probes user pointers.
-                    let qos = unsafe {
-                        crate::svc::capture::read(
-                            raw_oa
-                                .SecurityQualityOfService
-                                .cast::<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>(),
-                            mode,
-                        )
-                    };
-                    if let Ok(qos) = qos
-                        && qos.Length >= 8
-                    {
-                        imp_level = qos.ImpersonationLevel;
-                    }
+                sd_ptr = oa.security_descriptor;
+                if let Some(qos) = oa.qos {
+                    imp_level = qos.ImpersonationLevel;
                 }
             }
             Ok(None) => {}
             Err(st) => return st,
         }
     }
+    let captured_sd = if sd_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `sd_ptr` satisfies `mode`; fault-protected for `UserMode`.
+        match unsafe { crate::se::capture_sd(sd_ptr, mode) } {
+            Ok(c) => Some(c),
+            Err(st) => return st,
+        }
+    };
     // SAFETY: per the contract.
     let auth_luid = match unsafe { crate::svc::capture::read(authentication_id, mode) } {
         Ok(l) => (u64::from(l.HighPart as u32) << 32) | u64::from(l.LowPart),
@@ -1345,7 +1350,12 @@ pub unsafe extern "C" fn NtCreateTokenEx(
         },
         groups: cap_groups,
         restricted_sids: alloc::vec::Vec::new(),
+        restricted: false,
         write_restricted: false,
+        origin: 0,
+        mandatory_policy: 1,
+        ui_access: 0,
+        virtualization_enabled: 0,
         privileges: cap_privs,
         owner: owner_sid,
         primary_group: pg_sid,
@@ -1360,9 +1370,41 @@ pub unsafe extern "C" fn NtCreateTokenEx(
         dynamic_charged: nk_se::token::DYNAMIC_CHARGE,
         dynamic_available: 0,
     };
+    // Assign the new token's security descriptor using `new_tok` as the default
+    // owner/group/DACL (with `kernel_mode: true` because `SeCreateTokenPrivilege`
+    // was already checked, allowing `lsass.exe` to assign another account's SID
+    // as the token object's owner).
+    let explicit_parts = captured_sd.as_ref().map(crate::se::Copies::parts);
+    // SAFETY: `TOKEN_TYPE.generic_mapping()` is a static `GENERIC_MAPPING`.
+    let mapping = unsafe { crate::se::access::mapping_of(object::TOKEN_TYPE.generic_mapping()) };
+    let sd = if explicit_parts.is_some() {
+        match nk_se::assign::assign_security(&nk_se::assign::Creation {
+            parent: None,
+            explicit: explicit_parts.as_ref(),
+            token: &new_tok,
+            is_directory: false,
+            mapping,
+            kernel_mode: true,
+        }) {
+            Ok(bytes) => Some(bytes),
+            Err(nk_se::assign::AssignError::InvalidOwner) => return STATUS_INVALID_OWNER,
+            Err(nk_se::assign::AssignError::PrivilegeNotHeld) => return STATUS_PRIVILEGE_NOT_HELD,
+            Err(nk_se::assign::AssignError::InvalidAcl) => return STATUS_INVALID_ACL,
+        }
+    } else {
+        None
+    };
     let Some(new_body) = token::create(new_tok) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
+    if let Some(ref sd_bytes) = sd
+        // SAFETY: `new_body` is a freshly created referenced `TOKEN_TYPE` object.
+        && !unsafe { crate::ob::security::set(new_body, sd_bytes) }
+    {
+        // SAFETY: release creation reference.
+        unsafe { object::dereference(new_body) };
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     let grant = if desired_access == 0 {
         0x000F_01FF // TOKEN_ALL_ACCESS
     } else {
@@ -1405,15 +1447,22 @@ pub unsafe extern "C" fn NtCreateLowBoxToken(
     if crate::svc::capture::is_user(mode) && (granted & TOKEN_DUPLICATE) == 0 {
         return STATUS_ACCESS_DENIED;
     }
-    let oa_attrs = if object_attributes.is_null() {
-        0
+    let (oa_attrs, sd_ptr) = if object_attributes.is_null() {
+        (0, core::ptr::null_mut())
     } else {
         // SAFETY: per the contract.
         match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(Some(oa)) => oa.attributes,
-            Ok(None) => 0,
+            Ok(Some(oa)) => (oa.attributes, oa.security_descriptor),
+            Ok(None) => (0, core::ptr::null_mut()),
             Err(st) => return st,
         }
+    };
+    // SAFETY: `sd_ptr` satisfies `mode`; `TOKEN_TYPE.generic_mapping()` is static.
+    let sd = match unsafe {
+        crate::se::assign_created_sd(sd_ptr, false, object::TOKEN_TYPE.generic_mapping(), mode)
+    } {
+        Ok(sd) => sd,
+        Err(st) => return st,
     };
     // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive.
     let (mut copy, parent_id, orig) = unsafe {
@@ -1426,18 +1475,28 @@ pub unsafe extern "C" fn NtCreateLowBoxToken(
     copy.modified_id = token::allocate_luid();
     if !package_sid.is_null() {
         // SAFETY: per the contract.
-        if let Ok(pkg) = unsafe { capture_sid_bytes(package_sid.cast(), mode) } {
-            copy.groups.push(nk_se::token::SidAndAttributes {
-                sid: pkg,
-                attributes: nk_se::token::SE_GROUP_MANDATORY
-                    | nk_se::token::SE_GROUP_ENABLED_BY_DEFAULT
-                    | nk_se::token::SE_GROUP_ENABLED,
-            });
-        }
+        let pkg = match unsafe { capture_sid_bytes(package_sid.cast(), mode) } {
+            Ok(p) => p,
+            Err(st) => return st,
+        };
+        copy.groups.push(nk_se::token::SidAndAttributes {
+            sid: pkg,
+            attributes: nk_se::token::SE_GROUP_MANDATORY
+                | nk_se::token::SE_GROUP_ENABLED_BY_DEFAULT
+                | nk_se::token::SE_GROUP_ENABLED,
+        });
     }
     let Some(new_body) = token::create(copy) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
+    if let Some(ref sd_bytes) = sd
+        // SAFETY: `new_body` is a freshly allocated `TOKEN_TYPE` object.
+        && !unsafe { crate::ob::security::set(new_body, sd_bytes) }
+    {
+        // SAFETY: release creation reference.
+        unsafe { object::dereference(new_body) };
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     // SAFETY: `new_body` is a freshly allocated `TOKEN_TYPE` object.
     unsafe { token::set_parent(new_body, parent_id, orig) };
     let grant = if desired_access == 0 {
@@ -1519,16 +1578,26 @@ pub unsafe extern "C" fn NtAdjustGroupsToken(
         }
     }
 
+    let prev_cap = (!previous_state.is_null()).then_some(buffer_length);
     // SAFETY: `tok_ref` keeps `TOKEN_TYPE` alive.
-    let (prev, all_assigned) =
-        match unsafe { token::adjust_groups(tok_ref.body(), reset_to_default != 0, &reqs) } {
-            Ok(res) => res,
-            Err(st) => return st,
-        };
+    let ((prev, all_assigned), needed) = match unsafe {
+        token::adjust_groups(tok_ref.body(), reset_to_default != 0, &reqs, prev_cap)
+    } {
+        token::AdjustGroupsOutcome::Applied(res, needed) => (res, needed),
+        token::AdjustGroupsOutcome::BufferTooSmall(needed) => {
+            if !return_length.is_null() {
+                // SAFETY: per the contract.
+                if let Err(st) = unsafe { crate::svc::capture::write(return_length, needed, mode) }
+                {
+                    return st;
+                }
+            }
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        token::AdjustGroupsOutcome::Error(st) => return st,
+    };
 
     let header_bytes = 8 + prev.len() * 16;
-    let sid_bytes_total: usize = prev.iter().map(|(s, _)| (s.len() + 3) & !3).sum();
-    let needed = (header_bytes + sid_bytes_total) as u32;
     if !return_length.is_null() {
         // SAFETY: per the contract.
         if let Err(st) = unsafe { crate::svc::capture::write(return_length, needed, mode) } {
