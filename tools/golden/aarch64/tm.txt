@@ -1,0 +1,1 @@
+tm.reg-tx.lifecycle ok

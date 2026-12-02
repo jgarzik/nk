@@ -95,6 +95,21 @@ const fn known<const N: usize>(authority: u8, sub_authorities: &[u32]) -> [u8; N
     out
 }
 
+/// S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464
+/// (`NT SERVICE\TrustedInstaller`), included in the System token under WinPE
+/// (`MININT`).
+pub const TRUSTED_INSTALLER: [u8; 32] = known(
+    5,
+    &[
+        80,
+        956_008_885,
+        3_418_522_649,
+        1_831_038_044,
+        1_853_292_631,
+        2_271_478_464,
+    ],
+);
+
 /// Well-known SIDs
 /// (<https://learn.microsoft.com/en-us/windows/win32/secauthz/well-known-sids>).
 /// S-1-1-0, everyone.
@@ -153,6 +168,14 @@ pub struct Token {
     /// The groups, the integrity label among them (the one entry with
     /// `SE_GROUP_INTEGRITY`), as `TokenGroups` reports them.
     pub groups: Vec<SidAndAttributes>,
+    /// Restricted SIDs assigned by `NtFilterToken`. When non-empty, access
+    /// checks run a second pass against this list (for write/modify rights
+    /// only when `write_restricted` is set, else for all rights).
+    pub restricted_sids: Vec<SidAndAttributes>,
+    /// `TOKEN_WRITE_RESTRICTED` (`WRITE_RESTRICTED = 0x8` in `NtFilterToken`):
+    /// when `true`, `restricted_sids` only restricts rights outside the
+    /// object's read/execute/synchronize mask.
+    pub write_restricted: bool,
     pub privileges: Vec<Privilege>,
     /// The owner of objects this token creates: the user's SID or a
     /// group's with `SE_GROUP_OWNER`.
@@ -275,6 +298,8 @@ impl Token {
                 ),
             ]
             .into(),
+            restricted_sids: Vec::new(),
+            write_restricted: false,
             privileges: PRIVILEGES
                 .iter()
                 .map(|&(luid, attributes)| Privilege { luid, attributes })
@@ -292,6 +317,19 @@ impl Token {
             dynamic_charged: DYNAMIC_CHARGE,
             dynamic_available: 0,
         }
+    }
+
+    /// The System process's access token under WinPE (`MININT`), which adds
+    /// `NT SERVICE\TrustedInstaller` (`S-1-5-80-956008885-...`, mandatory +
+    /// enabled) so `wpeinit` can register TrustedInstaller-owned COM/WMI/WSH
+    /// classes.
+    pub fn system_winpe() -> Token {
+        let mut tok = Token::system();
+        tok.groups.push(SidAndAttributes {
+            sid: TRUSTED_INSTALLER.to_vec(),
+            attributes: SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED,
+        });
+        tok
     }
 
     /// The token of the anonymous logon, which a thread takes on to act
@@ -325,6 +363,8 @@ impl Token {
                 attributes: SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED,
             }]
             .into(),
+            restricted_sids: Vec::new(),
+            write_restricted: false,
             privileges: Vec::new(),
             owner: ANONYMOUS_LOGON.to_vec(),
             primary_group: ANONYMOUS_LOGON.to_vec(),
@@ -362,6 +402,25 @@ impl Token {
             return deny || !deny_only(self.user.attributes);
         }
         self.groups.iter().any(|group| {
+            group.sid == sid
+                && if deny_only(group.attributes) {
+                    deny
+                } else {
+                    group.attributes & SE_GROUP_ENABLED != 0
+                }
+        })
+    }
+
+    /// Whether this token carries restricting SIDs (`NtFilterToken`).
+    pub fn is_restricted(&self) -> bool {
+        !self.restricted_sids.is_empty()
+    }
+
+    /// Whether an access-list entry naming `sid` applies to this token's
+    /// restricting SIDs list (second pass of `SeAccessCheck`).
+    pub fn has_restricted_sid(&self, sid: &[u8], deny: bool) -> bool {
+        let deny_only = |attributes: u32| attributes & SE_GROUP_USE_FOR_DENY_ONLY != 0;
+        self.restricted_sids.iter().any(|group| {
             group.sid == sid
                 && if deny_only(group.attributes) {
                     deny

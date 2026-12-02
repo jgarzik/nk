@@ -154,11 +154,14 @@ pub unsafe fn run_down(device: *mut DEVICE_OBJECT) {
     }
 }
 
-/// `POWER_INFORMATION_LEVEL` `SystemPowerLoggingEntry`: the input is
-/// `POWER_INFORMATION_LEVEL` `SystemPowerCapabilities`: a 76-byte
+/// `POWER_INFORMATION_LEVEL` `SystemPowerCapabilities` (4): a 76-byte
 /// `SYSTEM_POWER_CAPABILITIES` structure describing the machine's sleep
 /// and wake capabilities. NK supports S5 (shutdown) and stays working (S0).
-const SYSTEM_POWER_CAPABILITIES: i32 = 5;
+const SYSTEM_POWER_CAPABILITIES: i32 = 4;
+
+/// `POWER_INFORMATION_LEVEL` `SystemBatteryState` (5): a 32-byte
+/// `SYSTEM_BATTERY_STATE` structure (`AcOnLine = TRUE`, `BatteryPresent = FALSE`).
+const SYSTEM_BATTERY_STATE: i32 = 5;
 
 /// `POWER_INFORMATION_LEVEL` `SystemPowerLoggingEntry`: a reason code
 /// and the sleep states it rules out, two `ULONG`s, to be logged.
@@ -311,6 +314,19 @@ pub unsafe extern "C" fn NtPowerInformation(
             caps[68..72].copy_from_slice(&1u32.to_le_bytes()); // MinDeviceWakeState = PowerSystemWorking
             // SAFETY: fault-protected copy of `CAPS_SIZE` bytes to caller's `output`.
             match unsafe { crate::svc::capture::copy_to_caller(output.cast(), &caps, mode) } {
+                Ok(()) => STATUS_SUCCESS,
+                Err(st) => st,
+            }
+        }
+        SYSTEM_BATTERY_STATE => {
+            const BATT_SIZE: u32 = 32;
+            if output_length < BATT_SIZE {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            let mut batt = [0u8; BATT_SIZE as usize];
+            batt[0] = 1; // AcOnLine = TRUE, BatteryPresent = FALSE
+            // SAFETY: fault-protected copy of `BATT_SIZE` bytes to caller's `output`.
+            match unsafe { crate::svc::capture::copy_to_caller(output.cast(), &batt, mode) } {
                 Ok(()) => STATUS_SUCCESS,
                 Err(st) => st,
             }

@@ -43,6 +43,7 @@ const PS_ATTR_CLIENT_ID: usize = 3;
 const PS_ATTR_TEB_ADDRESS: usize = 4;
 const PS_ATTR_IMAGE_NAME: usize = 5;
 const PS_ATTR_IMAGE_INFO: usize = 6;
+const PS_ATTR_HANDLE_LIST: usize = 11;
 const PS_ATTR_JOB_LIST: usize = 19;
 
 /// `PS_CREATE_INFO` (88 bytes on 64-bit).
@@ -433,6 +434,7 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     let mut parent_handle: Option<u64> = None;
     let mut token_handle: Option<u64> = None;
     let mut job_handles: Vec<u64> = Vec::new();
+    let mut explicit_handles: Vec<u64> = Vec::new();
     let mut out_client_id: Option<(usize, usize, *mut usize)> = None;
     let mut out_teb_addr: Option<(usize, usize, *mut usize)> = None;
     let mut out_image_info: Option<(usize, usize, *mut usize)> = None;
@@ -496,6 +498,28 @@ pub unsafe extern "C" fn NtCreateUserProcess(
                 PS_ATTR_TOKEN => {
                     if attr.value != 0 {
                         token_handle = Some(attr.value as u64);
+                    }
+                }
+                PS_ATTR_HANDLE_LIST => {
+                    let n_handles = attr.size / size_of::<usize>();
+                    if n_handles > 0 && n_handles <= 256 && attr.value != 0 {
+                        for j in 0..n_handles {
+                            let Some(haddr) = j
+                                .checked_mul(size_of::<usize>())
+                                .and_then(|off| attr.value.checked_add(off))
+                            else {
+                                return STATUS_ACCESS_VIOLATION;
+                            };
+                            let hptr = core::ptr::with_exposed_provenance::<usize>(haddr);
+                            // SAFETY: per the contract.
+                            let h = match unsafe { capture::read(hptr, mode) } {
+                                Ok(v) => v,
+                                Err(st) => return st,
+                            };
+                            if h != 0 {
+                                explicit_handles.push(h as u64);
+                            }
+                        }
                     }
                 }
                 PS_ATTR_JOB_LIST => {
@@ -698,6 +722,23 @@ pub unsafe extern "C" fn NtCreateUserProcess(
             // SAFETY: `proc_ref` and `dup_ref` are live before any thread runs.
             unsafe { process::replace_primary_token(proc_ref.body(), dup_ref) };
         }
+        // Duplicate `ConsoleHandle`, standard I/O handles, and any explicit
+        // `PS_ATTRIBUTE_HANDLE_LIST` handles from parent into child at their
+        // exact parent slot indices (Windows `PspSetupUserProcessAddressSpace`
+        // duplicates `ConsoleHandle` even when not marked `OBJ_INHERIT`).
+        if let Some(ref cp) = captured_params {
+            for h in [cp.console_handle, cp.std_input, cp.std_output, cp.std_error] {
+                // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
+                unsafe {
+                    handle::duplicate_into_child_same_slot(parent_ptr, proc_ref.body(), h as u64)
+                }?;
+            }
+        }
+        for &h in &explicit_handles {
+            // SAFETY: `parent_ptr` and `proc_ref` are live `EPROCESS` objects.
+            unsafe { handle::duplicate_into_child_same_slot(parent_ptr, proc_ref.body(), h) }?;
+        }
+
         // Bind process to its session record.
         if initial_session_id != 0 {
             // SAFETY: `proc_ref` is live.

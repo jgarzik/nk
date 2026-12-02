@@ -202,6 +202,56 @@ pub unsafe fn inherit_handles(parent: *mut u8, child: *mut u8) -> Result<(), NTS
     Ok(())
 }
 
+/// Duplicate a single handle from `parent` into `child` at the exact same slot
+/// index if it is a valid user-table handle in `parent` and not already open
+/// in `child`. Used by `NtCreateUserProcess` for `ConsoleHandle`, standard I/O
+/// handles, and `PS_ATTRIBUTE_HANDLE_LIST`.
+///
+/// # Safety
+/// Both `parent` and `child` are live `EPROCESS` objects with valid
+/// `ObjectTable` pointers.
+pub unsafe fn duplicate_into_child_same_slot(
+    parent: *mut u8,
+    child: *mut u8,
+    raw_handle: u64,
+) -> Result<(), NTSTATUS> {
+    if raw_handle == 0 || (raw_handle as i64) < 0 || (raw_handle & 3) != 0 {
+        return Ok(());
+    }
+    let Some(index) = handle_index(raw_handle, false) else {
+        return Ok(());
+    };
+    // SAFETY: per the contract.
+    let Some(src) = (unsafe { process_table(parent) }) else {
+        return Ok(());
+    };
+    // SAFETY: per the contract.
+    let Some(dst) = (unsafe { process_table(child) }) else {
+        return Err(STATUS_INVALID_HANDLE);
+    };
+    if core::ptr::eq(src, dst) {
+        return Ok(());
+    }
+    let found = {
+        let src_guard = src.0.read();
+        src_guard.get(index).map(|h| {
+            // SAFETY: `src` holds a reference while locked.
+            let held = unsafe { ObRef::new(h.object.0) };
+            (held, h.granted, h.attributes)
+        })
+    };
+    let Some((held, granted, attrs)) = found else {
+        return Ok(());
+    };
+    if dst.0.read().get(index).is_some() {
+        return Ok(());
+    }
+    let target = held.body();
+    // SAFETY: `held` keeps `target` alive while opening into `child` at `index`.
+    let _ = unsafe { open_in_at(child, index, target, granted, attrs) }?;
+    Ok(())
+}
+
 /// The current thread's attached process (`EPROCESS`).
 fn current_process() -> *mut u8 {
     let p = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
@@ -331,21 +381,48 @@ pub unsafe fn open_with(
     kernel: bool,
 ) -> Result<u64, NTSTATUS> {
     // SAFETY: per the contract.
-    unsafe { open_in(current_process(), body, access, attributes, kernel) }
+    unsafe { open_in_reason(current_process(), body, access, attributes, kernel, 0) }
+}
+
+/// As [`open_with`], supplying an explicit `OB_OPEN_REASON` (`0 = ObCreateHandle`,
+/// `1 = ObOpenHandle`, `2 = ObDuplicateHandle`, `3 = ObInheritHandle`) to the
+/// object type's `OpenProcedure`.
+///
+/// # Safety
+/// As [`open_with`].
+pub unsafe fn open_with_reason(
+    body: *mut u8,
+    access: u32,
+    attributes: Attributes,
+    kernel: bool,
+    open_reason: u32,
+) -> Result<u64, NTSTATUS> {
+    // SAFETY: per the contract.
+    unsafe {
+        open_in_reason(
+            current_process(),
+            body,
+            access,
+            attributes,
+            kernel,
+            open_reason,
+        )
+    }
 }
 
 /// Open a handle to `body` in `process`'s table (or the kernel table when
-/// `kernel` is true).
+/// `kernel` is true), passing `open_reason` (`OB_OPEN_REASON`) to `OpenProcedure`.
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`; `body` is a live object the caller
 /// holds a reference to.
-pub unsafe fn open_in(
+pub unsafe fn open_in_reason(
     process: *mut u8,
     body: *mut u8,
     access: u32,
     attributes: Attributes,
     kernel: bool,
+    open_reason: u32,
 ) -> Result<u64, NTSTATUS> {
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
@@ -375,8 +452,16 @@ pub unsafe fn open_in(
         let count = (unsafe { object::handle_count(body).load(Ordering::Acquire) } as u32)
             .saturating_add(1);
         // SAFETY: per `OB_OPEN_METHOD` contract.
-        let status =
-            unsafe { open_proc(0, mode, owner.cast(), body.cast(), &raw mut granted, count) };
+        let status = unsafe {
+            open_proc(
+                open_reason,
+                mode,
+                owner.cast(),
+                body.cast(),
+                &raw mut granted,
+                count,
+            )
+        };
         if !nt_success(status) {
             return Err(status);
         }
@@ -441,7 +526,7 @@ unsafe fn open_in_at(
         // SAFETY: per `OB_OPEN_METHOD` contract.
         let st = unsafe {
             open_proc(
-                0,
+                3, /* ObInheritHandle */
                 nk_ntabi::io::USER_MODE,
                 process.cast(),
                 body.cast(),
@@ -808,7 +893,7 @@ pub unsafe extern "C" fn ObReferenceObjectByHandleWithTag(
 pub unsafe extern "C" fn ObOpenObjectByPointer(
     object: *mut c_void,
     handle_attributes: u32,
-    _access_state: *mut c_void,
+    access_state: *mut c_void,
     desired_access: u32,
     object_type: *const ObjectType,
     access_mode: i8,
@@ -825,20 +910,45 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
             return STATUS_OBJECT_TYPE_MISMATCH;
         }
         let force_access_check = handle_attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0;
-        let granted = match super::check_access(
+        let (eff_desired, prev_granted) = if !access_state.is_null() {
+            let as_ref = &*access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+            let d = if desired_access != 0 {
+                desired_access
+            } else {
+                as_ref.RemainingDesiredAccess
+            };
+            (d, as_ref.PreviouslyGrantedAccess)
+        } else {
+            (desired_access, 0)
+        };
+        let granted = match super::check_access_with_prev(
             object.cast(),
-            desired_access,
+            eff_desired,
+            prev_granted,
             access_mode,
             force_access_check,
         ) {
-            Ok(g) => g,
+            Ok(g) => {
+                if !access_state.is_null() {
+                    let as_ref = &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+                    as_ref.PreviouslyGrantedAccess = g;
+                    as_ref.RemainingDesiredAccess = 0;
+                }
+                g
+            }
             Err(status) => {
                 handle.write_unaligned(core::ptr::null_mut());
                 return status;
             }
         };
         let kernel = is_kernel_handle_open(access_mode, handle_attributes);
-        match open_with(object.cast(), granted, attributes, kernel) {
+        match open_with_reason(
+            object.cast(),
+            granted,
+            attributes,
+            kernel,
+            1, /* ObOpenHandle */
+        ) {
             Ok(opened) => {
                 handle.write_unaligned(opened as *mut c_void);
                 STATUS_SUCCESS

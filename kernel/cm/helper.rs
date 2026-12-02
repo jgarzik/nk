@@ -37,7 +37,15 @@ unsafe fn on_key(
         return with(start.key());
     }
     let key = if create {
-        create_below_id(start.key(), &rest, &[], None).map(|(key, _, _)| key)
+        create_below_id(
+            start.key(),
+            &rest,
+            &[],
+            Ok(None),
+            None,
+            nk_ntabi::io::KERNEL_MODE,
+        )
+        .map(|(key, _, _)| key)
     } else {
         let mut hive = HIVE.lock();
         let found = hive.open(start.key(), &rest).map_err(status);

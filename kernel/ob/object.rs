@@ -396,6 +396,7 @@ static TM_NAME: [u16; 4] = wide(b"TmTm");
 static RM_NAME: [u16; 4] = wide(b"TmRm");
 static EN_NAME: [u16; 4] = wide(b"TmEn");
 static TX_NAME: [u16; 4] = wide(b"TmTx");
+static ETW_REG_NAME: [u16; 15] = wide(b"EtwRegistration");
 
 /// Events (`KEVENT`): a temporary named event loses its name when its
 /// last handle closes. The generic rights are Windows'
@@ -787,8 +788,17 @@ pub static TX_TYPE: ObjectType =
         GenericAll: 0x001F_003F,
     });
 
+/// User-mode ETW provider registrations (`\ObjectTypes\EtwRegistration`).
+pub static ETW_REG_TYPE: ObjectType = ObjectType::new(FIRST_TYPE_INDEX + 36, &ETW_REG_NAME, None)
+    .rights(GENERIC_MAPPING {
+        GenericRead: 0x0002_0001,
+        GenericWrite: 0x0002_0002,
+        GenericExecute: 0x0002_0000,
+        GenericAll: 0x001F_0003,
+    });
+
 /// Every type, by index from `FIRST_TYPE_INDEX`.
-static TYPES: [&ObjectType; 36] = [
+static TYPES: [&ObjectType; 37] = [
     &EVENT_TYPE,
     &THREAD_TYPE,
     &DEVICE_TYPE,
@@ -825,6 +835,7 @@ static TYPES: [&ObjectType; 36] = [
     &RM_TYPE,
     &EN_TYPE,
     &TX_TYPE,
+    &ETW_REG_TYPE,
 ];
 
 /// How many types drivers may make: Windows' table of types holds 256

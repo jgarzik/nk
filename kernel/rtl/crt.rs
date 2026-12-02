@@ -509,6 +509,107 @@ pub unsafe extern "C" fn bsearch(
     core::ptr::null_mut()
 }
 
+/// [`qsort_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/qsort-s):
+/// heapsort `num` elements of `width` bytes with MSVC comparator `(context, a, b)`
+/// (`mrxsmb20.sys`).
+///
+/// # Safety
+/// `base` points to `num` elements of `width` bytes; `compare` compares any
+/// two elements safely with `context`.
+pub unsafe extern "C" fn qsort_s(
+    base: *mut core::ffi::c_void,
+    num: usize,
+    width: usize,
+    compare: unsafe extern "C" fn(
+        *mut core::ffi::c_void,
+        *const core::ffi::c_void,
+        *const core::ffi::c_void,
+    ) -> i32,
+    context: *mut core::ffi::c_void,
+) {
+    if base.is_null() || num < 2 || width == 0 {
+        return;
+    }
+    let bytes = base.cast::<u8>();
+    let elem = |idx: usize| bytes.wrapping_add(idx * width);
+    let sift_down = |mut root: usize, end: usize| {
+        loop {
+            let child = root * 2 + 1;
+            if child >= end {
+                break;
+            }
+            let mut swap = root;
+            // SAFETY: `swap` and `child` are in `0..end <= num`.
+            if unsafe { compare(context, elem(swap).cast(), elem(child).cast()) } < 0 {
+                swap = child;
+            }
+            if child + 1 < end
+                // SAFETY: `swap` and `child + 1` are in `0..end <= num`.
+                && unsafe { compare(context, elem(swap).cast(), elem(child + 1).cast()) } < 0
+            {
+                swap = child + 1;
+            }
+            if swap == root {
+                break;
+            }
+            // SAFETY: distinct element slices within `base`.
+            unsafe { swap_bytes(elem(root), elem(swap), width) };
+            root = swap;
+        }
+    };
+    let mut start = num / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(start, num);
+    }
+    let mut end = num;
+    while end > 1 {
+        end -= 1;
+        // SAFETY: distinct elements 0 and `end`.
+        unsafe { swap_bytes(elem(0), elem(end), width) };
+        sift_down(0, end);
+    }
+}
+
+/// [`bsearch_s`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/bsearch-s):
+/// binary search over `num` sorted elements of `width` bytes with MSVC comparator
+/// `(context, key, elem)` (`mrxsmb20.sys`).
+///
+/// # Safety
+/// `key` and `base` are valid for `compare` over `num` elements of `width` bytes.
+pub unsafe extern "C" fn bsearch_s(
+    key: *const core::ffi::c_void,
+    base: *const core::ffi::c_void,
+    num: usize,
+    width: usize,
+    compare: unsafe extern "C" fn(
+        *mut core::ffi::c_void,
+        *const core::ffi::c_void,
+        *const core::ffi::c_void,
+    ) -> i32,
+    context: *mut core::ffi::c_void,
+) -> *mut core::ffi::c_void {
+    if base.is_null() || width == 0 {
+        return core::ptr::null_mut();
+    }
+    let bytes = base.cast::<u8>();
+    let (mut lo, mut hi) = (0usize, num);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let ptr = bytes.wrapping_add(mid * width);
+        // SAFETY: per the contract.
+        let cmp = unsafe { compare(context, key, ptr.cast()) };
+        if cmp < 0 {
+            hi = mid;
+        } else if cmp > 0 {
+            lo = mid + 1;
+        } else {
+            return ptr.cast_mut().cast();
+        }
+    }
+    core::ptr::null_mut()
+}
+
 /// [`strcmp`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/strcmp-wcscmp-mbscmp).
 ///
 /// # Safety
@@ -930,6 +1031,15 @@ pub unsafe extern "C" fn atoi(s: *const u8) -> i32 {
 pub extern "C" fn tolower(c: i32) -> i32 {
     if (i32::from(b'A')..=i32::from(b'Z')).contains(&c) {
         c + 32
+    } else {
+        c
+    }
+}
+
+/// `toupper`: uppercase an ASCII character (`'a'..='z'`).
+pub extern "C" fn toupper(c: i32) -> i32 {
+    if (i32::from(b'a')..=i32::from(b'z')).contains(&c) {
+        c - 32
     } else {
         c
     }

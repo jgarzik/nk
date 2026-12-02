@@ -25,6 +25,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ke::expand::KeAllocateCalloutStackEx),
     export!(Implemented, ke::expand::KeFreeCalloutStack),
     export!(Implemented, ke::thread::KeSetActualBasePriorityThread),
+    export!(Implemented, ke::thread::KeSetBasePriorityThread),
     export!(Implemented, ke::thread::KeSetIdealProcessorThread),
     export!(Implemented, ke::thread::KeQueryTotalCycleTimeThread),
     export!(Implemented, ke::time::ExGetCurrentProcessorCounts),

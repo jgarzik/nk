@@ -48,6 +48,9 @@ pub static GROUP: Group = Group {
         "io.fast-ioctl.user-probe",
         "io.thread-irp.cancel-pin",
         "io.wmi.query-block",
+        "tm.reg-tx.lifecycle",
+        "po.info.capabilities",
+        "etw.trace.control",
     ],
     run,
     manual: false,
@@ -831,6 +834,9 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("io.fast-ioctl.user-probe", io_fast_ioctl_user_probe);
     r.check("io.thread-irp.cancel-pin", io_thread_irp_cancel_pin);
     r.check("io.wmi.query-block", io_wmi_query_block);
+    r.check("tm.reg-tx.lifecycle", tm_reg_tx_lifecycle);
+    r.check("po.info.capabilities", po_info_capabilities);
+    r.check("etw.trace.control", etw_trace_control);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -1666,6 +1672,8 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
             attributes: 0,
         },
         groups: alloc::vec::Vec::new(),
+        restricted_sids: alloc::vec::Vec::new(),
+        write_restricted: false,
         privileges: alloc::vec::Vec::new(),
         owner: ANONYMOUS_LOGON.to_vec(),
         primary_group: ANONYMOUS_LOGON.to_vec(),
@@ -1840,7 +1848,7 @@ fn ob_auth_access_and_assign() -> Result<(), &'static str> {
 fn se_filter_token() -> Result<(), &'static str> {
     use crate::se::zwtoken::{NtFilterToken, NtSetCachedSigningLevel};
     use crate::svc::zw::ZwClose;
-    use nk_ntabi::status::{STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, STATUS_SUCCESS};
+    use nk_ntabi::status::{STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_SUCCESS};
 
     const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
     const WRITE_RESTRICTED: u32 = 0x8;
@@ -1848,7 +1856,8 @@ fn se_filter_token() -> Result<(), &'static str> {
     let mut filtered: *mut c_void = core::ptr::null_mut();
     // SAFETY: kernel-mode call with valid local handle output.
     unsafe {
-        let st_unsup = NtFilterToken(
+        // `WRITE_RESTRICTED` without restricting SIDs must fail with `STATUS_INVALID_PARAMETER`.
+        let st_wr_empty = NtFilterToken(
             cur_token,
             WRITE_RESTRICTED,
             core::ptr::null_mut(),
@@ -1856,11 +1865,63 @@ fn se_filter_token() -> Result<(), &'static str> {
             core::ptr::null_mut(),
             &raw mut filtered,
         );
-        if st_unsup != STATUS_NOT_IMPLEMENTED {
+        if st_wr_empty != STATUS_INVALID_PARAMETER {
             if !filtered.is_null() {
                 let _ = ZwClose(filtered);
             }
-            return Err("NtFilterToken silently accepted WRITE_RESTRICTED");
+            return Err(
+                "NtFilterToken(WRITE_RESTRICTED, null) did not fail with INVALID_PARAMETER",
+            );
+        }
+        // `WRITE_RESTRICTED` with a restricting SID (`S-1-1-0` Everyone) must succeed.
+        #[repr(C)]
+        struct OneGroup {
+            count: u32,
+            _pad: u32,
+            sid: *const u8,
+            attrs: u32,
+            _pad2: u32,
+        }
+        let world_sid = nk_se::token::WORLD;
+        let mut r_groups = OneGroup {
+            count: 1,
+            _pad: 0,
+            sid: world_sid.as_ptr(),
+            attrs: 0,
+            _pad2: 0,
+        };
+        let st_wr = NtFilterToken(
+            cur_token,
+            WRITE_RESTRICTED,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            (&raw mut r_groups).cast(),
+            &raw mut filtered,
+        );
+        if st_wr != STATUS_SUCCESS || filtered.is_null() {
+            return Err("NtFilterToken(WRITE_RESTRICTED, WORLD) failed");
+        }
+        let mut wr_obj: *mut c_void = core::ptr::null_mut();
+        let wr_ref = ObReferenceObjectByHandle(
+            filtered,
+            0,
+            (&raw const crate::ob::object::TOKEN_TYPE).cast(),
+            KERNEL_MODE,
+            &raw mut wr_obj,
+            core::ptr::null_mut(),
+        );
+        let _ = ZwClose(filtered);
+        filtered = core::ptr::null_mut();
+        if wr_ref != STATUS_SUCCESS || wr_obj.is_null() {
+            return Err("failed to reference write-restricted token");
+        }
+        let wr_ok = {
+            let t = crate::se::token::of(wr_obj.cast());
+            t.write_restricted && t.restricted_sids.len() == 1
+        };
+        ObfDereferenceObject(wr_obj);
+        if !wr_ok {
+            return Err("NtFilterToken(WRITE_RESTRICTED) did not set write_restricted + SID");
         }
         let st = NtFilterToken(
             cur_token,
@@ -2471,6 +2532,175 @@ fn io_wmi_query_block() -> Result<(), &'static str> {
         return Err("io.wmi.query-block leaked pool blocks");
     }
     verdict
+}
+
+/// `NtCreateRegistryTransaction` / `NtCommitRegistryTransaction` /
+/// `NtRollbackRegistryTransaction` lifecycle and leak check.
+fn tm_reg_tx_lifecycle() -> Result<(), &'static str> {
+    use crate::tm::syscalls::{
+        NtCommitRegistryTransaction, NtCreateRegistryTransaction, NtRollbackRegistryTransaction,
+    };
+    use nk_ntabi::ob::{OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES};
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    let oa = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: core::ptr::null_mut(),
+        ObjectName: core::ptr::null_mut(),
+        Attributes: OBJ_KERNEL_HANDLE,
+        SecurityDescriptor: core::ptr::null_mut(),
+        SecurityQualityOfService: core::ptr::null_mut(),
+    };
+    let mut h1: *mut c_void = core::ptr::null_mut();
+    // SAFETY: local kernel pointers, kernel handle closed below.
+    let st1 = unsafe { NtCreateRegistryTransaction(&raw mut h1, 0x001F_003F, &raw const oa, 0) };
+    if st1 != STATUS_SUCCESS || h1.is_null() {
+        return Err("NtCreateRegistryTransaction(commit) failed");
+    }
+    // SAFETY: `h1` is a live registry transaction handle.
+    let commit_st = unsafe { NtCommitRegistryTransaction(h1, 0) };
+    let _ = handle::close(h1 as u64);
+    if commit_st != STATUS_SUCCESS {
+        return Err("NtCommitRegistryTransaction failed");
+    }
+
+    let mut h2: *mut c_void = core::ptr::null_mut();
+    // SAFETY: local kernel pointers, kernel handle closed below.
+    let st2 = unsafe { NtCreateRegistryTransaction(&raw mut h2, 0x001F_003F, &raw const oa, 0) };
+    if st2 != STATUS_SUCCESS || h2.is_null() {
+        return Err("NtCreateRegistryTransaction(rollback) failed");
+    }
+    // SAFETY: `h2` is a live registry transaction handle.
+    let rb_st = unsafe { NtRollbackRegistryTransaction(h2, 0) };
+    let _ = handle::close(h2 as u64);
+    if rb_st != STATUS_SUCCESS {
+        return Err("NtRollbackRegistryTransaction failed");
+    }
+    // Invalid handle must be rejected cleanly.
+    // SAFETY: invalid handle value is handled safely.
+    if unsafe { NtCommitRegistryTransaction(core::ptr::null_mut(), 0) } == STATUS_SUCCESS {
+        return Err("NtCommitRegistryTransaction accepted null handle");
+    }
+    Ok(())
+}
+
+/// `NtPowerInformation` returns valid `SYSTEM_POWER_CAPABILITIES` (4) and
+/// `SYSTEM_BATTERY_STATE` (5) structs and rejects undersized buffers.
+fn po_info_capabilities() -> Result<(), &'static str> {
+    use crate::po::NtPowerInformation;
+    use nk_ntabi::status::{STATUS_BUFFER_TOO_SMALL, STATUS_SUCCESS};
+
+    let mut small = [0u8; 4];
+    // SAFETY: local kernel buffer.
+    let st_small =
+        unsafe { NtPowerInformation(4, core::ptr::null_mut(), 0, small.as_mut_ptr().cast(), 4) };
+    if st_small != STATUS_BUFFER_TOO_SMALL {
+        return Err("NtPowerInformation(4) accepted undersized buffer");
+    }
+    let mut caps = [0u8; 76];
+    // SAFETY: local kernel buffer of 76 bytes (`sizeof(SYSTEM_POWER_CAPABILITIES)`).
+    let st_caps =
+        unsafe { NtPowerInformation(4, core::ptr::null_mut(), 0, caps.as_mut_ptr().cast(), 76) };
+    if st_caps != STATUS_SUCCESS {
+        return Err("NtPowerInformation(SystemPowerCapabilities) failed");
+    }
+    let mut batt = [0u8; 32];
+    // SAFETY: local kernel buffer of 32 bytes (`sizeof(SYSTEM_BATTERY_STATE)`).
+    let st_batt =
+        unsafe { NtPowerInformation(5, core::ptr::null_mut(), 0, batt.as_mut_ptr().cast(), 32) };
+    if st_batt != STATUS_SUCCESS || batt[0] != 1 {
+        return Err("NtPowerInformation(SystemBatteryState) did not report AC online");
+    }
+    Ok(())
+}
+
+/// `NtTraceControl` session start, query, max-loggers, and stop lifecycle.
+fn etw_trace_control() -> Result<(), &'static str> {
+    use crate::etw::trace::NtTraceControl;
+    use nk_ntabi::status::STATUS_SUCCESS;
+
+    let mut max_loggers = 0u32;
+    let mut ret_len = 0u32;
+    // SAFETY: local kernel buffers.
+    let st_max = unsafe {
+        NtTraceControl(
+            42,
+            core::ptr::null(),
+            0,
+            (&raw mut max_loggers).cast(),
+            4,
+            &raw mut ret_len,
+        )
+    };
+    if st_max != STATUS_SUCCESS || max_loggers < 16 {
+        return Err("NtTraceControl(GetMaxLoggers) failed");
+    }
+
+    // Build a minimal `WMI_LOGGER_INFORMATION` (0xB0 header + UTF-16 session name).
+    let mut buf = [0u8; 0xB0 + 24];
+    let total = buf.len() as u32;
+    buf[0..4].copy_from_slice(&total.to_le_bytes());
+    // `LoggerName` UNICODE_STRING at offset 0x90 (Length=22, MaxLength=24, Buffer=offset 0xB0).
+    let name_ptr = buf.as_mut_ptr().wrapping_add(0xB0) as u64;
+    buf[0x90..0x92].copy_from_slice(&22u16.to_le_bytes());
+    buf[0x92..0x94].copy_from_slice(&24u16.to_le_bytes());
+    buf[0x98..0xA0].copy_from_slice(&name_ptr.to_le_bytes());
+    for (i, c) in "NkSelfTrace\0".encode_utf16().enumerate() {
+        buf[0xB0 + i * 2..0xB0 + i * 2 + 2].copy_from_slice(&c.to_le_bytes());
+    }
+    let mut out = buf;
+    let out_name_ptr = out.as_mut_ptr().wrapping_add(0xB0) as u64;
+    out[0x98..0xA0].copy_from_slice(&out_name_ptr.to_le_bytes());
+
+    // SAFETY: local kernel buffers.
+    let st_start = unsafe {
+        NtTraceControl(
+            1,
+            buf.as_ptr().cast(),
+            total,
+            out.as_mut_ptr().cast(),
+            total,
+            &raw mut ret_len,
+        )
+    };
+    if st_start != STATUS_SUCCESS {
+        return Err("NtTraceControl(StartLogger) failed");
+    }
+    let logger_id = u16::from_le_bytes([out[8], out[9]]);
+    if logger_id == 0 {
+        return Err("NtTraceControl(StartLogger) returned zero logger ID");
+    }
+
+    // Query and then stop by session name.
+    // SAFETY: local kernel buffers.
+    let st_query = unsafe {
+        NtTraceControl(
+            3,
+            buf.as_ptr().cast(),
+            total,
+            out.as_mut_ptr().cast(),
+            total,
+            &raw mut ret_len,
+        )
+    };
+    // SAFETY: local kernel buffers.
+    let st_stop = unsafe {
+        NtTraceControl(
+            2,
+            buf.as_ptr().cast(),
+            total,
+            out.as_mut_ptr().cast(),
+            total,
+            &raw mut ret_len,
+        )
+    };
+    if st_query != STATUS_SUCCESS {
+        return Err("NtTraceControl(QueryLogger) failed");
+    }
+    if st_stop != STATUS_SUCCESS {
+        return Err("NtTraceControl(StopLogger) failed");
+    }
+    Ok(())
 }
 
 /// This file's test groups, in the order they run.

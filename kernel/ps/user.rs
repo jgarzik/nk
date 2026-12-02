@@ -970,7 +970,17 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
     unsafe {
         let all_exited = terminate_other_threads(proc_ptr, exit_status);
         crate::ob::handle::close_all_handles(proc_ptr);
-        super::win32::on_process_exit(proc_ptr);
+        // Only tear down `W32PROCESS` here if no threads remain in this process
+        // (e.g. a suspended process killed before its first thread ran). When
+        // any thread is still alive (including the caller of `NtTerminateProcess`
+        // or a sibling unwinding `win32k`), `notify_thread_exit` invokes
+        // `win32::on_process_exit` after the last thread finishes `on_thread_exit`.
+        let no_live_threads = all_exited
+            && super::process::user_state(proc_ptr)
+                .is_none_or(|s| s.active_threads.load(Ordering::Acquire) == 0);
+        if no_live_threads {
+            super::win32::on_process_exit(proc_ptr);
+        }
         if let Some(space) = super::process::address_space(proc_ptr) {
             if all_exited {
                 space.clean_user_mappings();
@@ -999,6 +1009,7 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
         super::notify::dispatch_process(proc_ptr.cast(), parent_pid, pid, None);
         super::job::on_process_exit(proc_ptr);
         crate::ex::wnf::on_process_exit(pid);
+        crate::etw::trace::on_process_exit(pid);
         let header = proc_ptr.cast::<nk_ntabi::ke::DISPATCHER_HEADER>();
         let woken = {
             let _lock = crate::ke::object::ObjectLock::take(header);
@@ -1080,12 +1091,19 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     }
     if prev == 1 {
         // Last thread of the process exited: run Win32 process teardown callout
-        // before signalling the process object.
+        // now that every thread has completed `on_thread_exit`, and finish
+        // deferred user-mapping cleanup if `mark_process_terminated` ran earlier
+        // while a sibling thread was still unwinding the kernel.
         // SAFETY: `proc_ptr` is live.
-        unsafe { super::win32::on_process_exit(proc_ptr) };
-        // Record exit status if still pending and signal process.
-        // SAFETY: `proc_ptr` is live.
-        unsafe { mark_process_terminated(proc_ptr, exit_status) };
+        unsafe {
+            super::win32::on_process_exit(proc_ptr);
+            if state.terminated.load(Ordering::Acquire)
+                && let Some(space) = super::process::address_space(proc_ptr)
+            {
+                space.clean_user_mappings();
+            }
+            mark_process_terminated(proc_ptr, exit_status);
+        }
     }
 }
 

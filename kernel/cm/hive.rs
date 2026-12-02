@@ -127,7 +127,10 @@ fn read_nt_file_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> 
     };
     let (h, _) = file::open(&req)?;
     // If opened in `UserMode`, re-wrap as a temporary kernel handle so kernel
-    // buffers passed to `query_information`/`read_at` work cleanly.
+    // buffers passed to `query_information`/`read_at` work cleanly. Open the
+    // kernel handle *before* closing `h` so handle count stays >= 1 and does
+    // not fire `IRP_MJ_CLEANUP` (`FO_CLEANUP_COMPLETE` -> `STATUS_FILE_CLOSED`)
+    // on the underlying filesystem driver.
     let kh = if requestor_mode != KERNEL_MODE {
         let mode = capture::handle_mode(requestor_mode);
         let obj = match handle::reference_for(h, Some(&raw const object::FILE_TYPE), 0, mode) {
@@ -137,9 +140,8 @@ fn read_nt_file_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> 
                 return Err(st);
             }
         };
-        let _ = handle::close_for(h, mode);
         // SAFETY: `obj` is a live `FILE_OBJECT`.
-        unsafe {
+        let kh_res = unsafe {
             handle::open_with(
                 obj.body(),
                 GENERIC_READ_SYNC,
@@ -149,7 +151,9 @@ fn read_nt_file_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> 
                 },
                 true,
             )
-        }?
+        };
+        let _ = handle::close_for(h, mode);
+        kh_res?
     } else {
         h
     };

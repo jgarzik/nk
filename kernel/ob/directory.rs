@@ -936,8 +936,16 @@ pub(super) unsafe fn duplicate_object_in(
         && ((handle_attributes & OBJ_KERNEL_HANDLE) != 0
             || dst_proc == crate::ps::process::system());
     // SAFETY: `dst_proc` and `obj` are live references.
-    let new_h = match unsafe { handle::open_in(dst_proc, obj.body(), access, attrs, kernel_handle) }
-    {
+    let new_h = match unsafe {
+        handle::open_in_reason(
+            dst_proc,
+            obj.body(),
+            access,
+            attrs,
+            kernel_handle,
+            2, /* ObDuplicateHandle */
+        )
+    } {
         Ok(h) => h,
         Err(st) => return st,
     };
@@ -1104,7 +1112,36 @@ pub unsafe extern "C" fn NtQueryObject(
                     return st;
                 }
             }
+            // SAFETY: `held` is a live object.
+            let is_file = unsafe { is(held.body(), &object::FILE_TYPE) };
             if length < needed {
+                if is_file && length >= hdr_size as u32 {
+                    // `IopQueryName` returns `STATUS_BUFFER_OVERFLOW` when the
+                    // caller's buffer fits `OBJECT_NAME_INFORMATION` but is too
+                    // small for the full device + file path.
+                    let avail = ((length as usize) - hdr_size) & !1usize;
+                    let mut trunc = out;
+                    let Some(str_va) = information.addr().checked_add(hdr_size) else {
+                        return STATUS_ACCESS_VIOLATION;
+                    };
+                    write_unicode_header(
+                        &mut trunc[..hdr_size],
+                        avail as u16,
+                        avail as u16,
+                        str_va,
+                    );
+                    // SAFETY: per the contract; writes at most `length` bytes.
+                    if let Err(st) = unsafe {
+                        crate::svc::capture::copy_to_caller(
+                            information,
+                            &trunc[..hdr_size + avail],
+                            mode,
+                        )
+                    } {
+                        return st;
+                    }
+                    return STATUS_BUFFER_OVERFLOW;
+                }
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             // SAFETY: per the contract.

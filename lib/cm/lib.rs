@@ -133,10 +133,91 @@ impl Longest {
     }
 }
 
+/// Keys per slab chunk (512 * ~160 B = ~80 KiB), preventing multi-megabyte
+/// contiguous pool allocations when large Windows hives (`SOFTWARE`, `DRIVERS`,
+/// `SCHEMA.DAT`) grow the registry tree.
+const CHUNK_SHIFT: u32 = 9;
+const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: usize = CHUNK_LEN - 1;
+
+/// Chunked O(1)-indexed storage for [`Key`] entries.
+struct KeySlab {
+    chunks: Vec<Vec<Key>>,
+    len: usize,
+}
+
+impl KeySlab {
+    const fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, key: Key) -> Result<usize, Error> {
+        let idx = self.len;
+        let ci = idx >> CHUNK_SHIFT;
+        if ci == self.chunks.len() {
+            if self.chunks.len() < 8 {
+                self.chunks
+                    .try_reserve_exact(1)
+                    .map_err(|_| Error::NoMemory)?;
+            } else {
+                self.chunks.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            }
+            let mut chunk = Vec::new();
+            if ci == 0 {
+                chunk.try_reserve_exact(1).map_err(|_| Error::NoMemory)?;
+            } else {
+                chunk
+                    .try_reserve_exact(CHUNK_LEN)
+                    .map_err(|_| Error::NoMemory)?;
+            }
+            self.chunks.push(chunk);
+        }
+        let chunk = &mut self.chunks[ci];
+        if chunk.len() == chunk.capacity() {
+            let next_cap = if chunk.len() < 8 {
+                chunk.len() + 1
+            } else {
+                (chunk.len() * 2).min(CHUNK_LEN)
+            };
+            chunk
+                .try_reserve_exact(next_cap - chunk.len())
+                .map_err(|_| Error::NoMemory)?;
+        }
+        chunk.push(key);
+        self.len += 1;
+        Ok(idx)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Key> {
+        self.chunks.iter().flat_map(|c| c.iter())
+    }
+}
+
+impl core::ops::Index<usize> for KeySlab {
+    type Output = Key;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.chunks[index >> CHUNK_SHIFT][index & CHUNK_MASK]
+    }
+}
+
+impl core::ops::IndexMut<usize> for KeySlab {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        &mut self.chunks[index >> CHUNK_SHIFT][index & CHUNK_MASK]
+    }
+}
+
 /// A registry.
 pub struct Hive {
     /// Key 0 is the root, once there is one.
-    keys: Vec<Key>,
+    keys: KeySlab,
     /// Number of deleted entries in `keys` (skip linear reuse scan when 0).
     deleted: usize,
 }
@@ -197,7 +278,7 @@ impl Hive {
     /// An empty registry, without even a root.
     pub const fn new() -> Self {
         Self {
-            keys: Vec::new(),
+            keys: KeySlab::new(),
             deleted: 0,
         }
     }
@@ -239,17 +320,7 @@ impl Hive {
                 self.deleted -= 1;
                 Ok(vacant)
             }
-            None => {
-                if self.keys.len() < 8 {
-                    self.keys
-                        .try_reserve_exact(1)
-                        .map_err(|_| Error::NoMemory)?;
-                } else {
-                    self.keys.try_reserve(1).map_err(|_| Error::NoMemory)?;
-                }
-                self.keys.push(key);
-                Ok(self.keys.len() - 1)
-            }
+            None => self.keys.push(key),
         }
     }
 
@@ -389,9 +460,6 @@ impl Hive {
     pub fn graft(&mut self, under: KeyId, src: &Hive, src_root: KeyId) -> Result<(), Error> {
         let _ = self.live(under)?;
         let src_start = src.live(src_root)?;
-        self.keys
-            .try_reserve(src.keys.len())
-            .map_err(|_| Error::NoMemory)?;
 
         let copy_node = |dst_hive: &mut Hive, dst: KeyId, src_key: &Key| -> Result<(), Error> {
             dst_hive.set_class(dst, &src_key.class)?;
@@ -584,8 +652,11 @@ impl Hive {
             total.0 += usize::from(capacity != 0);
             total.1 += capacity * each;
         };
-        count(self.keys.capacity(), size_of::<Key>());
-        for key in &self.keys {
+        count(self.keys.chunks.capacity(), size_of::<Vec<Key>>());
+        for chunk in &self.keys.chunks {
+            count(chunk.capacity(), size_of::<Key>());
+        }
+        for key in self.keys.iter() {
             count(key.name.capacity(), 2);
             count(key.children.capacity(), size_of::<usize>());
             count(key.values.capacity(), size_of::<Value>());
@@ -963,14 +1034,20 @@ mod tests {
         let mut hive = Hive::new();
         assert_eq!(hive.storage(), (0, 0));
         let root = hive.root().unwrap();
-        // The key table and the root's name.
+        // The slab directory, first chunk, and the root's name.
         let (blocks, bytes) = hive.storage();
-        assert_eq!((blocks, bytes), (2, size_of::<Key>() + 16));
+        assert_eq!(
+            (blocks, bytes),
+            (3, size_of::<Vec<Key>>() + size_of::<Key>() + 16)
+        );
         let (key, _) = hive.create(root, &w("K")).unwrap();
         let with_key = hive.storage();
         // A second table entry, the root's child list, the name.
-        assert_eq!(with_key.0, 4);
-        assert_eq!(with_key.1, 2 * size_of::<Key>() + 16 + 8 + 2);
+        assert_eq!(with_key.0, 5);
+        assert_eq!(
+            with_key.1,
+            size_of::<Vec<Key>>() + 2 * size_of::<Key>() + 16 + 8 + 2
+        );
         hive.set_value(key, &w("V"), 4, &[1, 2, 3, 4]).unwrap();
         let with_value = hive.storage();
         assert_eq!(with_value.0, with_key.0 + 3);
@@ -978,6 +1055,28 @@ mod tests {
         // Replacing a value with one of the same size changes nothing.
         hive.set_value(key, &w("v"), 4, &[5, 6, 7, 8]).unwrap();
         assert_eq!(hive.storage(), with_value);
+    }
+
+    #[test]
+    fn slab_spans_multiple_chunks() {
+        let mut hive = Hive::new();
+        let root = hive.root().unwrap();
+        let total = CHUNK_LEN + 25;
+        for i in 0..total {
+            let name = alloc::format!("K{i:04}");
+            let (id, created) = hive.create(root, &w(&name)).unwrap();
+            assert!(created);
+            hive.set_value(id, &w("Idx"), 4, &(i as u32).to_le_bytes())
+                .unwrap();
+        }
+        assert!(hive.keys.chunks.len() >= 2);
+        for i in [0, CHUNK_LEN - 1, CHUNK_LEN, total - 1] {
+            let name = alloc::format!("K{i:04}");
+            let id = hive.open(root, &w(&name)).unwrap();
+            let (_, kind, data) = hive.value(id, &w("Idx")).unwrap();
+            assert_eq!(kind, 4);
+            assert_eq!(data, &(i as u32).to_le_bytes());
+        }
     }
 
     #[test]
@@ -1159,5 +1258,31 @@ mod tests {
         assert_eq!(hive.remove_subtree(drop_me, false), Ok(()));
         assert_eq!(hive.open(system, &w("Keep")), Ok(keep));
         assert_eq!(hive.open(nested, &[]), Err(Error::Deleted));
+    }
+
+    #[test]
+    fn key_slab_reuses_deleted_slots_and_preserves_stable_ids() {
+        let (mut hive, system) = hive();
+        let mut keys = Vec::new();
+        for i in 0..32u32 {
+            let name = alloc::format!("Sub{i}");
+            let (k, created) = hive.create(system, &w(&name)).unwrap();
+            assert!(created);
+            keys.push(k);
+        }
+        // Delete half of them and re-create; deleted IDs never alias live keys.
+        for &k in &keys[..16] {
+            hive.delete(k).unwrap();
+        }
+        for i in 0..16u32 {
+            let name = alloc::format!("Reborn{i}");
+            let (k, created) = hive.create(system, &w(&name)).unwrap();
+            assert!(created);
+            assert!(hive.open(k, &[]).is_ok());
+            assert!(!keys[16..].contains(&k));
+        }
+        for &k in &keys[16..] {
+            assert_eq!(hive.open(k, &[]), Ok(k));
+        }
     }
 }

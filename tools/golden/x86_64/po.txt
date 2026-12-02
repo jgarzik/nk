@@ -8,3 +8,4 @@ po.power-action ok
 po.fx-register ok
 po.fx-active-idle ok
 po.fx-no-extension ok
+po.info.capabilities ok

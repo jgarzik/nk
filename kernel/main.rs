@@ -133,7 +133,7 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     ex::tp::register_object_types();
     alpc::register_object_types();
     tm::register_object_types();
-    if let Err(why) = ps::process::init(info.boot_time) {
+    if let Err(why) = ps::process::init(info.boot_time, info.is_winpe()) {
         test::abort("ps.process", format_args!("{why}"));
     }
     // What this processor is running becomes its idle thread.
@@ -162,12 +162,30 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
             kprintln!("ke: SMP bring-up failed ({why}); continuing BSP-only");
         }
     }
+    // The rest runs in a thread, at PASSIVE_LEVEL, as drivers expect of
+    // whatever calls them; this context idles. Phase-1 subsystems that spawn
+    // worker threads or acquire blocking PushLocks must run on a schedulable
+    // thread, never on CPU 0's idle thread.
+    let info = core::ptr::from_ref(info) as usize;
+    if let Err(why) = ke::thread::create(system_thread, info, ke::thread::NORMAL_PRIORITY, 1) {
+        test::abort("ke.thread", format_args!("{why}"));
+    }
+    ke::thread::idle_loop()
+}
+
+/// The first thread: finish Phase-1 kernel initialization, start the drivers
+/// that start at boot, run the OS or tests, then power off.
+fn system_thread(info: usize) {
+    // SAFETY: the address of the loader's hand-off block, which lives
+    // for ever and is never written.
+    let info = unsafe { &*(info as *const BootInfo) };
     if let Err(why) = ex::work::init() {
         test::abort("ex.work", format_args!("{why}"));
     }
     if let Err(why) = ob::init() {
         test::abort("ob", format_args!("{why}"));
     }
+    etw::trace::init();
     mm::view::init_physical_memory_section();
     if let Err(why) = ex::callback::init() {
         test::abort("ex.callback", format_args!("{why}"));
@@ -199,22 +217,6 @@ extern "C" fn on_kernel_stack(info: &'static BootInfo) -> ! {
     if let Err(why) = hal::description::publish() {
         test::abort("hal.description", format_args!("{why}"));
     }
-
-    // The rest runs in a thread, at PASSIVE_LEVEL, as drivers expect of
-    // whatever calls them; this context idles.
-    let info = core::ptr::from_ref(info) as usize;
-    if let Err(why) = ke::thread::create(system_thread, info, ke::thread::NORMAL_PRIORITY, 1) {
-        test::abort("ke.thread", format_args!("{why}"));
-    }
-    ke::thread::idle_loop()
-}
-
-/// The first thread: start the drivers that start at boot, run the
-/// tests, then power off.
-fn system_thread(info: usize) {
-    // SAFETY: the address of the loader's hand-off block, which lives
-    // for ever and is never written.
-    let info = unsafe { &*(info as *const BootInfo) };
     export::print_all();
     svc::print_all();
     if let Err(why) = io::raw::init()

@@ -2198,6 +2198,8 @@ fn make_non_system_token() -> Result<*mut u8, &'static str> {
                 attributes: group_attrs,
             },
         ],
+        restricted_sids: Vec::new(),
+        write_restricted: false,
         privileges: Vec::new(),
         owner: TEST_USER.bytes().to_vec(),
         primary_group: TEST_USER.bytes().to_vec(),

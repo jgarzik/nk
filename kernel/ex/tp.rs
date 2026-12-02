@@ -18,7 +18,7 @@ use crate::ob::{
 use crate::svc::capture;
 use core::ffi::c_void;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nk_ntabi::ke::{
     DISPATCHER_HEADER, KTIMER2, KWAIT_BLOCK, WAIT_BLOCK_ACTIVE, WAIT_BLOCK_INACTIVE,
 };
@@ -53,6 +53,7 @@ const STATUS_CANCELLED_WCP: NTSTATUS = 0xC000_0120u32 as NTSTATUS;
 
 struct WcpPayload {
     associated: bool,
+    generation: u64,
     iocp: Option<ObRef>,
     target: Option<ObRef>,
     key: usize,
@@ -69,6 +70,7 @@ unsafe impl Send for WcpPayload {}
 pub struct WaitCompletionPacket {
     wait_block: KWAIT_BLOCK,
     wake_link: AtomicPtr<u8>,
+    wait_gen: AtomicU64,
     state: SpinLock<WcpPayload>,
 }
 
@@ -191,10 +193,12 @@ pub unsafe extern "C" fn NtCreateWaitCompletionPacket(
     unsafe {
         (&raw mut (*wcp).wait_block.BlockState).write(WAIT_BLOCK_INACTIVE);
         (&raw mut (*wcp).wake_link).write(AtomicPtr::new(core::ptr::null_mut()));
+        (&raw mut (*wcp).wait_gen).write(AtomicU64::new(0));
         (&raw mut (*wcp).state).write(SpinLock::new(
             Rank::WaitCompletion,
             WcpPayload {
                 associated: false,
+                generation: 0,
                 iocp: None,
                 target: None,
                 key: 0,
@@ -283,12 +287,13 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
 
     // Populate WCP payload BEFORE linking under `ObjectLock` so if `satisfy` fires
     // immediately on another CPU, `fire_wcp` sees a complete payload.
-    {
+    let assoc_gen = {
         // SAFETY: `wcp_ref` holds a live `WaitCompletionPacket`.
         let mut guard = unsafe { (*wcp).state.lock() };
         if guard.associated {
             return STATUS_INVALID_PARAMETER;
         }
+        guard.generation = guard.generation.wrapping_add(1);
         guard.associated = true;
         guard.iocp = Some(iocp_ref);
         guard.target = Some(target_ref);
@@ -296,7 +301,8 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
         guard.apc_context = apc_context.addr();
         guard.io_status = io_status;
         guard.io_info = io_status_information;
-    }
+        guard.generation
+    };
 
     // Check target signal state / link wait block under `ObjectLock` (no ranked lock held!).
     // SAFETY: `target_hdr` and `wcp` are live objects (`target` is held inside `wcp.state`).
@@ -311,6 +317,7 @@ pub unsafe extern "C" fn NtAssociateWaitCompletionPacket(
             (&raw mut (*block).WaitKey).write(0);
             (&raw mut (*block).Thread).write(wcp_ref.body().cast());
             (&raw mut (*block).Object).write(target_hdr.cast());
+            (*wcp).wait_gen.store(assoc_gen, Ordering::Release);
             // Self-reference keeps `wcp` alive while linked on `target_hdr`.
             object::reference(wcp_ref.body());
             ke_obj::link(target_hdr, block);
@@ -380,18 +387,21 @@ pub extern "C" fn NtCancelWaitCompletionPacket(
         Err(st) => return st,
     };
     let wcp = wcp_ref.body().cast::<WaitCompletionPacket>();
-    // Peek target without clearing `associated` yet so we can take `ObjectLock` outside `state`.
-    let target_body: Option<*mut u8> = {
+    // Peek target and generation without clearing `associated` yet so we can
+    // take `ObjectLock` outside `state` and verify the wait block still belongs
+    // to the exact same association under `ObjectLock`.
+    let (target_body, snap_gen): (Option<*mut u8>, u64) = {
         // SAFETY: `wcp` is live.
         let guard = unsafe { (*wcp).state.lock() };
         if !guard.associated {
             return STATUS_CANCELLED_WCP;
         }
-        guard.target.as_ref().map(|t| {
+        let target = guard.target.as_ref().map(|t| {
             // SAFETY: `t` is live while `guard` holds it; take a local ref.
             unsafe { object::reference(t.body()) };
             t.body()
-        })
+        });
+        (target, guard.generation)
     };
     let Some(target_ptr) = target_body else {
         return STATUS_PENDING;
@@ -399,12 +409,17 @@ pub extern "C" fn NtCancelWaitCompletionPacket(
     // SAFETY: reference taken above.
     let target_ref = unsafe { ObRef::adopt(target_ptr) };
     let target_hdr = target_ref.body().cast::<DISPATCHER_HEADER>();
-    // Try unlinking under `ObjectLock`.
+    // Try unlinking under `ObjectLock`, verifying both target pointer and
+    // association generation so a concurrent `fire_wcp` + re-associate onto a
+    // different target can never unlink without holding the new target's lock.
     // SAFETY: `target_hdr` and `wcp` are live.
     let unlinked = unsafe {
         let _lock = ObjectLock::take(target_hdr);
         let block = &raw mut (*wcp).wait_block;
-        if (&raw const (*block).BlockState).read() == WAIT_BLOCK_ACTIVE {
+        if (&raw const (*block).BlockState).read() == WAIT_BLOCK_ACTIVE
+            && (&raw const (*block).Object).read() == target_hdr.cast()
+            && (*wcp).wait_gen.load(Ordering::Acquire) == snap_gen
+        {
             ke_obj::unlink(block);
             true
         } else {
@@ -417,8 +432,12 @@ pub extern "C" fn NtCancelWaitCompletionPacket(
         unsafe {
             let (dropped_iocp, dropped_target) = {
                 let mut guard = (*wcp).state.lock();
-                guard.associated = false;
-                (guard.iocp.take(), guard.target.take())
+                if guard.generation == snap_gen {
+                    guard.associated = false;
+                    (guard.iocp.take(), guard.target.take())
+                } else {
+                    (None, None)
+                }
             };
             drop(dropped_iocp);
             drop(dropped_target);

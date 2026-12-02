@@ -107,6 +107,32 @@ pub fn leaf(path: &[u16]) -> &[u16] {
     &path[start..]
 }
 
+/// Look up the parent object directory for a new object named `path` relative
+/// to `start`, for inheriting security descriptor ACEs at creation time.
+///
+/// # Safety
+/// If `start` is `Some(p)`, `p` must be a live referenced directory object.
+pub unsafe fn resolve_parent_dir(start: Option<*mut u8>, path: &[u16]) -> Option<ObRef> {
+    if path.is_empty() {
+        return None;
+    }
+    match path.iter().rposition(|&c| c == u16::from(b'\\')) {
+        None => {
+            let s = start?;
+            // SAFETY: per the contract, `s` is a live referenced directory object.
+            Some(unsafe { ObRef::new(s) })
+        }
+        Some(0) => {
+            let (dir, rest) = lookup_with(start, &[u16::from(b'\\')], false).ok()?;
+            rest.is_empty().then_some(dir)
+        }
+        Some(pos) => {
+            let (dir, rest) = lookup_with(start, &path[..pos], false).ok()?;
+            rest.is_empty().then_some(dir)
+        }
+    }
+}
+
 /// The object of directory `dir`.
 fn directory(ns: &Namespace, dir: DirId) -> *mut u8 {
     if dir == DirId::ROOT {
@@ -278,6 +304,29 @@ pub unsafe fn remove(body: *mut u8) {
     // SAFETY: the reference the object held on its directory, given
     // up with the lock released.
     unsafe { object::dereference(directory) };
+}
+
+/// Insert an alias namespace entry for an existing object (including unnamed
+/// `DEVICE_OBJECT`s registered via `FsRtlRegisterUncProviderEx2`) without
+/// mutating `OBJECT_HEADER_NAME_INFO`.
+///
+/// # Safety
+/// `body` is a live referenced object kept alive until [`remove_alias`].
+pub unsafe fn insert_alias(path: &[u16], body: *mut u8) -> NTSTATUS {
+    let mut ns = NAMESPACE.lock();
+    match ns.tree.insert_object(None, path, OPTIONS, Entry(body)) {
+        Ok(_) => STATUS_SUCCESS,
+        Err(error) => status(error),
+    }
+}
+
+/// Remove an alias namespace entry previously installed with [`insert_alias`].
+///
+/// # Safety
+/// `body` is a live referenced object.
+pub unsafe fn remove_alias(body: *mut u8) {
+    let mut ns = NAMESPACE.lock();
+    let _ = ns.tree.remove_object(&Entry(body));
 }
 
 /// A symbolic-link object called `name` that leads to `target`: the
@@ -643,12 +692,28 @@ pub unsafe fn check_access(
     force_access_check: bool,
 ) -> Result<u32, NTSTATUS> {
     // SAFETY: per the contract.
+    unsafe { check_access_with_prev(body, desired, 0, mode, force_access_check) }
+}
+
+/// Like [`check_access`], carrying `previously_granted` rights forward from a
+/// `ParseProcedure` (`ACCESS_STATE.PreviouslyGrantedAccess`).
+///
+/// # Safety
+/// `body` is a live object the caller holds a reference to.
+pub unsafe fn check_access_with_prev(
+    body: *mut u8,
+    desired: u32,
+    previously_granted: u32,
+    mode: i8,
+    force_access_check: bool,
+) -> Result<u32, NTSTATUS> {
+    // SAFETY: per the contract.
     unsafe { object::check_exclusive(body, mode) }?;
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     let mapping = ty.generic_mapping();
     if mode == nk_ntabi::io::KERNEL_MODE && !force_access_check {
-        return Ok(ty.resolve_access(desired));
+        return Ok(ty.resolve_access(desired) | previously_granted);
     }
     if core::ptr::eq(ty, &raw const object::DEVICE_TYPE) {
         // SAFETY: `body` is a live `DEVICE_OBJECT`.
@@ -656,14 +721,28 @@ pub unsafe fn check_access(
         let sd = copy.as_ref().map_or(core::ptr::null(), Vec::as_ptr);
         // SAFETY: `sd` is null or points to the copied self-relative SD.
         return unsafe {
-            crate::se::access::check_current_subject(sd, mapping, desired, mode, force_access_check)
+            crate::se::access::check_current_subject_with_prev(
+                sd,
+                mapping,
+                desired,
+                previously_granted,
+                mode,
+                force_access_check,
+            )
         };
     }
     // SAFETY: per the contract.
     let sd = unsafe { security::reference(body) };
     // SAFETY: `sd` is null or a referenced stored self-relative SD.
     let result = unsafe {
-        crate::se::access::check_current_subject(sd, mapping, desired, mode, force_access_check)
+        crate::se::access::check_current_subject_with_prev(
+            sd,
+            mapping,
+            desired,
+            previously_granted,
+            mode,
+            force_access_check,
+        )
     };
     if !sd.is_null() {
         // SAFETY: matching reference taken above.
@@ -694,7 +773,7 @@ pub unsafe fn open_by_name(
 ) -> Result<(ObRef, u32), NTSTATUS> {
     // SAFETY: per the contract; null `access_state` creates a local `ACCESS_STATE`
     // when invoking a `ParseProcedure`.
-    unsafe {
+    let (obj, granted, _st) = unsafe {
         open_by_name_with_state(
             root,
             path,
@@ -705,12 +784,15 @@ pub unsafe fn open_by_name(
             core::ptr::null_mut(),
             parse_context,
         )
-    }
+    }?;
+    Ok((obj, granted))
 }
 
 /// Like [`open_by_name`], forwarding a caller-provided `ACCESS_STATE` (or
 /// creating a temporary one via `SeCreateAccessState` when null) into any
-/// `ParseProcedure` invoked during namespace traversal.
+/// `ParseProcedure` invoked during namespace traversal, and returning the
+/// informational success status (such as `STATUS_OBJECT_NAME_EXISTS`) alongside
+/// the resolved object and granted access mask.
 ///
 /// # Safety
 /// `access_state` is null or points to a valid `ACCESS_STATE`; `parse_context`
@@ -725,7 +807,7 @@ pub unsafe fn open_by_name_with_state(
     mode: i8,
     access_state: *mut core::ffi::c_void,
     parse_context: *mut core::ffi::c_void,
-) -> Result<(ObRef, u32), NTSTATUS> {
+) -> Result<(ObRef, u32, NTSTATUS), NTSTATUS> {
     let open_link = attributes & OBJ_OPENLINK != 0;
     let force_access_check = attributes & OBJ_FORCE_ACCESS_CHECK != 0;
     let handle_mode = crate::svc::capture::handle_mode(mode);
@@ -837,9 +919,12 @@ pub unsafe fn open_by_name_with_state(
             )
         };
         // SAFETY: `state_ptr` is a live `ACCESS_STATE`.
-        let parsed_desired = unsafe {
+        let (parsed_remaining, parsed_prev) = unsafe {
             let as_ref = &*state_ptr.cast::<nk_ntabi::se::ACCESS_STATE>();
-            as_ref.RemainingDesiredAccess | as_ref.PreviouslyGrantedAccess
+            (
+                as_ref.RemainingDesiredAccess,
+                as_ref.PreviouslyGrantedAccess,
+            )
         };
         if created_local {
             // SAFETY: initialized by `SeCreateAccessState` above.
@@ -853,18 +938,28 @@ pub unsafe fn open_by_name_with_state(
         }
         // SAFETY: `ParseProcedure` returns a referenced object in `out_obj`.
         let parsed = unsafe { ObRef::adopt(out_obj.cast()) };
-        let eff_desired = if parsed_desired != 0 {
-            parsed_desired
+        let eff_desired = if parsed_remaining != 0 {
+            parsed_remaining
+        } else if parsed_prev != 0 {
+            0
         } else {
             desired_access
         };
-        let granted = if eff_desired != 0 || force_access_check {
+        let granted = if eff_desired != 0 || parsed_prev != 0 || force_access_check {
             // SAFETY: `parsed` is live.
-            unsafe { check_access(parsed.body(), eff_desired, mode, force_access_check) }?
+            unsafe {
+                check_access_with_prev(
+                    parsed.body(),
+                    eff_desired,
+                    parsed_prev,
+                    mode,
+                    force_access_check,
+                )
+            }?
         } else {
             0
         };
-        return Ok((parsed, granted));
+        return Ok((parsed, granted, st));
     }
 
     if let Some(expected) = expected_type
@@ -877,7 +972,7 @@ pub unsafe fn open_by_name_with_state(
     }
     // SAFETY: `found` is live.
     let granted = unsafe { check_access(found.body(), desired_access, mode, force_access_check) }?;
-    Ok((found, granted))
+    Ok((found, granted, STATUS_SUCCESS))
 }
 
 /// Make a directory object: called `path` (absolute, or relative to
@@ -1348,6 +1443,12 @@ pub unsafe extern "C" fn ObOpenObjectByName(
     }
     // SAFETY: driver-passed `OBJECT_TYPE` pointers are static or leaked.
     let expected = (!object_type.is_null()).then(|| unsafe { &*object_type });
+    let eff_desired = if desired_access != 0 || access_state.is_null() {
+        desired_access
+    } else {
+        // SAFETY: caller supplied a live `ACCESS_STATE`.
+        unsafe { (*access_state.cast::<nk_ntabi::se::ACCESS_STATE>()).RemainingDesiredAccess }
+    };
     // SAFETY: per the contract.
     let result = match unsafe {
         open_by_name_with_state(
@@ -1355,17 +1456,34 @@ pub unsafe extern "C" fn ObOpenObjectByName(
             &name,
             oa.attributes,
             expected,
-            desired_access,
+            eff_desired,
             access_mode,
             access_state,
             parse_context,
         )
     } {
-        Ok((found, granted)) => {
+        Ok((found, granted, parse_st)) => {
+            if !access_state.is_null() {
+                // SAFETY: caller supplied a live `ACCESS_STATE`.
+                unsafe {
+                    let as_ref = &mut *access_state.cast::<nk_ntabi::se::ACCESS_STATE>();
+                    as_ref.PreviouslyGrantedAccess = granted;
+                    as_ref.RemainingDesiredAccess = 0;
+                }
+            }
             let kernel_handle = handle::is_kernel_handle_open(access_mode, oa.attributes);
+            // `OB_OPEN_REASON`: `ObCreateHandle (0)` when a `ParseProcedure`
+            // created a brand-new object (zero existing handles and status !=
+            // `STATUS_OBJECT_NAME_EXISTS`); `ObOpenHandle (1)` when opening an
+            // existing object.
+            // SAFETY: `found` holds a reference while inspecting `HandleCount`.
+            let existing = unsafe {
+                object::handle_count(found.body()).load(core::sync::atomic::Ordering::Acquire) > 0
+            } || parse_st == STATUS_OBJECT_NAME_EXISTS;
+            let open_reason = u32::from(existing);
             // SAFETY: `found` holds a reference while opening the handle.
             match unsafe {
-                handle::open_with(
+                handle::open_with_reason(
                     found.body(),
                     granted,
                     nk_ob::handles::Attributes {
@@ -1373,16 +1491,17 @@ pub unsafe extern "C" fn ObOpenObjectByName(
                         protect_from_close: false,
                     },
                     kernel_handle,
+                    open_reason,
                 )
             } {
-                Ok(h) => Ok(h),
+                Ok(h) => Ok((h, parse_st)),
                 Err(st) => Err(st),
             }
         }
         Err(st) => Err(st),
     };
-    let h = match result {
-        Ok(h) => h,
+    let (h, ok_st) = match result {
+        Ok(pair) => pair,
         Err(st) => return st,
     };
     // `ObOpenObjectByName` is a kernel DDI whose `Handle` out-parameter is
@@ -1390,7 +1509,7 @@ pub unsafe extern "C" fn ObOpenObjectByName(
     // governs probing `ObjectAttributes` and access checks).
     // SAFETY: per the contract, `handle_out` is a writable kernel pointer.
     unsafe { handle_out.write_unaligned(h as *mut core::ffi::c_void) };
-    STATUS_SUCCESS
+    ok_st
 }
 
 /// Build the full namespace path of `body` (e.g. `\Device\Foo`), or `None` if

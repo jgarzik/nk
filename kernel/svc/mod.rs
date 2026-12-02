@@ -378,6 +378,13 @@ register_services! {
         attributes: *const OBJECT_ATTRIBUTES,
         transaction_handle: *mut c_void,
     );
+    unsafe Partial, NtOpenKeyTransactedEx => crate::cm::NtOpenKeyTransactedEx, ZwOpenKeyTransactedEx(
+        key_handle: *mut *mut c_void,
+        desired_access: u32,
+        attributes: *const OBJECT_ATTRIBUTES,
+        open_options: u32,
+        transaction_handle: *mut c_void,
+    );
     unsafe Partial, NtCreateKeyTransacted => crate::cm::NtCreateKeyTransacted, ZwCreateKeyTransacted(
         key_handle: *mut *mut c_void,
         desired_access: u32,
@@ -1318,7 +1325,7 @@ register_services! {
         base_address: *const c_void,
         length: usize,
     );
-    unsafe Partial, NtTraceControl => crate::ps::info::NtTraceControl, ZwTraceControl(
+    unsafe Partial, NtTraceControl => crate::etw::trace::NtTraceControl, ZwTraceControl(
         operation: u32,
         in_buf: *const c_void,
         in_len: u32,
@@ -1330,7 +1337,7 @@ register_services! {
         command: u32,
         data: *mut c_void,
     );
-    safe Partial, NtTraceEvent => crate::ps::info::NtTraceEvent, ZwTraceEvent(
+    safe Partial, NtTraceEvent => crate::etw::trace::NtTraceEvent, ZwTraceEvent(
         trace_handle: *mut c_void,
         flags: u32,
         field_size: u32,
@@ -2303,6 +2310,25 @@ register_services! {
     unsafe Implemented, NtRollbackTransaction => crate::tm::syscalls::NtRollbackTransaction, ZwRollbackTransaction(
         tx_handle: *mut c_void,
         wait: u8,
+    );
+    unsafe Partial, NtCreateRegistryTransaction => crate::tm::syscalls::NtCreateRegistryTransaction, ZwCreateRegistryTransaction(
+        tx_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        create_options: u32,
+    );
+    unsafe Partial, NtOpenRegistryTransaction => crate::tm::syscalls::NtOpenRegistryTransaction, ZwOpenRegistryTransaction(
+        tx_handle: *mut *mut c_void,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+    );
+    unsafe Partial, NtCommitRegistryTransaction => crate::tm::syscalls::NtCommitRegistryTransaction, ZwCommitRegistryTransaction(
+        tx_handle: *mut c_void,
+        flags: u32,
+    );
+    unsafe Partial, NtRollbackRegistryTransaction => crate::tm::syscalls::NtRollbackRegistryTransaction, ZwRollbackRegistryTransaction(
+        tx_handle: *mut c_void,
+        flags: u32,
     );
     unsafe Implemented, NtQueryInformationTransaction => crate::tm::syscalls::NtQueryInformationTransaction, ZwQueryInformationTransaction(
         tx_handle: *mut c_void,

@@ -170,4 +170,16 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     ),
     export!(Implemented, se::sid::RtlCheckTokenCapability),
     export!(Implemented, se::LsaFreeReturnBuffer),
+    export!(
+        Implemented,
+        se::rm::SeMarkLogonSessionForTerminationNotification
+    ),
+    export!(
+        Implemented,
+        se::rm::SeRegisterLogonSessionTerminatedRoutineEx
+    ),
+    export!(
+        Implemented,
+        se::rm::SeUnregisterLogonSessionTerminatedRoutineEx
+    ),
 ];

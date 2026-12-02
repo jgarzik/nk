@@ -202,7 +202,12 @@ fn start_as(name: &str, boot: bool) -> Result<*mut DRIVER_OBJECT, ServiceError> 
     let Some(image) = ldr::read_service_image_bytes(Some(&full), &file) else {
         return Err(ServiceError::NoImage(file));
     };
-    driver::load(name, &file, &image, boot).map_err(ServiceError::Driver)
+    const FILE_SYSTEM_DRIVER: u32 = 2;
+    let is_fs = cm::read(&key(name), "Type")
+        .ok()
+        .and_then(|(_, raw)| raw.try_into().ok().map(u32::from_le_bytes))
+        == Some(FILE_SYSTEM_DRIVER);
+    driver::load(name, &file, &image, boot, is_fs).map_err(ServiceError::Driver)
 }
 
 /// `SERVICE_ERROR_CRITICAL`: a boot without this driver has failed.

@@ -112,6 +112,8 @@ pub enum Rank {
     FirmwareTables = 48,
     /// `EPROCESS.Job` link/reference synchronization (`ps::process`).
     ProcessJobLink = 49,
+    /// Plug and Play `\Device\DeviceApi\Dev\Query` sessions (`pnp::devquery`).
+    PnpDevQuery = 50,
     /// The executive pool (`mm::pool`).
     Pool = 100,
     /// The cache manager's shared cache maps, their counts and lists
@@ -235,6 +237,7 @@ const _: () = {
         Rank::Power,
         Rank::FirmwareTables,
         Rank::ProcessJobLink,
+        Rank::PnpDevQuery,
         Rank::Pool,
         Rank::CcMaster,
         Rank::CcVacbs,

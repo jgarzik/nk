@@ -200,11 +200,16 @@ pub fn new_id() -> u64 {
     NEXT_ID.fetch_add(4, Ordering::Relaxed)
 }
 
-pub fn init(time: u64) -> Result<(), &'static str> {
+pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
     let process = object::create(&object::PROCESS_TYPE, size_of::<Process>())
         .ok_or("no memory for the System process")?;
-    let token = crate::se::token::create(nk_se::token::Token::system())
-        .ok_or("no memory for the System process's token")?;
+    let sys_token = if winpe {
+        nk_se::token::Token::system_winpe()
+    } else {
+        nk_se::token::Token::system()
+    };
+    let token =
+        crate::se::token::create(sys_token).ok_or("no memory for the System process's token")?;
     crate::se::token::init()?;
     // SAFETY: a fresh, zeroed object of a process's size, which the pool
     // aligns to 16 bytes; nothing else has it yet.
@@ -1996,7 +2001,7 @@ mod embedded_tests {
             // Open one inheritable handle and one non-inheritable handle in P1.
             // SAFETY: `p1`, `ev1`, and `ev2` are live.
             let h_inh = unsafe {
-                handle::open_in(
+                handle::open_in_reason(
                     p1.body(),
                     ev1.body(),
                     0x3,
@@ -2005,12 +2010,13 @@ mod embedded_tests {
                         protect_from_close: false,
                     },
                     false,
+                    0,
                 )
             }
             .map_err(|_| "F4: could not open inheritable handle in P1")?;
             // SAFETY: `p1` and `ev2` are live.
             let h_priv = unsafe {
-                handle::open_in(p1.body(), ev2.body(), 0x3, Attributes::default(), false)
+                handle::open_in_reason(p1.body(), ev2.body(), 0x3, Attributes::default(), false, 0)
             }
             .map_err(|_| "F4: could not open private handle in P1")?;
             // P1's handle must resolve in P1 and must NOT resolve in a fresh empty P3.

@@ -492,6 +492,19 @@ pub unsafe extern "C" fn NtQuerySystemInformation(
                 (STATUS_SUCCESS, 8)
             }
         }
+        // `SystemCodeIntegrityPolicyInformation` (164): 32-byte
+        // `SYSTEM_CODEINTEGRITYPOLICY_INFORMATION` queried by `combase.dll`
+        // (`CoInitializeSecurity` in `svchost.exe`). Zeroed = no CI/HVCI
+        // lockdown policy active.
+        164 => {
+            if length != 32 {
+                (STATUS_INFO_LENGTH_MISMATCH, 32)
+            } else {
+                // SAFETY: per the contract; length is 32 bytes.
+                unsafe { buffer.write_bytes(0, 32) };
+                (STATUS_SUCCESS, 32)
+            }
+        }
         // `SystemProcessorBrandString` (105): NUL-terminated ASCII processor
         // brand string queried by `acpi.sys` once `CentralProcessor\0` exists.
         105 => {

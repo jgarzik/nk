@@ -2046,7 +2046,7 @@ nk_harden_ss_end:
             // SAFETY: freshly created event object.
             unsafe {
                 wait::KeInitializeEvent(body.cast(), 0, 0);
-                let h = handle::open_in(
+                let h = handle::open_in_reason(
                     parent,
                     body,
                     0x001F_0003,
@@ -2055,6 +2055,7 @@ nk_harden_ss_end:
                         protect_from_close: false,
                     },
                     false,
+                    0,
                 )
                 .map_err(|_| "open_in failed")?;
                 object::dereference(body);
@@ -4095,7 +4096,7 @@ nk_harden_ss_end:
                         &raw const name_us,
                         core::ptr::null(),
                         &raw const pattr,
-                        0,
+                        ALPC_MSGFLG_SYNC_REQUEST,
                         core::ptr::null(),
                         core::ptr::null_mut(),
                         core::ptr::null_mut(),

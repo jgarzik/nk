@@ -87,7 +87,7 @@ fn wide_bytes(text: &str) -> Vec<u8> {
 /// The value of a property of the device `found`, as the bytes
 /// `IoGetDeviceProperty` hands out. `None`: the device has no such
 /// property.
-fn property(found: &Node, device: *mut DEVICE_OBJECT, which: u32) -> Option<Vec<u8>> {
+pub(super) fn property(found: &Node, device: *mut DEVICE_OBJECT, which: u32) -> Option<Vec<u8>> {
     let key = registry::enum_key(&found.instance);
     // A string of the device's key. Device installation writes a
     // description and a manufacturer as `@inf,%token%;text`.
@@ -519,7 +519,11 @@ const DEVPROP_TYPE_STRING: u32 = 0x12;
 /// `IoGetDeviceProperty` answers; `DEVPKEY_Device_Service`, the
 /// service's name (`partmgr.sys` asks it of the volume manager's
 /// device); and `DEVPKEY_Device_Parent`, the parent's instance path.
-fn computed(found: &Node, device: *mut DEVICE_OBJECT, key: &DEVPROPKEY) -> Option<(u32, Vec<u8>)> {
+pub(super) fn computed(
+    found: &Node,
+    device: *mut DEVICE_OBJECT,
+    key: &DEVPROPKEY,
+) -> Option<(u32, Vec<u8>)> {
     match (key.fmtid, key.pid) {
         (DEVICE_CATEGORY, 10) => {
             let text = registry::string(&registry::enum_key(&found.instance), "ClassGUID")?;

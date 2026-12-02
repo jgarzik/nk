@@ -6,6 +6,7 @@ use crate::etw;
 pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, etw::EtwActivityIdControl),
     export!(Implemented, etw::EtwEventEnabled),
+    export!(Implemented, etw::EtwProviderEnabled),
     export!(Implemented, etw::EtwRegister),
     export!(Implemented, etw::EtwRegisterClassicProvider),
     export!(Implemented, etw::EtwSetInformation),

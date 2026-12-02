@@ -478,6 +478,67 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
         }
+        1 => {
+            // `ProcessQuotaLimits` (1): `QUOTA_LIMITS` (48 bytes) or `QUOTA_LIMITS_EX` (88 bytes).
+            if length != 48 && length != 88 {
+                if !return_length.is_null() {
+                    // SAFETY: per the contract.
+                    let _ = unsafe { capture::write(return_length, 48u32, mode) };
+                }
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut out = [0u8; 88];
+            let pool_lim: usize = 256 * 1024 * 1024;
+            let ws_min: usize = 200 * 1024;
+            let ws_max: usize = 512 * 1024 * 1024;
+            let pf_lim: usize = usize::MAX;
+            out[0..8].copy_from_slice(&pool_lim.to_le_bytes());
+            out[8..16].copy_from_slice(&pool_lim.to_le_bytes());
+            out[16..24].copy_from_slice(&ws_min.to_le_bytes());
+            out[24..32].copy_from_slice(&ws_max.to_le_bytes());
+            out[32..40].copy_from_slice(&pf_lim.to_le_bytes());
+            // SAFETY: per the contract.
+            unsafe {
+                write_info_out(
+                    information,
+                    length,
+                    return_length,
+                    &out[..length as usize],
+                    mode,
+                )
+            }
+        }
+        3 => {
+            // `ProcessVmCounters` (3): `VM_COUNTERS` (88), `VM_COUNTERS_EX` (96),
+            // or `VM_COUNTERS_EX2` (112).
+            if length != 88 && length != 96 && length != 112 {
+                if !return_length.is_null() {
+                    // SAFETY: per the contract.
+                    let _ = unsafe { capture::write(return_length, 88u32, mode) };
+                }
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut out = [0u8; 112];
+            let ws: usize = 16 * 1024 * 1024;
+            let vs: usize = 64 * 1024 * 1024;
+            out[0..8].copy_from_slice(&vs.to_le_bytes()); // PeakVirtualSize
+            out[8..16].copy_from_slice(&vs.to_le_bytes()); // VirtualSize
+            out[24..32].copy_from_slice(&ws.to_le_bytes()); // PeakWorkingSetSize
+            out[32..40].copy_from_slice(&ws.to_le_bytes()); // WorkingSetSize
+            out[72..80].copy_from_slice(&ws.to_le_bytes()); // PagefileUsage
+            out[80..88].copy_from_slice(&ws.to_le_bytes()); // PeakPagefileUsage
+            out[88..96].copy_from_slice(&ws.to_le_bytes()); // PrivateUsage
+            // SAFETY: per the contract.
+            unsafe {
+                write_info_out(
+                    information,
+                    length,
+                    return_length,
+                    &out[..length as usize],
+                    mode,
+                )
+            }
+        }
         PROCESS_COOKIE_CLASS => {
             if capture::is_user(mode)
                 && !core::ptr::eq(proc_body, process::PsGetCurrentProcess().cast())
@@ -1890,40 +1951,9 @@ pub extern "C" fn NtFlushInstructionCache(
     STATUS_SUCCESS
 }
 
-/// `NtTraceControl`: user-mode ETW logger registration/control stub returning
-/// success with 0 bytes output (used by `ntdll!EtwEventRegister`).
-///
-/// # Safety
-/// `return_length` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtTraceControl(
-    _operation: u32,
-    _in_buf: *const c_void,
-    _in_len: u32,
-    _out_buf: *mut c_void,
-    _out_len: u32,
-    return_length: *mut u32,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    if !return_length.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(return_length, 0u32, mode) };
-    }
-    STATUS_SUCCESS
-}
-
 /// `NtApphelpCacheControl`: shim cache query (no shims cached on NK).
 pub extern "C" fn NtApphelpCacheControl(_command: u32, _data: *mut c_void) -> NTSTATUS {
     STATUS_NOT_FOUND
-}
-
-/// `NtTraceEvent`: emit a user-mode ETW event (no active user trace sessions on NK).
-pub extern "C" fn NtTraceEvent(
-    _trace_handle: *mut c_void,
-    _flags: u32,
-    _field_size: u32,
-    _fields: *const c_void,
-) -> NTSTATUS {
-    STATUS_SUCCESS
 }
 
 /// `NtSerializeBoot`: synchronize native boot-time tools (`autochk.exe`).

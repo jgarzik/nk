@@ -296,6 +296,34 @@ pub unsafe extern "C" fn RtlGetElementGenericTable(
     }
 }
 
+/// [`RtlEnumerateGenericTable`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictable):
+/// in-order traversal over the splay tree, splaying each yielded node to the root.
+///
+/// # Safety
+/// `table` is initialized.
+pub unsafe extern "C" fn RtlEnumerateGenericTable(
+    table: *mut RTL_GENERIC_TABLE,
+    restart: u8,
+) -> *mut c_void {
+    if table.is_null() {
+        return null_mut();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let root = (*table).TableRoot;
+        if root.is_null() {
+            return null_mut();
+        }
+        let prev = if restart != 0 { null_mut() } else { root };
+        let next = core_gt::next_in_order(&RawSplayLinks, root, prev);
+        if next.is_null() {
+            return null_mut();
+        }
+        (*table).TableRoot = RtlSplay(next);
+        elem_ptr(next.cast::<EntryHeader>())
+    }
+}
+
 /// [`RtlEnumerateGenericTableWithoutSplaying`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-rtlenumerategenerictablewithoutsplaying):
 /// in-order traversal over the splay tree without modifying tree links.
 ///

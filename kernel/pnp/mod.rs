@@ -13,6 +13,7 @@
 
 pub mod depend;
 pub mod devapi;
+pub mod devquery;
 pub mod engine;
 pub mod export;
 pub mod interface;

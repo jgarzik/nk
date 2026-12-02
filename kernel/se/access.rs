@@ -398,7 +398,8 @@ pub unsafe extern "C" fn SeAccessCheckFromStateEx(
 
 /// Check whether the current thread's subject may be granted `desired` access
 /// to an object whose self-relative security descriptor is `sd` (or null if
-/// the object has no descriptor attached).
+/// the object has no descriptor attached), forwarding `previously_granted`
+/// rights directly to [`SeAccessCheck`].
 ///
 /// For `KernelMode` without `force_access_check`, bypasses the descriptor and
 /// grants the generic-mapped `desired` rights directly, as Windows does.
@@ -406,10 +407,11 @@ pub unsafe extern "C" fn SeAccessCheckFromStateEx(
 /// # Safety
 /// `sd` is null or points to a valid self-relative security descriptor;
 /// `mapping` points to a valid `GENERIC_MAPPING`.
-pub unsafe fn check_current_subject(
+pub unsafe fn check_current_subject_with_prev(
     sd: *const u8,
     mapping: *const GENERIC_MAPPING,
     desired: u32,
+    previously_granted: u32,
     mode: i8,
     force_access_check: bool,
 ) -> Result<u32, NTSTATUS> {
@@ -424,13 +426,13 @@ pub unsafe fn check_current_subject(
         }
     };
     if mode == KERNEL_MODE && !force_access_check {
-        return Ok(expand_max(mapped));
+        return Ok(expand_max(mapped) | previously_granted);
     }
     if sd.is_null() {
-        return Ok(expand_max(mapped));
+        return Ok(expand_max(mapped) | previously_granted);
     }
     if mapped == 0 {
-        return Ok(0);
+        return Ok(previously_granted);
     }
     let mut subject = core::mem::MaybeUninit::<SECURITY_SUBJECT_CONTEXT>::zeroed();
     let mut granted = 0u32;
@@ -444,7 +446,7 @@ pub unsafe fn check_current_subject(
             subject.as_mut_ptr(),
             0,
             mapped,
-            0,
+            previously_granted,
             core::ptr::null_mut(),
             mapping,
             nk_ntabi::io::USER_MODE,
@@ -801,7 +803,12 @@ unsafe fn nt_access_check_core(
             None
         },
     };
-    let imp_level = (tok.token_type == nk_se::token::TokenType::Impersonation)
+    // `NtAccessCheck` / `AccessCheck` permits `SecurityIdentification` (1) and
+    // above so servers (e.g., RPCSS/epmapper) can check an application SD
+    // against an identifying client token; only `SecurityAnonymous` (0) fails
+    // with `STATUS_BAD_IMPERSONATION_LEVEL`.
+    let imp_level = (tok.token_type == nk_se::token::TokenType::Impersonation
+        && tok.impersonation_level < nk_se::token::SECURITY_IDENTIFICATION)
         .then_some(tok.impersonation_level);
     // SAFETY: `mapping` is a local `GENERIC_MAPPING` on the stack.
     let gen_map = unsafe { mapping_of(&raw const mapping) };
@@ -868,8 +875,14 @@ unsafe fn nt_access_check_core(
     if crate::kd::trace_miss() && nt_status != STATUS_SUCCESS {
         let pid = crate::ps::process::PsGetCurrentProcessId().addr();
         kprintln!(
-            "se-access: pid={pid} desired={desired_access:#x} granted={:#x} status={nt_status:#x}",
-            outcome.granted
+            "se-access: pid={pid} desired={desired_access:#x} granted={:#x} status={nt_status:#x} restr={} wr={} map=({:#x},{:#x},{:#x},{:#x})",
+            outcome.granted,
+            u8::from(tok.is_restricted()),
+            u8::from(tok.write_restricted),
+            gen_map.read,
+            gen_map.write,
+            gen_map.execute,
+            gen_map.all
         );
     }
     STATUS_SUCCESS

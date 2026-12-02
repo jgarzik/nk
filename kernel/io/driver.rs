@@ -168,8 +168,8 @@ pub fn running(name: &str) -> Option<*mut DRIVER_OBJECT> {
         .iter()
         .find(|r| {
             r.ready && !r.unloading && {
-                // `\Driver\<name>` and its terminator.
-                let service = &r._driver_name[8..r._driver_name.len() - 1];
+                // `\Driver\<name>` or `\FileSystem\<name>` and its terminator.
+                let service = ob::leaf(&r._driver_name[..r._driver_name.len() - 1]);
                 nk_rtl::names_equal(service, &name.encode_utf16().collect::<Vec<u16>>())
             }
         })
@@ -194,7 +194,7 @@ pub fn load_demand_service(service_name: &str, path: &str) -> NTSTATUS {
             Err(st) => return st,
         }
     };
-    match load(service_name, leaf, &bytes, false) {
+    match load(service_name, leaf, &bytes, false, false) {
         Ok(_) => STATUS_SUCCESS,
         Err(DriverError::EntryFailed(st)) => st,
         Err(DriverError::Name(st)) => st,
@@ -407,6 +407,7 @@ pub(super) fn load(
     file_name: &str,
     file: &[u8],
     boot: bool,
+    is_fs: bool,
 ) -> Result<*mut DRIVER_OBJECT, DriverError> {
     irql::expect_passive("loading a driver");
     let loaded = if boot {
@@ -415,12 +416,19 @@ pub(super) fn load(
         ldr::load(file_name, file)
     };
     let image = loaded.map_err(DriverError::Load)?;
-    let driver_name = wide("\\Driver\\", name);
-    let Some((driver_us, service_us)) = alloc_driver_name_strings(&driver_name, 8) else {
+    let prefix = if is_fs {
+        "\\FileSystem\\"
+    } else {
+        "\\Driver\\"
+    };
+    let driver_name = wide(prefix, name);
+    let Some((driver_us, service_us)) = alloc_driver_name_strings(&driver_name, prefix.len())
+    else {
         ldr::unload(&image);
         return Err(DriverError::NoMemory);
     };
-    // The driver object is an object called `\Driver\<service>`, with
+    // The driver object is an object called `\Driver\<service>` (or
+    // `\FileSystem\<service>` for `SERVICE_FILE_SYSTEM_DRIVER`), with
     // its extension behind it.
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let path = &driver_name[..driver_name.len() - 1];

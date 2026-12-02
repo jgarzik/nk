@@ -922,20 +922,59 @@ pub unsafe extern "C" fn RtlAddAce(
 /// [`RtlCheckTokenMembership`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/):
 /// check whether `sid` is enabled in `token_handle` (or the current effective
 /// token when null). NK's SYSTEM token is a member of SYSTEM, Administrators,
-/// Authenticated Users, and Everyone.
+/// `RtlCheckTokenMembership`: check whether the SID `sid` is enabled in
+/// `token_handle` (or the calling thread/process effective token when
+/// `token_handle` is null).
 ///
 /// # Safety
 /// `sid` points to a valid SID; `is_member` is writable.
 pub unsafe extern "C" fn RtlCheckTokenMembership(
-    _token_handle: *mut c_void,
+    token_handle: *mut c_void,
     sid: PSID,
     is_member: *mut u8,
 ) -> NTSTATUS {
     if sid.is_null() || is_member.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract; SYSTEM/admin token holds privileged SIDs.
-    unsafe { is_member.write(1) };
+    // SAFETY: per the contract, `sid` points to a valid SID.
+    let sid_len = unsafe { RtlLengthSid(sid) } as usize;
+    if !(8..=68).contains(&sid_len) {
+        return STATUS_INVALID_SID;
+    }
+    // SAFETY: `sid` has `sid_len` readable bytes.
+    let sid_slice = unsafe { core::slice::from_raw_parts(sid.cast::<u8>(), sid_len) };
+    let member = if !token_handle.is_null() {
+        let (tok_ref, _) = match crate::ob::handle::reference_for(
+            token_handle as u64,
+            Some(&raw const crate::ob::object::TOKEN_TYPE),
+            0,
+            nk_ob::handles::Mode::Kernel,
+        ) {
+            Ok(r) => r,
+            Err(st) => return st,
+        };
+        // SAFETY: `tok_ref` holds a reference to a `TOKEN_TYPE` object.
+        let snap = unsafe { token::snapshot(tok_ref.body()) };
+        snap.has_sid(sid_slice, false)
+            && (!snap.is_restricted()
+                || snap.write_restricted
+                || snap.has_restricted_sid(sid_slice, false))
+    } else {
+        let mut subject =
+            core::mem::MaybeUninit::<nk_ntabi::se::SECURITY_SUBJECT_CONTEXT>::zeroed();
+        // SAFETY: capture current thread/process subject context.
+        unsafe {
+            token::SeCaptureSubjectContext(subject.as_mut_ptr());
+            let snap = token::snapshot(token::effective_body(subject.as_ptr()));
+            token::SeReleaseSubjectContext(subject.as_mut_ptr());
+            snap.has_sid(sid_slice, false)
+                && (!snap.is_restricted()
+                    || snap.write_restricted
+                    || snap.has_restricted_sid(sid_slice, false))
+        }
+    };
+    // SAFETY: per the contract.
+    unsafe { is_member.write(u8::from(member)) };
     STATUS_SUCCESS
 }
 
@@ -1874,6 +1913,24 @@ pub unsafe fn assign_created_sd(
     mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
     mode: i8,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
+    // SAFETY: per the contract.
+    unsafe { assign_created_sd_with_parent(None, explicit, is_directory, mapping, mode) }
+}
+
+/// Like [`assign_created_sd`], inheriting inheritable ACEs from `parent_body`'s
+/// security descriptor when present (matching Windows `ObInsertObject` ->
+/// `SeAssignSecurity` on named object-manager directories such as `\RPC Control`).
+///
+/// # Safety
+/// `parent_body` (if `Some`) is a live object body; `explicit` is null or
+/// readable per `mode`; `mapping` is a valid `GENERIC_MAPPING`.
+pub unsafe fn assign_created_sd_with_parent(
+    parent_body: Option<*mut u8>,
+    explicit: *const c_void,
+    is_directory: bool,
+    mapping: *const nk_ntabi::ob::GENERIC_MAPPING,
+    mode: i8,
+) -> Result<Option<Vec<u8>>, NTSTATUS> {
     let cur_thread = crate::ke::thread::current();
     let cur_proc = if !cur_thread.is_null() {
         crate::ps::process::PsGetCurrentProcess()
@@ -1883,6 +1940,18 @@ pub unsafe fn assign_created_sd(
     if cur_proc.is_null() {
         return Ok(None);
     }
+    let parent_copies = parent_body.and_then(|p| {
+        // SAFETY: per the contract, `p` is a live object body.
+        let psd = unsafe { crate::ob::security::reference(p) };
+        if psd.is_null() {
+            return None;
+        }
+        // SAFETY: `psd` is a referenced self-relative SD.
+        let copies = unsafe { Copies::of(psd.cast()) };
+        // SAFETY: release reference acquired above.
+        unsafe { crate::ob::security::release(psd) };
+        copies
+    });
     let captured = if explicit.is_null() {
         None
     } else {
@@ -1893,9 +1962,10 @@ pub unsafe fn assign_created_sd(
     // SAFETY: local subject context, live `cur_proc`, and valid `mapping` pointer.
     let assigned = unsafe {
         token::SeCaptureSubjectContextEx(cur_thread.cast(), cur_proc, subject.as_mut_ptr());
+        let parent_parts = parent_copies.as_ref().map(Copies::parts);
         let explicit_parts = captured.as_ref().map(Copies::parts);
         let res = nk_se::assign::assign_security(&nk_se::assign::Creation {
-            parent: None,
+            parent: parent_parts.as_ref(),
             explicit: explicit_parts.as_ref(),
             token: token::effective(subject.as_ptr()),
             is_directory,
@@ -1952,13 +2022,13 @@ pub fn public_directory_sd() -> Option<Vec<u8>> {
 }
 
 /// Security descriptor for `\BaseNamedObjects`, matching Windows' `basesrv`
-/// DACL so `LocalService`, `NetworkService`, and authenticated users can open
-/// and create synchronization objects (`DIRECTORY_ALL_ACCESS` for `SY`/`BA`,
-/// `READ_CONTROL | QUERY | TRAVERSE | CREATE_OBJECT | CREATE_SUBDIRECTORY`
-/// for `AU`/`LS`/`NS`, and `READ_CONTROL | QUERY | TRAVERSE` for `WD`).
+/// DACL (`O:BAG:SYD:P(A;;0x000F000F;;;SY)(A;;0x000F000F;;;BA)(A;;0x0002000F;;;WD)(A;;0x00000002;;;RC)`)
+/// so `LocalService`, `NetworkService`, authenticated users, and
+/// `WRITE_RESTRICTED` services (`WD` / `S-1-5-33`) can open and create
+/// synchronization objects.
 pub fn base_named_objects_sd() -> Option<Vec<u8>> {
     nk_se::sddl::parse(
-        "O:BAG:SYD:P(A;;0x000F000F;;;SY)(A;;0x000F000F;;;BA)(A;;0x0002000F;;;AU)(A;;0x0002000F;;;LS)(A;;0x0002000F;;;NS)(A;;0x00020003;;;WD)",
+        "O:BAG:SYD:P(A;;0x000F000F;;;SY)(A;;0x000F000F;;;BA)(A;;0x0002000F;;;WD)(A;;0x00000002;;;RC)",
     )
     .ok()
 }
@@ -2254,9 +2324,16 @@ pub extern "C" fn SePrivilegeObjectAuditAlarm(
 ) {
 }
 
-/// `SeTokenIsRestricted`: NK tokens are unrestricted; returns 0.
-pub extern "C" fn SeTokenIsRestricted(_token: *mut c_void) -> u8 {
-    0
+/// `SeTokenIsRestricted`: whether `token` carries restricting SIDs.
+///
+/// # Safety
+/// `token` is null or points to a live `TOKEN_TYPE` object body.
+pub unsafe extern "C" fn SeTokenIsRestricted(token: *mut c_void) -> u8 {
+    if token.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    u8::from(unsafe { token::of(token.cast()).is_restricted() })
 }
 
 /// `SeQueryAuthenticationIdToken`: write the token's authentication LUID.

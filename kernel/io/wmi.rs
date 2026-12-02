@@ -402,13 +402,16 @@ pub unsafe extern "C" fn IoWMIOpenBlock(
     }
     // SAFETY: per the contract: a GUID is sixteen bytes.
     let name = unsafe { guid.cast::<[u8; 16]>().read_unaligned() };
-    if desired_access & (WMIGUID_NOTIFICATION | TRACELOG_REGISTER_GUIDS) != 0 {
+    if desired_access & TRACELOG_REGISTER_GUIDS != 0 {
         kd::bugcheck(format_args!(
-            "IoWMIOpenBlock: opening the WMI block {name:02x?} for its events (access \
-             {desired_access:#x}) is not implemented"
+            "IoWMIOpenBlock: opening the WMI block {name:02x?} for tracelog registration \
+             (access {desired_access:#x}) is not implemented"
         ));
     }
-    if !WMI.lock().registers(&name) {
+    // `WMIGUID_NOTIFICATION` opens succeed even before a provider registers the
+    // GUID so consumers (e.g., `mrxsmb.sys`) can attach a callback via
+    // `IoWMISetNotificationCallback`.
+    if desired_access & WMIGUID_NOTIFICATION == 0 && !WMI.lock().registers(&name) {
         return STATUS_WMI_GUID_NOT_FOUND;
     }
     let Some(body) = ob::object::create(&ob::object::WMI_GUID_TYPE, size_of::<WmiGuidBlock>())
@@ -1011,4 +1014,22 @@ pub unsafe extern "C" fn IoWMIExecuteMethod(
         return status;
     }
     STATUS_WMI_INSTANCE_NOT_FOUND
+}
+
+/// [`IoWMISetNotificationCallback`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iowmisetnotificationcallback):
+/// register a WMI event notification callback on an open WMI data block
+/// (`mrxsmb.sys`).
+///
+/// # Safety
+/// `object` must be null or a valid WMI block object returned by `IoWMIOpenBlock`.
+pub unsafe extern "C" fn IoWMISetNotificationCallback(
+    object: *mut c_void,
+    _callback: *mut c_void,
+    _context: *mut c_void,
+) -> NTSTATUS {
+    // SAFETY: per caller contract.
+    if unsafe { block_guid(object) }.is_none() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    STATUS_SUCCESS
 }

@@ -247,6 +247,14 @@ pub unsafe fn satisfy(object: *mut DISPATCHER_HEADER) -> Woken {
         let head = &raw mut (*object).WaitListHead;
         let mut entry = (*head).Flink;
         while entry != head && state.load(Ordering::Relaxed) > 0 {
+            if entry.is_null() {
+                crate::kd::bugcheck(format_args!(
+                    "ke::object::satisfy: null wait entry on obj={object:p} kind={:#x} head={head:p} flink={:p} blink={:p}",
+                    kind(object),
+                    (*head).Flink,
+                    (*head).Blink
+                ));
+            }
             let block = entry.cast::<KWAIT_BLOCK>();
             entry = (*entry).Flink;
             let wait_type = (&raw const (*block).WaitType).read();

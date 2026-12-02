@@ -1676,6 +1676,29 @@ pub unsafe extern "C" fn IoReuseIrp(irp: *mut IRP, status: NTSTATUS) {
     }
 }
 
+/// [`IoCleanupIrp`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-iocleanupirp):
+/// release any kernel-side state (completion contexts, IRP extension) attached
+/// to a driver-owned IRP initialized with `IoInitializeIrp`, without freeing
+/// the IRP storage itself.
+///
+/// # Safety
+/// `irp` is a valid IRP that no driver holds.
+pub unsafe extern "C" fn IoCleanupIrp(irp: *mut IRP) {
+    if irp.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        if (*irp).Type != IO_TYPE_IRP {
+            return;
+        }
+        untrack_irp(irp);
+        release_all_completion_ex(irp);
+        super::irpext::freed(irp);
+        (*irp).Type = 0;
+    }
+}
+
 /// The bits of `IRP.AllocationFlags` that `IoReuseIrp` of the pinned
 /// kernel carries over. NK sets one of them: that the IRP has an
 /// extension block.

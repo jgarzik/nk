@@ -268,7 +268,9 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     ),
     export!(Implemented, rtl::splay::RtlDeleteNoSplay),
     export!(Implemented, rtl::crt::qsort),
+    export!(Implemented, rtl::crt::qsort_s),
     export!(Implemented, rtl::crt::bsearch),
+    export!(Implemented, rtl::crt::bsearch_s),
     export!(Implemented, rtl::crt::strcmp),
     export!(Implemented, rtl::crt::wcsnlen),
     export!(Implemented, rtl::crt::_wtoi),
@@ -324,6 +326,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
         rtl::generic_table::RtlNumberGenericTableElements
     ),
     export!(Implemented, rtl::generic_table::RtlGetElementGenericTable),
+    export!(Implemented, rtl::generic_table::RtlEnumerateGenericTable),
     export!(
         Implemented,
         rtl::generic_table::RtlEnumerateGenericTableWithoutSplaying
@@ -416,8 +419,13 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, rtl::counted::RtlxUnicodeStringToAnsiSize),
     export!(Implemented, rtl::oem::RtlUnicodeStringToOemString),
     export!(Implemented, rtl::oem::RtlUpcaseUnicodeStringToOemString),
+    export!(Implemented, rtl::oem::RtlUpcaseUnicodeToOemN),
+    export!(Implemented, rtl::oem::RtlxUnicodeStringToOemSize),
+    export!(Implemented, rtl::oem::RtlUTF8ToUnicodeN),
+    export!(Implemented, rtl::oem::RtlUnicodeToUTF8N),
     export!(Implemented, rtl::crt::atoi),
     export!(Implemented, rtl::crt::tolower),
+    export!(Implemented, rtl::crt::toupper),
     export!(Implemented, rtl::crt::towupper),
     export!(Implemented, rtl::crt::_itoa_s),
     export!(Implemented, rtl::crt::_i64tow_s),

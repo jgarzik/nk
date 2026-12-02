@@ -323,3 +323,207 @@ pub unsafe extern "C" fn RtlFreeOemString(string: *mut STRING) {
     // SAFETY: per the contract; an OEM string is an ANSI string.
     unsafe { super::string::RtlFreeAnsiString(string.cast()) }
 }
+
+/// [`RtlxUnicodeStringToOemSize`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlxunicodestringtooemsize):
+/// byte length (including terminating NUL) of `source` in the single-byte OEM
+/// code page (`bowser.sys`, `mrxsmb.sys`).
+///
+/// # Safety
+/// `source` points to a valid `UNICODE_STRING`.
+pub unsafe extern "C" fn RtlxUnicodeStringToOemSize(source: *const UNICODE_STRING) -> u32 {
+    if source.is_null() {
+        return 1;
+    }
+    // SAFETY: per the contract.
+    let len = unsafe { (*source).Length };
+    u32::from(len / 2) + 1
+}
+
+/// [`RtlUpcaseUnicodeToOemN`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlupcaseunicodetooemn):
+/// convert `unicode_bytes / 2` UTF-16 units to upper-cased OEM bytes
+/// (`bowser.sys`).
+///
+/// # Safety
+/// `oem_out` is writable for `max_oem_bytes`; `unicode_in` is readable for
+/// `unicode_bytes`; `oem_bytes_out` is null or writable.
+pub unsafe extern "C" fn RtlUpcaseUnicodeToOemN(
+    oem_out: *mut u8,
+    max_oem_bytes: u32,
+    oem_bytes_out: *mut u32,
+    unicode_in: *const u16,
+    unicode_bytes: u32,
+) -> NTSTATUS {
+    let units = (unicode_bytes / 2) as usize;
+    let count = units.min(max_oem_bytes as usize);
+    for i in 0..count {
+        // SAFETY: per the contract.
+        let u = unsafe { unicode_in.add(i).read_unaligned() };
+        let b = OEM_437.from_unicode(nk_rtl::upcase_char(u));
+        // SAFETY: per the contract.
+        unsafe { oem_out.add(i).write(b) };
+    }
+    if !oem_bytes_out.is_null() {
+        // SAFETY: per the contract.
+        unsafe { oem_bytes_out.write_unaligned(count as u32) };
+    }
+    STATUS_SUCCESS
+}
+
+/// [`RtlUTF8ToUnicodeN`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlutf8tounicoden):
+/// decode UTF-8 bytes into UTF-16LE code units (`msquic.sys`).
+///
+/// # Safety
+/// `utf8_src` is readable for `utf8_bytes`; `actual_bytes` is writable;
+/// `unicode_dst` is null (size query) or writable for `unicode_max_bytes`.
+pub unsafe extern "C" fn RtlUTF8ToUnicodeN(
+    unicode_dst: *mut u16,
+    unicode_max_bytes: u32,
+    actual_bytes: *mut u32,
+    utf8_src: *const u8,
+    utf8_bytes: u32,
+) -> NTSTATUS {
+    if actual_bytes.is_null() || (utf8_bytes > 0 && utf8_src.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let src = if utf8_bytes == 0 {
+        &[][..]
+    } else {
+        // SAFETY: per the contract.
+        unsafe { core::slice::from_raw_parts(utf8_src, utf8_bytes as usize) }
+    };
+    let max_units = (unicode_max_bytes / 2) as usize;
+    let mut written_units = 0usize;
+    let mut needed_units = 0usize;
+    let mut overflow = false;
+    let mut some_not_mapped = false;
+    let mut i = 0usize;
+    while i < src.len() {
+        let ch = match core::str::from_utf8(&src[i..]) {
+            Ok(valid) => {
+                let c = valid.chars().next().unwrap();
+                i += c.len_utf8();
+                c
+            }
+            Err(err) => {
+                if err.valid_up_to() > 0 {
+                    let valid = &src[i..i + err.valid_up_to()];
+                    // SAFETY: `valid_up_to` guarantees valid UTF-8 prefix.
+                    let s = unsafe { core::str::from_utf8_unchecked(valid) };
+                    let c = s.chars().next().unwrap();
+                    i += c.len_utf8();
+                    c
+                } else {
+                    some_not_mapped = true;
+                    i += err.error_len().unwrap_or(src.len() - i).max(1);
+                    '\u{FFFD}'
+                }
+            }
+        };
+        let mut pair = [0u16; 2];
+        let enc = ch.encode_utf16(&mut pair);
+        needed_units += enc.len();
+        if !unicode_dst.is_null() {
+            if written_units + enc.len() <= max_units {
+                for &u in enc.iter() {
+                    // SAFETY: `written_units < max_units` and `unicode_dst` has `unicode_max_bytes`.
+                    unsafe { unicode_dst.add(written_units).write_unaligned(u) };
+                    written_units += 1;
+                }
+            } else {
+                overflow = true;
+            }
+        }
+    }
+    let out_bytes = if unicode_dst.is_null() {
+        (needed_units * 2) as u32
+    } else {
+        (written_units * 2) as u32
+    };
+    // SAFETY: per the contract.
+    unsafe { actual_bytes.write_unaligned(out_bytes) };
+    const STATUS_SOME_NOT_MAPPED: NTSTATUS = 0x0000_0107;
+    if unicode_dst.is_null() {
+        if some_not_mapped {
+            STATUS_SOME_NOT_MAPPED
+        } else {
+            STATUS_SUCCESS
+        }
+    } else if overflow {
+        STATUS_BUFFER_TOO_SMALL
+    } else if some_not_mapped {
+        STATUS_SOME_NOT_MAPPED
+    } else {
+        STATUS_SUCCESS
+    }
+}
+
+/// [`RtlUnicodeToUTF8N`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlunicodetoutf8n):
+/// encode UTF-16LE code units into UTF-8 bytes (`mrxsmb.sys`).
+///
+/// # Safety
+/// `unicode_src` is readable for `unicode_bytes`; `actual_bytes` is writable;
+/// `utf8_dst` is null (size query) or writable for `utf8_max_bytes`.
+pub unsafe extern "C" fn RtlUnicodeToUTF8N(
+    utf8_dst: *mut u8,
+    utf8_max_bytes: u32,
+    actual_bytes: *mut u32,
+    unicode_src: *const u16,
+    unicode_bytes: u32,
+) -> NTSTATUS {
+    if actual_bytes.is_null() || (unicode_bytes > 0 && unicode_src.is_null()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let unit_count = (unicode_bytes / 2) as usize;
+    let units = (0..unit_count).map(|idx| {
+        // SAFETY: per the contract.
+        unsafe { unicode_src.add(idx).read_unaligned() }
+    });
+    let mut written = 0usize;
+    let mut needed = 0usize;
+    let mut overflow = false;
+    let mut some_not_mapped = false;
+    for res in core::char::decode_utf16(units) {
+        let ch = match res {
+            Ok(c) => c,
+            Err(_) => {
+                some_not_mapped = true;
+                '\u{FFFD}'
+            }
+        };
+        let mut buf = [0u8; 4];
+        let enc = ch.encode_utf8(&mut buf).as_bytes();
+        needed += enc.len();
+        if !utf8_dst.is_null() {
+            if written + enc.len() <= utf8_max_bytes as usize {
+                // SAFETY: `written + enc.len() <= utf8_max_bytes`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(enc.as_ptr(), utf8_dst.add(written), enc.len());
+                }
+                written += enc.len();
+            } else {
+                overflow = true;
+            }
+        }
+    }
+    let out_bytes = if utf8_dst.is_null() {
+        needed as u32
+    } else {
+        written as u32
+    };
+    // SAFETY: per the contract.
+    unsafe { actual_bytes.write_unaligned(out_bytes) };
+    const STATUS_SOME_NOT_MAPPED: NTSTATUS = 0x0000_0107;
+    if utf8_dst.is_null() {
+        if some_not_mapped {
+            STATUS_SOME_NOT_MAPPED
+        } else {
+            STATUS_SUCCESS
+        }
+    } else if overflow {
+        STATUS_BUFFER_TOO_SMALL
+    } else if some_not_mapped {
+        STATUS_SOME_NOT_MAPPED
+    } else {
+        STATUS_SUCCESS
+    }
+}

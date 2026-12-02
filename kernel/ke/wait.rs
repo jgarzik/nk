@@ -350,7 +350,7 @@ pub unsafe fn wait_objects_as(
                 let _ = register.claim(STATUS_KERNEL_APC);
             }
             if user_interruptible && thread::is_terminating(me) {
-                let _ = register.claim(nk_ntabi::status::STATUS_ALERTED as u32);
+                let _ = register.claim(nk_ntabi::status::STATUS_USER_APC as u32);
             }
             let mut linked = 0;
             // An alert left for the thread comes before everything
@@ -457,7 +457,7 @@ pub unsafe fn wait_objects_as(
                     super::apc::deliver();
                     arch::set_irql(irql::DISPATCH_LEVEL);
                     if user_interruptible && thread::is_terminating(me) {
-                        break nk_ntabi::status::STATUS_ALERTED as u32;
+                        break nk_ntabi::status::STATUS_USER_APC as u32;
                     }
                 }
                 continue;

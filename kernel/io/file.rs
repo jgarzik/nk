@@ -1733,6 +1733,32 @@ pub unsafe fn query_information_object(
     .wait()
 }
 
+/// Set information `class` directly on a referenced `FILE_OBJECT` without
+/// opening or closing a handle.
+///
+/// # Safety
+/// `file` is a live `FILE_OBJECT`.
+pub unsafe fn set_information_object(
+    file: *mut FILE_OBJECT,
+    class: u32,
+    input: &[u8],
+) -> Result<IoResult, IoError> {
+    let buf = Buffer::of(input);
+    // SAFETY: take a reference consumed by `send_referenced`; `input` lives until wait.
+    unsafe {
+        object::reference(file.cast());
+        send_referenced(
+            file,
+            0,
+            IRP_MJ_SET_INFORMATION,
+            |_| [u64::from(buf.len as u32), u64::from(class), 0, 0],
+            KERNEL_MODE,
+            |_, irp, _| system_buffer_as(irp, buf, 0, KERNEL_MODE),
+        )
+    }?
+    .wait()
+}
+
 /// What a request the I/O manager refused before any driver saw it
 /// comes back as: its status, as a system service returns it. So does
 /// one made through a handle that names no file or was not granted the
@@ -1975,29 +2001,135 @@ pub unsafe fn set_information_as(
 ) -> Result<IoResult, IoError> {
     const DELETE: u32 = 0x0001_0000;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
     let needed_access = match class {
         4 => FILE_WRITE_ATTRIBUTES,      // FileBasicInformation
-        10 | 13 | 64 => DELETE,          // Rename / Disposition / DispositionEx
+        10 | 13 | 64 | 65 => DELETE,     // Rename / Disposition / DispositionEx / RenameEx
         19 | 20 | 39 => FILE_WRITE_DATA, // Allocation / EndOfFile / ValidDataLength
         _ => 0,
     };
-    // SAFETY: user-mode buffers are probed and copied safely in `system_buffer_as`.
-    unsafe {
+
+    // For `FileRenameInformation` (10) / `FileRenameInformationEx` (65) /
+    // `FileLinkInformation` (11) / `FileLinkInformationEx` (66), Windows' I/O
+    // manager (`IopOpenLinkOrRenameTarget`) opens the target parent directory
+    // with `SL_OPEN_TARGET_DIRECTORY` whenever `RootDirectory != NULL` or
+    // `FileName` contains a path separator, placing the target `FILE_OBJECT`
+    // in `Parameters.SetFile.FileObject` and `ReplaceIfExists` in
+    // `Parameters.SetFile.ReplaceIfExists`.
+    struct TempTarget {
+        h: u64,
+        hmode: Mode,
+        _ob: ObRef,
+    }
+    impl Drop for TempTarget {
+        fn drop(&mut self) {
+            let _ = handle::close_for(self.h, self.hmode);
+        }
+    }
+
+    let mut target_guard: Option<TempTarget> = None;
+    let mut param2 = 0u64;
+    let mut param3 = 0u64;
+    let mut captured_rename: Option<Vec<u8>> = None;
+
+    if matches!(class, 10 | 11 | 65 | 66) {
+        if input.len < 20 || input.len > 65536 {
+            return Err(IoError::Refused(STATUS_INFO_LENGTH_MISMATCH));
+        }
+        // SAFETY: fault-protected capture of `FILE_RENAME_INFORMATION`.
+        let cap = unsafe { crate::svc::capture::capture_bytes(input.ptr(), input.len, mode) }
+            .map_err(IoError::Refused)?;
+        let replace = if matches!(class, 10 | 11) {
+            cap[0] != 0
+        } else {
+            (u32::from_le_bytes([cap[0], cap[1], cap[2], cap[3]]) & 1) != 0
+        };
+        let root_dir = u64::from_le_bytes([
+            cap[8], cap[9], cap[10], cap[11], cap[12], cap[13], cap[14], cap[15],
+        ]);
+        let fname_bytes = u32::from_le_bytes([cap[16], cap[17], cap[18], cap[19]]) as usize;
+        if (fname_bytes & 1) != 0 || 20usize.saturating_add(fname_bytes) > cap.len() {
+            return Err(IoError::Refused(STATUS_INVALID_PARAMETER));
+        }
+        let fname_u16: Vec<u16> = cap[20..20 + fname_bytes]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        param3 = u64::from(replace);
+        if root_dir != 0 || fname_u16.contains(&u16::from(b'\\')) {
+            let open_mode = if root_dir != 0 { mode } else { KERNEL_MODE };
+            let hmode = if open_mode == KERNEL_MODE {
+                Mode::Kernel
+            } else {
+                Mode::User
+            };
+            let req = OpenRequest {
+                name: "",
+                root: (root_dir != 0).then_some(root_dir),
+                desired_access: FILE_WRITE_DATA | 0x0010_0000,
+                share_access: FILE_SHARE_ALL,
+                create_options: 0,
+                disposition: 1, // FILE_OPEN
+                kind: Kind::File,
+                requestor_mode: open_mode,
+            };
+            let extra = Extra {
+                location_flags: SL_OPEN_TARGET_DIRECTORY,
+                ..Extra::default()
+            };
+            let (th, _) = open_as(&req, &fname_u16, &extra).map_err(IoError::Refused)?;
+            let (ob, _) =
+                match handle::reference_for(th, Some(&raw const object::FILE_TYPE), 0, hmode) {
+                    Ok(v) => v,
+                    Err(st) => {
+                        let _ = handle::close_for(th, hmode);
+                        return Err(IoError::Refused(st));
+                    }
+                };
+            param2 = ob.body().addr() as u64;
+            target_guard = Some(TempTarget {
+                h: th,
+                hmode,
+                _ob: ob,
+            });
+        }
+        captured_rename = Some(cap);
+    }
+
+    let (eff_buf, eff_mode) = match captured_rename.as_deref() {
+        Some(slice) => (Buffer::of(slice), KERNEL_MODE),
+        None => (input, mode),
+    };
+    // SAFETY: user-mode buffers are probed and copied safely in `system_buffer_as`;
+    // `target_guard` keeps `param2` (`TargetFileObject`) live until `wait()` finishes.
+    let res = unsafe {
         send(
             handle,
             IRP_MJ_SET_INFORMATION,
-            |_| [u64::from(input.len as u32), u64::from(class), 0, 0],
+            |_| {
+                [
+                    u64::from(eff_buf.len as u32),
+                    u64::from(class),
+                    param2,
+                    param3,
+                ]
+            },
             mode,
             Needs::All(needed_access),
             |_, irp, _| {
-                if mode != KERNEL_MODE {
-                    probe_read(input)?;
+                if eff_mode != KERNEL_MODE {
+                    probe_read(eff_buf)?;
                 }
-                system_buffer_as(irp, input, 0, mode)
+                system_buffer_as(irp, eff_buf, 0, eff_mode)
             },
         )
     }?
-    .wait()
+    .wait();
+    drop(target_guard);
+    res
 }
 
 /// Acquire a synchronous file object's per-file serialization lock
@@ -4128,4 +4260,26 @@ pub unsafe extern "C" fn IoIsFileObjectIgnoringSharing(file_object: *const FILE_
     const FO_IGNORE_SHARING_ACCESS_CHECK: u32 = 0x0080_0000;
     // SAFETY: per caller contract.
     u8::from(unsafe { ((*file_object).Flags & FO_IGNORE_SHARING_ACCESS_CHECK) != 0 })
+}
+
+/// [`IoSetFileOrigin`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-iosetfileorigin):
+/// mark or clear `FO_REMOTE_ORIGIN` on `file_object` (`mrxsmb20.sys`).
+///
+/// # Safety
+/// `file_object` is null or a live writable `FILE_OBJECT`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn IoSetFileOrigin(file_object: *mut FILE_OBJECT, remote: u8) -> NTSTATUS {
+    if file_object.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const FO_REMOTE_ORIGIN: u32 = 0x0100_0000;
+    // SAFETY: per caller contract.
+    unsafe {
+        if remote != 0 {
+            (*file_object).Flags |= FO_REMOTE_ORIGIN;
+        } else {
+            (*file_object).Flags &= !FO_REMOTE_ORIGIN;
+        }
+    }
+    STATUS_SUCCESS
 }

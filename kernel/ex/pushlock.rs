@@ -542,6 +542,26 @@ pub unsafe extern "C" fn ExfAcquirePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
     unsafe { acquire(lock, Access::Exclusive) }
 }
 
+/// `ExfReleasePushLockExclusive`: fastcall/register entry for exclusive push-lock
+/// release (`msquic.sys`).
+///
+/// # Safety
+/// `lock` points to a live push lock the caller holds exclusively.
+pub unsafe extern "C" fn ExfReleasePushLockExclusive(lock: *mut EX_PUSH_LOCK) {
+    // SAFETY: per the contract.
+    unsafe { release(lock, pushlock::release_exclusive) }
+}
+
+/// `ExfReleasePushLockShared`: fastcall/register entry for shared push-lock
+/// release (`msquic.sys`).
+///
+/// # Safety
+/// `lock` points to a live push lock the caller holds shared.
+pub unsafe extern "C" fn ExfReleasePushLockShared(lock: *mut EX_PUSH_LOCK) {
+    // SAFETY: per the contract.
+    unsafe { release(lock, pushlock::release_shared) }
+}
+
 /// `ExfAcquirePushLockShared`: fastcall/register entry for shared push-lock
 /// acquisition (`fileinfo.sys`).
 ///

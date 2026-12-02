@@ -61,11 +61,23 @@ struct LuidKey(u64);
 #[derive(Debug, Clone)]
 pub struct LogonSession {
     pub ref_count: u32,
+    pub notify_on_terminate: bool,
+}
+
+/// Logon-session state and termination callbacks guarded by `LOGON_SESSIONS`.
+struct LogonTable {
+    sessions: BTreeMap<LuidKey, LogonSession>,
+    callbacks: Vec<(usize, usize)>,
 }
 
 /// Kernel logon-session table (`SeCreateLogonSession` / `SeDeleteLogonSession`).
-static LOGON_SESSIONS: SpinLock<BTreeMap<LuidKey, LogonSession>> =
-    SpinLock::new(Rank::SeLogonSessions, BTreeMap::new());
+static LOGON_SESSIONS: SpinLock<LogonTable> = SpinLock::new(
+    Rank::SeLogonSessions,
+    LogonTable {
+        sessions: BTreeMap::new(),
+        callbacks: Vec::new(),
+    },
+);
 
 /// Kernel handle to the permanent `\SeRmCommandPort` connection port.
 static RM_PORT_HANDLE: AtomicUsize = AtomicUsize::new(0);
@@ -84,20 +96,100 @@ pub fn create_logon_session(luid: LUID) -> NTSTATUS {
     let key = LuidKey(luid_key(luid));
     let mut table = LOGON_SESSIONS.lock();
     table
+        .sessions
         .entry(key)
         .and_modify(|s| s.ref_count = s.ref_count.saturating_add(1))
-        .or_insert(LogonSession { ref_count: 1 });
+        .or_insert(LogonSession {
+            ref_count: 1,
+            notify_on_terminate: false,
+        });
     STATUS_SUCCESS
 }
 
-/// Remove a logon session from the RM table.
-pub fn delete_logon_session(luid: LUID) -> NTSTATUS {
+/// Remove a logon session from the RM table, invoking any registered
+/// termination callbacks if the session was marked for notification.
+pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
+    let key = LuidKey(luid_key(luid));
+    let callbacks = {
+        let mut table = LOGON_SESSIONS.lock();
+        let Some(sess) = table.sessions.remove(&key) else {
+            return STATUS_NO_SUCH_LOGON_SESSION;
+        };
+        if sess.notify_on_terminate {
+            table.callbacks.clone()
+        } else {
+            Vec::new()
+        }
+    };
+    for (cb_addr, ctx_addr) in callbacks {
+        // SAFETY: `cb_addr` was registered via `SeRegisterLogonSessionTerminatedRoutineEx`
+        // as a `PSE_LOGON_SESSION_TERMINATED_ROUTINE_EX`.
+        let cb: unsafe extern "C" fn(*mut core::ffi::c_void, *mut LUID) -> NTSTATUS =
+            unsafe { core::mem::transmute(cb_addr) };
+        let ctx = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(ctx_addr);
+        // SAFETY: per caller registration contract.
+        let _ = unsafe { cb(ctx, &raw mut luid) };
+    }
+    STATUS_SUCCESS
+}
+
+/// [`SeMarkLogonSessionForTerminationNotification`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-semarklogonsessionforterminationnotification):
+/// mark the logon session identified by `logon_id` so termination callbacks run
+/// when it is deleted (`mrxsmb.sys`).
+///
+/// # Safety
+/// `logon_id` must be null or point to a readable `LUID`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn SeMarkLogonSessionForTerminationNotification(
+    logon_id: *const LUID,
+) -> NTSTATUS {
+    if logon_id.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: per caller contract.
+    let luid = unsafe { logon_id.read_unaligned() };
     let key = LuidKey(luid_key(luid));
     let mut table = LOGON_SESSIONS.lock();
-    if table.remove(&key).is_some() {
+    if let Some(sess) = table.sessions.get_mut(&key) {
+        sess.notify_on_terminate = true;
         STATUS_SUCCESS
     } else {
         STATUS_NO_SUCH_LOGON_SESSION
+    }
+}
+
+/// [`SeRegisterLogonSessionTerminatedRoutineEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seregisterlogonsessionterminatedroutineex):
+/// register a callback invoked when a marked logon session terminates (`mrxsmb.sys`).
+#[allow(non_snake_case)]
+pub extern "C" fn SeRegisterLogonSessionTerminatedRoutineEx(
+    callback: *mut core::ffi::c_void,
+    context: *mut core::ffi::c_void,
+) -> NTSTATUS {
+    if callback.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut table = LOGON_SESSIONS.lock();
+    table.callbacks.push((callback.addr(), context.addr()));
+    STATUS_SUCCESS
+}
+
+/// [`SeUnregisterLogonSessionTerminatedRoutineEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-seunregisterlogonsessionterminatedroutineex):
+/// unregister a previously registered logon-session termination callback (`mrxsmb.sys`).
+#[allow(non_snake_case)]
+pub extern "C" fn SeUnregisterLogonSessionTerminatedRoutineEx(
+    callback: *mut core::ffi::c_void,
+    context: *mut core::ffi::c_void,
+) -> NTSTATUS {
+    let mut table = LOGON_SESSIONS.lock();
+    if let Some(pos) = table
+        .callbacks
+        .iter()
+        .position(|&(cb, ctx)| cb == callback.addr() && ctx == context.addr())
+    {
+        table.callbacks.remove(pos);
+        STATUS_SUCCESS
+    } else {
+        STATUS_NOT_FOUND
     }
 }
 

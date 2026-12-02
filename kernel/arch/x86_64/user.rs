@@ -1329,17 +1329,6 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
     let Some(sysdll) = current_sysdll() else {
         return false;
     };
-    if crate::kd::trace_miss() {
-        let pid = crate::ps::process::PsGetCurrentProcessId().addr();
-        let tid = crate::ps::process::PsGetCurrentThreadId().addr();
-        let info0 = parameters.first().copied().unwrap_or(0);
-        let info1 = parameters.get(1).copied().unwrap_or(0);
-        kprintln!(
-            "user-exc: pid={pid} tid={tid} code={code:#010x} rip={:#x} rsp={:#x} info0={info0:#x} info1={info1:#x}",
-            frame.rip,
-            frame.rsp
-        );
-    }
     let ctx = trap::context_of(frame);
     let mut exc = EXCEPTION_RECORD {
         ExceptionCode: code,
@@ -1354,6 +1343,48 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
     }
     // Re-enable interrupts so user stack demand/guard-page faults can resolve cleanly.
     super::enable_interrupts();
+    if crate::kd::trace_miss() {
+        let pid = crate::ps::process::PsGetCurrentProcessId().addr();
+        let tid = crate::ps::process::PsGetCurrentThreadId().addr();
+        let info0 = parameters.first().copied().unwrap_or(0);
+        let info1 = parameters.get(1).copied().unwrap_or(0);
+        let mut mod_off = 0u64;
+        let mut mod_buf = [0u8; 64];
+        let mut mod_len = 0usize;
+        let cur_proc = crate::ps::process::IoGetCurrentProcess().cast::<u8>();
+        // SAFETY: `cur_proc` is the live current `EPROCESS`.
+        if let Some(space) = unsafe { crate::ps::process::address_space(cur_proc) } {
+            let found = {
+                let inner = space.read();
+                inner.vads.find_containing(frame.rip).copied()
+            };
+            if let Some(vad) = found {
+                mod_off = frame.rip.saturating_sub(vad.start);
+                if let Some(wname) = crate::mm::view::mapped_filename(vad) {
+                    let start = wname
+                        .iter()
+                        .rposition(|&c| c == u16::from(b'\\'))
+                        .map_or(0, |i| i + 1);
+                    for &u in &wname[start..] {
+                        if mod_len >= mod_buf.len() {
+                            break;
+                        }
+                        mod_buf[mod_len] = if u < 0x80 { u as u8 } else { b'?' };
+                        mod_len += 1;
+                    }
+                }
+            }
+        }
+        let mname = core::str::from_utf8(&mod_buf[..mod_len]).unwrap_or("");
+        kprintln!(
+            "user-exc: pid={pid} tid={tid} code={code:#010x} rip={:#x} ({mname}+{mod_off:#x}) rsp={:#x} rax={:#x} rcx={:#x} rdx={:#x} info0={info0:#x} info1={info1:#x}",
+            frame.rip,
+            frame.rsp,
+            frame.rax,
+            frame.rcx,
+            frame.rdx
+        );
+    }
     let frame_bytes = (USER_FRAME_EXTRA_OFFSET + size_of::<EXCEPTION_RECORD>() as u64 + 15) & !15;
     let new_rsp = frame.rsp.saturating_sub(frame_bytes) & !15;
     // SAFETY: `mm::user::copy` fault-protects writes to user memory.

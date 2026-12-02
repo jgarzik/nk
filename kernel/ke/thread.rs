@@ -1073,6 +1073,10 @@ pub unsafe fn request_terminate(target: *mut Thread, status: nk_ntabi::status::N
             Ordering::Acquire,
         );
         (*target).terminating.store(true, Ordering::Release);
+        // Set `PS_CROSS_THREAD_FLAGS_TERMINATED` (bit 0) so `PsIsThreadTerminating`
+        // returns true immediately (e.g. `win32kfull!xxxRealSleepThread`).
+        core::sync::atomic::AtomicU32::from_ptr(field::<u32>(target, layout::CROSS_THREAD_FLAGS))
+            .fetch_or(1, Ordering::AcqRel);
         let state_atom = AtomicU8::from_ptr(field(target, layout::STATE));
         let st = state_atom.load(Ordering::Acquire);
         if st == layout::state::TERMINATED {
@@ -1757,6 +1761,11 @@ fn dispatch(leaving: Leaving) {
     // affinity.
     let allows = unsafe { field::<u64>(me, layout::AFFINITY).read() } & 1 << here != 0;
     let leaving = leaving.or_move(idle_thread, allows);
+    if idle_thread && leaving.vacates() {
+        crate::kd::bugcheck(format_args!(
+            "ke::thread::dispatch: idle thread {me:p} attempted to block/exit ({leaving:?})"
+        ));
+    }
     if leaving == Leaving::Wait {
         // Publish `swap_busy` before `wait.commit()` so a waker on another
         // processor cannot switch onto our stack before we leave it, but only
@@ -2595,6 +2604,24 @@ pub unsafe extern "C" fn KeSetActualBasePriorityThread(
         let _ = set_priority(thread.cast(), clamped);
         old
     }
+}
+
+/// [`KeSetBasePriorityThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kesetbaseprioritythread):
+/// set a thread's base priority relative to normal process priority (8) and
+/// return the previous increment (`msquic.sys`).
+///
+/// # Safety
+/// `thread` is a live thread object.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn KeSetBasePriorityThread(
+    thread: *mut core::ffi::c_void,
+    increment: i32,
+) -> i32 {
+    const PROCESS_BASE: i32 = 8;
+    let target = (PROCESS_BASE + increment).clamp(1, 31);
+    // SAFETY: per the contract.
+    let old = unsafe { KeSetActualBasePriorityThread(thread, target) };
+    old - PROCESS_BASE
 }
 
 /// [`KeSetIdealProcessorThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-kesetidealprocessorthread):
