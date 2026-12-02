@@ -276,6 +276,7 @@ fn ntdll_pdb_exposes_user_structures() {
             offset_of!(TEB, GuaranteedStackBytes),
             "GuaranteedStackBytes",
         ),
+        (offset_of!(TEB, TlsExpansionSlots), "TlsExpansionSlots"),
         (offset_of!(TEB, CrossTebFlags), "CrossTebFlags"),
         (offset_of!(TEB, SameTebFlags), "SameTebFlags"),
     ] {

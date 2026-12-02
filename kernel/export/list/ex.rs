@@ -238,6 +238,7 @@ pub(in crate::export) static EXPORTS: &[Export] = &[
     export!(Implemented, ex::sysinfo::MmIsAddressValid),
     export!(Partial, ex::callback::ExCreateCallback),
     export!(Implemented, ex::callback::ExRegisterCallback),
+    export!(Partial, ex::misc::NtShutdownSystem),
     export!(Implemented, ex::callback::ExUnregisterCallback),
     export!(Implemented, ex::callback::ExNotifyCallback),
     export!(Partial, ex::timer::ExAllocateTimerInternal2),

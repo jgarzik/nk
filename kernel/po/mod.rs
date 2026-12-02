@@ -698,3 +698,23 @@ pub unsafe fn test_drips(
 }
 
 pub use crate::svc::zw::ZwPowerInformation;
+
+/// `NtSetThreadExecutionState`: record per-thread display/system stay-awake state
+/// (`ARCH-C4`).
+///
+/// # Safety
+/// `previous_flags` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtSetThreadExecutionState(
+    new_flags: u32,
+    previous_flags: *mut u32,
+) -> NTSTATUS {
+    let mode = crate::svc::capture::mode();
+    let prev = crate::ke::thread::swap_execution_state(new_flags);
+    if !previous_flags.is_null() {
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe { crate::svc::capture::write(previous_flags, prev, mode) } {
+            return st;
+        }
+    }
+    STATUS_SUCCESS
+}

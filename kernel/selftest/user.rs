@@ -1040,7 +1040,7 @@ nk_user_stub_cb_end:
                         nk_mm::protect::PAGE_READWRITE | nk_mm::protect::PAGE_GUARD,
                     )
                 };
-                let st_flush = crate::ps::info::NtFlushInstructionCache(
+                let st_flush = crate::mm::vm::NtFlushInstructionCache(
                     (-1isize) as *mut core::ffi::c_void,
                     core::ptr::with_exposed_provenance(CODE_VA as usize),
                     64,

@@ -161,6 +161,11 @@ pub struct Thread {
     terminating: AtomicBool,
     /// Set by `NtSetInformationThread(ThreadHideFromDebugger)`.
     hide_from_debugger: AtomicBool,
+    /// Set once `publish_cid` has inserted this thread into `PspCidTable`.
+    cid_published: AtomicBool,
+    /// Start lifecycle state for unstarted threads (`0` = unstarted, `1` = started,
+    /// `2` = discarded) so `begin` and `discard` are mutually exclusive (`PS-1`).
+    start_claimed: AtomicU8,
 }
 
 /// Stack-allocated node linking an in-flight Win32k shadow syscall's pinned
@@ -808,14 +813,19 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
 }
 
 /// Publish `thread` into `PspCidTable` once its owning process (`CID[0]`),
-/// TEB, and start address are initialized.
+/// TEB, and start address are initialized. Idempotent.
 ///
 /// # Safety
-/// `thread` is a live `Thread` not yet published in `PspCidTable`.
+/// `thread` is a live `Thread`.
 pub unsafe fn publish_cid(thread: *mut Thread) {
     // SAFETY: per the contract.
-    let tid = unsafe { field::<[u64; 2]>(thread, layout::CID).read()[1] };
-    crate::ps::cid::insert_thread(tid, thread.cast());
+    unsafe {
+        if (*thread).cid_published.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let tid = field::<[u64; 2]>(thread, layout::CID).read()[1];
+        crate::ps::cid::insert_thread(tid, thread.cast());
+    }
 }
 
 /// Register `THREAD_TYPE`'s delete procedure with the object manager.
@@ -873,19 +883,16 @@ fn create_thread(
 }
 
 /// Create a thread as [`create_referenced`] does, but do not make it
-/// ready: it runs once [`begin`] has started it, or never, if
-/// [`discard`] takes it back. For a creator that has something to do
-/// that may fail before the thread may run.
+/// ready or publish its CID yet: it is published and runs once [`begin`]
+/// has started it, or never, if [`discard`] takes it back. For a creator
+/// that has something to do that may fail before the thread may run (`PS-1`).
 pub fn create_unstarted(
     entry: Entry,
     argument: usize,
     thread_priority: u8,
     affinity: u64,
 ) -> Result<*mut Thread, &'static str> {
-    let thread = create_unstarted_unpublished(entry, argument, thread_priority, affinity)?;
-    // SAFETY: system thread is ready to publish into `PspCidTable`.
-    unsafe { publish_cid(thread) };
-    Ok(thread)
+    create_unstarted_unpublished(entry, argument, thread_priority, affinity)
 }
 
 /// Create an unstarted thread without publishing it in `PspCidTable` yet;
@@ -1457,14 +1464,25 @@ pub extern "C" fn NtAlertThreadByThreadId(
     nk_ntabi::status::STATUS_SUCCESS
 }
 
-/// Start a thread from [`create_unstarted`].
+/// Start a thread from [`create_unstarted`]. Publishes the thread into
+/// `PspCidTable` (if not already published) and readies it atomically (`PS-1`).
 ///
 /// # Safety
 /// `thread` came from `create_unstarted` and has been neither started
 /// nor discarded.
 pub unsafe fn begin(thread: *mut Thread) {
     // SAFETY: per the contract: whole, and on no queue.
-    unsafe { make_ready(thread) };
+    unsafe {
+        if (*thread)
+            .start_claimed
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        publish_cid(thread);
+        make_ready(thread);
+    }
 }
 
 /// Take back a thread from [`create_unstarted`] that will never run:
@@ -1475,16 +1493,32 @@ pub unsafe fn begin(thread: *mut Thread) {
 /// As [`begin`].
 pub unsafe fn discard(thread: *mut Thread) {
     // SAFETY: per the contract: the thread is on no queue and never
-    // ran, so nothing waits on it and nothing uses its stack. Mark
-    // `TERMINATED` before freeing the stack so no concurrent caller
-    // holding a handle from `CID_TABLE` can schedule it onto freed memory.
+    // ran, so nothing waits on it and nothing uses its stack. Claim the
+    // discard transition atomically and remove any CID entry before freeing
+    // the stack so no concurrent caller can start or schedule it (`PS-1`).
     unsafe {
+        if (*thread)
+            .start_claimed
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         AtomicU8::from_ptr(field(thread, layout::STATE))
             .store(layout::state::TERMINATED, Ordering::Release);
+        if (*thread).cid_published.swap(false, Ordering::AcqRel) {
+            let tid = field::<[u64; 2]>(thread, layout::CID).read()[1];
+            crate::ps::cid::remove(tid);
+        }
+        let counted = (*thread).counted;
         mm::stack::free((*thread).stack);
         ob::object::dereference(thread.cast());
+        if counted {
+            THREADS.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            UNCOUNTED_STACKS.fetch_sub(1, Ordering::AcqRel);
+        }
     }
-    THREADS.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// A new thread that will run `entry(argument)`, whole, on no queue
@@ -1552,23 +1586,20 @@ pub fn create_uncounted(
 ) -> Result<*mut Thread, &'static str> {
     let thread = create_uncounted_unstarted(entry, argument, thread_priority, affinity)?;
     // SAFETY: the thread is whole and on no queue.
-    unsafe { make_ready(thread) };
+    unsafe { begin(thread) };
     Ok(thread)
 }
 
-/// As [`create_uncounted`], but not yet made ready: the caller records
-/// the thread in its pool state and then calls [`begin`], so the thread
-/// cannot run before its pool counts it.
+/// As [`create_uncounted`], but not yet published or made ready: the caller
+/// records the thread in its pool state and then calls [`begin`], so the
+/// thread cannot run or be observed in `PspCidTable` before its pool counts it.
 pub fn create_uncounted_unstarted(
     entry: Entry,
     argument: usize,
     thread_priority: u8,
     affinity: u64,
 ) -> Result<*mut Thread, &'static str> {
-    let thread = new_thread(entry, argument, thread_priority, affinity, false)?;
-    // SAFETY: worker thread is initialized and ready to publish into `PspCidTable`.
-    unsafe { publish_cid(thread) };
-    Ok(thread)
+    new_thread(entry, argument, thread_priority, affinity, false)
 }
 
 #[cfg(feature = "selftest")]

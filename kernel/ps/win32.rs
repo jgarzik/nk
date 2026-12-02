@@ -114,7 +114,9 @@ pub fn clear_for_test() {
     super::session::clear_all_win32_callouts_for_test();
 }
 
-/// Invoke the registered Win32k callout dispatcher if one is established.
+/// Invoke the registered Win32k callout dispatcher if one is established,
+/// pinning the current [`super::session::SessionRef`] across the callout and
+/// releasing it via an SEH undo guard on exception unwind (`PS-3`).
 ///
 /// # Safety
 /// `params` must match the parameter layout expected for `callout_type`.
@@ -123,18 +125,40 @@ pub unsafe fn invoke_callout(callout_type: u32, params: *mut c_void) -> NTSTATUS
     if raw.is_null() {
         return STATUS_SUCCESS;
     }
-    if crate::mm::session::is_session_address(raw.addr() as u64) {
-        let Some(sid) = super::session::current_session_id() else {
-            return STATUS_SUCCESS;
+    let mut sess_slot: Option<super::session::SessionRef> =
+        if crate::mm::session::is_session_address(raw.addr() as u64) {
+            let Some(sess) = super::session::current_session_ref() else {
+                return STATUS_SUCCESS;
+            };
+            if !crate::ldr::is_session_image_mapped("win32k.sys", sess.session_id) {
+                return STATUS_SUCCESS;
+            }
+            Some(sess)
+        } else {
+            None
         };
-        if !crate::ldr::is_session_image_mapped("win32k.sys", sid) {
-            return STATUS_SUCCESS;
-        }
-    }
     // SAFETY: `raw` was registered via `PsEstablishWin32Callouts` as a valid `Win32CalloutFn`.
     let func: Win32CalloutFn = unsafe { core::mem::transmute(raw) };
-    // SAFETY: per caller contract.
-    unsafe { func(core::ptr::null_mut(), callout_type, params) }
+    if sess_slot.is_some() {
+        /// # Safety
+        /// `ctx` points to `sess_slot` on `invoke_callout`'s live stack frame.
+        unsafe fn drop_session_ref(ctx: *mut c_void) {
+            // SAFETY: `ctx` points to `sess_slot` on `invoke_callout`'s stack frame.
+            let slot = unsafe { &mut *ctx.cast::<Option<super::session::SessionRef>>() };
+            drop(slot.take());
+        }
+        // SAFETY: `sess_slot` outlives `with_undo`; `drop_session_ref` runs only on SEH unwind.
+        let st = unsafe {
+            crate::ke::seh::with_undo(drop_session_ref, (&raw mut sess_slot).cast(), || {
+                func(core::ptr::null_mut(), callout_type, params)
+            })
+        };
+        drop(sess_slot.take());
+        st
+    } else {
+        // SAFETY: per caller contract.
+        unsafe { func(core::ptr::null_mut(), callout_type, params) }
+    }
 }
 
 /// Convert the current thread (and its owning process, if not yet converted)
@@ -156,13 +180,27 @@ pub fn ensure_gui_thread() -> NTSTATUS {
     loop {
         match state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => {
+                /// # Safety
+                /// `ctx` points to `Process::win32_callout_state` on the live current process.
+                unsafe fn reset_callout_state(ctx: *mut c_void) {
+                    // SAFETY: `ctx` points to `Process::win32_callout_state` on the live current process.
+                    let st = unsafe { &*ctx.cast::<core::sync::atomic::AtomicU8>() };
+                    st.store(0, Ordering::Release);
+                }
                 let mut pparams = Win32ProcessCalloutParams {
                     process: proc_ptr,
                     initialize: 1,
                     _pad: 0,
                 };
-                // SAFETY: `pparams` matches `CALLOUT_PROCESS`.
-                let st = unsafe { invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()) };
+                // SAFETY: `pparams` matches `CALLOUT_PROCESS`; `with_undo` resets
+                // `win32_callout_state` from `1 -> 0` if `win32k` raises SEH (`PS-3`).
+                let st = unsafe {
+                    crate::ke::seh::with_undo(
+                        reset_callout_state,
+                        core::ptr::from_ref(state).cast_mut().cast(),
+                        || invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()),
+                    )
+                };
                 if !nt_success(st) && st != STATUS_ALREADY_WIN32 {
                     state.store(0, Ordering::Release);
                     if crate::kd::trace_miss() {
@@ -266,11 +304,30 @@ pub unsafe fn on_process_exit(process: *mut u8) {
         UserApcPendingAll: 0,
     };
     if need_attach {
+        /// # Safety
+        /// `ctx` points to `apc_state` on `on_process_exit`'s live stack frame.
+        unsafe fn detach_on_unwind(ctx: *mut c_void) {
+            // SAFETY: `ctx` points to `apc_state` on `on_process_exit`'s stack frame.
+            unsafe { super::process::KeUnstackDetachProcess(ctx.cast()) };
+        }
         // SAFETY: `process` is a live `EPROCESS`; attaching switches to its
-        // session space before invoking Win32k's per-session process exit callout.
-        unsafe { super::process::KeStackAttachProcess(process.cast(), &raw mut apc_state) };
-    }
-    if !current_callout_ptr().is_null() {
+        // session space before invoking Win32k's per-session process exit callout,
+        // and `with_undo` guarantees detach if `win32k` raises SEH (`PS-3`).
+        unsafe {
+            super::process::KeStackAttachProcess(process.cast(), &raw mut apc_state);
+            crate::ke::seh::with_undo(detach_on_unwind, (&raw mut apc_state).cast(), || {
+                if !current_callout_ptr().is_null() {
+                    let mut pparams = Win32ProcessCalloutParams {
+                        process: process.cast(),
+                        initialize: 0,
+                        _pad: 0,
+                    };
+                    let _ = invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast());
+                }
+            });
+            super::process::KeUnstackDetachProcess(&raw mut apc_state);
+        }
+    } else if !current_callout_ptr().is_null() {
         let mut pparams = Win32ProcessCalloutParams {
             process: process.cast(),
             initialize: 0,
@@ -278,10 +335,6 @@ pub unsafe fn on_process_exit(process: *mut u8) {
         };
         // SAFETY: `pparams` matches `CALLOUT_PROCESS`.
         let _ = unsafe { invoke_callout(CALLOUT_PROCESS, (&raw mut pparams).cast()) };
-    }
-    if need_attach {
-        // SAFETY: balances `KeStackAttachProcess` above.
-        unsafe { super::process::KeUnstackDetachProcess(&raw mut apc_state) };
     }
 }
 

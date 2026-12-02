@@ -1,5 +1,5 @@
 //! User-mode process & thread information queries, termination, creation,
-//! resume/suspend, and native console output (`NtDisplayString`).
+//! and resume/suspend.
 
 #![allow(non_snake_case)]
 
@@ -7,7 +7,6 @@ use super::{process, user};
 use crate::ke::thread;
 use crate::ob::{handle, object};
 use crate::svc::capture;
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -442,9 +441,13 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
         PROCESS_PRIORITY_CLASS => {
             // `PROCESS_PRIORITY_CLASS`: `[foreground: u8, priority_class: u8]` (NORMAL = 2).
             // SAFETY: `proc_body` is live.
-            let packed = unsafe { process::user_state(proc_body) }.map_or(2u16 << 8, |s| {
-                s.priority_class.load(core::sync::atomic::Ordering::Acquire)
-            });
+            let packed = unsafe {
+                if let Some(s) = process::user_state(proc_body) {
+                    s.priority_class.load(core::sync::atomic::Ordering::Acquire)
+                } else {
+                    u16::from(process::PsGetProcessPriorityClass(proc_body.cast())) << 8
+                }
+            };
             let val = packed.to_le_bytes();
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
@@ -740,6 +743,8 @@ pub unsafe extern "C" fn NtSetInformationProcess(
                     return STATUS_PRIVILEGE_NOT_HELD;
                 }
             }
+            // SAFETY: `proc_body` is live.
+            unsafe { process::PsSetProcessPriorityClass(proc_body.cast(), bytes[1]) };
             if let Some(s) = state {
                 s.priority_class.store(
                     u16::from_le_bytes(bytes),
@@ -1012,6 +1017,9 @@ unsafe fn set_process_tls_information(
     const MAX_TLS_INFO_BYTES: usize = 256 * 1024;
     const MAX_TLS_SLOTS: usize = 4096;
 
+    if proc_body != process::PsGetCurrentProcess().cast::<u8>() {
+        return STATUS_ACCESS_DENIED;
+    }
     let len = length as usize;
     if len < HDR_LEN {
         return STATUS_INFO_LENGTH_MISMATCH;
@@ -1032,7 +1040,9 @@ unsafe fn set_process_tls_information(
     if reserved != 0 || (operation != OP_REPLACE_INDEX && operation != OP_REPLACE_VECTOR) {
         return STATUS_INVALID_PARAMETER;
     }
-    if operation == OP_REPLACE_VECTOR && index_or_prev_len > MAX_TLS_SLOTS {
+    if index_or_prev_len > MAX_TLS_SLOTS
+        || (operation == OP_REPLACE_INDEX && index_or_prev_len >= MAX_TLS_SLOTS)
+    {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(expected) = count
@@ -1680,543 +1690,4 @@ pub unsafe extern "C" fn NtSuspendThread(
     _previous_suspend_count: *mut u32,
 ) -> NTSTATUS {
     STATUS_NOT_IMPLEMENTED
-}
-
-/// `NtDisplayString`: print a native user-mode UTF-16 message to the serial console.
-///
-/// # Safety
-/// `string` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtDisplayString(string: *const UNICODE_STRING) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract; `capture_unicode_string` probes user pointers.
-    let wide = match unsafe { capture::capture_unicode_string(string, mode) } {
-        Ok(w) => w,
-        Err(st) => return st,
-    };
-    let text: String = char::decode_utf16(wide.iter().copied())
-        .map(|r| r.unwrap_or('?'))
-        .filter(|&c| c != '\r')
-        .collect();
-    if !text.is_empty() {
-        crate::kd::print(format_args!("{text}"));
-    }
-    STATUS_SUCCESS
-}
-
-/// `NtQueryDefaultLocale`: return en-US (`0x0409`).
-///
-/// # Safety
-/// `default_locale_id` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryDefaultLocale(
-    _user_profile: u8,
-    default_locale_id: *mut u32,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    match unsafe { capture::write(default_locale_id, 0x0409u32, mode) } {
-        Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
-}
-
-/// `NtQueryDefaultUILanguage`: return en-US (`0x0409`).
-///
-/// # Safety
-/// `language_id` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryDefaultUILanguage(language_id: *mut u16) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    match unsafe { capture::write(language_id, 0x0409u16, mode) } {
-        Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
-}
-
-/// `NtSetDefaultLocale`: accept default locale setting (NK stays en-US).
-pub extern "C" fn NtSetDefaultLocale(_user_profile: u8, _default_locale_id: u32) -> NTSTATUS {
-    STATUS_SUCCESS
-}
-
-/// `NtSetDefaultUILanguage`: accept default UI language setting (NK stays en-US).
-pub extern "C" fn NtSetDefaultUILanguage(_language_id: u16) -> NTSTATUS {
-    STATUS_SUCCESS
-}
-
-/// `NtAllocateReserveObject`: allocate a `UserApcReserve` (0) or
-/// `IoCompletionReserve` (1) object and return a handle to it.
-///
-/// # Safety
-/// `memory_reserve_handle` and `object_attributes` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAllocateReserveObject(
-    memory_reserve_handle: *mut *mut c_void,
-    object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
-    reserve_type: u32,
-) -> NTSTATUS {
-    if reserve_type > 1 || memory_reserve_handle.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
-        Ok(oa) => oa,
-        Err(st) => return st,
-    };
-    let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes);
-    let Some(body) = crate::ob::object::create(&crate::ob::object::RESERVE_OBJECT_TYPE, 16) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    // SAFETY: newly created 16-byte reserve object body.
-    unsafe { body.cast::<u32>().write_unaligned(reserve_type) };
-    // SAFETY: `body` carries the creator's reference.
-    let held = unsafe { crate::ob::object::ObRef::adopt(body) };
-    let hmode = capture::handle_mode(mode);
-    let handle_attrs = nk_ob::handles::Attributes {
-        inherit: (attrs_bits & 0x2) != 0,
-        protect_from_close: false,
-    };
-    // SAFETY: `held` owns a live `RESERVE_OBJECT_TYPE` body.
-    let h = match unsafe {
-        crate::ob::handle::open_with(
-            held.body(),
-            0x001F_0003,
-            handle_attrs,
-            hmode == nk_ob::handles::Mode::Kernel,
-        )
-    } {
-        Ok(h) => h,
-        Err(st) => return st,
-    };
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(memory_reserve_handle, h as *mut c_void, mode) } {
-        let _ = crate::ob::handle::close_for(h, hmode);
-        return st;
-    }
-    STATUS_SUCCESS
-}
-
-/// `NtQueryInstallUILanguage`: return en-US (`0x0409`).
-///
-/// # Safety
-/// `language_id` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryInstallUILanguage(language_id: *mut u16) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    match unsafe { capture::write(language_id, 0x0409u16, mode) } {
-        Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
-}
-
-/// `NtGetMUIRegistryInfo`: MUI language-pack registry info (none installed on NK,
-/// causing `ntdll!LdrFindResource_U` to use each binary's built-in resources).
-///
-/// # Safety
-/// `data_size` is null or satisfies `PreviousMode`.
-pub unsafe extern "C" fn NtGetMUIRegistryInfo(
-    _flags: u32,
-    data_size: *mut u32,
-    _data: *mut c_void,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    if !data_size.is_null() {
-        // SAFETY: per the contract.
-        let _ = unsafe { capture::write(data_size, 0u32, mode) };
-    }
-    STATUS_OBJECT_NAME_NOT_FOUND
-}
-
-/// `NtIsUILanguageComitted`: report UI language committed.
-pub extern "C" fn NtIsUILanguageComitted() -> NTSTATUS {
-    STATUS_SUCCESS
-}
-
-/// `NtInitializeNlsFiles`: map `\SystemRoot\System32\locale.nls` read-only into
-/// the calling process when present on disk, returning its base address, default
-/// locale (`0x0409` en-US), and size; returns `STATUS_OBJECT_NAME_NOT_FOUND`
-/// when `locale.nls` is absent so `ntdll` falls back to built-in tables.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtInitializeNlsFiles(
-    base_address: *mut *mut c_void,
-    default_locale_id: *mut u32,
-    default_casing_table_size: *mut i64,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    if !default_locale_id.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { capture::write(default_locale_id, 0x0409u32, mode) } {
-            return st;
-        }
-    }
-    let me = process::PsGetCurrentProcess().cast::<u8>();
-    // SAFETY: `me` is the current live `EPROCESS`.
-    let (base, size) = match unsafe { super::sysdll::map_locale_nls_into(me) } {
-        Ok(mapped) => mapped,
-        Err(st) => return st,
-    };
-    if !base_address.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe {
-            capture::write(
-                base_address,
-                core::ptr::with_exposed_provenance_mut::<c_void>(base as usize),
-                mode,
-            )
-        } {
-            return st;
-        }
-    }
-    if !default_casing_table_size.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { capture::write(default_casing_table_size, size as i64, mode) } {
-            return st;
-        }
-    }
-    STATUS_SUCCESS
-}
-
-/// `NtGetNlsSectionPtr`: map a read-only NLS section (code page `11`, sort
-/// table `14`/`15`) into the calling process.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtGetNlsSectionPtr(
-    nls_type: u32,
-    code_page: u32,
-    _context_data: *mut c_void,
-    section_pointer: *mut *mut c_void,
-    section_size: *mut u32,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    let me = process::PsGetCurrentProcess().cast::<u8>();
-    // SAFETY: `me` is the current live `EPROCESS`.
-    let (base, size) = match unsafe { super::sysdll::map_nls_section_into(me, nls_type, code_page) }
-    {
-        Ok(mapped) => mapped,
-        Err(st) => return st,
-    };
-    if !section_pointer.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe {
-            capture::write(
-                section_pointer,
-                core::ptr::with_exposed_provenance_mut::<c_void>(base as usize),
-                mode,
-            )
-        } {
-            return st;
-        }
-    }
-    if !section_size.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { capture::write(section_size, size, mode) } {
-            return st;
-        }
-    }
-    STATUS_SUCCESS
-}
-
-/// `NtFlushInstructionCache`: synchronize instruction and data caches for
-/// `[base_address, base_address + length)` in `process_handle` (no-op on x86-64;
-/// cleans D-cache to PoU via direct-map physical frames and broadcasts
-/// `ic ialluis` on arm64 so JIT and self-modifying user code execute cleanly).
-pub extern "C" fn NtFlushInstructionCache(
-    process_handle: *mut c_void,
-    base_address: *const c_void,
-    length: usize,
-) -> NTSTATUS {
-    use nk_mm::pt::Arch;
-    const PROCESS_VM_WRITE: u32 = 0x0020;
-    let mode = capture::mode();
-    let target = match crate::mm::vm::TargetProcess::resolve(process_handle, PROCESS_VM_WRITE, mode)
-    {
-        Ok(t) => t,
-        Err(st) => return st,
-    };
-    if base_address.is_null() || length == 0 {
-        crate::arch::flush_icache_all();
-        return STATUS_SUCCESS;
-    }
-    let start = base_address.addr() as u64;
-    let Some(end) = start.checked_add(length as u64) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    if !crate::mm::user::in_range(start as usize, length) {
-        return STATUS_ACCESS_VIOLATION;
-    }
-    if let Ok(space) = target.space() {
-        let arch_pt = crate::arch::pt_arch();
-        let page_size = crate::mm::PAGE_SIZE as u64;
-        let _guard = space.read();
-        let mut va = start & !(page_size - 1);
-        while va < end {
-            let pte = space.read_pte(va);
-            if arch_pt.present(pte) {
-                let pa = arch_pt.addr(pte);
-                let lo = va.max(start) - va;
-                let hi = (va + page_size).min(end) - va;
-                let kva = crate::mm::phys_to_virt(pa + lo);
-                crate::arch::sync_icache(kva, (hi - lo) as usize);
-            }
-            va = va.saturating_add(page_size);
-        }
-    } else {
-        crate::arch::flush_icache_all();
-    }
-    STATUS_SUCCESS
-}
-
-/// `NtApphelpCacheControl`: shim cache query (no shims cached on NK).
-pub extern "C" fn NtApphelpCacheControl(_command: u32, _data: *mut c_void) -> NTSTATUS {
-    STATUS_NOT_FOUND
-}
-
-/// `NtSerializeBoot`: synchronize native boot-time tools (`autochk.exe`).
-pub extern "C" fn NtSerializeBoot() -> NTSTATUS {
-    STATUS_SUCCESS
-}
-
-/// `NtAllocateLocallyUniqueId`: allocate a fresh monotonic `LUID`.
-///
-/// # Safety
-/// `luid` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtAllocateLocallyUniqueId(luid: *mut u64) -> NTSTATUS {
-    let mode = capture::mode();
-    let id = crate::se::token::allocate_luid();
-    // SAFETY: per the contract.
-    match unsafe { capture::write(luid, id, mode) } {
-        Ok(()) => STATUS_SUCCESS,
-        Err(st) => st,
-    }
-}
-
-/// `NtQueryDebugFilterState`: report whether debug output is enabled for
-/// `(component_id, level)` via the kernel's `DbgPrintEx` filter masks.
-pub extern "C" fn NtQueryDebugFilterState(component_id: u32, level: u32) -> NTSTATUS {
-    if crate::kd::dbgprint_user() && crate::svc::capture::is_user(capture::mode()) {
-        return 1;
-    }
-    i32::from(crate::rtl::print::debug_filter_passes(component_id, level))
-}
-
-/// `NtSetDebugFilterState`: update the kernel's `DbgPrintEx` filter mask for
-/// `(component_id, level)`. User-mode callers require `SeDebugPrivilege`.
-pub extern "C" fn NtSetDebugFilterState(component_id: u32, level: u32, state: u8) -> NTSTATUS {
-    let mode = capture::mode();
-    if capture::is_user(mode) {
-        let ok = crate::se::access::SeSinglePrivilegeCheck(
-            nk_ntabi::se::LUID {
-                LowPart: nk_se::token::SE_DEBUG_PRIVILEGE as u32,
-                HighPart: 0,
-            },
-            mode,
-        );
-        if ok == 0 {
-            return STATUS_ACCESS_DENIED;
-        }
-    }
-    crate::rtl::print::DbgSetDebugFilterState(component_id, level, state)
-}
-
-/// `NtManagePartition`: memory partition query/management stub for `csrss.exe`.
-///
-/// # Safety
-/// `partition_information` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtManagePartition(
-    _target_handle: *mut c_void,
-    _source_handle: *mut c_void,
-    partition_information_class: u32,
-    partition_information: *mut c_void,
-    partition_information_length: u32,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    if partition_information_class == 0
-        && !partition_information.is_null()
-        && partition_information_length > 0
-    {
-        let n = (partition_information_length as usize).min(256);
-        let zeros = [0u8; 256];
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe {
-            capture::copy_to_caller(partition_information.cast::<u8>(), &zeros[..n], mode)
-        } {
-            return st;
-        }
-    }
-    STATUS_SUCCESS
-}
-
-/// `NtPlugPlayControl`: user-mode Plug and Play control interface for `csrss.exe`.
-///
-/// # Safety
-/// `pnp_control_data` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtPlugPlayControl(
-    _pnp_control_class: u32,
-    pnp_control_data: *mut c_void,
-    pnp_control_data_length: u32,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    if !pnp_control_data.is_null()
-        && pnp_control_data_length > 0
-        && capture::is_user(mode)
-        && !crate::mm::user::in_range(pnp_control_data.addr(), pnp_control_data_length as usize)
-    {
-        return STATUS_ACCESS_VIOLATION;
-    }
-    STATUS_SUCCESS
-}
-
-/// `NtVdmControl`: 16-bit VDM subsystem is unsupported on x86-64 Windows.
-pub extern "C" fn NtVdmControl(_service: u32, _service_data: *mut c_void) -> NTSTATUS {
-    STATUS_NOT_SUPPORTED
-}
-
-/// `NtDrawText`: draw native boot-time text (routed to serial console via `NtDisplayString`).
-///
-/// # Safety
-/// `text` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtDrawText(text: *const UNICODE_STRING) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { NtDisplayString(text) }
-}
-
-/// `NtSetThreadExecutionState`: record per-thread display/system stay-awake state.
-///
-/// # Safety
-/// `previous_flags` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetThreadExecutionState(
-    new_flags: u32,
-    previous_flags: *mut u32,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    let prev = crate::ke::thread::swap_execution_state(new_flags);
-    if !previous_flags.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { capture::write(previous_flags, prev, mode) } {
-            return st;
-        }
-    }
-    STATUS_SUCCESS
-}
-
-/// `NtShutdownSystem`: require `SeShutdownPrivilege` for user-mode callers,
-/// flush dirty cache pages, and in OS-boot mode perform the requested shutdown
-/// action (`0 = ShutdownNoReboot` halt, `1 = ShutdownReboot` reset,
-/// `2 = ShutdownPowerOff` power off).
-pub extern "C" fn NtShutdownSystem(action: u32) -> NTSTATUS {
-    if action > 2 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let mode = capture::mode();
-    if capture::is_user(mode) {
-        let priv_luid = nk_ntabi::se::LUID {
-            LowPart: nk_se::token::SE_SHUTDOWN_PRIVILEGE as u32,
-            HighPart: 0,
-        };
-        if crate::se::access::SeSinglePrivilegeCheck(priv_luid, mode) == 0 {
-            return STATUS_PRIVILEGE_NOT_HELD;
-        }
-    }
-    crate::cc::lazy::shutdown_flush();
-    if crate::os_boot_active() {
-        crate::io::shutdown::shutdown_system();
-        kprintln!("NK-OS-BOOT shutdown={action}");
-        match action {
-            0 => crate::kd::halt(),
-            1 => crate::hal::reboot_or_halt(),
-            _ => crate::hal::power_off_or_halt(),
-        }
-    }
-    STATUS_SUCCESS
-}
-
-/// `NtRaiseHardError`: native-subsystem hard-error notification (no CSRSS
-/// hard-error port exists, so returns `ResponseNotHandled = 6`).
-///
-/// # Safety
-/// `parameters` and `response` must satisfy `PreviousMode`.
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtRaiseHardError(
-    error_status: NTSTATUS,
-    number_of_parameters: u32,
-    _unicode_string_parameter_mask: u32,
-    parameters: *const usize,
-    _valid_response_options: u32,
-    response: *mut u32,
-) -> NTSTATUS {
-    const RESPONSE_NOT_HANDLED: u32 = 6;
-    let mode = capture::mode();
-    let mut ps = [0usize; 4];
-    for (i, slot) in ps
-        .iter_mut()
-        .enumerate()
-        .take((number_of_parameters as usize).min(4))
-    {
-        if !parameters.is_null() {
-            // SAFETY: per the contract; probed via `capture::read`.
-            *slot = unsafe { capture::read(parameters.add(i), mode).unwrap_or(0) };
-        }
-    }
-    let msg_str = if (_unicode_string_parameter_mask & 1) != 0 && ps[0] != 0 {
-        let us_ptr = core::ptr::with_exposed_provenance::<UNICODE_STRING>(ps[0]);
-        // SAFETY: probed via `capture_unicode_string`.
-        unsafe { capture::capture_unicode_string(us_ptr, mode) }
-            .ok()
-            .map(|u| {
-                let capped = &u[..u.len().min(256)];
-                alloc::string::String::from_utf16_lossy(capped)
-            })
-    } else if ps[0] != 0 && error_status as u32 == 0xC000_021A {
-        // `STATUS_SYSTEM_PROCESS_TERMINATED` passes an `ANSI_STRING*` in `p0`.
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct AnsiStr {
-            length: u16,
-            max_length: u16,
-            _pad: u32,
-            buffer: *const u8,
-        }
-        let as_ptr = core::ptr::with_exposed_provenance::<AnsiStr>(ps[0]);
-        // SAFETY: probed via `capture::read` and `capture_bytes`.
-        unsafe { capture::read(as_ptr, mode) }.ok().and_then(|s| {
-            let n = usize::from(s.length).min(256);
-            // SAFETY: probed via `capture_bytes`.
-            unsafe { capture::capture_bytes(s.buffer, n, mode) }
-                .ok()
-                .map(|b| alloc::string::String::from_utf8_lossy(&b).into_owned())
-        })
-    } else {
-        None
-    };
-    kprintln!(
-        "ps: NtRaiseHardError status={:#010x} nparams={} p0={:#x} p1={:#x} p2={:#x} p3={:#x} msg={:?}",
-        error_status as u32,
-        number_of_parameters,
-        ps[0],
-        ps[1],
-        ps[2],
-        ps[3],
-        msg_str.as_deref().unwrap_or("")
-    );
-    if !response.is_null() {
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe { capture::write(response, RESPONSE_NOT_HANDLED, mode) } {
-            return st;
-        }
-    }
-    STATUS_SUCCESS
-}
-
-/// `NtSystemDebugControl` (slot 445, 6 args / 2 stack): no kernel debugger is
-/// attached; returns `STATUS_DEBUGGER_INACTIVE`.
-pub extern "C" fn NtSystemDebugControl(
-    _command: u32,
-    _input_buffer: *const c_void,
-    _input_buffer_length: u32,
-    _output_buffer: *mut c_void,
-    _output_buffer_length: u32,
-    _return_length: *mut u32,
-) -> NTSTATUS {
-    STATUS_DEBUGGER_INACTIVE
 }

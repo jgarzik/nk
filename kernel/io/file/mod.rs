@@ -648,16 +648,42 @@ pub unsafe extern "C" fn IoCreateStreamFileObjectLite(
 }
 
 /// Read an entire file from the NT namespace (e.g. `\SystemRoot\System32\ntdll.dll`),
-/// bounded to 64 MiB.
+/// bounded to 64 MiB, using `KernelMode` access checks.
 pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, NTSTATUS> {
+    read_file_bytes_as(path, KERNEL_MODE)
+}
+
+/// Read an entire file from the NT namespace using `requestor_mode` for object
+/// namespace and file-system/device DACL enforcement (`SEC-7`), keeping the
+/// internal handle strictly kernel-only so user mode cannot close or hijack it.
+pub fn read_file_bytes_as(path: &str, requestor_mode: i8) -> Result<Vec<u8>, NTSTATUS> {
     const GENERIC_READ_SYNC: u32 = 0x8010_0000;
     const SHARE_READ_WRITE: u32 = 0x3;
     let req = OpenRequest {
         desired_access: GENERIC_READ_SYNC,
         share_access: SHARE_READ_WRITE,
+        requestor_mode,
         ..OpenRequest::new(path)
     };
-    let (handle, _) = open(&req)?;
+    let wide: Vec<u16> = path.encode_utf16().collect();
+    let (ob, granted, _) = parse::open_object_as(&req, &wide, &Extra::default())?;
+    // SAFETY: `ob` owns a live `FILE_OBJECT`; open a kernel-only handle so the
+    // read/query helpers run without exposing a transient user handle.
+    let handle = unsafe {
+        let file = ob.body().cast::<FILE_OBJECT>();
+        set_file_flags(file, FO_HANDLE_CREATED);
+        let res = handle::open_with(
+            ob.body(),
+            granted,
+            nk_ob::handles::Attributes::default(),
+            true,
+        );
+        if res.is_err() {
+            clear_file_flags(file, FO_HANDLE_CREATED);
+        }
+        drop(ob);
+        res
+    }?;
     let mut std_info = [0u8; 24];
     let q = query_information(handle, 5, &mut std_info);
     if let Err(e) = q {

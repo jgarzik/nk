@@ -3523,3 +3523,133 @@ pub(crate) unsafe fn atomic_or_u32(
     super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
     Ok(prev)
 }
+
+/// `NtFlushInstructionCache`: synchronize instruction and data caches for
+/// `[base_address, base_address + length)` in `process_handle` (`ARCH-C4`).
+pub extern "C" fn NtFlushInstructionCache(
+    process_handle: *mut c_void,
+    base_address: *const c_void,
+    length: usize,
+) -> NTSTATUS {
+    use nk_mm::pt::Arch;
+    const PROCESS_VM_WRITE: u32 = 0x0020;
+    let mode = capture::mode();
+    let target = match TargetProcess::resolve(process_handle, PROCESS_VM_WRITE, mode) {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    if base_address.is_null() || length == 0 {
+        crate::arch::flush_icache_all();
+        return STATUS_SUCCESS;
+    }
+    let start = base_address.addr() as u64;
+    let Some(end) = start.checked_add(length as u64) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if !crate::mm::user::in_range(start as usize, length) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if let Ok(space) = target.space() {
+        let arch_pt = crate::arch::pt_arch();
+        let page_size = PAGE_SIZE as u64;
+        let _guard = space.read();
+        let mut va = start & !(page_size - 1);
+        while va < end {
+            let pte = space.read_pte(va);
+            if arch_pt.present(pte) {
+                let pa = arch_pt.addr(pte);
+                let lo = va.max(start) - va;
+                let hi = (va + page_size).min(end) - va;
+                let kva = phys_to_virt(pa + lo);
+                crate::arch::sync_icache(kva, (hi - lo) as usize);
+            }
+            va = va.saturating_add(page_size);
+        }
+    } else {
+        crate::arch::flush_icache_all();
+    }
+    STATUS_SUCCESS
+}
+
+/// `NtManagePartition`: memory partition query/management service (`ARCH-C4`, `SEC-10`).
+///
+/// Validates non-null partition handles against `PARTITION_TYPE` and enforces
+/// the Windows `MEMORY_PARTITION_INFORMATION_CLASS` range (`0..=13`).
+///
+/// # Safety
+/// `partition_information` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtManagePartition(
+    target_handle: *mut c_void,
+    source_handle: *mut c_void,
+    partition_information_class: u32,
+    partition_information: *mut c_void,
+    partition_information_length: u32,
+) -> NTSTATUS {
+    const MAX_PARTITION_INFO_CLASS: u32 = 13;
+    const MEMORY_PARTITION_QUERY_ACCESS: u32 = 0x0001;
+    const MEMORY_PARTITION_MODIFY_ACCESS: u32 = 0x0002;
+    // Windows memory-partition pseudo-handles: `-1` (current partition) and
+    // `-2` (system partition).
+    let is_partition_pseudo = |h: *mut c_void| {
+        let raw = h.addr();
+        raw == usize::MAX || raw == usize::MAX - 1
+    };
+    let mode = capture::mode();
+    let hmode = capture::handle_mode(mode);
+    if partition_information_class > MAX_PARTITION_INFO_CLASS {
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    let is_query = matches!(partition_information_class, 0 | 5 | 7);
+    let required_access = if is_query {
+        MEMORY_PARTITION_QUERY_ACCESS
+    } else {
+        MEMORY_PARTITION_MODIFY_ACCESS
+    };
+    if !target_handle.is_null() && !is_partition_pseudo(target_handle) {
+        let access = if capture::is_user(mode) {
+            required_access
+        } else {
+            0
+        };
+        if let Err(st) = crate::ob::handle::reference_for(
+            target_handle as u64,
+            Some(&raw const crate::ob::object::PARTITION_TYPE),
+            access,
+            hmode,
+        ) {
+            return st;
+        }
+    }
+    if !source_handle.is_null() && !is_partition_pseudo(source_handle) {
+        let access = if capture::is_user(mode) {
+            MEMORY_PARTITION_QUERY_ACCESS
+        } else {
+            0
+        };
+        if let Err(st) = crate::ob::handle::reference_for(
+            source_handle as u64,
+            Some(&raw const crate::ob::object::PARTITION_TYPE),
+            access,
+            hmode,
+        ) {
+            return st;
+        }
+    }
+    if partition_information_length > 0 && partition_information.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if partition_information_class == 0
+        && !partition_information.is_null()
+        && partition_information_length > 0
+    {
+        let n = (partition_information_length as usize).min(256);
+        let zeros = [0u8; 256];
+        // SAFETY: per the contract.
+        if let Err(st) = unsafe {
+            capture::copy_to_caller(partition_information.cast::<u8>(), &zeros[..n], mode)
+        } {
+            return st;
+        }
+    }
+    STATUS_SUCCESS
+}

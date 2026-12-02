@@ -692,11 +692,107 @@ pub unsafe extern "C" fn NtSetInformationThread(
         }
         10 => {
             // `ThreadZeroTlsCell` (class 10): zero a TLS slot index across
-            // threads during `TlsFree` / DLL unload.
+            // every live thread of the target thread's owning process (`ABI-2`).
+            const THREAD_SET_INFORMATION: u32 = 0x0020;
+            const TLS_MINIMUM_AVAILABLE: u32 = 64;
+            const TLS_EXPANSION_SLOTS: u32 = 1024;
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            STATUS_SUCCESS
+            // SAFETY: per the contract; fault-protected for `UserMode`.
+            let slot = match unsafe { capture::read(information.cast::<u32>(), mode) } {
+                Ok(v) => v,
+                Err(status) => return status,
+            };
+            if slot >= TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS {
+                return STATUS_INVALID_PARAMETER;
+            }
+            with_thread(thread_handle, THREAD_SET_INFORMATION, |target| {
+                // SAFETY: `target` is referenced by the handle lookup.
+                let proc_body = unsafe {
+                    thread::object_field::<*mut u8>(target, nk_ntabi::thread::PROCESS).read()
+                };
+                if proc_body.is_null() {
+                    return STATUS_SUCCESS;
+                }
+                // SAFETY: `proc_body` is the owning `EPROCESS` of the live `target` thread.
+                let pid = unsafe {
+                    proc_body
+                        .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
+                        .cast::<u64>()
+                        .read()
+                };
+                let threads = cid::snapshot_process_threads(pid);
+                let me_proc = process::PsGetCurrentProcess().cast::<u8>();
+                let need_attach = me_proc != proc_body;
+                let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
+                if need_attach {
+                    // SAFETY: `proc_body` is kept live by `target` (which pins its process).
+                    unsafe {
+                        process::KeStackAttachProcess(proc_body.cast(), apc_state.as_mut_ptr());
+                    }
+                }
+                let tls_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsSlots);
+                let exp_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsExpansionSlots);
+                for th_ref in &threads {
+                    let th = th_ref.body().cast::<thread::Thread>();
+                    // SAFETY: `th_ref` keeps `th` alive.
+                    let (state, teb) = unsafe {
+                        (
+                            thread::object_field::<u8>(th, nk_ntabi::thread::STATE).read(),
+                            thread::object_field::<*mut nk_ntabi::user::TEB>(
+                                th,
+                                nk_ntabi::thread::TEB,
+                            )
+                            .read(),
+                        )
+                    };
+                    if state == nk_ntabi::thread::state::TERMINATED || teb.is_null() {
+                        continue;
+                    }
+                    let teb_va = teb.addr();
+                    if slot < TLS_MINIMUM_AVAILABLE {
+                        if let Some(cell_va) = teb_va
+                            .checked_add(tls_off)
+                            .and_then(|base| base.checked_add((slot as usize) * 8))
+                        {
+                            // SAFETY: attached to target process; `capture::write` probes user VA.
+                            let _ = unsafe {
+                                capture::write(
+                                    core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
+                                    0u64,
+                                    nk_ntabi::io::USER_MODE,
+                                )
+                            };
+                        }
+                    } else if let Some(exp_ptr_va) = teb_va.checked_add(exp_off) {
+                        // SAFETY: attached to target process; `capture::read` probes user VA.
+                        if let Ok(exp_base) = unsafe {
+                            capture::read::<usize>(
+                                core::ptr::with_exposed_provenance(exp_ptr_va),
+                                nk_ntabi::io::USER_MODE,
+                            )
+                        } && exp_base != 0
+                            && let Some(cell_va) =
+                                exp_base.checked_add(((slot - TLS_MINIMUM_AVAILABLE) as usize) * 8)
+                        {
+                            // SAFETY: attached to target process; `capture::write` probes user VA.
+                            let _ = unsafe {
+                                capture::write(
+                                    core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
+                                    0u64,
+                                    nk_ntabi::io::USER_MODE,
+                                )
+                            };
+                        }
+                    }
+                }
+                if need_attach {
+                    // SAFETY: balances `KeStackAttachProcess` above.
+                    unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
+                }
+                STATUS_SUCCESS
+            })
         }
         nk_ntabi::user::THREAD_IDEAL_PROCESSOR_CLASS => {
             const THREAD_SET_INFORMATION: u32 = 0x0020;

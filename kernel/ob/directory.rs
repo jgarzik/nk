@@ -1256,6 +1256,56 @@ pub unsafe extern "C" fn ObIsDosDeviceLocallyMapped(
     STATUS_SUCCESS
 }
 
+/// `NtAllocateReserveObject`: allocate a `UserApcReserve` (0) or
+/// `IoCompletionReserve` (1) object and return a handle to it (`ARCH-C4`).
+///
+/// # Safety
+/// `memory_reserve_handle` and `object_attributes` must satisfy `PreviousMode`.
+pub unsafe extern "C" fn NtAllocateReserveObject(
+    memory_reserve_handle: *mut *mut c_void,
+    object_attributes: *const OBJECT_ATTRIBUTES,
+    reserve_type: u32,
+) -> NTSTATUS {
+    if reserve_type > 1 || memory_reserve_handle.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mode = crate::svc::capture::mode();
+    // SAFETY: per the contract.
+    let oa =
+        match unsafe { crate::svc::capture::capture_object_attributes(object_attributes, mode) } {
+            Ok(oa) => oa,
+            Err(st) => return st,
+        };
+    let attrs_bits = oa.as_ref().map_or(0, |o| o.attributes);
+    let Some(body) = object::create(&object::RESERVE_OBJECT_TYPE, 16) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    // SAFETY: newly created 16-byte reserve object body.
+    unsafe { body.cast::<u32>().write_unaligned(reserve_type) };
+    // SAFETY: `body` carries the creator's reference.
+    let held = unsafe { object::ObRef::adopt(body) };
+    let hmode = crate::svc::capture::handle_mode(mode);
+    let handle_attrs = Attributes {
+        inherit: (attrs_bits & OBJ_INHERIT) != 0,
+        protect_from_close: false,
+    };
+    let kernel_handle = handle::is_kernel_handle_open(mode, attrs_bits);
+    // SAFETY: `held` owns a live `RESERVE_OBJECT_TYPE` body.
+    let h =
+        match unsafe { handle::open_with(held.body(), 0x001F_0003, handle_attrs, kernel_handle) } {
+            Ok(h) => h,
+            Err(st) => return st,
+        };
+    let write_res =
+        // SAFETY: per the contract.
+        unsafe { crate::svc::capture::write(memory_reserve_handle, h as *mut c_void, mode) };
+    if let Err(st) = write_res {
+        let _ = handle::close_for(h, hmode);
+        return st;
+    }
+    STATUS_SUCCESS
+}
+
 pub use crate::svc::zw::{ZwCreateDirectoryObject, ZwMakeTemporaryObject};
 
 // ---- tests --------------------------------------------------------------

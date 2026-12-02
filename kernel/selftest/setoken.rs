@@ -2741,7 +2741,7 @@ fn acl_enforcement_on_thread() -> Result<(), &'static str> {
             return Err("se.acl: recreated key inherited stale DACL from deleted slot");
         }
 
-        if crate::ps::info::NtShutdownSystem(99) != STATUS_INVALID_PARAMETER {
+        if crate::ex::misc::NtShutdownSystem(99) != STATUS_INVALID_PARAMETER {
             return Err("se.acl: NtShutdownSystem accepted invalid action");
         }
 

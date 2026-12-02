@@ -414,8 +414,8 @@ pub unsafe fn create_process(
 }
 
 /// Create a user-mode process with optional caller-captured
-/// `RTL_USER_PROCESS_PARAMETERS` and initial `session_id`, returning
-/// `(process_ref, params_va)`.
+/// `RTL_USER_PROCESS_PARAMETERS` and initial `session_id`, using `KernelMode`
+/// when opening the executable image.
 ///
 /// # Safety
 /// `parent` is a live `EPROCESS`.
@@ -426,8 +426,36 @@ pub unsafe fn create_process_with_params(
     inherit_handles: bool,
     session_id: u32,
 ) -> Result<(ObRef, u64), NTSTATUS> {
+    // SAFETY: per the contract.
+    unsafe {
+        create_process_with_params_as(
+            image_path,
+            caller_params,
+            parent,
+            inherit_handles,
+            session_id,
+            nk_ntabi::io::KERNEL_MODE,
+        )
+    }
+}
+
+/// Create a user-mode process with optional caller-captured
+/// `RTL_USER_PROCESS_PARAMETERS`, initial `session_id`, and explicit
+/// `requestor_mode` for executable file access checks (`SEC-7`), returning
+/// `(process_ref, params_va)`.
+///
+/// # Safety
+/// `parent` is a live `EPROCESS`.
+pub unsafe fn create_process_with_params_as(
+    image_path: &str,
+    caller_params: Option<&super::create::CapturedParams>,
+    parent: *mut u8,
+    inherit_handles: bool,
+    session_id: u32,
+    requestor_mode: i8,
+) -> Result<(ObRef, u64), NTSTATUS> {
     sysdll::ensure_loaded()?;
-    let exe_bytes = sysdll::read_file_bytes(image_path)?;
+    let exe_bytes = crate::io::file::read_file_bytes_as(image_path, requestor_mode)?;
     let entry_rva = nk_pe::Pe::parse(&exe_bytes)
         .map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?
         .headers()
@@ -1038,6 +1066,9 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
     // SAFETY: per the contract.
     unsafe {
         let all_exited = terminate_other_threads(proc_ptr, exit_status);
+        // Drain any active `PsAcquireProcessExitSynchronization` holders before
+        // closing handles and tearing down user virtual mappings (`PS-2`).
+        super::process::wait_exit_rundown(proc_ptr);
         crate::ob::handle::close_all_handles(proc_ptr);
         // Only tear down `W32PROCESS` here if no threads remain in this process
         // (e.g. a suspended process killed before its first thread ran). When

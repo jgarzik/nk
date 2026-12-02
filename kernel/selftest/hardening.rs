@@ -1222,15 +1222,14 @@ mod x64 {
                 fn child_exec_state(_: usize) {
                     let mut p = 0u32;
                     // SAFETY: kernel-mode local pointer.
-                    let _ = unsafe {
-                        crate::ps::info::NtSetThreadExecutionState(0x8000_0001, &raw mut p)
-                    };
+                    let _ =
+                        unsafe { crate::po::NtSetThreadExecutionState(0x8000_0001, &raw mut p) };
                     CHILD_PREV.store(p, Ordering::Release);
                 }
                 let mut parent_prev = 0u32;
                 // SAFETY: kernel-mode local pointer.
                 let st1 = unsafe {
-                    crate::ps::info::NtSetThreadExecutionState(0x8000_0003, &raw mut parent_prev)
+                    crate::po::NtSetThreadExecutionState(0x8000_0003, &raw mut parent_prev)
                 };
                 CHILD_PREV.store(0, Ordering::Release);
                 let child = crate::ke::thread::create_referenced(
@@ -1253,7 +1252,7 @@ mod x64 {
                 let mut restored_prev = 0u32;
                 // SAFETY: kernel-mode local pointer.
                 let st2 = unsafe {
-                    crate::ps::info::NtSetThreadExecutionState(parent_prev, &raw mut restored_prev)
+                    crate::po::NtSetThreadExecutionState(parent_prev, &raw mut restored_prev)
                 };
                 if st1 != STATUS_SUCCESS
                     || st2 != STATUS_SUCCESS
@@ -4235,7 +4234,7 @@ nk_harden_ss_end:
             let k_luid = crate::se::token::allocate_luid();
             let st_luid = as_user_mode(|| {
                 // SAFETY: mapped user slot.
-                unsafe { ps_info::NtAllocateLocallyUniqueId(luid_ptr) }
+                unsafe { crate::ex::misc::NtAllocateLocallyUniqueId(luid_ptr) }
             });
             // SAFETY: mapped user slot.
             let u_luid = unsafe { luid_ptr.read() };

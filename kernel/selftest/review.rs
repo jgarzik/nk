@@ -56,6 +56,7 @@ pub static GROUP: Group = Group {
         "ob.audit",
         "io.audit",
         "mm.audit",
+        "ps.audit",
     ],
     run,
     manual: false,
@@ -847,6 +848,7 @@ fn run(r: &mut Report, _: &BootInfo) {
     r.check("ob.audit", ob_audit);
     r.check("io.audit", io_audit);
     r.check("mm.audit", mm_audit);
+    r.check("ps.audit", ps_audit);
 }
 
 /// `RtlEnumerateGenericTableLikeADirectory` must invoke `MatchFunction`
@@ -3901,6 +3903,274 @@ fn mm_audit() -> Result<(), &'static str> {
         irp::IoFreeIrp(wait_irp);
     }
     fsrtl_res
+}
+
+/// Regression test for Commit 6 (`PS-1..2`, `SEC-10`, `SEC-11`, `ABI-2`).
+fn ps_audit() -> Result<(), &'static str> {
+    use crate::ke::thread;
+    use crate::ob::{handle, object};
+    use crate::ps::{cid, info, process};
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use nk_ntabi::io::{KERNEL_MODE, USER_MODE};
+    use nk_ntabi::status::*;
+
+    // 1. PS-1: `create_unstarted` must NOT publish into `PspCidTable` until `begin`,
+    //    and `discard` must reclaim cleanly without publishing.
+    fn noop(_arg: usize) {}
+    let unstarted = thread::create_unstarted(noop, 0, thread::NORMAL_PRIORITY, thread::ANYWHERE)
+        .map_err(|_| "create_unstarted failed in ps.audit")?;
+    // SAFETY: `unstarted` is a live unstarted thread we own a reference to.
+    let tid =
+        unsafe { thread::object_field::<[u64; 2]>(unstarted, nk_ntabi::thread::CID).read()[1] };
+    let mut looked_up: *mut c_void = core::ptr::null_mut();
+    // SAFETY: local output pointer.
+    let lookup_st = unsafe {
+        cid::PsLookupThreadByThreadId(
+            core::ptr::with_exposed_provenance_mut(tid as usize),
+            &raw mut looked_up,
+        )
+    };
+    // SAFETY: discard and drop creator's reference.
+    unsafe {
+        thread::discard(unstarted);
+        object::dereference(unstarted.cast());
+    }
+    if lookup_st == STATUS_SUCCESS {
+        if !looked_up.is_null() {
+            // SAFETY: balance unexpected lookup ref.
+            unsafe { object::dereference(looked_up.cast()) };
+        }
+        return Err("create_unstarted published CID before begin() (PS-1)");
+    }
+
+    // 2. PS-2: Process priority class round-trip & exit synchronization rundown.
+    // SAFETY: `process::system()` is the live System `EPROCESS`.
+    let test_proc = unsafe { process::create_minimal(b"psaudit", process::system(), false) }
+        .map_err(|_| "create_minimal failed in ps.audit")?;
+    // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
+    unsafe {
+        if process::PsGetProcessPriorityClass(test_proc.body().cast()) != 2 {
+            return Err("default PsGetProcessPriorityClass != 2 (PS-2)");
+        }
+        process::PsSetProcessPriorityClass(test_proc.body().cast(), 3);
+        if process::PsGetProcessPriorityClass(test_proc.body().cast()) != 3 {
+            return Err("PsSetProcessPriorityClass did not persist value (PS-2)");
+        }
+    }
+    // Acquire exit synchronization, spawn a thread to run `wait_exit_rundown`,
+    // confirm rundown blocks until we release, and verify post-rundown acquire fails.
+    static RUNDOWN_DONE: AtomicBool = AtomicBool::new(false);
+    RUNDOWN_DONE.store(false, Ordering::SeqCst);
+    fn rundown_waiter(proc_addr: usize) {
+        let p = core::ptr::with_exposed_provenance_mut::<u8>(proc_addr);
+        // SAFETY: `p` is pinned by an OB reference until `rundown_waiter` completes.
+        unsafe {
+            process::wait_exit_rundown(p);
+        }
+        RUNDOWN_DONE.store(true, Ordering::Release);
+    }
+    // SAFETY: `test_proc` is live.
+    if unsafe { process::PsAcquireProcessExitSynchronization(test_proc.body().cast()) }
+        != STATUS_SUCCESS
+    {
+        return Err("PsAcquireProcessExitSynchronization failed on live process (PS-2)");
+    }
+    let waiter = thread::create_referenced(
+        rundown_waiter,
+        test_proc.body().addr(),
+        thread::NORMAL_PRIORITY,
+        thread::ANYWHERE,
+    )
+    .map_err(|_| "create_referenced failed in ps.audit")?;
+    for _ in 0..8 {
+        thread::yield_now();
+    }
+    if RUNDOWN_DONE.load(Ordering::Acquire) {
+        // SAFETY: balance acquire and waiter ref before returning error.
+        unsafe {
+            process::PsReleaseProcessExitSynchronization(test_proc.body().cast());
+            object::dereference(waiter.cast());
+        }
+        return Err("wait_exit_rundown completed while exit sync was held (PS-2)");
+    }
+    // SAFETY: release our hold so `rundown_waiter` unblocks, then wait for `waiter`.
+    unsafe {
+        process::PsReleaseProcessExitSynchronization(test_proc.body().cast());
+        let _ = crate::ke::wait::KeWaitForSingleObject(
+            waiter.cast(),
+            0,
+            KERNEL_MODE,
+            0,
+            core::ptr::null(),
+        );
+        object::dereference(waiter.cast());
+    }
+    if !RUNDOWN_DONE.load(Ordering::Acquire) {
+        return Err("wait_exit_rundown did not finish after release (PS-2)");
+    }
+    // Subsequent acquire on a drained process must return STATUS_PROCESS_IS_TERMINATING.
+    // SAFETY: `test_proc` is still live via `ObRef`.
+    let late_st = unsafe { process::PsAcquireProcessExitSynchronization(test_proc.body().cast()) };
+    if late_st != STATUS_PROCESS_IS_TERMINATING {
+        if late_st == STATUS_SUCCESS {
+            // SAFETY: balance unexpected acquire.
+            unsafe { process::PsReleaseProcessExitSynchronization(test_proc.body().cast()) };
+        }
+        return Err("PsAcquireProcessExitSynchronization succeeded after rundown (PS-2)");
+    }
+
+    // 3. SEC-10: `NtManagePartition` & `NtPlugPlayControl` input validation.
+    // SAFETY: null pointers with 0 length.
+    let bad_part_cls = unsafe {
+        crate::mm::vm::NtManagePartition(
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            99,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if bad_part_cls != STATUS_INVALID_INFO_CLASS {
+        return Err("NtManagePartition accepted out-of-range class (SEC-10)");
+    }
+    // SAFETY: bogus handle value.
+    let bad_part_h = unsafe {
+        crate::mm::vm::NtManagePartition(
+            core::ptr::with_exposed_provenance_mut(0x7FFC),
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if bad_part_h != STATUS_INVALID_HANDLE {
+        return Err("NtManagePartition accepted invalid target handle (SEC-10)");
+    }
+    // SAFETY: null buffer with 0 length.
+    let bad_pnp = unsafe { crate::pnp::NtPlugPlayControl(0xFF, core::ptr::null_mut(), 0) };
+    if bad_pnp != STATUS_INVALID_PARAMETER {
+        return Err("NtPlugPlayControl accepted out-of-range class (SEC-10)");
+    }
+
+    // 4. SEC-10: `SystemBootGraphicsInformation` and `SystemConsoleInformation`
+    //    require privilege in `UserMode`.
+    let unpriv_raw = crate::se::token::create(nk_se::token::Token::anonymous())
+        .ok_or("failed to create anonymous token in ps.audit")?;
+    // SAFETY: `unpriv_raw` carries creator's reference.
+    let unpriv_tok = unsafe { object::ObRef::adopt(unpriv_raw) };
+    let cur_thread = thread::current();
+    let prev_mode = thread::set_previous_mode(USER_MODE);
+    let sec10_res: Result<(), &'static str> = (|| {
+        // SAFETY: `cur_thread` and `unpriv_tok` are live.
+        let imp_st = unsafe {
+            crate::se::impersonate::PsImpersonateClient(
+                cur_thread.cast(),
+                unpriv_tok.body().cast(),
+                0,
+                0,
+                2, /* SecurityImpersonation */
+            )
+        };
+        if imp_st != STATUS_SUCCESS {
+            return Err("PsImpersonateClient failed in ps.audit");
+        }
+        // SAFETY: testing UserMode privilege check (null/0 skips staging copy).
+        let st_bg = unsafe {
+            crate::ex::sysinfo::NtQuerySystemInformation(
+                nk_ntabi::sysinfo::SYSTEM_BOOT_GRAPHICS_INFORMATION_CLASS,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if st_bg != STATUS_PRIVILEGE_NOT_HELD {
+            return Err("SystemBootGraphicsInformation allowed unprivileged UserMode (SEC-10)");
+        }
+        // SAFETY: testing UserMode privilege check on class 132.
+        let st_con =
+            unsafe { crate::ex::sysinfo::NtSetSystemInformation(132, core::ptr::null_mut(), 0) };
+        if st_con != STATUS_PRIVILEGE_NOT_HELD {
+            return Err("SystemConsoleInformation allowed unprivileged UserMode (SEC-10)");
+        }
+        Ok(())
+    })();
+    thread::set_previous_mode(prev_mode);
+    crate::se::impersonate::PsRevertToSelf();
+    sec10_res?;
+
+    // 5. SEC-11: `ProcessTlsInformation` rejects foreign process and OOB `OP_REPLACE_INDEX`.
+    const PROCESS_TLS_INFORMATION_CLASS: u32 = 35;
+    let mut tls_hdr = [0u8; 16];
+    // operation = OP_REPLACE_INDEX (0), count = 0, index = 5000 (>= MAX_TLS_SLOTS = 4096).
+    tls_hdr[12..16].copy_from_slice(&5000u32.to_le_bytes());
+    // SAFETY: kernel-mode buffer on stack.
+    let st_oob_tls = unsafe {
+        info::NtSetInformationProcess(
+            usize::MAX as *mut c_void,
+            PROCESS_TLS_INFORMATION_CLASS,
+            tls_hdr.as_ptr().cast(),
+            tls_hdr.len() as u32,
+        )
+    };
+    if st_oob_tls != STATUS_INVALID_PARAMETER {
+        return Err("ProcessTlsInformation(OP_REPLACE_INDEX) accepted OOB index (SEC-11)");
+    }
+    // Open handle to `test_proc` (foreign process) and confirm `ProcessTlsInformation` rejects it.
+    // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
+    let other_h = unsafe {
+        handle::open_with(
+            test_proc.body(),
+            0x001F_FFFF,
+            nk_ob::handles::Attributes::default(),
+            true,
+        )
+    }
+    .map_err(|_| "open_with failed for test_proc in ps.audit")?;
+    tls_hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+    // SAFETY: kernel-mode buffer on stack.
+    let st_foreign_tls = unsafe {
+        info::NtSetInformationProcess(
+            other_h as *mut c_void,
+            PROCESS_TLS_INFORMATION_CLASS,
+            tls_hdr.as_ptr().cast(),
+            tls_hdr.len() as u32,
+        )
+    };
+    handle::close(other_h);
+    if st_foreign_tls != STATUS_ACCESS_DENIED {
+        return Err("ProcessTlsInformation allowed targeting a foreign process (SEC-11)");
+    }
+
+    // 6. ABI-2: `ThreadZeroTlsCell` validates slot bounds (< 1088) and succeeds on valid slot.
+    let bad_slot = 1088u32;
+    // SAFETY: kernel-mode stack variable.
+    let st_bad_slot = unsafe {
+        crate::ps::NtSetInformationThread(
+            (usize::MAX - 1) as *mut c_void,
+            10,
+            (&raw const bad_slot).cast(),
+            4,
+        )
+    };
+    if st_bad_slot != STATUS_INVALID_PARAMETER {
+        return Err("ThreadZeroTlsCell accepted slot >= 1088 (ABI-2)");
+    }
+    let ok_slot = 0u32;
+    // SAFETY: kernel-mode stack variable.
+    let st_ok_slot = unsafe {
+        crate::ps::NtSetInformationThread(
+            (usize::MAX - 1) as *mut c_void,
+            10,
+            (&raw const ok_slot).cast(),
+            4,
+        )
+    };
+    if st_ok_slot != STATUS_SUCCESS {
+        return Err("ThreadZeroTlsCell failed on valid slot 0 (ABI-2)");
+    }
+    let _ = (KERNEL_MODE, test_proc);
+    Ok(())
 }
 
 /// This file's test groups, in the order they run.

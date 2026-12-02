@@ -400,24 +400,59 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     let mode = capture::mode();
     let hmode = capture::handle_mode(mode);
 
-    // Capture optional object attributes for handle inheritance / kernel-handle bits.
-    let proc_oa_attrs = if process_object_attributes.is_null() {
-        0
+    // Capture optional object attributes for handle inheritance / kernel-handle bits
+    // and explicit process/thread security descriptors (`SEC-7`).
+    let (proc_oa_attrs, proc_sd_ptr) = if process_object_attributes.is_null() {
+        (0, core::ptr::null_mut())
     } else {
         // SAFETY: per the contract.
         match unsafe { capture::capture_object_attributes(process_object_attributes, mode) } {
-            Ok(Some(o)) => o.attributes,
-            Ok(None) => 0,
+            Ok(Some(o)) => (o.attributes, o.security_descriptor),
+            Ok(None) => (0, core::ptr::null_mut()),
             Err(st) => return st,
         }
     };
-    let thr_oa_attrs = if thread_object_attributes.is_null() {
-        0
+    let (thr_oa_attrs, thr_sd_ptr) = if thread_object_attributes.is_null() {
+        (0, core::ptr::null_mut())
     } else {
         // SAFETY: per the contract.
         match unsafe { capture::capture_object_attributes(thread_object_attributes, mode) } {
-            Ok(Some(o)) => o.attributes,
-            Ok(None) => 0,
+            Ok(Some(o)) => (o.attributes, o.security_descriptor),
+            Ok(None) => (0, core::ptr::null_mut()),
+            Err(st) => return st,
+        }
+    };
+    // Capture and validate any explicit process/thread SDs up front so invalid
+    // caller descriptors fail before creating process/thread objects (`SEC-7`).
+    let proc_assigned_sd = if proc_sd_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `proc_sd_ptr` satisfies `mode`.
+        match unsafe {
+            crate::se::assign_created_sd(
+                proc_sd_ptr,
+                false,
+                crate::ob::object::PROCESS_TYPE.generic_mapping(),
+                mode,
+            )
+        } {
+            Ok(sd) => sd,
+            Err(st) => return st,
+        }
+    };
+    let thr_assigned_sd = if thr_sd_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `thr_sd_ptr` satisfies `mode`.
+        match unsafe {
+            crate::se::assign_created_sd(
+                thr_sd_ptr,
+                false,
+                crate::ob::object::THREAD_TYPE.generic_mapping(),
+                mode,
+            )
+        } {
+            Ok(sd) => sd,
             Err(st) => return st,
         }
     };
@@ -707,19 +742,26 @@ pub unsafe extern "C" fn NtCreateUserProcess(
     // and inherit only the explicitly listed inheritable handles (plus the
     // caller's own `ConsoleHandle` when `parent == current`).
     let bulk_inherit = inherit_handles && !has_handle_list;
-    // SAFETY: `parent_ptr` is live.
+    // SAFETY: `parent_ptr` is live; enforce caller `mode` when opening the image (`SEC-7`).
     let (proc_ref, params_va) = match unsafe {
-        user::create_process_with_params(
+        user::create_process_with_params_as(
             &image_path,
             captured_params.as_ref(),
             parent_ptr,
             bulk_inherit,
             initial_session_id,
+            mode,
         )
     } {
         Ok(r) => r,
         Err(st) => return st,
     };
+    if let Some(sd) = proc_assigned_sd {
+        // SAFETY: `proc_ref` is a live `PROCESS_TYPE` object.
+        if !unsafe { crate::ob::security::set(proc_ref.body(), &sd) } {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
 
     let caller_suspended = (thread_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) != 0;
 
@@ -834,6 +876,12 @@ pub unsafe extern "C" fn NtCreateUserProcess(
                 true,
             )
         }?;
+        if let Some(sd) = thr_assigned_sd {
+            // SAFETY: `th_ref` is a live `THREAD_TYPE` object.
+            if !unsafe { crate::ob::security::set(th_ref.body(), &sd) } {
+                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            }
+        }
 
         // Read child PID, TID, and TEB VA for output attributes.
         // SAFETY: `proc_ref` and `th_ref` are live.

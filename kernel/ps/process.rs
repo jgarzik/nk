@@ -92,6 +92,13 @@ pub struct Process {
     /// kept in sync with `EPROCESS.Session` so `PsGetProcessSessionId{,Ex}` are
     /// wait-free, callable at any IRQL, and immune to `Session` reclamation races.
     session_id_plus_one: core::sync::atomic::AtomicU32,
+    /// Process exit rundown protection (`PsAcquireProcessExitSynchronization` /
+    /// `PsReleaseProcessExitSynchronization`), drained during `mark_process_terminated`
+    /// before closing handles or tearing down user mappings (`PS-2`).
+    exit_rundown: nk_ntabi::ex::EX_RUNDOWN_REF,
+    /// Process priority class (`PROCESS_PRIORITY_CLASS_*`; default `2` = Normal),
+    /// kept in sync with `UserProcessState.priority_class` (`PS-2`).
+    priority_class: core::sync::atomic::AtomicU8,
 }
 
 /// Monotonic generator for `Process::seq` (1 = System process).
@@ -227,6 +234,11 @@ pub fn init(time: u64, winpe: bool) -> Result<(), &'static str> {
         (&raw mut (*process.cast::<Process>()).user).write(None);
         (&raw mut (*process.cast::<Process>()).seq)
             .write(NEXT_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed));
+        crate::ex::rundown::ExInitializeRundownProtection(
+            &raw mut (*process.cast::<Process>()).exit_rundown,
+        );
+        (&raw mut (*process.cast::<Process>()).priority_class)
+            .write(core::sync::atomic::AtomicU8::new(2));
         // An `EX_FAST_REF`. Its count bits stay zero: NK hands out no
         // references in advance, every one is taken from the object.
         process.add(layout::TOKEN).cast::<*mut u8>().write(token);
@@ -386,6 +398,11 @@ pub unsafe fn create_minimal_unpublished(
             .write(dtb);
         (&raw mut (*process.cast::<Process>()).space).write(Some(space));
         (&raw mut (*process.cast::<Process>()).user).write(None);
+        crate::ex::rundown::ExInitializeRundownProtection(
+            &raw mut (*process.cast::<Process>()).exit_rundown,
+        );
+        (&raw mut (*process.cast::<Process>()).priority_class)
+            .write(core::sync::atomic::AtomicU8::new(2));
         process.add(layout::TOKEN).cast::<*mut u8>().write(token);
         process
             .add(layout::OBJECT_TABLE)
@@ -1422,7 +1439,7 @@ pub unsafe extern "C" fn PsGetProcessInheritedFromUniqueProcessId(
 }
 
 /// `PsAcquireProcessExitSynchronization`: acquire process rundown protection so
-/// `process` cannot complete exit teardown while held.
+/// `process` cannot complete exit teardown while held (`PS-2`).
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
@@ -1430,25 +1447,54 @@ pub unsafe extern "C" fn PsAcquireProcessExitSynchronization(process: *mut c_voi
     if process.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // SAFETY: per the contract.
-    if unsafe { is_terminating(process.cast()) } {
-        return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
-    }
-    // Pin an object reference until `PsReleaseProcessExitSynchronization`.
     // SAFETY: per the contract, `process` is a live `PROCESS_TYPE` body.
-    unsafe { crate::ob::object::reference(process.cast()) };
+    unsafe {
+        if is_terminating(process.cast()) {
+            return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
+        }
+        if crate::ex::rundown::ExAcquireRundownProtection(
+            &raw mut (*process.cast::<Process>()).exit_rundown,
+        ) == 0
+        {
+            return nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING;
+        }
+        // Pin an object reference until `PsReleaseProcessExitSynchronization`.
+        crate::ob::object::reference(process.cast());
+    }
     STATUS_SUCCESS
 }
 
 /// `PsReleaseProcessExitSynchronization`: release rundown protection acquired
-/// by [`PsAcquireProcessExitSynchronization`].
+/// by [`PsAcquireProcessExitSynchronization`] (`PS-2`).
 ///
 /// # Safety
 /// `process` matches a prior successful [`PsAcquireProcessExitSynchronization`].
 pub unsafe extern "C" fn PsReleaseProcessExitSynchronization(process: *mut c_void) {
     if !process.is_null() {
-        // SAFETY: balances `reference` taken in `PsAcquireProcessExitSynchronization`.
-        unsafe { crate::ob::object::dereference(process.cast()) };
+        // SAFETY: balances `ExAcquireRundownProtection` and `reference`.
+        unsafe {
+            crate::ex::rundown::ExReleaseRundownProtection(
+                &raw mut (*process.cast::<Process>()).exit_rundown,
+            );
+            crate::ob::object::dereference(process.cast());
+        }
+    }
+}
+
+/// Block new [`PsAcquireProcessExitSynchronization`] callers and wait for all
+/// active holders to release before tearing down `process`'s handles and
+/// user address space (`PS-2`).
+///
+/// # Safety
+/// `process` is a live `EPROCESS` undergoing exit teardown at `PASSIVE_LEVEL`.
+pub unsafe fn wait_exit_rundown(process: *mut u8) {
+    if !process.is_null() {
+        // SAFETY: per the contract.
+        unsafe {
+            crate::ex::rundown::ExWaitForRundownProtectionRelease(
+                &raw mut (*process.cast::<Process>()).exit_rundown,
+            );
+        }
     }
 }
 
@@ -1491,13 +1537,46 @@ pub extern "C" fn PsGetProcessDebugPort(_process: *mut c_void) -> *mut c_void {
     core::ptr::null_mut()
 }
 
-/// `PsGetProcessPriorityClass`: return process priority class (`2` = Normal).
-pub extern "C" fn PsGetProcessPriorityClass(_process: *mut c_void) -> u8 {
-    2
+/// `PsGetProcessPriorityClass`: return `process`'s stored priority class
+/// (`2` = Normal when null, `PS-2`).
+///
+/// # Safety
+/// `process` must be null or point to a live `EPROCESS`.
+pub unsafe extern "C" fn PsGetProcessPriorityClass(process: *mut c_void) -> u8 {
+    if process.is_null() {
+        return 2;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        (*process.cast::<Process>())
+            .priority_class
+            .load(Ordering::Acquire)
+    }
 }
 
-/// `PsSetProcessPriorityClass`: set process priority class (accepted no-op).
-pub extern "C" fn PsSetProcessPriorityClass(_process: *mut c_void, _priority_class: u8) {}
+/// `PsSetProcessPriorityClass`: store `priority_class` on `process` and mirror
+/// it into `UserProcessState.priority_class` (`PS-2`).
+///
+/// # Safety
+/// `process` must be null or point to a live `EPROCESS`.
+pub unsafe extern "C" fn PsSetProcessPriorityClass(process: *mut c_void, priority_class: u8) {
+    if process.is_null() {
+        return;
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        (*process.cast::<Process>())
+            .priority_class
+            .store(priority_class, Ordering::Release);
+        if let Some(st) = user_state(process.cast()) {
+            let _ = st
+                .priority_class
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                    Some((old & 0x00FF) | (u16::from(priority_class) << 8))
+                });
+        }
+    }
+}
 
 /// `PsSetProcessPriorityByClass`: apply priority class mode (accepted no-op).
 pub extern "C" fn PsSetProcessPriorityByClass(_process: *mut c_void, _mode: u32) {}
