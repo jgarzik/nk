@@ -377,8 +377,8 @@ pub unsafe extern "C" fn MmLoadSystemImage(
             }
             return STATUS_IMAGE_ALREADY_LOADED;
         }
-        let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast();
         if !section_object.is_null() {
+            let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast();
             // SAFETY: per the contract.
             unsafe { section_object.write_unaligned(boxed) };
         }
@@ -406,7 +406,6 @@ pub unsafe extern "C" fn MmLoadSystemImage(
         return STATUS_UNSUCCESSFUL;
     };
     let base = image.base as usize;
-    let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast();
     if !image_base_address.is_null() {
         // SAFETY: per the contract.
         unsafe {
@@ -414,6 +413,7 @@ pub unsafe extern "C" fn MmLoadSystemImage(
         }
     }
     if !section_object.is_null() {
+        let boxed = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(image)).cast();
         // SAFETY: per the contract.
         unsafe { section_object.write_unaligned(boxed) };
     }

@@ -335,7 +335,11 @@ pub(super) fn purge_backing_control_area(ca_ptr: *mut ControlArea) {
                 }
                 // SAFETY: valid subsection under `pfn::lock()`.
                 let ss = unsafe { &*ss_ptr };
+                // Pin `ss` across the `protos` scan so `page_left` cannot
+                // unlink or enqueue `ss` for reaping while we still iterate it.
+                ss.views.set(ss.views.get() + 1);
                 let ss_original = Proto::Subsection(ss_ptr.addr() as u64).encode();
+                let mut hit_batch_limit = false;
                 for proto in &ss.protos {
                     match Proto::decode(proto.load(Ordering::Relaxed)) {
                         Proto::Transition(frame) => {
@@ -360,7 +364,8 @@ pub(super) fn purge_backing_control_area(ca_ptr: *mut ControlArea) {
                             if nbatch == batch.len() {
                                 resume_ss = idx;
                                 finished = false;
-                                break 'outer;
+                                hit_batch_limit = true;
+                                break;
                             }
                             proto.store(ss_original, Ordering::Relaxed);
                             ss.swapped.set(ss.swapped.get().saturating_sub(1));
@@ -370,7 +375,11 @@ pub(super) fn purge_backing_control_area(ca_ptr: *mut ControlArea) {
                         _ => {}
                     }
                 }
+                ss.views.set(ss.views.get() - 1);
                 unused_subsection(&g, ss);
+                if hit_batch_limit {
+                    break 'outer;
+                }
             }
             if finished {
                 ca.section_refs.set(ca.section_refs.get().saturating_sub(1));
@@ -722,11 +731,11 @@ pub(super) fn adjust_image_view_counts(ica: *mut ImageControlArea, mapping: bool
 pub fn image_control_area(
     _: &Guard,
     sop: *mut SECTION_OBJECT_POINTERS,
-) -> Option<&'static ImageControlArea> {
+) -> Option<&ImageControlArea> {
     if sop.is_null() {
         return None;
     }
-    // SAFETY: guarded by `pfn::PFN`.
+    // SAFETY: guarded by `pfn::PFN` for lifetime `'g`.
     unsafe {
         (*sop)
             .ImageSectionObject
@@ -736,11 +745,14 @@ pub fn image_control_area(
 }
 
 /// Check if an `ImageControlArea` is idle (`section_refs == 0 && mapped_views == 0`)
-/// and schedule it for reaping.
-pub fn check_image(_: &Guard, ica: &ImageControlArea) {
+/// and schedule it for reaping. Returns `true` if `BEING_DELETED` is set.
+pub fn check_image(_: &Guard, ica: &ImageControlArea) -> bool {
     let idle = ica.section_refs.get() == 0 && ica.mapped_views.get() == 0;
-    if !idle || ica.flags.get() & flag::BEING_DELETED != 0 {
-        return;
+    if ica.flags.get() & flag::BEING_DELETED != 0 {
+        return true;
+    }
+    if !idle {
+        return false;
     }
     ica.flags.set(ica.flags.get() | flag::BEING_DELETED);
     let me = core::ptr::from_ref(ica).cast_mut();
@@ -751,6 +763,7 @@ pub fn check_image(_: &Guard, ica: &ImageControlArea) {
         }
     }
     push(&REAP_IMAGE_CONTROL_AREAS, me, |c| &c.next);
+    true
 }
 
 /// Current byte size of a live `Section` object.
@@ -820,11 +833,10 @@ pub fn disable_modified_write(sop: *mut SECTION_OBJECT_POINTERS) -> bool {
     true
 }
 
-/// The control area `sop` names, under the lock.
-pub fn control_area(_: &Guard, sop: *mut SECTION_OBJECT_POINTERS) -> Option<&'static ControlArea> {
+/// The control area `sop` names, tied to the PFN lock lifetime `'g`.
+pub fn control_area(_: &Guard, sop: *mut SECTION_OBJECT_POINTERS) -> Option<&ControlArea> {
     // SAFETY: the file system's block; the lock guards the pointer and
-    // keeps what it names alive while it is held. The 'static lifetime
-    // is the caller's to keep within the lock.
+    // keeps what it names alive while `'g` is held.
     unsafe { (*sop).DataSectionObject.cast::<ControlArea>().as_ref() }
 }
 
@@ -957,14 +969,18 @@ pub fn unused_subsection(g: &Guard, ss: &Subsection) {
 /// `MiCheckControlArea`: once no section, view, page or flush holds
 /// `ca`, the file's `DataSectionObject` is cleared and the control
 /// area goes on the list to free, which drops its reference to the
-/// file (and may so send the file system its close request).
-pub fn check(_: &Guard, ca: &ControlArea) {
+/// file (and may so send the file system its close request). Returns `true`
+/// if `BEING_DELETED` is set.
+pub fn check(_: &Guard, ca: &ControlArea) -> bool {
     let idle = ca.section_refs.get() == 0
         && ca.mapped_views.get() == 0
         && ca.pfn_refs.get() == 0
         && ca.flushes.get() == 0;
-    if !idle || ca.flags.get() & flag::BEING_DELETED != 0 {
-        return;
+    if ca.flags.get() & flag::BEING_DELETED != 0 {
+        return true;
+    }
+    if !idle {
+        return false;
     }
     ca.flags.set(ca.flags.get() | flag::BEING_DELETED);
     let me = core::ptr::from_ref(ca).cast_mut();
@@ -978,6 +994,7 @@ pub fn check(_: &Guard, ca: &ControlArea) {
         }
     }
     push(&REAP_CONTROL_AREAS, me, |c| &c.next);
+    true
 }
 
 static REAP_SUBSECTIONS: AtomicPtr<Subsection> = AtomicPtr::new(core::ptr::null_mut());
@@ -1001,15 +1018,32 @@ fn push<T>(list: &AtomicPtr<T>, item: *mut T, link: impl Fn(&T) -> &AtomicPtr<T>
 
 /// Free the subsections and control areas that became unused under the
 /// PFN lock. Called with no Mm lock held, at or below `DISPATCH_LEVEL`.
+///
+/// Detaches the reap lists under `pfn::lock()` so another CPU can never reap a
+/// `Subsection`, `ControlArea`, or `ImageControlArea` while a `pfn::lock()`
+/// critical section is still borrowing it, then frees everything outside the
+/// PFN lock.
 pub fn reap() {
-    let mut ss = REAP_SUBSECTIONS.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    if REAP_SUBSECTIONS.load(Ordering::Relaxed).is_null()
+        && REAP_CONTROL_AREAS.load(Ordering::Relaxed).is_null()
+        && REAP_IMAGE_CONTROL_AREAS.load(Ordering::Relaxed).is_null()
+    {
+        return;
+    }
+    let (mut ss, mut ca, mut ica) = {
+        let _g = pfn::lock();
+        (
+            REAP_SUBSECTIONS.swap(core::ptr::null_mut(), Ordering::AcqRel),
+            REAP_CONTROL_AREAS.swap(core::ptr::null_mut(), Ordering::AcqRel),
+            REAP_IMAGE_CONTROL_AREAS.swap(core::ptr::null_mut(), Ordering::AcqRel),
+        )
+    };
     while !ss.is_null() {
         // SAFETY: an unused subsection off every list but this one.
         let next = unsafe { (*ss).next.load(Ordering::Relaxed) };
         free(ss.cast());
         ss = next;
     }
-    let mut ca = REAP_CONTROL_AREAS.swap(core::ptr::null_mut(), Ordering::AcqRel);
     while !ca.is_null() {
         // SAFETY: a control area nothing names any more: every page and
         // view is gone, so every subsection was reaped above or earlier.
@@ -1027,7 +1061,6 @@ pub fn reap() {
             ca = next;
         }
     }
-    let mut ica = REAP_IMAGE_CONTROL_AREAS.swap(core::ptr::null_mut(), Ordering::AcqRel);
     while !ica.is_null() {
         // SAFETY: an idle image control area nothing names anymore.
         unsafe {

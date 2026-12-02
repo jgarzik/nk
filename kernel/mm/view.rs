@@ -159,7 +159,14 @@ impl PagefileBacking {
                     Action::Shared(pa) => return Ok(Some(pa)),
                     Action::Missing => return Ok(None),
                     Action::AllocZero => {
+                        let charge_on_commit = (self.alloc_attrs & SEC_RESERVE) != 0;
+                        if charge_on_commit && !super::try_charge_commit(1) {
+                            return Err(STATUS_COMMITMENT_LIMIT);
+                        }
                         let Some(pa) = alloc_frames(1) else {
+                            if charge_on_commit {
+                                super::uncharge_commit(1);
+                            }
                             return Err(STATUS_INSUFFICIENT_RESOURCES);
                         };
                         let frame = pa / PAGE_SIZE as u64;
@@ -186,7 +193,13 @@ impl PagefileBacking {
                             }
                         };
                         if won {
+                            if charge_on_commit {
+                                self.committed_charge.fetch_add(1, Ordering::AcqRel);
+                            }
                             return Ok(Some(pa));
+                        }
+                        if charge_on_commit {
+                            super::uncharge_commit(1);
                         }
                         free_frames(pa, 1);
                     }
@@ -1140,7 +1153,7 @@ unsafe fn create_file_section_from_object(
         if let Some((ica, backing)) = unsafe { section::reuse_image_section(file_obj) } {
             let size = backing.image_size;
             // SAFETY: `ica.section_refs` was incremented by `reuse_image_section`.
-            return unsafe {
+            let res = unsafe {
                 section::create_user_section(
                     size,
                     core::ptr::null_mut(),
@@ -1149,6 +1162,19 @@ unsafe fn create_file_section_from_object(
                     leaf_name,
                 )
             };
+            if res.is_err() {
+                {
+                    let g = pfn::lock();
+                    // SAFETY: `ica.section_refs` was incremented for us above.
+                    let ica_ref = unsafe { &*ica };
+                    ica_ref
+                        .section_refs
+                        .set(ica_ref.section_refs.get().saturating_sub(1));
+                    let _ = section::check_image(&g, ica_ref);
+                }
+                section::reap();
+            }
+            return res;
         }
         // SAFETY: per the contract; read only the PE headers via paging I/O and
         // back subsequent page faults directly from `file_obj`.
@@ -1184,7 +1210,7 @@ unsafe fn create_file_section_from_object(
         let (ica, backing) = attached?;
         let size = backing.image_size;
         // SAFETY: `ica.section_refs` was incremented by `attach_image_section`.
-        unsafe {
+        let res = unsafe {
             section::create_user_section(
                 size,
                 core::ptr::null_mut(),
@@ -1192,7 +1218,20 @@ unsafe fn create_file_section_from_object(
                 UserSection::Image(backing, no_exec),
                 leaf_name,
             )
+        };
+        if res.is_err() {
+            {
+                let g = pfn::lock();
+                // SAFETY: `ica.section_refs` was incremented for us above.
+                let ica_ref = unsafe { &*ica };
+                ica_ref
+                    .section_refs
+                    .set(ica_ref.section_refs.get().saturating_sub(1));
+                let _ = section::check_image(&g, ica_ref);
+            }
+            section::reap();
         }
+        res
     } else {
         if win32_to_mm(section_page_protection).is_none() {
             return Err(STATUS_INVALID_PAGE_PROTECTION);
@@ -1251,7 +1290,7 @@ unsafe fn create_file_section_from_object(
             alloc_attrs: allocation_attributes | SEC_FILE,
         };
         // SAFETY: `ca.section_refs` was incremented above for this object.
-        unsafe {
+        let res = unsafe {
             section::create_user_section(
                 eff_size.next_multiple_of(PAGE_SIZE as u64),
                 ca,
@@ -1259,7 +1298,20 @@ unsafe fn create_file_section_from_object(
                 UserSection::DataFile(backing),
                 leaf_name,
             )
+        };
+        if res.is_err() {
+            {
+                let g = pfn::lock();
+                // SAFETY: `ca.section_refs` was incremented for us above.
+                let ca_ref = unsafe { &*ca };
+                ca_ref
+                    .section_refs
+                    .set(ca_ref.section_refs.get().saturating_sub(1));
+                let _ = section::check(&g, ca_ref);
+            }
+            section::reap();
         }
+        res
     }
 }
 
@@ -1371,6 +1423,39 @@ pub unsafe fn map_view_in_space(
     max_va: u64,
 ) -> Result<(u64, u64, NTSTATUS), NTSTATUS> {
     // SAFETY: per the contract.
+    unsafe {
+        map_view_in_space_commit(
+            section_body,
+            space,
+            req_base,
+            section_offset,
+            req_view_size,
+            0,
+            alloc_type,
+            win32_protect,
+            max_va,
+        )
+    }
+}
+
+/// As [`map_view_in_space`], additionally pre-committing `commit_size` bytes
+/// from `section_offset` when mapping a `SEC_RESERVE` pagefile section.
+///
+/// # Safety
+/// `section_body` is a live `SECTION_TYPE` object.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn map_view_in_space_commit(
+    section_body: *mut u8,
+    space: &AddressSpace,
+    req_base: u64,
+    section_offset: u64,
+    req_view_size: u64,
+    commit_size: u64,
+    alloc_type: u32,
+    win32_protect: u32,
+    max_va: u64,
+) -> Result<(u64, u64, NTSTATUS), NTSTATUS> {
+    // SAFETY: per the contract.
     let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
         return Err(STATUS_INVALID_HANDLE);
     };
@@ -1432,6 +1517,17 @@ pub unsafe fn map_view_in_space(
             win32_protect & 0xFF,
             PAGE_READWRITE | PAGE_EXECUTE_READWRITE
         );
+
+    let is_reserve_pf =
+        matches!(user_sec, UserSection::Pagefile(pf) if (pf.alloc_attrs & SEC_RESERVE) != 0);
+    if is_reserve_pf && commit_size > 0 {
+        let to_commit = commit_size.min(view_size).div_ceil(PAGE_SIZE as u64);
+        let first_pg = section_offset / PAGE_SIZE as u64;
+        for i in 0..to_commit {
+            // SAFETY: `section_body` is a live `SECTION_TYPE` object.
+            unsafe { section_commit_page(section_body, first_pg + i)? };
+        }
+    }
 
     let mut inner = space.lock();
     if inner.is_closing() {
@@ -1542,6 +1638,9 @@ pub unsafe fn map_view_in_space(
     // Untouched (`0`) leaf PTEs inside a mapped VAD lazily behave as
     // `UserSwPte::Prototype { proto_va: 0, mm_prot: 0 }`, avoiding eager
     // page-table allocation across large mapped views (`M-01`).
+    // `SEC_RESERVE` pagefile sections default to uncommitted (`default_committed: false`);
+    // pages must be explicitly committed via `MEM_COMMIT`, `CommitSize`, or
+    // `MmCommitSessionMappedView` (paying global commit charge) before faulting in.
     let vad = Vad {
         start: base,
         end,
@@ -1556,9 +1655,13 @@ pub unsafe fn map_view_in_space(
             is_image,
             share_write,
         },
-        committed_pages: view_size / PAGE_SIZE as u64,
+        committed_pages: if is_reserve_pf {
+            commit_size.min(view_size).div_ceil(PAGE_SIZE as u64)
+        } else {
+            view_size / PAGE_SIZE as u64
+        },
         write_watch: false,
-        default_committed: true,
+        default_committed: !is_reserve_pf,
     };
     if inner.vads.insert(vad).is_err() {
         drop(inner);
@@ -2091,9 +2194,10 @@ pub fn fault_mapped_page(
                 return UserFault::AccessViolation;
             }
             let idx = file_off / PAGE_SIZE as u64;
-            let shared_pa = match pf.share_page(idx, true) {
+            let initial_commit = (pf.alloc_attrs & SEC_RESERVE) == 0;
+            let shared_pa = match pf.share_page(idx, initial_commit) {
                 Ok(Some(pa)) => pa,
-                Ok(None) => return UserFault::InPageError(STATUS_INSUFFICIENT_RESOURCES),
+                Ok(None) => return UserFault::AccessViolation,
                 Err(st) => return UserFault::InPageError(st),
             };
             let (install_pa, eff_prot, used_shared) =
@@ -2839,7 +2943,7 @@ pub unsafe extern "C" fn NtMapViewOfSection(
     process_handle: *mut c_void,
     base_address: *mut *mut c_void,
     zero_bits: usize,
-    _commit_size: usize,
+    commit_size: usize,
     section_offset: *mut i64,
     view_size: *mut usize,
     inherit_disposition: u32,
@@ -2903,12 +3007,13 @@ pub unsafe extern "C" fn NtMapViewOfSection(
 
     // SAFETY: `sec_ob` keeps the section alive.
     let (out_base, out_size, status) = match unsafe {
-        map_view_in_space(
+        map_view_in_space_commit(
             sec_ob.body(),
             space,
             req_base,
             req_offset,
             req_view_size,
+            commit_size as u64,
             allocation_type,
             win32_protect,
             max_va,
@@ -2926,44 +3031,28 @@ pub unsafe extern "C" fn NtMapViewOfSection(
             mode,
         )
     } {
+        let _ = unmap_view_in_space(space, out_base);
         return st;
     }
     // SAFETY: as above.
     if let Err(st) = unsafe { capture::write(view_size, out_size as usize, mode) } {
+        let _ = unmap_view_in_space(space, out_base);
         return st;
     }
     if !section_offset.is_null() {
         let aligned_off = req_offset & !(ALLOC_GRANULARITY - 1);
         // SAFETY: as above; write back the 64 KiB-aligned offset mapped.
-        let _ = unsafe { capture::write(section_offset, aligned_off as i64, mode) };
+        if let Err(st) = unsafe { capture::write(section_offset, aligned_off as i64, mode) } {
+            let _ = unmap_view_in_space(space, out_base);
+            return st;
+        }
     }
     status
 }
 
-/// [`NtUnmapViewOfSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunmapviewofsection).
-pub extern "C" fn NtUnmapViewOfSection(
-    process_handle: *mut c_void,
-    base_address: *mut c_void,
-) -> NTSTATUS {
-    NtUnmapViewOfSectionEx(process_handle, base_address, 0)
-}
-
-/// [`NtUnmapViewOfSectionEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunmapviewofsection).
-pub extern "C" fn NtUnmapViewOfSectionEx(
-    process_handle: *mut c_void,
-    base_address: *mut c_void,
-    _flags: u32,
-) -> NTSTATUS {
-    let mode = capture::mode();
-    let va = (base_address.addr() as u64) & !PAGE_MASK;
-    let target = match resolve_target_process(process_handle, PROCESS_VM_OPERATION, mode) {
-        Ok(t) => t,
-        Err(st) => return st,
-    };
-    let space = match target.space() {
-        Ok(s) => s,
-        Err(st) => return st,
-    };
+/// Unmap the mapped view containing `base_va` from `space`.
+pub fn unmap_view_in_space(space: &AddressSpace, base_va: u64) -> NTSTATUS {
+    let va = base_va & !PAGE_MASK;
     let vad = {
         let mut inner = space.lock();
         if inner.torn_down {
@@ -2990,6 +3079,32 @@ pub extern "C" fn NtUnmapViewOfSectionEx(
     };
     unmap_vad_finish(vad);
     STATUS_SUCCESS
+}
+
+/// [`NtUnmapViewOfSection`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunmapviewofsection).
+pub extern "C" fn NtUnmapViewOfSection(
+    process_handle: *mut c_void,
+    base_address: *mut c_void,
+) -> NTSTATUS {
+    NtUnmapViewOfSectionEx(process_handle, base_address, 0)
+}
+
+/// [`NtUnmapViewOfSectionEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-zwunmapviewofsection).
+pub extern "C" fn NtUnmapViewOfSectionEx(
+    process_handle: *mut c_void,
+    base_address: *mut c_void,
+    _flags: u32,
+) -> NTSTATUS {
+    let mode = capture::mode();
+    let target = match resolve_target_process(process_handle, PROCESS_VM_OPERATION, mode) {
+        Ok(t) => t,
+        Err(st) => return st,
+    };
+    let space = match target.space() {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    unmap_view_in_space(space, base_address.addr() as u64)
 }
 
 /// [`NtAreMappedFilesTheSame`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):
@@ -3405,6 +3520,39 @@ pub(super) unsafe fn section_info(section_body: *const u8) -> Option<(u64, bool)
         UserSection::Image(im, _) => Some((im.image_size, true)),
         UserSection::PhysicalMemory => Some((0x0000_FFFF_FFFF_F000, true)),
     }
+}
+
+/// True if 4 KiB page `page_index` of `section_body` is committed (always true
+/// for non-`SEC_RESERVE` sections; checks the prototype PTE for `SEC_RESERVE`
+/// pagefile sections).
+///
+/// # Safety
+/// `section_body` must point to a live `SECTION_TYPE` object body.
+pub(super) unsafe fn section_is_page_committed(section_body: *const u8, page_index: u64) -> bool {
+    // SAFETY: per the contract.
+    let Some(user_sec) = (unsafe { section::user_section(section_body) }) else {
+        return false;
+    };
+    let UserSection::Pagefile(pf) = user_sec else {
+        return true;
+    };
+    if (pf.alloc_attrs & SEC_RESERVE) == 0 {
+        return true;
+    }
+    if page_index.saturating_mul(PAGE_SIZE as u64) >= pf.max_size.load(Ordering::Acquire) {
+        return false;
+    }
+    let ss_idx = (page_index / SUBSECTION_PAGES as u64) as usize;
+    let pg_idx = (page_index % SUBSECTION_PAGES as u64) as usize;
+    let g = pfn::lock();
+    // SAFETY: `pf.ca` is live while `section_body` is alive.
+    let ss_ptr = unsafe { (*pf.ca).subsection(&g, ss_idx) };
+    if ss_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: valid under `pfn::lock()`.
+    let raw = unsafe { (*ss_ptr).protos[pg_idx].load(Ordering::Relaxed) };
+    !matches!(Proto::decode(raw), Proto::Subsection(_) | Proto::Zero)
 }
 
 /// Ensure page `page_index` of a `SEC_RESERVE` pagefile section is backed by

@@ -104,6 +104,11 @@ pub fn reserved_pages(va: u64, tag: u32) -> Option<usize> {
         .map(|&(_, pages, _)| pages)
 }
 
+/// True if `va` is the base of a range reserved via [`alloc_reserved`].
+pub fn is_reserved(va: u64) -> bool {
+    RESERVED.lock().iter().any(|&(start, _, _)| start == va)
+}
+
 /// Release a range reserved by [`alloc_reserved`], unmapping any remaining pages.
 ///
 /// # Safety

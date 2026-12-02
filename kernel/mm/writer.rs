@@ -5,7 +5,7 @@
 
 use super::PAGE_SIZE;
 use super::pfn;
-use super::section::{self, ControlArea, Subsection};
+use super::section;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -121,13 +121,7 @@ enum ClusterOutcome {
 /// Attempt to gather and write one contiguous cluster of up to `WRITE_CLUSTER`
 /// modified pages starting from the oldest frame on `Location::Modified`.
 fn write_one_cluster(mdl: *mut MDL) -> ClusterOutcome {
-    let gathered: Option<(
-        *mut ControlArea,
-        *mut Subsection,
-        usize,
-        [u64; WRITE_CLUSTER],
-        usize,
-    )> = {
+    let gathered = {
         let mut g = pfn::lock();
         let max_scan = pfn::frames(&mut g).db.count(Location::Modified);
         if max_scan == 0 {
@@ -186,28 +180,20 @@ fn write_one_cluster(mdl: *mut MDL) -> ClusterOutcome {
                 continue;
             }
             IN_FLIGHT_CLUSTERS.fetch_add(1, Ordering::AcqRel);
-            chosen = Some((ca_ptr, ss_ptr, first_idx, frames, nframes));
+            let file = ca.file;
+            let offset = (ss.first_page + first_idx as u64) * PAGE_SIZE as u64;
+            let no_write = ca.no_write();
+            chosen = Some((ca_ptr, ss_ptr, file, offset, no_write, frames, nframes));
             break;
         }
         chosen
     };
 
-    let Some((ca_ptr, ss_ptr, start, frames_buf, nframes)) = gathered else {
+    let Some((ca_ptr, ss_ptr, file, offset, no_write, frames_buf, nframes)) = gathered else {
         section::reap();
         return ClusterOutcome::Empty;
     };
     let frames = &frames_buf[..nframes];
-
-    // SAFETY: `ca_ptr` and `ss_ptr` are pinned by `flushes` and `views`.
-    let (file, offset, no_write) = unsafe {
-        let ca = &*ca_ptr;
-        let ss = &*ss_ptr;
-        (
-            ca.file,
-            (ss.first_page + start as u64) * PAGE_SIZE as u64,
-            ca.no_write(),
-        )
-    };
 
     let end_offset = (offset + (frames.len() * PAGE_SIZE) as u64) as i64;
     let write_status = match crate::fsrtl::acquire::acquire_for_mod_write(file, end_offset) {

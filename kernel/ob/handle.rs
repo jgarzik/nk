@@ -57,28 +57,36 @@ unsafe impl Send for Entry {}
 // SAFETY: as above.
 unsafe impl Sync for Entry {}
 
+struct TableInner {
+    handles: Handles<Entry>,
+    closed: bool,
+}
+
 /// One process's handle table (`EPROCESS.ObjectTable`), guarded by a passive
 /// push lock.
-pub struct HandleTable(PushLock<Handles<Entry>>);
+pub struct HandleTable(PushLock<TableInner>);
 
 impl HandleTable {
     /// An empty handle table.
     pub const fn new() -> Self {
         Self(PushLock::ranked(
             crate::ex::pushlock::PassiveRank::HandleTable,
-            Handles::new(),
+            TableInner {
+                handles: Handles::new(),
+                closed: false,
+            },
         ))
     }
 
     /// Number of open handles in this table.
     pub fn count(&self) -> usize {
-        self.0.read().count()
+        self.0.read().handles.count()
     }
 
     /// Pool bytes occupied by the table's slot array.
     #[cfg(feature = "selftest")]
     pub fn storage(&self) -> usize {
-        self.0.read().storage()
+        self.0.read().handles.storage()
     }
 }
 
@@ -117,7 +125,11 @@ pub unsafe fn destroy_table(process: *mut u8, table: *mut HandleTable) {
     }
     // SAFETY: per the contract; exclusive ownership at process teardown.
     let entries = unsafe {
-        let entries = (*table).0.lock().drain_all();
+        let entries = {
+            let mut inner = (*table).0.lock();
+            inner.closed = true;
+            inner.handles.drain_all()
+        };
         core::ptr::drop_in_place(table);
         let _ = pool::free(table.cast());
         entries
@@ -148,7 +160,11 @@ pub unsafe fn close_all_handles(process: *mut u8) {
     let Some(table) = (unsafe { process_table(process) }) else {
         return;
     };
-    let entries = table.0.lock().drain_all();
+    let entries = {
+        let mut inner = table.0.lock();
+        inner.closed = true;
+        inner.handles.drain_all()
+    };
     for Entry(body) in entries {
         // SAFETY: each entry held a reference and a handle count.
         unsafe {
@@ -185,7 +201,7 @@ pub unsafe fn inherit_handles(parent: *mut u8, child: *mut u8) -> Result<(), NTS
     let mut inherited = alloc::vec::Vec::new();
     {
         let src_guard = src.0.read();
-        for (index, h) in src_guard.iter() {
+        for (index, h) in src_guard.handles.iter() {
             if h.attributes.inherit {
                 let target = h.object.0;
                 // SAFETY: `src` holds a reference while locked.
@@ -238,7 +254,7 @@ pub unsafe fn duplicate_into_child_same_slot(
     }
     let found = {
         let src_guard = src.0.read();
-        src_guard.get(index).and_then(|h| {
+        src_guard.handles.get(index).and_then(|h| {
             if require_inherit && !h.attributes.inherit {
                 return None;
             }
@@ -250,7 +266,7 @@ pub unsafe fn duplicate_into_child_same_slot(
     let Some((held, granted, attrs)) = found else {
         return Ok(());
     };
-    if dst.0.read().get(index).is_some() {
+    if dst.0.read().handles.get(index).is_some() {
         return Ok(());
     }
     let target = held.body();
@@ -445,6 +461,9 @@ pub unsafe fn open_in_reason(
         // SAFETY: per the contract.
         unsafe { process_table(process) }.ok_or(STATUS_INVALID_HANDLE)?
     };
+    if handle_table.0.read().closed {
+        return Err(STATUS_PROCESS_IS_TERMINATING);
+    }
     let mut open_called = false;
     if let Some(open_proc) = ty.open_procedure() {
         let mode = if kernel {
@@ -476,7 +495,17 @@ pub unsafe fn open_in_reason(
     }
     let index = {
         let mut table = handle_table.0.lock();
-        match table.insert(Entry(body), granted, attributes) {
+        if table.closed {
+            drop(table);
+            if open_called && let Some(close_proc) = ty.close_procedure() {
+                // SAFETY: `body` is referenced by the caller.
+                let hc = unsafe { object::handle_count(body).load(Ordering::Acquire) } as usize;
+                // SAFETY: per `OB_CLOSE_METHOD` contract; undo the open above.
+                unsafe { close_proc(owner.cast(), body.cast(), 0, hc.saturating_add(1)) };
+            }
+            return Err(STATUS_PROCESS_IS_TERMINATING);
+        }
+        match table.handles.insert(Entry(body), granted, attributes) {
             Ok(idx) => {
                 // SAFETY: per the contract. The handle gets its reference and its
                 // place in the object's handle count before the table's lock is
@@ -525,6 +554,9 @@ unsafe fn open_in_at(
     // SAFETY: per the contract.
     let ty = unsafe { object::type_of(body) };
     let mut granted = ty.resolve_access(access);
+    if handle_table.0.read().closed {
+        return Err(STATUS_PROCESS_IS_TERMINATING);
+    }
     let mut open_called = false;
     if let Some(open_proc) = ty.open_procedure() {
         // SAFETY: per the contract; post-increment handle count per Windows.
@@ -547,7 +579,20 @@ unsafe fn open_in_at(
         open_called = true;
     }
     let mut table = handle_table.0.lock();
-    if let Err(err) = table.insert_at(index, Entry(body), granted, attributes) {
+    if table.closed {
+        drop(table);
+        if open_called && let Some(close_proc) = ty.close_procedure() {
+            // SAFETY: `body` is referenced by the caller.
+            let hc = unsafe { object::handle_count(body).load(Ordering::Acquire) } as usize;
+            // SAFETY: undo `OpenProcedure` on closed table.
+            unsafe { close_proc(process.cast(), body.cast(), 0, hc.saturating_add(1)) };
+        }
+        return Err(STATUS_PROCESS_IS_TERMINATING);
+    }
+    if let Err(err) = table
+        .handles
+        .insert_at(index, Entry(body), granted, attributes)
+    {
         drop(table);
         if open_called && let Some(close_proc) = ty.close_procedure() {
             // SAFETY: `body` is referenced by the caller.
@@ -639,7 +684,8 @@ pub unsafe fn reference_in(
     let Some(handle_table) = (unsafe { table_for(process, handle) }) else {
         return Err(STATUS_INVALID_HANDLE);
     };
-    let table = handle_table.0.read();
+    let guard = handle_table.0.read();
+    let table = &guard.handles;
     let Entry(body) = table.reference(index, desired, mode).map_err(status)?;
     // SAFETY: the table holds a reference, and its lock is held, so the
     // object cannot go away before the new reference is taken.
@@ -673,7 +719,7 @@ pub fn set_attributes(handle: u64, attrs: Attributes, mode: Mode) -> NTSTATUS {
     let Some(handle_table) = (unsafe { table_for(process, handle) }) else {
         return STATUS_INVALID_HANDLE;
     };
-    let res = handle_table.0.lock().set_attributes(index, attrs);
+    let res = handle_table.0.lock().handles.set_attributes(index, attrs);
     match res {
         Ok(()) => STATUS_SUCCESS,
         Err(_) => STATUS_INVALID_HANDLE,
@@ -735,7 +781,7 @@ pub unsafe fn close_in(process: *mut u8, handle: u64, mode: Mode) -> NTSTATUS {
     };
     let veto_check = {
         let table = handle_table.0.read();
-        if let Some(open) = table.get(index) {
+        if let Some(open) = table.handles.get(index) {
             let body = open.object.0;
             // SAFETY: the table holds a reference while locked.
             unsafe {
@@ -773,11 +819,11 @@ pub unsafe fn close_in(process: *mut u8, handle: u64, mode: Mode) -> NTSTATUS {
         // Re-verify the slot still refers to the same object we checked in
         // `OkayToCloseProcedure` (OB-7: closes the race with concurrent reuse).
         if let Some(want) = expected_body
-            && table.get(index).is_none_or(|h| h.object.0 != want)
+            && table.handles.get(index).is_none_or(|h| h.object.0 != want)
         {
             return STATUS_INVALID_HANDLE;
         }
-        table.close(index)
+        table.handles.close(index)
     };
     let body = match closed {
         Ok(Entry(body)) => body,
@@ -798,6 +844,51 @@ pub unsafe fn close_in(process: *mut u8, handle: u64, mode: Mode) -> NTSTATUS {
         object::dereference(body);
     }
     STATUS_SUCCESS
+}
+
+/// Unconditionally roll back a handle just created in `process` (bypassing
+/// `OBJ_PROTECT_CLOSE` and `OkayToCloseProcedure`) when the syscall fails
+/// before returning the handle value to the caller.
+///
+/// # Safety
+/// `process` is null or a live `EPROCESS`; `handle` was just created in
+/// `process` (or the kernel table) and not yet published to the caller.
+pub unsafe fn force_close_in(process: *mut u8, handle: u64) {
+    let Some(index) = handle_index(handle, true) else {
+        return;
+    };
+    // SAFETY: per the contract.
+    let Some(handle_table) = (unsafe { table_for(process, handle) }) else {
+        return;
+    };
+    let owner = if handle & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE
+        || process.is_null()
+    {
+        crate::ps::process::system()
+    } else {
+        process
+    };
+    let closed = {
+        let mut table = handle_table.0.lock();
+        if let Some(open) = table.handles.get(index)
+            && open.attributes.protect_from_close
+        {
+            let mut attrs = open.attributes;
+            attrs.protect_from_close = false;
+            let _ = table.handles.set_attributes(index, attrs);
+        }
+        table.handles.close(index)
+    };
+    if let Ok(Entry(body)) = closed {
+        // SAFETY: the entry held a reference, which this gives up outside lock.
+        unsafe {
+            let handles = object::handle_count(body).fetch_sub(1, Ordering::AcqRel) as usize;
+            if let Some(closed) = object::type_of(body).close_procedure() {
+                closed(owner.cast(), body.cast(), handles, handles);
+            }
+            object::dereference(body);
+        }
+    }
 }
 
 /// [`ObIsKernelHandle`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obiskernelhandle):
@@ -1003,7 +1094,7 @@ pub unsafe extern "C" fn ObFindHandleForObject(
         }
     };
     let guard = table.0.read();
-    for (idx, h) in guard.iter() {
+    for (idx, h) in guard.handles.iter() {
         if h.object.0 == body {
             if !handle_out.is_null() {
                 let val = if is_system {

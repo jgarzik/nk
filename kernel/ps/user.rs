@@ -35,6 +35,20 @@ const MIN_STACK_COMMIT: u64 = 16 * 1024;
 /// Maximum `PROCESS_MITIGATION_POLICY` enum index persisted per process.
 pub const MAX_MITIGATION_POLICIES: usize = 24;
 
+/// Bit 31 of [`UserProcessState::thread_gate`]: set when `mark_process_terminated`
+/// starts tearing down the process so no new `create_thread` can begin.
+const THREAD_GATE_TERMINATED: u32 = 1 << 31;
+
+/// RAII guard decrementing [`UserProcessState::thread_gate`]'s in-flight
+/// `create_thread` counter on drop.
+struct ThreadCreateGate<'a>(&'a AtomicU32);
+
+impl Drop for ThreadCreateGate<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// NK's per-process user-mode state stored inside [`super::process::Process`].
 pub struct UserProcessState {
     pub sysdll: MappedSysDll,
@@ -46,6 +60,11 @@ pub struct UserProcessState {
     pub cmd_line: Vec<u16>,
     pub active_threads: AtomicU32,
     pub terminated: AtomicBool,
+    /// Synchronizes `create_thread` against `mark_process_terminated`: bit 31
+    /// is [`THREAD_GATE_TERMINATED`], bits 0..31 count in-flight `create_thread`
+    /// calls so teardown waits until every in-flight thread creation has either
+    /// rolled back or published into `PspCidTable`.
+    pub thread_gate: AtomicU32,
     pub cookie: u32,
     /// `ProcessDefaultHardErrorMode` (class 12).
     pub default_hard_error_mode: AtomicU32,
@@ -91,6 +110,7 @@ impl UserProcessState {
             cmd_line: Vec::new(),
             active_threads: AtomicU32::new(0),
             terminated: AtomicBool::new(false),
+            thread_gate: AtomicU32::new(0),
             cookie: crate::ex::entropy::random_u32() | 1,
             default_hard_error_mode: AtomicU32::new(0),
             priority_class: AtomicU16::new(2u16 << 8),
@@ -523,6 +543,7 @@ pub unsafe fn create_process_with_params(
         cmd_line: cmd_w,
         active_threads: AtomicU32::new(0),
         terminated: AtomicBool::new(false),
+        thread_gate: AtomicU32::new(0),
         cookie,
         default_hard_error_mode: AtomicU32::new(0),
         priority_class: AtomicU16::new(2u16 << 8), // Foreground=0, PriorityClass=NORMAL(2)
@@ -657,9 +678,18 @@ pub unsafe fn create_thread(
 ) -> Result<ObRef, NTSTATUS> {
     // SAFETY: per the contract.
     let state = unsafe { super::process::user_state(process) }.ok_or(STATUS_INVALID_PARAMETER)?;
-    if state.terminated.load(Ordering::Acquire) {
+    if state
+        .thread_gate
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            ((v & THREAD_GATE_TERMINATED) == 0 && (v & !THREAD_GATE_TERMINATED) < u32::MAX / 2)
+                .then_some(v + 1)
+        })
+        .is_err()
+        || state.terminated.load(Ordering::Acquire)
+    {
         return Err(STATUS_PROCESS_IS_TERMINATING);
     }
+    let _create_gate = ThreadCreateGate(&state.thread_gate);
     let sysdll = state.sysdll;
     let peb_va = state.peb_va;
     const MAX_STACK_RESERVE: u64 = 1024 * 1024 * 1024; // 1 GiB
@@ -704,6 +734,8 @@ pub unsafe fn create_thread(
     // SAFETY: `process` is live.
     let setup: Result<(u64, u64, u64), NTSTATUS> = unsafe {
         super::process::KeStackAttachProcess(process.cast(), apc_state.as_mut_ptr());
+        let mut stack_alloc_va: Option<u64> = None;
+        let mut teb_alloc_va: Option<u64> = None;
         let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
             // 1. Reserve full stack region.
             let mut stack_base_ptr: *mut c_void = core::ptr::null_mut();
@@ -720,6 +752,7 @@ pub unsafe fn create_thread(
                 return Err(st);
             }
             let stack_reserve_lo = stack_base_ptr.addr() as u64;
+            stack_alloc_va = Some(stack_reserve_lo);
             let stack_top = stack_reserve_lo + res_sz as u64;
             let commit_lo = stack_top - commit;
             let guard_va = commit_lo - PAGE_SIZE as u64;
@@ -757,6 +790,7 @@ pub unsafe fn create_thread(
 
             // 4. Allocate 2-page TEB (6200 bytes -> 8 KiB).
             let teb_va = alloc_in_attached(2 * PAGE_SIZE, PAGE_READWRITE)?;
+            teb_alloc_va = Some(teb_va);
             let mut teb: TEB = core::mem::zeroed();
             teb.NtTib.ExceptionList = core::ptr::null_mut();
             teb.NtTib.StackBase = core::ptr::with_exposed_provenance_mut(stack_top as usize);
@@ -835,6 +869,28 @@ pub unsafe fn create_thread(
             let init_rsp = ((ctx_va - 0x30) & !0xFu64) + 8;
             Ok((teb_va, ctx_va, init_rsp))
         })();
+        if r.is_err() {
+            if let Some(va) = teb_alloc_va {
+                let mut base = core::ptr::with_exposed_provenance_mut::<c_void>(va as usize);
+                let mut sz = 0usize;
+                let _ = crate::svc::zw::ZwFreeVirtualMemory(
+                    (-1isize) as *mut c_void,
+                    &raw mut base,
+                    &raw mut sz,
+                    nk_mm::protect::MEM_RELEASE,
+                );
+            }
+            if let Some(va) = stack_alloc_va {
+                let mut base = core::ptr::with_exposed_provenance_mut::<c_void>(va as usize);
+                let mut sz = 0usize;
+                let _ = crate::svc::zw::ZwFreeVirtualMemory(
+                    (-1isize) as *mut c_void,
+                    &raw mut base,
+                    &raw mut sz,
+                    nk_mm::protect::MEM_RELEASE,
+                );
+            }
+        }
         super::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
         r
     };
@@ -953,6 +1009,9 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
             )
             .is_ok();
         if let Some(state) = super::process::user_state(proc_ptr) {
+            state
+                .thread_gate
+                .fetch_or(THREAD_GATE_TERMINATED, Ordering::AcqRel);
             !state.terminated.swap(true, Ordering::AcqRel)
         } else {
             was_pending
@@ -960,6 +1019,16 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
     };
     if !first_to_terminate {
         return;
+    }
+    // Wait for any in-flight `create_thread` calls that entered before
+    // `THREAD_GATE_TERMINATED` was set so every thread belonging to `proc_ptr`
+    // is either rolled back or published in `PspCidTable` before we enumerate
+    // and terminate siblings.
+    // SAFETY: `proc_ptr` is live.
+    if let Some(state) = unsafe { super::process::user_state(proc_ptr) } {
+        while (state.thread_gate.load(Ordering::Acquire) & !THREAD_GATE_TERMINATED) != 0 {
+            thread::yield_now();
+        }
     }
     // Terminate sibling threads before closing handles and tearing down user
     // virtual mappings (`MmCleanProcessAddressSpace`, `M-04`). If any sibling

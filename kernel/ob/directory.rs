@@ -957,8 +957,9 @@ pub(super) unsafe fn duplicate_object_in(
         // SAFETY: per the contract.
         let wr = unsafe { crate::svc::capture::write(target_handle, new_h as *mut c_void, mode) };
         if let Err(st) = wr {
-            // SAFETY: roll back the newly created handle on copy-out fault.
-            let _ = unsafe { handle::close_in(dst_proc, new_h, hmode) };
+            // SAFETY: roll back the newly created handle (even if
+            // `DUPLICATE_SAME_ATTRIBUTES` copied `OBJ_PROTECT_CLOSE`).
+            unsafe { handle::force_close_in(dst_proc, new_h) };
             return st;
         }
     }

@@ -203,6 +203,11 @@ unsafe fn unmap(mdl: *mut MDL) {
     // SAFETY: per the contract.
     unsafe {
         let va = (*mdl).MappedSystemVa as u64 & !(PAGE_SIZE as u64 - 1);
+        if map::is_reserved(va) {
+            map::unmap(va, pages(mdl));
+            (*mdl).MappedSystemVa = core::ptr::null_mut();
+            return;
+        }
         // Checked before anything is unmapped: an MDL whose length has
         // changed must not take down a neighbour's pages.
         map::check_held(va, pages(mdl));
@@ -270,7 +275,10 @@ pub unsafe fn probe_and_lock(
             (*mdl).Process = crate::ps::process::PsGetCurrentProcess();
         }
         for i in 0..page_count {
-            let va = start + (i * PAGE_SIZE) as u64;
+            let Some(va) = start.checked_add((i * PAGE_SIZE) as u64) else {
+                unlock_locked_pages(mdl, i, true);
+                return Err(STATUS_ACCESS_VIOLATION);
+            };
             if is_user_range {
                 if va >= user::USER_PROBE_ADDRESS {
                     unlock_locked_pages(mdl, i, true);
@@ -309,7 +317,9 @@ pub unsafe fn probe_and_lock(
                 unlock_locked_pages(mdl, i, true);
                 return Err(STATUS_ACCESS_VIOLATION);
             };
-            pfns(mdl).add(i).write(pa / PAGE_SIZE as u64);
+            let frame = pa / PAGE_SIZE as u64;
+            mm::cache::lock_if_prototype(frame);
+            pfns(mdl).add(i).write(frame);
         }
         (*mdl).MdlFlags |= MDL_PAGES_LOCKED;
     }
@@ -397,7 +407,9 @@ pub unsafe fn probe_and_lock_scatter(
                 unlock_locked_pages(mdl, i, true);
                 return Err(STATUS_ACCESS_VIOLATION);
             };
-            pfns(mdl).add(i).write(pa / PAGE_SIZE as u64);
+            let frame = pa / PAGE_SIZE as u64;
+            mm::cache::lock_if_prototype(frame);
+            pfns(mdl).add(i).write(frame);
         }
         (*mdl).MdlFlags |= MDL_PAGES_LOCKED;
     }
@@ -527,6 +539,12 @@ pub unsafe extern "C" fn IoBuildPartialMdl(
     }
 }
 
+/// Serializes the publish of `MDL.MappedSystemVa` / `MDL_MAPPED_TO_SYSTEM_VA`
+/// so concurrent `MmMapLockedPagesSpecifyCache` calls on one MDL cannot both
+/// leak system VA or expose a partially published mapping.
+static MDL_MAP_LOCK: crate::ke::SpinLock<()> =
+    crate::ke::SpinLock::new(crate::ke::Rank::TableLeaf, ());
+
 /// `MmMapLockedPagesSpecifyCache`: map the MDL's pages into system space
 /// and return the address of the buffer's first byte there, or null. An
 /// MDL built over non-paged memory (`MmBuildMdlForNonPagedPool`) is in
@@ -558,8 +576,11 @@ pub unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
                 "MmMapLockedPagesSpecifyCache: user-mode mappings are not implemented"
             ));
         }
-        if (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
-            return (*mdl).MappedSystemVa;
+        {
+            let _guard = MDL_MAP_LOCK.lock();
+            if (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
+                return (*mdl).MappedSystemVa;
+            }
         }
         let count = pages(mdl);
         let cache = protect::cache_type(cache_type).unwrap_or(nk_mm::pt::Cache::Cached);
@@ -588,11 +609,24 @@ pub unsafe extern "C" fn MmMapLockedPagesSpecifyCache(
             }
             return core::ptr::null_mut();
         };
-        (*mdl).MappedSystemVa = (va + u64::from((*mdl).ByteOffset)) as PVOID;
-        (*mdl).MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
-        if (*mdl).MdlFlags & MDL_PARTIAL != 0 {
-            // Its own mapping, which goes when the MDL is freed.
-            (*mdl).MdlFlags |= MDL_PARTIAL_HAS_BEEN_MAPPED;
+        let winner = {
+            let _guard = MDL_MAP_LOCK.lock();
+            if (*mdl).MdlFlags & MDL_MAPPED_TO_SYSTEM_VA != 0 {
+                Some((*mdl).MappedSystemVa)
+            } else {
+                (*mdl).MappedSystemVa = (va + u64::from((*mdl).ByteOffset)) as PVOID;
+                (*mdl).MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
+                if (*mdl).MdlFlags & MDL_PARTIAL != 0 {
+                    // Its own mapping, which goes when the MDL is freed.
+                    (*mdl).MdlFlags |= MDL_PARTIAL_HAS_BEEN_MAPPED;
+                }
+                None
+            }
+        };
+        if let Some(existing) = winner {
+            map::unmap(va, count);
+            map::free_va(va, count);
+            return existing;
         }
         (*mdl).MappedSystemVa
     }
@@ -723,7 +757,13 @@ pub unsafe extern "C" fn MmAllocatePagesForMdlEx(
     flags: u32,
 ) -> *mut MDL {
     let page = PAGE_SIZE as u64;
+    if skip_bytes < 0 {
+        return core::ptr::null_mut();
+    }
     let (skip, total) = (skip_bytes as u64, total_bytes.div_ceil(PAGE_SIZE));
+    if skip != 0 && skip % page != 0 {
+        return core::ptr::null_mut();
+    }
     let run = if skip == 0 { 1 } else { (skip / page) as usize };
     let within = Within::bytes(low_address as u64, high_address as u64, 0, skip.max(page));
     let (Some(within), Some(_)) = (within, protect::cache_type(cache_type)) else {
@@ -951,8 +991,9 @@ pub unsafe extern "C" fn MmMapLockedPagesWithReservedMapping(
             return core::ptr::null_mut();
         }
         let mapped = (va + u64::from((*mdl).ByteOffset)) as PVOID;
-        (*mdl).MappedSystemVa = mapped;
-        (*mdl).MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
+        // Reserved mappings do NOT set `MDL_MAPPED_TO_SYSTEM_VA` or overwrite
+        // `MDL.MappedSystemVa`: callers must pair them with `MmUnmapReservedMapping`,
+        // and `MmUnlockPages` must never hand a reserved VA back to `map::free_va`.
         mapped
     }
 }
@@ -982,10 +1023,6 @@ pub unsafe extern "C" fn MmUnmapReservedMapping(
     unsafe {
         let count = pages(mdl).min(reserved_pages);
         map::unmap(va, count);
-        if (*mdl).MappedSystemVa == base_address {
-            (*mdl).MappedSystemVa = core::ptr::null_mut();
-            (*mdl).MdlFlags &= !MDL_MAPPED_TO_SYSTEM_VA;
-        }
     }
 }
 

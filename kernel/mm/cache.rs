@@ -159,6 +159,7 @@ pub fn map_cache_view(
         }
         drop(g);
         if !spare.is_null() {
+            section::drop_spare(spare);
             return Err(STATUS_INVALID_PARAMETER);
         }
         spare = section::spare_subsection();
@@ -272,10 +273,11 @@ pub fn unmap_cache_view(s: &SectionRef, slot: CacheSlot, front_of_list: bool) {
 /// read, and nothing was waited for. `Err` is the status of a read that
 /// failed, for the cache manager to raise.
 pub fn make_resident(va: usize, len: usize, mode: Resident) -> Result<bool, NTSTATUS> {
-    let (start, end) = (
-        va & !(PAGE_SIZE - 1),
-        (va + len).next_multiple_of(PAGE_SIZE),
-    );
+    let raw_end = va.checked_add(len).ok_or(STATUS_INVALID_PARAMETER)?;
+    let end = raw_end
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let start = va & !(PAGE_SIZE - 1);
     for page in (start..end).step_by(PAGE_SIZE) {
         let whole = page >= va && page + PAGE_SIZE <= va + len;
         let mode = match mode {
@@ -355,11 +357,41 @@ pub fn lock_page(va: u64) -> Result<u64, NTSTATUS> {
     }
 }
 
-/// Undo [`lock_page`] for frame `frame`. False, changing nothing, if
-/// the frame is not a section's.
+/// If `frame` is a managed `PROTOTYPE` section page (e.g. from a system-space
+/// or session-space section view locked by `MmProbeAndLockPages`), take a PFN
+/// reference and increment its control area's `locked_pages` so [`unlock_page`]
+/// balances symmetrically. No-op for non-prototype or MMIO frames.
+pub fn lock_if_prototype(frame: u64) {
+    let mut g = pfn::lock();
+    let db = &mut pfn::frames(&mut g).db;
+    if frame >= db.len() {
+        return;
+    }
+    let e = *db.get(frame);
+    if !e.has(nk_mm::pfn::flag::PROTOTYPE) {
+        return;
+    }
+    if let Err(err) = db.reference(frame) {
+        crate::kd::bugcheck(format_args!(
+            "mm: locking a prototype section page: {}",
+            err.0
+        ));
+    }
+    let (ss, _) = section::locate_proto(e.original_pte, e.pte);
+    // SAFETY: a resident prototype page keeps its subsection and control area.
+    let ca = unsafe { &*(*ss).ca };
+    ca.locked_pages.set(ca.locked_pages.get() + 1);
+}
+
+/// Undo [`lock_page`] or [`lock_if_prototype`] for frame `frame`. False,
+/// changing nothing, if the frame is not a managed section page.
 pub fn unlock_page(frame: u64) -> bool {
     let mut g = pfn::lock();
-    let e = *pfn::frames(&mut g).db.get(frame);
+    let db = &mut pfn::frames(&mut g).db;
+    if frame >= db.len() {
+        return false;
+    }
+    let e = *db.get(frame);
     if !e.has(nk_mm::pfn::flag::PROTOTYPE) {
         return false;
     }
@@ -367,10 +399,7 @@ pub fn unlock_page(frame: u64) -> bool {
     // SAFETY: a page in memory keeps its subsection and control area.
     let ca = unsafe { &*(*ss).ca };
     ca.locked_pages.set(ca.locked_pages.get() - 1);
-    if let Err(e) = pfn::frames(&mut g)
-        .db
-        .dereference(frame, ca.no_write(), false)
-    {
+    if let Err(e) = db.dereference(frame, ca.no_write(), false) {
         crate::kd::bugcheck(format_args!("mm: unlocking a cache page: {}", e.0));
     }
     true
@@ -439,7 +468,10 @@ pub fn set_range_modified(va: usize, len: usize) -> bool {
     let Some(raw_end) = va.checked_add(len) else {
         return false;
     };
-    let (start, end) = (va & !(PAGE_SIZE - 1), raw_end.next_multiple_of(PAGE_SIZE));
+    let Some(end) = raw_end.checked_next_multiple_of(PAGE_SIZE) else {
+        return false;
+    };
+    let start = va & !(PAGE_SIZE - 1);
     let a = arch::pt_arch();
     let mut marked = false;
     let mut g = pfn::lock();

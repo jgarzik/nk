@@ -2273,9 +2273,22 @@ pub unsafe extern "C" fn ObInsertObject(
                     // SAFETY: undo bias references taken above.
                     unsafe { dereference(target) };
                 }
+                if !new_object.is_null() {
+                    // SAFETY: clear output pointer on failure.
+                    unsafe { new_object.write_unaligned(core::ptr::null_mut()) };
+                }
                 if existed {
                     // SAFETY: drop temporary lookup reference on `existing`.
                     unsafe { dereference(target) };
+                } else if !path.is_empty() {
+                    // Undo namespace publication of the newly inserted object so
+                    // it does not stay stranded (or permanently pinned) after
+                    // handle creation fails.
+                    // SAFETY: `body` is still referenced by the creator until below.
+                    unsafe {
+                        set_permanent(body, false);
+                        super::remove(body);
+                    }
                 }
                 // SAFETY: consume creator's reference on failure.
                 unsafe { dereference(body) };

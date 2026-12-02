@@ -1615,6 +1615,11 @@ fn drop_importer(base: u64) {
     let Some(routine) = routine else {
         return;
     };
+    // Claim unload BEFORE invoking `DllUnload` so no concurrent importer can
+    // bind to `base` while `DllUnload` is tearing down library state.
+    if !MODULES.lock().begin_unload(base) {
+        return;
+    }
     // SAFETY: the export called `DllUnload` of a loaded library, which
     // has the signature every library's `DllUnload` has. As for
     // `DllInitialize`, the load mutex is held and the call is a base.
@@ -1626,6 +1631,7 @@ fn drop_importer(base: u64) {
         ) as u32 as NTSTATUS
     };
     if !nt_success(status) {
+        MODULES.lock().cancel_unload(base);
         kprintln!("ldr: a library's DllUnload failed, status {status:#010x}: it stays loaded");
         return;
     }

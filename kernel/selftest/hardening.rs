@@ -4262,14 +4262,75 @@ nk_harden_ss_end:
         let va0 = view_base.addr() as u64;
         let f1 = mm::session::fault_system_view(va0, false);
         let f2 = mm::session::fault_system_view(va0, false);
+        // Regression (MM-3): `MmProbeAndLockPages` + `MmUnlockPages` on a
+        // committed `PROTOTYPE` system-space view page must balance
+        // `ControlArea.locked_pages` and PFN refcount without underflowing.
+        let mdl_ok = {
+            // SAFETY: valid mapped kernel address for one 4 KiB page.
+            let mdl = unsafe {
+                crate::io::mdl::IoAllocateMdl(
+                    view_base,
+                    mm::PAGE_SIZE as u32,
+                    0,
+                    0,
+                    core::ptr::null_mut(),
+                )
+            };
+            if mdl.is_null() {
+                false
+            } else {
+                // SAFETY: `mdl` describes the live mapped page at `view_base`.
+                let ok = unsafe {
+                    crate::io::mdl::probe_and_lock(mdl, nk_ntabi::io::KERNEL_MODE, 0).is_ok()
+                };
+                if ok {
+                    // SAFETY: `mdl` was just locked above.
+                    unsafe { crate::io::mdl::MmUnlockPages(mdl) };
+                }
+                // SAFETY: `mdl` is unlocked and owned by us.
+                unsafe { crate::io::mdl::IoFreeMdl(mdl) };
+                ok
+            }
+        };
         let unmap_st = mm::session::MmUnmapViewInSystemSpace(view_base);
         drop(sec_obj);
         let _ = crate::ps::NtClose(sec_h);
         if !matches!(f1, Some(Ok(()))) || !matches!(f2, Some(Ok(()))) {
             return Err("repeat fault_system_view on already-mapped page failed");
         }
+        if !mdl_ok {
+            return Err("probe_and_lock / MmUnlockPages on system-space PROTOTYPE page failed");
+        }
         if unmap_st != STATUS_SUCCESS {
             return Err("MmUnmapViewInSystemSpace failed");
+        }
+
+        // Regression (OB-1): `close_all_handles` marks a process's `HandleTable`
+        // permanently closed so post-termination handle inserts fail with
+        // `STATUS_PROCESS_IS_TERMINATING` (preventing self-ref leaks).
+        {
+            // SAFETY: `process::system()` is live forever.
+            let dead = unsafe {
+                crate::ps::process::create_minimal(b"ob1.exe", crate::ps::process::system(), false)
+            }
+            .map_err(|_| "create_minimal for OB-1 failed")?;
+            // SAFETY: `dead` is a live minimal process.
+            unsafe { handle::close_all_handles(dead.body()) };
+            // SAFETY: `dead` is live; inserting into its closed table must fail.
+            let post_close = unsafe {
+                handle::open_in_reason(
+                    dead.body(),
+                    dead.body(),
+                    0x001F_FFFF,
+                    nk_ob::handles::Attributes::default(),
+                    false,
+                    0,
+                )
+            };
+            drop(dead);
+            if post_close != Err(nk_ntabi::status::STATUS_PROCESS_IS_TERMINATING) {
+                return Err("HandleTable accepted insert after close_all_handles");
+            }
         }
 
         // 2. Rollback of a >64-page system view (130 pages) must unshare every
