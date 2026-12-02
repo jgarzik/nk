@@ -2294,6 +2294,73 @@ nk_user_stub_cb_end:
             if s1_after != 0x5345_5353_0001_BEEF {
                 return Err("Session 1 view corrupted by Session 2 mapping at same VA");
             }
+
+            // 5. Attach to p2 (Session 2): exercise session-owned RegionHeap
+            // coalescing and leave the heap + view for Session 2 teardown to
+            // reclaim automatically.
+            // SAFETY: `p2` is live.
+            unsafe { process::KeStackAttachProcess(p2.cast(), &raw mut apc) };
+            let step5 = (|| -> Result<(), &'static str> {
+                // SAFETY: `base2` is a committed 2-page Session 2 mapping.
+                let heap = unsafe {
+                    crate::rtl::heap::RtlCreateHeap(
+                        0,
+                        base2,
+                        2 * mm::PAGE_SIZE,
+                        2 * mm::PAGE_SIZE,
+                        core::ptr::null_mut(),
+                        core::ptr::null(),
+                    )
+                };
+                if heap != base2 {
+                    return Err("Session 2 RtlCreateHeap failed");
+                }
+                // SAFETY: `heap` is live.
+                let a = unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, 64) };
+                // SAFETY: `heap` is live.
+                let b = unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, 64) };
+                if a.is_null() || b.is_null() {
+                    return Err("Session 2 RtlAllocateHeap failed");
+                }
+                // SAFETY: `a` and `b` came from `heap`.
+                let freed_a = unsafe { crate::rtl::heap::RtlFreeHeap(heap, 0, a) };
+                // SAFETY: as above.
+                let freed_b = unsafe { crate::rtl::heap::RtlFreeHeap(heap, 0, b) };
+                if freed_a == 0 || freed_b == 0 {
+                    return Err("Session 2 RtlFreeHeap failed");
+                }
+                // Coalesced [a..b+64] must satisfy a single 128-byte alloc at `a`.
+                // SAFETY: `heap` is live.
+                let c = unsafe { crate::rtl::heap::RtlAllocateHeap(heap, 0, 128) };
+                if c != a {
+                    return Err("RegionHeap failed to coalesce adjacent freed spans");
+                }
+                Ok(())
+            })();
+            // SAFETY: matching attach above.
+            unsafe { process::KeUnstackDetachProcess(&raw mut apc) };
+            step5?;
+
+            // 6. Pin Session 2 with a `SessionRef`, detach its last process
+            // (`SystemSessionDetach` path), confirm Session 2 is unpublished
+            // yet kept alive by `pin`, then drop `pin` to tear down Session 2's
+            // PDPT, view, and region heap cleanly.
+            let pin = ps_session::session_ref(2)
+                .ok_or("session_ref(2) missing while p2 is still attached")?;
+            // SAFETY: `p2` is live.
+            unsafe { ps_session::detach_process_session(p2) };
+            // SAFETY: `p2` is live.
+            if unsafe { process::PsGetProcessSessionIdEx(p2.cast()) } != u32::MAX {
+                return Err("detach_process_session did not clear Process session ID");
+            }
+            if ps_session::session_ref(2).is_some() {
+                return Err("Session 2 remained published after last process detached");
+            }
+            if pin.session_id != 2 || pin.pdpt == 0 {
+                return Err("SessionRef did not keep detached Session 2 alive");
+            }
+            drop(pin);
+            base2 = core::ptr::null_mut();
             Ok(())
         })();
 

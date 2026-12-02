@@ -80,36 +80,67 @@ struct KernelHeap {
     backing: PushLock<HeapBacking>,
 }
 
-/// Registry mapping `(session_key, heap_base)` for region-backed heap handles
-/// (which equal `heap_base`, matching Windows' `_HEAP` header placement) to
-/// their out-of-band [`KernelHeap`] metadata. Heaps inside session space are
-/// keyed by the current session ID so distinct sessions sharing identical
-/// session virtual bases never collide.
-static REGION_HEAPS: PushLock<Vec<(Option<u32>, usize, usize)>> =
+/// Non-session region-backed heap metadata (`(heap_base, KernelHeap ptr)`).
+/// Session-space region heaps live directly on `ps::session::Session::region_heaps`
+/// so they are automatically torn down when their owning session exits.
+static GLOBAL_REGION_HEAPS: PushLock<Vec<(usize, usize)>> =
     PushLock::ranked(crate::ex::pushlock::PassiveRank::RegionHeaps, Vec::new());
 
-fn heap_session_key(addr: usize) -> Option<u32> {
-    if crate::mm::session::is_session_address(addr as u64) {
-        let sess = crate::ps::session::current_session();
-        if !sess.is_null() {
-            // SAFETY: `sess` is a permanent `Session` record.
-            return Some(unsafe { crate::ps::session::id_of(sess.cast()) });
-        }
+/// Free all out-of-band [`KernelHeap`] metadata boxes still registered on a
+/// session being torn down (their backing session views are torn down separately
+/// by `mm::session::tear_down_views`).
+pub(crate) fn tear_down_session_heaps(heaps: &PushLock<Vec<(usize, usize)>>) {
+    let entries = core::mem::take(&mut *heaps.lock());
+    for (_, meta_addr) in entries {
+        let meta = core::ptr::with_exposed_provenance_mut::<KernelHeap>(meta_addr);
+        // SAFETY: `meta` was allocated via `Box::into_raw` in `RtlCreateHeap`
+        // and this session has zero remaining member processes or references.
+        let heap = unsafe { Box::from_raw(meta) };
+        drop(heap);
     }
-    None
 }
 
-fn lookup_heap(heap_handle: *mut c_void) -> *const KernelHeap {
+fn lookup_heap(
+    heap_handle: *mut c_void,
+    sess: Option<&crate::ps::session::SessionRef>,
+) -> *const KernelHeap {
     let addr = heap_handle.addr();
-    let key = heap_session_key(addr);
-    let table = REGION_HEAPS.read();
-    if let Some(&(_, _, meta)) = table
-        .iter()
-        .find(|&&(sid, base, _)| sid == key && base == addr)
+    if crate::mm::session::is_session_address(addr as u64)
+        && let Some(s) = sess
     {
+        let table = s.region_heaps.read();
+        if let Some(&(_, meta)) = table.iter().find(|&&(base, _)| base == addr) {
+            return core::ptr::with_exposed_provenance(meta);
+        }
+    }
+    let table = GLOBAL_REGION_HEAPS.read();
+    if let Some(&(_, meta)) = table.iter().find(|&&(base, _)| base == addr) {
         return core::ptr::with_exposed_provenance(meta);
     }
     heap_handle.cast::<KernelHeap>()
+}
+
+/// Insert `[offset, offset + size)` into `free_list`, coalescing with any
+/// adjacent free spans so repeated alloc/free cycles do not fragment unboundedly.
+fn insert_free_span_coalesced(free_list: &mut Vec<FreeSpan>, mut offset: usize, mut size: usize) {
+    let mut i = 0;
+    while i < free_list.len() {
+        let f_offset = free_list[i].offset;
+        let f_size = free_list[i].size;
+        if f_offset.checked_add(f_size) == Some(offset) {
+            offset = f_offset;
+            size += f_size;
+            free_list.swap_remove(i);
+        } else if offset.checked_add(size) == Some(f_offset) {
+            size += f_size;
+            free_list.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if free_list.try_reserve(1).is_ok() {
+        free_list.push(FreeSpan { offset, size });
+    }
 }
 
 fn align_up(v: usize, a: usize) -> usize {
@@ -183,9 +214,32 @@ pub unsafe extern "C" fn RtlCreateHeap(
     });
     let raw = Box::into_raw(heap);
     if !heap_base.is_null() {
-        let key = heap_session_key(heap_base.addr());
-        let mut table = REGION_HEAPS.lock();
-        table.push((key, heap_base.addr(), raw.expose_provenance()));
+        let base_addr = heap_base.addr();
+        let meta_addr = raw.expose_provenance();
+        let registered = if crate::mm::session::is_session_address(base_addr as u64)
+            && let Some(sess) = crate::ps::session::current_session_ref()
+        {
+            let mut table = sess.region_heaps.lock();
+            if table.try_reserve(1).is_ok() {
+                table.push((base_addr, meta_addr));
+                true
+            } else {
+                false
+            }
+        } else {
+            let mut table = GLOBAL_REGION_HEAPS.lock();
+            if table.try_reserve(1).is_ok() {
+                table.push((base_addr, meta_addr));
+                true
+            } else {
+                false
+            }
+        };
+        if !registered {
+            // SAFETY: `raw` was just allocated by `Box::into_raw` and never published.
+            unsafe { drop(Box::from_raw(raw)) };
+            return core::ptr::null_mut();
+        }
         return heap_base;
     }
     raw.cast::<c_void>()
@@ -204,13 +258,19 @@ pub unsafe extern "C" fn RtlAllocateHeap(
     if heap_handle.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: per the contract.
-    let heap = unsafe { &*lookup_heap(heap_handle) };
+    let _sess = crate::mm::session::is_session_address(heap_handle.addr() as u64)
+        .then(crate::ps::session::current_session_ref)
+        .flatten();
+    // SAFETY: per the contract; `_sess` pins the session if `heap_handle` is in session space.
+    let heap = unsafe { &*lookup_heap(heap_handle, _sess.as_ref()) };
     let zero = ((heap.flags | flags) & HEAP_ZERO_MEMORY) != 0;
     let alloc_size = align_up(size.max(1), ALIGN);
     let mut guard = heap.backing.lock();
     match &mut *guard {
         HeapBacking::Pool(ptrs) => {
+            if ptrs.try_reserve(1).is_err() {
+                return core::ptr::null_mut();
+            }
             let ptr = if zero {
                 pool::alloc_zeroed(alloc_size, HEAP_TAG)
             } else {
@@ -224,12 +284,16 @@ pub unsafe extern "C" fn RtlAllocateHeap(
         HeapBacking::Region(reg) => {
             // 1. Check free list (first-fit).
             if let Some(pos) = reg.free_list.iter().position(|f| f.size >= alloc_size) {
+                if reg.live.try_reserve(1).is_err() {
+                    return core::ptr::null_mut();
+                }
                 let span = reg.free_list.swap_remove(pos);
                 if span.size > alloc_size {
-                    reg.free_list.push(FreeSpan {
-                        offset: span.offset + alloc_size,
-                        size: span.size - alloc_size,
-                    });
+                    insert_free_span_coalesced(
+                        &mut reg.free_list,
+                        span.offset + alloc_size,
+                        span.size - alloc_size,
+                    );
                 }
                 reg.live.push(AllocSpan {
                     offset: span.offset,
@@ -257,7 +321,7 @@ pub unsafe extern "C" fn RtlAllocateHeap(
                 let old_committed = reg.committed;
                 let commit_delta = new_committed - old_committed;
                 if let Some(commit_fn) = commit_fn {
-                    // Release spinlock before invoking caller's CommitRoutine
+                    // Release lock before invoking caller's CommitRoutine
                     // (which runs at PASSIVE_LEVEL, e.g. `MmCommitSessionMappedView`).
                     drop(guard);
                     let mut commit_addr =
@@ -281,7 +345,10 @@ pub unsafe extern "C" fn RtlAllocateHeap(
                     let Some(end2) = offset2.checked_add(alloc_size) else {
                         return core::ptr::null_mut();
                     };
-                    if end2 > reg.committed || end2 > reg.reserved {
+                    if end2 > reg.committed
+                        || end2 > reg.reserved
+                        || reg.live.try_reserve(1).is_err()
+                    {
                         return core::ptr::null_mut();
                     }
                     reg.cursor = end2;
@@ -297,6 +364,9 @@ pub unsafe extern "C" fn RtlAllocateHeap(
                     return ptr.cast();
                 }
                 reg.committed = new_committed;
+            }
+            if reg.live.try_reserve(1).is_err() {
+                return core::ptr::null_mut();
             }
             reg.cursor = end;
             reg.live.push(AllocSpan {
@@ -330,8 +400,11 @@ pub unsafe extern "C" fn RtlFreeHeap(
     if base_address.is_null() {
         return 1;
     }
-    // SAFETY: per the contract.
-    let heap = unsafe { &*lookup_heap(heap_handle) };
+    let _sess = crate::mm::session::is_session_address(heap_handle.addr() as u64)
+        .then(crate::ps::session::current_session_ref)
+        .flatten();
+    // SAFETY: per the contract; `_sess` pins the session if `heap_handle` is in session space.
+    let heap = unsafe { &*lookup_heap(heap_handle, _sess.as_ref()) };
     let mut guard = heap.backing.lock();
     match &mut *guard {
         HeapBacking::Pool(ptrs) => {
@@ -350,10 +423,7 @@ pub unsafe extern "C" fn RtlFreeHeap(
             let offset = addr - reg.base;
             if let Some(pos) = reg.live.iter().position(|a| a.offset == offset) {
                 let span = reg.live.swap_remove(pos);
-                reg.free_list.push(FreeSpan {
-                    offset: span.offset,
-                    size: span.size,
-                });
+                insert_free_span_coalesced(&mut reg.free_list, span.offset, span.size);
                 1
             } else {
                 1
@@ -371,18 +441,33 @@ pub unsafe extern "C" fn RtlDestroyHeap(heap_handle: *mut c_void) -> *mut c_void
     if heap_handle.is_null() {
         return core::ptr::null_mut();
     }
+    let addr = heap_handle.addr();
     let meta = {
-        let key = heap_session_key(heap_handle.addr());
-        let mut table = REGION_HEAPS.lock();
-        if let Some(pos) = table
-            .iter()
-            .position(|&(sid, base, _)| sid == key && base == heap_handle.addr())
+        let mut found = None;
+        if crate::mm::session::is_session_address(addr as u64)
+            && let Some(sess) = crate::ps::session::current_session_ref()
         {
-            let (_, _, m) = table.swap_remove(pos);
-            core::ptr::with_exposed_provenance_mut::<KernelHeap>(m)
-        } else {
-            heap_handle.cast::<KernelHeap>()
+            let mut table = sess.region_heaps.lock();
+            if let Some(pos) = table.iter().position(|&(base, _)| base == addr) {
+                let (_, m) = table.swap_remove(pos);
+                if table.is_empty() {
+                    table.shrink_to_fit();
+                }
+                found = Some(core::ptr::with_exposed_provenance_mut::<KernelHeap>(m));
+            }
         }
+        found.unwrap_or_else(|| {
+            let mut table = GLOBAL_REGION_HEAPS.lock();
+            if let Some(pos) = table.iter().position(|&(base, _)| base == addr) {
+                let (_, m) = table.swap_remove(pos);
+                if table.is_empty() {
+                    table.shrink_to_fit();
+                }
+                core::ptr::with_exposed_provenance_mut::<KernelHeap>(m)
+            } else {
+                heap_handle.cast::<KernelHeap>()
+            }
+        })
     };
     // SAFETY: allocated via `Box::into_raw` in `RtlCreateHeap`.
     let heap = unsafe { Box::from_raw(meta) };

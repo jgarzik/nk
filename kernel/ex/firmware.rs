@@ -252,7 +252,10 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         let sid = crate::ps::session::alloc_session_id();
         let proc_body = crate::ps::process::PsGetCurrentProcess();
         // SAFETY: `proc_body` is live.
-        unsafe { crate::ps::session::set_process_session(proc_body.cast(), sid) };
+        let assign_st = unsafe { crate::ps::session::set_process_session(proc_body.cast(), sid) };
+        if !nk_ntabi::status::nt_success(assign_st) {
+            return assign_st;
+        }
         let st = {
             // SAFETY: per the contract; fault-protected for `UserMode`.
             unsafe { crate::svc::capture::write(information.cast::<u32>(), sid, mode) }
@@ -263,10 +266,15 @@ pub unsafe extern "C" fn NtSetSystemInformation(
         return STATUS_SUCCESS;
     }
     // `SystemSessionDetach` (48 / `0x30`): `smss.exe` detaches from a session
-    // after starting its initial processes.
+    // after starting its initial processes, releasing its `process_refs` pin.
     if class == 48 {
         if let Err(st) = require_privilege(nk_se::token::SE_TCB_PRIVILEGE, mode) {
             return st;
+        }
+        let proc_body = crate::ps::process::PsGetCurrentProcess();
+        if !proc_body.is_null() {
+            // SAFETY: `proc_body` is live.
+            unsafe { crate::ps::session::detach_process_session(proc_body.cast()) };
         }
         return STATUS_SUCCESS;
     }

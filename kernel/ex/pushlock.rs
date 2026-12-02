@@ -95,22 +95,18 @@ pub enum PassiveRank {
     Pagefiles = 24,
     /// Per-process and kernel handle tables (`ob::handle::HandleTable`).
     HandleTable = 25,
-    /// Win32k shadow SSDT registration tables (`svc::shadow::{PRIMARY_TABLES, FILTER_TABLES}`).
+    /// Win32k shadow SSDT registration tables (`Session::shadow_tables`, `svc::shadow::GLOBAL_SHADOW_TABLES`).
     ShadowTables = 26,
-    /// Active shadow-syscall table pins (`svc::shadow::ACTIVE_SHADOW_CALLS`).
-    ShadowCalls = 27,
-    /// Per-session Win32k callout registrations (`ps::win32::WIN32_CALLOUTS`).
-    Win32Callouts = 28,
     /// Kernel/global atom tables (`rtl::atom::AtomTable::inner`).
-    AtomTable = 29,
+    AtomTable = 27,
     /// PnP DeviceApi notification table (`pnp::devapi::NOTIFICATIONS`).
-    DevApiNotify = 30,
+    DevApiNotify = 28,
     /// Per-thread UTF-16 name buffer (`ke::thread::Thread::thread_name`).
-    ThreadName = 31,
+    ThreadName = 29,
     /// Broadcast DPC serializer (`ke::dpc::GENERIC_CALL_LOCK`).
-    GenericCallDpc = 32,
+    GenericCallDpc = 30,
     /// UEFI firmware runtime call serializer (`hal::variables::FIRMWARE`).
-    Firmware = 33,
+    Firmware = 31,
 }
 
 impl PassiveRank {
@@ -142,13 +138,11 @@ impl PassiveRank {
             PassiveRank::Pagefiles => 23,
             PassiveRank::HandleTable => 24,
             PassiveRank::ShadowTables => 25,
-            PassiveRank::ShadowCalls => 26,
-            PassiveRank::Win32Callouts => 27,
-            PassiveRank::AtomTable => 28,
-            PassiveRank::DevApiNotify => 29,
-            PassiveRank::ThreadName => 30,
-            PassiveRank::GenericCallDpc => 31,
-            PassiveRank::Firmware => 32,
+            PassiveRank::AtomTable => 26,
+            PassiveRank::DevApiNotify => 27,
+            PassiveRank::ThreadName => 28,
+            PassiveRank::GenericCallDpc => 29,
+            PassiveRank::Firmware => 30,
         }
     }
 }
@@ -181,15 +175,13 @@ const _: () = {
         PassiveRank::Pagefiles,
         PassiveRank::HandleTable,
         PassiveRank::ShadowTables,
-        PassiveRank::ShadowCalls,
-        PassiveRank::Win32Callouts,
         PassiveRank::AtomTable,
         PassiveRank::DevApiNotify,
         PassiveRank::ThreadName,
         PassiveRank::GenericCallDpc,
         PassiveRank::Firmware,
     ];
-    assert!(ALL.len() == 33, "ALL must cover every PassiveRank variant");
+    assert!(ALL.len() == 31, "ALL must cover every PassiveRank variant");
     let mut i = 0;
     while i < ALL.len() {
         assert!(ALL[i].ordinal() == i, "PassiveRank::ALL out of sync");

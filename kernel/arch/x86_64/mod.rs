@@ -267,14 +267,15 @@ pub const fn session_space_supported() -> bool {
 /// PML4 slot dedicated to per-session kernel space (`0xFFFF_F900_0000_0000..0xFFFF_F980_0000_0000`).
 pub const SESSION_PML4_SLOT: usize = 498;
 
-/// Install `pdpt` (physical address of a session's PDPT frame) into PML4 slot
-/// [`SESSION_PML4_SLOT`] of the process address space rooted at `root`.
-/// Broadcasts an SMP IPI so every CPU currently running `root` reloads CR3 and
-/// drops any cached session paging-structure or TLB entries.
+/// Install `pdpt` (physical address of a session's PDPT frame, or `0` to clear
+/// the slot on `SystemSessionDetach`) into PML4 slot [`SESSION_PML4_SLOT`] of
+/// the process address space rooted at `root`. Broadcasts an SMP IPI so every
+/// CPU currently running `root` reloads CR3 and drops any cached session
+/// paging-structure or TLB entries.
 pub fn set_session_pdpt(root: u64, pdpt: u64) {
     use nk_mm::pt::Arch;
-    assert!(root != 0 && pdpt != 0, "set_session_pdpt with null table");
-    let entry = pt_arch().table(pdpt);
+    assert!(root != 0, "set_session_pdpt with null root");
+    let entry = if pdpt == 0 { 0 } else { pt_arch().table(pdpt) };
     // SAFETY: `root` is a live process PML4 reachable through the direct map;
     // slot 498 is reserved exclusively for per-session mappings.
     unsafe {

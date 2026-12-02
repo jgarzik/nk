@@ -284,15 +284,10 @@ pub fn fault(va: u64, user_mode: bool) -> Option<Result<(), NTSTATUS>> {
     if !arch::session_space_supported() || user_mode || !is_session_va(va) {
         return None;
     }
-    let sess = crate::ps::session::current_session();
-    if sess.is_null() {
-        return None;
-    }
+    let sess = crate::ps::session::current_session_ref()?;
     let page_va = va & !(PAGE_SIZE as u64 - 1);
-    // SAFETY: `sess` is a permanent `Session` record.
-    let pdpt = unsafe { (*sess).pdpt };
-    // SAFETY: `sess` is a permanent `Session` record.
-    let mut views = unsafe { (*sess).views.lock() };
+    let pdpt = sess.pdpt;
+    let mut views = sess.views.lock();
     let entry = views
         .mappings
         .iter_mut()
@@ -335,10 +330,9 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
     if section.is_null() || mapped_base.is_null() || view_size.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let sess = crate::ps::session::current_session();
-    if sess.is_null() {
+    let Some(sess) = crate::ps::session::current_session_ref() else {
         return STATUS_NOT_MAPPED_VIEW;
-    }
+    };
     // SAFETY: `section` is a live `SECTION_TYPE` object per contract.
     let Some((max_size, initial_commit)) = (unsafe { view::section_info(section.cast()) }) else {
         return STATUS_INVALID_PARAMETER;
@@ -381,10 +375,8 @@ pub unsafe extern "C" fn MmMapViewInSessionSpaceEx(
         object::reference(section.cast());
         ObRef::adopt(section.cast())
     };
-    // SAFETY: `sess` is a permanent `Session` record.
-    let pdpt = unsafe { (*sess).pdpt };
-    // SAFETY: `sess` is a permanent `Session` record.
-    let mut views = unsafe { (*sess).views.lock() };
+    let pdpt = sess.pdpt;
+    let mut views = sess.views.lock();
     let Some(base) = views.va.take(pages, PAGE_SIZE as u64) else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
@@ -475,16 +467,13 @@ pub extern "C" fn MmUnmapViewInSessionSpace(mapped_base: *mut c_void) -> NTSTATU
     if !arch::session_space_supported() {
         return STATUS_NOT_SUPPORTED;
     }
-    let sess = crate::ps::session::current_session();
-    if sess.is_null() {
+    let Some(sess) = crate::ps::session::current_session_ref() else {
         return STATUS_NOT_MAPPED_VIEW;
-    }
+    };
     let base = mapped_base.addr() as u64;
-    // SAFETY: `sess` is a permanent `Session` record.
-    let pdpt = unsafe { (*sess).pdpt };
+    let pdpt = sess.pdpt;
     let removed = {
-        // SAFETY: `sess` is a permanent `Session` record.
-        let mut views = unsafe { (*sess).views.lock() };
+        let mut views = sess.views.lock();
         let Some(pos) = views.mappings.iter().position(|v| v.base == base) else {
             return STATUS_NOT_MAPPED_VIEW;
         };
@@ -507,10 +496,9 @@ pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usi
     if address.is_null() || view_size == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let sess = crate::ps::session::current_session();
-    if sess.is_null() {
+    let Some(sess) = crate::ps::session::current_session_ref() else {
         return STATUS_NOT_MAPPED_VIEW;
-    }
+    };
     let start = (address.addr() as u64) & !(PAGE_SIZE as u64 - 1);
     let Some(end) = (address.addr() as u64)
         .checked_add(view_size as u64)
@@ -518,10 +506,8 @@ pub extern "C" fn MmCommitSessionMappedView(address: *mut c_void, view_size: usi
     else {
         return STATUS_INVALID_PARAMETER;
     };
-    // SAFETY: `sess` is a permanent `Session` record.
-    let pdpt = unsafe { (*sess).pdpt };
-    // SAFETY: `sess` is a permanent `Session` record.
-    let mut views = unsafe { (*sess).views.lock() };
+    let pdpt = sess.pdpt;
+    let mut views = sess.views.lock();
     let Some(entry) = views
         .mappings
         .iter_mut()

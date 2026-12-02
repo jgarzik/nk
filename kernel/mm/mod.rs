@@ -351,7 +351,7 @@ pub unsafe extern "C" fn MmLoadSystemImage(
     }
     let session_load =
         (load_flags & MM_LOAD_SESSION) != 0 || crate::ldr::is_session_image(&reg_name);
-    if session_load && !crate::ps::session::current_session().is_null() {
+    if session_load && crate::ps::session::current_session_id().is_some() {
         let bytes = if crate::ldr::is_session_image(&reg_name) {
             alloc::borrow::Cow::Borrowed(&[][..])
         } else {

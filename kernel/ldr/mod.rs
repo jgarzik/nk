@@ -1207,12 +1207,10 @@ pub fn on_session_exit(sess_id: u32, pdpt: u64) {
 /// Returns `(image, already_mapped_in_this_session)`. When called outside any
 /// session (e.g. `System` process), falls back to global [`load`].
 pub fn load_session(name: &str, file: &[u8]) -> Result<(Image, bool), LoadError> {
-    let sess = crate::ps::session::current_session();
-    if sess.is_null() {
+    let Some(sess) = crate::ps::session::current_session_ref() else {
         return load(name, file).map(|img| (img, false));
-    }
-    // SAFETY: `sess` is a permanent `Session` record.
-    let (sess_id, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
+    };
+    let (sess_id, pdpt) = (sess.session_id, sess.pdpt);
     serialised(|| load_session_inner(name, file, sess_id, pdpt))
         .inspect_err(|error| refused(name, error))
 }

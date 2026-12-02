@@ -88,6 +88,10 @@ pub struct Process {
     /// Monotonic, never-reused process creation sequence number (used by
     /// `OBJ_EXCLUSIVE` ownership checks so PID reuse cannot spoof ownership, OB-5).
     seq: u64,
+    /// Atomic `session_id + 1` (`0` = no session, `1` = Session 0, `2` = Session 1, ...),
+    /// kept in sync with `EPROCESS.Session` so `PsGetProcessSessionId{,Ex}` are
+    /// wait-free, callable at any IRQL, and immune to `Session` reclamation races.
+    session_id_plus_one: core::sync::atomic::AtomicU32,
 }
 
 /// Monotonic generator for `Process::seq` (1 = System process).
@@ -874,36 +878,77 @@ pub unsafe extern "C" fn PsGetThreadProcessId(thread: *mut c_void) -> *mut c_voi
     }
 }
 
+/// Read `process`'s session ID atomically (`None` when not attached to any
+/// session, e.g. the System process). Safe at any IRQL without dereferencing
+/// `EPROCESS.Session`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn session_id_opt(process: *const u8) -> Option<u32> {
+    // SAFETY: per the contract; `EPROCESS` is at offset 0 of `Process`.
+    let raw = unsafe {
+        (*process.cast::<Process>())
+            .session_id_plus_one
+            .load(Ordering::Acquire)
+    };
+    raw.checked_sub(1)
+}
+
+/// Update `process`'s cached atomic session ID alongside `EPROCESS.Session`.
+///
+/// # Safety
+/// `process` is a live `EPROCESS`.
+pub unsafe fn set_session_id_opt(process: *const u8, sid: Option<u32>) {
+    let encoded = sid.map_or(0, |s| s.wrapping_add(1));
+    // SAFETY: per the contract; `EPROCESS` is at offset 0 of `Process`.
+    unsafe {
+        (*process.cast::<Process>())
+            .session_id_plus_one
+            .store(encoded, Ordering::Release);
+    }
+}
+
 /// `PsGetProcessSessionId`: the id of the session `process` is in (`0` when
 /// `EPROCESS.Session` is null).
 ///
 /// # Safety
 /// `process` is a process object.
 pub unsafe extern "C" fn PsGetProcessSessionId(process: *mut c_void) -> u32 {
-    // SAFETY: per the contract; the field is pointer-aligned.
-    let session = unsafe {
-        process
-            .cast::<u8>()
-            .add(layout::SESSION)
-            .cast::<*mut c_void>()
-            .read()
-    };
-    // SAFETY: `EPROCESS.Session` is null or a permanent `ps::session::Session`.
-    unsafe { super::session::id_of(session) }
+    if process.is_null() {
+        return 0;
+    }
+    // SAFETY: per the contract.
+    unsafe { session_id_opt(process.cast()).unwrap_or(0) }
 }
 
-/// Set `EPROCESS.Session` to `session`.
+/// Atomically load `EPROCESS.Session`.
 ///
 /// # Safety
-/// `process` is a live `EPROCESS`; `session` is null or a permanent
-/// `ps::session::Session`.
-pub unsafe fn set_session_ptr(process: *mut u8, session: *mut c_void) {
-    // SAFETY: per the contract.
+/// `process` is a live `EPROCESS`.
+pub unsafe fn load_session_ptr(process: *const u8) -> *mut c_void {
+    // SAFETY: per the contract; `EPROCESS.Session` is pointer-aligned.
     unsafe {
-        process
-            .add(layout::SESSION)
-            .cast::<*mut c_void>()
-            .write(session);
+        core::sync::atomic::AtomicPtr::from_ptr(
+            process
+                .cast_mut()
+                .add(layout::SESSION)
+                .cast::<*mut c_void>(),
+        )
+        .load(Ordering::Acquire)
+    }
+}
+
+/// Atomically swap `EPROCESS.Session` to `session`, returning the previous
+/// pointer (eliminating double-release races on concurrent session updates).
+///
+/// # Safety
+/// `process` is a live `EPROCESS`; `session` is null or a live
+/// `ps::session::Session` whose `process_refs` includes `process`.
+pub unsafe fn swap_session_ptr(process: *mut u8, session: *mut c_void) -> *mut c_void {
+    // SAFETY: per the contract; `EPROCESS.Session` is pointer-aligned.
+    unsafe {
+        core::sync::atomic::AtomicPtr::from_ptr(process.add(layout::SESSION).cast::<*mut c_void>())
+            .swap(session, Ordering::AcqRel)
     }
 }
 
@@ -1040,11 +1085,11 @@ pub extern "C" fn PsGetCurrentProcessSessionId() -> u32 {
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
 pub unsafe extern "C" fn PsGetProcessSessionIdEx(process: *mut c_void) -> u32 {
-    if process.is_null() || process.cast::<u8>() == system() {
+    if process.is_null() {
         return u32::MAX;
     }
     // SAFETY: per the contract.
-    unsafe { PsGetProcessSessionId(process) }
+    unsafe { session_id_opt(process.cast()).unwrap_or(u32::MAX) }
 }
 
 /// `PsGetProcessWin32Process`: read `EPROCESS.Win32Process`.

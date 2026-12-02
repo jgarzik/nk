@@ -75,24 +75,10 @@ pub struct Thread {
     stack: Stack,
     entry: Option<Entry>,
     argument: usize,
-    /// Still on its stack, though already marked as not running.
-    swap_busy: AtomicBool,
-    /// A processor's idle thread: never queued.
-    idle: bool,
-    /// Counted in [`count`]: every thread but the idle threads and the
-    /// executive's worker threads.
-    counted: bool,
-    /// Clock ticks left before threads of this priority get a turn.
-    quantum: AtomicU8,
     /// Where the thread stands with respect to waiting.
     wait: WaitRegister,
     /// The next thread in a waker's list of threads to make ready.
     wake_link: *mut Thread,
-    /// The processor whose ready queue the thread is on, plus one; zero
-    /// while it is on none. Written under that queue's lock.
-    queued_on: AtomicU32,
-    /// The priority it is queued at. That queue's lock.
-    queued_at: AtomicU8,
     /// Guards the thread's APC queues (`ke::apc`).
     apc: SpinLock<()>,
     /// Stack segments the thread has been given to expand its stack
@@ -102,19 +88,14 @@ pub struct Thread {
     /// whoever buries it.
     segments: [Stack; MAX_SEGMENTS],
     entered_from: [u64; MAX_SEGMENTS],
-    segments_in_use: u8,
     /// Segments an unwind left while it may still run on them, freed
     /// once no frame can be left there (`reap_stranded`).
     stranded: [Stack; MAX_STRANDED],
-    stranded_count: u8,
     /// Backing storage for the thread's 64-byte-aligned XSAVE/FXSAVE area
     /// (`KTHREAD.StateSaveArea` points to the aligned slice inside this array).
     xstate_buf: [u8; arch::XSTATE_BUF_SIZE],
     /// Active `KEXCEPTION_FRAME` pointer during a user-mode syscall (x86-64).
     active_ef: u64,
-    /// Set by `NtContinue`/`NtRaiseException` so `syscall_dispatch` returns
-    /// via full `iretq` without overwriting `tf.Rax`.
-    force_iret: bool,
     /// Active `KeUserModeCallback` kernel frame chain head (lives on this
     /// thread's kernel stack while inside a user-mode callback), or null.
     callback_frame: *mut u8,
@@ -122,24 +103,15 @@ pub struct Thread {
     /// so interrupts and nested syscalls land below suspended kernel frames
     /// (`0` when no callback is active -> use `active_stack().top`).
     callback_rsp0: u64,
-    /// Initial-suspend count (`CREATE_SUSPENDED` / `NtResumeThread`).
-    suspend_count: AtomicU32,
     /// Per-thread synchronization event used by `NtWaitForAlertByThreadId` /
     /// `NtAlertThreadByThreadId` (SRW locks, condition variables, `RtlWaitOnAddress`).
     tid_alert_event: KEVENT,
-    /// Set by `NtTerminateProcess` / `NtTerminateThread` so this thread exits
-    /// cleanly at its next syscall/interrupt boundary without leaking kernel state.
-    terminating: AtomicBool,
-    /// Recorded thread exit status (`STATUS_PENDING` until termination).
-    exit_status: AtomicU32,
     /// Active `KQUEUE` currently counting this thread toward `CurrentCount`,
     /// or null when not associated with a queue (`ke::queue`).
     queue: AtomicPtr<nk_ntabi::ke::KQUEUE>,
     /// Link in `(*queue).ThreadListHead`, guarded by `queue`'s `ObjectLock` so
     /// `KeRundownQueue` can detach every active thread cleanly.
     queue_link: nk_ntabi::ke::LIST_ENTRY,
-    /// Set by `NtSetInformationThread(ThreadHideFromDebugger)`.
-    hide_from_debugger: AtomicBool,
     /// UTF-16 thread description set by `NtSetInformationThread(ThreadNameInformation)`.
     thread_name: crate::ex::pushlock::PushLock<alloc::vec::Vec<u16>>,
     /// Interrupt-time timestamp when this thread was last enqueued on a ready
@@ -153,7 +125,56 @@ pub struct Thread {
     irp_lock: SpinLock<()>,
     /// Intrusive circular sentinel head of in-flight IRPs owned by this thread.
     irp_list: core::cell::UnsafeCell<nk_ntabi::ke::LIST_ENTRY>,
+    /// Intrusive per-thread stack of raw `Arc<ShadowTable>` pins held by
+    /// in-flight Win32k shadow syscalls on this thread (nodes live on the
+    /// thread's kernel stack; accessed strictly by the running thread itself
+    /// and drained in `exit()`).
+    shadow_pin_head: core::cell::UnsafeCell<*mut ShadowPinNode>,
+    /// The processor whose ready queue the thread is on, plus one; zero
+    /// while it is on none. Written under that queue's lock.
+    queued_on: AtomicU32,
+    /// Initial-suspend count (`CREATE_SUSPENDED` / `NtResumeThread`).
+    suspend_count: AtomicU32,
+    /// Recorded thread exit status (`STATUS_PENDING` until termination).
+    exit_status: AtomicU32,
+    /// Still on its stack, though already marked as not running.
+    swap_busy: AtomicBool,
+    /// A processor's idle thread: never queued.
+    idle: bool,
+    /// Counted in [`count`]: every thread but the idle threads and the
+    /// executive's worker threads.
+    counted: bool,
+    /// Clock ticks left before threads of this priority get a turn.
+    quantum: AtomicU8,
+    /// The priority it is queued at. That queue's lock.
+    queued_at: AtomicU8,
+    segments_in_use: u8,
+    stranded_count: u8,
+    /// Set by `NtContinue`/`NtRaiseException` so `syscall_dispatch` returns
+    /// via full `iretq` without overwriting `tf.Rax`.
+    force_iret: bool,
+    /// Set by `NtTerminateProcess` / `NtTerminateThread` so this thread exits
+    /// cleanly at its next syscall/interrupt boundary without leaking kernel state.
+    terminating: AtomicBool,
+    /// Set by `NtSetInformationThread(ThreadHideFromDebugger)`.
+    hide_from_debugger: AtomicBool,
 }
+
+/// Stack-allocated node linking an in-flight Win32k shadow syscall's pinned
+/// `Arc<ShadowTable>` onto the running thread's `shadow_pin_head` chain.
+#[repr(C)]
+pub struct ShadowPinNode {
+    pub raw: usize,
+    pub prev: *mut ShadowPinNode,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Thread, object) == 0);
+    // Keep `OBJECT_BODY + size_of::<Thread>()` strictly below
+    // `mm::pool::LARGE_MIN` (`4032` bytes) so thread objects stay in pool
+    // arenas rather than consuming per-thread large-block physical frames.
+    assert!(core::mem::size_of::<Thread>() + nk_ntabi::ob::OBJECT_BODY < 4032);
+};
 
 /// The most segments unwinds can have left with frames still on them:
 /// each such segment holds the stack pointer, or the place a segment in
@@ -733,6 +754,8 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         let irp_head = (&raw mut (*thread).irp_list).cast::<nk_ntabi::ke::LIST_ENTRY>();
         (*irp_head).Flink = irp_head;
         (*irp_head).Blink = irp_head;
+        (&raw mut (*thread).shadow_pin_head)
+            .write(core::cell::UnsafeCell::new(core::ptr::null_mut()));
         // Every thread NK makes is a system thread.
         field::<u32>(thread, layout::MISC_FLAGS).write(layout::MISC_FLAG_SYSTEM_THREAD);
         // Assign default security descriptor from creator's effective token (`ARCH-4`).
@@ -1154,6 +1177,73 @@ pub unsafe extern "C" fn KeExpandKernelStackAndCallout(
             wait,
             core::ptr::null_mut(),
         )
+    }
+}
+
+/// Push a stack-allocated [`ShadowPinNode`] onto the current thread's intrusive
+/// shadow-syscall pin list (lock-free, zero allocation, unbounded nesting).
+///
+/// # Safety
+/// `node` must remain at a fixed stack address on the current thread until
+/// popped by [`pop_shadow_pin`] or drained by [`drain_shadow_pins`] on exit.
+pub unsafe fn push_shadow_pin(node: *mut ShadowPinNode) -> bool {
+    let me = current();
+    if me.is_null() {
+        return false;
+    }
+    // SAFETY: only the running thread accesses its own `shadow_pin_head`;
+    // `node` is valid per the caller contract.
+    unsafe {
+        let head = (*me).shadow_pin_head.get();
+        (*node).prev = *head;
+        *head = node;
+    }
+    true
+}
+
+/// Pop `node` from the top of the current thread's intrusive shadow-syscall
+/// pin list, returning its pinned raw pointer if still linked.
+///
+/// # Safety
+/// `node` must be the node pushed by the matching [`push_shadow_pin`] call.
+pub unsafe fn pop_shadow_pin(node: *mut ShadowPinNode) -> Option<usize> {
+    let me = current();
+    if me.is_null() {
+        return None;
+    }
+    // SAFETY: only the running thread accesses its own `shadow_pin_head`.
+    unsafe {
+        let head = (*me).shadow_pin_head.get();
+        if *head != node {
+            return None;
+        }
+        *head = (*node).prev;
+        (*node).prev = core::ptr::null_mut();
+        Some((*node).raw)
+    }
+}
+
+/// Drain every remaining raw `Arc<ShadowTable>` pointer from the current
+/// thread's intrusive shadow-syscall pin list (called during thread exit before
+/// the thread switches off its stack).
+pub fn drain_shadow_pins(mut f: impl FnMut(usize)) {
+    let me = current();
+    if me.is_null() {
+        return;
+    }
+    // SAFETY: only the running thread accesses its own `shadow_pin_head`; all
+    // linked nodes still live on this thread's kernel stack during `exit()`.
+    let mut cur = unsafe {
+        let head = (*me).shadow_pin_head.get();
+        let top = *head;
+        *head = core::ptr::null_mut();
+        top
+    };
+    while !cur.is_null() {
+        // SAFETY: `cur` is a live stack `ShadowPinNode` on this thread's stack.
+        let (raw, prev) = unsafe { ((*cur).raw, (*cur).prev) };
+        cur = prev;
+        f(raw);
     }
 }
 

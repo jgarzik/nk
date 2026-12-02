@@ -269,13 +269,11 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
                 &Guard::Base(Unhandled::SystemThread),
             ) as u32 as NTSTATUS
         };
-        if !nt_success(status) && !already_mapped {
-            let sess = crate::ps::session::current_session();
-            if !sess.is_null() {
-                // SAFETY: `sess` is a live permanent `Session` record.
-                let (sid, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
-                ldr::unmap_session_image(leaf, sid, pdpt);
-            }
+        if !nt_success(status)
+            && !already_mapped
+            && let Some(sess) = crate::ps::session::current_session_ref()
+        {
+            ldr::unmap_session_image(leaf, sess.session_id, sess.pdpt);
         }
         return status;
     }
@@ -298,11 +296,8 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
     let size = size_of::<DRIVER_OBJECT>() + size_of::<DRIVER_EXTENSION>();
     let Some(body) = ob::object::create(&ob::object::DRIVER_TYPE, size) else {
         if image.shared {
-            let sess = crate::ps::session::current_session();
-            if !sess.is_null() {
-                // SAFETY: `sess` is a live permanent `Session` record.
-                let (sid, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
-                ldr::unmap_session_image(leaf, sid, pdpt);
+            if let Some(sess) = crate::ps::session::current_session_ref() {
+                ldr::unmap_session_image(leaf, sess.session_id, sess.pdpt);
             }
         } else {
             ldr::unload(&image);
@@ -366,13 +361,11 @@ pub fn load_or_reinit_extended_service(path: &str) -> NTSTATUS {
         // SAFETY: creator's reference on failure; `driver::deleted` unloads
         // non-shared images once all device references drop.
         unsafe { ob::object::dereference(body) };
-        if image_shared && !leftover {
-            let sess = crate::ps::session::current_session();
-            if !sess.is_null() {
-                // SAFETY: `sess` is a live permanent `Session` record.
-                let (sid, pdpt) = unsafe { ((*sess).session_id, (*sess).pdpt) };
-                ldr::unmap_session_image(leaf, sid, pdpt);
-            }
+        if image_shared
+            && !leftover
+            && let Some(sess) = crate::ps::session::current_session_ref()
+        {
+            ldr::unmap_session_image(leaf, sess.session_id, sess.pdpt);
         }
     }
     status
