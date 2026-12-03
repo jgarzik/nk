@@ -255,7 +255,7 @@ pub(super) const FILTER_VALID_FLAGS: u32 = FILTER_DISABLE_MAX_PRIVILEGE
 ///
 /// # Safety
 /// Optional list pointers satisfy `mode`.
-pub(super) unsafe fn filter_token_core(
+unsafe fn filter_token_core(
     existing_token: &TokenBody,
     flags: u32,
     sids_to_disable: *const c_void,

@@ -402,6 +402,324 @@ pub unsafe fn capture_object_attributes(
     }))
 }
 
+impl CapturedObjectAttributes {
+    /// Wrap the captured security descriptor pointer as a [`CallerInBuf`] using
+    /// the same `PreviousMode` that produced this `CapturedObjectAttributes`.
+    #[inline]
+    pub fn security_descriptor_buf(&self, mode: i8) -> CallerInBuf {
+        CallerInBuf {
+            ptr: self.security_descriptor.cast(),
+            mode,
+        }
+    }
+}
+
+/// Typed read-only pointer into caller memory, bound to the `PreviousMode` of
+/// the system service call.
+///
+/// Constructed at the `register_services!` boundary thunk (`FromRawParam`);
+/// safe service implementations read through [`Self::read`] without repeating
+/// `PreviousMode` checks or raw-pointer safety contracts.
+pub struct CallerIn<T> {
+    ptr: *const T,
+    mode: i8,
+}
+
+impl<T> Clone for CallerIn<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for CallerIn<T> {}
+
+impl<T> CallerIn<T> {
+    /// Wrap a raw caller input pointer with its `PreviousMode`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or valid for reading `T`.
+    #[inline(always)]
+    pub unsafe fn new(ptr: *const T, mode: i8) -> Self {
+        Self { ptr, mode }
+    }
+
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn mode(self) -> i8 {
+        self.mode
+    }
+}
+
+impl<T: Copy> CallerIn<T> {
+    /// Fault-protected read of `T` from caller memory.
+    #[inline]
+    pub fn read(self) -> Result<T, NTSTATUS> {
+        // SAFETY: `CallerIn` invariant guarantees kernel pointers are valid and
+        // `capture::read` probes and fault-copies user pointers.
+        unsafe { read(self.ptr, self.mode) }
+    }
+}
+
+impl CallerIn<OBJECT_ATTRIBUTES> {
+    /// Capture an optional caller `OBJECT_ATTRIBUTES` into kernel memory.
+    #[inline]
+    pub fn capture_oa(self) -> Result<Option<CapturedObjectAttributes>, NTSTATUS> {
+        // SAFETY: `CallerIn` invariant guarantees kernel pointers are valid and
+        // `capture_object_attributes` probes and fault-copies user pointers.
+        unsafe { capture_object_attributes(self.ptr, self.mode) }
+    }
+}
+
+/// Typed write-only pointer into caller memory, bound to the `PreviousMode` of
+/// the system service call.
+pub struct CallerOut<T> {
+    ptr: *mut T,
+    mode: i8,
+}
+
+impl<T> Clone for CallerOut<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for CallerOut<T> {}
+
+impl<T> CallerOut<T> {
+    /// Wrap a raw caller output pointer with its `PreviousMode`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or valid for writing `T`.
+    #[inline(always)]
+    pub unsafe fn new(ptr: *mut T, mode: i8) -> Self {
+        Self { ptr, mode }
+    }
+
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn as_raw(self) -> *mut T {
+        self.ptr
+    }
+
+    #[inline(always)]
+    pub fn mode(self) -> i8 {
+        self.mode
+    }
+}
+
+impl<T: Copy> CallerOut<T> {
+    /// Fault-protected write of `value` to caller memory.
+    #[inline]
+    pub fn write(self, value: T) -> Result<(), NTSTATUS> {
+        // SAFETY: `CallerOut` invariant guarantees kernel pointers are valid
+        // and `capture::write` probes and fault-copies user pointers.
+        unsafe { write(self.ptr, value, self.mode) }
+    }
+}
+
+/// Typed read-write pointer into caller memory, bound to `PreviousMode`.
+pub struct CallerInOut<T> {
+    ptr: *mut T,
+    mode: i8,
+}
+
+impl<T> Clone for CallerInOut<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for CallerInOut<T> {}
+
+impl<T> CallerInOut<T> {
+    /// Wrap a raw caller in/out pointer with its `PreviousMode`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must be null or valid for reading and writing
+    /// the caller structure rooted at `T`.
+    #[inline(always)]
+    pub unsafe fn new(ptr: *mut T, mode: i8) -> Self {
+        Self { ptr, mode }
+    }
+
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.ptr.is_null()
+    }
+
+    /// Fault-protected read of `U` at `byte_offset` bytes from the base pointer.
+    #[inline]
+    pub fn read_at<U: Copy>(self, byte_offset: usize) -> Result<U, NTSTATUS> {
+        let p = self.ptr.cast::<u8>().wrapping_add(byte_offset).cast::<U>();
+        // SAFETY: `CallerInOut` invariant for kernel; probed and fault-copied for user.
+        unsafe { read(p, self.mode) }
+    }
+
+    /// Fault-protected write of `U` at `byte_offset` bytes from the base pointer.
+    #[inline]
+    pub fn write_at<U: Copy>(self, byte_offset: usize, value: U) -> Result<(), NTSTATUS> {
+        let p = self.ptr.cast::<u8>().wrapping_add(byte_offset).cast::<U>();
+        // SAFETY: `CallerInOut` invariant for kernel; probed and fault-copied for user.
+        unsafe { write(p, value, self.mode) }
+    }
+}
+
+/// Untyped read-only byte buffer in caller memory, bound to `PreviousMode`.
+#[derive(Clone, Copy)]
+pub struct CallerInBuf {
+    ptr: *const u8,
+    mode: i8,
+}
+
+impl CallerInBuf {
+    /// Wrap a raw caller read-only buffer pointer with its `PreviousMode`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must satisfy the service's buffer contract.
+    #[inline(always)]
+    pub unsafe fn new(ptr: *const u8, mode: i8) -> Self {
+        Self { ptr, mode }
+    }
+
+    /// Construct a null `CallerInBuf` for `mode`.
+    #[inline(always)]
+    pub const fn null(mode: i8) -> Self {
+        Self {
+            ptr: core::ptr::null(),
+            mode,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn mode(self) -> i8 {
+        self.mode
+    }
+
+    #[inline(always)]
+    pub fn as_raw(self) -> *const u8 {
+        self.ptr
+    }
+
+    /// Probe `[self, self + len)` for reading with alignment `align`.
+    #[inline]
+    pub fn probe_read(self, len: usize, align: usize) -> Result<(), NTSTATUS> {
+        probe_read(self.ptr.addr(), len, align, self.mode)
+    }
+
+    /// Fault-protected read of `T` at offset 0.
+    #[inline]
+    pub fn read<T: Copy>(self) -> Result<T, NTSTATUS> {
+        // SAFETY: `CallerInBuf` invariant for kernel; probed and fault-copied for user.
+        unsafe { read(self.ptr.cast::<T>(), self.mode) }
+    }
+
+    /// Fault-protected read of `T` at `byte_offset` bytes from the base pointer.
+    #[inline]
+    pub fn read_at<T: Copy>(self, byte_offset: usize) -> Result<T, NTSTATUS> {
+        let p = self.ptr.wrapping_add(byte_offset).cast::<T>();
+        // SAFETY: `CallerInBuf` invariant for kernel; probed and fault-copied for user.
+        unsafe { read(p, self.mode) }
+    }
+
+    /// Read a caller pointer field at `byte_offset` and wrap it as a nested
+    /// [`CallerInBuf`] with the same `PreviousMode`.
+    #[inline]
+    pub fn read_ptr_at(self, byte_offset: usize) -> Result<CallerInBuf, NTSTATUS> {
+        let raw = self.read_at::<usize>(byte_offset)?;
+        Ok(CallerInBuf {
+            ptr: core::ptr::with_exposed_provenance(raw),
+            mode: self.mode,
+        })
+    }
+
+    /// Capture a binary Windows SID from this caller pointer via `se::capture_sid`.
+    #[inline]
+    pub fn capture_sid(self) -> Result<Vec<u8>, NTSTATUS> {
+        // SAFETY: `CallerInBuf` invariant for kernel; `se::capture_sid` probes/copies/validates for user.
+        unsafe { crate::se::capture_sid(self.ptr, self.mode) }
+    }
+
+    /// Capture an `ACL` from this caller pointer via `se::capture_acl`.
+    #[inline]
+    pub fn capture_acl(self) -> Result<Vec<u8>, NTSTATUS> {
+        // SAFETY: `CallerInBuf` invariant for kernel; `se::capture_acl` probes/copies/validates for user.
+        unsafe { crate::se::capture_acl(self.ptr, self.mode) }
+    }
+
+    /// Capture a self-relative or absolute security descriptor via `se::capture_sd`.
+    #[inline]
+    pub fn capture_sd(self) -> Result<crate::se::Copies, NTSTATUS> {
+        // SAFETY: `CallerInBuf` invariant for kernel; `se::capture_sd` probes/copies/validates for user.
+        unsafe { crate::se::capture_sd(self.ptr.cast(), self.mode) }
+    }
+}
+
+/// Untyped write-only byte buffer in caller memory, bound to `PreviousMode`.
+#[derive(Clone, Copy)]
+pub struct CallerOutBuf {
+    ptr: *mut u8,
+    mode: i8,
+}
+
+impl CallerOutBuf {
+    /// Wrap a raw caller write-only buffer pointer with its `PreviousMode`.
+    ///
+    /// # Safety
+    /// For `KernelMode`, `ptr` must satisfy the service's buffer contract.
+    #[inline(always)]
+    pub unsafe fn new(ptr: *mut u8, mode: i8) -> Self {
+        Self { ptr, mode }
+    }
+
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.ptr.is_null()
+    }
+
+    #[inline(always)]
+    pub fn addr(self) -> usize {
+        self.ptr.addr()
+    }
+
+    /// Fault-protected write of `T` at offset 0.
+    #[inline]
+    pub fn write<T: Copy>(self, value: T) -> Result<(), NTSTATUS> {
+        // SAFETY: `CallerOutBuf` invariant for kernel; probed and fault-copied for user.
+        unsafe { write(self.ptr.cast::<T>(), value, self.mode) }
+    }
+
+    /// Fault-protected write of `T` at `byte_offset` bytes from the base pointer.
+    #[inline]
+    pub fn write_at<T: Copy>(self, byte_offset: usize, value: T) -> Result<(), NTSTATUS> {
+        let p = self.ptr.wrapping_add(byte_offset).cast::<T>();
+        // SAFETY: `CallerOutBuf` invariant for kernel; probed and fault-copied for user.
+        unsafe { write(p, value, self.mode) }
+    }
+
+    /// Fault-protected copy of `src` into caller memory.
+    #[inline]
+    pub fn copy_from_slice(self, src: &[u8]) -> Result<(), NTSTATUS> {
+        // SAFETY: `CallerOutBuf` invariant for kernel; probed and fault-copied for user.
+        unsafe { copy_to_caller(self.ptr, src, self.mode) }
+    }
+}
+
 #[cfg(feature = "selftest")]
 /// Exercise `capture` with a mapped user page, invalid/kernel pointers,
 /// misalignment, `UNICODE_STRING`, and `OBJECT_ATTRIBUTES`.

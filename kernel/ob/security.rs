@@ -226,6 +226,12 @@ pub unsafe fn set(body: *mut u8, descriptor: &[u8]) -> bool {
     true
 }
 
+/// Safe typed wrapper around [`set`] for an owned [`object::ObRef<T>`].
+pub fn set_typed<T: object::TypedBody>(obj: &object::ObRef<T>, descriptor: &[u8]) -> bool {
+    // SAFETY: `obj` owns a live OB reference to a `T::TYPE` object.
+    unsafe { set(obj.as_ptr().cast(), descriptor) }
+}
+
 /// Atomically replace `body`'s security descriptor with `descriptor` only if
 /// its current header pointer still equals `expected`. Returns `Ok(true)` on
 /// swap, `Ok(false)` on concurrent mismatch (caller should retry), or `Err(())`

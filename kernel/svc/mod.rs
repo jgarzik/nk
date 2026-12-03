@@ -25,6 +25,7 @@ pub mod shadow;
 use crate::export::State;
 use crate::kd;
 use crate::ke::thread::with_kernel_previous_mode;
+use capture::{CallerIn, CallerInBuf, CallerInOut, CallerOut, CallerOutBuf};
 use core::ffi::c_void;
 use nk_ntabi::alpc::{
     ALPC_CONTEXT_ATTR, ALPC_DATA_VIEW_ATTR, ALPC_MESSAGE_ATTRIBUTES, ALPC_PORT_ATTRIBUTES,
@@ -137,6 +138,78 @@ impl FromSyscallArg for nk_ntabi::ob::Handle {
     }
 }
 
+/// Converts a raw C ABI pointer parameter into a typed `Caller*` handle bound
+/// to `PreviousMode`, isolating the raw-pointer boundary inside `svc::nt`.
+trait FromRawParam<Raw>: Sized {
+    /// # Safety
+    /// For `KernelMode`, `raw` satisfies the NT system-service contract.
+    unsafe fn from_raw(raw: Raw, mode: i8) -> Self;
+}
+
+impl<T> FromRawParam<*const T> for CallerIn<T> {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *const T, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerIn::new(raw, mode) }
+    }
+}
+
+impl<T> FromRawParam<*mut T> for CallerOut<T> {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *mut T, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerOut::new(raw, mode) }
+    }
+}
+
+impl<T> FromRawParam<*mut T> for CallerInOut<T> {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *mut T, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerInOut::new(raw, mode) }
+    }
+}
+
+impl FromRawParam<*const c_void> for CallerInBuf {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *const c_void, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerInBuf::new(raw.cast(), mode) }
+    }
+}
+
+impl FromRawParam<*mut c_void> for CallerInBuf {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *mut c_void, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerInBuf::new(raw.cast(), mode) }
+    }
+}
+
+impl FromRawParam<*const u8> for CallerInBuf {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *const u8, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerInBuf::new(raw, mode) }
+    }
+}
+
+impl FromRawParam<*mut c_void> for CallerOutBuf {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *mut c_void, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerOutBuf::new(raw.cast(), mode) }
+    }
+}
+
+impl FromRawParam<*mut u8> for CallerOutBuf {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *mut u8, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerOutBuf::new(raw, mode) }
+    }
+}
+
 /// A registered system-service dispatch entry.
 #[derive(Clone, Copy)]
 pub struct ServiceSlot {
@@ -172,52 +245,96 @@ const fn build_table(entries: &[(u16, ServiceSlot)]) -> [Option<ServiceSlot>; SE
     table
 }
 
-/// Count tokens in a comma-separated list of `ident: ty`.
+/// Count tokens in a comma-separated list of `ident: ty [=> safe_ty]`.
 macro_rules! count_args {
     () => { 0usize };
-    ($head:ident : $hty:ty $(, $tail:ident : $tty:ty)*) => {
-        1usize + count_args!($($tail : $tty),*)
+    ($head:ident : $hty:ty $(=> $hsafe:ty)? $(, $tail:ident : $tty:ty $(=> $tsafe:ty)?)*) => {
+        1usize + count_args!($($tail : $tty $(=> $tsafe)?),*)
     };
 }
 
-/// Invoke a safe or unsafe `Nt*` handler with sequentially indexed raw args.
+/// Convert a raw C ABI parameter into its typed `Caller*` wrapper when annotated
+/// with `=> SafeTy`, or pass scalar/`Handle` values through unchanged.
+macro_rules! wrap_param {
+    ($arg:ident, $raw:ty, $mode:ident) => {
+        $arg
+    };
+    ($arg:ident, $raw:ty => $safe:ty, $mode:ident) => {
+        <$safe as FromRawParam<$raw>>::from_raw($arg, $mode)
+    };
+}
+
+/// Invoke a safe, unsafe, or typed-caller `Nt*` handler with sequentially indexed raw args.
 macro_rules! call_from_args {
-    (@step safe, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
+    (@step safe, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         $func($($acc),*)
     };
-    (@step unsafe, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
+    (@step unsafe, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
         // SAFETY: caller guarantees `args` matches the NT service contract.
         unsafe { $func($($acc),*) }
     };
-    (@step $safety:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*), $name:ident : $ty:ty $(, $rest_n:ident : $rest_t:ty)*) => {
+    (@step typed, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*)) => {
+        // SAFETY: caller guarantees `args` matches the NT service contract.
+        unsafe { super::nt::$nt($($acc),*) }
+    };
+    (@step $safety:ident, $nt:ident, $func:path, $args:ident, $idx:expr, ($($acc:expr,)*), $name:ident : $ty:ty $(=> $safe_ty:ty)? $(, $rest_n:ident : $rest_t:ty $(=> $rest_s:ty)?)*) => {
         call_from_args!(
             @step $safety,
+            $nt,
             $func,
             $args,
             $idx + 1usize,
             ($($acc,)* <$ty as FromSyscallArg>::from_arg($args[$idx]),)
-            $(, $rest_n : $rest_t)*
+            $(, $rest_n : $rest_t $(=> $rest_s)?)*
         )
     };
 }
 
-/// Generate a `Zw*` thunk for a safe or unsafe `Nt*` implementation.
+/// Generate a C ABI `Nt*` boundary thunk inside `svc::nt` for `typed` services.
+macro_rules! define_nt_fn {
+    (safe, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?)) => {};
+    (unsafe, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?)) => {};
+    (typed, $nt:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?)) => {
+        #[doc = concat!("C ABI `", stringify!($nt), "` boundary thunk: captures `PreviousMode`, wraps raw caller pointers into `Caller*` handles, and delegates to the safe Rust implementation.\n\n# Safety\nPointer parameters must satisfy `PreviousMode`.")]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $nt($($arg: $ty),*) -> NTSTATUS {
+            let mode = capture::mode();
+            // SAFETY: caller satisfies the NT system-service contract for `PreviousMode`.
+            let ($($arg,)*) = unsafe {
+                (
+                    $(wrap_param!($arg, $ty $(=> $safe_ty)?, mode),)*
+                )
+            };
+            $impl_path($($arg),*)
+        }
+    };
+}
+
+/// Generate a `Zw*` thunk for a safe, unsafe, or typed `Nt*` implementation.
 /// Uses `with_kernel_previous_mode` (`ke::seh::with_undo`) so an SEH unwind
 /// across a `Zw*` call always restores `KTHREAD.PreviousMode` (SEC-2).
 macro_rules! define_zw_fn {
-    (safe, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
+    (safe, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?)) => {
         #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation behind an SEH undo guard, and restores `PreviousMode`.")]
         #[allow(clippy::too_many_arguments)]
         pub extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
             with_kernel_previous_mode(|| $impl_path($($arg),*))
         }
     };
-    (unsafe, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty),* $(,)?)) => {
+    (unsafe, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?)) => {
         #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` implementation behind an SEH undo guard, and restores `PreviousMode`.\n\n# Safety\nPer the NT system-service contract for `", stringify!($zw), "`.")]
         #[allow(clippy::too_many_arguments)]
         pub unsafe extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
             // SAFETY: caller satisfies the NT service contract; `PreviousMode` is `KernelMode`.
             with_kernel_previous_mode(|| unsafe { $impl_path($($arg),*) })
+        }
+    };
+    (typed, $nt:ident, $zw:ident, $impl_path:path, ($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?)) => {
+        #[doc = concat!("Kernel-mode `", stringify!($zw), "` thunk: sets `PreviousMode` to `KernelMode`, calls the `Nt*` boundary thunk behind an SEH undo guard, and restores `PreviousMode`.\n\n# Safety\nPer the NT system-service contract for `", stringify!($zw), "`.")]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "C" fn $zw($($arg: $ty),*) -> NTSTATUS {
+            // SAFETY: caller satisfies the NT service contract; `PreviousMode` is `KernelMode`.
+            with_kernel_previous_mode(|| unsafe { super::nt::$nt($($arg),*) })
         }
     };
 }
@@ -226,9 +343,19 @@ macro_rules! define_zw_fn {
 macro_rules! register_services {
     (
         $(
-            $safety:ident $state:ident, $nt:ident => $impl_path:path, $zw:ident($($arg:ident : $ty:ty),* $(,)?);
+            $safety:ident $state:ident, $nt:ident => $impl_path:path, $zw:ident($($arg:ident : $ty:ty $(=> $safe_ty:ty)?),* $(,)?);
         )*
     ) => {
+        /// Generated C ABI `Nt*` boundary thunks for `typed` services whose
+        /// implementations are written in 100% safe Rust using `Caller*`.
+        #[allow(dead_code)]
+        pub mod nt {
+            use super::*;
+            $(
+                define_nt_fn!($safety, $nt, $impl_path, ($($arg : $ty $(=> $safe_ty)?),*));
+            )*
+        }
+
         /// Generated `Zw*` thunks: each sets `KTHREAD.PreviousMode` to
         /// `KernelMode`, delegates to the `Nt*` implementation, and restores
         /// the caller's `PreviousMode`.
@@ -236,7 +363,7 @@ macro_rules! register_services {
         pub mod zw {
             use super::*;
             $(
-                define_zw_fn!($safety, $zw, $impl_path, ($($arg : $ty),*));
+                define_zw_fn!($safety, $nt, $zw, $impl_path, ($($arg : $ty $(=> $safe_ty)?),*));
             )*
         }
 
@@ -247,8 +374,8 @@ macro_rules! register_services {
                 /// Caller guarantees `args` satisfies the NT service contract.
                 #[allow(unused_variables)]
                 pub(super) unsafe fn $nt(args: &[usize; MAX_SYSCALL_ARGS]) -> NTSTATUS {
-                    const { check_arity(nr::$nt, count_args!($($arg : $ty),*)) };
-                    call_from_args!(@step $safety, $impl_path, args, 0usize, () $(, $arg : $ty)*)
+                    const { check_arity(nr::$nt, count_args!($($arg : $ty $(=> $safe_ty)?),*)) };
+                    call_from_args!(@step $safety, $nt, $impl_path, args, 0usize, () $(, $arg : $ty $(=> $safe_ty)?)*)
                 }
             )*
         }
@@ -1582,10 +1709,10 @@ register_services! {
         job_handle: nk_ntabi::ob::Handle,
         exit_status: NTSTATUS,
     );
-    unsafe Partial, NtSetInformationToken => crate::se::zwtoken::NtSetInformationToken, ZwSetInformationToken(
+    typed Partial, NtSetInformationToken => crate::se::zwtoken::set_information_token, ZwSetInformationToken(
         token_handle: Handle,
         token_information_class: u32,
-        token_information: *const u8,
+        token_information: *const u8 => CallerInBuf,
         token_information_length: u32,
     );
 
@@ -1809,41 +1936,41 @@ register_services! {
     );
 
     // Security (`kernel/se`)
-    unsafe Partial, NtQuerySecurityAttributesToken => crate::se::zwtoken::NtQuerySecurityAttributesToken, ZwQuerySecurityAttributesToken(
+    typed Partial, NtQuerySecurityAttributesToken => crate::se::zwtoken::query_security_attributes_token, ZwQuerySecurityAttributesToken(
         token_handle: Handle,
-        attributes: *const c_void,
+        attributes: *const c_void => CallerInBuf,
         number_of_attributes: u32,
-        buffer: *mut c_void,
+        buffer: *mut c_void => CallerOutBuf,
         length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtDuplicateToken => crate::se::zwtoken::NtDuplicateToken, ZwDuplicateToken(
+    typed Implemented, NtDuplicateToken => crate::se::zwtoken::duplicate_token, ZwDuplicateToken(
         existing_handle: Handle,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         effective_only: u8,
         token_type: u32,
-        new_handle: *mut Handle,
+        new_handle: *mut Handle => CallerOut<Handle>,
     );
     safe Implemented, NtImpersonateAnonymousToken => crate::se::impersonate::NtImpersonateAnonymousToken, ZwImpersonateAnonymousToken(
         thread_handle: Handle,
     );
-    unsafe Implemented, NtOpenProcessToken => crate::se::zwtoken::NtOpenProcessToken, ZwOpenProcessToken(
+    typed Implemented, NtOpenProcessToken => crate::se::zwtoken::open_process_token, ZwOpenProcessToken(
         process_handle: Handle,
         desired_access: u32,
-        token_handle: *mut Handle,
+        token_handle: *mut Handle => CallerOut<Handle>,
     );
-    unsafe Implemented, NtOpenProcessTokenEx => crate::se::zwtoken::NtOpenProcessTokenEx, ZwOpenProcessTokenEx(
+    typed Implemented, NtOpenProcessTokenEx => crate::se::zwtoken::open_process_token_ex, ZwOpenProcessTokenEx(
         process_handle: Handle,
         desired_access: u32,
         handle_attributes: u32,
-        token_handle: *mut Handle,
+        token_handle: *mut Handle => CallerOut<Handle>,
     );
-    unsafe Implemented, NtOpenThreadToken => crate::se::zwtoken::NtOpenThreadToken, ZwOpenThreadToken(
+    typed Implemented, NtOpenThreadToken => crate::se::zwtoken::open_thread_token, ZwOpenThreadToken(
         thread_handle: Handle,
         desired_access: u32,
         open_as_self: u8,
-        token_handle: *mut Handle,
+        token_handle: *mut Handle => CallerOut<Handle>,
     );
     unsafe Implemented, NtOpenThreadTokenEx => crate::se::impersonate::NtOpenThreadTokenEx, ZwOpenThreadTokenEx(
         thread_handle: Handle,
@@ -1852,20 +1979,20 @@ register_services! {
         handle_attributes: u32,
         token_handle: *mut Handle,
     );
-    unsafe Partial, NtAdjustPrivilegesToken => crate::se::zwtoken::NtAdjustPrivilegesToken, ZwAdjustPrivilegesToken(
+    typed Partial, NtAdjustPrivilegesToken => crate::se::zwtoken::adjust_privileges_token, ZwAdjustPrivilegesToken(
         token_handle: Handle,
         disable_all_privileges: u8,
-        new_state: *const c_void,
+        new_state: *const c_void => CallerInBuf,
         buffer_length: u32,
-        previous_state: *mut c_void,
-        return_length: *mut u32,
+        previous_state: *mut c_void => CallerOutBuf,
+        return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtQueryInformationToken => crate::se::zwtoken::NtQueryInformationToken, ZwQueryInformationToken(
+    typed Implemented, NtQueryInformationToken => crate::se::zwtoken::query_information_token, ZwQueryInformationToken(
         token_handle: Handle,
         class: u32,
-        buffer: *mut u8,
+        buffer: *mut u8 => CallerOutBuf,
         length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
     unsafe Implemented, NtQuerySecurityObject => crate::se::NtQuerySecurityObject, ZwQuerySecurityObject(
         handle: Handle,
@@ -1958,10 +2085,10 @@ register_services! {
         privileges: *const PRIVILEGE_SET,
         access_granted: u8,
     );
-    unsafe Implemented, NtCompareTokens => crate::se::zwtoken::NtCompareTokens, ZwCompareTokens(
+    typed Implemented, NtCompareTokens => crate::se::zwtoken::compare_tokens, ZwCompareTokens(
         first_token_handle: Handle,
         second_token_handle: Handle,
-        equal: *mut u8,
+        equal: *mut u8 => CallerOut<u8>,
     );
     unsafe Implemented, NtImpersonateThread => crate::se::impersonate::NtImpersonateThread, ZwImpersonateThread(
         server_thread_handle: Handle,
@@ -2082,71 +2209,71 @@ register_services! {
         extended_parameters: *mut c_void,
         extended_parameter_count: u32,
     );
-    unsafe Implemented, NtPrivilegeCheck => crate::se::zwtoken::NtPrivilegeCheck, ZwPrivilegeCheck(
+    typed Implemented, NtPrivilegeCheck => crate::se::zwtoken::privilege_check, ZwPrivilegeCheck(
         client_token: Handle,
-        required_privileges: *mut PRIVILEGE_SET,
-        result: *mut u8,
+        required_privileges: *mut PRIVILEGE_SET => CallerInOut<PRIVILEGE_SET>,
+        result: *mut u8 => CallerOut<u8>,
     );
-    unsafe Partial, NtFilterToken => crate::se::zwtoken::NtFilterToken, ZwFilterToken(
+    typed Partial, NtFilterToken => crate::se::zwtoken::filter_token, ZwFilterToken(
         existing_token_handle: Handle,
         flags: u32,
-        sids_to_disable: *mut c_void,
-        privileges_to_delete: *mut c_void,
-        restricted_sids: *mut c_void,
-        new_token_handle: *mut Handle,
+        sids_to_disable: *mut c_void => CallerInBuf,
+        privileges_to_delete: *mut c_void => CallerInBuf,
+        restricted_sids: *mut c_void => CallerInBuf,
+        new_token_handle: *mut Handle => CallerOut<Handle>,
     );
-    unsafe Partial, NtCreateToken => crate::se::zwtoken::NtCreateToken, ZwCreateToken(
-        token_handle: *mut Handle,
+    typed Partial, NtCreateToken => crate::se::zwtoken::create_token, ZwCreateToken(
+        token_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         token_type: u32,
-        authentication_id: *const nk_ntabi::se::LUID,
-        expiration_time: *const i64,
-        user: *const c_void,
-        groups: *const c_void,
-        privileges: *const c_void,
-        owner: *const c_void,
-        primary_group: *const c_void,
-        default_dacl: *const c_void,
-        source: *const c_void,
+        authentication_id: *const nk_ntabi::se::LUID => CallerIn<nk_ntabi::se::LUID>,
+        expiration_time: *const i64 => CallerIn<i64>,
+        user: *const c_void => CallerInBuf,
+        groups: *const c_void => CallerInBuf,
+        privileges: *const c_void => CallerInBuf,
+        owner: *const c_void => CallerInBuf,
+        primary_group: *const c_void => CallerInBuf,
+        default_dacl: *const c_void => CallerInBuf,
+        source: *const c_void => CallerInBuf,
     );
-    unsafe Partial, NtCreateTokenEx => crate::se::zwtoken::NtCreateTokenEx, ZwCreateTokenEx(
-        token_handle: *mut Handle,
+    typed Partial, NtCreateTokenEx => crate::se::zwtoken::create_token_ex, ZwCreateTokenEx(
+        token_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         token_type: u32,
-        authentication_id: *const nk_ntabi::se::LUID,
-        expiration_time: *const i64,
-        user: *const c_void,
-        groups: *const c_void,
-        privileges: *const c_void,
-        user_attributes: *const c_void,
-        device_attributes: *const c_void,
-        device_groups: *const c_void,
-        mandatory_policy: *const c_void,
-        owner: *const c_void,
-        primary_group: *const c_void,
-        default_dacl: *const c_void,
-        source: *const c_void,
+        authentication_id: *const nk_ntabi::se::LUID => CallerIn<nk_ntabi::se::LUID>,
+        expiration_time: *const i64 => CallerIn<i64>,
+        user: *const c_void => CallerInBuf,
+        groups: *const c_void => CallerInBuf,
+        privileges: *const c_void => CallerInBuf,
+        user_attributes: *const c_void => CallerInBuf,
+        device_attributes: *const c_void => CallerInBuf,
+        device_groups: *const c_void => CallerInBuf,
+        mandatory_policy: *const c_void => CallerInBuf,
+        owner: *const c_void => CallerInBuf,
+        primary_group: *const c_void => CallerInBuf,
+        default_dacl: *const c_void => CallerInBuf,
+        source: *const c_void => CallerInBuf,
     );
-    unsafe Partial, NtCreateLowBoxToken => crate::se::zwtoken::NtCreateLowBoxToken, ZwCreateLowBoxToken(
-        token_handle: *mut Handle,
+    typed Partial, NtCreateLowBoxToken => crate::se::zwtoken::create_low_box_token, ZwCreateLowBoxToken(
+        token_handle: *mut Handle => CallerOut<Handle>,
         existing_token_handle: Handle,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        package_sid: *const c_void,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        package_sid: *const c_void => CallerInBuf,
         capability_count: u32,
-        capabilities: *const c_void,
+        capabilities: *const c_void => CallerInBuf,
         handle_count: u32,
-        handles: *const Handle,
+        handles: *const Handle => CallerIn<Handle>,
     );
-    unsafe Partial, NtAdjustGroupsToken => crate::se::zwtoken::NtAdjustGroupsToken, ZwAdjustGroupsToken(
+    typed Partial, NtAdjustGroupsToken => crate::se::zwtoken::adjust_groups_token, ZwAdjustGroupsToken(
         token_handle: Handle,
         reset_to_default: u8,
-        new_state: *const c_void,
+        new_state: *const c_void => CallerInBuf,
         buffer_length: u32,
-        previous_state: *mut c_void,
-        return_length: *mut u32,
+        previous_state: *mut c_void => CallerOutBuf,
+        return_length: *mut u32 => CallerOut<u32>,
     );
     unsafe Implemented, NtQuerySystemEnvironmentValueEx => crate::hal::variables::NtQuerySystemEnvironmentValueEx, ZwQuerySystemEnvironmentValueEx(
         variable_name: *const UNICODE_STRING,
@@ -2159,13 +2286,13 @@ register_services! {
         variable_name: *const UNICODE_STRING,
         variable_value: *const UNICODE_STRING,
     );
-    unsafe Partial, NtGetCachedSigningLevel => crate::se::zwtoken::NtGetCachedSigningLevel, ZwGetCachedSigningLevel(
+    typed Partial, NtGetCachedSigningLevel => crate::se::zwtoken::get_cached_signing_level, ZwGetCachedSigningLevel(
         file: Handle,
-        flags: *mut u32,
-        signing_level: *mut u8,
-        thumbprint: *mut u8,
-        thumbprint_size: *mut u32,
-        thumbprint_algorithm: *mut u32,
+        flags: *mut u32 => CallerOut<u32>,
+        signing_level: *mut u8 => CallerOut<u8>,
+        thumbprint: *mut u8 => CallerOut<u8>,
+        thumbprint_size: *mut u32 => CallerOut<u32>,
+        thumbprint_algorithm: *mut u32 => CallerOut<u32>,
     );
     safe Partial, NtSetCachedSigningLevel => crate::se::zwtoken::NtSetCachedSigningLevel, ZwSetCachedSigningLevel(
         flags: u32,

@@ -663,42 +663,40 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
         unsafe { reference(thread.as_ptr()) }
     };
     // SAFETY: per the contract; `target_imp` owns a live reference to `worn.token`
-    // until `object::dereference` below.
-    let status = unsafe {
-        match target_imp {
-            None => STATUS_NO_TOKEN,
-            Some(worn) => {
-                let status = if worn.level == SECURITY_ANONYMOUS {
-                    STATUS_CANT_OPEN_ANONYMOUS
-                } else if worn.copy_on_open
-                    || (&*worn.token).token().token_type != TokenType::Impersonation
+    // which we immediately adopt into `ObRef<TokenBody>`.
+    let out_handle = unsafe { crate::svc::capture::CallerOut::new(token_handle, mode) };
+    let status = match target_imp {
+        None => STATUS_NO_TOKEN,
+        Some(worn) => {
+            // SAFETY: `reference` returned a live `TokenBody` with +1 ref.
+            let worn_ref = unsafe { object::ObRef::adopt_typed(worn.token) };
+            if worn.level == SECURITY_ANONYMOUS {
+                STATUS_CANT_OPEN_ANONYMOUS
+            } else if worn.copy_on_open || worn_ref.token().token_type != TokenType::Impersonation {
+                // Mirrors Windows `NtOpenThreadTokenEx` (`CopyOnOpen`):
+                // the caller already passed `THREAD_QUERY_(LIMITED_)INFORMATION`
+                // on `thread_handle`; duplicate into a new impersonation
+                // token owned by the caller (`SeCopyClientToken` +
+                // `ObInsertObject` creation handle), and if `worn.copy_on_open`
+                // was set, replace the thread's impersonation token with
+                // `copy` (`copy_on_open = false`) so subsequent opens go
+                // through `ObOpenObjectByPointer` (`SeAccessCheck`).
+                match worn_ref.duplicate(TokenType::Impersonation, worn.level, worn.effective_only)
                 {
-                    // Mirrors Windows `NtOpenThreadTokenEx` (`CopyOnOpen`):
-                    // the caller already passed `THREAD_QUERY_(LIMITED_)INFORMATION`
-                    // on `thread_handle`; duplicate into a new impersonation
-                    // token owned by the caller (`SeCopyClientToken` +
-                    // `ObInsertObject` creation handle), and if `worn.copy_on_open`
-                    // was set, replace the thread's impersonation token with
-                    // `copy` (`copy_on_open = false`) so subsequent opens go
-                    // through `ObOpenObjectByPointer` (`SeAccessCheck`).
-                    let copy = (&*worn.token).duplicate(
-                        TokenType::Impersonation,
-                        worn.level,
-                        worn.effective_only,
-                    );
-                    match copy {
-                        None => STATUS_INSUFFICIENT_RESOURCES,
-                        Some(copy) => {
-                            let status = zwtoken::open_created(
-                                copy.as_ptr(),
-                                desired_access,
-                                handle_attributes,
-                                token_handle,
-                            );
-                            if status == STATUS_SUCCESS
-                                && worn.copy_on_open
-                                && !(open_as_self != 0 && core::ptr::eq(thread.as_ptr(), me))
-                            {
+                    None => STATUS_INSUFFICIENT_RESOURCES,
+                    Some(copy) => {
+                        let status = zwtoken::open_created(
+                            &copy,
+                            desired_access,
+                            handle_attributes,
+                            out_handle,
+                        );
+                        if status == STATUS_SUCCESS
+                            && worn.copy_on_open
+                            && !(open_as_self != 0 && core::ptr::eq(thread.as_ptr(), me))
+                        {
+                            // SAFETY: `thread` and `copy` are both live referenced objects.
+                            unsafe {
                                 set(
                                     thread.as_ptr(),
                                     Some(Impersonation {
@@ -709,19 +707,38 @@ pub unsafe extern "C" fn NtOpenThreadTokenEx(
                                     }),
                                 );
                             }
-                            status
                         }
+                        status
                     }
-                } else {
-                    zwtoken::open(worn.token, desired_access, handle_attributes, token_handle)
-                };
-                object::dereference(worn.token.cast());
-                status
+                }
+            } else {
+                zwtoken::open(&worn_ref, desired_access, handle_attributes, out_handle)
             }
         }
     };
     restore(saved_imp);
     status
+}
+
+/// Safe internal wrapper around [`NtOpenThreadTokenEx`] for typed-caller
+/// service implementations (`zwtoken::open_thread_token`).
+pub(super) fn open_thread_token_ex(
+    thread_handle: nk_ntabi::ob::Handle,
+    desired_access: u32,
+    open_as_self: u8,
+    handle_attributes: u32,
+    token_handle: crate::svc::capture::CallerOut<nk_ntabi::ob::Handle>,
+) -> NTSTATUS {
+    // SAFETY: `CallerOut` guarantees `token_handle.as_raw()` satisfies `PreviousMode`.
+    unsafe {
+        NtOpenThreadTokenEx(
+            thread_handle,
+            desired_access,
+            open_as_self,
+            handle_attributes,
+            token_handle.as_raw(),
+        )
+    }
 }
 
 /// [`NtImpersonateThread`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/):

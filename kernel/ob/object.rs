@@ -162,6 +162,12 @@ impl ObjectType {
         unsafe { &raw const (*self.0.get()).TypeInfo.GenericMapping }
     }
 
+    /// Safe shared reference to the type's static [`GENERIC_MAPPING`].
+    pub fn generic_mapping_ref(&'static self) -> &'static GENERIC_MAPPING {
+        // SAFETY: `self` is a `'static` `ObjectType` whose `GenericMapping` is immutable after init.
+        unsafe { &*self.generic_mapping() }
+    }
+
     /// What the type does when a handle to one of its objects opens.
     pub fn open_procedure(&self) -> Option<OB_OPEN_METHOD> {
         // SAFETY: `self` points to a live `OBJECT_TYPE`; field read via raw ptr.

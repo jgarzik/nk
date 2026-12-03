@@ -22,6 +22,16 @@ use nk_se::token::{Luid, Privilege, SE_PRIVILEGE_USED_FOR_ACCESS, Token};
 /// Pool tag of privilege sets, Windows' own (`SePr`).
 const TAG_PRIVILEGES: u32 = u32::from_le_bytes(*b"SePr");
 
+/// Convert a [`GENERIC_MAPPING`] reference into an `nk_se` [`GenericMapping`].
+pub(super) fn mapping_of_ref(mapping: &GENERIC_MAPPING) -> GenericMapping {
+    GenericMapping {
+        read: mapping.GenericRead,
+        write: mapping.GenericWrite,
+        execute: mapping.GenericExecute,
+        all: mapping.GenericAll,
+    }
+}
+
 /// A driver's generic mapping, or one that maps to nothing when the
 /// driver gave none.
 ///

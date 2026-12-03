@@ -411,6 +411,46 @@ pub unsafe fn open_with(
     unsafe { open_in_reason(current_process(), body, access, attributes, kernel, 0) }
 }
 
+/// Safe typed wrapper around [`open_with`] for an owned [`object::ObRef<T>`].
+pub fn open_typed<T: object::TypedBody>(
+    obj: &object::ObRef<T>,
+    access: u32,
+    attributes: Attributes,
+    kernel: bool,
+) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    // SAFETY: `obj` owns a live OB reference to a `T::TYPE` object.
+    unsafe { open_with(obj.as_ptr().cast(), access, attributes, kernel) }
+        .map(nk_ntabi::ob::Handle::from_u64)
+}
+
+/// Safe typed wrapper around [`ObOpenObjectByPointer`] for an owned
+/// [`object::ObRef<T>`], enforcing `SeAccessCheck` for `UserMode`.
+pub fn open_object_by_ref<T: object::TypedBody>(
+    obj: &object::ObRef<T>,
+    handle_attributes: u32,
+    desired_access: u32,
+    access_mode: i8,
+) -> Result<nk_ntabi::ob::Handle, NTSTATUS> {
+    let mut handle = nk_ntabi::ob::Handle::NULL;
+    // SAFETY: `obj` owns a live OB reference of `T::TYPE`; `&raw mut handle` is a kernel local.
+    let status = unsafe {
+        ObOpenObjectByPointer(
+            obj.as_ptr().cast(),
+            handle_attributes,
+            core::ptr::null_mut(),
+            desired_access,
+            T::TYPE,
+            access_mode,
+            &raw mut handle,
+        )
+    };
+    if status == STATUS_SUCCESS {
+        Ok(handle)
+    } else {
+        Err(status)
+    }
+}
+
 /// As [`open_with`], supplying an explicit `OB_OPEN_REASON` (`0 = ObCreateHandle`,
 /// `1 = ObOpenHandle`, `2 = ObDuplicateHandle`, `3 = ObInheritHandle`) to the
 /// object type's `OpenProcedure`.
