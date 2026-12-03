@@ -205,7 +205,11 @@ pub unsafe fn copy_read(
                 let _m = MASTER.lock();
                 let before = pcm.history.get();
                 pcm.history.set(before.after(offset, u64::from(length)));
-                (before, pcm.read_ahead_mask.get())
+                (
+                    before,
+                    pcm.read_ahead_mask
+                        .load(core::sync::atomic::Ordering::Acquire),
+                )
             };
             super::lazy::schedule_read_ahead(file, scm, before, offset, length, mask);
         }

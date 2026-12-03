@@ -589,8 +589,14 @@ fn allocate_vm(
             return Err(STATUS_CONFLICTING_ADDRESSES);
         }
         // Reject `MEM_COMMIT` on image views and non-`SEC_RESERVE` mapped views (`M-14`).
+        // For `SEC_RESERVE` pagefile views, commit the backing section pages
+        // *outside* `space.lock()` so disk paging I/O and `section::reap()`
+        // never run while holding `PassiveRank::AddressSpace`.
         if let VadKind::Mapped {
-            section, is_image, ..
+            section,
+            offset,
+            is_image,
+            ..
         } = vad.kind
         {
             let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
@@ -598,7 +604,51 @@ fn allocate_vm(
             if is_image || !unsafe { super::view::is_reserve_section(sec_ptr) } {
                 return Err(STATUS_CONFLICTING_ADDRESSES);
             }
+            let vad_start = vad.start;
+            let vad_end = vad.end;
+            // SAFETY: `vad` holds a live section reference while `space.lock()` is held.
+            let sec_ref = unsafe { crate::ob::object::ObRef::new(sec_ptr.cast_mut()) };
+            drop(inner);
+            let mut commit_va = start;
+            while commit_va < end {
+                let sec_page = (offset + (commit_va - vad_start)) / PAGE_SIZE as u64;
+                // SAFETY: `sec_ref` keeps the section alive outside `space.lock()`.
+                match unsafe { super::view::section_commit_page(sec_ref.body(), sec_page) } {
+                    Ok(()) | Err(STATUS_NOT_SUPPORTED) => {}
+                    Err(st) => {
+                        drop(sec_ref);
+                        return Err(st);
+                    }
+                }
+                commit_va += PAGE_SIZE as u64;
+            }
+            drop(sec_ref);
+            inner = space.lock();
+            if inner.is_closing() {
+                return Err(STATUS_PROCESS_IS_TERMINATING);
+            }
+            let Some(&rechecked) = inner.vads.find_containing(start) else {
+                return Err(STATUS_CONFLICTING_ADDRESSES);
+            };
+            if end > rechecked.end
+                || rechecked.start != vad_start
+                || rechecked.end != vad_end
+                || !matches!(
+                    rechecked.kind,
+                    VadKind::Mapped {
+                        section: s,
+                        offset: o,
+                        is_image: false,
+                        ..
+                    } if s == section && o == offset
+                )
+            {
+                return Err(STATUS_CONFLICTING_ADDRESSES);
+            }
         }
+        let Some(&vad) = inner.vads.find_containing(start) else {
+            return Err(STATUS_CONFLICTING_ADDRESSES);
+        };
         let total_pages = (end - start) / PAGE_SIZE as u64;
         // O(1) lazy whole-VAD commit when committing an entire untouched reserved private VAD.
         if matches!(vad.kind, VadKind::Private)
@@ -646,37 +696,6 @@ fn allocate_vm(
         let mut flushed = false;
         let mut va = start;
         while va < end {
-            // Committing a range inside a mapped `SEC_RESERVE` pagefile section
-            // (e.g. Win32k committing GDI handle table pages via a temporary
-            // user view) allocates the shared backing frame in the section so
-            // any session-space or cross-process view sees the committed page.
-            if let VadKind::Mapped {
-                section,
-                offset,
-                is_image: false,
-                ..
-            } = vad.kind
-            {
-                let sec_ptr = core::ptr::with_exposed_provenance::<u8>(section);
-                let sec_page = (offset + (va - vad.start)) / PAGE_SIZE as u64;
-                // SAFETY: `vad` holds a counted section reference while `space.lock()` is held.
-                match unsafe { super::view::section_commit_page(sec_ptr, sec_page) } {
-                    Ok(()) | Err(STATUS_NOT_SUPPORTED) => {}
-                    Err(st) => {
-                        inner.uncharge_commit(to_charge.saturating_sub(newly_committed));
-                        if let Some(vad_mut) = inner.vads.find_containing_mut(start) {
-                            vad_mut.committed_pages += newly_committed;
-                        }
-                        if flushed && va > start {
-                            arch::flush_tlb_range(
-                                start,
-                                ((va - start) / PAGE_SIZE as u64) as usize,
-                            );
-                        }
-                        return Err(st);
-                    }
-                }
-            }
             let raw = space.read_pte(va);
             if !is_page_committed(vad, raw) {
                 let sw_pte = match vad.kind {

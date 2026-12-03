@@ -41,6 +41,7 @@ static EVENTS: Events = Events {
     progress: UnsafeCell::new(MaybeUninit::uninit()),
 };
 static STARTED: AtomicBool = AtomicBool::new(false);
+static READY: AtomicBool = AtomicBool::new(false);
 static CLUSTERS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static PAGES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT_CLUSTERS: AtomicU64 = AtomicU64::new(0);
@@ -50,11 +51,13 @@ pub fn init() -> Result<(), &'static str> {
     if STARTED.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
-    // SAFETY: static events initialized once before the thread runs.
+    // SAFETY: static events initialized once before `READY` is published and
+    // before the writer thread starts.
     unsafe {
         crate::ke::wait::KeInitializeEvent(EVENTS.wake.get().cast(), 1, 0); // SynchronizationEvent
         crate::ke::wait::KeInitializeEvent(EVENTS.progress.get().cast(), 1, 0);
     }
+    READY.store(true, Ordering::Release);
     crate::ke::thread::create(
         writer_thread,
         0,
@@ -66,8 +69,8 @@ pub fn init() -> Result<(), &'static str> {
 
 /// Wake the mapped-page writer to flush pending `Location::Modified` pages.
 pub fn kick() {
-    if STARTED.load(Ordering::Acquire) {
-        // SAFETY: initialized in `init()`.
+    if READY.load(Ordering::Acquire) {
+        // SAFETY: initialized before `READY` was published.
         unsafe { crate::ke::wait::KeSetEvent(EVENTS.wake.get().cast(), 0, 0) };
     }
 }
@@ -75,10 +78,10 @@ pub fn kick() {
 /// Wait up to `timeout_100ns` (negative relative 100ns units) for the writer to
 /// complete at least one cluster writeback.
 pub fn wait_progress(timeout_100ns: i64) {
-    if !STARTED.load(Ordering::Acquire) {
+    if !READY.load(Ordering::Acquire) {
         return;
     }
-    // SAFETY: initialized in `init()`.
+    // SAFETY: initialized before `READY` was published.
     unsafe {
         crate::ke::wait::wait(Some(EVENTS.progress.get().cast()), Some(timeout_100ns));
     }

@@ -35,7 +35,7 @@ fn new_pcm(file: *mut FILE_OBJECT, scm: *mut Scm) -> Pcm {
         scm: Cell::new(scm),
         next: Cell::new(core::ptr::null_mut()),
         history: Cell::new(nk_cc::readahead::History::default()),
-        read_ahead_mask: Cell::new(READ_AHEAD_MASK),
+        read_ahead_mask: core::sync::atomic::AtomicU32::new(READ_AHEAD_MASK),
     }
 }
 
@@ -345,9 +345,11 @@ unsafe fn initialize(
             }
             scm.open_count.set(scm.open_count.get() + 1);
         }
+        let open_count = scm.open_count.get();
         scm.refs.set(scm.refs.get() - 1);
-        used_spare
+        (used_spare, open_count)
     };
+    let (used_spare, open_count) = used_spare;
     free_unused(
         if created {
             core::ptr::null_mut()
@@ -361,10 +363,9 @@ unsafe fn initialize(
         },
     );
     trace(format_args!(
-        "initialize {file:p}: map {:p}{}, open {}",
+        "initialize {file:p}: map {:p}{}, open {open_count}",
         core::ptr::from_ref(scm),
         if created { " (new)" } else { "" },
-        scm.open_count.get()
     ));
     Ok(())
 }

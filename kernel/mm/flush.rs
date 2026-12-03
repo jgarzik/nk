@@ -392,6 +392,8 @@ fn gather(
 ) -> Gathered {
     let mut frames = [0u64; WRITE_CLUSTER];
     let mut nframes = 0usize;
+    let mut flush_lo = u64::MAX;
+    let mut flush_hi = 0u64;
     let a = arch::pt_arch();
     let mut g = pfn::lock();
     // SAFETY: `ss_ptr` is pinned by `ss.views` and accessed under `pfn::lock()`.
@@ -408,7 +410,8 @@ fn gather(
                     let e = entry.load(Ordering::Acquire);
                     if a.present(e) && a.dirty(e) {
                         entry.store(a.clean(e), Ordering::Release);
-                        arch::flush_tlb_page(va);
+                        flush_lo = flush_lo.min(va);
+                        flush_hi = flush_hi.max(va + PAGE_SIZE as u64);
                         pfn::frames(&mut g).db.get_mut(frame).flags |= flag::MODIFIED;
                     }
                 }
@@ -429,6 +432,13 @@ fn gather(
                     unsafe {
                         crate::ke::wait::KeInitializeEvent(event.as_mut_ptr(), 0, 0);
                         enqueue_flush_waiter(&mut g, core::ptr::from_mut(waiter));
+                    }
+                    drop(g);
+                    if flush_lo < flush_hi {
+                        arch::flush_tlb_range(
+                            flush_lo,
+                            ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
+                        );
                     }
                     return Gathered::Busy(j);
                 }
@@ -451,6 +461,13 @@ fn gather(
             _ => break,
         }
         j += 1;
+    }
+    drop(g);
+    if flush_lo < flush_hi {
+        arch::flush_tlb_range(
+            flush_lo,
+            ((flush_hi - flush_lo) / PAGE_SIZE as u64) as usize,
+        );
     }
     if nframes == 0 {
         Gathered::Clean

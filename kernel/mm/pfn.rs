@@ -193,6 +193,32 @@ pub fn pin_frame(pfn: u64, mark_dirty_if_proto: bool) -> Result<(), nk_ntabi::st
     }
 }
 
+/// Atomically check that `pfn` is currently unpinned and pin it under a single
+/// `PFN` lock acquisition (eliminating check-then-pin races in `mm::trim`).
+pub fn try_pin_if_unpinned(pfn: u64, mark_dirty_if_proto: bool) -> bool {
+    let mut guard = lock();
+    let db = &mut frames(&mut guard).db;
+    if pfn >= db.len() || db.is_pinned(pfn) {
+        return false;
+    }
+    let e = *db.get(pfn);
+    if e.has(nk_mm::pfn::flag::PROTOTYPE) {
+        if db.reference(pfn).is_err() {
+            return false;
+        }
+        if mark_dirty_if_proto {
+            db.get_mut(pfn).flags |= nk_mm::pfn::flag::MODIFIED;
+        }
+        let (ss, _) = super::section::locate_proto(e.original_pte, e.pte);
+        // SAFETY: a resident prototype frame keeps its subsection and control area live.
+        let ca = unsafe { &*(*ss).ca };
+        ca.locked_pages.set(ca.locked_pages.get() + 1);
+        true
+    } else {
+        db.pin_kernel(pfn).is_ok()
+    }
+}
+
 /// Undo [`pin_frame`]. For prototype frames, decrements `ControlArea.locked_pages`
 /// and dereferences the frame (moving unmapped frames to Standby/Modified). For
 /// non-prototype frames already freed by their owner, returns the frame to the

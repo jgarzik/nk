@@ -80,7 +80,7 @@ pub struct Pcm {
     /// The last two reads, under [`MASTER`].
     pub history: Cell<nk_cc::readahead::History>,
     /// The read-ahead granularity minus one.
-    pub read_ahead_mask: Cell<u32>,
+    pub read_ahead_mask: AtomicU32,
 }
 
 /// `PFLUSH_TO_LSN` callback registered via [`CcSetLogHandleForFileEx`].
@@ -415,9 +415,11 @@ pub unsafe extern "C" fn CcGetDirtyPages(
             for &bptr in bcbs.iter() {
                 // SAFETY: BCBs on list are live under `bcb_lock`.
                 let b = unsafe { &*bptr };
+                let _d = DIRTY.lock();
                 if b.is_dirty() {
-                    let old = b.oldest_lsn.get();
-                    let new = b.newest_lsn.get();
+                    let old = b.oldest_lsn.load(Ordering::Acquire);
+                    let new = b.newest_lsn.load(Ordering::Acquire);
+                    drop(_d);
                     items.push((b.file_offset as i64, b.byte_length, old, new));
                 }
             }

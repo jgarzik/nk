@@ -192,8 +192,12 @@ impl VacbIndex {
         if let (Storage::Tree(new), Storage::Tree(old_leaves)) =
             (&mut self.storage, &mut old.storage)
         {
+            // Swap (rather than overwrite) so any pre-allocated leaf in `self`
+            // moves into `old` and is dropped by the caller AFTER releasing
+            // `VACBS.lock()` (`Rank::CcVacbs = 102` must never drop into
+            // `Rank::Pool = 100`).
             for (slot, leaf) in new.iter_mut().zip(old_leaves.iter_mut()) {
-                *slot = leaf.take();
+                core::mem::swap(slot, leaf);
             }
             return;
         }
@@ -272,7 +276,16 @@ mod tests {
         tree.set(150, Some(4));
         let mut bigger = VacbIndex::new(100 << 20).unwrap();
         assert!(!bigger.needs_leaf_to_adopt(tree.views()));
+        // Even if `bigger` pre-allocated leaf 0 (racing with an array->tree
+        // grow), `adopt` must swap it into `tree` rather than dropping it
+        // in place under the caller's `VACBS` spinlock.
+        assert!(bigger.insert_leaf(0, Leaf::new().unwrap()).is_none());
         bigger.adopt(&mut tree);
-        assert_eq!((bigger.get(2), bigger.get(150)), (Some(9), Some(4)));
+        assert_eq!(bigger.get(2), Some(9));
+        assert_eq!(bigger.get(150), Some(4));
+        assert!(
+            !tree.needs_leaf(0),
+            "pre-allocated leaf must be moved into old, not dropped in adopt"
+        );
     }
 }

@@ -162,18 +162,38 @@ pub fn purge(
         return flush::purge_section(sop, range, false);
     };
     if uninitialize {
-        // Every file object caching the file stops caching it.
+        // Every file object caching the file stops caching it. Pin each
+        // `FILE_OBJECT` with `ObRef::try_new` under `MASTER` so a concurrent
+        // close cannot free the `FILE_OBJECT` before `CcUninitializeCacheMap`.
         loop {
-            let file = {
+            let file_ref = {
                 let _m = MASTER.lock();
-                // SAFETY: private maps on the list are live under the lock.
-                unsafe { scm.first_private().as_ref() }.map(|p| p.file_object.get())
+                let mut cur = scm.first_private();
+                let mut found = None;
+                while !cur.is_null() {
+                    // SAFETY: private maps on the list are live under `MASTER`.
+                    let p = unsafe { &*cur };
+                    let fo = p.file_object.get();
+                    // SAFETY: `fo` is on the active private cache map list;
+                    // `try_new` safely rejects objects whose refcount hit 0.
+                    if let Some(r) = unsafe { crate::ob::object::ObRef::try_new(fo.cast()) } {
+                        found = Some(r);
+                        break;
+                    }
+                    cur = p.next.get();
+                }
+                found
             };
-            let Some(file) = file else { break };
-            // SAFETY: a file object caching the file is live.
+            let Some(file_ref) = file_ref else { break };
+            // SAFETY: `file_ref` pins the `FILE_OBJECT` across uninitialize.
             unsafe {
-                super::map::CcUninitializeCacheMap(file, core::ptr::null(), core::ptr::null_mut())
-            };
+                super::map::CcUninitializeCacheMap(
+                    file_ref.body().cast(),
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                );
+            }
+            drop(file_ref);
         }
     }
     let offset = range.map_or(0, |(o, _)| o);
@@ -590,7 +610,10 @@ pub unsafe fn zero_data(
 pub unsafe extern "C" fn CcSetReadAheadGranularity(file: *mut FILE_OBJECT, granularity: u32) {
     // SAFETY: per the contract.
     if let Some(pcm) = unsafe { pcm_of(file) } {
-        pcm.read_ahead_mask.set(granularity.wrapping_sub(1));
+        pcm.read_ahead_mask.store(
+            granularity.wrapping_sub(1),
+            core::sync::atomic::Ordering::Release,
+        );
     }
 }
 
@@ -624,18 +647,11 @@ pub unsafe extern "C" fn CcSetReadAheadGranularityEx(
     unsafe { CcSetReadAheadGranularity(file, granularity) };
 }
 
-/// The map of a file object an attribute is set on: one with a file
-/// object caching it.
-///
-/// # Safety
-/// `file` is a cached file object.
-unsafe fn open_map(file: *mut FILE_OBJECT, routine: &str) -> &'static Scm {
-    // SAFETY: per the contract.
-    let scm = unsafe { cached(file, routine) };
+/// Verify `scm` has at least one open file object caching it while `MASTER` is held.
+fn check_open_locked(scm: &Scm, routine: &str) {
     if scm.open_count.get() == 0 {
         cache_manager_bugcheck(format_args!("{routine} on a map no file object has open"));
     }
-    scm
 }
 
 /// [`CcSetAdditionalCacheAttributes`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ccsetadditionalcacheattributes):
@@ -651,8 +667,9 @@ pub unsafe extern "C" fn CcSetAdditionalCacheAttributes(
     disable_write_behind: u8,
 ) {
     // SAFETY: per the contract.
-    let scm = unsafe { open_map(file, "CcSetAdditionalCacheAttributes") };
+    let scm = unsafe { cached(file, "CcSetAdditionalCacheAttributes") };
     let _m = MASTER.lock();
+    check_open_locked(scm, "CcSetAdditionalCacheAttributes");
     let mut f = scm.flags();
     f = if disable_read_ahead != 0 {
         f | flag::DISABLE_READ_AHEAD
@@ -677,12 +694,13 @@ pub unsafe extern "C" fn CcSetAdditionalCacheAttributes(
 /// As [`CcSetReadAheadGranularity`].
 pub unsafe extern "C" fn CcSetAdditionalCacheAttributesEx(file: *mut FILE_OBJECT, flags: u32) {
     // SAFETY: per the contract.
-    let scm = unsafe { open_map(file, "CcSetAdditionalCacheAttributesEx") };
+    let scm = unsafe { cached(file, "CcSetAdditionalCacheAttributesEx") };
     // SAFETY: as above.
     unsafe {
         CcSetAdditionalCacheAttributes(file, u8::from(flags & 2 != 0), u8::from(flags & 4 != 0))
     };
     let _m = MASTER.lock();
+    check_open_locked(scm, "CcSetAdditionalCacheAttributesEx");
     let mut f = scm.flags();
     let set = |f: u32, bit: u32, on: bool| if on { f | 1 << bit } else { f & !(1 << bit) };
     f = set(f, 23, flags & 0x1 != 0);
