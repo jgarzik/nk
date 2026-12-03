@@ -1585,9 +1585,9 @@ pub unsafe extern "C" fn ObReferenceObjectSafe(object: *mut c_void) -> u8 {
 /// `target_handle` is null or writable.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn ObDuplicateObject(
-    source_process: *mut c_void,
+    source_process: *mut crate::ps::process::Process,
     source_handle: *mut c_void,
-    target_process: *mut c_void,
+    target_process: *mut crate::ps::process::Process,
     target_handle: *mut *mut c_void,
     desired_access: u32,
     handle_attributes: u32,
@@ -1601,9 +1601,9 @@ pub unsafe extern "C" fn ObDuplicateObject(
     // (or `target_process` is null); `target_handle` satisfies `previous_mode`.
     unsafe {
         super::directory::duplicate_object_in(
-            source_process.cast(),
+            source_process,
             source_handle,
-            target_process.cast(),
+            target_process,
             target_handle,
             desired_access,
             handle_attributes,

@@ -385,9 +385,9 @@ unsafe fn create_peb_in_attached(
 pub unsafe fn create_process(
     image_path: &str,
     cmd_line: &str,
-    parent: *mut u8,
+    parent: *mut super::process::Process,
     inherit_handles: bool,
-) -> Result<ObRef, NTSTATUS> {
+) -> Result<ObRef<super::process::Process>, NTSTATUS> {
     let params = super::create::CapturedParams {
         image_path: wide_nul(image_path),
         command_line: wide_nul(cmd_line),
@@ -422,10 +422,10 @@ pub unsafe fn create_process(
 pub unsafe fn create_process_with_params(
     image_path: &str,
     caller_params: Option<&super::create::CapturedParams>,
-    parent: *mut u8,
+    parent: *mut super::process::Process,
     inherit_handles: bool,
     session_id: u32,
-) -> Result<(ObRef, u64), NTSTATUS> {
+) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
     // SAFETY: per the contract.
     unsafe {
         create_process_with_params_as(
@@ -451,12 +451,12 @@ pub unsafe fn create_process_with_params(
 pub unsafe fn create_process_with_params_as(
     image_path: &str,
     caller_params: Option<&super::create::CapturedParams>,
-    parent: *mut u8,
+    parent: *mut super::process::Process,
     inherit_handles: bool,
     session_id: u32,
     requestor_mode: i8,
     explicit_token: Option<ObRef>,
-) -> Result<(ObRef, u64), NTSTATUS> {
+) -> Result<(ObRef<super::process::Process>, u64), NTSTATUS> {
     sysdll::ensure_loaded()?;
     let exe_bytes = crate::io::file::read_file_bytes_as(image_path, requestor_mode)?;
     let entry_rva = nk_pe::Pe::parse(&exe_bytes)
@@ -482,7 +482,7 @@ pub unsafe fn create_process_with_params_as(
             inherit_handles,
         )
     }?;
-    let proc_body = proc_ref.body();
+    let proc_body = proc_ref.as_ptr();
 
     // Install any explicit primary token BEFORE `set_process_session` and
     // `publish_cid` so `EPROCESS.Token` is immutable once globally visible.
@@ -534,7 +534,7 @@ pub unsafe fn create_process_with_params_as(
     let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
     // SAFETY: `proc_body` is live; attach, create PEB, detach.
     let (peb_va, params_va) = unsafe {
-        super::process::KeStackAttachProcess(proc_body.cast(), apc_state.as_mut_ptr());
+        super::process::KeStackAttachProcess(proc_body, apc_state.as_mut_ptr());
         let res = create_peb_in_attached(
             image_base,
             &image_info,
@@ -567,6 +567,7 @@ pub unsafe fn create_process_with_params_as(
     // was written by `process::create_user_process`.
     let parent_pid = unsafe {
         proc_body
+            .cast::<u8>()
             .add(proc_layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
             .cast::<u64>()
             .read()
@@ -596,12 +597,13 @@ pub unsafe fn create_process_with_params_as(
     core::mem::forget(exe_sec);
     // SAFETY: `proc_body` is newly created and exclusively owned here.
     unsafe {
-        proc_body.add(proc_layout::PEB).cast::<u64>().write(peb_va);
-        proc_body
+        let proc_raw = proc_body.cast::<u8>();
+        proc_raw.add(proc_layout::PEB).cast::<u64>().write(peb_va);
+        proc_raw
             .add(proc_layout::SECTION_BASE_ADDRESS)
             .cast::<u64>()
             .write(image_base);
-        proc_body
+        proc_raw
             .add(proc_layout::SECTION_OBJECT)
             .cast::<*mut u8>()
             .write(sec_ptr);
@@ -615,8 +617,8 @@ pub unsafe fn create_process_with_params_as(
     // SAFETY: `proc_body` and `parent` are live processes.
     let (pid, parent_pid) = unsafe {
         (
-            super::process::PsGetProcessId(proc_body.cast()).addr() as u64,
-            super::process::PsGetProcessId(parent.cast()).addr() as u64,
+            super::process::PsGetProcessId(proc_body).addr() as u64,
+            super::process::PsGetProcessId(parent).addr() as u64,
         )
     };
     let mut img_us = UNICODE_STRING {
@@ -654,7 +656,7 @@ pub unsafe fn create_process_with_params_as(
     };
     // SAFETY: `proc_body` and `notify_info` are valid for the call.
     let notify_st = unsafe {
-        super::notify::dispatch_process(proc_body.cast(), parent_pid, pid, Some(&mut notify_info))
+        super::notify::dispatch_process(proc_body, parent_pid, pid, Some(&mut notify_info))
     };
     if !nt_success(notify_st) {
         return Err(notify_st);
@@ -706,7 +708,7 @@ fn user_thread_trampoline(arg: usize) {
 /// `process` is a live user `EPROCESS` created by [`create_process`].
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn create_thread(
-    process: *mut u8,
+    process: *mut super::process::Process,
     start_address: u64,
     start_param: u64,
     stack_reserve: u64,
@@ -771,7 +773,7 @@ pub unsafe fn create_thread(
     let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
     // SAFETY: `process` is live.
     let setup: Result<(u64, u64, u64), NTSTATUS> = unsafe {
-        super::process::KeStackAttachProcess(process.cast(), apc_state.as_mut_ptr());
+        super::process::KeStackAttachProcess(process, apc_state.as_mut_ptr());
         let mut stack_alloc_va: Option<u64> = None;
         let mut teb_alloc_va: Option<u64> = None;
         let r = (|| -> Result<(u64, u64, u64), NTSTATUS> {
@@ -962,7 +964,10 @@ pub unsafe fn create_thread(
     state.active_threads.fetch_add(1, Ordering::AcqRel);
     // SAFETY: `process` is live.
     unsafe {
-        let slot = process.add(proc_layout::ACTIVE_THREADS).cast::<AtomicU32>();
+        let slot = process
+            .cast::<u8>()
+            .add(proc_layout::ACTIVE_THREADS)
+            .cast::<AtomicU32>();
         (*slot).fetch_add(1, Ordering::AcqRel);
     }
 
@@ -987,13 +992,17 @@ pub unsafe fn create_thread(
 ///
 /// # Safety
 /// `proc_ptr` is a live non-System `EPROCESS`.
-pub unsafe fn terminate_other_threads(proc_ptr: *mut u8, exit_status: NTSTATUS) -> bool {
+pub unsafe fn terminate_other_threads(
+    proc_ptr: *mut super::process::Process,
+    exit_status: NTSTATUS,
+) -> bool {
     if proc_ptr.is_null() || proc_ptr == super::process::system() {
         return true;
     }
     // SAFETY: per the contract.
     let pid = unsafe {
         proc_ptr
+            .cast::<u8>()
             .add(proc_layout::UNIQUE_PROCESS_ID)
             .cast::<u64>()
             .read()
@@ -1031,13 +1040,17 @@ pub unsafe fn terminate_other_threads(proc_ptr: *mut u8, exit_status: NTSTATUS) 
 ///
 /// # Safety
 /// `proc_ptr` is a live non-System `EPROCESS`.
-pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) {
+pub unsafe fn mark_process_terminated(
+    proc_ptr: *mut super::process::Process,
+    exit_status: NTSTATUS,
+) {
     if proc_ptr.is_null() || proc_ptr == super::process::system() {
         return;
     }
+    let proc_raw = proc_ptr.cast::<u8>();
     // SAFETY: `proc_ptr` is live.
     let first_to_terminate = unsafe {
-        let st_ptr = proc_ptr.add(proc_layout::EXIT_STATUS).cast::<AtomicU32>();
+        let st_ptr = proc_raw.add(proc_layout::EXIT_STATUS).cast::<AtomicU32>();
         let was_pending = (*st_ptr)
             .compare_exchange(
                 STATUS_PENDING as u32,
@@ -1101,22 +1114,22 @@ pub unsafe fn mark_process_terminated(proc_ptr: *mut u8, exit_status: NTSTATUS) 
         // Release `EPROCESS.SectionObject` at exit time so the executable image
         // file is unpinned immediately even while a parent still holds a handle
         // to the terminated process (`M-04`).
-        let sec_slot = proc_ptr
+        let sec_slot = proc_raw
             .add(proc_layout::SECTION_OBJECT)
             .cast::<core::sync::atomic::AtomicPtr<u8>>();
         let sec = (*sec_slot).swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !sec.is_null() {
             object::dereference(sec);
         }
-        let pid = proc_ptr
+        let pid = proc_raw
             .add(proc_layout::UNIQUE_PROCESS_ID)
             .cast::<u64>()
             .read();
-        let parent_pid = proc_ptr
+        let parent_pid = proc_raw
             .add(proc_layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
             .cast::<u64>()
             .read();
-        super::notify::dispatch_process(proc_ptr.cast(), parent_pid, pid, None);
+        super::notify::dispatch_process(proc_ptr, parent_pid, pid, None);
         super::job::on_process_exit(proc_ptr);
         crate::ex::wnf::on_process_exit(pid);
         crate::etw::trace::on_process_exit(pid);
@@ -1137,12 +1150,13 @@ pub fn terminate_current_process(exit_status: NTSTATUS) -> ! {
     // SAFETY: `me` is the running thread.
     let proc_ptr = unsafe {
         thread::set_exit_status(me, exit_status);
-        super::process::PsGetThreadProcess(me.cast()).cast::<u8>()
+        super::process::PsGetThreadProcess(me.cast())
     };
     if crate::kd::trace_miss() && !proc_ptr.is_null() {
+        let proc_raw = proc_ptr.cast::<u8>();
         // SAFETY: `proc_ptr` is kept alive by `me`.
         let pid = unsafe {
-            proc_ptr
+            proc_raw
                 .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
                 .cast::<u64>()
                 .read()
@@ -1151,7 +1165,7 @@ pub fn terminate_current_process(exit_status: NTSTATUS) -> ! {
         // SAFETY: `proc_ptr` is a live `EPROCESS` with `IMAGE_FILE_NAME` (15 bytes).
         unsafe {
             core::ptr::copy_nonoverlapping(
-                proc_ptr.add(nk_ntabi::process::IMAGE_FILE_NAME),
+                proc_raw.add(nk_ntabi::process::IMAGE_FILE_NAME),
                 name_buf.as_mut_ptr(),
                 15,
             );
@@ -1176,7 +1190,7 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     let me = thread::current();
     // SAFETY: `me` is the running thread.
     let (proc_ptr, pid, tid) = unsafe {
-        let p = super::process::PsGetThreadProcess(me.cast()).cast::<u8>();
+        let p = super::process::PsGetThreadProcess(me.cast());
         let cid = thread::object_field::<[u64; 2]>(me, thread_layout::CID).read();
         (p, cid[0], cid[1])
     };
@@ -1195,6 +1209,7 @@ pub fn notify_thread_exit(exit_status: NTSTATUS) {
     // SAFETY: `proc_ptr` is live.
     unsafe {
         let slot = proc_ptr
+            .cast::<u8>()
             .add(proc_layout::ACTIVE_THREADS)
             .cast::<AtomicU32>();
         (*slot).fetch_sub(1, Ordering::AcqRel);
@@ -1223,7 +1238,7 @@ pub fn create_suspended_process(
     info: &BootInfo,
     image_path: &str,
     cmd_line: &str,
-) -> Result<ObRef, NTSTATUS> {
+) -> Result<ObRef<super::process::Process>, NTSTATUS> {
     sysdll::ensure_system_root(info)?;
     // SAFETY: `system()` is always live.
     unsafe { create_process(image_path, cmd_line, super::process::system(), false) }
@@ -1236,14 +1251,14 @@ pub fn start_first(
     info: &BootInfo,
     image_path: &str,
     cmd_line: &str,
-) -> Result<(ObRef, ObRef), NTSTATUS> {
+) -> Result<(ObRef<super::process::Process>, ObRef), NTSTATUS> {
     sysdll::ensure_system_root(info)?;
     // SAFETY: `system()` is always live.
     let proc_ref =
         unsafe { create_process(image_path, cmd_line, super::process::system(), false) }?;
     // SAFETY: `proc_ref` is a live user process created above.
     let (entry, peb_va, stack_reserve, stack_commit) = unsafe {
-        let s = super::process::user_state(proc_ref.body()).ok_or(STATUS_UNSUCCESSFUL)?;
+        let s = super::process::user_state(proc_ref.as_ptr()).ok_or(STATUS_UNSUCCESSFUL)?;
         (
             s.entry_va,
             s.peb_va,
@@ -1254,7 +1269,7 @@ pub fn start_first(
     // SAFETY: `proc_ref` is live.
     let th_ref = unsafe {
         create_thread(
-            proc_ref.body(),
+            proc_ref.as_ptr(),
             entry,
             peb_va,
             stack_reserve,
@@ -1270,7 +1285,7 @@ pub fn start_first(
 ///
 /// # Safety
 /// `proc_ptr` must be a live `EPROCESS`.
-pub unsafe fn update_peb_session_id(proc_ptr: *mut u8, session_id: u32) {
+pub unsafe fn update_peb_session_id(proc_ptr: *mut super::process::Process, session_id: u32) {
     // SAFETY: per the contract.
     let Some(peb_va) = unsafe { super::process::user_state(proc_ptr) }.map(|s| s.peb_va) else {
         return;
@@ -1281,7 +1296,7 @@ pub unsafe fn update_peb_session_id(proc_ptr: *mut u8, session_id: u32) {
     let mut apc = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
     // SAFETY: `proc_ptr` is a live `EPROCESS`.
     unsafe {
-        super::process::KeStackAttachProcess(proc_ptr.cast(), apc.as_mut_ptr());
+        super::process::KeStackAttachProcess(proc_ptr, apc.as_mut_ptr());
         let field_va = peb_va + core::mem::offset_of!(PEB, SessionId) as u64;
         let bytes = session_id.to_le_bytes();
         let _ = crate::mm::user::copy(field_va as *mut u8, bytes.as_ptr(), bytes.len());

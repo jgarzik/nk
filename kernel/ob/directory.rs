@@ -855,9 +855,9 @@ pub unsafe extern "C" fn NtCreateSymbolicLinkObject(
 /// `target_handle` is null or satisfies `mode`.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn duplicate_object_in(
-    src_proc: *mut u8,
+    src_proc: *mut crate::ps::process::Process,
     source_handle: *mut c_void,
-    dst_proc: *mut u8,
+    dst_proc: *mut crate::ps::process::Process,
     target_handle: *mut *mut c_void,
     desired_access: u32,
     handle_attributes: u32,
@@ -996,9 +996,8 @@ pub unsafe extern "C" fn NtDuplicateObject(
     let mode = crate::svc::capture::mode();
     let hmode = crate::svc::capture::handle_mode(mode);
 
-    let (src_proc, _) = match handle::reference_for(
-        source_process_handle as u64,
-        Some(&raw const object::PROCESS_TYPE),
+    let (src_proc, _) = match handle::reference_typed::<crate::ps::process::Process>(
+        nk_ntabi::ob::Handle::from_raw(source_process_handle),
         PROCESS_DUP_HANDLE,
         hmode,
     ) {
@@ -1008,9 +1007,8 @@ pub unsafe extern "C" fn NtDuplicateObject(
     let dst_proc = if target_process_handle.is_null() {
         None
     } else {
-        match handle::reference_for(
-            target_process_handle as u64,
-            Some(&raw const object::PROCESS_TYPE),
+        match handle::reference_typed::<crate::ps::process::Process>(
+            nk_ntabi::ob::Handle::from_raw(target_process_handle),
             PROCESS_DUP_HANDLE,
             hmode,
         ) {
@@ -1021,11 +1019,11 @@ pub unsafe extern "C" fn NtDuplicateObject(
     // SAFETY: `src_proc` and `dst_proc` are pinned by `ObRef` for this call.
     unsafe {
         duplicate_object_in(
-            src_proc.body(),
+            src_proc.as_ptr(),
             source_handle,
             dst_proc
                 .as_ref()
-                .map_or(core::ptr::null_mut(), object::ObRef::body),
+                .map_or(core::ptr::null_mut(), object::ObRef::as_ptr),
             target_handle,
             desired_access,
             handle_attributes,

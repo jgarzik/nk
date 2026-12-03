@@ -1191,11 +1191,11 @@ fn mdl_advance_mapped() -> Result<(), &'static str> {
                 pfns.add(0).write(p0);
                 pfns.add(1).write(p1);
                 let proc_ptr = crate::ps::process::PsGetCurrentProcess();
-                (*umdl).Process = proc_ptr;
+                (*umdl).Process = proc_ptr.cast();
                 (*umdl).MdlFlags |= MDL_PAGES_LOCKED;
 
                 let st = MmAdvanceMdl(umdl, PAGE as u32);
-                let proc_kept = (*umdl).Process == proc_ptr;
+                let proc_kept = (*umdl).Process == proc_ptr.cast();
                 if (*umdl).MdlFlags & MDL_PAGES_LOCKED != 0 {
                     MmUnlockPages(umdl);
                 }
@@ -4217,11 +4217,11 @@ fn ps_audit() -> Result<(), &'static str> {
         .map_err(|_| "create_minimal failed in ps.audit")?;
     // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
     unsafe {
-        if process::PsGetProcessPriorityClass(test_proc.body().cast()) != 2 {
+        if process::PsGetProcessPriorityClass(test_proc.as_ptr()) != 2 {
             return Err("default PsGetProcessPriorityClass != 2 (PS-2)");
         }
-        process::PsSetProcessPriorityClass(test_proc.body().cast(), 3);
-        if process::PsGetProcessPriorityClass(test_proc.body().cast()) != 3 {
+        process::PsSetProcessPriorityClass(test_proc.as_ptr(), 3);
+        if process::PsGetProcessPriorityClass(test_proc.as_ptr()) != 3 {
             return Err("PsSetProcessPriorityClass did not persist value (PS-2)");
         }
     }
@@ -4230,7 +4230,7 @@ fn ps_audit() -> Result<(), &'static str> {
     static RUNDOWN_DONE: AtomicBool = AtomicBool::new(false);
     RUNDOWN_DONE.store(false, Ordering::SeqCst);
     fn rundown_waiter(proc_addr: usize) {
-        let p = core::ptr::with_exposed_provenance_mut::<u8>(proc_addr);
+        let p = core::ptr::with_exposed_provenance_mut::<process::Process>(proc_addr);
         // SAFETY: `p` is pinned by an OB reference until `rundown_waiter` completes.
         unsafe {
             process::wait_exit_rundown(p);
@@ -4238,14 +4238,13 @@ fn ps_audit() -> Result<(), &'static str> {
         RUNDOWN_DONE.store(true, Ordering::Release);
     }
     // SAFETY: `test_proc` is live.
-    if unsafe { process::PsAcquireProcessExitSynchronization(test_proc.body().cast()) }
-        != STATUS_SUCCESS
+    if unsafe { process::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) } != STATUS_SUCCESS
     {
         return Err("PsAcquireProcessExitSynchronization failed on live process (PS-2)");
     }
     let waiter = thread::create_referenced(
         rundown_waiter,
-        test_proc.body().addr(),
+        test_proc.as_ptr().addr(),
         thread::NORMAL_PRIORITY,
         thread::ANYWHERE,
     )
@@ -4256,14 +4255,14 @@ fn ps_audit() -> Result<(), &'static str> {
     if RUNDOWN_DONE.load(Ordering::Acquire) {
         // SAFETY: balance acquire and waiter ref before returning error.
         unsafe {
-            process::PsReleaseProcessExitSynchronization(test_proc.body().cast());
+            process::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
             object::dereference(waiter.cast());
         }
         return Err("wait_exit_rundown completed while exit sync was held (PS-2)");
     }
     // SAFETY: release our hold so `rundown_waiter` unblocks, then wait for `waiter`.
     unsafe {
-        process::PsReleaseProcessExitSynchronization(test_proc.body().cast());
+        process::PsReleaseProcessExitSynchronization(test_proc.as_ptr());
         let _ = crate::ke::wait::KeWaitForSingleObject(
             waiter.cast(),
             0,
@@ -4278,11 +4277,11 @@ fn ps_audit() -> Result<(), &'static str> {
     }
     // Subsequent acquire on a drained process must return STATUS_PROCESS_IS_TERMINATING.
     // SAFETY: `test_proc` is still live via `ObRef`.
-    let late_st = unsafe { process::PsAcquireProcessExitSynchronization(test_proc.body().cast()) };
+    let late_st = unsafe { process::PsAcquireProcessExitSynchronization(test_proc.as_ptr()) };
     if late_st != STATUS_PROCESS_IS_TERMINATING {
         if late_st == STATUS_SUCCESS {
             // SAFETY: balance unexpected acquire.
-            unsafe { process::PsReleaseProcessExitSynchronization(test_proc.body().cast()) };
+            unsafe { process::PsReleaseProcessExitSynchronization(test_proc.as_ptr()) };
         }
         return Err("PsAcquireProcessExitSynchronization succeeded after rundown (PS-2)");
     }
@@ -4387,7 +4386,7 @@ fn ps_audit() -> Result<(), &'static str> {
     // SAFETY: `test_proc` is a live `PROCESS_TYPE` object.
     let other_h = unsafe {
         handle::open_with(
-            test_proc.body(),
+            test_proc.as_ptr().cast(),
             0x001F_FFFF,
             nk_ob::handles::Attributes::default(),
             true,

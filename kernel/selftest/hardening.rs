@@ -129,14 +129,17 @@ mod x64 {
     }
 
     /// Run `f` attached to a fresh minimal user process (`KeStackAttachProcess`).
-    fn with_attached_proc<R>(name: &[u8], f: impl FnOnce(*mut u8) -> R) -> Result<R, &'static str> {
+    fn with_attached_proc<R>(
+        name: &[u8],
+        f: impl FnOnce(*mut process::Process) -> R,
+    ) -> Result<R, &'static str> {
         // SAFETY: `process::system()` is live forever.
         let proc_ref = unsafe { process::create_minimal(name, process::system(), false) }
             .map_err(|_| "failed to create test process")?;
-        let proc = proc_ref.body();
+        let proc = proc_ref.as_ptr();
         let mut apc = MaybeUninit::<KAPC_STATE>::zeroed();
         // SAFETY: `proc` is kept alive by `proc_ref`.
-        unsafe { process::KeStackAttachProcess(proc.cast(), apc.as_mut_ptr()) };
+        unsafe { process::KeStackAttachProcess(proc, apc.as_mut_ptr()) };
         let out = f(proc);
         // SAFETY: matches `KeStackAttachProcess` above.
         unsafe { process::KeUnstackDetachProcess(apc.as_mut_ptr()) };
@@ -1209,7 +1212,8 @@ mod x64 {
                     {
                         return Err("PsChargeProcessPagedPoolQuota accepted null process");
                     }
-                    let fake_non_sys = core::ptr::without_provenance_mut::<c_void>(0x1000);
+                    let fake_non_sys =
+                        core::ptr::without_provenance_mut::<crate::ps::process::Process>(0x1000);
                     if crate::ps::process::PsChargeProcessPagedPoolQuota(fake_non_sys, 4096)
                         != STATUS_SUCCESS
                     {
@@ -1768,7 +1772,7 @@ nk_harden_ss_end:
     }
 
     fn run_snippet(
-        proc: *mut u8,
+        proc: *mut process::Process,
         code_pa: u64,
         start: *const u8,
         end: *const u8,
@@ -1801,7 +1805,7 @@ nk_harden_ss_end:
         // SAFETY: `process::system()` is live forever.
         let proc_ref = unsafe { process::create_minimal(b"h-trap.exe", process::system(), false) }
             .map_err(|_| "failed to create trap test process")?;
-        let proc = proc_ref.body();
+        let proc = proc_ref.as_ptr();
         // SAFETY: `proc_ref` keeps `proc` alive.
         let space = unsafe { process::address_space(proc) }.ok_or("no AddressSpace")?;
         let code_pa = mm::alloc_frames(1).ok_or("OOM code_pa")?;
@@ -2214,7 +2218,7 @@ nk_harden_ss_end:
         // SAFETY: `process::system()` is live forever.
         let proc_ref = unsafe { process::create_minimal(b"h-race.exe", process::system(), false) }
             .map_err(|_| "failed to create race process")?;
-        let proc = proc_ref.body();
+        let proc = proc_ref.as_ptr();
 
         static RACE_BASE: AtomicUsize = AtomicUsize::new(0);
         static RACE_DONE: AtomicBool = AtomicBool::new(false);
@@ -2494,7 +2498,7 @@ nk_harden_ss_end:
         // SAFETY: `process::system()` is live forever.
         let parent_ref = unsafe { process::create_minimal(b"h-par.exe", process::system(), false) }
             .map_err(|_| "failed to create parent process")?;
-        let parent = parent_ref.body();
+        let parent = parent_ref.as_ptr();
         let mut h_non0 = 0u64;
         let mut h_inh1 = 0u64;
         let mut h_non2 = 0u64;
@@ -2538,9 +2542,9 @@ nk_harden_ss_end:
         // SAFETY: `parent` is live; create child with `inherit = true`.
         let child_ref = unsafe { process::create_minimal(b"h-chd.exe", parent, true) }
             .map_err(|_| "failed to create inheriting child process")?;
-        let child = child_ref.body();
+        let child = child_ref.as_ptr();
         // SAFETY: attaching to `child` to verify exact slot values!
-        unsafe { process::KeStackAttachProcess(child.cast(), apc.as_mut_ptr()) };
+        unsafe { process::KeStackAttachProcess(child, apc.as_mut_ptr()) };
         let child_ok = (|| -> Result<(), &'static str> {
             if handle::reference(h_non0, Some(&raw const object::EVENT_TYPE)).is_ok()
                 || handle::reference(h_non2, Some(&raw const object::EVENT_TYPE)).is_ok()
@@ -3680,7 +3684,7 @@ nk_harden_ss_end:
             // SAFETY: `parent_proc` is live.
             let child_ref = unsafe { process::create_minimal(b"pjs-chd", parent_proc, false) }
                 .map_err(|_| "create_minimal child failed")?;
-            let child_body = child_ref.body();
+            let child_body = child_ref.as_ptr().cast::<u8>();
 
             // Open a query-only handle to `child` and verify `NtAssignProcessToJobObject`
             // rejects it (needs `PROCESS_SET_QUOTA | PROCESS_TERMINATE`).
@@ -4465,7 +4469,7 @@ nk_harden_ss_end:
                 // SAFETY: `process::system()` is live forever.
                 let other_h = unsafe {
                     crate::ob::handle::open_with(
-                        process::system(),
+                        process::system().cast(),
                         0x001F_FFFF,
                         nk_ob::handles::Attributes::default(),
                         false,
@@ -4989,12 +4993,12 @@ nk_harden_ss_end:
             }
             .map_err(|_| "create_minimal for OB-1 failed")?;
             // SAFETY: `dead` is a live minimal process.
-            unsafe { handle::close_all_handles(dead.body()) };
+            unsafe { handle::close_all_handles(dead.as_ptr()) };
             // SAFETY: `dead` is live; inserting into its closed table must fail.
             let post_close = unsafe {
                 handle::open_in_reason(
-                    dead.body(),
-                    dead.body(),
+                    dead.as_ptr(),
+                    dead.as_ptr().cast(),
                     0x001F_FFFF,
                     nk_ob::handles::Attributes::default(),
                     false,

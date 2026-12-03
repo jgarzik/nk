@@ -57,15 +57,12 @@ fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
     let need_attach = crate::ke::irql::current() < crate::ke::irql::DISPATCH_LEVEL
         && !cur_thread.is_null()
         && !system.is_null()
-        && !core::ptr::eq(
-            crate::ps::process::IoGetCurrentProcess().cast::<u8>(),
-            system,
-        );
+        && !core::ptr::eq(crate::ps::process::IoGetCurrentProcess(), system);
     if need_attach {
         let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
         // SAFETY: `system` is the permanent System `EPROCESS` and IRQL < DISPATCH_LEVEL.
         unsafe {
-            crate::ps::process::KeStackAttachProcess(system.cast(), apc_state.as_mut_ptr());
+            crate::ps::process::KeStackAttachProcess(system, apc_state.as_mut_ptr());
         }
         let result = arch::firmware_call(call);
         // SAFETY: `apc_state` was populated by `KeStackAttachProcess` above.

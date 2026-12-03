@@ -104,7 +104,7 @@ pub unsafe extern "C" fn NtInitializeNlsFiles(
             return st;
         }
     }
-    let me = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
+    let me = crate::ps::process::PsGetCurrentProcess();
     // SAFETY: `me` is the current live `EPROCESS`.
     let (base, size) = match unsafe { crate::ps::sysdll::map_locale_nls_into(me) } {
         Ok(mapped) => mapped,
@@ -144,7 +144,7 @@ pub unsafe extern "C" fn NtGetNlsSectionPtr(
     section_size: *mut u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    let me = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
+    let me = crate::ps::process::PsGetCurrentProcess();
     // SAFETY: `me` is the current live `EPROCESS`.
     let (base, size) =
         match unsafe { crate::ps::sysdll::map_nls_section_into(me, nls_type, code_page) } {

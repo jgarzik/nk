@@ -180,11 +180,12 @@ pub unsafe extern "C" fn PsCreateSystemThread(
         return STATUS_INVALID_PARAMETER;
     };
     let target_proc = if !process_handle.is_null() {
-        match handle::reference(
-            process_handle.addr() as u64,
-            Some(&raw const object::PROCESS_TYPE),
+        match handle::reference_typed::<process::Process>(
+            nk_ntabi::ob::Handle::from_raw(process_handle),
+            0,
+            nk_ob::handles::Mode::Kernel,
         ) {
-            Ok(p) => Some(p),
+            Ok((p, _)) => Some(p),
             Err(st) => return st,
         }
     } else {
@@ -205,20 +206,20 @@ pub unsafe extern "C" fn PsCreateSystemThread(
     unsafe {
         create_system_thread(routine, start_context, |thread| {
             let proc_body = if let Some(ref p) = target_proc {
-                thread::assign_process(thread.cast(), p.body());
+                thread::assign_process(thread.cast(), p.as_ptr());
                 // System threads inside a user process (e.g. `win32k` RIT/MIT
                 // in `csrss.exe`) still carry `MISC_FLAG_SYSTEM_THREAD`.
                 let flags =
                     thread::object_field::<u32>(thread.cast(), nk_ntabi::thread::MISC_FLAGS);
                 flags.write(flags.read() | nk_ntabi::thread::MISC_FLAG_SYSTEM_THREAD);
-                p.body()
+                p.as_ptr()
             } else {
                 process::system()
             };
             if !client_id.is_null() {
                 let cid = client_id.cast::<CLIENT_ID>();
                 cid.write_unaligned(CLIENT_ID {
-                    UniqueProcess: process::PsGetProcessId(proc_body.cast()),
+                    UniqueProcess: process::PsGetProcessId(proc_body),
                     UniqueThread: process::PsGetThreadId(thread.cast()),
                 });
             }
@@ -407,9 +408,8 @@ pub unsafe extern "C" fn NtOpenProcess(
         // SAFETY: `th` holds a reference to a live `ETHREAD`, whose process stays
         // live at least as long as the thread.
         unsafe {
-            let p = process::PsGetThreadProcess(th.body().cast()).cast::<u8>();
-            object::reference(p);
-            object::ObRef::adopt(p)
+            let p = process::PsGetThreadProcess(th.body().cast());
+            object::ObRef::new_typed(p)
         }
     } else {
         match cid::lookup_process(pid) {
@@ -418,16 +418,17 @@ pub unsafe extern "C" fn NtOpenProcess(
         }
     };
     // SAFETY: `target` holds a live reference to the target `EPROCESS`.
-    let granted =
-        match unsafe { check_process_or_thread_access(target.body(), desired_access, mode) } {
-            Ok(g) => g,
-            Err(st) => return st,
-        };
+    let granted = match unsafe {
+        check_process_or_thread_access(target.as_ptr().cast(), desired_access, mode)
+    } {
+        Ok(g) => g,
+        Err(st) => return st,
+    };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
     // SAFETY: `target` holds a reference for the duration of `open_with`.
     let h = match unsafe {
         handle::open_with(
-            target.body(),
+            target.as_ptr().cast(),
             granted,
             Attributes {
                 inherit: (oa.attributes & OBJ_INHERIT) != 0,

@@ -398,7 +398,9 @@ pub fn ensure_loaded() -> Result<(), NTSTATUS> {
 ///
 /// # Safety
 /// `process` is a live non-System `EPROCESS` with an initialized `AddressSpace`.
-pub unsafe fn map_into_process(process: *mut u8) -> Result<MappedSysDll, NTSTATUS> {
+pub unsafe fn map_into_process(
+    process: *mut super::process::Process,
+) -> Result<MappedSysDll, NTSTATUS> {
     ensure_loaded()?;
     // SAFETY: per the contract.
     let space =
@@ -479,7 +481,7 @@ pub unsafe fn map_into_process(process: *mut u8) -> Result<MappedSysDll, NTSTATU
     // SAFETY: `process` is a live `EPROCESS`; `init_block_va` lies inside `ntdll.dll`'s `.mrdata`
     // (mapped WRITECOPY), and `mm::user::copy` fault-protects the write.
     let patch_res = unsafe {
-        super::process::KeStackAttachProcess(process.cast(), apc_state.as_mut_ptr());
+        super::process::KeStackAttachProcess(process, apc_state.as_mut_ptr());
         let r = mm::user::copy(
             core::ptr::with_exposed_provenance_mut(init_block_va as usize),
             (&raw const init_block).cast::<u8>(),
@@ -513,7 +515,7 @@ pub unsafe fn map_into_process(process: *mut u8) -> Result<MappedSysDll, NTSTATU
 /// # Safety
 /// `process` must be a live user `EPROCESS` with an initialized `AddressSpace`.
 unsafe fn map_cached_nls_file(
-    process: *mut u8,
+    process: *mut super::process::Process,
     cache: &PushLock<Option<CachedNlsBlob>>,
     paths: &[&str],
 ) -> Result<(u64, usize), NTSTATUS> {
@@ -562,7 +564,9 @@ unsafe fn map_cached_nls_file(
 ///
 /// # Safety
 /// `process` must be a live user `EPROCESS`.
-pub unsafe fn map_locale_nls_into(process: *mut u8) -> Result<(u64, usize), NTSTATUS> {
+pub unsafe fn map_locale_nls_into(
+    process: *mut super::process::Process,
+) -> Result<(u64, usize), NTSTATUS> {
     // SAFETY: per the contract.
     unsafe {
         map_cached_nls_file(
@@ -578,7 +582,7 @@ pub unsafe fn map_locale_nls_into(process: *mut u8) -> Result<(u64, usize), NTST
 /// # Safety
 /// `process` must be a live user `EPROCESS`.
 pub unsafe fn map_nls_section_into(
-    process: *mut u8,
+    process: *mut super::process::Process,
     nls_type: u32,
     code_page: u32,
 ) -> Result<(u64, u32), NTSTATUS> {

@@ -835,10 +835,10 @@ fn allocate(stack: Stack, thread_priority: u8, state: u8) -> Option<*mut Thread>
         next_processor(thread).store(pcr::current_processor(), Ordering::Relaxed);
         let process = crate::ps::process::system();
         field::<usize>(thread, layout::SILO).write(nk_ntabi::silo::THREAD_NOT_ATTACHED);
-        field::<*mut u8>(thread, layout::PROCESS).write(process);
+        field::<*mut crate::ps::process::Process>(thread, layout::PROCESS).write(process);
         field::<u32>(thread, nk_ntabi::thread::CROSS_THREAD_FLAGS)
             .write(crate::ps::process::thread_priorities(process));
-        field::<*mut u8>(thread, layout::APC_STATE_PROCESS).write(process);
+        field::<*mut crate::ps::process::Process>(thread, layout::APC_STATE_PROCESS).write(process);
         let tid = crate::ps::process::new_thread_id();
         field::<[u64; 2]>(thread, layout::CID).write([nk_ntabi::process::SYSTEM_PROCESS_ID, tid]);
         set_state(thread, state);
@@ -952,21 +952,22 @@ pub fn create_unstarted_unpublished(
 /// `thread` came from [`create_unstarted`] and has not yet started; `process`
 /// is a live `EPROCESS`.
 #[allow(dead_code)]
-pub unsafe fn assign_process(thread: *mut Thread, process: *mut u8) {
+pub unsafe fn assign_process(thread: *mut Thread, process: *mut crate::ps::process::Process) {
     // SAFETY: per the contract; exclusive access before the thread runs.
     unsafe {
-        let old = field::<*mut u8>(thread, layout::PROCESS).read();
+        let old = field::<*mut crate::ps::process::Process>(thread, layout::PROCESS).read();
         if old != process {
             let sys = crate::ps::process::system();
             if process != sys {
-                ob::object::reference(process);
+                ob::object::reference(process.cast());
             }
             if !old.is_null() && old != sys {
-                ob::object::dereference(old);
+                ob::object::dereference(old.cast());
             }
-            field::<*mut u8>(thread, layout::PROCESS).write(process);
-            field::<*mut u8>(thread, layout::APC_STATE_PROCESS).write(process);
-            let pid = crate::ps::process::PsGetProcessId(process.cast()).addr() as u64;
+            field::<*mut crate::ps::process::Process>(thread, layout::PROCESS).write(process);
+            field::<*mut crate::ps::process::Process>(thread, layout::APC_STATE_PROCESS)
+                .write(process);
+            let pid = crate::ps::process::PsGetProcessId(process).addr() as u64;
             field::<u64>(thread, layout::CID).write(pid);
             let flags = field::<u32>(thread, layout::MISC_FLAGS);
             if process != sys {
@@ -2125,8 +2126,10 @@ unsafe fn switch_to(me: *mut Thread, next: *mut Thread) {
         let next_stack = active_stack(next);
         let next_top = effective_rsp0(next, next_stack);
         arch::set_kernel_stack(next_stack.base, next_top);
-        let old_proc = field::<*mut u8>(me, layout::APC_STATE_PROCESS).read();
-        let new_proc = field::<*mut u8>(next, layout::APC_STATE_PROCESS).read();
+        let old_proc =
+            field::<*mut crate::ps::process::Process>(me, layout::APC_STATE_PROCESS).read();
+        let new_proc =
+            field::<*mut crate::ps::process::Process>(next, layout::APC_STATE_PROCESS).read();
         if old_proc != new_proc {
             let dtb = crate::ps::process::directory_table_base(new_proc);
             arch::switch_address_space(dtb);
@@ -2236,11 +2239,11 @@ pub unsafe extern "C" fn deleted(body: *mut core::ffi::c_void) {
         let thread = body.cast::<Thread>();
         let tid = field::<[u64; 2]>(thread, layout::CID).read()[1];
         crate::ps::cid::remove(tid);
-        let proc_slot = field::<*mut u8>(thread, layout::PROCESS);
+        let proc_slot = field::<*mut crate::ps::process::Process>(thread, layout::PROCESS);
         let proc_ptr = proc_slot.read();
         proc_slot.write(core::ptr::null_mut());
         if !proc_ptr.is_null() && proc_ptr != crate::ps::process::system() {
-            ob::object::dereference(proc_ptr);
+            ob::object::dereference(proc_ptr.cast());
         }
         core::ptr::drop_in_place(&raw mut (*thread).thread_name);
         if !(*thread).counted && !(*thread).idle {

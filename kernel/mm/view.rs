@@ -3213,7 +3213,7 @@ pub extern "C" fn NtAreMappedFilesTheSame(
     {
         return STATUS_INVALID_ADDRESS;
     }
-    let proc = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
+    let proc = crate::ps::process::PsGetCurrentProcess();
     if proc.is_null() {
         return STATUS_INVALID_ADDRESS;
     }
@@ -3838,7 +3838,7 @@ pub unsafe extern "C" fn MmCreateSection(
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn MmMapViewOfSection(
     section_object: *mut c_void,
-    process: *mut c_void,
+    process: *mut crate::ps::process::Process,
     base_address: *mut *mut c_void,
     zero_bits: usize,
     commit_size: usize,
@@ -3868,7 +3868,7 @@ pub unsafe extern "C" fn MmMapViewOfSection(
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
     // SAFETY: `process` is a live `PROCESS_TYPE` object per contract.
-    let Some(space) = (unsafe { crate::ps::process::address_space(process.cast()) }) else {
+    let Some(space) = (unsafe { crate::ps::process::address_space(process) }) else {
         return STATUS_INVALID_HANDLE;
     };
     // SAFETY: live section & process objects with kernel-mode pointer parameters.
@@ -3888,7 +3888,7 @@ pub unsafe extern "C" fn MmMapViewOfSection(
         )
     };
     if !nt_success(st) && crate::kd::trace_miss() {
-        let is_sys = process == crate::ps::process::system().cast();
+        let is_sys = process == crate::ps::process::system();
         // SAFETY: `process` is a live `EPROCESS`.
         let pid = unsafe {
             process
@@ -3909,7 +3909,7 @@ pub unsafe extern "C" fn MmMapViewOfSection(
 /// # Safety
 /// `process` is a live `EPROCESS`.
 pub unsafe extern "C" fn MmUnmapViewOfSection(
-    process: *mut c_void,
+    process: *mut crate::ps::process::Process,
     base_address: *mut c_void,
 ) -> NTSTATUS {
     if process.is_null() {
@@ -3921,7 +3921,7 @@ pub unsafe extern "C" fn MmUnmapViewOfSection(
         return STATUS_OBJECT_TYPE_MISMATCH;
     }
     // SAFETY: `process` is a live `PROCESS_TYPE` object per contract.
-    let Some(space) = (unsafe { crate::ps::process::address_space(process.cast()) }) else {
+    let Some(space) = (unsafe { crate::ps::process::address_space(process) }) else {
         return STATUS_INVALID_HANDLE;
     };
     unmap_view_in_space(space, base_address.addr() as u64)

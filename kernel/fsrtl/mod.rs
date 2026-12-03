@@ -687,7 +687,7 @@ pub extern "C" fn FsRtlGetCurrentProcessLoaderList() -> *mut nk_ntabi::ke::LIST_
 }
 
 /// `FsRtlIs32BitProcess`: true (`1`) if `process` is a WoW64 32-bit process, `0` on native 64-bit.
-pub extern "C" fn FsRtlIs32BitProcess(_process: *mut core::ffi::c_void) -> u8 {
+pub extern "C" fn FsRtlIs32BitProcess(_process: *mut crate::ps::process::Process) -> u8 {
     0
 }
 

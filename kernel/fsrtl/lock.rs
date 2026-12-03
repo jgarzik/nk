@@ -561,7 +561,7 @@ pub unsafe extern "C" fn FsRtlPrivateLock(
     file_object: *mut c_void,
     file_offset: *const i64,
     length: *const i64,
-    process_id: *mut c_void,
+    process_id: *mut crate::ps::process::Process,
     key: u32,
     fail_immediately: u8,
     exclusive_lock: u8,
@@ -780,7 +780,7 @@ unsafe fn check_access_range(
     start: u64,
     length: u64,
     key: u32,
-    process: *mut c_void,
+    process: *mut crate::ps::process::Process,
     is_write: bool,
 ) -> bool {
     // SAFETY: per the contract.
@@ -894,7 +894,7 @@ pub unsafe extern "C" fn FsRtlFastCheckLockForRead(
     length: *mut i64,
     key: u32,
     _file: *mut c_void,
-    process: *mut c_void,
+    process: *mut crate::ps::process::Process,
 ) -> u8 {
     if lock.is_null() || start.is_null() || length.is_null() {
         return 1;
@@ -920,7 +920,7 @@ pub unsafe extern "C" fn FsRtlFastCheckLockForWrite(
     length: *mut i64,
     key: u32,
     _file: *mut c_void,
-    process: *mut c_void,
+    process: *mut crate::ps::process::Process,
 ) -> u8 {
     if lock.is_null() || start.is_null() || length.is_null() {
         return 1;
@@ -988,7 +988,7 @@ pub unsafe extern "C" fn FsRtlFastUnlockSingle(
     file: *mut c_void,
     start: *mut i64,
     length: *mut i64,
-    process: *mut c_void,
+    process: *mut crate::ps::process::Process,
     key: u32,
     context: *mut c_void,
     _already_synchronized: u8,
@@ -1041,7 +1041,7 @@ pub unsafe extern "C" fn FsRtlFastUnlockSingle(
 pub unsafe extern "C" fn FsRtlFastUnlockAll(
     lock: *mut FILE_LOCK,
     file: *mut c_void,
-    process: *mut c_void,
+    process: *mut crate::ps::process::Process,
     context: *mut c_void,
 ) -> NTSTATUS {
     if lock.is_null() {
@@ -1086,7 +1086,7 @@ pub unsafe extern "C" fn FsRtlFastUnlockAll(
 pub unsafe extern "C" fn FsRtlFastUnlockAllByKey(
     lock: *mut FILE_LOCK,
     file: *mut c_void,
-    process: *mut c_void,
+    process: *mut crate::ps::process::Process,
     key: u32,
     context: *mut c_void,
 ) -> NTSTATUS {

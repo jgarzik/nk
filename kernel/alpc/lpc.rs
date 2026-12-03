@@ -102,7 +102,7 @@ pub unsafe extern "C" fn NtConnectPort(
                 Ok(found) => found,
                 Err(st) => return st,
             };
-            let cur_proc = ps::process::PsGetCurrentProcess().cast::<u8>();
+            let cur_proc = ps::process::PsGetCurrentProcess();
             // SAFETY: current process is live.
             let Some(space) = (unsafe { ps::process::address_space(cur_proc) }) else {
                 return STATUS_INVALID_HANDLE;

@@ -1061,7 +1061,7 @@ pub unsafe extern "C" fn NtCancelTimer(
 /// Body of a `WORKER_FACTORY_TYPE` object.
 pub struct WorkerFactory {
     iocp: ObRef,
-    process: ObRef,
+    process: ObRef<crate::ps::process::Process>,
     start_routine: u64,
     start_param: u64,
     stack_reserve: u64,
@@ -1119,7 +1119,7 @@ fn ensure_workers(wf: &WorkerFactory, target: u32) {
         // SAFETY: `wf.process` is a live user `EPROCESS`.
         let spawned = unsafe {
             crate::ps::user::create_thread(
-                wf.process.body(),
+                wf.process.as_ptr(),
                 wf.start_routine,
                 wf.start_param,
                 wf.stack_reserve,
@@ -1272,9 +1272,8 @@ pub unsafe extern "C" fn NtCreateWorkerFactory(
         Ok(found) => found,
         Err(st) => return st,
     };
-    let (process, _) = match handle::reference_for(
-        process_handle as u64,
-        Some(&raw const object::PROCESS_TYPE),
+    let (process, _) = match handle::reference_typed::<crate::ps::process::Process>(
+        nk_ntabi::ob::Handle::from_raw(process_handle),
         nk_ntabi::user::PROCESS_CREATE_THREAD,
         hmode,
     ) {
@@ -1424,7 +1423,7 @@ pub unsafe extern "C" fn NtQueryInformationWorkerFactory(
     // SAFETY: `held` is a live `WorkerFactory`.
     let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
     // SAFETY: `wf.process` is a live `EPROCESS`.
-    let pid = unsafe { crate::ps::process::PsGetProcessId(wf.process.body().cast()) };
+    let pid = unsafe { crate::ps::process::PsGetProcessId(wf.process.as_ptr()) };
     let info = WorkerFactoryBasicInformation {
         timeout: wf.timeout.load(Ordering::Acquire),
         retry_timeout: 0,

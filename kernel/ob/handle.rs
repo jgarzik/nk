@@ -113,7 +113,7 @@ pub fn create_table() -> Option<*mut HandleTable> {
 /// # Safety
 /// `process` is the owning `EPROCESS`; `table` was returned by [`create_table`]
 /// and is no longer reachable from any live thread.
-pub unsafe fn destroy_table(process: *mut u8, table: *mut HandleTable) {
+pub unsafe fn destroy_table(process: *mut crate::ps::process::Process, table: *mut HandleTable) {
     if table.is_null() || core::ptr::eq(table, &raw const TABLE) {
         return;
     }
@@ -146,7 +146,7 @@ pub unsafe fn destroy_table(process: *mut u8, table: *mut HandleTable) {
 ///
 /// # Safety
 /// `process` is a live `EPROCESS`.
-pub unsafe fn close_all_handles(process: *mut u8) {
+pub unsafe fn close_all_handles(process: *mut crate::ps::process::Process) {
     if process.is_null() || process == crate::ps::process::system() {
         return;
     }
@@ -178,7 +178,10 @@ pub unsafe fn close_all_handles(process: *mut u8) {
 /// # Safety
 /// Both `parent` and `child` are live `EPROCESS` objects with valid
 /// `ObjectTable` pointers.
-pub unsafe fn inherit_handles(parent: *mut u8, child: *mut u8) -> Result<(), NTSTATUS> {
+pub unsafe fn inherit_handles(
+    parent: *mut crate::ps::process::Process,
+    child: *mut crate::ps::process::Process,
+) -> Result<(), NTSTATUS> {
     // SAFETY: per the contract.
     let Some(src) = (unsafe { process_table(parent) }) else {
         return Ok(());
@@ -227,8 +230,8 @@ pub unsafe fn inherit_handles(parent: *mut u8, child: *mut u8) -> Result<(), NTS
 /// Both `parent` and `child` are live `EPROCESS` objects with valid
 /// `ObjectTable` pointers.
 pub unsafe fn duplicate_into_child_same_slot(
-    parent: *mut u8,
-    child: *mut u8,
+    parent: *mut crate::ps::process::Process,
+    child: *mut crate::ps::process::Process,
     raw_handle: u64,
     require_inherit: bool,
 ) -> Result<(), NTSTATUS> {
@@ -273,8 +276,8 @@ pub unsafe fn duplicate_into_child_same_slot(
 }
 
 /// The current thread's attached process (`EPROCESS`).
-fn current_process() -> *mut u8 {
-    let p = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
+fn current_process() -> *mut crate::ps::process::Process {
+    let p = crate::ps::process::PsGetCurrentProcess();
     if p.is_null() {
         crate::ps::process::system()
     } else {
@@ -287,13 +290,14 @@ fn current_process() -> *mut u8 {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-unsafe fn process_table<'a>(process: *mut u8) -> Option<&'a HandleTable> {
+unsafe fn process_table<'a>(process: *mut crate::ps::process::Process) -> Option<&'a HandleTable> {
     if process.is_null() || process == crate::ps::process::system() {
         return Some(&TABLE);
     }
     // SAFETY: per the contract; `ObjectTable` is a pointer-aligned field.
     let ptr = unsafe {
         process
+            .cast::<u8>()
             .add(nk_ntabi::process::OBJECT_TABLE)
             .cast::<*mut HandleTable>()
             .read()
@@ -312,7 +316,10 @@ unsafe fn process_table<'a>(process: *mut u8) -> Option<&'a HandleTable> {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-unsafe fn table_for<'a>(process: *mut u8, handle: u64) -> Option<&'a HandleTable> {
+unsafe fn table_for<'a>(
+    process: *mut crate::ps::process::Process,
+    handle: u64,
+) -> Option<&'a HandleTable> {
     if handle & nk_ntabi::ob::KERNEL_HANDLE == nk_ntabi::ob::KERNEL_HANDLE {
         Some(&TABLE)
     } else {
@@ -340,7 +347,7 @@ pub fn count() -> usize {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe fn process_handle_count(process: *mut u8) -> u32 {
+pub unsafe fn process_handle_count(process: *mut crate::ps::process::Process) -> u32 {
     // SAFETY: per the contract.
     unsafe { process_table(process) }.map_or(0, |t| t.count() as u32)
 }
@@ -437,7 +444,7 @@ pub unsafe fn open_with_reason(
 /// `process` is null or a live `EPROCESS`; `body` is a live object the caller
 /// holds a reference to.
 pub unsafe fn open_in_reason(
-    process: *mut u8,
+    process: *mut crate::ps::process::Process,
     body: *mut u8,
     access: u32,
     attributes: Attributes,
@@ -540,7 +547,7 @@ pub unsafe fn open_in_reason(
 /// `process` is a live non-System `EPROCESS`; `body` is a live object the
 /// caller holds a reference to.
 unsafe fn open_in_at(
-    process: *mut u8,
+    process: *mut crate::ps::process::Process,
     index: usize,
     body: *mut u8,
     access: u32,
@@ -662,15 +669,8 @@ pub unsafe fn reference_typed_in<T: object::TypedBody>(
     mode: Mode,
 ) -> Result<(ObRef<T>, Information), NTSTATUS> {
     // SAFETY: per the contract.
-    let (obj, info) = unsafe {
-        reference_in(
-            process.cast(),
-            handle.as_u64(),
-            Some(T::TYPE),
-            desired,
-            mode,
-        )
-    }?;
+    let (obj, info) =
+        unsafe { reference_in(process, handle.as_u64(), Some(T::TYPE), desired, mode) }?;
     match obj.downcast::<T>() {
         Ok(typed) => Ok((typed, info)),
         Err(_) => Err(STATUS_OBJECT_TYPE_MISMATCH),
@@ -683,7 +683,7 @@ pub unsafe fn reference_typed_in<T: object::TypedBody>(
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
 pub unsafe fn reference_in(
-    process: *mut u8,
+    process: *mut crate::ps::process::Process,
     handle: u64,
     ty: Option<*const ObjectType>,
     desired: u32,
@@ -696,9 +696,9 @@ pub unsafe fn reference_in(
         )),
         CURRENT_PROCESS => Some((
             if process.is_null() {
-                crate::ps::process::system()
+                crate::ps::process::system().cast::<u8>()
             } else {
-                process
+                process.cast::<u8>()
             },
             &raw const object::PROCESS_TYPE,
         )),
@@ -802,7 +802,11 @@ pub fn close_for(handle: u64, mode: Mode) -> NTSTATUS {
 ///
 /// # Safety
 /// `process` is null or a live `EPROCESS`.
-pub unsafe fn close_in(process: *mut u8, handle: u64, mode: Mode) -> NTSTATUS {
+pub unsafe fn close_in(
+    process: *mut crate::ps::process::Process,
+    handle: u64,
+    mode: Mode,
+) -> NTSTATUS {
     let Some(index) = handle_index(handle, mode == Mode::Kernel) else {
         return STATUS_INVALID_HANDLE;
     };
@@ -891,7 +895,7 @@ pub unsafe fn close_in(process: *mut u8, handle: u64, mode: Mode) -> NTSTATUS {
 /// # Safety
 /// `process` is null or a live `EPROCESS`; `handle` was just created in
 /// `process` (or the kernel table) and not yet published to the caller.
-pub unsafe fn force_close_in(process: *mut u8, handle: u64) {
+pub unsafe fn force_close_in(process: *mut crate::ps::process::Process, handle: u64) {
     let Some(index) = handle_index(handle, true) else {
         return;
     };
@@ -1107,7 +1111,7 @@ pub unsafe extern "C" fn ObOpenObjectByPointer(
 /// `process` is null or a live `EPROCESS`; `handle_out` is null or writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn ObFindHandleForObject(
-    process: *mut c_void,
+    process: *mut crate::ps::process::Process,
     object: *mut c_void,
     object_type: *const object::ObjectType,
     _handle_info: *const c_void,
@@ -1123,12 +1127,12 @@ pub unsafe extern "C" fn ObFindHandleForObject(
             return 0;
         }
     }
-    let is_system = process.is_null() || process.cast::<u8>() == crate::ps::process::system();
+    let is_system = process.is_null() || process == crate::ps::process::system();
     let table: &HandleTable = if is_system {
         &TABLE
     } else {
         // SAFETY: `process` is a live `EPROCESS`.
-        match unsafe { process_table(process.cast()) } {
+        match unsafe { process_table(process) } {
             Some(t) => t,
             None => return 0,
         }

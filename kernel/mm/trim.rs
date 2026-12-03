@@ -602,7 +602,7 @@ pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
             return false;
         }
         // SAFETY: `proc_ref` keeps `EPROCESS` alive.
-        if let Some(space) = unsafe { process::address_space(proc_ref.body()) } {
+        if let Some(space) = unsafe { process::address_space(proc_ref.as_ptr()) } {
             let (t, d) = trim_space(space, target_pages - total_trimmed, force_hot);
             total_trimmed += t;
             any_dirty |= d;
@@ -624,7 +624,7 @@ pub fn trim_pass(target_pages: usize, force_hot: bool) -> usize {
                     return false;
                 }
                 // SAFETY: `proc_ref` keeps `EPROCESS` alive.
-                if let Some(space) = unsafe { process::address_space(proc_ref.body()) } {
+                if let Some(space) = unsafe { process::address_space(proc_ref.as_ptr()) } {
                     total_trimmed += swap_out_space(space, target_pages - total_trimmed, force_hot);
                 }
                 total_trimmed < target_pages

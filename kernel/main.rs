@@ -271,11 +271,12 @@ fn run_os_boot(info: &BootInfo) -> ! {
 
     // Wait until the initial process terminates (or `NtShutdownSystem` powers off).
     // SAFETY: `init_proc` is a live `EPROCESS` dispatcher object.
-    unsafe { ke::wait::wait(Some(init_proc.body().cast()), None) };
+    unsafe { ke::wait::wait(Some(init_proc.as_ptr().cast()), None) };
     // SAFETY: `init_proc` is live; `EXIT_STATUS` is a plain `NTSTATUS` field.
     let exit = unsafe {
         init_proc
-            .body()
+            .as_ptr()
+            .cast::<u8>()
             .add(nk_ntabi::process::EXIT_STATUS)
             .cast::<nk_ntabi::status::NTSTATUS>()
             .read()

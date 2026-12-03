@@ -82,11 +82,11 @@ struct EtwConsumerObject {
 }
 
 /// Owned object reference (`EVENT_TYPE` or `PROCESS_TYPE`) stored under `TRACE_STATE`.
-struct OwnedObRef(usize);
+struct OwnedObRef<T = crate::ob::object::Untyped>(usize, core::marker::PhantomData<fn() -> T>);
 
 impl OwnedObRef {
     fn from_obref(r: ObRef) -> Self {
-        Self(r.into_raw().expose_provenance())
+        Self(r.into_raw().expose_provenance(), core::marker::PhantomData)
     }
 
     fn clone_obref(&self) -> ObRef {
@@ -95,7 +95,21 @@ impl OwnedObRef {
     }
 }
 
-impl Drop for OwnedObRef {
+impl<T: object::TypedBody> OwnedObRef<T> {
+    fn from_typed(r: ObRef<T>) -> Self {
+        Self(
+            r.into_typed_raw().expose_provenance(),
+            core::marker::PhantomData,
+        )
+    }
+
+    fn clone_typed(&self) -> ObRef<T> {
+        // SAFETY: `self.0` holds a live referenced `T::TYPE` object under `TRACE_STATE`.
+        unsafe { ObRef::new_typed(core::ptr::with_exposed_provenance_mut(self.0)) }
+    }
+}
+
+impl<T> Drop for OwnedObRef<T> {
     fn drop(&mut self) {
         if self.0 != 0 {
             // SAFETY: owns one reference from `ObRef::into_raw`.
@@ -111,7 +125,7 @@ struct RealtimeConsumer {
     consumer_id: u64,
     pid: u64,
     logger_id: u16,
-    process: OwnedObRef,
+    process: OwnedObRef<crate::ps::process::Process>,
     reserve_ptr: u64,
     reserve_size: u32,
     bitmap_ptr: u64,
@@ -848,9 +862,9 @@ unsafe fn handle_realtime_connect(
         return st;
     }
 
-    let proc_ptr = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
-    // SAFETY: current process is live; take a counted `ObRef`.
-    let proc_ref = OwnedObRef::from_obref(unsafe { ObRef::new(proc_ptr) });
+    let proc_ptr = crate::ps::process::PsGetCurrentProcess();
+    // SAFETY: current process is live; take a counted `ObRef<Process>`.
+    let proc_ref = OwnedObRef::from_typed(unsafe { ObRef::new_typed(proc_ptr) });
     let insert_res = {
         let mut g = TRACE_STATE.lock();
         if let Some(sess) = g.sessions.iter().find(|s| s.logger_id == logger_id) {
@@ -1469,7 +1483,7 @@ struct DeliveryTarget {
     logger_id: u16,
     buf_size_bytes: u32,
     seq: u64,
-    proc_ref: ObRef,
+    proc_ref: ObRef<crate::ps::process::Process>,
     reserve_ptr: u64,
     reserve_size: u32,
     bitmap_ptr: u64,
@@ -1505,7 +1519,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
         return;
     };
     // SAFETY: `t.proc_ref` holds a live `PROCESS_TYPE` reference.
-    if unsafe { crate::mm::vm::read_process_bytes(t.proc_ref.body(), t.bitmap_ptr, &mut bm) }
+    if unsafe { crate::mm::vm::read_process_bytes(t.proc_ref.as_ptr(), t.bitmap_ptr, &mut bm) }
         .is_err()
     {
         return;
@@ -1536,7 +1550,8 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
     };
     let slot_len = (n_pages as u64) * 4096;
     // SAFETY: `t.proc_ref` is live; commit reserved slot pages as `PAGE_READWRITE`.
-    if unsafe { crate::mm::vm::commit_process_range(t.proc_ref.body(), slot_va, slot_len) }.is_err()
+    if unsafe { crate::mm::vm::commit_process_range(t.proc_ref.as_ptr(), slot_va, slot_len) }
+        .is_err()
     {
         return;
     }
@@ -1572,7 +1587,8 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
             }
             if let Some(word_va) = t.bitmap_ptr.checked_add((w as u64) * 4) {
                 // SAFETY: `t.proc_ref` is live and `word_va` was validated 4-byte aligned.
-                let _ = unsafe { crate::mm::vm::atomic_and_u32(t.proc_ref.body(), word_va, !mask) };
+                let _ =
+                    unsafe { crate::mm::vm::atomic_and_u32(t.proc_ref.as_ptr(), word_va, !mask) };
             }
         }
     };
@@ -1588,7 +1604,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
             return;
         };
         // SAFETY: `t.proc_ref` is live and `word_va` was validated 4-byte aligned.
-        if unsafe { crate::mm::vm::atomic_or_u32(t.proc_ref.body(), word_va, mask) }.is_err() {
+        if unsafe { crate::mm::vm::atomic_or_u32(t.proc_ref.as_ptr(), word_va, mask) }.is_err() {
             rollback_bitmap(w);
             return;
         }
@@ -1596,13 +1612,16 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
 
     // SAFETY: `t.proc_ref` is live; write buffer, push onto slist, and increment count.
     let should_signal = unsafe {
-        if crate::mm::vm::write_process_bytes(t.proc_ref.body(), slot_va, &buf).is_err() {
+        if crate::mm::vm::write_process_bytes(t.proc_ref.as_ptr(), slot_va, &buf).is_err() {
             rollback_bitmap(last_word + 1);
             return;
         }
         let sig = if t.list_head_ptr != 0 {
-            match crate::mm::vm::atomic_push_slist_u64(t.proc_ref.body(), t.list_head_ptr, entry_va)
-            {
+            match crate::mm::vm::atomic_push_slist_u64(
+                t.proc_ref.as_ptr(),
+                t.list_head_ptr,
+                entry_va,
+            ) {
                 // Match Windows `EtwpRealtimeInjectEtwBuffer`: signal the
                 // auto-reset `DataAvailableEvent` ONLY when the consumer's
                 // `BufferListHead` transitions from `0` (idle) to non-zero.
@@ -1620,7 +1639,7 @@ fn deliver_to_consumer(t: &DeliveryTarget, event_record: &[u8], qpc: i64) {
             true
         };
         if t.buf_cnt_ptr != 0 {
-            let _ = crate::mm::vm::atomic_inc_u32(t.proc_ref.body(), t.buf_cnt_ptr);
+            let _ = crate::mm::vm::atomic_inc_u32(t.proc_ref.as_ptr(), t.buf_cnt_ptr);
         }
         sig
     };
@@ -1894,7 +1913,7 @@ pub extern "C" fn NtTraceEvent(
                         logger_id: lid,
                         buf_size_bytes: buf_sz,
                         seq: c.seq,
-                        proc_ref: c.process.clone_obref(),
+                        proc_ref: c.process.clone_typed(),
                         reserve_ptr: c.reserve_ptr,
                         reserve_size: c.reserve_size,
                         bitmap_ptr: c.bitmap_ptr,

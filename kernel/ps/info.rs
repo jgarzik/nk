@@ -63,7 +63,7 @@ pub extern "C" fn NtTerminateProcess(
         // `NtTerminateProcess(NULL, status)` terminates all OTHER threads in the
         // current process without terminating the calling thread (used by
         // `ntdll!RtlExitUserProcess` right before `NtTerminateProcess(-1, status)`).
-        let me_proc = process::PsGetCurrentProcess().cast::<u8>();
+        let me_proc = process::PsGetCurrentProcess();
         // SAFETY: current process is live for the duration of this syscall.
         unsafe { user::terminate_other_threads(me_proc, exit_status) };
         return STATUS_SUCCESS;
@@ -72,22 +72,21 @@ pub extern "C" fn NtTerminateProcess(
         user::terminate_current_process(exit_status);
     }
     let mode = capture::handle_mode(capture::mode());
-    let (target, _) = match handle::reference_for(
-        raw as u64,
-        Some(&raw const object::PROCESS_TYPE),
+    let (target, _) = match handle::reference_typed::<process::Process>(
+        nk_ntabi::ob::Handle::from_usize(raw),
         PROCESS_TERMINATE,
         mode,
     ) {
         Ok(found) => found,
         Err(st) => return st,
     };
-    let me_proc = process::PsGetCurrentProcess().cast::<u8>();
-    if target.body() == me_proc {
+    let me_proc = process::PsGetCurrentProcess();
+    if target.as_ptr() == me_proc {
         drop(target);
         user::terminate_current_process(exit_status);
     }
     // SAFETY: `target` holds a live reference to `EPROCESS`.
-    unsafe { user::mark_process_terminated(target.body(), exit_status) };
+    unsafe { user::mark_process_terminated(target.as_ptr(), exit_status) };
     STATUS_SUCCESS
 }
 
@@ -133,7 +132,8 @@ pub unsafe extern "C" fn NtGetNextProcess(
         .filter_map(|(idx, p)| {
             // SAFETY: `p` holds a live `EPROCESS`.
             let pid = unsafe {
-                p.body()
+                p.as_ptr()
+                    .cast::<u8>()
                     .add(nk_ntabi::process::UNIQUE_PROCESS_ID)
                     .cast::<u64>()
                     .read()
@@ -148,7 +148,7 @@ pub unsafe extern "C" fn NtGetNextProcess(
         // SAFETY: `next` holds a live `EPROCESS`; enforces `SeAccessCheck` for `UserMode`.
         let st = unsafe {
             crate::ob::handle::ObOpenObjectByPointer(
-                next.body().cast(),
+                next.as_ptr().cast(),
                 handle_attributes,
                 core::ptr::null_mut(),
                 desired_access,
@@ -293,9 +293,8 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
     return_length: *mut u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    let (target, info) = match handle::reference_for(
-        process_handle as u64,
-        Some(&raw const object::PROCESS_TYPE),
+    let (target, info) = match handle::reference_typed::<process::Process>(
+        nk_ntabi::ob::Handle::from_raw(process_handle),
         0,
         capture::handle_mode(mode),
     ) {
@@ -307,7 +306,8 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
     {
         return STATUS_ACCESS_DENIED;
     }
-    let proc_body = target.body();
+    let proc_body = target.as_ptr();
+    let proc_raw = proc_body.cast::<u8>();
     match class {
         PROCESS_BASIC_INFORMATION_CLASS => {
             const BASIC_LEN: u32 = size_of::<PROCESS_BASIC_INFORMATION>() as u32;
@@ -323,25 +323,25 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             let pbi = unsafe {
                 PROCESS_BASIC_INFORMATION {
                     ExitStatus: core::sync::atomic::AtomicU32::from_ptr(
-                        proc_body.add(proc_layout::EXIT_STATUS).cast::<u32>(),
+                        proc_raw.add(proc_layout::EXIT_STATUS).cast::<u32>(),
                     )
                     .load(core::sync::atomic::Ordering::Acquire)
                         as NTSTATUS,
                     _pad0: 0,
-                    PebBaseAddress: proc_body.add(proc_layout::PEB).cast::<*mut PEB>().read(),
+                    PebBaseAddress: proc_raw.add(proc_layout::PEB).cast::<*mut PEB>().read(),
                     AffinityMask: crate::ke::smp::online() as usize,
                     BasePriority: i32::from(
                         core::sync::atomic::AtomicU8::from_ptr(
-                            proc_body.add(proc_layout::BASE_PRIORITY),
+                            proc_raw.add(proc_layout::BASE_PRIORITY),
                         )
                         .load(core::sync::atomic::Ordering::Acquire) as i8,
                     ),
                     _pad1: 0,
-                    UniqueProcessId: proc_body
+                    UniqueProcessId: proc_raw
                         .add(proc_layout::UNIQUE_PROCESS_ID)
                         .cast::<usize>()
                         .read(),
-                    InheritedFromUniqueProcessId: proc_body
+                    InheritedFromUniqueProcessId: proc_raw
                         .add(proc_layout::INHERITED_FROM_UNIQUE_PROCESS_ID)
                         .cast::<usize>()
                         .read(),
@@ -368,7 +368,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
         PROCESS_TIMES_CLASS => {
             // `KERNEL_USER_TIMES` = 4 * i64 = 32 bytes: CreateTime, ExitTime, KernelTime, UserTime.
             // SAFETY: `proc_body` is live.
-            let create = unsafe { proc_body.add(proc_layout::CREATE_TIME).cast::<i64>().read() };
+            let create = unsafe { proc_raw.add(proc_layout::CREATE_TIME).cast::<i64>().read() };
             let times: [i64; 4] = [create, 0, 0, 0];
             // SAFETY: `[i64; 4]` is 32 contiguous bytes.
             let bytes = unsafe { core::slice::from_raw_parts(times.as_ptr().cast::<u8>(), 32) };
@@ -409,7 +409,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
         }
         PROCESS_SESSION_INFORMATION_CLASS => {
             // SAFETY: `proc_body` is live.
-            let sid = unsafe { process::PsGetProcessSessionId(proc_body.cast()) };
+            let sid = unsafe { process::PsGetProcessSessionId(proc_body) };
             let val = sid.to_le_bytes();
             // SAFETY: per the contract.
             unsafe { write_info_out(information, length, return_length, &val, mode) }
@@ -451,7 +451,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                 if let Some(s) = process::user_state(proc_body) {
                     s.priority_class.load(core::sync::atomic::Ordering::Acquire)
                 } else {
-                    u16::from(process::PsGetProcessPriorityClass(proc_body.cast())) << 8
+                    u16::from(process::PsGetProcessPriorityClass(proc_body)) << 8
                 }
             };
             let val = packed.to_le_bytes();
@@ -494,7 +494,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             // never reused.
             // SAFETY: `proc_body` is live.
             let seq = unsafe {
-                proc_body
+                proc_raw
                     .add(proc_layout::UNIQUE_PROCESS_ID)
                     .cast::<u64>()
                     .read()
@@ -565,9 +565,7 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
             }
         }
         PROCESS_COOKIE_CLASS => {
-            if capture::is_user(mode)
-                && !core::ptr::eq(proc_body, process::PsGetCurrentProcess().cast())
-            {
+            if capture::is_user(mode) && !core::ptr::eq(proc_body, process::PsGetCurrentProcess()) {
                 return STATUS_INVALID_PARAMETER;
             }
             // SAFETY: `proc_body` is live.
@@ -706,9 +704,8 @@ pub unsafe extern "C" fn NtSetInformationProcess(
     length: u32,
 ) -> NTSTATUS {
     let mode = capture::mode();
-    let (target, _) = match handle::reference_for(
-        process_handle as u64,
-        Some(&raw const object::PROCESS_TYPE),
+    let (target, _) = match handle::reference_typed::<process::Process>(
+        nk_ntabi::ob::Handle::from_raw(process_handle),
         PROCESS_SET_INFORMATION,
         capture::handle_mode(mode),
     ) {
@@ -718,7 +715,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
     if information.is_null() && length != 0 {
         return STATUS_ACCESS_VIOLATION;
     }
-    let proc_body = target.body();
+    let proc_body = target.as_ptr();
     // SAFETY: `target` keeps `proc_body` alive.
     let state = unsafe { process::user_state(proc_body) };
     match class {
@@ -763,7 +760,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
                 }
             }
             // SAFETY: `proc_body` is live.
-            unsafe { process::PsSetProcessPriorityClass(proc_body.cast(), bytes[1]) };
+            unsafe { process::PsSetProcessPriorityClass(proc_body, bytes[1]) };
             if let Some(s) = state {
                 s.priority_class.store(
                     u16::from_le_bytes(bytes),
@@ -912,7 +909,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
             // non-privileged priority updates race-free.
             let atom = unsafe {
                 core::sync::atomic::AtomicU8::from_ptr(
-                    proc_body.add(nk_ntabi::process::BASE_PRIORITY),
+                    proc_body.cast::<u8>().add(nk_ntabi::process::BASE_PRIORITY),
                 )
             };
             if allow_raise {
@@ -1037,7 +1034,7 @@ pub unsafe extern "C" fn NtSetInformationProcess(
 /// # Safety
 /// `proc_body` is a live `EPROCESS`; `information` obeys `PreviousMode`.
 unsafe fn set_process_tls_information(
-    proc_body: *mut u8,
+    proc_body: *mut process::Process,
     information: *mut c_void,
     length: u32,
     mode: i8,
@@ -1050,7 +1047,7 @@ unsafe fn set_process_tls_information(
     const MAX_TLS_INFO_BYTES: usize = 256 * 1024;
     const MAX_TLS_SLOTS: usize = 4096;
 
-    if proc_body != process::PsGetCurrentProcess().cast::<u8>() {
+    if proc_body != process::PsGetCurrentProcess() {
         return STATUS_ACCESS_DENIED;
     }
     let len = length as usize;
@@ -1108,6 +1105,7 @@ unsafe fn set_process_tls_information(
     // SAFETY: `proc_body` is a live `EPROCESS`.
     let pid = unsafe {
         proc_body
+            .cast::<u8>()
             .add(proc_layout::UNIQUE_PROCESS_ID)
             .cast::<u64>()
             .read()
@@ -1142,12 +1140,12 @@ unsafe fn set_process_tls_information(
         copy_tmp.resize(copy_bytes, 0);
     }
 
-    let me_proc = process::PsGetCurrentProcess().cast::<u8>();
+    let me_proc = process::PsGetCurrentProcess();
     let need_attach = me_proc != proc_body;
     let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
     if need_attach {
         // SAFETY: `proc_body` is a live `EPROCESS` kept alive by the caller.
-        unsafe { process::KeStackAttachProcess(proc_body.cast(), apc_state.as_mut_ptr()) };
+        unsafe { process::KeStackAttachProcess(proc_body, apc_state.as_mut_ptr()) };
     }
 
     // Phase 1 (validate & prepare): read every thread's current TLS pointer,
@@ -1401,8 +1399,9 @@ pub unsafe extern "C" fn NtQueryInformationThread(
         // `ThreadAmILastThread` (12): 1 if this is the only live thread in its process.
         12 => {
             // SAFETY: `th` is a live `ETHREAD` referenced by `target`.
-            let proc =
-                unsafe { thread::object_field::<*mut u8>(th, thread_layout::PROCESS).read() };
+            let proc = unsafe {
+                thread::object_field::<*mut process::Process>(th, thread_layout::PROCESS).read()
+            };
             // SAFETY: `proc` is the live owning `EPROCESS` of `th`.
             let is_last: u32 = match unsafe { process::user_state(proc) } {
                 Some(st) => u32::from(
@@ -1545,9 +1544,8 @@ pub unsafe extern "C" fn NtCreateThreadEx(
             }
         }
     }
-    let (target_proc, _) = match handle::reference_for(
-        process_handle as u64,
-        Some(&raw const object::PROCESS_TYPE),
+    let (target_proc, _) = match handle::reference_typed::<process::Process>(
+        nk_ntabi::ob::Handle::from_raw(process_handle),
         PROCESS_CREATE_THREAD,
         capture::handle_mode(mode),
     ) {
@@ -1560,7 +1558,7 @@ pub unsafe extern "C" fn NtCreateThreadEx(
     // SAFETY: `target_proc` holds a live `EPROCESS`.
     let th_ref = match unsafe {
         user::create_thread(
-            target_proc.body(),
+            target_proc.as_ptr(),
             start_routine.addr() as u64,
             argument.addr() as u64,
             maximum_stack_size as u64,

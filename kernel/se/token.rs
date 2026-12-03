@@ -689,7 +689,7 @@ pub fn snapshot_current_effective() -> Option<Token> {
     let cur_proc = if !cur_thread.is_null() {
         process::PsGetCurrentProcess()
     } else {
-        process::system().cast()
+        process::system()
     };
     if cur_proc.is_null() {
         return None;
@@ -1180,7 +1180,7 @@ pub unsafe fn effective<'a>(context: *const SECURITY_SUBJECT_CONTEXT) -> &'a Tok
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn SeCaptureSubjectContextEx(
     thread: *mut c_void,
-    process: *mut c_void,
+    process: *mut process::Process,
     context: *mut SECURITY_SUBJECT_CONTEXT,
 ) {
     let target_process = if process.is_null() {
@@ -1605,18 +1605,17 @@ pub unsafe extern "C" fn RtlIsSandboxedToken(
 /// `process` is a live `EPROCESS`; `image_file_name` is writable.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn SeLocateProcessImageName(
-    process: *mut c_void,
+    process: *mut process::Process,
     image_file_name: *mut *mut UNICODE_STRING,
 ) -> NTSTATUS {
     if process.is_null() || image_file_name.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let units: alloc::vec::Vec<u16> = if process.cast::<u8>() == process::system() {
+    let units: alloc::vec::Vec<u16> = if process == process::system() {
         alloc::vec::Vec::new()
     } else if let Some(path) =
         // SAFETY: `process` is a live `EPROCESS` per contract.
-        unsafe { process::user_state(process.cast()) }
-            .filter(|s| !s.image_path.is_empty())
+        unsafe { process::user_state(process) }.filter(|s| !s.image_path.is_empty())
     {
         path.image_path.clone()
     } else {
@@ -1676,7 +1675,11 @@ mod embedded_tests {
         use nk_ntabi::process::{FAST_REF_COUNT_MASK, TOKEN};
         // SAFETY: the System process lives for ever, and holds its token.
         unsafe {
-            let field = process::system().add(TOKEN).cast::<usize>().read();
+            let field = process::system()
+                .cast::<u8>()
+                .add(TOKEN)
+                .cast::<usize>()
+                .read();
             if field == 0 || field & FAST_REF_COUNT_MASK != 0 {
                 return Err("the System process's token field is not a pointer with a zero count");
             }

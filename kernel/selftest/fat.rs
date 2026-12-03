@@ -463,10 +463,10 @@ fn pagefile_proof() -> Result<(), &'static str> {
     // SAFETY: `process::system()` is live forever.
     let proc_ref = unsafe { process::create_minimal(b"nkpf.exe", process::system(), false) }
         .map_err(|_| "create_minimal for pagefile proof failed")?;
-    let proc = proc_ref.body();
+    let proc = proc_ref.as_ptr();
     let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
     // SAFETY: `proc` is kept alive by `proc_ref`.
-    unsafe { process::KeStackAttachProcess(proc.cast(), apc_state.as_mut_ptr()) };
+    unsafe { process::KeStackAttachProcess(proc, apc_state.as_mut_ptr()) };
 
     let res = (|| -> Result<(), &'static str> {
         let cur = (-1isize) as usize as *mut c_void;

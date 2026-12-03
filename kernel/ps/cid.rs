@@ -174,7 +174,7 @@ pub fn verify_tombstone_rehash() -> Result<(), &'static str> {
 static CID_TABLE: SpinLock<CidTable> = SpinLock::new(Rank::TableLeaf, CidTable::new());
 
 /// Register a newly allocated `EPROCESS` under `pid`.
-pub fn insert_process(pid: u64, process: *mut u8) {
+pub fn insert_process(pid: u64, process: *mut super::process::Process) {
     CID_TABLE.lock().insert(pid, process.addr(), true);
 }
 
@@ -191,12 +191,13 @@ pub fn remove(id: u64) {
 /// Visit every live non-System `EPROCESS` in ascending PID order using a fixed
 /// stack-buffered chunk so OOM working-set trimming (`mm::trim`) performs zero
 /// heap allocation (`RUST-3`). Stops early when `f` returns `false`.
-pub fn for_each_user_process(mut f: impl FnMut(&ObRef) -> bool) {
+pub fn for_each_user_process(mut f: impl FnMut(&ObRef<super::process::Process>) -> bool) {
     const CHUNK: usize = 16;
     let sys = super::process::system();
     let mut cursor: u64 = 0;
     loop {
-        let mut refs: [Option<ObRef>; CHUNK] = core::array::from_fn(|_| None);
+        let mut refs: [Option<ObRef<super::process::Process>>; CHUNK] =
+            core::array::from_fn(|_| None);
         let mut nrefs = 0usize;
         let mut max_pid = cursor;
         {
@@ -234,11 +235,11 @@ pub fn for_each_user_process(mut f: impl FnMut(&ObRef) -> bool) {
             }
             for &(pid, body) in &chosen[..len] {
                 max_pid = pid;
-                let ptr = core::ptr::with_exposed_provenance_mut::<u8>(body);
+                let ptr = core::ptr::with_exposed_provenance_mut::<super::process::Process>(body);
                 // SAFETY: `CID_TABLE` is held so `ptr` cannot be freed concurrently.
-                if unsafe { object::try_reference(ptr) } {
+                if unsafe { object::try_reference(ptr.cast()) } {
                     // SAFETY: `try_reference` took a new reference.
-                    refs[nrefs] = Some(unsafe { ObRef::adopt(ptr) });
+                    refs[nrefs] = Some(unsafe { ObRef::adopt_typed(ptr) });
                     nrefs += 1;
                 }
             }
@@ -287,19 +288,19 @@ pub fn snapshot_process_threads(pid: u64) -> alloc::vec::Vec<ObRef> {
 }
 
 /// Look up a live `EPROCESS` by `pid` and return a referenced handle to it.
-pub fn lookup_process(pid: u64) -> Result<ObRef, NTSTATUS> {
+pub fn lookup_process(pid: u64) -> Result<ObRef<super::process::Process>, NTSTATUS> {
     let table = CID_TABLE.lock();
     let Some((body, true)) = table.get(pid) else {
         return Err(STATUS_INVALID_CID);
     };
-    let ptr = core::ptr::with_exposed_provenance_mut::<u8>(body);
+    let ptr = core::ptr::with_exposed_provenance_mut::<super::process::Process>(body);
     // SAFETY: `ptr` remains allocated while `CID_TABLE` is held because
     // `process::deleted` acquires `CID_TABLE` before pool free.
-    if !unsafe { object::try_reference(ptr) } {
+    if !unsafe { object::try_reference(ptr.cast()) } {
         return Err(STATUS_INVALID_CID);
     }
     // SAFETY: `try_reference` just incremented `PointerCount`.
-    Ok(unsafe { ObRef::adopt(ptr) })
+    Ok(unsafe { ObRef::adopt_typed(ptr) })
 }
 
 /// Look up a live `ETHREAD` by `tid` and return a referenced handle to it.
@@ -349,7 +350,10 @@ pub fn try_reference_thread_by_body(body: usize) -> Option<ObRef> {
 
 /// Snapshot referenced handles to all live processes and threads currently
 /// registered in `PspCidTable`.
-pub fn snapshot_all() -> (alloc::vec::Vec<ObRef>, alloc::vec::Vec<ObRef>) {
+pub fn snapshot_all() -> (
+    alloc::vec::Vec<ObRef<super::process::Process>>,
+    alloc::vec::Vec<ObRef>,
+) {
     let mut procs = alloc::vec::Vec::new();
     let mut threads = alloc::vec::Vec::new();
     let table = CID_TABLE.lock();
@@ -361,12 +365,12 @@ pub fn snapshot_all() -> (alloc::vec::Vec<ObRef>, alloc::vec::Vec<ObRef>) {
         // SAFETY: `ptr` remains allocated while `CID_TABLE` is held because
         // process/thread `DeleteProcedure` acquires `CID_TABLE` before pool free.
         if unsafe { object::try_reference(ptr) } {
-            // SAFETY: `try_reference` just incremented `PointerCount`.
-            let r = unsafe { ObRef::adopt(ptr) };
             if is_process {
-                procs.push(r);
+                // SAFETY: `try_reference` just incremented `PointerCount`.
+                procs.push(unsafe { ObRef::adopt_typed(ptr.cast()) });
             } else {
-                threads.push(r);
+                // SAFETY: `try_reference` just incremented `PointerCount`.
+                threads.push(unsafe { ObRef::adopt(ptr) });
             }
         }
     };
@@ -385,17 +389,15 @@ pub fn snapshot_all() -> (alloc::vec::Vec<ObRef>, alloc::vec::Vec<ObRef>) {
 /// return a referenced `PEPROCESS` for `process_id`, or `STATUS_INVALID_CID`.
 ///
 /// # Safety
-/// `process` points to writable storage for a `*mut c_void`.
+/// `process` points to writable storage for a `*mut Process`.
 pub unsafe extern "C" fn PsLookupProcessByProcessId(
     process_id: *mut c_void,
-    process: *mut *mut c_void,
+    process: *mut *mut super::process::Process,
 ) -> NTSTATUS {
     match lookup_process(process_id.addr() as u64) {
         Ok(ob) => {
-            let body = ob.body();
-            core::mem::forget(ob);
             // SAFETY: per the contract.
-            unsafe { process.write_unaligned(body.cast()) };
+            unsafe { process.write_unaligned(ob.into_typed_raw()) };
             STATUS_SUCCESS
         }
         Err(st) => {

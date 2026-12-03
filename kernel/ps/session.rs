@@ -376,7 +376,10 @@ pub fn alloc_session_id() -> u32 {
 ///
 /// # Safety
 /// `proc_body` must be a live `EPROCESS`.
-pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTATUS {
+pub unsafe fn set_process_session(
+    proc_body: *mut super::process::Process,
+    session_id: u32,
+) -> NTSTATUS {
     let sess = match acquire_session_for_process(session_id) {
         Ok(s) => s,
         Err(st) => return st,
@@ -400,7 +403,7 @@ pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTAT
         };
 
         // Update primary token's session ID as well (Windows keeps them aligned).
-        let tok = super::process::PsReferencePrimaryToken(proc_body.cast());
+        let tok = super::process::PsReferencePrimaryToken(proc_body);
         if !tok.is_null() {
             crate::se::token::set_session_id(tok.cast(), session_id);
             crate::ob::object::dereference(tok.cast());
@@ -423,7 +426,7 @@ pub unsafe fn set_process_session(proc_body: *mut u8, session_id: u32) -> NTSTAT
 ///
 /// # Safety
 /// `proc_body` must be a live `EPROCESS`.
-pub unsafe fn detach_process_session(proc_body: *mut u8) {
+pub unsafe fn detach_process_session(proc_body: *mut super::process::Process) {
     // SAFETY: per the contract; swap atomically under `space.lock()`.
     let old_sess = unsafe {
         if proc_body != super::process::system()
@@ -452,7 +455,7 @@ pub unsafe fn detach_process_session(proc_body: *mut u8) {
 ///
 /// # Safety
 /// `proc_body` is an `EPROCESS` being deleted with exclusive ownership.
-pub unsafe fn leave_process_session(proc_body: *mut u8) {
+pub unsafe fn leave_process_session(proc_body: *mut super::process::Process) {
     // SAFETY: per the contract.
     let old_sess = unsafe {
         let prev = super::process::swap_session_ptr(proc_body, core::ptr::null_mut());

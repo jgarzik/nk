@@ -1821,12 +1821,12 @@ const REUSE_KEEPS: u8 = 0x6D;
 ///
 /// # Safety
 /// `irp` is a live IRP, and its thread, if it names one, a live thread.
-pub unsafe extern "C" fn IoGetRequestorProcess(irp: *mut IRP) -> *mut core::ffi::c_void {
+pub unsafe extern "C" fn IoGetRequestorProcess(irp: *mut IRP) -> *mut crate::ps::process::Process {
     use nk_ntabi::thread as thread_layout;
     // SAFETY: per the contract; both are read field by field.
     unsafe {
         if (*irp).Flags & IRP_ISSUING_PROCESS_IN_OVERLAY != 0 {
-            return ((*irp).Overlay[0] as usize & !7) as *mut core::ffi::c_void;
+            return ((*irp).Overlay[0] as usize & !7) as *mut crate::ps::process::Process;
         }
         let thread = (*irp).Thread.cast::<u8>();
         if thread.is_null() {
@@ -1837,7 +1837,10 @@ pub unsafe extern "C" fn IoGetRequestorProcess(irp: *mut IRP) -> *mut core::ffi:
             ATTACHED_APC_ENVIRONMENT => thread_layout::APC_STATE_PROCESS,
             _ => return core::ptr::null_mut(),
         };
-        thread.add(process).cast::<*mut core::ffi::c_void>().read()
+        thread
+            .add(process)
+            .cast::<*mut crate::ps::process::Process>()
+            .read()
     }
 }
 

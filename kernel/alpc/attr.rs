@@ -410,7 +410,7 @@ pub(super) fn map_alpc_section_into_current(
     } else {
         req_size.min(sec_size)
     };
-    let proc = ps::process::PsGetCurrentProcess().cast::<u8>();
+    let proc = ps::process::PsGetCurrentProcess();
     // SAFETY: current process is live.
     let Some(space) = (unsafe { ps::process::address_space(proc) }) else {
         return Err(STATUS_INVALID_HANDLE);

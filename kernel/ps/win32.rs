@@ -188,7 +188,7 @@ pub fn ensure_gui_thread() -> NTSTATUS {
                     st.store(0, Ordering::Release);
                 }
                 let mut pparams = Win32ProcessCalloutParams {
-                    process: proc_ptr,
+                    process: proc_ptr.cast(),
                     initialize: 1,
                     _pad: 0,
                 };
@@ -284,15 +284,15 @@ pub unsafe fn on_thread_exit(thread: *mut u8) {
 ///
 /// # Safety
 /// `process` must be a live `EPROCESS` undergoing teardown.
-pub unsafe fn on_process_exit(process: *mut u8) {
+pub unsafe fn on_process_exit(process: *mut super::process::Process) {
     if process.is_null() {
         return;
     }
     // SAFETY: per the contract.
-    if unsafe { super::process::PsGetProcessWin32Process(process.cast()) }.is_null() {
+    if unsafe { super::process::PsGetProcessWin32Process(process) }.is_null() {
         return;
     }
-    let need_attach = process.cast::<c_void>() != super::process::PsGetCurrentProcess();
+    let need_attach = process != super::process::PsGetCurrentProcess();
     let mut apc_state = nk_ntabi::ke::KAPC_STATE {
         ApcListHead: [nk_ntabi::ke::LIST_ENTRY {
             Flink: core::ptr::null_mut(),

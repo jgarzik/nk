@@ -104,7 +104,7 @@ pub extern "C" fn ExSystemExceptionFilter() -> i32 {
 /// `ExShareAddressSpaceWithDevice`: SVM/PASID device address-space sharing is
 /// unavailable on NK.
 pub extern "C" fn ExShareAddressSpaceWithDevice(
-    _process: *mut c_void,
+    _process: *mut crate::ps::process::Process,
     _device: *mut c_void,
     _flags: u32,
 ) -> NTSTATUS {

@@ -611,7 +611,7 @@ fn apply_context_to_trap(c: &CONTEXT, tf: &mut KTRAP_FRAME, ef: &mut KEXCEPTION_
 
 /// Look up the current user process's `MappedSysDll`, if it is a user process.
 fn current_sysdll() -> Option<crate::ps::sysdll::MappedSysDll> {
-    let proc_ptr = crate::ps::process::PsGetCurrentProcess().cast::<u8>();
+    let proc_ptr = crate::ps::process::PsGetCurrentProcess();
     if proc_ptr.is_null() || proc_ptr == crate::ps::process::system() {
         return None;
     }
@@ -1411,7 +1411,7 @@ pub fn handle_user_exception(frame: &mut Frame, code: u32, parameters: &[u64]) -
         let mut mod_off = 0u64;
         let mut mod_buf = [0u8; 64];
         let mut mod_len = 0usize;
-        let cur_proc = crate::ps::process::IoGetCurrentProcess().cast::<u8>();
+        let cur_proc = crate::ps::process::IoGetCurrentProcess();
         // SAFETY: `cur_proc` is the live current `EPROCESS`.
         if let Some(space) = unsafe { crate::ps::process::address_space(cur_proc) } {
             let found = {

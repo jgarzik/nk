@@ -196,7 +196,7 @@ pub unsafe extern "C" fn IoGetRequestorSessionId(irp: *mut IRP, session_id: *mut
 /// (as on Windows for system and desktop processes).
 pub extern "C" fn IoIncrementKeepAliveCount(
     _file_object: *mut FILE_OBJECT,
-    _process: *mut c_void,
+    _process: *mut crate::ps::process::Process,
 ) -> NTSTATUS {
     STATUS_SUCCESS
 }
@@ -205,7 +205,7 @@ pub extern "C" fn IoIncrementKeepAliveCount(
 /// counterpart of [`IoIncrementKeepAliveCount`].
 pub extern "C" fn IoDecrementKeepAliveCount(
     _file_object: *mut FILE_OBJECT,
-    _process: *mut c_void,
+    _process: *mut crate::ps::process::Process,
 ) -> NTSTATUS {
     STATUS_SUCCESS
 }
