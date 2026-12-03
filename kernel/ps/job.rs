@@ -8,7 +8,7 @@ use crate::io::completion;
 use crate::ke::wait;
 use crate::ob::object::ObRef;
 use crate::ob::{self, handle, object};
-use crate::svc::capture;
+use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -159,9 +159,9 @@ struct JobInner {
 pub struct Job {
     /// Signaled when the job is terminated (`NotificationEvent`). First field
     /// so `NtWaitForSingleObject` can wait on a job handle.
-    ready: KEVENT,
+    ready: object::Opaque<KEVENT>,
     /// `EJOB.JobLock` (`ERESOURCE`) exposed via `PsGetJobLock`.
-    job_lock: nk_ntabi::ex::ERESOURCE,
+    job_lock: object::Opaque<nk_ntabi::ex::ERESOURCE>,
     /// Session ID associated with this job (`EJOB.SessionId`).
     session_id: AtomicU32,
     inner: PushLock<JobInner>,
@@ -170,6 +170,106 @@ pub struct Job {
 // SAFETY: `JOB_TYPE` bodies are `Job` initialized before publication.
 unsafe impl object::TypedBody for Job {
     const TYPE: &'static object::ObjectType = &object::JOB_TYPE;
+}
+
+// SAFETY: `Job` is NK-private; `ready` and `job_lock` are wrapped in `Opaque<T>`
+// (mutated exclusively via raw dispatcher/resource pointers), `session_id` is
+// atomic, and `inner` is synchronized by `PushLock`.
+unsafe impl object::SafeBody for Job {}
+
+impl Job {
+    /// Allocate and initialize a new `Job` body (named or unnamed).
+    fn create(name: &[u16], creator_sid: u32) -> Option<ObRef<Self>> {
+        let init = Self {
+            // SAFETY: `KEVENT` is POD and initialized immediately below.
+            ready: object::Opaque::new(unsafe { core::mem::zeroed() }),
+            // SAFETY: `ERESOURCE` is POD and initialized immediately below.
+            job_lock: object::Opaque::new(unsafe { core::mem::zeroed() }),
+            session_id: AtomicU32::new(creator_sid),
+            inner: PushLock::ranked(
+                crate::ex::pushlock::PassiveRank::Job,
+                JobInner {
+                    members: Vec::new(),
+                    member_pids: Vec::new(),
+                    total_processes: 0,
+                    terminated_processes: 0,
+                    extended_limits: JobExtendedLimits::default(),
+                    ui_restrictions: 0,
+                    iocp: None,
+                },
+            ),
+        };
+        let held = if name.is_empty() {
+            object::create_typed(init)?
+        } else {
+            object::create_named_typed(ob::leaf(name), init)?
+        };
+        // SAFETY: `held.ready` and `held.job_lock` are freshly allocated and unshared.
+        unsafe {
+            wait::KeInitializeEvent(held.ready.as_ptr(), 0 /* NotificationEvent */, 0);
+            let _ = crate::ex::resource::ExInitializeResourceLite(held.job_lock.as_ptr());
+        }
+        Some(held)
+    }
+
+    /// Terminate every still-live member `EPROCESS` in `self` using fixed
+    /// stack-buffered chunks (zero heap allocation on teardown, `RUST-3`), then
+    /// signal the job's notification event.
+    fn terminate_members(&self, exit_status: NTSTATUS) {
+        const CHUNK: usize = 16;
+        let mut cursor: usize = 0;
+        loop {
+            let mut refs: [Option<ObRef<super::process::Process>>; CHUNK] =
+                core::array::from_fn(|_| None);
+            let mut nrefs = 0usize;
+            let mut max_addr = cursor;
+            {
+                // Holding `inner` prevents `process::deleted` from freeing any
+                // member before `ObRef::try_new_typed` pins it.
+                let inner = self.inner.lock();
+                let mut chosen = [usize::MAX; CHUNK];
+                let mut len = 0usize;
+                for &proc_addr in &inner.members {
+                    if proc_addr <= cursor {
+                        continue;
+                    }
+                    if len == CHUNK && proc_addr >= chosen[CHUNK - 1] {
+                        continue;
+                    }
+                    let pos = chosen[..len].partition_point(|&a| a < proc_addr);
+                    if pos < len && chosen[pos] == proc_addr {
+                        continue;
+                    }
+                    if len < CHUNK {
+                        len += 1;
+                    }
+                    chosen.copy_within(pos..len - 1, pos + 1);
+                    chosen[pos] = proc_addr;
+                }
+                for &proc_addr in &chosen[..len] {
+                    max_addr = proc_addr;
+                    let proc_ptr = core::ptr::with_exposed_provenance_mut::<super::process::Process>(
+                        proc_addr,
+                    );
+                    // SAFETY: `proc_ptr` cannot be freed while `inner` is locked.
+                    if let Some(held) = unsafe { ObRef::try_new_typed(proc_ptr) } {
+                        refs[nrefs] = Some(held);
+                        nrefs += 1;
+                    }
+                }
+            }
+            if max_addr == cursor {
+                break;
+            }
+            cursor = max_addr;
+            for held in refs[..nrefs].iter().flatten() {
+                // SAFETY: `held` keeps `EPROCESS` alive.
+                unsafe { super::user::mark_process_terminated(held.as_ptr(), exit_status) };
+            }
+        }
+        // SAFETY: `self.ready` is an initialized `KEVENT` inside `self`.
+        unsafe { wait::KeSetEvent(self.ready.as_ptr(), 0, 0) };
+    }
 }
 
 /// `JOB_TYPE` handle-close hook: enforce `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
@@ -189,16 +289,14 @@ pub unsafe extern "C" fn closing(
     if system_handle_count != 1 {
         return;
     }
-    let body = object.cast::<u8>();
-    let job = body.cast::<Job>();
-    // SAFETY: `body` is a live `Job`.
-    let kill_on_close = unsafe {
-        let g = (*job).inner.lock();
+    // SAFETY: `object` is a live `Job` (`Job: SafeBody`).
+    let job = unsafe { &*object.cast::<Job>() };
+    let kill_on_close = {
+        let g = job.inner.lock();
         (g.extended_limits.basic.limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0
     };
     if kill_on_close {
-        // SAFETY: `job` is a live `Job`; zero-allocation chunked termination (`RUST-3`).
-        unsafe { terminate_job_members(job, STATUS_SUCCESS) };
+        job.terminate_members(STATUS_SUCCESS);
     }
 }
 
@@ -211,7 +309,7 @@ pub unsafe extern "C" fn deleted(body: *mut c_void) {
     unsafe {
         crate::ps::silo::clear_properties(body.addr());
         let job = body.cast::<Job>();
-        let _ = crate::ex::resource::ExDeleteResourceLite(&raw mut (*job).job_lock);
+        let _ = crate::ex::resource::ExDeleteResourceLite((*job).job_lock.as_ptr());
         core::ptr::drop_in_place(job);
     }
 }
@@ -225,7 +323,7 @@ pub unsafe extern "C" fn PsGetJobLock(job: *mut Job) -> *mut nk_ntabi::ex::ERESO
         return core::ptr::null_mut();
     }
     // SAFETY: per the contract.
-    unsafe { &raw mut (*job).job_lock }
+    unsafe { (*job).job_lock.as_ptr() }
 }
 
 /// `PsGetJobUIRestrictionsClass`: return the job's `UIRestrictionsClass` mask.
@@ -284,67 +382,6 @@ fn clone_iocp(inner: &JobInner) -> Option<(ObRef<completion::IoCompletion>, usiz
     let ptr = core::ptr::with_exposed_provenance_mut::<completion::IoCompletion>(b.body);
     // SAFETY: `IocpBinding` holds a live reference while `inner` is locked.
     unsafe { Some((ObRef::new_typed(ptr), b.key)) }
-}
-
-/// Terminate every still-live member `EPROCESS` in `job` using fixed
-/// stack-buffered chunks (zero heap allocation on teardown, `RUST-3`), then
-/// signal the job's notification event.
-///
-/// # Safety
-/// `job` must be a live referenced `Job`.
-unsafe fn terminate_job_members(job: *mut Job, exit_status: NTSTATUS) {
-    const CHUNK: usize = 16;
-    let mut cursor: usize = 0;
-    loop {
-        let mut refs: [Option<ObRef<super::process::Process>>; CHUNK] =
-            core::array::from_fn(|_| None);
-        let mut nrefs = 0usize;
-        let mut max_addr = cursor;
-        {
-            // SAFETY: `job_body` is live; holding `inner` prevents `process::deleted`
-            // from freeing any member before `ObRef::try_new_typed` pins it.
-            let inner = unsafe { (*job).inner.lock() };
-            let mut chosen = [usize::MAX; CHUNK];
-            let mut len = 0usize;
-            for &proc_addr in &inner.members {
-                if proc_addr <= cursor {
-                    continue;
-                }
-                if len == CHUNK && proc_addr >= chosen[CHUNK - 1] {
-                    continue;
-                }
-                let pos = chosen[..len].partition_point(|&a| a < proc_addr);
-                if pos < len && chosen[pos] == proc_addr {
-                    continue;
-                }
-                if len < CHUNK {
-                    len += 1;
-                }
-                chosen.copy_within(pos..len - 1, pos + 1);
-                chosen[pos] = proc_addr;
-            }
-            for &proc_addr in &chosen[..len] {
-                max_addr = proc_addr;
-                let proc_ptr =
-                    core::ptr::with_exposed_provenance_mut::<super::process::Process>(proc_addr);
-                // SAFETY: `proc_ptr` cannot be freed while `inner` is locked.
-                if let Some(held) = unsafe { ObRef::try_new_typed(proc_ptr) } {
-                    refs[nrefs] = Some(held);
-                    nrefs += 1;
-                }
-            }
-        }
-        if max_addr == cursor {
-            break;
-        }
-        cursor = max_addr;
-        for held in refs[..nrefs].iter().flatten() {
-            // SAFETY: `held` keeps `EPROCESS` alive.
-            unsafe { super::user::mark_process_terminated(held.as_ptr(), exit_status) };
-        }
-    }
-    // SAFETY: `job_body` is live.
-    unsafe { wait::KeSetEvent(&raw mut (*job).ready, 0, 0) };
 }
 
 /// Assign `proc_body` (`EPROCESS`) to `job` (`Job`). Used by both
@@ -449,33 +486,33 @@ pub unsafe fn on_process_exit(proc_body: *mut super::process::Process) {
 // ============================================================================
 
 /// `NtCreateJobObject`: create a named or unnamed `JOB_TYPE` object.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCreateJobObject(
-    job_handle: *mut nk_ntabi::ob::Handle,
+pub(crate) fn create_job_object(
+    job_handle: CallerOut<nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    let oa = match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+    let mode = job_handle.mode();
+    let oa = match object_attributes.capture_oa() {
         Ok(oa) => oa,
         Err(st) => return st,
     };
-    let (root, name, attrs, sd_ptr) = match oa {
-        Some(o) => (
-            o.root,
-            o.name.unwrap_or_default(),
-            o.attributes,
-            o.security_descriptor,
+    let (root, name, attrs, sd_buf) = match oa {
+        Some(o) => {
+            let sd = o.security_descriptor_buf(mode);
+            (o.root, o.name.unwrap_or_default(), o.attributes, sd)
+        }
+        None => (
+            core::ptr::null_mut(),
+            Vec::new(),
+            0,
+            CallerInBuf::null(mode),
         ),
-        None => (core::ptr::null_mut(), Vec::new(), 0, core::ptr::null_mut()),
     };
-    // SAFETY: `sd_ptr` satisfies `mode`; `JOB_TYPE.generic_mapping()` is static.
-    let sd = match unsafe {
-        crate::se::assign_created_sd(sd_ptr, false, object::JOB_TYPE.generic_mapping(), mode)
-    } {
+    let sd = match crate::se::assign_created_sd_from_caller(
+        sd_buf,
+        false,
+        object::JOB_TYPE.generic_mapping_ref(),
+    ) {
         Ok(sd) => sd,
         Err(st) => return st,
     };
@@ -483,66 +520,28 @@ pub unsafe extern "C" fn NtCreateJobObject(
         Ok(s) => s,
         Err(st) => return st,
     };
-    let body = if name.is_empty() {
-        object::create(&object::JOB_TYPE, size_of::<Job>())
-    } else {
-        object::create_named(&object::JOB_TYPE, size_of::<Job>(), ob::leaf(&name))
-    };
-    let Some(body) = body else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    if let Some(ref sd_bytes) = sd
-        // SAFETY: `body` is a fresh `JOB_TYPE` object.
-        && !unsafe { ob::security::set(body, sd_bytes) }
-    {
-        // SAFETY: release creation reference on failure.
-        unsafe { object::dereference(body) };
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    let job = body.cast::<Job>();
     // SAFETY: current process is live.
     let creator_sid =
         unsafe { super::process::PsGetProcessSessionId(super::process::PsGetCurrentProcess()) };
-    // SAFETY: freshly allocated `Job` storage.
-    unsafe {
-        wait::KeInitializeEvent(&raw mut (*job).ready, 0 /* NotificationEvent */, 0);
-        (&raw mut (*job).job_lock).write_bytes(0, 1);
-        let _ = crate::ex::resource::ExInitializeResourceLite(&raw mut (*job).job_lock);
-        (&raw mut (*job).session_id).write(AtomicU32::new(creator_sid));
-        (&raw mut (*job).inner).write(PushLock::ranked(
-            crate::ex::pushlock::PassiveRank::Job,
-            JobInner {
-                members: Vec::new(),
-                member_pids: Vec::new(),
-                total_processes: 0,
-                terminated_processes: 0,
-                extended_limits: JobExtendedLimits::default(),
-                ui_restrictions: 0,
-                iocp: None,
-            },
-        ));
+    let Some(held) = Job::create(&name, creator_sid) else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    };
+    if let Some(ref sd_bytes) = sd
+        && !ob::security::set_typed(&held, sd_bytes)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
-    // SAFETY: creator holds 1 reference.
-    let held = unsafe { ObRef::adopt(body) };
 
     let (target_ref, existed) = if !name.is_empty() {
-        // SAFETY: `held` is a fresh named `JOB_TYPE` object.
-        match unsafe {
-            ob::insert_named_as(
-                start.as_ref().map(ObRef::body),
-                &name,
-                held.body(),
-                &object::JOB_TYPE,
-                (attrs & OBJ_PERMANENT) != 0,
-                (attrs & OBJ_OPENIF) != 0,
-                mode,
-            )
-        } {
-            Ok((found, true)) => {
-                // SAFETY: `insert_named` returned a new reference to the existing object.
-                (unsafe { ObRef::adopt(found) }, true)
-            }
-            Ok((_, false)) => (held, false),
+        match ob::insert_named_typed(
+            start.as_ref(),
+            &name,
+            held,
+            (attrs & OBJ_PERMANENT) != 0,
+            (attrs & OBJ_OPENIF) != 0,
+            mode,
+        ) {
+            Ok(res) => res,
             Err(st) => return st,
         }
     } else {
@@ -555,25 +554,20 @@ pub unsafe extern "C" fn NtCreateJobObject(
     } else {
         desired_access
     };
-    // SAFETY: `target_ref` keeps the job alive.
-    let h = match unsafe {
-        handle::open_with(
-            target_ref.body(),
-            access,
-            Attributes {
-                inherit: (attrs & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
+    let h = match handle::open_typed(
+        &target_ref,
+        access,
+        Attributes {
+            inherit: (attrs & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    ) {
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let wr = unsafe { capture::write(job_handle, nk_ntabi::ob::Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
-        let _ = handle::close_for(h, capture::handle_mode(mode));
+    if let Err(st) = job_handle.write(h) {
+        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
         return st;
     }
     if existed {
@@ -584,17 +578,13 @@ pub unsafe extern "C" fn NtCreateJobObject(
 }
 
 /// `NtOpenJobObject`: open an existing named `JOB_TYPE` object.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenJobObject(
-    job_handle: *mut nk_ntabi::ob::Handle,
+pub(crate) fn open_job_object(
+    job_handle: CallerOut<nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: *const OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract.
-    let Some(oa) = (match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
+    let mode = job_handle.mode();
+    let Some(oa) = (match object_attributes.capture_oa() {
         Ok(o) => o,
         Err(st) => return st,
     }) else {
@@ -604,41 +594,26 @@ pub unsafe extern "C" fn NtOpenJobObject(
     if name.is_empty() {
         return STATUS_OBJECT_NAME_INVALID;
     }
-    // SAFETY: `parse_context` is null.
-    let (found, granted) = match unsafe {
-        ob::open_by_name(
-            oa.root,
-            &name,
-            oa.attributes,
-            Some(&object::JOB_TYPE),
-            desired_access,
-            mode,
-            core::ptr::null_mut(),
-        )
-    } {
-        Ok(r) => r,
-        Err(st) => return st,
-    };
+    let (found, granted) =
+        match ob::open_by_name_typed::<Job>(oa.root, &name, oa.attributes, desired_access, mode) {
+            Ok(r) => r,
+            Err(st) => return st,
+        };
     let kernel_handle = handle::is_kernel_handle_open(mode, oa.attributes);
-    // SAFETY: `found` keeps the job alive.
-    let h = match unsafe {
-        handle::open_with(
-            found.body(),
-            granted,
-            Attributes {
-                inherit: (oa.attributes & OBJ_INHERIT) != 0,
-                protect_from_close: false,
-            },
-            kernel_handle,
-        )
-    } {
+    let h = match handle::open_typed(
+        &found,
+        granted,
+        Attributes {
+            inherit: (oa.attributes & OBJ_INHERIT) != 0,
+            protect_from_close: false,
+        },
+        kernel_handle,
+    ) {
         Ok(h) => h,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let wr = unsafe { capture::write(job_handle, nk_ntabi::ob::Handle::from_u64(h), mode) };
-    if let Err(st) = wr {
-        let _ = handle::close_for(h, capture::handle_mode(mode));
+    if let Err(st) = job_handle.write(h) {
+        let _ = handle::close_for(h.as_u64(), capture::handle_mode(mode));
         return st;
     }
     STATUS_SUCCESS
@@ -669,17 +644,14 @@ pub extern "C" fn NtAssignProcessToJobObject(
 }
 
 /// `NtQueryInformationJobObject` (5 args, 1 stack).
-///
-/// # Safety
-/// Output buffer and `return_length` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryInformationJobObject(
+pub(crate) fn query_information_job_object(
     job_handle: nk_ntabi::ob::Handle,
     info_class: u32,
-    info: *mut u8,
+    info: CallerOutBuf,
     length: u32,
-    return_length: *mut u32,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = info.mode();
     // Note: Windows allows `job_handle == NULL` to query the current process's job!
     let job_ref = if job_handle.is_null() {
         let cur = super::process::PsGetCurrentProcess();
@@ -699,31 +671,25 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
         }
     };
 
-    let job = job_ref.as_ptr();
     let write_struct = |bytes: &[u8]| -> NTSTATUS {
         let needed = bytes.len() as u32;
-        if !return_length.is_null() {
-            // SAFETY: per the contract.
-            let _ = unsafe { capture::write(return_length, needed, mode) };
-        }
+        let _ = return_length.write_opt(needed);
         if length < needed {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
-        // SAFETY: per the contract.
-        match unsafe { capture::copy_to_caller(info, bytes, mode) } {
+        match info.copy_from_slice(bytes) {
             Ok(()) => STATUS_SUCCESS,
             Err(st) => st,
         }
     };
 
-    // Snapshot all fields under `(*job).inner.read()` and drop the `PushLock`
-    // BEFORE calling `capture::write` / `capture::copy_to_caller` so a user-mode
-    // page fault cannot re-enter lower passive ranks while holding `Job (14)`.
+    // Snapshot all fields under `job_ref.inner.read()` and drop the `PushLock`
+    // BEFORE calling `info.copy_from_slice` / `return_length.write_opt` so a
+    // user-mode page fault cannot re-enter lower passive ranks while holding `Job (14)`.
     match info_class {
         JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION => {
             let acct = {
-                // SAFETY: `job_ref` keeps `Job` alive.
-                let inner = unsafe { (*job).inner.read() };
+                let inner = job_ref.inner.read();
                 JobBasicAccounting {
                     total_processes: inner.total_processes,
                     active_processes: inner.members.len() as u32,
@@ -742,8 +708,7 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
         }
         JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION => {
             let acct = {
-                // SAFETY: `job_ref` keeps `Job` alive.
-                let inner = unsafe { (*job).inner.read() };
+                let inner = job_ref.inner.read();
                 JobBasicAndIoAccounting {
                     basic: JobBasicAccounting {
                         total_processes: inner.total_processes,
@@ -764,8 +729,7 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
             write_struct(raw)
         }
         JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
-            // SAFETY: `job_ref` keeps `Job` alive.
-            let lim = unsafe { (*job).inner.read().extended_limits.basic };
+            let lim = job_ref.inner.read().extended_limits.basic;
             // SAFETY: POD struct.
             let raw = unsafe {
                 core::slice::from_raw_parts(
@@ -776,8 +740,7 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
             write_struct(raw)
         }
         JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => {
-            // SAFETY: `job_ref` keeps `Job` alive.
-            let lim = unsafe { (*job).inner.read().extended_limits };
+            let lim = job_ref.inner.read().extended_limits;
             // SAFETY: POD struct.
             let raw = unsafe {
                 core::slice::from_raw_parts(
@@ -788,14 +751,12 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
             write_struct(raw)
         }
         JOB_OBJECT_BASIC_UI_RESTRICTIONS => {
-            // SAFETY: `job_ref` keeps `Job` alive.
-            let ui = unsafe { (*job).inner.read().ui_restrictions };
+            let ui = job_ref.inner.read().ui_restrictions;
             write_struct(&ui.to_le_bytes())
         }
         JOB_OBJECT_BASIC_PROCESS_ID_LIST => {
             let (count, needed, out_res) = {
-                // SAFETY: `job_ref` keeps `Job` alive.
-                let inner = unsafe { (*job).inner.read() };
+                let inner = job_ref.inner.read();
                 let count = inner.member_pids.len();
                 let needed = (8 + count * size_of::<usize>()) as u32;
                 let out_res = if length < 8 {
@@ -817,16 +778,12 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
                 };
                 (count, needed, out_res)
             };
-            if !return_length.is_null() {
-                // SAFETY: per the contract.
-                let _ = unsafe { capture::write(return_length, needed, mode) };
-            }
+            let _ = return_length.write_opt(needed);
             let (out, fit) = match out_res {
                 Ok(v) => v,
                 Err(st) => return st,
             };
-            // SAFETY: per the contract.
-            if let Err(st) = unsafe { capture::copy_to_caller(info, &out, mode) } {
+            if let Err(st) = info.copy_from_slice(&out) {
                 return st;
             }
             if fit < count {
@@ -845,16 +802,13 @@ pub unsafe extern "C" fn NtQueryInformationJobObject(
 }
 
 /// `NtSetInformationJobObject` (4 args).
-///
-/// # Safety
-/// `info` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetInformationJobObject(
+pub(crate) fn set_information_job_object(
     job_handle: nk_ntabi::ob::Handle,
     info_class: u32,
-    info: *const u8,
+    info: CallerInBuf,
     length: u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = info.mode();
     let (job_ref, _) = match handle::reference_typed::<Job>(
         job_handle,
         JOB_OBJECT_SET_ATTRIBUTES,
@@ -863,57 +817,48 @@ pub unsafe extern "C" fn NtSetInformationJobObject(
         Ok(r) => r,
         Err(st) => return st,
     };
-    let job = job_ref.as_ptr();
     match info_class {
         JOB_OBJECT_BASIC_LIMIT_INFORMATION => {
             if length as usize != size_of::<JobBasicLimits>() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let lim = match unsafe { capture::read(info.cast::<JobBasicLimits>(), mode) } {
+            let lim = match info.read::<JobBasicLimits>() {
                 Ok(v) => v,
                 Err(st) => return st,
             };
-            // SAFETY: `job_ref` keeps `Job` alive.
-            unsafe { (*job).inner.lock().extended_limits.basic = lim };
+            job_ref.inner.lock().extended_limits.basic = lim;
             STATUS_SUCCESS
         }
         JOB_OBJECT_EXTENDED_LIMIT_INFORMATION => {
             if length as usize != size_of::<JobExtendedLimits>() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let lim = match unsafe { capture::read(info.cast::<JobExtendedLimits>(), mode) } {
+            let lim = match info.read::<JobExtendedLimits>() {
                 Ok(v) => v,
                 Err(st) => return st,
             };
-            // SAFETY: `job_ref` keeps `Job` alive.
-            unsafe { (*job).inner.lock().extended_limits = lim };
+            job_ref.inner.lock().extended_limits = lim;
             STATUS_SUCCESS
         }
         JOB_OBJECT_BASIC_UI_RESTRICTIONS => {
             if length != 4 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let val = match unsafe { capture::read(info.cast::<u32>(), mode) } {
+            let val = match info.read::<u32>() {
                 Ok(v) => v,
                 Err(st) => return st,
             };
-            // SAFETY: `job_ref` keeps `Job` alive.
-            unsafe { (*job).inner.lock().ui_restrictions = val };
+            job_ref.inner.lock().ui_restrictions = val;
             STATUS_SUCCESS
         }
         JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION => {
             if length as usize != size_of::<JobAssociateCompletionPort>() {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            // SAFETY: per the contract.
-            let assoc =
-                match unsafe { capture::read(info.cast::<JobAssociateCompletionPort>(), mode) } {
-                    Ok(v) => v,
-                    Err(st) => return st,
-                };
+            let assoc = match info.read::<JobAssociateCompletionPort>() {
+                Ok(v) => v,
+                Err(st) => return st,
+            };
             let binding = if assoc.completion_port.is_null() {
                 None
             } else {
@@ -931,8 +876,7 @@ pub unsafe extern "C" fn NtSetInformationJobObject(
                 })
             };
             // Drop any replaced `IocpBinding` (`ObRef`) outside `Job::inner.lock()`.
-            // SAFETY: `job_ref` keeps `Job` alive.
-            let old = unsafe { core::mem::replace(&mut (*job).inner.lock().iocp, binding) };
+            let old = core::mem::replace(&mut job_ref.inner.lock().iocp, binding);
             drop(old);
             STATUS_SUCCESS
         }
@@ -958,10 +902,14 @@ pub extern "C" fn NtTerminateJobObject(
         Ok(r) => r,
         Err(st) => return st,
     };
-    // SAFETY: `job_ref` keeps `Job` alive; zero-allocation chunked termination (`RUST-3`).
-    unsafe { terminate_job_members(job_ref.as_ptr(), exit_status) };
+    job_ref.terminate_members(exit_status);
     STATUS_SUCCESS
 }
+
+#[allow(unused_imports)]
+pub use crate::svc::nt::{
+    NtCreateJobObject, NtOpenJobObject, NtQueryInformationJobObject, NtSetInformationJobObject,
+};
 
 /// `NtIsProcessInJob`: test whether `process_handle` belongs to `job_handle`
 /// (or any job when `job_handle` is null).

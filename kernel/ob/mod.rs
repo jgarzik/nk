@@ -1207,39 +1207,6 @@ pub fn create_directory_with_sd_as(
 
 /// Make an event object (`event_type` 0 for notification, 1 for
 /// synchronization, initial signal state `initial_state`): called
-/// `path` (absolute, or relative to the directory object `start`), or
-/// without a name if `path` is empty. `permanent` is `OBJ_PERMANENT`.
-/// Insert an already-allocated object `body` of type `ty` into the namespace
-/// at `path` (relative to `start`), optionally opening an existing object of
-/// the same type when `open_if` (`OBJ_OPENIF`) is set. On `Ok((existing, true))`,
-/// returns a new reference to `existing`; on `Ok((body, false))`, the namespace
-/// now holds its own reference to `body`.
-///
-/// # Safety
-/// `body` is a live object of type `ty` allocated via `object::create` or
-/// `object::create_named`.
-pub unsafe fn insert_named(
-    start: Option<*mut u8>,
-    path: &[u16],
-    body: *mut u8,
-    ty: &object::ObjectType,
-    permanent: bool,
-    open_if: bool,
-) -> Result<(*mut u8, bool), NTSTATUS> {
-    // SAFETY: per the contract.
-    unsafe {
-        insert_named_as(
-            start,
-            path,
-            body,
-            ty,
-            permanent,
-            open_if,
-            nk_ntabi::io::KERNEL_MODE,
-        )
-    }
-}
-
 /// Safe typed wrapper around [`insert_named_as`].
 ///
 /// Inserts `obj` into the object namespace (checking `T::TYPE` on `OBJ_OPENIF`

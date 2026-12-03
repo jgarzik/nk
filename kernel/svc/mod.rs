@@ -1705,31 +1705,31 @@ register_services! {
     );
 
     // Job objects (`kernel/ps/job.rs`) and token setters (`kernel/se/zwtoken.rs`)
-    unsafe Implemented, NtCreateJobObject => crate::ps::job::NtCreateJobObject, ZwCreateJobObject(
-        job_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtCreateJobObject => crate::ps::job::create_job_object, ZwCreateJobObject(
+        job_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtOpenJobObject => crate::ps::job::NtOpenJobObject, ZwOpenJobObject(
-        job_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtOpenJobObject => crate::ps::job::open_job_object, ZwOpenJobObject(
+        job_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
     safe Implemented, NtAssignProcessToJobObject => crate::ps::job::NtAssignProcessToJobObject, ZwAssignProcessToJobObject(
         job_handle: nk_ntabi::ob::Handle,
         process_handle: nk_ntabi::ob::Handle,
     );
-    unsafe Implemented, NtQueryInformationJobObject => crate::ps::job::NtQueryInformationJobObject, ZwQueryInformationJobObject(
+    typed Implemented, NtQueryInformationJobObject => crate::ps::job::query_information_job_object, ZwQueryInformationJobObject(
         job_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info: *mut u8,
+        info: *mut u8 => CallerOutBuf,
         length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtSetInformationJobObject => crate::ps::job::NtSetInformationJobObject, ZwSetInformationJobObject(
+    typed Implemented, NtSetInformationJobObject => crate::ps::job::set_information_job_object, ZwSetInformationJobObject(
         job_handle: nk_ntabi::ob::Handle,
         info_class: u32,
-        info: *const u8,
+        info: *const u8 => CallerInBuf,
         length: u32,
     );
     safe Implemented, NtTerminateJobObject => crate::ps::job::NtTerminateJobObject, ZwTerminateJobObject(
@@ -1906,19 +1906,19 @@ register_services! {
         buffer_length: *mut u32 => CallerInOut<u32>,
         required_buffer_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtOpenSession => crate::ps::session::NtOpenSession, ZwOpenSession(
-        session_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtOpenSession => crate::ps::session::open_session, ZwOpenSession(
+        session_handle: *mut nk_ntabi::ob::Handle => CallerOut<nk_ntabi::ob::Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtNotifyChangeSession => crate::ps::session::NtNotifyChangeSession, ZwNotifyChangeSession(
+    typed Implemented, NtNotifyChangeSession => crate::ps::session::notify_change_session, ZwNotifyChangeSession(
         session_handle: nk_ntabi::ob::Handle,
         change_sequence_number: u32,
-        change_time_stamp: *const i64,
+        change_time_stamp: *const i64 => CallerIn<i64>,
         event: u32,
         new_state: u32,
         previous_state: u32,
-        payload: *const c_void,
+        payload: *const c_void => CallerInBuf,
         payload_size: u32,
     );
     unsafe Implemented, NtGetNextProcess => crate::ps::info::NtGetNextProcess, ZwGetNextProcess(
