@@ -12,6 +12,8 @@
 #![forbid(unsafe_code)]
 
 pub mod entropy;
+pub mod fbcon;
+pub mod font8x16;
 pub mod sha512;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"NKBOOT\0\0");

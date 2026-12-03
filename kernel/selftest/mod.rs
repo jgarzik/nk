@@ -31,6 +31,7 @@ pub mod except;
 mod exlock;
 mod expand;
 mod fat;
+mod fbcon;
 mod fsd;
 mod hal;
 mod hardening;
@@ -258,6 +259,7 @@ pub static GROUPS: &[&[&Group]] = &[
     ps2_kbd::GROUPS,
     usb_kbd::GROUPS,
     display::GROUPS,
+    fbcon::GROUPS,
     phase5::GROUPS,
     volumes::GROUPS,
     stordirect::GROUPS,

@@ -67,6 +67,12 @@ pub fn framebuffer() -> Option<Framebuffer> {
     fb.is_present().then_some(fb)
 }
 
+/// True once a display driver (`dxgkrnl.sys`) has claimed ownership of the
+/// boot framebuffer via `InbvNotifyDisplayOwnershipChange`.
+pub fn is_owned_by_driver() -> bool {
+    DISPLAY_OWNED_BY_DRIVER.load(Ordering::Acquire)
+}
+
 /// True if physical range `[addr, addr + len)` overlaps the boot framebuffer.
 pub fn overlaps_framebuffer(addr: u64, len: u64) -> bool {
     framebuffer().is_some_and(|fb| fb.overlaps(addr, len))
