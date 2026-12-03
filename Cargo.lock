@@ -231,6 +231,7 @@ dependencies = [
  "nk-mm",
  "nk-ntabi",
  "nk-pe",
+ "nk-wim",
 ]
 
 [[package]]

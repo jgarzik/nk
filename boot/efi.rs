@@ -652,13 +652,28 @@ impl File {
         (s == SUCCESS).then_some(len)
     }
 
+    /// Read exactly `buf.len()` bytes in chunks (safe for multi-hundred-MiB files).
+    pub fn read_exact(&self, mut buf: &mut [u8]) -> Option<()> {
+        const CHUNK: usize = 4 << 20;
+        while !buf.is_empty() {
+            let want = buf.len().min(CHUNK);
+            let got = self.read(&mut buf[..want])?;
+            if got == 0 {
+                return None;
+            }
+            buf = &mut buf[got..];
+        }
+        Some(())
+    }
+
     /// Read the whole file into freshly allocated pages.
     pub fn read_all(&self) -> Option<&'static mut [u8]> {
         let size = self.size()?;
         let phys = alloc_pages(size.div_ceil(4096).max(1))?;
         // SAFETY: `phys` is a freshly allocated unique buffer of `size` bytes.
         let buf = unsafe { page_slice(phys, size) };
-        (self.read(buf)? == size).then_some(buf)
+        self.read_exact(buf)?;
+        Some(buf)
     }
 
     /// Next entry of a directory: `(name, is_directory)`. The name is ASCII

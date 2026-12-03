@@ -20,9 +20,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use nk_bootinfo::{
-    BOOT_FLAG_FLAT, BOOT_FLAG_WINPE, BlockRam, BootInfo, FirmwareUse, HHDM_BASE, HIVE_MODULE,
-    KERNEL_BASE, KERNEL_STACK_SIZE, MAX_MODULES, MODULE_NAME_LEN, Module, OVERLAY_MODULE, Serial,
-    block_ram_kind, has_firmware_mem, has_ram, ram_top, regions, stack_top_in, windows_time,
+    BOOT_FLAG_FLAT, BOOT_FLAG_RAMDISK, BOOT_FLAG_WINPE, BlockRam, BootInfo, FirmwareUse, HHDM_BASE,
+    HIVE_MODULE, KERNEL_BASE, KERNEL_STACK_SIZE, MAX_MODULES, MODULE_NAME_LEN, Module,
+    OVERLAY_MODULE, Ramdisk, Serial, block_ram_kind, has_firmware_mem, has_ram, ram_top, regions,
+    stack_top_in, windows_time,
 };
 use nk_cm::regf::Regf;
 use nk_mm::pt::{self, Prot, TableMem};
@@ -38,6 +39,9 @@ const HIVE_PATH: &str = "\\NK\\SYSTEM";
 const OVERLAY_PATH: &str = "\\NK\\OVERLAY";
 /// Flat-boot Windows/WinPE SYSTEM hive path on the boot volume.
 const FLAT_HIVE_PATH: &str = "\\Windows\\System32\\config\\SYSTEM";
+/// Untouched WinPE/Setup WIM image and System Deployment Image paths.
+const WIM_PATH: &str = "\\sources\\boot.wim";
+const SDI_PATH: &str = "\\boot\\boot.sdi";
 /// Optional: one line of `key=value` words for the kernel.
 const CMDLINE_PATH: &str = "\\NK\\cmdline.txt";
 /// Room for one kernel stack at the alignment the kernel requires.
@@ -206,16 +210,165 @@ fn load_flat_modules(
     Ok(())
 }
 
+/// Copy a `Vec<u8>` into permanent `EfiLoaderData` pages for handoff in `BootInfo`.
+fn copy_to_pages(data: &[u8]) -> Option<&'static [u8]> {
+    let phys = efi::alloc_pages(data.len().div_ceil(4096).max(1))?;
+    // SAFETY: `phys` is a freshly allocated unique buffer of at least `data.len()` bytes.
+    let buf = unsafe { efi::page_slice(phys, data.len()) };
+    buf.copy_from_slice(data);
+    Some(buf)
+}
+
+/// Read a Windows-relative image path (`System32\drivers\foo.sys` or a bare
+/// DLL name) from an in-memory WIM archive into permanent loader pages.
+fn open_wim_image(wim: &nk_wim::Wim<'_>, rel_or_name: &str) -> Option<&'static [u8]> {
+    if rel_or_name.contains('\\') {
+        let full = format!("\\Windows\\{rel_or_name}");
+        if let Ok(bytes) = wim.read_file(&full) {
+            return copy_to_pages(&bytes);
+        }
+    }
+    let leaf = basename(rel_or_name);
+    for dir in ["\\Windows\\System32\\drivers", "\\Windows\\System32"] {
+        let full = format!("{dir}\\{leaf}");
+        if let Ok(bytes) = wim.read_file(&full) {
+            return copy_to_pages(&bytes);
+        }
+    }
+    None
+}
+
+/// Untouched `boot.wim` + `boot.sdi` RAM-disk boot loader:
+/// 1. Reads `\boot\boot.sdi` and `\sources\boot.wim` into one contiguous
+///    `EfiLoaderData` physical buffer and patches the `$SDI0001` `WIM` TOC size.
+/// 2. Parses the untouched WIM in memory (`nk-wim`), extracts
+///    `\Windows\System32\config\SYSTEM`, enumerates `Start=0` boot-start drivers
+///    plus RAM-disk/NTFS/WIM filter drivers (`ramdisk.sys`, `ntfs.sys`,
+///    `fltmgr.sys`, `wimfsf.sys`, `fbwf.sys`, `wimmount.sys`), and loads their
+///    transitive PE import closure into `BootInfo::modules`.
+fn load_wim_modules(
+    root: &efi::File,
+    wim_file: efi::File,
+    info: &mut BootInfo,
+) -> Result<(), &'static str> {
+    let wim_size = wim_file
+        .size()
+        .ok_or("cannot query \\sources\\boot.wim size")?;
+    let sdi_file = root
+        .open(SDI_PATH)
+        .ok_or("cannot open \\boot\\boot.sdi for WIM ramdisk boot")?;
+    let sdi_size = sdi_file
+        .size()
+        .ok_or("cannot query \\boot\\boot.sdi size")?;
+    let mut sdi_tmp = alloc::vec![0u8; sdi_size];
+    sdi_file
+        .read_exact(&mut sdi_tmp)
+        .ok_or("cannot read \\boot\\boot.sdi")?;
+    let plan = nk_wim::sdi::plan_sdi_wim(&sdi_tmp, wim_size as u64)
+        .map_err(|_| "\\boot\\boot.sdi is not a valid SDI image")?;
+
+    let total_usize = usize::try_from(plan.total_size)
+        .map_err(|_| "SDI+WIM ramdisk image exceeds address space")?;
+    let ramdisk_phys = efi::alloc_pages(total_usize.div_ceil(4096))
+        .ok_or("out of memory for SDI+WIM ramdisk image")?;
+    // SAFETY: `ramdisk_phys` is a freshly allocated unique buffer of `total_usize` bytes.
+    let ramdisk_buf = unsafe { efi::page_slice(ramdisk_phys, total_usize) };
+    let wim_off = plan.wim_offset as usize;
+    ramdisk_buf[..sdi_tmp.len()].copy_from_slice(&sdi_tmp);
+    drop(sdi_tmp);
+    nk_wim::sdi::patch_wim_size(&mut ramdisk_buf[..wim_off], plan.wim_size)
+        .map_err(|_| "cannot patch SDI WIM TOC size")?;
+    println!(
+        "nkload: reading \\sources\\boot.wim ({wim_size} bytes) into RAM disk at {ramdisk_phys:#x}+{wim_off:#x}"
+    );
+    wim_file
+        .read_exact(&mut ramdisk_buf[wim_off..wim_off + wim_size])
+        .ok_or("cannot read \\sources\\boot.wim into RAM disk")?;
+
+    info.ramdisk = Ramdisk {
+        phys: ramdisk_phys,
+        size: plan.total_size,
+        part_offset: plan.part_offset,
+        part_size: plan.part_size,
+        wim_offset: plan.wim_offset,
+        wim_size: plan.wim_size,
+    };
+    info.flags |= BOOT_FLAG_FLAT | BOOT_FLAG_WINPE | BOOT_FLAG_RAMDISK;
+
+    let wim = nk_wim::Wim::parse(&ramdisk_buf[wim_off..wim_off + wim_size])
+        .map_err(|_| "\\sources\\boot.wim is not a supported WIM archive")?;
+    let hive_vec = wim
+        .read_file(FLAT_HIVE_PATH)
+        .map_err(|_| "cannot read \\Windows\\System32\\config\\SYSTEM from boot.wim")?;
+    let hive_bytes = copy_to_pages(&hive_vec).ok_or("out of memory for SYSTEM hive")?;
+    drop(hive_vec);
+    add_module(info, HIVE_MODULE, hive_bytes)?;
+
+    let regf = Regf::parse(hive_bytes).map_err(|_| "SYSTEM hive in boot.wim is not valid REGF")?;
+    let mut queue: Vec<String> = Vec::new();
+    regf.for_each_boot_start_driver(|_svc, rel_path| {
+        queue.push(String::from(rel_path));
+    })
+    .map_err(|_| "cannot enumerate boot-start drivers from boot.wim SYSTEM hive")?;
+    // Ensure RAM-disk, filesystem, and WIM filter drivers are preloaded even
+    // when marked Start=3 in the hive.
+    for extra in [
+        "System32\\drivers\\ramdisk.sys",
+        "System32\\drivers\\ntfs.sys",
+        "System32\\drivers\\fastfat.sys",
+        "System32\\drivers\\fltmgr.sys",
+        "System32\\drivers\\wimfsf.sys",
+        "System32\\drivers\\fbwf.sys",
+        "System32\\drivers\\wimmount.sys",
+    ] {
+        queue.push(String::from(extra));
+    }
+
+    let mut idx = 0usize;
+    let mut loaded = 0usize;
+    while idx < queue.len() {
+        let spec = queue[idx].clone();
+        idx += 1;
+        let leaf = basename(&spec);
+        if leaf.is_empty() || is_virtual_kernel_import(leaf) || has_module_ci(info, leaf) {
+            continue;
+        }
+        let Some(bytes) = open_wim_image(&wim, &spec) else {
+            continue;
+        };
+        add_module(info, leaf, bytes)?;
+        loaded += 1;
+        if let Ok(pe) = Pe::parse(bytes) {
+            let _ = pe.for_each_import_dll(|dll| {
+                if let Ok(name) = core::str::from_utf8(dll)
+                    && !is_virtual_kernel_import(name)
+                    && !has_module_ci(info, name)
+                {
+                    queue.push(String::from(name));
+                }
+            });
+        }
+    }
+    println!(
+        "nkload: WIM ramdisk boot loaded {loaded} boot-start images (ramdisk={ramdisk_phys:#x}, total={:#x})",
+        plan.total_size
+    );
+    Ok(())
+}
+
 /// Read every file in `\NK\drivers` as a boot module (plus `\NK\SYSTEM` and
 /// `\NK\OVERLAY`), or auto-detect a flat Windows/WinPE boot volume when
-/// `\NK\drivers` is absent and `\Windows\System32\config\SYSTEM` exists.
+/// `\NK\drivers` is absent and `\Windows\System32\config\SYSTEM` exists, or
+/// an untouched `\sources\boot.wim` + `\boot\boot.sdi` RAM-disk boot image.
 fn load_modules(root: &efi::File, info: &mut BootInfo) -> Result<(), &'static str> {
     let dir = root.open(DRIVER_DIR);
-    if dir.is_none()
-        && root.open(HIVE_PATH).is_none()
-        && let Some(flat_hive) = root.open(FLAT_HIVE_PATH)
-    {
-        return load_flat_modules(root, flat_hive, info);
+    if dir.is_none() && root.open(HIVE_PATH).is_none() {
+        if let Some(flat_hive) = root.open(FLAT_HIVE_PATH) {
+            return load_flat_modules(root, flat_hive, info);
+        }
+        if let Some(wim_file) = root.open(WIM_PATH) {
+            return load_wim_modules(root, wim_file, info);
+        }
     }
     for (path, module, unread) in [
         (HIVE_PATH, HIVE_MODULE, "cannot read \\NK\\SYSTEM"),
