@@ -24,7 +24,7 @@ pub struct Frames {
 }
 
 /// Guards every PFN entry, the page lists, the frame bitmap, and what
-/// lib/mm and doc/LOCKING.md say rank 60 guards.
+/// `lib/mm` and `doc/LOCKING.md` say `Rank::Pfn` guards.
 pub static PFN: SpinLock<Option<Frames>> = SpinLock::new(Rank::Pfn, None);
 
 /// The lock held: the allocator and the database.

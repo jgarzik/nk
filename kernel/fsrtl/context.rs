@@ -4,13 +4,11 @@
 #![allow(non_snake_case)]
 
 use super::{lock_contexts, unlock_contexts};
-use crate::ex::pushlock;
-use crate::ke::mutex;
+use crate::ex::pushlock::{PassiveRank, PushLock};
 use crate::mm::pool;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, Ordering};
-use nk_ntabi::ex::EX_PUSH_LOCK;
 use nk_ntabi::fsrtl::{
     FSRTL_ADVANCED_FCB_HEADER, FSRTL_FLAG_ADVANCED_HEADER, FSRTL_FLAG2_SUPPORTS_FILTER_CONTEXTS,
     FSRTL_PER_FILE_CONTEXT, FSRTL_PER_FILEOBJECT_CONTEXT, FSRTL_PER_STREAM_CONTEXT,
@@ -146,11 +144,19 @@ pub unsafe extern "C" fn FsRtlRemovePerStreamContext(
     }
 }
 
+/// Intrusive `LIST_ENTRY` head wrapper protected by [`PerFileControl::state`].
+#[repr(transparent)]
+struct PerFileList(LIST_ENTRY);
+
+// SAFETY: `PerFileList` is only accessed while holding `PerFileControl::state`.
+unsafe impl Send for PerFileList {}
+// SAFETY: shared readers (`FsRtlLookupPerFileContext`) only traverse links while
+// holding `PerFileControl::state.read()`.
+unsafe impl Sync for PerFileList {}
+
 /// Internal per-file context list head hung on `FileContextSupportPointer`.
-#[repr(C)]
 struct PerFileControl {
-    lock: EX_PUSH_LOCK,
-    list: LIST_ENTRY,
+    state: PushLock<PerFileList>,
 }
 
 /// Lazily initialize the per-file context list head stored at `slot`.
@@ -168,9 +174,18 @@ unsafe fn get_or_init_per_file(slot: *mut *mut c_void) -> Option<*mut PerFileCon
     if fresh.is_null() {
         return None;
     }
-    // SAFETY: newly allocated `PerFileControl`.
+    // SAFETY: newly allocated `PerFileControl`, uniquely owned until published.
     unsafe {
-        let head = &raw mut (*fresh).list;
+        fresh.write(PerFileControl {
+            state: PushLock::ranked(
+                PassiveRank::FsRtlContext,
+                PerFileList(LIST_ENTRY {
+                    Flink: core::ptr::null_mut(),
+                    Blink: core::ptr::null_mut(),
+                }),
+            ),
+        });
+        let head = &raw mut (*fresh).state.get_mut().0;
         head.write(LIST_ENTRY {
             Flink: head,
             Blink: head,
@@ -209,17 +224,14 @@ pub unsafe extern "C" fn FsRtlInsertPerFileContext(
     };
     // SAFETY: `ctrl` is live; `ctx` is valid per contract.
     unsafe {
-        mutex::KeEnterCriticalRegion();
-        pushlock::ExAcquirePushLockExclusiveEx(&raw mut (*ctrl).lock, 0);
-        let head = &raw mut (*ctrl).list;
+        let mut guard = (*ctrl).state.lock();
+        let head = &raw mut guard.0;
         let entry = &raw mut (*ctx).Links;
         let first = (*head).Flink;
         (*entry).Flink = first;
         (*entry).Blink = head;
         (*first).Blink = entry;
         (*head).Flink = entry;
-        pushlock::ExReleasePushLockEx(&raw mut (*ctrl).lock, 0);
-        mutex::KeLeaveCriticalRegion();
     }
     STATUS_SUCCESS
 }
@@ -242,11 +254,10 @@ pub unsafe extern "C" fn FsRtlLookupPerFileContext(
     if ctrl.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: `ctrl` is initialized and guarded by its push lock.
+    // SAFETY: `ctrl` is initialized and guarded by its ranked push lock.
     unsafe {
-        mutex::KeEnterCriticalRegion();
-        pushlock::ExAcquirePushLockSharedEx(&raw mut (*ctrl).lock, 0);
-        let head = &raw mut (*ctrl).list;
+        let guard = (*ctrl).state.read();
+        let head = core::ptr::from_ref(&guard.0).cast_mut();
         let mut cur = (*head).Flink;
         let mut found = core::ptr::null_mut();
         while !cur.is_null() && cur != head {
@@ -257,8 +268,6 @@ pub unsafe extern "C" fn FsRtlLookupPerFileContext(
             }
             cur = (*cur).Flink;
         }
-        pushlock::ExReleasePushLockSharedEx(&raw mut (*ctrl).lock, 0);
-        mutex::KeLeaveCriticalRegion();
         found
     }
 }
@@ -281,11 +290,10 @@ pub unsafe extern "C" fn FsRtlRemovePerFileContext(
     if ctrl.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: `ctrl` is initialized and guarded by its push lock.
+    // SAFETY: `ctrl` is initialized and guarded by its ranked push lock.
     unsafe {
-        mutex::KeEnterCriticalRegion();
-        pushlock::ExAcquirePushLockExclusiveEx(&raw mut (*ctrl).lock, 0);
-        let head = &raw mut (*ctrl).list;
+        let mut guard = (*ctrl).state.lock();
+        let head = &raw mut guard.0;
         let mut cur = (*head).Flink;
         let mut removed = core::ptr::null_mut();
         while !cur.is_null() && cur != head {
@@ -302,8 +310,6 @@ pub unsafe extern "C" fn FsRtlRemovePerFileContext(
             }
             cur = (*cur).Flink;
         }
-        pushlock::ExReleasePushLockEx(&raw mut (*ctrl).lock, 0);
-        mutex::KeLeaveCriticalRegion();
         removed
     }
 }
@@ -328,22 +334,21 @@ pub unsafe extern "C" fn FsRtlTeardownPerFileContexts(per_file_ptr: *mut *mut c_
     let mut to_free = Vec::new();
     // SAFETY: `ctrl` was detached exclusively from `per_file_ptr`.
     unsafe {
-        mutex::KeEnterCriticalRegion();
-        pushlock::ExAcquirePushLockExclusiveEx(&raw mut (*ctrl).lock, 0);
-        let head = &raw mut (*ctrl).list;
-        let mut cur = (*head).Flink;
-        while !cur.is_null() && cur != head {
-            let next = (*cur).Flink;
-            let ctx = cur.cast::<FSRTL_PER_FILE_CONTEXT>();
-            (*cur).Flink = cur;
-            (*cur).Blink = cur;
-            to_free.push((ctx, (*ctx).FreeCallback));
-            cur = next;
+        {
+            let mut guard = (*ctrl).state.lock();
+            let head = &raw mut guard.0;
+            let mut cur = (*head).Flink;
+            while !cur.is_null() && cur != head {
+                let next = (*cur).Flink;
+                let ctx = cur.cast::<FSRTL_PER_FILE_CONTEXT>();
+                (*cur).Flink = cur;
+                (*cur).Blink = cur;
+                to_free.push((ctx, (*ctx).FreeCallback));
+                cur = next;
+            }
+            (*head).Flink = head;
+            (*head).Blink = head;
         }
-        (*head).Flink = head;
-        (*head).Blink = head;
-        pushlock::ExReleasePushLockEx(&raw mut (*ctrl).lock, 0);
-        mutex::KeLeaveCriticalRegion();
         let _ = pool::free(ctrl.cast());
     }
     for (ctx, cb) in to_free {

@@ -73,10 +73,8 @@ fn new_scm(
             section: UnsafeCell::new(None),
             index: UnsafeCell::new(None),
             dirty_pages: core::sync::atomic::AtomicU64::new(0),
-            bcb_lock: UnsafeCell::new(
-                // SAFETY: a FAST_MUTEX is plain data; it is initialised
-                // below before use.
-                unsafe { core::mem::zeroed() },
+            bcb_lock: crate::ex::pushlock::RankedGuardedMutex::new_zeroed(
+                crate::ex::pushlock::PassiveRank::CcBcb,
             ),
             bcbs: UnsafeCell::new(alloc::vec::Vec::new()),
             mbcb: UnsafeCell::new(Mbcb::new()),
@@ -88,7 +86,7 @@ fn new_scm(
     if !scm.is_null() {
         // SAFETY: the fresh block, ours alone; it does not move.
         unsafe {
-            crate::ke::mutex::KeInitializeGuardedMutex((*scm).bcb_lock.get());
+            (*scm).bcb_lock.init();
             core::ptr::write(&raw mut (*scm).pcm, new_pcm(core::ptr::null_mut(), scm));
         }
     }

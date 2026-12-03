@@ -27,14 +27,12 @@
 
 #![allow(non_snake_case)]
 
+use crate::ex::pushlock::{PassiveRank, RankedMutex};
 use crate::ke::seh::{self, Guard};
-use crate::ke::{Rank, SpinLock, mutex, thread, wait};
+use crate::ke::{Rank, SpinLock, thread};
 use crate::mm::pool;
 use crate::ob::object;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
-use nk_ntabi::ke::KMUTANT;
 use nk_ntabi::process as process_layout;
 use nk_ntabi::silo::{SILO_MONITOR_REGISTRATION, THREAD_NOT_ATTACHED};
 use nk_ntabi::status::*;
@@ -595,45 +593,37 @@ struct Monitor {
 }
 
 /// The mutex that serialises starting and unregistering monitors.
-struct Monitors(UnsafeCell<MaybeUninit<KMUTANT>>);
-
-// SAFETY: a mutex is made to be shared; it is only reached through the
-// mutex routines.
-unsafe impl Sync for Monitors {}
-
-static MONITORS: Monitors = Monitors(UnsafeCell::new(MaybeUninit::uninit()));
+static MONITORS: RankedMutex = RankedMutex::new_uninit(PassiveRank::SiloMonitors);
 
 /// Make the monitors' mutex. Once, before the first driver.
 pub fn init() {
     // SAFETY: static storage for a mutex nothing has yet.
-    unsafe { mutex::KeInitializeMutex(MONITORS.0.get().cast(), 0) };
+    unsafe { MONITORS.init() };
 }
 
-fn lock_monitors() {
-    // SAFETY: the mutex `init` made.
-    unsafe { wait::wait(Some(MONITORS.0.get().cast()), None) };
-}
-
-/// Release the monitors' mutex. Also what a call to a monitor's
-/// callback owes when an exception unwinds it.
+/// Release the monitors' mutex when an exception unwinds a monitor callback.
 ///
 /// # Safety
-/// The calling thread holds the mutex.
-unsafe fn unlock_monitors(_: *mut c_void) {
+/// The calling thread holds `MONITORS` and `ctx` encodes the unwound guard's
+/// `entered_rank` flag (`0` = false, non-zero = true).
+unsafe fn unlock_monitors_unwind(ctx: *mut c_void) {
     // SAFETY: per the contract.
-    unsafe { mutex::KeReleaseMutex(MONITORS.0.get().cast(), 0) };
+    unsafe { MONITORS.unlock_for_unwind(!ctx.is_null()) };
 }
 
 /// Call a monitor's callback for the host silo, with the monitors'
 /// mutex held.
 ///
 /// # Safety
-/// `routine` is the driver's callback; the calling thread holds the
-/// mutex.
-unsafe fn call_monitor(routine: usize) -> NTSTATUS {
+/// `routine` is the driver's callback; the calling thread holds `MONITORS`
+/// via `guard`.
+unsafe fn call_monitor(
+    routine: usize,
+    guard: &crate::ex::pushlock::RankedMutexGuard<'_>,
+) -> NTSTATUS {
     let guard = Guard::Undo {
-        undo: unlock_monitors,
-        context: core::ptr::null_mut(),
+        undo: unlock_monitors_unwind,
+        context: core::ptr::without_provenance_mut(usize::from(guard.entered_rank())),
     };
     // SAFETY: per the contract; the host silo is the null argument.
     unsafe { seh::call(routine, [0, 0, 0, 0], &guard) as NTSTATUS }
@@ -730,7 +720,7 @@ pub unsafe extern "C" fn PsGetSiloMonitorContextSlot(monitor: *mut c_void) -> u3
 /// `PASSIVE_LEVEL`.
 pub unsafe extern "C" fn PsStartSiloMonitor(monitor: *mut c_void) -> NTSTATUS {
     let monitor = monitor.cast::<Monitor>();
-    lock_monitors();
+    let guard = MONITORS.lock();
     // SAFETY: per the contract; the monitor is NK's own memory, and its
     // state belongs to the mutex. The callbacks are the driver's, given
     // to be called for a silo; nothing of the monitor is borrowed
@@ -747,7 +737,7 @@ pub unsafe extern "C" fn PsStartSiloMonitor(monitor: *mut c_void) -> NTSTATUS {
             STATUS_SUCCESS
         } else {
             let created = if monitor_host {
-                call_monitor(create)
+                call_monitor(create, &guard)
             } else {
                 STATUS_SUCCESS
             };
@@ -756,14 +746,13 @@ pub unsafe extern "C" fn PsStartSiloMonitor(monitor: *mut c_void) -> NTSTATUS {
                 STATUS_SUCCESS
             } else {
                 if terminate != 0 {
-                    call_monitor(terminate);
+                    call_monitor(terminate, &guard);
                 }
                 created
             }
         }
     };
-    // SAFETY: taken above.
-    unsafe { unlock_monitors(core::ptr::null_mut()) };
+    drop(guard);
     status
 }
 
@@ -778,7 +767,7 @@ pub unsafe extern "C" fn PsStartSiloMonitor(monitor: *mut c_void) -> NTSTATUS {
 /// again; the caller is at `PASSIVE_LEVEL`.
 pub unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
     let monitor = monitor.cast::<Monitor>();
-    lock_monitors();
+    let guard = MONITORS.lock();
     // SAFETY: per the contract, as in `PsStartSiloMonitor`.
     let (monitor_host, slot) = unsafe {
         let Monitor {
@@ -791,12 +780,12 @@ pub unsafe extern "C" fn PsUnregisterSiloMonitor(monitor: *mut c_void) {
         if started {
             (&raw mut (*monitor).started).write(false);
             if terminate != 0 && monitor_host {
-                call_monitor(terminate);
+                call_monitor(terminate, &guard);
             }
         }
-        unlock_monitors(core::ptr::null_mut());
         (monitor_host, slot)
     };
+    drop(guard);
     if monitor_host {
         let held = core::mem::replace(
             &mut HOST.lock().contexts[slot as usize],
@@ -830,6 +819,7 @@ pub extern "C" fn IoGetSiloParameters(
 #[cfg(feature = "selftest")]
 mod embedded_tests {
     use super::*;
+    use crate::ke::{mutex, wait};
 
     use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 

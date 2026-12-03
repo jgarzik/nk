@@ -114,9 +114,8 @@ pub unsafe fn take_wcp_wake_link(wcp: *mut u8) -> *mut u8 {
 /// `wcp_body` is a live `WaitCompletionPacket` whose `wait_block` was unlinked by `satisfy`.
 pub unsafe fn fire_wcp(wcp_body: *mut u8) {
     let wcp = wcp_body.cast::<WaitCompletionPacket>();
-    // Drop `target` and `iocp` `ObRef`s OUTSIDE `wcp.state` (`Rank::WaitCompletion = 40`)
-    // so final deletion (e.g. `THREAD_TYPE` taking `Rank::ObjectProperties = 24`)
-    // never runs while holding a higher-rank spinlock.
+    // Drop `target` and `iocp` `ObRef`s OUTSIDE `wcp.state` (`Rank::WaitCompletion`)
+    // so final deletion never runs while holding a Band 1 spinlock.
     // SAFETY: per the contract.
     let (to_post, _dropped_target) = unsafe {
         let mut guard = (*wcp).state.lock();

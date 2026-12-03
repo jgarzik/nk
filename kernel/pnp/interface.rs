@@ -13,7 +13,7 @@
 use super::node::{self, State};
 use super::notify;
 use crate::cm;
-use crate::ke::{Rank, SpinLock};
+use crate::ex::pushlock::{PassiveRank, PushLock};
 use crate::mm::pool;
 use alloc::format;
 use alloc::string::String;
@@ -40,7 +40,12 @@ struct Interface {
     waiting: bool,
 }
 
-static INTERFACES: SpinLock<Vec<Interface>> = SpinLock::new(Rank::TableLeaf, Vec::new());
+/// Passive lock guarding registered device interfaces and serializing symbolic
+/// link + registry updates (`PassiveRank::PnpInterface < CmMounts < CmHive <
+/// Namespace`). Driver notifications (`notify::interface_changed`) always run
+/// after dropping this lock.
+static INTERFACES: PushLock<Vec<Interface>> =
+    PushLock::ranked(PassiveRank::PnpInterface, Vec::new());
 
 /// The registry key of the interface `link`, and of its one instance
 /// (the reference string's, `#` for none).
@@ -95,6 +100,21 @@ pub unsafe extern "C" fn IoRegisterDeviceInterface(
             if interfaces.try_reserve_exact(1).is_err() {
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
+            let (device_key, instance_key) = keys(&class, &link);
+            let written = cm::write_path(
+                &device_key,
+                &[("DeviceInstance", REG_SZ, &ids::sz(&found.instance))],
+            )
+            .and_then(|()| {
+                cm::write_path(
+                    &instance_key,
+                    &[("SymbolicLink", REG_SZ, &ids::sz(&names::user_name(&link)))],
+                )
+            });
+            if written.is_err() {
+                let _ = cm::delete_tree(&device_key);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
             interfaces.push(Interface {
                 link: link.clone(),
                 class,
@@ -105,23 +125,6 @@ pub unsafe extern "C" fn IoRegisterDeviceInterface(
         }
         known
     };
-    if !known {
-        let (device_key, instance_key) = keys(&class, &link);
-        let written = cm::write_path(
-            &device_key,
-            &[("DeviceInstance", REG_SZ, &ids::sz(&found.instance))],
-        )
-        .and_then(|()| {
-            cm::write_path(
-                &instance_key,
-                &[("SymbolicLink", REG_SZ, &ids::sz(&names::user_name(&link)))],
-            )
-        });
-        if written.is_err() {
-            forget(&link);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    }
     // The name, zero-terminated, in a block of the caller's.
     let units: Vec<u16> = link.encode_utf16().chain([0]).collect();
     let bytes = units.len() * 2;
@@ -146,24 +149,11 @@ pub unsafe extern "C" fn IoRegisterDeviceInterface(
     }
 }
 
-/// Take the interface `link` out of the list and the registry.
-fn forget(link: &str) {
-    let gone = {
-        let mut interfaces = INTERFACES.lock();
-        let at = interfaces.iter().position(|known| known.link == link);
-        let gone = at.map(|at| interfaces.swap_remove(at));
-        interfaces.shrink_to_fit();
-        gone
-    };
-    if let Some(gone) = gone {
-        let (device_key, _) = keys(&gone.class, link);
-        let _ = cm::delete_tree(&device_key);
-    }
-}
-
-/// Make or remove the link of an interface and say so in the registry
-/// and to whoever asked to be told.
-fn switch(link: &str, class: &[u8; 16], pdo: usize, on: bool) -> NTSTATUS {
+/// Create or remove an interface's symbolic link and registry `Linked` marker.
+/// Called while holding `INTERFACES.lock()` (`PnpInterface < CmHive < Namespace`)
+/// so concurrent enable/disable/stop calls cannot reorder link creation and
+/// removal; driver notifications run after dropping `INTERFACES`.
+fn switch_link(link: &str, class: &[u8; 16], pdo: usize, on: bool) -> NTSTATUS {
     let wide: Vec<u16> = link.encode_utf16().collect();
     let (_, instance_key) = keys(class, link);
     let control = format!("{instance_key}\\Control");
@@ -187,7 +177,6 @@ fn switch(link: &str, class: &[u8; 16], pdo: usize, on: bool) -> NTSTATUS {
         }
         let _ = cm::write_path(&control, &[("Linked", REG_DWORD, &0u32.to_le_bytes())]);
     }
-    notify::interface_changed(class, link, on);
     STATUS_SUCCESS
 }
 
@@ -225,17 +214,7 @@ unsafe fn set_state(link_name: *const UNICODE_STRING, on: bool) -> NTSTATUS {
     crate::ke::irql::expect_passive("IoSetDeviceInterfaceState");
     // SAFETY: per the contract.
     let link = String::from_utf16_lossy(&unsafe { crate::rtl::copy_unicode(link_name) });
-    // Whether the interface's device is started is the tree's to say,
-    // under its own lock: asked before this list's lock is taken.
-    let device = INTERFACES
-        .lock()
-        .iter()
-        .find(|known| known.link.eq_ignore_ascii_case(&link))
-        .map(|known| known.pdo);
-    let started = device
-        .and_then(|pdo| node::with(pdo, |node| node.state == State::Started))
-        .unwrap_or(false);
-    let (class, pdo) = {
+    let notify_item = {
         let mut interfaces = INTERFACES.lock();
         let Some(known) = interfaces
             .iter_mut()
@@ -254,57 +233,41 @@ unsafe fn set_state(link_name: *const UNICODE_STRING, on: bool) -> NTSTATUS {
                 STATUS_OBJECT_NAME_NOT_FOUND
             };
         }
+        let started = node::with(known.pdo, |node| node.state == State::Started).unwrap_or(false);
         if on && !started {
             known.waiting = true;
             return STATUS_SUCCESS;
         }
-        known.enabled = on;
-        (known.class, known.pdo)
-    };
-    let link = canonical(&link).unwrap_or(link);
-    let status = switch(&link, &class, pdo, on);
-    if !nt_success(status) {
-        // Nothing was switched: the interface is as it was.
-        let mut interfaces = INTERFACES.lock();
-        if let Some(known) = interfaces.iter_mut().find(|known| known.link == link) {
-            known.enabled = !on;
+        let status = switch_link(&known.link, &known.class, known.pdo, on);
+        if !nt_success(status) {
+            return status;
         }
-    }
-    status
-}
-
-/// The name an interface was registered under, for a name that may
-/// differ from it in letter case.
-fn canonical(link: &str) -> Option<String> {
-    INTERFACES
-        .lock()
-        .iter()
-        .find(|known| known.link.eq_ignore_ascii_case(link))
-        .map(|known| known.link.clone())
+        known.enabled = on;
+        (known.class, known.link.clone())
+    };
+    notify::interface_changed(&notify_item.0, &notify_item.1, on);
+    STATUS_SUCCESS
 }
 
 /// The device `pdo` has started: the interfaces its drivers enabled
 /// before that are enabled now.
 pub fn device_started(pdo: usize) {
-    let waiting: Vec<(String, [u8; 16])> = {
+    let arrivals: Vec<([u8; 16], String)> = {
         let mut interfaces = INTERFACES.lock();
-        interfaces
-            .iter_mut()
-            .filter(|known| known.pdo == pdo && known.waiting)
-            .map(|known| {
+        let mut arrivals = Vec::new();
+        for known in interfaces.iter_mut() {
+            if known.pdo == pdo && known.waiting {
                 known.waiting = false;
-                known.enabled = true;
-                (known.link.clone(), known.class)
-            })
-            .collect()
-    };
-    for (link, class) in waiting {
-        if !nt_success(switch(&link, &class, pdo, true)) {
-            let mut interfaces = INTERFACES.lock();
-            if let Some(known) = interfaces.iter_mut().find(|known| known.link == link) {
-                known.enabled = false;
+                if nt_success(switch_link(&known.link, &known.class, pdo, true)) {
+                    known.enabled = true;
+                    arrivals.push((known.class, known.link.clone()));
+                }
             }
         }
+        arrivals
+    };
+    for (class, link) in arrivals {
+        notify::interface_changed(&class, &link, true);
     }
 }
 
@@ -312,25 +275,38 @@ pub fn device_started(pdo: usize) {
 /// its interfaces are disabled, and for a device that is gone taken
 /// off the list with their records.
 pub fn device_stopped(pdo: usize, forgotten: bool) {
-    let own: Vec<(String, [u8; 16], bool)> = {
+    let removals: Vec<([u8; 16], String)> = {
         let mut interfaces = INTERFACES.lock();
-        interfaces
-            .iter_mut()
-            .filter(|known| known.pdo == pdo)
-            .map(|known| {
-                known.waiting = false;
-                let enabled = core::mem::replace(&mut known.enabled, false);
-                (known.link.clone(), known.class, enabled)
-            })
-            .collect()
-    };
-    for (link, class, enabled) in own {
-        if enabled {
-            switch(&link, &class, pdo, false);
+        let mut removals = Vec::new();
+        let mut i = 0;
+        while i < interfaces.len() {
+            if interfaces[i].pdo != pdo {
+                i += 1;
+                continue;
+            }
+            interfaces[i].waiting = false;
+            if interfaces[i].enabled {
+                let link = interfaces[i].link.clone();
+                let class = interfaces[i].class;
+                let _ = switch_link(&link, &class, pdo, false);
+                interfaces[i].enabled = false;
+                removals.push((class, link));
+            }
+            if forgotten {
+                let gone = interfaces.swap_remove(i);
+                let (device_key, _) = keys(&gone.class, &gone.link);
+                let _ = cm::delete_tree(&device_key);
+            } else {
+                i += 1;
+            }
         }
         if forgotten {
-            forget(&link);
+            interfaces.shrink_to_fit();
         }
+        removals
+    };
+    for (class, link) in removals {
+        notify::interface_changed(&class, &link, false);
     }
 }
 
@@ -338,7 +314,7 @@ pub fn device_stopped(pdo: usize, forgotten: bool) {
 /// registration that asks to be told of those that exist already.
 pub fn enabled_of(class: &[u8; 16]) -> Vec<String> {
     INTERFACES
-        .lock()
+        .read()
         .iter()
         .filter(|known| known.enabled && known.class == *class)
         .map(|known| known.link.clone())
@@ -386,7 +362,7 @@ pub unsafe extern "C" fn IoSetDeviceInterfacePropertyData(
         )
     };
     let known = INTERFACES
-        .lock()
+        .read()
         .iter()
         .find(|known| known.link.eq_ignore_ascii_case(&link))
         .map(|known| (known.link.clone(), known.class));
@@ -413,7 +389,7 @@ pub unsafe extern "C" fn IoSetDeviceInterfacePropertyData(
 /// Return the symbolic link names of all currently enabled device interfaces
 /// of class `class`.
 pub fn enabled_links(class: &[u8; 16]) -> Vec<String> {
-    let list = INTERFACES.lock();
+    let list = INTERFACES.read();
     list.iter()
         .filter(|iface| iface.enabled && iface.class == *class)
         .map(|iface| iface.link.clone())
@@ -445,7 +421,7 @@ pub unsafe extern "C" fn IoGetDeviceInterfaces(
 
     let mut units: Vec<u16> = Vec::new();
     {
-        let list = INTERFACES.lock();
+        let list = INTERFACES.read();
         for iface in list.iter() {
             if iface.class != class {
                 continue;
@@ -494,7 +470,7 @@ pub unsafe extern "C" fn IoOpenDeviceInterfaceRegistryKey(
     let link_units = unsafe { crate::rtl::copy_unicode(symbolic_link_name) };
     let link = String::from_utf16_lossy(&link_units);
     let found = {
-        let list = INTERFACES.lock();
+        let list = INTERFACES.read();
         list.iter()
             .find(|iface| iface.link.eq_ignore_ascii_case(&link))
             .map(|iface| (iface.class, iface.link.clone()))

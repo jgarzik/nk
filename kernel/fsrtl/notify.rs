@@ -8,7 +8,7 @@
 //! buffered `FILE_NOTIFY_INFORMATION` records, and pending notify IRPs.
 //!
 //! Pending IRPs carry an IRP cancel routine coordinated via
-//! [`ACTIVE_NOTIFY_IRPS`] (`Rank::FsNotify`, 29) so `cancel_notify_irp` runs
+//! [`ACTIVE_NOTIFY_IRPS`] (`Rank::TableLeaf`) so `cancel_notify_irp` runs
 //! safely at `DISPATCH_LEVEL` without touching the passive `FAST_MUTEX`.
 
 #![allow(non_snake_case)]

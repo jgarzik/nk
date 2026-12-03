@@ -1,9 +1,10 @@
 //! The interrupt request level of the current processor.
 //!
 //! Where the level lives is the architecture's business (`arch::irql`):
-//! register CR8 on x86-64, where drivers read it directly; a field of
-//! NK's own on arm64, where they call the kernel for it. The rules for
-//! changing it are the same everywhere and are checked on every change.
+//! register `CR8` on x86-64 (local APIC TPR), and the GICv3 priority mask
+//! (`ICC_PMR_EL1`) on arm64 — NK keeps no shadow IRQL variable in memory.
+//! The rules for changing it are the same everywhere and are checked on
+//! every change.
 
 use crate::arch;
 use nk_ke::Violation;

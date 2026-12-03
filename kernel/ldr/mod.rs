@@ -16,20 +16,19 @@
 
 #![allow(non_snake_case)]
 
+use crate::ex::pushlock::{PassiveRank, RankedMutex};
 use crate::ke::seh::{self, Guard, Unhandled};
-use crate::ke::{Rank, SpinLock, mutex, wait};
+use crate::ke::{Rank, SpinLock};
 use crate::mm::{self, PAGE_SIZE, map};
 use crate::{arch, export};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 use nk_mm::pt::Prot;
 use nk_ntabi::io::UNICODE_STRING;
-use nk_ntabi::ke::KMUTANT;
 use nk_ntabi::status::*;
 use nk_pe::exports::{Export, Exports, forward_target};
 use nk_pe::modules::{Module, Modules};
@@ -98,7 +97,7 @@ pub unsafe fn view<'a>(module: &Module) -> &'a [u8] {
 pub fn init(info: &'static BootInfo) -> Result<(), &'static str> {
     BOOT.store(core::ptr::from_ref(info).cast_mut(), Ordering::Release);
     // SAFETY: static storage for a mutex nothing has yet.
-    unsafe { mutex::KeInitializeMutex(LOADER.mutex.get().cast(), 0) };
+    unsafe { LOADER.mutex.init() };
     let zero = mm::alloc_frames(1).ok_or("no memory for the frame of zeros")?;
     ZERO_FRAME.store(zero, Ordering::Relaxed);
     // SAFETY: the loader laid the kernel image out in `kernel_size`
@@ -215,7 +214,7 @@ impl VaQuarantine {
 /// What serialises loading and unloading, and the libraries, which
 /// belong to whoever holds it.
 struct Loader {
-    mutex: UnsafeCell<MaybeUninit<KMUTANT>>,
+    mutex: RankedMutex,
     libraries: UnsafeCell<Vec<Library>>,
     quarantine: UnsafeCell<VaQuarantine>,
 }
@@ -226,7 +225,7 @@ struct Loader {
 unsafe impl Sync for Loader {}
 
 static LOADER: Loader = Loader {
-    mutex: UnsafeCell::new(MaybeUninit::uninit()),
+    mutex: RankedMutex::new_uninit(PassiveRank::LdrLoader),
     libraries: UnsafeCell::new(Vec::new()),
     quarantine: UnsafeCell::new(VaQuarantine::new()),
 };
@@ -235,15 +234,8 @@ static LOADER: Loader = Loader {
 /// again by the same thread without waiting: a library is loaded from
 /// inside the load of the image that imports from it.
 fn serialised<R>(f: impl FnOnce() -> R) -> R {
-    let mutex = LOADER.mutex.get();
-    // SAFETY: the loader's mutex, initialised by `init`; released by the
-    // thread that took it.
-    unsafe {
-        wait::wait(Some(mutex.cast()), None);
-        let result = f();
-        mutex::KeReleaseMutex(mutex.cast(), 0);
-        result
-    }
+    let _guard = LOADER.mutex.lock();
+    f()
 }
 
 /// Run `f` on the list of libraries. For the thread that holds the

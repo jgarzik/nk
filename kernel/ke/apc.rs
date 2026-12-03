@@ -3,7 +3,7 @@
 //! An APC is a routine run in the context of one particular thread. The
 //! caller owns the `KAPC`; the kernel links it into the thread's
 //! `KAPC_STATE` (at Windows' offsets in the thread block) while it is
-//! queued, under the thread's APC lock (`thread::apc_lock`, rank 216 in
+//! queued, under the thread's APC lock (`thread::apc_lock`, `Rank::Apc` in
 //! `doc/LOCKING.md`), and keeps no reference to it once it has run or
 //! been removed.
 //!
@@ -26,8 +26,8 @@
 //! - A thread that gets a processor with kernel APCs pending asks for
 //!   the interrupt; it arrives once the thread's IRQL allows.
 //!
-//! User-mode APCs are queued, and run down when their thread ends, but
-//! never delivered: there is no user mode yet (`doc/design/absent.md`).
+//! User-mode APCs are queued, delivered on alertable user waits and user
+//! returns when `UserApcPending` is set, and run down when their thread ends.
 
 #![allow(non_snake_case)]
 

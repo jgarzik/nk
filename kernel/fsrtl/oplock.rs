@@ -5,9 +5,9 @@
 //! initially null. On the first oplock request, NK allocates a heap-owned
 //! [`OplockObject`] containing the pure [`nk_fsrtl::oplock::OplockMachine`] and
 //! pending IRP/waiter lists, storing its pointer in `*oplock`. All oplock
-//! state transitions and IRP list mutations run under [`OPLOCK_LOCK`] (rank 23,
-//! `DISPATCH_LEVEL`); IRP completions, event signals, and driver callbacks
-//! always run after dropping [`OPLOCK_LOCK`].
+//! state transitions and IRP list mutations run under [`OPLOCK_LOCK`]
+//! (`Rank::TableLeaf`, `DISPATCH_LEVEL`); IRP completions, event signals, and
+//! driver callbacks always run after dropping [`OPLOCK_LOCK`].
 
 #![allow(non_snake_case)]
 

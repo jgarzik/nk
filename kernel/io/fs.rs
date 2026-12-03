@@ -93,7 +93,7 @@ pub unsafe extern "C" fn IoRegisterFileSystem(device: *mut DEVICE_OBJECT) {
                 let at = if low { list.len().saturating_sub(1) } else { 0 };
                 // Count the control device before publishing it on the
                 // queue so concurrent mount walks or unregistrations
-                // always see a referenced device (rank 12 -> rank 25).
+                // always see a referenced device (`IoDatabase` -> `ObjectHeader`).
                 device::reference(device);
                 list.insert(at, device.addr());
             }
@@ -423,7 +423,7 @@ unsafe fn mount_locked(real: *mut DEVICE_OBJECT, allow_raw: bool) -> NTSTATUS {
         if flags & VPB_REMOVE_PENDING != 0 {
             return STATUS_NO_SUCH_DEVICE;
         }
-        (*real).Flags &= !DO_VERIFY_VOLUME;
+        device::clear_device_flags(real, DO_VERIFY_VOLUME);
         let target = device::IoGetAttachedDeviceReference(real);
         if target.is_null() {
             return STATUS_NO_SUCH_DEVICE;

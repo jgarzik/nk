@@ -21,9 +21,10 @@
 
 use super::node::{self, Node, State};
 use super::{query, registry};
+use crate::ex::pushlock::{PassiveRank, RankedMutex};
 use crate::io::{self, device, service};
 use crate::ke::seh::{self, Guard, Unhandled};
-use crate::ke::{Rank, SpinLock, mutex, wait};
+use crate::ke::{Rank, SpinLock, wait};
 use crate::ob::object;
 #[cfg(feature = "selftest")]
 use crate::ob::object::ObRef;
@@ -33,7 +34,7 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use nk_ntabi::io::*;
-use nk_ntabi::ke::{KEVENT, KMUTANT};
+use nk_ntabi::ke::KEVENT;
 use nk_ntabi::pnp::*;
 use nk_ntabi::status::*;
 use nk_pnp::assign::{self, Claims};
@@ -47,7 +48,7 @@ const DO_BUS_ENUMERATED_DEVICE: u32 = 0x1000;
 /// The engine's mutex, the event its thread waits for, and what only
 /// the mutex's holder touches: which resources every device holds.
 struct Engine {
-    mutex: UnsafeCell<MaybeUninit<KMUTANT>>,
+    mutex: RankedMutex,
     /// Set when a request has been queued: a synchronisation event.
     wake: UnsafeCell<MaybeUninit<KEVENT>>,
     claims: UnsafeCell<Claims>,
@@ -59,7 +60,7 @@ struct Engine {
 unsafe impl Sync for Engine {}
 
 static ENGINE: Engine = Engine {
-    mutex: UnsafeCell::new(MaybeUninit::uninit()),
+    mutex: RankedMutex::new_uninit(PassiveRank::PnpEngine),
     wake: UnsafeCell::new(MaybeUninit::uninit()),
     claims: UnsafeCell::new(Claims::new()),
 };
@@ -132,7 +133,7 @@ pub fn init() -> Result<(), &'static str> {
     // SAFETY: the storage of the mutex and of the event, initialised
     // here before any use: a synchronisation event, not signalled.
     unsafe {
-        mutex::KeInitializeMutex(ENGINE.mutex.get().cast(), 0);
+        ENGINE.mutex.init();
         wait::KeInitializeEvent(ENGINE.wake.get().cast(), 1, 0);
     }
     seed_system_claims();
@@ -183,15 +184,8 @@ fn thread(_: usize) {
 /// mutex may be taken again by the thread that holds it.
 fn serialised<R>(f: impl FnOnce() -> R) -> R {
     crate::ke::irql::expect_passive("Plug and Play work");
-    let mutex = ENGINE.mutex.get();
-    // SAFETY: the engine's mutex, initialised by `init`; released by
-    // the thread that took it.
-    unsafe {
-        wait::wait(Some(mutex.cast()), None);
-        let result = f();
-        mutex::KeReleaseMutex(mutex.cast(), 0);
-        result
-    }
+    let _guard = ENGINE.mutex.lock();
+    f()
 }
 
 /// Run `f` on the table of claims. For the thread that holds the

@@ -2610,7 +2610,8 @@ pub unsafe fn dereference(body: *mut u8) -> i64 {
             if crate::ke::spinlock::held_depth() > 0
                 || level > irql::DISPATCH_LEVEL
                 || (type_of(body).deletes_at_passive()
-                    && (level != irql::PASSIVE_LEVEL || crate::ex::pushlock::held_depth() > 0))
+                    && (level != irql::PASSIVE_LEVEL
+                        || crate::ex::pushlock::holds_inner_passive_lock()))
             {
                 defer(body);
             } else {
