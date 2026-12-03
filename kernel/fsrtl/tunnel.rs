@@ -12,7 +12,7 @@
 #![allow(non_snake_case)]
 
 use super::limits;
-use crate::ke::mutex::{ExAcquireFastMutex, ExReleaseFastMutex, KeInitializeGuardedMutex};
+use crate::ke::mutex::KeInitializeGuardedMutex;
 use crate::ke::time;
 use crate::mm::pool;
 use crate::rtl::counted::RtlCopyUnicodeString;
@@ -39,7 +39,7 @@ unsafe fn locked<R>(cache: *mut TUNNEL, f: impl FnOnce(&mut Tunnel) -> R) -> Opt
     // SAFETY: per the contract; `Cache` is null or the pool block this
     // module made for this cache, a `Tunnel`, used only under its mutex.
     unsafe {
-        ExAcquireFastMutex(&raw mut (*cache).Mutex);
+        let _fm = crate::ke::mutex::FastMutexGuard::acquire(&raw mut (*cache).Mutex);
         let slot = &raw mut (*cache).Cache;
         if slot.read_unaligned().is_null() {
             let record = pool::alloc(size_of::<Tunnel>(), TAG_RECORD).cast::<Tunnel>();
@@ -49,14 +49,12 @@ unsafe fn locked<R>(cache: *mut TUNNEL, f: impl FnOnce(&mut Tunnel) -> R) -> Opt
             }
         }
         let record = slot.read_unaligned().cast::<Tunnel>();
-        let r = (!record.is_null()).then(|| {
+        (!record.is_null()).then(|| {
             let tunnel = &mut *record;
             let r = f(tunnel);
             (&raw mut (*cache).NumEntries).write_unaligned(tunnel.len() as u16);
             r
-        });
-        ExReleaseFastMutex(&raw mut (*cache).Mutex);
-        r
+        })
     }
 }
 

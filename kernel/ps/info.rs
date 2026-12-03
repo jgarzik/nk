@@ -1130,103 +1130,30 @@ unsafe fn set_process_tls_information(
         copy_tmp.resize(copy_bytes, 0);
     }
 
-    let me_proc = process::PsGetCurrentProcess();
-    let need_attach = me_proc != proc_body;
-    let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
-    if need_attach {
-        // SAFETY: `proc_body` is a live `EPROCESS` kept alive by the caller.
-        unsafe { process::KeStackAttachProcess(proc_body, apc_state.as_mut_ptr()) };
-    }
-
-    // Phase 1 (validate & prepare): read every thread's current TLS pointer,
-    // verify `count` is sufficient, and copy prior vector contents into the
-    // caller's fresh replacement vectors BEFORE modifying any live thread's TEB.
-    struct PlannedUpdate {
-        target_va: usize,
-        new_ptr: u64,
-        old_out: u64,
-        tid: u64,
-        off: usize,
-    }
-    let tls_off = core::mem::offset_of!(TEB, ThreadLocalStoragePointer);
-    let mut planned: Vec<PlannedUpdate> = Vec::new();
-    let mut status = STATUS_SUCCESS;
-    let mut entry_idx = 0usize;
-    for &(teb_va, tid) in &live_tebs {
-        let Some(teb_tls_va) = teb_va.checked_add(tls_off) else {
-            status = STATUS_ACCESS_VIOLATION;
-            break;
-        };
-        // SAFETY: target process is attached; `capture::read` probes user VA.
-        let old_vec = match unsafe {
-            capture::read::<u64>(
-                core::ptr::with_exposed_provenance(teb_tls_va),
-                nk_ntabi::io::USER_MODE,
-            )
-        } {
-            Ok(v) => v,
-            Err(st) => {
-                status = st;
-                break;
-            }
-        };
-        // Threads that have not yet run `LdrpAllocateTls` have
-        // `TEB.ThreadLocalStoragePointer == NULL` and are not counted in
-        // `LdrpActiveThreadCount`; skip them.
-        if old_vec == 0 {
-            continue;
+    let run_tls = || {
+        // Phase 1 (validate & prepare): read every thread's current TLS pointer,
+        // verify `count` is sufficient, and copy prior vector contents into the
+        // caller's fresh replacement vectors BEFORE modifying any live thread's TEB.
+        struct PlannedUpdate {
+            target_va: usize,
+            new_ptr: u64,
+            old_out: u64,
+            tid: u64,
+            off: usize,
         }
-        if entry_idx >= count {
-            status = STATUS_BUFFER_TOO_SMALL;
-            break;
-        }
-        let off = HDR_LEN + entry_idx * ENTRY_LEN;
-        let new_ptr = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap_or([0; 8]));
-        // `LdrpAllocateTls` initializes an empty TLS vector to the self-pointer
-        // `&TEB.ThreadLocalStoragePointer`; treat that sentinel as no prior
-        // heap vector so `ntdll` does not attempt to free the TEB.
-        let is_sentinel = old_vec == teb_tls_va as u64;
-
-        let (target_va, old_out) = if operation == OP_REPLACE_VECTOR {
-            if !is_sentinel && !copy_tmp.is_empty() {
-                // SAFETY: attached to target process; `capture` probes user VAs.
-                if let Err(st) = unsafe {
-                    capture::copy_from_caller(
-                        &mut copy_tmp,
-                        core::ptr::with_exposed_provenance(old_vec as usize),
-                        nk_ntabi::io::USER_MODE,
-                    )
-                } {
-                    status = st;
-                    break;
-                }
-                // SAFETY: attached to target process; `capture` probes user VAs.
-                if let Err(st) = unsafe {
-                    capture::copy_to_caller(
-                        core::ptr::with_exposed_provenance_mut(new_ptr as usize),
-                        &copy_tmp,
-                        nk_ntabi::io::USER_MODE,
-                    )
-                } {
-                    status = st;
-                    break;
-                }
-            }
-            (teb_tls_va, if is_sentinel { 0 } else { old_vec })
-        } else {
-            // `OP_REPLACE_INDEX`: replace `old_vec[tls_index] = new_ptr`.
-            if is_sentinel {
-                continue;
-            }
-            let Some(slot_va) = (old_vec as usize).checked_add(index_or_prev_len.saturating_mul(8))
-            else {
+        let tls_off = core::mem::offset_of!(TEB, ThreadLocalStoragePointer);
+        let mut planned: Vec<PlannedUpdate> = Vec::new();
+        let mut status = STATUS_SUCCESS;
+        let mut entry_idx = 0usize;
+        for &(teb_va, tid) in &live_tebs {
+            let Some(teb_tls_va) = teb_va.checked_add(tls_off) else {
                 status = STATUS_ACCESS_VIOLATION;
                 break;
             };
-            // SAFETY: attached to target process; `capture::read` probes user VA.
-            let old_slot = match unsafe {
+            // SAFETY: target process is attached; `capture::read` probes user VA.
+            let old_vec = match unsafe {
                 capture::read::<u64>(
-                    core::ptr::with_exposed_provenance(slot_va),
+                    core::ptr::with_exposed_provenance(teb_tls_va),
                     nk_ntabi::io::USER_MODE,
                 )
             } {
@@ -1236,47 +1163,113 @@ unsafe fn set_process_tls_information(
                     break;
                 }
             };
-            (slot_va, old_slot)
-        };
-        if planned.try_reserve(1).is_err() {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            break;
-        }
-        planned.push(PlannedUpdate {
-            target_va,
-            new_ptr,
-            old_out,
-            tid,
-            off,
-        });
-        entry_idx += 1;
-    }
-
-    // Phase 2 (commit): only mutate thread TEB/TLS pointers after all entries
-    // validated cleanly.
-    if status == STATUS_SUCCESS {
-        for u in &planned {
-            // SAFETY: attached to target process; `capture::write` probes user VA.
-            if let Err(st) = unsafe {
-                capture::write::<u64>(
-                    core::ptr::with_exposed_provenance_mut(u.target_va),
-                    u.new_ptr,
-                    nk_ntabi::io::USER_MODE,
-                )
-            } {
-                status = st;
+            // Threads that have not yet run `LdrpAllocateTls` have
+            // `TEB.ThreadLocalStoragePointer == NULL` and are not counted in
+            // `LdrpActiveThreadCount`; skip them.
+            if old_vec == 0 {
+                continue;
+            }
+            if entry_idx >= count {
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
-            buf[u.off..u.off + 4].copy_from_slice(&FLAG_REPLACED.to_le_bytes());
-            buf[u.off + 8..u.off + 16].copy_from_slice(&u.old_out.to_le_bytes());
-            buf[u.off + 16..u.off + 24].copy_from_slice(&u.tid.to_le_bytes());
-        }
-    }
+            let off = HDR_LEN + entry_idx * ENTRY_LEN;
+            let new_ptr = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap_or([0; 8]));
+            // `LdrpAllocateTls` initializes an empty TLS vector to the self-pointer
+            // `&TEB.ThreadLocalStoragePointer`; treat that sentinel as no prior
+            // heap vector so `ntdll` does not attempt to free the TEB.
+            let is_sentinel = old_vec == teb_tls_va as u64;
 
-    if need_attach {
-        // SAFETY: paired with `KeStackAttachProcess` above.
-        unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
-    }
+            let (target_va, old_out) = if operation == OP_REPLACE_VECTOR {
+                if !is_sentinel && !copy_tmp.is_empty() {
+                    // SAFETY: attached to target process; `capture` probes user VAs.
+                    if let Err(st) = unsafe {
+                        capture::copy_from_caller(
+                            &mut copy_tmp,
+                            core::ptr::with_exposed_provenance(old_vec as usize),
+                            nk_ntabi::io::USER_MODE,
+                        )
+                    } {
+                        status = st;
+                        break;
+                    }
+                    // SAFETY: attached to target process; `capture` probes user VAs.
+                    if let Err(st) = unsafe {
+                        capture::copy_to_caller(
+                            core::ptr::with_exposed_provenance_mut(new_ptr as usize),
+                            &copy_tmp,
+                            nk_ntabi::io::USER_MODE,
+                        )
+                    } {
+                        status = st;
+                        break;
+                    }
+                }
+                (teb_tls_va, if is_sentinel { 0 } else { old_vec })
+            } else {
+                // `OP_REPLACE_INDEX`: replace `old_vec[tls_index] = new_ptr`.
+                if is_sentinel {
+                    continue;
+                }
+                let Some(slot_va) =
+                    (old_vec as usize).checked_add(index_or_prev_len.saturating_mul(8))
+                else {
+                    status = STATUS_ACCESS_VIOLATION;
+                    break;
+                };
+                // SAFETY: attached to target process; `capture::read` probes user VA.
+                let old_slot = match unsafe {
+                    capture::read::<u64>(
+                        core::ptr::with_exposed_provenance(slot_va),
+                        nk_ntabi::io::USER_MODE,
+                    )
+                } {
+                    Ok(v) => v,
+                    Err(st) => {
+                        status = st;
+                        break;
+                    }
+                };
+                (slot_va, old_slot)
+            };
+            if planned.try_reserve(1).is_err() {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+                break;
+            }
+            planned.push(PlannedUpdate {
+                target_va,
+                new_ptr,
+                old_out,
+                tid,
+                off,
+            });
+            entry_idx += 1;
+        }
+
+        // Phase 2 (commit): only mutate thread TEB/TLS pointers after all entries
+        // validated cleanly.
+        if status == STATUS_SUCCESS {
+            for u in &planned {
+                // SAFETY: attached to target process; `capture::write` probes user VA.
+                if let Err(st) = unsafe {
+                    capture::write::<u64>(
+                        core::ptr::with_exposed_provenance_mut(u.target_va),
+                        u.new_ptr,
+                        nk_ntabi::io::USER_MODE,
+                    )
+                } {
+                    status = st;
+                    break;
+                }
+                buf[u.off..u.off + 4].copy_from_slice(&FLAG_REPLACED.to_le_bytes());
+                buf[u.off + 8..u.off + 16].copy_from_slice(&u.old_out.to_le_bytes());
+                buf[u.off + 16..u.off + 24].copy_from_slice(&u.tid.to_le_bytes());
+            }
+        }
+        status
+    };
+    // SAFETY: `proc_body` is a live `EPROCESS` kept alive by the caller.
+    let status = unsafe { process::with_attached_process_ptr(proc_body, run_tls) };
     if status != STATUS_SUCCESS {
         return status;
     }

@@ -156,12 +156,10 @@ pub unsafe extern "C" fn IoAllocateController(
         (&raw mut (*device_object).Queue.DeviceContext).write(context);
 
         let q = &raw mut (*controller).DeviceWaitQueue;
-        let lock = &raw mut (*q).Lock;
-        let old = kspin::KeAcquireSpinLockRaiseToDpc(lock);
+        let _lock = kspin::KSpinLockGuard::acquire(&raw mut (*q).Lock);
         let busy = (&raw mut (*q).Busy).cast::<u8>();
         if busy.read() == 0 {
             busy.write(1);
-            kspin::KeReleaseSpinLock(lock, old);
             true
         } else {
             let entry =
@@ -175,7 +173,6 @@ pub unsafe extern "C" fn IoAllocateController(
             (*link).Blink = prev;
             (*prev).Flink = link;
             (*head).Blink = link;
-            kspin::KeReleaseSpinLock(lock, old);
             false
         }
     };
@@ -204,11 +201,10 @@ pub unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJECT) {
         // SAFETY: `controller` is live; queue lock guards `DeviceListHead`/`Busy`.
         let next = unsafe {
             let q = &raw mut (*controller).DeviceWaitQueue;
-            let lock = &raw mut (*q).Lock;
-            let old = kspin::KeAcquireSpinLockRaiseToDpc(lock);
+            let _lock = kspin::KSpinLockGuard::acquire(&raw mut (*q).Lock);
             let head = &raw mut (*q).DeviceListHead;
             let first = (*head).Flink;
-            let popped = if first == head {
+            if first == head {
                 (&raw mut (*q).Busy).cast::<u8>().write(0);
                 None
             } else {
@@ -225,9 +221,7 @@ pub unsafe extern "C" fn IoFreeController(controller: *mut CONTROLLER_OBJECT) {
                 let routine = (&raw const (*dev).Queue.DeviceRoutine).read().addr();
                 let context = (&raw const (*dev).Queue.DeviceContext).read();
                 Some((dev, routine, context))
-            };
-            kspin::KeReleaseSpinLock(lock, old);
-            popped
+            }
         };
         let Some((device, routine, context)) = next else {
             return;

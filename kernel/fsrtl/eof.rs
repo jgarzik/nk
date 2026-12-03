@@ -224,10 +224,9 @@ pub unsafe extern "C" fn FsRtlAcquireEofLock(eof: *mut FsRtlEofLock, counter: *m
     }
     // SAFETY: valid `FAST_MUTEX`.
     unsafe {
-        ExAcquireFastMutex(fm);
+        let _fm = crate::ke::mutex::FastMutexGuard::acquire(fm);
         acquire_eof_under_mutex(eof, fm);
         inc_optional(counter);
-        ExReleaseFastMutex(fm);
     }
 }
 
@@ -248,7 +247,7 @@ pub unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, counter: *m
     let mut wake_event: *mut KEVENT = core::ptr::null_mut();
     // SAFETY: valid `FAST_MUTEX`.
     unsafe {
-        ExAcquireFastMutex(fm);
+        let _fm = crate::ke::mutex::FastMutexGuard::acquire(fm);
         inc_optional(counter);
         if (*eof).recursion_count > 1 {
             (*eof).recursion_count -= 1;
@@ -267,7 +266,6 @@ pub unsafe extern "C" fn FsRtlReleaseEofLock(eof: *mut FsRtlEofLock, counter: *m
                 wake_event = &raw mut (*wptr).event;
             }
         }
-        ExReleaseFastMutex(fm);
     }
     if !wake_event.is_null() {
         // SAFETY: unlinked waiter is still waiting on its stack `KEVENT`.

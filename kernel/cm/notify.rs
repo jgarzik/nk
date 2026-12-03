@@ -123,10 +123,9 @@ unsafe fn tell(telling: Telling, status: NTSTATUS) {
                 if crate::ps::process::PsGetCurrentProcess().cast::<u8>() == proc_ptr {
                     let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
                 } else {
-                    let mut apc = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
-                    crate::ps::process::KeStackAttachProcess(proc_ptr.cast(), apc.as_mut_ptr());
-                    let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
-                    crate::ps::process::KeUnstackDetachProcess(apc.as_mut_ptr());
+                    crate::ps::process::with_attached_process_ptr(proc_ptr.cast(), || {
+                        let _ = crate::svc::capture::write_iosb(ptr, iosb, nk_ntabi::io::USER_MODE);
+                    });
                 }
                 object::dereference(proc_ptr);
             } else {

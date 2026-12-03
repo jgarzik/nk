@@ -169,6 +169,35 @@ pub unsafe extern "C" fn ExReleaseRundownProtection(reference: *mut EX_RUNDOWN_R
     release(unsafe { word(reference) });
 }
 
+/// RAII guard holding one run-down protection reference on an `EX_RUNDOWN_REF`.
+#[must_use = "dropping the guard immediately releases rundown protection"]
+pub struct RundownGuard {
+    reference: *mut EX_RUNDOWN_REF,
+}
+
+impl RundownGuard {
+    /// Try to acquire run-down protection on `reference`; returns `None` if
+    /// rundown has already begun.
+    ///
+    /// # Safety
+    /// `reference` points to an initialized `EX_RUNDOWN_REF` that remains
+    /// valid for as long as the guard is held.
+    #[inline]
+    pub unsafe fn acquire(reference: *mut EX_RUNDOWN_REF) -> Option<Self> {
+        // SAFETY: per the contract.
+        let got = unsafe { ExAcquireRundownProtection(reference) };
+        (got != 0).then(|| Self { reference })
+    }
+}
+
+impl Drop for RundownGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: acquired in `Self::acquire` and still valid.
+        unsafe { ExReleaseRundownProtection(self.reference) };
+    }
+}
+
 /// [`ExReleaseRundownProtectionEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exreleaserundownprotectionex).
 ///
 /// # Safety

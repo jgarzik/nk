@@ -1950,33 +1950,26 @@ pub(crate) unsafe fn set_default_object_security(
     let new = unsafe { prepare_security_update(descriptor, information, generic_mapping)? };
     // SAFETY: per the contract.
     unsafe {
-        let old_ref = crate::ob::security::reference(body);
+        let old_ref = crate::ob::security::SdRef::get(body);
         let merged = {
-            let old = if old_ref.is_null() {
-                Copies::empty()
-            } else {
-                match Copies::of(old_ref) {
+            let old = match old_ref.as_ref() {
+                None => Copies::empty(),
+                Some(sd) => match Copies::of(sd.as_ptr()) {
                     Some(c) => c,
-                    None => {
-                        crate::ob::security::release(old_ref);
-                        return Err(STATUS_INSUFFICIENT_RESOURCES);
-                    }
-                }
+                    None => return Err(STATUS_INSUFFICIENT_RESOURCES),
+                },
             };
             let parts = old.parts().replaced(&new.parts(), information);
             let needed = parts.relative_length();
-            let result = match crate::rt::try_vec_with_capacity::<u8>(needed) {
+            match crate::rt::try_vec_with_capacity::<u8>(needed) {
                 Ok(mut buf) => {
                     buf.resize(needed, 0);
                     parts.write_relative(&mut buf).ok().map(|_| buf)
                 }
                 Err(_) => None,
-            };
-            if !old_ref.is_null() {
-                crate::ob::security::release(old_ref);
             }
-            result
         };
+        drop(old_ref);
         let Some(bytes) = merged else {
             return Err(STATUS_INSUFFICIENT_RESOURCES);
         };
@@ -2005,16 +1998,12 @@ pub(crate) unsafe fn query_default_object_security(
     }
     // SAFETY: per the contract.
     unsafe {
-        let sd = crate::ob::security::reference(body);
-        if sd.is_null() {
+        let Some(sd) = crate::ob::security::SdRef::get(body) else {
             length.write_unaligned(0);
             return STATUS_SUCCESS;
-        }
-        let mut sd_ptr = sd.cast::<c_void>();
-        let st =
-            descriptor::SeQuerySecurityDescriptorInfo(information, out, length, &raw mut sd_ptr);
-        crate::ob::security::release(sd);
-        st
+        };
+        let mut sd_ptr = sd.as_mut_ptr().cast::<c_void>();
+        descriptor::SeQuerySecurityDescriptorInfo(information, out, length, &raw mut sd_ptr)
     }
 }
 
@@ -2098,15 +2087,9 @@ pub unsafe fn assign_created_sd_with_parent(
     };
     let parent_copies = parent_body.and_then(|p| {
         // SAFETY: per the contract, `p` is a live object body.
-        let psd = unsafe { crate::ob::security::reference(p) };
-        if psd.is_null() {
-            return None;
-        }
-        // SAFETY: `psd` is a referenced self-relative SD.
-        let copies = unsafe { Copies::of(psd.cast()) };
-        // SAFETY: release reference acquired above.
-        unsafe { crate::ob::security::release(psd) };
-        copies
+        let psd = unsafe { crate::ob::security::SdRef::get(p) }?;
+        // SAFETY: `psd` holds a referenced self-relative SD.
+        unsafe { Copies::of(psd.as_ptr()) }
     });
     let captured = if explicit.is_null() {
         None

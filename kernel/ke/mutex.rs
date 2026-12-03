@@ -388,12 +388,95 @@ pub extern "C" fn KeLeaveCriticalRegion() {
     super::apc::kernel_disable_raised(1);
 }
 
+/// RAII guard for a kernel critical region (`KeEnterCriticalRegion` /
+/// `KeLeaveCriticalRegion`). `!Send` so it stays on the entering thread.
+#[must_use = "dropping the guard immediately leaves the critical region"]
+pub struct CriticalRegionGuard(core::marker::PhantomData<*mut ()>);
+
+impl CriticalRegionGuard {
+    /// Enter a kernel critical region; leaves automatically when dropped.
+    #[inline]
+    pub fn enter() -> Self {
+        KeEnterCriticalRegion();
+        Self(core::marker::PhantomData)
+    }
+}
+
+impl Drop for CriticalRegionGuard {
+    #[inline]
+    fn drop(&mut self) {
+        KeLeaveCriticalRegion();
+    }
+}
+
 /// Run `f` inside a critical region.
 pub fn in_critical_region<R>(f: impl FnOnce() -> R) -> R {
-    KeEnterCriticalRegion();
-    let result = f();
-    KeLeaveCriticalRegion();
-    result
+    let _guard = CriticalRegionGuard::enter();
+    f()
+}
+
+/// RAII guard for a `FAST_MUTEX` acquired via [`ExAcquireFastMutex`].
+#[must_use = "dropping the guard immediately releases the fast mutex"]
+pub struct FastMutexGuard {
+    mutex: *mut FAST_MUTEX,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl FastMutexGuard {
+    /// Acquire `mutex` (raising to `APC_LEVEL`) and release it on drop.
+    ///
+    /// # Safety
+    /// `mutex` points to an initialized `FAST_MUTEX` that outlives the guard;
+    /// caller is at or below `APC_LEVEL`.
+    #[inline]
+    pub unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
+        // SAFETY: per the contract.
+        unsafe { ExAcquireFastMutex(mutex) };
+        Self {
+            mutex,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for FastMutexGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: acquired in `Self::acquire` and outlives this guard.
+        unsafe { ExReleaseFastMutex(self.mutex) };
+    }
+}
+
+/// RAII guard for a `FAST_MUTEX` acquired via [`ExAcquireFastMutexUnsafe`].
+#[must_use = "dropping the guard immediately releases the fast mutex"]
+pub struct FastMutexUnsafeGuard {
+    mutex: *mut FAST_MUTEX,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl FastMutexUnsafeGuard {
+    /// Acquire `mutex` without changing IRQL and release it on drop.
+    ///
+    /// # Safety
+    /// `mutex` points to an initialized `FAST_MUTEX` that outlives the guard;
+    /// caller is at `APC_LEVEL` or inside a critical region.
+    #[inline]
+    pub unsafe fn acquire(mutex: *mut FAST_MUTEX) -> Self {
+        // SAFETY: per the contract.
+        unsafe { ExAcquireFastMutexUnsafe(mutex) };
+        Self {
+            mutex,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for FastMutexUnsafeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: acquired in `Self::acquire` and outlives this guard.
+        unsafe { ExReleaseFastMutexUnsafe(self.mutex) };
+    }
 }
 
 /// [`KeAreApcsDisabled`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keareapcsdisabled):

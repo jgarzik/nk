@@ -1248,33 +1248,33 @@ pub unsafe extern "C" fn ObCheckCreateObjectAccess(
     // SAFETY: `body` is a live OB object and `as_ptr` is valid per contract.
     let (ty, subject_ctx) = unsafe { (type_of(body), &raw mut (*as_ptr).SubjectSecurityContext) };
     // SAFETY: `body` is a live OB object.
-    let sd = unsafe { super::security::reference(body) };
+    let sd = unsafe { super::security::SdRef::get(body) };
     let mut granted = 0u32;
     let mut status = nk_ntabi::status::STATUS_ACCESS_DENIED;
-    let allowed = if sd.is_null() {
-        status = STATUS_SUCCESS;
-        1
-    } else {
-        // SAFETY: `sd` is a referenced stored self-relative SD.
-        unsafe {
-            crate::se::access::SeAccessCheck(
-                sd.cast(),
-                subject_ctx,
-                0,
-                create_access,
-                0,
-                core::ptr::null_mut(),
-                ty.generic_mapping(),
-                access_mode,
-                &raw mut granted,
-                &raw mut status,
-            )
+    let allowed = match sd.as_ref() {
+        None => {
+            status = STATUS_SUCCESS;
+            1
+        }
+        Some(sd) => {
+            // SAFETY: `sd` is a referenced stored self-relative SD.
+            unsafe {
+                crate::se::access::SeAccessCheck(
+                    sd.as_mut_ptr().cast(),
+                    subject_ctx,
+                    0,
+                    create_access,
+                    0,
+                    core::ptr::null_mut(),
+                    ty.generic_mapping(),
+                    access_mode,
+                    &raw mut granted,
+                    &raw mut status,
+                )
+            }
         }
     };
-    if !sd.is_null() {
-        // SAFETY: matches `super::security::reference(body)` above.
-        unsafe { super::security::ObDereferenceSecurityDescriptor(sd.cast(), 1) };
-    }
+    drop(sd);
     // SAFETY: per the contract.
     unsafe { access_status.write(if allowed != 0 { STATUS_SUCCESS } else { status }) };
     u8::from(allowed != 0)

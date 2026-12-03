@@ -900,12 +900,9 @@ pub(super) unsafe fn duplicate_object_in(
             // descriptor (SEC-7): `se::access::check_access` grants `GenericAll`
             // for a null SD, which must not allow expanding a restricted handle.
             // SAFETY: `obj` is a live referenced object.
-            let sd_ref = unsafe { super::security::reference(obj.body()) };
-            if sd_ref.is_null() {
-                return Err(STATUS_ACCESS_DENIED);
-            }
-            // SAFETY: release reference acquired above.
-            unsafe { super::security::release(sd_ref) };
+            let _sd_ref =
+                unsafe { super::security::SdRef::get(obj.body()) }.ok_or(STATUS_ACCESS_DENIED)?;
+            drop(_sd_ref);
             // SAFETY: `obj` is a live referenced object.
             unsafe { super::check_access(obj.body(), requested, mode, false) }
         };

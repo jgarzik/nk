@@ -117,6 +117,40 @@ pub unsafe extern "C" fn KeReleaseSpinLock(lock: *mut KSPIN_LOCK, new_irql: KIRQ
     set_irql(new_irql, false);
 }
 
+/// RAII guard for a Windows [`KSPIN_LOCK`] acquired via
+/// [`KeAcquireSpinLockRaiseToDpc`] and released via [`KeReleaseSpinLock`].
+#[must_use = "dropping the guard immediately releases the spin lock"]
+pub struct KSpinLockGuard {
+    lock: *mut KSPIN_LOCK,
+    old_irql: KIRQL,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl KSpinLockGuard {
+    /// Acquire `lock` raising IRQL to `DISPATCH_LEVEL`; releases on drop.
+    ///
+    /// # Safety
+    /// `lock` points to an initialized `KSPIN_LOCK` that outlives the guard.
+    #[inline]
+    pub unsafe fn acquire(lock: *mut KSPIN_LOCK) -> Self {
+        // SAFETY: per the contract.
+        let old_irql = unsafe { KeAcquireSpinLockRaiseToDpc(lock) };
+        Self {
+            lock,
+            old_irql,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for KSpinLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: acquired in `Self::acquire` and outlives this guard.
+        unsafe { KeReleaseSpinLock(self.lock, self.old_irql) };
+    }
+}
+
 /// [`KeAcquireSpinLockAtDpcLevel`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-keacquirespinlockatdpclevel).
 ///
 /// # Safety

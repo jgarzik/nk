@@ -278,6 +278,44 @@ pub unsafe fn compare_and_set(
     }
 }
 
+/// Owned RAII reference to a stored self-relative security descriptor from
+/// [`reference`]; calls [`release`] automatically on drop.
+pub struct SdRef(*mut u8);
+
+impl SdRef {
+    /// Obtain a counted reference to `body`'s stored security descriptor, or
+    /// `None` if the object has none.
+    ///
+    /// # Safety
+    /// `body` is a live object the caller holds a reference to; IRQL <= `DISPATCH_LEVEL`.
+    #[inline]
+    pub unsafe fn get(body: *mut u8) -> Option<Self> {
+        // SAFETY: per the contract.
+        let p = unsafe { reference(body) };
+        if p.is_null() { None } else { Some(Self(p)) }
+    }
+
+    /// Raw pointer to the stored self-relative security descriptor bytes.
+    #[inline(always)]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.0
+    }
+
+    /// Mutable raw pointer for C DDI routines taking `*mut c_void`.
+    #[inline(always)]
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.0
+    }
+}
+
+impl Drop for SdRef {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: owns one reference obtained from `reference`.
+        unsafe { release(self.0) };
+    }
+}
+
 /// The object's security descriptor, with a reference for the caller
 /// to [`release`]; null if the object has none.
 ///
@@ -409,13 +447,8 @@ pub unsafe fn with_object_sd<R>(body: *mut u8, f: impl FnOnce(*const u8) -> R) -
         return f(sd);
     }
     // SAFETY: per the contract.
-    let sd = unsafe { reference(body) };
-    let result = f(sd);
-    if !sd.is_null() {
-        // SAFETY: matching reference taken above.
-        unsafe { release(sd) };
-    }
-    result
+    let sd = unsafe { SdRef::get(body) };
+    f(sd.as_ref().map_or(core::ptr::null(), SdRef::as_ptr))
 }
 
 /// [`ObGetObjectSecurity`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-obgetobjectsecurity):

@@ -765,6 +765,43 @@ pub unsafe extern "C" fn KeUnstackDetachProcess(apc_state: *mut KAPC_STATE) {
     }
 }
 
+/// SEH unwind callback for [`with_attached_process_ptr`].
+///
+/// # Safety
+/// `ctx` points to the live pinned `KAPC_STATE` on `with_attached_process_ptr`'s
+/// stack frame.
+unsafe fn detach_process_unwind(ctx: *mut c_void) {
+    // SAFETY: per the contract.
+    unsafe { KeUnstackDetachProcess(ctx.cast()) };
+}
+
+/// Attach the calling thread to `process`'s address space for the duration of
+/// `f`, guaranteeing [`KeUnstackDetachProcess`] runs on normal return, early
+/// return, or SEH unwind without moving the pinned `KAPC_STATE`.
+pub fn with_attached_process<R>(process: &object::ObRef<Process>, f: impl FnOnce() -> R) -> R {
+    // SAFETY: `process` owns a live OB reference for the duration of `f`.
+    unsafe { with_attached_process_ptr(process.as_ptr(), f) }
+}
+
+/// Raw-pointer variant of [`with_attached_process`] for callers holding a live
+/// `*mut Process` (e.g., `process::system()` or a referenced `EPROCESS`).
+///
+/// # Safety
+/// `process` is a live `Process` object for the entire duration of `f`.
+pub unsafe fn with_attached_process_ptr<R>(process: *mut Process, f: impl FnOnce() -> R) -> R {
+    let mut apc_state = core::mem::MaybeUninit::<KAPC_STATE>::zeroed();
+    // SAFETY: `process` is live per contract; `apc_state` remains pinned on
+    // this stack frame until `KeUnstackDetachProcess` runs on return or SEH unwind.
+    unsafe { KeStackAttachProcess(process, apc_state.as_mut_ptr()) };
+    // SAFETY: `detach_process_unwind` detaches `apc_state` if SEH unwinds.
+    let result = unsafe {
+        crate::ke::seh::with_undo(detach_process_unwind, apc_state.as_mut_ptr().cast(), f)
+    };
+    // SAFETY: balances `KeStackAttachProcess` above on the normal return path.
+    unsafe { KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
+    result
+}
+
 /// [`KeAttachProcess`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-keattachprocess):
 /// legacy non-stacking process attach. If the thread is already attached,
 /// bugchecks with `INVALID_PROCESS_ATTACH_ATTEMPT` (`0x00000005`); if already

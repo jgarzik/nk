@@ -67,8 +67,7 @@ struct Waiter {
 
 /// The resource's spin lock, held until dropped.
 struct Locked {
-    resource: *mut ERESOURCE,
-    old_irql: u8,
+    _guard: kspin::KSpinLockGuard,
 }
 
 impl Locked {
@@ -77,15 +76,56 @@ impl Locked {
     /// while the lock is held.
     unsafe fn take(resource: *mut ERESOURCE) -> Self {
         // SAFETY: per the contract.
-        let old_irql = unsafe { kspin::KeAcquireSpinLockRaiseToDpc(&raw mut (*resource).SpinLock) };
-        Self { resource, old_irql }
+        let _guard = unsafe { kspin::KSpinLockGuard::acquire(&raw mut (*resource).SpinLock) };
+        Self { _guard }
     }
 }
 
-impl Drop for Locked {
+/// RAII guard for a scoped [`ERESOURCE`] acquisition (`ExAcquireResource*Lite`
+/// / `ExReleaseResourceLite`).
+#[must_use = "dropping the guard immediately releases the resource"]
+pub struct ResourceGuard {
+    resource: *mut ERESOURCE,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl ResourceGuard {
+    /// Acquire `resource` exclusively (`wait` = block until available).
+    ///
+    /// # Safety
+    /// `resource` points to an initialized `ERESOURCE` that outlives the guard;
+    /// caller is in a critical region or at `APC_LEVEL`.
+    #[inline]
+    pub unsafe fn acquire_exclusive(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
+        // SAFETY: per the contract.
+        let got = unsafe { ExAcquireResourceExclusiveLite(resource, u8::from(wait)) };
+        (got != 0).then(|| Self {
+            resource,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+
+    /// Acquire `resource` shared (`wait` = block until available).
+    ///
+    /// # Safety
+    /// `resource` points to an initialized `ERESOURCE` that outlives the guard;
+    /// caller is in a critical region or at `APC_LEVEL`.
+    #[inline]
+    pub unsafe fn acquire_shared(resource: *mut ERESOURCE, wait: bool) -> Option<Self> {
+        // SAFETY: per the contract.
+        let got = unsafe { ExAcquireResourceSharedLite(resource, u8::from(wait)) };
+        (got != 0).then(|| Self {
+            resource,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for ResourceGuard {
+    #[inline]
     fn drop(&mut self) {
-        // SAFETY: taken in `take`; the resource is still valid.
-        unsafe { kspin::KeReleaseSpinLock(&raw mut (*self.resource).SpinLock, self.old_irql) };
+        // SAFETY: acquired in `acquire_exclusive` / `acquire_shared`.
+        unsafe { ExReleaseResourceLite(self.resource) };
     }
 }
 

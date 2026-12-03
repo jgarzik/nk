@@ -115,22 +115,14 @@ fn call<R>(service: impl FnOnce() -> R) -> R {
     let sys = crate::ps::process::system();
     let need_attach =
         pinned && !sys.is_null() && crate::ps::process::PsGetCurrentProcess() != sys.cast();
-    let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::zeroed();
-    if need_attach {
+    let result = if need_attach {
         // SAFETY: `sys` (`PsInitialSystemProcess`) is live forever; attaching
         // ensures `KTHREAD.ApcState.Process` has `SYSTEM_CR3`/`LOW_ROOT` across
         // any timer/IRQ preemption while executing UEFI runtime firmware.
-        unsafe {
-            crate::ps::process::KeStackAttachProcess(sys.cast(), apc_state.as_mut_ptr());
-        }
-    }
-    let result = firmware_call(service);
-    if need_attach {
-        // SAFETY: balances `KeStackAttachProcess` above.
-        unsafe {
-            crate::ps::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
-        }
-    }
+        unsafe { crate::ps::process::with_attached_process_ptr(sys, || firmware_call(service)) }
+    } else {
+        firmware_call(service)
+    };
     if pinned {
         // SAFETY: balances `KeSetSystemGroupAffinityThread` above.
         unsafe {

@@ -719,74 +719,65 @@ pub unsafe extern "C" fn NtSetInformationThread(
                         .read()
                 };
                 let threads = cid::snapshot_process_threads(pid);
-                let me_proc = process::PsGetCurrentProcess().cast::<u8>();
-                let need_attach = me_proc != proc_body;
-                let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
-                if need_attach {
-                    // SAFETY: `proc_body` is kept live by `target` (which pins its process).
-                    unsafe {
-                        process::KeStackAttachProcess(proc_body.cast(), apc_state.as_mut_ptr());
-                    }
-                }
-                let tls_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsSlots);
-                let exp_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsExpansionSlots);
-                for th_ref in &threads {
-                    let th = th_ref.as_ptr();
-                    // SAFETY: `th_ref` keeps `th` alive.
-                    let (state, teb) = unsafe {
-                        (
-                            thread::object_field::<u8>(th, nk_ntabi::thread::STATE).read(),
-                            thread::object_field::<*mut nk_ntabi::user::TEB>(
-                                th,
-                                nk_ntabi::thread::TEB,
+                let run_zero = || {
+                    let tls_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsSlots);
+                    let exp_off = core::mem::offset_of!(nk_ntabi::user::TEB, TlsExpansionSlots);
+                    for th_ref in &threads {
+                        let th = th_ref.as_ptr();
+                        // SAFETY: `th_ref` keeps `th` alive.
+                        let (state, teb) = unsafe {
+                            (
+                                thread::object_field::<u8>(th, nk_ntabi::thread::STATE).read(),
+                                thread::object_field::<*mut nk_ntabi::user::TEB>(
+                                    th,
+                                    nk_ntabi::thread::TEB,
+                                )
+                                .read(),
                             )
-                            .read(),
-                        )
-                    };
-                    if state == nk_ntabi::thread::state::TERMINATED || teb.is_null() {
-                        continue;
-                    }
-                    let teb_va = teb.addr();
-                    if slot < TLS_MINIMUM_AVAILABLE {
-                        if let Some(cell_va) = teb_va
-                            .checked_add(tls_off)
-                            .and_then(|base| base.checked_add((slot as usize) * 8))
-                        {
-                            // SAFETY: attached to target process; `capture::write` probes user VA.
-                            let _ = unsafe {
-                                capture::write(
-                                    core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
-                                    0u64,
+                        };
+                        if state == nk_ntabi::thread::state::TERMINATED || teb.is_null() {
+                            continue;
+                        }
+                        let teb_va = teb.addr();
+                        if slot < TLS_MINIMUM_AVAILABLE {
+                            if let Some(cell_va) = teb_va
+                                .checked_add(tls_off)
+                                .and_then(|base| base.checked_add((slot as usize) * 8))
+                            {
+                                // SAFETY: attached to target process; `capture::write` probes user VA.
+                                let _ = unsafe {
+                                    capture::write(
+                                        core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
+                                        0u64,
+                                        nk_ntabi::io::USER_MODE,
+                                    )
+                                };
+                            }
+                        } else if let Some(exp_ptr_va) = teb_va.checked_add(exp_off) {
+                            // SAFETY: attached to target process; `capture::read` probes user VA.
+                            if let Ok(exp_base) = unsafe {
+                                capture::read::<usize>(
+                                    core::ptr::with_exposed_provenance(exp_ptr_va),
                                     nk_ntabi::io::USER_MODE,
                                 )
-                            };
-                        }
-                    } else if let Some(exp_ptr_va) = teb_va.checked_add(exp_off) {
-                        // SAFETY: attached to target process; `capture::read` probes user VA.
-                        if let Ok(exp_base) = unsafe {
-                            capture::read::<usize>(
-                                core::ptr::with_exposed_provenance(exp_ptr_va),
-                                nk_ntabi::io::USER_MODE,
-                            )
-                        } && exp_base != 0
-                            && let Some(cell_va) =
-                                exp_base.checked_add(((slot - TLS_MINIMUM_AVAILABLE) as usize) * 8)
-                        {
-                            // SAFETY: attached to target process; `capture::write` probes user VA.
-                            let _ = unsafe {
-                                capture::write(
-                                    core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
-                                    0u64,
-                                    nk_ntabi::io::USER_MODE,
-                                )
-                            };
+                            } && exp_base != 0
+                                && let Some(cell_va) = exp_base
+                                    .checked_add(((slot - TLS_MINIMUM_AVAILABLE) as usize) * 8)
+                            {
+                                // SAFETY: attached to target process; `capture::write` probes user VA.
+                                let _ = unsafe {
+                                    capture::write(
+                                        core::ptr::with_exposed_provenance_mut::<u64>(cell_va),
+                                        0u64,
+                                        nk_ntabi::io::USER_MODE,
+                                    )
+                                };
+                            }
                         }
                     }
-                }
-                if need_attach {
-                    // SAFETY: balances `KeStackAttachProcess` above.
-                    unsafe { process::KeUnstackDetachProcess(apc_state.as_mut_ptr()) };
-                }
+                };
+                // SAFETY: `proc_body` is kept live by `target` (which pins its process).
+                unsafe { process::with_attached_process_ptr(proc_body.cast(), run_zero) };
                 STATUS_SUCCESS
             })
         }

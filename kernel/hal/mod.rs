@@ -59,17 +59,10 @@ fn firmware_call<R>(call: impl FnOnce() -> R) -> R {
         && !system.is_null()
         && !core::ptr::eq(crate::ps::process::IoGetCurrentProcess(), system);
     if need_attach {
-        let mut apc_state = core::mem::MaybeUninit::<nk_ntabi::ke::KAPC_STATE>::uninit();
         // SAFETY: `system` is the permanent System `EPROCESS` and IRQL < DISPATCH_LEVEL.
         unsafe {
-            crate::ps::process::KeStackAttachProcess(system, apc_state.as_mut_ptr());
+            crate::ps::process::with_attached_process_ptr(system, || arch::firmware_call(call))
         }
-        let result = arch::firmware_call(call);
-        // SAFETY: `apc_state` was populated by `KeStackAttachProcess` above.
-        unsafe {
-            crate::ps::process::KeUnstackDetachProcess(apc_state.as_mut_ptr());
-        }
-        result
     } else {
         arch::firmware_call(call)
     }

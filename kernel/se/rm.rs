@@ -94,14 +94,9 @@ impl RmCallbackSlot {
         slot
     }
 
-    fn acquire(&self) -> bool {
+    fn acquire(&self) -> Option<rundown::RundownGuard> {
         // SAFETY: `self.rundown` was initialized by `new`.
-        unsafe { rundown::ExAcquireRundownProtection(self.rundown.get()) != 0 }
-    }
-
-    fn release(&self) {
-        // SAFETY: matches a prior successful `acquire`.
-        unsafe { rundown::ExReleaseRundownProtection(self.rundown.get()) };
+        unsafe { rundown::RundownGuard::acquire(self.rundown.get()) }
     }
 
     fn wait_for_release(&self) {
@@ -113,8 +108,11 @@ impl RmCallbackSlot {
 /// Cursor passed to SEH `Guard::Undo` so an unhandled exception inside a
 /// termination callback releases rundown on BOTH the active slot and all
 /// remaining snapshotted slots.
+///
+/// Tuple order `(RundownGuard, Arc<RmCallbackSlot>)` ensures `RundownGuard`
+/// drops before `Arc<RmCallbackSlot>`.
 struct RmDispatchCursor {
-    slots: *mut Vec<Option<Arc<RmCallbackSlot>>>,
+    slots: *mut Vec<Option<(rundown::RundownGuard, Arc<RmCallbackSlot>)>>,
     index: usize,
 }
 
@@ -128,10 +126,7 @@ unsafe fn release_rm_slots_unwind(ctx: *mut c_void) {
     // SAFETY: `cursor.slots` points to the caller's live `Vec`.
     let slots = unsafe { &mut *cursor.slots };
     for slot_opt in slots.iter_mut().skip(cursor.index) {
-        if let Some(slot) = slot_opt.take() {
-            slot.release();
-            drop(slot);
-        }
+        drop(slot_opt.take());
     }
 }
 
@@ -185,7 +180,7 @@ pub fn create_logon_session(luid: LUID) -> NTSTATUS {
 /// drops and the session was marked for notification.
 pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
     let key = LuidKey(luid_key(luid));
-    let mut callbacks: Vec<Option<Arc<RmCallbackSlot>>> = {
+    let mut callbacks: Vec<Option<(rundown::RundownGuard, Arc<RmCallbackSlot>)>> = {
         let mut table = LOGON_SESSIONS.lock();
         let notify = {
             let Some(sess) = table.sessions.get_mut(&key) else {
@@ -201,8 +196,8 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
         if notify {
             let mut snap = Vec::new();
             for slot in &table.callbacks {
-                if slot.acquire() {
-                    snap.push(Some(Arc::clone(slot)));
+                if let Some(guard) = slot.acquire() {
+                    snap.push(Some((guard, Arc::clone(slot))));
                 }
             }
             snap
@@ -212,7 +207,7 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
     };
     let count = callbacks.len();
     for i in 0..count {
-        let Some((cb_addr, ctx_addr)) = callbacks[i].as_ref().map(|s| (s.callback, s.context))
+        let Some((cb_addr, ctx_addr)) = callbacks[i].as_ref().map(|(_, s)| (s.callback, s.context))
         else {
             continue;
         };
@@ -230,10 +225,7 @@ pub fn delete_logon_session(mut luid: LUID) -> NTSTATUS {
         unsafe {
             seh::call(cb_addr, [ctx_addr, (&raw mut luid).addr(), 0, 0], &guard);
         }
-        if let Some(slot) = callbacks[i].take() {
-            slot.release();
-            drop(slot);
-        }
+        drop(callbacks[i].take());
     }
     STATUS_SUCCESS
 }

@@ -52,8 +52,7 @@ unsafe fn insert(
 ) -> bool {
     // SAFETY: per the contract; the list belongs to the queue's lock.
     unsafe {
-        let lock = &raw mut (*queue).Lock;
-        let old = kspin::KeAcquireSpinLockRaiseToDpc(lock);
+        let _lock = kspin::KSpinLockGuard::acquire(&raw mut (*queue).Lock);
         let busy = (&raw mut (*queue).Busy).cast::<u8>();
         let queued = busy.read() != 0;
         if queued {
@@ -77,7 +76,6 @@ unsafe fn insert(
             busy.write(1);
         }
         (*entry).Inserted = u8::from(queued);
-        kspin::KeReleaseSpinLock(lock, old);
         queued
     }
 }
@@ -91,11 +89,10 @@ unsafe fn remove(queue: *mut KDEVICE_QUEUE) -> *mut KDEVICE_QUEUE_ENTRY {
     // SAFETY: per the contract; the list belongs to the queue's lock,
     // and a queued entry is part of a live IRP.
     unsafe {
-        let lock = &raw mut (*queue).Lock;
-        let old = kspin::KeAcquireSpinLockRaiseToDpc(lock);
+        let _lock = kspin::KSpinLockGuard::acquire(&raw mut (*queue).Lock);
         let head = &raw mut (*queue).DeviceListHead;
         let first = (*head).Flink;
-        let entry = if first == head {
+        if first == head {
             (&raw mut (*queue).Busy).cast::<u8>().write(0);
             core::ptr::null_mut()
         } else {
@@ -105,9 +102,7 @@ unsafe fn remove(queue: *mut KDEVICE_QUEUE) -> *mut KDEVICE_QUEUE_ENTRY {
             let entry = first.cast::<KDEVICE_QUEUE_ENTRY>();
             (*entry).Inserted = 0;
             entry
-        };
-        kspin::KeReleaseSpinLock(lock, old);
-        entry
+        }
     }
 }
 
