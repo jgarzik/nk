@@ -503,7 +503,7 @@ mod embedded_tests {
     /// the timer and its context; set and cancel say whether the timer was
     /// set. Returns the callbacks seen.
     pub fn callback_test() -> Result<u32, &'static str> {
-        let before = pool::usage();
+        let before = pool::usage_excluding_workers();
         CALLS.store(0, Ordering::Release);
         BAD_CALLS.store(0, Ordering::Release);
         let timer = allocate(0)?;
@@ -539,7 +539,7 @@ mod embedded_tests {
             return Err("deleting a timer that is not set said it was cancelled");
         }
         result?;
-        if pool::usage() != before {
+        if pool::usage_excluding_workers() != before {
             return Err(
                 "a timer deleted with waiting was not freed by the time the delete returned",
             );
@@ -579,11 +579,15 @@ mod embedded_tests {
     /// worker; one deleted without cancelling expires once more first; and
     /// the driver is told when it asked to be. Returns the timers deleted.
     pub fn delete_test() -> Result<u32, &'static str> {
-        let before = pool::usage();
+        let before = pool::usage_excluding_workers();
         CALLS.store(0, Ordering::Release);
         DELETIONS.store(0, Ordering::Release);
         TOLD_EARLY.store(0, Ordering::Release);
-        let freed = || stress::until(stress::PROMPT_MS, || pool::usage() == before);
+        let freed = || {
+            stress::until(stress::PROMPT_MS, || {
+                pool::usage_excluding_workers() == before
+            })
+        };
 
         // Set far ahead, deleted with cancel and wait: gone on return.
         let timer = allocate(0)?;
@@ -591,7 +595,7 @@ mod embedded_tests {
         if !delete(timer) {
             return Err("deleting a set timer with cancel did not say it was cancelled");
         }
-        if pool::usage() != before {
+        if pool::usage_excluding_workers() != before {
             return Err("a timer deleted with waiting was not freed on return");
         }
 
@@ -650,7 +654,7 @@ mod embedded_tests {
     /// A timer's address can be waited on: by default satisfying a wait
     /// resets it, a notification timer stays signalled until set again.
     pub fn wait_test() -> Result<(), &'static str> {
-        let before = pool::usage();
+        let before = pool::usage_excluding_workers();
         let wait_for = |timer: *mut ExTimer, timeout: i64| {
             // SAFETY: a live timer begins with a dispatcher object.
             unsafe { wait::wait(Some(timer.cast()), Some(timeout)) }
@@ -700,7 +704,7 @@ mod embedded_tests {
         if !unsafe { ExAllocateTimer(None, core::ptr::null_mut(), 1) }.is_null() {
             return Err("a timer was allocated with an attribute Windows does not define");
         }
-        if pool::usage() != before {
+        if pool::usage_excluding_workers() != before {
             return Err("deleted timers were not freed");
         }
         Ok(())

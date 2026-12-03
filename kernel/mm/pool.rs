@@ -346,6 +346,33 @@ pub fn usage() -> Usage {
 }
 
 #[cfg(feature = "selftest")]
+/// Live pool usage excluding dynamic executive worker thread storage, read
+/// consistently across worker creation/retirement transitions so leak checks
+/// running after `work::GROUPS` are not skewed by a worker's idle retirement.
+pub fn usage_excluding_workers() -> Usage {
+    loop {
+        let (gen_before, in_flight_before) = crate::ke::thread::uncounted_state();
+        if in_flight_before != 0 {
+            if crate::ke::irql::current() == crate::ke::irql::PASSIVE_LEVEL {
+                crate::ke::thread::yield_now();
+            } else {
+                core::hint::spin_loop();
+            }
+            continue;
+        }
+        let total = usage();
+        let (worker_blocks, worker_bytes, _) = crate::ke::thread::uncounted_storage();
+        let (gen_after, in_flight_after) = crate::ke::thread::uncounted_state();
+        if in_flight_after == 0 && gen_after == gen_before {
+            return Usage {
+                blocks: total.blocks - worker_blocks,
+                bytes: total.bytes - worker_bytes,
+            };
+        }
+    }
+}
+
+#[cfg(feature = "selftest")]
 /// Frames the pool holds: its arenas, which are kept once made, the
 /// pages of each live block too large for an arena, and its own records
 /// of both. A leak check counts blocks and bytes for what the pool hands

@@ -881,7 +881,7 @@ mod embedded_tests {
         if unsafe { ExDeleteResourceLite(res()) } != STATUS_SUCCESS {
             return Err("deleting a resource failed");
         }
-        if pool::usage() != before {
+        if pool::usage_excluding_workers() != before {
             return Err("a deleted resource left memory behind");
         }
         Ok(())
@@ -970,7 +970,7 @@ mod embedded_tests {
     /// more of the same; shared access is recursive and does not become
     /// exclusive. Returns the acquisitions made.
     pub fn recursion_test() -> Result<u32, &'static str> {
-        let before = pool::usage();
+        let before = pool::usage_excluding_workers();
         if fresh() != STATUS_SUCCESS || held() != (false, 0, 0) || waiters() != (0, 0) {
             return Err("a new resource is not free");
         }
@@ -1052,7 +1052,7 @@ mod embedded_tests {
     /// A thread waits for shared access behind an exclusive owner, is
     /// counted, and owns the resource when the owner lets go.
     pub fn hand_over_test() -> Result<(), &'static str> {
-        let pool_before = pool::usage();
+        let pool_before = pool::usage_excluding_workers();
         fresh();
         let before = thread::count();
         KeEnterCriticalRegion();
@@ -1100,7 +1100,7 @@ mod embedded_tests {
     /// to starve the waiter; and the waiter owns the resource when the
     /// owner has let go as often as it acquired.
     pub fn starve_test() -> Result<(), &'static str> {
-        let pool_before = pool::usage();
+        let pool_before = pool::usage_excluding_workers();
         fresh();
         let before = thread::count();
         KeEnterCriticalRegion();
@@ -1177,7 +1177,7 @@ mod embedded_tests {
     /// for: the table grows, every owner is still an owner afterwards, and
     /// deleting the resource frees the table. Returns the table's entries.
     pub fn table_test() -> Result<u32, &'static str> {
-        let pool_before = pool::usage();
+        let pool_before = pool::usage_excluding_workers();
         fresh();
         let before = thread::count();
         for _ in 0..SHARERS {
@@ -1288,7 +1288,7 @@ mod embedded_tests {
     /// inside, readers see no write, nobody is left asleep, and nobody is
     /// left an owner. Returns the writes.
     pub fn contention_test() -> Result<u64, &'static str> {
-        let pool_before = pool::usage();
+        let pool_before = pool::usage_excluding_workers();
         fresh();
         for counter in [&WRITERS, &READERS, &CLASHES] {
             counter.store(0, Ordering::Release);
