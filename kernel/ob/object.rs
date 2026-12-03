@@ -1400,14 +1400,20 @@ pub unsafe extern "C" fn ObSetSecurityDescriptorInfo(
                     generic_mapping,
                 )
             };
-            if used_default {
-                // SAFETY: pool block is uniquely owned and no longer referenced.
-                let _ = unsafe { pool::free(old_ref) };
-            } else {
-                // SAFETY: matches `super::security::reference(body)` above.
-                unsafe { super::security::ObDereferenceSecurityDescriptor(old_ref.cast(), 1) };
-            }
+            // Keep `old_ref` pinned across `security::compare_and_set` so its
+            // pool address cannot be freed and reused by a concurrent SD update
+            // (pointer-reuse ABA).
+            let release_old = || {
+                if used_default {
+                    // SAFETY: pool block is uniquely owned and no longer referenced.
+                    let _ = unsafe { pool::free(old_ref) };
+                } else {
+                    // SAFETY: matches `super::security::reference(body)` above.
+                    unsafe { super::security::ObDereferenceSecurityDescriptor(old_ref.cast(), 1) };
+                }
+            };
             if st != STATUS_SUCCESS {
+                release_old();
                 if crate::kd::trace_miss() {
                     crate::kd::print(format_args!("ob-setsd-err: st={:#x}\n", st as u32));
                 }
@@ -1420,15 +1426,19 @@ pub unsafe extern "C" fn ObSetSecurityDescriptorInfo(
             // SAFETY: `working` was allocated from pool by `SeSetSecurityDescriptorInfo`.
             unsafe { pool::ExFreePoolWithTag(working, 0) };
             let Some(copies) = copied else {
+                release_old();
                 return STATUS_INSUFFICIENT_RESOURCES;
             };
             let parts = copies.parts();
             let mut rel = alloc::vec![0u8; parts.relative_length()];
             if parts.write_relative(&mut rel).is_err() {
+                release_old();
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             // SAFETY: `body` is a live OB object.
-            match unsafe { super::security::compare_and_set(body, expected_slot, &rel) } {
+            let cas_res = unsafe { super::security::compare_and_set(body, expected_slot, &rel) };
+            release_old();
+            match cas_res {
                 Ok(true) => return STATUS_SUCCESS,
                 Ok(false) => continue,
                 Err(()) => return STATUS_INSUFFICIENT_RESOURCES,

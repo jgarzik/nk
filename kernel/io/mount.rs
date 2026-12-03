@@ -426,13 +426,11 @@ pub unsafe extern "C" fn IoVerifyVolume(
                     crate::mm::pool::alloc_zeroed(size_of::<VPB>(), u32::from_le_bytes(*b"Vpb "))
                         .cast::<VPB>();
                 let mut swapped = false;
-                let mut dismount_vol: *mut DEVICE_OBJECT = core::ptr::null_mut();
-                let mut free_old: *mut VPB = core::ptr::null_mut();
-                {
+                let (dismount_vol, free_old) = {
                     let _lock = VPB_LOCK.lock();
                     (*vpb).ReferenceCount = (*vpb).ReferenceCount.saturating_sub(1);
                     let current_vpb = (*device).Vpb.cast::<VPB>();
-                    if !current_vpb.is_null() {
+                    let target = if !current_vpb.is_null() {
                         (*current_vpb).Flags &= !VPB_MOUNTED;
                         if !fresh.is_null() && current_vpb == vpb {
                             (*current_vpb).Flags |= VPB_REMOVE_PENDING;
@@ -441,26 +439,23 @@ pub unsafe extern "C" fn IoVerifyVolume(
                             (*fresh).RealDevice = device;
                             (*device).Vpb = fresh.cast();
                             swapped = true;
-                            let (vol, free_vpb) = take_if_free(current_vpb);
-                            dismount_vol = vol;
-                            if free_vpb {
-                                free_old = current_vpb;
-                            }
-                        } else if current_vpb != vpb {
-                            let (vol, free_vpb) = take_if_free(vpb);
-                            dismount_vol = vol;
-                            if free_vpb {
-                                free_old = vpb;
-                            }
+                            current_vpb
+                        } else {
+                            vpb
                         }
                     } else {
-                        let (vol, free_vpb) = take_if_free(vpb);
-                        dismount_vol = vol;
+                        vpb
+                    };
+                    let (vol, free_vpb) = take_if_free(target);
+                    (
+                        vol,
                         if free_vpb {
-                            free_old = vpb;
-                        }
-                    }
-                }
+                            target
+                        } else {
+                            core::ptr::null_mut()
+                        },
+                    )
+                };
                 dismount(dismount_vol);
                 if !free_old.is_null() {
                     let _ = crate::mm::pool::free(free_old.cast());

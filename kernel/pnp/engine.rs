@@ -557,11 +557,13 @@ pub fn settle() {
                     };
                     if callback != 0 {
                         // SAFETY: caller-supplied `PIO_DEVICE_EJECT_CALLBACK(NTSTATUS, PVOID)`.
+                        // Use `Guard::Base(Unhandled::SystemThread)` so an exception in the
+                        // callback cannot unwind past `serialised()` and leak `ENGINE.mutex`.
                         unsafe {
                             crate::ke::seh::call(
                                 callback,
                                 [eject_status as u32 as usize, context, 0, 0],
-                                &crate::ke::seh::Guard::Nothing,
+                                &Guard::Base(Unhandled::SystemThread),
                             );
                         }
                     }

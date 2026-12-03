@@ -221,13 +221,14 @@ const _: () = {
     }
 };
 
-/// True if the calling thread holds any inner passive lock (`rank >= CmFlush`).
-/// Outer driver/engine mutexes (`PnpEngine`, `LdrLoader`, `SiloMonitors`) are
-/// excluded because no `ObjectType` delete procedure ever acquires them, so
-/// objects closed during driver load or PnP work can tear down synchronously.
+/// True if the calling thread holds any inner passive lock (`rank >= SiloMonitors`).
+/// Only outer driver/engine mutexes (`PnpEngine`, `LdrLoader`) are excluded:
+/// `DRIVER_TYPE`'s delete procedure calls `ldr::unload` (`LdrLoader`), so
+/// holding `SiloMonitors(3)` or deeper must defer passive teardown to avoid
+/// `SiloMonitors(3) -> LdrLoader(2)` rank inversions.
 #[inline]
 pub fn holds_inner_passive_lock() -> bool {
-    crate::ke::thread::with_passive_ranks(|h| h.max_rank() >= PassiveRank::CmFlush as u8)
+    crate::ke::thread::with_passive_ranks(|h| h.max_rank() >= PassiveRank::SiloMonitors as u8)
         .unwrap_or(false)
 }
 
@@ -365,6 +366,7 @@ unsafe impl Sync for RankedGuardedMutex {}
 /// RAII hold on a [`RankedGuardedMutex`].
 pub struct RankedGuardedMutexGuard<'a> {
     lock: &'a RankedGuardedMutex,
+    old_irql: u8,
 }
 
 impl RankedGuardedMutex {
@@ -386,8 +388,10 @@ impl RankedGuardedMutex {
         unsafe { crate::ke::mutex::KeInitializeGuardedMutex(self.mutex.get().cast()) };
     }
 
-    /// Acquire the guarded mutex (entering a guarded region at `APC_LEVEL`)
-    /// after verifying [`PassiveRank`].
+    /// Acquire the guarded mutex (raising to `APC_LEVEL`) after verifying
+    /// [`PassiveRank`]. Raising to `APC_LEVEL` before recording the rank and
+    /// lowering after leaving the rank ensures no pending kernel APC delivers
+    /// while this lock is still on `Thread::held_passive_ranks`.
     pub fn lock(&self) -> RankedGuardedMutexGuard<'_> {
         let level = crate::ke::irql::current();
         if level >= crate::ke::irql::DISPATCH_LEVEL {
@@ -397,19 +401,24 @@ impl RankedGuardedMutex {
                 self.mutex.get()
             ));
         }
+        let old_irql = crate::ke::irql::raise(nk_ntabi::pcr::APC_LEVEL);
         let id = self.mutex.get().addr();
         enter_passive_rank(id, self.rank);
-        // SAFETY: `mutex` was initialized by `init` and IRQL <= APC_LEVEL.
-        unsafe { crate::ke::mutex::KeAcquireGuardedMutex(self.mutex.get().cast()) };
-        RankedGuardedMutexGuard { lock: self }
+        // SAFETY: `mutex` was initialized by `init` and IRQL is `APC_LEVEL`.
+        unsafe { crate::ke::mutex::ExAcquireFastMutexUnsafe(self.mutex.get().cast()) };
+        RankedGuardedMutexGuard {
+            lock: self,
+            old_irql,
+        }
     }
 }
 
 impl Drop for RankedGuardedMutexGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: matching acquisition in `RankedGuardedMutex::lock`.
-        unsafe { crate::ke::mutex::KeReleaseGuardedMutex(self.lock.mutex.get().cast()) };
+        unsafe { crate::ke::mutex::ExReleaseFastMutexUnsafe(self.lock.mutex.get().cast()) };
         leave_passive_rank(self.lock.mutex.get().addr());
+        crate::ke::irql::lower(self.old_irql);
     }
 }
 
@@ -1293,6 +1302,12 @@ pub unsafe extern "C" fn ExBlockOnAddressPushLock(
     if unlinked {
         // SAFETY: we reclaimed the list's `Arc` ref; drop outside the lock.
         drop(unsafe { alloc::sync::Arc::from_raw(list_ref) });
+    } else if actual != expected {
+        // An unblocker popped our bailing-out slot before we could unlink it.
+        // Forward one wake so a single-waiter `ExUnblockOnAddressPushLockEx(_, 1)`
+        // cannot strand another sleeping waiter on the same address lock.
+        // SAFETY: `lock` is a live `EX_PUSH_LOCK` per caller contract.
+        unsafe { ExUnblockOnAddressPushLockEx(lock, 1) };
     }
     if st == STATUS_TIMEOUT {
         STATUS_TIMEOUT

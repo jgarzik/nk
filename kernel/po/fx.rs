@@ -176,7 +176,10 @@ unsafe fn signal_rest(event: Option<*mut KEVENT>) {
 /// started ([`start_worker`], once the lock is released). The list was
 /// given room for every registered device when each was registered.
 fn enqueue(power: &mut Power, fx: &mut Fx, handle: *mut c_void) -> bool {
-    if fx.queued {
+    // Never re-enqueue a device that is unregistering (`fx.leaving != 0`):
+    // `unlink_locked` already detached it from `power.fx` and is waiting for
+    // active `ServingPin`s to drain before freeing `Fx`.
+    if fx.queued || fx.leaving != 0 {
         return false;
     }
     fx.queued = true;

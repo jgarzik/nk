@@ -6,7 +6,7 @@ pub mod variables;
 use crate::arch::{self, Uart};
 use crate::ke::{Rank, SpinLock};
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nk_bootinfo::BootInfo;
 
 static CONSOLE: SpinLock<Option<Uart>> = SpinLock::new(Rank::Console, None);
@@ -202,13 +202,18 @@ macro_rules! kprintln {
 /// zero while nothing is.
 static STOPPER: AtomicU32 = AtomicU32::new(0);
 
-/// Number of non-stopping processors that have entered their stop handler and
-/// are about to halt.
-static STOPPED_CPUS: AtomicUsize = AtomicUsize::new(0);
+/// Bitmask of processors that have entered their stop handler and are about
+/// to halt. Using a per-CPU bitmask instead of a counter prevents an x86-64
+/// NMI waking a secondary CPU that already halted in `stop()` from counting
+/// that CPU twice and releasing the stopper prematurely.
+static STOPPED_MASK: AtomicU64 = AtomicU64::new(0);
 
 /// Called by a non-stopping processor just before halting during system stop.
 pub fn note_stopped() {
-    STOPPED_CPUS.fetch_add(1, Ordering::Release);
+    let cpu = crate::ke::pcr::current_processor();
+    if cpu < 64 {
+        STOPPED_MASK.fetch_or(1u64 << cpu, Ordering::Release);
+    }
 }
 
 /// Whether this processor is the one stopping the system.
@@ -255,16 +260,18 @@ fn stop(data: Option<[usize; 5]>, why: fmt::Arguments<'_>) -> ! {
             arch::halt();
         }
     }
-    let online = crate::ke::smp::online_count();
-    if online > 1 {
+    let me_bit = 1u64.checked_shl(here - 1).unwrap_or(0);
+    let expected_mask = crate::ke::smp::online() & !me_bit;
+    if expected_mask != 0 {
         arch::stop_others();
-        // Wait (with a bounded spin timeout) for the other online CPUs to
-        // enter their stop handler before calling `force_lock()` or firmware
+        // Wait (with a bounded spin timeout) for every other online CPU to
+        // enter its stop handler before calling `force_lock()` or firmware
         // reset, so a CPU briefly inside a Band 4 lock (`MODULES`, `CONSOLE`)
         // finishes and halts cleanly.
-        let expected = online - 1;
         let mut spins = 0u32;
-        while STOPPED_CPUS.load(Ordering::Acquire) < expected && spins < 5_000_000 {
+        while (STOPPED_MASK.load(Ordering::Acquire) & expected_mask) != expected_mask
+            && spins < 5_000_000
+        {
             core::hint::spin_loop();
             spins += 1;
         }
