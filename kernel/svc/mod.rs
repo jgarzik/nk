@@ -581,46 +581,46 @@ register_services! {
     );
 
     // Executive (`kernel/ex`)
-    unsafe Partial, NtQueryWnfStateData => crate::ex::wnf::NtQueryWnfStateData, ZwQueryWnfStateData(
-        state_name: *const u64,
-        type_id: *const c_void,
-        explicit_scope: *const c_void,
-        change_stamp: *mut u32,
-        buffer: *mut c_void,
-        buffer_size: *mut u32,
+    typed Partial, NtQueryWnfStateData => crate::ex::wnf::query_wnf_state_data, ZwQueryWnfStateData(
+        state_name: *const u64 => CallerIn<u64>,
+        type_id: *const c_void => CallerInBuf,
+        explicit_scope: *const c_void => CallerInBuf,
+        change_stamp: *mut u32 => CallerOut<u32>,
+        buffer: *mut c_void => CallerOutBuf,
+        buffer_size: *mut u32 => CallerInOut<u32>,
     );
-    unsafe Partial, NtQueryWnfStateNameInformation => crate::ex::wnf::NtQueryWnfStateNameInformation, ZwQueryWnfStateNameInformation(
-        state_name: *const u64,
+    typed Partial, NtQueryWnfStateNameInformation => crate::ex::wnf::query_wnf_state_name_information, ZwQueryWnfStateNameInformation(
+        state_name: *const u64 => CallerIn<u64>,
         name_info_class: u32,
-        explicit_scope: *const c_void,
-        info_buffer: *mut c_void,
+        explicit_scope: *const c_void => CallerInBuf,
+        info_buffer: *mut c_void => CallerOutBuf,
         info_buffer_size: u32,
     );
-    unsafe Implemented, NtQueryLicenseValue => crate::ex::license::NtQueryLicenseValue, ZwQueryLicenseValue(
-        name: *const UNICODE_STRING,
-        kind: *mut u32,
-        data: *mut c_void,
+    typed Implemented, NtQueryLicenseValue => crate::ex::license::query_license_value, ZwQueryLicenseValue(
+        name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        kind: *mut u32 => CallerOut<u32>,
+        data: *mut c_void => CallerOutBuf,
         data_size: u32,
-        result_size: *mut u32,
+        result_size: *mut u32 => CallerOut<u32>,
     );
-    unsafe Partial, NtSetSystemInformation => crate::ex::sysinfo::NtSetSystemInformation, ZwSetSystemInformation(
+    typed Partial, NtSetSystemInformation => crate::ex::sysinfo::set_system_information, ZwSetSystemInformation(
         class: u32,
-        information: *mut c_void,
+        information: *mut c_void => CallerInOutBuf,
         length: u32,
     );
-    unsafe Partial, NtQuerySystemInformation => crate::ex::sysinfo::NtQuerySystemInformation, ZwQuerySystemInformation(
+    typed Partial, NtQuerySystemInformation => crate::ex::sysinfo::query_system_information, ZwQuerySystemInformation(
         class: u32,
-        buffer: *mut c_void,
+        buffer: *mut c_void => CallerInOutBuf,
         length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Partial, NtQuerySystemInformationEx => crate::ex::sysinfo_ex::NtQuerySystemInformationEx, ZwQuerySystemInformationEx(
+    typed Partial, NtQuerySystemInformationEx => crate::ex::sysinfo_ex::query_system_information_ex, ZwQuerySystemInformationEx(
         class: u32,
-        input: *const c_void,
+        input: *const c_void => CallerInBuf,
         input_length: u32,
-        output: *mut c_void,
+        output: *mut c_void => CallerOutBuf,
         output_length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
 
     // I/O (`kernel/io`)
@@ -942,12 +942,12 @@ register_services! {
         timeout: *const i64 => CallerIn<i64>,
         alertable: u8,
     );
-    unsafe Implemented, NtCreateWaitCompletionPacket => crate::ex::tp::NtCreateWaitCompletionPacket, ZwCreateWaitCompletionPacket(
-        wcp_handle: *mut Handle,
+    typed Implemented, NtCreateWaitCompletionPacket => crate::ex::tp::create_wait_completion_packet, ZwCreateWaitCompletionPacket(
+        wcp_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtAssociateWaitCompletionPacket => crate::ex::tp::NtAssociateWaitCompletionPacket, ZwAssociateWaitCompletionPacket(
+    typed Implemented, NtAssociateWaitCompletionPacket => crate::ex::tp::associate_wait_completion_packet, ZwAssociateWaitCompletionPacket(
         wcp_handle: Handle,
         iocp_handle: Handle,
         target_handle: Handle,
@@ -955,33 +955,33 @@ register_services! {
         apc_context: *mut c_void,
         io_status: NTSTATUS,
         io_status_information: usize,
-        already_signaled: *mut u8,
+        already_signaled: *mut u8 => CallerOut<u8>,
     );
     safe Implemented, NtCancelWaitCompletionPacket => crate::ex::tp::NtCancelWaitCompletionPacket, ZwCancelWaitCompletionPacket(
         wcp_handle: Handle,
         remove_signaled_packet: u8,
     );
-    unsafe Implemented, NtCreateTimer2 => crate::ex::tp::NtCreateTimer2, ZwCreateTimer2(
-        timer_handle: *mut Handle,
+    typed Implemented, NtCreateTimer2 => crate::ex::tp::create_timer2, ZwCreateTimer2(
+        timer_handle: *mut Handle => CallerOut<Handle>,
         reserved1: *mut c_void,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         attributes: u32,
         desired_access: u32,
     );
-    unsafe Implemented, NtSetTimer2 => crate::ex::tp::NtSetTimer2, ZwSetTimer2(
+    typed Implemented, NtSetTimer2 => crate::ex::tp::set_timer2, ZwSetTimer2(
         timer_handle: Handle,
-        due_time: *const i64,
-        period: *const i64,
-        parameters: *const c_void,
+        due_time: *const i64 => CallerIn<i64>,
+        period: *const i64 => CallerIn<i64>,
+        parameters: *const c_void => CallerInBuf,
     );
-    unsafe Implemented, NtCancelTimer2 => crate::ex::tp::NtCancelTimer2, ZwCancelTimer2(
+    typed Implemented, NtCancelTimer2 => crate::ex::tp::cancel_timer2, ZwCancelTimer2(
         timer_handle: Handle,
-        parameters: *mut c_void,
+        parameters: *mut c_void => CallerOutBuf,
     );
-    unsafe Partial, NtCreateWorkerFactory => crate::ex::tp::NtCreateWorkerFactory, ZwCreateWorkerFactory(
-        wf_handle: *mut Handle,
+    typed Partial, NtCreateWorkerFactory => crate::ex::tp::create_worker_factory, ZwCreateWorkerFactory(
+        wf_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         iocp_handle: Handle,
         process_handle: Handle,
         start_routine: *mut c_void,
@@ -990,17 +990,17 @@ register_services! {
         stack_reserve: usize,
         stack_commit: usize,
     );
-    unsafe Partial, NtQueryInformationWorkerFactory => crate::ex::tp::NtQueryInformationWorkerFactory, ZwQueryInformationWorkerFactory(
+    typed Partial, NtQueryInformationWorkerFactory => crate::ex::tp::query_information_worker_factory, ZwQueryInformationWorkerFactory(
         wf_handle: Handle,
         class: u32,
-        information: *mut u8,
+        information: *mut u8 => CallerOutBuf,
         length: u32,
-        return_length: *mut u32,
+        return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Partial, NtSetInformationWorkerFactory => crate::ex::tp::NtSetInformationWorkerFactory, ZwSetInformationWorkerFactory(
+    typed Partial, NtSetInformationWorkerFactory => crate::ex::tp::set_information_worker_factory, ZwSetInformationWorkerFactory(
         wf_handle: Handle,
         class: u32,
-        information: *const c_void,
+        information: *const c_void => CallerInBuf,
         length: u32,
     );
     safe Partial, NtReleaseWorkerFactoryWorker => crate::ex::tp::NtReleaseWorkerFactoryWorker, ZwReleaseWorkerFactoryWorker(
@@ -1009,16 +1009,16 @@ register_services! {
     safe Partial, NtWorkerFactoryWorkerReady => crate::ex::tp::NtWorkerFactoryWorkerReady, ZwWorkerFactoryWorkerReady(
         wf_handle: Handle,
     );
-    unsafe Partial, NtWaitForWorkViaWorkerFactory => crate::ex::tp::NtWaitForWorkViaWorkerFactory, ZwWaitForWorkViaWorkerFactory(
+    typed Partial, NtWaitForWorkViaWorkerFactory => crate::ex::tp::wait_for_work_via_worker_factory, ZwWaitForWorkViaWorkerFactory(
         wf_handle: Handle,
-        mini_packets: *mut crate::io::completion::FileIoCompletionInformation,
+        mini_packets: *mut crate::io::completion::FileIoCompletionInformation => CallerOutBuf,
         count: u32,
-        packets_returned: *mut u32,
-        deferred_work: *const c_void,
+        packets_returned: *mut u32 => CallerOut<u32>,
+        deferred_work: *const c_void => CallerInBuf,
     );
-    unsafe Partial, NtShutdownWorkerFactory => crate::ex::tp::NtShutdownWorkerFactory, ZwShutdownWorkerFactory(
+    typed Partial, NtShutdownWorkerFactory => crate::ex::tp::shutdown_worker_factory, ZwShutdownWorkerFactory(
         wf_handle: Handle,
-        pending_worker_count: *mut u32,
+        pending_worker_count: *mut u32 => CallerOut<u32>,
     );
     unsafe Partial, NtLoadDriver => crate::io::service::NtLoadDriver, ZwLoadDriver(
         driver_service_name: *const UNICODE_STRING,
@@ -1430,12 +1430,12 @@ register_services! {
         system_time: *const i64,
         previous_time: *mut i64,
     );
-    unsafe Implemented, NtQueryDefaultLocale => crate::ex::misc::NtQueryDefaultLocale, ZwQueryDefaultLocale(
+    typed Implemented, NtQueryDefaultLocale => crate::ex::misc::query_default_locale, ZwQueryDefaultLocale(
         user_profile: u8,
-        default_locale_id: *mut u32,
+        default_locale_id: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtQueryDefaultUILanguage => crate::ex::misc::NtQueryDefaultUILanguage, ZwQueryDefaultUILanguage(
-        language_id: *mut u16,
+    typed Implemented, NtQueryDefaultUILanguage => crate::ex::misc::query_default_ui_language, ZwQueryDefaultUILanguage(
+        language_id: *mut u16 => CallerOut<u16>,
     );
     safe Implemented, NtSetDefaultLocale => crate::ex::misc::NtSetDefaultLocale, ZwSetDefaultLocale(
         user_profile: u8,
@@ -1460,26 +1460,26 @@ register_services! {
         connection_information: *mut c_void => CallerInOutBuf,
         connection_information_length: *mut u32 => CallerInOut<u32>,
     );
-    unsafe Implemented, NtQueryInstallUILanguage => crate::ex::misc::NtQueryInstallUILanguage, ZwQueryInstallUILanguage(
-        language_id: *mut u16,
+    typed Implemented, NtQueryInstallUILanguage => crate::ex::misc::query_install_ui_language, ZwQueryInstallUILanguage(
+        language_id: *mut u16 => CallerOut<u16>,
     );
-    unsafe Partial, NtGetMUIRegistryInfo => crate::ex::misc::NtGetMUIRegistryInfo, ZwGetMUIRegistryInfo(
+    typed Partial, NtGetMUIRegistryInfo => crate::ex::misc::get_mui_registry_info, ZwGetMUIRegistryInfo(
         flags: u32,
-        data_size: *mut u32,
-        data: *mut c_void,
+        data_size: *mut u32 => CallerOut<u32>,
+        data: *mut c_void => CallerOutBuf,
     );
     safe Implemented, NtIsUILanguageComitted => crate::ex::misc::NtIsUILanguageComitted, ZwIsUILanguageComitted();
-    unsafe Implemented, NtInitializeNlsFiles => crate::ex::misc::NtInitializeNlsFiles, ZwInitializeNlsFiles(
-        base_address: *mut *mut c_void,
-        default_locale_id: *mut u32,
-        default_casing_table_size: *mut i64,
+    typed Implemented, NtInitializeNlsFiles => crate::ex::misc::initialize_nls_files, ZwInitializeNlsFiles(
+        base_address: *mut *mut c_void => CallerOut<*mut c_void>,
+        default_locale_id: *mut u32 => CallerOut<u32>,
+        default_casing_table_size: *mut i64 => CallerOut<i64>,
     );
-    unsafe Implemented, NtGetNlsSectionPtr => crate::ex::misc::NtGetNlsSectionPtr, ZwGetNlsSectionPtr(
+    typed Implemented, NtGetNlsSectionPtr => crate::ex::misc::get_nls_section_ptr, ZwGetNlsSectionPtr(
         nls_type: u32,
         code_page: u32,
-        context_data: *mut c_void,
-        section_pointer: *mut *mut c_void,
-        section_size: *mut u32,
+        context_data: *mut c_void => CallerOutBuf,
+        section_pointer: *mut *mut c_void => CallerOut<*mut c_void>,
+        section_size: *mut u32 => CallerOut<u32>,
     );
     safe Implemented, NtFlushInstructionCache => crate::mm::vm::NtFlushInstructionCache, ZwFlushInstructionCache(
         process_handle: nk_ntabi::ob::Handle,
@@ -1778,57 +1778,57 @@ register_services! {
         output_buffer_length: u32,
         return_length: *mut u32,
     );
-    unsafe Implemented, NtAllocateLocallyUniqueId => crate::ex::misc::NtAllocateLocallyUniqueId, ZwAllocateLocallyUniqueId(
-        luid: *mut u64,
+    typed Implemented, NtAllocateLocallyUniqueId => crate::ex::misc::allocate_locally_unique_id, ZwAllocateLocallyUniqueId(
+        luid: *mut u64 => CallerOut<u64>,
     );
-    unsafe Partial, NtRaiseHardError => crate::ex::misc::NtRaiseHardError, ZwRaiseHardError(
+    typed Partial, NtRaiseHardError => crate::ex::misc::raise_hard_error, ZwRaiseHardError(
         error_status: NTSTATUS,
         number_of_parameters: u32,
         unicode_string_parameter_mask: u32,
-        parameters: *const usize,
+        parameters: *const usize => CallerIn<usize>,
         valid_response_options: u32,
-        response: *mut u32,
+        response: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtUpdateWnfStateData => crate::ex::wnf::NtUpdateWnfStateData, ZwUpdateWnfStateData(
-        state_name: *const u64,
-        buffer: *const c_void,
+    typed Implemented, NtUpdateWnfStateData => crate::ex::wnf::update_wnf_state_data, ZwUpdateWnfStateData(
+        state_name: *const u64 => CallerIn<u64>,
+        buffer: *const c_void => CallerInBuf,
         length: u32,
-        type_id: *const c_void,
-        explicit_scope: *const c_void,
+        type_id: *const c_void => CallerInBuf,
+        explicit_scope: *const c_void => CallerInBuf,
         matching_change_stamp: u32,
         check_stamp: u32,
     );
-    unsafe Implemented, NtCreateWnfStateName => crate::ex::wnf::NtCreateWnfStateName, ZwCreateWnfStateName(
-        state_name: *mut u64,
+    typed Implemented, NtCreateWnfStateName => crate::ex::wnf::create_wnf_state_name, ZwCreateWnfStateName(
+        state_name: *mut u64 => CallerOut<u64>,
         name_lifetime: u32,
         data_scope: u32,
         persist_data: u8,
-        type_id: *const c_void,
+        type_id: *const c_void => CallerInBuf,
         maximum_state_size: u32,
-        security_descriptor: *const c_void,
+        security_descriptor: *const c_void => CallerInBuf,
     );
-    unsafe Implemented, NtDeleteWnfStateData => crate::ex::wnf::NtDeleteWnfStateData, ZwDeleteWnfStateData(
-        state_name: *const u64,
-        explicit_scope: *const c_void,
+    typed Implemented, NtDeleteWnfStateData => crate::ex::wnf::delete_wnf_state_data, ZwDeleteWnfStateData(
+        state_name: *const u64 => CallerIn<u64>,
+        explicit_scope: *const c_void => CallerInBuf,
     );
-    unsafe Implemented, NtDeleteWnfStateName => crate::ex::wnf::NtDeleteWnfStateName, ZwDeleteWnfStateName(
-        state_name: *const u64,
+    typed Implemented, NtDeleteWnfStateName => crate::ex::wnf::delete_wnf_state_name, ZwDeleteWnfStateName(
+        state_name: *const u64 => CallerIn<u64>,
     );
-    unsafe Partial, NtSubscribeWnfStateChange => crate::ex::wnf::NtSubscribeWnfStateChange, ZwSubscribeWnfStateChange(
-        state_name: *const u64,
+    typed Partial, NtSubscribeWnfStateChange => crate::ex::wnf::subscribe_wnf_state_change, ZwSubscribeWnfStateChange(
+        state_name: *const u64 => CallerIn<u64>,
         change_stamp: u32,
         event_mask: u32,
-        subscription_id: *mut u64,
+        subscription_id: *mut u64 => CallerOut<u64>,
     );
-    unsafe Partial, NtUnsubscribeWnfStateChange => crate::ex::wnf::NtUnsubscribeWnfStateChange, ZwUnsubscribeWnfStateChange(
-        state_name: *const u64,
+    typed Partial, NtUnsubscribeWnfStateChange => crate::ex::wnf::unsubscribe_wnf_state_change, ZwUnsubscribeWnfStateChange(
+        state_name: *const u64 => CallerIn<u64>,
     );
-    unsafe Partial, NtGetCompleteWnfStateSubscription => crate::ex::wnf::NtGetCompleteWnfStateSubscription, ZwGetCompleteWnfStateSubscription(
-        old_descriptor_state_name: *const u64,
-        old_subscription_id: *const u64,
+    typed Partial, NtGetCompleteWnfStateSubscription => crate::ex::wnf::get_complete_wnf_state_subscription, ZwGetCompleteWnfStateSubscription(
+        old_descriptor_state_name: *const u64 => CallerIn<u64>,
+        old_subscription_id: *const u64 => CallerIn<u64>,
         old_descriptor_event_mask: u32,
         old_descriptor_status: u32,
-        new_delivery_descriptor: *mut c_void,
+        new_delivery_descriptor: *mut c_void => CallerOutBuf,
         descriptor_size: u32,
     );
     safe Partial, NtSetWnfProcessNotificationEvent => crate::ex::wnf::NtSetWnfProcessNotificationEvent, ZwSetWnfProcessNotificationEvent(
@@ -1862,34 +1862,34 @@ register_services! {
     safe Partial, NtSetDefaultHardErrorPort => crate::alpc::NtSetDefaultHardErrorPort, ZwSetDefaultHardErrorPort(
         default_hard_error_port: Handle,
     );
-    unsafe Implemented, NtCreateTimer => crate::ex::tp::NtCreateTimer, ZwCreateTimer(
-        timer_handle: *mut Handle,
+    typed Implemented, NtCreateTimer => crate::ex::tp::create_timer, ZwCreateTimer(
+        timer_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         timer_type: u32,
     );
-    unsafe Implemented, NtOpenTimer => crate::ex::tp::NtOpenTimer, ZwOpenTimer(
-        timer_handle: *mut Handle,
+    typed Implemented, NtOpenTimer => crate::ex::tp::open_timer, ZwOpenTimer(
+        timer_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtCancelTimer => crate::ex::tp::NtCancelTimer, ZwCancelTimer(
+    typed Implemented, NtCancelTimer => crate::ex::tp::cancel_timer, ZwCancelTimer(
         timer_handle: Handle,
-        current_state: *mut u8,
+        current_state: *mut u8 => CallerOut<u8>,
     );
-    unsafe Partial, NtSetTimer => crate::ex::tp::NtSetTimer, ZwSetTimer(
+    typed Partial, NtSetTimer => crate::ex::tp::set_timer, ZwSetTimer(
         timer_handle: Handle,
-        due_time: *const i64,
+        due_time: *const i64 => CallerIn<i64>,
         timer_apc_routine: *mut c_void,
         timer_context: *mut c_void,
         resume_timer: u8,
         period: i32,
-        previous_state: *mut u8,
+        previous_state: *mut u8 => CallerOut<u8>,
     );
-    unsafe Partial, NtSetTimerEx => crate::ex::tp::NtSetTimerEx, ZwSetTimerEx(
+    typed Partial, NtSetTimerEx => crate::ex::tp::set_timer_ex, ZwSetTimerEx(
         timer_handle: Handle,
         timer_set_information_class: u32,
-        timer_set_information: *mut c_void,
+        timer_set_information: *mut c_void => CallerInBuf,
         timer_set_information_length: u32,
     );
     typed Partial, NtSetInformationKey => crate::cm::set_information_key, ZwSetInformationKey(
@@ -2133,22 +2133,22 @@ register_services! {
         set_resolution: u8,
         current_time: *mut u32,
     );
-    unsafe Implemented, NtAllocateUuids => crate::ex::uuid::NtAllocateUuids, ZwAllocateUuids(
-        time_out: *mut i64,
-        range_out: *mut u32,
-        sequence_out: *mut u32,
-        seed_out: *mut u8,
+    typed Implemented, NtAllocateUuids => crate::ex::uuid::allocate_uuids, ZwAllocateUuids(
+        time_out: *mut i64 => CallerOut<i64>,
+        range_out: *mut u32 => CallerOut<u32>,
+        sequence_out: *mut u32 => CallerOut<u32>,
+        seed_out: *mut u8 => CallerOutBuf,
     );
-    unsafe Implemented, NtSetUuidSeed => crate::ex::uuid::NtSetUuidSeed, ZwSetUuidSeed(
-        seed: *const u8,
+    typed Implemented, NtSetUuidSeed => crate::ex::uuid::set_uuid_seed, ZwSetUuidSeed(
+        seed: *const u8 => CallerInBuf,
     );
-    unsafe Implemented, NtCreateIRTimer => crate::ex::tp::NtCreateIRTimer, ZwCreateIRTimer(
-        timer_handle: *mut Handle,
+    typed Implemented, NtCreateIRTimer => crate::ex::tp::create_ir_timer, ZwCreateIRTimer(
+        timer_handle: *mut Handle => CallerOut<Handle>,
         desired_access: u32,
     );
-    unsafe Implemented, NtSetIRTimer => crate::ex::tp::NtSetIRTimer, ZwSetIRTimer(
+    typed Implemented, NtSetIRTimer => crate::ex::tp::set_ir_timer, ZwSetIRTimer(
         timer_handle: Handle,
-        due_time: *const i64,
+        due_time: *const i64 => CallerIn<i64>,
     );
     safe Implemented, NtIsProcessInJob => crate::ps::job::NtIsProcessInJob, ZwIsProcessInJob(
         process_handle: nk_ntabi::ob::Handle,

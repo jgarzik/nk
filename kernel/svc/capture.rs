@@ -813,6 +813,26 @@ impl CallerInBuf {
         }
     }
 
+    /// Wrap a nested read-only byte pointer read from this buffer as a
+    /// `CallerInBuf` bound to the same `PreviousMode`.
+    #[inline(always)]
+    pub fn nested_in_buf(self, ptr: *const u8) -> CallerInBuf {
+        CallerInBuf {
+            ptr,
+            mode: self.mode,
+        }
+    }
+
+    /// Wrap a nested write-only pointer read from this buffer as a
+    /// `CallerOut<U>` bound to the same `PreviousMode`.
+    #[inline(always)]
+    pub fn nested_out<U>(self, ptr: *mut U) -> CallerOut<U> {
+        CallerOut {
+            ptr,
+            mode: self.mode,
+        }
+    }
+
     /// Probe `[self, self + len)` for reading with alignment `align`.
     #[inline]
     pub fn probe_read(self, len: usize, align: usize) -> Result<(), NTSTATUS> {
@@ -960,6 +980,31 @@ impl CallerInOutBuf {
             ptr: self.ptr.cast_const(),
             mode: self.mode,
         }
+    }
+
+    /// `PreviousMode` captured when this buffer handle was created.
+    #[inline(always)]
+    pub fn mode(self) -> i8 {
+        self.mode
+    }
+
+    /// Raw caller pointer (for kernel-mode-only paths after verifying `!is_user(mode)`).
+    #[inline(always)]
+    pub fn as_raw_mut(self) -> *mut u8 {
+        self.ptr
+    }
+
+    /// Probe `[self, self + len)` for reading with alignment `align`.
+    #[inline]
+    pub fn probe_read(self, len: usize, align: usize) -> Result<(), NTSTATUS> {
+        self.as_in_buf().probe_read(len, align)
+    }
+
+    /// Capture a `UNICODE_STRING` stored at the start of this buffer.
+    #[inline]
+    pub fn capture_unicode_string(self) -> Result<Vec<u16>, NTSTATUS> {
+        // SAFETY: `CallerInOutBuf` invariant for kernel; probed and fault-copied for user.
+        unsafe { capture_unicode_string(self.ptr.cast(), self.mode) }
     }
 
     /// View this buffer as a write-only [`CallerOutBuf`].

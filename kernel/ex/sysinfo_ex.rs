@@ -6,9 +6,10 @@
 //! what was asked.
 
 #![allow(non_snake_case)]
+#![deny(unsafe_code)]
 
 use crate::ke::smp;
-use core::ffi::c_void;
+use crate::svc::capture::{self, CallerInBuf, CallerOut, CallerOutBuf};
 use nk_ex::sysinfo_ex::{self as rules, Answer, Relationship};
 use nk_ntabi::status::{
     NTSTATUS, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_INFO_CLASS,
@@ -32,29 +33,19 @@ use nk_ntabi::sysinfo::{
 ///
 /// No input, or one of no length, is `STATUS_INVALID_PARAMETER`
 /// whatever the class.
-///
-/// # Safety
-/// `input` is readable for `input_length` bytes and `output` writable
-/// for `output_length`; `return_length` is null or writable.
-pub unsafe extern "C" fn NtQuerySystemInformationEx(
+pub fn query_system_information_ex(
     class: u32,
-    input: *const c_void,
+    input: CallerInBuf,
     input_length: u32,
-    output: *mut c_void,
+    output: CallerOutBuf,
     output_length: u32,
-    return_length: *mut u32,
+    return_length: CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = crate::svc::capture::mode();
+    let mode = input.mode();
     if let Err(status) = rules::has_input(input.is_null(), input_length) {
         return status;
     }
-    let report = |length: u32| -> Result<(), NTSTATUS> {
-        if !return_length.is_null() {
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            unsafe { crate::svc::capture::write(return_length, length, mode) }?;
-        }
-        Ok(())
-    };
+    let report = |length: u32| -> Result<(), NTSTATUS> { return_length.write_opt(length) };
     let failed = |status: NTSTATUS, length: Option<u32>| -> NTSTATUS {
         if let Some(length) = length
             && let Err(err) = report(length)
@@ -66,8 +57,7 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
     match class {
         SYSTEM_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION_CLASS => {
             let relationship = if input_length >= 4 {
-                // SAFETY: per the contract; fault-protected for `UserMode`.
-                match unsafe { crate::svc::capture::read(input.cast::<u32>(), mode) } {
+                match input.read::<u32>() {
                     Ok(v) => Some(v),
                     Err(status) => return status,
                 }
@@ -77,20 +67,11 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
             match rules::relationship(relationship, input_length, smp::online(), output_length) {
                 Answer::Status(status, length) => failed(status, length),
                 Answer::Written(entry) => {
-                    // SAFETY: per the contract; fault-protected for `UserMode`.
-                    let write = unsafe {
-                        match entry {
-                            Relationship::NumaNode(e) => crate::svc::capture::write(
-                                output.cast::<NUMA_NODE_RELATIONSHIP_ENTRY>(),
-                                e,
-                                mode,
-                            ),
-                            Relationship::Group(e) => crate::svc::capture::write(
-                                output.cast::<GROUP_RELATIONSHIP_ENTRY>(),
-                                e,
-                                mode,
-                            ),
+                    let write = match entry {
+                        Relationship::NumaNode(e) => {
+                            output.write::<NUMA_NODE_RELATIONSHIP_ENTRY>(e)
                         }
+                        Relationship::Group(e) => output.write::<GROUP_RELATIONSHIP_ENTRY>(e),
                     };
                     if let Err(status) = write {
                         return status;
@@ -100,9 +81,7 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
                     }
                     STATUS_SUCCESS
                 }
-                Answer::NotImplemented if crate::svc::capture::is_user(mode) => {
-                    STATUS_NOT_IMPLEMENTED
-                }
+                Answer::NotImplemented if capture::is_user(mode) => STATUS_NOT_IMPLEMENTED,
                 Answer::NotImplemented => crate::kd::bugcheck(format_args!(
                     "NtQuerySystemInformationEx: NK does not implement processor relationship {}",
                     relationship.unwrap_or(0)
@@ -115,8 +94,7 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
             if input_length < 2 {
                 return failed(STATUS_INFO_LENGTH_MISMATCH, Some(2));
             }
-            // SAFETY: per the contract; fault-protected for `UserMode`.
-            let node = match unsafe { crate::svc::capture::read(input.cast::<u16>(), mode) } {
+            let node = match input.read::<u16>() {
                 Ok(v) => v,
                 Err(status) => return status,
             };
@@ -128,10 +106,7 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
             if output_length < needed {
                 return failed(STATUS_INFO_LENGTH_MISMATCH, Some(needed));
             }
-            if let Err(status) =
-                // SAFETY: single NUMA node (0), local distance 10; fault-protected.
-                unsafe { crate::svc::capture::write(output.cast::<u32>(), 10u32, mode) }
-            {
+            if let Err(status) = output.write::<u32>(10u32) {
                 return status;
             }
             if let Err(status) = report(needed) {
@@ -154,14 +129,7 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
             // bit 17 = UserMode, bit 18 = Native, bit 19 = Process.
             let native_entry: u32 = 0x000F_0000 | u32::from(crate::arch::IMAGE_FILE_MACHINE);
             let entries: [u32; 2] = [native_entry, 0];
-            // SAFETY: `output` has at least 8 writable bytes; fault-protected for `UserMode`.
-            if let Err(status) = unsafe {
-                crate::svc::capture::copy_to_caller(
-                    output.cast::<u8>(),
-                    core::slice::from_raw_parts(entries.as_ptr().cast::<u8>(), 8),
-                    mode,
-                )
-            } {
+            if let Err(status) = output.write(entries) {
                 return status;
             }
             if let Err(status) = report(NEEDED) {
@@ -173,13 +141,7 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
             let whole =
                 input_length as usize >= size_of::<SYSTEM_INTERRUPT_STEERING_INFORMATION_INPUT>();
             let question = if whole {
-                // SAFETY: per the contract; fault-protected for `UserMode`.
-                match unsafe {
-                    crate::svc::capture::read(
-                        input.cast::<SYSTEM_INTERRUPT_STEERING_INFORMATION_INPUT>(),
-                        mode,
-                    )
-                } {
+                match input.read::<SYSTEM_INTERRUPT_STEERING_INFORMATION_INPUT>() {
                     Ok(v) => Some(v),
                     Err(status) => return status,
                 }
@@ -189,10 +151,7 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
             match rules::interrupt_steering(question.as_ref(), input_length, output_length) {
                 Answer::Status(status, length) => failed(status, length),
                 Answer::Written(steered) => {
-                    // SAFETY: per the contract; fault-protected for `UserMode`.
-                    let wrote =
-                        unsafe { crate::svc::capture::write(output.cast::<u32>(), steered, mode) };
-                    if let Err(status) = wrote {
+                    if let Err(status) = output.write::<u32>(steered) {
                         return status;
                     }
                     if let Err(status) = report(4) {
@@ -209,9 +168,12 @@ pub unsafe extern "C" fn NtQuerySystemInformationEx(
                 )),
             }
         }
-        _ if crate::svc::capture::is_user(mode) => STATUS_INVALID_INFO_CLASS,
+        _ if capture::is_user(mode) => STATUS_INVALID_INFO_CLASS,
         _ => crate::kd::bugcheck(format_args!(
             "NtQuerySystemInformationEx: NK does not implement information class {class}"
         )),
     }
 }
+
+#[allow(unused_imports)]
+pub use crate::svc::nt::NtQuerySystemInformationEx;
