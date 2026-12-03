@@ -1028,95 +1028,95 @@ register_services! {
     );
 
     // Memory (`kernel/mm`)
-    unsafe Implemented, NtAllocateVirtualMemory => crate::mm::vm::NtAllocateVirtualMemory, ZwAllocateVirtualMemory(
+    typed Implemented, NtAllocateVirtualMemory => crate::mm::vm::allocate_virtual_memory, ZwAllocateVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void,
+        base_address: *mut *mut c_void => CallerInOut<*mut c_void>,
         zero_bits: usize,
-        region_size: *mut usize,
+        region_size: *mut usize => CallerInOut<usize>,
         allocation_type: u32,
         protect: u32,
     );
-    unsafe Partial, NtAllocateVirtualMemoryEx => crate::mm::vm::NtAllocateVirtualMemoryEx, ZwAllocateVirtualMemoryEx(
+    typed Partial, NtAllocateVirtualMemoryEx => crate::mm::vm::allocate_virtual_memory_ex, ZwAllocateVirtualMemoryEx(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void,
-        region_size: *mut usize,
+        base_address: *mut *mut c_void => CallerInOut<*mut c_void>,
+        region_size: *mut usize => CallerInOut<usize>,
         allocation_type: u32,
         page_protection: u32,
-        extended_parameters: *mut nk_ntabi::mm::MEM_EXTENDED_PARAMETER,
+        extended_parameters: *mut nk_ntabi::mm::MEM_EXTENDED_PARAMETER => CallerInOut<nk_ntabi::mm::MEM_EXTENDED_PARAMETER>,
         extended_parameter_count: u32,
     );
-    unsafe Implemented, NtFreeVirtualMemory => crate::mm::vm::NtFreeVirtualMemory, ZwFreeVirtualMemory(
+    typed Implemented, NtFreeVirtualMemory => crate::mm::vm::free_virtual_memory, ZwFreeVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void,
-        region_size: *mut usize,
+        base_address: *mut *mut c_void => CallerInOut<*mut c_void>,
+        region_size: *mut usize => CallerInOut<usize>,
         free_type: u32,
     );
-    unsafe Implemented, NtProtectVirtualMemory => crate::mm::vm::NtProtectVirtualMemory, ZwProtectVirtualMemory(
+    typed Implemented, NtProtectVirtualMemory => crate::mm::vm::protect_virtual_memory, ZwProtectVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void,
-        region_size: *mut usize,
+        base_address: *mut *mut c_void => CallerInOut<*mut c_void>,
+        region_size: *mut usize => CallerInOut<usize>,
         new_protect: u32,
-        old_protect: *mut u32,
+        old_protect: *mut u32 => CallerOut<u32>,
     );
-    unsafe Partial, NtQueryVirtualMemory => crate::mm::vm::NtQueryVirtualMemory, ZwQueryVirtualMemory(
+    typed Partial, NtQueryVirtualMemory => crate::mm::vm::query_virtual_memory, ZwQueryVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: *const c_void,
         memory_information_class: u32,
-        memory_information: *mut c_void,
+        memory_information: *mut c_void => CallerInOutBuf,
         memory_information_length: usize,
-        return_length: *mut usize,
+        return_length: *mut usize => CallerOut<usize>,
     );
-    unsafe Partial, NtSetInformationVirtualMemory => crate::mm::vm::NtSetInformationVirtualMemory, ZwSetInformationVirtualMemory(
+    typed Partial, NtSetInformationVirtualMemory => crate::mm::vm::set_information_virtual_memory, ZwSetInformationVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         vm_information_class: u32,
         number_of_entries: usize,
-        virtual_addresses: *const nk_ntabi::mm::MEMORY_RANGE_ENTRY,
-        vm_information: *const c_void,
+        virtual_addresses: *const nk_ntabi::mm::MEMORY_RANGE_ENTRY => CallerIn<nk_ntabi::mm::MEMORY_RANGE_ENTRY>,
+        vm_information: *const c_void => CallerInBuf,
         vm_information_length: usize,
     );
-    unsafe Implemented, NtReadVirtualMemory => crate::mm::vm::NtReadVirtualMemory, ZwReadVirtualMemory(
+    typed Implemented, NtReadVirtualMemory => crate::mm::vm::read_virtual_memory, ZwReadVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: *const c_void,
-        buffer: *mut c_void,
+        buffer: *mut c_void => CallerOutBuf,
         number_of_bytes_to_read: usize,
-        number_of_bytes_read: *mut usize,
+        number_of_bytes_read: *mut usize => CallerOut<usize>,
     );
-    unsafe Implemented, NtWriteVirtualMemory => crate::mm::vm::NtWriteVirtualMemory, ZwWriteVirtualMemory(
+    typed Implemented, NtWriteVirtualMemory => crate::mm::vm::write_virtual_memory, ZwWriteVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
         base_address: *mut c_void,
-        buffer: *const c_void,
+        buffer: *const c_void => CallerInBuf,
         number_of_bytes_to_write: usize,
-        number_of_bytes_written: *mut usize,
+        number_of_bytes_written: *mut usize => CallerOut<usize>,
     );
-    unsafe Partial, NtCreateSection => crate::mm::view::NtCreateSection, ZwCreateSection(
-        section_handle: *mut nk_ntabi::ob::Handle,
+    typed Partial, NtCreateSection => crate::mm::view::create_section, ZwCreateSection(
+        section_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        maximum_size: *const i64,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        maximum_size: *const i64 => CallerIn<i64>,
         section_page_protection: u32,
         allocation_attributes: u32,
         file_handle: nk_ntabi::ob::Handle,
     );
-    unsafe Implemented, NtOpenSection => crate::mm::view::NtOpenSection, ZwOpenSection(
-        section_handle: *mut nk_ntabi::ob::Handle,
+    typed Implemented, NtOpenSection => crate::mm::view::open_section, ZwOpenSection(
+        section_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
-    unsafe Implemented, NtQuerySection => crate::mm::view::NtQuerySection, ZwQuerySection(
+    typed Implemented, NtQuerySection => crate::mm::view::query_section, ZwQuerySection(
         section_handle: nk_ntabi::ob::Handle,
         section_information_class: u32,
-        section_information: *mut c_void,
+        section_information: *mut c_void => CallerOutBuf,
         section_information_length: usize,
-        return_length: *mut usize,
+        return_length: *mut usize => CallerOut<usize>,
     );
-    unsafe Partial, NtMapViewOfSection => crate::mm::view::NtMapViewOfSection, ZwMapViewOfSection(
+    typed Partial, NtMapViewOfSection => crate::mm::view::map_view_of_section, ZwMapViewOfSection(
         section_handle: nk_ntabi::ob::Handle,
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void,
+        base_address: *mut *mut c_void => CallerInOut<*mut c_void>,
         zero_bits: usize,
         commit_size: usize,
-        section_offset: *mut i64,
-        view_size: *mut usize,
+        section_offset: *mut i64 => CallerInOut<i64>,
+        view_size: *mut usize => CallerInOut<usize>,
         inherit_disposition: u32,
         allocation_type: u32,
         win32_protect: u32,
@@ -1130,19 +1130,19 @@ register_services! {
         base_address: *mut c_void,
         flags: u32,
     );
-    unsafe Implemented, NtFlushVirtualMemory => crate::mm::view::NtFlushVirtualMemory, ZwFlushVirtualMemory(
+    typed Implemented, NtFlushVirtualMemory => crate::mm::view::flush_virtual_memory, ZwFlushVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void,
-        region_size: *mut usize,
-        io_status: *mut IO_STATUS_BLOCK,
+        base_address: *mut *mut c_void => CallerInOut<*mut c_void>,
+        region_size: *mut usize => CallerInOut<usize>,
+        io_status: *mut IO_STATUS_BLOCK => CallerOut<IO_STATUS_BLOCK>,
     );
     safe Implemented, NtAreMappedFilesTheSame => crate::mm::view::NtAreMappedFilesTheSame, ZwAreMappedFilesTheSame(
         file1_mapped_as_an_image: *mut c_void,
         file2_mapped_as_file: *mut c_void,
     );
-    unsafe Implemented, NtExtendSection => crate::mm::view::NtExtendSection, ZwExtendSection(
+    typed Implemented, NtExtendSection => crate::mm::view::extend_section, ZwExtendSection(
         section_handle: nk_ntabi::ob::Handle,
-        new_section_size: *mut i64,
+        new_section_size: *mut i64 => CallerInOut<i64>,
     );
 
     // Object manager (`kernel/ob`)
@@ -1764,10 +1764,10 @@ register_services! {
         event_information_length: u32,
         return_length: *mut u32 => CallerOut<u32>,
     );
-    unsafe Implemented, NtCreatePagingFile => crate::mm::vm::NtCreatePagingFile, ZwCreatePagingFile(
-        page_file_name: *const UNICODE_STRING,
-        minimum_size: *const i64,
-        maximum_size: *const i64,
+    typed Implemented, NtCreatePagingFile => crate::mm::vm::create_paging_file, ZwCreatePagingFile(
+        page_file_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
+        minimum_size: *const i64 => CallerIn<i64>,
+        maximum_size: *const i64 => CallerIn<i64>,
         priority: u32,
     );
     safe Implemented, NtSystemDebugControl => crate::kd::NtSystemDebugControl, ZwSystemDebugControl(
@@ -1945,11 +1945,11 @@ register_services! {
         level: u32,
         state: u8,
     );
-    unsafe Partial, NtManagePartition => crate::mm::vm::NtManagePartition, ZwManagePartition(
+    typed Partial, NtManagePartition => crate::mm::vm::manage_partition, ZwManagePartition(
         target_handle: nk_ntabi::ob::Handle,
         source_handle: nk_ntabi::ob::Handle,
         partition_information_class: u32,
-        partition_information: *mut c_void,
+        partition_information: *mut c_void => CallerOutBuf,
         partition_information_length: u32,
     );
     unsafe Partial, NtPlugPlayControl => crate::pnp::NtPlugPlayControl, ZwPlugPlayControl(
@@ -2214,26 +2214,26 @@ register_services! {
         info_len: u32,
         return_len: *mut u32,
     );
-    unsafe Partial, NtCreateSectionEx => crate::mm::view::NtCreateSectionEx, ZwCreateSectionEx(
-        section_handle: *mut nk_ntabi::ob::Handle,
+    typed Partial, NtCreateSectionEx => crate::mm::view::create_section_ex, ZwCreateSectionEx(
+        section_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
-        maximum_size: *const i64,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
+        maximum_size: *const i64 => CallerIn<i64>,
         section_page_protection: u32,
         allocation_attributes: u32,
         file_handle: nk_ntabi::ob::Handle,
-        extended_parameters: *mut c_void,
+        extended_parameters: *mut c_void => CallerInBuf,
         extended_parameter_count: u32,
     );
-    unsafe Partial, NtMapViewOfSectionEx => crate::mm::view::NtMapViewOfSectionEx, ZwMapViewOfSectionEx(
+    typed Partial, NtMapViewOfSectionEx => crate::mm::view::map_view_of_section_ex, ZwMapViewOfSectionEx(
         section_handle: nk_ntabi::ob::Handle,
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void,
-        section_offset: *mut i64,
-        view_size: *mut usize,
+        base_address: *mut *mut c_void => CallerInOut<*mut c_void>,
+        section_offset: *mut i64 => CallerInOut<i64>,
+        view_size: *mut usize => CallerInOut<usize>,
         allocation_type: u32,
         page_protection: u32,
-        extended_parameters: *mut c_void,
+        extended_parameters: *mut c_void => CallerInBuf,
         extended_parameter_count: u32,
     );
     typed Implemented, NtPrivilegeCheck => crate::se::zwtoken::privilege_check, ZwPrivilegeCheck(
@@ -2332,36 +2332,36 @@ register_services! {
         first: u8,
         second: u8,
     );
-    unsafe Implemented, NtLockVirtualMemory => crate::mm::vm::NtLockVirtualMemory, ZwLockVirtualMemory(
+    typed Implemented, NtLockVirtualMemory => crate::mm::vm::lock_virtual_memory, ZwLockVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void,
-        region_size: *mut usize,
+        base_address: *mut *mut c_void => CallerInOut<*mut c_void>,
+        region_size: *mut usize => CallerInOut<usize>,
         map_type: u32,
     );
-    unsafe Implemented, NtUnlockVirtualMemory => crate::mm::vm::NtUnlockVirtualMemory, ZwUnlockVirtualMemory(
+    typed Implemented, NtUnlockVirtualMemory => crate::mm::vm::unlock_virtual_memory, ZwUnlockVirtualMemory(
         process_handle: nk_ntabi::ob::Handle,
-        base_address: *mut *mut c_void,
-        region_size: *mut usize,
+        base_address: *mut *mut c_void => CallerInOut<*mut c_void>,
+        region_size: *mut usize => CallerInOut<usize>,
         map_type: u32,
     );
-    unsafe Implemented, NtGetWriteWatch => crate::mm::vm::NtGetWriteWatch, ZwGetWriteWatch(
+    typed Implemented, NtGetWriteWatch => crate::mm::vm::get_write_watch, ZwGetWriteWatch(
         process_handle: nk_ntabi::ob::Handle,
         flags: u32,
         base_address: *mut c_void,
         region_size: usize,
-        user_address_array: *mut *mut c_void,
-        entries_in_user_address_array: *mut usize,
-        granularity: *mut u32,
+        user_address_array: *mut *mut c_void => CallerOut<*mut c_void>,
+        entries_in_user_address_array: *mut usize => CallerInOut<usize>,
+        granularity: *mut u32 => CallerOut<u32>,
     );
     safe Implemented, NtResetWriteWatch => crate::mm::vm::NtResetWriteWatch, ZwResetWriteWatch(
         process_handle: nk_ntabi::ob::Handle,
         base_address: *mut c_void,
         region_size: usize,
     );
-    unsafe Partial, NtOpenPartition => crate::mm::vm::NtOpenPartition, ZwOpenPartition(
-        partition_handle: *mut nk_ntabi::ob::Handle,
+    typed Partial, NtOpenPartition => crate::mm::vm::open_partition, ZwOpenPartition(
+        partition_handle: *mut nk_ntabi::ob::Handle => CallerOut<Handle>,
         desired_access: u32,
-        object_attributes: *const OBJECT_ATTRIBUTES,
+        object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
     );
     // ---- Kernel Transaction Manager (KTM) ----
     typed Implemented, NtCreateTransactionManager => crate::tm::syscalls::create_transaction_manager, ZwCreateTransactionManager(

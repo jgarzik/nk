@@ -12,7 +12,9 @@ use crate::arch;
 use crate::ke::thread;
 use crate::ob::{handle, object};
 use crate::ps::process;
-use crate::svc::capture;
+use crate::svc::capture::{
+    self, CallerIn, CallerInBuf, CallerInOut, CallerInOutBuf, CallerOut, CallerOutBuf,
+};
 use core::ffi::c_void;
 use nk_mm::protect::{
     self, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE, MEM_RESET,
@@ -820,25 +822,20 @@ fn allocate_vm(
 }
 
 /// [`NtAllocateVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntallocatevirtualmemory).
-///
-/// # Safety
-/// `base_address` and `region_size` must be valid pointers per `PreviousMode`.
-pub unsafe extern "C" fn NtAllocateVirtualMemory(
+pub fn allocate_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut *mut c_void,
+    base_address: CallerInOut<*mut c_void>,
     zero_bits: usize,
-    region_size: *mut usize,
+    region_size: CallerInOut<usize>,
     allocation_type: u32,
     protect: u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract; `capture::read` probes and fault-protects user pointers.
-    let req_base = match unsafe { capture::read(base_address, mode) } {
+    let mode = base_address.mode();
+    let req_base = match base_address.read() {
         Ok(p) => p.addr() as u64,
         Err(st) => return st,
     };
-    // SAFETY: as above.
-    let req_size = match unsafe { capture::read(region_size, mode) } {
+    let req_size = match region_size.read() {
         Ok(s) => s as u64,
         Err(st) => return st,
     };
@@ -870,44 +867,31 @@ pub unsafe extern "C" fn NtAllocateVirtualMemory(
             return st;
         }
     };
-    // SAFETY: per the contract; `capture::write` probes and fault-protects user pointers.
-    if let Err(st) = unsafe {
-        capture::write(
-            base_address,
-            core::ptr::with_exposed_provenance_mut(out_base as usize),
-            mode,
-        )
-    } {
+    if let Err(st) = base_address.write(core::ptr::with_exposed_provenance_mut(out_base as usize)) {
         return st;
     }
-    // SAFETY: as above.
-    if let Err(st) = unsafe { capture::write(region_size, out_size as usize, mode) } {
+    if let Err(st) = region_size.write(out_size as usize) {
         return st;
     }
     STATUS_SUCCESS
 }
 
 /// [`NtAllocateVirtualMemoryEx`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntallocatevirtualmemoryex).
-///
-/// # Safety
-/// Pointer parameters must satisfy the NT service contract for `PreviousMode`.
-pub unsafe extern "C" fn NtAllocateVirtualMemoryEx(
+pub fn allocate_virtual_memory_ex(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut *mut c_void,
-    region_size: *mut usize,
+    base_address: CallerInOut<*mut c_void>,
+    region_size: CallerInOut<usize>,
     allocation_type: u32,
     page_protection: u32,
-    extended_parameters: *mut MEM_EXTENDED_PARAMETER,
+    extended_parameters: CallerInOut<MEM_EXTENDED_PARAMETER>,
     extended_parameter_count: u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract; `capture::read` probes and fault-protects user pointers.
-    let req_base = match unsafe { capture::read(base_address, mode) } {
+    let mode = base_address.mode();
+    let req_base = match base_address.read() {
         Ok(p) => p.addr() as u64,
         Err(st) => return st,
     };
-    // SAFETY: as above.
-    let req_size = match unsafe { capture::read(region_size, mode) } {
+    let req_size = match region_size.read() {
         Ok(s) => s as u64,
         Err(st) => return st,
     };
@@ -920,9 +904,11 @@ pub unsafe extern "C" fn NtAllocateVirtualMemoryEx(
         if extended_parameters.is_null() || extended_parameter_count > 16 {
             return STATUS_INVALID_PARAMETER_6;
         }
+        let ext_buf = extended_parameters.as_in_buf();
         for i in 0..extended_parameter_count as usize {
-            // SAFETY: `i < extended_parameter_count`; `capture::read` fault-protects user pointers.
-            let param = match unsafe { capture::read(extended_parameters.add(i), mode) } {
+            let param = match ext_buf
+                .read_at::<MEM_EXTENDED_PARAMETER>(i * size_of::<MEM_EXTENDED_PARAMETER>())
+            {
                 Ok(p) => p,
                 Err(st) => return st,
             };
@@ -931,8 +917,7 @@ pub unsafe extern "C" fn NtAllocateVirtualMemoryEx(
                 let req_ptr = core::ptr::with_exposed_provenance::<MEM_ADDRESS_REQUIREMENTS>(
                     param.Value as usize,
                 );
-                // SAFETY: `capture::read` probes and fault-protects user pointers.
-                let req = match unsafe { capture::read(req_ptr, mode) } {
+                let req = match ext_buf.nested_in(req_ptr).read() {
                     Ok(r) => r,
                     Err(st) => return st,
                 };
@@ -977,18 +962,10 @@ pub unsafe extern "C" fn NtAllocateVirtualMemoryEx(
             return st;
         }
     };
-    // SAFETY: per the contract; `capture::write` probes and fault-protects user pointers.
-    if let Err(st) = unsafe {
-        capture::write(
-            base_address,
-            core::ptr::with_exposed_provenance_mut(out_base as usize),
-            mode,
-        )
-    } {
+    if let Err(st) = base_address.write(core::ptr::with_exposed_provenance_mut(out_base as usize)) {
         return st;
     }
-    // SAFETY: as above.
-    if let Err(st) = unsafe { capture::write(region_size, out_size as usize, mode) } {
+    if let Err(st) = region_size.write(out_size as usize) {
         return st;
     }
     STATUS_SUCCESS
@@ -1110,23 +1087,18 @@ fn decommit_private_range(
 }
 
 /// [`NtFreeVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfreevirtualmemory).
-///
-/// # Safety
-/// `base_address` and `region_size` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtFreeVirtualMemory(
+pub fn free_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut *mut c_void,
-    region_size: *mut usize,
+    base_address: CallerInOut<*mut c_void>,
+    region_size: CallerInOut<usize>,
     free_type: u32,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract; `capture::read` probes and fault-protects user pointers.
-    let req_base = match unsafe { capture::read(base_address, mode) } {
+    let mode = base_address.mode();
+    let req_base = match base_address.read() {
         Ok(p) => p.addr() as u64,
         Err(st) => return st,
     };
-    // SAFETY: as above.
-    let req_size = match unsafe { capture::read(region_size, mode) } {
+    let req_size = match region_size.read() {
         Ok(s) => s as u64,
         Err(st) => return st,
     };
@@ -1289,42 +1261,29 @@ pub unsafe extern "C" fn NtFreeVirtualMemory(
     };
     drop(inner);
 
-    // SAFETY: per the contract; `capture::write` probes and fault-protects user pointers.
-    if let Err(st) = unsafe {
-        capture::write(
-            base_address,
-            core::ptr::with_exposed_provenance_mut(out_base as usize),
-            mode,
-        )
-    } {
+    if let Err(st) = base_address.write(core::ptr::with_exposed_provenance_mut(out_base as usize)) {
         return st;
     }
-    // SAFETY: as above.
-    if let Err(st) = unsafe { capture::write(region_size, out_size as usize, mode) } {
+    if let Err(st) = region_size.write(out_size as usize) {
         return st;
     }
     STATUS_SUCCESS
 }
 
 /// [`NtProtectVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotectex).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtProtectVirtualMemory(
+pub fn protect_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut *mut c_void,
-    region_size: *mut usize,
+    base_address: CallerInOut<*mut c_void>,
+    region_size: CallerInOut<usize>,
     new_protect: u32,
-    old_protect: *mut u32,
+    old_protect: CallerOut<u32>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
-    // SAFETY: per the contract; `capture::read` probes and fault-protects user pointers.
-    let req_base = match unsafe { capture::read(base_address, mode) } {
+    let mode = base_address.mode();
+    let req_base = match base_address.read() {
         Ok(p) => p.addr() as u64,
         Err(st) => return st,
     };
-    // SAFETY: as above.
-    let req_size = match unsafe { capture::read(region_size, mode) } {
+    let req_size = match region_size.read() {
         Ok(s) => s as u64,
         Err(st) => return st,
     };
@@ -1415,40 +1374,28 @@ pub unsafe extern "C" fn NtProtectVirtualMemory(
     }
     drop(inner);
 
-    // SAFETY: per the contract; `capture::write` probes and fault-protects user pointers.
-    if let Err(st) = unsafe {
-        capture::write(
-            base_address,
-            core::ptr::with_exposed_provenance_mut(start as usize),
-            mode,
-        )
-    } {
+    if let Err(st) = base_address.write(core::ptr::with_exposed_provenance_mut(start as usize)) {
         return st;
     }
-    // SAFETY: as above.
-    if let Err(st) = unsafe { capture::write(region_size, (end - start) as usize, mode) } {
+    if let Err(st) = region_size.write((end - start) as usize) {
         return st;
     }
-    // SAFETY: as above.
-    if let Err(st) = unsafe { capture::write(old_protect, first_old, mode) } {
+    if let Err(st) = old_protect.write(first_old) {
         return st;
     }
     STATUS_SUCCESS
 }
 
 /// [`NtQueryVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvirtualmemory).
-///
-/// # Safety
-/// Output buffer and `return_length` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtQueryVirtualMemory(
+pub fn query_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
     base_address: *const c_void,
     memory_information_class: u32,
-    memory_information: *mut c_void,
+    memory_information: CallerInOutBuf,
     memory_information_length: usize,
-    return_length: *mut usize,
+    return_length: CallerOut<usize>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = memory_information.mode();
     let va = page_down(base_address.addr() as u64);
     if va >= USER_PROBE_VA {
         return STATUS_INVALID_PARAMETER_2;
@@ -1466,10 +1413,7 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
         MEMORY_BASIC_INFORMATION_CLASS => {
             let needed = size_of::<MEMORY_BASIC_INFORMATION>();
             if memory_information_length < needed {
-                if !return_length.is_null() {
-                    // SAFETY: per the contract; `capture::write` probes user pointers.
-                    let _ = unsafe { capture::write(return_length, needed, mode) };
-                }
+                let _ = return_length.write_opt(needed);
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let inner = space.read();
@@ -1567,31 +1511,18 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
                 }
             };
             drop(inner);
-            // SAFETY: per the contract; `capture::write` probes user pointers.
-            if let Err(st) = unsafe {
-                capture::write(
-                    memory_information.cast::<MEMORY_BASIC_INFORMATION>(),
-                    info,
-                    mode,
-                )
-            } {
+            if let Err(st) = memory_information.write::<MEMORY_BASIC_INFORMATION>(info) {
                 return st;
             }
-            if !return_length.is_null() {
-                // SAFETY: as above.
-                if let Err(st) = unsafe { capture::write(return_length, needed, mode) } {
-                    return st;
-                }
+            if let Err(st) = return_length.write_opt(needed) {
+                return st;
             }
             STATUS_SUCCESS
         }
         MEMORY_REGION_INFORMATION_CLASS => {
             let needed = size_of::<MEMORY_REGION_INFORMATION>();
             if memory_information_length < needed {
-                if !return_length.is_null() {
-                    // SAFETY: per the contract; `capture::write` probes user pointers.
-                    let _ = unsafe { capture::write(return_length, needed, mode) };
-                }
+                let _ = return_length.write_opt(needed);
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let inner = space.read();
@@ -1612,21 +1543,11 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
                 NodePreference: 0,
             };
             drop(inner);
-            // SAFETY: per the contract; `capture::write` probes user pointers.
-            if let Err(st) = unsafe {
-                capture::write(
-                    memory_information.cast::<MEMORY_REGION_INFORMATION>(),
-                    info,
-                    mode,
-                )
-            } {
+            if let Err(st) = memory_information.write::<MEMORY_REGION_INFORMATION>(info) {
                 return st;
             }
-            if !return_length.is_null() {
-                // SAFETY: as above.
-                if let Err(st) = unsafe { capture::write(return_length, needed, mode) } {
-                    return st;
-                }
+            if let Err(st) = return_length.write_opt(needed) {
+                return st;
             }
             STATUS_SUCCESS
         }
@@ -1651,10 +1572,7 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             for i in 0..count {
-                // SAFETY: per the contract; `capture::read` probes user pointers.
-                let e = match unsafe {
-                    capture::read(memory_information.cast::<WsExEntry>().add(i), mode)
-                } {
+                let e = match memory_information.read_at::<WsExEntry>(i * entry_sz) {
                     Ok(v) => v,
                     Err(st) => return st,
                 };
@@ -1674,28 +1592,19 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
                 }
             }
             for (i, e) in entries.into_iter().enumerate() {
-                // SAFETY: per the contract; `capture::write` probes user pointers.
-                if let Err(st) = unsafe {
-                    capture::write(memory_information.cast::<WsExEntry>().add(i), e, mode)
-                } {
+                if let Err(st) = memory_information.write_at::<WsExEntry>(i * entry_sz, e) {
                     return st;
                 }
             }
-            if !return_length.is_null() {
-                // SAFETY: as above.
-                if let Err(st) = unsafe { capture::write(return_length, count * entry_sz, mode) } {
-                    return st;
-                }
+            if let Err(st) = return_length.write_opt(count * entry_sz) {
+                return st;
             }
             STATUS_SUCCESS
         }
         MEMORY_IMAGE_INFORMATION_CLASS => {
             let needed = size_of::<nk_ntabi::mm::MEMORY_IMAGE_INFORMATION>();
             if memory_information_length < needed {
-                if !return_length.is_null() {
-                    // SAFETY: per the contract; `capture::write` probes user pointers.
-                    let _ = unsafe { capture::write(return_length, needed, mode) };
-                }
+                let _ = return_length.write_opt(needed);
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
             let inner = space.read();
@@ -1712,21 +1621,13 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
                 ImageFlags: 0,
                 _pad0: 0,
             };
-            // SAFETY: per the contract; `capture::write` probes user pointers.
-            if let Err(st) = unsafe {
-                capture::write(
-                    memory_information.cast::<nk_ntabi::mm::MEMORY_IMAGE_INFORMATION>(),
-                    info,
-                    mode,
-                )
-            } {
+            if let Err(st) =
+                memory_information.write::<nk_ntabi::mm::MEMORY_IMAGE_INFORMATION>(info)
+            {
                 return st;
             }
-            if !return_length.is_null() {
-                // SAFETY: as above.
-                if let Err(st) = unsafe { capture::write(return_length, needed, mode) } {
-                    return st;
-                }
+            if let Err(st) = return_length.write_opt(needed) {
+                return st;
             }
             STATUS_SUCCESS
         }
@@ -1744,10 +1645,7 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
             };
             let byte_len = name.len() * 2;
             let needed = size_of::<nk_ntabi::io::UNICODE_STRING>() + byte_len + 2;
-            if !return_length.is_null() {
-                // SAFETY: per the contract; `capture::write` probes user pointers.
-                let _ = unsafe { capture::write(return_length, needed, mode) };
-            }
+            let _ = return_length.write_opt(needed);
             if memory_information_length < needed {
                 return STATUS_BUFFER_OVERFLOW;
             }
@@ -1767,15 +1665,7 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
                 MaximumLength: (byte_len + 2) as u16,
                 Buffer: core::ptr::with_exposed_provenance_mut(buf_va),
             };
-            // SAFETY: per the contract; `capture::write_unicode_string` probes user pointers
-            // and zeroes the 4-byte inter-field padding.
-            if let Err(st) = unsafe {
-                capture::write_unicode_string(
-                    memory_information.cast::<nk_ntabi::io::UNICODE_STRING>(),
-                    hdr,
-                    mode,
-                )
-            } {
+            if let Err(st) = memory_information.write_unicode_string(hdr) {
                 return st;
             }
             let mut wide = name;
@@ -1783,11 +1673,17 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
             wide.push(0);
-            let dst = memory_information
-                .cast::<u8>()
-                .wrapping_add(size_of::<nk_ntabi::io::UNICODE_STRING>());
-            // SAFETY: `wide` is `byte_len + 2` bytes; `mm::user::copy` fault-protects `dst`.
-            if unsafe { crate::mm::user::copy(dst, wide.as_ptr().cast::<u8>(), wide.len() * 2) }
+            // SAFETY: `wide` is a live `Vec<u16>` of initialized UTF-16 code units.
+            let wide_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    wide.as_ptr().cast::<u8>(),
+                    core::mem::size_of_val(wide.as_slice()),
+                )
+            };
+            if memory_information
+                .as_out_buf()
+                .offset(size_of::<nk_ntabi::io::UNICODE_STRING>())
+                .copy_from_slice(wide_bytes)
                 .is_err()
             {
                 return STATUS_ACCESS_VIOLATION;
@@ -1799,27 +1695,24 @@ pub unsafe extern "C" fn NtQueryVirtualMemory(
 }
 
 /// [`NtSetInformationVirtualMemory`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationvirtualmemory).
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtSetInformationVirtualMemory(
+pub fn set_information_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
     vm_information_class: u32,
     number_of_entries: usize,
-    virtual_addresses: *const MEMORY_RANGE_ENTRY,
-    _vm_information: *const c_void,
+    virtual_addresses: CallerIn<MEMORY_RANGE_ENTRY>,
+    _vm_information: CallerInBuf,
     _vm_information_length: usize,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = virtual_addresses.mode();
     let _target = match TargetProcess::resolve(process_handle, PROCESS_VM_OPERATION, mode) {
         Ok(t) => t,
         Err(st) => return st,
     };
-    if number_of_entries > 0 && !virtual_addresses.is_null() {
-        // SAFETY: per the contract; `capture::read` fault-protects user pointers.
-        if let Err(st) = unsafe { capture::read(virtual_addresses, mode) } {
-            return st;
-        }
+    if number_of_entries > 0
+        && !virtual_addresses.is_null()
+        && let Err(st) = virtual_addresses.read()
+    {
+        return st;
     }
     match vm_information_class {
         VM_PREFETCH_INFORMATION | VM_CFG_CALL_TARGET_INFORMATION => STATUS_SUCCESS,
@@ -1830,13 +1723,10 @@ pub unsafe extern "C" fn NtSetInformationVirtualMemory(
 
 /// Lock (`lock == true`) or unlock (`lock == false`) a committed user virtual
 /// range in the process's working set, writing back page-aligned `[base, size)`.
-///
-/// # Safety
-/// `base_address` and `region_size` must satisfy `PreviousMode`.
-unsafe fn lock_or_unlock_range(
+fn lock_or_unlock_range(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut *mut c_void,
-    region_size: *mut usize,
+    base_address: CallerInOut<*mut c_void>,
+    region_size: CallerInOut<usize>,
     map_type: u32,
     lock: bool,
 ) -> NTSTATUS {
@@ -1849,7 +1739,7 @@ unsafe fn lock_or_unlock_range(
     if base_address.is_null() || region_size.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mode = capture::mode();
+    let mode = base_address.mode();
     if (map_type & MAP_SYSTEM) != 0 {
         let luid = nk_ntabi::se::LUID {
             LowPart: 4, // SeLockMemoryPrivilege
@@ -1863,13 +1753,11 @@ unsafe fn lock_or_unlock_range(
         Ok(t) => t,
         Err(st) => return st,
     };
-    // SAFETY: per the contract; `capture::read` probes user pointers.
-    let raw_base = match unsafe { capture::read(base_address, mode) } {
+    let raw_base = match base_address.read() {
         Ok(p) => p.addr() as u64,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let raw_size = match unsafe { capture::read(region_size, mode) } {
+    let raw_size = match region_size.read() {
         Ok(s) => s as u64,
         Err(st) => return st,
     };
@@ -2036,18 +1924,10 @@ unsafe fn lock_or_unlock_range(
         }
     }
 
-    // SAFETY: per the contract; fault-protected write-back of aligned range.
-    if let Err(st) = unsafe {
-        capture::write(
-            base_address,
-            core::ptr::with_exposed_provenance_mut(start as usize),
-            mode,
-        )
-    } {
+    if let Err(st) = base_address.write(core::ptr::with_exposed_provenance_mut(start as usize)) {
         return st;
     }
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(region_size, (end - start) as usize, mode) } {
+    if let Err(st) = region_size.write((end - start) as usize) {
         return st;
     }
     STATUS_SUCCESS
@@ -2056,32 +1936,24 @@ unsafe fn lock_or_unlock_range(
 /// [`NtLockVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtuallock):
 /// lock committed virtual pages in the working set so the trimmer keeps them
 /// resident until [`NtUnlockVirtualMemory`].
-///
-/// # Safety
-/// `base_address` and `region_size` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtLockVirtualMemory(
+pub fn lock_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut *mut c_void,
-    region_size: *mut usize,
+    base_address: CallerInOut<*mut c_void>,
+    region_size: CallerInOut<usize>,
     map_type: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { lock_or_unlock_range(process_handle, base_address, region_size, map_type, true) }
+    lock_or_unlock_range(process_handle, base_address, region_size, map_type, true)
 }
 
 /// [`NtUnlockVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualunlock):
 /// unlock committed virtual pages previously locked by [`NtLockVirtualMemory`].
-///
-/// # Safety
-/// `base_address` and `region_size` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtUnlockVirtualMemory(
+pub fn unlock_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
-    base_address: *mut *mut c_void,
-    region_size: *mut usize,
+    base_address: CallerInOut<*mut c_void>,
+    region_size: CallerInOut<usize>,
     map_type: u32,
 ) -> NTSTATUS {
-    // SAFETY: per the contract.
-    unsafe { lock_or_unlock_range(process_handle, base_address, region_size, map_type, false) }
+    lock_or_unlock_range(process_handle, base_address, region_size, map_type, false)
 }
 
 /// Arm write-watch tracking on one present PTE (clears hardware dirty on
@@ -2109,18 +1981,15 @@ fn arm_write_watch_pte(space: &AddressSpace, va: u64, pte: u64) -> (bool, bool) 
 /// [`NtGetWriteWatch`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-getwritewatch):
 /// retrieve the addresses of pages written in a `MEM_WRITE_WATCH` private region
 /// since allocation or last reset, optionally resetting the watch state.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn NtGetWriteWatch(
+pub fn get_write_watch(
     process_handle: nk_ntabi::ob::Handle,
     flags: u32,
     base_address: *mut c_void,
     region_size: usize,
-    user_address_array: *mut *mut c_void,
-    entries_in_user_address_array: *mut usize,
-    granularity: *mut u32,
+    user_address_array: CallerOut<*mut c_void>,
+    entries_in_user_address_array: CallerInOut<usize>,
+    granularity: CallerOut<u32>,
 ) -> NTSTATUS {
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     if (flags & !WRITE_WATCH_FLAG_RESET) != 0 {
@@ -2133,13 +2002,12 @@ pub unsafe extern "C" fn NtGetWriteWatch(
     {
         return STATUS_INVALID_PARAMETER;
     }
-    let mode = capture::mode();
+    let mode = user_address_array.mode();
     let target = match TargetProcess::resolve(process_handle, PROCESS_VM_OPERATION, mode) {
         Ok(t) => t,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let capacity = match unsafe { capture::read(entries_in_user_address_array, mode) } {
+    let capacity = match entries_in_user_address_array.read() {
         Ok(c) => c,
         Err(st) => return st,
     };
@@ -2207,26 +2075,19 @@ pub unsafe extern "C" fn NtGetWriteWatch(
         }
     };
 
+    let arr_buf = user_address_array.as_out_buf();
     for (i, &addr) in collected.iter().enumerate() {
-        let slot = user_address_array.wrapping_add(i);
-        // SAFETY: `capture::write` probes each element for user mode.
-        if let Err(st) = unsafe {
-            capture::write(
-                slot,
-                core::ptr::with_exposed_provenance_mut(addr as usize),
-                mode,
-            )
-        } {
+        if let Err(st) = arr_buf.write_at::<*mut c_void>(
+            i * size_of::<*mut c_void>(),
+            core::ptr::with_exposed_provenance_mut(addr as usize),
+        ) {
             return st;
         }
     }
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(entries_in_user_address_array, collected.len(), mode) }
-    {
+    if let Err(st) = entries_in_user_address_array.write(collected.len()) {
         return st;
     }
-    // SAFETY: per the contract.
-    if let Err(st) = unsafe { capture::write(granularity, PAGE_SIZE as u32, mode) } {
+    if let Err(st) = granularity.write(PAGE_SIZE as u32) {
         return st;
     }
     STATUS_SUCCESS
@@ -2298,81 +2159,61 @@ pub extern "C" fn NtResetWriteWatch(
 /// `NtOpenPartition`: open a memory partition object (imported by `dxgmms2.sys`).
 /// Creates a handle to a minimal `PARTITION_TYPE` object representing the
 /// system memory partition.
-///
-/// # Safety
-/// `partition_handle` and `object_attributes` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtOpenPartition(
-    partition_handle: *mut nk_ntabi::ob::Handle,
+pub fn open_partition(
+    partition_handle: CallerOut<nk_ntabi::ob::Handle>,
     desired_access: u32,
-    object_attributes: *const nk_ntabi::ob::OBJECT_ATTRIBUTES,
+    object_attributes: CallerIn<nk_ntabi::ob::OBJECT_ATTRIBUTES>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = partition_handle.mode();
     if partition_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let kernel_h = if !object_attributes.is_null() {
-        // SAFETY: per the contract.
-        match unsafe { capture::capture_object_attributes(object_attributes, mode) } {
-            Ok(Some(oa)) => oa.attributes & 0x200 != 0,
-            Ok(None) => false,
-            Err(st) => return st,
-        }
-    } else {
-        false
+    let kernel_h = match object_attributes.capture_oa() {
+        Ok(Some(oa)) => oa.attributes & 0x200 != 0,
+        Ok(None) => false,
+        Err(st) => return st,
     };
-    let Some(body) = crate::ob::object::create(&crate::ob::object::PARTITION_TYPE, 16) else {
+    let Some(part) = crate::ob::object::create_typed(crate::ob::object::PartitionBody([0; 16]))
+    else {
         return STATUS_INSUFFICIENT_RESOURCES;
     };
-    // SAFETY: `body` is a live referenced `PARTITION_TYPE` object.
-    let opened = unsafe {
-        crate::ob::handle::open_with(
-            body,
-            desired_access,
-            nk_ob::handles::Attributes {
-                inherit: false,
-                protect_from_close: false,
+    let h = match crate::ob::handle::open_typed(
+        &part,
+        desired_access,
+        nk_ob::handles::Attributes {
+            inherit: false,
+            protect_from_close: false,
+        },
+        crate::ob::handle::is_kernel_handle_open(
+            mode,
+            if kernel_h {
+                crate::ob::handle::OBJ_KERNEL_HANDLE
+            } else {
+                0
             },
-            crate::ob::handle::is_kernel_handle_open(
-                mode,
-                if kernel_h {
-                    crate::ob::handle::OBJ_KERNEL_HANDLE
-                } else {
-                    0
-                },
-            ),
-        )
+        ),
+    ) {
+        Ok(h) => h,
+        Err(st) => return st,
     };
-    // SAFETY: release creation reference (handle retains one on success).
-    unsafe { crate::ob::object::dereference(body) };
-    match opened {
-        Ok(h) => {
-            // SAFETY: per the contract.
-            match unsafe {
-                capture::write(partition_handle, nk_ntabi::ob::Handle::from_u64(h), mode)
-            } {
-                Ok(()) => STATUS_SUCCESS,
-                Err(st) => {
-                    let _ = crate::ob::handle::close_for(h, capture::handle_mode(mode));
-                    st
-                }
-            }
+    match partition_handle.write(h) {
+        Ok(()) => STATUS_SUCCESS,
+        Err(st) => {
+            let _ = crate::ob::handle::close_for(h.as_u64(), capture::handle_mode(mode));
+            st
         }
-        Err(st) => st,
     }
 }
 
 /// [`NtReadVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-readprocessmemory).
-///
-/// # Safety
-/// `buffer` and `bytes_read` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtReadVirtualMemory(
+pub fn read_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
     base_address: *const c_void,
-    buffer: *mut c_void,
+    buffer: CallerOutBuf,
     number_of_bytes_to_read: usize,
-    number_of_bytes_read: *mut usize,
+    number_of_bytes_read: CallerOut<usize>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = buffer.mode();
     let target = match TargetProcess::resolve(process_handle, PROCESS_VM_READ, mode) {
         Ok(t) => t,
         Err(st) => return st,
@@ -2393,7 +2234,6 @@ pub unsafe extern "C" fn NtReadVirtualMemory(
     let mut status = STATUS_SUCCESS;
     let mut rem = number_of_bytes_to_read;
     let mut cur_src = src_va;
-    let mut cur_dst = buffer.cast::<u8>();
 
     let space = match target.space() {
         Ok(s) => s,
@@ -2407,10 +2247,10 @@ pub unsafe extern "C" fn NtReadVirtualMemory(
             status = STATUS_PARTIAL_COPY;
             break;
         };
-        let src_ptr = phys_to_virt(pa).cast_const();
-        // SAFETY: `pa` is pinned in the PFN database until `unpin_frame` below;
-        // `cur_dst` is fault-protected for user mode.
-        let copy_res = unsafe { crate::mm::user::copy(cur_dst, src_ptr, chunk) };
+        // SAFETY: `pa` is pinned in the PFN database until `unpin_frame` below.
+        let src_slice =
+            unsafe { core::slice::from_raw_parts(phys_to_virt(pa).cast_const(), chunk) };
+        let copy_res = buffer.offset(copied).copy_from_slice(src_slice);
         super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
         if copy_res.is_err() {
             status = STATUS_ACCESS_VIOLATION;
@@ -2418,29 +2258,22 @@ pub unsafe extern "C" fn NtReadVirtualMemory(
         }
         copied += chunk;
         cur_src += chunk as u64;
-        cur_dst = cur_dst.wrapping_add(chunk);
         rem -= chunk;
     }
 
-    if !number_of_bytes_read.is_null() {
-        // SAFETY: per the contract; `capture::write` probes user pointers.
-        let _ = unsafe { capture::write(number_of_bytes_read, copied, mode) };
-    }
+    let _ = number_of_bytes_read.write_opt(copied);
     status
 }
 
 /// [`NtWriteVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-writeprocessmemory).
-///
-/// # Safety
-/// `buffer` and `bytes_written` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtWriteVirtualMemory(
+pub fn write_virtual_memory(
     process_handle: nk_ntabi::ob::Handle,
     base_address: *mut c_void,
-    buffer: *const c_void,
+    buffer: CallerInBuf,
     number_of_bytes_to_write: usize,
-    number_of_bytes_written: *mut usize,
+    number_of_bytes_written: CallerOut<usize>,
 ) -> NTSTATUS {
-    let mode = capture::mode();
+    let mode = buffer.mode();
     let target = match TargetProcess::resolve(process_handle, PROCESS_VM_WRITE, mode) {
         Ok(t) => t,
         Err(st) => return st,
@@ -2461,7 +2294,6 @@ pub unsafe extern "C" fn NtWriteVirtualMemory(
     let mut status = STATUS_SUCCESS;
     let mut rem = number_of_bytes_to_write;
     let mut cur_dst = dst_va;
-    let mut cur_src = buffer.cast::<u8>();
 
     let space = match target.space() {
         Ok(s) => s,
@@ -2475,10 +2307,9 @@ pub unsafe extern "C" fn NtWriteVirtualMemory(
             status = STATUS_PARTIAL_COPY;
             break;
         };
-        let dst_ptr = phys_to_virt(pa);
-        // SAFETY: `pa` is pinned in the PFN database until `unpin_frame` below;
-        // `cur_src` is fault-protected for user mode.
-        let copy_res = unsafe { crate::mm::user::copy(dst_ptr, cur_src, chunk) };
+        // SAFETY: `pa` is pinned in the PFN database until `unpin_frame` below.
+        let dst_slice = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(pa), chunk) };
+        let copy_res = buffer.offset(copied).copy_to_slice(dst_slice);
         super::pfn::unpin_frame(pa / PAGE_SIZE as u64);
         if copy_res.is_err() {
             status = STATUS_ACCESS_VIOLATION;
@@ -2486,14 +2317,10 @@ pub unsafe extern "C" fn NtWriteVirtualMemory(
         }
         copied += chunk;
         cur_dst += chunk as u64;
-        cur_src = cur_src.wrapping_add(chunk);
         rem -= chunk;
     }
 
-    if !number_of_bytes_written.is_null() {
-        // SAFETY: per the contract; `capture::write` probes user pointers.
-        let _ = unsafe { capture::write(number_of_bytes_written, copied, mode) };
-    }
+    let _ = number_of_bytes_written.write_opt(copied);
     status
 }
 
@@ -3213,19 +3040,16 @@ pub fn handle_fault(va: u64, access: Access, _user_mode: bool) -> UserFault {
 
 /// [`NtCreatePagingFile`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/)
 /// (slot 181, 4 args): create and activate a disk-backed OS paging file.
-///
-/// # Safety
-/// Pointer parameters must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtCreatePagingFile(
-    page_file_name: *const nk_ntabi::io::UNICODE_STRING,
-    minimum_size: *const i64,
-    maximum_size: *const i64,
+pub fn create_paging_file(
+    page_file_name: CallerIn<nk_ntabi::io::UNICODE_STRING>,
+    minimum_size: CallerIn<i64>,
+    maximum_size: CallerIn<i64>,
     priority: u32,
 ) -> NTSTATUS {
     if page_file_name.is_null() || minimum_size.is_null() || maximum_size.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let mode = capture::mode();
+    let mode = page_file_name.mode();
     let priv_luid = nk_ntabi::se::LUID {
         LowPart: 15, // SeCreatePagefilePrivilege
         HighPart: 0,
@@ -3233,19 +3057,16 @@ pub unsafe extern "C" fn NtCreatePagingFile(
     if crate::se::access::SeSinglePrivilegeCheck(priv_luid, mode) == 0 {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
-    // SAFETY: per the contract; `capture` probes user pointers.
-    let name = match unsafe { capture::capture_unicode_string(page_file_name, mode) } {
+    let name = match page_file_name.capture_unicode_string() {
         Ok(s) => s,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let min_val = match unsafe { capture::read(minimum_size, mode) } {
+    let min_val = match minimum_size.read() {
         Ok(v) if v <= 0 => return STATUS_INVALID_PARAMETER_2,
         Ok(v) => v as u64,
         Err(st) => return st,
     };
-    // SAFETY: per the contract.
-    let max_val = match unsafe { capture::read(maximum_size, mode) } {
+    let max_val = match maximum_size.read() {
         Ok(v) if v < min_val as i64 => return STATUS_INVALID_PARAMETER_3,
         Ok(v) => v as u64,
         Err(st) => return st,
@@ -3658,14 +3479,11 @@ pub extern "C" fn NtFlushInstructionCache(
 ///
 /// Validates non-null partition handles against `PARTITION_TYPE` and enforces
 /// the Windows `MEMORY_PARTITION_INFORMATION_CLASS` range (`0..=13`).
-///
-/// # Safety
-/// `partition_information` must satisfy `PreviousMode`.
-pub unsafe extern "C" fn NtManagePartition(
+pub fn manage_partition(
     target_handle: nk_ntabi::ob::Handle,
     source_handle: nk_ntabi::ob::Handle,
     partition_information_class: u32,
-    partition_information: *mut c_void,
+    partition_information: CallerOutBuf,
     partition_information_length: u32,
 ) -> NTSTATUS {
     const MAX_PARTITION_INFO_CLASS: u32 = 13;
@@ -3677,7 +3495,7 @@ pub unsafe extern "C" fn NtManagePartition(
         let raw = h.as_usize();
         raw == usize::MAX || raw == usize::MAX - 1
     };
-    let mode = capture::mode();
+    let mode = partition_information.mode();
     let hmode = capture::handle_mode(mode);
     if partition_information_class > MAX_PARTITION_INFO_CLASS {
         return STATUS_INVALID_INFO_CLASS;
@@ -3725,12 +3543,17 @@ pub unsafe extern "C" fn NtManagePartition(
     {
         let n = (partition_information_length as usize).min(256);
         let zeros = [0u8; 256];
-        // SAFETY: per the contract.
-        if let Err(st) = unsafe {
-            capture::copy_to_caller(partition_information.cast::<u8>(), &zeros[..n], mode)
-        } {
+        if let Err(st) = partition_information.copy_from_slice(&zeros[..n]) {
             return st;
         }
     }
     STATUS_SUCCESS
 }
+
+#[allow(unused_imports)]
+pub use crate::svc::nt::{
+    NtAllocateVirtualMemory, NtAllocateVirtualMemoryEx, NtCreatePagingFile, NtFreeVirtualMemory,
+    NtGetWriteWatch, NtLockVirtualMemory, NtManagePartition, NtOpenPartition,
+    NtProtectVirtualMemory, NtQueryVirtualMemory, NtReadVirtualMemory,
+    NtSetInformationVirtualMemory, NtUnlockVirtualMemory, NtWriteVirtualMemory,
+};

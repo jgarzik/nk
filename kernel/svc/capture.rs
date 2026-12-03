@@ -994,6 +994,19 @@ impl CallerInOutBuf {
         self.ptr
     }
 
+    /// Raw numeric address of the caller buffer (for range checks and nested pointer construction).
+    #[inline(always)]
+    pub fn addr(self) -> usize {
+        self.ptr.addr()
+    }
+
+    /// Write a `UNICODE_STRING` at offset 0 with inter-field padding deterministically zeroed.
+    #[inline]
+    pub fn write_unicode_string(self, value: UNICODE_STRING) -> Result<(), NTSTATUS> {
+        // SAFETY: `CallerInOutBuf` invariant for kernel; probed and fault-copied for user.
+        unsafe { write_unicode_string(self.ptr.cast(), value, self.mode) }
+    }
+
     /// Probe `[self, self + len)` for reading with alignment `align`.
     #[inline]
     pub fn probe_read(self, len: usize, align: usize) -> Result<(), NTSTATUS> {
