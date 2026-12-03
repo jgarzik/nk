@@ -72,7 +72,8 @@ const THE_LINK: Options = Options {
 
 /// The directories in the root, as on Windows. (`\KnownDlls` is created by
 /// `smss.exe`, not `ntoskrnl.exe`.)
-const DIRECTORIES: [&str; 8] = [
+const DIRECTORIES: [&str; 9] = [
+    "ArcName",
     "Device",
     "Driver",
     "DriverStores",

@@ -333,7 +333,10 @@ fn enqueue_event(event: NotifyEvent) {
 /// Called at `PASSIVE_LEVEL` with no PnP lock held.
 pub fn wait_idle() {
     while PENDING_EVENTS.load(Ordering::Acquire) != 0 {
-        crate::ke::thread::yield_now();
+        // Sleep briefly rather than spinning on `yield_now` so a higher-priority
+        // caller cannot starve `DELAYED_WORK_QUEUE` (`drain_queue`).
+        // SAFETY: relative delay wait at PASSIVE_LEVEL with no object.
+        unsafe { crate::ke::wait::wait(None, Some(-10_000)) };
     }
 }
 

@@ -188,7 +188,7 @@ pub unsafe extern "C" fn parse_device(
         requestor_mode: access_mode,
     };
     let mut default_loc_flags = 0u8;
-    if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0 {
+    if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0 && !crate::cm::ob_case_insensitive() {
         default_loc_flags |= SL_CASE_SENSITIVE;
     }
     if attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0 {
@@ -587,7 +587,9 @@ pub unsafe extern "C" fn parse_file(
                 requestor_mode: access_mode,
             };
             let mut loc_flags = 0u8;
-            if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0 {
+            if attributes & nk_ntabi::ob::OBJ_CASE_INSENSITIVE == 0
+                && !crate::cm::ob_case_insensitive()
+            {
                 loc_flags |= SL_CASE_SENSITIVE;
             }
             if attributes & nk_ntabi::ob::OBJ_FORCE_ACCESS_CHECK != 0 {

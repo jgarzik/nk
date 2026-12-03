@@ -678,6 +678,19 @@ pub unsafe extern "C" fn NtQueryInformationProcess(
                 )
             }
         }
+        61 => {
+            // `ProcessProtectionInformation`: `PS_PROTECTION` is 1 byte
+            // (`Type:3 | Audit:1 | Signer:4`); 0 = `PsProtectedTypeNone`.
+            if length != 1 {
+                if !return_length.is_null() {
+                    // SAFETY: per the contract.
+                    let _ = unsafe { capture::write(return_length, 1u32, mode) };
+                }
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            // SAFETY: per the contract.
+            unsafe { write_info_out(information, length, return_length, &[0u8], mode) }
+        }
         _ => STATUS_INVALID_INFO_CLASS,
     }
 }

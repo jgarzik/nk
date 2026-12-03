@@ -786,15 +786,21 @@ pub unsafe extern "C" fn IoAllocateIrpEx(
         return core::ptr::null_mut();
     }
     let mut needed = stack_size;
-    if !device_object.is_null() {
-        // SAFETY: `device_object` is non-null and live per caller contract.
-        let flags = unsafe { (&raw const (*device_object).Flags).read() };
-        if flags & 0x0800_0000 != 0 {
-            let Some(inc) = needed.checked_add(1).filter(|&n| n < i8::MAX) else {
-                return core::ptr::null_mut();
-            };
-            needed = inc;
-        }
+    let needs_ext = if device_object.is_null() {
+        false
+    } else if device_object.addr() == usize::MAX {
+        // Windows 10 `IoAllocateIrpEx` accepts `(PDEVICE_OBJECT)-1` as a
+        // sentinel requesting an IRP extension without a target device object.
+        true
+    } else {
+        // SAFETY: `device_object` is non-null, non-sentinel, and live per caller contract.
+        unsafe { (&raw const (*device_object).Flags).read() & 0x0800_0000 != 0 }
+    };
+    if needs_ext {
+        let Some(inc) = needed.checked_add(1).filter(|&n| n < i8::MAX) else {
+            return core::ptr::null_mut();
+        };
+        needed = inc;
     }
     IoAllocateIrp(needed, charge_quota)
 }
@@ -1111,18 +1117,37 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
         let flags = (*irp).Flags;
         let irql = ke::irql::current();
         let at_dispatch = irql >= nk_ntabi::pcr::DISPATCH_LEVEL;
+        let priv_opt = private(irp);
+        if let Some(priv_block) = priv_opt {
+            (*priv_block).priority_boost = priority_boost;
+        }
+        // A synchronous kernel-mode request (`PendingReturned == 0`,
+        // `RequestorMode == KERNEL_MODE`, no user IOSB / async completion /
+        // completion APC) only touches non-paged kernel memory, pool, MDLs,
+        // and `KeSetEvent`, all of which are valid at `<= DISPATCH_LEVEL` on
+        // any CPU. Completing it inline guarantees `UserIosb`, buffered
+        // output, and `UserEvent` are updated before `IoCallDriver` returns
+        // even if the driver completed under a spinlock, inside a guarded
+        // region, while attached (`KeStackAttachProcess`), or from another
+        // CPU — preventing callers that do not wait on non-pending returns
+        // from popping stack-resident `KEVENT` / `IO_STATUS_BLOCK` before a
+        // deferred `IopCompleteRequest` APC runs.
+        let kernel_sync_inline = (*irp).PendingReturned == 0
+            && (*irp).RequestorMode == KERNEL_MODE
+            && priv_opt.is_none_or(|p| {
+                ((*p).flags & (USER_IOSB_IS_USER | ASYNC_COMPLETION)) == 0 && (*p).apc_routine == 0
+            });
         let deferred_inline =
             !at_dispatch && flags & IRP_DEFER_IO_COMPLETION != 0 && (*irp).PendingReturned == 0;
         let same_thread_blocked = !at_dispatch
             && !thread.is_null()
             && (*irp).PendingReturned == 0
             && thread == ke::thread::current()
-            && (irql == nk_ntabi::pcr::APC_LEVEL || ke::apc::special_apcs_blocked(thread));
-        let priv_opt = private(irp);
-        if let Some(priv_block) = priv_opt {
-            (*priv_block).priority_boost = priority_boost;
-        }
+            && (irql == nk_ntabi::pcr::APC_LEVEL
+                || ke::apc::special_apcs_blocked(thread)
+                || (*irp).ApcEnvironment as u8 != ke::apc::current_environment(thread));
         if !thread.is_null()
+            && !kernel_sync_inline
             && !deferred_inline
             && !same_thread_blocked
             && let Some(priv_block) = priv_opt
@@ -1149,7 +1174,10 @@ unsafe fn finish(irp: *mut IRP, priority_boost: i8) {
                 return;
             }
         }
-        if at_dispatch && let Some(priv_block) = priv_opt {
+        if at_dispatch
+            && !kernel_sync_inline
+            && let Some(priv_block) = priv_opt
+        {
             // Never run Stage 2 `complete_request` (paged user copy-out, passive
             // handles/objects) inline at DISPATCH_LEVEL, and never allocate
             // from the pool here: reuse the embedded `WORK_QUEUE_ITEM` slot.

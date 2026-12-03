@@ -22,8 +22,10 @@ use nk_hal::description::{self, Range};
 use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_OBJECT_NAME_NOT_FOUND};
 
 const SYSTEM: &str = "Machine\\Hardware\\Description\\System";
+const LOADER_RESERVED: &str = "Machine\\Hardware\\ResourceMap\\System Resources\\Loader Reserved";
 const REG_SZ: u32 = 1;
 const REG_BINARY: u32 = 3;
+const REG_RESOURCE_LIST: u32 = 8;
 const REG_FULL_RESOURCE_DESCRIPTOR: u32 = 9;
 
 fn wide(text: &str) -> Vec<u8> {
@@ -109,7 +111,52 @@ pub fn publish() -> Result<(), &'static str> {
         )
         .map_err(|_| FAILED)?;
     }
+    if let Some(info) = platform::boot_info()
+        && info.is_ramdisk()
+    {
+        let raw = loader_reserved_resource_list(info.ramdisk.phys, info.ramdisk.size);
+        cm::write_path(LOADER_RESERVED, &[(".Raw", REG_RESOURCE_LIST, &raw)])
+            .map_err(|_| FAILED)?;
+        kprintln!(
+            "hal: published Loader Reserved RAM disk ({:#x}, {:#x} bytes)",
+            info.ramdisk.phys,
+            info.ramdisk.size
+        );
+    }
     Ok(())
+}
+
+/// Encode a single-entry `CM_RESOURCE_LIST` (`REG_RESOURCE_LIST`) describing a
+/// physical memory range for `\Registry\Machine\Hardware\ResourceMap\System Resources\Loader Reserved\.Raw`.
+fn loader_reserved_resource_list(phys: u64, size: u64) -> [u8; 40] {
+    use nk_ntabi::pnp::{
+        CM_RESOURCE_SHARE_DEVICE_EXCLUSIVE, CM_RESOURCE_TYPE_MEMORY, CM_RESOURCE_TYPE_MEMORY_LARGE,
+    };
+    const CM_RESOURCE_MEMORY_LARGE_40: u16 = 0x0200;
+    let mut buf = [0u8; 40];
+    // CM_RESOURCE_LIST.Count = 1
+    buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+    // CM_FULL_RESOURCE_DESCRIPTOR: InterfaceType = Internal (0), BusNumber = 0
+    // CM_PARTIAL_RESOURCE_LIST: Version = 1, Revision = 1, Count = 1
+    buf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    buf[14..16].copy_from_slice(&1u16.to_le_bytes());
+    buf[16..20].copy_from_slice(&1u32.to_le_bytes());
+    // CM_PARTIAL_RESOURCE_DESCRIPTOR at offset 20 (20 bytes):
+    let (res_type, flags, len_word) = if let Ok(len32) = u32::try_from(size) {
+        (CM_RESOURCE_TYPE_MEMORY, 0u16, len32)
+    } else {
+        (
+            CM_RESOURCE_TYPE_MEMORY_LARGE,
+            CM_RESOURCE_MEMORY_LARGE_40,
+            ((size.div_ceil(256)) as u32),
+        )
+    };
+    buf[20] = res_type;
+    buf[21] = CM_RESOURCE_SHARE_DEVICE_EXCLUSIVE;
+    buf[22..24].copy_from_slice(&flags.to_le_bytes());
+    buf[24..32].copy_from_slice(&phys.to_le_bytes());
+    buf[32..36].copy_from_slice(&len_word.to_le_bytes());
+    buf
 }
 
 /// [`IoQueryDeviceDescription`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioquerydevicedescription):

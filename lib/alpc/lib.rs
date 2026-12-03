@@ -448,7 +448,12 @@ impl<P: Default, S: Default, W> Engine<P, S, W> {
 
     /// Whether `port_id` currently has at least one queued message in its inbox.
     pub fn has_messages(&self, port_id: PortId) -> bool {
-        self.port(port_id).is_some_and(|p| !p.inbox.is_empty())
+        self.inbox_len(port_id) > 0
+    }
+
+    /// Number of queued messages currently sitting in `port_id`'s inbox.
+    pub fn inbox_len(&self, port_id: PortId) -> usize {
+        self.port(port_id).map_or(0, |p| p.inbox.len())
     }
 
     /// Initiate a client connection to `conn_port` (`NtAlpcConnectPort(Ex)` /
@@ -2953,5 +2958,45 @@ mod tests {
             eng.take_reply(mid),
             Some(ReplyOutcome::Disconnected)
         ));
+    }
+
+    #[test]
+    fn inbox_len_tracks_queued_messages() {
+        let mut eng: Engine<(), (), u64> = Engine::new();
+        let conn = eng.create_connection_port(0, 256).unwrap();
+        assert_eq!(eng.inbox_len(conn), 0);
+        let mut cw = Some(1u64);
+        let (client, cmid, _) = eng
+            .begin_connect(conn, 1, 2, vec![], None, &mut cw, 0, 256, 2, &mut ())
+            .unwrap();
+        assert_eq!(eng.inbox_len(conn), 1);
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(eng.inbox_len(conn), 0);
+        let (srv, _) = eng
+            .accept_connect(conn, cmid, true, 0, vec![], None, 0, 256)
+            .unwrap();
+        assert!(srv.is_some());
+        let _ = eng.take_reply(cmid);
+        for _ in 0..3 {
+            eng.send_message(
+                client,
+                LPC_DATAGRAM,
+                0,
+                1,
+                2,
+                0,
+                b"x".to_vec(),
+                None,
+                None,
+                false,
+                &mut None,
+                2,
+                &mut (),
+            )
+            .unwrap();
+        }
+        assert_eq!(eng.inbox_len(conn), 3);
+        let _ = eng.try_receive(conn).unwrap().unwrap();
+        assert_eq!(eng.inbox_len(conn), 2);
     }
 }

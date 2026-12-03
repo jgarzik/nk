@@ -1138,6 +1138,30 @@ fn ensure_workers(wf: &WorkerFactory, target: u32) {
     }
 }
 
+/// Spawn a replacement worker thread when work remains queued (IOCP packets or
+/// pending worker releases) and no worker is waiting or currently starting.
+fn maybe_spawn_worker_for_backlog(wf: &WorkerFactory) {
+    if wf.shutdown.load(Ordering::Acquire) || wf.paused.load(Ordering::Acquire) {
+        return;
+    }
+    if wf.waiting_workers.load(Ordering::Acquire) > 0
+        || wf.starting_workers.load(Ordering::Acquire) > 0
+    {
+        return;
+    }
+    // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
+    let has_work = unsafe { completion::depth(wf.iocp.body()) } > 0
+        || wf.release_count.load(Ordering::Acquire) > 0;
+    if !has_work {
+        return;
+    }
+    let cur = wf.total_workers.load(Ordering::Acquire);
+    let max = wf.max_threads.load(Ordering::Acquire).max(1);
+    if cur < max {
+        ensure_workers(wf, cur.saturating_add(1));
+    }
+}
+
 /// `PASSIVE_LEVEL` work item that spawns a worker thread for a `WorkerFactory`
 /// when a completion packet arrived on its IOCP at `DISPATCH_LEVEL`.
 ///
@@ -1522,6 +1546,9 @@ pub unsafe extern "C" fn NtSetInformationWorkerFactory(
                 Err(st) => return st,
             };
             wf.paused.store(v != 0, Ordering::Release);
+            if v == 0 {
+                maybe_spawn_worker_for_backlog(wf);
+            }
             STATUS_SUCCESS
         }
         WF_BINDING_COUNT => {
@@ -1576,10 +1603,12 @@ pub extern "C" fn NtReleaseWorkerFactoryWorker(wf_handle: *mut c_void) -> NTSTAT
     };
     // SAFETY: `held` is a live `WorkerFactory`.
     let wf = unsafe { &*held.body().cast::<WorkerFactory>() };
-    wf.release_count.fetch_add(1, Ordering::AcqRel);
+    let pending = wf.release_count.fetch_add(1, Ordering::AcqRel) + 1;
     // SAFETY: `wf.wake` is an initialized `KEVENT`.
     unsafe { crate::ke::wait::KeSetEvent(wf.wake.get(), 0, 0) };
-    if wf.waiting_workers.load(Ordering::Acquire) == 0 {
+    if wf.waiting_workers.load(Ordering::Acquire) < pending
+        && wf.starting_workers.load(Ordering::Acquire) == 0
+    {
         let cur = wf.total_workers.load(Ordering::Acquire);
         ensure_workers(wf, cur.saturating_add(1));
     }
@@ -1644,7 +1673,13 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
                 Ok(dw) => dw,
                 Err(st) => return st,
             };
-        if !dw.alpc_send_message.is_null() && !dw.alpc_send_message_port.is_null() {
+        // `WORKER_FACTORY_DEFERRED_WORK.Flags` bit 0 (`0x1`) indicates an
+        // active deferred ALPC send; `ntdll!TppWorkerThread` reuses the struct
+        // across iterations with stale pointers when `Flags == 0`.
+        if (dw.flags & 1) != 0
+            && !dw.alpc_send_message.is_null()
+            && !dw.alpc_send_message_port.is_null()
+        {
             // SAFETY: `dw` pointers belong to the current caller under `mode`.
             let _ = unsafe {
                 crate::alpc::NtAlpcSendWaitReceivePort(
@@ -1697,6 +1732,7 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
         // SAFETY: `wf.iocp` is a live `IO_COMPLETION_TYPE` object.
         let popped = unsafe { completion::try_pop(wf.iocp.body(), &mut entries[..capped]) };
         if popped > 0 {
+            maybe_spawn_worker_for_backlog(wf);
             let bytes_len = popped * size_of::<FileIoCompletionInformation>();
             // SAFETY: `FileIoCompletionInformation` has explicit `_pad: 0` with no
             // uninitialized padding bytes.
@@ -1722,6 +1758,7 @@ pub unsafe extern "C" fn NtWaitForWorkViaWorkerFactory(
                 // SAFETY: more releases remain; wake another worker too.
                 unsafe { crate::ke::wait::KeSetEvent(wf.wake.get(), 0, 0) };
             }
+            maybe_spawn_worker_for_backlog(wf);
             // `ntdll!TppWorkerThread` indexes `mini_packets[packets_returned - 1]`
             // unconditionally on `STATUS_SUCCESS` and treats `KeyContext == NULL`
             // as a worker-release wake to drain the user-mode pool queue.
