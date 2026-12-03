@@ -2594,7 +2594,7 @@ pub fn create_section(
             core::ptr::null_mut(),
             Vec::new(),
             0,
-            CallerInBuf::null(mode),
+            capture::CallerSelfDelimited::null(mode),
         ),
     };
     let assigned_sd = crate::se::assign_created_sd_from_caller(

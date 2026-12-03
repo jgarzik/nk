@@ -498,7 +498,7 @@ pub fn create_timer2(
     };
     let (oa_attrs, sd_buf) = match oa {
         Some(a) => (a.attributes, a.security_descriptor_buf(mode)),
-        None => (0, CallerInBuf::null(mode)),
+        None => (0, capture::CallerSelfDelimited::null(mode)),
     };
     let sd = match crate::se::assign_created_sd_from_caller(
         sd_buf,
@@ -649,7 +649,7 @@ pub fn create_timer(
             core::ptr::null_mut(),
             alloc::vec::Vec::new(),
             0,
-            CallerInBuf::null(mode),
+            capture::CallerSelfDelimited::null(mode),
         ),
     };
     let sd = match crate::se::assign_created_sd_from_caller(

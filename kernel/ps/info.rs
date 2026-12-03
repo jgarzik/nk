@@ -871,9 +871,9 @@ pub fn set_information_process(
             // SAFETY: `target` keeps `proc_body` alive; `ProcessTlsInformation` is
             // in/out per NT ABI even though `NtSetInformationProcess` takes `*const`.
             let inout = unsafe {
-                capture::CallerInOutBuf::new(
+                capture::CallerInOutBuf::new_result(
                     information.as_raw().cast_mut(),
-                    information.len(),
+                    information.len_checked(),
                     mode,
                 )
             };

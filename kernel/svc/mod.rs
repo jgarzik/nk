@@ -25,7 +25,10 @@ pub mod shadow;
 use crate::export::State;
 use crate::kd;
 use crate::ke::thread::with_kernel_previous_mode;
-use capture::{CallerIn, CallerInBuf, CallerInOut, CallerInOutBuf, CallerOut, CallerOutBuf};
+use capture::{
+    CallerIn, CallerInBuf, CallerInOut, CallerInOutBuf, CallerOut, CallerOutBuf,
+    CallerSelfDelimited,
+};
 use core::ffi::c_void;
 use nk_ntabi::alpc::{
     ALPC_CONTEXT_ATTR, ALPC_DATA_VIEW_ATTR, ALPC_MESSAGE_ATTRIBUTES, ALPC_PORT_ATTRIBUTES,
@@ -34,7 +37,7 @@ use nk_ntabi::alpc::{
 use nk_ntabi::io::{IO_STATUS_BLOCK, UNICODE_STRING};
 use nk_ntabi::ob::{GENERIC_MAPPING, Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::{PRIVILEGE_SET, SECURITY_QUALITY_OF_SERVICE};
-use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_SYSTEM_SERVICE};
+use nk_ntabi::status::{NTSTATUS, STATUS_INVALID_PARAMETER, STATUS_INVALID_SYSTEM_SERVICE};
 
 include!(concat!(env!("OUT_DIR"), "/svc_table.rs"));
 
@@ -170,41 +173,62 @@ impl<T> FromRawParam<*mut T> for CallerInOut<T> {
     }
 }
 
+impl<T> FromRawParam<*const T> for CallerSelfDelimited {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *const T, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerSelfDelimited::new(raw.cast(), mode) }
+    }
+}
+
+impl<T> FromRawParam<*mut T> for CallerSelfDelimited {
+    #[inline(always)]
+    unsafe fn from_raw(raw: *mut T, mode: i8) -> Self {
+        // SAFETY: per the contract.
+        unsafe { CallerSelfDelimited::new(raw.cast(), mode) }
+    }
+}
+
 /// Dynamic (pointer-indirected or header-carried) byte length specification
 /// for `Caller*Buf[...]` parameters in `register_services!`.
 enum DynLen {
     U32(*const u32),
     UsizeMul(*const usize, usize),
-    HeaderUsize(*const c_void, usize),
+    HeaderUsize(*const c_void),
     ProcessParams(*const c_void),
     TokenArray(*const c_void, usize, usize),
 }
 
 /// Resolves a `Caller*Buf[len]` expression into a byte length under `mode`.
+///
+/// Faults or arithmetic overflows while resolving dynamic lengths are returned
+/// as `Err(NTSTATUS)` and deferred inside the `Caller*Buf` handle so they are
+/// reported on buffer access without perturbing handle-before-buffer NT error
+/// ordering.
 trait BufLen {
     /// # Safety
     /// Any pointer carried by `self` satisfies the `mode` capture contract.
-    unsafe fn resolve(self, mode: i8) -> usize;
+    unsafe fn resolve(self, mode: i8) -> Result<usize, NTSTATUS>;
 }
 
 impl BufLen for usize {
     #[inline(always)]
-    unsafe fn resolve(self, _mode: i8) -> usize {
-        self
+    unsafe fn resolve(self, _mode: i8) -> Result<usize, NTSTATUS> {
+        Ok(self)
     }
 }
 
 impl BufLen for DynLen {
     #[inline(always)]
-    unsafe fn resolve(self, mode: i8) -> usize {
+    unsafe fn resolve(self, mode: i8) -> Result<usize, NTSTATUS> {
         // SAFETY: per the contract.
         unsafe {
             match self {
                 Self::U32(p) => capture::read_len_u32(p, mode),
-                Self::UsizeMul(p, stride) => {
-                    capture::read_len_usize(p, mode).saturating_mul(stride)
-                }
-                Self::HeaderUsize(p, cap) => capture::read_header_usize(p, mode, cap),
+                Self::UsizeMul(p, stride) => capture::read_len_usize(p, mode)?
+                    .checked_mul(stride)
+                    .ok_or(STATUS_INVALID_PARAMETER),
+                Self::HeaderUsize(p) => capture::read_header_usize(p, mode),
                 Self::ProcessParams(p) => capture::read_process_params_len(p, mode),
                 Self::TokenArray(p, hdr, stride) => {
                     capture::read_token_array_len(p, hdr, stride, mode)
@@ -226,10 +250,7 @@ impl<T> FromRawBuf<*const T> for CallerInBuf {
     #[inline(always)]
     unsafe fn from_raw_buf<L: BufLen>(raw: *const T, len: L, mode: i8) -> Self {
         // SAFETY: per the contract.
-        unsafe {
-            let n = len.resolve(mode);
-            CallerInBuf::new(raw.cast(), n, mode)
-        }
+        unsafe { CallerInBuf::new_result(raw.cast(), len.resolve(mode), mode) }
     }
 }
 
@@ -237,10 +258,7 @@ impl<T> FromRawBuf<*mut T> for CallerInBuf {
     #[inline(always)]
     unsafe fn from_raw_buf<L: BufLen>(raw: *mut T, len: L, mode: i8) -> Self {
         // SAFETY: per the contract.
-        unsafe {
-            let n = len.resolve(mode);
-            CallerInBuf::new(raw.cast(), n, mode)
-        }
+        unsafe { CallerInBuf::new_result(raw.cast(), len.resolve(mode), mode) }
     }
 }
 
@@ -248,10 +266,7 @@ impl<T> FromRawBuf<*mut T> for CallerOutBuf {
     #[inline(always)]
     unsafe fn from_raw_buf<L: BufLen>(raw: *mut T, len: L, mode: i8) -> Self {
         // SAFETY: per the contract.
-        unsafe {
-            let n = len.resolve(mode);
-            CallerOutBuf::new(raw.cast(), n, mode)
-        }
+        unsafe { CallerOutBuf::new_result(raw.cast(), len.resolve(mode), mode) }
     }
 }
 
@@ -259,10 +274,7 @@ impl<T> FromRawBuf<*mut T> for CallerInOutBuf {
     #[inline(always)]
     unsafe fn from_raw_buf<L: BufLen>(raw: *mut T, len: L, mode: i8) -> Self {
         // SAFETY: per the contract.
-        unsafe {
-            let n = len.resolve(mode);
-            CallerInOutBuf::new(raw.cast(), n, mode)
-        }
+        unsafe { CallerInOutBuf::new_result(raw.cast(), len.resolve(mode), mode) }
     }
 }
 
@@ -823,7 +835,7 @@ register_services! {
         return_single_entry: u8,
         sid_list: *const u8 => CallerInBuf[sid_list_length as usize],
         sid_list_length: u32,
-        start_sid: *const u8 => CallerInBuf[0],
+        start_sid: *const u8 => CallerSelfDelimited,
         restart_scan: u8,
     );
     typed Implemented, NtSetQuotaInformationFile => crate::io::zwfile::set_quota_information_file, ZwSetQuotaInformationFile(
@@ -1346,7 +1358,7 @@ register_services! {
         zero_bits: usize,
         stack_size: usize,
         maximum_stack_size: usize,
-        attribute_list: *mut c_void => CallerInBuf[DynLen::HeaderUsize(attribute_list.cast(), 64 * 1024)],
+        attribute_list: *mut c_void => CallerInBuf[DynLen::HeaderUsize(attribute_list.cast())],
     );
     typed Implemented, NtDelayExecution => crate::ke::wait::delay_execution, ZwDelayExecution(
         alertable: u8,
@@ -1481,7 +1493,7 @@ register_services! {
         port_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         security_qos: *const nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE => CallerIn<nk_ntabi::se::SECURITY_QUALITY_OF_SERVICE>,
         client_view: *mut nk_ntabi::alpc::PORT_VIEW => CallerInOut<nk_ntabi::alpc::PORT_VIEW>,
-        required_server_sid: *mut c_void => CallerInBuf[0],
+        required_server_sid: *mut c_void => CallerSelfDelimited,
         server_view: *mut nk_ntabi::alpc::REMOTE_PORT_VIEW => CallerOut<nk_ntabi::alpc::REMOTE_PORT_VIEW>,
         max_message_length: *mut u32 => CallerOut<u32>,
         connection_information: *mut c_void => CallerInOutBuf[DynLen::U32(connection_information_length)],
@@ -1545,7 +1557,7 @@ register_services! {
         object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         port_attributes: *const ALPC_PORT_ATTRIBUTES => CallerIn<ALPC_PORT_ATTRIBUTES>,
         flags: u32,
-        required_server_sid: *const c_void => CallerInBuf[0],
+        required_server_sid: *const c_void => CallerSelfDelimited,
         connection_message: *mut PORT_MESSAGE => CallerInOut<PORT_MESSAGE>,
         buffer_length: *mut usize => CallerInOut<usize>,
         out_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
@@ -1558,7 +1570,7 @@ register_services! {
         client_port_oa: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
         port_attributes: *const ALPC_PORT_ATTRIBUTES => CallerIn<ALPC_PORT_ATTRIBUTES>,
         flags: u32,
-        server_security_requirements: *const c_void => CallerInBuf[0],
+        server_security_requirements: *const c_void => CallerSelfDelimited,
         connection_message: *mut PORT_MESSAGE => CallerInOut<PORT_MESSAGE>,
         buffer_length: *mut usize => CallerInOut<usize>,
         out_message_attributes: *mut ALPC_MESSAGE_ATTRIBUTES => CallerInOut<ALPC_MESSAGE_ATTRIBUTES>,
@@ -1782,7 +1794,7 @@ register_services! {
         thread_flags: u32,
         process_parameters: *const c_void => CallerInBuf[DynLen::ProcessParams(process_parameters)],
         create_info: *mut crate::ps::create::PsCreateInfo => CallerOut<crate::ps::create::PsCreateInfo>,
-        attribute_list: *const c_void => CallerInBuf[DynLen::HeaderUsize(attribute_list.cast(), 64 * 1024)],
+        attribute_list: *const c_void => CallerInBuf[DynLen::HeaderUsize(attribute_list.cast())],
     );
     typed Implemented, NtQueryEvent => crate::ob::event::query_event, ZwQueryEvent(
         event_handle: Handle,
@@ -1832,7 +1844,7 @@ register_services! {
         persist_data: u8,
         type_id: *const c_void => CallerInBuf[16],
         maximum_state_size: u32,
-        security_descriptor: *const c_void => CallerInBuf[0],
+        security_descriptor: *const c_void => CallerSelfDelimited,
     );
     typed Implemented, NtDeleteWnfStateData => crate::ex::wnf::delete_wnf_state_data, ZwDeleteWnfStateData(
         state_name: *const u64 => CallerIn<u64>,
@@ -2058,10 +2070,10 @@ register_services! {
     typed Implemented, NtSetSecurityObject => crate::se::set_security_object, ZwSetSecurityObject(
         handle: Handle,
         information: u32,
-        descriptor: *const c_void => CallerInBuf[0],
+        descriptor: *const c_void => CallerSelfDelimited,
     );
     typed Implemented, NtAccessCheck => crate::se::access::nt_access_check, ZwAccessCheck(
-        security_descriptor: *const c_void => CallerInBuf[0],
+        security_descriptor: *const c_void => CallerSelfDelimited,
         client_token: Handle,
         desired_access: u32,
         generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
@@ -2071,8 +2083,8 @@ register_services! {
         access_status: *mut NTSTATUS => CallerOut<NTSTATUS>,
     );
     typed Partial, NtAccessCheckByType => crate::se::access::nt_access_check_by_type, ZwAccessCheckByType(
-        security_descriptor: *const c_void => CallerInBuf[0],
-        principal_self_sid: *const c_void => CallerInBuf[0],
+        security_descriptor: *const c_void => CallerSelfDelimited,
+        principal_self_sid: *const c_void => CallerSelfDelimited,
         client_token: Handle,
         desired_access: u32,
         object_type_list: *const c_void => CallerInBuf[0],
@@ -2088,7 +2100,7 @@ register_services! {
         handle_id: *mut c_void,
         object_type_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         object_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
-        security_descriptor: *const c_void => CallerInBuf[0],
+        security_descriptor: *const c_void => CallerSelfDelimited,
         desired_access: u32,
         generic_mapping: *const GENERIC_MAPPING => CallerIn<GENERIC_MAPPING>,
         object_creation: u8,
@@ -2101,8 +2113,8 @@ register_services! {
         handle_id: *mut c_void,
         object_type_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
         object_name: *const UNICODE_STRING => CallerIn<UNICODE_STRING>,
-        security_descriptor: *const c_void => CallerInBuf[0],
-        principal_self_sid: *const c_void => CallerInBuf[0],
+        security_descriptor: *const c_void => CallerSelfDelimited,
+        principal_self_sid: *const c_void => CallerSelfDelimited,
         desired_access: u32,
         audit_type: u32,
         flags: u32,
@@ -2315,7 +2327,7 @@ register_services! {
         existing_token_handle: Handle,
         desired_access: u32,
         object_attributes: *const OBJECT_ATTRIBUTES => CallerIn<OBJECT_ATTRIBUTES>,
-        package_sid: *const c_void => CallerInBuf[0],
+        package_sid: *const c_void => CallerSelfDelimited,
         capability_count: u32,
         capabilities: *const c_void => CallerInBuf[0],
         handle_count: u32,

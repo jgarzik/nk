@@ -1805,7 +1805,7 @@ pub(crate) unsafe fn capture_sd(descriptor: *const c_void, mode: i8) -> Result<C
 pub fn set_security_object(
     handle: nk_ntabi::ob::Handle,
     information: u32,
-    descriptor: crate::svc::capture::CallerInBuf,
+    descriptor: crate::svc::capture::CallerSelfDelimited,
 ) -> NTSTATUS {
     use crate::ob::handle;
     use crate::svc::capture;
@@ -2014,14 +2014,14 @@ pub(crate) unsafe fn capture_self_relative_bytes(
     Ok(buf)
 }
 
-/// Safe wrapper around [`assign_created_sd`] for a [`crate::svc::capture::CallerInBuf`]
+/// Safe wrapper around [`assign_created_sd`] for a [`crate::svc::capture::CallerSelfDelimited`]
 /// explicit security descriptor and static [`nk_ntabi::ob::GENERIC_MAPPING`].
 pub fn assign_created_sd_from_caller(
-    explicit: crate::svc::capture::CallerInBuf,
+    explicit: crate::svc::capture::CallerSelfDelimited,
     is_directory: bool,
     mapping: &nk_ntabi::ob::GENERIC_MAPPING,
 ) -> Result<Option<Vec<u8>>, NTSTATUS> {
-    // SAFETY: `CallerInBuf` satisfies `explicit.mode()`; `mapping` is a live reference.
+    // SAFETY: `CallerSelfDelimited` satisfies `explicit.mode()`; `mapping` is a live reference.
     unsafe {
         assign_created_sd(
             explicit.as_raw().cast(),

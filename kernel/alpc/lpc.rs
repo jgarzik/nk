@@ -19,7 +19,7 @@ use crate::mm::view;
 use crate::ob::object::ObRef;
 use crate::ob::{handle, object};
 use crate::ps;
-use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerInOut, CallerInOutBuf, CallerOut};
+use crate::svc::capture::{self, CallerIn, CallerInOut, CallerInOutBuf, CallerOut};
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -406,7 +406,7 @@ pub(crate) fn secure_connect_port(
     port_name: CallerIn<UNICODE_STRING>,
     security_qos: CallerIn<SECURITY_QUALITY_OF_SERVICE>,
     client_view: CallerInOut<PORT_VIEW>,
-    _required_server_sid: CallerInBuf,
+    _required_server_sid: crate::svc::capture::CallerSelfDelimited,
     server_view: CallerOut<REMOTE_PORT_VIEW>,
     max_message_length: CallerOut<u32>,
     connection_information: CallerInOutBuf,

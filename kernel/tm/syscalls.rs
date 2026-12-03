@@ -18,7 +18,9 @@ use super::{
 };
 use crate::ke;
 use crate::ob::{handle, object};
-use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf};
+use crate::svc::capture::{
+    self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf, CallerSelfDelimited,
+};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use nk_ntabi::etw::GUID;
@@ -61,7 +63,7 @@ fn finish_ktm_create<T: object::TypedBody>(
     ob: object::ObRef<T>,
     desired_access: u32,
     oa_attrs: u32,
-    explicit_sd: CallerInBuf,
+    explicit_sd: CallerSelfDelimited,
     out_handle: CallerOut<Handle>,
     publish: impl FnOnce(&object::ObRef<T>),
 ) -> NTSTATUS {
@@ -179,7 +181,7 @@ pub fn create_transaction_manager(
     let mode = tm_handle.mode();
     let (oa_attrs, explicit_sd) = match object_attributes.capture_oa() {
         Ok(Some(oa)) => (oa.attributes, oa.security_descriptor_buf(mode)),
-        Ok(None) => (0, CallerInBuf::null(mode)),
+        Ok(None) => (0, CallerSelfDelimited::null(mode)),
         Err(st) => return st,
     };
     let log_name = match log_file_name.capture_unicode_string() {
@@ -381,7 +383,7 @@ pub fn create_resource_manager(
     };
     let (oa_attrs, explicit_sd) = match object_attributes.capture_oa() {
         Ok(Some(oa)) => (oa.attributes, oa.security_descriptor_buf(mode)),
-        Ok(None) => (0, CallerInBuf::null(mode)),
+        Ok(None) => (0, CallerSelfDelimited::null(mode)),
         Err(st) => return st,
     };
     let desc = match description.capture_unicode_string() {
@@ -658,7 +660,7 @@ pub fn create_transaction(
     };
     let (oa_attrs, explicit_sd) = match object_attributes.capture_oa() {
         Ok(Some(oa)) => (oa.attributes, oa.security_descriptor_buf(mode)),
-        Ok(None) => (0, CallerInBuf::null(mode)),
+        Ok(None) => (0, CallerSelfDelimited::null(mode)),
         Err(st) => return st,
     };
     let to_val = match timeout.read_opt() {
@@ -1107,7 +1109,7 @@ pub fn create_enlistment(
     };
     let (oa_attrs, explicit_sd) = match object_attributes.capture_oa() {
         Ok(Some(oa)) => (oa.attributes, oa.security_descriptor_buf(mode)),
-        Ok(None) => (0, CallerInBuf::null(mode)),
+        Ok(None) => (0, CallerSelfDelimited::null(mode)),
         Err(st) => return st,
     };
     let h = match create_enlistment_handle(

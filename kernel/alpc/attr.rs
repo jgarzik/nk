@@ -151,10 +151,14 @@ pub(super) fn capture_send_attrs(
             let count = (h.ObjectType as usize).min(16);
             if count > 0 && !h.Handle.is_null() {
                 let stride = core::mem::size_of::<ALPC_HANDLE_ATTR32>();
-                let arr_buf = base.read_nested_in_buf(
-                    off + core::mem::offset_of!(ALPC_HANDLE_ATTR, Handle),
-                    count * stride,
-                )?;
+                // SAFETY: `Handle` and `ObjectType` (count) come from the same
+                // caller `ALPC_HANDLE_ATTR` at `off`; `UserMode` reads are probed.
+                let arr_buf = unsafe {
+                    base.read_nested_in_buf(
+                        off + core::mem::offset_of!(ALPC_HANDLE_ATTR, Handle),
+                        count * stride,
+                    )
+                }?;
                 for i in 0..count {
                     let entry = match arr_buf.read_at::<ALPC_HANDLE_ATTR32>(i * stride) {
                         Ok(e) => e,

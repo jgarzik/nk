@@ -85,7 +85,7 @@ pub(crate) fn create_directory_object(
             core::ptr::null_mut(),
             alloc::vec::Vec::new(),
             0,
-            CallerInBuf::null(mode),
+            capture::CallerSelfDelimited::null(mode),
         ),
     };
     let assigned_sd = crate::se::assign_created_sd_from_caller(

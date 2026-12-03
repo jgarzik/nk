@@ -10,7 +10,9 @@
 use super::token;
 use crate::ob::handle;
 use crate::ob::object::{self, ObRef};
-use crate::svc::capture::{CallerIn, CallerInBuf, CallerInOutBuf, CallerOut, CallerOutBuf};
+use crate::svc::capture::{
+    CallerIn, CallerInBuf, CallerInOutBuf, CallerOut, CallerOutBuf, CallerSelfDelimited,
+};
 use core::mem::{offset_of, size_of};
 use nk_ntabi::ob::{Handle, OBJECT_ATTRIBUTES};
 use nk_ntabi::se::{LUID, LUID_AND_ATTRIBUTES, PRIVILEGE_SET};
@@ -177,7 +179,7 @@ pub fn duplicate_token(
             oa.qos.map(|q| q.ImpersonationLevel),
             oa.security_descriptor_buf(mode),
         ),
-        Ok(None) => (0, None, CallerInBuf::null(mode)),
+        Ok(None) => (0, None, CallerSelfDelimited::null(mode)),
         Err(status) => return status,
     };
     let sd = match crate::se::assign_created_sd_from_caller(
@@ -1107,7 +1109,7 @@ pub fn create_token_ex(
     };
     let mut oa_attrs = 0u32;
     let mut imp_level = nk_se::token::SECURITY_IMPERSONATION;
-    let mut sd_buf = CallerInBuf::null(mode);
+    let mut sd_buf = CallerSelfDelimited::null(mode);
     if !object_attributes.is_null() {
         match object_attributes.capture_oa() {
             Ok(Some(oa)) => {
@@ -1327,7 +1329,7 @@ pub fn create_low_box_token(
     existing_token_handle: Handle,
     desired_access: u32,
     object_attributes: CallerIn<OBJECT_ATTRIBUTES>,
-    package_sid: CallerInBuf,
+    package_sid: CallerSelfDelimited,
     _capability_count: u32,
     _capabilities: CallerInBuf,
     _handle_count: u32,
@@ -1346,11 +1348,11 @@ pub fn create_low_box_token(
         return STATUS_ACCESS_DENIED;
     }
     let (oa_attrs, sd_buf) = if object_attributes.is_null() {
-        (0, CallerInBuf::null(mode))
+        (0, CallerSelfDelimited::null(mode))
     } else {
         match object_attributes.capture_oa() {
             Ok(Some(oa)) => (oa.attributes, oa.security_descriptor_buf(mode)),
-            Ok(None) => (0, CallerInBuf::null(mode)),
+            Ok(None) => (0, CallerSelfDelimited::null(mode)),
             Err(st) => return st,
         }
     };

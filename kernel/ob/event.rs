@@ -71,7 +71,7 @@ pub(crate) fn create_event(
             core::ptr::null_mut(),
             alloc::vec::Vec::new(),
             0,
-            CallerInBuf::null(mode),
+            capture::CallerSelfDelimited::null(mode),
         ),
     };
     let assigned_sd = crate::se::assign_created_sd_from_caller(
@@ -490,7 +490,7 @@ pub(crate) fn create_mutant(
             core::ptr::null_mut(),
             alloc::vec::Vec::new(),
             0,
-            CallerInBuf::null(mode),
+            capture::CallerSelfDelimited::null(mode),
         ),
     };
     let assigned_sd = match crate::se::assign_created_sd_from_caller(
@@ -784,7 +784,7 @@ pub(crate) fn create_semaphore(
             core::ptr::null_mut(),
             alloc::vec::Vec::new(),
             0,
-            CallerInBuf::null(mode),
+            capture::CallerSelfDelimited::null(mode),
         ),
     };
     let assigned_sd = match crate::se::assign_created_sd_from_caller(

@@ -374,7 +374,7 @@ pub(super) fn create_enlistment_handle(
     tx: &object::ObRef<Transaction>,
     desired_access: u32,
     oa_attrs: u32,
-    explicit_sd: crate::svc::capture::CallerInBuf,
+    explicit_sd: crate::svc::capture::CallerSelfDelimited,
     create_options: u32,
     notification_mask: u32,
     enlistment_key_addr: usize,

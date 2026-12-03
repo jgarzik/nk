@@ -2213,7 +2213,7 @@ pub fn query_quota_information_file(
     return_single_entry: u8,
     sid_list: CallerInBuf,
     sid_list_length: u32,
-    start_sid: CallerInBuf,
+    start_sid: crate::svc::capture::CallerSelfDelimited,
     restart_scan: u8,
 ) -> NTSTATUS {
     let mode = io_status_block.mode();

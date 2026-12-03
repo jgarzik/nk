@@ -626,7 +626,7 @@ pub unsafe extern "C" fn SeAppendPrivileges(
 #[allow(clippy::too_many_arguments)]
 fn nt_access_check_core(
     tok: &nk_se::token::Token,
-    security_descriptor: crate::svc::capture::CallerInBuf,
+    security_descriptor: crate::svc::capture::CallerSelfDelimited,
     desired_access: u32,
     generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
     privilege_set_out: Option<(
@@ -665,7 +665,7 @@ fn nt_access_check_core(
     };
 
     // Capture and post-validate the caller's security descriptor via the
-    // canonical `CallerInBuf::capture_sd` helper (eliminating inline
+    // canonical `CallerSelfDelimited::capture_sd` helper (eliminating inline
     // double-fetch TOCTOU, SEC-3 / ARCH-2).
     let captured_sd = match security_descriptor.capture_sd() {
         Ok(c) => c,
@@ -749,7 +749,7 @@ fn nt_access_check_core(
 /// `security_descriptor` under `generic_mapping`.
 #[allow(clippy::too_many_arguments)]
 pub fn nt_access_check(
-    security_descriptor: crate::svc::capture::CallerInBuf,
+    security_descriptor: crate::svc::capture::CallerSelfDelimited,
     client_token: nk_ntabi::ob::Handle,
     desired_access: u32,
     generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
@@ -786,8 +786,8 @@ pub fn nt_access_check(
 /// `NtAccessCheckByType`: object-type-aware access check (`services.exe`, `svchost.exe`).
 #[allow(clippy::too_many_arguments)]
 pub fn nt_access_check_by_type(
-    security_descriptor: crate::svc::capture::CallerInBuf,
-    _principal_self_sid: crate::svc::capture::CallerInBuf,
+    security_descriptor: crate::svc::capture::CallerSelfDelimited,
+    _principal_self_sid: crate::svc::capture::CallerSelfDelimited,
     client_token: nk_ntabi::ob::Handle,
     desired_access: u32,
     _object_type_list: crate::svc::capture::CallerInBuf,
@@ -818,7 +818,7 @@ pub fn nt_access_check_and_audit_alarm(
     _handle_id: *mut c_void,
     _object_type_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
     _object_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
-    security_descriptor: crate::svc::capture::CallerInBuf,
+    security_descriptor: crate::svc::capture::CallerSelfDelimited,
     desired_access: u32,
     generic_mapping: crate::svc::capture::CallerIn<GENERIC_MAPPING>,
     _object_creation: u8,
@@ -865,8 +865,8 @@ pub fn nt_access_check_by_type_and_audit_alarm(
     handle_id: *mut c_void,
     object_type_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
     object_name: crate::svc::capture::CallerIn<nk_ntabi::io::UNICODE_STRING>,
-    security_descriptor: crate::svc::capture::CallerInBuf,
-    _principal_self_sid: crate::svc::capture::CallerInBuf,
+    security_descriptor: crate::svc::capture::CallerSelfDelimited,
+    _principal_self_sid: crate::svc::capture::CallerSelfDelimited,
     desired_access: u32,
     _audit_type: u32,
     _flags: u32,

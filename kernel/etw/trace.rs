@@ -371,8 +371,9 @@ fn read_logger_string(in_bytes: &[u8], in_buf: CallerInBuf, us_off: usize) -> Ve
         let rel = buf_ptr - in_base_addr;
         in_bytes[rel..rel + byte_len].to_vec()
     } else {
-        match in_buf
-            .read_nested_in_buf(us_off + 8, byte_len)
+        // SAFETY: `byte_len` and `buf_ptr` (`us_off + 8`) come from the same
+        // caller `UNICODE_STRING` at `us_off`; `UserMode` reads are probed.
+        match unsafe { in_buf.read_nested_in_buf(us_off + 8, byte_len) }
             .and_then(|b| b.capture_bytes(byte_len))
         {
             Ok(v) => v,
@@ -1699,7 +1700,9 @@ pub fn trace_event(
         if ud_count > 0
             && ud_count <= 128
             && ud_ptr != 0
-            && let Ok(ud_buf) = fields.read_nested_in_buf(0x58, ud_count * 16)
+            // SAFETY: `UserDataCount` (+0x54) and `UserData` (+0x58) come from
+            // the same caller ETW descriptor block; `UserMode` reads are probed.
+            && let Ok(ud_buf) = unsafe { fields.read_nested_in_buf(0x58, ud_count * 16) }
             && let Ok(descs) = ud_buf.capture_bytes(ud_count * 16)
         {
             for i in 0..ud_count {
@@ -1711,8 +1714,9 @@ pub fn trace_event(
                     && d_ptr != 0
                     && d_sz > 0
                     && payload.len().saturating_add(d_sz) <= 32768
-                    && let Ok(chunk) = ud_buf
-                        .read_nested_in_buf(off, d_sz)
+                    // SAFETY: `d_ptr` (`off`) and `d_sz` (`off + 8`) come from
+                    // the same caller `EVENT_DATA_DESCRIPTOR`; `UserMode` reads are probed.
+                    && let Ok(chunk) = unsafe { ud_buf.read_nested_in_buf(off, d_sz) }
                         .and_then(|b| b.capture_bytes(d_sz))
                 {
                     payload.extend_from_slice(&chunk);

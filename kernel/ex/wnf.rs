@@ -600,7 +600,7 @@ pub fn create_wnf_state_name(
     _persist_data: u8,
     type_id: CallerInBuf,
     maximum_state_size: u32,
-    _security_descriptor: CallerInBuf,
+    _security_descriptor: crate::svc::capture::CallerSelfDelimited,
 ) -> NTSTATUS {
     if state_name.is_null() || name_lifetime > WNF_LIFETIME_TEMPORARY || data_scope > 6 {
         return STATUS_INVALID_PARAMETER;

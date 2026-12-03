@@ -119,13 +119,16 @@ fn read_param_string(
     if units > 32768 {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let raw = params
-        .read_rel_or_abs_in_buf(
+    // SAFETY: `us.Length` (`units * 2`) and `Buffer` come from the same
+    // caller `UNICODE_STRING` at `field_off`; `UserMode` reads are probed.
+    let raw = unsafe {
+        params.read_rel_or_abs_in_buf(
             field_off + core::mem::offset_of!(UNICODE_STRING, Buffer),
             normalized,
             units * 2,
-        )?
-        .capture_bytes(units * 2)?;
+        )
+    }?
+    .capture_bytes(units * 2)?;
     let mut out = crate::rt::try_vec_with_capacity::<u16>(units + 1)?;
     for c in raw.as_chunks::<2>().0 {
         out.push(u16::from_le_bytes(*c));
@@ -201,7 +204,9 @@ fn capture_process_params(
         let env_off = core::mem::offset_of!(RTL_USER_PROCESS_PARAMETERS, Environment);
         if pp.EnvironmentSize > 0 && pp.EnvironmentSize <= 256 * 1024 {
             let bytes_len = pp.EnvironmentSize & !1;
-            let env_buf = params.read_rel_or_abs_in_buf(env_off, env_abs, bytes_len)?;
+            // SAFETY: `Environment` and `EnvironmentSize` come from the same
+            // caller `RTL_USER_PROCESS_PARAMETERS`; `UserMode` reads are probed.
+            let env_buf = unsafe { params.read_rel_or_abs_in_buf(env_off, env_abs, bytes_len) }?;
             let raw = env_buf.capture_bytes(bytes_len)?;
             environment.reserve(bytes_len / 2 + 2);
             for c in raw.as_chunks::<2>().0 {
@@ -213,13 +218,16 @@ fn capture_process_params(
                 64 * 1024
             } else {
                 params
-                    .len()
+                    .len_checked()?
                     .saturating_sub(pp.Environment.addr())
                     .min(64 * 1024)
             };
-            let env_buf = params.read_rel_or_abs_in_buf(env_off, env_abs, max_bytes)?;
+            // SAFETY: when `EnvironmentSize == 0`, NT's `RTL_USER_PROCESS_PARAMETERS`
+            // contract requires a double-NUL-terminated UTF-16 block (stopped at the
+            // terminator below); `UserMode` reads are probed page-by-page.
+            let env_buf = unsafe { params.read_rel_or_abs_in_buf(env_off, env_abs, max_bytes) }?;
             let mut prev_nul = false;
-            for i in 0..(env_buf.len() / size_of::<u16>()) {
+            for i in 0..(env_buf.len_checked()? / size_of::<u16>()) {
                 let ch = env_buf.read_at::<u16>(i * size_of::<u16>())?;
                 environment.push(ch);
                 if ch == 0 {
@@ -287,7 +295,10 @@ pub unsafe extern "C" fn PsCaptureUserProcessParameters(
         nk_ntabi::io::KERNEL_MODE
     };
     // SAFETY: `in_params` is validated against `mode`; length read from header.
-    let in_len = unsafe { capture::read_process_params_len(in_params, mode) };
+    let in_len = match unsafe { capture::read_process_params_len(in_params, mode) } {
+        Ok(n) => n,
+        Err(st) => return st,
+    };
     // SAFETY: `in_params` is validated against `mode` for `in_len` bytes.
     let in_buf = unsafe { capture::CallerInBuf::new(in_params.cast(), in_len, mode) };
     let orig = match in_buf.read::<RTL_USER_PROCESS_PARAMETERS>() {
@@ -506,9 +517,12 @@ pub fn create_user_process(
             match num {
                 PS_ATTR_IMAGE_NAME => {
                     if attr.size > 0 && attr.size <= 65536 {
-                        let bytes = match attribute_list
-                            .read_nested_in_buf(value_off, attr.size)
-                            .and_then(|b| b.capture_bytes(attr.size))
+                        // SAFETY: `attr.value` (`value_off`) and `attr.size` come from
+                        // the same caller `PsAttribute`; `UserMode` reads are probed.
+                        let bytes = match unsafe {
+                            attribute_list.read_nested_in_buf(value_off, attr.size)
+                        }
+                        .and_then(|b| b.capture_bytes(attr.size))
                         {
                             Ok(b) => b,
                             Err(st) => return st,
@@ -537,9 +551,12 @@ pub fn create_user_process(
                     has_handle_list = true;
                     let n_handles = attr.size / size_of::<usize>();
                     if n_handles > 0 && n_handles <= 256 && attr.value != 0 {
-                        let hbuf = match attribute_list
-                            .read_nested_in_buf(value_off, n_handles * size_of::<usize>())
-                        {
+                        // SAFETY: `attr.value` (`value_off`) and `attr.size` come from
+                        // the same caller `PsAttribute`; `UserMode` reads are probed.
+                        let hbuf = match unsafe {
+                            attribute_list
+                                .read_nested_in_buf(value_off, n_handles * size_of::<usize>())
+                        } {
                             Ok(b) => b,
                             Err(st) => return st,
                         };
@@ -557,9 +574,12 @@ pub fn create_user_process(
                 PS_ATTR_JOB_LIST => {
                     let n_jobs = attr.size / size_of::<usize>();
                     if n_jobs > 0 && n_jobs <= 64 && attr.value != 0 {
-                        let jbuf = match attribute_list
-                            .read_nested_in_buf(value_off, n_jobs * size_of::<usize>())
-                        {
+                        // SAFETY: `attr.value` (`value_off`) and `attr.size` come from
+                        // the same caller `PsAttribute`; `UserMode` reads are probed.
+                        let jbuf = match unsafe {
+                            attribute_list
+                                .read_nested_in_buf(value_off, n_jobs * size_of::<usize>())
+                        } {
                             Ok(b) => b,
                             Err(st) => return st,
                         };

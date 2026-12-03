@@ -7,7 +7,7 @@
 use crate::ke::spinlock::{Rank, SpinLock};
 use crate::ke::wait;
 use crate::ob::{self, handle, object};
-use crate::svc::capture::{self, CallerIn, CallerInBuf, CallerOut, CallerOutBuf};
+use crate::svc::capture::{self, CallerIn, CallerOut, CallerOutBuf};
 use alloc::collections::VecDeque;
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -368,7 +368,7 @@ pub(crate) fn create_io_completion(
             core::ptr::null_mut(),
             alloc::vec::Vec::new(),
             0,
-            CallerInBuf::null(mode),
+            capture::CallerSelfDelimited::null(mode),
         ),
     };
     let sd = match crate::se::assign_created_sd_from_caller(

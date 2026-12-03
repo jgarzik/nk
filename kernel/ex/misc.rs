@@ -221,12 +221,16 @@ pub fn raise_hard_error(
             .and_then(|as_in| {
                 let s = as_in.read().ok()?;
                 let n = usize::from(s.length).min(256);
-                as_in
-                    .as_in_buf()
-                    .read_nested_in_buf(core::mem::offset_of!(AnsiStr, buffer), n)
-                    .and_then(|b| b.capture_bytes(n))
-                    .ok()
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                // SAFETY: `s.length` (`n`) and `s.buffer` come from the same
+                // caller `ANSI_STRING`; `UserMode` reads are probed.
+                unsafe {
+                    as_in
+                        .as_in_buf()
+                        .read_nested_in_buf(core::mem::offset_of!(AnsiStr, buffer), n)
+                }
+                .and_then(|b| b.capture_bytes(n))
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
             })
     } else {
         None
